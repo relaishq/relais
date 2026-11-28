@@ -498,8 +498,45 @@ unreachable. Safety under store outage does not promise continued availability
 after the active also dies.
 
 **Status:** **Pass for the cited same-host sample and fencing tests.**
-Cross-host relay failover is excluded. Loaded, shaped and cloud standby timing
+Cross-host relay failover is covered separately in
+[Relay host loss](#relay-host-loss). Loaded, shaped and cloud standby timing
 are not measured.
+
+## Relay host loss
+
+**Guarantee:** In the two-relay [AWS preview template](../deploy/aws/README.md),
+when one relay host is cut off from callers, workers, control and the store
+during live calls, each relay-change-capable call on that host recovers through
+the surviving relay. Every call keeps a media gap of at most **5 s**, the
+unchanged budget.
+
+**Conditions:** One relay host is lost at a time. Its calls' workers, control,
+signaling and store stay available. The caller supports relay change
+([ADR 0016](adr/0016-relay-change-ice-restart.md)). The fault isolates the
+active relay host from callers, workers, control and the store while its
+process stays alive. The procedure then restores connectivity. It accepts the
+old relay back only with a newer lease epoch, at least two registered workers
+and healthy status.
+
+**Evidence:** One paid cloud run on 2026-11-28 with v0.4.1 servers, five hosts
+(two relay hosts, two workers, one shared host) and **four** live audio/video
+calls. The judge requires every call to have a measured media gap of at most
+5 s. Each affected call must recover through the surviving relay in exactly one
+episode with at least one ICE restart. Any call on the surviving relay must
+have zero episodes and zero ICE restarts. Result: **pass**, 4/4 calls
+completed, 0 failed metrics, this run completed 11 procedure steps and the
+session did not latch. The same gate passed 3/3 container rehearsals on the
+same operator commit (`893b02a`). The [free host-loss
+rehearsal](../deploy/aws/README.md#free-relay-host-loss-rehearsal) records
+per-call gaps for eight calls in Linux network namespaces.
+
+**Limits:** One paid sample of four calls. Per-call gap values are unavailable
+for this paid sample; only the judge's per-metric result is recorded. Zone loss
+and simultaneous loss of both relay hosts are outside this guarantee. A call
+loses service if its relay and worker both die. Callers without relay-change
+support lose the call. Loaded and shaped network profiles are not measured.
+
+**Status:** **Pass for the cited paid run and rehearsals.**
 
 ## Store outages
 
@@ -1080,7 +1117,7 @@ revision; no new timing numbers or guarantee status are asserted here.
 
 | Excluded claim | Source |
 | --- | --- |
-| Cross-host relay failover, floating public IP, anycast, or multiple relays across hosts | [#31 out of scope][spec]; [ADR 0004][standby-adr] |
+| Floating public IP, anycast, more than two relay hosts, or cross-host relay failover for callers without relay-change support ([relay host loss](#relay-host-loss) covers the tested two-relay case) | [#31 out of scope][spec]; [ADR 0004][standby-adr] |
 | Safari or data channels | [#31 out of scope and guarantee-matrix section][spec] |
 | Mobile browsers (Android Chrome, iOS Safari) | [#45 scope change][device-ticket]; deferred to [#98][mobile] |
 | Multi-region operation, Kubernetes or production orchestration | [#31 out of scope][spec] |
