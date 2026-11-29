@@ -29,12 +29,12 @@ Both profiles use two AZs. These resources exist with **zero calls**:
 | WAF web ACL / rate rule | 1 / 1 | 1 / 1 | Attached to the ALB |
 | NAT gateways / their Elastic IPs | 1 / 1 | 2 / 2 | Public subnets; outbound connections |
 | Retained relay Elastic IPs / primary network interfaces | 2 / 2 | 2 / 2 | One stable caller address per relay host |
-| Secrets Manager generated secrets | 5 | 5 | AWS API; exact role grants |
+| Secrets Manager generated secrets | 6 | 6 | AWS API; exact role grants |
 | VPC / public subnets / private subnets / internet gateway | 1 / 2 / 2 / 1 | 1 / 2 / 2 / 1 | Dedicated network |
 | Security groups | 7 | 7 | Relay, worker, control, signaling, ALB, store; one host group for the clock probe |
 | Store role users / user group / subnet group | 3 / 1 / 1 | 3 / 1 / 1 | Valkey disables default user automatically |
-| Explicit subnet address reservations / metadata handle | 7 / 1 | 7 / 1 | No interfaces or running compute |
-| Worker recovery launch template | 1 | 1 | No running compute |
+| Explicit subnet address reservations / metadata handle | 4 / 1 | 4 / 1 | No interfaces or running compute |
+| Worker launch template / fixed-size group | 1 / 1 | 1 / 1 | Replaces lost worker instances |
 | IAM instance roles / instance profiles | 5 / 5 | 5 / 5 | Only the profile's hosts use them |
 
 The second relay adds one more always-on relay instance, one encrypted root
@@ -55,7 +55,7 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | Parameter | Selection |
 | --- | --- |
 | `Profile` | `lean` or `resilience`; default `lean` |
-| `ReleaseVersion` | Required stable version `0.4.0` or later, without `v`; **no default** |
+| `ReleaseVersion` | Required stable version with authenticated registration, newer than `0.4.1`, without `v`; **no default** |
 | `ArchiveSHA256` | Required lowercase SHA-256 of that release's Linux archive for the selected architecture |
 | `Architecture` | `arm64` (Graviton default) or `x86_64` (archive suffix `amd64`) |
 | `ArmInstanceType`, `X86InstanceType` | Defaults `m7g.large` and `m7i.large`; check regional availability and architecture compatibility |
@@ -81,8 +81,8 @@ Obtain the archive digest independently from the chosen release's reviewed
 checksum manifest. Boot downloads
 `https://github.com/relaishq/relais/releases/download/vVERSION/relais_VERSION_linux_ARCH.tar.gz`,
 checks its exact SHA-256, rejects unsafe archive members and starts nothing on
-a mismatch. This template needs release **v0.4.0 or later**, the first release
-with relay-set support. Older releases need the template from their own tag.
+a mismatch. This template requires a release newer than **v0.4.1** that includes
+authenticated worker registration. Older releases need the template from their own tag.
 No release is selected by this template.
 
 Cloud-init uses the standard AL2023 AMI's AWS CLI v2, system Python and
@@ -110,9 +110,9 @@ both UDP buffer maxima to 16 MiB. See
 [DescribeStackResource](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DescribeStackResource.html)
 (read 2026-10-20).
 
-Every host has a 15-minute `CreationPolicy`. UserData sends `cfn-signal` success
+Each fixed host and the worker group have a 15-minute `CreationPolicy`. UserData sends `cfn-signal` success
 only after digest verification, secret preparation, active units and local
-readiness checks (including control's fixed-worker bootstrap). A failure signals
+readiness checks. The worker group requires a success signal from every member. A failure signals
 failure, and a missing signal times out, causing creation rollback. Each role's
 `cloudformation:SignalResource` grant covers only its own stack ARN. The
 local test checks both success and failure signals. A signal does not establish
@@ -226,8 +226,8 @@ from each other. Review the actual Linux and AMI behavior in a paid run.
 and [encrypted EBS mappings](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-ec2-instance-ebs.html)
 were read 2026-10-19.
 
-Secrets Manager generates five independent secrets: a 32-byte hex snapshot key,
-a signaling token, and relay, worker and control store passwords. CloudFormation
+Secrets Manager generates six independent secrets. These are a 32-byte hex snapshot key,
+a signaling token, a worker registration credential and three role-specific store passwords. CloudFormation
 passes password dynamic references only to ElastiCache user resources. At boot,
 root fetches exact permitted ARNs and writes root-owned 0600 files under
 `/run/relais` (directory 0700). The public `/opt/relais`, `boot/` and `bin/`
@@ -245,10 +245,10 @@ were read 2026-10-19.
 | Instance identity | Exact secret reads |
 | --- | --- |
 | Relay | Relay store password |
-| Worker | Worker store password; snapshot key |
-| Control | Control store password; snapshot key |
+| Worker | Worker store password, snapshot key and worker credential |
+| Control | Control store password, snapshot key and worker credential |
 | Signaling | Signaling token |
-| Shared lean host | Control password; snapshot key; signaling token |
+| Shared lean host | Control password, snapshot key, worker credential and signaling token |
 
 All identities may describe resources for boot metadata and signal outcomes only
 within their own stack. The stack ARN ends with `/*` because CloudFormation allocates the stack
@@ -339,11 +339,12 @@ record outcomes; there is no ALB access log or WAF sampled-body log in this slic
 ### Free relay-host-loss rehearsal
 
 `make operator-rehearsal-run` adds a tested-head relay-loss procedure after the
-four pinned-release gates and the head-caller comparison. The pinned releases
-predate relay sets, so their four-host topology keeps its single-relay launcher
-path. The local renderer accepts only the exact v0.3.4/v0.3.5 release-and-digest
-pairs as exceptions to the head template's version rule. Other old archives are
-refused. These comparisons are not evidence for the new two-relay template.
+four pinned-release gates and the head-caller comparison. The v0.3.4/v0.3.5
+comparison uses the fixed-worker template from `d6e8e00`. Part R boots v0.4.1
+servers with the R2 template from `f9c037c`, which installs nftables on both
+relay hosts. Each rehearsal reads its boot scripts and units from the same
+commit as its template. The head container boot test renders the current
+worker group with binaries built from that checkout.
 
 The added procedure runs `crash-run -topology=netns -relay-loss-netns -runs=1
 -after=5s -relay-loss-report=FILE` with the prebuilt tested-head binaries. CI
@@ -401,8 +402,8 @@ During store failover, worker/control exits restart; takeover stays visible.
 The waiting relay standby fences and takes over once. An automatic primary
 restart would race that standby; automatically restarting a former standby
 would also invent standby replenishment. After takeover, relay redundancy
-still needs deliberate operator recovery. Control restarts keep the same fixed
-worker endpoints, store namespace and encryption key. They use the existing
+still needs deliberate operator recovery. Control restarts read previously registered worker names and addresses
+from the fenced store, using the same store namespace and encryption key. They use the existing
 [control restart](../../docs/deploy.md#control-restart) reconciliation gates.
 Worker recovery does not wait for a restarted worker: calls on the dead worker
 follow the existing crash takeover path. After that recovery settles, a fresh
@@ -422,15 +423,39 @@ recovery does not add public addresses. The original enabled services start
 on the recovered machine. Recovery is subject to platform detection, supported
 failure conditions and available capacity; it has no fixed completion bound.
 Custom instance types must support this recovery mode.
-Changing a worker's launch template on an existing stack requires replacement,
-which the fixed private addresses block; this setting applies to new stacks.
 
-This covers worker process crashes and supported failed-machine recovery.
-It does not replace a deleted machine, replace a terminated instance, or
-recover a lost zone; those require pool replenishment (#542). It does not add
-scaling. Offline template checks establish configuration only. Host recovery,
-service startup on a recovered host and deployed acceptance need separate
-runtime evidence.
+The worker group spans both private subnets. Its minimum, desired and maximum
+counts are identical (two for lean, three for resilience). EC2 health checks
+let the group replace a terminated or permanently failed instance. Boot uses
+the assigned private interface address for the media socket and the name
+`worker-<private-IPv4-with-dashes>`. A replacement announces its name to control.
+Control verifies the deployment credential and polls the advertised HTTP port
+on the peer's address before it admits the worker. A process restarting on the
+same address keeps its name and follows the existing takeover and rejoin rules.
+
+A shared credential lets the group boot a replacement without pre-provisioning
+a machine identity. Every holder can register a new name. To revoke a worker,
+isolate the host and remove its access to new secrets, rotate the deployment
+credential, then refresh the control and surviving worker processes from the
+secret store in a coordinated maintenance window. Restarting control closes
+existing links. Workers that present the previous credential are refused.
+
+**Paid replacement drill (pending).** Start a media call, record its owner and
+the group's size, and terminate the owning instance while preserving desired
+capacity. Check that the established call recovers on a surviving worker.
+Without editing control or starting a machine manually, observe a replacement
+instance at a new private address, its authenticated registration and eligible
+relay pairs. Place a new call on that worker, verify returned media and hangup,
+and confirm the group returns to its original size. Record the instance
+identities, registration and call outcomes, and recovery times.
+
+Also test a zone returning to service while a healthy worker in the other
+zone owns a live call. Record Auto Scaling activities, instance IDs, zone
+placement and uninterrupted media for that call as the group rebalances.
+EC2 health replacement and zone rebalancing are separate events. The
+template has no application drain hook for a healthy worker selected by
+AZRebalance. Record whether the activity selected a healthy owner and whether
+the call moved or required crash recovery.
 
 Choose `Profile` at creation; changing it later is unsupported because host IPs
 are fixed. This template is for **initial creation**: changing release metadata does not
@@ -622,7 +647,7 @@ rollback, capacity and managed-store durability remain **NOT-RUN** until separat
 approved acceptance evidence is recorded.
 
 `DeletionPolicy: RetainExceptOnCreate` and `UpdateReplacePolicy: Retain` protect
-the store, its subnet/security groups, all five secrets and both relay Elastic IPs.
+the store, its subnet/security groups, all six secrets and both relay Elastic IPs.
 The retained store also requires its VPC, two private subnets, three ACL users
 and user group, so these dependencies use the same policies. Component security
 groups, standalone ingress/egress rules, EC2/root volumes, ALB/WAF, public subnets,
@@ -645,7 +670,7 @@ after reviewing recovery needs. Stack deletion is not a cost cap. See
 and [user group lifecycle](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Clusters.RBAC.html)
 (read 2026-10-20).
 
-Six explicit `/32` subnet CIDR reservations protect the fixed component
+Four explicit `/32` subnet CIDR reservations protect the fixed component
 addresses before EC2, ALB, NAT or store interfaces are allocated. Every interface
 consumer depends on their creation. They reserve only automatic allocation;
 explicitly supplied host addresses can still use them. See

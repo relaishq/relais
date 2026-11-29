@@ -35,6 +35,7 @@ func TestControlRebuildSettlesCandidateBeforeObservingOwner(t *testing.T) {
 	intent := sessionstore.ControlIntent{ID: lease.SessionID, Token: "token", Kind: "move", Lease: lease, Candidate: &lease, Started: time.Now()}
 	require.NoError(t, store.PutControlIntent(ctx, intent))
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeTestControl(t, p)
 	p.SetRelayReady(true)
 	require.ErrorIs(t, p.rebuild(ctx, nil), sessionstore.ErrTransient)
@@ -49,11 +50,12 @@ func TestControlCreateReconciliationPreservesOperationClaims(t *testing.T) {
 	owner := netip.MustParseAddrPort("127.0.0.1:23461")
 	lease, err := store.Claim(ctx, "moving", owner, time.Minute)
 	require.NoError(t, err)
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	worker := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: owner, InventoryKnown: true})
 	}))
 	defer worker.Close()
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeTestControl(t, p)
 	require.NoError(t, p.Register("a", owner, &RemoteWorker{URL: worker.URL}))
 	guard := p.restart.guard.Load()
@@ -79,6 +81,7 @@ func (s *routeLimitControlStore) LoadRouteOwners(_ context.Context, limit int) (
 func TestControlRebuildUsesRelayRouteLimit(t *testing.T) {
 	store := &routeLimitControlStore{Memory: sessionstore.NewMemory()}
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeTestControl(t, p)
 	p.SetRelayReady(true)
 	require.NoError(t, p.rebuild(context.Background(), nil))
@@ -92,13 +95,14 @@ func TestControlRebuildRejectsInventoryForAnotherWorker(t *testing.T) {
 	a, b := netip.MustParseAddrPort("127.0.0.1:23461"), netip.MustParseAddrPort("127.0.0.1:23462")
 	lease, err := store.Claim(ctx, "foreign-observation", b, time.Minute)
 	require.NoError(t, err)
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	up := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: a, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: b, Epoch: lease.Epoch}}})
 	}))
 	defer up.Close()
-	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	down := fixtureServer("b", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
 	defer down.Close()
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeTestControl(t, p)
 	p.SetRelayReady(true)
 	saved, err := json.Marshal(FixedWorker{Name: "b", URL: down.URL, Address: b})
@@ -145,6 +149,7 @@ func TestControlStatusRetriesTransientLeaseRead(t *testing.T) {
 	lease, err := store.Claim(ctx, "live-after-store-resume", addr, time.Minute)
 	require.NoError(t, err)
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	require.NoError(t, p.Register("a", addr, &fakeWorker{store: store, addr: addr, running: map[string]bool{}}))
 	authorizeTestControl(t, p)
 	p.rebuildCall(lease)
@@ -162,11 +167,12 @@ func TestControlRebuildWaitsForRelayWorkerRegistration(t *testing.T) {
 	lease, err := store.Claim(ctx, "candidate-before-relay", owner, time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, store.PutControlIntent(ctx, sessionstore.ControlIntent{ID: lease.SessionID, Token: "move", Kind: "move", Lease: lease, Candidate: &lease, Started: time.Now()}))
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	worker := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: owner, InventoryKnown: true})
 	}))
 	defer worker.Close()
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeTestControl(t, p)
 	p.BeginBootstrap([]string{"a"})
 	p.SetRelayReady(true)

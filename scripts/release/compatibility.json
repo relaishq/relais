@@ -5,7 +5,7 @@
   "os": "any",
   "arch": "any",
   "archive_layout": 1,
-  "store_contract": 3,
+  "store_contract": 4,
   "scripts": {
     "clearInvalidRelayConfirmationLua": {
       "sha": "f657ebaf57aa1827c2200f90e629fb4c1f7a3d03",
@@ -21,7 +21,7 @@
       "sha": "fcc8459b250c1f3e9db82f7c62bd42360feec707"
     },
     "controlLeaseLua": {
-      "sha": "d17072be87680c6f5b1da9eac3cfd033e68d8933"
+      "sha": "c6de5d5b4a5fa0be9295f4c8211d03790e2f65ab"
     },
     "deleteRouteLua": {
       "sha": "fc9eb1fef7c80cccc8b7da1c177d1ccfb99ba28d"
@@ -62,7 +62,7 @@
       "sha": "104ae65debf45156ded1e8e613705534c8e62c17"
     }
   },
-  "private_http_contract": 14,
+  "private_http_contract": 15,
   "redis_key_contract": 1,
   "redis_key_golden_sha256": {
     "framecache": "7df2f4606485a52e42840e7aa63f6f731db1f8dfeab858f41829b4119ad0dc35",
@@ -70,7 +70,7 @@
   },
   "relay_udp_contract": 3,
   "relay_udp_golden_sha256": "3ff7baf9748f6b962e224bbc3e76b5489b4e12afbccd1428168da034409fe154",
-  "private_http_golden_sha256": "82a122b92258475b757e3c9cd8f1a741d684ef3380f0eec2b53be13a5c7fbee8",
+  "private_http_golden_sha256": "9fa130d4ee438eed8d6d0f3a1894d894f06694ae8f3c23a77c6b6654aafb6e6e",
   "roles": {
     "control": {
       "default": {
@@ -122,10 +122,10 @@
               4,
               5,
               6,
-              14
+              15
             ],
             "writes": [
-              2
+              15
             ],
             "continues": [
               2,
@@ -133,7 +133,7 @@
               4,
               5,
               6,
-              14
+              15
             ]
           },
           "redis_keys": {
@@ -167,13 +167,16 @@
           "store_contract": {
             "reads": [
               1,
-              3
+              3,
+              4
             ],
             "writes": [
-              1
+              1,
+              4
             ],
             "continues": [
-              1
+              1,
+              4
             ]
           }
         }
@@ -227,10 +230,10 @@
               4,
               5,
               6,
-              14
+              15
             ],
             "writes": [
-              2
+              15
             ],
             "continues": [
               2,
@@ -238,7 +241,7 @@
               4,
               5,
               6,
-              14
+              15
             ]
           },
           "redis_keys": {
@@ -272,13 +275,16 @@
           "store_contract": {
             "reads": [
               1,
-              3
+              3,
+              4
             ],
             "writes": [
-              1
+              1,
+              4
             ],
             "continues": [
-              1
+              1,
+              4
             ]
           }
         }
@@ -327,13 +333,13 @@
           },
           "private_http": {
             "reads": [
-              14
+              15
             ],
             "writes": [
-              14
+              15
             ],
             "continues": [
-              14
+              15
             ]
           },
           "redis_keys": {
@@ -364,14 +370,17 @@
           "store_contract": {
             "reads": [
               1,
-              3
+              3,
+              4
             ],
             "writes": [
-              3
+              3,
+              4
             ],
             "continues": [
               1,
-              3
+              3,
+              4
             ]
           }
         }
@@ -387,7 +396,7 @@
               4,
               5,
               6,
-              14
+              15
             ],
             "writes": [
               2
@@ -398,7 +407,7 @@
               4,
               5,
               6,
-              14
+              15
             ]
           },
           "redis_keys": {
@@ -429,13 +438,15 @@
           "store_contract": {
             "reads": [
               1,
-              3
+              3,
+              4
             ],
             "writes": [
               1
             ],
             "continues": [
-              1
+              1,
+              4
             ]
           }
         }
@@ -449,7 +460,7 @@
               4,
               5,
               6,
-              14
+              15
             ],
             "writes": [
               2
@@ -460,7 +471,7 @@
               4,
               5,
               6,
-              14
+              15
             ]
           },
           "redis_keys": {
@@ -491,13 +502,15 @@
           "store_contract": {
             "reads": [
               1,
-              3
+              3,
+              4
             ],
             "writes": [
               1
             ],
             "continues": [
-              1
+              1,
+              4
             ]
           }
         }
@@ -506,13 +519,13 @@
         "formats": {
           "private_http": {
             "reads": [
-              14
+              15
             ],
             "writes": [
-              14
+              15
             ],
             "continues": [
-              14
+              15
             ]
           },
           "redis_keys": {
@@ -540,14 +553,16 @@
           "store_contract": {
             "reads": [
               1,
-              3
+              3,
+              4
             ],
             "writes": [
               3
             ],
             "continues": [
               1,
-              3
+              3,
+              4
             ]
           }
         }
@@ -563,7 +578,7 @@
               4,
               5,
               6,
-              14
+              15
             ],
             "writes": [
               2
@@ -574,7 +589,7 @@
               4,
               5,
               6,
-              14
+              15
             ]
           }
         }
@@ -583,13 +598,13 @@
         "formats": {
           "private_http": {
             "reads": [
-              14
+              15
             ],
             "writes": [
-              14
+              15
             ],
             "continues": [
-              14
+              15
             ]
           }
         }
@@ -645,10 +660,10 @@
               4,
               5,
               6,
-              14
+              15
             ],
             "writes": [
-              2
+              15
             ],
             "continues": [
               2,
@@ -656,7 +671,7 @@
               4,
               5,
               6,
-              14
+              15
             ]
           },
           "redis_keys": {
@@ -708,13 +723,15 @@
           "store_contract": {
             "reads": [
               1,
-              3
+              3,
+              4
             ],
             "writes": [
               1
             ],
             "continues": [
-              1
+              1,
+              4
             ]
           }
         }
@@ -768,10 +785,10 @@
               4,
               5,
               6,
-              14
+              15
             ],
             "writes": [
-              2
+              15
             ],
             "continues": [
               2,
@@ -779,7 +796,7 @@
               4,
               5,
               6,
-              14
+              15
             ]
           },
           "redis_keys": {
@@ -831,13 +848,15 @@
           "store_contract": {
             "reads": [
               1,
-              3
+              3,
+              4
             ],
             "writes": [
               1
             ],
             "continues": [
-              1
+              1,
+              4
             ]
           }
         }
@@ -886,13 +905,13 @@
           },
           "private_http": {
             "reads": [
-              14
+              15
             ],
             "writes": [
-              14
+              15
             ],
             "continues": [
-              14
+              15
             ]
           },
           "redis_keys": {
@@ -936,14 +955,16 @@
           "store_contract": {
             "reads": [
               1,
-              3
+              3,
+              4
             ],
             "writes": [
               3
             ],
             "continues": [
               1,
-              3
+              3,
+              4
             ]
           }
         }
@@ -1001,10 +1022,10 @@
               4,
               5,
               6,
-              14
+              15
             ],
             "writes": [
-              2
+              15
             ],
             "continues": [
               2,
@@ -1012,7 +1033,7 @@
               4,
               5,
               6,
-              14
+              15
             ]
           },
           "redis_keys": {
@@ -1065,13 +1086,15 @@
           "store_contract": {
             "reads": [
               1,
-              3
+              3,
+              4
             ],
             "writes": [
               1
             ],
             "continues": [
-              1
+              1,
+              4
             ]
           }
         }

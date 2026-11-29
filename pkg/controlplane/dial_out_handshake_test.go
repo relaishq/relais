@@ -46,7 +46,7 @@ func TestDialOutHandshakeDeadlineInterruptsBodyRead(t *testing.T) {
 			t.Error("handshake upload did not stop")
 		}
 	}()
-	d := &DialOut{Worker: w, URL: "http://control", Name: "worker", instance: "process"}
+	d := &DialOut{Credential: fixtureCredential, Worker: w, URL: "http://control", Name: "worker", instance: "process"}
 	go func() {
 		done <- d.connect(ctx, &http.Client{Transport: stalledHandshakeTransport{body: reader, uploaded: uploaded}})
 	}()

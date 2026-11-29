@@ -17,6 +17,7 @@ import (
 
 	"github.com/relaishq/relais/internal/agenthost"
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/workerauth"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/relaishq/relais/pkg/storage"
@@ -44,7 +45,10 @@ func (a *splitProcessAgent) Restore(_ context.Context, state agent.State) error 
 	return nil
 }
 
-type splitProcessHeartbeats struct{ url, name, token string }
+type splitProcessHeartbeats struct {
+	url, name, token string
+	client           *http.Client
+}
 
 func (h *splitProcessHeartbeats) Heartbeat(addr netip.AddrPort) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -52,7 +56,7 @@ func (h *splitProcessHeartbeats) Heartbeat(addr netip.AddrPort) error {
 	var reply struct {
 		Token string `json:"token"`
 	}
-	err := privateapi.Do(ctx, http.DefaultClient, h.url, http.MethodPost, "/private/workers/"+h.name+"/heartbeat", struct {
+	err := privateapi.Do(ctx, h.client, h.url, http.MethodPost, "/private/workers/"+h.name+"/heartbeat", struct {
 		Address netip.AddrPort `json:"address"`
 		Token   string         `json:"token"`
 	}{addr, h.token}, &reply, nil)
@@ -94,12 +98,15 @@ func TestSplitCheckpointWorkerProcess(t *testing.T) {
 	defer func() { _ = w.Close() }()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	server := http.Server{Handler: w.PrivateHandler(), ReadHeaderTimeout: time.Second}
+	name := os.Getenv("RELAIS_SPLIT_PROCESS_NAME")
+	credential, err := workerauth.Load()
+	require.NoError(t, err)
+	server := http.Server{Handler: credential.StatusHandler(name, w.PrivateHandler()), ReadHeaderTimeout: time.Second}
 	defer func() { _ = server.Close() }()
 	go func() { _ = server.Serve(listener) }()
 	ready, _ := json.Marshal(map[string]string{"http": "http://" + listener.Addr().String(), "media": w.LocalAddr().String()})
 	fmt.Println(string(ready))
-	w.StartHeartbeats(&splitProcessHeartbeats{url: os.Getenv("RELAIS_SPLIT_PROCESS_CONTROL"), name: os.Getenv("RELAIS_SPLIT_PROCESS_NAME")})
+	w.StartHeartbeats(&splitProcessHeartbeats{url: os.Getenv("RELAIS_SPLIT_PROCESS_CONTROL"), name: name, client: credential.WorkerClient(http.DefaultClient, name)})
 	// Parent owns SIGKILL and reap. Do not turn a subprocess fixture into a
 	// normal test that can accidentally exit before the production takeover.
 	timer := time.NewTimer(time.Hour)

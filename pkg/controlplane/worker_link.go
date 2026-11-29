@@ -2,10 +2,13 @@ package controlplane
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +16,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/workerauth"
 	"github.com/relaishq/relais/internal/workerlink"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
@@ -55,7 +59,7 @@ type linkEntry struct {
 }
 
 // WorkerLinks owns only command availability. It never calls detect, Transfer
-// or heartbeat. Names are fixed before the private listener starts.
+// or heartbeat. New names can be admitted when authenticated registration is enabled.
 type WorkerLinks struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -64,6 +68,7 @@ type WorkerLinks struct {
 	closeOnce sync.Once
 	plane     *Plane
 	relay     *RemoteRelay
+	entriesMu sync.RWMutex
 	entries   map[string]*linkEntry
 	stopping  atomic.Bool
 }
@@ -72,19 +77,36 @@ func (p *Plane) ConfigureDialOut(names []string, r *RemoteRelay) *WorkerLinks {
 	ctx, cancel := context.WithCancel(context.Background())
 	links := &WorkerLinks{plane: p, relay: r, ctx: ctx, cancel: cancel, entries: make(map[string]*linkEntry)}
 	for _, name := range names {
-		entry := &linkEntry{admission: make(chan struct{}, 1)}
-		entry.remote = &RemoteWorker{URL: "http://dial-out", Client: &http.Client{Timeout: privateapi.Timeout, Transport: &linkTransport{links: links, name: name, entry: entry}}}
-		links.entries[name] = entry
+		links.ensureEntry(name)
 	}
 	p.links = links
 	return links
 }
 
+func (l *WorkerLinks) entry(name string) *linkEntry {
+	l.entriesMu.RLock()
+	defer l.entriesMu.RUnlock()
+	return l.entries[name]
+}
+func (l *WorkerLinks) ensureEntry(name string) *linkEntry {
+	l.entriesMu.Lock()
+	defer l.entriesMu.Unlock()
+	if e := l.entries[name]; e != nil {
+		return e
+	}
+	entry := &linkEntry{admission: make(chan struct{}, 1)}
+	entry.remote = &RemoteWorker{URL: "http://dial-out", Client: &http.Client{Timeout: privateapi.Timeout, Transport: &linkTransport{links: l, name: name, entry: entry}}}
+	l.entries[name] = entry
+	return entry
+}
 func (l *WorkerLinks) Handler(next http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /private/workers/{name}/link", l.serve)
 	mux.HandleFunc("GET /private/workers/{name}/status", func(w http.ResponseWriter, r *http.Request) {
-		e := l.entries[r.PathValue("name")]
+		if !l.plane.authorizeWorker(w, r) {
+			return
+		}
+		e := l.entry(r.PathValue("name"))
 		if e == nil {
 			http.NotFound(w, r)
 			return
@@ -97,7 +119,7 @@ func (l *WorkerLinks) Handler(next http.Handler) http.Handler {
 		privateapi.Write(w, status)
 	})
 	mux.HandleFunc("GET /private/workers/{name}/metrics", func(w http.ResponseWriter, r *http.Request) {
-		e := l.entries[r.PathValue("name")]
+		e := l.entry(r.PathValue("name"))
 		if e == nil {
 			http.NotFound(w, r)
 			return
@@ -129,7 +151,7 @@ func (l *WorkerLinks) setAvailable(name string, entry *linkEntry, peer *workerli
 	p := l.plane
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if w := p.workers[name]; w != nil {
+	if w := p.workers[name]; w != nil && w.worker == entry.remote {
 		o := &w.observation
 		if up {
 			if o.linkSeen {
@@ -152,9 +174,13 @@ func (l *WorkerLinks) setAvailable(name string, entry *linkEntry, peer *workerli
 
 }
 func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
+	if !l.plane.requestProof.Accepts(l.plane.credential, req, req.PathValue("name")) {
+		http.Error(rw, "worker credential refused", http.StatusForbidden)
+		return
+	}
 	name := req.PathValue("name")
-	entry := l.entries[name]
-	if entry == nil {
+	entry := l.entry(name)
+	if entry == nil && (!l.plane.dynamicWorkers || l.plane.fixedWorkers[name] || !validRegistrationName(name)) {
 		http.Error(rw, "worker not configured for dial-out", http.StatusForbidden)
 		return
 	}
@@ -170,26 +196,58 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	_ = rc.SetReadDeadline(time.Now().Add(privateapi.Timeout))
 	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	var hello LinkHello
-	if err := workerlink.ReadValue(req.Body, "hello", &hello); err != nil {
+	digest := sha256.New()
+	if err := workerlink.ReadValue(io.TeeReader(req.Body, digest), "hello", &hello); err != nil || !workerauth.BodyMatches(req, digest.Sum(nil)) {
+		http.Error(rw, "invalid signed link hello", http.StatusForbidden)
 		return
 	}
 	if hello.Instance == "" || hello.Sequence == 0 || hello.Contract != workerlink.ContractVersion || !hello.Status.InventoryKnown || hello.Status.Truncated {
 		http.Error(rw, "invalid link hello", http.StatusConflict)
 		return
 	}
+	if entry == nil {
+		p := l.plane
+		p.joinMu.Lock()
+		p.mu.Lock()
+		occupied := p.workers[name] != nil
+		p.mu.Unlock()
+		if !occupied {
+			entry = l.ensureEntry(name)
+		} else {
+			entry = l.entry(name)
+		}
+		p.joinMu.Unlock()
+		if entry == nil {
+			http.Error(rw, "worker name uses a different command path", http.StatusConflict)
+			return
+		}
+	}
 	// Serialize admission separately from command access. Waiting admissions
 	// honor cancellation; network/store work never holds the command mutex.
 	select {
 	case entry.admission <- struct{}{}:
 	case <-req.Context().Done():
+		// An already canceled first request may have created the only entry.
+		select {
+		case entry.admission <- struct{}{}:
+			l.discardUnregistered(name, entry)
+			<-entry.admission
+		default:
+		}
 		return
 	}
 	admitting := true
 	defer func() {
 		if admitting {
+			// A tentative name must not reserve the command path after refusal.
+			l.discardUnregistered(name, entry)
 			<-entry.admission
 		}
 	}()
+	if l.entry(name) != entry {
+		http.Error(rw, "registration changed", http.StatusConflict)
+		return
+	}
 	if err := l.restoreIdentity(req.Context(), name, entry); err != nil {
 		http.Error(rw, "worker identity unavailable", http.StatusServiceUnavailable)
 		return
@@ -198,12 +256,28 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	entry.mu.Lock()
 	p.mu.Lock()
 	old := p.workers[name]
+	if old != nil && old.retiring {
+		p.mu.Unlock()
+		entry.mu.Unlock()
+		http.Error(rw, "worker retirement in progress", http.StatusServiceUnavailable)
+		return
+	}
 	canReplace := old != nil && old.observation.canReplace(old.reserved)
 	cycle := uint64(0)
 	if old != nil {
 		cycle = old.observation.deathCycle
 	}
 	p.mu.Unlock()
+	if old == nil && p.dynamicWorkers && !p.fixedWorkers[name] && (hello.Status.Sessions != 0 || len(hello.Status.Inventory) != 0) {
+		entry.mu.Unlock()
+		http.Error(rw, "new worker must join empty", http.StatusConflict)
+		return
+	}
+	if old != nil && old.worker != entry.remote {
+		entry.mu.Unlock()
+		http.Error(rw, "worker name uses a different command path", http.StatusConflict)
+		return
+	}
 	if entry.instance != "" && (entry.instance != hello.Instance && (old == nil || !canReplace) || entry.instance == hello.Instance && hello.Sequence <= entry.sequence) {
 		entry.mu.Unlock()
 		http.Error(rw, "stale worker instance or link", http.StatusConflict)
@@ -312,6 +386,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	entry.restoring = false
 	p.mu.Lock()
 	w := p.workers[name]
+	w.lastContact = time.Now()
 	w.observation.deathCycle = max(w.observation.deathCycle, cycle)
 	w.observation.draining = w.observation.draining || hello.Status.Draining
 	w.operatorDraining = w.operatorDraining || hello.Status.Draining
@@ -359,6 +434,31 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	_ = peer.Run(req.Context())
 }
 
+// The caller owns entry.admission. A waiter on a discarded entry retries
+// against the current entry before touching the registry.
+func (l *WorkerLinks) discardUnregistered(name string, entry *linkEntry) {
+	p := l.plane
+	if !p.dynamicWorkers || p.fixedWorkers[name] {
+		return
+	}
+	p.joinMu.Lock()
+	defer p.joinMu.Unlock()
+	p.mu.Lock()
+	registered := p.workers[name]
+	unregistered := registered == nil || registered.worker != entry.remote
+	p.mu.Unlock()
+	if unregistered {
+		l.removeEntry(name, entry)
+	}
+}
+func (l *WorkerLinks) removeEntry(name string, entry *linkEntry) {
+	l.entriesMu.Lock()
+	defer l.entriesMu.Unlock()
+	if l.entries[name] == entry {
+		delete(l.entries, name)
+	}
+}
+
 // Close stops new work, lets already applied moves settle, then releases the
 // streams before HTTP shutdown. The wait is bounded even if a dependency stalls.
 func (l *WorkerLinks) Close() {
@@ -377,7 +477,10 @@ func (l *WorkerLinks) Close() {
 		// Started drain moves keep their context until they finish or the join
 		// expires. Cancelling earlier would roll an applied export back.
 		l.cancel()
-		for name := range l.entries {
+		l.entriesMu.RLock()
+		names := slices.Collect(maps.Keys(l.entries))
+		l.entriesMu.RUnlock()
+		for _, name := range names {
 			l.Drop(name)
 		}
 	})
@@ -395,7 +498,7 @@ func (l *WorkerLinks) startMove() bool {
 
 // Drop closes only the command stream. Separate heartbeats and calls continue.
 func (l *WorkerLinks) Drop(name string) {
-	if e := l.entries[name]; e != nil {
+	if e := l.entry(name); e != nil {
 		e.mu.Lock()
 		peer := e.peer
 		e.mu.Unlock()
@@ -481,7 +584,7 @@ type WorkerLinkStatus struct {
 }
 
 func (p *Plane) linkStatusLocked(w *registration) *WorkerLinkStatus {
-	if p.links == nil || p.links.entries[w.name] == nil {
+	if p.links == nil || !p.workerUsesLink(w.name, w.worker) {
 		return nil
 	}
 	o := &w.observation
@@ -496,6 +599,6 @@ func (p *Plane) workerUsesLink(name string, worker Worker) bool {
 	if p.links == nil {
 		return false
 	}
-	entry := p.links.entries[name]
+	entry := p.links.entry(name)
 	return entry != nil && entry.remote == worker
 }

@@ -33,7 +33,9 @@ func (p *Plane) BeginBootstrap(names []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.bootstrap, p.relayReady = true, false
+	p.fixedWorkers = make(map[string]bool, len(names))
 	for _, name := range names {
+		p.fixedWorkers[name] = true
 		p.pendingWorkers[name] = true
 	}
 	p.loadVersion++

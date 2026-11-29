@@ -40,6 +40,7 @@ const rebuildStatusTimeout = 250 * time.Millisecond
 // FixedWorker names an operator-configured private HTTP endpoint. Saved relay
 // addresses let a restart recover calls even when that worker is unreachable.
 type FixedWorker struct {
+	Dynamic         bool            `json:"dynamic,omitempty"`
 	RebindTarget    *netip.AddrPort `json:"rebind_target,omitempty"`
 	Instance        string          `json:"instance,omitempty"`
 	Sequence        uint64          `json:"sequence,omitempty"`
@@ -222,6 +223,7 @@ func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.Ad
 			return err
 		}
 		saved.Name, saved.URL, saved.Address = name, "dial-out", addr
+		saved.Dynamic = p.dynamicWorkers && !p.fixedWorkers[name]
 		return p.controlRecord(ctx, "worker:"+name, saved)
 	}
 	saved, err := p.linkRecord(ctx, name)
@@ -235,6 +237,7 @@ func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.Ad
 	if len(instances) != 0 && instances[0] != "" {
 		saved.Instance = instances[0]
 	}
+	saved.Dynamic = p.dynamicWorkers && !p.fixedWorkers[name]
 	return p.controlRecord(ctx, "worker:"+name, saved)
 }
 
@@ -665,7 +668,17 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	for _, worker := range fixed {
 		configured[worker.Name] = true
 	}
-	for name := range saved {
+	for name, worker := range saved {
+		if !configured[name] && p.dynamicWorkers && worker.Dynamic {
+			if worker.URL == "dial-out" {
+				if p.links == nil {
+					return fmt.Errorf("controlplane: saved worker %s requires dial-out", name)
+				}
+				p.links.ensureEntry(name)
+			}
+			fixed = append(fixed, worker)
+			continue
+		}
 		if !configured[name] {
 			return fmt.Errorf("controlplane: saved worker %s missing from -worker; restore its fixed entry to recover its calls before removing it", name)
 		}
@@ -1186,9 +1199,9 @@ func (p *Plane) reconcileCreate(ctx context.Context, key string, worker *registr
 
 func (p *Plane) remoteWorker(fixed FixedWorker) *RemoteWorker {
 	if fixed.URL == "dial-out" && p.links != nil {
-		if e := p.links.entries[fixed.Name]; e != nil {
+		if e := p.links.entry(fixed.Name); e != nil {
 			return e.remote
 		}
 	}
-	return &RemoteWorker{URL: fixed.URL}
+	return p.HTTPWorker(fixed.Name, fixed.URL, nil)
 }

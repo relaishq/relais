@@ -24,6 +24,7 @@ import (
 
 	"github.com/relaishq/relais/internal/movediag"
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/workerauth"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -90,6 +91,8 @@ type ReplayRelay interface {
 }
 
 type registration struct {
+	retiring         bool      // fenced removal of a recovered dynamic registration
+	lastContact      time.Time // authenticated contact during the rejoin handshake
 	instanceMu       sync.Mutex
 	instance         string
 	rebindTarget     netip.AddrPort
@@ -170,6 +173,11 @@ type Plane struct {
 	relaySet            map[string]RelayBinding
 	relayControlEpoch   uint64
 	ignoredRelayRecords map[string]bool
+	requestProof        workerauth.Verifier
+	credential          workerauth.Credential
+	dynamicWorkers      bool
+	fixedWorkers        map[string]bool
+	joinMu              sync.Mutex
 	links               *WorkerLinks
 	recovery            *moveRecovery
 	restart             *restartState
@@ -760,6 +768,10 @@ func (p *Plane) MarkDraining(name string) error {
 }
 
 func (p *Plane) markDraining(name string) (*registration, error) {
+	if p.dynamicWorkers && !p.fixedWorkers[name] {
+		p.joinMu.Lock()
+		defer p.joinMu.Unlock()
+	}
 	if p.restart != nil {
 		p.mu.Lock()
 		exists := p.workers[name] != nil

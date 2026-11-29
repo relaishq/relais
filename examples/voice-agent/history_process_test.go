@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -243,7 +244,7 @@ func startHistoryWorker(t *testing.T, ctx context.Context, args []string, provid
 		}
 		p.cmd.Env = append(p.cmd.Env, entry)
 	}
-	p.cmd.Env = append(p.cmd.Env, "RELAIS_HISTORY_HELPER=1", "RELAIS_HISTORY_ARGS="+strings.Join(args, "\n"), "RELAIS_HISTORY_PROVIDER="+provider, "RELAIS_SESSIONSTORE_KEY="+hex.EncodeToString(make([]byte, 32)))
+	p.cmd.Env = append(p.cmd.Env, "RELAIS_HISTORY_HELPER=1", "RELAIS_HISTORY_ARGS="+strings.Join(args, "\n"), "RELAIS_HISTORY_PROVIDER="+provider, "RELAIS_WORKER_CREDENTIAL="+os.Getenv("RELAIS_WORKER_CREDENTIAL"), "RELAIS_SESSIONSTORE_KEY="+hex.EncodeToString(make([]byte, 32)))
 	stdout, err := p.cmd.StdoutPipe()
 	require.NoError(t, err)
 	var stderr bytes.Buffer
@@ -307,7 +308,11 @@ func testDemoAHistoryCut(t *testing.T, cut string) {
 	router, err := relay.New(relay.Config{Owners: store})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, router.Close()) }()
+	t.Setenv("RELAIS_WORKER_CREDENTIAL", rand.Text())
+	credential, err := controlplane.LoadWorkerCredential()
+	require.NoError(t, err)
 	plane := controlplane.New(router, store)
+	plane.ConfigureWorkerRegistration(credential, false)
 	control := httptest.NewServer(plane.ProcessHandler())
 	defer control.Close()
 	fixture := &historyFixture{cut: cut, release: make(chan struct{}), waiting: make(chan struct{})}

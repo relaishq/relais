@@ -190,6 +190,7 @@ func testWorkerDrainProcess(t *testing.T, addr, mode string) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
 	plane := controlplane.New(r, store)
+	configureProcessCredential(t, plane)
 	proxy := newDrainRedisProxy(t, addr)
 
 	gate := make(chan struct{})
@@ -283,7 +284,7 @@ func testWorkerDrainProcess(t *testing.T, addr, mode string) {
 		})
 		address := netip.MustParseAddrPort(ready.Media)
 		r.AddWorker(address)
-		remotes[i] = &controlplane.RemoteWorker{URL: ready.HTTP}
+		remotes[i] = plane.HTTPWorker(strconv.Itoa(i), ready.HTTP, nil)
 		require.NoError(t, plane.Register(strconv.Itoa(i), address, remotes[i]))
 	}
 	runCtx, stop := context.WithCancel(ctx)

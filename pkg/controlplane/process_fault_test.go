@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/workerauth"
+
 	"github.com/pion/rtp"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/workerprobe"
@@ -133,6 +135,8 @@ func newHTTPSystemWithSettings(t *testing.T, source, target, routing *lostReply,
 		rr.Client = &http.Client{Transport: routing, Timeout: 2 * time.Second}
 	}
 	plane := controlplane.New(rr, store)
+	credential := workerauth.New()
+	plane.ConfigureWorkerRegistration(credential, false)
 	var links *controlplane.WorkerLinks
 	if settings.dialOut {
 		links = plane.ConfigureDialOut([]string{"0"}, rr)
@@ -205,7 +209,7 @@ func newHTTPSystemWithSettings(t *testing.T, source, target, routing *lostReply,
 	if links != nil {
 		linkCtx, stop := context.WithCancel(context.Background())
 		handler := system.workers[0].PrivateHandler()
-		link := &controlplane.DialOut{URL: ps.URL, Name: "0", Worker: system.workers[0], Ready: make(chan struct{}), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		link := &controlplane.DialOut{Credential: credential, URL: ps.URL, Name: "0", Worker: system.workers[0], Ready: make(chan struct{}), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/resume" && settings.sourceLinkResumes != nil {
 				settings.sourceLinkResumes.Add(1)
 			}
@@ -231,7 +235,7 @@ func newHTTPSystemWithSettings(t *testing.T, source, target, routing *lostReply,
 			continue
 		}
 		name := strconv.Itoa(i)
-		var heartbeats mediaworker.Heartbeats = &controlplane.RemoteHeartbeats{URL: ps.URL, Name: name}
+		var heartbeats mediaworker.Heartbeats = &controlplane.RemoteHeartbeats{Credential: credential, URL: ps.URL, Name: name}
 		if i == 0 && settings.sourceHeartbeatGate != nil {
 			heartbeats = &partitionHeartbeats{next: heartbeats, blocked: settings.sourceHeartbeatGate}
 		}

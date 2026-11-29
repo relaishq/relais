@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -28,7 +27,7 @@ func TestHTTPWorkerReplacementRebuildBeforeFirstHeartbeat(t *testing.T) {
 	oldAddr := netip.MustParseAddrPort("127.0.0.1:23541")
 	newAddr := netip.MustParseAddrPort("127.0.0.1:23542")
 	returning := &fakeWorker{store: store, addr: newAddr, running: map[string]bool{}}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/status" {
 			privateapi.Write(w, mediaworker.WorkerStatus{Address: newAddr, Instance: "replacement", InventoryKnown: true})
 			return
@@ -37,6 +36,7 @@ func TestHTTPWorkerReplacementRebuildBeforeFirstHeartbeat(t *testing.T) {
 	}))
 	defer server.Close()
 	first := New(&fakeRelay{}, store)
+	first.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeLongControl(t, first)
 	first.SetRelayReady(true)
 	require.NoError(t, first.register("a", oldAddr, &RemoteWorker{URL: server.URL}, "predecessor", true))
@@ -50,6 +50,7 @@ func TestHTTPWorkerReplacementRebuildBeforeFirstHeartbeat(t *testing.T) {
 
 	// The successor observes the replacement before it has sent any heartbeat.
 	next := New(&fakeRelay{}, store)
+	next.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeLongControl(t, next)
 	next.SetRelayReady(true)
 	require.NoError(t, next.rebuild(ctx, []FixedWorker{{Name: "a", URL: server.URL}}))
@@ -57,7 +58,7 @@ func TestHTTPWorkerReplacementRebuildBeforeFirstHeartbeat(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, status.Workers[0].Dead, "a replacement must not inherit its predecessor's instance")
 	require.Empty(t, saved.Instance)
-	hb := &RemoteHeartbeats{URL: "http://127.0.0.1", Name: "a", Instance: "replacement",
+	hb := &RemoteHeartbeats{Credential: fixtureCredential, URL: "http://127.0.0.1", Name: "a", Instance: "replacement",
 		Client: &http.Client{Transport: handlerTransport{handler: next.ProcessHandler()}}}
 	require.NoError(t, hb.Heartbeat(newAddr))
 	require.Zero(t, next.metrics.detections.Load())
@@ -79,7 +80,7 @@ func testHTTPWorkerMissedCrash(t *testing.T, mode string) {
 	crashed.Store(mode != "paused-death-check" && mode != "status-observation" && mode != "same-instance-heartbeat-gap")
 	// Control missed the crash. Its saved registration names the old process;
 	// the endpoint now serves a new process with no installed sessions.
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	worker := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/status" {
 			status := mediaworker.WorkerStatus{Address: addr, Instance: "before-crash", InventoryKnown: true,
 				Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: addr, Epoch: lease.Epoch}}}
@@ -96,12 +97,13 @@ func testHTTPWorkerMissedCrash(t *testing.T, mode string) {
 	}))
 	defer worker.Close()
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeLongControl(t, p)
 	p.SetRelayReady(true)
 	const predecessor = "before-crash"
 	require.NoError(t, p.controlRecord(ctx, "worker:a", FixedWorker{Name: "a", URL: worker.URL, Address: addr, Instance: predecessor}))
 	target := &takeoverWorker{fakeWorker: &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:23532"), running: map[string]bool{}}}
-	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	targetServer := fixtureServer("b", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/status":
 			privateapi.Write(w, mediaworker.WorkerStatus{Address: target.addr, InventoryKnown: true})
@@ -120,7 +122,7 @@ func testHTTPWorkerMissedCrash(t *testing.T, mode string) {
 	require.NoError(t, p.rebuild(ctx, fixed))
 	// Dispatch synchronously through the real HTTP handler and JSON transport;
 	// the test does not put an asynchronous callback under the heartbeat budget.
-	hb := &RemoteHeartbeats{URL: "http://127.0.0.1", Name: "a", Instance: "after-crash",
+	hb := &RemoteHeartbeats{Credential: fixtureCredential, URL: "http://127.0.0.1", Name: "a", Instance: "after-crash",
 		Client: &http.Client{Transport: handlerTransport{handler: p.ProcessHandler()}}}
 	if mode == "same-instance-heartbeat-gap" {
 		hb.Instance = predecessor

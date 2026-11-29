@@ -47,6 +47,8 @@ type ControlStore interface {
 	ReleaseControl(context.Context, ControlLease) error
 	ControlRecords(context.Context, ControlLease) (map[string]json.RawMessage, error)
 	PutControlRecord(context.Context, ControlLease, string, json.RawMessage) error
+	// DeleteWorkerRegistration removes the named worker and its drain flag atomically.
+	DeleteWorkerRegistration(context.Context, ControlLease, string) error
 	PutControlIntent(context.Context, ControlIntent) error
 	ControlIntents(context.Context) ([]ControlIntent, error)
 	DeleteControlIntent(context.Context, string, string) error
@@ -169,6 +171,20 @@ func (m *Memory) PutControlRecord(ctx context.Context, lease ControlLease, key s
 	m.controlRecords[key] = append(json.RawMessage(nil), data...)
 	return nil
 }
+func (m *Memory) DeleteWorkerRegistration(ctx context.Context, lease ControlLease, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.holdsControl(lease) {
+		return ErrLeaseLost
+	}
+	delete(m.controlRecords, "worker:"+name)
+	delete(m.controlRecords, "drain:"+name)
+	return nil
+}
+
 func (m *Memory) PutControlIntent(ctx context.Context, intent ControlIntent) error {
 	if err := ctx.Err(); err != nil {
 		return err

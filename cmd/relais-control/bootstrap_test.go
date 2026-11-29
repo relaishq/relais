@@ -67,7 +67,7 @@ func TestFixedPoolTolerantBootstrapProcesses(t *testing.T) {
 			dir := t.TempDir()
 			manager := &clusterprocess.Manager{}
 			defer manager.Stop(false)
-			env := append(os.Environ(), "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX=bootstrap:"+rand.Text()+":", "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
+			env := append(os.Environ(), "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX=bootstrap:"+rand.Text()+":", "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
 			ports := newProcessPorts(t)
 			start := func(name string, args ...string) *clusterprocess.Child {
 				ports.handover(t, args)

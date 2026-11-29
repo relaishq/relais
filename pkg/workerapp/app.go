@@ -17,6 +17,7 @@ import (
 	"github.com/relaishq/relais/internal/agentbridge"
 	"github.com/relaishq/relais/internal/processrun"
 	"github.com/relaishq/relais/internal/udpbuffer"
+	"github.com/relaishq/relais/internal/workerauth"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/buildinfo"
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -147,6 +148,10 @@ func Run(ctx context.Context, args []string, options Options) error {
 	if listener != nil {
 		defer func() { _ = listener.Close() }()
 	}
+	credential, err := workerauth.Load()
+	if err != nil {
+		return err
+	}
 	store, err := storeConfig.Open(ctx)
 	if err != nil {
 		return err
@@ -195,14 +200,14 @@ func Run(ctx context.Context, args []string, options Options) error {
 			}
 			handler = mux
 		}
-		running.Go(func() { done <- processrun.Serve(serving, listener, handler) })
+		running.Go(func() { done <- processrun.Serve(serving, listener, credential.StatusHandler(*name, handler)) })
 	}
 	ready := map[string]any{"media": worker.LocalAddr(), "name": *name, "connect": *f.connect}
 	if listener != nil {
 		ready["http"] = "http://" + listener.Addr().String()
 	}
 	if *f.connect == "dial-out" {
-		d := &controlplane.DialOut{URL: *control, Name: *name, Worker: worker, Handler: agentHandler(worker, *agentName, *f.clockProber), Ready: make(chan struct{})}
+		d := &controlplane.DialOut{Credential: credential, URL: *control, Name: *name, Worker: worker, Handler: agentHandler(worker, *agentName, *f.clockProber), Ready: make(chan struct{})}
 		running.Go(func() { done <- d.Run(serving) })
 		running.Go(func() { worker.KeepRelayBinding(serving) })
 		select {
@@ -214,7 +219,7 @@ func Run(ctx context.Context, args []string, options Options) error {
 			return err
 		}
 	} else {
-		worker.StartHeartbeats(&controlplane.RemoteHeartbeats{URL: *control, Name: *name, Instance: worker.StatusSnapshot().Instance})
+		worker.StartHeartbeats(&controlplane.RemoteHeartbeats{Credential: credential, HTTPPort: listener.Addr().(*net.TCPAddr).AddrPort().Port(), URL: *control, Name: *name, Instance: worker.StatusSnapshot().Instance})
 	}
 	processrun.Ready(ready)
 	select {
@@ -223,7 +228,7 @@ func Run(ctx context.Context, args []string, options Options) error {
 	case <-ctx.Done():
 	}
 	drainCtx, stopDrain := context.WithTimeout(context.Background(), *drainTimeout)
-	quiesceWorker(drainCtx, *control, *name, worker, *taskBudget, *moveReserve)
+	quiesceWorker(drainCtx, *control, *name, credential.WorkerClient(&http.Client{}, *name), worker, *taskBudget, *moveReserve)
 	if err := drainWorker(drainCtx, *control, *name, worker.SessionCount); err != nil {
 		log.Printf("worker %s: drain failed; closing remaining sessions: %v", *name, err)
 	}

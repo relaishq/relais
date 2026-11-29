@@ -157,7 +157,7 @@ func TestBothRelayLoopsAdmitPromptlyAfterControlRebuild(t *testing.T) {
 	})
 	joined := map[string]chan struct{}{"r1": make(chan struct{}), "r2": make(chan struct{})}
 	joinedOnce := map[string]*sync.Once{"r1": {}, "r2": {}}
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	worker := fixtureServer("w", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/status":
 			privateapi.Write(w, mediaworker.WorkerStatus{Address: netip.MustParseAddrPort("127.0.0.1:23456"), Instance: "worker", InventoryKnown: true})
@@ -176,6 +176,7 @@ func TestBothRelayLoopsAdmitPromptlyAfterControlRebuild(t *testing.T) {
 	}))
 	t.Cleanup(worker.Close)
 	plane := controlplane.New(nil, store)
+	plane.ConfigureWorkerRegistration(fixtureCredential, false)
 	var bindings []controlplane.RelayBinding
 	var remotes []*controlplane.RemoteRelay
 	for i, id := range []string{"r1", "r2"} {

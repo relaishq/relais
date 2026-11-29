@@ -59,7 +59,7 @@ func TestQuiescenceBudgetAndMarkFailure(t *testing.T) {
 			}
 			worker := new(observedDrain)
 			start := time.Now()
-			quiesceWorker(ctx, server.URL, "source", worker, taskBudget, reserve)
+			quiesceWorker(ctx, server.URL, "source", server.Client(), worker, taskBudget, reserve)
 			require.NoError(t, <-requests)
 			if mode == "mark-fails" || mode == "mark-stalls" {
 				require.False(t, worker.marked)

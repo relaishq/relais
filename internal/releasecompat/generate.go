@@ -309,11 +309,10 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	platform := func() map[string]Format {
 		fs := common()
 		fs["redis_keys"] = Format{Reads: []int{m.KeyContract}, Writes: []int{m.KeyContract}, Continues: []int{m.KeyContract}}
-		// Contract 2 adds relay assignments and scoped routes; contract 3 adds
-		// the ADR 0016 confirmation record. Existing profiles still run one
-		// bootstrap relay and write the unchanged contract-1 tuples. Only
-		// relay-change profiles write the current contract.
-		fs["store_contract"] = Format{Reads: []int{1, m.StoreContract}, Writes: []int{1}, Continues: []int{1}}
+		// Store contract 3 adds relay confirmation state. Contract 4 lets
+		// control retire a worker and drain flag together. Its persisted
+		// result uses the existing key layout and is readable by all roles.
+		fs["store_contract"] = Format{Reads: []int{1, 3, m.StoreContract}, Writes: []int{1}, Continues: []int{1, m.StoreContract}}
 		return fs
 	}
 	// Echo's app marker is separate from the host snapshot version.
@@ -333,6 +332,11 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	}
 	worker := func(enabled, bridge bool) Profile {
 		fs := platform()
+		// Every process worker and control now writes authenticated registration
+		// requests. A peer predating this contract cannot complete admission.
+		registration := fs["private_http"]
+		registration.Writes = []int{m.HTTPContract}
+		fs["private_http"] = registration
 		fs["relay_udp"] = Format{Reads: []int{1, 2, m.UDPContract}, Writes: []int{1}, Continues: []int{1, 2}}
 		writes := []int{legacy, v2, control}
 		if enabled {
@@ -355,6 +359,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	}
 	cp := worker(false, false)
 	cp.Formats["snapshot"] = state(nil)
+	cp.Formats["store_contract"] = Format{Reads: []int{1, 3, m.StoreContract}, Writes: []int{1, m.StoreContract}, Continues: []int{1, m.StoreContract}}
 	relayProfile := Profile{Formats: platform()}
 	relayProfile.Formats["relay_udp"] = Format{Reads: []int{1, 2, m.UDPContract}, Writes: []int{1}, Continues: []int{1, 2}}
 	delete(cp.Formats, "relay_udp")
@@ -380,7 +385,11 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 		}
 		formats["private_http"] = Format{Reads: []int{m.HTTPContract}, Writes: []int{m.HTTPContract}, Continues: []int{m.HTTPContract}}
 		if role != "signal" {
-			formats["store_contract"] = Format{Reads: []int{1, m.StoreContract}, Writes: []int{m.StoreContract}, Continues: []int{1, m.StoreContract}}
+			writes := []int{3}
+			if role == "control" {
+				writes = append(writes, m.StoreContract)
+			}
+			formats["store_contract"] = Format{Reads: []int{1, 3, m.StoreContract}, Writes: writes, Continues: []int{1, 3, m.StoreContract}}
 		}
 		if role == "worker" || role == "control" {
 			formats["snapshot"] = Format{Reads: reads, Writes: []int{relayState}, Continues: []int{relayState}}

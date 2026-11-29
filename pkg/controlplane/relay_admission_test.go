@@ -64,6 +64,7 @@ func newAdmissionRelays(t *testing.T, store *sessionstore.Memory, count ...int) 
 }
 func configureAdmission(t *testing.T, p *Plane, relays []*admissionRelay) {
 	t.Helper()
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	var bindings []RelayBinding
 	for _, r := range relays {
 		bindings = append(bindings, RelayBinding{Slot: mediaworker.RelaySlot{ID: r.slot.ID}, Relay: r})
@@ -134,7 +135,7 @@ func registerAdmissionWorker(t *testing.T, p *Plane, store *sessionstore.Memory,
 			}
 			privateapi.Write(rw, mediaworker.CreateReply{ID: id, Answer: answer, Lease: lease})
 		})
-		server := httptest.NewServer(mux)
+		server := fixtureServer("w", mux)
 		t.Cleanup(server.Close)
 		worker = &RemoteWorker{URL: server.URL, Client: server.Client()}
 	}
@@ -329,7 +330,7 @@ func TestRebuildWithPendingCutoffAndUnreachableWorkerBecomesReady(t *testing.T) 
 	registerAdmissionWorker(t, p, store, relays[0].slot)
 	addr := netip.MustParseAddrPort("127.0.0.1:23457")
 	var down atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := fixtureServer("down", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if down.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else if r.URL.Path == "/status" {
@@ -482,7 +483,7 @@ func TestRebuildDefersRelayAdmissionUntilCallsRestored(t *testing.T) {
 	require.NoError(t, err)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := fixtureServer("w", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/status" {
 			close(entered)
 			<-release

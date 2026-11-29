@@ -72,10 +72,11 @@ done
 for tool in redis-server openssl curl ps nohup; do command -v "$tool" >/dev/null || { echo "missing dependency: $tool" >&2; exit 1; }; done
 mkdir -p "$state/logs" "$state/secrets" "$state/redis"
 [[ -f $state/secrets/sessionstore.key ]] || openssl rand -hex 32 > "$state/secrets/sessionstore.key"
+[[ -f $state/secrets/worker.credential ]] || openssl rand -hex 32 > "$state/secrets/worker.credential"
 [[ -f $state/secrets/signal.token ]] || openssl rand -hex 32 > "$state/secrets/signal.token"
 # Never inherit a user's Redis credentials, prefix, or non-loopback settings.
 for redis_var in "${!RELAIS_REDIS_@}"; do unset "$redis_var"; done
-unset RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_ID RELAIS_SESSIONSTORE_OLD_KEYS RELAIS_PRIVATE_NETS RELAIS_SIGNAL_TOKEN
+unset RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_ID RELAIS_SESSIONSTORE_OLD_KEYS RELAIS_PRIVATE_NETS RELAIS_SIGNAL_TOKEN
 export RELAIS_REDIS_ADDR="127.0.0.1:$redis_port"
 export RELAIS_REDIS_PREFIX="relais:local:$redis_port:"
 ctrl="http://127.0.0.1:$((port_base+10))"
@@ -119,10 +120,11 @@ wait_ready() {
 worker() {
   local n=$1
   RELAIS_SESSIONSTORE_KEY=$(cat "$state/secrets/sessionstore.key")
-  export RELAIS_SESSIONSTORE_KEY
+  RELAIS_WORKER_CREDENTIAL=$(cat "$state/secrets/worker.credential")
+  export RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY
   start "worker-$n" "$worker_bin" -name "w$n" -media "127.0.0.1:$((port_base+10+n))" -http "127.0.0.1:$((port_base+n))" \
     -relay-leg "127.0.0.1:$((port_base+81))" -relay-media "127.0.0.1:$((port_base+80))" -control "$ctrl" -agent "$agent"
-  unset RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_ID RELAIS_SESSIONSTORE_OLD_KEYS
+  unset RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_ID RELAIS_SESSIONSTORE_OLD_KEYS
   wait_ready "worker-$n" '"pid"'
 }
 if [[ -n $restart ]]; then
@@ -142,7 +144,7 @@ printf 'bin=%q\nredis_port=%q\nport_base=%q\nagent=%q\nworker_bin=%q\n' "$bin" "
 started=1
 start redis redis-server --bind 127.0.0.1 --port "$redis_port" --save '' --appendonly no --dir "$state/redis"
 wait_ready redis 'Ready to accept connections'
-unset RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_ID RELAIS_SESSIONSTORE_OLD_KEYS
+unset RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_ID RELAIS_SESSIONSTORE_OLD_KEYS
 start relay "$bin/relais-relay" -relay-lease r1 -relay-slot r1 -media "127.0.0.1:$((port_base+80))" -leg "127.0.0.1:$((port_base+81))" -http "127.0.0.1:$port_base"
 wait_ready relay '"pid"'
 start relay-r2 "$bin/relais-relay" -relay-lease r2 -relay-slot r2 -media "127.0.0.1:$((port_base+82))" -leg "127.0.0.1:$((port_base+83))" -http "127.0.0.1:$((port_base+3))"
@@ -150,11 +152,12 @@ wait_ready relay-r2 '"pid"'
 worker 1
 worker 2
 RELAIS_SESSIONSTORE_KEY=$(cat "$state/secrets/sessionstore.key")
-export RELAIS_SESSIONSTORE_KEY
+RELAIS_WORKER_CREDENTIAL=$(cat "$state/secrets/worker.credential")
+export RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY
 start control "$bin/relais-control" \
   -http "127.0.0.1:$((port_base+10))" -relay "r1=http://127.0.0.1:$port_base" -relay "r2=http://127.0.0.1:$((port_base+3))" \
   -worker "w1=http://127.0.0.1:$((port_base+1))" -worker "w2=http://127.0.0.1:$((port_base+2))"
-unset RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_ID RELAIS_SESSIONSTORE_OLD_KEYS
+unset RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_ID RELAIS_SESSIONSTORE_OLD_KEYS
 wait_ready control '"pid"'
 if [[ -f $state/secrets/signal.pem ]]; then mv "$state/secrets/signal.pem" "$state/secrets/signal.previous.pem"; fi
 start signal "$bin/relais-signal" -listen "127.0.0.1:$((port_base+43))" -control "$ctrl" \

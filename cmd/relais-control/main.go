@@ -32,6 +32,8 @@ func run() error {
 	flag.Var(&testWorkers, "test-register-worker", "enable private test registration for IP=HTTP-first-last,UDP-first-last (repeat per host)")
 	var registered workers
 	flag.Var(&registered, "worker", "name=http://worker-address or name=dial-out (repeat for each worker)")
+	dynamic := flag.Bool("worker-registration", false, "accept authenticated workers by name without fixed addresses")
+	retirementGrace := flag.Duration("worker-retirement-grace", 0, "time to retain a recovered dynamic worker after last contact (0 uses 2m)")
 	workerCallCap := flag.Int("worker-call-cap", 0, "hard calls plus incoming reservations per worker (0 = unlimited)")
 	version := buildinfo.VersionFlag(flag.CommandLine)
 	flag.Parse()
@@ -43,11 +45,14 @@ func run() error {
 			relayURLs = append(relayURLs, endpoint)
 		}
 	}
-	if len(relayURLs) == 0 || len(registered) < 1 {
-		return errors.New("control requires -relay and at least one -worker")
+	if len(relayURLs) == 0 || len(registered) < 1 && !*dynamic {
+		return errors.New("control requires -relay and either -worker or -worker-registration")
 	}
 	if *workerCallCap < 0 {
 		return errors.New("worker-call-cap must be nonnegative")
+	}
+	if *retirementGrace < 0 {
+		return errors.New("worker-retirement-grace must be nonnegative")
 	}
 	fixed, err := parseWorkers(registered)
 	if err != nil {
@@ -64,6 +69,10 @@ func run() error {
 		return err
 	}
 	defer func() { _ = listener.Close() }()
+	credential, err := controlplane.LoadWorkerCredential()
+	if err != nil {
+		return err
+	}
 	store, err := storeConfig.Open(ctx)
 	if err != nil {
 		return err
@@ -75,7 +84,10 @@ func run() error {
 		return err
 	}
 	defer func() { _ = frames.Close() }()
-	plane := controlplane.NewWithConfig(r, store, controlplane.Config{FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget, WorkerCallCap: *workerCallCap})
+	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
+		FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
+		WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
+	})
 	if err := configureRelaySet(ctx, plane, relays); err != nil {
 		return err
 	}
@@ -95,6 +107,7 @@ func run() error {
 			dialOut = append(dialOut, entry.name)
 		}
 	}
+	plane.ConfigureWorkerRegistration(credential, *dynamic)
 	links := plane.ConfigureDialOut(dialOut, r)
 	handler := links.Handler(controlHandler(plane, r, *demoRegister, testWorkers, testWorkerClient(), *clockProber))
 	var handlers sync.WaitGroup

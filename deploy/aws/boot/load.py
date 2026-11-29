@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Materialize reviewed public metadata; credential values are fetched separately."""
 import json
+import socket
 from pathlib import Path
 import sys
 
@@ -9,6 +10,16 @@ common = json.loads((root / 'etc/relais/common.json').read_text())['RelaisFiles'
 host = json.loads((root / 'etc/relais/host.json').read_text())['RelaisFiles']
 assert set(host) == {'/etc/relais/node.json', '/etc/relais/node.env'}
 components = json.loads(host['/etc/relais/node.json']['content'])['components']
+# Each group member uses its assigned interface. A UDP connect chooses the
+# route to control without sending a packet or needing an instance API.
+node_env = host['/etc/relais/node.env']
+if 'NODE_PRIVATE=auto\n' in node_env['content']:
+    settings = dict(line.split('=', 1) for line in node_env['content'].splitlines())
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        route.connect((settings['CONTROL_PRIVATE'], 24710))
+        address = route.getsockname()[0]
+    node_env['content'] = node_env['content'].replace('NODE_PRIVATE=auto\n', f'NODE_PRIVATE={address}\n').replace(
+        'WORKER_NAME=auto\n', 'WORKER_NAME=worker-' + address.replace('.', '-') + '\n')
 units = {'relais-prepare.service', *('relais-' + c + '.service' for c in components)}
 if 'relay' in components:
     units.add('relais-relay-standby.service')

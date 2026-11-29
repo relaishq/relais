@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/redistestenv"
+	"github.com/relaishq/relais/internal/workerauth"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -23,6 +24,15 @@ import (
 	"github.com/relaishq/relais/pkg/storage"
 	"github.com/stretchr/testify/require"
 )
+
+// Each process topology inherits the same independently generated deployment key.
+func configureProcessCredential(t *testing.T, plane *controlplane.Plane) {
+	t.Helper()
+	t.Setenv("RELAIS_WORKER_CREDENTIAL", rand.Text())
+	key, err := workerauth.Load()
+	require.NoError(t, err)
+	plane.ConfigureWorkerRegistration(key, false)
+}
 
 type externalWorker struct {
 	cmd      *exec.Cmd
@@ -51,6 +61,7 @@ func testExternalRegisteredCall(t *testing.T, binary string) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
 	plane := controlplane.New(r, store)
+	configureProcessCredential(t, plane)
 	control := httptest.NewServer(plane.ProcessHandler())
 	t.Cleanup(control.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -95,7 +106,7 @@ func testExternalRegisteredCall(t *testing.T, binary string) {
 				require.NoError(t, json.Unmarshal(msg["http"], &url))
 				require.NoError(t, json.Unmarshal(msg["media"], &media))
 				p.addr = netip.MustParseAddrPort(media)
-				p.remote = &controlplane.RemoteWorker{URL: url}
+				p.remote = plane.HTTPWorker(name, url, nil)
 				return p
 			case <-ctx.Done():
 				t.Fatal("worker readiness timeout")

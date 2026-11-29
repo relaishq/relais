@@ -14,6 +14,10 @@ const (
 	ReleaseRVersion = "0.4.1"
 	ReleaseRCommit  = "85a6ebc154feadd1db6a9c74eafd3ad84b09aea3"
 	ReleaseRSHA256  = "d3b5fc74af1f1d5d470d824c996e55970894f96bec06e372562d565069f4a4c4"
+	// R2 used v0.4.1 servers with this later template, which installs
+	// nftables on both relay hosts before their services start.
+	partRTemplateCommit = "f9c037c8e99bb5225e809a31340910bfb419841e"
+	partRTemplateSHA256 = "917ef28f497788a4ad8fb87a3fd9da1b7256e937451dc9925ff478e674953543"
 )
 
 // PrepareRelayLossRelease is the token-consuming R stage. Its own directory

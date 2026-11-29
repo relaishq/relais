@@ -225,6 +225,7 @@ func startConfiguredTopology(ctx context.Context, m *clusterprocess.Manager, bin
 	}
 	return t, err
 }
+
 func serviceEnv(key, addr, prefix string) []string {
 	env := []string{}
 	for _, entry := range os.Environ() {
@@ -236,7 +237,7 @@ func serviceEnv(key, addr, prefix string) []string {
 	}
 	env = append(env, "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix)
 	if key != "" {
-		env = append(env, "RELAIS_SESSIONSTORE_KEY="+key)
+		env = append(env, "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+key)
 	}
 	return env
 }
@@ -281,7 +282,7 @@ func (t *topology) close() error {
 func withoutSessionKeys(env []string) []string {
 	var out []string
 	for _, entry := range env {
-		if !strings.HasPrefix(entry, "RELAIS_SESSIONSTORE_") {
+		if !strings.HasPrefix(entry, "RELAIS_SESSIONSTORE_") && !strings.HasPrefix(entry, "RELAIS_WORKER_CREDENTIAL=") {
 			out = append(out, entry)
 		}
 	}

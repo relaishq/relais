@@ -19,15 +19,13 @@ case ${1:-} in
       -relay-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}" -control "http://$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" -agent echo
     ;;
   control)
-    workers=(-worker "w1=http://$WORKER_ONE:${WORKER_ONE_PORT:-24701}" -worker "w2=http://$WORKER_TWO:${WORKER_TWO_PORT:-24701}")
-    [[ -z ${WORKER_THREE:-} ]] || workers+=(-worker "w3=http://$WORKER_THREE:${WORKER_THREE_PORT:-24701}")
     relays=(-relay "http://$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}")
     if [[ -n ${RELAY_TWO_PRIVATE:-} ]]; then
       relays=(-relay "preview=http://$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}"
         -relay "preview-two=http://$RELAY_TWO_PRIVATE:${RELAY_TWO_HTTP_PORT:-24700}")
     fi
     exec "$bin/relais-control" -http "$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" "${relays[@]}" \
-      -worker-call-cap "$WORKER_CALL_CAP" "${workers[@]}"
+      -worker-call-cap "$WORKER_CALL_CAP" -worker-registration
     ;;
   signal)
     exec "$bin/relais-signal" -listen "$NODE_PRIVATE:${SIGNAL_PORT:-24743}" \

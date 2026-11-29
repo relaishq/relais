@@ -22,6 +22,9 @@ const (
 	ReleaseBCommit = "24daff7755299b864bdf8082a9e182749394f5d4"
 	ReleaseASHA256 = "40551e4f1f795878e73d2aaf87b387f544786fe4c7ca9321679e0c5e80e5e3d5"
 	ReleaseBSHA256 = "6adb967415a18255e71bd64b5a184adc0c608ed09a5b507774a98f0f2ef8ad85"
+	// A/B/M ran the 0.3.4/0.3.5 artifacts with main's fixed-worker template
+	// before authenticated worker registration. Keep that comparison reproducible.
+	comparisonTemplateCommit = "d6e8e00071e081343c2593f5a5cd8b2e67aae9fc"
 )
 
 func hash(data []byte) string { s := sha256.Sum256(data); return hex.EncodeToString(s[:]) }

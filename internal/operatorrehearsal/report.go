@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/relaishq/relais/internal/operatorevidence"
 	"github.com/relaishq/relais/internal/operatorgates"
@@ -162,7 +163,17 @@ func publicCode(s string) string {
 	if calibrationCause(s) || publicPreconditionCategory(s) {
 		return s
 	}
+	if step, ok := strings.CutPrefix(s, "container-step-failed:"); ok {
+		for _, slot := range operator.HostSlots(true) {
+			switch step {
+			case "setup-" + slot, "boot-" + slot, "template-chrony-" + slot, "clock-resync-" + slot, "verify-" + slot:
+				return s
+			}
+		}
+	}
 	switch s {
+	case "template-chrony-missing", "container-unready:store-ready", "container-unready:store-cluster", "container-unready:time-ready", "container-unready:systemd":
+		return s
 	case "diagnostics-save-failed", "clock-binding-failed", "clock-history-incomplete", "clock-binding-missing", "clock-select-ceiling":
 		return s
 	case "clock-lease-missing", "clock-lease-expired", "clock-lease-bound", "clock-config-differ":

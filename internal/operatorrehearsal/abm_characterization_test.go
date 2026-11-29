@@ -21,19 +21,33 @@ func comparisonPlan() artifacts.Plan {
 }
 
 func TestABMCharacterization(t *testing.T) {
+	runner := &rehearsal{c: RehearseConfig{Checkout: "../.."}}
+	if runner.c.templatePin().SourceCommit != comparisonTemplateCommit {
+		t.Fatal("comparison must use the pre-registration template commit")
+	}
 	for _, pin := range []artifacts.Pin{comparisonPlan().From, comparisonPlan().To} {
-		topology, err := Load(os.DirFS("../.."), Config{Name: "abm-fixture", Version: pin.Version, Architecture: "x86_64", ArchiveSHA256: pin.ArchiveSHA256})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(topology.Hosts) != 4 {
-			t.Fatal(topology.Hosts)
-		}
-		for _, h := range topology.Hosts {
-			if !strings.Contains(h.Metadata.Files["/etc/relais/node.env"].Content, "RELAY_TWO_PRIVATE=\n") {
-				t.Fatal("second relay was retained")
+		t.Run(pin.Version, func(t *testing.T) {
+			requireTemplateTree(t, runner.c.Checkout, comparisonTemplateCommit)
+			topology, err := runner.loadBootTemplate(t.Context(), pin)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
+			if len(topology.Hosts) != 4 {
+				t.Fatal("expected the four original hosts")
+			}
+			for _, h := range topology.Hosts {
+				if !strings.Contains(h.Metadata.Files["/etc/relais/node.env"].Content, "RELAY_TWO_PRIVATE=\n") {
+					t.Fatal("second relay was retained")
+				}
+			}
+			if _, err := topology.TemplateChronyScript(); err != nil {
+				t.Fatal(err)
+			}
+			pin.ArchiveSHA256 = strings.Repeat("0", 64)
+			if _, err := runner.loadBootTemplate(t.Context(), pin); err == nil || err.Error() != "invalid-release-pin" {
+				t.Fatalf("unrecognized historical archive: %v", err)
+			}
+		})
 	}
 	plan := comparisonPlan()
 	if err := validatePair(plan); err != nil {

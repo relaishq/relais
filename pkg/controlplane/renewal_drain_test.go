@@ -50,8 +50,8 @@ func TestSameEpochRenewalPreservesInFlightDrain(t *testing.T) {
 	defer release.Do(func() { close(a.exportGate) })
 	id, _, err := a.CreateSession(ctx, "offer")
 	require.NoError(t, err)
-	workerServer := func(worker *fakeWorker) *httptest.Server {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	workerServer := func(name string, worker *fakeWorker) *httptest.Server {
+		server := fixtureServer(name, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/status":
 				worker.mu.Lock()
@@ -93,8 +93,9 @@ func TestSameEpochRenewalPreservesInFlightDrain(t *testing.T) {
 		t.Cleanup(server.Close)
 		return server
 	}
-	serverA, serverB := workerServer(a), workerServer(b)
+	serverA, serverB := workerServer("a", a), workerServer("b", b)
 	p := NewWithConfig(&fakeRelay{}, store, Config{DeadAfter: time.Hour})
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	require.NoError(t, p.EnableRestart())
 	p.SetRelayReady(true)
 	done := make(chan error, 1)

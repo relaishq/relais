@@ -8,11 +8,18 @@ import (
 	"testing"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/workerauth"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
+
+var fixtureCredential = workerauth.New()
+
+func fixtureServer(name string, h http.Handler) *httptest.Server {
+	return httptest.NewServer(fixtureCredential.StatusHandler(name, h))
+}
 
 func TestDemoRegistrationIsOptInAndRegistersFreshWorker(t *testing.T) {
 	store := sessionstore.NewMemory()
@@ -25,6 +32,7 @@ func TestDemoRegistrationIsOptInAndRegistersFreshWorker(t *testing.T) {
 	defer relayServer.Close()
 	relay := &controlplane.RemoteRelay{URL: relayServer.URL}
 	plane := controlplane.New(relay, store)
+	plane.ConfigureWorkerRegistration(fixtureCredential, false)
 	normal := httptest.NewServer(plane.ProcessHandler())
 	defer normal.Close()
 	req, err := http.NewRequest(http.MethodPost, normal.URL+"/demo/register", nil)
@@ -33,7 +41,7 @@ func TestDemoRegistrationIsOptInAndRegistersFreshWorker(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNotFound, resp.StatusCode)
 	_ = resp.Body.Close()
-	workerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	workerServer := fixtureServer("fresh", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/status", r.URL.Path)
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: netip.MustParseAddrPort("127.0.0.1:23456")})
 	}))

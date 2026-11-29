@@ -89,16 +89,40 @@ func TestPartRTopologyAndStaging(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, script, "systemctl is-active --quiet 'relais-relay.service'")
 }
+
+func TestPartRPinnedRelayBootInstallsNFTables(t *testing.T) {
+	r := rehearsal{c: RehearseConfig{PartR: true, Checkout: "../.."}}
+	requireTemplateTree(t, r.c.Checkout, partRTemplateCommit)
+	topology, err := r.loadBootTemplate(t.Context(), relayLossPin())
+	require.NoError(t, err)
+	require.Equal(t, partRTemplateSHA256, topology.TemplateSHA256)
+	for _, slot := range []string{"relay", "relay-two"} {
+		var node struct {
+			Components []string `json:"components"`
+			SSM        string   `json:"ssm"`
+			Version    string   `json:"version"`
+			SHA256     string   `json:"sha256"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(topology.Hosts[slot].Metadata.Files["/etc/relais/node.json"].Content), &node))
+		require.Contains(t, node.Components, "relay")
+		require.Equal(t, "true", node.SSM)
+		require.Equal(t, ReleaseRVersion, node.Version)
+		require.Equal(t, ReleaseRSHA256, node.SHA256)
+	}
+	install := topology.Common.Files["/opt/relais/boot/install.sh"].Content
+	require.True(t, strings.Contains(install, "dnf install -y nftables\n  nft --version"), "rendered relay boot must install nftables and verify the executable")
+}
 func TestPartRScenarioBindsHeadToolsAndSingleRelease(t *testing.T) {
 	head := strings.Repeat("c", 40)
 	sha := strings.Repeat("d", 64)
-	r := &rehearsal{c: RehearseConfig{Commit: head}, report: &Report{TemplateSHA256: strings.Repeat("e", 64), CallerSHA256: sha}, relayJudge: operatorevidence.OpenRelayLossJudge(head, sha, "/judge")}
+	r := &rehearsal{c: RehearseConfig{PartR: true, Commit: head}, report: &Report{TemplateSHA256: strings.Repeat("e", 64), CallerSHA256: sha}, relayJudge: operatorevidence.OpenRelayLossJudge(head, sha, "/judge")}
 	scenario, err := r.partRScenario()
 	require.NoError(t, err)
 	require.True(t, scenario.RelayTwo)
 	require.Equal(t, []operator.Gate{operator.RelayHostLoss}, scenario.Gates)
 	require.Equal(t, scenario.ReleaseA, scenario.ReleaseB)
 	require.Equal(t, operator.Identity{SourceCommit: ReleaseRCommit, SHA256: ReleaseRSHA256}, scenario.ReleaseA)
+	require.Equal(t, partRTemplateCommit, scenario.Template.SourceCommit)
 	require.Equal(t, head, scenario.Caller.SourceCommit)
 	require.Equal(t, head, scenario.Judge.SourceCommit)
 	require.Equal(t, sha, scenario.Judge.SHA256)
