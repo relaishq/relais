@@ -174,7 +174,9 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 		return res, err
 	}
 	defer p.finishIntent(c)
-	res = MoveResult{Kind: "move", ID: c.id, From: source.name, To: target.name, Start: time.Now(), Result: mediaworker.HandoverResult{SessionID: c.id}}
+	start := time.Now()
+	move.plannedStart = &start
+	res = MoveResult{Kind: "move", ID: c.id, From: source.name, To: target.name, Start: start, Result: mediaworker.HandoverResult{SessionID: c.id}}
 	defer func() {
 		res.End = time.Now()
 		res.Result.Duration = res.End.Sub(res.Start)
@@ -340,6 +342,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 	now := time.Now()
 	c.stateMu.Lock()
 	c.lastMove = &now
+	c.lastMoveStart = move.plannedStart
 	c.moveCount++
 	c.lastMoveKind = "move"
 	c.stateMu.Unlock()
@@ -421,7 +424,7 @@ func (m *moveRecovery) rollback(move *moveTransfer, result *mediaworker.Handover
 			excluded[source.addr] = true
 		}
 		m.pending[source][c.id] = &moveTransfer{call: c, lease: lease, routed: source.addr, routedLease: lease,
-			planned: true, plannedState: state, snapshot: move.snapshot, held: true, excluded: excluded,
+			planned: true, plannedStart: move.plannedStart, plannedState: state, snapshot: move.snapshot, held: true, excluded: excluded,
 			attemptLimit: maxResumeAttempts, outageStarted: moveStarted, budgetRollback: true, budgetStarted: time.Now(),
 			budgetExcluded: map[netip.AddrPort]bool{source.addr: true, target.addr: true}}
 		p.mu.Unlock()

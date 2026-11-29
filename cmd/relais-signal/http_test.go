@@ -197,8 +197,8 @@ func TestSanitizedStatusAndClock(t *testing.T) {
 	now := time.Now().UTC()
 	secret := "10.42.0.9:9300"
 	in := controlplane.Status{
-		Workers:   []controlplane.WorkerStatus{{Name: secret, Address: netip.MustParseAddrPort(secret), Dead: true}},
-		Calls:     []controlplane.CallStatus{{ID: "publiccall", Owner: secret, Address: netip.MustParseAddrPort(secret), Epoch: 4, MoveCount: 2, TakeoverCount: 1}},
+		Workers:   []controlplane.WorkerStatus{{Name: secret, Address: netip.MustParseAddrPort(secret), Dead: true, RelayPairEpochs: map[string]uint64{"private-slot": 1}}},
+		Calls:     []controlplane.CallStatus{{ID: "publiccall", Owner: secret, Address: netip.MustParseAddrPort(secret), Epoch: 4, MoveCount: 2, TakeoverCount: 1, LastMoveStart: &now}},
 		LostCount: 1,
 		Takeovers: []controlplane.MoveResult{{ID: "publiccall", Kind: "takeover", From: secret, To: "1", Start: now, End: now.Add(time.Second), Lost: true, LossCause: "checkpoint_unsafe", Error: "dial tcp " + secret + ": failed", Result: mediaworker.HandoverResult{SessionID: secret, MoveDiagnosticID: secret, Duration: time.Second, RelayReplayDrops: 3}}},
 	}
@@ -208,6 +208,9 @@ func TestSanitizedStatusAndClock(t *testing.T) {
 	require.NotContains(t, body, "10.42.0.9")
 	require.NotContains(t, body, "address")
 	require.NotContains(t, body, "dial tcp")
+	require.NotContains(t, body, "relay_pair_epochs")
+	require.NotContains(t, body, "private-slot")
+	require.NotContains(t, body, "last_move_start")
 	var out controlplane.Status
 	require.NoError(t, json.Unmarshal([]byte(body), &out))
 	require.Equal(t, "publiccall", out.Calls[0].ID)

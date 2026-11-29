@@ -33,6 +33,7 @@ type moveTransfer struct {
 	candidate               *sessionstore.Lease
 	plannedState            []byte
 	planned                 bool
+	plannedStart            *time.Time // Original control-clock start, retained across retries.
 	held                    bool
 	plannedHoldTarget       *registration // A planned hold may auto-release to this possibly adopted target.
 	snapshot                recoverySnapshot
@@ -695,6 +696,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 				now := time.Now()
 				c.stateMu.Lock()
 				c.lastMove, c.lastMoveKind = &now, res.Kind
+				c.lastMoveStart = pending.plannedStart
 				c.moveCount++
 				if !pending.planned {
 					c.takeoverCount++

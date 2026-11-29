@@ -161,6 +161,7 @@ type call struct {
 	// across I/O or while acquiring mu or the plane's registry lock.
 	stateMu       sync.Mutex
 	lastMove      *time.Time
+	lastMoveStart *time.Time
 	moveCount     uint64
 	takeoverCount uint64
 	lastMoveKind  string
@@ -952,6 +953,8 @@ type WorkerStatus struct {
 	LivenessUnknown bool              `json:"liveness_unknown,omitempty"`
 	LastHeartbeat   time.Time         `json:"last_heartbeat"`
 	Calls           int               `json:"call_count"`
+	// RelayPairEpochs names slots acknowledged by the current worker process at the current relay epoch.
+	RelayPairEpochs map[string]uint64 `json:"relay_pair_epochs,omitempty"`
 }
 
 // CallStatus describes current lease ownership and successful moves.
@@ -966,6 +969,8 @@ type CallStatus struct {
 	LastMoveKind  string         `json:"last_move_kind"`
 	// Relay is set only with a configured relay set.
 	Relay *CallRelayStatus `json:"relay,omitempty"`
+	// LastMoveStart is the control-clock start of the last completed move when it was planned.
+	LastMoveStart *time.Time `json:"last_move_start,omitempty"`
 }
 
 // RelayStatus describes placement eligibility and live calls on a named slot.
@@ -1004,7 +1009,16 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 	status := Status{Rebuild: p.RebuildStatus(), SessionStoreKeys: inventory, Workers: []WorkerStatus{}, Calls: []CallStatus{}, Takeovers: p.recentTakeovers(), LostCount: p.lostCount}
 	for _, w := range workers {
 		knowledge := w.observation.knowledge()
-		status.Workers = append(status.Workers, WorkerStatus{Link: p.linkStatusLocked(w), Name: w.name, Address: w.addr, Draining: knowledge.draining, Dead: knowledge.dead, LivenessUnknown: knowledge.livenessUnknown, Recovering: knowledge.recovering, LastHeartbeat: knowledge.lastHeartbeat})
+		worker := WorkerStatus{Link: p.linkStatusLocked(w), Name: w.name, Address: w.addr, Draining: knowledge.draining, Dead: knowledge.dead, LivenessUnknown: knowledge.livenessUnknown, Recovering: knowledge.recovering, LastHeartbeat: knowledge.lastHeartbeat}
+		for slot, binding := range p.relaySet {
+			if p.relayPairLocked(w, slot) {
+				if worker.RelayPairEpochs == nil {
+					worker.RelayPairEpochs = make(map[string]uint64)
+				}
+				worker.RelayPairEpochs[slot] = binding.epoch
+			}
+		}
+		status.Workers = append(status.Workers, worker)
 	}
 
 	calls := make(map[string]*call, len(p.calls))
@@ -1026,7 +1040,7 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 		// the coordination lock, so it cannot reject a real move. Missing
 		// ownership uses TryLock and an authoritative recheck for termination.
 		c.stateMu.Lock()
-		cs := CallStatus{ID: c.id, LastMove: c.lastMove, MoveCount: c.moveCount, TakeoverCount: c.takeoverCount, LastMoveKind: c.lastMoveKind}
+		cs := CallStatus{ID: c.id, LastMove: c.lastMove, LastMoveStart: c.lastMoveStart, MoveCount: c.moveCount, TakeoverCount: c.takeoverCount, LastMoveKind: c.lastMoveKind}
 		c.stateMu.Unlock()
 		lease, err := p.statusLease(ctx, c.id)
 		if errors.Is(err, sessionstore.ErrNotFound) || errors.Is(err, sessionstore.ErrEnded) {
