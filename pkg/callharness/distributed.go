@@ -374,7 +374,8 @@ func judgeDistributedGap(kind string, arrivals []time.Duration, startLo, startHi
 // JudgeDistributedTrials preserves the existing count policy. It does not
 // invent a network-loss allowance for a real unshaped run.
 func JudgeDistributedTrials(moves []MoveReport) (string, []string) {
-	return judgeDistributedTrials(moves, true)
+	p, _ := judgeDistributedPool(moves, true)
+	return p.Outcome, p.Causes
 }
 
 // JudgeObservedTrials applies the same window, baseline, outlier and pause rules
@@ -384,10 +385,11 @@ func JudgeObservedTrials(moves []MoveReport) (string, []string) {
 	if len(moves) == 0 {
 		return "inconclusive", []string{"no observed trials"}
 	}
-	return judgeDistributedTrials(moves, false)
+	p, _ := judgeDistributedPool(moves, false)
+	return p.Outcome, p.Causes
 }
 
-func judgeDistributedTrials(moves []MoveReport, requirePopulation bool) (string, []string) {
+func judgeDistributedPool(moves []MoveReport, requirePopulation bool) (DistributedPool, int) {
 	outcome := "pass"
 	var causes []string
 	unknown := func(cause string) {
@@ -424,7 +426,7 @@ func judgeDistributedTrials(moves []MoveReport, requirePopulation bool) (string,
 			causes = append(causes, d.Causes...)
 		}
 		for _, g := range d.Gaps {
-			if len(g.BaselineCertain) < baselineMinSamples {
+			if !g.HasBaselineSamples() {
 				unknown(g.Kind + " gap baseline has fewer than 10 guaranteed intervals")
 				continue
 			}
@@ -450,6 +452,7 @@ func judgeDistributedTrials(moves []MoveReport, requirePopulation bool) (string,
 			p.possible = append(p.possible, g.BaselinePossible...)
 		}
 	}
+	tracks := make(map[string]PooledTrack, len(pools))
 	for kind, p := range pools {
 		slices.Sort(p.certain)
 		slices.Sort(p.possible)
@@ -458,17 +461,25 @@ func judgeDistributedTrials(moves []MoveReport, requirePopulation bool) (string,
 		// Nearest-rank p95 of N move gaps is within the limit exactly when at
 		// most floor(N/20) gaps exceed it: none below 20 moves, one at 20-39.
 		lower, upper := durationP95(p.lower), durationP95(p.upper)
-		if lower > 150*time.Millisecond || lower > baselineHi+50*time.Millisecond {
+		track := PooledTrack{Moves: len(p.lower), Certain: len(p.certain), Possible: len(p.possible), BaselineP95: baseline, GapP95: DurationInterval{Lower: lower, Upper: upper}}
+		for _, gap := range p.lower {
+			if gap > distributedMoveCeiling {
+				track.OverCeiling++
+			}
+		}
+		tracks[kind] = track
+		if lower > distributedMoveCeiling || lower > baselineHi+50*time.Millisecond {
 			fail(kind + " move gaps over 150ms or baseline p95+50ms in more than 1 per full 20 moves across clock interval")
-		} else if upper > 150*time.Millisecond || upper > baselineLo+50*time.Millisecond {
+		} else if upper > distributedMoveCeiling || upper > baselineLo+50*time.Millisecond {
 			unknown(kind + " move gaps over 150ms or baseline p95+50ms may exceed 1 per full 20 moves across clock interval")
 		}
 	}
 	if requirePopulation && (moveCount < 20 || killCount < 10) {
 		unknown(fmt.Sprintf("too few distributed trials: moves %d/20, takeovers %d/10", moveCount, killCount))
 	}
-	return outcome, causes
+	return DistributedPool{Outcome: outcome, Causes: causes, Tracks: tracks}, moveCount
 }
+
 func durationP95(values []time.Duration) time.Duration {
 	if len(values) == 0 {
 		return 0
