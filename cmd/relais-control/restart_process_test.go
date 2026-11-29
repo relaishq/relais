@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -88,7 +89,7 @@ func newRestartProcesses(t *testing.T, ctx context.Context, bin, redisAddr strin
 	udp := func() string { return sys.ports.reserve(t, "udp") }
 	sys.control, sys.relay, sys.workers[0], sys.workers[1] = tcp(), tcp(), tcp(), tcp()
 	sys.leg, sys.media = udp(), udp()
-	sys.env = append(os.Environ(), "RELAIS_REDIS_ADDR="+redisAddr, "RELAIS_REDIS_CLUSTER="+map[bool]string{true: "1", false: "0"}[cluster], fmt.Sprintf("RELAIS_REDIS_PREFIX=restart:%d:", time.Now().UnixNano()), "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
+	sys.env = append(os.Environ(), "RELAIS_REDIS_ADDR="+redisAddr, "RELAIS_REDIS_CLUSTER="+map[bool]string{true: "1", false: "0"}[cluster], fmt.Sprintf("RELAIS_REDIS_PREFIX=restart:%d:", time.Now().UnixNano()), "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
 	sys.start("relay", filepath.Join(bin, "relais-relay"), "-http", sys.relay, "-leg", sys.leg, "-media", sys.media)
 	for i := range 2 {
 		args := []string{filepath.Join(bin, "relais-worker"), "-name", strconv.Itoa(i), "-http", sys.workers[i], "-media", "127.0.0.1:0", "-relay-leg", sys.leg, "-relay-media", sys.media, "-control", "http://" + sys.control, "-frame-cache-off"}

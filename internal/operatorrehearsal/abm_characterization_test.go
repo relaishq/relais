@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -22,18 +23,26 @@ func comparisonPlan() artifacts.Plan {
 
 func TestABMCharacterization(t *testing.T) {
 	for _, pin := range []artifacts.Pin{comparisonPlan().From, comparisonPlan().To} {
-		topology, err := Load(os.DirFS("../.."), Config{Name: "abm-fixture", Version: pin.Version, Architecture: "x86_64", ArchiveSHA256: pin.ArchiveSHA256})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(topology.Hosts) != 4 {
-			t.Fatal(topology.Hosts)
-		}
-		for _, h := range topology.Hosts {
-			if !strings.Contains(h.Metadata.Files["/etc/relais/node.env"].Content, "RELAY_TWO_PRIVATE=\n") {
-				t.Fatal("second relay was retained")
+		t.Run(pin.Version, func(t *testing.T) {
+			if exec.Command("git", "-C", "../..", "cat-file", "-e", pin.Commit+"^{commit}").Run() != nil {
+				t.Skip("release tree absent from shallow checkout")
 			}
-		}
+			topology, err := loadReleaseTemplate(t.Context(), "../..", pin.Commit, Config{Name: "abm-fixture", Version: pin.Version, Architecture: "x86_64", ArchiveSHA256: pin.ArchiveSHA256})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(topology.Hosts) != 4 {
+				t.Fatal("expected the four original hosts")
+			}
+			for _, h := range topology.Hosts {
+				for line := range strings.SplitSeq(h.Metadata.Files["/etc/relais/node.env"].Content, "\n") {
+					if v, found := strings.CutPrefix(line, "RELAY_TWO_PRIVATE="); found && v != "" {
+						t.Fatal("second relay was retained")
+					}
+				}
+			}
+		})
+
 	}
 	plan := comparisonPlan()
 	if err := validatePair(plan); err != nil {

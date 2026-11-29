@@ -18,11 +18,12 @@ func TestExplicitRemoteRejoin(t *testing.T) {
 	p, a, _, _ := setup(t)
 	expireObservedWorker(t, p.workers["a"])
 	p.workers["a"].observation.recoveryFinished(true)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	server := httptest.NewServer(p.ProcessHandler())
 	defer server.Close()
 	beat := func(token string) (HeartbeatReply, error) {
 		var reply HeartbeatReply
-		err := privateapi.Do(context.Background(), server.Client(), server.URL, http.MethodPost, "/private/workers/a/heartbeat", HeartbeatRequest{Address: a.addr, Token: token}, &reply, nil)
+		err := privateapi.Do(context.Background(), p.credential.WorkerClient(server.Client(), "a"), server.URL, http.MethodPost, "/private/workers/a/heartbeat", HeartbeatRequest{Address: a.addr, Token: token}, &reply, nil)
 		return reply, err
 	}
 	challenge, err := beat("")
@@ -56,7 +57,7 @@ func TestExplicitRemoteRejoin(t *testing.T) {
 	next, err := beat(challenge.Token)
 	require.NoError(t, err)
 	require.NotEqual(t, challenge.Token, next.Token)
-	remote := &RemoteHeartbeats{URL: server.URL, Name: "a"}
+	remote := &RemoteHeartbeats{Credential: p.credential, URL: server.URL, Name: "a"}
 	require.ErrorIs(t, remote.Heartbeat(a.addr), mediaworker.ErrRejoinRequired)
 	// Worker.StartHeartbeats calls this second round only after fencing/dropping.
 	require.NoError(t, remote.Heartbeat(a.addr))
@@ -145,6 +146,7 @@ func TestSlowListingDoesNotBlockHeartbeatAndRechecksPlacement(t *testing.T) {
 // Process recycling must retain Replace's death, recovery and lease guards.
 func TestProcessReplacementAfterDrainRequiresSettledDeadWorker(t *testing.T) {
 	p, a, _, _ := setup(t)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	server := httptest.NewServer(p.ProcessHandler())
 	defer server.Close()
 	replace := func() error {
@@ -171,11 +173,11 @@ func TestProcessReplacementAfterDrainRequiresSettledDeadWorker(t *testing.T) {
 	require.Equal(t, a.addr, p.workers["a"].addr)
 	p.mu.Unlock()
 	var challenge HeartbeatReply
-	require.NoError(t, privateapi.Do(context.Background(), server.Client(), server.URL, http.MethodPost, "/private/workers/a/heartbeat", HeartbeatRequest{Address: a.addr}, &challenge, nil))
+	require.NoError(t, privateapi.Do(context.Background(), p.credential.WorkerClient(server.Client(), "a"), server.URL, http.MethodPost, "/private/workers/a/heartbeat", HeartbeatRequest{Address: a.addr}, &challenge, nil))
 	require.NotEmpty(t, challenge.Token, "a paused old process needs the rejoin token")
 	p.mu.Lock()
 	require.True(t, p.workers["a"].observation.knowledge().dead)
 	p.mu.Unlock()
-	require.NoError(t, privateapi.Do(context.Background(), server.Client(), server.URL, http.MethodPost, "/private/workers/a/heartbeat", HeartbeatRequest{Address: a.addr, Token: challenge.Token}, nil, nil))
+	require.NoError(t, privateapi.Do(context.Background(), p.credential.WorkerClient(server.Client(), "a"), server.URL, http.MethodPost, "/private/workers/a/heartbeat", HeartbeatRequest{Address: a.addr, Token: challenge.Token}, nil, nil))
 	require.Error(t, replace(), "rejoined live registration cannot be reset")
 }

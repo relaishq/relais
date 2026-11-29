@@ -359,7 +359,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 						o := &w.observation
 						// Before the first heartbeat, lastHeartbeat dates registration,
 						// not liveness. Only the rebuild deadline bounds that wait.
-						if p.links != nil && p.links.entries[w.name] != nil && !excluded[w.addr] &&
+						if p.links != nil && p.links.entry(w.name) != nil && !excluded[w.addr] &&
 							(o.linkDown || o.livenessUnknown) && !o.dead && !o.draining && !o.recovering &&
 							(o.livenessUnknown || m.observationTime().Sub(o.lastHeartbeat) < p.config.DeadAfter) {
 							returning = true

@@ -39,14 +39,14 @@ func processEnv(key, addr, prefix string, withKey bool) []string {
 	env := []string{}
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if name == "OPENAI_API_KEY" || name == "RELAIS_VOICE_WARM" || strings.HasPrefix(name, "RELAIS_SESSIONSTORE_") || strings.HasPrefix(name, "RELAIS_REDIS_") {
+		if name == "RELAIS_WORKER_CREDENTIAL" || name == "OPENAI_API_KEY" || name == "RELAIS_VOICE_WARM" || strings.HasPrefix(name, "RELAIS_SESSIONSTORE_") || strings.HasPrefix(name, "RELAIS_REDIS_") {
 			continue
 		}
 		env = append(env, entry)
 	}
 	env = append(env, "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix)
 	if withKey {
-		env = append(env, "RELAIS_SESSIONSTORE_KEY="+key)
+		env = append(env, "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+key)
 	}
 	return env
 }

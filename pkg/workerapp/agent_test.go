@@ -15,6 +15,7 @@ import (
 
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/redistestenv"
+	"github.com/relaishq/relais/internal/workerauth"
 	"github.com/relaishq/relais/internal/workerprobe"
 	"github.com/relaishq/relais/pkg/agent"
 	agentdemo "github.com/relaishq/relais/pkg/agent/demo"
@@ -62,6 +63,8 @@ func startDemoSystem(t *testing.T, store sessionstore.Store, buffer *relay.Buffe
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
 	plane := controlplane.New(r, store)
+	credential := workerauth.New()
+	plane.ConfigureWorkerRegistration(credential, false)
 	control := httptest.NewServer(plane.ProcessHandler())
 	t.Cleanup(control.Close)
 	sys := &demoSystem{plane: plane}
@@ -77,7 +80,7 @@ func startDemoSystem(t *testing.T, store sessionstore.Store, buffer *relay.Buffe
 		t.Cleanup(server.Close)
 		r.AddWorker(w.LocalAddr())
 		require.NoError(t, plane.Register(strconv.Itoa(i), w.LocalAddr(), &controlplane.RemoteWorker{URL: server.URL, Client: server.Client()}))
-		w.StartHeartbeats(&controlplane.RemoteHeartbeats{URL: control.URL, Name: strconv.Itoa(i), Client: control.Client()})
+		w.StartHeartbeats(&controlplane.RemoteHeartbeats{Credential: credential, URL: control.URL, Name: strconv.Itoa(i), Client: control.Client()})
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

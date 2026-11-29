@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -21,22 +22,26 @@ import (
 // DialOut runs the reconnect loop until ctx ends. Heartbeats use a separate
 // HTTP connection and survive every link reset. Ready closes on first admission.
 type DialOut struct {
-	URL, Name string
-	Worker    *mediaworker.Worker
-	Handler   http.Handler
-	Ready     chan struct{}
-	instance  string
-	cycle     atomic.Uint64
-	sequence  uint64
-	started   bool
-	connected bool
+	Credential WorkerCredential
+	URL, Name  string
+	Worker     *mediaworker.Worker
+	Handler    http.Handler
+	Ready      chan struct{}
+	instance   string
+	cycle      atomic.Uint64
+	sequence   uint64
+	started    bool
+	connected  bool
 }
 
 func (d *DialOut) Run(ctx context.Context) error {
+	if !d.Credential.Set() {
+		return errors.New("worker credential required")
+	}
 	d.instance = randomToken()
 	transport := workerlink.Transport()
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport}
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 	delay := time.Duration(0)
 	for ctx.Err() == nil {
@@ -71,6 +76,13 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 	if err != nil {
 		return err
 	}
+	d.sequence++
+	hello := LinkHello{Instance: d.instance, Sequence: d.sequence, Release: buildinfo.Version, Contract: workerlink.ContractVersion, DeathCycle: d.cycle.Load(), Status: d.Worker.StatusSnapshot()}
+	var frame bytes.Buffer
+	if err := workerlink.WriteValue(&frame, "hello", hello); err != nil {
+		return err
+	}
+	d.Credential.Authorize(req, d.Name, frame.Bytes())
 	req.Header.Set("Content-Type", "application/octet-stream")
 	response := make(chan struct {
 		resp *http.Response
@@ -83,13 +95,11 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 			err  error
 		}{resp, err}
 	}()
-	d.sequence++
-	hello := LinkHello{Instance: d.instance, Sequence: d.sequence, Release: buildinfo.Version, Contract: workerlink.ContractVersion, DeathCycle: d.cycle.Load(), Status: d.Worker.StatusSnapshot()}
 	// Bound the entire handshake, including an unreachable relay. Canceling the
 	// timer after readiness leaves the long-lived stream with no command deadline.
 	timer := time.AfterFunc(privateapi.Timeout, cancel)
 	defer timer.Stop()
-	if err := workerlink.WriteValue(writer, "hello", hello); err != nil {
+	if _, err := frame.WriteTo(writer); err != nil {
 		return err
 	}
 	var resp *http.Response
@@ -136,7 +146,7 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 	timer.Stop()
 	d.connected = true
 	if !d.started {
-		d.Worker.StartHeartbeats(&RemoteHeartbeats{URL: d.URL, Name: d.Name, cycle: &d.cycle})
+		d.Worker.StartHeartbeats(&RemoteHeartbeats{URL: d.URL, Name: d.Name, Credential: d.Credential, cycle: &d.cycle})
 		d.started = true
 		if d.Ready != nil {
 			close(d.Ready)

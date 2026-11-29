@@ -3,7 +3,6 @@ package controlplane
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -38,11 +37,12 @@ func (s *interruptedControlRenewal) RenewControl(ctx context.Context, lease sess
 func managedLeasePlane(t *testing.T, store sessionstore.Store) (*Plane, chan error, context.CancelFunc) {
 	t.Helper()
 	addr := netip.MustParseAddrPort("127.0.0.1:23463")
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	worker := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: addr, InventoryKnown: true})
 	}))
 	t.Cleanup(worker.Close)
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	require.NoError(t, p.EnableRestart())
 	p.SetRelayReady(true)
 	ctx, cancel := context.WithCancel(context.Background())

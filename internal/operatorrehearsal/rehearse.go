@@ -222,7 +222,7 @@ func rehearse(ctx context.Context, c RehearseConfig, diagnostics io.Writer, setu
 		err = r.rehearsePartR(ctx)
 		return report, err
 	}
-	scenario := operator.Scenario{SchemaVersion: 1, Gates: CoveredGates, Template: operator.Identity{SourceCommit: r.c.Commit, SHA256: report.TemplateSHA256}, ReleaseA: operator.Identity{SourceCommit: ReleaseACommit, SHA256: ReleaseASHA256}, ReleaseB: operator.Identity{SourceCommit: ReleaseBCommit, SHA256: ReleaseBSHA256}, Judge: operator.Identity{SourceCommit: ReleaseACommit, SHA256: r.judge.pinned.SHA256}, Caller: operator.Identity{SourceCommit: ReleaseACommit, SHA256: report.CallerSHA256}}
+	scenario := operator.Scenario{SchemaVersion: 1, Gates: CoveredGates, Template: operator.Identity{SourceCommit: ReleaseACommit, SHA256: report.TemplateSHA256}, ReleaseA: operator.Identity{SourceCommit: ReleaseACommit, SHA256: ReleaseASHA256}, ReleaseB: operator.Identity{SourceCommit: ReleaseBCommit, SHA256: ReleaseBSHA256}, Judge: operator.Identity{SourceCommit: ReleaseACommit, SHA256: r.judge.pinned.SHA256}, Caller: operator.Identity{SourceCommit: ReleaseACommit, SHA256: report.CallerSHA256}}
 	// The plan identity is fixed here, before any host is booted.
 	scenario.Digest, _ = operator.PlanIdentity(scenario)
 	report.ScenarioSHA256 = scenario.Digest
@@ -378,7 +378,7 @@ func (r *rehearsal) setup(ctx context.Context) error {
 	r.report.CPU.Layout = layout
 	// Pin all current Go threads; future threads inherit a services mask. Caller
 	// systemd units get their own explicit two-CPU mask and GOMAXPROCS=2.
-	r.topology, e = Load(os.DirFS(r.c.Checkout), Config{Name: "relais-gates-" + strconv.Itoa(os.Getpid()), Version: plan.From.Version, Architecture: "x86_64", ArchiveSHA256: plan.From.ArchiveSHA256, RelayTwo: r.c.PartR})
+	r.topology, e = loadReleaseTemplate(ctx, r.c.Checkout, plan.From.Commit, Config{Name: "relais-gates-" + strconv.Itoa(os.Getpid()), Version: plan.From.Version, Architecture: "x86_64", ArchiveSHA256: plan.From.ArchiveSHA256, RelayTwo: r.c.PartR})
 	if e != nil {
 		return e
 	}
@@ -445,10 +445,7 @@ func (r *rehearsal) setup(ctx context.Context) error {
 		r.report.ReleaseCommits = []string{ReleaseACommit, ReleaseBCommit}
 		r.report.ArchiveSHA256 = []string{ReleaseASHA256, ReleaseBSHA256}
 	}
-	boot, e := os.ReadFile(filepath.Join(r.c.Checkout, "deploy/aws/boot/run.sh"))
-	if e != nil {
-		return e
-	}
+	boot := []byte(r.topology.Common.Files["/opt/relais/boot/run.sh"].Content)
 	releasePins := []artifacts.Pin{plan.From}
 	if !r.c.PartR {
 		releasePins = append(releasePins, plan.To)

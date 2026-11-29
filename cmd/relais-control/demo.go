@@ -38,7 +38,7 @@ func demoHandler(plane *controlplane.Plane, relay *controlplane.RemoteRelay) htt
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		worker := &controlplane.RemoteWorker{URL: req.URL}
+		worker := plane.HTTPWorker(req.Name, req.URL, nil)
 		status, err := worker.Status(r.Context())
 		if err == nil {
 			err = relay.AddWorker(r.Context(), status.Address)

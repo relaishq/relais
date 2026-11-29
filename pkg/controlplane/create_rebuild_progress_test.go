@@ -24,7 +24,7 @@ func TestCreateRecordForWorkerDyingDuringRebuild(t *testing.T) {
 	_, err := store.Claim(ctx, "live-on-a", addrA, time.Minute)
 	require.NoError(t, err)
 	var aDown atomic.Bool
-	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	serverA := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if aDown.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -32,11 +32,12 @@ func TestCreateRecordForWorkerDyingDuringRebuild(t *testing.T) {
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: addrA, InventoryKnown: true})
 	}))
 	defer serverA.Close()
-	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	serverB := fixtureServer("b", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: addrB, InventoryKnown: true})
 	}))
 	defer serverB.Close()
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	require.NoError(t, p.EnableRestart())
 	started := time.Now()
 	lease, err := store.ClaimControl(ctx, "probe", 30*time.Second)

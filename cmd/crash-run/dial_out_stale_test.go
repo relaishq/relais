@@ -6,17 +6,17 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/http"
 	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"net/http"
-
 	"github.com/pion/rtp"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/redistestenv"
+	"github.com/relaishq/relais/internal/workerauth"
 	"github.com/relaishq/relais/internal/workerlink"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
@@ -219,9 +219,12 @@ func TestDialOutProcessStaleReconnect(t *testing.T) {
 	r.ready(t)
 	// Eligibility alone is not proof: the old worker must report no installed
 	// tenure, then accept a move back without an already-running-session error.
+	t.Setenv("RELAIS_WORKER_CREDENTIAL", envValue(r.topology.env, "RELAIS_WORKER_CREDENTIAL"))
+	credential, err := workerauth.Load()
+	require.NoError(t, err)
 	var inventory mediaworker.WorkerStatus
 	require.Eventually(t, func() bool {
-		e := privateapi.Do(r.ctx, &http.Client{Timeout: time.Second}, "http://"+r.topology.controlAddr, http.MethodGet, "/private/workers/0/status", nil, &inventory, nil)
+		e := privateapi.Do(r.ctx, credential.WorkerClient(&http.Client{Timeout: time.Second}, "0"), "http://"+r.topology.controlAddr, http.MethodGet, "/private/workers/0/status", nil, &inventory, nil)
 		return e == nil && inventory.InventoryKnown && inventory.Sessions == 0 && len(inventory.Inventory) == 0
 	}, 3*time.Second, 10*time.Millisecond)
 	for _, p := range packets {

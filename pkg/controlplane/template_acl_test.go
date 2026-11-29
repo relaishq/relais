@@ -73,11 +73,12 @@ func TestControlTemplateACLMutationReadiness(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			workerAddress := netip.MustParseAddrPort("127.0.0.1:23456")
-			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			worker := fixtureServer("worker", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				privateapi.Write(w, mediaworker.WorkerStatus{Address: workerAddress, InventoryKnown: true})
 			}))
 			t.Cleanup(worker.Close)
 			plane := New(&fakeRelay{}, store)
+			plane.ConfigureWorkerRegistration(fixtureCredential, false)
 			plane.BeginBootstrap([]string{"worker"})
 			plane.SetRelayReady(true)
 			require.NoError(t, plane.EnableRestart())

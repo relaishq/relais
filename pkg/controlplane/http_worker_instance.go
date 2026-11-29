@@ -22,6 +22,12 @@ func (p *Plane) observeHTTPInstance(ctx context.Context, name string, address ne
 	w.instanceMu.Lock()
 	defer w.instanceMu.Unlock()
 	p.mu.Lock()
+	// Observation during rebuild must not revive a generation with an
+	// unconfirmed deletion or block the reconciliation that will retry it.
+	if w.retiring && p.workers[name] == w {
+		p.mu.Unlock()
+		return nil
+	}
 	if p.workers[name] != w || w.addr != address {
 		p.mu.Unlock()
 		return errors.New("controlplane: worker instance address changed")

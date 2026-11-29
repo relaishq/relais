@@ -12,7 +12,17 @@ resource='NODE_RESOURCE'
 finish() {
   outcome=$?
   trap - EXIT
-  "$root/opt/aws/bin/cfn-signal" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+  signaler="$root/opt/aws/bin/cfn-signal"
+  if [[ $resource != WorkerPool ]]; then
+    "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+  elif ! "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region" >/dev/null 2>&1; then
+    # A replacement can finish boot after the creation signal window closes.
+    state=$(aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.ResourceStatus --output text)
+    if [[ $state != CREATE_COMPLETE && $state != UPDATE_COMPLETE ]]; then
+      echo "worker group signal failed in $state" >&2
+      exit 1
+    fi
+  fi
   exit "$outcome"
 }
 trap finish EXIT

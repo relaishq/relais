@@ -19,9 +19,9 @@ type drainTasks interface {
 
 // The mark is bounded independently so an unresponsive mark cannot spend the
 // handler budget. Every phase shares the caller's one shutdown deadline.
-func quiesceWorker(ctx context.Context, control, name string, worker drainTasks, taskBudget, reserve time.Duration) {
+func quiesceWorker(ctx context.Context, control, name string, client *http.Client, worker drainTasks, taskBudget, reserve time.Duration) {
 	markCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	err := privateapi.Do(markCtx, &http.Client{}, control, http.MethodPost, "/private/workers/"+url.PathEscape(name)+"/mark-draining", nil, nil, controlplane.RemoteErrors)
+	err := privateapi.Do(markCtx, client, control, http.MethodPost, "/private/workers/"+url.PathEscape(name)+"/mark-draining", nil, nil, controlplane.RemoteErrors)
 	cancel()
 	if err != nil {
 		log.Printf("worker %s: mark-draining not acknowledged; skipping handler wait and falling through to drain: %v", name, err)

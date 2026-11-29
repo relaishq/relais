@@ -33,15 +33,34 @@ class BootContracts(unittest.TestCase):
             binary.chmod(0o755)
             env = {'PATH': '/usr/bin:/bin', 'RELAIS_BIN_DIR': directory,
                    'RELAY_PRIVATE': '10.42.0.10', 'RELAY_PUBLIC': '192.0.2.10',
-                   'CONTROL_PRIVATE': '10.42.10.20', 'WORKER_ONE': '10.42.10.11',
-                   'WORKER_TWO': '10.42.11.12', 'WORKER_CALL_CAP': '2'}
+                   'CONTROL_PRIVATE': '10.42.10.20', 'WORKER_CALL_CAP': '2'}
             env.update(extra or {})
             return subprocess.check_output(['bash', str(ROOT / 'boot/run.sh'), component], env=env, text=True).splitlines()
 
+    def test_replacement_signal_preserves_boot_result(self):
+        prefix = (ROOT / 'boot/user-data.sh').read_text().split('trap finish EXIT')[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            signal = root / 'opt/aws/bin/cfn-signal'
+            signal.parent.mkdir(parents=True)
+            signal.write_text('#!/bin/bash\necho signal-refused >&2\nexit 1\n')
+            signal.chmod(0o755)
+            aws = root / 'aws'
+            aws.write_text('#!/bin/bash\necho "$PHASE"\n')
+            aws.chmod(0o755)
+            for phase, boot_result, expected in [('CREATE_COMPLETE', 0, 0), ('UPDATE_COMPLETE', 12, 12), ('CREATE_IN_PROGRESS', 0, 1)]:
+                script = prefix.replace('NODE_RESOURCE', 'WorkerPool') + 'trap finish EXIT\nexit ' + str(boot_result)
+                env = {'PATH': directory + ':/usr/bin:/bin', 'RELAIS_INSTALL_ROOT': directory, 'PHASE': phase}
+                result = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected)
+                if phase.endswith('_COMPLETE'):
+                    self.assertEqual(result.stderr, '')
+                else:
+                    self.assertIn(phase, result.stderr)
+
     def test_single_relay_launcher_contract(self):
         self.assertEqual(self.launcher('control'), ['-http', '10.42.10.20:24710', '-relay',
-            'http://10.42.0.10:24700', '-worker-call-cap', '2', '-worker',
-            'w1=http://10.42.10.11:24701', '-worker', 'w2=http://10.42.11.12:24701'])
+            'http://10.42.0.10:24700', '-worker-call-cap', '2', '-worker-registration'])
         args = self.launcher('relay-standby')
         self.assertEqual(args[-3:], ['-relay-lease', 'preview', '-standby'])
 

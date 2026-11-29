@@ -91,7 +91,7 @@ def redact(text, secrets):
     """Redact exact fake values plus common credential forms; never dump env files."""
     for secret in secrets:
         text = text.replace(secret, '<REDACTED>')
-    text = re.sub(r'(?im)(RELAIS_(?:REDIS_PASSWORD|SESSIONSTORE_KEY|SIGNAL_TOKEN)\s*=)[^\r\n]*',
+    text = re.sub(r'(?im)(RELAIS_(?:REDIS_PASSWORD|SESSIONSTORE_KEY|WORKER_CREDENTIAL|SIGNAL_TOKEN)\s*=)[^\r\n]*',
                   r'\1<REDACTED>', text)
     return re.sub(r'(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*', r'\1<REDACTED>', text)
 
@@ -115,7 +115,7 @@ class Trial:
         self.args, self.work = args, Path(work)
         self.children, self.logs, self.units, self.reservations = [], {}, [], []
         self.named_children = {}
-        self.passwords = {r: os.urandom(32).hex() for r in ('admin', 'relay', 'worker', 'control', 'token', 'snapshot')}
+        self.passwords = {r: os.urandom(32).hex() for r in ('admin', 'relay', 'worker', 'control', 'token', 'snapshot', 'registration')}
         # EnvironmentFile validation intentionally accepts only generated alphanumeric secrets.
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('RELAIS_', 'AWS_'))}
         self.env['PATH'] = self.minimal_path()
@@ -262,7 +262,7 @@ masterauth {self.passwords['admin']}
         self.seed = ','.join('127.0.0.1:' + str(p) for p in ports)
 
     def archive(self):
-        directory = self.work / 'relais_0.4.0_linux_arm64'
+        directory = self.work / 'relais_0.4.2_linux_arm64'
         directory.mkdir()
         for name in ('relais-relay', 'relais-worker', 'relais-control', 'relais-signal', 'relais-load', 'relais-demo', 'relais-compat'):
             shutil.copy2(Path(self.args.bin) / name, directory / name)
@@ -273,9 +273,9 @@ masterauth {self.passwords['admin']}
             shutil.copy2(repo / 'deploy/local' / name, directory / name)
         identity = subprocess.check_output([str(directory / 'relais-worker'), '-version'], text=True)
         commit = re.search(r'commit=([0-9a-f]{40})', identity)
-        assert commit, 'boot fixture binaries need -ldflags version=0.4.0 and a full commit SHA'
+        assert commit, 'boot fixture binaries need -ldflags version=0.4.2 and a full commit SHA'
         subprocess.run([str(directory / 'relais-compat'), 'generate', '--root', str(repo),
-                        '--version', '0.4.0', '--commit', commit[1], '--os', 'linux', '--arch', 'arm64',
+                        '--version', '0.4.2', '--commit', commit[1], '--os', 'linux', '--arch', 'arm64',
                         '--output', str(directory / 'compatibility.json')], check=True)
         artifact_dir = self.work / 'artifacts'
         artifact_dir.mkdir(mode=0o700)
@@ -294,9 +294,9 @@ masterauth {self.passwords['admin']}
     def boot(self):
         image = self.work / 'image'
         image.mkdir()
-        config = {'version': '0.4.0', 'architecture': 'arm64', 'sha256': self.archive(), 'ssm': 'false',
+        config = {'version': '0.4.2', 'architecture': 'arm64', 'sha256': self.archive(), 'ssm': 'false',
                   'region': 'offline', 'components': ['relay', 'worker', 'control', 'signal'],
-                  'secrets': {r: r for r in ('relay', 'worker', 'control', 'token', 'snapshot')}}
+                  'secrets': {r: r for r in ('relay', 'worker', 'control', 'token', 'snapshot', 'registration')}}
         source = self.work / 'fake-secrets.json'
         source.write_text(json.dumps(self.passwords)); source.chmod(0o600)
         # Real UserData invokes a fake AWS CLI for both metadata and Secrets Manager.
@@ -341,7 +341,7 @@ masterauth {self.passwords['admin']}
         # sysctl, service stop/start, secret preparation or readiness command.
         original_archive = self.work / 'original.tar.gz'
         shutil.copy2(self.archive_path, original_archive)
-        archive_root = self.work / 'relais_0.4.0_linux_arm64'
+        archive_root = self.work / 'relais_0.4.2_linux_arm64'
         manifest_file = archive_root / 'compatibility.json'
         original_manifest = manifest_file.read_bytes()
         for mutation in ('identity', 'missing-manifest'):
@@ -394,19 +394,20 @@ masterauth {self.passwords['admin']}
         original = source.read_text()
         env = dict(self.env)
         signaler = self.image / 'opt/aws/bin/cfn-signal'
-        for name in ('RelayHost', 'RelayTwoHost', 'WorkerOne', 'ControlHost', 'SignalHost', 'SharedHost'):
+        for name in ('RelayHost', 'RelayTwoHost', 'WorkerPool', 'ControlHost', 'SignalHost', 'SharedHost'):
             image = self.work / ('host-' + name)
             target = image / 'opt/aws/bin/cfn-signal'
             target.parent.mkdir(parents=True); shutil.copy2(signaler, target)
             fixture = json.loads(original)
             host = template[name]['Metadata']
             config = json.loads(host['RelaisFiles']['/etc/relais/node.json']['content'])
-            config.update(version='0.4.0', architecture='arm64', sha256=self.archive_digest, ssm='false')
+            config.update(version='0.4.2', architecture='arm64', sha256=self.archive_digest, ssm='false')
             config['secrets'] = {k:k for k in config['secrets']}
             host['RelaisFiles']['/etc/relais/node.json']['content'] = json.dumps(config)
             fixture[name] = host; source.write_text(json.dumps(fixture))
             script = self.work / ('user-data-' + name + '.sh')
-            script.write_text(template[name]['Properties']['UserData']); script.chmod(0o755)
+            properties = (template['WorkerRecoveryTemplate']['Properties']['LaunchTemplateData'] if name == 'WorkerPool' else template[name]['Properties'])
+            script.write_text(properties['UserData']); script.chmod(0o755)
             env['RELAIS_INSTALL_ROOT'] = str(image)
             result = self.run([str(script)], env, 30)
             assert result.returncode == 0, name + ' UserData failed: ' + result.stderr.decode()
@@ -419,13 +420,13 @@ masterauth {self.passwords['admin']}
         print('PASS: real UserData installs only each host role binaries/units; all executable ancestors searchable')
 
     def node_environment(self, role):
-        instance = resolve(self.template)['RelayTwoHost' if role.startswith('relay-two') else 'RelayHost' if role.startswith('relay') else 'WorkerOne' if role.startswith('worker') else 'SharedHost']
+        instance = resolve(self.template)['RelayTwoHost' if role.startswith('relay-two') else 'RelayHost' if role.startswith('relay') else 'WorkerPool' if role.startswith('worker') else 'SharedHost']
         text = instance['Metadata']['RelaisFiles']['/etc/relais/node.env']['content']
         values = dict(line.split('=', 1) for line in text.splitlines() if line)
         values.update(RELAIS_REDIS_ADDR=self.seed, RELAIS_REDIS_TLS='0', RELAIS_PRIVATE_NETS='10.42.0.0/16',
                       RELAIS_BIN_DIR=str(self.image / 'opt/relais/bin'), NODE_PRIVATE='127.0.0.1',
                       RELAY_PRIVATE='127.0.0.1', RELAY_PUBLIC='127.0.0.1', RELAY_TWO_PRIVATE='127.0.0.1', CONTROL_PRIVATE='127.0.0.1',
-                      WORKER_ONE='127.0.0.1', WORKER_TWO='127.0.0.1', WORKER_THREE='', WORKER_CALL_CAP='2')
+                      WORKER_CALL_CAP='2')
         values.update({k: str(v) for k, v in self.ports.items()})
         if role.startswith('relay-two'):
             for suffix in ('HTTP', 'MEDIA', 'LEG'):

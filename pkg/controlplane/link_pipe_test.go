@@ -86,6 +86,7 @@ func (w *pipeResponse) Write(b []byte) (int, error) {
 func newPipeAdmissionRig(t *testing.T, relayHandler http.Handler, store sessionstore.Store) *admissionRig {
 	t.Helper()
 	p := New(nil, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	remote := &RemoteRelay{URL: "http://relay", Client: &http.Client{Transport: handlerTransport{relayHandler}}}
 	links := p.ConfigureDialOut([]string{"a", "b"}, remote)
 	t.Cleanup(links.Close)

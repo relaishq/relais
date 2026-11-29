@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/workerauth"
 
 	codec "github.com/relaishq/relais/internal/componentcodec"
 	"github.com/relaishq/relais/internal/redistestcluster"
@@ -92,6 +95,10 @@ func testSplitProcessTakeover(t *testing.T, addrs []string, cluster, planned boo
 	require.NoError(t, err)
 	defer func() { require.NoError(t, router.Close()) }()
 	plane := controlplane.New(router, store)
+	t.Setenv("RELAIS_WORKER_CREDENTIAL", rand.Text())
+	credential, err := workerauth.Load()
+	require.NoError(t, err)
+	plane.ConfigureWorkerRegistration(credential, false)
 	control := httptest.NewServer(plane.ProcessHandler())
 	defer control.Close()
 	start := func(name string, admit bool, working, history string) *splitWorkerProcess {
@@ -132,7 +139,7 @@ func testSplitProcessTakeover(t *testing.T, addrs []string, cluster, planned boo
 				require.NoError(t, json.Unmarshal(value["http"], &url))
 				require.NoError(t, json.Unmarshal(value["media"], &addr))
 				p.addr = netip.MustParseAddrPort(addr)
-				p.remote = &controlplane.RemoteWorker{URL: url}
+				p.remote = plane.HTTPWorker(name, url, nil)
 				router.AddWorker(p.addr)
 				require.NoError(t, plane.Register(name, p.addr, p.remote))
 				return p

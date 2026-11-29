@@ -3,6 +3,9 @@
 package operatorrehearsal
 
 import (
+	"archive/zip"
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +15,7 @@ import (
 	"io/fs"
 	"math/big"
 	"net/netip"
+	"os/exec"
 	"path"
 	"regexp"
 	"slices"
@@ -82,6 +86,23 @@ func str(v any) string  { s, _ := v.(string); return s }
 func prop(r any) object { return obj(obj(r)["Properties"]) }
 func ref(v any) string  { return str(obj(v)["Ref"]) }
 
+// loadReleaseTemplate reads the template and every boot file from the same verified
+// release commit. The head-only boot rehearsal calls Load on its working tree.
+func loadReleaseTemplate(ctx context.Context, checkout, commit string, cfg Config) (*Topology, error) {
+	if !fullCommit.MatchString(commit) {
+		return nil, errors.New("invalid-template-commit")
+	}
+	data, err := exec.CommandContext(ctx, "git", "-C", checkout, "archive", "--format=zip", commit, "deploy/aws/preview.yaml", "deploy/aws/boot", "deploy/aws/units").Output()
+	if err != nil {
+		return nil, fmt.Errorf("archive pinned deployment: %w", err)
+	}
+	tree, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	return Load(tree, cfg)
+}
+
 // Load verifies every boot/unit copy against its source, then resolves only the
 // template inputs the local topology supports. Unknown consumed intrinsics fail.
 func Load(root fs.FS, c Config) (*Topology, error) {
@@ -109,13 +130,10 @@ func Load(root fs.FS, c Config) (*Topology, error) {
 	}
 	r := obj(doc["Resources"])
 	parameters := obj(doc["Parameters"])
-	// This local single-relay comparison deliberately boots only these exact
-	// historical artifacts. The deployable head template still enforces 0.4+.
-	pinnedComparison := c.Version == "0.3.4" && c.ArchiveSHA256 == ReleaseASHA256 || c.Version == "0.3.5" && c.ArchiveSHA256 == ReleaseBSHA256
 	for name, value := range map[string]string{"ReleaseVersion": c.Version, "ArchiveSHA256": c.ArchiveSHA256} {
 		pattern := str(obj(parameters[name])["AllowedPattern"])
 		re, e := regexp.Compile("^(?:" + pattern + ")$")
-		if e != nil || pattern == "" || !re.MatchString(value) && (name != "ReleaseVersion" || !pinnedComparison) {
+		if e != nil || pattern == "" || !re.MatchString(value) {
 			return nil, errors.New("invalid-release-pin")
 		}
 	}
@@ -171,6 +189,24 @@ func Load(root fs.FS, c Config) (*Topology, error) {
 		}
 		raw := obj(r[name])
 		addr := ip(name)
+		properties := prop(raw)
+		profileID := ref(properties["IamInstanceProfile"])
+		if pool := obj(r["WorkerPool"]); pool != nil && (slot == "w1" || slot == "w2") {
+			// The local network assigns one address per group member. Both boot
+			// the same user-data and consume the same group metadata as on EC2.
+			name, raw = "WorkerPool", pool
+			group := prop(pool)
+			for _, field := range []string{"MinSize", "MaxSize", "DesiredCapacity"} {
+				count, err := e.value(group[field])
+				if err != nil || count != "2" {
+					return nil, errors.New("invalid-fixed-worker-group")
+				}
+			}
+			templateID := ref(obj(group["LaunchTemplate"])["LaunchTemplateId"])
+			properties = obj(prop(r[templateID])["LaunchTemplateData"])
+			profileID = ref(obj(properties["IamInstanceProfile"])["Name"])
+			addr = map[string]string{"w1": "10.42.10.11", "w2": "10.42.11.12"}[slot]
+		}
 		a, parseErr := netip.ParseAddr(addr)
 		if parseErr != nil || !netip.MustParsePrefix(t.Subnet).Contains(a) || seen[addr] {
 			return nil, errors.New("invalid-template-host-address")
@@ -194,7 +230,7 @@ func Load(root fs.FS, c Config) (*Topology, error) {
 		if json.Unmarshal(mb, &h.Metadata) != nil || len(h.Metadata.Files) != 2 {
 			return nil, errors.New("invalid-host-metadata")
 		}
-		ud, x := e.value(prop(raw)["UserData"])
+		ud, x := e.value(properties["UserData"])
 		if x != nil {
 			return nil, x
 		}
@@ -202,7 +238,7 @@ func Load(root fs.FS, c Config) (*Topology, error) {
 		if h.UserData == "" {
 			return nil, errors.New("missing-user-data")
 		}
-		profile := prop(r[ref(prop(raw)["IamInstanceProfile"])])
+		profile := prop(r[profileID])
 		roles := list(profile["Roles"])
 		if len(roles) != 1 {
 			return nil, errors.New("invalid-host-role")
@@ -322,10 +358,15 @@ func verifyCopies(root fs.FS, resources object, common Metadata) error {
 		return err
 	}
 	for name, raw := range resources {
-		if obj(raw)["Type"] != "AWS::EC2::Instance" {
+		properties := prop(raw)
+		switch obj(raw)["Type"] {
+		case "AWS::EC2::Instance":
+		case "AWS::AutoScaling::AutoScalingGroup":
+			properties = obj(prop(resources[ref(obj(properties["LaunchTemplate"])["LaunchTemplateId"])])["LaunchTemplateData"])
+		default:
 			continue
 		}
-		if str(obj(obj(prop(raw)["UserData"])["Fn::Base64"])["Fn::Sub"]) != strings.ReplaceAll(string(ud), "NODE_RESOURCE", name) {
+		if str(obj(obj(properties["UserData"])["Fn::Base64"])["Fn::Sub"]) != strings.ReplaceAll(string(ud), "NODE_RESOURCE", name) {
 			return errors.New("template-user-data-parity")
 		}
 	}

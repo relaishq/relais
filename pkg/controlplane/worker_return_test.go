@@ -2,9 +2,13 @@ package controlplane
 
 import (
 	"context"
+	"crypto/rand"
 	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/workerauth"
+	"github.com/relaishq/relais/pkg/sessionstore"
 
 	"github.com/stretchr/testify/require"
 )
@@ -28,8 +32,25 @@ func TestReturningWorkerAtSameAddressReceivesNewCallsAfterTakeover(t *testing.T)
 	peer.Close()
 	r.p.mu.Lock()
 	old := r.p.workers["a"]
-	expireObservedWorker(t, old)
+	o := &old.observation
+	deadline := o.lastHeartbeat.Add(r.p.config.DeadAfter)
+	require.False(t, o.detect(deadline.Add(-time.Nanosecond), r.p.config.DeadAfter).recover)
+	first := o.detect(deadline, r.p.config.DeadAfter)
+	require.True(t, first.newDeath && first.recover)
+	require.False(t, o.detect(deadline, r.p.config.DeadAfter).recover, "a recovery already owns this cycle")
+	o.recoveryFinished(false)
+	retry := o.detect(deadline.Add(r.p.config.CheckInterval), r.p.config.DeadAfter)
+	require.True(t, retry.recover)
+	require.False(t, retry.newDeath)
+	require.EqualValues(t, 1, o.deathCycle)
 	r.p.mu.Unlock()
+	// A replacement can arrive while the detector retries. Its refused hello
+	// must leave the predecessor's lease and the replacement's sequence intact.
+	_, err = r.open(t, "after-crash", 1, 0, r.addr)
+	require.Error(t, err)
+	pending, err := r.p.store.Get(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, lease, pending)
 	require.True(t, r.p.recoverWorker(ctx, old, time.Now()))
 	r.p.mu.Lock()
 	old.observation.recoveryFinished(true)
@@ -65,4 +86,30 @@ func TestReturningWorkerAtSameAddressReceivesNewCallsAfterTakeover(t *testing.T)
 	require.Len(t, status.Takeovers, 1)
 	require.False(t, status.Takeovers[0].Lost)
 	require.Zero(t, status.LostCount)
+}
+
+func TestDynamicWorkerRecoveryWaitsForReservations(t *testing.T) {
+	ctx := t.Context()
+	p := New(&fakeRelay{}, sessionstore.NewMemory())
+	t.Setenv("RELAIS_WORKER_CREDENTIAL", rand.Text())
+	credential, err := workerauth.Load()
+	require.NoError(t, err)
+	p.ConfigureWorkerRegistration(credential, true)
+	authorizeLongControl(t, p)
+	addr := netip.MustParseAddrPort("127.0.0.1:24156")
+	require.NoError(t, p.Register("dynamic", addr, p.HTTPWorker("dynamic", "http://127.0.0.1:24157", nil)))
+	w := p.workers["dynamic"]
+	w.reserved++
+	when := w.observation.lastHeartbeat.Add(p.config.DeadAfter)
+	require.True(t, w.observation.detect(when, p.config.DeadAfter).newDeath)
+	require.False(t, p.recoverWorker(ctx, w, when))
+	w.observation.recoveryFinished(false)
+	record, err := p.linkRecord(ctx, w.name)
+	require.NoError(t, err)
+	require.True(t, record.Dynamic)
+	require.False(t, w.observation.knowledge().eligible)
+	w.reserved--
+	require.True(t, w.observation.detect(when, p.config.DeadAfter).recover)
+	require.True(t, p.recoverWorker(ctx, w, when))
+	require.EqualValues(t, 1, w.observation.deathCycle)
 }

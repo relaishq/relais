@@ -83,16 +83,17 @@ func binaries(bin string) error {
 	}
 	return nil
 }
+
 func processEnv(key, addr, prefix string) []string {
 	env := []string{}
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if name == "RELAIS_MOVE_DIAGNOSTICS" || strings.HasPrefix(name, "RELAIS_SESSIONSTORE_") || strings.HasPrefix(name, "RELAIS_REDIS_") || name == "RELAIS_PRIVATE_NETS" {
+		if name == "RELAIS_WORKER_CREDENTIAL" || name == "RELAIS_MOVE_DIAGNOSTICS" || strings.HasPrefix(name, "RELAIS_SESSIONSTORE_") || strings.HasPrefix(name, "RELAIS_REDIS_") || name == "RELAIS_PRIVATE_NETS" {
 			continue
 		}
 		env = append(env, entry)
 	}
-	return append(env, "RELAIS_SESSIONSTORE_KEY="+key, "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix)
+	return append(env, "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+key, "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix)
 }
 func trial(ctx context.Context, manager *clusterprocess.Manager, bin, dir string, env []string, after, warmup time.Duration, verbose, terminate, pauseWorker, cacheOff bool, topology *nettopology.Topology, profile *profileTrialOptions, stalls ...*storeStallOptions) (out result, trialErr error) {
 	var stall *storeStallOptions
@@ -1110,7 +1111,7 @@ func main() {
 func withoutKey(env []string) []string {
 	result := make([]string, 0, len(env))
 	for _, entry := range env {
-		if !strings.HasPrefix(entry, "RELAIS_SESSIONSTORE_") {
+		if !strings.HasPrefix(entry, "RELAIS_SESSIONSTORE_") && !strings.HasPrefix(entry, "RELAIS_WORKER_CREDENTIAL=") {
 			result = append(result, entry)
 		}
 	}

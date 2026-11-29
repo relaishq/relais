@@ -24,6 +24,7 @@ func TestRebuildBoundsBlackHoledWorkerObservation(t *testing.T) {
 func testBlackHoledRebuild(t *testing.T, n int) {
 	store := sessionstore.NewMemory()
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	require.NoError(t, p.EnableRestart())
 	lease, err := store.ClaimControl(context.Background(), "rebuild", 30*time.Second)
 	require.NoError(t, err)
@@ -43,7 +44,7 @@ func testBlackHoledRebuild(t *testing.T, n int) {
 	defer close(release)
 	address := netip.MustParseAddrPort("127.0.0.1:23495")
 	liveAddress := netip.MustParseAddrPort("127.0.0.1:23496")
-	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	live := fixtureServer("live", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: liveAddress, InventoryKnown: true})
 	}))
 	defer live.Close()

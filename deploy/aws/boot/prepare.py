@@ -54,6 +54,7 @@ def prepare(config_path, runtime):
             'RELAIS_REDIS_PASSWORD': secret(config['secrets'][role], r'[A-Za-z0-9]{64}'),
         }
         if role in ('worker', 'control'):
+            entries['RELAIS_WORKER_CREDENTIAL'] = secret(config['secrets']['registration'], r'[A-Za-z0-9]{64}')
             entries['RELAIS_SESSIONSTORE_KEY'] = secret(config['secrets']['snapshot'], r'[0-9a-f]{64}')
         write(role + '.env', ''.join(f'{key}={value}\n' for key, value in entries.items()))
 

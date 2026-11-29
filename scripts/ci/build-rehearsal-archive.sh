@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: build-rehearsal-archive.sh OUT' >&2; exit 2; }
 [[ $(go env GOOS) == linux && $(go env GOARCH) == amd64 ]] || { echo 'requires native linux/amd64' >&2; exit 2; }
-version=0.4.0
+version=0.4.2
 commit=$(git rev-parse HEAD)
 module=$(go list -m)
 base="relais_${version}_linux_amd64"

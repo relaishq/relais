@@ -54,8 +54,9 @@ umask 077
 export RELAIS_REDIS_ADDR=127.0.0.1:16380
 export RELAIS_REDIS_PREFIX="relais:local:$(openssl rand -hex 8):"
 export RELAIS_SESSIONSTORE_KEY="$(openssl rand -hex 32)"
+export RELAIS_WORKER_CREDENTIAL="$(openssl rand -hex 32)"
 export RELAIS_SIGNAL_TOKEN="$(openssl rand -hex 32)"
-redis-server --bind 127.0.0.1 --port 16380 --save '' --appendonly no \
+env -u RELAIS_WORKER_CREDENTIAL redis-server --bind 127.0.0.1 --port 16380 --save '' --appendonly no \
   --dir "$run_dir" >"$run_dir/redis.log" 2>&1 &
 redis_pid=$!
 ```
@@ -66,7 +67,7 @@ while control starts. Wait for each readiness check to succeed; stop and read
 its log if any command fails.
 
 ```sh
-env -u RELAIS_SESSIONSTORE_KEY ./bin/relais-relay \
+env -u RELAIS_SESSIONSTORE_KEY -u RELAIS_WORKER_CREDENTIAL ./bin/relais-relay \
   -media=127.0.0.1:25780 -leg=127.0.0.1:25781 -http=127.0.0.1:25700 \
   >"$run_dir/relay.log" 2>&1 &
 relay_pid=$!
@@ -93,7 +94,7 @@ control_pid=$!
 curl --fail --retry 30 --retry-connrefused --retry-delay 1 \
   http://127.0.0.1:25710/status
 
-./bin/relais-signal -listen=127.0.0.1:25743 \
+env -u RELAIS_WORKER_CREDENTIAL ./bin/relais-signal -listen=127.0.0.1:25743 \
   -control=http://127.0.0.1:25710 -advertise-ips=127.0.0.1 \
   -cert-out="$run_dir/frontend.pem" >"$run_dir/signal.log" 2>&1 &
 signal_pid=$!
@@ -480,8 +481,10 @@ Only an unrecoverable lease error stops control, with a logged reason and
 nonzero exit status. This is not active/passive failover or protection against
 a suspended predecessor resuming. Do not erase the lease to accelerate a restart.
 
-Keep the store namespace, encryption key, fixed worker names and endpoints
-stable. A saved worker omitted from `-worker` blocks rebuild with its name in
+Keep the store namespace and encryption key stable. Preserve fixed worker
+entries and the worker registration credential across normal control restarts.
+With `-worker-registration`, control restores self-registered names and addresses
+from its store. A saved fixed worker omitted from `-worker` blocks rebuild with its name in
 the error. Restore that fixed entry first, finish its calls and pending operations,
 and verify it owns no leases or reservations. To retire it, stop control and the
 worker, remove only `record:worker:<name>` and `record:drain:<name>` from
@@ -754,6 +757,40 @@ External call-harness placement uses literal registration names: the zero value
 `CallOptions{Worker: -1}` for unpinned control-plane placement. Owned topologies
 keep their existing worker-index semantics.
 
+### Authenticated worker registration
+
+Supply a generated `RELAIS_WORKER_CREDENTIAL` through the process environment
+of control and workers. Each deployment has its own credential. Workers use a
+single-use proofs for heartbeats, drain marks and command-link hellos. Each
+proof binds the worker name, HTTP method and path, SHA-256 of the request
+body (the first framed hello for a link), a nonce and a Unix timestamp.
+Control admits timestamps within 30 seconds of its clock. This allows 15
+seconds of relative clock skew plus 15 seconds for transport and scheduling,
+well above the 100 ms heartbeat and 400 ms failure detector. It refuses reused
+nonces during that window. When control polls a
+worker to register it or reconcile inventory, it verifies the response to a
+fresh challenge. The private diagnostic `GET /status` remains available to
+operators. An unsigned diagnostic response cannot register a worker.
+
+Control accepts configured `-worker` entries by default. With
+`-worker-registration`, workers may also join under a new name without a
+control restart or an address-list change. Use a unique name of up to 64 ASCII
+letters, digits, periods, underscores or hyphens, starting with a letter or digit.
+An HTTP worker announces its listening port on its heartbeat. Control contacts
+the peer's private or loopback address and verifies the reported media address,
+process identity and inventory. A dial-out worker proves its relay leg through
+the existing bind handshake. A process returning to the same name and address
+must still complete fenced recovery before it can take new calls. Control keeps
+a dead dynamic worker's name for at least two minutes after its last contact by
+default. Set `-worker-retirement-grace` to change this interval. Control removes
+the registration after the interval elapses, recovery finishes and a fenced
+check confirms zero leases. A new registration must report an empty inventory.
+
+Rotation applies to the whole deployment. Remove a revoked worker's access to
+secret delivery, rotate the credential, and reload control and the remaining
+workers in a coordinated maintenance window. The restarted control rejects
+proofs made with the previous credential.
+
 ### Distributed test registration
 
 For distributed process tests, the control binary has a separate opt-in
@@ -776,7 +813,7 @@ Hosts must be literal RFC 1918 or IPv6 unique-local addresses. DNS names,
 loopback, public IPs, CIDRs and duplicate host flags are refused. The URL must
 use HTTP with an explicit allowed port and no credentials, path, query or
 fragment. The media address must use the same host and an allowed UDP port.
-The worker's `/status` must report that exact media address before registration.
+Control authenticates the worker's status proof and checks that its media address matches before registration.
 Worker requests use no environment proxy and do not follow redirects.
 Successful registration returns HTTP 200 with `name` and `address`; invalid
 requests return 400, and worker, relay or duplicate-registration failures return
