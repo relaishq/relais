@@ -45,6 +45,7 @@ type Config struct {
 	// ExpectedTemplateSHA256 optionally binds a separately pinned template.
 	ExpectedTemplateSHA256 string
 	RelayTwo               bool
+	WorkerLoss             bool
 	StorePort              int
 }
 type File struct {

@@ -239,13 +239,26 @@ func (t *Topology) TemplateChronyScript() (string, error) {
 const ClockResyncScript = "set -eu\ninstall -m 0644 /rehearsal/chrony.conf /etc/chrony.conf\nsystemctl restart chronyd\nchronyc -n waitsync 240 0 20 1\n"
 
 func (t *Topology) VerifyScript(slot string) (string, error) {
+	return t.verifyBoot(slot, false)
+}
+
+func (t *Topology) verifyBoot(slot string, closed bool) (string, error) {
 	units, err := t.Units(slot)
 	if err != nil {
 		return "", err
 	}
 	s := "set -eu\ntest \"$(cat /var/lib/rehearsal/boot-status)\" = 0\n"
+	if closed {
+		s = "set -eu\ntest ! -e /var/lib/rehearsal/boot-status\ntest -f /var/lib/rehearsal/closed-signal-refused\ntest -f /var/lib/rehearsal/group-state-read\n"
+	}
+	if t.Config.WorkerLoss {
+		s += "test -x /opt/relais/bin/relais-compat\ntest -s /opt/relais/bin/compatibility.json\n"
+	}
 	for _, u := range units {
 		s += "systemctl is-active --quiet " + quote(u.Name) + "\n"
+		if t.Config.WorkerLoss && u.Name != "relais-relay-standby.service" {
+			s += "test -x " + quote("/opt/relais/bin/"+strings.TrimSuffix(u.Name, ".service")) + "\n"
+		}
 		for _, source := range u.Sources {
 			s += "test -s " + quote(source) + "\nstat -c '%n %U:%G %a' " + quote(source) + "\n"
 		}

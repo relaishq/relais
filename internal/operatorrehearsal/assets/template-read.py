@@ -21,6 +21,13 @@ try:
         raise ValueError("duplicate options")
     if command == ["cloudformation", "describe-stack-resource"]:
         name = options.get("--logical-resource-id")
+        if (name == scope["resource"] == "WorkerPool" and (root / "creation-complete").exists()
+                and options == {"--stack-name": scope["stack"], "--logical-resource-id": name,
+                                "--region": scope["region"], "--query": "StackResourceDetail.ResourceStatus",
+                                "--output": "text"}):
+            Path("/var/lib/rehearsal/group-state-read").touch(exist_ok=False)
+            print("CREATE_COMPLETE")
+            sys.exit(0)
         if name not in scope["metadata"] or options != {
             "--stack-name": scope["stack"], "--logical-resource-id": name,
             "--region": scope["region"], "--query": "StackResourceDetail.Metadata",

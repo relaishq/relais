@@ -20,9 +20,9 @@ const (
 	callerLifetime = baseline + recovery + service + collection
 )
 
-// Run uses one group for A and B. It returns judge input even on refusal or
-// timeout. Deployment cleanup and cost accounting belong to the outer operator.
-func Run(ctx context.Context, plan Plan, ports Ports) (j.Input, error) {
+// PlannedInput preserves all expected call rows when setup refuses the run
+// before any caller or group port is opened.
+func PlannedInput(plan Plan) j.Input {
 	in := j.Input{Version: j.Version, Run: plan.Run, Builds: plan.Builds}
 	for i, c := range []*j.Case{&in.A, &in.B} {
 		c.Binding = j.Binding{Run: plan.Run, Case: []string{"A", "B"}[i], Step: "plan", Builds: plan.Builds.Digest(), Generation: plan.Generations[i]}
@@ -31,6 +31,13 @@ func Run(ctx context.Context, plan Plan, ports Ports) (j.Input, error) {
 			c.Expected = append(c.Expected, j.CallID{Ordinal: n + 1})
 		}
 	}
+	return in
+}
+
+// Run uses one group for A and B. It returns judge input even on refusal or
+// timeout. Deployment cleanup and cost accounting belong to the outer operator.
+func Run(ctx context.Context, plan Plan, ports Ports) (j.Input, error) {
+	in := PlannedInput(plan)
 	if plan.Group == "" || plan.Zones[0] == "" || plan.Zones[1] == "" || plan.Zones[0] == plan.Zones[1] || plan.Run == "" ||
 		plan.Generations[0] == "" || plan.Generations[1] == "" || plan.Generations[0] == plan.Generations[1] ||
 		ports.Membership == nil || ports.Placement == nil || ports.Control == nil {

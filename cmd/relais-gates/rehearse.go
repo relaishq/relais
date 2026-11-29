@@ -36,9 +36,14 @@ func rehearseWithReadiness(args []string, check func() error, diagnostics io.Wri
 	head := flags.String("head-commit", "", "PR head commit, separately from tested merge commit")
 	event := flags.String("event", "local", "workflow event")
 	partR := flags.Bool("part-r", false, "rehearse part R alone with published v0.4.1 servers and both relay hosts")
+	partW := flags.String("part-w", "", "run the worker rehearsal with orderly or abrupt zone-return shutdown")
+	execution := flags.String("execution", "", "workflow run ID and attempt")
 	prepare := flags.Bool("prepare-only", false, "read and verify fixed releases, then exit")
 	prepared := flags.Bool("prepared", false, "use releases from the separate release-read stage")
 	if flags.Parse(args) != nil || flags.NArg() != 0 {
+		return 2
+	}
+	if *partW != "" && (*partR || (*partW != "orderly" && *partW != "abrupt")) {
 		return 2
 	}
 	if err := check(); err != nil {
@@ -58,6 +63,9 @@ func rehearseWithReadiness(args []string, check func() error, diagnostics io.Wri
 	}
 	if *prepare || !*prepared {
 		prepareRelease := prepareReleases
+		if *partW != "" {
+			prepareRelease = operatorrehearsal.PrepareWorkerRelease
+		}
 		if *partR {
 			prepareRelease = prepareRelayLossRelease
 		}
@@ -70,13 +78,31 @@ func rehearseWithReadiness(args []string, check func() error, diagnostics io.Wri
 			}
 			fmt.Fprintln(diagnostics, "release-read-failed")
 			fmt.Fprintln(diagnostics, "release-refusal:", operatorrehearsal.PublicCode(code))
-			if os.MkdirAll(abs(*output), 0700) != nil || operatorrehearsal.SaveReleaseReadFailure(filepath.Join(abs(*output), "report.json"), code) != nil {
+			var saveErr error
+			if *partW != "" {
+				saveErr = operatorrehearsal.SaveWorkerReleaseReadFailure(abs(*output), *commit, *partW, *execution)
+			} else if saveErr = os.MkdirAll(abs(*output), 0700); saveErr == nil {
+				saveErr = operatorrehearsal.SaveReleaseReadFailure(filepath.Join(abs(*output), "report.json"), code)
+			}
+			if saveErr != nil {
 				fmt.Fprintln(diagnostics, "report-save-failed")
 			}
 			return 1
 		}
 	}
 	if *prepare {
+		return 0
+	}
+	if *partW != "" {
+		err := operatorrehearsal.RehearseWorkers(ctx, operatorrehearsal.RehearseConfig{Checkout: abs(*checkout), Assets: abs(*assets), Output: abs(*output), Commit: *commit}, *partW, *execution)
+		if err != nil {
+			if errors.Is(err, operatorrehearsal.ErrReleaseLacksControlReceipts) {
+				fmt.Fprintln(diagnostics, "release-lacks-control-receipts")
+			} else {
+				fmt.Fprintln(diagnostics, "worker-rehearsal-incomplete")
+			}
+			return 1
+		}
 		return 0
 	}
 	executable, e := exec.LookPath(*compiler)

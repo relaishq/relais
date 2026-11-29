@@ -687,6 +687,10 @@ func (c *Call) RequestKeyframe(request KeyframeRequest) error {
 // briefly for the last echoed packets, stops recording, sends the WHIP-style
 // DELETE, closes the PeerConnection and runs the full video decode.
 func (c *Call) Hangup(ctx context.Context) (*Report, error) {
+	return c.hangup(ctx, nil)
+}
+
+func (c *Call) hangup(ctx context.Context, stopSending func()) (*Report, error) {
 	select {
 	case <-time.After(echoDrain):
 	case <-ctx.Done():
@@ -697,6 +701,9 @@ func (c *Call) Hangup(ctx context.Context) (*Report, error) {
 		c.rec.iceRestartObserved()
 	}
 	takeoverErr := c.collectFinalTakeovers(ctx)
+	if stopSending != nil {
+		stopSending()
+	}
 	c.rec.hangup()
 	remoteAddr := c.selectedRemoteAddr()
 
