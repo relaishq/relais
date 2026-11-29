@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"regexp"
 	"time"
 
 	"github.com/relaishq/relais/internal/workerauth"
+	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
@@ -77,7 +79,8 @@ func (p *Plane) joinHTTPWorker(ctx context.Context, name, peer string, hb Heartb
 	worker := p.HTTPWorker(name, endpoint, nil)
 	// A heartbeat times out after 100 ms. An already-started discovery poll
 	// has its own bounded private HTTP timeout and may finish after that retry.
-	status, err := worker.Status(context.WithoutCancel(ctx))
+	var verifiedChallenge string
+	status, err := worker.Status(workerauth.CapturePollDigest(context.WithoutCancel(ctx), &verifiedChallenge))
 	if err != nil {
 		return err
 	}
@@ -104,10 +107,25 @@ func (p *Plane) joinHTTPWorker(ctx context.Context, name, peer string, hb Heartb
 	if old != nil {
 		return p.Replace(name, hb.Address, worker)
 	}
+	return p.registerFirstHTTPWorker(name, worker, status, verifiedChallenge)
+}
+
+func (p *Plane) registerFirstHTTPWorker(name string, worker *RemoteWorker, status mediaworker.WorkerStatus, verifiedChallenge string) error {
+	if verifiedChallenge == "" {
+		return errors.New("controlplane: missing verified inventory challenge")
+	}
 	if status.Sessions != 0 || len(status.Inventory) != 0 {
 		return errors.New("controlplane: new worker must join empty")
 	}
-	return p.register(name, hb.Address, worker, hb.Instance, true)
+	if err := p.register(name, status.Address, worker, status.Instance, true); err != nil {
+		return err
+	}
+	// The heartbeat handler has already checked its credential and body. Only
+	// a new registration reaches this point, after the verified inventory poll.
+	slog.Info("first-registration", "registration", name, "process", status.Instance, "address", status.Address.String(),
+		"decision", "admitted", "heartbeat", "verified", "challenge", "fresh-verified", "verified_nonce_sha256", verifiedChallenge,
+		"inventory", len(status.Inventory), "sessions", status.Sessions)
+	return nil
 }
 
 func (w *registration) matchesHTTP(endpoint string, address netip.AddrPort) bool {
@@ -115,17 +133,19 @@ func (w *registration) matchesHTTP(endpoint string, address netip.AddrPort) bool
 	return ok && remote.URL == endpoint && w.addr == address
 }
 
-// Only a recovered, quiescent dynamic worker can retire. A rejoin request
-// can renew the grace period before its heartbeat is accepted.
-func (p *Plane) mayRetireLocked(w *registration) bool {
-	lastContact := w.observation.lastHeartbeat
-	if w.lastContact.After(lastContact) {
-		lastContact = w.lastContact
+// A rejoin request can renew the grace period before its heartbeat is accepted.
+func (w *registration) lastControlContact() time.Time {
+	if w.lastContact.After(w.observation.lastHeartbeat) {
+		return w.lastContact
 	}
+	return w.observation.lastHeartbeat
+}
+
+func (p *Plane) mayRetireLocked(w *registration) bool {
 	return p.workers[w.name] == w && !p.fixedWorkers[w.name] && w.observation.canReplace(w.reserved) &&
 		w.transfers == 0 && w.outgoingMoves == 0 && w.rollbackSlots == 0 && !w.retryingMoves &&
 		len(w.preservedIntents) == 0 && !p.recovery.hasWorkLocked(w, recoveryAll) &&
-		time.Since(lastContact) >= max(p.config.DeadAfter, p.config.RetirementGrace)
+		time.Since(w.lastControlContact()) >= max(p.config.DeadAfter, p.config.RetirementGrace)
 }
 
 func (p *Plane) retireDynamicWorkers(ctx context.Context) {
@@ -199,6 +219,7 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 	}
 	// A lost delete reply can mean both records were already removed. Keep
 	// rejoin fenced until a retry confirms deletion under the same authority.
+	lastContact := w.lastControlContact() // same locked observation as the final grace check
 	w.retiring = true
 	p.mu.Unlock()
 	if p.restart != nil && p.restart.store.DeleteWorkerRegistration(ctx, tenure, w.name) != nil {
@@ -212,6 +233,8 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 	p.loadVersion++
 	p.observationChangedLocked()
 	p.mu.Unlock()
+	slog.Info("registration-retired", "registration", w.name, "process", w.instance, "address", addresses[0].String(),
+		"last_control_contact", lastContact.UTC().Format(time.RFC3339Nano))
 	if entry != nil {
 		p.links.cancelRebind(entry)
 		p.links.Drop(w.name)
