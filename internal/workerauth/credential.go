@@ -3,6 +3,7 @@ package workerauth
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -143,6 +144,15 @@ func (c Credential) StatusHandler(name string, next http.Handler) http.Handler {
 	})
 }
 
+type pollEvidenceKey struct{}
+
+// CapturePollDigest records the digest of the issued nonce only after the
+// verifier matches the responding worker's proof for this specific request.
+// The nonce and the proof stay private to the transport.
+func CapturePollDigest(ctx context.Context, digest *string) context.Context {
+	return context.WithValue(ctx, pollEvidenceKey{}, digest)
+}
+
 // pollTransport verifies that the responding worker knows the deployment
 // credential before control can use its inventory for registration or recovery.
 type pollTransport struct {
@@ -164,6 +174,12 @@ func (t pollTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err == nil && !hmac.Equal([]byte(resp.Header.Get("X-Relais-Status-Proof")), []byte(t.credential.proof("status/"+t.name+"/"+nonce))) {
 		_ = resp.Body.Close()
 		return nil, errors.New("worker status credential refused")
+	}
+	if err == nil {
+		if capture, ok := r.Context().Value(pollEvidenceKey{}).(*string); ok {
+			sum := sha256.Sum256([]byte(nonce))
+			*capture = hex.EncodeToString(sum[:])
+		}
 	}
 	return resp, err
 }
