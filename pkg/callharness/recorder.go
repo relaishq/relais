@@ -43,6 +43,8 @@ type recorder struct {
 	freshnessPolicy        FreshnessPolicy
 	start                  time.Time
 
+	initialNegotiationNeeded chan struct{}
+
 	mu sync.Mutex
 
 	hungUp      bool
@@ -153,6 +155,7 @@ func newRecorder() *recorder {
 			kindAudio: {},
 			kindVideo: {},
 		},
+		initialNegotiationNeeded: make(chan struct{}),
 	}
 }
 
@@ -166,10 +169,13 @@ func (r *recorder) offerAnswerExchange() {
 	r.offerAnswerExchanges++
 }
 
-func (r *recorder) markNegotiated() {
+func (r *recorder) markNegotiated(pc *webrtc.PeerConnection) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.negotiated = true
+	r.mu.Unlock()
+	// Pion captures the handler before scheduling each signaling callback.
+	// Only later offers should have a handler that counts them.
+	pc.OnSignalingStateChange(r.signalingState)
 }
 
 func (r *recorder) hangup() {
@@ -234,6 +240,12 @@ func (r *recorder) signalingState(state webrtc.SignalingState) {
 func (r *recorder) negotiationNeeded() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	select {
+	case <-r.initialNegotiationNeeded:
+	default:
+		close(r.initialNegotiationNeeded)
+		return
+	}
 	if r.hungUp || !r.negotiated {
 		return
 	}

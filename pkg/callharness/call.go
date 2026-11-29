@@ -230,21 +230,6 @@ func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err e
 	}
 	pc.SCTP().Transport().OnStateChange(call.dtlsStateChange)
 
-	call.audio, call.audioSSRC, err = call.addTrack(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: opusSampleRate, Channels: 2}, kindAudio)
-	if err != nil {
-		return call, err
-	}
-	rec.sentAudio.SSRC = call.audioSSRC
-	if opts.Video {
-		call.video, call.videoSSRC, err = call.addTrack(
-			webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: vp8ClockRate}, kindVideo)
-		if err != nil {
-			return call, err
-		}
-		rec.sentVideo.SSRC = call.videoSSRC
-	}
-
 	connected := make(chan struct{})
 	var connectedOnce sync.Once
 	failed := make(chan webrtc.PeerConnectionState, 1)
@@ -266,10 +251,33 @@ func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err e
 		rec.iceConnectionState(state)
 		iceStalled.Store(state == webrtc.ICEConnectionStateDisconnected || state == webrtc.ICEConnectionStateFailed)
 	})
-	pc.OnSignalingStateChange(rec.signalingState)
-	pc.OnNegotiationNeeded(rec.negotiationNeeded)
 	pc.OnTrack(call.onTrack)
 
+	pc.OnNegotiationNeeded(rec.negotiationNeeded)
+	call.audio, call.audioSSRC, err = call.addTrack(
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: opusSampleRate, Channels: 2}, kindAudio)
+	if err != nil {
+		return call, err
+	}
+	rec.sentAudio.SSRC = call.audioSSRC
+	if opts.Video {
+		call.video, call.videoSSRC, err = call.addTrack(
+			webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: vp8ClockRate}, kindVideo)
+		if err != nil {
+			return call, err
+		}
+		rec.sentVideo.SSRC = call.videoSSRC
+	}
+
+	// Applying the offer can suppress the initial negotiationneeded event.
+	// Let the initial tracks request it before starting their exchange.
+	select {
+	case <-rec.initialNegotiationNeeded:
+	case state := <-failed:
+		return call, fmt.Errorf("callharness: connection %s before initial offer", state)
+	case <-ctx.Done():
+		return call, ctx.Err()
+	}
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
 		return call, err
@@ -297,7 +305,7 @@ func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err e
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
 		return call, err
 	}
-	rec.markNegotiated()
+	rec.markNegotiated(pc)
 	call.localUfrag = iceUfrag(pc.LocalDescription())
 	call.remoteUfrag = iceUfrag(pc.RemoteDescription())
 	if opts.RelayChange {
