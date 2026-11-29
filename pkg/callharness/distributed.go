@@ -374,6 +374,20 @@ func judgeDistributedGap(kind string, arrivals []time.Duration, startLo, startHi
 // JudgeDistributedTrials preserves the existing count policy. It does not
 // invent a network-loss allowance for a real unshaped run.
 func JudgeDistributedTrials(moves []MoveReport) (string, []string) {
+	return judgeDistributedTrials(moves, true)
+}
+
+// JudgeObservedTrials applies the same window, baseline, outlier and pause rules
+// to the observations in a drill. JudgeDistributedTrials additionally requires
+// the full campaign population. An empty drill has no observations to grade.
+func JudgeObservedTrials(moves []MoveReport) (string, []string) {
+	if len(moves) == 0 {
+		return "inconclusive", []string{"no observed trials"}
+	}
+	return judgeDistributedTrials(moves, false)
+}
+
+func judgeDistributedTrials(moves []MoveReport, requirePopulation bool) (string, []string) {
 	outcome := "pass"
 	var causes []string
 	unknown := func(cause string) {
@@ -450,7 +464,7 @@ func JudgeDistributedTrials(moves []MoveReport) (string, []string) {
 			unknown(kind + " move gaps over 150ms or baseline p95+50ms may exceed 1 per full 20 moves across clock interval")
 		}
 	}
-	if moveCount < 20 || killCount < 10 {
+	if requirePopulation && (moveCount < 20 || killCount < 10) {
 		unknown(fmt.Sprintf("too few distributed trials: moves %d/20, takeovers %d/10", moveCount, killCount))
 	}
 	return outcome, causes

@@ -269,3 +269,16 @@ func generatorWindowEvidence(samples []loadgen.Stats, start, end time.Time, wind
 	}
 	return overlaps == 0 && g.FlaggedPercent <= 1
 }
+
+// CheckGeneratorWindow grades an independently collected sample stream over a
+// caller's media span. The optional event uses the same clock as the samples.
+func CheckGeneratorWindow(samples []loadgen.Stats, start, end time.Time, eventStart, eventEnd time.Time) bool {
+	var events []wallWindow
+	if !eventStart.IsZero() {
+		events = append(events, wallWindow{eventStart, eventEnd})
+	}
+	return generatorWindow(samples, start, end, events)
+}
+
+// SaturatedSample reports whether an interval crosses a generator limit.
+func SaturatedSample(s loadgen.Stats) bool { return len(sampleChecks(s)) != 0 }
