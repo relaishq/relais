@@ -339,10 +339,12 @@ record outcomes; there is no ALB access log or WAF sampled-body log in this slic
 ### Free relay-host-loss rehearsal
 
 `make operator-rehearsal-run` adds a tested-head relay-loss procedure after the
-four pinned-release gates and the head-caller comparison. The pinned releases
-use the template, boot files and units from their verified release commit. The
-v0.3.4/v0.3.5 comparison boots from the starting release. The head container
-boot test renders the current worker group with binaries built from the same checkout.
+four pinned-release gates and the head-caller comparison. The v0.3.4/v0.3.5
+comparison uses the fixed-worker template from `d6e8e00`. Part R boots v0.4.1
+servers with the R2 template from `f9c037c`, which installs nftables on both
+relay hosts. Each rehearsal reads its boot scripts and units from the same
+commit as its template. The head container boot test renders the current
+worker group with binaries built from that checkout.
 
 The added procedure runs `crash-run -topology=netns -relay-loss-netns -runs=1
 -after=5s -relay-loss-report=FILE` with the prebuilt tested-head binaries. CI

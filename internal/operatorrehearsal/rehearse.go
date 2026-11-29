@@ -222,7 +222,7 @@ func rehearse(ctx context.Context, c RehearseConfig, diagnostics io.Writer, setu
 		err = r.rehearsePartR(ctx)
 		return report, err
 	}
-	scenario := operator.Scenario{SchemaVersion: 1, Gates: CoveredGates, Template: operator.Identity{SourceCommit: ReleaseACommit, SHA256: report.TemplateSHA256}, ReleaseA: operator.Identity{SourceCommit: ReleaseACommit, SHA256: ReleaseASHA256}, ReleaseB: operator.Identity{SourceCommit: ReleaseBCommit, SHA256: ReleaseBSHA256}, Judge: operator.Identity{SourceCommit: ReleaseACommit, SHA256: r.judge.pinned.SHA256}, Caller: operator.Identity{SourceCommit: ReleaseACommit, SHA256: report.CallerSHA256}}
+	scenario := operator.Scenario{SchemaVersion: 1, Gates: CoveredGates, Template: operator.Identity{SourceCommit: r.c.templatePin().SourceCommit, SHA256: report.TemplateSHA256}, ReleaseA: operator.Identity{SourceCommit: ReleaseACommit, SHA256: ReleaseASHA256}, ReleaseB: operator.Identity{SourceCommit: ReleaseBCommit, SHA256: ReleaseBSHA256}, Judge: operator.Identity{SourceCommit: ReleaseACommit, SHA256: r.judge.pinned.SHA256}, Caller: operator.Identity{SourceCommit: ReleaseACommit, SHA256: report.CallerSHA256}}
 	// The plan identity is fixed here, before any host is booted.
 	scenario.Digest, _ = operator.PlanIdentity(scenario)
 	report.ScenarioSHA256 = scenario.Digest
@@ -354,6 +354,23 @@ func (r *rehearsal) recordError(stage string, err error) {
 	_, _ = fmt.Fprintf(r.diagnostics, "%s: %s%s\n", stage, cause, detail)
 }
 
+func (c RehearseConfig) templatePin() operator.Identity {
+	if c.PartR {
+		return operator.Identity{SourceCommit: partRTemplateCommit, SHA256: partRTemplateSHA256}
+	}
+	return operator.Identity{SourceCommit: comparisonTemplateCommit}
+}
+
+func (r *rehearsal) loadBootTemplate(ctx context.Context, server artifacts.Pin) (*Topology, error) {
+	template := r.c.templatePin()
+	cfg := Config{
+		Name: "relais-gates-" + strconv.Itoa(os.Getpid()), Version: server.Version,
+		Architecture: "x86_64", ArchiveSHA256: server.ArchiveSHA256, RelayTwo: r.c.PartR,
+		ExpectedTemplateSHA256: template.SHA256,
+	}
+	return loadTemplateAt(ctx, r.c.Checkout, template.SourceCommit, cfg)
+}
+
 func (r *rehearsal) setup(ctx context.Context) error {
 	plan, e := r.releasePlan()
 	if e != nil {
@@ -378,7 +395,7 @@ func (r *rehearsal) setup(ctx context.Context) error {
 	r.report.CPU.Layout = layout
 	// Pin all current Go threads; future threads inherit a services mask. Caller
 	// systemd units get their own explicit two-CPU mask and GOMAXPROCS=2.
-	r.topology, e = loadReleaseTemplate(ctx, r.c.Checkout, plan.From.Commit, Config{Name: "relais-gates-" + strconv.Itoa(os.Getpid()), Version: plan.From.Version, Architecture: "x86_64", ArchiveSHA256: plan.From.ArchiveSHA256, RelayTwo: r.c.PartR})
+	r.topology, e = r.loadBootTemplate(ctx, plan.From)
 	if e != nil {
 		return e
 	}

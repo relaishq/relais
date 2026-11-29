@@ -21,7 +21,7 @@ func (r *rehearsal) releasePlan() (artifacts.Plan, error) {
 }
 func (r *rehearsal) partRScenario() (operator.Scenario, error) {
 	release := operator.Identity{SourceCommit: ReleaseRCommit, SHA256: ReleaseRSHA256}
-	return r.relayJudge.BindScenario(operator.Scenario{SchemaVersion: 1, RelayTwo: true, Gates: []operator.Gate{operator.RelayHostLoss}, Template: operator.Identity{SourceCommit: ReleaseRCommit, SHA256: r.report.TemplateSHA256}, ReleaseA: release, ReleaseB: release, Caller: operator.Identity{SourceCommit: r.c.Commit, SHA256: r.report.CallerSHA256}})
+	return r.relayJudge.BindScenario(operator.Scenario{SchemaVersion: 1, RelayTwo: true, Gates: []operator.Gate{operator.RelayHostLoss}, Template: operator.Identity{SourceCommit: r.c.templatePin().SourceCommit, SHA256: r.report.TemplateSHA256}, ReleaseA: release, ReleaseB: release, Caller: operator.Identity{SourceCommit: r.c.Commit, SHA256: r.report.CallerSHA256}})
 }
 
 // R has its own deployment and release pin. It enters the same public resource

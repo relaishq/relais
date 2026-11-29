@@ -27,6 +27,13 @@ func fixtureTopology(t *testing.T) *Topology {
 	return topology
 }
 
+func requireTemplateTree(t *testing.T, dir, commit string) {
+	t.Helper()
+	if exec.Command("git", "-C", dir, "cat-file", "-e", commit+"^{commit}").Run() != nil {
+		t.Skipf("template commit %s unavailable in this checkout", commit)
+	}
+}
+
 func TestPinnedReleaseTemplateUsesCommitTree(t *testing.T) {
 	// Ordinary CI also runs from shallow checkouts. Its HEAD tree is available.
 	// Point git at its metadata directory, which has no working template to read.
@@ -41,17 +48,19 @@ func TestPinnedReleaseTemplateUsesCommitTree(t *testing.T) {
 	dir := strings.TrimSpace(string(repo))
 	commit := strings.TrimSpace(string(ref))
 	cfg := fixtureConfig()
-	for _, pin := range []struct{ ref, version string }{{commit, cfg.Version}, {ReleaseACommit, "0.3.4"}, {ReleaseBCommit, "0.3.5"}, {ReleaseRCommit, ReleaseRVersion}} {
+	for _, pin := range []struct{ ref, version, archive string }{{commit, cfg.Version, cfg.ArchiveSHA256}, {comparisonTemplateCommit, "0.3.4", ReleaseASHA256}, {comparisonTemplateCommit, "0.3.5", ReleaseBSHA256}, {partRTemplateCommit, ReleaseRVersion, ReleaseRSHA256}} {
 		t.Run(pin.version, func(t *testing.T) {
-			if pin.ref != commit && exec.Command("git", "-C", dir, "cat-file", "-e", pin.ref+"^{commit}").Run() != nil {
-				t.Skip("release tree absent from shallow checkout")
-			}
-			cfg.Version = pin.version
-			got, err := loadReleaseTemplate(context.Background(), dir, pin.ref, cfg)
+			requireTemplateTree(t, dir, pin.ref)
+			cfg.Version, cfg.ArchiveSHA256 = pin.version, pin.archive
+			got, err := loadTemplateAt(context.Background(), dir, pin.ref, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for path, digest := range map[string]string{"deploy/aws/preview.yaml": got.TemplateSHA256, "deploy/aws/boot/run.sh": hash([]byte(got.Common.Files["/opt/relais/boot/run.sh"].Content))} {
+			for path, digest := range map[string]string{
+				"deploy/aws/preview.yaml":                got.TemplateSHA256,
+				"deploy/aws/boot/run.sh":                 hash([]byte(got.Common.Files["/opt/relais/boot/run.sh"].Content)),
+				"deploy/aws/units/relais-worker.service": hash([]byte(got.Common.Files["/etc/systemd/system/relais-worker.service"].Content)),
+			} {
 				data, err := exec.Command("git", "-C", dir, "show", pin.ref+":"+path).Output()
 				if err != nil || hash(data) != digest {
 					t.Fatalf("wrong pinned file %s (%v)", path, err)
@@ -66,6 +75,9 @@ func TestTemplateTopologyUsesVerifiedBootFiles(t *testing.T) {
 	want := map[string]string{"relay": "10.42.0.10", "w1": "10.42.10.11", "w2": "10.42.11.12", "shared": "10.42.10.20"}
 	for slot, ip := range want {
 		host := topology.Hosts[slot]
+		if (slot == "w1" || slot == "w2") && host.Resource != "WorkerPool" {
+			t.Fatalf("head worker %s uses %s", slot, host.Resource)
+		}
 		if host.IP != ip {
 			t.Fatalf("%s address: %s", slot, host.IP)
 		}
@@ -416,9 +428,9 @@ func TestRunningClockCheckRejectsWrongSourcesAndMissingNoAdjust(t *testing.T) {
 }
 
 func TestHeadTemplateRefusesArchivesWithoutWorkerRegistration(t *testing.T) {
-	for _, version := range []string{"0.3.4", "0.3.5", "0.4.0", "0.4.1"} {
+	for version, archive := range map[string]string{"0.3.4": ReleaseASHA256, "0.3.5": ReleaseBSHA256, "0.4.0": strings.Repeat("9", 64), ReleaseRVersion: ReleaseRSHA256} {
 		cfg := fixtureConfig()
-		cfg.Version = version
+		cfg.Version, cfg.ArchiveSHA256 = version, archive
 		if _, err := Load(os.DirFS("../.."), cfg); err == nil {
 			t.Fatal("unsupported archive accepted", version)
 		}

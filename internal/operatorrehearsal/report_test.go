@@ -212,6 +212,17 @@ func TestReportPreservesRestoreFailedReason(t *testing.T) {
 	}
 }
 
+func TestBootReportsOnlyKnownReadinessCauses(t *testing.T) {
+	for _, cause := range []string{"template-chrony-missing", "container-unready:store-ready", "container-step-failed:template-chrony-w1", "container-step-failed:clock-resync-shared", "container-step-failed:verify-relay-two"} {
+		if PublicCode(cause) != cause {
+			t.Errorf("lost boot cause %q", cause)
+		}
+		if PublicCode(cause+":private-detail") != "unclassified" {
+			t.Errorf("free-form boot detail escaped for %q", cause)
+		}
+	}
+}
+
 func TestReportPreservesPreconditionCategories(t *testing.T) {
 	for _, category := range []string{"inventory", "relay-manifest-identity", "w1-not-running", "ssl-cert-verification-error", "store-incomplete", "observation", "compatibility-refused", "precondition-failed:inventory", "precondition-failed:status", "precondition-failed:live-calls", "precondition-failed:w2-local-inventory"} {
 		r := passingReport()

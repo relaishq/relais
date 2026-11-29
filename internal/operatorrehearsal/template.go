@@ -86,9 +86,8 @@ func str(v any) string  { s, _ := v.(string); return s }
 func prop(r any) object { return obj(obj(r)["Properties"]) }
 func ref(v any) string  { return str(obj(v)["Ref"]) }
 
-// loadReleaseTemplate reads the template and every boot file from the same verified
-// release commit. The head-only boot rehearsal calls Load on its working tree.
-func loadReleaseTemplate(ctx context.Context, checkout, commit string, cfg Config) (*Topology, error) {
+// loadTemplateAt reads the template, boot scripts and units from one Git tree.
+func loadTemplateAt(ctx context.Context, checkout, commit string, cfg Config) (*Topology, error) {
 	if !fullCommit.MatchString(commit) {
 		return nil, errors.New("invalid-template-commit")
 	}
@@ -100,12 +99,20 @@ func loadReleaseTemplate(ctx context.Context, checkout, commit string, cfg Confi
 	if err != nil {
 		return nil, err
 	}
-	return Load(tree, cfg)
+	// Only the historical single-relay comparison uses its exact server archives
+	// below this template's ordinary release floor.
+	comparison := commit == comparisonTemplateCommit && !cfg.RelayTwo &&
+		(cfg.Version == "0.3.4" && cfg.ArchiveSHA256 == ReleaseASHA256 || cfg.Version == "0.3.5" && cfg.ArchiveSHA256 == ReleaseBSHA256)
+	return load(tree, cfg, comparison)
 }
 
 // Load verifies every boot/unit copy against its source, then resolves only the
 // template inputs the local topology supports. Unknown consumed intrinsics fail.
 func Load(root fs.FS, c Config) (*Topology, error) {
+	return load(root, c, false)
+}
+
+func load(root fs.FS, c Config, pinnedComparison bool) (*Topology, error) {
 	if c.StorePort == 0 {
 		c.StorePort = 16379
 	}
@@ -133,7 +140,7 @@ func Load(root fs.FS, c Config) (*Topology, error) {
 	for name, value := range map[string]string{"ReleaseVersion": c.Version, "ArchiveSHA256": c.ArchiveSHA256} {
 		pattern := str(obj(parameters[name])["AllowedPattern"])
 		re, e := regexp.Compile("^(?:" + pattern + ")$")
-		if e != nil || pattern == "" || !re.MatchString(value) {
+		if e != nil || pattern == "" || !re.MatchString(value) && (name != "ReleaseVersion" || !pinnedComparison) {
 			return nil, errors.New("invalid-release-pin")
 		}
 	}
