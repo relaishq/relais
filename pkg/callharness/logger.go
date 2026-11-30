@@ -12,14 +12,17 @@ import (
 const srtpScope = "srtp"
 
 // callerLoggerFactory is the caller's Pion logger factory. It forwards to
-// Pion's default loggers and reports SRTP decryption failures to the
+// the configured loggers and reports SRTP decryption failures to the
 // recorder.
 type callerLoggerFactory struct {
 	base logging.LoggerFactory
 	rec  *recorder
 }
 
-func newCallerLoggerFactory(rec *recorder) *callerLoggerFactory {
+func (h *Harness) callerLoggers(rec *recorder) *callerLoggerFactory {
+	if h.external != nil && h.external.CallerLoggerFactory != nil {
+		return &callerLoggerFactory{base: h.external.CallerLoggerFactory, rec: rec}
+	}
 	return &callerLoggerFactory{base: logging.NewDefaultLoggerFactory(), rec: rec}
 }
 

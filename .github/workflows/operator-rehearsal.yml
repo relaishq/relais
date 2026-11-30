@@ -41,6 +41,11 @@ on:
   schedule:
     - cron: '23 11 * * *'
   workflow_dispatch:
+    inputs:
+      part_w:
+        description: Run both simulated worker-group shutdown modes
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -225,4 +230,79 @@ jobs:
             runtime/part-r-report/report.json
             runtime/part-r-report/host-diagnostics.log
           if-no-files-found: warn
+          retention-days: 14
+
+  part-w:
+    if: github.event_name == 'workflow_dispatch' && inputs.part_w
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        shutdown: [orderly, abrupt]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: ./.github/actions/ubuntu-packages
+        timeout-minutes: 10
+        with:
+          packages: ffmpeg
+      - name: Build the operator with its real media caller and offline judge
+        timeout-minutes: 10
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          mkdir -p runtime
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X github.com/relaishq/relais/pkg/buildinfo.Commit=$GITHUB_SHA" -o bin/relais-gates ./cmd/relais-gates
+          sha256sum bin/relais-gates > "$RUNNER_TEMP/part-w.sha256"
+      - name: Verify both published architectures and stage the runner archive
+        timeout-minutes: 5
+        env:
+          RELAIS_RELEASE_TOKEN: ${{ github.token }}
+        run: |
+          ./bin/relais-gates rehearse -part-w=${{ matrix.shutdown }} -prepare-only \
+            -assets runtime/part-w-releases -output runtime/part-w-report \
+            -commit="$GITHUB_SHA" -execution="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+      - name: Rehearse worker loss and simulated zone return
+        timeout-minutes: 80
+        run: |
+          umask 077
+          sha256sum --strict --check "$RUNNER_TEMP/part-w.sha256"
+          log=$(mktemp "$RUNNER_TEMP/part-w-output.XXXXXX")
+          trap 'rm -f "$log"' EXIT
+          status=0
+          sudo -n ./bin/relais-gates rehearse -part-w=${{ matrix.shutdown }} -prepared \
+            -assets runtime/part-w-releases -output runtime/part-w-report \
+            -commit="$GITHUB_SHA" -execution="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >"$log" 2>&1 || status=$?
+          if LC_ALL=C grep -aqvxE 'release-lacks-control-receipts|worker-rehearsal-incomplete' "$log"; then
+            echo 'unexpected-private-output'
+            report=runtime/part-w-report/report.json
+            # A missing or unreadable report stays as it is; the step still fails.
+            if sudo -n jq '.passed = false | .outputFailure = "unexpected-private-output"' "$report" >"$log" 2>/dev/null; then
+              sudo -n install -m 600 "$log" "$report.tmp" 2>/dev/null && sudo -n mv "$report.tmp" "$report" 2>/dev/null
+            fi
+            exit 1
+          fi
+          if test "$status" -ne 0; then
+            sudo -n jq -r '.stage, .cause' runtime/part-w-report/report.json
+            exit "$status"
+          fi
+      - name: Make the sanitized result readable
+        if: always()
+        run: |
+          if test -d runtime/part-w-report; then
+            sudo -n chown -R "$(id -u):$(id -g)" runtime/part-w-report
+          fi
+      - name: Upload per-call results for this execution
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: operator-part-w-${{ matrix.shutdown }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: runtime/part-w-report/report.json
+          if-no-files-found: error
           retention-days: 14

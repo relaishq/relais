@@ -7,7 +7,7 @@ import (
 
 func (h *Harness) newCallerSocket(rec *recorder) (*callerSocket, error) {
 	if h.external == nil || h.external.CallerSocket == nil {
-		return newCallerSocket(rec)
+		return h.loopbackCallerSocket(rec)
 	}
 	conn, err := h.external.CallerSocket()
 	if err != nil {
@@ -24,7 +24,7 @@ func (h *Harness) newCallerSocket(rec *recorder) (*callerSocket, error) {
 		_ = conn.Close()
 		return nil, errors.New("callharness: caller socket must bind a specific IPv4 UDP address")
 	}
-	socket := wrapCallerSocket(rec, conn)
+	socket := h.wrapCallerSocket(rec, conn)
 	socket.candidateIP = append(net.IP(nil), addr.IP...)
 	return socket, nil
 }
