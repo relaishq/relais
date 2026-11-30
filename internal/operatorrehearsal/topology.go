@@ -136,6 +136,44 @@ func (d *Deployment) wait(ctx context.Context, label string, args []string, read
 	}
 }
 
+const registryRateLimited = "registry-rate-limited"
+
+func baseImageRateLimited(result CommandResult) bool {
+	if result.Err != nil || result.Code == nil || *result.Code != 1 || result.Truncated {
+		return false
+	}
+	// BuildKit writes plain progress to stderr. A later package install can
+	// also receive a 429, so require the registry operation on the same line.
+	for line := range strings.SplitSeq(string(result.Stderr), "\n") {
+		if strings.Contains(line, "429 Too Many Requests") &&
+			(strings.Contains(line, "failed to resolve source metadata for ") ||
+				(strings.Contains(line, "https://registry-1.docker.io/v2/") && strings.Contains(line, "/manifests/"))) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Deployment) buildImage(ctx context.Context, image string, dockerfile []byte) error {
+	args := []string{"docker", "build", "--progress=plain"}
+	if d.Topology.Config.WorkerLoss {
+		args = append(args, "--label", d.workerImageLabel())
+	}
+	args = append(args, "-t", image, "-")
+	for attempt := range 2 {
+		if attempt > 0 {
+			if err := pause(ctx, 30*time.Second); err != nil {
+				return err
+			}
+		}
+		result, err := d.command(ctx, "image", args, dockerfile)
+		if !baseImageRateLimited(result) {
+			return err
+		}
+	}
+	return errors.New(registryRateLimited)
+}
+
 // Boot consumes a pre-fetched digest-bound archive. All downloads/builds finish
 // before media. Template download.sh still validates and installs that archive.
 func (d *Deployment) Boot(ctx context.Context) error {
@@ -167,11 +205,7 @@ func (d *Deployment) Boot(ctx context.Context) error {
 		return err
 	}
 	image := d.Topology.Config.Name + "-host"
-	build := []string{"docker", "build", "--progress=plain"}
-	if d.Topology.Config.WorkerLoss {
-		build = append(build, "--label", d.workerImageLabel())
-	}
-	if _, err = d.command(ctx, "image", append(build, "-t", image, "-"), dockerfile); err != nil {
+	if err = d.buildImage(ctx, image, dockerfile); err != nil {
 		return err
 	}
 	network, err := d.command(ctx, "network", []string{"docker", "network", "create", "--subnet", d.Topology.Subnet, d.Topology.Config.Name}, nil)

@@ -72,6 +72,27 @@ class SummaryLoaderCharacterization(unittest.TestCase):
 
 
 class FlakeClassification(unittest.TestCase):
+    def test_registry_rate_limit_before_boot(self):
+        report = clock_select_fixture()
+        del report['clockSelection']
+        report['errors'] = ['boot-failed', 'registry-rate-limited']
+        report['failures'] = report['errors'] + [
+            'calibration-failed', 'gate-count-differs', 'pooled-media-not-passed',
+            'relay-host-loss-not-passed']
+        self.assertEqual(classify(report), ('registry-rate-limit-flake', 'base-image-pull-rate-limited'))
+        for key, value in (
+                ('errors', ['boot-failed', 'unclassified']),
+                ('errors', report['errors'] + ['interrupted']),
+                ('failures', report['failures'] + ['unclassified']),
+                ('failures', report['failures'][:-1]),
+                ('cleanup', False), ('latched', True), ('uncertainties', ['unknown']),
+                ('gates', [{'gate': 'rollout'}]), ('pooledMedia', {}), ('clockSelection', {}),
+                ('relayLoss', {}), ('headCaller', {}), ('partR', True)):
+            with self.subTest(key=key, value=value):
+                self.assertEqual(classify({**report, key: value})[0], 'not-known')
+        report['cpu']['calibration']['completedCalls'] = 1
+        self.assertEqual(classify(report)[0], 'not-known')
+
     def test_real_clock_selection_report(self):
         self.assertEqual(classify(fixture('44984258994-1')),
                          ('clock-select-flake', 'clock-select-ceiling-before-any-gate'))
@@ -360,6 +381,7 @@ if sys.argv[1:3] == ['run', 'rerun']:
                     ('generator-saturation-flake', 'true', '0', 3),
                     ('lease-expired-flake', 'true', '0', 3),
                     ('clock-select-flake', 'true', '0', 3),
+                    ('registry-rate-limit-flake', 'true', '0', 3),
                     ('generator-saturation-flake', 'false', '0', 1),
                     ('generator-saturation-flake', 'true', '1', 2),
                     ('not-known', 'true', '0', 0)):
