@@ -30,9 +30,9 @@ const workerRehearsalBudget = 72 * time.Minute
 var workerRelease = struct {
 	Version, Commit, AMD64, ARM64 string
 }{
-	Version: "0.4.3", Commit: "11071d49784e0c143d99cad87e96adf2f0097e31",
-	AMD64: "7681eb2fd94068faeb803ee1a363022697add782f781420c427eacdd7bf85f0b",
-	ARM64: "c42e2870374cfbb21e460bd4ebe0156eebeb173812a3169c0ef625ba828d8478",
+	Version: "0.4.4", Commit: "46b9ad83d8add5af2407613ad9c248785942eaad",
+	AMD64: "cc59f5abca378c0627b0caec0ee754917c9a6120a182fb738545017526308baa",
+	ARM64: "f35f28b5a51bdbad0e18c18b5ad1113b333a0952f547aa56d46445ca49a929aa",
 }
 
 var workerExecution = regexp.MustCompile(`^[1-9][0-9]{0,19}-[1-9][0-9]{0,4}$`)
