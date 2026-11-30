@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -109,6 +110,10 @@ type runtimeStopBroker struct {
 	caller *CallerRuntime
 }
 
+func publishCallerStop(r *CallerRuntime, values map[string][]byte) {
+	values[r.Broker.Manifest.Job()+"/stop.json"] = []byte(`{"runId":"run-stop","job":"caller-1","reason":"Generator saturation hard ceiling"}`)
+}
+
 func (b runtimeStopBroker) CheckStopped(ctx context.Context) error {
 	return b.caller.CheckStopped(ctx)
 }
@@ -121,7 +126,7 @@ func TestTrialReadyObservesMailboxStop(t *testing.T) {
 	g.p.Step = func(ctx context.Context, op, slot string, end time.Duration, extra ProcessExtra) (StepResult, error) {
 		out, err := step(ctx, op, slot, end, extra)
 		if *polls == 2 {
-			values[r.Broker.Manifest.Job()+"/stop.json"] = []byte(`{"runId":"run-stop","job":"caller-1","reason":"Generator saturation hard ceiling"}`)
+			publishCallerStop(r, values)
 		}
 		return out, err
 	}
@@ -134,6 +139,66 @@ func TestTrialReadyObservesMailboxStop(t *testing.T) {
 	r.Broker.Fence.Halt("command-result-unknown")
 	if err := r.CheckStopped(context.Background()); code(err) != "command-result-unknown" {
 		t.Fatal("caller stop cleared the uncertainty latch", err)
+	}
+}
+
+func TestTrialTakeoverObservesMailboxStop(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		publishStop bool
+		wantCode    string
+		wantPolls   int
+	}{
+		{"live", false, "gate-deadline", 9},
+		{"stopped", true, "precondition-failed:caller", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTrialCluster(t)
+			r, values := stoppedCallerRuntime(t, c.clock)
+			c.g.p.Broker = runtimeStopBroker{c.g.p.Broker, r}
+			c.g.end = 15 * time.Second
+			polls := 0
+			c.g.p.Step = func(ctx context.Context, op, slot string, end time.Duration, extra ProcessExtra) (StepResult, error) {
+				out, err := c.step(ctx, op, slot, end, extra)
+				if op == "status" && c.kills > 0 {
+					out.Status.Calls = nil
+					polls++
+					if tc.publishStop && polls == 2 {
+						publishCallerStop(r, values)
+					}
+				}
+				return out, err
+			}
+			err := c.g.trials(context.Background(), TrialTarget{Takeovers: 1}, "stable")
+			wait := c.g.evidence.ExpiredWait
+			if code(err) != tc.wantCode || polls != tc.wantPolls {
+				t.Fatalf("takeover polling outcome: err %v, polls %d, expired wait %+v", err, polls, wait)
+			}
+			if tc.publishStop {
+				if wait != nil || r.Broker.Stop == nil || r.Broker.Stop.Reason != "generator-saturation-hard-ceiling" {
+					t.Fatalf("takeover caller stop: receipt %+v, expired wait %+v", r.Broker.Stop, wait)
+				}
+			} else if wait == nil || wait.Purpose != "trial-takeover" || wait.Polls != polls || !slices.Contains(wait.Last, "calls-none") {
+				t.Fatalf("missing takeover deadline diagnosis: %+v", wait)
+			}
+		})
+	}
+}
+
+func TestTrialSettledRestartsWorkerAfterCallerStop(t *testing.T) {
+	c := newTrialCluster(t)
+	r, values := stoppedCallerRuntime(t, c.clock)
+	c.g.p.Broker = runtimeStopBroker{c.g.p.Broker, r}
+	sleep := c.g.p.Sleep
+	c.g.p.Sleep = func(ctx context.Context, d time.Duration) error {
+		if d == ConsentWindow {
+			publishCallerStop(r, values)
+		}
+		return sleep(ctx, d)
+	}
+	err := c.g.trials(context.Background(), TrialTarget{Takeovers: 1}, "stable")
+	if code(err) != "precondition-failed:caller" || c.count("worker-start") != 1 {
+		t.Fatalf("caller stop interrupted worker settlement: err %v, steps %v", err, c.ops)
 	}
 }
 
