@@ -231,11 +231,11 @@ Control `POST /calls` counts live store leases plus incoming reservations agains
 `-worker-call-cap` on each ready worker. Zero (the default) is unlimited.
 Planned moves and drain destinations use the same budget. A move also holds a
 separate source rollback slot until its synchronous coordination settles.
-Only placement load includes that slot; it is not incoming work or demand. A lease
-published before its outstanding reservation settles can count alongside that
-reservation, so admission is conservative while operations are in flight.
-A full destination
-leaves the call on its source and returns typed `at_capacity`; a drain that
+Only placement load includes the rollback slot. A create consumes one slot
+from admission until its lease ends. Once the lease is visible, it covers the
+reservation even while the worker's reply is pending. A failed create that
+rolls back its lease and settles its reservation frees the slot.
+A full destination leaves the call on its source and returns typed `at_capacity`. A drain that
 cannot reserve its destinations makes no moves. Crash takeover prefers the
 least-loaded survivor and may exceed the cap to preserve live calls. Recovery
 of an already-exported planned move uses the same overflow rule.
@@ -251,7 +251,7 @@ and classifies it as retryable. Its existing generic response for `no_target`
 is unchanged; the private typed code remains `no_target`.
 
 Private control `GET /status` adds `ready` and one coherent `pool` observation:
-`demand` (calls plus reservations), `worker_call_cap`, `ready_workers`,
+`demand` (live calls plus incoming reservations still counted toward capacity), `worker_call_cap`, `ready_workers`,
 `draining_workers`, `unreachable_workers`, `pending_workers`,
 `never_answered_workers` (configured workers whose address is still unknown), `reservations`,
 `refusals` (lifetime create counters by `at_capacity` / `no_target`),

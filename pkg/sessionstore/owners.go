@@ -48,6 +48,22 @@ type Lease struct {
 	Worker    netip.AddrPort `json:"worker"`
 	Epoch     uint64         `json:"epoch"`
 	ExpiresAt time.Time      `json:"expires_at"`
+	// CreateReservation identifies the placement that claimed this tenure.
+	// Placement reads it from ListByWorker. It grants no ownership.
+	CreateReservation string `json:"-"`
+}
+
+type createReservationKey struct{}
+
+// WithCreateReservation associates a worker's Claim with the incoming create.
+func WithCreateReservation(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, createReservationKey{}, key)
+}
+
+// CreateReservation returns the placement key for this request, if any.
+func CreateReservation(ctx context.Context) string {
+	key, _ := ctx.Value(createReservationKey{}).(string)
+	return key
 }
 
 // Owners is the address-only lookup used on the relay's asynchronous path.
@@ -162,10 +178,10 @@ func same(a, b Lease) bool {
 	return a.SessionID == b.SessionID && a.Worker == b.Worker && a.Epoch == b.Epoch
 }
 
-func (m *Memory) next(id string, worker netip.AddrPort, ttl time.Duration) Lease {
+func (m *Memory) next(id string, worker netip.AddrPort, ttl time.Duration, reservation string) Lease {
 	delete(m.ended, id)
 	m.epoch++
-	lease := Lease{SessionID: id, Worker: worker, Epoch: m.epoch, ExpiresAt: time.Now().Add(ttl)}
+	lease := Lease{SessionID: id, Worker: worker, Epoch: m.epoch, ExpiresAt: time.Now().Add(ttl), CreateReservation: reservation}
 	m.leases[id] = lease
 	return lease
 }
@@ -190,7 +206,7 @@ func (m *Memory) Claim(ctx context.Context, id string, worker netip.AddrPort, tt
 	delete(m.relayAssignments, id)
 	delete(m.relayConfirmations, id)
 	delete(m.relayCommits, id)
-	return m.next(id, worker, ttl), nil
+	return m.next(id, worker, ttl, CreateReservation(ctx)), nil
 }
 
 // Renew implements Store.
@@ -241,7 +257,7 @@ func (m *Memory) Transfer(ctx context.Context, from Lease, to netip.AddrPort, tt
 		m.controlIntents[from.SessionID] = record
 	}
 	m.forgetRoutes(from.SessionID)
-	return m.next(from.SessionID, to, ttl), nil
+	return m.next(from.SessionID, to, ttl, ""), nil
 }
 
 type terminalLease struct {

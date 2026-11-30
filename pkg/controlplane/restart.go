@@ -1009,24 +1009,29 @@ func (p *Plane) finishIntent(c *call) {
 }
 
 func (p *Plane) startCreate(ctx context.Context, worker *registration) (string, error) {
-	if p.restart == nil {
-		return "", nil
-	}
-	worker.createMu.RLock()
 	key := "create:" + randomToken()
-	p.restart.mu.Lock()
-	if p.restart.creates == nil {
-		p.restart.creates = map[string]*pendingCreate{}
-	}
-	p.restart.creates[key] = &pendingCreate{worker: worker, active: true, reserved: true}
-	p.restart.mu.Unlock()
-	if err := p.controlRecord(ctx, key, createIntent{Worker: worker.name, Started: time.Now()}); err != nil {
+	if p.restart != nil {
+		worker.createMu.RLock()
 		p.restart.mu.Lock()
-		delete(p.restart.creates, key)
+		if p.restart.creates == nil {
+			p.restart.creates = map[string]*pendingCreate{}
+		}
+		p.restart.creates[key] = &pendingCreate{worker: worker, active: true, reserved: true}
 		p.restart.mu.Unlock()
-		worker.createMu.RUnlock()
-		return "", err
+		if err := p.controlRecord(ctx, key, createIntent{Worker: worker.name, Started: time.Now()}); err != nil {
+			p.restart.mu.Lock()
+			delete(p.restart.creates, key)
+			p.restart.mu.Unlock()
+			worker.createMu.RUnlock()
+			return "", err
+		}
 	}
+	p.mu.Lock()
+	if worker.createKeys == nil {
+		worker.createKeys = make(map[string]bool)
+	}
+	worker.createKeys[key] = true
+	p.mu.Unlock()
 	return key, nil
 }
 
@@ -1232,7 +1237,7 @@ func (p *Plane) reconcileCreate(ctx context.Context, key string, worker *registr
 	delete(p.restart.logs, "create-status:"+key)
 	p.restart.mu.Unlock()
 	if local != nil && local.reserved {
-		p.unreserve(local.worker)
+		p.unreserveCreate(local.worker, key)
 	}
 	p.restartOutcome("create", strings.TrimPrefix(key, "create:"), "reconciled", "interrupted")
 	return nil

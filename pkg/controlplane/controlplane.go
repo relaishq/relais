@@ -108,8 +108,9 @@ type registration struct {
 	addr             netip.AddrPort
 	worker           Worker
 	observation      workerObservation
-	reserved         int // incoming creates/moves; counted when balancing
-	rollbackSlots    int // source protection, used only by placement load
+	reserved         int             // incoming creates/moves; counted when balancing
+	createKeys       map[string]bool // in-flight creates, including uncertain replies
+	rollbackSlots    int             // source protection, used only by placement load
 	retryingMoves    bool
 }
 
@@ -360,6 +361,10 @@ func (p *Plane) pickCapacityAtRelay(ctx context.Context, name string, excluded m
 
 // atRelay is checked under the registry lock, before and after store sampling.
 func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded map[netip.AddrPort]bool, overflow bool, existingID string, atRelay func(*registration) bool) (*registration, error) {
+	// A capped recovery can reserve the tenure it already owns.
+	if p.config.WorkerCallCap == 0 {
+		existingID = ""
+	}
 	for range 32 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -373,21 +378,13 @@ func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded 
 			}
 		}
 		p.mu.Unlock()
-		loads := make(map[*registration]int, len(candidates))
+		loads := make(map[*registration]workerLoad, len(candidates))
 		for _, w := range candidates {
-			leases, err := p.store.ListByWorker(ctx, w.addr)
+			load, err := p.readWorkerLoad(ctx, w, existingID)
 			if err != nil {
 				return nil, err
 			}
-			loads[w] = len(leases)
-			// Recovery on the already-owned tenure consumes the same slot. The
-			// reservation represents that call until resume finishes.
-			for _, lease := range leases {
-				if p.config.WorkerCallCap > 0 && lease.SessionID == existingID {
-					loads[w]--
-					break
-				}
-			}
+			loads[w] = load
 		}
 		p.mu.Lock()
 		if err := ctx.Err(); err != nil {
@@ -405,7 +402,7 @@ func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded 
 				continue
 			}
 			ready = true
-			n := loads[w] + w.reserved + w.rollbackSlots
+			n := loads[w].leases + loads[w].incoming(w) + w.rollbackSlots
 			if !overflow && p.config.WorkerCallCap > 0 && n >= p.config.WorkerCallCap {
 				continue
 			}
@@ -429,9 +426,14 @@ func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded 
 }
 
 func (p *Plane) unreserve(w *registration) {
+	p.unreserveCreate(w, "")
+}
+
+func (p *Plane) unreserveCreate(w *registration, key string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	delete(w.createKeys, key)
 	w.reserved--
 	p.loadVersion++
 	p.observationChangedLocked()
@@ -506,6 +508,7 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 	excluded := make(map[netip.AddrPort]bool, attempts)
 	var w *registration
 	var id, answer string
+	var createKey string
 	var placed sessionstore.Lease
 	for range attempts {
 		var err error
@@ -513,20 +516,21 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 		if err != nil {
 			return "", "", err
 		}
-		createKey, recordErr := p.startCreate(ctx, w)
-		if recordErr != nil {
+		createKey, err = p.startCreate(ctx, w)
+		if err != nil {
 			p.unreserve(w)
-			return "", "", recordErr
+			return "", "", err
 		}
+		createCtx := sessionstore.WithCreateReservation(ctx, createKey)
 		placed = sessionstore.Lease{}
 		if worker, ok := w.worker.(relayChangeWorker); ok && slot != "" {
-			id, answer, placed, err = worker.CreateSessionAtRelay(ctx, offer, slot)
+			id, answer, placed, err = worker.CreateSessionAtRelay(createCtx, offer, slot)
 		} else if worker, ok := w.worker.(interface {
 			CreateSessionWithLease(context.Context, string) (string, string, sessionstore.Lease, error)
 		}); ok {
-			id, answer, placed, err = worker.CreateSessionWithLease(ctx, offer)
+			id, answer, placed, err = worker.CreateSessionWithLease(createCtx, offer)
 		} else {
-			id, answer, err = w.worker.CreateSession(ctx, offer)
+			id, answer, err = w.worker.CreateSession(createCtx, offer)
 		}
 		if finishErr := p.finishCreate(ctx, createKey, w, id, err); finishErr != nil {
 			return "", "", finishErr
@@ -534,7 +538,7 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 		if err == nil {
 			break
 		}
-		p.unreserve(w)
+		p.unreserveCreate(w, createKey)
 		// Only the worker's definite draining refusal proves nothing was
 		// accepted. Never replay uncertain, canceled, timed-out or unknown
 		// create outcomes, even if they also wrap the draining sentinel.
@@ -548,7 +552,7 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 	if w == nil {
 		return "", "", ErrNoTarget
 	}
-	defer p.unreserve(w)
+	defer p.unreserveCreate(w, createKey)
 
 	p.mu.Lock()
 	if placed.Epoch == 0 {

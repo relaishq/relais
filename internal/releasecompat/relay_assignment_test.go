@@ -13,21 +13,25 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 	// Contract 3 adds the ADR 0016 confirmation record (relay_confirmation and
 	// relay_confirmation_state). Contract 4 adds atomic worker retirement for
 	// control. Contract 5 retains the terminal slot for named calls.
-	require.Equal(t, 5, m.StoreContract)
+	// Contract 6 records a create reservation on a worker's new lease.
+	require.Equal(t, 6, m.StoreContract)
 	for role, profiles := range m.Roles {
 		for name, profile := range profiles {
 			if f, exists := profile.Formats["store_contract"]; exists {
 				writes := []int{1}
-				continues := []int{1, 4}
+				continues := []int{1, 4, 6}
 				if name == "relay-change" {
 					writes = []int{3}
-					continues = []int{1, 3, 4, 5}
+					continues = []int{1, 3, 4, 5, 6}
 				}
 				if role == "control" {
 					writes = append(writes, 4)
 				}
 				if name == "relay-change" && (role == "control" || role == "worker") {
 					writes = append(writes, 5)
+				}
+				if role == "worker" {
+					writes = append(writes, 6)
 				}
 				require.Equal(t, writes, f.Writes, role+"/"+name)
 				require.Equal(t, continues, f.Continues, role+"/"+name)

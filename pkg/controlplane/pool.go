@@ -63,6 +63,51 @@ func (p *Plane) readyLocked() bool {
 	return false
 }
 
+type workerLoad struct {
+	leases    int
+	published []string
+}
+
+func (p *Plane) readWorkerLoad(ctx context.Context, w *registration, existingID string) (workerLoad, error) {
+	leases, err := p.store.ListByWorker(ctx, w.addr)
+	if err != nil {
+		return workerLoad{}, err
+	}
+	load := workerLoad{leases: len(leases)}
+	p.mu.Lock()
+	if len(w.createKeys) == 0 && existingID == "" {
+		p.mu.Unlock()
+		return load, nil
+	}
+	// Only copy outstanding keys. Scan the possibly much larger lease list
+	// outside the registry lock.
+	pending := maps.Clone(w.createKeys)
+	p.mu.Unlock()
+	for _, lease := range leases {
+		if lease.SessionID == existingID {
+			load.leases--
+			continue
+		}
+		if pending[lease.CreateReservation] {
+			load.published = append(load.published, lease.CreateReservation)
+			delete(pending, lease.CreateReservation)
+		}
+	}
+	return load, nil
+}
+
+// The reservation still protects drain and recovery until the reply settles.
+// For capacity it covers only work absent from this particular lease listing.
+func (l workerLoad) incoming(w *registration) int {
+	incoming := w.reserved
+	for _, key := range l.published {
+		if w.createKeys[key] {
+			incoming--
+		}
+	}
+	return incoming
+}
+
 // SamplePool reads leases without holding mu and publishes the whole sample
 // under one lock only if registry/reservation changes did not race the reads.
 // Failure never replaces a previous demand with zero. The bounded retry leaves
@@ -84,13 +129,13 @@ func (p *Plane) SamplePool(ctx context.Context) (err error) {
 		}
 		p.mu.Unlock()
 		sampledAt := time.Now()
-		loads := make(map[*registration]int, len(workers))
+		loads := make(map[*registration]workerLoad, len(workers))
 		for _, w := range workers {
-			leases, listErr := p.store.ListByWorker(ctx, w.addr)
+			load, listErr := p.readWorkerLoad(ctx, w, "")
 			if listErr != nil {
 				return listErr
 			}
-			loads[w] = len(leases)
+			loads[w] = load
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -103,10 +148,11 @@ func (p *Plane) SamplePool(ctx context.Context) (err error) {
 		demand := 0
 		sample := PoolSample{Cap: p.config.WorkerCallCap, Pending: len(p.pendingWorkers), SampledAt: sampledAt, NeverAnswered: len(p.pendingWorkers)}
 		for _, w := range workers {
-			demand += loads[w] + w.reserved
-			sample.Reservations += w.reserved
+			incoming := loads[w].incoming(w)
+			demand += loads[w].leases + incoming
+			sample.Reservations += incoming
 			if sample.Cap > 0 {
-				sample.OverCapCalls += max(0, loads[w]-sample.Cap)
+				sample.OverCapCalls += max(0, loads[w].leases-sample.Cap)
 			}
 			knowledge := w.observation.knowledge()
 			if knowledge.eligible && !p.workerRelayReadyLocked(w) {

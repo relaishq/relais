@@ -5,7 +5,7 @@
   "os": "any",
   "arch": "any",
   "archive_layout": 1,
-  "store_contract": 5,
+  "store_contract": 6,
   "scripts": {
     "clearInvalidRelayConfirmationLua": {
       "sha": "f657ebaf57aa1827c2200f90e629fb4c1f7a3d03",
@@ -56,13 +56,13 @@
       "sha": "729fabf7a7b59137a645cda3ec06b0a07b5fc7e2"
     },
     "sessionLua": {
-      "sha": "ef3a6e3f16ee28a56db2ad0682145bc6f5e9d0f1"
+      "sha": "6a177697d9e9c43d6640eacf55d1ed5cd55a2106"
     },
     "storeClockLua": {
       "sha": "104ae65debf45156ded1e8e613705534c8e62c17"
     }
   },
-  "private_http_contract": 16,
+  "private_http_contract": 17,
   "redis_key_contract": 1,
   "redis_key_golden_sha256": {
     "framecache": "7df2f4606485a52e42840e7aa63f6f731db1f8dfeab858f41829b4119ad0dc35",
@@ -70,7 +70,7 @@
   },
   "relay_udp_contract": 3,
   "relay_udp_golden_sha256": "3ff7baf9748f6b962e224bbc3e76b5489b4e12afbccd1428168da034409fe154",
-  "private_http_golden_sha256": "087ed6f9ca235cf19e4887ef2645138b3e6ed00cad7f2f0aa0f3248273d47bab",
+  "private_http_golden_sha256": "ed61768d48165014c65c81a60c29c3b87519e64bb657684650f99e128c327af7",
   "roles": {
     "control": {
       "default": {
@@ -122,10 +122,11 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ],
             "writes": [
-              16
+              17
             ],
             "continues": [
               2,
@@ -133,7 +134,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ]
           },
           "redis_keys": {
@@ -169,7 +171,8 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ],
             "writes": [
               1,
@@ -177,7 +180,8 @@
             ],
             "continues": [
               1,
-              4
+              4,
+              6
             ]
           }
         }
@@ -231,10 +235,11 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ],
             "writes": [
-              16
+              17
             ],
             "continues": [
               2,
@@ -242,7 +247,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ]
           },
           "redis_keys": {
@@ -278,7 +284,8 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ],
             "writes": [
               1,
@@ -286,7 +293,8 @@
             ],
             "continues": [
               1,
-              4
+              4,
+              6
             ]
           }
         }
@@ -335,13 +343,13 @@
           },
           "private_http": {
             "reads": [
-              16
+              17
             ],
             "writes": [
-              16
+              17
             ],
             "continues": [
-              16
+              17
             ]
           },
           "redis_keys": {
@@ -374,7 +382,8 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ],
             "writes": [
               3,
@@ -385,7 +394,8 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ]
           }
         }
@@ -401,7 +411,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ],
             "writes": [
               2
@@ -412,7 +423,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ]
           },
           "redis_keys": {
@@ -445,14 +457,16 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ],
             "writes": [
               1
             ],
             "continues": [
               1,
-              4
+              4,
+              6
             ]
           }
         }
@@ -466,7 +480,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ],
             "writes": [
               2
@@ -477,7 +492,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ]
           },
           "redis_keys": {
@@ -510,14 +526,16 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ],
             "writes": [
               1
             ],
             "continues": [
               1,
-              4
+              4,
+              6
             ]
           }
         }
@@ -526,13 +544,13 @@
         "formats": {
           "private_http": {
             "reads": [
-              16
+              17
             ],
             "writes": [
-              16
+              17
             ],
             "continues": [
-              16
+              17
             ]
           },
           "redis_keys": {
@@ -562,7 +580,8 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ],
             "writes": [
               3
@@ -571,7 +590,8 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ]
           }
         }
@@ -587,7 +607,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ],
             "writes": [
               2
@@ -598,7 +619,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ]
           }
         }
@@ -607,13 +629,13 @@
         "formats": {
           "private_http": {
             "reads": [
-              16
+              17
             ],
             "writes": [
-              16
+              17
             ],
             "continues": [
-              16
+              17
             ]
           }
         }
@@ -669,10 +691,11 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ],
             "writes": [
-              16
+              17
             ],
             "continues": [
               2,
@@ -680,7 +703,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ]
           },
           "redis_keys": {
@@ -734,14 +758,17 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ],
             "writes": [
-              1
+              1,
+              6
             ],
             "continues": [
               1,
-              4
+              4,
+              6
             ]
           }
         }
@@ -795,10 +822,11 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ],
             "writes": [
-              16
+              17
             ],
             "continues": [
               2,
@@ -806,7 +834,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ]
           },
           "redis_keys": {
@@ -860,14 +889,17 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ],
             "writes": [
-              1
+              1,
+              6
             ],
             "continues": [
               1,
-              4
+              4,
+              6
             ]
           }
         }
@@ -916,13 +948,13 @@
           },
           "private_http": {
             "reads": [
-              16
+              17
             ],
             "writes": [
-              16
+              17
             ],
             "continues": [
-              16
+              17
             ]
           },
           "redis_keys": {
@@ -968,17 +1000,20 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ],
             "writes": [
               3,
-              5
+              5,
+              6
             ],
             "continues": [
               1,
               3,
               4,
-              5
+              5,
+              6
             ]
           }
         }
@@ -1036,10 +1071,11 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ],
             "writes": [
-              16
+              17
             ],
             "continues": [
               2,
@@ -1047,7 +1083,8 @@
               4,
               5,
               6,
-              16
+              16,
+              17
             ]
           },
           "redis_keys": {
@@ -1102,14 +1139,17 @@
               1,
               3,
               4,
-              5
+              5,
+              6
             ],
             "writes": [
-              1
+              1,
+              6
             ],
             "continues": [
               1,
-              4
+              4,
+              6
             ]
           }
         }

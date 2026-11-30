@@ -756,7 +756,7 @@ func (w *RemoteWorker) AbortRelayRestart(ctx context.Context, id string, generat
 
 func (w *RemoteWorker) CreateSessionAtRelay(ctx context.Context, offer, slot string) (string, string, sessionstore.Lease, error) {
 	var reply mediaworker.CreateReply
-	err := privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/sessions", mediaworker.CreateRequest{Offer: offer, RelaySlot: slot}, &reply, mediaworker.RemoteErrors)
+	err := privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/sessions", mediaworker.CreateRequest{Offer: offer, RelaySlot: slot, Reservation: sessionstore.CreateReservation(ctx)}, &reply, mediaworker.RemoteErrors)
 	return reply.ID, reply.Answer, reply.Lease, err
 }
 
