@@ -183,6 +183,7 @@ func (g *simulatedGroup) Retirement(ctx context.Context, b j.Binding, s j.Snapsh
 
 func (g *simulatedGroup) Handoff(ctx context.Context, b j.Binding, before j.Snapshot, a j.Action) (j.Handoff, error) {
 	h := j.Handoff{Binding: b, Control: g.control, Action: a.ID}
+	var assignment *controlplane.CallRelayStatus
 	err := pollWorker(ctx, 200*time.Millisecond, func() (bool, error) {
 		s, err := g.status(ctx)
 		if err != nil {
@@ -201,6 +202,7 @@ func (g *simulatedGroup) Handoff(ctx context.Context, b j.Binding, before j.Snap
 			}
 			h.From = before.Owners[idx]
 			h.To = j.Owner{Session: c.ID, Epoch: c.Epoch, Registration: c.Owner, Process: before.Members[to].Worker.Process}
+			assignment = c.Relay
 			switch c.LastMoveKind {
 			case "takeover":
 				for _, m := range s.Takeovers {
@@ -222,6 +224,14 @@ func (g *simulatedGroup) Handoff(ctx context.Context, b j.Binding, before j.Snap
 		}
 		return false, nil
 	})
+	if d := g.handoffRelays[b.Case]; d != nil && err == nil && assignment != nil && assignment.Pending == "" {
+		switch assignment.Slot {
+		case "preview":
+			d.AssignedSlot = 1
+		case "preview-two":
+			d.AssignedSlot = 2
+		}
+	}
 	return h, err
 }
 

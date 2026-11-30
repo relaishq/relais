@@ -93,6 +93,23 @@ type workerReport struct {
 	OutputFailure  string   `json:"outputFailure,omitempty"` // set by the workflow after checking captured output
 	Stage          string   `json:"stage"`
 	Result         j.Result `json:"result"`
+
+	HandoffRelays map[string]*workerHandoffRelays `json:"handoffRelays,omitempty"`
+}
+
+// Slots are in deployment order, preview then preview-two.
+// Counters are cumulative within the relay epoch.
+type workerRelayCounters struct {
+	Epoch           uint64 `json:"epoch"`
+	PlannedReleases uint64 `json:"plannedReleases"`
+	Replays         uint64 `json:"replays"`
+	FlowPromotions  uint64 `json:"flowPromotions"`
+}
+
+type workerHandoffRelays struct {
+	AssignedSlot int                     `json:"assignedSlot,omitempty"` // 1 or 2 at the completed owner transition
+	Before       [2]workerRelayCounters  `json:"before"`
+	After        *[2]workerRelayCounters `json:"after,omitempty"`
 }
 
 func workerRunPassed(r j.Result, mode string) bool {
@@ -157,7 +174,7 @@ func SaveWorkerReleaseReadFailure(output, commit, mode, execution string) error 
 }
 
 // RehearseWorkers runs one full A/B pair. The workflow runs both B shutdown
-// modes on independent groups. Only the typed judge result leaves the runner.
+// modes on independent groups. The public report projects the judge result and numeric relay diagnostics.
 func RehearseWorkers(ctx context.Context, c RehearseConfig, mode, execution string) error {
 	return rehearseWorkersWithin(ctx, c, mode, execution, workerRehearsalBudget)
 }
@@ -312,6 +329,7 @@ func rehearseWorkersWithin(parent context.Context, c RehearseConfig, mode, execu
 	defer func() { err = errors.Join(err, p.close()) }()
 	r.Stage = "worker-procedure"
 	in, err = workerloss.Run(ctx, plan, workerloss.Ports{Membership: g, Control: g, Placement: p})
+	r.HandoffRelays = g.handoffRelays
 	return err
 }
 

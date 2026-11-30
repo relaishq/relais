@@ -30,15 +30,21 @@ type simulatedGroup struct {
 	origin                      time.Time
 	members                     [2]groupMember
 	zones                       []string
-	history                     []j.Activity
+	history                     []groupActivity
 	next                        int
 	pending                     *groupChurn
 	presence                    *retirementPoll
+	handoffRelays               map[string]*workerHandoffRelays
 }
 type groupChurn struct {
 	action      j.Action
 	index       int
 	zone, cause string
+}
+
+type groupActivity struct {
+	j.Activity
+	kill *workerloss.WorkerKill
 }
 
 func (g *simulatedGroup) cursor() uint64 { return uint64(1 + len(g.history)) }
@@ -111,7 +117,8 @@ func (g *simulatedGroup) Read(ctx context.Context, b j.Binding, name string) (wo
 		return workerloss.View{}, err
 	}
 	v := workerloss.View{Snapshot: j.Snapshot{Binding: b, Group: name, Control: g.control, Size: []int{2, 2, 2}, Zones: slices.Clone(g.zones), Cursor: g.cursor(), Settled: true}, Policy: "simulated-fixed-two", Automatic: true, ControlReady: s.Ready && !s.Pool.Stale, CallLimit: s.Pool.Cap}
-	for _, slot := range []string{"relay", "relay-two"} {
+	var counters [2]workerRelayCounters
+	for i, slot := range []string{"relay", "relay-two"} {
 		var rs relay.RelayStatus
 		if err = g.readHostJSON(ctx, g.d.Topology.Hosts[slot].IP+":24700", &rs); err != nil {
 			return v, err
@@ -120,6 +127,7 @@ func (g *simulatedGroup) Read(ctx context.Context, b j.Binding, name string) (wo
 		if rs.Continuity == nil || rs.Continuity.Epoch == 0 {
 			return v, errors.New("relay-epoch-unavailable")
 		}
+		counters[i] = workerRelayCounters{Epoch: rs.Continuity.Epoch, PlannedReleases: rs.Stats.PlannedReleases, Replays: rs.Stats.Replays, FlowPromotions: rs.Stats.FlowsPromoted}
 		if !slices.ContainsFunc(s.Relays, func(r controlplane.RelayStatus) bool {
 			return r.Name == label && !r.Lost && !r.Pending && !r.Draining && r.Error == ""
 		}) {
@@ -176,6 +184,19 @@ func (g *simulatedGroup) Read(ctx context.Context, b j.Binding, name string) (wo
 		}
 		v.Owners = append(v.Owners, o)
 	}
+	if v.Settled && (b.Case == "A" || b.Case == "B") {
+		switch b.Step {
+		case "before":
+			if g.handoffRelays == nil {
+				g.handoffRelays = make(map[string]*workerHandoffRelays)
+			}
+			g.handoffRelays[b.Case] = &workerHandoffRelays{Before: counters}
+		case "after":
+			if d := g.handoffRelays[b.Case]; d != nil && d.After == nil {
+				d.After = &counters
+			}
+		}
+	}
 	return v, nil
 }
 
@@ -214,15 +235,25 @@ func (g *simulatedGroup) change(ctx context.Context, b j.Binding, prior workerlo
 		return j.Action{}, workerloss.ErrRefused
 	}
 	m := g.members[i]
+	if g.d.containerIDs[m.slot] != m.id {
+		return j.Action{}, workerloss.ErrRefused
+	}
 	g.next++
 	action := j.Action{Binding: b, ID: "simulated-" + strconv.Itoa(g.next), Group: g.name, Kind: kind, Target: target, WithoutShutdown: kind == "terminate-owner", Effect: "unknown"}
+	var origin time.Time
 	if b.Step == "fault" {
+		origin = g.origin
 		g.watchRetirement(ctx, now.Members[i].Worker)
 	}
-	if err = g.d.removeMember(ctx, m.slot, kind != "terminate-owner" && g.mode == "orderly"); err != nil {
+	end, err := g.d.removeMember(ctx, m.slot, kind != "terminate-owner" && g.mode == "orderly", origin)
+	if err != nil {
 		return action, err
 	}
-	g.history = append(g.history, j.Activity{Cursor: g.cursor() + 1, Action: action.ID, Kind: "retire", Cause: cause, Instance: m.id, Zone: m.zone, Completed: true, HealthyBefore: now.Members[i].Healthy, ServingBefore: now.Members[i].Serving})
+	retired := groupActivity{Activity: j.Activity{Cursor: g.cursor() + 1, Action: action.ID, Kind: "retire", Cause: cause, Instance: m.id, Zone: m.zone, Completed: true, HealthyBefore: now.Members[i].Healthy, ServingBefore: now.Members[i].Serving}}
+	if end != nil {
+		retired.kill = &workerloss.WorkerKill{Process: now.Members[i].Worker.Process, End: *end}
+	}
+	g.history = append(g.history, retired)
 	if kind == "narrow-zone" {
 		g.zones = []string{simZoneOne}
 	}
@@ -256,7 +287,7 @@ func (g *simulatedGroup) launch(ctx context.Context) error {
 	}
 	m := groupMember{slot: slot, ip: ip, zone: p.zone, id: g.d.containerIDs[slot]}
 	g.members[p.index] = m
-	g.history = append(g.history, j.Activity{Cursor: g.cursor() + 1, Action: p.action.ID, Kind: "launch", Cause: p.cause, Instance: m.id, Zone: p.zone, Completed: true})
+	g.history = append(g.history, groupActivity{Activity: j.Activity{Cursor: g.cursor() + 1, Action: p.action.ID, Kind: "launch", Cause: p.cause, Instance: m.id, Zone: p.zone, Completed: true}})
 	g.pending = nil
 	return nil
 }
@@ -269,7 +300,10 @@ func (g *simulatedGroup) Follow(ctx context.Context, action j.Action, cursor uin
 	log := workerloss.ActivityLog{Complete: err == nil && action.Effect == "applied"}
 	for _, e := range g.history {
 		if e.Cursor > cursor {
-			log.Activities = append(log.Activities, e)
+			log.Activities = append(log.Activities, e.Activity)
+			if e.Action == action.ID && e.kill != nil {
+				log.Kill = e.kill
+			}
 		}
 	}
 	return log, err

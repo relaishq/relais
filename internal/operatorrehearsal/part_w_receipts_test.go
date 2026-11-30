@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
@@ -83,8 +84,72 @@ func TestSimulatedGroupRefusesForeignOwnerAndZone(t *testing.T) {
 	require.ErrorIs(t, err, workerloss.ErrRefused)
 }
 
+func TestGroupReportsProcessEndForAbruptFaults(t *testing.T) {
+	for _, tc := range []struct{ name, mode, step string }{
+		{"owner loss even in orderly job", "orderly", "terminate"},
+		{"abrupt zone return", "abrupt", "restore"},
+		{"orderly zone return", "orderly", "restore"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, status := readyWorkerGroup()
+				g.origin, g.mode, g.zones = time.Now().Add(-time.Second), tc.mode, []string{simZoneOne}
+				g.d.containerIDs = map[string]string{}
+				for i := range g.members {
+					m := &g.members[i]
+					m.slot, m.zone, m.id = m.id, simZoneOne, strings.Repeat([]string{"a", "b"}[i], 64)
+					g.d.containerIDs[m.slot] = m.id
+				}
+				status.Calls = []controlplane.CallStatus{{ID: "s1", Owner: status.Workers[0].Name, Address: status.Workers[0].Address, Epoch: 1}}
+				b := j.Binding{Run: g.name, Step: "before"}
+				v, err := g.Read(t.Context(), b, g.name)
+				require.NoError(t, err)
+				victim := v.Members[1].Worker
+				if tc.step == "terminate" {
+					victim = v.Members[0].Worker
+				}
+				runner := g.d.Runner
+				var commands [][]string
+				g.d.Runner = commandRunner(func(ctx context.Context, cmd Command) CommandResult {
+					switch cmd.Label {
+					case "kill-worker", "orderly-worker-shutdown", "remove-worker":
+						commands = append(commands, cmd.Args)
+						time.Sleep(20 * time.Millisecond)
+						return CommandResult{Code: code(0)}
+					default:
+						return runner.Run(ctx, cmd)
+					}
+				})
+				var a j.Action
+				b.Step = "fault"
+				if tc.step == "terminate" {
+					a, err = g.Terminate(t.Context(), b, v, victim)
+				} else {
+					a, err = g.SetZones(t.Context(), b, v, []string{simZoneOne, simZoneTwo})
+				}
+				require.NoError(t, err)
+				defer g.presence.cancel()
+				// The fixture has no replacement boot template. The confirmed
+				// retirement remains observable even when launch fails.
+				log, err := g.Follow(t.Context(), a, v.Cursor)
+				require.EqualError(t, err, "worker-group-template-missing")
+				require.Len(t, log.Activities, 1)
+				require.Equal(t, victim.Instance, log.Activities[0].Instance)
+				stop := []string{"docker", "kill", victim.Instance}
+				if tc.step == "restore" && tc.mode == "orderly" {
+					stop = []string{"docker", "stop", "--time", "90", victim.Instance}
+					require.Nil(t, log.Kill)
+				} else {
+					require.Equal(t, &workerloss.WorkerKill{Process: victim.Process, End: j.Bounds{Lower: time.Second, Upper: 1020 * time.Millisecond}}, log.Kill)
+				}
+				require.Equal(t, [][]string{stop, {"docker", "rm", "-f", victim.Instance}}, commands)
+			})
+		})
+	}
+}
+
 func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {
-	for _, mode := range []string{"move", "takeover", "missing-start", "reversed"} {
+	for _, mode := range []string{"move", "takeover", "unknown-relay", "pending-relay", "missing-start", "reversed"} {
 		t.Run(mode, func(t *testing.T) {
 			now := time.Now().UTC()
 			addr := netip.MustParseAddrPort("10.42.11.12:24711")
@@ -95,6 +160,16 @@ func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {
 				path = mode
 			}
 			status := controlplane.Status{Calls: []controlplane.CallStatus{{ID: "first", Owner: "next", Address: addr, Epoch: 9, LastMoveKind: path}}}
+			assignment := &controlplane.CallRelayStatus{Slot: "preview-two"}
+			switch mode {
+			case "takeover":
+				assignment.Slot = "preview"
+			case "unknown-relay":
+				assignment.Slot = "private-slot-name"
+			case "pending-relay":
+				assignment.Pending = "preview"
+			}
+			status.Calls[0].Relay = assignment
 			start := now.Add(-time.Second)
 			status.Calls[0].LastMove = &now
 			if mode != "missing-start" && mode != "takeover" {
@@ -110,6 +185,7 @@ func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {
 			require.NoError(t, err)
 			g := simulatedGroup{
 				control: "control", origin: now.Add(-2 * time.Second),
+				handoffRelays: map[string]*workerHandoffRelays{"B": {}},
 				client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 					require.Equal(t, "http://10.42.1.10:24710/status", r.URL.String())
 					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(encoded))}, nil
@@ -119,7 +195,8 @@ func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {
 					return CommandResult{}
 				})},
 			}
-			h, err := g.Handoff(t.Context(), j.Binding{}, before, j.Action{ID: "simulated-1"})
+			h, err := g.Handoff(t.Context(), j.Binding{Case: "B"}, before, j.Action{ID: "simulated-1"})
+			require.Equal(t, map[string]int{"move": 2, "takeover": 1}[mode], g.handoffRelays["B"].AssignedSlot)
 			if mode == "missing-start" || mode == "reversed" {
 				require.Error(t, err)
 				return
@@ -130,7 +207,7 @@ func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {
 			require.Equal(t, before.Owners[0], h.From)
 			require.Equal(t, j.Owner{Session: "first", Registration: "next", Process: "p2", Epoch: 9}, h.To)
 			require.NotNil(t, h.Completion)
-			if mode == "move" {
+			if path == "move" {
 				require.Equal(t, before.Control, h.OriginProcess)
 				require.NotNil(t, h.ActualStart)
 				require.Less(t, h.ActualStart.Upper, h.Completion.Lower)
