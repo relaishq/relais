@@ -145,6 +145,64 @@ func TestPacingPoolsSamplesAndSumsLoss(t *testing.T) {
 	require.Equal(t, "pass", out.PacingBySize[1].Outcome)
 }
 
+func TestPacingLossWithFewArrivals(t *testing.T) {
+	const id = "pacing-1024-1"
+	for _, tc := range []struct {
+		name     string
+		arrivals int
+	}{
+		{"two packets", 2},
+		{"one packet", 1},
+		{"no packets", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := input(t)
+			p := in.Receipts[position(t, in, id)].Pacing
+			p.Caller.Indices = p.Caller.Indices[:tc.arrivals]
+			p.Caller.Offsets = p.Caller.Offsets[:tc.arrivals]
+			out := result(t, in)
+			row := find(t, out, id).Pacing
+			lost := len(p.Egress.Indices) - tc.arrivals
+			require.EqualValues(t, lost, row.Caller.Missing)
+			require.Equal(t, &lost, row.Lost)
+			pair := out.Pacing[0]
+			require.Equal(t, "fail", pair.Outcome)
+			require.Equal(t, tc.arrivals >= 2, pair.Complete)
+			require.Equal(t, tc.arrivals < 2, pair.CallerP99Delta == nil)
+			require.Equal(t, lost-1, *pair.LostDelta) // one packet lost on the host
+			require.Equal(t, "fail", out.PacingBySize[0].Outcome)
+			require.Equal(t, lost-1, *out.PacingBySize[0].LostDelta)
+
+			p.Caller.Continuous = false
+			out = result(t, in)
+			require.Nil(t, find(t, out, id).Pacing.Lost)
+			require.Equal(t, "inconclusive", out.Pacing[0].Outcome)
+		})
+	}
+}
+
+func TestPacingHostWithoutCallerIntervals(t *testing.T) {
+	in := input(t)
+	for _, id := range []string{"pacing-0-1", "pacing-1024-1"} {
+		c := &in.Receipts[position(t, in, id)].Pacing.Caller
+		c.Indices, c.Offsets = c.Indices[:0], c.Offsets[:0]
+	}
+	out := result(t, in)
+	pair := out.Pacing[0]
+	require.Nil(t, pair.CallerP99Delta)
+	require.NotNil(t, pair.EgressP99Delta)
+	require.Equal(t, new(int), pair.LostDelta)
+	require.Equal(t, "inconclusive", pair.Outcome)
+	// Removing the event lists makes the worker capture unavailable.
+	c := &in.Receipts[position(t, in, "pacing-1024-1")].Pacing.Caller
+	c.Indices, c.Offsets = nil, nil
+	out = result(t, in)
+	require.Nil(t, find(t, out, "pacing-1024-1").Pacing.Lost)
+	require.Nil(t, out.Pacing[0].LostDelta)
+	require.Equal(t, 2, out.PacingBySize[0].PairedBlocks)
+	require.Equal(t, "pass", out.PacingBySize[0].Outcome)
+}
+
 func TestDuplicateHostCannotQualifySlowWorker(t *testing.T) {
 	in := input(t)
 	host := in.Receipts[position(t, in, "pacing-0-1")].Pacing
@@ -190,7 +248,8 @@ func TestDuplicateHostCannotQualifySlowWorker(t *testing.T) {
 	require.Zero(t, *s.AbsoluteP99)
 	require.False(t, s.Complete)
 	require.Equal(t, "inconclusive", out.Pacing[0].Outcome)
-	require.Equal(t, "inconclusive", out.PacingBySize[0].Outcome)
+	require.Equal(t, 2, out.PacingBySize[0].PairedBlocks)
+	require.Equal(t, "pass", out.PacingBySize[0].Outcome)
 }
 
 func TestPacingGeneratorEligibility(t *testing.T) {
@@ -205,14 +264,17 @@ func TestPacingGeneratorEligibility(t *testing.T) {
 			out := result(t, in)
 			require.Equal(t, "inconclusive", out.Pacing[0].Outcome)
 			require.Equal(t, "pass", out.Pacing[1].Outcome)
-			require.Equal(t, "inconclusive", out.PacingBySize[0].Outcome)
+			require.Equal(t, 2, out.PacingBySize[0].PairedBlocks)
+			require.Equal(t, "pass", out.PacingBySize[0].Outcome)
 		}
 	}
 }
 
-func TestPacingRequiresSameScheduledMinute(t *testing.T) {
+func TestPacingRequiresItsOwnScheduledMinute(t *testing.T) {
 	for _, change := range []func(*Trial, *Pacing){
 		func(t *Trial, p *Pacing) { t.ScheduledStart = nil },
+		func(t *Trial, p *Pacing) { t.Position = new(3) },
+		func(t *Trial, p *Pacing) { t.Duration = new(time.Minute - time.Nanosecond) },
 		func(t *Trial, p *Pacing) { p.Egress.WindowStart = time.Time{} },
 		func(t *Trial, p *Pacing) { p.Caller.WindowStart = p.Caller.WindowStart.Add(time.Nanosecond) },
 		func(t *Trial, p *Pacing) {
@@ -228,33 +290,121 @@ func TestPacingRequiresSameScheduledMinute(t *testing.T) {
 		require.False(t, out.Pacing[0].Complete)
 		require.Equal(t, "inconclusive", out.Pacing[0].Outcome)
 		require.Equal(t, "pass", out.Pacing[1].Outcome)
-		require.Equal(t, "inconclusive", out.PacingBySize[0].Outcome)
+		require.Equal(t, 2, out.PacingBySize[0].PairedBlocks)
+		require.Equal(t, "pass", out.PacingBySize[0].Outcome)
 	}
 }
 
-func TestAggregateDoesNotCountSameMinuteTwice(t *testing.T) {
+func TestSimultaneousVersionOneWindowsStayReadable(t *testing.T) {
 	in := input(t)
-	var blockOne time.Time
+	start := time.Date(2025, 1, 1, 1, 0, 0, 0, time.UTC)
 	for i, trial := range in.Plan {
 		if trial.Phase != "pacing" {
 			continue
 		}
-		if trial.Block == 1 {
-			blockOne = *trial.ScheduledStart
-		}
-		if trial.Block == 2 {
-			in.Plan[i].ScheduledStart = &blockOne
-			p := in.Receipts[position(t, in, trial.ID)].Pacing
-			p.Egress.WindowStart, p.Caller.WindowStart = blockOne, blockOne
-		}
+		minute := start.Add(time.Duration(trial.Block-1) * time.Minute)
+		in.Plan[i].Position, in.Plan[i].Duration, in.Plan[i].ScheduledStart = nil, nil, &minute
+		p := in.Receipts[position(t, in, trial.ID)].Pacing
+		p.Egress.WindowStart, p.Caller.WindowStart = minute, minute
 	}
 	out := result(t, in)
 	for _, pair := range out.Pacing {
-		require.Equal(t, "pass", pair.Outcome)
+		require.Equal(t, "inconclusive", pair.Outcome)
 	}
 	for _, size := range out.PacingBySize {
 		require.Equal(t, "inconclusive", size.Outcome)
+		require.Zero(t, size.PairedBlocks)
 	}
+}
+
+func TestPacingWindowOrder(t *testing.T) {
+	in := input(t)
+	first := "pacing-2048-2"
+	last := "pacing-0-2"
+	setStart := func(id string, start time.Time) {
+		i := slices.IndexFunc(in.Plan, func(trial Trial) bool { return trial.ID == id })
+		in.Plan[i].ScheduledStart = &start
+		p := in.Receipts[position(t, in, id)].Pacing
+		p.Egress.WindowStart, p.Caller.WindowStart = start, start
+	}
+	// Bare version 1 declarations have unambiguous positions and duration.
+	for i := range in.Plan {
+		in.Plan[i].Position, in.Plan[i].Duration = nil, nil
+	}
+	out := result(t, in)
+	require.Equal(t, 1, *find(t, out, first).Position)
+	require.Equal(t, 3, *find(t, out, last).Position)
+	require.Equal(t, time.Minute, *find(t, out, first).Duration)
+	require.Equal(t, 3, out.PacingBySize[1].PairedBlocks)
+	firstStart, lastStart := *find(t, out, first).ScheduledStart, *find(t, out, last).ScheduledStart
+	setStart(first, firstStart.Add(-time.Nanosecond))
+	out = result(t, in)
+	require.Equal(t, "inconclusive", out.Pacing[3].Outcome) // last window of block one
+	require.Equal(t, "inconclusive", out.Pacing[4].Outcome) // first window of block two
+	require.Equal(t, 1, out.PacingBySize[1].PairedBlocks)
+	require.Equal(t, 3, out.PacingBySize[0].PairedBlocks)
+	// All nine minutes are disjoint, but the middle block ran forwards.
+	setStart(first, lastStart)
+	setStart(last, firstStart)
+	out = result(t, in)
+	require.Equal(t, "inconclusive", out.Pacing[1].Outcome)
+	require.Equal(t, "inconclusive", out.Pacing[4].Outcome)
+	require.Equal(t, 2, out.PacingBySize[0].PairedBlocks)
+	require.Equal(t, 2, out.PacingBySize[1].PairedBlocks)
+}
+
+func TestPacingUsesOnlyValidPairsForEachSize(t *testing.T) {
+	in := input(t)
+	remove := func(id string) {
+		i := position(t, in, id)
+		in.Receipts = slices.Delete(in.Receipts, i, i+1)
+	}
+	// Without this block's host, the worker's extra loss must stay out of
+	// the pool. A missing worker in block two affects only its own size.
+	p := in.Receipts[position(t, in, "pacing-1024-1")].Pacing
+	p.Caller.Indices, p.Caller.Offsets = p.Caller.Indices[10:], p.Caller.Offsets[10:]
+	remove("pacing-0-1")
+	remove("pacing-2048-2")
+	out := result(t, in)
+	require.Equal(t, "inconclusive", out.Pacing[0].Outcome)
+	require.Equal(t, "inconclusive", out.Pacing[3].Outcome)
+	require.Equal(t, 2, out.PacingBySize[0].PairedBlocks)
+	require.Zero(t, *out.PacingBySize[0].LostDelta)
+	require.Equal(t, "pass", out.PacingBySize[0].Outcome)
+	require.Equal(t, 1, out.PacingBySize[1].PairedBlocks)
+	require.Nil(t, out.PacingBySize[1].LostDelta)
+	require.Equal(t, "inconclusive", out.PacingBySize[1].Outcome)
+
+	// A failing eligible pair still contributes its loss to the size verdict.
+	p = in.Receipts[position(t, in, "pacing-1024-2")].Pacing
+	p.Caller.Indices, p.Caller.Offsets = p.Caller.Indices[1:], p.Caller.Offsets[1:]
+	out = result(t, in)
+	require.Equal(t, 2, out.PacingBySize[0].PairedBlocks)
+	require.Equal(t, 1, *out.PacingBySize[0].LostDelta)
+	require.Equal(t, "fail", out.PacingBySize[0].Outcome)
+	remove("pacing-1024-3")
+	out = result(t, in)
+	require.Equal(t, "fail", out.Pacing[1].Outcome)
+	require.Equal(t, 1, out.PacingBySize[0].PairedBlocks)
+	require.Equal(t, "inconclusive", out.PacingBySize[0].Outcome)
+}
+
+func TestUnpairedHostLossCannotHideWorkerLoss(t *testing.T) {
+	in := input(t)
+	i := position(t, in, "pacing-1024-1")
+	in.Receipts = slices.Delete(in.Receipts, i, i+1)
+	host := &in.Receipts[position(t, in, "pacing-0-1")].Pacing.Caller
+	host.Indices, host.Offsets = host.Indices[10:], host.Offsets[10:]
+	worker := &in.Receipts[position(t, in, "pacing-1024-2")].Pacing.Caller
+	worker.Indices, worker.Offsets = worker.Indices[1:], worker.Offsets[1:]
+	out := result(t, in)
+	small, large := out.PacingBySize[0], out.PacingBySize[1]
+	require.Equal(t, 2, small.PairedBlocks)
+	require.Equal(t, 1, *small.LostDelta)
+	require.Equal(t, "fail", small.Outcome)
+	require.Equal(t, 3, large.PairedBlocks)
+	require.Equal(t, -10, *large.LostDelta)
+	require.Equal(t, "pass", large.Outcome)
 }
 
 func TestFailedMoveWithoutObservationLatches(t *testing.T) {
