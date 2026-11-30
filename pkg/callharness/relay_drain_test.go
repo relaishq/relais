@@ -101,12 +101,22 @@ func TestRelayDrainLive(t *testing.T) {
 			t.Logf("RELAY_DRAIN track=%s n=8 p95=%s baseline_limit=%s reconnects=0 auth=0 duplicates=0", kind, p95, limits[kind])
 			require.LessOrEqual(t, p95, relayTimingLimit(min(150*time.Millisecond, limits[kind])))
 		}
-		c, e := h.Dial(ctx, CallOptions{RelayChange: true})
-		require.NoError(t, e)
-		_, a, e := store.(sessionstore.RelayAssignments).RelayOwner(ctx, c.SessionID())
+		// End the drain phase before checking admission to the remaining relay.
+		cancel()
+		postDrainCtx, cancelPostDrain := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancelPostDrain()
+		c, e := h.Dial(postDrainCtx, CallOptions{RelayChange: true})
+		if e != nil {
+			var failure *DialError
+			require.ErrorAs(t, e, &failure)
+			t.Fatalf("post-drain dial: %v (failure=%s answer_applied=%t elapsed=%s)",
+				e, failure.Report.Failure, failure.Report.Session != "", failure.Report.Elapsed)
+		}
+		t.Logf("post-drain dial connected after %s", c.DialReport().Elapsed)
+		_, a, e := store.(sessionstore.RelayAssignments).RelayOwner(postDrainCtx, c.SessionID())
 		require.NoError(t, e)
 		require.Equal(t, "r2", a.Slot, "draining relay must not receive new calls")
-		_, e = c.Hangup(ctx)
+		_, e = c.Hangup(postDrainCtx)
 		require.NoError(t, e)
 	})
 }
