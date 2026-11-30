@@ -62,7 +62,7 @@ func (w *publishedCreateWorker) CreateSession(ctx context.Context, offer string)
 		return "", "", ctx.Err()
 	}
 	if w.rollback != nil {
-		if err := w.fakeWorker.EndSession(id); err != nil {
+		if err := w.EndSession(id); err != nil {
 			return "", "", err
 		}
 		return "", "", w.rollback
