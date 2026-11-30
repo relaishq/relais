@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,11 +32,13 @@ type Slot struct {
 
 type Trial struct {
 	Slot
-	ID             string     `json:"id"`
-	Worker         string     `json:"worker"`
-	CallerOrdinal  int        `json:"callerOrdinal"`
-	Successor      string     `json:"successor,omitempty"`
-	ScheduledStart *time.Time `json:"scheduledStart,omitempty"` // pacing block, on the shared run timeline
+	ID             string         `json:"id"`
+	Worker         string         `json:"worker"`
+	CallerOrdinal  int            `json:"callerOrdinal"`
+	Successor      string         `json:"successor,omitempty"`
+	ScheduledStart *time.Time     `json:"scheduledStart,omitempty"` // this pacing window's start on the run timeline
+	Position       *int           `json:"position,omitempty"`       // one-based position within its pacing block
+	Duration       *time.Duration `json:"durationNs,omitempty"`     // pacing window length
 }
 
 // Invocation, session and epoch can be absent on a timeout before admission.
@@ -101,12 +104,23 @@ func slots() []Slot {
 			all = append(all, Slot{"move", size, i})
 		}
 	}
-	for i := 1; i <= 3; i++ {
-		for _, size := range []int{0, sizes[0], sizes[1]} {
-			all = append(all, Slot{"pacing", size, i})
+	return append(all, pacingSlots()...)
+}
+
+// The middle block reverses the platform order. This fixes the position of
+// each version 1 slot even when its optional position field is absent.
+func pacingSlots() []Slot {
+	var ordered []Slot
+	for block := 1; block <= 3; block++ {
+		order := []int{0, sizes[0], sizes[1]}
+		if block == 2 {
+			slices.Reverse(order)
+		}
+		for _, size := range order {
+			ordered = append(ordered, Slot{"pacing", size, block})
 		}
 	}
-	return all
+	return ordered
 }
 
 func DecodeInput(raw []byte) (Input, error) {

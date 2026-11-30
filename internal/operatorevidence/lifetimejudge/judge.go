@@ -159,29 +159,33 @@ func Judge(in Input) (Result, error) {
 	index := indexReceipts(in)
 	out := Result{Version: 1, RunID: in.RunID}
 	reports := map[string]callharness.MoveReport{}
-	pacing := map[Slot]Row{}
 	for _, t := range in.Plan {
 		row, report := index.row(in.RunID, in.WorkerSHA256, t)
 		if report != nil {
 			reports[t.ID] = *report
 		}
 		out.Rows = append(out.Rows, row)
-		if t.Phase == "pacing" {
-			pacing[t.Slot] = row
-		}
 	}
+	pacing := pacingSchedule(out.Rows)
 	for _, size := range sizes {
 		out.Cold = append(out.Cold, summarizeCold(out.Rows, size))
 		var hosts, workers []Row
 		for block := 1; block <= 3; block++ {
-			host, worker := pacing[Slot{"pacing", 0, block}], pacing[Slot{"pacing", size, block}]
+			host, worker := *pacing[Slot{"pacing", 0, block}], *pacing[Slot{"pacing", size, block}]
+			score, eligible := comparePacing([]Row{host}, []Row{worker})
 			out.Pacing = append(out.Pacing, Comparison{
 				Block: block, MemoryMiB: size, HostTrial: host.ID, WorkerTrial: worker.ID,
-				PacingScore: comparePacing([]Row{host}, []Row{worker}),
+				PacingScore: score,
 			})
-			hosts, workers = append(hosts, host), append(workers, worker)
+			if eligible {
+				hosts, workers = append(hosts, host), append(workers, worker)
+			}
 		}
-		out.PacingBySize = append(out.PacingBySize, SizeComparison{MemoryMiB: size, PacingScore: comparePacing(hosts, workers)})
+		summary := SizeComparison{MemoryMiB: size, PairedBlocks: len(hosts), PacingScore: PacingScore{Outcome: "inconclusive"}}
+		if summary.PairedBlocks >= 2 {
+			summary.PacingScore, _ = comparePacing(hosts, workers)
+		}
+		out.PacingBySize = append(out.PacingBySize, summary)
 		moves, _ := summarizeMoves(out.Rows, reports, size)
 		out.Moves = append(out.Moves, moves)
 	}
