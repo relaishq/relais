@@ -24,6 +24,10 @@ if ARGV[1]=='read' then return {1,v[1],v[2],v[3],slot,gen,pending} end
 if v[1]~=ARGV[2] or v[2]~=ARGV[3] then return {-2} end
 if slot~=ARGV[4] or gen~=ARGV[5] or pending~=ARGV[6] then return {-3} end
 redis.call('HSET',KEYS[1],'relay',ARGV[7],'relay_gen',ARGV[8])
+if slot~=ARGV[7] then
+ redis.call('HSET',KEYS[2],'relay',ARGV[7],'relay_worker',v[1],'relay_epoch',v[2])
+ redis.call('PEXPIREAT',KEYS[2],tonumber(v[3])+tonumber(ARGV[10]))
+end
 if ARGV[9]=='' then redis.call('HDEL',KEYS[1],'relay_pending')
 else redis.call('HSET',KEYS[1],'relay_pending',ARGV[9]) end
 if pending~='' then
@@ -91,10 +95,11 @@ func (r *Redis) casRelay(ctx context.Context, op string, lease Lease, from, to R
 	var result []interface{}
 	err := r.observe("relay_assignment_cas", func() error {
 		var err error
-		result, err = relayAssignmentScript.Run(ctx, r.client, r.keys(lease.SessionID)[:1],
+		keys := r.keys(lease.SessionID)
+		result, err = relayAssignmentScript.Run(ctx, r.client, []string{keys[0], keys[5]},
 			op, lease.Worker.String(), strconv.FormatUint(lease.Epoch, 10),
 			from.Slot, strconv.FormatUint(from.Generation, 10), from.Pending,
-			to.Slot, strconv.FormatUint(to.Generation, 10), to.Pending).Slice()
+			to.Slot, strconv.FormatUint(to.Generation, 10), to.Pending, r.retention.Milliseconds()).Slice()
 		return err
 	})
 	if err != nil {
@@ -113,6 +118,28 @@ func (r *Redis) casRelay(ctx context.Context, op string, lease Lease, from, to R
 	default:
 		return fmt.Errorf("sessionstore: unexpected relay assignment result %v", result[0])
 	}
+}
+
+func (r *Redis) TerminalRelaySlot(ctx context.Context, lease Lease) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	var fields []interface{}
+	err := r.retryRead(ctx, "terminal_relay_read", func() error {
+		var err error
+		fields, err = r.client.HMGet(ctx, r.keys(lease.SessionID)[5], "relay_worker", "relay_epoch", "relay").Result()
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	if fields[0] != lease.Worker.String() || fields[1] != strconv.FormatUint(lease.Epoch, 10) {
+		return "", ErrNotFound
+	}
+	slot, ok := fields[2].(string)
+	if !ok || slot == "" {
+		return "", ErrNotFound
+	}
+	return slot, nil
 }
 
 func (r *RedisOwners) RelayOwner(ctx context.Context, id string) (Lease, RelayAssignment, error) {

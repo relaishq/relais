@@ -34,8 +34,9 @@ func (m *Memory) Checkpoint(ctx context.Context, id string, state []byte) (Check
 	now := time.Now()
 	lease, ok := m.leases[id]
 	if !ok || !now.Before(lease.ExpiresAt) {
-		delete(m.leases, id)
-		delete(m.relayAssignments, id)
+		if ok {
+			m.retireLease(lease, false)
+		}
 		delete(m.relayConfirmations, id)
 		delete(m.relayCommits, id)
 		delete(m.states, id)

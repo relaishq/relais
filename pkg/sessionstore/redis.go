@@ -226,8 +226,17 @@ local function retain(candidate)
  redis.call('PEXPIREAT',KEYS[4],math.max(now(),tonumber(current[3]) or 0)+retention)
 end
 local function write(worker, nextEpoch)
- redis.call('DEL',KEYS[6])
  local expires=string.format('%.0f',now()+ttl)
+ -- The terminal marker also carries a cleanup-only receipt for named relays.
+ -- It must outlive lease expiry, including on a quiet call that only renews.
+ if op=='claim' then
+  redis.call('DEL',KEYS[6])
+ else
+  if op=='transfer' and redis.call('HEXISTS',KEYS[6],'relay')==1 then
+   redis.call('HSET',KEYS[6],'relay_worker',worker,'relay_epoch',nextEpoch)
+  end
+  redis.call('PEXPIREAT',KEYS[6],tonumber(expires)+retention)
+ end
  redis.call('HSET',KEYS[1],'worker',worker,'epoch',nextEpoch,'expires',expires)
  redis.call('PEXPIREAT',KEYS[1],expires)
  redis.call('PEXPIREAT',KEYS[2],expires)

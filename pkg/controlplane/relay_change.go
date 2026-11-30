@@ -175,6 +175,9 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) (changeErr e
 		c.controlMu.Unlock()
 		cancel()
 	}()
+	if p.recovery.pendingHandoff(c.id) {
+		return ErrMoveInProgress
+	}
 	mode, err := p.relayMode(ctx, c)
 	if err != nil {
 		return err
@@ -450,9 +453,12 @@ func (p *Plane) cleanupRelayPending(ctx context.Context, lease sessionstore.Leas
 }
 func (p *Plane) abortRelayPending(ctx context.Context, lease sessionstore.Lease, pending sessionstore.RelayAssignment) (sessionstore.RelayAssignment, error) {
 	a := p.store.(sessionstore.RelayAssignments)
-	_, current, err := a.RelayOwner(ctx, lease.SessionID)
+	ownerLease, current, err := a.RelayOwner(ctx, lease.SessionID)
 	if err != nil {
 		return current, err
+	}
+	if !sameTenure(lease, ownerLease) {
+		return current, sessionstore.ErrLeaseLost
 	}
 	if current != pending {
 		if current.Pending == "" && current.Slot == pending.Pending && current.Generation >= pending.Generation+1 {
@@ -480,37 +486,71 @@ func (p *Plane) abortRelayPending(ctx context.Context, lease sessionstore.Lease,
 	return rolled, err
 }
 
-// Transfer has fenced the old owner before an unacknowledged/dead-owner
-// generation is retired. A resumed checkpoint never contains pending creds.
-func (p *Plane) settleDeadRelayChange(ctx context.Context, lease sessionstore.Lease) error {
+// handoffRelay runs under the call lock. A live source can finish a pending
+// switch until it acknowledges abort. After a transfer the old lease can no
+// longer commit, so retire any remaining pending generation under the new lease.
+func (p *Plane) handoffRelay(ctx context.Context, c *call, lease sessionstore.Lease, sourceFenced bool) (Relay, error) {
 	p.mu.Lock()
-	enabled := len(p.relaySet) > 0
+	if len(p.relaySet) == 0 {
+		r := p.relay
+		p.mu.Unlock()
+		return r, nil
+	}
 	p.mu.Unlock()
-	if !enabled {
-		return nil
-	}
-	_, a, err := p.store.(sessionstore.RelayAssignments).RelayOwner(ctx, lease.SessionID)
+	current, at, err := p.store.(sessionstore.RelayAssignments).RelayOwner(ctx, c.id)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if a.Pending == "" {
-		return nil
+	if !sameTenure(lease, current) {
+		return nil, sessionstore.ErrLeaseLost
 	}
-	return p.setRelay(ctx, lease, a, sessionstore.RelayAssignment{Slot: a.Slot, Generation: a.Generation + 1})
+	if at.Pending != "" {
+		if sourceFenced {
+			retired := sessionstore.RelayAssignment{Slot: at.Slot, Generation: at.Generation + 1}
+			err = p.setRelay(ctx, lease, at, retired)
+		} else {
+			at, err = p.abortRelayPending(ctx, lease, at)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	c.stateMu.Lock()
+	c.relaySlot = at.Slot
+	c.stateMu.Unlock()
+	return p.configuredRelay(at.Slot)
+}
+
+// An unknown slot has no binding and cannot receive handoff commands.
+func (p *Plane) configuredRelay(slot string) (Relay, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if b, ok := p.relaySet[slot]; ok {
+		return b.Relay, nil
+	}
+	return nil, fmt.Errorf("controlplane: unconfigured call relay %q: %w", slot, sessionstore.ErrRelayConflict)
 }
 
 func (p *Plane) setRelay(ctx context.Context, lease sessionstore.Lease, from, to sessionstore.RelayAssignment) error {
 	a := p.store.(sessionstore.RelayAssignments)
-	for {
-		err := a.CASRelay(ctx, lease, from, to)
-		if err == nil {
-			return nil
+	err := a.CASRelay(ctx, lease, from, to)
+	for err != nil {
+		current, got, readErr := a.RelayOwner(ctx, lease.SessionID)
+		if errors.Is(readErr, sessionstore.ErrNotFound) || errors.Is(readErr, sessionstore.ErrEnded) {
+			return sessionstore.ErrLeaseLost
 		}
-		_, got, e := a.RelayOwner(ctx, lease.SessionID)
-		if e == nil && got == to {
-			return nil
+		if readErr == nil {
+			if !sameTenure(lease, current) {
+				return sessionstore.ErrLeaseLost
+			}
+			if got == to {
+				return nil
+			}
+			if got != from {
+				return err
+			}
 		}
-		if errors.Is(err, sessionstore.ErrLeaseLost) || errors.Is(err, sessionstore.ErrRelayTransition) || e == nil && got != from {
+		if errors.Is(err, sessionstore.ErrLeaseLost) || errors.Is(err, sessionstore.ErrRelayTransition) {
 			return err
 		}
 		select {
@@ -518,7 +558,13 @@ func (p *Plane) setRelay(ctx context.Context, lease sessionstore.Lease, from, to
 			return errors.Join(err, ctx.Err())
 		case <-time.After(50 * time.Millisecond):
 		}
+		// A lost reply followed by an unavailable read is still unknown.
+		// Only an observation of the original assignment permits a second CAS.
+		if readErr == nil {
+			err = a.CASRelay(ctx, lease, from, to)
+		}
 	}
+	return nil
 }
 
 func (p *Plane) relayHandlers(mux *http.ServeMux) {

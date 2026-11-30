@@ -142,6 +142,7 @@ type call struct {
 	lossLease      sessionstore.Lease          // guarded by mu; immutable token for terminal cleanup
 	cleanupPending bool                        // guarded by the plane registry lock
 	cleanupLeases  []sessionstore.Lease        // guarded by mu; retained routed tenures
+	cleanupRelay   Relay                       // guarded by mu; pinned across terminal cleanup retries
 	cleanupLegacy  bool
 	cleanupPlanned bool
 	cleanupAfter   time.Time

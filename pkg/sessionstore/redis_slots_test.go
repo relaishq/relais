@@ -17,6 +17,9 @@ import (
 func TestRedisScriptSlotSafety(t *testing.T) {
 	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua")
 	r := &Redis{prefix: "slot-test:"}
+	// The read branch returns before the assignment write touches the terminal receipt.
+	relayRead, _, found := strings.Cut(relayAssignmentLua, "if v[1]~=ARGV[2]")
+	require.True(t, found)
 	for _, id := range []string{"call", "{untrusted}", "~encoded", "", "a}b{c"} {
 		keys := r.lifecycleKeys(id)
 		operations := []struct {
@@ -35,7 +38,8 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"store clock", storeClockLua, r.sessionKeys(id, "clock")},
 			{"route publish", putRouteLua, []string{keys[0], keys[4]}},
 			{"slot route publish", putSlotRouteLua, []string{keys[0], keys[4]}},
-			{"relay assignment read and CAS", relayAssignmentLua, keys[:1]},
+			{"relay assignment read (lease only)", relayRead, keys[:1]},
+			{"relay assignment CAS and terminal receipt", relayAssignmentLua, []string{keys[0], keys[5]}},
 			{"relay confirmation read and CAS", relayConfirmationLua, keys[:1]},
 			{"invalid relay confirmation clear", clearInvalidRelayConfirmationLua, keys[:1]},
 			{"route compare-delete and scan cleanup", deleteRouteLua, []string{keys[4]}},

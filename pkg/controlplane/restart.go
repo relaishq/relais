@@ -831,6 +831,10 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 		}
 		current, err := p.store.Get(ctx, intent.ID)
 		if errors.Is(err, sessionstore.ErrEnded) || errors.Is(err, sessionstore.ErrNotFound) {
+			// A previous release may have committed before cleanup replied.
+			if err := p.forgetInterruptedTenures(ctx, intent); err != nil {
+				return err
+			}
 			if err := p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token); err != nil {
 				return err
 			}
@@ -858,10 +862,8 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 					}
 					return sessionstore.ErrTransient
 				}
-				if cleaner, ok := p.relay.(TenureCleanupRelay); ok {
-					if err := cleaner.ForgetSessionTenure(ctx, ended); err != nil {
-						return err
-					}
+				if err := p.forgetTerminalTenure(ctx, ended); err != nil {
+					return err
 				}
 				c.hungUp.Store(true)
 				p.forget(c)
@@ -912,6 +914,45 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	p.mu.Unlock()
 	return nil
 }
+
+// The persisted candidate can own the last committed relay slot even if its
+// transfer reply was lost. The original tenure may still own the relay route.
+func (p *Plane) forgetInterruptedTenures(ctx context.Context, intent sessionstore.ControlIntent) error {
+	p.mu.Lock()
+	named := len(p.relaySet) > 0
+	p.mu.Unlock()
+	if !named {
+		return nil
+	}
+	if intent.Candidate != nil {
+		r, err := p.terminalRelay(ctx, *intent.Candidate)
+		if err != nil {
+			return err
+		}
+		if cleaner, ok := r.(TenureCleanupRelay); ok {
+			if err := cleaner.ForgetSessionTenure(ctx, *intent.Candidate); err != nil {
+				return err
+			}
+			if !sameTenure(*intent.Candidate, intent.Lease) {
+				return cleaner.ForgetSessionTenure(ctx, intent.Lease)
+			}
+			return nil
+		}
+	}
+	return p.forgetTerminalTenure(ctx, intent.Lease)
+}
+
+func (p *Plane) forgetTerminalTenure(ctx context.Context, lease sessionstore.Lease) error {
+	r, err := p.terminalRelay(ctx, lease)
+	if err != nil {
+		return err
+	}
+	if cleaner, ok := r.(TenureCleanupRelay); ok {
+		return cleaner.ForgetSessionTenure(ctx, lease)
+	}
+	return nil
+}
+
 func (p *Plane) rebuildCall(lease sessionstore.Lease) *call {
 	p.mu.Lock()
 	defer p.mu.Unlock()
