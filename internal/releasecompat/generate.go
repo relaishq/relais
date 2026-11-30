@@ -312,7 +312,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 		// Store contract 3 adds relay confirmation state. Contract 4 lets
 		// control retire a worker and drain flag together. Its persisted
 		// result uses the existing key layout and is readable by all roles.
-		fs["store_contract"] = Format{Reads: []int{1, 3, m.StoreContract}, Writes: []int{1}, Continues: []int{1, m.StoreContract}}
+		fs["store_contract"] = Format{Reads: []int{1, 3, 4, m.StoreContract}, Writes: []int{1}, Continues: []int{1, 4}}
 		return fs
 	}
 	// Echo's app marker is separate from the host snapshot version.
@@ -359,7 +359,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	}
 	cp := worker(false, false)
 	cp.Formats["snapshot"] = state(nil)
-	cp.Formats["store_contract"] = Format{Reads: []int{1, 3, m.StoreContract}, Writes: []int{1, m.StoreContract}, Continues: []int{1, m.StoreContract}}
+	cp.Formats["store_contract"] = Format{Reads: []int{1, 3, 4, m.StoreContract}, Writes: []int{1, 4}, Continues: []int{1, 4}}
 	relayProfile := Profile{Formats: platform()}
 	relayProfile.Formats["relay_udp"] = Format{Reads: []int{1, 2, m.UDPContract}, Writes: []int{1}, Continues: []int{1, 2}}
 	delete(cp.Formats, "relay_udp")
@@ -387,9 +387,13 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 		if role != "signal" {
 			writes := []int{3}
 			if role == "control" {
+				writes = append(writes, 4)
+			}
+			// Workers and control retain the named call's slot for terminal cleanup.
+			if role == "worker" || role == "control" {
 				writes = append(writes, m.StoreContract)
 			}
-			formats["store_contract"] = Format{Reads: []int{1, 3, m.StoreContract}, Writes: writes, Continues: []int{1, 3, m.StoreContract}}
+			formats["store_contract"] = Format{Reads: []int{1, 3, 4, m.StoreContract}, Writes: writes, Continues: []int{1, 3, 4, m.StoreContract}}
 		}
 		if role == "worker" || role == "control" {
 			formats["snapshot"] = Format{Reads: reads, Writes: []int{relayState}, Continues: []int{relayState}}

@@ -953,6 +953,17 @@ func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried 
 		return err
 	}
 	c.rememberLease(lease)
+	mode, err := p.relayMode(ctx, c)
+	if err != nil {
+		return err
+	}
+	if mode != sessionstore.RelayConfirmDelivery && mode != sessionstore.RelayConfirmDecode {
+		p.endRelayFailure(c, lease, "relay_lost")
+		return nil
+	}
+	if p.recovery.pendingHandoff(c.id) {
+		return ErrMoveInProgress
+	}
 	original := ""
 	if rollbackFrom != "" {
 		_, rec, readErr := p.store.(sessionstore.RelayConfirmations).RelayConfirmation(ctx, c.id)
@@ -969,14 +980,6 @@ func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried 
 		if err != nil {
 			return err
 		}
-	}
-	mode, err := p.relayMode(ctx, c)
-	if err != nil {
-		return err
-	}
-	if mode != sessionstore.RelayConfirmDelivery && mode != sessionstore.RelayConfirmDecode {
-		p.endRelayFailure(c, lease, "relay_lost")
-		return nil
 	}
 	opt := relayAttemptOptions{kind: "recovery", outer: e.deadline, detected: e.proposal().Started, episode: e.proposal().Token}
 	p.mu.Lock()

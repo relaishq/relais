@@ -57,6 +57,10 @@ func TestRelayAssignmentLifecycle(t *testing.T) {
 		recovered := RelayAssignment{Slot: sameSlot.Slot, Generation: sameSlot.Generation + 1}
 		require.NoError(t, a.CASRelay(ctx, lease, sameSlot, recovered))
 		require.NoError(t, s.Release(ctx, lease))
+		slot, err := a.TerminalRelaySlot(ctx, lease)
+		require.NoError(t, err)
+		require.Equal(t, recovered.Slot, slot)
+		old := lease
 		_, _, err = a.RelayOwner(ctx, lease.SessionID)
 		require.ErrorIs(t, err, ErrNotFound)
 		lease, err = s.Claim(ctx, lease.SessionID, lease.Worker, time.Minute)
@@ -64,6 +68,8 @@ func TestRelayAssignmentLifecycle(t *testing.T) {
 		_, got, err := a.RelayOwner(ctx, lease.SessionID)
 		require.NoError(t, err)
 		require.Equal(t, RelayAssignment{}, got, "new call must not inherit a released assignment")
+		_, err = a.TerminalRelaySlot(ctx, old)
+		require.ErrorIs(t, err, ErrNotFound, "a reclaimed ID cannot return an old cleanup slot")
 	})
 }
 

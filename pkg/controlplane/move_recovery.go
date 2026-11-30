@@ -61,6 +61,13 @@ func (m *moveRecovery) pendingLocked(id string) bool {
 	return false
 }
 
+// A retained handoff still owns its hold or replay gate between retries.
+func (m *moveRecovery) pendingHandoff(id string) bool {
+	m.plane.mu.Lock()
+	defer m.plane.mu.Unlock()
+	return len(m.plane.relaySet) > 0 && m.pendingLocked(id)
+}
+
 // hasWorkLocked checks membership without allocating scheduling tokens. The
 // all-work check is constant-time; planned work stops at the first match.
 func (m *moveRecovery) hasWorkLocked(source *registration, scope recoveryScope) bool {
@@ -144,7 +151,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 		}
 	}()
 	p.mu.Lock()
-	source, r := p.owner(lease.Worker), p.relay
+	source := p.owner(lease.Worker)
 	if source != nil {
 		source.outgoingMoves++
 		defer func() { p.mu.Lock(); source.outgoingMoves--; p.mu.Unlock() }()
@@ -169,11 +176,18 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 		return res, ErrUnknownCall
 	}
 
-	move := &moveTransfer{call: c, source: source, target: target, relay: r, lease: lease, snapshot: recoveryExact, routed: source.addr, routedLease: lease}
+	if m.pendingHandoff(c.id) {
+		return res, ErrMoveInProgress
+	}
 	if err = p.beginIntent(ctx, c, "move", lease); err != nil {
 		return res, err
 	}
 	defer p.finishIntent(c)
+	r, err := p.handoffRelay(ctx, c, lease, false)
+	if err != nil {
+		return res, err
+	}
+	move := &moveTransfer{call: c, source: source, target: target, relay: r, lease: lease, snapshot: recoveryExact, routed: source.addr, routedLease: lease}
 	start := time.Now()
 	move.plannedStart = &start
 	res = MoveResult{Kind: "move", ID: c.id, From: source.name, To: target.name, Start: start, Result: mediaworker.HandoverResult{SessionID: c.id}}
@@ -244,7 +258,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 			if m.pending[source] == nil {
 				m.pending[source] = make(map[string]*moveTransfer)
 			}
-			m.pending[source][c.id] = &moveTransfer{call: c, lease: lease, routed: source.addr, routedLease: lease,
+			m.pending[source][c.id] = &moveTransfer{call: c, relay: r, lease: lease, routed: source.addr, routedLease: lease,
 				excluded: map[netip.AddrPort]bool{source.addr: true}, attemptLimit: maxResumeAttempts, held: true, outageStarted: res.Start}
 			p.mu.Unlock()
 			recovery, cancel := context.WithTimeout(context.Background(), takeoverBudget)
@@ -423,7 +437,7 @@ func (m *moveRecovery) rollback(move *moveTransfer, result *mediaworker.Handover
 		if source.observation.knowledge().dead {
 			excluded[source.addr] = true
 		}
-		m.pending[source][c.id] = &moveTransfer{call: c, lease: lease, routed: source.addr, routedLease: lease,
+		m.pending[source][c.id] = &moveTransfer{call: c, relay: r, lease: lease, routed: source.addr, routedLease: lease,
 			planned: true, plannedStart: move.plannedStart, plannedState: state, snapshot: move.snapshot, held: true, excluded: excluded,
 			attemptLimit: maxResumeAttempts, outageStarted: moveStarted, budgetRollback: true, budgetStarted: time.Now(),
 			budgetExcluded: map[netip.AddrPort]bool{source.addr: true, target.addr: true}}

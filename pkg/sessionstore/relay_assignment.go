@@ -33,6 +33,22 @@ type RelayAssignments interface {
 	RelayOwners
 	CASRelay(context.Context, Lease, RelayAssignment, RelayAssignment) error
 	CommitRelay(context.Context, Lease, RelayAssignment, RelayAssignment) error
+	// TerminalRelaySlot returns the committed slot retained for a released or
+	// expired tenure. ErrNotFound means no matching cleanup receipt remains.
+	TerminalRelaySlot(context.Context, Lease) (string, error)
+}
+
+func (m *Memory) TerminalRelaySlot(ctx context.Context, lease Lease) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	t := m.ended[lease.SessionID]
+	if same(t.Lease, lease) && t.relaySlot != "" && time.Now().Before(t.ExpiresAt) {
+		return t.relaySlot, nil
+	}
+	return "", ErrNotFound
 }
 
 // RelayCommit records how pending generations were consumed: Switched is the

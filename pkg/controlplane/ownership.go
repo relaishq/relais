@@ -117,12 +117,31 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 	p.mu.Unlock()
 }
 
+// terminalRelay reads the committed slot retained with the released or expired
+// tenure. A successor's assignment cannot authorize cleanup of the old one.
+func (p *Plane) terminalRelay(ctx context.Context, lease sessionstore.Lease) (Relay, error) {
+	p.mu.Lock()
+	if len(p.relaySet) == 0 {
+		r := p.relay
+		p.mu.Unlock()
+		return r, nil
+	}
+	p.mu.Unlock()
+	slot, err := p.store.(sessionstore.RelayAssignments).TerminalRelaySlot(ctx, lease)
+	if errors.Is(err, sessionstore.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return p.configuredRelay(slot)
+}
+
 // The call lock protects lossLease; registry membership is retained on any
 // unknown cleanup result. Retrying never increments terminal counters again.
 func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 	p.mu.Lock()
 	pending := c.cleanupPending
-	r := p.relay
 	if pending {
 		for _, entries := range p.recovery.pending {
 			if transfer := entries[c.id]; transfer != nil {
@@ -147,6 +166,15 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 	if err := p.store.Release(cleanupCtx, lost); err != nil {
 		return
 	}
+	r := c.cleanupRelay
+	if r == nil {
+		var err error
+		r, err = p.terminalRelay(cleanupCtx, lost)
+		if err != nil {
+			return
+		}
+		c.cleanupRelay = r
+	}
 	if relay, ok := r.(TenureCleanupRelay); ok {
 		for _, token := range append([]sessionstore.Lease{lost}, c.cleanupLeases...) {
 			if token.Epoch != 0 {
@@ -155,7 +183,7 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 				}
 			}
 		}
-	} else if c.cleanupLegacy {
+	} else if r != nil && c.cleanupLegacy {
 		// Legacy local/fake relays have no conditional API. Preserve their existing
 		// terminal-loss cleanup only after verifying no successor owns the ID.
 		current, err := p.store.Get(cleanupCtx, c.id)
