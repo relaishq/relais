@@ -90,6 +90,7 @@ type workerReport struct {
 	Cleanup        bool     `json:"cleanupConfirmed"`
 	Passed         bool     `json:"passed"`
 	Cause          string   `json:"cause,omitempty"`
+	OutputFailure  string   `json:"outputFailure,omitempty"` // set by the workflow after checking captured output
 	Stage          string   `json:"stage"`
 	Result         j.Result `json:"result"`
 }

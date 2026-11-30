@@ -771,11 +771,11 @@ func newCallerAPI(rec *recorder, browserLike bool, socket *callerSocket, iceChec
 	}
 
 	registry := &interceptor.Registry{}
-	if err := webrtc.RegisterDefaultInterceptors(mediaEngine, registry); err != nil {
+	if err := webrtc.RegisterDefaultInterceptorsWithOptions(mediaEngine, registry, webrtc.WithInterceptorLoggerFactory(socket.loggers)); err != nil {
 		return nil, err
 	}
 
-	settings := webrtc.SettingEngine{LoggerFactory: newCallerLoggerFactory(rec)}
+	settings := webrtc.SettingEngine{LoggerFactory: socket.loggers}
 	if rec.crypto != nil {
 		// The writer consumes secrets in memory only; it never logs them.
 		settings.SetDTLSKeyLogWriter(rec.crypto)

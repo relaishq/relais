@@ -279,8 +279,13 @@ jobs:
           sudo -n ./bin/relais-gates rehearse -part-w=${{ matrix.shutdown }} -prepared \
             -assets runtime/part-w-releases -output runtime/part-w-report \
             -commit="$GITHUB_SHA" -execution="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >"$log" 2>&1 || status=$?
-          if grep -qvxE 'release-lacks-control-receipts|worker-rehearsal-incomplete' "$log"; then
+          if LC_ALL=C grep -aqvxE 'release-lacks-control-receipts|worker-rehearsal-incomplete' "$log"; then
             echo 'unexpected-private-output'
+            report=runtime/part-w-report/report.json
+            # A missing or unreadable report stays as it is; the step still fails.
+            if sudo -n jq '.passed = false | .outputFailure = "unexpected-private-output"' "$report" >"$log" 2>/dev/null; then
+              sudo -n install -m 600 "$log" "$report.tmp" 2>/dev/null && sudo -n mv "$report.tmp" "$report" 2>/dev/null
+            fi
             exit 1
           fi
           if test "$status" -ne 0; then

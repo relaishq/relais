@@ -23,11 +23,13 @@ Part W pins the published v0.4.3 servers. After the boot controls pass, the rehe
 
 Control logs a single verified challenge digest after it authenticates a new worker. The rehearsal copies that digest into both the sent and answered challenge fields. The judge’s equality check therefore cannot detect a mismatch in this rehearsal. Registration evidence comes from control’s verification decision.
 
-After the callers hang up, `Closed` infers release for each requested session when control is ready, the group has settled and control reports zero call owners. The release evidence is this idle group observation.
+For an orderly handoff, control reports `last_move_kind=move`, the new worker lease and both move timestamps. The adapter checks that control’s rebuild start still matches the start observed under the original systemd invocation. Status has no per-move control process ID. The adapter uses that invocation for both the handoff’s control and its origin process, so the judge’s process-ID equality cannot independently verify which process initiated the move.
+
+Immediately before hangup, the caller reads each session’s current lease from control. After hangup, `Closed` requires ready control, a settled group and zero owners. It infers release only for sessions with an observed owner before hangup and a successful caller hangup. Control does not publish a per-session release receipt.
 
 ## Running on hosted Linux
 
-Use three distinct workflow dispatches on refs pointing to the same operator commit. Each dispatch must finish both matrix jobs. Record both reports per run ID. The procedure has a 72-minute deadline within its 80-minute workflow step. If a case cannot fit its full budget, it refuses to start, leaving time for cleanup and the report. The runner checks captured console output before publishing a fixed diagnostic code. The report writer checks the typed per-call verdicts, pins and cleanup result against the deployment credentials and observed challenges before saving the artifact.
+Use three distinct workflow dispatches on refs pointing to the same operator commit. Each dispatch must finish both matrix jobs. Record both reports per run ID. The procedure has a 72-minute deadline within its 80-minute workflow step. If a case cannot fit its full budget, it refuses to start, leaving time for cleanup and the report. The caller discards Pion log text while its recorder counts SRTP decryption failures. Unexpected console output fails the step and sets `passed=false` and `outputFailure=unexpected-private-output` in the saved report. The public diagnostic contains only the fixed code. The report writer checks the typed per-call verdicts, pins and cleanup result against the deployment credentials and observed challenges before saving the artifact.
 
 ```sh
 gh workflow run operator-rehearsal.yml --repo relaishq/relais --ref "$PIN_ALIAS" -f part_w=true

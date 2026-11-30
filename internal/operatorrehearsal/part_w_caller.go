@@ -5,29 +5,34 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/pion/logging"
 	"github.com/relaishq/relais/internal/loadgen"
 	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
 	"github.com/relaishq/relais/internal/operatorgates/workerloss"
 	"github.com/relaishq/relais/pkg/callharness"
+	"github.com/relaishq/relais/pkg/controlplane"
 )
 
 type localWorkerCall struct {
-	call      *callharness.Call
-	id        j.CallID
-	placement string
-	stop      context.CancelFunc
-	sendDone  chan error
-	report    *callharness.Report
-	hungUp    bool
-	served    bool
+	call          *callharness.Call
+	id            j.CallID
+	placement     string
+	stop          context.CancelFunc
+	sendDone      chan error
+	report        *callharness.Report
+	ownedAtHangup bool
+	hungUp        bool
+	served        bool
 }
 
 type workerCaller struct {
@@ -70,6 +75,7 @@ func newWorkerCaller(g *simulatedGroup) (*workerCaller, error) {
 	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{
 		SignalingURL: SignalingURL + "/calls", RelayAddr: netip.MustParseAddrPort(g.d.Topology.Hosts["relay"].IP + ":24780"),
 		HTTPClient: client, Status: g.status, FinalStatus: g.status,
+		CallerLoggerFactory: &logging.DefaultLoggerFactory{Writer: io.Discard, DefaultLogLevel: logging.LogLevelDisabled},
 		CallerSocket: func() (net.PacketConn, error) {
 			return net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("10.42.0.1")})
 		},
@@ -197,7 +203,18 @@ func (p *workerCaller) Hold(ctx context.Context, b j.Binding, ids []j.CallID, ho
 	return err
 }
 
+// Missing pre-hangup evidence withholds release credit; always attempt the deletes.
+func (p *workerCaller) observeOwnersBeforeHangup(ctx context.Context) {
+	s, err := p.group.status(ctx)
+	for _, a := range p.calls {
+		a.ownedAtHangup = err == nil && slices.ContainsFunc(s.Calls, func(c controlplane.CallStatus) bool {
+			return c.ID == a.id.Session && c.Epoch > 0 && c.Owner != "" && c.Address.IsValid()
+		})
+	}
+}
+
 func (p *workerCaller) Hangup(ctx context.Context, _ j.Binding, ids []j.CallID) error {
+	p.observeOwnersBeforeHangup(ctx)
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		a := p.calls[id.Ordinal-1]
@@ -315,7 +332,9 @@ func (p *workerCaller) Closed(ctx context.Context, b j.Binding, ids []j.CallID) 
 	if c.Idle {
 		c.Unassisted = true
 		for _, id := range ids {
-			c.Released = append(c.Released, id.Session)
+			if slices.ContainsFunc(p.calls, func(a *localWorkerCall) bool { return a.id == id && a.ownedAtHangup && a.hungUp }) {
+				c.Released = append(c.Released, id.Session)
+			}
 		}
 	}
 	return c, nil
