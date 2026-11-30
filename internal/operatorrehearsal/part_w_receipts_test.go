@@ -149,7 +149,7 @@ func TestGroupReportsProcessEndForAbruptFaults(t *testing.T) {
 }
 
 func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {
-	for _, mode := range []string{"move", "takeover", "missing-start", "reversed"} {
+	for _, mode := range []string{"move", "takeover", "unknown-relay", "pending-relay", "missing-start", "reversed"} {
 		t.Run(mode, func(t *testing.T) {
 			now := time.Now().UTC()
 			addr := netip.MustParseAddrPort("10.42.11.12:24711")
@@ -160,6 +160,16 @@ func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {
 				path = mode
 			}
 			status := controlplane.Status{Calls: []controlplane.CallStatus{{ID: "first", Owner: "next", Address: addr, Epoch: 9, LastMoveKind: path}}}
+			assignment := &controlplane.CallRelayStatus{Slot: "preview-two"}
+			switch mode {
+			case "takeover":
+				assignment.Slot = "preview"
+			case "unknown-relay":
+				assignment.Slot = "private-slot-name"
+			case "pending-relay":
+				assignment.Pending = "preview"
+			}
+			status.Calls[0].Relay = assignment
 			start := now.Add(-time.Second)
 			status.Calls[0].LastMove = &now
 			if mode != "missing-start" && mode != "takeover" {
@@ -175,6 +185,7 @@ func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {
 			require.NoError(t, err)
 			g := simulatedGroup{
 				control: "control", origin: now.Add(-2 * time.Second),
+				handoffRelays: map[string]*workerHandoffRelays{"B": {}},
 				client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 					require.Equal(t, "http://10.42.1.10:24710/status", r.URL.String())
 					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(encoded))}, nil
@@ -184,7 +195,8 @@ func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {
 					return CommandResult{}
 				})},
 			}
-			h, err := g.Handoff(t.Context(), j.Binding{}, before, j.Action{ID: "simulated-1"})
+			h, err := g.Handoff(t.Context(), j.Binding{Case: "B"}, before, j.Action{ID: "simulated-1"})
+			require.Equal(t, map[string]int{"move": 2, "takeover": 1}[mode], g.handoffRelays["B"].AssignedSlot)
 			if mode == "missing-start" || mode == "reversed" {
 				require.Error(t, err)
 				return
@@ -195,7 +207,7 @@ func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {
 			require.Equal(t, before.Owners[0], h.From)
 			require.Equal(t, j.Owner{Session: "first", Registration: "next", Process: "p2", Epoch: 9}, h.To)
 			require.NotNil(t, h.Completion)
-			if mode == "move" {
+			if path == "move" {
 				require.Equal(t, before.Control, h.OriginProcess)
 				require.NotNil(t, h.ActualStart)
 				require.Less(t, h.ActualStart.Upper, h.Completion.Lower)

@@ -100,6 +100,38 @@ func TestWorkerReadClassifiesRetiredRelayEpoch(t *testing.T) {
 	require.Empty(t, v.Members[1].Unready)
 }
 
+func TestWorkerReportCapturesRelayActivityBeforeThirdDial(t *testing.T) {
+	g, s := readyWorkerGroup()
+	previous := g.client.Transport
+	reads := 0
+	g.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "relay:24700" && r.URL.Host != "relay-two:24700" {
+			return previous.RoundTrip(r)
+		}
+		reads++
+		body := fmt.Sprintf(`{"instance":"private-relay-process","continuity":{"epoch":4},"stats":{"PlannedReleases":%d,"Replays":%d,"FlowsPromoted":%d}}`, reads, reads+10, reads+20)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	b := j.Binding{Run: g.name, Case: "A", Step: "before"}
+	_, err := g.Read(t.Context(), b, g.name)
+	require.NoError(t, err)
+	b.Step = "after"
+	s.Workers[0].Dead = true
+	_, err = g.Read(t.Context(), b, g.name)
+	require.NoError(t, err)
+	require.Nil(t, g.handoffRelays["A"].After)
+	s.Workers[0].Dead = false
+	for range 2 { // The second settled read follows the third dial.
+		_, err = g.Read(t.Context(), b, g.name)
+		require.NoError(t, err)
+	}
+	require.Equal(t, [2]workerRelayCounters{{4, 1, 11, 21}, {4, 2, 12, 22}}, g.handoffRelays["A"].Before)
+	require.Equal(t, &[2]workerRelayCounters{{4, 5, 15, 25}, {4, 6, 16, 26}}, g.handoffRelays["A"].After)
+	raw, err := json.Marshal(workerReport{HandoffRelays: g.handoffRelays})
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "private-relay-process")
+}
+
 func TestWorkerClosedRequiresReadySettledIdleGroup(t *testing.T) {
 	for _, mode := range []string{"idle", "still owned", "control unavailable", "unsettled", "lost before hangup", "pre-hangup status failed", "hangup unconfirmed"} {
 		t.Run(mode, func(t *testing.T) {

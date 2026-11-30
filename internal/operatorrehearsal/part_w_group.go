@@ -34,6 +34,7 @@ type simulatedGroup struct {
 	next                        int
 	pending                     *groupChurn
 	presence                    *retirementPoll
+	handoffRelays               map[string]*workerHandoffRelays
 }
 type groupChurn struct {
 	action      j.Action
@@ -116,7 +117,8 @@ func (g *simulatedGroup) Read(ctx context.Context, b j.Binding, name string) (wo
 		return workerloss.View{}, err
 	}
 	v := workerloss.View{Snapshot: j.Snapshot{Binding: b, Group: name, Control: g.control, Size: []int{2, 2, 2}, Zones: slices.Clone(g.zones), Cursor: g.cursor(), Settled: true}, Policy: "simulated-fixed-two", Automatic: true, ControlReady: s.Ready && !s.Pool.Stale, CallLimit: s.Pool.Cap}
-	for _, slot := range []string{"relay", "relay-two"} {
+	var counters [2]workerRelayCounters
+	for i, slot := range []string{"relay", "relay-two"} {
 		var rs relay.RelayStatus
 		if err = g.readHostJSON(ctx, g.d.Topology.Hosts[slot].IP+":24700", &rs); err != nil {
 			return v, err
@@ -125,6 +127,7 @@ func (g *simulatedGroup) Read(ctx context.Context, b j.Binding, name string) (wo
 		if rs.Continuity == nil || rs.Continuity.Epoch == 0 {
 			return v, errors.New("relay-epoch-unavailable")
 		}
+		counters[i] = workerRelayCounters{Epoch: rs.Continuity.Epoch, PlannedReleases: rs.Stats.PlannedReleases, Replays: rs.Stats.Replays, FlowPromotions: rs.Stats.FlowsPromoted}
 		if !slices.ContainsFunc(s.Relays, func(r controlplane.RelayStatus) bool {
 			return r.Name == label && !r.Lost && !r.Pending && !r.Draining && r.Error == ""
 		}) {
@@ -180,6 +183,19 @@ func (g *simulatedGroup) Read(ctx context.Context, b j.Binding, name string) (wo
 			}
 		}
 		v.Owners = append(v.Owners, o)
+	}
+	if v.Settled && (b.Case == "A" || b.Case == "B") {
+		switch b.Step {
+		case "before":
+			if g.handoffRelays == nil {
+				g.handoffRelays = make(map[string]*workerHandoffRelays)
+			}
+			g.handoffRelays[b.Case] = &workerHandoffRelays{Before: counters}
+		case "after":
+			if d := g.handoffRelays[b.Case]; d != nil && d.After == nil {
+				d.After = &counters
+			}
+		}
 	}
 	return v, nil
 }
