@@ -8,6 +8,7 @@ import (
 	"time"
 
 	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
+	"github.com/relaishq/relais/internal/operatorgates/observe"
 )
 
 // Control and group history start from the pre-fault observation. Either may
@@ -17,7 +18,6 @@ func (r *runner) observe(ctx, follow context.Context, before View, action j.Acti
 	var handoffErr error
 	wg.Go(func() {
 		r.c.Handoff, handoffErr = r.Control.Handoff(follow, r.bind("handoff"), before.Snapshot, action)
-		r.c.Handoff.Request = bracket
 	})
 	log, activityErr := r.Membership.Follow(follow, action, before.Cursor)
 	r.c.Actions[0].Activities, r.c.Actions[0].Complete = log.Activities, log.Complete
@@ -50,6 +50,17 @@ func (r *runner) observe(ctx, follow context.Context, before View, action j.Acti
 	}
 	// Read the post-handoff leases after both independent observations return.
 	wg.Wait()
+	h := &r.c.Handoff
+	h.Request = bracket
+	if h.Path == "takeover" {
+		// Control observes recovery. Only membership observes the process death.
+		h.Origin, h.OriginProcess, h.ActualStart = "", "", nil
+		k := log.Kill
+		if action.Effect == "applied" && h.Action == action.ID && k != nil && k.Process != "" && k.Process == h.From.Process &&
+			bracket != nil && h.Completion != nil && k.End.Lower >= bracket.Lower && k.End.Upper <= h.Completion.Lower && observe.Numbers(k.End) == nil {
+			h.Origin, h.OriginProcess, h.ActualStart = "worker-kill", k.Process, &k.End
+		}
+	}
 	v, viewErr := r.settled(follow, "after", r.plan.Zones[:], cursor)
 	r.c.After = v.Snapshot
 	err := errors.Join(handoffErr, activityErr, admissionErr, viewErr)

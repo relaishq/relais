@@ -30,7 +30,7 @@ type simulatedGroup struct {
 	origin                      time.Time
 	members                     [2]groupMember
 	zones                       []string
-	history                     []j.Activity
+	history                     []groupActivity
 	next                        int
 	pending                     *groupChurn
 	presence                    *retirementPoll
@@ -39,6 +39,11 @@ type groupChurn struct {
 	action      j.Action
 	index       int
 	zone, cause string
+}
+
+type groupActivity struct {
+	j.Activity
+	kill *workerloss.WorkerKill
 }
 
 func (g *simulatedGroup) cursor() uint64 { return uint64(1 + len(g.history)) }
@@ -214,15 +219,25 @@ func (g *simulatedGroup) change(ctx context.Context, b j.Binding, prior workerlo
 		return j.Action{}, workerloss.ErrRefused
 	}
 	m := g.members[i]
+	if g.d.containerIDs[m.slot] != m.id {
+		return j.Action{}, workerloss.ErrRefused
+	}
 	g.next++
 	action := j.Action{Binding: b, ID: "simulated-" + strconv.Itoa(g.next), Group: g.name, Kind: kind, Target: target, WithoutShutdown: kind == "terminate-owner", Effect: "unknown"}
+	var origin time.Time
 	if b.Step == "fault" {
+		origin = g.origin
 		g.watchRetirement(ctx, now.Members[i].Worker)
 	}
-	if err = g.d.removeMember(ctx, m.slot, kind != "terminate-owner" && g.mode == "orderly"); err != nil {
+	end, err := g.d.removeMember(ctx, m.slot, kind != "terminate-owner" && g.mode == "orderly", origin)
+	if err != nil {
 		return action, err
 	}
-	g.history = append(g.history, j.Activity{Cursor: g.cursor() + 1, Action: action.ID, Kind: "retire", Cause: cause, Instance: m.id, Zone: m.zone, Completed: true, HealthyBefore: now.Members[i].Healthy, ServingBefore: now.Members[i].Serving})
+	retired := groupActivity{Activity: j.Activity{Cursor: g.cursor() + 1, Action: action.ID, Kind: "retire", Cause: cause, Instance: m.id, Zone: m.zone, Completed: true, HealthyBefore: now.Members[i].Healthy, ServingBefore: now.Members[i].Serving}}
+	if end != nil {
+		retired.kill = &workerloss.WorkerKill{Process: now.Members[i].Worker.Process, End: *end}
+	}
+	g.history = append(g.history, retired)
 	if kind == "narrow-zone" {
 		g.zones = []string{simZoneOne}
 	}
@@ -256,7 +271,7 @@ func (g *simulatedGroup) launch(ctx context.Context) error {
 	}
 	m := groupMember{slot: slot, ip: ip, zone: p.zone, id: g.d.containerIDs[slot]}
 	g.members[p.index] = m
-	g.history = append(g.history, j.Activity{Cursor: g.cursor() + 1, Action: p.action.ID, Kind: "launch", Cause: p.cause, Instance: m.id, Zone: p.zone, Completed: true})
+	g.history = append(g.history, groupActivity{Activity: j.Activity{Cursor: g.cursor() + 1, Action: p.action.ID, Kind: "launch", Cause: p.cause, Instance: m.id, Zone: p.zone, Completed: true}})
 	g.pending = nil
 	return nil
 }
@@ -269,7 +284,10 @@ func (g *simulatedGroup) Follow(ctx context.Context, action j.Action, cursor uin
 	log := workerloss.ActivityLog{Complete: err == nil && action.Effect == "applied"}
 	for _, e := range g.history {
 		if e.Cursor > cursor {
-			log.Activities = append(log.Activities, e)
+			log.Activities = append(log.Activities, e.Activity)
+			if e.Action == action.ID && e.kill != nil {
+				log.Kill = e.kill
+			}
 		}
 	}
 	return log, err

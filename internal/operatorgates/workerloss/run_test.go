@@ -24,6 +24,7 @@ type groupFake struct {
 	in                   j.Input
 	plan                 Plan
 	mode                 string
+	kills                map[string]*WorkerKill // membership observations by action ID
 	current              j.Snapshot
 	active               []j.Owner
 	writes, reads, holds []string
@@ -215,7 +216,7 @@ func (g *groupFake) Follow(ctx context.Context, a j.Action, cursor uint64) (Acti
 	case <-ctx.Done():
 		return ActivityLog{}, ctx.Err()
 	}
-	return ActivityLog{Activities: g.c(a.Binding).Actions[0].Activities, Complete: true}, nil
+	return ActivityLog{Activities: g.c(a.Binding).Actions[0].Activities, Complete: true, Kill: g.kills[a.ID]}, nil
 }
 
 func (g *groupFake) Handoff(ctx context.Context, b j.Binding, s j.Snapshot, a j.Action) (j.Handoff, error) {
@@ -351,6 +352,73 @@ func (g *groupFake) Closed(ctx context.Context, b j.Binding, ids []j.CallID) (j.
 		c.Released = nil
 	}
 	return c, nil
+}
+
+func TestTakeoverPauseWithMeasuredKill(t *testing.T) {
+	// The affected caller receives the queued packets at 3.5 s. Control
+	// records completion at 4 s, after both tracks have already resumed.
+	for _, tc := range []struct {
+		name, process    string
+		lowerMS, upperMS int
+	}{
+		{name: "missing"},
+		{"owner kill", "process-1", 3101, 3110},
+		{"zone return kill", "process-3", 3101, 3110},
+		{"another process", "process-2", 3101, 3110},
+		{"unbounded", "process-1", 3101, 0},
+		{"before request", "process-1", 2999, 3110},
+		{"after completion", "process-1", 3101, 4001},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGroup(t, "move-to-takeover")
+			caseIndex := 0
+			c := &g.in.A
+			if tc.name == "zone return kill" {
+				caseIndex, c = 1, &g.in.B
+			}
+			c.Handoff.Request.Upper = 3120 * time.Millisecond
+			for _, track := range []*j.Track{c.Calls[0].Audio, c.Calls[0].Video} {
+				for i, at := range track.Arrivals {
+					if at > 3100*time.Millisecond && at < 3500*time.Millisecond {
+						track.Arrivals[i] = 3500 * time.Millisecond
+					}
+				}
+			}
+			end := j.Bounds{Lower: time.Duration(tc.lowerMS) * time.Millisecond, Upper: time.Duration(tc.upperMS) * time.Millisecond}
+			if tc.process != "" {
+				g.kills = map[string]*WorkerKill{c.Actions[0].ID: {Process: tc.process, End: end}}
+			}
+			in, err := Run(t.Context(), g.plan, Ports{g, g, g})
+			require.NoError(t, err)
+			row := j.Judge(in).Cases[caseIndex].Calls[0]
+			h := in.A.Handoff
+			if caseIndex == 1 {
+				h = in.B.Handoff
+			}
+			if tc.name == "owner kill" || tc.name == "zone return kill" {
+				require.Equal(t, "pass", row.Outcome, row.Causes)
+				require.Equal(t, "worker-kill", h.Origin)
+				require.Equal(t, tc.process, h.OriginProcess)
+				require.Equal(t, &end, h.ActualStart)
+				for _, track := range []j.TrackResult{row.Audio, row.Video} {
+					require.Equal(t, 400*time.Millisecond, track.Event.Lower)
+					require.Equal(t, track.Event.Lower, track.Event.Upper)
+				}
+				require.Equal(t, "complete", in.B.Procedure)
+				return
+			}
+			require.Equal(t, "inconclusive", row.Outcome)
+			require.ElementsMatch(t, []string{"audio-outside-gap-unproven", "video-outside-gap-unproven"}, row.Causes)
+			for _, track := range []j.TrackResult{row.Audio, row.Video} {
+				require.Equal(t, 400*time.Millisecond, track.Event.Upper)
+				require.Less(t, track.Event.Lower, track.Event.Upper)
+			}
+			require.Empty(t, h.Origin)
+			require.Empty(t, h.OriginProcess)
+			require.Nil(t, h.ActualStart)
+			require.Equal(t, "not-run", in.B.Procedure)
+		})
+	}
 }
 
 func TestProceduresThroughWorkerJudge(t *testing.T) {

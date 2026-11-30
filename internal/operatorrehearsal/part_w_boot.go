@@ -8,6 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
 )
 
 const coldHostCheck = `set -eu
@@ -39,22 +42,32 @@ func (d *Deployment) newGroupHost(ctx context.Context, slot, address string) (*T
 	return &topology, d.createHost(ctx, &topology, slot, topology.Config.Name+"-host", ca, true)
 }
 
-func (d *Deployment) removeMember(ctx context.Context, slot string, orderly bool) error {
+// A nonzero caller origin requests an exit measurement for an abrupt fault.
+func (d *Deployment) removeMember(ctx context.Context, slot string, orderly bool, origin time.Time) (*j.Bounds, error) {
 	id := d.containerIDs[slot]
 	if !dockerID.MatchString(id) {
-		return errors.New("worker-container-unconfirmed")
+		return nil, errors.New("worker-container-unconfirmed")
 	}
+	var end *j.Bounds
 	if orderly {
 		// The image stop signal asks systemd to shut down the whole host.
 		if _, err := d.command(ctx, "orderly-worker-shutdown", []string{"docker", "stop", "--time", "90", id}, nil); err != nil {
-			return err
+			return nil, err
 		}
+	} else if !origin.IsZero() {
+		// Default SIGKILL waits for container exit. Exclude removal of the
+		// writable layer and replacement boot from the process-end bracket.
+		lower := time.Since(origin)
+		if _, err := d.command(ctx, "kill-worker", []string{"docker", "kill", id}, nil); err != nil {
+			return nil, err
+		}
+		end = &j.Bounds{Lower: lower, Upper: time.Since(origin)}
 	}
 	_, err := d.command(ctx, "remove-worker", []string{"docker", "rm", "-f", id}, nil)
 	if err == nil {
 		delete(d.containerIDs, slot)
 	}
-	return err
+	return end, err
 }
 
 // Each negative starts with an unused address and an empty container root. It
@@ -92,7 +105,7 @@ test ! -e /run/relais/worker.env
 `); err != nil {
 			return err
 		}
-		if err = d.removeMember(ctx, slot, false); err != nil {
+		if _, err = d.removeMember(ctx, slot, false, time.Time{}); err != nil {
 			return err
 		}
 	}

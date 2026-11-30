@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
@@ -81,6 +82,70 @@ func TestSimulatedGroupRefusesForeignOwnerAndZone(t *testing.T) {
 	want := j.Binding{Run: "foreign"}
 	_, err = g.Read(t.Context(), want, g.name)
 	require.ErrorIs(t, err, workerloss.ErrRefused)
+}
+
+func TestGroupReportsProcessEndForAbruptFaults(t *testing.T) {
+	for _, tc := range []struct{ name, mode, step string }{
+		{"owner loss even in orderly job", "orderly", "terminate"},
+		{"abrupt zone return", "abrupt", "restore"},
+		{"orderly zone return", "orderly", "restore"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, status := readyWorkerGroup()
+				g.origin, g.mode, g.zones = time.Now().Add(-time.Second), tc.mode, []string{simZoneOne}
+				g.d.containerIDs = map[string]string{}
+				for i := range g.members {
+					m := &g.members[i]
+					m.slot, m.zone, m.id = m.id, simZoneOne, strings.Repeat([]string{"a", "b"}[i], 64)
+					g.d.containerIDs[m.slot] = m.id
+				}
+				status.Calls = []controlplane.CallStatus{{ID: "s1", Owner: status.Workers[0].Name, Address: status.Workers[0].Address, Epoch: 1}}
+				b := j.Binding{Run: g.name, Step: "before"}
+				v, err := g.Read(t.Context(), b, g.name)
+				require.NoError(t, err)
+				victim := v.Members[1].Worker
+				if tc.step == "terminate" {
+					victim = v.Members[0].Worker
+				}
+				runner := g.d.Runner
+				var commands [][]string
+				g.d.Runner = commandRunner(func(ctx context.Context, cmd Command) CommandResult {
+					switch cmd.Label {
+					case "kill-worker", "orderly-worker-shutdown", "remove-worker":
+						commands = append(commands, cmd.Args)
+						time.Sleep(20 * time.Millisecond)
+						return CommandResult{Code: code(0)}
+					default:
+						return runner.Run(ctx, cmd)
+					}
+				})
+				var a j.Action
+				b.Step = "fault"
+				if tc.step == "terminate" {
+					a, err = g.Terminate(t.Context(), b, v, victim)
+				} else {
+					a, err = g.SetZones(t.Context(), b, v, []string{simZoneOne, simZoneTwo})
+				}
+				require.NoError(t, err)
+				defer g.presence.cancel()
+				// The fixture has no replacement boot template. The confirmed
+				// retirement remains observable even when launch fails.
+				log, err := g.Follow(t.Context(), a, v.Cursor)
+				require.EqualError(t, err, "worker-group-template-missing")
+				require.Len(t, log.Activities, 1)
+				require.Equal(t, victim.Instance, log.Activities[0].Instance)
+				stop := []string{"docker", "kill", victim.Instance}
+				if tc.step == "restore" && tc.mode == "orderly" {
+					stop = []string{"docker", "stop", "--time", "90", victim.Instance}
+					require.Nil(t, log.Kill)
+				} else {
+					require.Equal(t, &workerloss.WorkerKill{Process: victim.Process, End: j.Bounds{Lower: time.Second, Upper: 1020 * time.Millisecond}}, log.Kill)
+				}
+				require.Equal(t, [][]string{stop, {"docker", "rm", "-f", victim.Instance}}, commands)
+			})
+		})
+	}
 }
 
 func TestWorkerHandoffReadsTheAffectedLeaseAndControlClock(t *testing.T) {

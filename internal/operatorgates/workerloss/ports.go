@@ -34,6 +34,15 @@ type View struct {
 type ActivityLog struct {
 	Activities []j.Activity
 	Complete   bool
+	Kill       *WorkerKill
+}
+
+// WorkerKill records the process that the followed action abruptly terminated.
+// End brackets its observed death on the caller generation's monotonic clock.
+// Leave Kill nil for an orderly shutdown or when only submission is observed.
+type WorkerKill struct {
+	Process string
+	End     j.Bounds
 }
 
 // Membership has exactly two actuators. Each must check the supplied prior

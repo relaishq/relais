@@ -25,6 +25,10 @@ Control logs a single verified challenge digest after it authenticates a new wor
 
 For an orderly handoff, control reports `last_move_kind=move`, the new worker lease and both move timestamps. The adapter checks that control’s rebuild start still matches the start observed under the original systemd invocation. Status has no per-move control process ID. The adapter uses that invocation for both the handoff’s control and its origin process, so the judge’s process-ID equality cannot independently verify which process initiated the move.
 
+For owner loss in case A and abrupt zone return in case B, the group reads the caller generation’s monotonic clock immediately before and after a successful `docker kill` of the selected container ID. The default SIGKILL waits for container exit, by which time the worker process has ended. The group records this bracket with the retiring member’s verified process identity, before container removal and replacement boot. An orderly systemd shutdown produces no kill bracket.
+
+The paid membership adapter must observe the abrupt end of the specific worker process and bound that observation on the caller generation’s clock. An accepted termination request alone supplies only the submission time. The procedure sets `worker-kill` on a takeover when the measured process matches the prior owner and the full bracket lies between submission start and the earliest control completion. If that evidence is unavailable, the judge keeps the wider takeover window.
+
 Immediately before hangup, the caller reads each session’s current lease from control. After hangup, `Closed` requires ready control, a settled group and zero owners. It infers release only for sessions with an observed owner before hangup and a successful caller hangup. Control does not publish a per-session release receipt.
 
 ## Running on hosted Linux
