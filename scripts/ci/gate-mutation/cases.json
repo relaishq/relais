@@ -8155,10 +8155,32 @@
     "File": "internal/operatorgates/trials.go",
     "Function": "trials",
     "Receiver": "procedure",
-    "Old": "if purpose == \"trial-ready\" {",
-    "New": "if false && purpose == \"trial-ready\" {",
+    "Old": "purpose == \"trial-ready\" || ",
+    "New": "",
     "Test": "TestTrialReadyObservesMailboxStop",
     "Marker": "mailbox caller stop did not terminate polling",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-takeover-polls-deadline",
+    "File": "internal/operatorgates/trials.go",
+    "Function": "trials",
+    "Receiver": "procedure",
+    "Old": " || purpose == \"trial-takeover\"",
+    "New": "",
+    "Test": "TestTrialTakeoverObservesMailboxStop/stopped",
+    "Marker": "takeover polling outcome",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-interrupts-settlement",
+    "File": "internal/operatorgates/trials.go",
+    "Function": "trials",
+    "Receiver": "procedure",
+    "Old": "purpose == \"trial-takeover\"",
+    "New": "purpose == \"trial-takeover\" || purpose == \"trial-settled\"",
+    "Test": "TestTrialSettledRestartsWorkerAfterCallerStop",
+    "Marker": "caller stop interrupted worker settlement",
     "Package": "./internal/operatorgates"
   },
   {

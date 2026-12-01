@@ -771,6 +771,8 @@
     "caller-stopped-reason-unpublished",
     "caller-stopped-unknown-reason-unsafe",
     "caller-stopped-trial-polls-deadline",
+    "caller-stopped-takeover-polls-deadline",
+    "caller-stopped-interrupts-settlement",
     "caller-stopped-receipt-dropped",
     "caller-stopped-late-receipt-not-retained",
     "caller-stopped-collection-qualifies",
@@ -6259,6 +6261,18 @@
     {
       "id": "caller-stopped-trial-polls-deadline",
       "test": "TestTrialReadyObservesMailboxStop",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-takeover-polls-deadline",
+      "test": "TestTrialTakeoverObservesMailboxStop/stopped",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-interrupts-settlement",
+      "test": "TestTrialSettledRestartsWorkerAfterCallerStop",
       "package": "./internal/operatorgates",
       "evidence": "killed"
     },
