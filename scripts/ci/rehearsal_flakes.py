@@ -60,6 +60,12 @@ def clean_media(media, expected_gates):
     return True
 
 
+def before_gates(report):
+    return (all(report.get(k) == [] for k in
+                ('gates', 'clocks', 'callerTiming', 'timingUndecided', 'exemptions')) and
+            'pooledMedia' in report and report['pooledMedia'] is None)
+
+
 def classify_clock_select(report):
     if (report.get('verdict') != 'failed' or report.get('latched') is not False or
             report.get('cleanup') is not True or report.get('uncertainties') != [] or
@@ -71,19 +77,22 @@ def classify_clock_select(report):
     if (not isinstance(failures, list) or len(failures) != len(expected) or
             not all(isinstance(f, str) for f in failures) or set(failures) != expected):
         return NOT_KNOWN, 'unexplained-failure-code'
-    if (any(report.get(k) != [] for k in
-            ('gates', 'clocks', 'callerTiming', 'timingUndecided', 'exemptions')) or
-            'pooledMedia' not in report or report['pooledMedia'] is not None):
+    if not before_gates(report):
         return NOT_KNOWN, 'work-present-before-clock-selection'
     clock = report['clockSelection']
     windows = clock.get('failedWindows')
     if (not isinstance(windows, list) or not windows or any(
             not isinstance(w, dict) or w.get('cause') != 'clock-select-ceiling' for w in windows)):
         return NOT_KNOWN, 'clock-selection-windows-not-ceiling'
-    cpu = report.get('cpu')
+    if reason := unstarted_cpu_error(report.get('cpu')):
+        return NOT_KNOWN, reason
+    return 'clock-select-flake', 'clock-select-ceiling-before-any-gate'
+
+
+def unstarted_cpu_error(cpu):
     if (not isinstance(cpu, dict) or cpu.get('callerAffinities') != [] or
             cpu.get('phases') != []):
-        return NOT_KNOWN, 'cpu-work-present-before-clock-selection'
+        return 'cpu-work-present-before-clock-selection'
     calibration = cpu.get('calibration')
     if (not isinstance(calibration, dict) or calibration.get('passed') is not False or
             calibration.get('checks') != [] or
@@ -92,18 +101,28 @@ def classify_clock_select(report):
                 ('samples', 'mediaNs', 'flaggedNs', 'flaggedPercent', 'peakP99Ns', 'peakMaxNs',
                  'peakCpuPerGomaxprocs', 'decoderDropped', 'decoderErrors', 'completedCalls',
                  'duplicatePackets'))):
-        return NOT_KNOWN, 'calibration-not-unstarted'
+        return 'calibration-not-unstarted'
     window = calibration.get('mediaWindow')
     if (not isinstance(window, dict) or window.get('flaggedIntervals') != [] or any(
             type(window.get(k)) is not int or window[k] != 0 for k in
             ('firstVideoSendOffsetMs', 'hangUpOffsetMs', 'clippedFlaggedMs', 'mediaWindowMs'))):
-        return NOT_KNOWN, 'calibration-media-present-before-clock-selection'
-    return 'clock-select-flake', 'clock-select-ceiling-before-any-gate'
+        return 'calibration-media-present-before-clock-selection'
+    return None
 
 
 def classify(report):
     if not isinstance(report, dict) or type(report.get('schemaVersion')) is not int or report['schemaVersion'] != 1:
         return NOT_KNOWN, 'unsupported-report'
+    if report.get('errors') == ['boot-failed', 'registry-rate-limited']:
+        expected = report['errors'] + ['calibration-failed', 'gate-count-differs',
+                                       'pooled-media-not-passed', 'relay-host-loss-not-passed']
+        if (report.get('verdict') == 'failed' and report.get('cleanup') is True and
+                report.get('latched') is False and report.get('uncertainties') == [] and
+                report.get('failures') == expected and
+                all(k not in report for k in ('clockSelection', 'clockCoverage', 'relayLoss', 'headCaller', 'partR')) and
+                before_gates(report) and unstarted_cpu_error(report.get('cpu')) is None):
+            return 'registry-rate-limit-flake', 'base-image-pull-rate-limited'
+        return NOT_KNOWN, 'not-a-registry-only-boot-failure'
     clock = report.get('clockSelection')
     if isinstance(clock, dict) and clock.get('cause') == 'clock-select-ceiling':
         return classify_clock_select(report)

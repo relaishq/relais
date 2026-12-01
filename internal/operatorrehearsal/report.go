@@ -172,7 +172,7 @@ func publicCode(s string) string {
 		}
 	}
 	switch s {
-	case "template-chrony-missing", "container-unready:store-ready", "container-unready:store-cluster", "container-unready:time-ready", "container-unready:systemd":
+	case registryRateLimited, "template-chrony-missing", "container-unready:store-ready", "container-unready:store-cluster", "container-unready:time-ready", "container-unready:systemd":
 		return s
 	case "diagnostics-save-failed", "clock-binding-failed", "clock-history-incomplete", "clock-binding-missing", "clock-select-ceiling":
 		return s
