@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +22,49 @@ import (
 	"github.com/relaishq/relais/pkg/storage"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRemoteCreateCountsOnceBeforeReply(t *testing.T) {
+	offer, err := os.ReadFile("../callharness/testdata/chrome-offer.sdp")
+	require.NoError(t, err)
+	forHTTPRecoveryStores(t, func(t *testing.T, store sessionstore.Store) {
+		addr := netip.MustParseAddrPort("127.0.0.1:1")
+		worker, err := mediaworker.New(mediaworker.Config{ListenAddr: "127.0.0.1:0",
+			Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, Owners: store}})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, worker.Close()) }()
+		handler := worker.PrivateHandler()
+		held, release := make(chan struct{}), make(chan struct{})
+		var first atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if first.CompareAndSwap(false, true) {
+				reply := httptest.NewRecorder()
+				handler.ServeHTTP(reply, r)
+				close(held)
+				<-release
+				w.WriteHeader(reply.Code)
+				_, _ = w.Write(reply.Body.Bytes())
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}))
+		defer server.Close()
+		p := controlplane.NewWithConfig(nil, store, controlplane.Config{WorkerCallCap: 2})
+		require.NoError(t, p.Register("a", worker.LocalAddr(), &controlplane.RemoteWorker{URL: server.URL, Client: server.Client()}))
+		ctx := t.Context()
+		done := make(chan error, 1)
+		go func() { _, _, err := p.Create(ctx, string(offer), "a"); done <- err }()
+		select {
+		case <-held:
+		case err := <-done:
+			t.Fatalf("create returned before its reply was held: %v", err)
+		}
+		defer func() { close(release); require.NoError(t, <-done) }()
+		_, _, err = p.Create(ctx, string(offer), "a")
+		require.NoError(t, err)
+		_, _, err = p.Create(ctx, string(offer), "a")
+		require.ErrorIs(t, err, controlplane.ErrAtCapacity)
+	})
+}
 
 // A real caller crosses both HTTP adapters and the UDP drain barrier. The
 // external harness owns no topology, and closing it must leave the system up.

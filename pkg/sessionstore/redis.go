@@ -258,7 +258,11 @@ if op=='inventory' then
  if not blob then return {0} end
  return {1,blob,redis.call('HGET',KEYS[1],'state_seq') or ''}
 elseif op=='settle' or op=='indexed' then
- if matches() then return reply() end
+ if matches() then
+  local live=reply()
+  if op=='indexed' then live[5]=redis.call('HGET',KEYS[1],'create_reservation') or '' end
+  return live
+ end
  -- A young prepublication may still commit. Never fence or prune it.
  if op=='indexed' and newer(epoch) and now()<tonumber(ARGV[6])+tonumber(ARGV[7]) then return {3} end
  if op=='indexed' and not current[1] and redis.call('GET',KEYS[3])==owner .. '/' .. epoch then
@@ -275,6 +279,7 @@ elseif op=='claim' then
  retain(epoch)
  redis.call('DEL',KEYS[2],KEYS[5])
  componentsDelete()
+ if ARGV[6] and ARGV[6]~='' then redis.call('HSET',KEYS[1],'create_reservation',ARGV[6]) end
  return write(owner,epoch)
 elseif op=='get' or op=='state' or op=='checkpoint' then
  if not current[1] then
@@ -319,6 +324,7 @@ if op=='renew' then return write(owner,epoch)
 elseif op=='transfer' then
  if not newer(ARGV[7]) then return {-3} end
  retain(ARGV[7])
+ redis.call('HDEL',KEYS[1],'create_reservation')
  redis.call('DEL',KEYS[5])
  return write(ARGV[6],ARGV[7])
 elseif op=='sequence' then
@@ -652,7 +658,7 @@ func (r *Redis) claim(ctx context.Context, id string, worker netip.AddrPort, ttl
 	if err := r.indexContext(ctx, candidate, ttl); err != nil {
 		return Lease{}, err
 	}
-	result, err := r.run(ctx, "claim", id, worker.String(), epoch, ttl)
+	result, err := r.run(ctx, "claim", id, worker.String(), epoch, ttl, CreateReservation(ctx))
 	if errors.Is(err, errEpochOvertaken) {
 		r.unindex(candidate)
 		return Lease{}, err
@@ -934,6 +940,7 @@ func (r *Redis) ListByWorker(ctx context.Context, worker netip.AddrPort) ([]Leas
 		if e != nil {
 			continue
 		}
+		lease.CreateReservation, _ = result[4].(string)
 		leases = append(leases, lease)
 	}
 	if len(stale) > 0 {

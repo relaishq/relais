@@ -44,8 +44,9 @@ var RemoteErrors = map[string]error{
 }
 
 type CreateRequest struct {
-	Offer     string `json:"offer"`
-	RelaySlot string `json:"relay_slot,omitempty"`
+	Offer       string `json:"offer"`
+	RelaySlot   string `json:"relay_slot,omitempty"`
+	Reservation string `json:"reservation,omitempty"`
 }
 type CreateReply struct {
 	Lease  sessionstore.Lease `json:"lease"`
@@ -160,7 +161,12 @@ func (w *Worker) PrivateHandler() http.Handler {
 		if !privateapi.Read(rw, r, &req) {
 			return
 		}
-		id, answer, lease, err := w.CreateSessionAtRelay(r.Context(), req.Offer, req.RelaySlot)
+		if len(req.Reservation) > 64 {
+			http.Error(rw, "create reservation too long", http.StatusBadRequest)
+			return
+		}
+		ctx := sessionstore.WithCreateReservation(r.Context(), req.Reservation)
+		id, answer, lease, err := w.CreateSessionAtRelay(ctx, req.Offer, req.RelaySlot)
 		if err != nil {
 			workerAPIError(rw, err)
 			return

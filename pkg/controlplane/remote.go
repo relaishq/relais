@@ -53,7 +53,7 @@ func (w *RemoteWorker) CreateSessionWithLease(ctx context.Context, offer string)
 		return "", "", sessionstore.Lease{}, errors.Join(ErrCreateNotSent, err)
 	}
 	var reply mediaworker.CreateReply
-	err := privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/sessions", mediaworker.CreateRequest{Offer: offer}, &reply, mediaworker.RemoteErrors)
+	err := privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/sessions", mediaworker.CreateRequest{Offer: offer, Reservation: sessionstore.CreateReservation(ctx)}, &reply, mediaworker.RemoteErrors)
 	var dial *net.OpError
 	if errors.As(err, &dial) && dial.Op == "dial" {
 		err = errors.Join(ErrCreateNotSent, dial)

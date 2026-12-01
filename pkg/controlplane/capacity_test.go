@@ -47,36 +47,65 @@ type pendingCreateWorker struct {
 type publishedCreateWorker struct {
 	*fakeWorker
 	published, release chan struct{}
+	rollback           error
 }
 
 func (w *publishedCreateWorker) CreateSession(ctx context.Context, offer string) (string, string, error) {
 	id, answer, err := w.fakeWorker.CreateSession(ctx, offer)
+	if offer != "held offer" || err != nil {
+		return id, answer, err
+	}
 	close(w.published)
 	select {
 	case <-w.release:
 	case <-ctx.Done():
 		return "", "", ctx.Err()
 	}
+	if w.rollback != nil {
+		if err := w.EndSession(id); err != nil {
+			return "", "", err
+		}
+		return "", "", w.rollback
+	}
 	return id, answer, err
 }
 
-func TestWorkerCapPublishedCreateIsTemporarilyCountedTwice(t *testing.T) {
+func TestWorkerCapPublishedCreateCountsOnce(t *testing.T) {
 	p, a, _, _ := setup(t)
 	p.config.WorkerCallCap = 2
 	gate := &publishedCreateWorker{fakeWorker: a, published: make(chan struct{}), release: make(chan struct{})}
 	p.workers["a"].worker = gate
 	done := make(chan error, 1)
-	go func() { _, _, err := p.Create(t.Context(), "offer", "a"); done <- err }()
+	go func() { _, _, err := p.Create(t.Context(), "held offer", "a"); done <- err }()
 	<-gate.published
+	defer func() { close(gate.release); require.NoError(t, <-done) }()
 	_, _, err := p.Create(t.Context(), "offer", "a")
-	require.ErrorIs(t, err, ErrAtCapacity)
-	close(gate.release)
-	require.NoError(t, <-done)
-	p.workers["a"].worker = a
-	_, _, err = p.Create(t.Context(), "offer", "a")
-	require.NoError(t, err, "settlement frees the conservative duplicate count")
+	require.NoError(t, err, "the second slot is available before the first reply")
 	_, _, err = p.Create(t.Context(), "third offer", "a")
 	require.ErrorIs(t, err, ErrAtCapacity, "the product cap remains two")
+	require.NoError(t, p.SamplePool(t.Context()))
+	sample := p.PoolSnapshot()
+	require.Equal(t, 2, *sample.Demand)
+	require.Zero(t, sample.Reservations)
+}
+
+func TestWorkerCapRolledBackCreateFreesSlot(t *testing.T) {
+	p, a, _, _ := setup(t)
+	p.config.WorkerCallCap = 1
+	gate := &publishedCreateWorker{fakeWorker: a, published: make(chan struct{}), release: make(chan struct{}), rollback: errors.New("create rolled back")}
+	p.workers["a"].worker = gate
+	ctx := t.Context()
+	done := make(chan error, 1)
+	go func() { _, _, err := p.Create(ctx, "held offer", "a"); done <- err }()
+	<-gate.published
+	_, _, full := p.Create(ctx, "offer", "a")
+	close(gate.release)
+	require.ErrorIs(t, <-done, gate.rollback)
+	require.ErrorIs(t, full, ErrAtCapacity)
+	_, _, err := p.Create(ctx, "replacement", "a")
+	require.NoError(t, err)
+	_, _, err = p.Create(ctx, "over cap", "a")
+	require.ErrorIs(t, err, ErrAtCapacity)
 }
 
 func (w *pendingCreateWorker) CreateSession(ctx context.Context, offer string) (string, string, error) {
@@ -161,14 +190,7 @@ func TestWorkerCapConcurrentCreates(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	// A lease published before its create reply can conservatively count
-	// alongside its still-live reservation. Once requests settle, all six
-	// slots must be usable, and the next create must be refused.
-	require.LessOrEqual(t, successes.Load(), int64(6))
-	for accepted := successes.Load(); accepted < 6; accepted++ {
-		_, _, err := p.Create(context.Background(), "offer", "")
-		require.NoError(t, err)
-	}
+	require.EqualValues(t, 6, successes.Load())
 	_, _, err := p.Create(context.Background(), "offer", "")
 	require.ErrorIs(t, err, ErrAtCapacity)
 	for _, w := range []*fakeWorker{a, b} {
@@ -176,6 +198,39 @@ func TestWorkerCapConcurrentCreates(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, leases, 3)
 	}
+}
+
+func TestWorkerCapConcurrentCreatesWithUnrelatedLease(t *testing.T) {
+	p, a, _, _ := setup(t)
+	p.config.WorkerCallCap = 3
+	ctx := t.Context()
+	gate := &pendingCreateWorker{fakeWorker: a, started: make(chan struct{}), release: make(chan struct{})}
+	p.workers["a"].worker = gate
+	done := make(chan error, 1)
+	go func() { _, _, err := p.Create(ctx, "offer", "a"); done <- err }()
+	<-gate.started
+	defer func() { close(gate.release); require.NoError(t, <-done) }()
+
+	// A lease appearing after admission need not belong to the held create.
+	_, err := p.store.Claim(ctx, "unrelated", a.addr, time.Minute)
+	require.NoError(t, err)
+	start := make(chan struct{})
+	var admitted atomic.Int64
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			<-start
+			_, _, err := p.Create(ctx, "offer", "a")
+			if err == nil {
+				admitted.Add(1)
+			} else if !errors.Is(err, ErrAtCapacity) {
+				t.Errorf("unexpected refusal: %v", err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	require.EqualValues(t, 1, admitted.Load())
 }
 
 func TestWorkerCapPlannedMoveAndDrainStayPut(t *testing.T) {
