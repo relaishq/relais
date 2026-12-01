@@ -162,15 +162,26 @@ func TestRelayMetricsCountDeliveryChange(t *testing.T) {
 func TestRelayMetricsCountRollback(t *testing.T) {
 	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
 		p, worker, _, id := relayFailurePlane(t, store, sessionstore.RelayConfirmDecode)
+		c, err := p.lookup(id)
+		require.NoError(t, err)
+		// A caller can switch only after control publishes the relay-change event.
+		waitForEvent := func(generation uint64) {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				c.stateMu.Lock()
+				defer c.stateMu.Unlock()
+				return c.relayEvent != nil && c.relayEvent.Generation == generation
+			}, 5*time.Second, time.Millisecond, "relay-change event for generation %d", generation)
+		}
 		server := httptest.NewServer(p.Handler())
 		defer server.Close()
 		done := make(chan error, 1)
 		go func() { done <- p.ChangeRelay(context.Background(), id, "r2") }()
-		waitAttempt(t, store, id, 1)
+		waitForEvent(1)
 		commitPending(t, store, id)
 		lease, rollback := waitRelayPendingAt(t, store, id, 1)
 		worker.noDelivery.Store(true) // the rollback is confirmed by A alone
-		waitAttempt(t, store, id, 2)
+		waitForEvent(2)
 		require.NoError(t, store.(sessionstore.RelayAssignments).CommitRelay(context.Background(), lease, rollback, sessionstore.RelayAssignment{Slot: "r1", Generation: 2}))
 		require.Equal(t, http.StatusNoContent, postProgress(t, server.URL+"/calls/"+id+"/media-progress", "application/json", `{"generation":2,"decoded_mids":["0"]}`).StatusCode)
 		require.ErrorIs(t, <-done, ErrRelayRolledBack)

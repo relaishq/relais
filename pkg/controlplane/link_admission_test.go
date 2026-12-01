@@ -326,6 +326,13 @@ func TestBlackholedLinkDoesNotDeclareWorkerDead(t *testing.T) {
 		return err == nil
 	}, 3*time.Second, 40*time.Millisecond)
 	stream.run(statusHandler())
+	// The ready frame can arrive while control still points to the closed peer.
+	require.Eventually(t, func() bool {
+		r.p.mu.Lock()
+		defer r.p.mu.Unlock()
+		o := &r.p.workers["a"].observation
+		return o.linkReconnects > 0 && !o.linkDown
+	}, 3*time.Second, time.Millisecond, "control must publish the reconnected command link")
 	_, err = r.links.entries["a"].remote.Status(context.Background())
 	require.NoError(t, err)
 }
