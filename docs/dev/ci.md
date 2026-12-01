@@ -29,7 +29,20 @@ The `build` job aggregates these results. Making that gate required in GitHub
 settings is a separate admin decision. Superseded PR runs are cancelled;
 main pushes and nightly runs are not cancelled by this policy.
 
-The Redis Cluster job also runs on PRs. It uses disposable local Redis processes
+A PR that only edits or adds regular Markdown files under `docs/` or at the
+repository root takes a docs-only path: the `changes` job classifies the
+local `git diff` against the PR base, and the heavy jobs skip. The classifier
+and its fallback list come from the PR base commit. Every change under `.github/`
+takes the full path, and reviewers must check workflow edits because a PR can
+change how the workflow uses the classifier. `build` requires `changes`, `quality`
+and `compatibility` to succeed on both paths. Other files, Markdown in other
+directories, any rename, delete, mode change or classifier error, and any path in
+`scripts/ci/docs-only-fallback.txt` (docs that code reads, the root `README.md`
+and build inputs) take the full path. `make check-rules` fails when code, a
+build file or a test fixture reads an unlisted `docs/` path or root Markdown
+file. Pushes, nightly and manual runs keep the full set of jobs for their event.
+
+The Redis Cluster job also runs on full-path PRs. It uses disposable local Redis processes
 on `ubuntu-24.04`, with TLS/ACL and process-topology coverage, and runs packages
 serially to protect the media timing gates. It remains outside the `build` aggregate.
 
