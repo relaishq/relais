@@ -2,6 +2,7 @@ package operatorrehearsal
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io/fs"
 	"os"
@@ -15,7 +16,7 @@ import (
 )
 
 func fixtureConfig() Config {
-	return Config{Name: "relais-fixture", Version: "0.3.0", Architecture: "x86_64", ArchiveSHA256: strings.Repeat("9", 64)}
+	return Config{Name: "relais-fixture", Version: "0.4.2", Architecture: "x86_64", ArchiveSHA256: strings.Repeat("9", 64)}
 }
 func fixtureTopology(t *testing.T) *Topology {
 	t.Helper()
@@ -26,16 +27,62 @@ func fixtureTopology(t *testing.T) *Topology {
 	return topology
 }
 
+func requireTemplateTree(t *testing.T, dir, commit string) {
+	t.Helper()
+	if exec.Command("git", "-C", dir, "cat-file", "-e", commit+"^{commit}").Run() != nil {
+		t.Skipf("template commit %s unavailable in this checkout", commit)
+	}
+}
+
+func TestPinnedReleaseTemplateUsesCommitTree(t *testing.T) {
+	// Ordinary CI also runs from shallow checkouts. Its HEAD tree is available.
+	// Point git at its metadata directory, which has no working template to read.
+	repo, err := exec.Command("git", "rev-parse", "--absolute-git-dir").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := exec.Command("git", "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := strings.TrimSpace(string(repo))
+	commit := strings.TrimSpace(string(ref))
+	cfg := fixtureConfig()
+	for _, pin := range []struct{ ref, version, archive string }{{commit, cfg.Version, cfg.ArchiveSHA256}, {comparisonTemplateCommit, "0.3.4", ReleaseASHA256}, {comparisonTemplateCommit, "0.3.5", ReleaseBSHA256}, {partRTemplateCommit, ReleaseRVersion, ReleaseRSHA256}} {
+		t.Run(pin.version, func(t *testing.T) {
+			requireTemplateTree(t, dir, pin.ref)
+			cfg.Version, cfg.ArchiveSHA256 = pin.version, pin.archive
+			got, err := loadTemplateAt(context.Background(), dir, pin.ref, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for path, digest := range map[string]string{
+				"deploy/aws/preview.yaml":                got.TemplateSHA256,
+				"deploy/aws/boot/run.sh":                 hash([]byte(got.Common.Files["/opt/relais/boot/run.sh"].Content)),
+				"deploy/aws/units/relais-worker.service": hash([]byte(got.Common.Files["/etc/systemd/system/relais-worker.service"].Content)),
+			} {
+				data, err := exec.Command("git", "-C", dir, "show", pin.ref+":"+path).Output()
+				if err != nil || hash(data) != digest {
+					t.Fatalf("wrong pinned file %s (%v)", path, err)
+				}
+			}
+		})
+	}
+}
+
 func TestTemplateTopologyUsesVerifiedBootFiles(t *testing.T) {
 	topology := fixtureTopology(t)
 	want := map[string]string{"relay": "10.42.0.10", "w1": "10.42.10.11", "w2": "10.42.11.12", "shared": "10.42.10.20"}
 	for slot, ip := range want {
 		host := topology.Hosts[slot]
+		if (slot == "w1" || slot == "w2") && host.Resource != "WorkerPool" {
+			t.Fatalf("head worker %s uses %s", slot, host.Resource)
+		}
 		if host.IP != ip {
 			t.Fatalf("%s address: %s", slot, host.IP)
 		}
 		env := host.Metadata.Files["/etc/relais/node.env"].Content
-		for _, required := range []string{"RELAIS_REDIS_ADDR=" + StoreEndpoint + ":16379\n", "RELAIS_REDIS_TLS=1\n", "RELAIS_REDIS_CLUSTER=1\n", "RELAY_PUBLIC=10.42.0.10\n", "WORKER_THREE=\n"} {
+		for _, required := range []string{"RELAIS_REDIS_ADDR=" + StoreEndpoint + ":16379\n", "RELAIS_REDIS_TLS=1\n", "RELAIS_REDIS_CLUSTER=1\n", "RELAY_PUBLIC=10.42.0.10\n"} {
 			if !strings.Contains(env, required) {
 				t.Fatalf("%s missing %s", slot, required)
 			}
@@ -61,10 +108,10 @@ func TestTemplateTopologyUsesVerifiedBootFiles(t *testing.T) {
 			}
 		}
 	}
-	if !reflect.DeepEqual(topology.Hosts["w1"].Secrets, []string{"WorkerPassword", "SnapshotKey"}) {
+	if !reflect.DeepEqual(topology.Hosts["w1"].Secrets, []string{"WorkerPassword", "SnapshotKey", "WorkerCredential"}) {
 		t.Fatal("wrong worker role")
 	}
-	if !reflect.DeepEqual(topology.Hosts["shared"].Secrets, []string{"ControlPassword", "SnapshotKey", "SignalToken"}) {
+	if !reflect.DeepEqual(topology.Hosts["shared"].Secrets, []string{"ControlPassword", "SnapshotKey", "SignalToken", "WorkerCredential"}) {
 		t.Fatal("wrong shared role")
 	}
 	if len(topology.Users) != 3 || len(topology.TemplateSHA256) != 64 {
@@ -220,7 +267,7 @@ func TestScopedTemplateReadRefusesOtherHostsAndSecrets(t *testing.T) {
 	for _, row := range []struct {
 		args     []string
 		accepted bool
-	}{{metadata("BootFiles"), true}, {metadata("WorkerOne"), true}, {secret("WorkerPassword"), true}, {metadata("SharedHost"), false}, {secret("ControlPassword"), false}, {[]string{"ssm", "send-command"}, false}, {append(secret("WorkerPassword"), "--secret-id", "WorkerPassword"), false}, {secret("../ControlPassword"), false}} {
+	}{{metadata("BootFiles"), true}, {metadata("WorkerPool"), true}, {secret("WorkerPassword"), true}, {metadata("SharedHost"), false}, {secret("ControlPassword"), false}, {[]string{"ssm", "send-command"}, false}, {append(secret("WorkerPassword"), "--secret-id", "WorkerPassword"), false}, {secret("../ControlPassword"), false}} {
 		cmd := python(t, append([]string{"-I", filepath.Join(dir, "template-read")}, row.args...)...)
 		var out, stderr bytes.Buffer
 		cmd.Stdout = &out
@@ -291,6 +338,11 @@ func TestCredentialAndClockScriptsUseActualSandbox(t *testing.T) {
 	}
 	if strings.Contains(probe, "cat ") {
 		t.Fatal("probe prints credentials")
+	}
+	for _, setting := range []string{"Restart=", "RestartSec=", "RestartPreventExitStatus="} {
+		if strings.Contains(probe, setting) {
+			t.Fatal("credential probe inherits application lifecycle: " + setting)
+		}
 	}
 	script, err := topology.SetupScript("shared")
 	if err != nil {
@@ -372,5 +424,30 @@ func TestRunningClockCheckRejectsWrongSourcesAndMissingNoAdjust(t *testing.T) {
 				t.Fatalf("MUTATION: chrony-source-table pass=%v err=%v output=%s", row.pass, err, output)
 			}
 		})
+	}
+}
+
+func TestHeadTemplateRefusesArchivesWithoutWorkerRegistration(t *testing.T) {
+	for version, archive := range map[string]string{"0.3.4": ReleaseASHA256, "0.3.5": ReleaseBSHA256, "0.4.0": strings.Repeat("9", 64), ReleaseRVersion: ReleaseRSHA256} {
+		cfg := fixtureConfig()
+		cfg.Version, cfg.ArchiveSHA256 = version, archive
+		if _, err := Load(os.DirFS("../.."), cfg); err == nil {
+			t.Fatal("unsupported archive accepted", version)
+		}
+	}
+}
+
+func TestPinnedComparisonDerivesSecondRelayAddress(t *testing.T) {
+	files := copiedTemplate(t)
+	entry := files["deploy/aws/preview.yaml"]
+	entry.Data = bytes.ReplaceAll(entry.Data, []byte("10.42.1.10"), []byte("10.42.1.19"))
+	topology, err := Load(files, fixtureConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range topology.Hosts {
+		if !strings.Contains(host.Metadata.Files["/etc/relais/node.env"].Content, "RELAY_TWO_PRIVATE=\n") {
+			t.Fatal("address-dependent comparison override")
+		}
 	}
 }

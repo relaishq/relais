@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,14 +54,14 @@ func ValidateProcessParameters(p ProcessParameters) error {
 			return false
 		}
 		port, err := strconv.ParseUint(u.Port(), 10, 16)
-		return err == nil && port > 0 && u.Scheme == "http" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" && u.Hostname() != ""
+		return err == nil && port > 0 && port != 443 && port != 53 && u.Scheme == "http" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" && u.Hostname() != ""
 	}
-	if !endpoint(p.Control) || !endpoint(p.Relay) || !regexp.MustCompile(`^[A-Za-z0-9.-]+$`).MatchString(p.Store) || p.StorePort < 1 || p.StorePort > 65535 || len(p.Workers) != 2 {
+	if !endpoint(p.Control) || !endpoint(p.Relay) || p.RelayTwo != "" && !endpoint(p.RelayTwo) || !regexp.MustCompile(`^[A-Za-z0-9.-]+$`).MatchString(p.Store) || p.StorePort < 1 || p.StorePort > 65535 || p.StorePort == 443 || p.StorePort == 53 || len(p.Workers) != 2 {
 		return fault("invalid-process-endpoints")
 	}
 	for _, w := range []string{"w1", "w2"} {
 		e, ok := p.Workers[w]
-		if !ok || !endpoint(e.HTTP) || !e.Media.IsValid() || e.Media.Port() == 0 {
+		if !ok || !endpoint(e.HTTP) || !e.Media.IsValid() || e.Media.Port() == 0 || e.Media.Port() == 53 || e.Media.Port() == 443 {
 			return fault("invalid-process-endpoints")
 		}
 	}
@@ -87,12 +88,22 @@ func (r *ProcessRuntime) VerifyClocks(ctx context.Context, end time.Duration) (r
 	}
 	return r.preflightFailure(err, "clocks")
 }
+
+// Pin identities are checked by FreshInventory. This shape check makes pin
+// selection safe while retaining the comparison's two-release requirement.
+func (r *ProcessRuntime) validPinCount() bool {
+	if r.Session.scenario.RelayTwo && slices.Equal(r.Session.scenario.Gates, []operator.Gate{operator.RelayHostLoss}) {
+		return len(r.Pins) == 1
+	}
+	return len(r.Pins) == 2
+}
+
 func (r *ProcessRuntime) Inventory(ctx context.Context, target string, end time.Duration) error {
 	i := 0
 	if target == "to" {
 		i = 1
 	}
-	if len(r.Pins) != 2 {
+	if !r.validPinCount() || i >= len(r.Pins) {
 		return fault("invalid-release-pins")
 	}
 	_, err := r.Session.FreshInventory(ctx, r.Peer, r.Pins, end, r.Pins[i].Commit, true)
@@ -129,14 +140,22 @@ func (r *ProcessRuntime) step(ctx context.Context, op, slot string, end time.Dur
 	if err := ValidateProcessParameters(r.Config.Parameters); err != nil {
 		return StepResult{}, err
 	}
+	if (op == "relay-start" || op == "relay-loss-stop") && (!r.Session.scenario.RelayTwo || len(r.Session.scenario.Gates) != 1 || r.Session.scenario.Gates[0] != operator.RelayHostLoss || op == "relay-start" && slot != "relay-two") {
+		return StepResult{}, fault("invalid-process-scope")
+	}
 	expected := "shared"
 	switch op {
 	case "worker-down", "worker-stop", "worker-start":
 		expected = extra.Worker
-	case "relay-status", "relay-inspect", "relay-stage", "relay-stop", "relay-replenish":
+	case "relay-status", "relay-isolate", "relay-restore", "relay-start":
+		expected = slot
+		if slot != "relay" && slot != "relay-two" || extra.IsolationSeconds < 0 || extra.IsolationSeconds > 300 {
+			return StepResult{}, fault("invalid-process-scope")
+		}
+	case "relay-inspect", "relay-stage", "relay-stop", "relay-replenish", "relay-loss-stop":
 		expected = "relay"
 	}
-	if (op != "telemetry" && slot != expected) || slot != "shared" && slot != "relay" && slot != "w1" && slot != "w2" || extra.Worker != "" && extra.Worker != "w1" && extra.Worker != "w2" {
+	if (op != "telemetry" && slot != expected) || !slices.Contains(r.Session.hostSlots(), slot) || extra.Worker != "" && extra.Worker != "w1" && extra.Worker != "w2" {
 		return StepResult{}, fault("invalid-process-scope")
 	}
 	var stage *host.Stage
@@ -145,7 +164,7 @@ func (r *ProcessRuntime) step(ctx context.Context, op, slot string, end time.Dur
 	if !host.IsRead(op) {
 		deployed := ""
 		if !r.Config.Mixed {
-			if len(r.Pins) != 2 {
+			if !r.validPinCount() {
 				return StepResult{}, fault("invalid-release-pins")
 			}
 			deployed = r.Pins[0].Commit
@@ -175,6 +194,9 @@ func (r *ProcessRuntime) step(ctx context.Context, op, slot string, end time.Dur
 		if r.Config.Target == "to" {
 			i = 1
 		}
+		if i >= len(r.Pins) {
+			return StepResult{}, fault("invalid-release-pins")
+		}
 		pin := r.Pins[i]
 		operation := r.Config.Operation
 		if operation == "" {
@@ -192,20 +214,30 @@ func (r *ProcessRuntime) step(ctx context.Context, op, slot string, end time.Dur
 		Slot      string `json:"slot"`
 		TargetDir string `json:"targetDir"`
 	}{r.Config.Parameters, extra, slot, ""}
-	if len(r.Pins) == 2 {
+	if r.validPinCount() {
 		i := 0
 		if r.Config.Target == "to" {
 			i = 1
 		}
+		if i >= len(r.Pins) {
+			return StepResult{}, fault("invalid-release-pins")
+		}
 		parameters.TargetDir = "/opt/relais/preview/" + r.Pins[i].Version
 	}
-	script, err := host.Process(op, parameters, stage)
+	// Only recovery waits opt in; see host.RecoveryStatus.
+	recoveryStatus := op == "status" && extra.RecoveryStatus
+	var script string
+	if recoveryStatus {
+		script, err = host.RecoveryStatus(parameters)
+	} else {
+		script, err = host.Process(op, parameters, stage)
+	}
 	if err != nil {
 		return StepResult{}, err
 	}
 	// All ordinary preflight host reads are protected. Restoration (including
 	// stable-from rollback trials) and post-operation coverage keep their timing.
-	plannedFault := !restore && (op == "move" || op == "drain" || op == "worker-down")
+	plannedFault := !restore && (op == "move" || op == "drain" || op == "worker-down" || op == "relay-isolate")
 	quiet := FaultQuietTiming{Action: op, Slot: slot}
 	if plannedFault {
 		if r.FaultObserved != nil {
@@ -223,6 +255,9 @@ func (r *ProcessRuntime) step(ctx context.Context, op, slot string, end time.Dur
 	var hooks []ExchangeHooks
 	if !host.IsRead(op) && !restore {
 		if err = lease.Guard.Check(); err != nil {
+			if plannedFault {
+				lease.Guard.recordFaultLease(&quiet)
+			}
 			return StepResult{}, err
 		}
 		hooks = []ExchangeHooks{{BeforeSend: lease.Guard.Check}}
@@ -252,27 +287,55 @@ func (r *ProcessRuntime) step(ctx context.Context, op, slot string, end time.Dur
 			return operator.Unknown
 		}
 		var envelope struct {
-			Kind    string          `json:"kind"`
-			Code    string          `json:"code"`
-			Started time.Time       `json:"started"`
-			Ended   time.Time       `json:"ended"`
-			Data    json.RawMessage `json:"data"`
+			Kind      string          `json:"kind"`
+			Code      string          `json:"code"`
+			ElapsedMS json.RawMessage `json:"elapsedMs"`
+			Phase     json.RawMessage `json:"phase"`
+			Status    json.RawMessage `json:"httpStatus"`
+			Codes     json.RawMessage `json:"codes"`
+			Started   time.Time       `json:"started"`
+			Ended     time.Time       `json:"ended"`
+			Data      json.RawMessage `json:"data"`
 		}
 		if observe.Decode(data, &envelope, observe.Contract{"kind"}) != nil {
 			return operator.Unknown
+		}
+		if envelope.Kind == "unknown" {
+			var elapsed *int64
+			var phase string
+			var status int
+			var codes []string
+			// Optional evidence cannot turn an unknown result into a failed read.
+			if json.Unmarshal(envelope.ElapsedMS, &elapsed) != nil {
+				elapsed = nil
+			}
+			_ = json.Unmarshal(envelope.Phase, &phase)
+			if json.Unmarshal(envelope.Status, &status) != nil {
+				status = 0
+			}
+			if json.Unmarshal(envelope.Codes, &codes) != nil {
+				codes = nil
+			}
+			r.Session.hostFailureEvidence(reply.ID, hostFailure{code: envelope.Code, phase: phase, elapsedMS: elapsed, httpStatus: status, codes: codes})
 		}
 		if envelope.Kind == "refused" {
 			operationErr = fault("compatibility-refused")
 			return operator.Failed
 		}
-		if envelope.Kind == "failed" && host.IsPureRead(op) && regexp.MustCompile(`^[a-z][a-z0-9-]{0,39}$`).MatchString(envelope.Code) {
+		if envelope.Kind == "failed" && (host.IsPureRead(op) || recoveryStatus) && regexp.MustCompile(`^[a-z][a-z0-9-]{0,39}$`).MatchString(envelope.Code) {
 			operationErr = fault("precondition-failed:" + envelope.Code)
+			if recoveryStatus {
+				operationErr = failedStatusRead{operationErr}
+			}
 			return operator.Failed
 		}
 		if envelope.Kind != "ok" || envelope.Started.IsZero() || envelope.Ended.IsZero() {
 			return operator.Unknown
 		}
 		observed, e = DecodeStepResult(op, envelope.Data)
+		if e == nil && op == "status" && extra.RelayLossStatus {
+			e = observe.Require(envelope.Data, observe.Contract{"relays", "relays[].name", "relays[].lost", "relays[].pending", "relays[].draining", "calls[].relay.slot", "calls[].relay.generation"})
+		}
 		observed.Started = envelope.Started
 		observed.Ended = envelope.Ended
 		if e != nil {
@@ -362,6 +425,14 @@ func (r *ProcessRuntime) step(ctx context.Context, op, slot string, end time.Dur
 			if isLeaseRefusal(coverageErr) {
 				b.Kind = coverageErr.Error()
 			}
+			if r.Session.clockMissingIntervalStages == nil {
+				r.Session.clockMissingIntervalStages = map[string]string{}
+			}
+			r.Session.clockMissingIntervalStages[front] = "missing-guard"
+			var failure *restorationError
+			if errors.As(coverageErr, &failure) {
+				r.Session.clockMissingIntervalStages[front] = failure.stage
+			}
 			r.Session.clockMissingIntervals[front] = b
 			r.Session.mu.Unlock()
 		}
@@ -392,6 +463,12 @@ func (r *ProcessRuntime) step(ctx context.Context, op, slot string, end time.Dur
 	}
 	return observed, nil
 }
+
+// failedStatusRead is a definite failed control status read in a recovery
+// wait. Its code stays precondition-failed:<host code>.
+type failedStatusRead struct{ error }
+
+func (e failedStatusRead) Unwrap() error { return e.error }
 
 // DecodeStepResult is the one product JSON ingress for fixed steps. Values are
 // never reconstructed in the resource adapter. Missing required proof is an error.
@@ -446,7 +523,7 @@ func DecodeStepResult(op string, data json.RawMessage) (r StepResult, err error)
 			err = fault("missing-readiness-evidence")
 		}
 		r.ReadyMS = &ready.ReadyMS
-	case "worker-start", "worker-stop", "worker-down", "control-stop", "freeze", "unfreeze", "signal-stop", "signal-start", "relay-stage", "relay-stop", "relay-replenish", "worker-empty":
+	case "worker-start", "worker-stop", "worker-down", "control-stop", "freeze", "unfreeze", "signal-stop", "signal-start", "relay-stage", "relay-stop", "relay-replenish", "relay-isolate", "relay-restore", "relay-start", "relay-loss-stop", "worker-empty":
 		var proof struct {
 			Completed bool `json:"completed"`
 		}

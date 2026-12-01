@@ -73,7 +73,7 @@ func TestCalibrationMatchesGeneratorPolicyAtBothPins(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	for _, commit := range []string{"a0d9744ff1223a8d7978447c907041973e915b08", "85e10436eb6adbbf577b6538b0bbb799aab823b2"} {
+	for _, commit := range []string{"9243cf5736d81d139da5e4bd4bc828df3fb79c50", "24daff7755299b864bdf8082a9e182749394f5d4"} {
 		judge, err := operatorevidence.BuildPinned(ctx, root, commit, compiler, filepath.Join(t.TempDir(), "judge"))
 		if err != nil {
 			t.Fatal(err)

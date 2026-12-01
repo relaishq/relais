@@ -10,8 +10,8 @@ Parameters:
     - resilience
   ReleaseVersion:
     Type: String
-    AllowedPattern: 0\.2\.[1-9][0-9]*|0\.([3-9]|[1-9][0-9]+)\.[0-9]+|[1-9][0-9]*\.[0-9]+\.[0-9]+
-    Description: Required post-v0.2.0 release version without v; no release is selected for you.
+    AllowedPattern: 0\.4\.([2-9]|[1-9][0-9]+)|0\.([5-9]|[1-9][0-9]+)\.[0-9]+|[1-9][0-9]*\.[0-9]+\.[0-9]+
+    Description: Requires a release with authenticated worker registration, newer than 0.4.1.
   ArchiveSHA256:
     Type: String
     AllowedPattern: '[a-f0-9]{64}'
@@ -206,11 +206,9 @@ Resources:
     DependsOn:
     - InternetAttachment
     - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
     - ControlAddressReservation
     - SignalAddressReservation
+    - RelayTwoAddressReservation
   PrivateDefaultA:
     Type: AWS::EC2::Route
     Properties:
@@ -236,11 +234,9 @@ Resources:
     DependsOn:
     - InternetAttachment
     - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
     - ControlAddressReservation
     - SignalAddressReservation
+    - RelayTwoAddressReservation
     Condition: Resilience
   PrivateDefaultB:
     Type: AWS::EC2::Route
@@ -717,7 +713,8 @@ Resources:
         Fn::Sub: ${AWS::StackName}-control
       UserName: control
       AccessString: on -@all +ping +cluster|slots +command +eval +evalsha +script|load +time +hmget +hget +hgetall +hset +hincrby
-        +hdel +get +set +del +exists +incr +pttl +pexpire +pexpireat +zadd +zrange +zrem +scan ~relais:preview:* +type +hexists +hlen
+        +hdel +get +set +del +exists +incr +pttl +pexpire +pexpireat +zadd +zrange +zrem +scan ~relais:preview:* +type +hexists
+        +hlen
       AuthenticationMode:
         Type: password
         Passwords:
@@ -782,11 +779,9 @@ Resources:
     UpdateReplacePolicy: Retain
     DependsOn:
     - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
     - ControlAddressReservation
     - SignalAddressReservation
+    - RelayTwoAddressReservation
   RelayAddress:
     Type: AWS::EC2::EIP
     Properties:
@@ -875,6 +870,7 @@ Resources:
             Resource:
             - Ref: WorkerPassword
             - Ref: SnapshotKey
+            - Ref: WorkerCredential
           - Effect: Allow
             Action:
             - cloudformation:DescribeStackResource
@@ -936,6 +932,7 @@ Resources:
             Resource:
             - Ref: ControlPassword
             - Ref: SnapshotKey
+            - Ref: WorkerCredential
           - Effect: Allow
             Action:
             - cloudformation:DescribeStackResource
@@ -1058,6 +1055,7 @@ Resources:
             - Ref: ControlPassword
             - Ref: SnapshotKey
             - Ref: SignalToken
+            - Ref: WorkerCredential
           - Effect: Allow
             Action:
             - cloudformation:DescribeStackResource
@@ -1138,7 +1136,17 @@ Resources:
             finish() {
               outcome=$?
               trap - EXIT
-              "$root/opt/aws/bin/cfn-signal" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              signaler="$root/opt/aws/bin/cfn-signal"
+              if [[ $resource != WorkerPool ]]; then
+                "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              elif ! "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region" >/dev/null 2>&1; then
+                # A replacement can finish boot after the creation signal window closes.
+                state=$(aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.ResourceStatus --output text)
+                if [[ $state != CREATE_COMPLETE && $state != UPDATE_COMPLETE ]]; then
+                  echo "worker group signal failed in $state" >&2
+                  exit 1
+                fi
+              fi
               exit "$outcome"
             }
             trap finish EXIT
@@ -1194,8 +1202,7 @@ Resources:
           mode: '000600'
         /etc/relais/node.env:
           content:
-            Fn::Sub:
-            - |
+            Fn::Sub: |
               RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
               RELAIS_REDIS_CLUSTER=1
               RELAIS_REDIS_TLS=1
@@ -1203,439 +1210,100 @@ Resources:
               RELAIS_PRIVATE_NETS=10.42.0.0/16
               RELAY_PRIVATE=10.42.0.10
               RELAY_PUBLIC=${RelayAddress}
+              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_SLOT=preview
               CONTROL_PRIVATE=10.42.10.20
-              WORKER_ONE=10.42.10.11
-              WORKER_TWO=10.42.11.12
-              WORKER_THREE=${ThirdWorker}
               WORKER_CALL_CAP=${WorkerCallCap}
               NODE_PRIVATE=10.42.0.10
               WORKER_NAME=
-            - ThirdWorker:
-                Fn::If:
-                - Resilience
-                - 10.42.10.13
-                - ''
           mode: '000644'
     DependsOn:
     - InternetRoute
     - RelayAssociation
     - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
     - ControlAddressReservation
     - SignalAddressReservation
     - BootFiles
+    - RelayTwoAddressReservation
     CreationPolicy:
       ResourceSignal:
         Count: 1
         Timeout: PT15M
-  WorkerOne:
-    Type: AWS::EC2::Instance
+  WorkerRecoveryTemplate:
+    Type: AWS::EC2::LaunchTemplate
     Properties:
-      ImageId:
-        Ref: ImageId
-      InstanceType:
-        Fn::If:
-        - Arm
-        - Ref: ArmInstanceType
-        - Ref: X86InstanceType
-      IamInstanceProfile:
-        Ref: WorkerInstanceProfile
-      SubnetId:
-        Ref: PrivateA
-      PrivateIpAddress: 10.42.10.11
-      SecurityGroupIds:
-      - Ref: WorkerGroup
-      - Ref: HostGroup
-      MetadataOptions:
-        HttpTokens: required
-        HttpEndpoint: enabled
-        HttpPutResponseHopLimit: 1
-      BlockDeviceMappings:
-      - DeviceName: /dev/xvda
-        Ebs:
-          Encrypted: true
-          VolumeSize: 16
-          VolumeType: gp3
-          DeleteOnTermination: true
-      UserData:
-        Fn::Base64:
-          Fn::Sub: |
-            #!/bin/bash
-            # CloudFormation substitutes only the three named placeholders below.
-            set -eo pipefail
-            umask 077
-            root=$RELAIS_INSTALL_ROOT
-            if [[ -z $root ]]; then root=/; fi
-            # shellcheck disable=SC2016 # CloudFormation placeholders, substituted before execution.
-            stack='${AWS::StackName}'
-            # shellcheck disable=SC2016
-            region='${AWS::Region}'
-            resource='WorkerOne'
-            finish() {
-              outcome=$?
-              trap - EXIT
-              "$root/opt/aws/bin/cfn-signal" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
-              exit "$outcome"
-            }
-            trap finish EXIT
-            install -d -m 0755 "$root/opt/relais" "$root/opt/relais/boot" "$root/opt/relais/bin"
-            install -d -m 0700 "$root/etc/relais"
-            aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id BootFiles --region "$region" --query StackResourceDetail.Metadata --output text > "$root/etc/relais/common.json"
-            aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.Metadata --output text > "$root/etc/relais/host.json"
-            python3 - "$root" <<'PY'
-            import json, os, sys
-            from pathlib import Path
-            root = Path(sys.argv[1])
-            entry = json.loads((root / 'etc/relais/common.json').read_text())['RelaisFiles']['/opt/relais/boot/load.py']
-            p = root / 'opt/relais/boot/load.py'
-            p.write_text(entry['content']); p.chmod(0o755)
-            PY
-            python3 "$root/opt/relais/boot/load.py" "$root"
-            "$root/opt/relais/boot/install.sh"
-      Tags:
-      - Key: Name
-        Value:
-          Fn::Sub: ${AWS::StackName}-WorkerOne
-      - Key: RelaisRole
-        Value: worker
-      - Key: RelaisStack
-        Value:
-          Ref: AWS::StackName
-    Metadata:
-      RelaisFiles:
-        /etc/relais/node.json:
-          content:
-            Fn::Sub:
-            - '{"region": "${v0}", "version": "${v1}", "architecture": "${v2}", "sha256": "${v3}", "ssm": "${v4}", "components":
-              ["worker"], "secrets": {"worker": "${v5}", "snapshot": "${v6}"}}'
-            - v0:
-                Ref: AWS::Region
-              v1:
-                Ref: ReleaseVersion
-              v2:
-                Ref: Architecture
-              v3:
-                Ref: ArchiveSHA256
-              v4:
-                Fn::If:
-                - SessionManager
-                - 'true'
-                - 'false'
-              v5:
-                Ref: WorkerPassword
-              v6:
-                Ref: SnapshotKey
-          mode: '000600'
-        /etc/relais/node.env:
-          content:
-            Fn::Sub:
-            - |
-              RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
-              RELAIS_REDIS_CLUSTER=1
-              RELAIS_REDIS_TLS=1
-              RELAIS_REDIS_PREFIX=relais:preview:
-              RELAIS_PRIVATE_NETS=10.42.0.0/16
-              RELAY_PRIVATE=10.42.0.10
-              RELAY_PUBLIC=${RelayAddress}
-              CONTROL_PRIVATE=10.42.10.20
-              WORKER_ONE=10.42.10.11
-              WORKER_TWO=10.42.11.12
-              WORKER_THREE=${ThirdWorker}
-              WORKER_CALL_CAP=${WorkerCallCap}
-              NODE_PRIVATE=10.42.10.11
-              WORKER_NAME=w1
-            - ThirdWorker:
-                Fn::If:
-                - Resilience
-                - 10.42.10.13
-                - ''
-          mode: '000644'
-    DependsOn:
-    - PrivateDefaultA
-    - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
-    - ControlAddressReservation
-    - SignalAddressReservation
-    - BootFiles
-    CreationPolicy:
-      ResourceSignal:
-        Count: 1
-        Timeout: PT15M
-  WorkerTwo:
-    Type: AWS::EC2::Instance
-    Properties:
-      ImageId:
-        Ref: ImageId
-      InstanceType:
-        Fn::If:
-        - Arm
-        - Ref: ArmInstanceType
-        - Ref: X86InstanceType
-      IamInstanceProfile:
-        Ref: WorkerInstanceProfile
-      SubnetId:
-        Ref: PrivateB
-      PrivateIpAddress: 10.42.11.12
-      SecurityGroupIds:
-      - Ref: WorkerGroup
-      - Ref: HostGroup
-      MetadataOptions:
-        HttpTokens: required
-        HttpEndpoint: enabled
-        HttpPutResponseHopLimit: 1
-      BlockDeviceMappings:
-      - DeviceName: /dev/xvda
-        Ebs:
-          Encrypted: true
-          VolumeSize: 16
-          VolumeType: gp3
-          DeleteOnTermination: true
-      UserData:
-        Fn::Base64:
-          Fn::Sub: |
-            #!/bin/bash
-            # CloudFormation substitutes only the three named placeholders below.
-            set -eo pipefail
-            umask 077
-            root=$RELAIS_INSTALL_ROOT
-            if [[ -z $root ]]; then root=/; fi
-            # shellcheck disable=SC2016 # CloudFormation placeholders, substituted before execution.
-            stack='${AWS::StackName}'
-            # shellcheck disable=SC2016
-            region='${AWS::Region}'
-            resource='WorkerTwo'
-            finish() {
-              outcome=$?
-              trap - EXIT
-              "$root/opt/aws/bin/cfn-signal" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
-              exit "$outcome"
-            }
-            trap finish EXIT
-            install -d -m 0755 "$root/opt/relais" "$root/opt/relais/boot" "$root/opt/relais/bin"
-            install -d -m 0700 "$root/etc/relais"
-            aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id BootFiles --region "$region" --query StackResourceDetail.Metadata --output text > "$root/etc/relais/common.json"
-            aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.Metadata --output text > "$root/etc/relais/host.json"
-            python3 - "$root" <<'PY'
-            import json, os, sys
-            from pathlib import Path
-            root = Path(sys.argv[1])
-            entry = json.loads((root / 'etc/relais/common.json').read_text())['RelaisFiles']['/opt/relais/boot/load.py']
-            p = root / 'opt/relais/boot/load.py'
-            p.write_text(entry['content']); p.chmod(0o755)
-            PY
-            python3 "$root/opt/relais/boot/load.py" "$root"
-            "$root/opt/relais/boot/install.sh"
-      Tags:
-      - Key: Name
-        Value:
-          Fn::Sub: ${AWS::StackName}-WorkerTwo
-      - Key: RelaisRole
-        Value: worker
-      - Key: RelaisStack
-        Value:
-          Ref: AWS::StackName
-    Metadata:
-      RelaisFiles:
-        /etc/relais/node.json:
-          content:
-            Fn::Sub:
-            - '{"region": "${v0}", "version": "${v1}", "architecture": "${v2}", "sha256": "${v3}", "ssm": "${v4}", "components":
-              ["worker"], "secrets": {"worker": "${v5}", "snapshot": "${v6}"}}'
-            - v0:
-                Ref: AWS::Region
-              v1:
-                Ref: ReleaseVersion
-              v2:
-                Ref: Architecture
-              v3:
-                Ref: ArchiveSHA256
-              v4:
-                Fn::If:
-                - SessionManager
-                - 'true'
-                - 'false'
-              v5:
-                Ref: WorkerPassword
-              v6:
-                Ref: SnapshotKey
-          mode: '000600'
-        /etc/relais/node.env:
-          content:
-            Fn::Sub:
-            - |
-              RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
-              RELAIS_REDIS_CLUSTER=1
-              RELAIS_REDIS_TLS=1
-              RELAIS_REDIS_PREFIX=relais:preview:
-              RELAIS_PRIVATE_NETS=10.42.0.0/16
-              RELAY_PRIVATE=10.42.0.10
-              RELAY_PUBLIC=${RelayAddress}
-              CONTROL_PRIVATE=10.42.10.20
-              WORKER_ONE=10.42.10.11
-              WORKER_TWO=10.42.11.12
-              WORKER_THREE=${ThirdWorker}
-              WORKER_CALL_CAP=${WorkerCallCap}
-              NODE_PRIVATE=10.42.11.12
-              WORKER_NAME=w2
-            - ThirdWorker:
-                Fn::If:
-                - Resilience
-                - 10.42.10.13
-                - ''
-          mode: '000644'
-    DependsOn:
-    - PrivateDefaultB
-    - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
-    - ControlAddressReservation
-    - SignalAddressReservation
-    - BootFiles
-    CreationPolicy:
-      ResourceSignal:
-        Count: 1
-        Timeout: PT15M
-  WorkerThree:
-    Type: AWS::EC2::Instance
-    Properties:
-      ImageId:
-        Ref: ImageId
-      InstanceType:
-        Fn::If:
-        - Arm
-        - Ref: ArmInstanceType
-        - Ref: X86InstanceType
-      IamInstanceProfile:
-        Ref: WorkerInstanceProfile
-      SubnetId:
-        Ref: PrivateA
-      PrivateIpAddress: 10.42.10.13
-      SecurityGroupIds:
-      - Ref: WorkerGroup
-      - Ref: HostGroup
-      MetadataOptions:
-        HttpTokens: required
-        HttpEndpoint: enabled
-        HttpPutResponseHopLimit: 1
-      BlockDeviceMappings:
-      - DeviceName: /dev/xvda
-        Ebs:
-          Encrypted: true
-          VolumeSize: 16
-          VolumeType: gp3
-          DeleteOnTermination: true
-      UserData:
-        Fn::Base64:
-          Fn::Sub: |
-            #!/bin/bash
-            # CloudFormation substitutes only the three named placeholders below.
-            set -eo pipefail
-            umask 077
-            root=$RELAIS_INSTALL_ROOT
-            if [[ -z $root ]]; then root=/; fi
-            # shellcheck disable=SC2016 # CloudFormation placeholders, substituted before execution.
-            stack='${AWS::StackName}'
-            # shellcheck disable=SC2016
-            region='${AWS::Region}'
-            resource='WorkerThree'
-            finish() {
-              outcome=$?
-              trap - EXIT
-              "$root/opt/aws/bin/cfn-signal" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
-              exit "$outcome"
-            }
-            trap finish EXIT
-            install -d -m 0755 "$root/opt/relais" "$root/opt/relais/boot" "$root/opt/relais/bin"
-            install -d -m 0700 "$root/etc/relais"
-            aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id BootFiles --region "$region" --query StackResourceDetail.Metadata --output text > "$root/etc/relais/common.json"
-            aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.Metadata --output text > "$root/etc/relais/host.json"
-            python3 - "$root" <<'PY'
-            import json, os, sys
-            from pathlib import Path
-            root = Path(sys.argv[1])
-            entry = json.loads((root / 'etc/relais/common.json').read_text())['RelaisFiles']['/opt/relais/boot/load.py']
-            p = root / 'opt/relais/boot/load.py'
-            p.write_text(entry['content']); p.chmod(0o755)
-            PY
-            python3 "$root/opt/relais/boot/load.py" "$root"
-            "$root/opt/relais/boot/install.sh"
-      Tags:
-      - Key: Name
-        Value:
-          Fn::Sub: ${AWS::StackName}-WorkerThree
-      - Key: RelaisRole
-        Value: worker
-      - Key: RelaisStack
-        Value:
-          Ref: AWS::StackName
-    Metadata:
-      RelaisFiles:
-        /etc/relais/node.json:
-          content:
-            Fn::Sub:
-            - '{"region": "${v0}", "version": "${v1}", "architecture": "${v2}", "sha256": "${v3}", "ssm": "${v4}", "components":
-              ["worker"], "secrets": {"worker": "${v5}", "snapshot": "${v6}"}}'
-            - v0:
-                Ref: AWS::Region
-              v1:
-                Ref: ReleaseVersion
-              v2:
-                Ref: Architecture
-              v3:
-                Ref: ArchiveSHA256
-              v4:
-                Fn::If:
-                - SessionManager
-                - 'true'
-                - 'false'
-              v5:
-                Ref: WorkerPassword
-              v6:
-                Ref: SnapshotKey
-          mode: '000600'
-        /etc/relais/node.env:
-          content:
-            Fn::Sub:
-            - |
-              RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
-              RELAIS_REDIS_CLUSTER=1
-              RELAIS_REDIS_TLS=1
-              RELAIS_REDIS_PREFIX=relais:preview:
-              RELAIS_PRIVATE_NETS=10.42.0.0/16
-              RELAY_PRIVATE=10.42.0.10
-              RELAY_PUBLIC=${RelayAddress}
-              CONTROL_PRIVATE=10.42.10.20
-              WORKER_ONE=10.42.10.11
-              WORKER_TWO=10.42.11.12
-              WORKER_THREE=${ThirdWorker}
-              WORKER_CALL_CAP=${WorkerCallCap}
-              NODE_PRIVATE=10.42.10.13
-              WORKER_NAME=w3
-            - ThirdWorker:
-                Fn::If:
-                - Resilience
-                - 10.42.10.13
-                - ''
-          mode: '000644'
-    DependsOn:
-    - PrivateDefaultA
-    - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
-    - ControlAddressReservation
-    - SignalAddressReservation
-    - BootFiles
-    Condition: Resilience
-    CreationPolicy:
-      ResourceSignal:
-        Count: 1
-        Timeout: PT15M
+      LaunchTemplateData:
+        MaintenanceOptions:
+          AutoRecovery: default
+        IamInstanceProfile:
+          Name:
+            Ref: WorkerInstanceProfile
+        ImageId:
+          Ref: ImageId
+        InstanceType:
+          Fn::If:
+          - Arm
+          - Ref: ArmInstanceType
+          - Ref: X86InstanceType
+        SecurityGroupIds:
+        - Ref: WorkerGroup
+        - Ref: HostGroup
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            Encrypted: true
+            VolumeSize: 16
+            VolumeType: gp3
+            DeleteOnTermination: true
+        UserData:
+          Fn::Base64:
+            Fn::Sub: |
+              #!/bin/bash
+              # CloudFormation substitutes only the three named placeholders below.
+              set -eo pipefail
+              umask 077
+              root=$RELAIS_INSTALL_ROOT
+              if [[ -z $root ]]; then root=/; fi
+              # shellcheck disable=SC2016 # CloudFormation placeholders, substituted before execution.
+              stack='${AWS::StackName}'
+              # shellcheck disable=SC2016
+              region='${AWS::Region}'
+              resource='WorkerPool'
+              finish() {
+                outcome=$?
+                trap - EXIT
+                signaler="$root/opt/aws/bin/cfn-signal"
+                if [[ $resource != WorkerPool ]]; then
+                  "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+                elif ! "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region" >/dev/null 2>&1; then
+                  # A replacement can finish boot after the creation signal window closes.
+                  state=$(aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.ResourceStatus --output text)
+                  if [[ $state != CREATE_COMPLETE && $state != UPDATE_COMPLETE ]]; then
+                    echo "worker group signal failed in $state" >&2
+                    exit 1
+                  fi
+                fi
+                exit "$outcome"
+              }
+              trap finish EXIT
+              install -d -m 0755 "$root/opt/relais" "$root/opt/relais/boot" "$root/opt/relais/bin"
+              install -d -m 0700 "$root/etc/relais"
+              aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id BootFiles --region "$region" --query StackResourceDetail.Metadata --output text > "$root/etc/relais/common.json"
+              aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.Metadata --output text > "$root/etc/relais/host.json"
+              python3 - "$root" <<'PY'
+              import json, os, sys
+              from pathlib import Path
+              root = Path(sys.argv[1])
+              entry = json.loads((root / 'etc/relais/common.json').read_text())['RelaisFiles']['/opt/relais/boot/load.py']
+              p = root / 'opt/relais/boot/load.py'
+              p.write_text(entry['content']); p.chmod(0o755)
+              PY
+              python3 "$root/opt/relais/boot/load.py" "$root"
+              "$root/opt/relais/boot/install.sh"
   SharedHost:
     Type: AWS::EC2::Instance
     Properties:
@@ -1683,7 +1351,17 @@ Resources:
             finish() {
               outcome=$?
               trap - EXIT
-              "$root/opt/aws/bin/cfn-signal" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              signaler="$root/opt/aws/bin/cfn-signal"
+              if [[ $resource != WorkerPool ]]; then
+                "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              elif ! "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region" >/dev/null 2>&1; then
+                # A replacement can finish boot after the creation signal window closes.
+                state=$(aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.ResourceStatus --output text)
+                if [[ $state != CREATE_COMPLETE && $state != UPDATE_COMPLETE ]]; then
+                  echo "worker group signal failed in $state" >&2
+                  exit 1
+                fi
+              fi
               exit "$outcome"
             }
             trap finish EXIT
@@ -1716,7 +1394,8 @@ Resources:
           content:
             Fn::Sub:
             - '{"region": "${v0}", "version": "${v1}", "architecture": "${v2}", "sha256": "${v3}", "ssm": "${v4}", "components":
-              ["control", "signal"], "secrets": {"control": "${v5}", "snapshot": "${v6}", "token": "${v7}"}}'
+              ["control", "signal"], "secrets": {"control": "${v5}", "snapshot": "${v6}", "token": "${v7}", "registration":
+              "${Registration}"}}'
             - v0:
                 Ref: AWS::Region
               v1:
@@ -1736,11 +1415,12 @@ Resources:
                 Ref: SnapshotKey
               v7:
                 Ref: SignalToken
+              Registration:
+                Ref: WorkerCredential
           mode: '000600'
         /etc/relais/node.env:
           content:
-            Fn::Sub:
-            - |
+            Fn::Sub: |
               RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
               RELAIS_REDIS_CLUSTER=1
               RELAIS_REDIS_TLS=1
@@ -1748,28 +1428,20 @@ Resources:
               RELAIS_PRIVATE_NETS=10.42.0.0/16
               RELAY_PRIVATE=10.42.0.10
               RELAY_PUBLIC=${RelayAddress}
+              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_SLOT=preview
               CONTROL_PRIVATE=10.42.10.20
-              WORKER_ONE=10.42.10.11
-              WORKER_TWO=10.42.11.12
-              WORKER_THREE=${ThirdWorker}
               WORKER_CALL_CAP=${WorkerCallCap}
               NODE_PRIVATE=10.42.10.20
               WORKER_NAME=
-            - ThirdWorker:
-                Fn::If:
-                - Resilience
-                - 10.42.10.13
-                - ''
           mode: '000644'
     DependsOn:
     - PrivateDefaultA
     - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
     - ControlAddressReservation
     - SignalAddressReservation
     - BootFiles
+    - RelayTwoAddressReservation
     Condition: Lean
     CreationPolicy:
       ResourceSignal:
@@ -1821,7 +1493,17 @@ Resources:
             finish() {
               outcome=$?
               trap - EXIT
-              "$root/opt/aws/bin/cfn-signal" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              signaler="$root/opt/aws/bin/cfn-signal"
+              if [[ $resource != WorkerPool ]]; then
+                "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              elif ! "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region" >/dev/null 2>&1; then
+                # A replacement can finish boot after the creation signal window closes.
+                state=$(aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.ResourceStatus --output text)
+                if [[ $state != CREATE_COMPLETE && $state != UPDATE_COMPLETE ]]; then
+                  echo "worker group signal failed in $state" >&2
+                  exit 1
+                fi
+              fi
               exit "$outcome"
             }
             trap finish EXIT
@@ -1854,7 +1536,7 @@ Resources:
           content:
             Fn::Sub:
             - '{"region": "${v0}", "version": "${v1}", "architecture": "${v2}", "sha256": "${v3}", "ssm": "${v4}", "components":
-              ["control"], "secrets": {"control": "${v5}", "snapshot": "${v6}"}}'
+              ["control"], "secrets": {"control": "${v5}", "snapshot": "${v6}", "registration": "${Registration}"}}'
             - v0:
                 Ref: AWS::Region
               v1:
@@ -1872,11 +1554,12 @@ Resources:
                 Ref: ControlPassword
               v6:
                 Ref: SnapshotKey
+              Registration:
+                Ref: WorkerCredential
           mode: '000600'
         /etc/relais/node.env:
           content:
-            Fn::Sub:
-            - |
+            Fn::Sub: |
               RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
               RELAIS_REDIS_CLUSTER=1
               RELAIS_REDIS_TLS=1
@@ -1884,28 +1567,20 @@ Resources:
               RELAIS_PRIVATE_NETS=10.42.0.0/16
               RELAY_PRIVATE=10.42.0.10
               RELAY_PUBLIC=${RelayAddress}
+              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_SLOT=preview
               CONTROL_PRIVATE=10.42.10.20
-              WORKER_ONE=10.42.10.11
-              WORKER_TWO=10.42.11.12
-              WORKER_THREE=${ThirdWorker}
               WORKER_CALL_CAP=${WorkerCallCap}
               NODE_PRIVATE=10.42.10.20
               WORKER_NAME=
-            - ThirdWorker:
-                Fn::If:
-                - Resilience
-                - 10.42.10.13
-                - ''
           mode: '000644'
     DependsOn:
     - PrivateDefaultA
     - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
     - ControlAddressReservation
     - SignalAddressReservation
     - BootFiles
+    - RelayTwoAddressReservation
     Condition: Resilience
     CreationPolicy:
       ResourceSignal:
@@ -1957,7 +1632,17 @@ Resources:
             finish() {
               outcome=$?
               trap - EXIT
-              "$root/opt/aws/bin/cfn-signal" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              signaler="$root/opt/aws/bin/cfn-signal"
+              if [[ $resource != WorkerPool ]]; then
+                "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              elif ! "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region" >/dev/null 2>&1; then
+                # A replacement can finish boot after the creation signal window closes.
+                state=$(aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.ResourceStatus --output text)
+                if [[ $state != CREATE_COMPLETE && $state != UPDATE_COMPLETE ]]; then
+                  echo "worker group signal failed in $state" >&2
+                  exit 1
+                fi
+              fi
               exit "$outcome"
             }
             trap finish EXIT
@@ -2009,8 +1694,7 @@ Resources:
           mode: '000600'
         /etc/relais/node.env:
           content:
-            Fn::Sub:
-            - |
+            Fn::Sub: |
               RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
               RELAIS_REDIS_CLUSTER=1
               RELAIS_REDIS_TLS=1
@@ -2018,28 +1702,20 @@ Resources:
               RELAIS_PRIVATE_NETS=10.42.0.0/16
               RELAY_PRIVATE=10.42.0.10
               RELAY_PUBLIC=${RelayAddress}
+              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_SLOT=preview
               CONTROL_PRIVATE=10.42.10.20
-              WORKER_ONE=10.42.10.11
-              WORKER_TWO=10.42.11.12
-              WORKER_THREE=${ThirdWorker}
               WORKER_CALL_CAP=${WorkerCallCap}
               NODE_PRIVATE=10.42.11.21
               WORKER_NAME=
-            - ThirdWorker:
-                Fn::If:
-                - Resilience
-                - 10.42.10.13
-                - ''
           mode: '000644'
     DependsOn:
     - PrivateDefaultB
     - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
     - ControlAddressReservation
     - SignalAddressReservation
     - BootFiles
+    - RelayTwoAddressReservation
     Condition: Resilience
     CreationPolicy:
       ResourceSignal:
@@ -2065,11 +1741,9 @@ Resources:
       - Ref: HostGroup
     DependsOn:
     - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
     - ControlAddressReservation
     - SignalAddressReservation
+    - RelayTwoAddressReservation
   SignalAlb:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
     Properties:
@@ -2087,11 +1761,9 @@ Resources:
     DependsOn:
     - InternetAttachment
     - RelayAddressReservation
-    - WorkerOneReservation
-    - WorkerTwoReservation
-    - WorkerThreeReservation
     - ControlAddressReservation
     - SignalAddressReservation
+    - RelayTwoAddressReservation
   SignalTargets:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
     Properties:
@@ -2260,6 +1932,12 @@ Resources:
             PY
             )
             "$boot/download.sh" "${settings[0]}" "${settings[1]}" "${settings[2]}" "$root/opt/relais/bin" "${settings[3]}"
+            # Operator relay isolation requires nft on both relay hosts. Bound the package
+            # transaction; any install or executable failure reaches user-data's failure signal.
+            if [[ ${settings[4]} == true && " ${settings[3]} " == *" relay "* ]]; then
+              timeout --kill-after=10s 120s dnf install -y nftables
+              nft --version
+            fi
             python3 "$boot/prepare.py" "$config" "$root/run/relais"
             "${RELAIS_TEST_SYSCTL:-sysctl}" -p "$root/etc/sysctl.d/60-relais-udp.conf"
             manager=${RELAIS_TEST_SYSTEMCTL:-systemctl}
@@ -2311,6 +1989,7 @@ Resources:
             #!/usr/bin/env python3
             """Materialize reviewed public metadata; credential values are fetched separately."""
             import json
+            import socket
             from pathlib import Path
             import sys
 
@@ -2319,6 +1998,16 @@ Resources:
             host = json.loads((root / 'etc/relais/host.json').read_text())['RelaisFiles']
             assert set(host) == {'/etc/relais/node.json', '/etc/relais/node.env'}
             components = json.loads(host['/etc/relais/node.json']['content'])['components']
+            # Each group member uses its assigned interface. A UDP connect chooses the
+            # route to control without sending a packet or needing an instance API.
+            node_env = host['/etc/relais/node.env']
+            if 'NODE_PRIVATE=auto\n' in node_env['content']:
+                settings = dict(line.split('=', 1) for line in node_env['content'].splitlines())
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+                    route.connect((settings['CONTROL_PRIVATE'], 24710))
+                    address = route.getsockname()[0]
+                node_env['content'] = node_env['content'].replace('NODE_PRIVATE=auto\n', f'NODE_PRIVATE={address}\n').replace(
+                    'WORKER_NAME=auto\n', 'WORKER_NAME=worker-' + address.replace('.', '-') + '\n')
             units = {'relais-prepare.service', *('relais-' + c + '.service' for c in components)}
             if 'relay' in components:
                 units.add('relais-relay-standby.service')
@@ -2389,6 +2078,7 @@ Resources:
                         'RELAIS_REDIS_PASSWORD': secret(config['secrets'][role], r'[A-Za-z0-9]{64}'),
                     }
                     if role in ('worker', 'control'):
+                        entries['RELAIS_WORKER_CREDENTIAL'] = secret(config['secrets']['registration'], r'[A-Za-z0-9]{64}')
                         entries['RELAIS_SESSIONSTORE_KEY'] = secret(config['secrets']['snapshot'], r'[0-9a-f]{64}')
                     write(role + '.env', ''.join(f'{key}={value}\n' for key, value in entries.items()))
 
@@ -2457,10 +2147,13 @@ Resources:
             case ${1:-} in
               relay|relay-standby)
                 unset RELAIS_SESSIONSTORE_KEY
-                standby=()
-                [[ $1 == relay ]] || standby=(-standby)
-                exec "$bin/relais-relay" -media "$RELAY_PRIVATE:${RELAY_MEDIA_PORT:-24780}" -leg "$RELAY_PRIVATE:${RELAY_LEG_PORT:-24781}" \
-                  -http "$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}" -relay-lease preview "${standby[@]}"
+                args=(-media "$RELAY_PRIVATE:${RELAY_MEDIA_PORT:-24780}" -leg "$RELAY_PRIVATE:${RELAY_LEG_PORT:-24781}"
+                  -http "$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}" -relay-lease "${RELAY_SLOT:-preview}")
+                [[ $1 == relay ]] || args+=(-standby)
+                if [[ -n ${RELAY_TWO_PRIVATE:-} ]]; then
+                  args+=(-relay-slot "${RELAY_SLOT:-preview}" -advertise-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}")
+                fi
+                exec "$bin/relais-relay" "${args[@]}"
                 ;;
               worker)
                 exec "$bin/relais-worker" -name "$WORKER_NAME" -media "$NODE_PRIVATE:${WORKER_MEDIA_PORT:-24711}" \
@@ -2468,17 +2161,20 @@ Resources:
                   -relay-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}" -control "http://$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" -agent echo
                 ;;
               control)
-                workers=(-worker "w1=http://$WORKER_ONE:${WORKER_ONE_PORT:-24701}" -worker "w2=http://$WORKER_TWO:${WORKER_TWO_PORT:-24701}")
-                [[ -z ${WORKER_THREE:-} ]] || workers+=(-worker "w3=http://$WORKER_THREE:${WORKER_THREE_PORT:-24701}")
-                exec "$bin/relais-control" -http "$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" -relay "http://$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}" \
-                  -worker-call-cap "$WORKER_CALL_CAP" "${workers[@]}"
+                relays=(-relay "http://$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}")
+                if [[ -n ${RELAY_TWO_PRIVATE:-} ]]; then
+                  relays=(-relay "preview=http://$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}"
+                    -relay "preview-two=http://$RELAY_TWO_PRIVATE:${RELAY_TWO_HTTP_PORT:-24700}")
+                fi
+                exec "$bin/relais-control" -http "$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" "${relays[@]}" \
+                  -worker-call-cap "$WORKER_CALL_CAP" -worker-registration
                 ;;
               signal)
                 exec "$bin/relais-signal" -listen "$NODE_PRIVATE:${SIGNAL_PORT:-24743}" \
                   -control "http://$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" -advertise-ips "$NODE_PRIVATE" \
                   -token-file "${CREDENTIALS_DIRECTORY:?}/signal.token"
                 ;;
-              *) echo 'unknown component; start refused' >&2; exit 2 ;;
+              *) echo 'unknown component; start refused' >&2; exit 78 ;;
             esac
           mode: '000755'
         /etc/sysctl.d/60-relais-udp.conf:
@@ -2494,6 +2190,7 @@ Resources:
             After=network-online.target relais-prepare.service
             Wants=network-online.target
             Requires=relais-prepare.service
+            StartLimitIntervalSec=0
 
             [Service]
             Type=simple
@@ -2502,7 +2199,9 @@ Resources:
             EnvironmentFile=/etc/relais/node.env
             EnvironmentFile=/run/relais/control.env
             ExecStart=/opt/relais/boot/run.sh control
-            Restart=no
+            Restart=on-failure
+            RestartPreventExitStatus=243 78
+            RestartSec=5s
             TimeoutStopSec=15s
             UMask=0077
             NoNewPrivileges=yes
@@ -2609,6 +2308,7 @@ Resources:
             After=network-online.target relais-prepare.service
             Wants=network-online.target
             Requires=relais-prepare.service
+            StartLimitIntervalSec=0
 
             [Service]
             Type=simple
@@ -2617,7 +2317,9 @@ Resources:
             EnvironmentFile=/etc/relais/node.env
             LoadCredential=signal.token:/run/relais/signal.token
             ExecStart=/opt/relais/boot/run.sh signal
-            Restart=no
+            Restart=on-failure
+            RestartPreventExitStatus=243 78
+            RestartSec=5s
             TimeoutStopSec=15s
             UMask=0077
             NoNewPrivileges=yes
@@ -2642,6 +2344,7 @@ Resources:
             After=network-online.target relais-prepare.service
             Wants=network-online.target
             Requires=relais-prepare.service
+            StartLimitIntervalSec=0
 
             [Service]
             Type=simple
@@ -2650,7 +2353,9 @@ Resources:
             EnvironmentFile=/etc/relais/node.env
             EnvironmentFile=/run/relais/worker.env
             ExecStart=/opt/relais/boot/run.sh worker
-            Restart=no
+            Restart=on-failure
+            RestartPreventExitStatus=243 78
+            RestartSec=5s
             TimeoutStopSec=15s
             UMask=0077
             NoNewPrivileges=yes
@@ -2677,30 +2382,6 @@ Resources:
       Cidr: 10.42.0.10/32
       ReservationType: explicit
       Description: Relais fixed component address
-  WorkerOneReservation:
-    Type: AWS::EC2::SubnetCidrReservation
-    Properties:
-      SubnetId:
-        Ref: PrivateA
-      Cidr: 10.42.10.11/32
-      ReservationType: explicit
-      Description: Relais fixed component address
-  WorkerTwoReservation:
-    Type: AWS::EC2::SubnetCidrReservation
-    Properties:
-      SubnetId:
-        Ref: PrivateB
-      Cidr: 10.42.11.12/32
-      ReservationType: explicit
-      Description: Relais fixed component address
-  WorkerThreeReservation:
-    Type: AWS::EC2::SubnetCidrReservation
-    Properties:
-      SubnetId:
-        Ref: PrivateA
-      Cidr: 10.42.10.13/32
-      ReservationType: explicit
-      Description: Relais fixed component address
   ControlAddressReservation:
     Type: AWS::EC2::SubnetCidrReservation
     Properties:
@@ -2717,6 +2398,291 @@ Resources:
       Cidr: 10.42.11.21/32
       ReservationType: explicit
       Description: Relais fixed component address
+  RelayTwoAddress:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+    DependsOn: InternetAttachment
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+  RelayTwoInterface:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId:
+        Ref: PublicB
+      PrivateIpAddress: 10.42.1.10
+      GroupSet:
+      - Ref: RelayGroup
+      - Ref: HostGroup
+    DependsOn:
+    - RelayTwoAddressReservation
+    - ControlAddressReservation
+    - SignalAddressReservation
+    - RelayAddressReservation
+  RelayTwoAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId:
+        Fn::GetAtt:
+        - RelayTwoAddress
+        - AllocationId
+      NetworkInterfaceId:
+        Ref: RelayTwoInterface
+  RelayTwoAddressReservation:
+    Type: AWS::EC2::SubnetCidrReservation
+    Properties:
+      SubnetId:
+        Ref: PublicB
+      Cidr: 10.42.1.10/32
+      ReservationType: explicit
+      Description: Relais fixed component address
+  RelayTwoHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId:
+        Ref: ImageId
+      InstanceType:
+        Fn::If:
+        - Arm
+        - Ref: ArmInstanceType
+        - Ref: X86InstanceType
+      IamInstanceProfile:
+        Ref: RelayInstanceProfile
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+      - DeviceName: /dev/xvda
+        Ebs:
+          Encrypted: true
+          VolumeSize: 16
+          VolumeType: gp3
+          DeleteOnTermination: true
+      UserData:
+        Fn::Base64:
+          Fn::Sub: |
+            #!/bin/bash
+            # CloudFormation substitutes only the three named placeholders below.
+            set -eo pipefail
+            umask 077
+            root=$RELAIS_INSTALL_ROOT
+            if [[ -z $root ]]; then root=/; fi
+            # shellcheck disable=SC2016 # CloudFormation placeholders, substituted before execution.
+            stack='${AWS::StackName}'
+            # shellcheck disable=SC2016
+            region='${AWS::Region}'
+            resource='RelayTwoHost'
+            finish() {
+              outcome=$?
+              trap - EXIT
+              signaler="$root/opt/aws/bin/cfn-signal"
+              if [[ $resource != WorkerPool ]]; then
+                "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              elif ! "$signaler" -e "$outcome" --stack "$stack" --resource "$resource" --region "$region" >/dev/null 2>&1; then
+                # A replacement can finish boot after the creation signal window closes.
+                state=$(aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.ResourceStatus --output text)
+                if [[ $state != CREATE_COMPLETE && $state != UPDATE_COMPLETE ]]; then
+                  echo "worker group signal failed in $state" >&2
+                  exit 1
+                fi
+              fi
+              exit "$outcome"
+            }
+            trap finish EXIT
+            install -d -m 0755 "$root/opt/relais" "$root/opt/relais/boot" "$root/opt/relais/bin"
+            install -d -m 0700 "$root/etc/relais"
+            aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id BootFiles --region "$region" --query StackResourceDetail.Metadata --output text > "$root/etc/relais/common.json"
+            aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$resource" --region "$region" --query StackResourceDetail.Metadata --output text > "$root/etc/relais/host.json"
+            python3 - "$root" <<'PY'
+            import json, os, sys
+            from pathlib import Path
+            root = Path(sys.argv[1])
+            entry = json.loads((root / 'etc/relais/common.json').read_text())['RelaisFiles']['/opt/relais/boot/load.py']
+            p = root / 'opt/relais/boot/load.py'
+            p.write_text(entry['content']); p.chmod(0o755)
+            PY
+            python3 "$root/opt/relais/boot/load.py" "$root"
+            "$root/opt/relais/boot/install.sh"
+      Tags:
+      - Key: Name
+        Value:
+          Fn::Sub: ${AWS::StackName}-RelayTwoHost
+      - Key: RelaisRole
+        Value: relay
+      - Key: RelaisStack
+        Value:
+          Ref: AWS::StackName
+      NetworkInterfaces:
+      - DeviceIndex: '0'
+        NetworkInterfaceId:
+          Ref: RelayTwoInterface
+    Metadata:
+      RelaisFiles:
+        /etc/relais/node.json:
+          content:
+            Fn::Sub:
+            - '{"region": "${v0}", "version": "${v1}", "architecture": "${v2}", "sha256": "${v3}", "ssm": "${v4}", "components":
+              ["relay"], "secrets": {"relay": "${v5}"}}'
+            - v0:
+                Ref: AWS::Region
+              v1:
+                Ref: ReleaseVersion
+              v2:
+                Ref: Architecture
+              v3:
+                Ref: ArchiveSHA256
+              v4:
+                Fn::If:
+                - SessionManager
+                - 'true'
+                - 'false'
+              v5:
+                Ref: RelayPassword
+          mode: '000600'
+        /etc/relais/node.env:
+          content:
+            Fn::Sub: |
+              RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
+              RELAIS_REDIS_CLUSTER=1
+              RELAIS_REDIS_TLS=1
+              RELAIS_REDIS_PREFIX=relais:preview:
+              RELAIS_PRIVATE_NETS=10.42.0.0/16
+              RELAY_PRIVATE=10.42.1.10
+              RELAY_PUBLIC=${RelayTwoAddress}
+              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_SLOT=preview-two
+              CONTROL_PRIVATE=10.42.10.20
+              WORKER_CALL_CAP=${WorkerCallCap}
+              NODE_PRIVATE=10.42.1.10
+              WORKER_NAME=
+          mode: '000644'
+    DependsOn:
+    - InternetRoute
+    - RelayTwoAssociation
+    - RelayTwoAddressReservation
+    - ControlAddressReservation
+    - SignalAddressReservation
+    - BootFiles
+    - RelayAddressReservation
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT15M
+  WorkerPool:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      MinSize:
+        Fn::If:
+        - Resilience
+        - '3'
+        - '2'
+      MaxSize:
+        Fn::If:
+        - Resilience
+        - '3'
+        - '2'
+      DesiredCapacity:
+        Fn::If:
+        - Resilience
+        - '3'
+        - '2'
+      HealthCheckType: EC2
+      VPCZoneIdentifier:
+      - Ref: PrivateA
+      - Ref: PrivateB
+      LaunchTemplate:
+        LaunchTemplateId:
+          Ref: WorkerRecoveryTemplate
+        Version:
+          Fn::GetAtt:
+          - WorkerRecoveryTemplate
+          - LatestVersionNumber
+      Tags:
+      - Key: Name
+        Value:
+          Fn::Sub: ${AWS::StackName}-Worker
+        PropagateAtLaunch: true
+      - Key: RelaisRole
+        Value: worker
+        PropagateAtLaunch: true
+      - Key: RelaisStack
+        Value:
+          Ref: AWS::StackName
+        PropagateAtLaunch: true
+    CreationPolicy:
+      AutoScalingCreationPolicy:
+        MinSuccessfulInstancesPercent: 100
+      ResourceSignal:
+        Timeout: PT15M
+        Count:
+          Fn::If:
+          - Resilience
+          - 3
+          - 2
+    Metadata:
+      RelaisFiles:
+        /etc/relais/node.json:
+          content:
+            Fn::Sub:
+            - '{"region": "${v0}", "version": "${v1}", "architecture": "${v2}", "sha256": "${v3}", "ssm": "${v4}", "components":
+              ["worker"], "secrets": {"worker": "${v5}", "snapshot": "${v6}", "registration": "${Registration}"}}'
+            - v0:
+                Ref: AWS::Region
+              v1:
+                Ref: ReleaseVersion
+              v2:
+                Ref: Architecture
+              v3:
+                Ref: ArchiveSHA256
+              v4:
+                Fn::If:
+                - SessionManager
+                - 'true'
+                - 'false'
+              v5:
+                Ref: WorkerPassword
+              v6:
+                Ref: SnapshotKey
+              Registration:
+                Ref: WorkerCredential
+          mode: '000600'
+        /etc/relais/node.env:
+          content:
+            Fn::Sub: |
+              RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
+              RELAIS_REDIS_CLUSTER=1
+              RELAIS_REDIS_TLS=1
+              RELAIS_REDIS_PREFIX=relais:preview:
+              RELAIS_PRIVATE_NETS=10.42.0.0/16
+              RELAY_PRIVATE=10.42.0.10
+              RELAY_PUBLIC=${RelayAddress}
+              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_SLOT=preview
+              CONTROL_PRIVATE=10.42.10.20
+              WORKER_CALL_CAP=${WorkerCallCap}
+              NODE_PRIVATE=auto
+              WORKER_NAME=auto
+          mode: '000644'
+    DependsOn:
+    - PrivateDefaultA
+    - PrivateDefaultB
+    - BootFiles
+    - RelayAddressReservation
+    - RelayTwoAddressReservation
+    - ControlAddressReservation
+    - SignalAddressReservation
+  WorkerCredential:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Deployment worker registration credential
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+        IncludeSpace: false
+        RequireEachIncludedType: false
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
 Outputs:
   RelayIPv4:
     Value:
@@ -2732,3 +2698,6 @@ Outputs:
       - Store
       - ConfigurationEndPoint.Address
     Description: Public configuration only; this endpoint is private and uses TLS/Cluster discovery.
+  RelayTwoIPv4:
+    Value:
+      Ref: RelayTwoAddress

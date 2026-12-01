@@ -13,15 +13,23 @@ def copies():
         yield '/etc/systemd/system/' + source.name, source.read_text(), '000644'
 
 
+def user_data(template):
+    for name, resource in template['Resources'].items():
+        if resource['Type'] == 'AWS::EC2::Instance':
+            yield name, resource['Properties']
+        elif resource['Type'] == 'AWS::AutoScaling::AutoScalingGroup':
+            target = resource['Properties']['LaunchTemplate']['LaunchTemplateId']['Ref']
+            yield name, template['Resources'][target]['Properties']['LaunchTemplateData']
+
+
 def check(template):
     files = template['Resources']['BootFiles']['Metadata']['RelaisFiles']
     assert set(files) == {path for path, _, _ in copies()}, 'unexpected common metadata file'
     for path, content, mode in copies():
         assert files[path] == {'content': content, 'mode': mode}, 'stale ' + path
-    for name, resource in template['Resources'].items():
-        if resource['Type'] == 'AWS::EC2::Instance':
-            assert set(resource['Metadata']['RelaisFiles']) == {'/etc/relais/node.json', '/etc/relais/node.env'}
-            assert resource['Properties']['UserData']['Fn::Base64']['Fn::Sub'] == (ROOT / 'boot/user-data.sh').read_text().replace('NODE_RESOURCE', name)
+    for name, properties in user_data(template):
+        assert set(template['Resources'][name]['Metadata']['RelaisFiles']) == {'/etc/relais/node.json', '/etc/relais/node.env'}
+        assert properties['UserData']['Fn::Base64']['Fn::Sub'] == (ROOT / 'boot/user-data.sh').read_text().replace('NODE_RESOURCE', name)
 
 
 if __name__ == '__main__':
@@ -29,9 +37,8 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--write']:
         data['Resources']['BootFiles']['Metadata']['RelaisFiles'] = {
             path: {'content': content, 'mode': mode} for path, content, mode in copies()}
-        for name, resource in data['Resources'].items():
-            if resource['Type'] == 'AWS::EC2::Instance':
-                resource['Properties']['UserData']['Fn::Base64']['Fn::Sub'] = (ROOT / 'boot/user-data.sh').read_text().replace('NODE_RESOURCE', name)
+        for name, properties in user_data(data):
+            properties['UserData']['Fn::Base64']['Fn::Sub'] = (ROOT / 'boot/user-data.sh').read_text().replace('NODE_RESOURCE', name)
         class Dumper(yaml.SafeDumper):
             def ignore_aliases(self, value):
                 return True

@@ -18,8 +18,68 @@ spec = importlib.util.spec_from_file_location('boot_test', Path(__file__).with_n
 boot = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(boot)
 
+spec = importlib.util.spec_from_file_location('install_test', Path(__file__).with_name('install-test.py'))
+install = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(install)
+InstallBootContracts = install.InstallBootContracts
+
 
 class BootContracts(unittest.TestCase):
+    def launcher(self, component, extra=None):
+        # Capture the exact launcher contract without running a media process.
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / ('relais-' + ('relay' if component == 'relay-standby' else component))
+            binary.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+            binary.chmod(0o755)
+            env = {'PATH': '/usr/bin:/bin', 'RELAIS_BIN_DIR': directory,
+                   'RELAY_PRIVATE': '10.42.0.10', 'RELAY_PUBLIC': '192.0.2.10',
+                   'CONTROL_PRIVATE': '10.42.10.20', 'WORKER_CALL_CAP': '2'}
+            env.update(extra or {})
+            return subprocess.check_output(['bash', str(ROOT / 'boot/run.sh'), component], env=env, text=True).splitlines()
+
+    def test_replacement_signal_preserves_boot_result(self):
+        prefix = (ROOT / 'boot/user-data.sh').read_text().split('trap finish EXIT')[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            signal = root / 'opt/aws/bin/cfn-signal'
+            signal.parent.mkdir(parents=True)
+            signal.write_text('#!/bin/bash\necho signal-refused >&2\nexit 1\n')
+            signal.chmod(0o755)
+            aws = root / 'aws'
+            aws.write_text('#!/bin/bash\necho "$PHASE"\n')
+            aws.chmod(0o755)
+            for phase, boot_result, expected in [('CREATE_COMPLETE', 0, 0), ('UPDATE_COMPLETE', 12, 12), ('CREATE_IN_PROGRESS', 0, 1)]:
+                script = prefix.replace('NODE_RESOURCE', 'WorkerPool') + 'trap finish EXIT\nexit ' + str(boot_result)
+                env = {'PATH': directory + ':/usr/bin:/bin', 'RELAIS_INSTALL_ROOT': directory, 'PHASE': phase}
+                result = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected)
+                if phase.endswith('_COMPLETE'):
+                    self.assertEqual(result.stderr, '')
+                else:
+                    self.assertIn(phase, result.stderr)
+
+    def test_single_relay_launcher_contract(self):
+        self.assertEqual(self.launcher('control'), ['-http', '10.42.10.20:24710', '-relay',
+            'http://10.42.0.10:24700', '-worker-call-cap', '2', '-worker-registration'])
+        args = self.launcher('relay-standby')
+        self.assertEqual(args[-3:], ['-relay-lease', 'preview', '-standby'])
+
+    def test_relay_set_launcher_uses_private_urls_and_distinct_leases(self):
+        args = self.launcher('control', {'RELAY_TWO_PRIVATE': '10.42.1.10'})
+        self.assertEqual([args[i+1] for i, x in enumerate(args) if x == '-relay'],
+                         ['preview=http://10.42.0.10:24700', 'preview-two=http://10.42.1.10:24700'])
+        for component in ('relay', 'relay-standby'):
+            args = self.launcher(component, {'RELAY_PRIVATE': '10.42.1.10', 'RELAY_SLOT': 'preview-two', 'RELAY_TWO_PRIVATE': '10.42.1.10'})
+            self.assertEqual(args[args.index('-relay-lease')+1], 'preview-two')
+            self.assertEqual(args[args.index('-leg')+1], '10.42.1.10:24781')
+            self.assertEqual(args[args.index('-advertise-media')+1], '192.0.2.10:24780')
+            self.assertEqual(args[args.index('-relay-slot')+1], 'preview-two')
+
+    def test_unknown_component_is_a_permanent_launcher_refusal(self):
+        result = subprocess.run(['bash', str(ROOT / 'boot/run.sh'), 'unknown-component'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 78)
+        self.assertIn('unknown component; start refused', result.stderr)
+
     def test_program_access_rejects_owner_only_directories(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

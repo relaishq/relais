@@ -1,4 +1,4 @@
-# Binaries for programs and plugins
+# Binaries and shared libraries
 *.exe
 *.exe~
 *.dll
@@ -46,3 +46,7 @@ __pycache__/
 # Local operator rehearsal inputs and sanitized output
 /runtime/operator-releases/
 /runtime/operator-report/
+/runtime/part-r-releases/
+/runtime/part-r-report/
+/runtime/part-w-releases/
+/runtime/part-w-report/

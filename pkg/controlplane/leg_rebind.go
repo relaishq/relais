@@ -40,7 +40,7 @@ func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Pe
 		e.mu.Lock()
 		current := e.peer == *peer
 		e.mu.Unlock()
-		if !current || l.stopping.Load() || !l.plane.controlAuthority() {
+		if !current || l.entry(name) != e || l.stopping.Load() || !l.plane.controlAuthority() {
 			privateapi.Error(rw, ErrWorkerLinkUnavailable, RemoteErrors)
 			return
 		}

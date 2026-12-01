@@ -18,10 +18,11 @@ func TestMarkDrainingDoesNotMoveOrWait(t *testing.T) {
 	id, _, err := p.Create(ctx, "offer", "a")
 	require.NoError(t, err)
 	p.workers["a"].reserved++ // Mark must not wait for a raced create.
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	server := httptest.NewServer(p.ProcessHandler())
 	defer server.Close()
 	for range 2 {
-		require.NoError(t, privateapi.Do(ctx, server.Client(), server.URL, http.MethodPost, "/private/workers/a/mark-draining", nil, nil, nil))
+		require.NoError(t, privateapi.Do(ctx, p.credential.WorkerClient(server.Client(), "a"), server.URL, http.MethodPost, "/private/workers/a/mark-draining", nil, nil, nil))
 	}
 	require.NoError(t, p.Heartbeat(a.addr))
 	status, err := p.Status(ctx)
@@ -35,6 +36,7 @@ func TestMarkDrainingDoesNotMoveOrWait(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, b.next)
 	req := httptest.NewRequest(http.MethodPost, "/private/workers/missing/mark-draining", nil)
+	p.credential.Authorize(req, "missing", nil)
 	rw := httptest.NewRecorder()
 	p.ProcessHandler().ServeHTTP(rw, req)
 	require.Equal(t, 404, rw.Code)

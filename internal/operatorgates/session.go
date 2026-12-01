@@ -34,6 +34,7 @@ type pending struct {
 	expired        bool
 	terminal       bool
 	outcome        operator.Certainty
+	failure        hostFailure
 }
 type Session struct {
 	omittedRefusals int
@@ -59,28 +60,29 @@ type Session struct {
 	uncertainties   []operator.Uncertainty
 	uncertaintySink func(operator.Uncertainty)
 
-	leaseReadObserved         func(LeaseRead, time.Duration)
-	hostReadObserved          func(HostReadTiming)
-	lastHostReadDone          time.Duration
-	liveLeaseGuard            *LeaseGuard
-	clockArtifacts            operator.ClockBindingArtifacts
-	clockBinding              *observe.ClockBinding
-	clockCoverageFalsified    bool
-	clockAttempts             []clocks.Evidence
-	clockAttemptsOmitted      int
-	clockDrainAttempts        []clocks.Evidence
-	clockDrainAttemptsOmitted int
-	clockBracketsOmitted      int
-	clockMissingIntervals     map[string]observe.CoverageBreak
-	clockBrackets             []observe.CoverageBracket
-	clockCursors              map[string]json.RawMessage
-	clockProbeFile            string
-	clockProbeRefresh         sync.Mutex
-	clockProbeCursor          json.RawMessage
-	clockProbeHistory         clocks.ProbeHistory
-	inventoryComponents       map[string][]string
-	observationFailureSink    func(string, string, error)
-	timing                    timingBudget
+	leaseReadObserved          func(LeaseRead, time.Duration)
+	hostReadObserved           func(HostReadTiming)
+	lastHostReadDone           time.Duration
+	liveLeaseGuard             *LeaseGuard
+	clockArtifacts             operator.ClockBindingArtifacts
+	clockBinding               *observe.ClockBinding
+	clockCoverageFalsified     bool
+	clockAttempts              []clocks.Evidence
+	clockAttemptsOmitted       int
+	clockDrainAttempts         []clocks.Evidence
+	clockDrainAttemptsOmitted  int
+	clockBracketsOmitted       int
+	clockMissingIntervals      map[string]observe.CoverageBreak
+	clockMissingIntervalStages map[string]string
+	clockBrackets              []observe.CoverageBracket
+	clockCursors               map[string]json.RawMessage
+	clockProbeFile             string
+	clockProbeRefresh          sync.Mutex
+	clockProbeCursor           json.RawMessage
+	clockProbeHistory          clocks.ProbeHistory
+	inventoryComponents        map[string][]string
+	observationFailureSink     func(string, string, error)
+	timing                     timingBudget
 }
 
 func NewSession(id string, init operator.Init, clock Clock) (*Session, error) {
@@ -100,6 +102,7 @@ func NewSession(id string, init operator.Init, clock Clock) (*Session, error) {
 		return nil, err
 	}
 	s := &Session{exchange: make(chan struct{}, 1), digest: init.Scenario.Digest, ID: id, Budget: budget, clock: clock, capabilities: map[operator.Operation]bool{}, requests: map[string]*pending{}, gates: append([]operator.Gate{}, init.Scenario.Gates...), timing: referenceTiming}
+	s.timing.extraHost = init.Scenario.RelayTwo
 	if init.ClockBinding != nil {
 		s.clockArtifacts = *init.ClockBinding
 	}
@@ -120,7 +123,7 @@ func effectful(op operator.Operation, action string) bool {
 		return false
 	case operator.HostExecute:
 		switch action {
-		case "store-status", "worker-status", "relay-status", "relay-inspect", "worker-empty", "inventory", "clock":
+		case "service-journals", "store-status", "worker-status", "relay-status", "relay-inspect", "worker-empty", "inventory", "clock":
 			return false
 		}
 	}
@@ -334,6 +337,9 @@ func (s *Session) Final(gates []operator.GateResult) operator.Result {
 	r.OmittedRefusals = s.omittedRefusals
 	r.Diagnostics = slices.Clone(s.diagnostics)
 	r.Uncertainties = slices.Clone(s.uncertainties)
+	for i := range r.Uncertainties {
+		r.Uncertainties[i] = r.Uncertainties[i].Public()
+	}
 	for id, p := range s.requests {
 		if !p.terminal {
 			r.Pending = append(r.Pending, id)
@@ -445,3 +451,6 @@ func (s *Session) requestIDs() []string {
 	})
 	return ids
 }
+
+// hostSlots is fixed by the scenario identity, never inferred from live replies.
+func (s *Session) hostSlots() []string { return operator.HostSlots(s.scenario.RelayTwo) }

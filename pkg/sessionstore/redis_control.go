@@ -39,6 +39,8 @@ if op=='renew' then
  c[3]=string.format('%.0f',now+ttl); redis.call('HSET',KEYS[1],'expires',c[3]); return reply()
 elseif op=='release' then redis.call('HSET',KEYS[1],'holder','','expires','0'); return {1}
 elseif op=='records' then return {1,redis.call('HGETALL',KEYS[1])}
+elseif op=='retire_worker' then
+ redis.call('HDEL',KEYS[1],'record:worker:'..ARGV[5],'record:drain:'..ARGV[5]); return {1}
 elseif op=='put' then
  local field='record:'..ARGV[5]
  if ARGV[6]=='' then redis.call('HDEL',KEYS[1],field); return {1} end
@@ -173,6 +175,11 @@ func (r *Redis) PutControlRecord(ctx context.Context, lease ControlLease, key st
 	_, err := r.controlOperation(ctx, "put", lease, 0, key, string(data), MaxControlRecords)
 	return err
 }
+func (r *Redis) DeleteWorkerRegistration(ctx context.Context, lease ControlLease, name string) error {
+	_, err := r.controlOperation(ctx, "retire_worker", lease, 0, name)
+	return err
+}
+
 func (r *Redis) PutControlIntent(ctx context.Context, intent ControlIntent) error {
 	data, err := intentBody(intent)
 	if err != nil {

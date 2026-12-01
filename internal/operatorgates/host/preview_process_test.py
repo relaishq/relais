@@ -3,11 +3,15 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 import copy
 import hashlib
+import io
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 import preview_process as host
 import preview_inventory as inventory
@@ -23,8 +27,9 @@ STORE = dict(owners=dict(w1=0), transfers=0)
 
 
 class Transcript:
-    def __init__(self):
+    def __init__(self, restart="on-failure"):
         self.calls = []
+        self.restart = restart
         self.pids = {"relais-relay.service": "111", "relais-relay-standby.service": "222"}
         self.default = "333"
 
@@ -42,6 +47,13 @@ class Transcript:
         if args[1] == "start":
             self.pids[args[-1]] = "222"
         if args[1] == "show":
+            if args[-2] == "Restart":
+                return "no" if host.WORKER_RESTART_OVERRIDE.is_file() else self.restart
+            if args[-2] == "DropInPaths":
+                paths = ["/etc/systemd/system/relais-worker.service.d/preview.conf"]
+                if host.WORKER_RESTART_OVERRIDE.is_file():
+                    paths.append(str(host.WORKER_RESTART_OVERRIDE))
+                return " ".join(paths)
             return self.pids.get(args[-1], self.default)
         return ""
 
@@ -69,6 +81,78 @@ class Transcript:
 
 
 class ProcessTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        override = patch.object(host, "WORKER_RESTART_OVERRIDE", Path(temporary.name) / "worker-fault.conf")
+        override.start()
+        self.addCleanup(override.stop)
+
+    def test_worker_fault_keeps_restart_disabled_until_explicit_start(self):
+        for restart in ("no", "on-failure"):
+            with self.subTest(restart=restart):
+                _, t = self.run_step("worker-down", Transcript(restart))
+                self.assertEqual(host.WORKER_RESTART_OVERRIDE.read_text(), "[Service]\nRestart=no\n")
+                disabled = t.calls.index(["systemctl", "show", "--value", "-p", "Restart", "relais-worker.service"])
+                killed = t.calls.index(["signal", 333, host.signal.SIGKILL])
+                self.assertLess(disabled, killed)
+                self.run_step("worker-start", t)
+                self.assertFalse(host.WORKER_RESTART_OVERRIDE.is_file())
+                self.assertEqual(t.pids["relais-worker.service"], "222")
+                restored = t.calls.index(["systemctl", "show", "--value", "-p", "DropInPaths", "relais-worker.service"])
+                self.assertLess(restored, t.calls.index(["systemctl", "start", "relais-worker.service"]))
+                self.assertEqual(t.command(["systemctl", "show", "--value", "-p", "Restart", "relais-worker.service"]), restart)
+
+    def test_unconfirmed_restart_disable_never_signals(self):
+        t = Transcript()
+        original = t.command
+        t.command = lambda args: "on-failure" if args[1] == "show" and args[-2] == "Restart" else original(args)
+        with self.assertRaisesRegex(ValueError, "restart policy unconfirmed"):
+            self.run_step("worker-down", t)
+        self.assertNotIn("signal", [x[0] for x in t.calls])
+        self.assertEqual(t.calls.count(["systemctl", "daemon-reload"]), 1)
+
+    def test_unconfirmed_restart_restore_never_starts_worker(self):
+        _, t = self.run_step("worker-down")
+        original = t.command
+        t.command = lambda args: str(host.WORKER_RESTART_OVERRIDE) if args[1] == "show" and args[-2] == "DropInPaths" else original(args)
+        with self.assertRaisesRegex(ValueError, "restart policy unconfirmed"):
+            self.run_step("worker-start", t)
+        self.assertNotIn(["systemctl", "start", "relais-worker.service"], t.calls)
+
+    def test_service_journals_bounded_private_tail(self):
+        popen = subprocess.Popen
+        commands = []
+        def start(args, **kwargs):
+            commands.append(args)
+            return popen([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x'*20000+b'private journal tail')"], **kwargs)
+        with patch.object(host.subprocess, "Popen", start):
+            result = host.execute("service-journals", {})
+        self.assertEqual(commands, [["journalctl", "--unit=relais-*.service", "--lines=300", "--no-pager", "--output=short-iso"]])
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(result["tail"].encode()), 12000)
+        self.assertTrue(result["tail"].endswith("private journal tail"))
+
+    def test_service_journals_failure_stays_read_failure(self):
+        popen = subprocess.Popen
+        with patch.object(host.subprocess, "Popen", lambda args, **kwargs: popen([sys.executable, "-c", "raise SystemExit(3)"], **kwargs)):
+            with self.assertRaises(subprocess.CalledProcessError):
+                host.execute("service-journals", {})
+
+    def test_service_journals_timeout_reaps_reader(self):
+        popen, children = subprocess.Popen, []
+        def start(args, **kwargs):
+            child = popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE, **kwargs)
+            children.append(child)
+            return child
+        with patch.object(host.subprocess, "Popen", start), patch.object(host.selectors, "DefaultSelector") as selector:
+            selector.return_value.__enter__.return_value.select.return_value = []
+            with self.assertRaises(TimeoutError):
+                host.execute("service-journals", {})
+        self.assertEqual(len(children), 1)
+        self.assertIsNotNone(children[0].returncode)
+        children[0].stdin.close()
+
     def run_step(self, op, transcript=None):
         t = transcript or Transcript()
         opened, sent, closed = t.signals()
@@ -293,6 +377,32 @@ class InventoryTests(unittest.TestCase):
 
 
 class TrialTests(unittest.TestCase):
+    def test_http_failure_keeps_status_and_public_codes(self):
+        def failure(body, status=500):
+            return urllib.error.HTTPError("http://10.0.0.1:24710/calls/one/move", status, "error", {}, io.BytesIO(body))
+        reply = json.dumps({"error": "private address 10.0.0.9", "codes": ["transient", "Private", 7, "a", "b", "c", "d"]}).encode()
+        self.assertEqual(host.http_failure(failure(reply)), {"httpStatus": 500, "codes": ["transient", "a", "b", "c"]})
+        self.assertEqual(host.http_failure(failure(b'{"codes":["Bad text"]}', 409)), {"httpStatus": 409})
+        self.assertEqual(host.http_failure(failure(b'{"codes":"transient"}')), {"httpStatus": 500})
+        self.assertEqual(host.http_failure(failure(b"not json")), {"httpStatus": 500})
+        self.assertEqual(host.http_failure(failure(b"[]")), {"httpStatus": 500})
+        self.assertEqual(host.http_failure(failure(b'{"codes":["transient"],"pad":"' + b"x" * 16_000 + b'"}')), {"httpStatus": 500})
+        self.assertEqual(host.http_failure(TimeoutError("private")), {})
+        self.assertEqual(host.http_failure(ValueError("trial ownership changed")), {})
+
+    def test_unknown_move_records_inflight_phase(self):
+        for phase in ("status", "post"):
+            evidence, log = {}, []
+            def http(url, method="GET"):
+                log.append(method)
+                if phase == "status" or method == "POST":
+                    raise TimeoutError("private error must not be emitted")
+                return {"calls": [{"id": "one", "owner": "w1", "lease_epoch": 7}]}
+            with self.subTest(phase=phase), patch.object(host, "http", http), self.assertRaises(TimeoutError):
+                host.execute("move", dict(P, worker="w2", session="one", owner="w1", epoch=7), evidence)
+            self.assertEqual(evidence, {"phase": phase})
+            self.assertEqual(log, ["GET"] if phase == "status" else ["GET", "POST"])
+
     def test_move_checks_real_owner_epoch_then_posts_once(self):
         p = dict(P, worker="w2", session="one", owner="w1", epoch=7)
         log = []

@@ -2,6 +2,7 @@ package workerapp
 
 import (
 	"context"
+	"crypto/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ func TestDevelopmentBridgeListenerServesRegistry(t *testing.T) {
 		t.Skip("set RELAIS_TEST_REDIS_ADDR to dedicated Redis")
 	}
 	clearWorkerTopologyEnvironment(t)
+	t.Setenv("RELAIS_WORKER_CREDENTIAL", rand.Text())
 	t.Setenv("RELAIS_SESSIONSTORE_KEY", strings.Repeat("00", 32))
 	t.Setenv("RELAIS_SESSIONSTORE_KEY_ID", "")
 	t.Setenv("RELAIS_SESSIONSTORE_OLD_KEYS", "")

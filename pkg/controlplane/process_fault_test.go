@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/workerauth"
+
 	"github.com/pion/rtp"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/workerprobe"
@@ -133,6 +135,8 @@ func newHTTPSystemWithSettings(t *testing.T, source, target, routing *lostReply,
 		rr.Client = &http.Client{Transport: routing, Timeout: 2 * time.Second}
 	}
 	plane := controlplane.New(rr, store)
+	credential := workerauth.New()
+	plane.ConfigureWorkerRegistration(credential, false)
 	var links *controlplane.WorkerLinks
 	if settings.dialOut {
 		links = plane.ConfigureDialOut([]string{"0"}, rr)
@@ -205,7 +209,7 @@ func newHTTPSystemWithSettings(t *testing.T, source, target, routing *lostReply,
 	if links != nil {
 		linkCtx, stop := context.WithCancel(context.Background())
 		handler := system.workers[0].PrivateHandler()
-		link := &controlplane.DialOut{URL: ps.URL, Name: "0", Worker: system.workers[0], Ready: make(chan struct{}), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		link := &controlplane.DialOut{Credential: credential, URL: ps.URL, Name: "0", Worker: system.workers[0], Ready: make(chan struct{}), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/resume" && settings.sourceLinkResumes != nil {
 				settings.sourceLinkResumes.Add(1)
 			}
@@ -231,7 +235,7 @@ func newHTTPSystemWithSettings(t *testing.T, source, target, routing *lostReply,
 			continue
 		}
 		name := strconv.Itoa(i)
-		var heartbeats mediaworker.Heartbeats = &controlplane.RemoteHeartbeats{URL: ps.URL, Name: name}
+		var heartbeats mediaworker.Heartbeats = &controlplane.RemoteHeartbeats{Credential: credential, URL: ps.URL, Name: name}
 		if i == 0 && settings.sourceHeartbeatGate != nil {
 			heartbeats = &partitionHeartbeats{next: heartbeats, blocked: settings.sourceHeartbeatGate}
 		}
@@ -247,7 +251,7 @@ func newHTTPSystemWithSettings(t *testing.T, source, target, routing *lostReply,
 	system.harness = h
 	return system
 }
-func flowingCall(t *testing.T, s *httpSystem, action func(context.Context, *callharness.Call)) *callharness.Report {
+func flowingCall(t testing.TB, s *httpSystem, action func(context.Context, *callharness.Call)) *callharness.Report {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -263,6 +267,7 @@ func flowingCall(t *testing.T, s *httpSystem, action func(context.Context, *call
 	observedUntil := time.Now()
 	report, err := call.Hangup(ctx)
 	require.NoError(t, err, "caller DELETE must still find its live recovered call")
+	logSRTPFailures(t, report)
 	require.True(t, report.ConnectedThroughout())
 	require.Zero(t, report.DecryptionFailures.Total())
 	require.Zero(t, report.ICERestarts)
@@ -276,6 +281,24 @@ func flowingCall(t *testing.T, s *httpSystem, action func(context.Context, *call
 	}
 	return report
 }
+
+// logSRTPFailures prints a diagnostics-enabled call's failure samples, so a
+// failed zero-failure assertion still shows which packets were rejected.
+func logSRTPFailures(t testing.TB, report *callharness.Report) {
+	t.Helper()
+	d := report.SRTPDiagnostics
+	if d == nil || report.DecryptionFailures.Total() == 0 && d.Failures.Total() == 0 {
+		return
+	}
+	t.Logf("caller decryption failures %+v; SRTP diagnostics ready=%t unavailable=%q packets=%d skipped=%d failures=%+v samples=%d omitted=%d",
+		report.DecryptionFailures, d.Ready, d.Unavailable, d.Packets, d.Skipped, d.Failures, len(d.Samples), d.SamplesOmitted)
+	for _, sample := range d.Samples {
+		encoded, err := json.Marshal(sample)
+		require.NoError(t, err)
+		t.Logf("SRTP failure sample: %s", encoded)
+	}
+}
+
 func TestHTTPTakeoverLostResumeReply(t *testing.T) {
 	for _, failure := range []error{context.DeadlineExceeded, errors.New("connection reset after commit")} {
 		t.Run(failure.Error(), func(t *testing.T) {

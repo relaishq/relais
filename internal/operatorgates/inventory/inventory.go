@@ -25,8 +25,9 @@ type Pin struct {
 	BootSHA256     string `json:"bootSha256"`
 }
 
-var Slots = []string{"relay", "w1", "w2", "shared"}
-var expected = map[string][]string{"relay": {"relay-primary", "relay-standby"}, "w1": {"w1"}, "w2": {"w2"}, "shared": {"control", "signal"}}
+// Slots is the default four-host inventory. Scenario opt-in uses operator.HostSlots.
+var Slots = operator.HostSlots(false)
+var expected = map[string][]string{"relay": {"relay-primary", "relay-standby"}, "relay-two": {"relay-two"}, "w1": {"w1"}, "w2": {"w2"}, "shared": {"control", "signal"}}
 var category = regexp.MustCompile(`^INVENTORY_UNKNOWN:([a-z][a-z-]{0,29})\s*$`)
 var sha = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
@@ -45,15 +46,21 @@ func Unavailable(slot, stdout string) error {
 	return &Failure{Slot: slot, Code: code}
 }
 
-// ValidatePins binds runtime inventories to the independently selected judges.
+// ValidatePins binds runtime inventories to the scenario's server releases.
 func ValidatePins(pins []Pin, selected operator.Scenario) error {
-	if len(pins) != 2 || pins[0].Version == pins[1].Version {
-		return fmt.Errorf("runtime release pins differ from judges")
+	identities := []operator.Identity{selected.ReleaseA, selected.ReleaseB}
+	if selected.RelayTwo && slices.Equal(selected.Gates, []operator.Gate{operator.RelayHostLoss}) {
+		if len(pins) != 1 || selected.ReleaseA != selected.ReleaseB {
+			return fmt.Errorf("runtime single release pin differs from part R server release")
+		}
+		identities = identities[:1]
+	} else if len(pins) != 2 || pins[0].Version == pins[1].Version {
+		return fmt.Errorf("runtime release pins differ from scenario server releases")
 	}
 	for i, p := range pins {
-		identity := []operator.Identity{selected.ReleaseA, selected.ReleaseB}[i]
+		identity := identities[i]
 		if identity.SourceCommit == "" || identity.SourceCommit != p.Commit || identity.SHA256 != p.ArchiveSHA256 || !sha.MatchString(p.ArchiveSHA256) || !sha.MatchString(p.ManifestSHA256) || !sha.MatchString(p.BootSHA256) {
-			return fmt.Errorf("runtime release pins differ from judges")
+			return fmt.Errorf("runtime release pins differ from scenario server releases")
 		}
 	}
 	return nil

@@ -161,7 +161,7 @@ func controlHandler(plane *controlplane.Plane, relay *controlplane.RemoteRelay, 
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		worker := &controlplane.RemoteWorker{URL: req.URL, Client: client}
+		worker := plane.HTTPWorker(req.Name, req.URL, client)
 		status, err := worker.Status(r.Context())
 		if err == nil && status.Address != req.Address {
 			err = errors.New("worker status does not match requested media address")

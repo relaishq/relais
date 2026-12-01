@@ -56,8 +56,6 @@ can repeat. Applications must make external side effects safe to repeat.
   established. See [non-guarantees](docs/guarantees.md#explicit-non-guarantees).
 - Private control APIs are unauthenticated. The signaling frontend is for
   controlled tests; a proven public service is outside the current evidence.
-- The [legacy stored-frame pipeline](docs/legacy/plugin-pipeline.md) is
-  experimental, unmaintained, and not used by live calls.
 
 ## Five-minute quick start
 
@@ -71,14 +69,14 @@ Download the [latest release](https://github.com/relaishq/relais/releases/latest
 for your platform. On an Apple silicon Mac:
 
 ```sh
-curl -fLO https://github.com/relaishq/relais/releases/download/v0.3.0/relais_0.3.0_darwin_arm64.tar.gz
-tar -xzf relais_0.3.0_darwin_arm64.tar.gz && cd relais_0.3.0_darwin_arm64
+curl -fLO https://github.com/relaishq/relais/releases/download/v0.4.1/relais_0.4.1_darwin_arm64.tar.gz
+tar -xzf relais_0.4.1_darwin_arm64.tar.gz && cd relais_0.4.1_darwin_arm64
 ./relais-demo -bin . -agent=demo
 ```
 
 Use `linux` instead of `darwin`, and `amd64` instead of `arm64`, as needed.
 [Installation](docs/install.md) covers checksums and the macOS download
-warning. To build from source instead (Go 1.26+), run
+warning. To build from source instead (Go 1.27+), run
 `git clone https://github.com/relaishq/relais && cd relais && make build`,
 then `./bin/relais-demo -agent=demo`.
 
@@ -138,7 +136,7 @@ See [connect an app](docs/connect-an-app.md) for requests and certificate setup.
 
 Build a keyless custom worker with the [Build your agent guide](docs/build-an-agent.md).
 You write a small Go `main` with `pkg/workerapp` and `pkg/agent/v2`; no fork is
-needed. Add the SDK with `go get github.com/relaishq/relais@v0.3.0`. All workers need
+needed. Add the SDK with `go get github.com/relaishq/relais@v0.4.1`. All workers need
 compatible agents. There is no runtime plugin or subprocess interface for live agents.
 
 Try the push-to-talk [voice-agent example](examples/voice-agent): hold to speak,
@@ -170,7 +168,6 @@ in [the fact-checked comparison](docs/comparison.md); it is not a benchmark.
 | Understand the design | [Architecture](docs/architecture.md) · [Decisions](docs/adr/) |
 | Compare tools | [Comparison](docs/comparison.md) |
 | Develop and test | [Contributing](CONTRIBUTING.md) · [Developer guides](docs/dev/) |
-| Inspect the old plugin system | [Legacy pipeline](docs/legacy/plugin-pipeline.md) |
 
 ## What stays open
 

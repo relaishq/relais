@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -71,7 +72,10 @@ func (c resourceCallerClock) Sleep(ctx context.Context, d time.Duration) error {
 
 func (r ResourceRunner) validate(s *Session) error {
 	c := r.Config
-	if ValidateProcessParameters(c.Parameters) != nil || inventory.ValidatePins(c.Pins, s.scenario) != nil {
+	if slices.Contains(s.scenario.Gates, operator.RelayHostLoss) && (!s.scenario.RelayTwo || len(s.scenario.Gates) != 1) {
+		return errors.New("invalid-resource-config")
+	}
+	if ValidateProcessParameters(c.Parameters) != nil || s.scenario.RelayTwo && c.Parameters.RelayTwo == "" || inventory.ValidatePins(c.Pins, s.scenario) != nil {
 		return errors.New("invalid-resource-config")
 	}
 	if c.Architecture != "x86_64" && c.Architecture != "arm64" {
@@ -82,20 +86,25 @@ func (r ResourceRunner) validate(s *Session) error {
 	}
 	data, err := os.ReadFile(c.JudgeBinary)
 	sum := sha256.Sum256(data)
-	if err != nil || hex.EncodeToString(sum[:]) != s.scenario.Judge.SHA256 || s.scenario.Judge.SourceCommit != s.scenario.Caller.SourceCommit || s.scenario.Judge.SourceCommit != c.Pins[0].Commit {
+	if err != nil || hex.EncodeToString(sum[:]) != s.scenario.Judge.SHA256 || s.scenario.Judge.SourceCommit != s.scenario.Caller.SourceCommit {
 		return errors.New("invalid-resource-config")
 	}
 	return nil
 }
 func CampaignDuration(g operator.Gate) time.Duration {
-	if g == operator.RelayDeploy {
+	switch g {
+	case operator.Rollout, operator.ControlRestart, operator.UpgradeRollback:
+		return 1500 * time.Second
+	case operator.RelayHostLoss:
+		return 600 * time.Second
+	case operator.RelayDeploy:
 		return 600 * time.Second
 	}
 	return 1020 * time.Second
 }
 
-const callerCollectionReserve = time.Minute
-const callerStopReserve = time.Minute
+const callerCollectionReserve = 2 * time.Minute
+const callerStopReserve = 2 * time.Minute
 
 func CampaignMinimum(g operator.Gate) time.Duration {
 	return CampaignDuration(g) + time.Minute + callerCollectionReserve + callerStopReserve
@@ -131,7 +140,7 @@ func (r ResourceRunner) Run(ctx context.Context, s *Session, peer Peer) []operat
 		pause = resourcePause
 	}
 	// The timing budget is settled before any host request, never during a fault.
-	budget, setupErr := r.Config.ClockTiming.budget(s.restoreReads())
+	budget, setupErr := r.Config.ClockTiming.budget(s.restoreReads(), s.scenario.RelayTwo)
 	if setupErr == nil {
 		s.timing = budget
 		setupErr = r.validate(s)
@@ -193,6 +202,7 @@ func (r ResourceRunner) Run(ctx context.Context, s *Session, peer Peer) []operat
 	var launchers resourceCallers
 	var boundary *operatorcaller.Broker
 	var caller *CallerRuntime
+	var relayLossMedia *MediaSummary
 	var current operator.Gate
 	gatePools := map[operator.Gate]*EvidenceRuntime{}
 	gateMediaErrors := map[operator.Gate]error{}
@@ -205,6 +215,9 @@ func (r ResourceRunner) Run(ctx context.Context, s *Session, peer Peer) []operat
 		identity := operatorcaller.Identity{RunID: c.Endpoints.RunID, Gate: gate, Phase: phase, CallerID: strconv.FormatUint(next, 10), Attempt: "1", PublicSHA: s.scenario.Caller.SourceCommit}
 		next++
 		manifest := operatorcaller.Manifest{Version: 1, Identity: identity, ArmedAt: s.Budget.armed, CreatedAt: s.clock.Wall().UnixMilli(), Deadline: wall(callerEnd).UnixMilli(), Plan: operatorcaller.NewPlan(phase, seconds, identity.PublicSHA), Endpoints: c.Endpoints}
+		if gate == operator.RelayHostLoss {
+			manifest.Plan = operatorcaller.NewRelayLossPlan(seconds, identity.PublicSHA)
+		}
 		port := &ResourcePorts{Session: s, Peer: peer, End: callerEnd, Manifest: manifest}
 		broker, err := operatorcaller.NewBroker(manifest, operatorcaller.NewMailbox(port), resourceCallerClock{s.clock, pause}, s)
 		return port, broker, err
@@ -260,7 +273,14 @@ func (r ResourceRunner) Run(ctx context.Context, s *Session, peer Peer) []operat
 			if !fits {
 				return fault("gate-deadline")
 			}
-			port, broker, err := makeCaller(gate, operatorcaller.Survivor, seconds, callerEnd)
+			phaseKind := operatorcaller.Survivor
+			if gate == operator.RelayHostLoss {
+				phaseKind = operatorcaller.RelayLoss
+				if !s.scenario.RelayTwo || len(s.scenario.Gates) != 1 {
+					return fault("precondition-failed")
+				}
+			}
+			port, broker, err := makeCaller(gate, phaseKind, seconds, callerEnd)
 			if err != nil {
 				return fault("precondition-failed:caller")
 			}
@@ -328,6 +348,11 @@ func (r ResourceRunner) Run(ctx context.Context, s *Session, peer Peer) []operat
 		},
 		Command: func(ctx context.Context, gate operator.Gate, end time.Duration) ProcedureResult {
 			p := procedures()
+			if gate == operator.RelayHostLoss {
+				out := runResourceRelayLoss(ctx, s, runtime, caller, p, min(end, caller.End-callerStopReserve), c.JudgeBinary)
+				relayLossMedia = out.Media
+				return out
+			}
 			p.Media = caller.Media
 			p.Duplicates = caller.Duplicates
 			out := runResourceCommand(ctx, s.clock, caller, end, p, func(ctx context.Context, p ProcedurePorts, end time.Duration) ProcedureResult {
@@ -341,7 +366,7 @@ func (r ResourceRunner) Run(ctx context.Context, s *Session, peer Peer) []operat
 					out = runResourceAdmission(ctx, s, runtime, caller, boundary, launchers, end, c.Token, &result)
 				case operator.Failover:
 					m := RunMeasureGate(ctx, gate, process, runtime.measurePorts(caller, 1), end)
-					out = ProcedureResult{Status: m.Status, Reason: m.Reason, Media: m.Media, Process: ProcessEvidence{ExpiredWait: m.ExpiredWait}}
+					out = measureProcedureResult(m)
 				default:
 					out = RunProcessGate(ctx, gate, process, p, end)
 				}
@@ -354,6 +379,9 @@ func (r ResourceRunner) Run(ctx context.Context, s *Session, peer Peer) []operat
 			return out
 		},
 		Finalize: func(ctx context.Context, end time.Duration) (*MediaSummary, error) {
+			if len(s.gates) == 1 && s.gates[0] == operator.RelayHostLoss {
+				return relayLossMedia, nil
+			}
 			attemptsBefore := len(s.clockDrainAttempts) + s.clockDrainAttemptsOmitted
 			summary, coverage, err := s.finalizePool(ctx, end, pool, c.Bounds, r.CoverageRead, pause)
 			if coverage != nil {
@@ -364,6 +392,9 @@ func (r ResourceRunner) Run(ctx context.Context, s *Session, peer Peer) []operat
 			return summary, err
 		},
 		RefreshMedia: func(ctx context.Context, gate operator.Gate) (media *MediaSummary, err error) {
+			if gate == operator.RelayHostLoss {
+				return relayLossMedia, nil
+			}
 			started := time.Now()
 			defer func() {
 				if r.Timing != nil {
@@ -396,13 +427,23 @@ func (r ResourceRunner) Run(ctx context.Context, s *Session, peer Peer) []operat
 
 // Observe retains the product's own status and independent local inventories.
 func (r *ProcessRuntime) Observe(ctx context.Context, end time.Duration) (MeasurementObservation, error) {
+	return r.observe(ctx, end, ProcessExtra{})
+}
+
+// ObserveRecovery is Observe for the failover recovery wait. Its control status
+// read reports a definite host failure instead of an unknown result.
+func (r *ProcessRuntime) ObserveRecovery(ctx context.Context, end time.Duration) (MeasurementObservation, error) {
+	return r.observe(ctx, end, ProcessExtra{RecoveryStatus: true})
+}
+
+func (r *ProcessRuntime) observe(ctx context.Context, end time.Duration, statusExtra ProcessExtra) (MeasurementObservation, error) {
 	out := MeasurementObservation{At: r.Session.clock.Wall(), Hosts: map[string]HostTelemetry{}, Local: map[string]mediaworker.WorkerStatus{}}
-	status, err := r.Step(ctx, "status", "shared", end, ProcessExtra{})
+	status, err := r.Step(ctx, "status", "shared", end, statusExtra)
 	if err != nil {
 		return out, err
 	}
 	out.Status = &status.Status
-	for _, slot := range inventory.Slots {
+	for _, slot := range r.Session.hostSlots() {
 		row, err := r.Step(ctx, "telemetry", slot, end, ProcessExtra{})
 		if err != nil {
 			return out, err
@@ -468,4 +509,9 @@ func runResourceCommand(ctx context.Context, clock Clock, caller *CallerRuntime,
 	}
 	stopDeadline := min(clock.Elapsed()+callerStopReserve, stopEnd)
 	return Stopped(stop(ctx, stopDeadline), out)
+}
+
+// measureProcedureResult projects measurement outcomes into sequence accounting.
+func measureProcedureResult(m MeasureResult) ProcedureResult {
+	return ProcedureResult{Completed: m.Completed, ProcedureReason: m.Measurement.ErrorReason, Status: m.Status, Reason: m.Reason, Media: m.Media, Process: ProcessEvidence{CompletedSteps: m.CompletedSteps, ExpiredWait: m.ExpiredWait, FailedStatusReads: m.FailedStatusReads}}
 }

@@ -38,6 +38,7 @@ READER_ALLOWLIST = {
 # such as docs/d?mo.md, docs/[d]emo.md and [^R]*.md.
 GLOB_CHAR = r'(?:[\w.*?-]|\[[^\]/\s]+\])'
 DOC_PATH = re.compile(rf'(?<![\w./-])(?:\./)?(?:\.\./)*(docs/(?:/|{GLOB_CHAR})*|{GLOB_CHAR}+?\.md(?![\w.-]))')
+QUOTED_STRING = re.compile(r'''(?P<raw>\b[rR])?(?P<token>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`)''')
 # A quoted docs path component, as in filepath.Join("..", "docs") or Path(root) / 'docs'.
 DOC_COMPONENT = re.compile(r'''(["'`])(?:\./)?(?:\.\./)*docs/?\1''')
 GO_EMBED = re.compile(r'^\s*//go:embed\s+(.+)$')
@@ -216,10 +217,28 @@ def go_embed_patterns(text):
             i = end
 
 
-def doc_references(path, source):
+def quoted_strings(path, text):
+    """Yield each quoted spelling and its literal value for path lookup."""
+    if path.endswith('.go'):  # go_tokens already separated this string.
+        yield text, go_string(text)
+        return
+    for match in QUOTED_STRING.finditer(text):
+        token = match['token']
+        value = token[1:-1]
+        if '\\' in value and path.endswith('.py') and not match['raw'] and token[0] != '`':
+            try:
+                value = ast.literal_eval(token)
+            except (ValueError, SyntaxError):
+                continue
+        elif path.endswith('.sh') and token[0] == '"':
+            value = re.sub(r'\\(["`$\\])', r'\1', value)
+        yield token, value
+
+
+def doc_references(path, source, files):
     """Yield (line, pattern, kind) for each path pattern the source may read.
 
-    kind is 'embed' (Go syntax), 'literal' (any glob dialect) or 'bad' (unparsed go:embed)."""
+    kind is 'exact' (tracked path), 'embed' (Go glob), 'literal' (any glob) or 'bad' (unparsed go:embed)."""
     if path.endswith('.go'):
         # Only string literals read files; comments that cite docs do not.
         texts = [(line, token) for token, line in go_tokens(source) if token[:1] in '"`']
@@ -238,6 +257,20 @@ def doc_references(path, source):
         texts = [(line, text) for line, text in enumerate(source.splitlines(), 1)
                  if not text.lstrip().startswith(('#', '//', '/*', '* '))]
     for line, text in texts:
+        # Resolve a whole quoted filename before looking for unquoted paths:
+        # "Release Notes.md" reads one file, even when Notes.md also exists.
+        if '.md' in text:
+            for token, value in quoted_strings(path, text):
+                if not value or not value.endswith('.md'):
+                    continue
+                reference = re.sub(r'^(?:\.\./)+', '', posixpath.normpath(value))
+                if not docs_candidate(reference):
+                    continue
+                if reference in files:
+                    yield line, reference, 'exact'
+                    text = text.replace(token, ' ')
+                if any(char in reference for char in '*?['):
+                    yield line, reference, 'literal'
         for match in DOC_PATH.finditer(text):
             reference = match[1].rstrip('.')
             yield line, reference, 'literal'
@@ -252,11 +285,11 @@ def doc_reader_errors(path, source, fallback, files):
     if not READER_FILE.search(path) or path in READER_ALLOWLIST:
         return []
     errors = []
-    for line, pattern, kind in sorted(set(doc_references(path, source))):
+    for line, pattern, kind in sorted(set(doc_references(path, source, files))):
         try:
             if kind == 'bad':
                 raise ValueError(pattern)
-            reached = matched_files(pattern, files, go_only=kind == 'embed')
+            reached = [pattern] if kind == 'exact' else matched_files(pattern, files, go_only=kind == 'embed')
         except ValueError:
             errors.append(f'{path}:{line}: cannot resolve path pattern {pattern!r}; write a plain path or a Go path.Match pattern')
             continue

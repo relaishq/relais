@@ -1,7 +1,9 @@
 package operatorgates
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -13,8 +15,11 @@ import (
 	"github.com/relaishq/relais/pkg/operator"
 )
 
+// loadAdmissionMaximum keeps load plans independent of Part A gate margins.
+const loadAdmissionMaximum = 20 * time.Minute
+
 // AdmissionPlan retains the campaign's explicit durations and seven-minute
-// combined preparation/stop reserve within the 20m procedure window.
+// combined preparation/stop reserve within the gate window.
 type AdmissionPlan struct {
 	SurvivorSeconds int `json:"survivorSeconds"`
 	BoundarySeconds int `json:"boundarySeconds"`
@@ -24,7 +29,7 @@ func (p AdmissionPlan) minimum() time.Duration {
 	return (time.Duration(p.SurvivorSeconds)+time.Duration(p.BoundarySeconds))*time.Second + 7*time.Minute
 }
 func (p AdmissionPlan) valid() bool {
-	return p.SurvivorSeconds > 0 && p.SurvivorSeconds <= 1200 && p.BoundarySeconds > 0 && p.BoundarySeconds <= 1200 && p.minimum() <= GateMaximum
+	return p.SurvivorSeconds > 0 && p.SurvivorSeconds <= 1200 && p.BoundarySeconds > 0 && p.BoundarySeconds <= 1200 && p.minimum() <= loadAdmissionMaximum
 }
 
 // resourceCallers routes the existing two-phase launcher interface to separate
@@ -67,7 +72,7 @@ func (p resourceCallers) stopAll(ctx context.Context, end time.Time) bool {
 	return stopped
 }
 func (r *ProcessRuntime) measurePorts(caller *CallerRuntime, calls int) MeasurePorts {
-	ports := MeasurePorts{ProcedurePorts: ProcedurePorts{Clock: r.Session.clock, Sleep: resourcePause, Step: r.Step, Inventory: r.Inventory, Broker: caller}, Calls: calls, Store: r.Session.OptionalStore(r.Peer), Observe: r.Observe, BeforeFault: func(ctx context.Context, end time.Duration) error {
+	ports := MeasurePorts{ProcedurePorts: ProcedurePorts{Clock: r.Session.clock, Sleep: resourcePause, Step: r.Step, Inventory: r.Inventory, Broker: caller}, Calls: calls, Store: r.Session.OptionalStore(r.Peer), Observe: r.Observe, ObserveRecovery: r.ObserveRecovery, BeforeFault: func(ctx context.Context, end time.Duration) error {
 		if err := r.Inventory(ctx, "from", end); err != nil {
 			return err
 		}
@@ -127,7 +132,21 @@ func runResourceAdmission(ctx context.Context, s *Session, runtime *ProcessRunti
 		},
 	}, end)
 	result.Admission = &admitted
-	out := ProcedureResult{Status: admitted.Status, Reason: admitted.Reason, Media: admitted.Survivor.Media}
+	return admissionProcedureResult(admitted, idle)
+}
+
+func admissionProcedureResult(admitted AdmissionResult, idle *WaitDiagnostic) ProcedureResult {
+	out := ProcedureResult{Completed: admitted.Completed, Status: admitted.Status, Reason: admitted.Reason, Media: admitted.Survivor.Media, Process: ProcessEvidence{CompletedSteps: admitted.CompletedSteps}}
+	// Preserve the first measurement error across both populations: survivor
+	// first, then boundary. The gate's operational reason can instead name a
+	// later boundary error; it does not replace this procedure diagnostic.
+	out.ProcedureReason = admitted.Survivor.Measurement.ErrorReason
+	if out.ProcedureReason == "" {
+		out.ProcedureReason = admitted.Boundary.Measurement.ErrorReason
+	}
+	if out.ProcedureReason == "" {
+		out.ProcedureReason = diagnosticCode(admitted.Reason)
+	}
 	// Keep the latest expired wait: boundary, then idle, then survivor.
 	for _, w := range []*WaitDiagnostic{admitted.Boundary.ExpiredWait, idle, admitted.Survivor.ExpiredWait} {
 		if w != nil {
@@ -146,7 +165,7 @@ func admissionMedia(raw string, b *operatorcaller.Broker) (*MediaSummary, error)
 			continue
 		}
 		var m loadgen.Message
-		if e := observe.DecodeEvidenceLimit([]byte(line), &m, operator.MaxBlobBytes); e != nil {
+		if e := decodeAdmissionMessage([]byte(line), &m); e != nil {
 			err = errors.Join(err, e)
 			if !observe.IsIncompleteEvidence(e) {
 				continue
@@ -179,4 +198,36 @@ func admissionMedia(raw string, b *operatorcaller.Broker) (*MediaSummary, error)
 		err = errors.Join(err, fault("precondition-failed:caller-evidence"))
 	}
 	return summary, err
+}
+
+// Normalize only explicit null operation slices so omitted evidence still fails the recursive contract.
+func decodeAdmissionMessage(raw json.RawMessage, m *loadgen.Message) error {
+	decodeErr := observe.DecodeEvidenceLimit(raw, m, operator.MaxBlobBytes)
+	if !observe.IsIncompleteEvidence(decodeErr) {
+		return decodeErr
+	}
+	if m.Type == "call" && m.Call != nil {
+		var message, call, distributed map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &message); err != nil {
+			return decodeErr
+		}
+		if err := json.Unmarshal(message["call"], &call); err != nil {
+			return decodeErr
+		}
+		if bytes.Equal(bytes.TrimSpace(call["Moves"]), []byte("null")) {
+			call["Moves"] = json.RawMessage("[]")
+		}
+		if m.Call.Distributed != nil {
+			if err := json.Unmarshal(call["distributed"], &distributed); err != nil {
+				return decodeErr
+			}
+			if bytes.Equal(bytes.TrimSpace(distributed["armed"]), []byte("null")) {
+				distributed["armed"] = json.RawMessage("[]")
+			}
+			call["distributed"], _ = json.Marshal(distributed)
+		}
+		message["call"], _ = json.Marshal(call)
+		raw, _ = json.Marshal(message)
+	}
+	return observe.DecodeEvidenceLimit(raw, m, operator.MaxBlobBytes)
 }

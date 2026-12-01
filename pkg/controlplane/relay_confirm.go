@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,6 +59,7 @@ type relayDeliveryWorker interface {
 }
 
 type relayAttemptOptions struct {
+	from     string
 	kind     string    // planned or recovery
 	outer    time.Time // planned deadline, or the saved episode deadline
 	detected time.Time // episode detection; zero for planned
@@ -86,6 +88,89 @@ func relayFailureDetail(rec sessionstore.RelayConfirmation) RelayEvent {
 		}
 	}
 	return detail
+}
+
+// CallRelayStatus is a call's relay assignment, accepted confirmation mode and
+// current attempt in private status (ADR 0016 section 7).
+type CallRelayStatus struct {
+	// NotMovable is the last drain failure on the current slot, local to this control.
+	NotMovable   string              `json:"not_movable,omitempty"`
+	Slot         string              `json:"slot"`
+	Pending      string              `json:"pending,omitempty"`
+	Generation   uint64              `json:"generation"`
+	Confirmation string              `json:"confirmation"` // none, delivery or decode
+	Attempt      *RelayAttemptStatus `json:"attempt,omitempty"`
+}
+
+// RelayAttemptStatus is the saved evidence for one generation. Delivered (C
+// for every required MID) proves packet delivery, not decode; each new
+// generation starts undelivered.
+type RelayAttemptStatus struct {
+	Generation    uint64   `json:"generation"`
+	Slot          string   `json:"slot"`
+	Phase         string   `json:"phase"`
+	Kind          string   `json:"kind"`
+	RequiredMIDs  []string `json:"required_mids"`
+	Delivered     bool     `json:"delivered"`
+	DeliveredMIDs []string `json:"delivered_mids"`
+	DecodedMIDs   []string `json:"decoded_mids"`
+}
+
+// relayStatus reads the call's durable relay record for status. A record
+// that control cannot decode is shown as absent; its owner path discards it.
+// A store without confirmation records shows the assignment only: its calls
+// are ordinary (mode none, see acceptCapabilities).
+func (p *Plane) relayStatus(ctx context.Context, id string) (*CallRelayStatus, error) {
+	var a sessionstore.RelayAssignment
+	var rec sessionstore.RelayConfirmation
+	var err error
+	if store, ok := p.store.(sessionstore.RelayConfirmations); ok {
+		a, rec, err = store.RelayConfirmation(ctx, id)
+	} else { // ConfigureRelaySet refuses a store without RelayAssignments
+		_, a, err = p.store.(sessionstore.RelayAssignments).RelayOwner(ctx, id)
+	}
+	if errors.Is(err, sessionstore.ErrRelayConfirmationInvalid) || errors.Is(err, sessionstore.ErrNotFound) || errors.Is(err, sessionstore.ErrEnded) {
+		return nil, nil
+	}
+	if err != nil || a.Slot == "" {
+		return nil, err
+	}
+	out := &CallRelayStatus{Slot: a.Slot, Pending: a.Pending, Generation: a.Generation, Confirmation: cmp.Or(rec.Mode, sessionstore.RelayConfirmNone)}
+	p.mu.Lock()
+	c := p.calls[id]
+	p.mu.Unlock()
+	if c != nil {
+		c.stateMu.Lock()
+		if c.relayNotMovableSlot == a.Slot {
+			out.NotMovable = c.relayNotMovableReason
+		}
+		c.stateMu.Unlock()
+	}
+	if rec.Attempt != nil {
+		out.Attempt = relayAttemptStatus(rec, a)
+	}
+	return out, nil
+}
+
+// relayAttemptStatus derives the phase from the durable predicates, so a
+// commit that supplies the last prerequisite reads as confirmed and a retired
+// generation as aborted before control rewrites the stored phase.
+func relayAttemptStatus(rec sessionstore.RelayConfirmation, a sessionstore.RelayAssignment) *RelayAttemptStatus {
+	t := rec.Attempt
+	phase := t.Phase
+	switch {
+	case rec.Confirmed(a):
+		phase = sessionstore.RelayPhaseConfirmed
+	case rec.Aborted():
+		phase = sessionstore.RelayPhaseAborted
+	case phase == sessionstore.RelayPhasePending && rec.Switched(a):
+		phase = sessionstore.RelayPhaseSwitched
+	}
+	return &RelayAttemptStatus{
+		Generation: t.Generation, Slot: t.Slot, Phase: phase, Kind: t.Kind,
+		RequiredMIDs: append([]string{}, t.Required...), Delivered: sessionstore.Covers(t.Delivered, t.Required),
+		DeliveredMIDs: append([]string{}, t.Delivered...), DecodedMIDs: append([]string{}, t.Decoded...),
+	}
 }
 
 // relayMode returns the call's accepted confirmation mode, saved at create.
@@ -213,12 +298,19 @@ func (p *Plane) decisionCAS(ctx context.Context, id string, at sessionstore.Rela
 		}
 	}
 	to.Commit = from.Commit
+	written := time.Now()
 	err := store.CASRelayConfirmation(ctx, id, at, from, to, notBefore, notAfter)
-	if err == nil || errors.Is(err, sessionstore.ErrRelayConflict) || errors.Is(err, sessionstore.ErrRelayTransition) || errors.Is(err, sessionstore.ErrNotFound) || errors.Is(err, sessionstore.ErrRelayConfirmationInvalid) || errors.Is(err, sessionstore.ErrRelayAttemptExpired) || errors.Is(err, sessionstore.ErrRelayTooEarly) {
+	if err == nil {
+		p.recordRelayWrite(id, at, from, to, written)
+		return nil
+	}
+	if errors.Is(err, sessionstore.ErrRelayConflict) || errors.Is(err, sessionstore.ErrRelayTransition) || errors.Is(err, sessionstore.ErrNotFound) || errors.Is(err, sessionstore.ErrRelayConfirmationInvalid) || errors.Is(err, sessionstore.ErrRelayAttemptExpired) || errors.Is(err, sessionstore.ErrRelayTooEarly) {
 		return err
 	}
 	gotA, got, e := store.RelayConfirmation(ctx, id)
 	if e == nil && gotA == at && sameRelayRecord(got, to) {
+		// Metrics count only acknowledged writes: an identical record may be
+		// another writer's, so a proven read-back is not counted.
 		return nil
 	}
 	return err
@@ -391,6 +483,10 @@ func (p *Plane) beginRelayAttempt(ctx context.Context, c *call, lease sessionsto
 			Required: slices.Clone(report.Required), Kind: opt.kind, Tried: slices.Clone(opt.tried)}
 		if opt.kind == "planned" {
 			attempt.PlannedDeadline = opt.outer
+			attempt.From = opt.from
+			if previous := rec.Attempt; previous != nil && previous.Kind == "planned" && (previous.Phase == sessionstore.RelayPhasePending || previous.Phase == sessionstore.RelayPhaseSwitched) {
+				attempt.From = previous.From
+			}
 		} else {
 			attempt.Detected, attempt.EpisodeDeadline = opt.detected, opt.outer
 		}
@@ -841,19 +937,23 @@ func (p *Plane) resumeRelayAttempts(ctx context.Context) {
 			continue
 		}
 		var tried []string
+		rollbackFrom := ""
 		if rec.Attempt != nil {
 			tried = rec.Attempt.Tried
+			if rec.Attempt.Kind == "planned" {
+				rollbackFrom = rec.Attempt.From
+			}
 		}
 		if e != nil && !e.completed.Load() {
 			if !e.unsupported() {
-				_ = p.startRelayRecoveryFrom(ctx, c, false, e.proposal().Started, tried)
+				_ = p.startRelayRecoveryFrom(ctx, c, false, e.proposal().Started, tried, rollbackFrom)
 			}
 			continue
 		}
 		if ep := rec.Episode; ep != nil && (ep.Open() || ep.Outcome == sessionstore.RelayEpisodeEnded) {
 			e, err = p.journalDurableEpisode(ctx, c, *ep)
 			if err == nil && ep.Open() {
-				err = p.startRelayRecoveryFrom(ctx, c, false, e.proposal().Started, tried)
+				err = p.startRelayRecoveryFrom(ctx, c, false, e.proposal().Started, tried, rollbackFrom)
 			}
 			if err != nil {
 				log.Printf("controlplane: relay episode not resumed call=%s: %v", c.id, err)
@@ -871,7 +971,7 @@ func (p *Plane) resumeRelayAttempts(ctx context.Context) {
 				detected = t.PlannedDeadline
 			}
 		}
-		if err = p.startRelayRecoveryFrom(ctx, c, false, detected, t.Tried); err != nil {
+		if err = p.startRelayRecoveryFrom(ctx, c, false, detected, t.Tried, rollbackFrom); err != nil {
 			log.Printf("controlplane: relay attempt not resumed call=%s generation=%d: %v", c.id, t.Generation, err)
 		}
 	}

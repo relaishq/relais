@@ -38,6 +38,17 @@ func TestControlLeaseFencesMetadataAndRetainsEpoch(t *testing.T) {
 		records, err := control.ControlRecords(ctx, next)
 		require.NoError(t, err)
 		require.JSONEq(t, `true`, string(records["drain:a"]))
+		require.NoError(t, control.PutControlRecord(ctx, next, "worker:a", json.RawMessage(`{}`)))
+		require.ErrorIs(t, control.DeleteWorkerRegistration(ctx, first, "a"), ErrLeaseLost)
+		records, err = control.ControlRecords(ctx, next)
+		require.NoError(t, err)
+		require.Contains(t, records, "worker:a")
+		require.Contains(t, records, "drain:a")
+		require.NoError(t, control.DeleteWorkerRegistration(ctx, next, "a"))
+		records, err = control.ControlRecords(ctx, next)
+		require.NoError(t, err)
+		require.NotContains(t, records, "worker:a")
+		require.NotContains(t, records, "drain:a")
 	})
 }
 func TestControlLeaseExpiryCannotBeRenewed(t *testing.T) {

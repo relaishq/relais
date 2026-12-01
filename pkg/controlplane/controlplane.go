@@ -24,6 +24,7 @@ import (
 
 	"github.com/relaishq/relais/internal/movediag"
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/workerauth"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -90,6 +91,10 @@ type ReplayRelay interface {
 }
 
 type registration struct {
+	retiring         bool      // fenced removal of a recovered dynamic registration
+	lastContact      time.Time // authenticated contact during the rejoin handshake
+	instanceMu       sync.Mutex
+	instance         string
 	rebindTarget     netip.AddrPort
 	operatorDraining bool
 	previousAddr     netip.AddrPort
@@ -103,14 +108,18 @@ type registration struct {
 	addr             netip.AddrPort
 	worker           Worker
 	observation      workerObservation
-	reserved         int // incoming creates/moves; counted when balancing
-	rollbackSlots    int // source protection, used only by placement load
+	reserved         int             // incoming creates/moves; counted when balancing
+	createKeys       map[string]bool // in-flight creates, including uncertain replies
+	rollbackSlots    int             // source protection, used only by placement load
 	retryingMoves    bool
 }
 
 type call struct {
 	relayEpisodeMu sync.Mutex    // serializes journal access without holding the operation lock
 	relayEpisode   *relayEpisode // guarded by relayEpisodeMu
+
+	relayNotMovableSlot   string // guarded by stateMu; last drain report, local to this control
+	relayNotMovableReason string // guarded by stateMu
 
 	relayTarget    string             // guarded by controlMu
 	relayUnplanned bool               // guarded by controlMu
@@ -127,12 +136,14 @@ type call struct {
 	relayWake      chan struct{}               // guarded by stateMu; wakes the single event stream
 	relayEvent     *RelayEvent                 // guarded by stateMu
 	relayRejected  bool                        // guarded by stateMu; applies only to relayEvent
+	relayTiming    relayTiming                 // guarded by stateMu; this control's own attempt times for metrics
 	intent         *sessionstore.ControlIntent // guarded by mu
 	terminal       bool                        // reads hold mu or the plane registry lock; writes hold both
 	lease          sessionstore.Lease          // guarded by stateMu; last observed placed tenure
 	lossLease      sessionstore.Lease          // guarded by mu; immutable token for terminal cleanup
 	cleanupPending bool                        // guarded by the plane registry lock
 	cleanupLeases  []sessionstore.Lease        // guarded by mu; retained routed tenures
+	cleanupRelay   Relay                       // guarded by mu; pinned across terminal cleanup retries
 	cleanupLegacy  bool
 	cleanupPlanned bool
 	cleanupAfter   time.Time
@@ -152,6 +163,7 @@ type call struct {
 	// across I/O or while acquiring mu or the plane's registry lock.
 	stateMu       sync.Mutex
 	lastMove      *time.Time
+	lastMoveStart *time.Time
 	moveCount     uint64
 	takeoverCount uint64
 	lastMoveKind  string
@@ -160,35 +172,43 @@ type call struct {
 // Plane owns the registry and call metadata. The store remains authoritative
 // for ownership. New and Register must be called before accepting calls.
 type Plane struct {
-	relayPlacement  sync.RWMutex // orders create admission against relay drain
-	relaySet        map[string]RelayBinding
-	links           *WorkerLinks
-	recovery        *moveRecovery
-	restart         *restartState
-	inventory       keyInventoryCache
-	metrics         planeMetrics
-	mu              sync.Mutex
-	relay           Relay
-	store           sessionstore.Store
-	workers         map[string]*registration
-	calls           map[string]*call
-	ttl             time.Duration
-	incomingChanged chan struct{}
-	workerChanged   chan struct{}
-	config          Config
-	events          [recentTakeoverLimit]MoveResult
-	eventNext       int
-	eventCount      int
-	lostCount       uint64
-	lossesByCause   map[string]uint64
-	running         bool
-	loadVersion     uint64 // invalidates lease listings when reservations settle
-	pool            *PoolSample
-	poolFailed      bool
-	pendingWorkers  map[string]bool
-	bootstrap       bool
-	relayReady      bool
-	refusals        map[string]uint64
+	relayPlacement      sync.RWMutex // orders create admission against relay drain
+	relaySet            map[string]RelayBinding
+	relayControlEpoch   uint64
+	ignoredRelayRecords map[string]bool
+	requestProof        workerauth.Verifier
+	credential          workerauth.Credential
+	dynamicWorkers      bool
+	fixedWorkers        map[string]bool
+	joinMu              sync.Mutex
+	links               *WorkerLinks
+	recovery            *moveRecovery
+	restart             *restartState
+	inventory           keyInventoryCache
+	metrics             planeMetrics
+	relayMetrics        *relayMetrics
+	mu                  sync.Mutex
+	relay               Relay
+	store               sessionstore.Store
+	workers             map[string]*registration
+	calls               map[string]*call
+	ttl                 time.Duration
+	incomingChanged     chan struct{}
+	workerChanged       chan struct{}
+	config              Config
+	events              [recentTakeoverLimit]MoveResult
+	eventNext           int
+	eventCount          int
+	lostCount           uint64
+	lossesByCause       map[string]uint64
+	running             bool
+	loadVersion         uint64 // invalidates lease listings when reservations settle
+	pool                *PoolSample
+	poolFailed          bool
+	pendingWorkers      map[string]bool
+	bootstrap           bool
+	relayReady          bool
+	refusals            map[string]uint64
 }
 
 // New returns an empty control plane. Drive Run with the
@@ -208,6 +228,7 @@ func NewWithConfig(r Relay, store sessionstore.Store, config Config) *Plane {
 		lossesByCause:   make(map[string]uint64),
 		pendingWorkers:  make(map[string]bool),
 		refusals:        map[string]uint64{"no_target": 0, "at_capacity": 0},
+		relayMetrics:    newRelayMetrics(),
 		ttl:             config.LeaseTTL,
 		incomingChanged: make(chan struct{}),
 		workerChanged:   make(chan struct{}),
@@ -218,6 +239,10 @@ func NewWithConfig(r Relay, store sessionstore.Store, config Config) *Plane {
 
 // Register names a worker by its unique private relay-leg address.
 func (p *Plane) Register(name string, addr netip.AddrPort, worker Worker) error {
+	return p.register(name, addr, worker, "", true)
+}
+
+func (p *Plane) register(name string, addr netip.AddrPort, worker Worker, instance string, enroll bool) error {
 	if name == "" || !addr.IsValid() || worker == nil {
 		return errors.New("controlplane: worker needs name, address and interface")
 	}
@@ -241,10 +266,12 @@ func (p *Plane) Register(name string, addr netip.AddrPort, worker Worker) error 
 	p.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := p.configureWorkerRelays(ctx, worker); err != nil {
-		return err
+	if enroll {
+		if err := p.configureWorkerRelays(ctx, worker); err != nil {
+			return err
+		}
 	}
-	err := p.saveRegistration(ctx, name, addr, worker)
+	err := p.saveRegistration(ctx, name, addr, worker, instance)
 	if err != nil {
 		return err
 	}
@@ -260,9 +287,9 @@ func (p *Plane) Register(name string, addr netip.AddrPort, worker Worker) error 
 			return errors.New("controlplane: duplicate worker address")
 		}
 	}
-	observation := newWorkerObservation(time.Now(), p.bootstrap)
+	observation := newWorkerObservation(time.Now(), p.bootstrap && len(p.relaySet) == 0)
 	observation.linkDown = p.workerUsesLink(name, worker)
-	p.workers[name] = &registration{name: name, addr: addr, worker: worker, observation: observation}
+	p.workers[name] = &registration{name: name, addr: addr, worker: worker, observation: observation, instance: instance}
 	delete(p.pendingWorkers, name)
 	p.loadVersion++
 	p.observationChangedLocked()
@@ -301,6 +328,43 @@ func (p *Plane) pickExcluding(ctx context.Context, name string, excluded map[net
 // flight. Re-read after settlement; otherwise an old list can admit too much.
 // No registry lock spans store I/O. Retries have a fixed bound.
 func (p *Plane) pickCapacity(ctx context.Context, name string, excluded map[netip.AddrPort]bool, overflow bool, existingID string) (*registration, error) {
+	slot := ""
+	p.mu.Lock()
+	relaySet := len(p.relaySet) > 0
+	if c := p.calls[existingID]; c != nil {
+		c.stateMu.Lock()
+		slot = c.relaySlot
+		c.stateMu.Unlock()
+	}
+	p.mu.Unlock()
+	if relaySet && existingID != "" && slot == "" {
+		if store, ok := p.store.(sessionstore.RelayAssignments); ok {
+			_, assignment, err := store.RelayOwner(ctx, existingID)
+			if err != nil && !errors.Is(err, sessionstore.ErrNotFound) {
+				return nil, err
+			}
+			slot = assignment.Slot
+		}
+	}
+	return p.pickCapacityMatching(ctx, name, excluded, overflow, existingID, func(w *registration) bool {
+		return p.workerAtRelayLocked(w, slot)
+	})
+}
+
+// New placement requires the selected pair itself to be joined. Only moves
+// and takeover may use another joined slot while a call's slot is unavailable.
+func (p *Plane) pickCapacityAtRelay(ctx context.Context, name string, excluded map[netip.AddrPort]bool, slot string) (*registration, error) {
+	return p.pickCapacityMatching(ctx, name, excluded, false, "", func(w *registration) bool {
+		return len(p.relaySet) == 0 || p.relayPairLocked(w, slot)
+	})
+}
+
+// atRelay is checked under the registry lock, before and after store sampling.
+func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded map[netip.AddrPort]bool, overflow bool, existingID string, atRelay func(*registration) bool) (*registration, error) {
+	// A capped recovery can reserve the tenure it already owns.
+	if p.config.WorkerCallCap == 0 {
+		existingID = ""
+	}
 	for range 32 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -309,26 +373,18 @@ func (p *Plane) pickCapacity(ctx context.Context, name string, excluded map[neti
 		version := p.loadVersion
 		candidates := make([]*registration, 0, len(p.workers))
 		for _, w := range p.workers {
-			if (name == "" || w.name == name) && w.observation.knowledge().eligible && !excluded[w.addr] {
+			if (name == "" || w.name == name) && w.observation.knowledge().eligible && atRelay(w) && !excluded[w.addr] {
 				candidates = append(candidates, w)
 			}
 		}
 		p.mu.Unlock()
-		loads := make(map[*registration]int, len(candidates))
+		loads := make(map[*registration]workerLoad, len(candidates))
 		for _, w := range candidates {
-			leases, err := p.store.ListByWorker(ctx, w.addr)
+			load, err := p.readWorkerLoad(ctx, w, existingID)
 			if err != nil {
 				return nil, err
 			}
-			loads[w] = len(leases)
-			// Recovery on the already-owned tenure consumes the same slot. The
-			// reservation represents that call until resume finishes.
-			for _, lease := range leases {
-				if p.config.WorkerCallCap > 0 && lease.SessionID == existingID {
-					loads[w]--
-					break
-				}
-			}
+			loads[w] = load
 		}
 		p.mu.Lock()
 		if err := ctx.Err(); err != nil {
@@ -342,11 +398,11 @@ func (p *Plane) pickCapacity(ctx context.Context, name string, excluded map[neti
 		var best *registration
 		load, ready := int(^uint(0)>>1), false
 		for _, w := range candidates {
-			if p.workers[w.name] != w || !w.observation.knowledge().eligible {
+			if p.workers[w.name] != w || !w.observation.knowledge().eligible || !atRelay(w) {
 				continue
 			}
 			ready = true
-			n := loads[w] + w.reserved + w.rollbackSlots
+			n := loads[w].leases + loads[w].incoming(w) + w.rollbackSlots
 			if !overflow && p.config.WorkerCallCap > 0 && n >= p.config.WorkerCallCap {
 				continue
 			}
@@ -370,9 +426,14 @@ func (p *Plane) pickCapacity(ctx context.Context, name string, excluded map[neti
 }
 
 func (p *Plane) unreserve(w *registration) {
+	p.unreserveCreate(w, "")
+}
+
+func (p *Plane) unreserveCreate(w *registration, key string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	delete(w.createKeys, key)
 	w.reserved--
 	p.loadVersion++
 	p.observationChangedLocked()
@@ -440,34 +501,36 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 	}
 	p.relayPlacement.RLock()
 	defer p.relayPlacement.RUnlock()
-	slot, slotErr := p.pickRelay(ctx, "")
+	slot, slotErr := p.pickRelay(ctx, "", name)
 	if slotErr != nil {
 		return "", "", slotErr
 	}
 	excluded := make(map[netip.AddrPort]bool, attempts)
 	var w *registration
 	var id, answer string
+	var createKey string
 	var placed sessionstore.Lease
 	for range attempts {
 		var err error
-		w, err = p.pickExcluding(ctx, name, excluded)
+		w, err = p.pickCapacityAtRelay(ctx, name, excluded, slot)
 		if err != nil {
 			return "", "", err
 		}
-		createKey, recordErr := p.startCreate(ctx, w)
-		if recordErr != nil {
+		createKey, err = p.startCreate(ctx, w)
+		if err != nil {
 			p.unreserve(w)
-			return "", "", recordErr
+			return "", "", err
 		}
+		createCtx := sessionstore.WithCreateReservation(ctx, createKey)
 		placed = sessionstore.Lease{}
 		if worker, ok := w.worker.(relayChangeWorker); ok && slot != "" {
-			id, answer, placed, err = worker.CreateSessionAtRelay(ctx, offer, slot)
+			id, answer, placed, err = worker.CreateSessionAtRelay(createCtx, offer, slot)
 		} else if worker, ok := w.worker.(interface {
 			CreateSessionWithLease(context.Context, string) (string, string, sessionstore.Lease, error)
 		}); ok {
-			id, answer, placed, err = worker.CreateSessionWithLease(ctx, offer)
+			id, answer, placed, err = worker.CreateSessionWithLease(createCtx, offer)
 		} else {
-			id, answer, err = w.worker.CreateSession(ctx, offer)
+			id, answer, err = w.worker.CreateSession(createCtx, offer)
 		}
 		if finishErr := p.finishCreate(ctx, createKey, w, id, err); finishErr != nil {
 			return "", "", finishErr
@@ -475,7 +538,7 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 		if err == nil {
 			break
 		}
-		p.unreserve(w)
+		p.unreserveCreate(w, createKey)
 		// Only the worker's definite draining refusal proves nothing was
 		// accepted. Never replay uncertain, canceled, timed-out or unknown
 		// create outcomes, even if they also wrap the draining sentinel.
@@ -489,7 +552,7 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 	if w == nil {
 		return "", "", ErrNoTarget
 	}
-	defer p.unreserve(w)
+	defer p.unreserveCreate(w, createKey)
 
 	p.mu.Lock()
 	if placed.Epoch == 0 {
@@ -684,7 +747,7 @@ func (p *Plane) moveRequest(ctx context.Context, id, to string) (MoveResult, err
 		return MoveResult{}, err
 	}
 
-	target, err := p.pick(ctx, to, lease.Worker)
+	target, err := p.pickCapacity(ctx, to, map[netip.AddrPort]bool{lease.Worker: true}, false, id)
 	if err != nil {
 		return MoveResult{}, err
 	}
@@ -711,6 +774,10 @@ func (p *Plane) MarkDraining(name string) error {
 }
 
 func (p *Plane) markDraining(name string) (*registration, error) {
+	if p.dynamicWorkers && !p.fixedWorkers[name] {
+		p.joinMu.Lock()
+		defer p.joinMu.Unlock()
+	}
 	if p.restart != nil {
 		p.mu.Lock()
 		exists := p.workers[name] != nil
@@ -815,7 +882,7 @@ func (p *Plane) drain(ctx context.Context, name string, source *registration) (m
 			jobs = append(jobs, job{lease: lease, c: c, err: ErrMoveInProgress})
 			continue
 		}
-		target, pickErr := p.pick(ctx, "", w.addr)
+		target, pickErr := p.pickCapacity(ctx, "", map[netip.AddrPort]bool{w.addr: true}, false, lease.SessionID)
 		if pickErr != nil {
 			for _, j := range jobs {
 				if j.target != nil {
@@ -891,6 +958,8 @@ type WorkerStatus struct {
 	LivenessUnknown bool              `json:"liveness_unknown,omitempty"`
 	LastHeartbeat   time.Time         `json:"last_heartbeat"`
 	Calls           int               `json:"call_count"`
+	// RelayPairEpochs names slots acknowledged by the current worker process at the current relay epoch.
+	RelayPairEpochs map[string]uint64 `json:"relay_pair_epochs,omitempty"`
 }
 
 // CallStatus describes current lease ownership and successful moves.
@@ -903,12 +972,27 @@ type CallStatus struct {
 	MoveCount     uint64         `json:"move_count"`
 	TakeoverCount uint64         `json:"takeover_count"`
 	LastMoveKind  string         `json:"last_move_kind"`
+	// Relay is set only with a configured relay set.
+	Relay *CallRelayStatus `json:"relay,omitempty"`
+	// LastMoveStart is the control-clock start of the last completed move when it was planned.
+	LastMoveStart *time.Time `json:"last_move_start,omitempty"`
 }
 
-// Status is the HTTP view of workers and live calls.
+// RelayStatus describes placement eligibility and live calls on a named slot.
+type RelayStatus struct {
+	Name     string `json:"name"`
+	Draining bool   `json:"draining"`
+	Lost     bool   `json:"lost"`
+	Pending  bool   `json:"pending"`
+	Error    string `json:"error,omitempty"`
+	Calls    int    `json:"call_count"`
+}
+
+// Status is the HTTP view of workers, relays and live calls.
 type Status struct {
 	Rebuild          *RebuildStatus     `json:"rebuild,omitempty"`
 	Workers          []WorkerStatus     `json:"workers"`
+	Relays           []RelayStatus      `json:"relays,omitempty"`
 	Calls            []CallStatus       `json:"calls"`
 	Takeovers        []MoveResult       `json:"takeovers"`
 	LostCount        uint64             `json:"lost_count"`
@@ -930,13 +1014,23 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 	status := Status{Rebuild: p.RebuildStatus(), SessionStoreKeys: inventory, Workers: []WorkerStatus{}, Calls: []CallStatus{}, Takeovers: p.recentTakeovers(), LostCount: p.lostCount}
 	for _, w := range workers {
 		knowledge := w.observation.knowledge()
-		status.Workers = append(status.Workers, WorkerStatus{Link: p.linkStatusLocked(w), Name: w.name, Address: w.addr, Draining: knowledge.draining, Dead: knowledge.dead, LivenessUnknown: knowledge.livenessUnknown, Recovering: knowledge.recovering, LastHeartbeat: knowledge.lastHeartbeat})
+		worker := WorkerStatus{Link: p.linkStatusLocked(w), Name: w.name, Address: w.addr, Draining: knowledge.draining, Dead: knowledge.dead, LivenessUnknown: knowledge.livenessUnknown, Recovering: knowledge.recovering, LastHeartbeat: knowledge.lastHeartbeat}
+		for slot, binding := range p.relaySet {
+			if p.relayPairLocked(w, slot) {
+				if worker.RelayPairEpochs == nil {
+					worker.RelayPairEpochs = make(map[string]uint64)
+				}
+				worker.RelayPairEpochs[slot] = binding.epoch
+			}
+		}
+		status.Workers = append(status.Workers, worker)
 	}
 
 	calls := make(map[string]*call, len(p.calls))
 	for id, c := range p.calls {
 		calls[id] = c
 	}
+	relays := len(p.relaySet) > 0
 	p.mu.Unlock()
 	for _, c := range calls {
 		p.mu.Lock()
@@ -951,7 +1045,7 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 		// the coordination lock, so it cannot reject a real move. Missing
 		// ownership uses TryLock and an authoritative recheck for termination.
 		c.stateMu.Lock()
-		cs := CallStatus{ID: c.id, LastMove: c.lastMove, MoveCount: c.moveCount, TakeoverCount: c.takeoverCount, LastMoveKind: c.lastMoveKind}
+		cs := CallStatus{ID: c.id, LastMove: c.lastMove, LastMoveStart: c.lastMoveStart, MoveCount: c.moveCount, TakeoverCount: c.takeoverCount, LastMoveKind: c.lastMoveKind}
 		c.stateMu.Unlock()
 		lease, err := p.statusLease(ctx, c.id)
 		if errors.Is(err, sessionstore.ErrNotFound) || errors.Is(err, sessionstore.ErrEnded) {
@@ -965,6 +1059,11 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 			return Status{}, err
 		}
 
+		if relays {
+			if cs.Relay, err = p.relayStatus(ctx, c.id); err != nil {
+				return Status{}, err
+			}
+		}
 		c.rememberLease(lease)
 		cs.Address, cs.Epoch = lease.Worker, lease.Epoch
 		for i := range status.Workers {
@@ -989,14 +1088,25 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 	status.Calls = live
 	status.Ready, status.Pool = p.readyLocked(), p.poolLocked(time.Now())
 	status.Takeovers, status.LostCount = p.recentTakeovers(), p.lostCount
+	for name, binding := range p.relaySet {
+		status.Relays = append(status.Relays, RelayStatus{Name: name, Draining: binding.draining, Lost: binding.lost, Pending: binding.pending, Error: binding.admissionError})
+	}
 	p.mu.Unlock()
 	counts := make(map[string]int, len(status.Workers))
+	relayCounts := make(map[string]int, len(status.Relays))
 	for _, cs := range status.Calls {
 		counts[cs.Owner]++
+		if cs.Relay != nil {
+			relayCounts[cs.Relay.Slot]++
+		}
 	}
 	for i := range status.Workers {
 		status.Workers[i].Calls = counts[status.Workers[i].Name]
 	}
+	for i := range status.Relays {
+		status.Relays[i].Calls = relayCounts[status.Relays[i].Name]
+	}
+	sort.Slice(status.Relays, func(i, j int) bool { return status.Relays[i].Name < status.Relays[j].Name })
 	sort.Slice(status.Workers, func(i, j int) bool { return status.Workers[i].Name < status.Workers[j].Name })
 	sort.Slice(status.Calls, func(i, j int) bool { return status.Calls[i].ID < status.Calls[j].ID })
 	return status, nil

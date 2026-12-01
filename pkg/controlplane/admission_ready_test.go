@@ -37,8 +37,10 @@ func TestReadyFailureKeepsRegisteredInstance(t *testing.T) {
 			}
 			var body bytes.Buffer
 			require.NoError(t, workerlink.WriteValue(&body, "hello", LinkHello{Instance: accepted, Sequence: 1, Contract: workerlink.ContractVersion, Status: mediaworker.WorkerStatus{InventoryKnown: true}}))
+			hello := append([]byte(nil), body.Bytes()...)
 			require.NoError(t, workerlink.WriteValue(&body, "address", LinkAddress{Address: r.addr}))
 			req := httptest.NewRequest(http.MethodPost, "/private/workers/a/link", &body)
+			r.p.credential.Authorize(req, "a", hello)
 			req.ProtoMajor = 2
 			req.SetPathValue("name", "a")
 			r.links.serve(&failingReadyWriter{httptest.NewRecorder()}, req)

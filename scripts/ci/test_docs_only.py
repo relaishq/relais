@@ -1,6 +1,7 @@
 """The docs-only classifier picks the short path only for safe documentation edits."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -29,7 +30,7 @@ class Classify(unittest.TestCase):
                                edit('NOTES-example.md', 'A', '000000')]))
 
     def test_each_fallback_path_takes_full_path(self):
-        for path in ('docs/api_reference.md', 'docs/build-an-agent.md', 'docs/adr/0010-pluggable-agents.md',
+        for path in ('docs/api_reference.md', 'docs/build-an-agent.md', 'docs/adr/0010-pluggable-agents.md', 'docs/dev/ci.md',
                      'README.md', '.github/NOTES.md', '.github/workflows/ci.yml', 'Makefile', 'go.mod', 'go.sum',
                      'scripts/dev/README.md', 'testdata/a.md', 'pkg/mediaworker/testdata/v10-components.md',
                      'examples/voice-agent/voice/testdata/README.md', '.golangci.yml', 'python/README.md'):
@@ -169,6 +170,19 @@ class LocalGitDiff(GitRepo):
         (self.root / 'docs/a.md').write_text('a2\n')
         self.base = 'b' * 40
         self.assertIn('classifier error', self.changes())
+
+
+class WorkflowJobs(unittest.TestCase):
+    def test_every_heavy_job_obeys_docs_only(self):
+        jobs = WORKFLOW.read_text().split('\njobs:\n', 1)[1]
+        blocks = re.split(r'^  ([\w-]+):\n', jobs, flags=re.M)
+        gate = "    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true'"
+        for job, body in zip(blocks[1::2], blocks[2::2]):
+            if job in ('changes', 'quality', 'compatibility', 'build'):
+                continue
+            with self.subTest(job=job):
+                self.assertIn('    needs: changes', body.splitlines())
+                self.assertRegex(body, '(?m)^' + re.escape(gate) + r'(?: && \(.+\))? \}\}$')
 
 
 def classify_step():

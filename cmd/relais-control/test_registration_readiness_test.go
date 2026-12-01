@@ -33,12 +33,13 @@ func TestTestRegistrationAndDemoAllowImmediatePlannedMove(t *testing.T) {
 	t.Cleanup(relayServer.Close)
 	remoteRelay := &controlplane.RemoteRelay{URL: relayServer.URL}
 	plane := controlplane.New(remoteRelay, store)
+	plane.ConfigureWorkerRegistration(fixtureCredential, false)
 
 	source, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = source.Close() })
 	sourceAddress := source.LocalAddr().(*net.UDPAddr).AddrPort()
-	sourceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	sourceServer := fixtureServer("source", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.Method + " " + req.URL.Path {
 		case "GET /status":
 			privateapi.Write(w, mediaworker.WorkerStatus{Address: sourceAddress})
@@ -58,7 +59,7 @@ func TestTestRegistrationAndDemoAllowImmediatePlannedMove(t *testing.T) {
 	t.Cleanup(sourceServer.Close)
 
 	address := netip.MustParseAddrPort("10.0.0.10:41010")
-	workerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	workerServer := fixtureServer("fresh", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.Method + " " + req.URL.Path {
 		case "GET /status":
 			privateapi.Write(w, mediaworker.WorkerStatus{Address: address})
@@ -125,6 +126,7 @@ func TestTestRegistrationAndDemoAllowImmediatePlannedMove(t *testing.T) {
 func TestTestRegistrationRelayFailurePreventsSelection(t *testing.T) {
 	remoteRelay := &controlplane.RemoteRelay{}
 	plane := controlplane.New(remoteRelay, sessionstore.NewMemory())
+	plane.ConfigureWorkerRegistration(fixtureCredential, false)
 	relayServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		status, err := plane.Status(req.Context())
 		require.NoError(t, err)
@@ -134,7 +136,7 @@ func TestTestRegistrationRelayFailurePreventsSelection(t *testing.T) {
 	t.Cleanup(relayServer.Close)
 	remoteRelay.URL = relayServer.URL
 	address := netip.MustParseAddrPort("10.0.0.10:41010")
-	workerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	workerServer := fixtureServer("fresh", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: address})
 	}))
 	t.Cleanup(workerServer.Close)

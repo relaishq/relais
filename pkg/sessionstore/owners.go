@@ -48,6 +48,22 @@ type Lease struct {
 	Worker    netip.AddrPort `json:"worker"`
 	Epoch     uint64         `json:"epoch"`
 	ExpiresAt time.Time      `json:"expires_at"`
+	// CreateReservation identifies the placement that claimed this tenure.
+	// Placement reads it from ListByWorker. It grants no ownership.
+	CreateReservation string `json:"-"`
+}
+
+type createReservationKey struct{}
+
+// WithCreateReservation associates a worker's Claim with the incoming create.
+func WithCreateReservation(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, createReservationKey{}, key)
+}
+
+// CreateReservation returns the placement key for this request, if any.
+func CreateReservation(ctx context.Context) string {
+	key, _ := ctx.Value(createReservationKey{}).(string)
+	return key
 }
 
 // Owners is the address-only lookup used on the relay's asynchronous path.
@@ -130,7 +146,7 @@ type Memory struct {
 	relayCommits       map[string]RelayCommit
 	mu                 sync.RWMutex
 	leases             map[string]Lease
-	ended              map[string]Lease // ExpiresAt is the tombstone retention deadline
+	ended              map[string]terminalLease // ExpiresAt is the cleanup retention deadline
 	endedPruneAt       time.Time
 	componentRecords   map[string]componentRecord
 	componentCrypto    *Redis
@@ -151,7 +167,7 @@ func NewMemory() *Memory {
 	if _, err := rand.Read(key); err != nil {
 		panic(err)
 	}
-	return &Memory{componentRecords: make(map[string]componentRecord), componentCrypto: &Redis{keysByID: map[byte][]byte{0: key}}, leases: make(map[string]Lease), ended: make(map[string]Lease), states: make(map[string][]byte), checkpoints: make(map[string]Checkpoint), routes: make(map[routeKey]Route), routeNominations: make(map[routeSessionKey]Route), routeSessions: make(map[string]map[routeKey]struct{})}
+	return &Memory{componentRecords: make(map[string]componentRecord), componentCrypto: &Redis{keysByID: map[byte][]byte{0: key}}, leases: make(map[string]Lease), ended: make(map[string]terminalLease), states: make(map[string][]byte), checkpoints: make(map[string]Checkpoint), routes: make(map[routeKey]Route), routeNominations: make(map[routeSessionKey]Route), routeSessions: make(map[string]map[routeKey]struct{})}
 }
 
 func valid(id string, worker netip.AddrPort, ttl time.Duration) bool {
@@ -162,10 +178,10 @@ func same(a, b Lease) bool {
 	return a.SessionID == b.SessionID && a.Worker == b.Worker && a.Epoch == b.Epoch
 }
 
-func (m *Memory) next(id string, worker netip.AddrPort, ttl time.Duration) Lease {
+func (m *Memory) next(id string, worker netip.AddrPort, ttl time.Duration, reservation string) Lease {
 	delete(m.ended, id)
 	m.epoch++
-	lease := Lease{SessionID: id, Worker: worker, Epoch: m.epoch, ExpiresAt: time.Now().Add(ttl)}
+	lease := Lease{SessionID: id, Worker: worker, Epoch: m.epoch, ExpiresAt: time.Now().Add(ttl), CreateReservation: reservation}
 	m.leases[id] = lease
 	return lease
 }
@@ -190,7 +206,7 @@ func (m *Memory) Claim(ctx context.Context, id string, worker netip.AddrPort, tt
 	delete(m.relayAssignments, id)
 	delete(m.relayConfirmations, id)
 	delete(m.relayCommits, id)
-	return m.next(id, worker, ttl), nil
+	return m.next(id, worker, ttl, CreateReservation(ctx)), nil
 }
 
 // Renew implements Store.
@@ -241,7 +257,39 @@ func (m *Memory) Transfer(ctx context.Context, from Lease, to netip.AddrPort, tt
 		m.controlIntents[from.SessionID] = record
 	}
 	m.forgetRoutes(from.SessionID)
-	return m.next(from.SessionID, to, ttl), nil
+	return m.next(from.SessionID, to, ttl, ""), nil
+}
+
+type terminalLease struct {
+	Lease
+	relaySlot string
+	ended     bool // an explicit release, as opposed to lease expiry
+}
+
+// Keep the last committed slot with its exact tenure for terminal route
+// cleanup. The receipt confers no ownership or permission to forward media.
+func (m *Memory) retireLease(lease Lease, ended bool) {
+	now := time.Now()
+	if !now.Before(m.endedPruneAt) {
+		for id, old := range m.ended {
+			if !now.Before(old.ExpiresAt) {
+				delete(m.ended, id)
+			}
+		}
+		m.endedPruneAt = now.Add(time.Minute)
+	}
+	slot := m.relayAssignments[lease.SessionID].Slot
+	if ended || slot != "" {
+		if ended {
+			lease.ExpiresAt = now
+		}
+		lease.ExpiresAt = lease.ExpiresAt.Add(EndedRetention)
+		if now.Before(lease.ExpiresAt) {
+			m.ended[lease.SessionID] = terminalLease{Lease: lease, relaySlot: slot, ended: ended}
+		}
+	}
+	delete(m.leases, lease.SessionID)
+	delete(m.relayAssignments, lease.SessionID)
 }
 
 // Get implements Store.
@@ -255,8 +303,9 @@ func (m *Memory) Get(ctx context.Context, id string) (Lease, error) {
 
 	lease, ok := m.leases[id]
 	if !ok || !time.Now().Before(lease.ExpiresAt) {
-		delete(m.leases, id)
-		delete(m.relayAssignments, id)
+		if ok {
+			m.retireLease(lease, false)
+		}
 		delete(m.relayConfirmations, id)
 		delete(m.relayCommits, id)
 		delete(m.states, id)
@@ -265,7 +314,10 @@ func (m *Memory) Get(ctx context.Context, id string) (Lease, error) {
 		m.forgetRoutes(id)
 		if ended, ok := m.ended[id]; ok {
 			if time.Now().Before(ended.ExpiresAt) {
-				return ended, ErrEnded
+				if ended.ended {
+					return ended.Lease, ErrEnded
+				}
+				return Lease{}, ErrNotFound
 			}
 			delete(m.ended, id)
 		}
@@ -290,22 +342,8 @@ func (m *Memory) Release(ctx context.Context, lease Lease) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	now := time.Now()
-	if !now.Before(m.endedPruneAt) {
-		for id, ended := range m.ended {
-			if !now.Before(ended.ExpiresAt) {
-				delete(m.ended, id)
-			}
-		}
-		m.endedPruneAt = now.Add(time.Minute)
-	}
 	if current, ok := m.leases[lease.SessionID]; ok && same(current, lease) {
-		if time.Now().Before(current.ExpiresAt) {
-			current.ExpiresAt = time.Now().Add(EndedRetention)
-			m.ended[lease.SessionID] = current
-		}
-		delete(m.leases, lease.SessionID)
-		delete(m.relayAssignments, lease.SessionID)
+		m.retireLease(current, time.Now().Before(current.ExpiresAt))
 		delete(m.relayConfirmations, lease.SessionID)
 		delete(m.relayCommits, lease.SessionID)
 		delete(m.states, lease.SessionID)
@@ -333,8 +371,7 @@ func (m *Memory) ListByWorker(ctx context.Context, worker netip.AddrPort) ([]Lea
 			continue
 		}
 		if !now.Before(lease.ExpiresAt) {
-			delete(m.leases, lease.SessionID)
-			delete(m.relayAssignments, lease.SessionID)
+			m.retireLease(lease, false)
 			delete(m.relayConfirmations, lease.SessionID)
 			delete(m.relayCommits, lease.SessionID)
 			delete(m.states, lease.SessionID)
@@ -380,8 +417,9 @@ func (m *Memory) GetState(ctx context.Context, id string) ([]byte, error) {
 	defer m.mu.Unlock()
 	lease, ok := m.leases[id]
 	if !ok || !time.Now().Before(lease.ExpiresAt) {
-		delete(m.leases, id)
-		delete(m.relayAssignments, id)
+		if ok {
+			m.retireLease(lease, false)
+		}
 		delete(m.relayConfirmations, id)
 		delete(m.relayCommits, id)
 		delete(m.states, id)

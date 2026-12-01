@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/operatorgates"
 	"github.com/relaishq/relais/internal/operatorgates/clocks"
 	"github.com/relaishq/relais/internal/operatorrehearsal"
 	"github.com/relaishq/relais/pkg/operator"
@@ -342,4 +343,74 @@ func TestClockAdmitHostReadEndsWithDeadline(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Paid admission must refuse an overlong helper before issuing any host command.
+func TestClockAdmitHelperLifetimeBound(t *testing.T) {
+	for _, delta := range []time.Duration{0, time.Millisecond, time.Hour} {
+		t.Run(delta.String(), func(t *testing.T) {
+			f := newClockAdmitFixture(t)
+			f.plan.HelpersUntilUnixMS = fmt.Sprint(f.clock.now().Add(operatorgates.SessionMaximum + delta).UnixMilli())
+			code, cause := f.run(t)
+			if delta == 0 {
+				if code != 0 || cause != "" {
+					t.Fatal("MUTATION: clock-admit-helper-lifetime", code, cause)
+				}
+				require.FileExists(t, filepath.Join(f.output, "clock-binding.json"))
+			} else {
+				if code != 2 || cause != "clock-admit-input" {
+					t.Fatal("MUTATION: clock-admit-helper-lifetime", code, cause)
+				}
+				require.NoFileExists(t, filepath.Join(f.dir, "calls"))
+				entries, err := os.ReadDir(f.output)
+				require.NoError(t, err)
+				require.Empty(t, entries)
+			}
+		})
+	}
+}
+
+// The CLI passes the zero clock (main.go). Admission must use the real clock
+// for its helper-lifetime check instead of calling a nil function.
+func TestClockAdmitZeroClockUsesRealClock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		until time.Duration
+		cause string
+	}{{"overlong", operatorgates.SessionMaximum + time.Hour, "clock-admit-input"}, {"within", time.Hour, "clock-select-policy"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newClockAdmitFixture(t)
+			f.clock = clockAdmitClock{}
+			f.plan.HelpersUntilUnixMS = fmt.Sprint(time.Now().Add(tc.until).UnixMilli())
+			if tc.name == "within" {
+				// Pass the real-clock lifetime check, then refuse on policy before any host command.
+				f.policy.WindowSeconds = 240
+			}
+			code, cause := f.run(t)
+			if code != 2 || !strings.HasPrefix(cause, tc.cause) {
+				t.Fatal("MUTATION: clock-admit-zero-clock", code, cause)
+			}
+		})
+	}
+}
+
+func TestClockAdmitRelayTwo(t *testing.T) {
+	f := newClockAdmitFixture(t)
+	f.plan.Scenario.RelayTwo = true
+	var err error
+	f.plan.Scenario.Digest, err = operator.PlanIdentity(f.plan.Scenario)
+	require.NoError(t, err)
+	f.plan.Addresses["relay-two"] = "192.0.2.5"
+	result, cause := f.run(t)
+	require.Equal(t, 0, result, cause)
+	var selected clocks.ClockSelection
+	var bound operatorrehearsal.ClockAdmissionBinding
+	f.read(t, "clock-selection.json", &selected)
+	f.read(t, "clock-binding.json", &bound)
+	require.Len(t, selected.Receipt.Hosts, 5)
+	require.True(t, bound.Scenario.RelayTwo)
+	calls, err := os.ReadFile(filepath.Join(f.dir, "calls"))
+	require.NoError(t, err)
+	require.Contains(t, string(calls), "relay-two detach python3")
+	require.Contains(t, string(calls), "relay-two run sh")
 }

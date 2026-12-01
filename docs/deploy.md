@@ -7,7 +7,14 @@ The live topology needs
 
 A reviewable [AWS preview template](../deploy/aws/README.md) defines the fixed
 lean and resilience profiles in native CloudFormation. It is tested without an
-AWS account. Single-control restart recovery is tested locally; paid AWS acceptance still blocks public use.
+AWS account. This template needs release v0.4.0 or later; older releases need
+the template from their own tag. Both profiles have two always-on relay hosts and two stable public
+addresses. The added footprint is one more always-on relay instance and one
+more public address, plus its root volume and network interface. The supported
+failure domain is one relay host lost at a time. A call whose relay and worker
+both die is still lost. The [free host-loss rehearsal](../deploy/aws/README.md#free-relay-host-loss-rehearsal)
+records all eight per-call recovery gaps against the unchanged 5 s budget.
+Single-control restart recovery is tested locally; paid AWS acceptance still blocks public use.
 
 ## One machine
 
@@ -15,8 +22,14 @@ The [install guide](install.md) provides `start.sh` and `stop.sh` for this full
 loopback topology. The manual recipe below is an alternative; do not run both
 at once.
 
+`start.sh` starts two relay slots: r1 uses public UDP 25780, private leg 25781
+and HTTP 25700; r2 uses public UDP 25782, private leg 25783 and HTTP 25703.
+It passes both named relay URLs to control. The manual recipe below keeps one
+relay and legacy control behavior. Each relay always has one public UDP
+address; a caller uses one slot at a time.
+
 This loopback setup is for a trusted development machine. It is not a public
-production deployment. Install Go 1.26+ and `redis-server` on PATH with
+production deployment. Install Go 1.27+ and `redis-server` on PATH with
 `brew install redis` or `sudo apt install redis-server`, then run `make build`.
 The commands also use `openssl` and `curl`. Check that the example ports are
 free; choose a different set if needed. Never use Redis port **6379**.
@@ -24,7 +37,7 @@ free; choose a different set if needed. Never use Redis port **6379**.
 | Process | Listener | Purpose |
 | --- | --- | --- |
 | Redis | TCP 16380 | Dedicated disposable session and frame store |
-| Relay | UDP 25780 | Caller media; the one public media port in a deployment |
+| Relay | UDP 25780 | Caller media; one public media address per relay |
 | Relay | UDP 25781; HTTP 25700 | Private worker leg and control |
 | Worker w1 | UDP 25711; HTTP 25701 | Private media and coordination |
 | Worker w2 | UDP 25712; HTTP 25702 | Private media and coordination |
@@ -41,8 +54,9 @@ umask 077
 export RELAIS_REDIS_ADDR=127.0.0.1:16380
 export RELAIS_REDIS_PREFIX="relais:local:$(openssl rand -hex 8):"
 export RELAIS_SESSIONSTORE_KEY="$(openssl rand -hex 32)"
+export RELAIS_WORKER_CREDENTIAL="$(openssl rand -hex 32)"
 export RELAIS_SIGNAL_TOKEN="$(openssl rand -hex 32)"
-redis-server --bind 127.0.0.1 --port 16380 --save '' --appendonly no \
+env -u RELAIS_WORKER_CREDENTIAL redis-server --bind 127.0.0.1 --port 16380 --save '' --appendonly no \
   --dir "$run_dir" >"$run_dir/redis.log" 2>&1 &
 redis_pid=$!
 ```
@@ -53,7 +67,7 @@ while control starts. Wait for each readiness check to succeed; stop and read
 its log if any command fails.
 
 ```sh
-env -u RELAIS_SESSIONSTORE_KEY ./bin/relais-relay \
+env -u RELAIS_SESSIONSTORE_KEY -u RELAIS_WORKER_CREDENTIAL ./bin/relais-relay \
   -media=127.0.0.1:25780 -leg=127.0.0.1:25781 -http=127.0.0.1:25700 \
   >"$run_dir/relay.log" 2>&1 &
 relay_pid=$!
@@ -80,7 +94,7 @@ control_pid=$!
 curl --fail --retry 30 --retry-connrefused --retry-delay 1 \
   http://127.0.0.1:25710/status
 
-./bin/relais-signal -listen=127.0.0.1:25743 \
+env -u RELAIS_WORKER_CREDENTIAL ./bin/relais-signal -listen=127.0.0.1:25743 \
   -control=http://127.0.0.1:25710 -advertise-ips=127.0.0.1 \
   -cert-out="$run_dir/frontend.pem" >"$run_dir/signal.log" 2>&1 &
 signal_pid=$!
@@ -130,6 +144,51 @@ control running and restart that worker with its original name and addresses.
 The rejoin handshake fences old sessions before placement resumes. Adding a new
 registration is not a general production autoscaling interface; the dynamic
 registration routes below are test-only.
+
+## Upgrade a named relay
+
+Start control with at least two named, live relay slots, using repeated
+`-relay r1=http://relay-one:25700 -relay r2=http://relay-two:25700` flags.
+Callers must support the relay-change event stream and ICE restart
+([ADR 0016](adr/0016-relay-change-ice-restart.md)). Keep the other relay and
+the media workers running throughout the upgrade.
+With only two relay slots, draining one leaves no backup relay while the
+drain and replacement run. Keep the remaining relay healthy until the
+drained slot is back in service.
+
+1. Send `POST /relays/r1/drain` to control's **private** HTTP listener. The
+   route has no `/private` prefix, like `POST /workers/{name}/drain`. It is
+   not exposed by the public signaling frontend. Control refuses an unknown
+   slot with HTTP 404, or a drain with no other live, non-draining slot with
+   HTTP 409. A refused request does not mark the slot draining.
+2. Control marks r1 draining before it selects calls. New calls use another
+   slot. Existing calls use planned relay change, with at most eight changes
+   running at once. The response contains `moves` with `id`, `from`, `to`
+   and any `error` or `not_movable` result, plus a `not_movable` count.
+   HTTP 200 carries per-call outcomes, including partial failures. Read every
+   result. A failed move can leave a live call on r1 after rollback; retry
+   the drain after addressing its reported failure.
+3. Check private `GET /status`: `relays` lists each slot's `name`, `draining`,
+   `lost` and `call_count`. Wait until r1 is draining with `call_count: 0`,
+   and every selected call has a successful result. Keep the old relay alive
+   while any call remains. Only then replace or upgrade that relay process.
+4. Rejoin the replacement before draining another relay. This last step has
+   a current limitation: control restores worker allowlist entries when a
+   configured relay restarts at its configured URL, but does not clear that
+   slot's draining or lost mark. There is no relay undrain or late-admission
+   API in a running control. Relay rejoin and late admission are #545's
+   scope. A replacement staying healthy does not make it eligible again;
+   stop the rolling sequence at this gate until rejoin is supported.
+
+The shipped-binary drill is
+`make crash-run CRASH_FLAGS="-relay-drain -runs=10 -after=60s"`. Each trial
+drains eight live audio/video calls from r1 to r2 through this API, checks
+that new calls avoid r1, and requires zero decryption failures, RTP
+duplicates and reconnects. It grades per-track gaps against ADR 0016's
+planned-change target: at most one above the lower of same-run baseline p95
+plus 50 ms and 150 ms per full 20 changes, pooled across trials. A local
+`-runs=1 -after=3s` smoke has no gap-outlier allowance and does not establish
+the full 60-second consent observation.
 
 ## Managed Redis
 
@@ -191,11 +250,7 @@ do not put them in command-line arguments or logs.
 
 The Go store constructors also accept `storage.RedisConfig.Username` and
 `storage.RedisConfig.TLSConfig`, including Redis Cluster connections. The
-process flags enable Cluster discovery with `-redis-cluster`. Legacy plugin runners also use
-the TLS and ACL environment settings when their storage type is Redis; existing
-storage configuration still selects their Cluster seed addresses. Their addresses
-and passwords remain under `RELAIS_STORAGE_REDIS_URL` and
-`RELAIS_STORAGE_REDIS_PASSWORD`.
+process flags enable Cluster discovery with `-redis-cluster`.
 
 ### Cluster mode
 
@@ -253,17 +308,28 @@ available. Raw announcements are not checked separately, so policy does not
 depend on whether a node client was already cached. Development tools retain
 `ValidateDev`, which refuses port 6379 on every host.
 
-The slot map becomes eligible for background refresh after **10 seconds**,
-preserving v8's cadence instead of v9's 60-second default. The next routing
-operation triggers that refresh; it is not an independent polling timer.
+The slot map refreshes every **10 seconds**, preserving v8's cadence instead of
+v9's 60-second default. go-redis itself reloads only when a routing operation
+finds the map stale, and that operation still uses the old map. Every
+production cluster client therefore also runs an independent 10-second refresh
+timer, stopped when the store closes, so an idle process does not send its
+first write after a primary failover to the dead primary. A failed dial also
+requests a refresh ([#517](https://github.com/relaishq/relais/issues/517)).
+Store clients bound each connection attempt, including the TLS handshake, to
+**500 ms**. go-redis dials in a goroutine detached from the operation, so an
+operation's own deadline ends only its wait, not the dial. With the go-redis
+5-second default, a write routed to an old primary that drops connection
+attempts after a failover waited out the whole two-second command limit and
+ended with only its own deadline: no dial error, so no refresh and no retry.
+The 500 ms bound turns that into a dial error inside the limit.
 Discovery is serial over N candidate sources. Dial-only blackholes can cost
-`N * DialTimeout` (default **5N seconds**). Stalled connections can also spend
+`N * DialTimeout` (store default **0.5N seconds**). Stalled connections can also spend
 read/write budgets in connection setup and `CLUSTER SLOTS`. With DB 0, no client
 name and identity reporting disabled, a conservative socket-budget bound for
 fresh connections is `N * (DialTimeout + 3 * (ReadTimeout + WriteTimeout))`:
-HELLO, optional AUTH fallback, then SLOTS. Store defaults give **23N seconds**;
+HELLO, optional AUTH fallback, then SLOTS. Store defaults give **18.5N seconds**;
 pool waits and host scheduling can add time. A foreground operation's earlier
-context deadline cuts this short. Background topology reloads use their own
+context deadline ends its wait sooner. Background topology reloads use their own
 background context and can consume the full source sweep after the 10-second
 refresh interval. This is a liveness
 tradeoff, not a wider ownership or consent deadline.
@@ -351,14 +417,29 @@ driver strips the key from the relay environment. Run each with `-h` for flags:
   handler wait; the placement mark always applies. When set, it must be greater
   than 0 and less than `-drain-timeout`, or startup fails. Use a measured loaded move round plus
   mark time and headroom; see [the measurement procedure](dev/drain-quiescence.md).
-- `relais-control`: `-http`, `-relay` (relay control URL), and a repeated
-  `-worker name=http://worker-address` for each worker. `-worker-call-cap` sets
+- `relais-control`: `-http`, `-relay URL` for one relay, or repeated
+  `-relay name=http://relay-address` for several relay slots. A single entry
+  keeps legacy behavior without a relay set. With several entries, each name
+  must equal its relay's `-relay-slot` and `-relay-lease` key. Each relay has
+  its own public UDP, private UDP leg and private HTTP address. Control
+  discovers those UDP addresses from each relay's private status. Listed
+  relays start pending and join independently after worker registration and
+  enrollment acknowledgements. Control starts even if every relay is down;
+  management stays available and creates remain not ready until a pair joins.
+  Control configures workers and monitors slot leases for the
+  [ADR 0016](adr/0016-relay-change-ice-restart.md) loss rule.
+  For example: `-relay r1=http://127.0.0.1:25700` and
+  `-relay r2=http://127.0.0.1:25703`. `RELAIS_RELAY_URL` remains the single URL
+  fallback when no `-relay` flag is supplied; flags replace that fallback.
+  Use repeated `-worker name=http://worker-address` flags for workers.
+  `-worker-call-cap` sets
   one hard budget per worker: live calls plus incoming reservations. Default 0
   preserves unlimited admission. Negative values and malformed/duplicate worker
   entries fail startup. Each process prints one JSON listener-readiness line
   with its PID and bound addresses; ephemeral loopback ports are the defaults.
-  Control listens even if a listed worker or the relay is down. Fixed worker
-  rebuild status requests have a 250 ms deadline and run in parallel, once per
+  With one relay, control listens even if that relay is down. Listed workers
+  may be down in either mode. Fixed worker rebuild status requests have a
+  250 ms deadline and run in parallel, once per
   worker per attempt. A saved worker that misses that deadline has unknown
   liveness (`liveness_unknown: true` in control status), rather than being
   declared dead. Placement stays pending until it heartbeats. The normal
@@ -400,8 +481,10 @@ Only an unrecoverable lease error stops control, with a logged reason and
 nonzero exit status. This is not active/passive failover or protection against
 a suspended predecessor resuming. Do not erase the lease to accelerate a restart.
 
-Keep the store namespace, encryption key, fixed worker names and endpoints
-stable. A saved worker omitted from `-worker` blocks rebuild with its name in
+Keep the store namespace and encryption key stable. Preserve fixed worker
+entries and the worker registration credential across normal control restarts.
+With `-worker-registration`, control restores self-registered names and addresses
+from its store. A saved fixed worker omitted from `-worker` blocks rebuild with its name in
 the error. Restore that fixed entry first, finish its calls and pending operations,
 and verify it owns no leases or reservations. To retire it, stop control and the
 worker, remove only `record:worker:<name>` and `record:drain:<name>` from
@@ -626,7 +709,7 @@ fenced leases in a shared Redis session store. A fenced lease uses an increasing
 ownership version to reject writes from the old owner. It never requests an ICE restart
 or a second offer/answer exchange.
 
-Prerequisites: Go 1.26+, `redis-server` and `ffmpeg` on PATH. On macOS, Redis
+Prerequisites: Go 1.27+, `redis-server` and `ffmpeg` on PATH. On macOS, Redis
 and ffmpeg can be installed with `brew install redis ffmpeg`. This run is
 part of the full CI matrix (nightly, pushes to `main`, and manual runs). It stays
 out of PR CI.
@@ -674,6 +757,40 @@ External call-harness placement uses literal registration names: the zero value
 `CallOptions{Worker: -1}` for unpinned control-plane placement. Owned topologies
 keep their existing worker-index semantics.
 
+### Authenticated worker registration
+
+Supply a generated `RELAIS_WORKER_CREDENTIAL` through the process environment
+of control and workers. Each deployment has its own credential. Workers use a
+single-use proofs for heartbeats, drain marks and command-link hellos. Each
+proof binds the worker name, HTTP method and path, SHA-256 of the request
+body (the first framed hello for a link), a nonce and a Unix timestamp.
+Control admits timestamps within 30 seconds of its clock. This allows 15
+seconds of relative clock skew plus 15 seconds for transport and scheduling,
+well above the 100 ms heartbeat and 400 ms failure detector. It refuses reused
+nonces during that window. When control polls a
+worker to register it or reconcile inventory, it verifies the response to a
+fresh challenge. The private diagnostic `GET /status` remains available to
+operators. An unsigned diagnostic response cannot register a worker.
+
+Control accepts configured `-worker` entries by default. With
+`-worker-registration`, workers may also join under a new name without a
+control restart or an address-list change. Use a unique name of up to 64 ASCII
+letters, digits, periods, underscores or hyphens, starting with a letter or digit.
+An HTTP worker announces its listening port on its heartbeat. Control contacts
+the peer's private or loopback address and verifies the reported media address,
+process identity and inventory. A dial-out worker proves its relay leg through
+the existing bind handshake. A process returning to the same name and address
+must still complete fenced recovery before it can take new calls. Control keeps
+a dead dynamic worker's name for at least two minutes after its last contact by
+default. Set `-worker-retirement-grace` to change this interval. Control removes
+the registration after the interval elapses, recovery finishes and a fenced
+check confirms zero leases. A new registration must report an empty inventory.
+
+Rotation applies to the whole deployment. Remove a revoked worker's access to
+secret delivery, rotate the credential, and reload control and the remaining
+workers in a coordinated maintenance window. The restarted control rejects
+proofs made with the previous credential.
+
 ### Distributed test registration
 
 For distributed process tests, the control binary has a separate opt-in
@@ -696,7 +813,7 @@ Hosts must be literal RFC 1918 or IPv6 unique-local addresses. DNS names,
 loopback, public IPs, CIDRs and duplicate host flags are refused. The URL must
 use HTTP with an explicit allowed port and no credentials, path, query or
 fragment. The media address must use the same host and an allowed UDP port.
-The worker's `/status` must report that exact media address before registration.
+Control authenticates the worker's status proof and checks that its media address matches before registration.
 Worker requests use no environment proxy and do not follow redirects.
 Successful registration returns HTTP 200 with `name` and `address`; invalid
 requests return 400, and worker, relay or duplicate-registration failures return

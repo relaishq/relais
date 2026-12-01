@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/operatorgates/observe"
+	"github.com/relaishq/relais/pkg/operator"
 )
 
 const CoverageAttemptLimit = 256
@@ -23,24 +24,25 @@ func FixedCoverageBounds() Bounds {
 // CoverageEvidence belongs to one run, not individual phases. Its evaluated
 // results qualify judge windows, without supplying admission evidence.
 type CoverageEvidence struct {
-	Falsified            bool                             `json:"falsified"`
-	Version              int                              `json:"version"`
-	FrontendSlot         string                           `json:"frontendSlot"`
-	ControlSlot          string                           `json:"controlSlot"`
-	Bounds               Bounds                           `json:"bounds"`
-	ClockReceiptSHA256   string                           `json:"clockReceiptSha256,omitempty"`
-	Binding              *observe.ClockBinding            `json:"binding,omitempty"`
-	DrainAttempts        []CoverageAttempt                `json:"drainAttempts"`
-	OmittedDrainAttempts int                              `json:"omittedDrainAttempts"`
-	OmittedBrackets      int                              `json:"omittedBrackets"`
-	MissingIntervals     map[string]observe.CoverageBreak `json:"missingIntervals"`
-	MediaTimeOffsetNS    int64                            `json:"mediaTimeOffsetNs"`
-	Attempts             []CoverageAttempt                `json:"attempts"`
-	OmittedAttempts      int                              `json:"omittedAttempts"`
-	KillBrackets         []observe.CoverageBracket        `json:"killBrackets"`
-	Windows              []observe.CoverageWindow         `json:"windows"`
-	Results              []observe.CoverageResult         `json:"results"`
-	DrainComplete        bool                             `json:"drainComplete"`
+	MissingIntervalStages map[string]string                `json:"missingIntervalStages,omitempty"`
+	Falsified             bool                             `json:"falsified"`
+	Version               int                              `json:"version"`
+	FrontendSlot          string                           `json:"frontendSlot"`
+	ControlSlot           string                           `json:"controlSlot"`
+	Bounds                Bounds                           `json:"bounds"`
+	ClockReceiptSHA256    string                           `json:"clockReceiptSha256,omitempty"`
+	Binding               *observe.ClockBinding            `json:"binding,omitempty"`
+	DrainAttempts         []CoverageAttempt                `json:"drainAttempts"`
+	OmittedDrainAttempts  int                              `json:"omittedDrainAttempts"`
+	OmittedBrackets       int                              `json:"omittedBrackets"`
+	MissingIntervals      map[string]observe.CoverageBreak `json:"missingIntervals"`
+	MediaTimeOffsetNS     int64                            `json:"mediaTimeOffsetNs"`
+	Attempts              []CoverageAttempt                `json:"attempts"`
+	OmittedAttempts       int                              `json:"omittedAttempts"`
+	KillBrackets          []observe.CoverageBracket        `json:"killBrackets"`
+	Windows               []observe.CoverageWindow         `json:"windows"`
+	Results               []observe.CoverageResult         `json:"results"`
+	DrainComplete         bool                             `json:"drainComplete"`
 }
 
 // CoverageAttempt keeps only retrospective numeric tracking data. Opaque
@@ -57,7 +59,7 @@ func NewCoverageAttempt(e Evidence) CoverageAttempt {
 func NewBoundCoverageAttempt(e Evidence) CoverageAttempt { return newCoverageAttempt(e, true) }
 func newCoverageAttempt(e Evidence, bound bool) CoverageAttempt {
 	out := CoverageAttempt{Version: e.Version, At: e.At, Clocks: map[string]observe.CoverageTimeline{}}
-	for _, slot := range []string{"relay", "shared", "w1", "w2"} {
+	for _, slot := range operator.HostSlots(true) {
 		s, ok := e.Clocks[slot]
 		if !ok {
 			continue
@@ -82,7 +84,7 @@ func newCoverageAttempt(e Evidence, bound bool) CoverageAttempt {
 }
 func PublicEvidence(e Evidence) Evidence {
 	rows := map[string]Sample{}
-	for _, slot := range []string{"relay", "shared", "w1", "w2"} {
+	for _, slot := range operator.HostSlots(true) {
 		if s, ok := e.Clocks[slot]; ok {
 			s = PublicSample(s)
 			if !nsPattern.MatchString(s.MeasuredUnixNS) {
@@ -96,7 +98,7 @@ func PublicEvidence(e Evidence) Evidence {
 }
 func publicCoverageSlot(s string) string {
 	switch s {
-	case "relay", "shared", "w1", "w2":
+	case "relay", "shared", "w1", "w2", "relay-two":
 		return s
 	}
 	return "unavailable"
@@ -107,7 +109,8 @@ func (e CoverageEvidence) Public() CoverageEvidence {
 	e.Attempts = publicAttempts(e.Attempts)
 	e.DrainAttempts = publicAttempts(e.DrainAttempts)
 	missing := map[string]observe.CoverageBreak{}
-	for _, slot := range []string{"relay", "shared", "w1", "w2"} {
+	stages := map[string]string{}
+	for _, slot := range operator.HostSlots(true) {
 		if b, ok := e.MissingIntervals[slot]; ok {
 			switch b.Kind {
 			case "cursor-gap", "log-rotation", "log-loss", "clock-step", "daemon-restart", "source-change", "leap-status", "self-consistency", "clock-lease-missing", "clock-lease-expired", "clock-lease-bound", "clock-config-differ":
@@ -115,10 +118,20 @@ func (e CoverageEvidence) Public() CoverageEvidence {
 			default:
 				b.Kind = "log-loss"
 			}
+			stage := e.MissingIntervalStages[slot]
+			switch stage {
+			case "", "missing-guard", "cached-lease", "missing-row", "transport-unknown", "reserve-exhausted", "refresh-window-exhausted", "endpoint-evidence", "retry-wait", "endpoint-lease", "expired-reference", "old-row-after-event", "endpoint-before-event-end", "row-regression", "continuity-bound", "continuity-break":
+			default:
+				stage = "unavailable"
+			}
 			missing[slot] = b
+			if stage != "" {
+				stages[slot] = stage
+			}
 		}
 	}
 	e.MissingIntervals = missing
+	e.MissingIntervalStages = stages
 
 	e.KillBrackets = append([]observe.CoverageBracket{}, e.KillBrackets...)
 	for i := range e.KillBrackets {
@@ -225,7 +238,7 @@ func publicAttempts(attempts []CoverageAttempt) []CoverageAttempt {
 		a := &out[i]
 
 		rows := map[string]observe.CoverageTimeline{}
-		for _, slot := range []string{"relay", "shared", "w1", "w2"} {
+		for _, slot := range operator.HostSlots(true) {
 			if t, ok := a.Clocks[slot]; ok {
 				t.Rows = append([]observe.CoverageRow{}, t.Rows...)
 				t.Breaks = append([]observe.CoverageBreak{}, t.Breaks...)

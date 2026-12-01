@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/netip"
 
 	"github.com/relaishq/relais/pkg/mediaworker"
@@ -37,6 +38,9 @@ func (l *WorkerLinks) restoreIdentity(ctx context.Context, name string, e *linkE
 	saved, err := l.plane.linkRecord(ctx, name)
 	if err != nil {
 		return err
+	}
+	if saved.URL != "" && saved.URL != "dial-out" {
+		return errors.New("controlplane: saved worker uses HTTP")
 	}
 	e.mu.Lock()
 	if e.instance == "" && saved.Instance != "" {

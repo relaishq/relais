@@ -11,6 +11,7 @@ import (
 	"github.com/relaishq/relais/internal/operatorevidence"
 	"github.com/relaishq/relais/internal/operatorgates"
 	"github.com/relaishq/relais/internal/operatorrehearsal"
+	"github.com/relaishq/relais/internal/relayloss"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/operator"
 )
@@ -138,9 +139,9 @@ func TestDistributedWindowRowsKeepPoolOnlyCauses(t *testing.T) {
 	call := r.Processes[0].Calls[0].Call
 	call.Distributed.ClockError = "first_content not proven throughout event-time interval; width=1ms"
 	call.Moves[0].Distributed.WindowOutcome = "inconclusive"
-	// The pool independently emits the same p95 reason. Removing window
+	// The pool independently emits the same move-gap reason. Removing window
 	// reasons by set membership would lose that pool-owned occurrence.
-	call.Moves[0].Distributed.Causes = []string{"audio move p95 policy not proven across clock interval", "audio move p95 policy not proven across clock interval"}
+	call.Moves[0].Distributed.Causes = []string{"audio move gaps over 150ms or baseline p95+50ms may exceed 1 per full 20 moves across clock interval", "audio move gaps over 150ms or baseline p95+50ms may exceed 1 per full 20 moves across clock interval"}
 	for i := 0; i < 20; i++ {
 		call.Moves[i].Distributed.Gaps[0].EventGap.Upper = 200 * time.Millisecond
 	}
@@ -194,6 +195,10 @@ func evaluateFreeRehearsalTiming(t *testing.T, strict previewMediaSummary) opera
 		r.Gates = append(r.Gates, operatorrehearsal.GateReport{Gate: gate, ProcedureCompleted: true, CallerStopped: true, ProcedureResult: operatorgates.ProcedureResult{Status: operator.Inconclusive, Process: operatorgates.ProcessEvidence{CompletedSteps: 1}, Media: &operatorgates.MediaSummary{Status: operator.Inconclusive}}})
 	}
 	zero, one := uint64(0), uint64(1)
+	r.RelayLoss = &relayloss.Report{Completed: true}
+	for i := range relayloss.CallCount {
+		r.RelayLoss.Calls = append(r.RelayLoss.Calls, relayloss.Call{Number: i + 1, Gap: time.Second, Recovered: true})
+	}
 	r.Gates[3].Process = operatorgates.ProcessEvidence{CompletedSteps: 7, Restarts: 1, DuplicatePackets: &zero, RelayEpochDelta: &one, RoutesRestored: &one, RelayLocalTiming: "inconclusive", RelayConnectionInvariants: "inconclusive"}
 	r.Evaluate()
 	return r

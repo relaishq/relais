@@ -90,7 +90,7 @@ func TestPinnedReleaseJudgesMatchFrozenEvidence(t *testing.T) {
 	qualifiedPool(&boundaryMovePool, nil)
 	qualifiedPool(&undecidedMovePool, nil)
 	cases = append(cases, boundaryMovePool, undecidedMovePool)
-	commits := []string{"a0d9744ff1223a8d7978447c907041973e915b08", "85e10436eb6adbbf577b6538b0bbb799aab823b2"}
+	commits := []string{"9243cf5736d81d139da5e4bd4bc828df3fb79c50", "24daff7755299b864bdf8082a9e182749394f5d4"}
 	for _, commit := range commits {
 		if err := pinnedCommit(ctx, root, commit); err != nil {
 			t.Fatal(err)

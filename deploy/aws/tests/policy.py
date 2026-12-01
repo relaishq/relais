@@ -39,13 +39,13 @@ EXPECTED_ACLS = {
         +hincrby +hdel +get +set +del +exists +incr +pttl +pexpire +pexpireat +zadd +zrange +zrem +scan
         ~relais:preview:* +type +hexists +hlen""".split(),
 }
-RETAINED = {'Store', 'StoreUsers', 'RelayPassword', 'SnapshotKey', 'WorkerStoreUser', 'SignalToken', 'PrivateB', 'StoreSubnets', 'RelayStoreUser', 'ControlPassword', 'Vpc', 'RelayAddress', 'ControlStoreUser', 'PrivateA', 'StoreGroup', 'WorkerPassword'}
+RETAINED = {'WorkerCredential', 'Store', 'StoreUsers', 'RelayPassword', 'SnapshotKey', 'WorkerStoreUser', 'SignalToken', 'PrivateB', 'StoreSubnets', 'RelayStoreUser', 'ControlPassword', 'Vpc', 'RelayAddress', 'RelayTwoAddress', 'ControlStoreUser', 'PrivateA', 'StoreGroup', 'WorkerPassword'}
 
 SSM_ACTIONS = {'ssmmessages:CreateControlChannel', 'ssmmessages:CreateDataChannel',
                'ssmmessages:OpenControlChannel', 'ssmmessages:OpenDataChannel'}
-SECRET_SCOPE = {'Relay': {'RelayPassword'}, 'Worker': {'WorkerPassword', 'SnapshotKey'},
-                'Control': {'ControlPassword', 'SnapshotKey'}, 'Signal': {'SignalToken'},
-                'Shared': {'ControlPassword', 'SnapshotKey', 'SignalToken'}}
+SECRET_SCOPE = {'Relay': {'RelayPassword'}, 'Worker': {'WorkerPassword', 'SnapshotKey', 'WorkerCredential'},
+                'Control': {'ControlPassword', 'SnapshotKey', 'WorkerCredential'}, 'Signal': {'SignalToken'},
+                'Shared': {'ControlPassword', 'SnapshotKey', 'WorkerCredential', 'SignalToken'}}
 
 
 def check_component_ports(template, launcher):
@@ -71,18 +71,35 @@ def check_time_sync(install):
     assert restart < tail.index('enable --now "relais-'), 'chronyd must restart before any component starts'
 
 
+def check_restart(role, text):
+    from configparser import ConfigParser
+    unit = ConfigParser(interpolation=None, strict=False)
+    unit.read_string(text)
+    service = unit['Service']
+    if role in ('worker', 'control', 'signal'):
+        assert service['Restart'] == 'on-failure', role + ' must restart failures only'
+        assert service['RestartSec'] == '5s', role + ' must delay each retry'
+        assert service['RestartPreventExitStatus'] == '243 78', role + ' must stop credential and launcher refusals'
+        assert unit['Unit']['StartLimitIntervalSec'] == '0', role + ' must keep retrying'
+    else:
+        assert service['Restart'] == 'no', role + ' must preserve standby fencing'
+
+
 def check(template):
     for role in ('relay', 'relay-standby', 'worker', 'control', 'signal'):
         text = (ROOT / 'units' / ('relais-' + role + '.service')).read_text()
         fields = [line for line in text.splitlines() if line and not line.startswith('[')]
         identity = 'relay' if role == 'relay-standby' else role
         required = {'User=relais-' + identity, 'Group=relais-' + identity,
-                    'ExecStart=/opt/relais/boot/run.sh ' + role, 'Restart=no',
+                    'ExecStart=/opt/relais/boot/run.sh ' + role,
                     'EnvironmentFile=/etc/relais/node.env', 'NoNewPrivileges=yes',
                     'ProtectSystem=strict', 'ProtectHome=yes', 'CapabilityBoundingSet=',
                     'IPAddressDeny=169.254.169.254/32', 'UMask=0077'}
         assert required <= set(fields), role + ' unit weakened'
-        for key in ('User', 'Group', 'ExecStart', 'Restart', 'NoNewPrivileges', 'ProtectSystem', 'ProtectHome', 'CapabilityBoundingSet', 'IPAddressDeny', 'UMask'):
+        check_restart(role, text)
+        for key in ('User', 'Group', 'ExecStart', 'Restart', 'RestartPreventExitStatus', 'NoNewPrivileges', 'ProtectSystem', 'ProtectHome', 'CapabilityBoundingSet', 'IPAddressDeny', 'UMask'):
+            if key == 'RestartPreventExitStatus' and role in ('relay', 'relay-standby'):
+                continue
             assert sum(line.startswith(key + '=') for line in fields) == 1, role + ' duplicate ' + key
         expected_files = ['EnvironmentFile=/etc/relais/node.env']
         if role != 'signal':
@@ -98,6 +115,7 @@ def check(template):
         assert 'PrivateUsers=yes' not in fields and 'ProtectProc=invisible' not in fields
     launcher = (ROOT / 'boot/run.sh').read_text()
     check_component_ports(template, launcher)
+    assert '-worker-registration' in launcher and '-worker ' not in launcher
     assert not any(flag in launcher for flag in ('-demo-register', '-test-register-worker', 'SRTP_DIAGNOSTICS'))
     # Read only bundled, pinned schemas: no schema update/network request is made.
     properties = PROVIDER_SCHEMA_MANAGER.get_resource_schema('us-east-1', 'AWS::ElastiCache::ReplicationGroup').schema['properties']
@@ -105,8 +123,14 @@ def check(template):
     encoded = json.dumps(template)
     assert not re.search(r'(?<![0-9])[0-9]{12}(?![0-9])|AKIA[A-Z0-9]{16}|-----BEGIN .*PRIVATE KEY', encoded)
     assert not re.search(r'(?i)(password|token|secret_access_key)\s*[:=]\s*["\']?[A-Za-z0-9+/]{24,}', encoded)
-    assert not re.search(r'RELAIS_(?:SESSIONSTORE_KEY|REDIS_PASSWORD)\s*=', encoded), 'literal credential assignment'
+    assert not re.search(r'RELAIS_(?:SESSIONSTORE_KEY|REDIS_PASSWORD|WORKER_CREDENTIAL)\s*=', encoded), 'literal credential assignment'
+    pattern = template['Parameters']['ReleaseVersion']['AllowedPattern']
+    for version in ('0.4.0', '0.4.1', '0.3.5', '0.2.1', '0.4.0-rc.1', 'v0.4.0'):
+        assert not re.fullmatch(pattern, version), 'unsupported template release: ' + version
+    for version in ('0.4.2', '0.4.9', '0.5.0', '0.10.0', '1.0.0', '10.0.0'):
+        assert re.fullmatch(pattern, version), 'supported template release refused: ' + version
     resources = template['Resources']
+    assert resources['WorkerRecoveryTemplate']['Properties']['LaunchTemplateData']['MaintenanceOptions'] == {'AutoRecovery': 'default'}, 'worker recovery must be enabled'
     assert 'Transform' not in template, 'native CloudFormation only'
     assert len((ROOT / 'preview.yaml').read_bytes()) < 1024 * 1024
     import importlib.util
@@ -121,8 +145,7 @@ def check(template):
         properties = resource.get('Properties', {})
         if kind in ('AWS::EC2::Instance', 'AWS::EC2::NetworkInterface', 'AWS::EC2::NatGateway',
                     'AWS::ElasticLoadBalancingV2::LoadBalancer', 'AWS::ElastiCache::ReplicationGroup'):
-            assert set(resource['DependsOn']) >= {'RelayAddressReservation', 'WorkerOneReservation',
-                'WorkerTwoReservation', 'WorkerThreeReservation', 'ControlAddressReservation', 'SignalAddressReservation'}
+            assert set(resource['DependsOn']) >= {'RelayAddressReservation', 'RelayTwoAddressReservation', 'ControlAddressReservation', 'SignalAddressReservation'}
         if kind == 'AWS::EC2::Instance':
             assert 'BootFiles' in resource['DependsOn']
         if kind.startswith('AWS::IAM::'):
@@ -138,11 +161,16 @@ def check(template):
             assert properties['SecurityGroupEgress'] == [{'IpProtocol': 'icmp', 'FromPort': 252, 'ToPort': 86,
                 'CidrIp': '127.0.0.1/32', 'Description': 'Unusable rule suppresses the default allow-all egress'}]
         assert kind != 'AWS::CloudFormation::Stack', 'nested policy bypass'
-    assert set(template['Outputs']) == {'RelayIPv4', 'SignalLoadBalancer', 'StoreConfigurationEndpoint'}
+    assert set(template['Outputs']) == {'RelayIPv4', 'RelayTwoIPv4', 'SignalLoadBalancer', 'StoreConfigurationEndpoint'}
     assert template['Outputs']['RelayIPv4']['Value'] == {'Ref': 'RelayAddress'}
+    assert template['Outputs']['RelayTwoIPv4']['Value'] == {'Ref': 'RelayTwoAddress'}
     assert template['Outputs']['SignalLoadBalancer']['Value'] == {'Fn::GetAtt': ['SignalAlb', 'DNSName']}
     assert template['Outputs']['StoreConfigurationEndpoint']['Value'] == {'Fn::GetAtt': ['Store', 'ConfigurationEndPoint.Address']}
-    assert not any('AutoScaling' in r['Type'] or 'LifecycleHook' in r['Type'] for r in resources.values())
+    for name, resource in resources.items():
+        kind = resource['Type']
+        if 'Scaling' in kind or 'LifecycleHook' in kind:
+            assert (name, kind) == ('WorkerPool', 'AWS::AutoScaling::AutoScalingGroup'), name
+        assert kind not in ('AWS::EC2::EC2Fleet', 'AWS::EC2::SpotFleet')
     for name, resource in resources.items():
         if name in RETAINED:
             assert resource.get('DeletionPolicy') == 'RetainExceptOnCreate', name
@@ -161,14 +189,21 @@ def check(template):
                 r = resolve(template, profile, architecture, ssm)
                 p = {n: v['Properties'] for n, v in r.items()}
                 instances = {n: x for n, x in r.items() if x['Type'] == 'AWS::EC2::Instance'}
-                expected = {'RelayHost', 'WorkerOne', 'WorkerTwo'} | ({'SharedHost'} if profile == 'lean' else {'WorkerThree', 'ControlHost', 'SignalHost'})
+                expected = {'RelayHost', 'RelayTwoHost'} | ({'SharedHost'} if profile == 'lean' else {'ControlHost', 'SignalHost'})
                 assert instances.keys() == expected
                 assert sum(x['Type'] == 'AWS::EC2::NatGateway' for x in r.values()) == (1 if profile == 'lean' else 2)
                 assert sum(x['Type'] == 'AWS::EC2::Subnet' for x in r.values()) == 4
-                assert p['RelayInterface']['GroupSet'] == ['RelayGroup', 'HostGroup']
+                assert p['RelayInterface']['GroupSet'] == p['RelayTwoInterface']['GroupSet'] == ['RelayGroup', 'HostGroup']
+                assert p['RelayHost']['NetworkInterfaces'][0]['NetworkInterfaceId'] == 'RelayInterface'
+                assert p['RelayTwoHost']['NetworkInterfaces'][0]['NetworkInterfaceId'] == 'RelayTwoInterface'
+                for prefix, subnet, address in (('Relay', 'PublicA', '10.42.0.10'), ('RelayTwo', 'PublicB', '10.42.1.10')):
+                    assert p[prefix + 'Interface']['SubnetId'] == subnet
+                    assert p[prefix + 'Interface']['PrivateIpAddress'] == address
+                    assert p[prefix + 'Association'] == {'AllocationId': prefix + 'Address.AllocationId', 'NetworkInterfaceId': prefix + 'Interface'}
+                assert sum(x['Type'] == 'AWS::EC2::EIP' for x in r.values()) == (3 if profile == 'lean' else 4)
                 # Only hosts join the clock-probe group; the store and ALB never do.
                 assert {n for n, x in r.items() if 'HostGroup' in json.dumps(x.get('Properties', {}))} == (
-                    instances.keys() - {'RelayHost'}) | {'RelayInterface', 'HostClockProbeIngress', 'HostClockProbeEgress'}
+                    instances.keys() - {'RelayHost', 'RelayTwoHost'}) | {'WorkerRecoveryTemplate', 'RelayInterface', 'RelayTwoInterface', 'HostClockProbeIngress', 'HostClockProbeEgress'}
                 paths = set()
                 egress_paths = set()
                 for n, resource in r.items():
@@ -189,15 +224,31 @@ def check(template):
                     else:
                         assert rule['IpProtocol'] == 'tcp' and rule['FromPort'] == 443 and rule['CidrIp'] == '0.0.0.0/0'
                 assert paths == egress_paths == EXPECTED_PATHS
+                pool = p['WorkerPool']
+                count = 2 if profile == 'lean' else 3
+                assert set(pool) == {'MinSize', 'DesiredCapacity', 'MaxSize', 'LaunchTemplate', 'VPCZoneIdentifier', 'Tags', 'HealthCheckType'}
+                assert pool['MinSize'] == pool['DesiredCapacity'] == pool['MaxSize'] == str(count)
+                assert pool['VPCZoneIdentifier'] == ['PrivateA', 'PrivateB'] and pool['HealthCheckType'] == 'EC2'
+                assert pool['LaunchTemplate'] == {'LaunchTemplateId': 'WorkerRecoveryTemplate', 'Version': 'WorkerRecoveryTemplate.LatestVersionNumber'}
+                assert all(tag['PropagateAtLaunch'] for tag in pool['Tags'])
+                launch = p['WorkerRecoveryTemplate']['LaunchTemplateData']
+                assert 'PrivateIpAddress' not in launch and 'NetworkInterfaces' not in launch and 'SubnetId' not in launch
+                assert launch['IamInstanceProfile'] == {'Name':'WorkerInstanceProfile'}
+                assert r['WorkerPool']['CreationPolicy'] == {'ResourceSignal': {'Count': count, 'Timeout': 'PT15M'},
+                    'AutoScalingCreationPolicy': {'MinSuccessfulInstancesPercent': 100}}
+                assert {'PrivateDefaultA', 'PrivateDefaultB', 'BootFiles'} <= set(r['WorkerPool']['DependsOn'])
+                # Apply host security, metadata and boot assertions to the group's instances too.
+                instances['WorkerPool'] = {**r['WorkerPool'], 'Properties': {**launch, 'Tags': pool['Tags']}}
                 for name, instance in instances.items():
                     v = instance['Properties']
                     assert 'KeyName' not in v and v['MetadataOptions']['HttpTokens'] == 'required'
                     assert v['MetadataOptions']['HttpPutResponseHopLimit'] == 1
-                    assert name == 'RelayHost' or v['SubnetId'] in ('PrivateA', 'PrivateB')
+                    assert name in ('WorkerPool', 'RelayHost', 'RelayTwoHost') or v['SubnetId'] in ('PrivateA', 'PrivateB')
                     assert all(not x.get('AssociatePublicIpAddress', False) for x in v.get('NetworkInterfaces', []))
                     assert all(b['Ebs']['Encrypted'] is True for b in v['BlockDeviceMappings'])
                     assert v['ImageId'] == 'TEST_VALUE'
-                    assert instance['CreationPolicy'] == {'ResourceSignal': {'Count': 1, 'Timeout': 'PT15M'}}
+                    if name != 'WorkerPool':
+                        assert instance['CreationPolicy'] == {'ResourceSignal': {'Count': 1, 'Timeout': 'PT15M'}}
                     assert set(instance['DependsOn']) >= {n for n,x in r.items() if x['Type'] == 'AWS::EC2::SubnetCidrReservation'}
                     assert len(v['UserData'].encode()) < 16384
                     assert '{{resolve:' not in v['UserData'] and 'SecretString' not in v['UserData']
@@ -206,7 +257,11 @@ def check(template):
                     node = json.loads(instance['Metadata']['RelaisFiles']['/etc/relais/node.json']['content'])
                     role = dict((t['Key'], t['Value']) for t in v['Tags'])['RelaisRole']
                     assert set(node['secrets'].values()) == SECRET_SCOPE[role.title()]
-                    assert v['IamInstanceProfile'] == role.title() + 'InstanceProfile'
+                    if role == 'worker':
+                        settings = instance['Metadata']['RelaisFiles']['/etc/relais/node.env']['content'].splitlines()
+                        assert 'NODE_PRIVATE=auto' in settings and 'WORKER_NAME=auto' in settings
+                    else:
+                        assert v['IamInstanceProfile'] == role.title() + 'InstanceProfile'
                     assert node['components'] == (['control', 'signal'] if role == 'shared' else [role])
                     groups = v.get('SecurityGroupIds', p['RelayInterface']['GroupSet'])
                     assert set(groups) == ({'ControlGroup', 'SignalGroup'} if role == 'shared' else {role.title() + 'Group'}) | {'HostGroup'}
@@ -214,13 +269,13 @@ def check(template):
                     settings = dict(line.split('=', 1) for line in env.splitlines())
                     assert set(settings) == {'RELAIS_REDIS_ADDR', 'RELAIS_REDIS_CLUSTER', 'RELAIS_REDIS_TLS',
                         'RELAIS_REDIS_PREFIX', 'RELAIS_PRIVATE_NETS', 'RELAY_PRIVATE', 'RELAY_PUBLIC',
-                        'CONTROL_PRIVATE', 'WORKER_ONE', 'WORKER_TWO', 'WORKER_THREE', 'WORKER_CALL_CAP',
+                        'RELAY_TWO_PRIVATE', 'RELAY_SLOT', 'CONTROL_PRIVATE', 'WORKER_CALL_CAP',
                         'NODE_PRIVATE', 'WORKER_NAME'}
-                    assert settings['WORKER_ONE'] == p['WorkerOne']['PrivateIpAddress']
-                    assert settings['WORKER_TWO'] == p['WorkerTwo']['PrivateIpAddress']
-                    assert 'WORKER_THREE=10.42.10.13' in env if profile == 'resilience' else 'WORKER_THREE=\n' in env
-                    if name.startswith('Worker'):
-                        assert v['PrivateIpAddress'] in env
+                    assert settings['RELAY_PRIVATE'] == p['RelayTwoInterface' if name == 'RelayTwoHost' else 'RelayInterface']['PrivateIpAddress']
+                    assert settings['RELAY_TWO_PRIVATE'] == p['RelayTwoInterface']['PrivateIpAddress']
+                    assert settings['RELAY_SLOT'] == ('preview-two' if name == 'RelayTwoHost' else 'preview')
+                    if role == 'worker':
+                        assert settings['NODE_PRIVATE'] == settings['WORKER_NAME'] == 'auto'
                 store = p['Store']
                 for field in ('AutomaticFailoverEnabled', 'MultiAZEnabled', 'AtRestEncryptionEnabled', 'TransitEncryptionEnabled'):
                     assert store[field] is True, field
@@ -271,10 +326,9 @@ def check(template):
                     assert user['AccessString'].split() == tokens, role + ' ACL drift'
                 reservations = {n:x['Properties'] for n,x in r.items() if x['Type'] == 'AWS::EC2::SubnetCidrReservation'}
                 assert {(x['SubnetId'],x['Cidr'],x['ReservationType']) for x in reservations.values()} == {
-                    ('PublicA','10.42.0.10/32','explicit'),('PrivateA','10.42.10.11/32','explicit'),
-                    ('PrivateB','10.42.11.12/32','explicit'),('PrivateA','10.42.10.13/32','explicit'),
+                    ('PublicA','10.42.0.10/32','explicit'),('PublicB','10.42.1.10/32','explicit'),
                     ('PrivateA','10.42.10.20/32','explicit'),('PrivateB','10.42.11.21/32','explicit')}
-    assert not any(re.search(r'Secret|Password|SnapshotKey|SignalToken', json.dumps(v)) for v in template['Outputs'].values())
+    assert not any(re.search(r'Secret|Password|Credential|SnapshotKey|SignalToken', json.dumps(v)) for v in template['Outputs'].values())
 
 
 def regression_tests(template):
@@ -282,15 +336,15 @@ def regression_tests(template):
     mutations = [
         lambda t: t['Resources']['PublicHttps']['Properties'].update(FromPort=80, ToPort=80),
         lambda t: t['Resources']['PublicRelay']['Properties'].update(FromPort=22, ToPort=22),
-        lambda t: t['Resources']['WorkerOne']['Properties']['MetadataOptions'].update(HttpTokens='optional'),
-        lambda t: t['Resources']['WorkerTwo']['Properties']['BlockDeviceMappings'][0]['Ebs'].update(Encrypted=False),
+        lambda t: t['Resources']['WorkerRecoveryTemplate']['Properties']['LaunchTemplateData']['MetadataOptions'].update(HttpTokens='optional'),
+        lambda t: t['Resources']['WorkerRecoveryTemplate']['Properties']['LaunchTemplateData']['BlockDeviceMappings'][0]['Ebs'].update(Encrypted=False),
         lambda t: t['Resources']['Store']['Properties'].update(Durability='async'),
         lambda t: t['Resources']['Store']['Properties'].update(ClusterMode='disabled'),
         lambda t: t['Resources']['Store'].update(DeletionPolicy='Delete'),
         lambda t: t['Resources']['WorkerRole']['Properties']['Policies'][0]['PolicyDocument']['Statement'][0].update(Resource='*'),
         lambda t: t['Resources']['WorkerRole']['Properties']['Policies'][0]['PolicyDocument']['Statement'][0].update(Action=['secretsmanager:*']),
         lambda t: t['Resources']['SignalToken']['Properties'].update(SecretString='literal credential'),
-        lambda t: t['Resources']['WorkerThree'].update(Condition='Lean'),
+        lambda t: t['Resources']['WorkerPool']['Properties'].update(DesiredCapacity='2'),
         lambda t: t['Resources']['WorkerControlApiIngress']['Properties'].update(SourceSecurityGroupId={'Ref': 'SignalGroup'}),
         lambda t: t['Resources']['WorkerGroup']['Properties'].update(SecurityGroupIngress=[{'IpProtocol': 'tcp', 'FromPort': 22, 'ToPort': 22, 'CidrIp': '0.0.0.0/0'}]),
         lambda t: t['Resources']['Store']['Properties'].update(TransitEncryptionEnabled=False),
@@ -299,7 +353,7 @@ def regression_tests(template):
         lambda t: t['Resources']['RelayAddress'].update(UpdateReplacePolicy='Delete'),
         lambda t: t['Resources']['WorkerRole']['Properties']['Policies'].append({'PolicyName': 'Unexpected', 'PolicyDocument': {'Statement': [{'Action': '*', 'Resource': '*'}]}}),
         lambda t: t['Outputs'].update(LeakedToken={'Value': 'literal credential'}),
-        lambda t: t['Resources']['WorkerOne']['Properties'].update(IamInstanceProfile={'Ref': 'SharedInstanceProfile'}),
+        lambda t: t['Resources']['WorkerRecoveryTemplate']['Properties']['LaunchTemplateData'].update(IamInstanceProfile={'Ref': 'SharedInstanceProfile'}),
     ]
     names = ['public_https_only','no_ssh','imds_v2_required','encrypted_root_volume','synchronous_store',
              'cluster_store','store_survives_deletion','role_secret_resource_scope','no_wildcard_action',
@@ -308,13 +362,21 @@ def regression_tests(template):
              'single_inline_role_policy','no_secret_output','host_uses_own_role']
     mutations = list(zip(names, mutations))
     mutations += [
+        ('relay_set_release_floor', lambda t: t['Parameters']['ReleaseVersion'].update(AllowedPattern=r'0\.3\.[0-9]+|0\.4\.[0-9]+')),
+        ('second_relay_always_on', lambda t: t['Resources']['RelayTwoHost'].update(Condition='Resilience')),
+        ('second_relay_private_paths', lambda t: t['Resources']['RelayTwoInterface']['Properties'].update(GroupSet=[{'Ref': 'HostGroup'}])),
+        ('second_relay_distinct_address', lambda t: t['Resources']['RelayTwoInterface']['Properties'].update(PrivateIpAddress='10.42.0.10')),
+        ('second_relay_public_address', lambda t: t['Resources']['RelayTwoAssociation']['Properties'].update(NetworkInterfaceId={'Ref': 'RelayInterface'})),
+        ('no_scaling', lambda t: t['Resources'].update(ScalingPool={'Type': 'AWS::AutoScaling::AutoScalingGroup', 'Properties': {}})),
+        ('no_fleet', lambda t: t['Resources'].update(FleetPool={'Type': 'AWS::EC2::EC2Fleet', 'Properties': {}})),
+        ('no_spot_fleet', lambda t: t['Resources'].update(SpotPool={'Type': 'AWS::EC2::SpotFleet', 'Properties': {}})),
         ('no_managed_role_policy', lambda t: t['Resources']['WorkerRole']['Properties'].update(ManagedPolicyArns=['AdministratorAccess'])),
         ('store_role_group_attached', lambda t: t['Resources']['Store']['Properties'].pop('UserGroupIds')),
         ('no_extra_embedded_secret_file', lambda t: t['Resources']['BootFiles']['Metadata']['RelaisFiles'].update({'/etc/extra': {'content': 'RELAIS_SESSIONSTORE_KEY=literal', 'mode':'000600'}})),
         ('waf_blocks_excess', lambda t: t['Resources']['SignalWaf']['Properties']['Rules'][0].update(Action={'Count':{}})),
         ('no_default_valkey_user', lambda t: t['Resources'].update(DisabledDefaultUser={'Type':'AWS::ElastiCache::User','Properties':{'UserName':'default','AuthenticationMode':{'Type':'no-password-required'}}})),
         ('failed_create_cleans_store', lambda t: t['Resources']['Store'].update(DeletionPolicy='Retain')),
-        ('fixed_addresses_reserved', lambda t: t['Resources'].pop('WorkerOneReservation')),
+        ('fixed_addresses_reserved', lambda t: t['Resources'].pop('ControlAddressReservation')),
         ('interfaces_wait_for_reservations', lambda t: t['Resources']['Store'].pop('DependsOn')),
         ('hosts_wait_for_shared_metadata', lambda t: t['Resources']['RelayHost']['DependsOn'].remove('BootFiles')),
         ('boot_success_signal_required', lambda t: t['Resources']['RelayHost'].pop('CreationPolicy')),
@@ -322,8 +384,32 @@ def regression_tests(template):
         ('clock_probe_source_is_hosts', lambda t: t['Resources']['HostClockProbeIngress']['Properties'].update(SourceSecurityGroupId={'Ref': 'WorkerGroup'})),
         ('clock_probe_port', lambda t: t['Resources']['HostClockProbeEgress']['Properties'].update(FromPort=24892, ToPort=24892)),
         ('store_not_in_host_group', lambda t: t['Resources']['Store']['Properties']['SecurityGroupIds'].append({'Ref': 'HostGroup'})),
-        ('every_host_in_host_group', lambda t: t['Resources']['WorkerTwo']['Properties']['SecurityGroupIds'].remove({'Ref': 'HostGroup'})),
+        ('every_host_in_host_group', lambda t: t['Resources']['WorkerRecoveryTemplate']['Properties']['LaunchTemplateData']['SecurityGroupIds'].remove({'Ref': 'HostGroup'})),
     ]
+    mutations += [
+        ('fixed_minimum', lambda t: t['Resources']['WorkerPool']['Properties'].update(MinSize='1')),
+        ('fixed_maximum', lambda t: t['Resources']['WorkerPool']['Properties'].update(MaxSize='4')),
+        ('no_scaling_policy', lambda t: t['Resources'].update(Scale={'Type':'AWS::AutoScaling::ScalingPolicy'})),
+        ('no_scheduled_scaling', lambda t: t['Resources'].update(Scale={'Type':'AWS::AutoScaling::ScheduledAction'})),
+        ('worker_launch_template', lambda t: t['Resources']['WorkerPool']['Properties']['LaunchTemplate'].update(LaunchTemplateId={'Ref':'OtherTemplate'})),
+        ('worker_recovery_enabled', lambda t: t['Resources']['WorkerRecoveryTemplate']['Properties']['LaunchTemplateData']['MaintenanceOptions'].update(AutoRecovery='disabled')),
+        ('worker_recovery_explicit', lambda t: t['Resources']['WorkerRecoveryTemplate']['Properties']['LaunchTemplateData'].pop('MaintenanceOptions')),
+    ]
+    for role in ('worker', 'control', 'signal', 'relay', 'relay-standby'):
+        text = (ROOT / 'units' / ('relais-' + role + '.service')).read_text()
+        bad = [text.replace('Restart=on-failure', 'Restart=always'),
+               text.replace('RestartSec=5s', 'RestartSec=0'),
+               text.replace('RestartPreventExitStatus=243 78\n', ''),
+               text.replace('RestartPreventExitStatus=243 78', 'RestartPreventExitStatus=242 78'),
+               text.replace('RestartPreventExitStatus=243 78', 'RestartPreventExitStatus=243'),
+               text.replace('StartLimitIntervalSec=0', 'StartLimitIntervalSec=60')] if role in ('worker', 'control', 'signal') else [text.replace('Restart=no', 'Restart=on-failure')]
+        for changed in bad:
+            try:
+                check_restart(role, changed)
+            except (AssertionError, KeyError):
+                continue
+            raise AssertionError('restart mutation escaped detection: ' + role)
+    print('PASS: 20 unsafe service restart mutations refused')
     for token in ('allcommands','allkeys','%RW~*','~relais:*','+flushall'):
         mutations.append(('relay_rejects_' + token, lambda t, token=token: t['Resources']['RelayStoreUser']['Properties'].update(AccessString=t['Resources']['RelayStoreUser']['Properties']['AccessString']+' '+token)))
     for token in ('+@admin','+flushall +config'):

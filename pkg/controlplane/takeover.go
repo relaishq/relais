@@ -38,6 +38,7 @@ type Config struct {
 	// FrameCache is shared with the workers, for hangup/lost-call cleanup.
 	FrameCache          framecache.Store
 	DeadAfter           time.Duration // 400 ms without a heartbeat
+	RetirementGrace     time.Duration // time since last contact before removing a recovered dynamic worker
 	CheckInterval       time.Duration // 50 ms: detection adds at most one tick
 	TakeoverParallelism int           // 16; never one goroutine per unbounded call set
 	SequenceMargin      uint16        // 8192, below RTP's half sequence space
@@ -54,6 +55,11 @@ func (c Config) defaults() Config {
 	}
 	if c.DeadAfter <= 0 {
 		c.DeadAfter = 400 * time.Millisecond
+	}
+	if c.RetirementGrace <= 0 {
+		// Allow twice a one-minute partition or worker reboot for the same
+		// worker to reclaim its name. Call takeover still starts at DeadAfter.
+		c.RetirementGrace = 2 * time.Minute
 	}
 	if c.CheckInterval <= 0 {
 		c.CheckInterval = 50 * time.Millisecond
@@ -79,7 +85,7 @@ func (p *Plane) Heartbeat(addr netip.AddrPort) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	w := p.owner(addr)
-	if w == nil {
+	if w == nil || w.retiring {
 		return errors.New("controlplane: unknown worker heartbeat")
 	}
 	before := w.observation.knowledge()
@@ -111,7 +117,9 @@ func (p *Plane) Run(ctx context.Context) error {
 	ticker := time.NewTicker(p.config.CheckInterval)
 	defer ticker.Stop()
 	var wg sync.WaitGroup
-	wg.Go(func() { p.runRelayLoss(ctx) })
+	if p.restart == nil {
+		wg.Go(func() { p.runRelayLoss(ctx) })
+	}
 	var reconciling bool
 	var nextReconcile time.Time
 	var reconcileMu sync.Mutex
@@ -131,6 +139,7 @@ func (p *Plane) Run(ctx context.Context) error {
 				nextReconcile = now.Add(min(p.ttl/2, 1500*time.Millisecond))
 				wg.Go(func() {
 					p.reconcileOwnership(ctx)
+					p.retireDynamicWorkers(ctx)
 					_ = p.SamplePool(ctx)
 					reconcileMu.Lock()
 					reconciling = false
@@ -308,7 +317,14 @@ func (p *Plane) Replace(name string, addr netip.AddrPort, worker Worker) error {
 	defer p.relayPlacement.RUnlock()
 	p.mu.Lock()
 	old := p.workers[name]
-	if old == nil || !old.observation.canReplace(old.reserved) {
+	p.mu.Unlock()
+	if old == nil {
+		return errors.New("controlplane: replacement requires a recovered dead worker")
+	}
+	old.instanceMu.Lock()
+	defer old.instanceMu.Unlock()
+	p.mu.Lock()
+	if p.workers[name] != old || old.retiring || !old.observation.canReplace(old.reserved) {
 		p.mu.Unlock()
 		return errors.New("controlplane: replacement requires a recovered dead worker")
 	}

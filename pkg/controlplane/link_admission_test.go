@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -46,6 +47,7 @@ func newAdmissionRig(t *testing.T, relayHandler http.Handler, stores ...sessions
 		store = stores[0]
 	}
 	p := New(nil, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	links := p.ConfigureDialOut([]string{"a"}, &RemoteRelay{URL: relayServer.URL})
 	server := httptest.NewUnstartedServer(links.Handler(p.ProcessHandler()))
 	protocols := new(http.Protocols)
@@ -72,6 +74,9 @@ func (r *admissionRig) openWorkerWithStatus(t *testing.T, name, instance string,
 	reader, writer := io.Pipe()
 	t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, r.server.URL+"/private/workers/"+name+"/link", reader)
+	var frame bytes.Buffer
+	require.NoError(t, workerlink.WriteValue(&frame, "hello", LinkHello{Instance: instance, Sequence: sequence, Contract: workerlink.ContractVersion, DeathCycle: cycle, Status: status}))
+	r.p.credential.Authorize(req, name, frame.Bytes())
 	type response struct {
 		resp *http.Response
 		err  error
@@ -80,7 +85,7 @@ func (r *admissionRig) openWorkerWithStatus(t *testing.T, name, instance string,
 	go func() { resp, err := r.client.Do(req); done <- response{resp, err} }()
 	timer := time.AfterFunc(3*time.Second, cancel)
 	defer timer.Stop()
-	if err := workerlink.WriteValue(writer, "hello", LinkHello{Instance: instance, Sequence: sequence, Contract: workerlink.ContractVersion, DeathCycle: cycle, Status: status}); err != nil {
+	if _, err := frame.WriteTo(writer); err != nil {
 		return nil, err
 	}
 	res := <-done
@@ -139,7 +144,7 @@ func TestFailedAdmissionDoesNotConsumeIdentity(t *testing.T) {
 			_, err = r.open(t, instance, sequence, 0, netip.AddrPort{})
 			require.Error(t, err)
 			if replacement {
-				hb := &RemoteHeartbeats{URL: r.server.URL, Name: "a"}
+				hb := &RemoteHeartbeats{Credential: r.p.credential, URL: r.server.URL, Name: "a"}
 				require.ErrorIs(t, hb.Heartbeat(r.addr), mediaworker.ErrRejoinRequired)
 				require.NoError(t, hb.Heartbeat(r.addr))
 			}
@@ -240,7 +245,7 @@ func TestDeadWorkerReconnectRequiresRejoinAcknowledgement(t *testing.T) {
 	r.p.mu.Unlock()
 	// A hello is not an ACK. The challenge forces the existing drop-all step
 	// before the next heartbeat can make the same process eligible again.
-	hb := &RemoteHeartbeats{URL: r.server.URL, Name: "a"}
+	hb := &RemoteHeartbeats{Credential: r.p.credential, URL: r.server.URL, Name: "a"}
 	require.ErrorIs(t, hb.Heartbeat(r.addr), mediaworker.ErrRejoinRequired)
 	r.p.mu.Lock()
 	require.True(t, r.p.workers["a"].observation.dead)
@@ -291,7 +296,7 @@ func TestBlackholedLinkDoesNotDeclareWorkerDead(t *testing.T) {
 	go func() { defer close(done); _ = r.p.Run(ctx) }()
 	defer func() { cancel(); <-done }()
 	blocked.Store(true)
-	hb := &RemoteHeartbeats{URL: r.server.URL, Name: "a"}
+	hb := &RemoteHeartbeats{Credential: r.p.credential, URL: r.server.URL, Name: "a"}
 	deadline := time.After(3 * time.Second)
 	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
@@ -321,6 +326,13 @@ func TestBlackholedLinkDoesNotDeclareWorkerDead(t *testing.T) {
 		return err == nil
 	}, 3*time.Second, 40*time.Millisecond)
 	stream.run(statusHandler())
+	// The ready frame can arrive while control still points to the closed peer.
+	require.Eventually(t, func() bool {
+		r.p.mu.Lock()
+		defer r.p.mu.Unlock()
+		o := &r.p.workers["a"].observation
+		return o.linkReconnects > 0 && !o.linkDown
+	}, 3*time.Second, time.Millisecond, "control must publish the reconnected command link")
 	_, err = r.links.entries["a"].remote.Status(context.Background())
 	require.NoError(t, err)
 }

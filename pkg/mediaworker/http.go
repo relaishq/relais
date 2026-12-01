@@ -2,6 +2,7 @@ package mediaworker
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -43,8 +44,9 @@ var RemoteErrors = map[string]error{
 }
 
 type CreateRequest struct {
-	Offer     string `json:"offer"`
-	RelaySlot string `json:"relay_slot,omitempty"`
+	Offer       string `json:"offer"`
+	RelaySlot   string `json:"relay_slot,omitempty"`
+	Reservation string `json:"reservation,omitempty"`
 }
 type CreateReply struct {
 	Lease  sessionstore.Lease `json:"lease"`
@@ -88,6 +90,7 @@ type InstalledSession struct {
 }
 
 type WorkerStatus struct {
+	Instance       string              `json:"instance,omitempty"`
 	Draining       bool                `json:"draining"`
 	Inventory      []InstalledSession  `json:"inventory"`
 	Truncated      bool                `json:"truncated"`
@@ -108,7 +111,7 @@ func (w *Worker) PrivateHandler() http.Handler {
 		if !privateapi.Read(rw, r, &req) {
 			return
 		}
-		if err := w.ConfigureRelays(r.Context(), req.Slots); err != nil {
+		if err := w.ConfigureRelays(r.Context(), req); err != nil {
 			workerAPIError(rw, err)
 			return
 		}
@@ -158,7 +161,12 @@ func (w *Worker) PrivateHandler() http.Handler {
 		if !privateapi.Read(rw, r, &req) {
 			return
 		}
-		id, answer, lease, err := w.CreateSessionAtRelay(r.Context(), req.Offer, req.RelaySlot)
+		if len(req.Reservation) > 64 {
+			http.Error(rw, "create reservation too long", http.StatusBadRequest)
+			return
+		}
+		ctx := sessionstore.WithCreateReservation(r.Context(), req.Reservation)
+		id, answer, lease, err := w.CreateSessionAtRelay(ctx, req.Offer, req.RelaySlot)
 		if err != nil {
 			workerAPIError(rw, err)
 			return
@@ -223,13 +231,14 @@ func (w *Worker) PrivateHandler() http.Handler {
 		}
 		id, err := w.ResumeSession(req.State, ResumeOptions{Kind: req.Kind, InputMayBeDuplicated: req.InputMayBeDuplicated, DuplicateWindows: req.DuplicateWindows, CallerSequenceReserve: req.CallerSequenceReserve, CheckpointAge: req.CheckpointAge, SnapshotAge: req.SnapshotAge, CheckpointStoredAt: req.CheckpointStoredAt, Context: r.Context(), Lease: req.Lease, SequenceMargin: req.SequenceMargin, SRTCPIndexMargin: req.SRTCPIndexMargin, RelayReplay: req.RelayReplay, RelayInputReplay: req.RelayInputReplay})
 		if err != nil {
+			log.Printf("resume failed kind=%s err=%s", privateapi.LogValue(string(req.Kind)), privateapi.LogValue(err.Error()))
 			workerAPIError(rw, err)
 			return
 		}
 		privateapi.Write(rw, ResumeReply{ID: id})
 	})
 	mux.HandleFunc("GET /status", func(rw http.ResponseWriter, r *http.Request) {
-		status := WorkerStatus{Address: w.LocalAddr(), Sessions: w.SessionCount(), Replay: w.ReplayStats(), Agents: w.AgentStats()}
+		status := WorkerStatus{Instance: w.instance, Address: w.LocalAddr(), Sessions: w.SessionCount(), Replay: w.ReplayStats(), Agents: w.AgentStats()}
 		status.Draining, status.Inventory, status.Truncated = w.installedSessions()
 		status.InventoryKnown = true
 		if id := r.URL.Query().Get("agent-session"); id != "" {

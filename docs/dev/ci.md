@@ -32,16 +32,17 @@ main pushes and nightly runs are not cancelled by this policy.
 A PR that only edits or adds regular Markdown files under `docs/` or at the
 repository root takes a docs-only path: the `changes` job classifies the
 local `git diff` against the PR base, and the heavy jobs skip. The classifier
-and its list come from the PR base commit, so a PR cannot change its own
-classification. `quality`, `compatibility` and `build` still run, and `build`
-fails if `changes` fails. Other files, Markdown in other directories, any rename, delete,
-mode change or classifier error, and any path in
+and its fallback list come from the PR base commit. Every change under `.github/`
+takes the full path, and reviewers must check workflow edits because a PR can
+change how the workflow uses the classifier. `build` requires `changes`, `quality`
+and `compatibility` to succeed on both paths. Other files, Markdown in other
+directories, any rename, delete, mode change or classifier error, and any path in
 `scripts/ci/docs-only-fallback.txt` (docs that code reads, the root `README.md`
 and build inputs) take the full path. `make check-rules` fails when code, a
 build file or a test fixture reads an unlisted `docs/` path or root Markdown
-file. Pushes, nightly and manual runs always run in full.
+file. Pushes, nightly and manual runs keep the full set of jobs for their event.
 
-The Redis Cluster job also runs on PRs. It uses disposable local Redis processes
+The Redis Cluster job also runs on full-path PRs. It uses disposable local Redis processes
 on `ubuntu-24.04`, with TLS/ACL and process-topology coverage, and runs packages
 serially to protect the media timing gates. It remains outside the `build` aggregate.
 
@@ -49,7 +50,12 @@ serially to protect the media timing gates. It remains outside the `build` aggre
 
 Nightly at 08:00 UTC, pushes to `main`, and manual `workflow_dispatch` runs
 add the full race harness and timing gates on memory and Redis, benchmarks,
-and `make crash-run`. The `store-stall` job adds five trials per case on nightly/manual dispatch,
+and `make crash-run`. The crash-run job also runs three repeated worker crashes
+with `-worker-restart -runs=3 -after=1s`. Each cycle requires takeover before
+restart, automatic HTTP re-admission at the same address, ordinary new-call
+placement, and clean audio on both calls. This short drill does not replace
+the existing 60-second consent trials.
+The `store-stall` job adds five trials per case on nightly/manual dispatch,
 with failure logs and a 25-minute limit: live workers survive 5 s, 15 s and 29 s
 pauses with a waiting standby; 1.5 s crash resumes with scaled margins; 5 s crash
 counts checkpoint-unsafe loss; 35 s live pause counts `ownership_expired` loss.
@@ -59,6 +65,50 @@ configure matching `-store-outage-budget` on worker and control
 Relay TTL stays 600 ms; reachable staleness observation preserves fast frozen
 relay takeover while failed polls prevent outage-driven takeover
 ([ADR 0004](../adr/0004-standby-relay.md)).
+The `relay-continuity` matrix keeps the relay-restart, same-host standby and
+in-process relay-loss lanes. Its `relay-loss-processes` lane runs the same
+relay-loss machinery with shipped relay, control and worker binaries, including
+control's repeated `-relay name=URL` path. Both loss lanes interleave frozen
+and killed slots, with eight affected calls and a 5 s recovery bound. The
+process lane also checks worker and caller decryption counters and caller
+RTP duplicates. Run a local smoke with
+`make crash-run CRASH_FLAGS="-relay-loss-processes -runs=1 -after=3s"`;
+the CI lane keeps ten trials per mode and 60 s observation.
+The `relay-drain` lane reuses that shipped two-relay setup. Each of ten
+trials drains eight live calls through `POST /relays/r1/drain`, checks empty
+draining status and subsequent placement, and observes media for 60 s.
+Per-track gaps use ADR 0016's planned-change target, pooled across the 80
+changes, with zero decryption failures, RTP duplicates or reconnects. Run a
+local smoke with `make crash-run CRASH_FLAGS="-relay-drain -runs=1 -after=3s"`.
+The short observation does not prove the 60-second consent window.
+
+The `netns-crash-run` matrix adds a `relay-loss` lane on the same main,
+nightly and manual triggers as its `worker-crash` lane. It runs
+`crash-run -topology=netns -relay-loss-netns -runs=10 -after=60s` using the
+existing namespace topology, shipped control and workers, and a second relay.
+Each trial blackholes all input and output in the lost relay's namespace.
+This blocks its public media, private legs, HTTP and store renewal while the
+process stays alive. Eight affected calls must recover within 5 s with zero
+worker/caller decryption failures and zero duplicate caller RTP. Per-call
+recovery gaps and per-trial tables appear in the job summary. Failed runs
+retain process logs; every outcome checks namespace and link cleanup.
+The separate `netns-network-profiles` matrix still runs only nightly/manual.
+
+The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
+and manual runs. It uses the Chrome already supplied by `ubuntu-24.04`,
+records the exact runner image and browser version, and adds no browser
+download source. There is no separate Chrome version pin in this repository;
+the browser version follows the runner image. Its summary reports audio and
+video p50/p95/max gaps for ten planned changes and eight calls after active
+and standby relay SIGKILL. On this shared runner the planned-change p95 is
+reported against the ADR 0016 row 1 target and fails only past twice that
+target (`RELAIS_CHROME_TIMING=shared-runner`); without it the test enforces
+the target, for a run on a quiet host. Otherwise the test verdict remains
+authoritative. Missing
+rows and unavailable browser decryption counters stay explicit. These are
+fake-media browser and namespace trials; new timing results remain NOT-RUN
+until CI runs the changed revision.
+
 To run manually, select **Actions → CI → Run workflow** on the desired branch.
 
 ## Redis in tests
@@ -80,3 +130,68 @@ On every outcome, `scripts/ci/rehearsal_summary.py` writes the verdict, gate and
 media statuses, timing-undecided rows, untrusted caller event counts and the clock
 selection cause to the run page. It reads only `report.json` and
 `clock-selection-status.json` and never changes the job result.
+
+## One automatic rehearsal rerun
+
+`operator-rehearsal-flake-rerun.yml` handles failed `Operator rehearsal` runs
+only on attempt 1 and only for `pull_request` or `push`. Scheduled and manual
+runs stay red. It reruns failed jobs once, then adds one short line with the
+signature, run URL and attempt numbers to the open tracking issue
+[#511](https://github.com/relaishq/relais/issues/511), "Operator rehearsal
+automatic reruns". The workflow-level `RERUN_TRACKING_ISSUE` value is the only
+place that names it. The second attempt cannot trigger another automatic retry.
+
+`generator-saturation-flake` and `lease-expired-flake` require a failed schema-1
+report, clean calibration, no latch, no errors or uncertainties, completed
+cleanup, four identified gates and no unexplained failure code or media failure.
+`generator-saturation-flake` requires only `pooled-media-not-passed`, completed
+procedures and media, generator event exclusion with an interval-max violation,
+at least 10 qualified takeovers and fewer than 20 qualified moves. Pooled
+`excludedEvents` and `saturationOverlaps` are not used: both counters are zero
+in the four historical generator positives, whose pooled failure comes from a
+`clock-coverage-missing` timing row; the rule accepts that row only together
+with generator evidence. Each media phase inventory must match the exact
+expected population. A trial-count shortage alone is insufficient.
+`lease-expired-flake` requires exactly one gate with `reason:
+clock-lease-expired` and an empty category, refused before its procedure starts.
+Its media is absent; the other three procedures complete, with exactly three CPU
+phases and matching media phase inventories. Later gates must complete, rather
+than report `prior-gate-stopped`. The exact failure set contains that gate's
+`procedure-incomplete`, `media-missing-or-failed`, `procedure-error`,
+`not-passed` and `pooled-media-not-passed`. The missing-media failure is emitted
+by Go for a preparation refusal. A missing lease or incomplete armed inventory
+alone does not prove lease expiry.
+
+`clock-select-flake` requires a failed schema-1 report with no latch, completed
+cleanup and no uncertainties or exemptions. Failed windows must be nonempty.
+Clock selection and every failed window must report `clock-select-ceiling`. The
+errors are exactly `clock-binding-failed` and `clock-binding-missing`. The
+failure set adds only `calibration-failed`, `gate-count-differs` and
+`pooled-media-not-passed`. No gate, clock, caller timing, undecided timing or
+CPU phase can be present. Pooled media must be null, and caller affinities must
+be empty. Calibration must be unstarted: failed with only
+`incomplete-calibration-evidence`, no checks, zero counters and an empty media
+window. This signature covers clock selection failure before any gate or caller
+work starts.
+
+`registry-rate-limit-flake` covers a base image metadata request that returns
+HTTP 429. Boot waits 30 seconds and retries the image build once. If the registry
+rate-limits both attempts, the four-gate report records `boot-failed` and
+`registry-rate-limited`. The rerun rule requires confirmed cleanup and an
+unstarted calibration, with no latch, uncertainty, or evidence of later work.
+The failure list must contain only those two errors and the expected failures
+for the skipped calibration, gates, pooled media, and relay host loss check.
+
+Missing, malformed or unexplained evidence produces `not-known` and no retry.
+Classification and a fixed reason appear in the job summary. Extracted report
+fixtures live in `scripts/ci/fixtures/rehearsal-flakes/`; they include a
+log-only lease refusal that deliberately stays `not-known` because its JSON
+lacks that cause.
+
+This privileged workflow checks out only default-branch code. It reads the
+triggering run's artifact as untrusted JSON with Python `-I`, outside the trusted
+checkout. Artifact text never becomes shell code or comment text. Its token has
+only `actions: write`, `issues: write` and `contents: read`. A final live-run
+check prevents a queued handler from retrying an attempt that has already changed.
+The job also requires the triggering workflow path to be exactly
+`.github/workflows/operator-rehearsal.yml`.

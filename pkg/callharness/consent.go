@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
-	"github.com/pion/logging"
 	"github.com/relaishq/relais/internal/udpbuffer"
 )
 
@@ -40,30 +39,33 @@ const (
 // callerSocket is the UDP socket a call's ICE agent sends and receives on,
 // through mux, with the observer in between.
 type callerSocket struct {
+	loggers  *callerLoggerFactory
 	mux      *ice.UDPMuxDefault
 	observer *stunObserver
 	// Nil retains the existing loopback-only candidate filter.
 	candidateIP net.IP
 }
 
-// newCallerSocket opens a loopback UDP socket for one call.
-func newCallerSocket(rec *recorder) (*callerSocket, error) {
+// loopbackCallerSocket opens a loopback UDP socket for one call.
+func (h *Harness) loopbackCallerSocket(rec *recorder) (*callerSocket, error) {
 	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
 	if err != nil {
 		return nil, fmt.Errorf("callharness: caller socket: %w", err)
 	}
-	return wrapCallerSocket(rec, conn), nil
+	return h.wrapCallerSocket(rec, conn), nil
 }
 
-func wrapCallerSocket(rec *recorder, conn net.PacketConn) *callerSocket {
+func (h *Harness) wrapCallerSocket(rec *recorder, conn net.PacketConn) *callerSocket {
+	loggers := h.callerLoggers(rec)
 	udpbuffer.Apply(conn, udpbuffer.Caller) // the echo arrives here; best effort, silent
 	observer := &stunObserver{conn: conn, rec: rec, unanswered: make(map[[stunTransactionSize]byte]struct{})}
 
 	return &callerSocket{
 		mux: ice.NewUDPMuxDefault(ice.UDPMuxParams{
 			UDPConn: observer,
-			Logger:  logging.NewDefaultLoggerFactory().NewLogger("ice"),
+			Logger:  loggers.NewLogger("ice"),
 		}),
+		loggers:  loggers,
 		observer: observer,
 	}
 }

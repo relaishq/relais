@@ -63,7 +63,10 @@ func TestControlRestartReadinessGatesEveryMutation(t *testing.T) {
 	require.Equal(t, "waiting_lease", status.Rebuild.Phase)
 	for _, request := range []struct{ method, path string }{{"POST", "/calls/missing/move"}, {"DELETE", "/calls/missing"}, {"POST", "/workers/a/drain"}, {"POST", "/private/workers/a/mark-draining"}} {
 		response := httptest.NewRecorder()
-		p.ProcessHandler().ServeHTTP(response, httptest.NewRequest(request.method, request.path, nil))
+		p.ConfigureWorkerRegistration(fixtureCredential, false)
+		signed := httptest.NewRequest(request.method, request.path, nil)
+		fixtureCredential.Authorize(signed, "a", nil)
+		p.ProcessHandler().ServeHTTP(response, signed)
 		require.Equal(t, http.StatusServiceUnavailable, response.Code)
 		require.Contains(t, response.Body.String(), `"code":"control_not_ready"`)
 	}
@@ -122,11 +125,12 @@ func TestControlRebuildCrossChecksWorkerInventory(t *testing.T) {
 			address := netip.MustParseAddrPort("127.0.0.1:23456")
 			lease, err := store.Claim(ctx, "installed", address, time.Minute)
 			require.NoError(t, err)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			server := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				privateapi.Write(w, mediaworker.WorkerStatus{Address: address, InventoryKnown: true, Truncated: truncated, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: netip.MustParseAddrPort("127.0.0.1:29999"), Epoch: lease.Epoch + 1}}})
 			}))
 			defer server.Close()
 			p := New(&fakeRelay{}, store)
+			p.ConfigureWorkerRegistration(fixtureCredential, false)
 			authorizeTestControl(t, p)
 			p.SetRelayReady(true)
 			err = p.rebuild(ctx, []FixedWorker{{Name: "a", URL: server.URL}})
@@ -151,7 +155,7 @@ func TestControlUncertainCreateRetainsReservationUntilObserved(t *testing.T) {
 	lease, err := store.Claim(ctx, "created", address, time.Minute)
 	require.NoError(t, err)
 	var creates atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			creates.Add(1)
 			privateapi.Error(w, privateapi.Uncertain(errors.New("lost reply")), nil)
@@ -165,6 +169,7 @@ func TestControlUncertainCreateRetainsReservationUntilObserved(t *testing.T) {
 	}))
 	defer server.Close()
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeTestControl(t, p)
 	require.NoError(t, p.Register("a", address, &RemoteWorker{URL: server.URL}))
 	p.mu.Lock()

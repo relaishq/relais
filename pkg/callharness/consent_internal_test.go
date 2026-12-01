@@ -40,7 +40,7 @@ func TestConsentWindowEndsAtHangup(t *testing.T) {
 // not counted as sent, and a late answer to it is not counted either.
 func TestConsentCountsOnlySentRequests(t *testing.T) {
 	rec := newRecorder()
-	socket, err := newCallerSocket(rec)
+	socket, err := (&Harness{}).newCallerSocket(rec)
 	require.NoError(t, err)
 	observer := socket.observer
 	request := []byte{0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}

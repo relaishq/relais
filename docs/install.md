@@ -11,7 +11,7 @@ Choose `linux` or `darwin` (macOS), and `amd64` (Intel/AMD) or `arm64` (Apple
 silicon/ARM). For example, on an Apple silicon Mac:
 
 ```bash
-VERSION=0.3.0
+VERSION=0.4.1
 OS=darwin
 ARCH=arm64
 ARCHIVE="relais_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -24,7 +24,7 @@ It contains `relais-relay`, `relais-worker`, `relais-control`, `relais-signal`,
 `relais-demo`, `relais-load`, `relais-compat`, `compatibility.json`, `start.sh`,
 `stop.sh`, `LICENSE`, `NOTICE`, and `README.md`. `relais-compat` checks a rolling
 upgrade (see [Upgrading](#upgrading)). `compatibility.json` is the release
-manifest it reads. Legacy plugin runners are not included.
+manifest it reads.
 
 ## Checksum
 
@@ -113,7 +113,7 @@ Run the real process topology on this machine:
 ./start.sh
 ```
 
-This starts Redis, the relay, two workers, control, and the HTTPS signal
+This starts Redis, two relay slots, two workers, control, and the HTTPS signal
 frontend, in that order. Every listener binds to loopback. The default worker
 agent echoes audio and video. The script prints the signal URL, CA certificate
 path, token-file path, control URL, and PID-file path. Secrets are generated
@@ -225,6 +225,15 @@ v0.3.0 supports only itself (`tested_peers: ["self"]`). Releases before v0.3.0
 carry no manifest, so there is no supported pair with v0.2.0. To upgrade from
 v0.2.0, stop all programs, replace them and start them again. Or start a new
 pool or stack with v0.3.0.
+
+Later 0.3 releases each list at most one tested peer. v0.3.1 pairs with
+v0.3.0, v0.3.3 with v0.3.2, and v0.3.5 with v0.3.4. v0.3.2 and v0.3.4 support
+only themselves. Read `scripts/release/compatibility-policy.json` in each
+archive's source tag, and let `relais-compat preflight` decide.
+
+v0.4.0 and v0.4.1 each support only themselves. Neither joins a live pool
+with another release, and neither can roll back to another release. Start a new
+pool or stack with v0.4.1.
 
 Stop this local topology before replacing its programs. Keep the state directory
 to reuse its secrets, then start with the new archive's `start.sh -state DIR`.

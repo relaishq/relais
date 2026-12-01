@@ -57,6 +57,7 @@ func TestTestWorkerAllowlistFlags(t *testing.T) {
 func TestTestRegistrationDisabledByDefault(t *testing.T) {
 	for _, demo := range []bool{false, true} {
 		plane := controlplane.New(nil, sessionstore.NewMemory())
+		plane.ConfigureWorkerRegistration(fixtureCredential, false)
 		handler := controlHandler(plane, nil, demo, nil, testWorkerClient(), false)
 		for _, path := range []string{"/private/test/register", "/demo/register"} {
 			req := httptest.NewRequest(http.MethodPost, path, nil)
@@ -99,12 +100,15 @@ func TestTestRegistrationBoundsAndUniqueIdentities(t *testing.T) {
 	require.NoError(t, allowed.Set("10.0.0.10=9300-9302,41010-41012"))
 	require.NoError(t, allowed.Set("10.0.0.11=9400-9400,42000-42000"))
 	var workerCalls, relayCalls atomic.Int32
-	var advertised atomic.Value
-	workerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var advertised, workerName atomic.Value
+	statusHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		workerCalls.Add(1)
 		require.Equal(t, http.MethodGet, r.Method)
 		require.Equal(t, "/status", r.URL.Path)
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: advertised.Load().(netip.AddrPort)})
+	})
+	workerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fixtureCredential.StatusHandler(workerName.Load().(string), statusHandler).ServeHTTP(w, r)
 	}))
 	t.Cleanup(workerServer.Close)
 	relayAddresses := make(chan netip.AddrPort, 8)
@@ -125,6 +129,7 @@ func TestTestRegistrationBoundsAndUniqueIdentities(t *testing.T) {
 	t.Cleanup(relayServer.Close)
 	remoteRelay := &controlplane.RemoteRelay{URL: relayServer.URL}
 	plane := controlplane.New(remoteRelay, sessionstore.NewMemory())
+	plane.ConfigureWorkerRegistration(fixtureCredential, false)
 	client := testWorkerClient()
 	transport := client.Transport.(*http.Transport)
 	// Exercise the real HTTP client and route with literal private URLs. Only
@@ -185,6 +190,7 @@ func TestTestRegistrationBoundsAndUniqueIdentities(t *testing.T) {
 				address = netip.MustParseAddrPort(tc.advertised)
 			}
 			advertised.Store(address)
+			workerName.Store(tc.req.Name)
 			beforeWorkers, beforeRelay := workerCalls.Load(), relayCalls.Load()
 			err := privateapi.Do(context.Background(), server.Client(), server.URL, http.MethodPost, "/private/test/register", tc.req, nil, nil)
 			if tc.status == http.StatusOK {
@@ -247,7 +253,7 @@ func TestTestRegistrationClientRefusesRedirectsAndProxies(t *testing.T) {
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: netip.MustParseAddrPort("10.0.0.10:41010")})
 	}))
 	t.Cleanup(escape.Close)
-	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	redirect := fixtureServer("redirect", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, escape.URL, http.StatusFound)
 	}))
 	t.Cleanup(redirect.Close)
@@ -270,6 +276,7 @@ func TestTestRegistrationClientRefusesRedirectsAndProxies(t *testing.T) {
 	t.Cleanup(relayServer.Close)
 	remoteRelay := &controlplane.RemoteRelay{URL: relayServer.URL}
 	plane := controlplane.New(remoteRelay, sessionstore.NewMemory())
+	plane.ConfigureWorkerRegistration(fixtureCredential, false)
 	server := httptest.NewServer(controlHandler(plane, remoteRelay, false, allowed, client, false))
 	t.Cleanup(server.Close)
 	err := privateapi.Do(context.Background(), server.Client(), server.URL, http.MethodPost, "/private/test/register", testRegistrationRequest{

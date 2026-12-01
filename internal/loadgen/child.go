@@ -19,6 +19,7 @@ import (
 )
 
 type ChildOptions struct {
+	RelayLoss      bool
 	EventRetention time.Duration
 	Distributed    *DistributedConfig
 
@@ -86,6 +87,12 @@ func RunChild(ctx context.Context, o ChildOptions) error {
 	if o.Callers < 1 || o.Duration <= 0 || o.SampleEvery <= 0 {
 		return errors.New("invalid child counts or durations")
 	}
+	if o.RelayLoss && (o.Callers != 4 || !o.Video || o.Distributed != nil || o.PlaceOnWorker || o.Soak) {
+		return errors.New("relay-loss caller requires four video calls, named placement and caller-local evidence")
+	}
+	if o.RelayLoss {
+		o.Topology.HTTPClient = relayLossHTTPClient(o.Topology.HTTPClient)
+	}
 	history, err := eventRetention(o.EventRetention, o.Distributed != nil)
 	if err != nil {
 		return err
@@ -143,12 +150,7 @@ func RunChild(ctx context.Context, o ChildOptions) error {
 			defer func() { <-slots }()
 			dial, stop := context.WithTimeout(ctx, dialTimeout)
 			defer stop()
-			worker := -1
-			if o.PlaceOnWorker {
-				worker = 0
-			}
-			recording := callharness.RecordingOptions{History: history, DecodeEvery: 30, MaintenancePhase: o.Desync.Maintenance(i)}
-			call, err := h.Dial(dial, callharness.CallOptions{Video: o.Video, Worker: worker, Recording: recording, SendTiming: meter.Observe, SendPacing: meter.ObservePacing})
+			call, err := h.Dial(dial, o.callOptions(i, history, meter))
 			if err != nil {
 				errs[i], m.Error = err, err.Error()
 				var failure *callharness.DialError
@@ -180,8 +182,18 @@ func RunChild(ctx context.Context, o ChildOptions) error {
 	var startMu sync.Mutex
 	started := false
 	mux := http.NewServeMux()
+	mediaContext := lifetime
+	var relayFinish *relayLossFinish
+	if o.RelayLoss {
+		mediaContext, relayFinish = registerRelayLossFinish(lifetime, mux)
+		defer relayFinish.cancel()
+	}
+
 	if o.Distributed != nil {
 		registerDistributedFeed(mux, calls, bursts)
+	}
+	if o.RelayLoss {
+		registerRelayLossProbes(mux, o.Topology.SignalingURL, o.Topology.HTTPClient)
 	}
 	if o.Soak {
 		registerMemoryDiagnostics(mux, calls)
@@ -289,7 +301,10 @@ func RunChild(ctx context.Context, o ChildOptions) error {
 			// sends for the whole duration, so its frame ticks and keyframes
 			// keep that phase and it ends up to one second after the others.
 			offset := o.Desync.MediaStart(i)
-			sendErr := sendAfter(lifetime, offset, o.Duration, c.SendMedia)
+			sendErr := sendAfter(mediaContext, offset, o.Duration, c.SendMedia)
+			if relayFinish != nil {
+				sendErr = relayFinish.sendError(sendErr)
+			}
 			// Allow the 10s final status read plus echo drain and deletion.
 			hangup, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
@@ -298,14 +313,19 @@ func RunChild(ctx context.Context, o ChildOptions) error {
 			if err := errors.Join(sendErr, hangErr); err != nil {
 				m.Error = err.Error()
 			}
-			writer.Write(m)
+			if o.RelayLoss {
+				writer.writeRelayLoss(m, c.RelayLossEpisodes())
+			} else {
+				writer.Write(m)
+			}
 		}()
 	}
 	go func() { wg.Wait(); close(finished) }()
 	// Generator processes sample on their own seeded phases, so they do not
 	// all read CPU and memory on the same instant. Only the first interval is
-	// longer (SampleEvery plus the phase); later samples keep SampleEvery.
-	first := time.NewTimer(o.SampleEvery + o.Desync.SamplePhase(o.SampleEvery))
+	// longer (SampleEvery plus the phase) for ordinary callers. R uses a
+	// partial first sample; later samples keep SampleEvery on the same phase.
+	first := time.NewTimer(o.FirstSampleDelay())
 	defer first.Stop()
 	ticks := first.C
 	var tick *time.Ticker

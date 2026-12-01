@@ -136,6 +136,44 @@ func (d *Deployment) wait(ctx context.Context, label string, args []string, read
 	}
 }
 
+const registryRateLimited = "registry-rate-limited"
+
+func baseImageRateLimited(result CommandResult) bool {
+	if result.Err != nil || result.Code == nil || *result.Code != 1 || result.Truncated {
+		return false
+	}
+	// BuildKit writes plain progress to stderr. A later package install can
+	// also receive a 429, so require the registry operation on the same line.
+	for line := range strings.SplitSeq(string(result.Stderr), "\n") {
+		if strings.Contains(line, "429 Too Many Requests") &&
+			(strings.Contains(line, "failed to resolve source metadata for ") ||
+				(strings.Contains(line, "https://registry-1.docker.io/v2/") && strings.Contains(line, "/manifests/"))) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Deployment) buildImage(ctx context.Context, image string, dockerfile []byte) error {
+	args := []string{"docker", "build", "--progress=plain"}
+	if d.Topology.Config.WorkerLoss {
+		args = append(args, "--label", d.workerImageLabel())
+	}
+	args = append(args, "-t", image, "-")
+	for attempt := range 2 {
+		if attempt > 0 {
+			if err := pause(ctx, 30*time.Second); err != nil {
+				return err
+			}
+		}
+		result, err := d.command(ctx, "image", args, dockerfile)
+		if !baseImageRateLimited(result) {
+			return err
+		}
+	}
+	return errors.New(registryRateLimited)
+}
+
 // Boot consumes a pre-fetched digest-bound archive. All downloads/builds finish
 // before media. Template download.sh still validates and installs that archive.
 func (d *Deployment) Boot(ctx context.Context) error {
@@ -167,7 +205,7 @@ func (d *Deployment) Boot(ctx context.Context) error {
 		return err
 	}
 	image := d.Topology.Config.Name + "-host"
-	if _, err = d.command(ctx, "image", []string{"docker", "build", "--progress=plain", "-t", image, "-"}, dockerfile); err != nil {
+	if err = d.buildImage(ctx, image, dockerfile); err != nil {
 		return err
 	}
 	network, err := d.command(ctx, "network", []string{"docker", "network", "create", "--subnet", d.Topology.Subnet, d.Topology.Config.Name}, nil)
@@ -217,6 +255,8 @@ func (d *Deployment) Boot(ctx context.Context) error {
 		return err
 	}
 	timeArgs := insertBeforeImage(d.runArgs("time", TimeIP, image, false), []string{"--cap-drop", "SYS_TIME", "--entrypoint", "sh"})
+	// No ratelimit is configured: the reference can answer every client's 8 s
+	// poll, including its initial iburst. Only this disposable subnet is allowed.
 	timeArgs = append(timeArgs, "-c", `printf 'local stratum 1\nallow `+d.Topology.Subnet+`\n' > /etc/chrony-reference.conf && exec chronyd -d -x -u root -f /etc/chrony-reference.conf`)
 	if err = d.startContainer(ctx, "time", "time", timeArgs); err != nil {
 		return err
@@ -232,45 +272,9 @@ func (d *Deployment) Boot(ctx context.Context) error {
 	}
 	// Hosts first acquire their sandbox and clocks, then boot together so the
 	// template readiness checks can see their peers. No readiness bypass exists.
-	for _, slot := range Slots {
-		host := d.Topology.Hosts[slot]
-		bundle, x := d.Topology.Bundle(slot)
-		if x != nil {
-			return x
-		}
-		bundle["store-ca.pem"] = ca
-		bundle["chrony.conf"] = []byte("server " + TimeIP + " prefer iburst minpoll 0 maxpoll 0\ndriftfile /var/lib/chrony/drift\nlog tracking\nlogdir /var/log/chrony\nmaxclockerror 1\n")
-		bundle["chronyd.conf"] = []byte(chronyDropIn)
-		dir := filepath.Join(d.Work, "hosts", slot)
-		if x = writeFiles(dir, bundle); x != nil {
-			return x
-		}
-		for _, name := range []string{"template-read", "boot-signal"} {
-			if x = os.Chmod(filepath.Join(dir, name), 0755); x != nil {
-				return x
-			}
-		}
-		args := insertBeforeImage(d.runArgs(slot, host.IP, image, slot != "shared"), []string{"--hostname", slot, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock", "-e", "container=docker", "--add-host", StoreEndpoint + ":" + StoreIP, "--add-host", StoreNode + ":" + StoreIP, "-v", dir + ":/rehearsal:ro", "-v", d.Archive + ":/release.tar.gz:ro"})
-		if x = d.startContainer(ctx, slot, "host-"+slot, args); x != nil {
-			return x
-		}
-		systemdCtx, done := context.WithTimeout(ctx, 2*time.Minute)
-		systemdArgs, x := d.execArgs(slot, nil, "sh", "-c", "systemctl is-system-running || test \"$(systemctl is-system-running)\" = degraded")
-		if x != nil {
-			done()
-			return x
-		}
-		x = d.wait(systemdCtx, "systemd", systemdArgs, func(s string) bool { return strings.Contains(s, "running") || strings.Contains(s, "degraded") })
-		done()
-		if x != nil {
-			return x
-		}
-		script, x := d.Topology.SetupScript(slot)
-		if x != nil {
-			return x
-		}
-		if x = d.shell(ctx, slot, "setup-"+slot, script); x != nil {
-			return x
+	for _, slot := range d.Topology.Slots() {
+		if err = d.createHost(ctx, d.Topology, slot, image, ca, false); err != nil {
+			return err
 		}
 	}
 	proxy := insertBeforeImage(d.runArgs("signal-front", SignalIP, image, false), []string{"-v", filepath.Join(d.Work, "tls/signal") + ":/tls:ro", "--entrypoint", "socat"})
@@ -278,25 +282,11 @@ func (d *Deployment) Boot(ctx context.Context) error {
 	if err = d.startContainer(ctx, "signal-front", "signal-front", proxy); err != nil {
 		return err
 	}
-	errorsBySlot := make(chan error, len(Slots))
+	errorsBySlot := make(chan error, len(d.Topology.Slots()))
 	var group sync.WaitGroup
-	for _, slot := range Slots {
+	for _, slot := range d.Topology.Slots() {
 		group.Go(func() {
-			args, x := d.execArgs(slot, []string{"-e", "RELAIS_TEST_ARCHIVE_URL=file:///release.tar.gz"}, "bash", "/rehearsal/user-data.sh")
-			if x == nil {
-				_, x = d.command(ctx, "boot-"+slot, args, nil)
-			}
-			if x == nil {
-				x = d.restoreClock(ctx, slot)
-			}
-			if x == nil {
-				script, e := d.Topology.VerifyScript(slot)
-				x = e
-				if x == nil {
-					x = d.shell(ctx, slot, "verify-"+slot, script)
-				}
-			}
-			errorsBySlot <- x
+			errorsBySlot <- d.bootHost(ctx, d.Topology, slot, false)
 		})
 	}
 	group.Wait()
@@ -307,6 +297,84 @@ func (d *Deployment) Boot(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// createHost always starts a fresh writable root with only the template inputs mounted.
+func (d *Deployment) createHost(ctx context.Context, topology *Topology, slot, image string, ca []byte, closed bool) error {
+	host := topology.Hosts[slot]
+	bundle, x := topology.Bundle(slot)
+	if x != nil {
+		return x
+	}
+	bundle["store-ca.pem"] = ca
+	bundle["chrony.conf"] = []byte(fmt.Sprintf("server %s prefer iburst minpoll %d maxpoll %d\ndriftfile /var/lib/chrony/drift\nlog tracking\nlogdir /var/log/chrony\nmaxclockerror 1\n", TimeIP, rehearsalPollExponent, rehearsalPollExponent))
+	bundle["chronyd.conf"] = []byte(chronyDropIn)
+	if closed {
+		bundle["creation-complete"] = []byte("simulated")
+	}
+	dir := filepath.Join(d.Work, "hosts", slot)
+	if x = writeFiles(dir, bundle); x != nil {
+		return x
+	}
+	for _, name := range []string{"template-read", "boot-signal"} {
+		if x = os.Chmod(filepath.Join(dir, name), 0755); x != nil {
+			return x
+		}
+	}
+	args := insertBeforeImage(d.runArgs(slot, host.IP, image, slot != "shared"), []string{"--hostname", slot, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock", "-e", "container=docker", "--add-host", StoreEndpoint + ":" + StoreIP, "--add-host", StoreNode + ":" + StoreIP, "-v", dir + ":/rehearsal:ro", "-v", d.Archive + ":/release.tar.gz:ro"})
+	if x = d.startContainer(ctx, slot, "host-"+slot, args); x != nil {
+		return x
+	}
+	systemdCtx, done := context.WithTimeout(ctx, 2*time.Minute)
+	systemdArgs, x := d.execArgs(slot, nil, "sh", "-c", "systemctl is-system-running || test \"$(systemctl is-system-running)\" = degraded")
+	if x != nil {
+		done()
+		return x
+	}
+	x = d.wait(systemdCtx, "systemd", systemdArgs, func(s string) bool { return strings.Contains(s, "running") || strings.Contains(s, "degraded") })
+	done()
+	if x != nil {
+		return x
+	}
+	if topology.Config.WorkerLoss {
+		if err := d.shell(ctx, slot, "cold-"+slot, coldHostCheck); err != nil {
+			return err
+		}
+	}
+	script, x := topology.SetupScript(slot)
+	if x != nil {
+		return x
+	}
+	if x = d.shell(ctx, slot, "setup-"+slot, script); x != nil {
+		return x
+	}
+	return nil
+}
+
+func (d *Deployment) userData(ctx context.Context, slot string) error {
+	args, err := d.execArgs(slot, []string{"-e", "RELAIS_TEST_ARCHIVE_URL=file:///release.tar.gz"}, "bash", "/rehearsal/user-data.sh")
+	if err != nil {
+		return err
+	}
+	_, err = d.command(ctx, "boot-"+slot, args, nil)
+	return err
+}
+
+func (d *Deployment) bootHost(ctx context.Context, topology *Topology, slot string, closed bool) error {
+	if err := d.userData(ctx, slot); err != nil {
+		return err
+	}
+	if err := d.restoreClock(ctx, slot); err != nil {
+		return err
+	}
+	script, err := topology.verifyBoot(slot, closed)
+	if err != nil {
+		return err
+	}
+	if topology.Config.WorkerLoss && (slot == "relay" || slot == "relay-two") {
+		script += "nft --version >/dev/null\n"
+	}
+	return d.shell(ctx, slot, "verify-"+slot, script)
 }
 
 // restoreClock runs after the template boot: it checks the template's own

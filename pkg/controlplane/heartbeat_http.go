@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/netip"
@@ -11,8 +12,10 @@ import (
 )
 
 type HeartbeatRequest struct {
-	Address netip.AddrPort `json:"address"`
-	Token   string         `json:"token,omitempty"`
+	HTTPPort uint16         `json:"http_port,omitempty"`
+	Instance string         `json:"instance,omitempty"`
+	Address  netip.AddrPort `json:"address"`
+	Token    string         `json:"token,omitempty"`
 }
 type HeartbeatReply struct {
 	DeathCycle uint64 `json:"death_cycle,omitempty"`
@@ -22,12 +25,18 @@ type HeartbeatReply struct {
 // remoteHeartbeat never accepts an ordinary heartbeat as a rejoin ACK.
 // A token belongs to one registration and one death/recovery cycle. Recovery
 // must settle first, then the worker must fence/drop before echoing the token.
-func (p *Plane) remoteHeartbeat(name string, req HeartbeatRequest) (HeartbeatReply, error) {
+func (p *Plane) remoteHeartbeat(ctx context.Context, name string, req HeartbeatRequest) (HeartbeatReply, error) {
+	if err := p.observeHTTPInstance(ctx, name, req.Address, req.Instance, req.Token); err != nil {
+		return HeartbeatReply{}, err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	w := p.workers[name]
-	if w == nil || w.addr != req.Address && w.previousAddr != req.Address {
+	if w == nil || w.retiring || w.addr != req.Address && w.previousAddr != req.Address {
 		return HeartbeatReply{}, errors.New("controlplane: unknown worker heartbeat")
+	}
+	if w.observation.dead {
+		w.lastContact = time.Now()
 	}
 	before := w.observation.knowledge()
 	returned := w.observation.deathReturned
@@ -43,12 +52,15 @@ func (p *Plane) remoteHeartbeat(name string, req HeartbeatRequest) (HeartbeatRep
 }
 
 // ProcessHandler serves WHIP and the private heartbeat API. Bind it only on
-// trusted loopback: these prototype control endpoints have no authentication.
+// a trusted network. Process workers authenticate before reporting liveness.
 func (p *Plane) ProcessHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /metrics", metrics.ProcessHandler(p.metricSamples, metrics.CheckpointCollectors()...))
+	mux.Handle("GET /metrics", metrics.ProcessHandler(p.metricSamples, append(metrics.CheckpointCollectors(), p.relayMetrics.collectors()...)...))
 	mux.Handle("/", p.Handler())
 	mux.HandleFunc("POST /private/workers/{name}/mark-draining", func(w http.ResponseWriter, r *http.Request) {
+		if !p.authorizeWorker(w, r) {
+			return
+		}
 		if err := p.MarkDraining(r.PathValue("name")); err != nil {
 			if errors.Is(err, ErrNotReady) {
 				writeError(w, err)
@@ -79,11 +91,21 @@ func (p *Plane) ProcessHandler() http.Handler {
 		privateapi.Write(w, struct{}{})
 	})
 	mux.HandleFunc("POST /private/workers/{name}/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		if !p.authorizeWorker(w, r) {
+			return
+		}
 		var req HeartbeatRequest
 		if !privateapi.Read(w, r, &req) {
 			return
 		}
-		reply, err := p.remoteHeartbeat(r.PathValue("name"), req)
+		name := r.PathValue("name")
+		if p.dynamicWorkers && req.HTTPPort != 0 {
+			if err := p.joinHTTPWorker(r.Context(), name, r.RemoteAddr, req); err != nil {
+				privateapi.Error(w, err, nil)
+				return
+			}
+		}
+		reply, err := p.remoteHeartbeat(r.Context(), name, req)
 		if err != nil {
 			privateapi.Error(w, err, nil)
 			return

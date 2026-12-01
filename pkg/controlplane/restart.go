@@ -40,6 +40,7 @@ const rebuildStatusTimeout = 250 * time.Millisecond
 // FixedWorker names an operator-configured private HTTP endpoint. Saved relay
 // addresses let a restart recover calls even when that worker is unreachable.
 type FixedWorker struct {
+	Dynamic         bool            `json:"dynamic,omitempty"`
 	RebindTarget    *netip.AddrPort `json:"rebind_target,omitempty"`
 	Instance        string          `json:"instance,omitempty"`
 	Sequence        uint64          `json:"sequence,omitempty"`
@@ -208,7 +209,7 @@ func (p *Plane) controlRecord(ctx context.Context, key string, value any) error 
 	}
 	return p.restart.store.PutControlRecord(ctx, lease, key, data)
 }
-func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.AddrPort, worker Worker) error {
+func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.AddrPort, worker Worker, instances ...string) error {
 	if p.restart == nil {
 		return nil
 	}
@@ -222,9 +223,22 @@ func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.Ad
 			return err
 		}
 		saved.Name, saved.URL, saved.Address = name, "dial-out", addr
+		saved.Dynamic = p.dynamicWorkers && !p.fixedWorkers[name]
 		return p.controlRecord(ctx, "worker:"+name, saved)
 	}
-	return p.controlRecord(ctx, "worker:"+name, FixedWorker{Name: name, URL: remote.URL, Address: addr})
+	saved, err := p.linkRecord(ctx, name)
+	if err != nil {
+		return err
+	}
+	if saved.Address != addr {
+		saved.Instance = ""
+	}
+	saved.Name, saved.URL, saved.Address = name, remote.URL, addr
+	if len(instances) != 0 && instances[0] != "" {
+		saved.Instance = instances[0]
+	}
+	saved.Dynamic = p.dynamicWorkers && !p.fixedWorkers[name]
+	return p.controlRecord(ctx, "worker:"+name, saved)
 }
 
 // AuthorityChanges wakes relay registration when a lease becomes usable.
@@ -401,6 +415,10 @@ func (p *Plane) RunManaged(ctx context.Context, workers []FixedWorker) error {
 	if p.restart == nil {
 		return errors.New("controlplane: EnableRestart required")
 	}
+	lossCtx, stopLoss := context.WithCancel(ctx)
+	lossDone := make(chan struct{})
+	go func() { defer close(lossDone); p.runRelayLoss(lossCtx) }()
+	defer func() { stopLoss(); <-lossDone }()
 	renewCtx, stopRenew := context.WithCancel(context.WithoutCancel(ctx))
 	renewDone := make(chan struct{})
 	fatal := make(chan error, 1)
@@ -557,6 +575,11 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 	old := p.workers[fixed.Name]
 	p.mu.Unlock()
 	if old != nil {
+		if err == nil && fixed.URL != "dial-out" && status.Address == old.addr {
+			if e := p.observeHTTPInstance(ctx, fixed.Name, status.Address, status.Instance, ""); e != nil {
+				return e
+			}
+		}
 		if err == nil && status.Address != old.addr {
 			// A changed private leg is a replacement, never proof its old calls ended.
 			p.mu.Lock()
@@ -584,7 +607,14 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 		address = saved.Address
 		down = true
 	}
-	if err := p.Register(fixed.Name, address, worker); err != nil {
+	instance := status.Instance
+	// A record with no instance establishes its baseline on the first observation.
+	if saved != nil {
+		instance = saved.Instance
+	}
+	// A down saved registration is metadata for death detection. It has no
+	// eligible relay pair until the returning process acknowledges enrollment.
+	if err := p.register(fixed.Name, address, worker, instance, !down); err != nil {
 		return err
 	}
 	log.Printf("worker bootstrap name=%s attempt=1 result=registered", fixed.Name)
@@ -606,6 +636,9 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 		}
 	}
 	p.mu.Unlock()
+	if !down && fixed.URL != "dial-out" {
+		return p.observeHTTPInstance(ctx, fixed.Name, address, status.Instance, "")
+	}
 	return nil
 }
 
@@ -616,6 +649,9 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	}
 	records, err := p.restart.store.ControlRecords(ctx, lease)
 	if err != nil {
+		return err
+	}
+	if err := p.restoreRelayCutoffs(records); err != nil {
 		return err
 	}
 	saved := map[string]FixedWorker{}
@@ -632,7 +668,17 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	for _, worker := range fixed {
 		configured[worker.Name] = true
 	}
-	for name := range saved {
+	for name, worker := range saved {
+		if !configured[name] && p.dynamicWorkers && worker.Dynamic {
+			if worker.URL == "dial-out" {
+				if p.links == nil {
+					return fmt.Errorf("controlplane: saved worker %s requires dial-out", name)
+				}
+				p.links.ensureEntry(name)
+			}
+			fixed = append(fixed, worker)
+			continue
+		}
 		if !configured[name] {
 			return fmt.Errorf("controlplane: saved worker %s missing from -worker; restore its fixed entry to recover its calls before removing it", name)
 		}
@@ -691,7 +737,7 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 		}
 	}
 	p.mu.Unlock()
-	if !relayReady {
+	if len(p.relaySet) == 0 && !relayReady {
 		return fmt.Errorf("controlplane: relay workers not registered: %w", ErrNotReady)
 	}
 	observations := map[string]mediaworker.InstalledSession{}
@@ -785,6 +831,10 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 		}
 		current, err := p.store.Get(ctx, intent.ID)
 		if errors.Is(err, sessionstore.ErrEnded) || errors.Is(err, sessionstore.ErrNotFound) {
+			// A previous release may have committed before cleanup replied.
+			if err := p.forgetInterruptedTenures(ctx, intent); err != nil {
+				return err
+			}
 			if err := p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token); err != nil {
 				return err
 			}
@@ -812,10 +862,8 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 					}
 					return sessionstore.ErrTransient
 				}
-				if cleaner, ok := p.relay.(TenureCleanupRelay); ok {
-					if err := cleaner.ForgetSessionTenure(ctx, ended); err != nil {
-						return err
-					}
+				if err := p.forgetTerminalTenure(ctx, ended); err != nil {
+					return err
 				}
 				c.hungUp.Store(true)
 				p.forget(c)
@@ -847,9 +895,64 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 			p.restartOutcome("drain", worker.name, "partial", "interrupted")
 		}
 	}
+	p.mu.Lock()
+	cutoffs := map[string]uint64{}
+	for id, b := range p.relaySet {
+		if b.lost && b.cutoff > 0 {
+			cutoffs[id] = b.cutoff
+		}
+	}
+	p.mu.Unlock()
+	for id, epoch := range cutoffs {
+		if err := p.loseRelay(ctx, id, epoch); err != nil {
+			p.restartLog("relay-cutoff:"+id, "relay cutoff pending slot=%s error=%v", id, err)
+		}
+	}
 	p.resumeRelayAttempts(ctx)
+	p.mu.Lock()
+	p.relayControlEpoch = lease.Epoch
+	p.mu.Unlock()
 	return nil
 }
+
+// The persisted candidate can own the last committed relay slot even if its
+// transfer reply was lost. The original tenure may still own the relay route.
+func (p *Plane) forgetInterruptedTenures(ctx context.Context, intent sessionstore.ControlIntent) error {
+	p.mu.Lock()
+	named := len(p.relaySet) > 0
+	p.mu.Unlock()
+	if !named {
+		return nil
+	}
+	if intent.Candidate != nil {
+		r, err := p.terminalRelay(ctx, *intent.Candidate)
+		if err != nil {
+			return err
+		}
+		if cleaner, ok := r.(TenureCleanupRelay); ok {
+			if err := cleaner.ForgetSessionTenure(ctx, *intent.Candidate); err != nil {
+				return err
+			}
+			if !sameTenure(*intent.Candidate, intent.Lease) {
+				return cleaner.ForgetSessionTenure(ctx, intent.Lease)
+			}
+			return nil
+		}
+	}
+	return p.forgetTerminalTenure(ctx, intent.Lease)
+}
+
+func (p *Plane) forgetTerminalTenure(ctx context.Context, lease sessionstore.Lease) error {
+	r, err := p.terminalRelay(ctx, lease)
+	if err != nil {
+		return err
+	}
+	if cleaner, ok := r.(TenureCleanupRelay); ok {
+		return cleaner.ForgetSessionTenure(ctx, lease)
+	}
+	return nil
+}
+
 func (p *Plane) rebuildCall(lease sessionstore.Lease) *call {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -906,24 +1009,29 @@ func (p *Plane) finishIntent(c *call) {
 }
 
 func (p *Plane) startCreate(ctx context.Context, worker *registration) (string, error) {
-	if p.restart == nil {
-		return "", nil
-	}
-	worker.createMu.RLock()
 	key := "create:" + randomToken()
-	p.restart.mu.Lock()
-	if p.restart.creates == nil {
-		p.restart.creates = map[string]*pendingCreate{}
-	}
-	p.restart.creates[key] = &pendingCreate{worker: worker, active: true, reserved: true}
-	p.restart.mu.Unlock()
-	if err := p.controlRecord(ctx, key, createIntent{Worker: worker.name, Started: time.Now()}); err != nil {
+	if p.restart != nil {
+		worker.createMu.RLock()
 		p.restart.mu.Lock()
-		delete(p.restart.creates, key)
+		if p.restart.creates == nil {
+			p.restart.creates = map[string]*pendingCreate{}
+		}
+		p.restart.creates[key] = &pendingCreate{worker: worker, active: true, reserved: true}
 		p.restart.mu.Unlock()
-		worker.createMu.RUnlock()
-		return "", err
+		if err := p.controlRecord(ctx, key, createIntent{Worker: worker.name, Started: time.Now()}); err != nil {
+			p.restart.mu.Lock()
+			delete(p.restart.creates, key)
+			p.restart.mu.Unlock()
+			worker.createMu.RUnlock()
+			return "", err
+		}
 	}
+	p.mu.Lock()
+	if worker.createKeys == nil {
+		worker.createKeys = make(map[string]bool)
+	}
+	worker.createKeys[key] = true
+	p.mu.Unlock()
 	return key, nil
 }
 
@@ -1129,7 +1237,7 @@ func (p *Plane) reconcileCreate(ctx context.Context, key string, worker *registr
 	delete(p.restart.logs, "create-status:"+key)
 	p.restart.mu.Unlock()
 	if local != nil && local.reserved {
-		p.unreserve(local.worker)
+		p.unreserveCreate(local.worker, key)
 	}
 	p.restartOutcome("create", strings.TrimPrefix(key, "create:"), "reconciled", "interrupted")
 	return nil
@@ -1137,9 +1245,9 @@ func (p *Plane) reconcileCreate(ctx context.Context, key string, worker *registr
 
 func (p *Plane) remoteWorker(fixed FixedWorker) *RemoteWorker {
 	if fixed.URL == "dial-out" && p.links != nil {
-		if e := p.links.entries[fixed.Name]; e != nil {
+		if e := p.links.entry(fixed.Name); e != nil {
 			return e.remote
 		}
 	}
-	return &RemoteWorker{URL: fixed.URL}
+	return p.HTTPWorker(fixed.Name, fixed.URL, nil)
 }

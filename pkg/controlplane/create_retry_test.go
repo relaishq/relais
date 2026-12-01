@@ -125,7 +125,10 @@ func TestUnknownWorkerDrainKeepsMainStatus(t *testing.T) {
 	require.Equal(t, `controlplane: unknown worker "missing": `+sessionstore.ErrNotFound.Error(), err.Error())
 	for _, path := range []string{"/workers/missing/drain", "/private/workers/missing/mark-draining"} {
 		w := httptest.NewRecorder()
-		p.ProcessHandler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
+		p.ConfigureWorkerRegistration(fixtureCredential, false)
+		signed := httptest.NewRequest(http.MethodPost, path, nil)
+		fixtureCredential.Authorize(signed, "missing", nil)
+		p.ProcessHandler().ServeHTTP(w, signed)
 		want := 500
 		if strings.Contains(path, "mark-draining") {
 			want = 404

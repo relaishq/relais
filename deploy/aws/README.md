@@ -20,21 +20,26 @@ Both profiles use two AZs. These resources exist with **zero calls**:
 | Resource | `lean` (default) | `resilience` | Reachability |
 | --- | ---: | ---: | --- |
 | Worker EC2 instances / encrypted 16-GiB gp3 root volumes | 2 / 2 | 3 / 3 | Private subnets |
-| Relay EC2 instance / encrypted root volume | 1 / 1 | 1 / 1 | Public subnet; only UDP 24780 inbound |
+| Relay EC2 instances / encrypted root volumes | 2 / 2 | 2 / 2 | One per public subnet; only UDP 24780 inbound |
 | Shared control-and-signaling instance / encrypted root volume | 1 / 1 | 0 | Private subnet |
 | Separate control and signaling instances / encrypted root volumes | 0 | 2 / 2 | Private subnets |
-| Total EC2 instances / root volumes | 4 / 4 | 6 / 6 | As above |
+| Total EC2 instances / root volumes | 5 / 5 | 7 / 7 | As above |
 | Valkey nodes: one shard, primary and replica | 2 | 2 | Private; different AZs |
 | Application Load Balancer (ALB) / HTTPS listener / target group | 1 / 1 / 1 | 1 / 1 / 1 | Public 443; private HTTPS targets |
 | WAF web ACL / rate rule | 1 / 1 | 1 / 1 | Attached to the ALB |
 | NAT gateways / their Elastic IPs | 1 / 1 | 2 / 2 | Public subnets; outbound connections |
-| Retained relay Elastic IP / primary network interface | 1 / 1 | 1 / 1 | Fixed caller address; dedicated interface |
-| Secrets Manager generated secrets | 5 | 5 | AWS API; exact role grants |
+| Retained relay Elastic IPs / primary network interfaces | 2 / 2 | 2 / 2 | One stable caller address per relay host |
+| Secrets Manager generated secrets | 6 | 6 | AWS API; exact role grants |
 | VPC / public subnets / private subnets / internet gateway | 1 / 2 / 2 / 1 | 1 / 2 / 2 / 1 | Dedicated network |
 | Security groups | 7 | 7 | Relay, worker, control, signaling, ALB, store; one host group for the clock probe |
 | Store role users / user group / subnet group | 3 / 1 / 1 | 3 / 1 / 1 | Valkey disables default user automatically |
-| Explicit subnet address reservations / metadata handle | 6 / 1 | 6 / 1 | No interfaces or running compute |
+| Explicit subnet address reservations / metadata handle | 4 / 1 | 4 / 1 | No interfaces or running compute |
+| Worker launch template / fixed-size group | 1 / 1 | 1 / 1 | Replaces lost worker instances |
 | IAM instance roles / instance profiles | 5 / 5 | 5 / 5 | Only the profile's hosts use them |
+
+The second relay adds one more always-on relay instance, one encrypted root
+volume, one network interface and one more public address. Both relays stay
+running with zero calls. There is no relay-count parameter.
 
 NAT provides egress to GitHub release artifacts, AWS APIs and
 future provider HTTPS APIs. The lean profile routes both private subnets through
@@ -50,7 +55,7 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | Parameter | Selection |
 | --- | --- |
 | `Profile` | `lean` or `resilience`; default `lean` |
-| `ReleaseVersion` | Required stable version after `0.2.0`, without `v`; **no default** |
+| `ReleaseVersion` | Required stable version with authenticated registration, newer than `0.4.1`, without `v`; **no default** |
 | `ArchiveSHA256` | Required lowercase SHA-256 of that release's Linux archive for the selected architecture |
 | `Architecture` | `arm64` (Graviton default) or `x86_64` (archive suffix `amd64`) |
 | `ArmInstanceType`, `X86InstanceType` | Defaults `m7g.large` and `m7i.large`; check regional availability and architecture compatibility |
@@ -76,7 +81,9 @@ Obtain the archive digest independently from the chosen release's reviewed
 checksum manifest. Boot downloads
 `https://github.com/relaishq/relais/releases/download/vVERSION/relais_VERSION_linux_ARCH.tar.gz`,
 checks its exact SHA-256, rejects unsafe archive members and starts nothing on
-a mismatch. No published post-0.2.0 artifact is selected by this template.
+a mismatch. This template requires a release newer than **v0.4.1** that includes
+authenticated worker registration. Older releases need the template from their own tag.
+No release is selected by this template.
 
 Cloud-init uses the standard AL2023 AMI's AWS CLI v2, system Python and
 `aws-cfn-bootstrap`. It downloads no OS packages, Python SDK or PyPI dependency.
@@ -103,9 +110,9 @@ both UDP buffer maxima to 16 MiB. See
 [DescribeStackResource](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DescribeStackResource.html)
 (read 2026-10-20).
 
-Every host has a 15-minute `CreationPolicy`. UserData sends `cfn-signal` success
+Each fixed host and the worker group have a 15-minute `CreationPolicy`. UserData sends `cfn-signal` success
 only after digest verification, secret preparation, active units and local
-readiness checks (including control's fixed-worker bootstrap). A failure signals
+readiness checks. The worker group requires a success signal from every member. A failure signals
 failure, and a missing signal times out, causing creation rollback. Each role's
 `cloudformation:SignalResource` grant covers only its own stack ARN. The
 local test checks both success and failure signals. A signal does not establish
@@ -117,8 +124,27 @@ and [cfn-signal](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateRe
 (read 2026-10-20).
 
 After a separately approved creation, configure your certificate's DNS name to
-the `SignalLoadBalancer` output. Caller media uses `RelayIPv4:24780`. Outputs
+the `SignalLoadBalancer` output. Caller media uses `RelayIPv4:24780` or `RelayTwoIPv4:24780`, as selected by
+control. Each relay binds its private address and advertises its own stable
+public address. Control lists both private relay API URLs. It enrolls every
+worker into both private relay paths before those pairs can carry calls. Outputs
 contain no token, password, snapshot key or credential-bearing URL.
+
+## Operator relay prerequisite
+
+When `EnableSessionManager=true`, boot installs `nftables` on `RelayHost` and
+`RelayTwoHost` for the relay-isolation fault. After verifying the release archive,
+`install.sh` runs `dnf install -y nftables` with a 120-second timeout and a
+10-second forced-stop grace period, then checks `nft --version`. Either failure
+stops boot before any component starts; user-data sends a failed `cfn-signal`.
+The condition uses the node's `relay` component and `ssm` setting. Other hosts,
+and relays with SSM disabled, install no new packages.
+
+Both relay interfaces use `RelayGroup`. Its existing `RelayInternetEgress` rule
+allows TCP 443 to `0.0.0.0/0`, explicitly including OS packages. The relays use
+public subnets with an internet route and their own public addresses. No security
+group change is needed for HTTPS package repositories. Repository availability
+still needs the deployed boot check.
 
 ## Time sync for clock admission
 
@@ -193,15 +219,15 @@ are configured separately as described above.
 Every instance requires IMDSv2 with a one-hop response limit and encrypted EBS.
 Application services deny access to the IPv4 metadata address through systemd,
 run as separate unprivileged users, have no Linux capabilities and use a read-only
-system filesystem. The two relays deliberately share one user, host PID
+system filesystem. Each host's active relay and standby deliberately share one user, host PID
 namespace and binary inode so ADR 0004 fencing can work; they do not hide `/proc`
 from each other. Review the actual Linux and AMI behavior in a paid run.
 [AWS metadata settings](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-ec2-instance-metadataoptions.html)
 and [encrypted EBS mappings](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-ec2-instance-ebs.html)
 were read 2026-10-19.
 
-Secrets Manager generates five independent secrets: a 32-byte hex snapshot key,
-a signaling token, and relay, worker and control store passwords. CloudFormation
+Secrets Manager generates six independent secrets. These are a 32-byte hex snapshot key,
+a signaling token, a worker registration credential and three role-specific store passwords. CloudFormation
 passes password dynamic references only to ElastiCache user resources. At boot,
 root fetches exact permitted ARNs and writes root-owned 0600 files under
 `/run/relais` (directory 0700). The public `/opt/relais`, `boot/` and `bin/`
@@ -219,10 +245,10 @@ were read 2026-10-19.
 | Instance identity | Exact secret reads |
 | --- | --- |
 | Relay | Relay store password |
-| Worker | Worker store password; snapshot key |
-| Control | Control store password; snapshot key |
+| Worker | Worker store password, snapshot key and worker credential |
+| Control | Control store password, snapshot key and worker credential |
 | Signaling | Signaling token |
-| Shared lean host | Control password; snapshot key; signaling token |
+| Shared lean host | Control password, snapshot key, worker credential and signaling token |
 
 All identities may describe resources for boot metadata and signal outcomes only
 within their own stack. The stack ARN ends with `/*` because CloudFormation allocates the stack
@@ -297,23 +323,140 @@ writes uses selectors and requires no binary change. See
 
 ## Operation, restart and deletion limits
 
-There is one relay **host**, including in resilience. Its standby protects
-same-host process failure only; a host/AZ failure drops media. Media is UDP
-only, with no TURN or TCP/TLS fallback. Lean control and signaling share a
+Both profiles have two always-on relay hosts with separate stable public
+addresses, one in each AZ. Each host has its own active relay and same-host
+standby. The supported failure domain is **one relay host lost at a time**,
+while its calls' workers, control, signaling and store remain available.
+Relay-change-capable callers recover through the surviving relay, with the
+unchanged 5 s relay-loss budget. A call whose relay and worker both die is
+still lost. This does not claim survival of an entire AZ failure or simultaneous
+relay-host failures. Callers without relay-change support still lose the call.
+Media is UDP only, with no TURN or TCP/TLS fallback. Lean control and signaling share a
 failure. One surviving worker leaves no destination for a further move.
 Demo/test registration and SRTP diagnostics are disabled. Boot and service logs
 record outcomes; there is no ALB access log or WAF sampled-body log in this slice.
 
-Services use `Restart=no`. For relay and standby this follows ADR 0004's bounded
-same-host process model: the waiting standby fences and takes over once; systemd
-does not race it with a restarted plain primary or invent standby replenishment.
-After takeover, redundancy needs deliberate operator recovery. Control can be
-restarted against live calls after its predecessor exits, with the same fixed
-worker endpoints, store namespace and encryption key. It waits for its store
-lease and rebuilds before accepting mutations; see [control restart](../../docs/deploy.md#control-restart).
-Services still use deliberate operator restart. Boot on host restart starts
-enabled services. This local restart evidence does not validate AWS host boot,
-managed-store failover or paid preview acceptance.
+### Free relay-host-loss rehearsal
+
+`make operator-rehearsal-run` adds a tested-head relay-loss procedure after the
+four pinned-release gates and the head-caller comparison. The v0.3.4/v0.3.5
+comparison uses the fixed-worker template from `d6e8e00`. Part R boots v0.4.1
+servers with the R2 template from `f9c037c`, which installs nftables on both
+relay hosts. Each rehearsal reads its boot scripts and units from the same
+commit as its template. The head container boot test renders the current
+worker group with binaries built from that checkout.
+
+The added procedure runs `crash-run -topology=netns -relay-loss-netns -runs=1
+-after=5s -relay-loss-report=FILE` with the prebuilt tested-head binaries. CI
+passes the pinned Redis executable path explicitly through sudo; it never starts
+a system Redis service. It
+starts eight live audio/video calls, then drops **all INPUT and OUTPUT** traffic
+in one relay host's owned namespace. This cuts off caller media, private worker
+legs, control and store traffic while the relay process stays alive. The second
+relay stays reachable. The procedure restores the network and checks the old
+relay fence, decryption failures and duplicate packets.
+
+`report.json` records `relayLoss.completed`, a sanitized `failedPhase` on failure,
+and each call's ordinal, `gapNs`, `recoveryGapNs` and `recovered`.
+`recoveryGapNs` is a conservative upper bound from the last caller media
+before loss to both decodable video and advancing audio RTP after the observed
+relay commit. It is absent when recovery was not observed. `gapNs` is the maximum of that recovery gap and the call's worst
+observed media gap on either track, including trailing silence when the
+procedure finishes. The 5 s grade applies to this maximum, so a later stall
+still fails even when the initial recovery was fast. The step summary prints
+both gaps and the 5 s grade. Every call
+must recover within 5 s, and the whole procedure must complete. Missing or
+unknown evidence fails. Operational waits get 2x margin (10 s to observe
+recovery); the product threshold stays 5 s. The added child has a 3-minute
+outer limit. This is a Linux/sudo namespace rehearsal; Mac unit tests cover
+report grading and command wiring. Real netns execution and AWS host loss are
+separate evidence. The rehearsal does not prove the 60 s consent threshold.
+
+The service restart policy is deliberately different by role:
+
+| Unit | Failure policy | Reason |
+| --- | --- | --- |
+| Worker | `Restart=on-failure`, five-second delay | Restore the fixed endpoint after a process crash or failed startup store check. |
+| Control | `Restart=on-failure`, five-second delay | Its predecessor has exited. The successor waits for its store lease and reconciles saved state before accepting mutations. |
+| Signaling | `Restart=on-failure`, five-second delay | Restore the frontend. Call ownership and recovery remain with control. |
+| Relay and standby | `Restart=no` | Preserve ADR 0004's bounded same-host fencing and takeover model. |
+
+The three restarting units disable the start-rate limit. Every retry waits
+five seconds; a temporary store outage must not exhaust retries and leave
+the service down. This is a fixed five-second delay with unlimited retries.
+The explicit `ImageId` parameter does not pin a minimum systemd version of 254,
+so the units do not use `RestartSteps` or `RestartMaxDelaySec`. A flapping
+worker is re-admitted each cycle; there is no quarantine.
+`RestartPreventExitStatus=243 78` keeps credential and launcher refusals failed
+for operator repair. Code 243 is the service manager's `EXIT_CREDENTIALS`:
+credential setup failed before the application started. Code 78 (`EX_CONFIG`)
+is the launcher's explicit unknown-component refusal. The launcher uses this
+distinct code because code 2 also covers Go panics and argument errors. Codes
+1 and 2 remain retryable; code 1 includes temporary startup store failures.
+Boot-only download, preparation and readiness scripts have their own failures;
+their exit codes are not application-unit restart exclusions.
+A clean exit or explicit service stop stays stopped. Enabled services start
+again on host boot after credential preparation succeeds.
+During store failover, worker/control exits restart; takeover stays visible.
+
+The waiting relay standby fences and takes over once. An automatic primary
+restart would race that standby; automatically restarting a former standby
+would also invent standby replenishment. After takeover, relay redundancy
+still needs deliberate operator recovery. Control restarts read previously registered worker names and addresses
+from the fenced store, using the same store namespace and encryption key. They use the existing
+[control restart](../../docs/deploy.md#control-restart) reconciliation gates.
+Worker recovery does not wait for a restarted worker: calls on the dead worker
+follow the existing crash takeover path. After that recovery settles, a fresh
+worker at the same name and address rejoins automatically and receives new
+calls. The existing rejoin challenge fences any stale installed sessions.
+HTTP status and heartbeats identify each worker process. A changed instance
+starts crash takeover even if control missed the outage. The new process stays
+ineligible until recovery and the existing rejoin acknowledgement finish.
+
+Automatic machine recovery is the platform default for all hosts on supported
+instance types. All worker machines reference `WorkerRecoveryTemplate`, which
+makes `MaintenanceOptions.AutoRecovery=default` explicit for workers. It
+recovers an underlying machine/system failure. Recovery keeps the instance
+identity, private addresses and any assigned public addresses. Preview workers
+have private addresses only;
+recovery does not add public addresses. The original enabled services start
+on the recovered machine. Recovery is subject to platform detection, supported
+failure conditions and available capacity; it has no fixed completion bound.
+Custom instance types must support this recovery mode.
+
+The worker group spans both private subnets. Its minimum, desired and maximum
+counts are identical (two for lean, three for resilience). EC2 health checks
+let the group replace a terminated or permanently failed instance. Boot uses
+the assigned private interface address for the media socket and the name
+`worker-<private-IPv4-with-dashes>`. A replacement announces its name to control.
+Control verifies the deployment credential and polls the advertised HTTP port
+on the peer's address before it admits the worker. A process restarting on the
+same address keeps its name and follows the existing takeover and rejoin rules.
+
+A shared credential lets the group boot a replacement without pre-provisioning
+a machine identity. Every holder can register a new name. To revoke a worker,
+isolate the host and remove its access to new secrets, rotate the deployment
+credential, then refresh the control and surviving worker processes from the
+secret store in a coordinated maintenance window. Restarting control closes
+existing links. Workers that present the previous credential are refused.
+
+**Paid replacement drill (pending).** Start a media call, record its owner and
+the group's size, and terminate the owning instance while preserving desired
+capacity. Check that the established call recovers on a surviving worker.
+Without editing control or starting a machine manually, observe a replacement
+instance at a new private address, its authenticated registration and eligible
+relay pairs. Place a new call on that worker, verify returned media and hangup,
+and confirm the group returns to its original size. Record the instance
+identities, registration and call outcomes, and recovery times.
+
+Also test a zone returning to service while a healthy worker in the other
+zone owns a live call. Record Auto Scaling activities, instance IDs, zone
+placement and uninterrupted media for that call as the group rebalances.
+EC2 health replacement and zone rebalancing are separate events. The
+template has no application drain hook for a healthy worker selected by
+AZRebalance. Record whether the activity selected a healthy owner and whether
+the call moved or required crash recovery.
+
 Choose `Profile` at creation; changing it later is unsupported because host IPs
 are fixed. This template is for **initial creation**: changing release metadata does not
 implement a worker drain, safe replacement, cloud-init replay, or rollback.
@@ -322,6 +465,47 @@ and relay address stable. Snapshot-key rotation requires compatible migration;
 signaling-token rotation requires a coordinated signaling restart. There is no
 rotation implemented by stack updates. Use the offline release gate below for an
 operator-controlled live rollout; it does not automate the CloudFormation change.
+
+### Local repeated-crash drill
+
+Build the existing binaries, then use a dedicated loopback test store:
+
+```sh
+make build
+./bin/crash-run -worker-restart -runs=3 -after=1s \
+  -redis=127.0.0.1:16453
+```
+
+This uses a local child-process supervisor, with the same five-second failure
+delay and clean-exit stop policy as the worker unit. It requires no systemd.
+The same worker is crashed repeatedly at fixed HTTP and media addresses.
+Each cycle requires takeover to the surviving worker before the restart delay
+ends, automatic re-admission, ordinary new-call placement on the returning
+worker, and clean audio on both calls after the crash. The supervisor observes
+only child exit; it never sends a replace request or coordinates with control.
+`WORKER_RESTART` rows record each cycle's process IDs and audio packet counts.
+The final `PASS` requires every cycle. A short drill does not prove the existing
+60-second consent gate, systemd behavior or machine recovery.
+
+Preview HTTP workers rejoin through the heartbeat token acknowledgement.
+`TestHTTPWorkerRestartDuringControlDowntimeRequiresTakeover` covers a missed
+crash, takeover and that HTTP rejoin path. The separate
+`TestReturningWorkerAtSameAddressReceivesNewCallsAfterTakeover` pins the
+dial-out `Replace` path.
+`TestWorkerRestartSupervisorRetriesFailureAndStopsOnCleanExit` checks failure
+retry and clean-stop behavior. The opt-in `TestWorkerRestartProcessDrill` runs
+two real-process cycles with `RELAIS_TEST_WORKER_RESTART=1` and a dedicated
+`RELAIS_TEST_REDIS_ADDR` after building the binaries.
+
+The operator rehearsal's deliberate worker faults test takeover while the
+worker stays down. Before SIGKILL, the driver installs a runtime-only
+`Restart=no` drop-in and verifies the effective policy. It keeps that override
+through takeover and consent checks. Explicit `worker-start` removes only that
+drop-in, verifies its absence from `DropInPaths`, and starts the worker with
+the installed unit's restart policy. An unconfirmed fault does not trigger
+automatic restoration. This preserves the crash signal
+and its timing bracket; it does not turn the fault into a graceful drain. Normal
+service operation and the repeated-crash drill retain automatic restart.
 
 ### Compatibility gate before upgrade or rollback
 
@@ -403,9 +587,9 @@ rollback tests, and regenerate `scripts/release/compatibility.json`. A floor alo
 never authorizes an unlisted version; semver proximity supplies no evidence.
 `0.0.0-dev` templates/manual CI artifacts can carry that policy but cannot
 authorize a live rollout. Stamp each #251 build with its own real release version.
-For example, build the first main revision as `0.3.0`; before building the second
-as `0.3.1`, nominate `0.3.0` in `tested_peers: ["self", "0.3.0"]` and set
-both floors to `0.3.0`. Regenerate the template, then build and test that candidate
+For example, build the first main revision as `0.4.0`; before building the second
+as `0.4.1`, nominate `0.4.0` in `tested_peers: ["self", "0.4.0"]` and set
+both floors to `0.4.0`. Regenerate the template, then build and test that candidate
 pair in both directions before publishing or using its allowed verdict, with the
 [release pair test](../../scripts/release/README.md) as the required evidence. Without
 this policy change, two different main builds refuse with `unsupported_pair`.
@@ -463,7 +647,7 @@ rollback, capacity and managed-store durability remain **NOT-RUN** until separat
 approved acceptance evidence is recorded.
 
 `DeletionPolicy: RetainExceptOnCreate` and `UpdateReplacePolicy: Retain` protect
-the store, its subnet/security groups, all five secrets and the relay Elastic IP.
+the store, its subnet/security groups, all six secrets and both relay Elastic IPs.
 The retained store also requires its VPC, two private subnets, three ACL users
 and user group, so these dependencies use the same policies. Component security
 groups, standalone ingress/egress rules, EC2/root volumes, ALB/WAF, public subnets,
@@ -486,7 +670,7 @@ after reviewing recovery needs. Stack deletion is not a cost cap. See
 and [user group lifecycle](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Clusters.RBAC.html)
 (read 2026-10-20).
 
-Six explicit `/32` subnet CIDR reservations protect the fixed component
+Four explicit `/32` subnet CIDR reservations protect the fixed component
 addresses before EC2, ALB, NAT or store interfaces are allocated. Every interface
 consumer depends on their creation. They reserve only automatic allocation;
 explicitly supplied host addresses can still use them. See
@@ -502,16 +686,16 @@ and pushes to `main` touching this directory, its workflow, `cmd/**`, `pkg/**`,
 It has no AWS credentials, SDK credential setup, cloud API calls or cloud spend.
 Actions use immutable commit SHAs. Tools are pinned: Python 3.12.12,
 cfn-lint 1.57.2, ShellCheck 0.11.0,
-Go 1.26.9 and Redis 7.0.11. Downloaded validator/Redis archives have SHA-256
+Go 1.27.4 and Redis 7.0.11. Downloaded validator/Redis archives have SHA-256
 checks; all Python requirements are hash-locked (`pip --require-hashes`). Unit
 verification uses the runner's own `systemd-analyze` and logs its version. Expected total wall time is about 5–8 minutes, not a
 measured hosted result.
 
 The template job lints both regional schemas, checks public/private paths,
 IAM scope, secrets, IMDSv2, disks, retention and synchronous durability. It
-resolves both profiles, both architectures and SSM off/on. Thirty-seven named unsafe
-mutations must fail. Embedded boot-file parity, shell lint and unit verification
-are separate checks.
+resolves both profiles, both architectures and SSM off/on. Named unsafe template
+and restart-policy mutations must fail. Embedded boot-file parity, shell lint
+and unit verification are separate checks.
 
 The boot job installs no Redis system service. Six owned local Redis Cluster
 processes use free client/bus ports, avoiding 6379, 7000–7005, 9101 and 9201.

@@ -15,7 +15,9 @@ func TestUnboundMainBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := fmt.Sprintf("%x", sha256.Sum256(raw))
-	if got != "0563aa7c7ed3a797b42f3ca03a36a678a4fc0a81301129254919da2391b2ba37" {
+	// The passing fixture contains 20 moves, 16 takeovers, 36 events, and
+	// eight host-loss call gaps. #540 adds the required relayLoss projection.
+	if got != "6e4daaf1594eea3c13621f3b8865b20f943b42ef58655fbeb8f3f479507e345d" {
 		t.Fatal("MUTATION: unbound-main-bytes", got)
 	}
 }

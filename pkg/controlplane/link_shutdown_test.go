@@ -98,6 +98,8 @@ func TestShutdownFinishesMoveBeforeClosingLink(t *testing.T) {
 			stream, err = r.openWorker(t, "b", "B", 1, 0, target.addr)
 			require.NoError(t, err)
 			stream.run(unitWorkerHandler(target))
+			require.NoError(t, r.p.waitWorkerLink(t.Context(), source.addr))
+			require.NoError(t, r.p.waitWorkerLink(t.Context(), target.addr))
 			id, _, err := r.p.Create(context.Background(), "offer", "a")
 			require.NoError(t, err)
 			// A failed journal clear leaves actual durable work for the successor.

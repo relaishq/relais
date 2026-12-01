@@ -1,7 +1,7 @@
 # Relais API Reference
 
-> This page covers the lower-level media-worker and older echo-demo test APIs,
-> plus the legacy plugin interfaces. To connect an application through the
+> This page covers the lower-level media-worker and older echo-demo test APIs.
+> To connect an application through the
 > authenticated `relais-signal` frontend, use [Connect an app](connect-an-app.md).
 > The production process worker uses a private API; this is not its public contract.
 
@@ -30,7 +30,7 @@ GET /calls/{id}
 The current owner, the move log and the owner's count of the caller's packets it could not decrypt
 ```
 
-The control plane API (`/api/v1/sessions`, `/api/v1/plugins`) and the WebSocket signaling endpoint (`/ws/signaling`) were served by the retired `relais-core` server and no longer exist.
+The control plane API (`/api/v1/sessions`) and the WebSocket signaling endpoint (`/ws/signaling`) were served by the retired `relais-core` server and no longer exist.
 
 ## Planned relay change signaling
 
@@ -68,6 +68,74 @@ returns `409` (`relay_conflict`), and a changed media identity returns `409`
 even after a failed offer. A planned change that cannot switch, or switches
 without confirmation, rolls back to the old slot with a higher generation,
 confirmed under the same mode.
+
+### Planned relay drain (private control API)
+
+`POST /relays/{id}/drain` marks the slot draining, excluding it from new
+placement. At most eight calls change relay at once. After three failed planned
+attempts, the call is reported as not movable. Control picks a target again for
+each retry. A caller without relay-change support or a worker without C is
+reported immediately. Sleeping calls release capacity, so other calls can
+start. Before each retry, control reads the current assignment and recovery
+episode. A call already off the draining slot is reported moved only after
+durable media confirmation and episode settlement. An open recovery episode settles before
+another planned attempt; observing a busy operation does not consume a retry.
+No target, a target lost or draining after selection, and lease loss before the
+pending assignment is saved also retry without consuming that allowance.
+Control re-reads call state and re-picks the target. These waits advance through
+1 s, 2 s and 4 s, then stay at 4 s until the drain deadline. With no intervening
+waits, three failed planned attempts have only the 1 s and 2 s delays. A call that
+never starts an attempt still reports the context error without `not_movable`.
+Only failed planned attempts whose pending assignment was accepted and which
+leave the call on the draining slot count toward exhaustion. Change, rollback and
+episode bounds apply. A switched call still missing delivery at the 10 s planned
+limit makes one rollback attempt to the original live slot, even while that slot
+is draining. During an episode, rollback uses the remaining episode time unless
+another live, untried, non-draining relay is available. Only then is its window
+clipped to 4 s to leave time for recovery, without passing the episode deadline.
+A-mode confirmation ends at the earlier of commit time + 3 s and the rollback
+window end. If rollback does not confirm, recovery receives both slots as tried
+and can select a third relay.
+This does not extend the 10 s + 15 s bound. Once rollback confirms, the failed
+planned attempt counts toward the three-failure allowance and the call stays
+live on its original slot.
+One two-minute budget covers the whole drain, including
+queued calls, backoff and waits for a target or ownership. An earlier request
+deadline wins. Expiry stops planned attempts and reports `context deadline exceeded`.
+An in-flight change still completes its bounded rollback or recovery before
+returning the report; expiry does not abandon a call between paths.
+
+A completed report returns HTTP `200`, including partial drains and cancellation:
+
+```json
+{"moves":[{"id":"call-a","from":"r1","to":"r2"},{"id":"call-b","from":"r1","not_movable":true,"error":"controlplane: confirmation_unsupported"}],"not_movable":1}
+```
+
+`to` names the successful destination, including a recovery move observed
+between attempts. Per-call `not_movable` is true only for exhausted planned
+attempts or unsupported contracts. The top-level `not_movable` is their count.
+If a confirmed move fails to clean up the old relay, its result includes both
+`to` and `error`; control does not repeat the media move.
+Cancellation and ended/unknown calls instead have `error` without
+`not_movable`, and do not store a status reason. They stop without another
+attempt once observed. For example, cancellation can return:
+
+```json
+{"moves":[{"id":"call-a","from":"r1","error":"context canceled"}],"not_movable":0}
+```
+
+Other pre-attempt read failures report an error without `not_movable`. An empty drain returns `{"moves":[],"not_movable":0}`.
+Request-level failures use the error response: an unknown slot returns `404`, control not ready returns `503`, and
+an assignment read failure before work starts uses its existing error status.
+The in-process `DrainRelay` API still returns the joined per-call errors.
+
+For a call still on its old slot, private `GET /status` adds the optional reason
+string `relay.not_movable`, for example
+`{"slot":"r1","generation":1,"confirmation":"delivery","not_movable":"controlplane: confirmation_unsupported"}`.
+It records the last drain report for that slot in this control process. A new
+drain clears the old report. Any successful `ChangeRelay` also clears it, so
+returning to an old slot does not revive a stale reason. This operator report
+is not persisted across control restarts.
 
 ### Relay change confirmation (ADR 0016 sections 5, 7, 10)
 
@@ -108,17 +176,66 @@ sends `ended` with `reason: relay_change_failed` and `detail`
 `confirmation_unsupported`, plus `generation`, `slot`, `confirmation` and
 `missing_mids`.
 
+With a configured relay set, each call in private control `GET /status` adds
+`relay`: the assignment (`slot`, `pending`, `generation`), the accepted mode
+`confirmation` (`none`, `delivery` or `decode`) and, once a change has started,
+the current `attempt`: `generation`, `slot`, `kind` (`planned` or `recovery`),
+`phase` (`pending`, `switched`, `confirmed`, `expired` or `aborted`),
+`required_mids`, `delivered_mids`, `decoded_mids` and `delivered`. `delivered`
+is true only when C covers every required MID of that generation; it proves
+packet delivery, not decode. Rollback to the original slot remains `planned`,
+including while an episode owns its deadline. Attempts issued by the recovery
+hand-off after rollback fails are `recovery`. A new generation starts
+undelivered. The phase follows the durable completion predicate, so a switch
+commit that supplies the last prerequisite already reads `confirmed`. The
+sanitized `relais-signal` status does not include these fields.
+
+With a configured relay set, private control `/metrics` adds per-slot relay
+change metrics (no call or session labels; `slot` is a configured slot ID):
+
+- `relais_control_relay_changes_total{slot,event}` counts attempts (one per
+  generation) on their target slot. `started`: the attempt is saved before its
+  event. `switched`: control saved its first observation of the switch commit.
+  `delivered`: C covers every required MID (packet delivery). `decode_confirmed`:
+  A covers every required MID (decoded media). `confirmed`: the attempt met the
+  completion predicate; a rollback attempt counts here on the original slot.
+  `rolled_back`: a planned change was confirmed back on its original slot,
+  counted on the slot it left. `failed`: a loss episode ended the call with
+  `relay_change_failed`, counted on the slot of the episode's attempt, or on the
+  call's slot when it had none. An attempt that expires, is retired or is
+  superseded counts only as `started` (and `switched` or `delivered` if
+  reached).
+- `relais_control_relay_loss_decisions_total{slot}` counts decisions that a
+  slot is lost; retries keep the first decision.
+- `relais_control_relay_switch_seconds{slot}` is a histogram, per attempt, from
+  saving the attempt to control's first observation of its switch commit.
+- `relais_control_relay_confirmation_seconds{slot,confirmation}` is a histogram,
+  per attempt, from that observation to the saved confirmation;
+  `confirmation` is `delivery` or `decode`. It is 0 when the confirming write
+  also first records the switch.
+
+Confirmation events are recorded by the control whose store write makes the
+transition, so a retry or a restarted control that finds the decision saved
+records nothing. Only an acknowledged write counts: a write whose reply is lost
+is not counted, even when a read-back proves the record, because an identical
+record can be another writer's (a rare under-count, never a double count).
+Times are taken when each write is sent, on this control's own clock. A
+confirmation whose write is acknowledged before the switch write's reply is
+still timed once, when that reply arrives. A restarted control does not time an
+attempt whose start or switch another control observed. Counters reset when
+control restarts.
+
 ## Fixed-pool admission and telemetry
 
 Control `POST /calls` counts live store leases plus incoming reservations against
 `-worker-call-cap` on each ready worker. Zero (the default) is unlimited.
 Planned moves and drain destinations use the same budget. A move also holds a
 separate source rollback slot until its synchronous coordination settles.
-Only placement load includes that slot; it is not incoming work or demand. A lease
-published before its outstanding reservation settles can count alongside that
-reservation, so admission is conservative while operations are in flight.
-A full destination
-leaves the call on its source and returns typed `at_capacity`; a drain that
+Only placement load includes the rollback slot. A create consumes one slot
+from admission until its lease ends. Once the lease is visible, it covers the
+reservation even while the worker's reply is pending. A failed create that
+rolls back its lease and settles its reservation frees the slot.
+A full destination leaves the call on its source and returns typed `at_capacity`. A drain that
 cannot reserve its destinations makes no moves. Crash takeover prefers the
 least-loaded survivor and may exceed the cap to preserve live calls. Recovery
 of an already-exported planned move uses the same overflow rule.
@@ -134,7 +251,7 @@ and classifies it as retryable. Its existing generic response for `no_target`
 is unchanged; the private typed code remains `no_target`.
 
 Private control `GET /status` adds `ready` and one coherent `pool` observation:
-`demand` (calls plus reservations), `worker_call_cap`, `ready_workers`,
+`demand` (live calls plus incoming reservations still counted toward capacity), `worker_call_cap`, `ready_workers`,
 `draining_workers`, `unreachable_workers`, `pending_workers`,
 `never_answered_workers` (configured workers whose address is still unknown), `reservations`,
 `refusals` (lifetime create counters by `at_capacity` / `no_target`),
@@ -323,14 +440,3 @@ or operator fix; replaying the same message does not repair them. `closed` means
 retry on the live route. Unknown/missing codes are uncertain on every status,
 including 409. Only a non-envelope 400 (private JSON decoding failure) becomes
 `control_invalid`; an unfamiliar JSON error envelope remains uncertain.
-
-## Plugin Development
-
-Plugins must implement one of:
-- IngressPlugin
-- EgressPlugin
-- TransformPlugin
-
-See [the interfaces](../pkg/plugins/interface.go) and
-[the legacy pipeline](legacy/plugin-pipeline.md). These plugins are not the
-live audio-agent interface.

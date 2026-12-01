@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/relaishq/relais/internal/relaylease"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 )
@@ -90,6 +91,15 @@ const (
 // is never rebased past a later success. The watcher starts only once the
 // journal is reconciled and the final proposal is journaled.
 func (p *Plane) relayRecoveryEpisode(ctx context.Context, c *call, detected time.Time, snapshot ...map[string]sessionstore.ControlIntent) (*relayEpisode, error) {
+	return p.relayRecoveryEpisodeFor(ctx, c, detected, nil, snapshot...)
+}
+
+// relayRecoveryEpisodeFor admits planned settlement only against its own
+// unconfirmed attempt. The caller holds the call's operator lock, which keeps
+// that attempt from being replaced. Its seq and phase come from one read:
+// confirmation either already won (nil episode), or fences this proposal at
+// begin. Independent loss and stall triggers pass nil and keep their rules.
+func (p *Plane) relayRecoveryEpisodeFor(ctx context.Context, c *call, detected time.Time, planned *sessionstore.RelayAssignment, snapshot ...map[string]sessionstore.ControlIntent) (*relayEpisode, error) {
 	c.relayEpisodeMu.Lock()
 	defer c.relayEpisodeMu.Unlock()
 	journal := p.store.(sessionstore.ControlStore)
@@ -109,14 +119,31 @@ func (p *Plane) relayRecoveryEpisode(ctx context.Context, c *call, detected time
 		c.stateMu.Unlock()
 		intent := sessionstore.ControlIntent{ID: "relay-recovery:" + c.id, Token: randomEpisodeToken(), Kind: relayIntentKindUnsupported, Started: detected, Lease: lease}
 		if capable {
-			seq, err := p.relaySeq(ctx, c)
-			if err != nil {
-				return nil, err
+			var rec sessionstore.RelayConfirmation
+			if _, ok := p.store.(sessionstore.RelayConfirmations); ok {
+				_, saved, err := p.relayConfirmationOrClear(ctx, c)
+				if err != nil {
+					return nil, err
+				}
+				rec = saved
 			}
 			c.stateMu.Lock()
 			capable = c.relayCapable // an invalid record was cleared to mode none
 			c.stateMu.Unlock()
 			if capable {
+				if planned != nil && !rec.Episode.Open() && (rec.Episode == nil || rec.Episode.Outcome != sessionstore.RelayEpisodeEnded) {
+					t := rec.Attempt
+					if t == nil || t.Generation != planned.Generation+1 || t.Slot != planned.Pending || t.Kind != "planned" {
+						return nil, sessionstore.ErrRelayConflict
+					}
+					if t.Phase == sessionstore.RelayPhaseConfirmed {
+						return nil, nil
+					}
+				}
+				var seq uint64
+				if rec.Episode != nil {
+					seq = rec.Episode.Seq
+				}
 				intent.Kind, intent.Seq = relayIntentKind, seq+1
 			}
 		}
@@ -162,19 +189,6 @@ func deleteRelayProposal(ctx context.Context, journal sessionstore.ControlStore,
 		return err
 	}
 	return nil
-}
-
-// relaySeq reads the call's decision counter.
-func (p *Plane) relaySeq(ctx context.Context, c *call) (uint64, error) {
-	_, ok := p.store.(sessionstore.RelayConfirmations)
-	if !ok {
-		return 0, nil
-	}
-	_, rec, err := p.relayConfirmationOrClear(ctx, c)
-	if err != nil || rec.Episode == nil {
-		return 0, err
-	}
-	return rec.Episode.Seq, nil
 }
 
 func (p *Plane) callGone(c *call) bool {
@@ -329,7 +343,7 @@ func (p *Plane) adoptDurableEpisode(ctx context.Context, c *call, e *relayEpisod
 		if rec.Attempt != nil {
 			tried = rec.Attempt.Tried
 		}
-		_ = p.startRelayRecoveryFrom(ctx, c, false, adopted.proposal().Started, tried)
+		_ = p.startRelayRecoveryFrom(ctx, c, false, adopted.proposal().Started, tried, "")
 	}
 	return relayStandDown
 }
@@ -780,7 +794,7 @@ func (p *Plane) standDownRelayEpisode(c *call, e *relayEpisode) {
 }
 
 func (p *Plane) startRelayRecovery(ctx context.Context, c *call, sameSlot bool) error {
-	return p.startRelayRecoveryFrom(ctx, c, sameSlot, time.Now(), nil)
+	return p.startRelayRecoveryFrom(ctx, c, sameSlot, time.Now(), nil, "")
 }
 
 // startRelayRecoveryFrom starts or joins the call's loss episode. seed names
@@ -788,7 +802,7 @@ func (p *Plane) startRelayRecovery(ctx context.Context, c *call, sameSlot bool) 
 // episode waits for an untried live slot or its fixed deadline (ADR 0016 §7).
 // Only an ended call refuses; a completed episode permits a later recovery,
 // and an unarmed or expired-but-open one is joined (its watcher decides).
-func (p *Plane) startRelayRecoveryFrom(ctx context.Context, c *call, sameSlot bool, detected time.Time, seed []string) error {
+func (p *Plane) startRelayRecoveryFrom(ctx context.Context, c *call, sameSlot bool, detected time.Time, seed []string, rollbackFrom string) error {
 	c.stateMu.Lock()
 	reason := c.relayEndReason
 	c.stateMu.Unlock()
@@ -822,7 +836,7 @@ func (p *Plane) startRelayRecoveryFrom(ctx context.Context, c *call, sameSlot bo
 			tried[slot] = true
 		}
 		for recovery.Err() == nil {
-			err := p.recoverRelay(recovery, c, sameSlot, tried, e)
+			err := p.recoverRelay(recovery, c, sameSlot, tried, e, rollbackFrom)
 			if err == nil {
 				_ = p.completeRelayEpisode(recovery, c, e)
 				return
@@ -915,7 +929,7 @@ func (p *Plane) callerRelayRestart(ctx context.Context, c *call) (RelayEvent, er
 // recoverRelay runs one attempt of the episode. Completion is the mode's
 // confirmation plus the matching fenced commit on an attempt owned by the
 // episode (ADR 0016 section 7); a commit alone never ends the episode.
-func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried map[string]bool, e *relayEpisode) error {
+func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried map[string]bool, e *relayEpisode, rollbackFrom string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if err := c.lockOperatorCancel(ctx, false, cancel, true); err != nil {
@@ -939,12 +953,6 @@ func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried 
 		return err
 	}
 	c.rememberLease(lease)
-	if from.Pending != "" {
-		from, err = p.abortRelayPending(ctx, lease, from)
-		if err != nil {
-			return err
-		}
-	}
 	mode, err := p.relayMode(ctx, c)
 	if err != nil {
 		return err
@@ -952,6 +960,26 @@ func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried 
 	if mode != sessionstore.RelayConfirmDelivery && mode != sessionstore.RelayConfirmDecode {
 		p.endRelayFailure(c, lease, "relay_lost")
 		return nil
+	}
+	if p.recovery.pendingHandoff(c.id) {
+		return ErrMoveInProgress
+	}
+	original := ""
+	if rollbackFrom != "" {
+		_, rec, readErr := p.store.(sessionstore.RelayConfirmations).RelayConfirmation(ctx, c.id)
+		if readErr != nil {
+			return readErr
+		}
+		t := rec.Attempt
+		if t != nil && t.Kind == "planned" && t.From == rollbackFrom && (t.Phase == sessionstore.RelayPhasePending || t.Phase == sessionstore.RelayPhaseSwitched) && !rec.Aborted() {
+			original = t.From
+		}
+	}
+	if from.Pending != "" {
+		from, err = p.abortRelayPending(ctx, lease, from)
+		if err != nil {
+			return err
+		}
 	}
 	opt := relayAttemptOptions{kind: "recovery", outer: e.deadline, detected: e.proposal().Started, episode: e.proposal().Token}
 	p.mu.Lock()
@@ -963,17 +991,26 @@ func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried 
 		// with its saved bound, not superseded.
 		if adopted, err := p.adoptRelayAttempt(ctx, c, from, opt); adopted || err != nil {
 			tried[from.Slot] = true
-			return err
+			if original == "" || !errors.Is(err, errRelayUnconfirmed) {
+				return err
+			}
 		}
+	}
+	var verifiedEpoch uint64
+	if sameSlot && !tried[from.Slot] {
+		verifiedEpoch = p.verifyRelayRenewal(ctx, from.Slot)
 	}
 	target := ""
 	p.mu.Lock()
-	if sameSlot && !p.relaySet[from.Slot].lost && !tried[from.Slot] {
+	if original != "" && !tried[original] && p.callRelayPairLocked(c, original) {
+		target = original
+	}
+	if sameSlot && verifiedEpoch != 0 && p.relaySet[from.Slot].epoch == verifiedEpoch && !p.relaySet[from.Slot].lost && p.callRelayPairLocked(c, from.Slot) && !tried[from.Slot] {
 		target = from.Slot
 	}
 	if target == "" {
 		for id, b := range p.relaySet {
-			if !b.lost && !b.draining && id != from.Slot && !tried[id] {
+			if !b.lost && !b.draining && !b.pending && p.callRelayPairLocked(c, id) && id != from.Slot && !tried[id] {
 				target = id
 				break
 			}
@@ -995,6 +1032,9 @@ func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried 
 	bound := 4 * time.Second
 	if sameSlot && target == from.Slot {
 		bound = time.Second
+	}
+	if target == original && original != "" {
+		opt.kind, opt.from = "planned", original
 	}
 	opt.tried = slices.Sorted(maps.Keys(tried))
 	err = p.waitRelayChange(ctx, c, pending, bound, opt)
@@ -1024,4 +1064,49 @@ func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried 
 		return p.waitRelayChange(ctx, c, pending, time.Until(e.deadline), opt)
 	}
 	return errors.Join(err, abortErr)
+}
+
+// verifyRelayRenewal requires a deadline advance from the admitted instance,
+// observed now, rather than treating "not lost yet" or a long lease as proof
+// of life. Store deadlines are compared only to each other, not our clock.
+// Twice the normal renewal + poll interval allows scheduling/store jitter.
+// This bound grants no authority and changes none of the loss detector's rules.
+func (p *Plane) verifyRelayRenewal(ctx context.Context, slot string) uint64 {
+	p.mu.Lock()
+	b := p.relaySet[slot]
+	p.mu.Unlock()
+	if b.lost || b.pending || b.epoch == 0 {
+		return 0
+	}
+	leases, ok := p.store.(sessionstore.RelayLeases)
+	if !ok {
+		return 0 // no renewal observations are available
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*(relaylease.DefaultRenew+relaylease.DefaultPoll))
+	defer cancel()
+	read := func() (sessionstore.RelayLease, error) {
+		bounded, stop := context.WithTimeout(ctx, relaylease.DefaultPoll)
+		defer stop()
+		return leases.GetRelay(bounded, slot)
+	}
+	first, err := read()
+	if err != nil || first.Expired || first.Epoch != b.epoch || first.Holder.Owner != b.instance {
+		return 0
+	}
+	tick := time.NewTicker(relaylease.DefaultPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-tick.C:
+			latest, err := read()
+			if err != nil || ctx.Err() != nil || latest.Expired || latest.Epoch != first.Epoch || latest.Holder != first.Holder || latest.Forwarder != first.Forwarder || latest.PreviousHolder != first.PreviousHolder {
+				return 0
+			}
+			if latest.ExpiresAt.After(first.ExpiresAt) {
+				return latest.Epoch
+			}
+		}
+	}
 }

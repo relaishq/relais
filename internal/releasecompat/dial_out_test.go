@@ -20,23 +20,23 @@ func publishedManifest(t *testing.T, version string) Manifest {
 	}
 	return m
 }
-func TestDialOutKeepsPublishedInboundPairs(t *testing.T) {
+func TestWorkerRegistrationRefusesPublishedUnauthenticatedPeers(t *testing.T) {
 	for _, version := range []string{"0.3.0", "0.3.1"} {
 		t.Run(version, func(t *testing.T) {
 			old := publishedManifest(t, version)
-			next, err := Generate("../..", "0.3.2", strings.Repeat("f", 40), old.OS, old.Arch)
+			next, err := Generate("../..", "0.4.2", strings.Repeat("f", 40), old.OS, old.Arch)
 			if err != nil {
 				t.Fatal(err)
 			}
-			next.TestedPeers = []string{"0.3.0", "0.3.1", "0.3.2"}
+			// Nominate the published peers so only format compatibility is checked.
+			next.OldestLivePeer, next.OldestRollback = "0.3.0", "0.3.0"
+			next.TestedPeers = []string{"0.3.0", "0.3.1", "0.4.2"}
 			for _, test := range []struct {
 				from, to Manifest
 				op       string
 			}{{old, next, "upgrade"}, {next, old, "rollback"}} {
 				verdict := Preflight(testPool(test.from), test.to, test.op)
-				if !verdict.Allowed {
-					t.Fatalf("published %s %s refused: %+v", version, test.op, verdict)
-				}
+				requireRefused(t, verdict, "format_incompatible")
 			}
 		})
 	}

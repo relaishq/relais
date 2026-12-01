@@ -67,7 +67,7 @@ func TestFixedPoolTolerantBootstrapProcesses(t *testing.T) {
 			dir := t.TempDir()
 			manager := &clusterprocess.Manager{}
 			defer manager.Stop(false)
-			env := append(os.Environ(), "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX=bootstrap:"+rand.Text()+":", "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
+			env := append(os.Environ(), "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX=bootstrap:"+rand.Text()+":", "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
 			ports := newProcessPorts(t)
 			start := func(name string, args ...string) *clusterprocess.Child {
 				ports.handover(t, args)
@@ -122,6 +122,7 @@ func TestFixedPoolTolerantBootstrapProcesses(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, s.Calls, 1)
 			require.Equal(t, "a", s.Calls[0].Owner)
+			require.Nil(t, s.Calls[0].Relay, "single -relay keeps legacy placement without a relay set")
 			require.Equal(t, 1, s.Pool.Pending)
 			require.Nil(t, s.Pool.Demand)
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+controlHTTP+"/calls", strings.NewReader("offer"))

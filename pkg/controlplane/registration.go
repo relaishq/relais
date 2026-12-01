@@ -1,0 +1,243 @@
+package controlplane
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/netip"
+	"regexp"
+	"time"
+
+	"github.com/relaishq/relais/internal/workerauth"
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
+)
+
+// WorkerCredential authenticates HTTP registration and dial-out for one deployment.
+type WorkerCredential = workerauth.Credential
+
+// LoadWorkerCredential reads the generated credential from the process environment.
+func LoadWorkerCredential() (WorkerCredential, error) { return workerauth.Load() }
+
+// ConfigureWorkerRegistration installs the process credential before serving.
+// Dynamic workers announce their listening port; control chooses the host from
+// the connection, then authenticates a fresh status observation at that address.
+func (p *Plane) ConfigureWorkerRegistration(c WorkerCredential, dynamic bool) {
+	p.credential, p.dynamicWorkers = c, dynamic && c.Set()
+}
+
+// HTTPWorker builds a worker client whose registration and inventory polls
+// require the deployment credential, including operator-requested registrations.
+func (p *Plane) HTTPWorker(name, endpoint string, client *http.Client) *RemoteWorker {
+	client = p.credential.PollClient(remoteClient(client), name)
+	return &RemoteWorker{URL: endpoint, Client: client}
+}
+
+var registrationName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+func validRegistrationName(name string) bool { return registrationName.MatchString(name) }
+
+func (p *Plane) authorizeWorker(w http.ResponseWriter, r *http.Request) bool {
+	if !p.requestProof.Accepts(p.credential, r, r.PathValue("name")) {
+		http.Error(w, "worker credential refused", http.StatusForbidden)
+		return false
+	}
+	body, err := workerauth.ReadBody(r)
+	digest := sha256.Sum256(body)
+	if err != nil || !workerauth.BodyMatches(r, digest[:]) {
+		http.Error(w, "worker credential refused", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+func (p *Plane) joinHTTPWorker(ctx context.Context, name, peer string, hb HeartbeatRequest) error {
+	if p.fixedWorkers[name] {
+		return nil
+	}
+	remote, err := netip.ParseAddrPort(peer)
+	if err != nil || !validRegistrationName(name) || !hb.Address.IsValid() || hb.Address.Addr().Unmap() != remote.Addr().Unmap() || (!remote.Addr().IsPrivate() && !remote.Addr().IsLoopback()) || hb.Instance == "" {
+		return errors.New("controlplane: invalid worker announcement")
+	}
+	endpoint := "http://" + netip.AddrPortFrom(remote.Addr(), hb.HTTPPort).String()
+	p.mu.Lock()
+	old := p.workers[name]
+	same := old != nil && old.matchesHTTP(endpoint, hb.Address)
+	known := same && !old.observation.livenessUnknown
+	p.mu.Unlock()
+	if known {
+		return nil
+	}
+	if err := p.requireMutationReady(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	worker := p.HTTPWorker(name, endpoint, nil)
+	// A heartbeat times out after 100 ms. An already-started discovery poll
+	// has its own bounded private HTTP timeout and may finish after that retry.
+	var verifiedChallenge string
+	status, err := worker.Status(workerauth.CapturePollDigest(context.WithoutCancel(ctx), &verifiedChallenge))
+	if err != nil {
+		return err
+	}
+	// Serialize first admissions and endpoint changes so concurrent announcements
+	// cannot overwrite each other's durable registration.
+	p.joinMu.Lock()
+	defer p.joinMu.Unlock()
+	if p.links != nil && p.links.entry(name) != nil {
+		return errors.New("controlplane: worker name uses dial-out")
+	}
+	if err := p.requireMutationReady(); err != nil {
+		return err
+	}
+	if !status.InventoryKnown || status.Truncated || status.Address != hb.Address || status.Instance != hb.Instance {
+		return errors.New("controlplane: worker status disagrees with announcement")
+	}
+	p.mu.Lock()
+	old = p.workers[name]
+	same = old != nil && old.matchesHTTP(endpoint, hb.Address)
+	p.mu.Unlock()
+	if same {
+		return nil
+	}
+	if old != nil {
+		return p.Replace(name, hb.Address, worker)
+	}
+	return p.registerFirstHTTPWorker(name, worker, status, verifiedChallenge)
+}
+
+func (p *Plane) registerFirstHTTPWorker(name string, worker *RemoteWorker, status mediaworker.WorkerStatus, verifiedChallenge string) error {
+	if verifiedChallenge == "" {
+		return errors.New("controlplane: missing verified inventory challenge")
+	}
+	if status.Sessions != 0 || len(status.Inventory) != 0 {
+		return errors.New("controlplane: new worker must join empty")
+	}
+	if err := p.register(name, status.Address, worker, status.Instance, true); err != nil {
+		return err
+	}
+	// The heartbeat handler has already checked its credential and body. Only
+	// a new registration reaches this point, after the verified inventory poll.
+	slog.Info("first-registration", "registration", name, "process", status.Instance, "address", status.Address.String(),
+		"decision", "admitted", "heartbeat", "verified", "challenge", "fresh-verified", "verified_nonce_sha256", verifiedChallenge,
+		"inventory", len(status.Inventory), "sessions", status.Sessions)
+	return nil
+}
+
+func (w *registration) matchesHTTP(endpoint string, address netip.AddrPort) bool {
+	remote, ok := w.worker.(*RemoteWorker)
+	return ok && remote.URL == endpoint && w.addr == address
+}
+
+// A rejoin request can renew the grace period before its heartbeat is accepted.
+func (w *registration) lastControlContact() time.Time {
+	if w.lastContact.After(w.observation.lastHeartbeat) {
+		return w.lastContact
+	}
+	return w.observation.lastHeartbeat
+}
+
+func (p *Plane) mayRetireLocked(w *registration) bool {
+	return p.workers[w.name] == w && !p.fixedWorkers[w.name] && w.observation.canReplace(w.reserved) &&
+		w.transfers == 0 && w.outgoingMoves == 0 && w.rollbackSlots == 0 && !w.retryingMoves &&
+		len(w.preservedIntents) == 0 && !p.recovery.hasWorkLocked(w, recoveryAll) &&
+		time.Since(w.lastControlContact()) >= max(p.config.DeadAfter, p.config.RetirementGrace)
+}
+
+func (p *Plane) retireDynamicWorkers(ctx context.Context) {
+	if !p.dynamicWorkers || !p.mutationReady() {
+		return
+	}
+	p.mu.Lock()
+	var retired []*registration
+	for _, w := range p.workers {
+		if p.mayRetireLocked(w) {
+			retired = append(retired, w)
+		}
+	}
+	p.mu.Unlock()
+	for _, w := range retired {
+		p.retireWorker(ctx, w)
+	}
+}
+
+func (p *Plane) retireWorker(ctx context.Context, w *registration) {
+	ctx, cancel := context.WithTimeout(ctx, controlRequestTimeout)
+	defer cancel()
+	var entry *linkEntry
+	if p.links != nil {
+		entry = p.links.entry(w.name)
+	}
+	if entry != nil {
+		select {
+		case entry.admission <- struct{}{}:
+			defer func() { <-entry.admission }()
+		case <-ctx.Done():
+			return
+		}
+	}
+	p.joinMu.Lock()
+	defer p.joinMu.Unlock()
+	w.instanceMu.Lock()
+	defer w.instanceMu.Unlock()
+	p.mu.Lock()
+	if !p.mayRetireLocked(w) {
+		p.mu.Unlock()
+		return
+	}
+	cycle := w.observation.deathCycle
+	addresses := [...]netip.AddrPort{w.addr, w.previousAddr, w.rebindTarget}
+	p.mu.Unlock()
+	// Capture one tenure before observing leases. A stale or superseded
+	// control cannot remove either durable record, even on a delayed reply.
+	var tenure sessionstore.ControlLease
+	if p.restart != nil {
+		var err error
+		tenure, err = p.controlLease()
+		if err != nil {
+			return
+		}
+	}
+	// Recovery fenced new reservations. Check every address of a NAT rebind
+	// before erasing the durable recovery identity.
+	for _, addr := range addresses {
+		if addr.IsValid() {
+			leases, err := p.store.ListByWorker(ctx, addr)
+			if err != nil || len(leases) != 0 {
+				return
+			}
+		}
+	}
+	p.mu.Lock()
+	if !p.mayRetireLocked(w) || w.observation.deathCycle != cycle {
+		p.mu.Unlock()
+		return
+	}
+	// A lost delete reply can mean both records were already removed. Keep
+	// rejoin fenced until a retry confirms deletion under the same authority.
+	lastContact := w.lastControlContact() // same locked observation as the final grace check
+	w.retiring = true
+	p.mu.Unlock()
+	if p.restart != nil && p.restart.store.DeleteWorkerRegistration(ctx, tenure, w.name) != nil {
+		return
+	}
+	p.mu.Lock()
+	delete(p.workers, w.name)
+	for _, binding := range p.relaySet {
+		delete(binding.pairs, w)
+	}
+	p.loadVersion++
+	p.observationChangedLocked()
+	p.mu.Unlock()
+	slog.Info("registration-retired", "registration", w.name, "process", w.instance, "address", addresses[0].String(),
+		"last_control_contact", lastContact.UTC().Format(time.RFC3339Nano))
+	if entry != nil {
+		p.links.cancelRebind(entry)
+		p.links.Drop(w.name)
+		p.links.removeEntry(w.name, entry)
+	}
+}

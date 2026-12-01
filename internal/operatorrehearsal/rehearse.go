@@ -19,16 +19,19 @@ import (
 	"github.com/relaishq/relais/internal/operatorcaller"
 	"github.com/relaishq/relais/internal/operatorevidence"
 	"github.com/relaishq/relais/internal/operatorgates"
+	"github.com/relaishq/relais/internal/operatorgates/artifacts"
 	"github.com/relaishq/relais/internal/operatorgates/clocks"
 	"github.com/relaishq/relais/internal/operatorgates/inventory"
 	"github.com/relaishq/relais/pkg/operator"
 )
 
 type RehearseConfig struct {
-	Checkout, Assets, Output, GoExecutable, Commit, HeadCommit, Event string
+	PartR                                                                              bool
+	Checkout, Assets, Output, GoExecutable, RedisExecutable, Commit, HeadCommit, Event string
 }
 
 type rehearsal struct {
+	relayJudge              operatorevidence.RelayLossJudge
 	boundInit               operator.Init
 	clockCoverageFalsified  bool
 	c                       RehearseConfig
@@ -37,7 +40,7 @@ type rehearsal struct {
 	deployment              *Deployment
 	runner                  Runner
 	diagnostics             io.Writer
-	clock                   *operatorgates.RealClock
+	clock                   operatorgates.Clock
 	session                 *operatorgates.Session
 	peer                    *LocalPeer
 	pins                    []inventory.Pin
@@ -161,15 +164,25 @@ func Rehearse(ctx context.Context, c RehearseConfig, diagnostics io.Writer) (Rep
 }
 
 func rehearse(ctx context.Context, c RehearseConfig, diagnostics io.Writer, setup func(*rehearsal, context.Context) error) (report Report, err error) {
-	report = Report{SchemaVersion: 1, Commit: c.Commit, HeadCommit: c.HeadCommit, Event: c.Event, Errors: []string{}, Gates: []GateReport{}, Bounds: clocks.Bounds{}}
+	report = Report{PartR: c.PartR, SchemaVersion: 1, Commit: c.Commit, HeadCommit: c.HeadCommit, Event: c.Event, Errors: []string{}, Gates: []GateReport{}, Bounds: clocks.Bounds{}}
 	if e := os.MkdirAll(c.Output, 0700); e != nil {
 		return report, e
 	}
-	log, e := os.OpenFile(filepath.Join(c.Output, "host-diagnostics.log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	publicLog, e := os.OpenFile(filepath.Join(c.Output, "host-diagnostics.log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if e != nil {
 		return report, e
 	}
-	defer log.Close()
+	defer publicLog.Close()
+	log := publicLog
+	if c.PartR {
+		// Raw R diagnostics never enter an upload path. Publish only the completed
+		// projection after scoped cleanup has emitted its final host observations.
+		log, e = os.CreateTemp("", "relais-private-diagnostics-")
+		if e != nil {
+			return report, e
+		}
+		defer func() { _ = log.Close(); _ = os.Remove(log.Name()) }()
+	}
 	work, e := os.MkdirTemp("", "relais-rehearsal-")
 	if e != nil {
 		return report, e
@@ -190,6 +203,12 @@ func rehearse(ctx context.Context, c RehearseConfig, diagnostics io.Writer, setu
 			report.Latched = r.session.Latched()
 			report.Uncertainties = r.session.Uncertainties()
 		}
+		if c.PartR {
+			if e := savePartRDiagnostics(log.Name(), publicLog, r.topology); e != nil {
+				report.Errors = append(report.Errors, "diagnostics-save-failed")
+				err = errors.Join(err, e)
+			}
+		}
 		report.Evaluate()
 		if e := report.Save(filepath.Join(c.Output, "report.json")); e != nil {
 			err = errors.Join(err, e)
@@ -199,7 +218,11 @@ func rehearse(ctx context.Context, c RehearseConfig, diagnostics io.Writer, setu
 		r.recordError("setup-failed", e)
 		return report, errors.New("setup-failed")
 	}
-	scenario := operator.Scenario{SchemaVersion: 1, Gates: CoveredGates, Template: operator.Identity{SourceCommit: r.c.Commit, SHA256: report.TemplateSHA256}, ReleaseA: operator.Identity{SourceCommit: ReleaseACommit, SHA256: ReleaseASHA256}, ReleaseB: operator.Identity{SourceCommit: ReleaseBCommit, SHA256: ReleaseBSHA256}, Judge: operator.Identity{SourceCommit: ReleaseACommit, SHA256: r.judge.pinned.SHA256}, Caller: operator.Identity{SourceCommit: ReleaseACommit, SHA256: report.CallerSHA256}}
+	if c.PartR {
+		err = r.rehearsePartR(ctx)
+		return report, err
+	}
+	scenario := operator.Scenario{SchemaVersion: 1, Gates: CoveredGates, Template: operator.Identity{SourceCommit: r.c.templatePin().SourceCommit, SHA256: report.TemplateSHA256}, ReleaseA: operator.Identity{SourceCommit: ReleaseACommit, SHA256: ReleaseASHA256}, ReleaseB: operator.Identity{SourceCommit: ReleaseBCommit, SHA256: ReleaseBSHA256}, Judge: operator.Identity{SourceCommit: ReleaseACommit, SHA256: r.judge.pinned.SHA256}, Caller: operator.Identity{SourceCommit: ReleaseACommit, SHA256: report.CallerSHA256}}
 	// The plan identity is fixed here, before any host is booted.
 	scenario.Digest, _ = operator.PlanIdentity(scenario)
 	report.ScenarioSHA256 = scenario.Digest
@@ -252,7 +275,7 @@ func rehearse(ctx context.Context, c RehearseConfig, diagnostics io.Writer, setu
 	}
 	// Carry setup trust loss before the first resource sequence starts.
 	r.clockCoverageFalsified = r.clockCoverageFalsified || r.session.ClockCoverageFalsified()
-	if e = r.runResourceSequence(ctx, init, r.pinnedSequence()); e != nil {
+	if e = r.runPinnedSequence(ctx); e != nil {
 		r.recordError("operator-session-incomplete", e)
 		return report, e
 	}
@@ -262,6 +285,7 @@ func rehearse(ctx context.Context, c RehearseConfig, diagnostics io.Writer, setu
 	// The pinned verdict inputs are final here. The head-caller phase only adds
 	// its own diagnostic section; Evaluate never reads it.
 	report.HeadCaller = r.runHeadCaller(ctx, scenario)
+	report.RelayLoss = r.runRelayLoss(ctx)
 	return report, nil
 }
 func (r *rehearsal) recordSequence(sequence operatorgates.SequenceResult, stops map[operator.Gate]bool) {
@@ -330,8 +354,25 @@ func (r *rehearsal) recordError(stage string, err error) {
 	_, _ = fmt.Fprintf(r.diagnostics, "%s: %s%s\n", stage, cause, detail)
 }
 
+func (c RehearseConfig) templatePin() operator.Identity {
+	if c.PartR {
+		return operator.Identity{SourceCommit: partRTemplateCommit, SHA256: partRTemplateSHA256}
+	}
+	return operator.Identity{SourceCommit: comparisonTemplateCommit}
+}
+
+func (r *rehearsal) loadBootTemplate(ctx context.Context, server artifacts.Pin) (*Topology, error) {
+	template := r.c.templatePin()
+	cfg := Config{
+		Name: "relais-gates-" + strconv.Itoa(os.Getpid()), Version: server.Version,
+		Architecture: "x86_64", ArchiveSHA256: server.ArchiveSHA256, RelayTwo: r.c.PartR,
+		ExpectedTemplateSHA256: template.SHA256,
+	}
+	return loadTemplateAt(ctx, r.c.Checkout, template.SourceCommit, cfg)
+}
+
 func (r *rehearsal) setup(ctx context.Context) error {
-	plan, e := readReleases(r.c.Assets)
+	plan, e := r.releasePlan()
 	if e != nil {
 		return e
 	}
@@ -354,7 +395,7 @@ func (r *rehearsal) setup(ctx context.Context) error {
 	r.report.CPU.Layout = layout
 	// Pin all current Go threads; future threads inherit a services mask. Caller
 	// systemd units get their own explicit two-CPU mask and GOMAXPROCS=2.
-	r.topology, e = Load(os.DirFS(r.c.Checkout), Config{Name: "relais-gates-" + strconv.Itoa(os.Getpid()), Version: plan.From.Version, Architecture: "x86_64", ArchiveSHA256: plan.From.ArchiveSHA256})
+	r.topology, e = r.loadBootTemplate(ctx, plan.From)
 	if e != nil {
 		return e
 	}
@@ -375,35 +416,59 @@ func (r *rehearsal) setup(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	r.load = filepath.Join(r.work, "relais-load")
-	if e = extractLoad(filepath.Join(r.c.Assets, plan.From.Archive), r.load); e != nil {
-		return e
-	}
-	r.report.CallerSHA256, e = fileHash(r.load)
-	if e != nil {
-		return e
-	}
-	for i, pin := range []struct{ commit string }{{ReleaseACommit}, {ReleaseBCommit}} {
-		pinned, x := operatorevidence.BuildPinned(ctx, r.c.Checkout, pin.commit, r.c.GoExecutable, filepath.Join(r.work, "judge-"+strconv.Itoa(i)), redactingWriter{r})
-		if x != nil {
-			_, _ = io.WriteString(r.diagnostics, "pinned judge preparation failed\nstdout/stderr:\n"+r.topology.Redact(x.Error())+"\n")
-			return x
+	if r.c.PartR {
+		r.load = filepath.Join(r.work, "relais-load-head")
+		if e = copyExecutable(filepath.Join(filepath.Dir(r.bridge), "relais-load"), r.load); e != nil {
+			return e
 		}
-		r.report.JudgeSHA256 = append(r.report.JudgeSHA256, pinned.SHA256)
-		if i == 0 {
-			r.judge = &recordingJudge{pinned: pinned, diagnostics: r.diagnostics, retain: func(p operatorevidence.Pool) error {
-				return saveMediaEvidence(r.c.Output, "media-evidence.json", p, pinned.SHA256, nil)
-			}}
+		r.report.CallerSHA256, e = fileHash(r.load)
+		if e != nil {
+			return e
 		}
+		r.relayJudge, e = operatorevidence.BuildRelayLossPinned(ctx, r.c.Checkout, r.c.Commit, r.c.GoExecutable, filepath.Join(r.work, "judge-r"), redactingWriter{r})
+		if e != nil {
+			return e
+		}
+		identity := r.relayJudge.Identity()
+		// The shared clock/resource wiring needs an executable descriptor. R
+		// never calls recordingJudge.Judge: its resource sequence invokes the
+		// separate RelayLossJudge and bypasses the A/B/M media pool.
+		r.judge = &recordingJudge{pinned: operatorevidence.PinnedJudge{Commit: identity.SourceCommit, SHA256: identity.SHA256, Binary: r.relayJudge.Binary()}}
+		r.report.JudgeSHA256 = []string{identity.SHA256}
+		r.report.ReleaseCommits = []string{ReleaseRCommit}
+		r.report.ArchiveSHA256 = []string{ReleaseRSHA256}
+	} else {
+		r.load = filepath.Join(r.work, "relais-load")
+		if e = extractLoad(filepath.Join(r.c.Assets, plan.From.Archive), r.load); e != nil {
+			return e
+		}
+		r.report.CallerSHA256, e = fileHash(r.load)
+		if e != nil {
+			return e
+		}
+		for i, pin := range []struct{ commit string }{{ReleaseACommit}, {ReleaseBCommit}} {
+			pinned, x := operatorevidence.BuildPinned(ctx, r.c.Checkout, pin.commit, r.c.GoExecutable, filepath.Join(r.work, "judge-"+strconv.Itoa(i)), redactingWriter{r})
+			if x != nil {
+				_, _ = io.WriteString(r.diagnostics, "pinned judge preparation failed\nstdout/stderr:\n"+r.topology.Redact(x.Error())+"\n")
+				return x
+			}
+			r.report.JudgeSHA256 = append(r.report.JudgeSHA256, pinned.SHA256)
+			if i == 0 {
+				r.judge = &recordingJudge{pinned: pinned, diagnostics: r.diagnostics, retain: func(p operatorevidence.Pool) error {
+					return saveMediaEvidence(r.c.Output, "media-evidence.json", p, pinned.SHA256, nil)
+				}}
+			}
+		}
+		r.report.ReleaseCommits = []string{ReleaseACommit, ReleaseBCommit}
+		r.report.ArchiveSHA256 = []string{ReleaseASHA256, ReleaseBSHA256}
 	}
-	r.report.ReleaseCommits = []string{ReleaseACommit, ReleaseBCommit}
-	r.report.ArchiveSHA256 = []string{ReleaseASHA256, ReleaseBSHA256}
-	boot, e := os.ReadFile(filepath.Join(r.c.Checkout, "deploy/aws/boot/run.sh"))
-	if e != nil {
-		return e
+	boot := []byte(r.topology.Common.Files["/opt/relais/boot/run.sh"].Content)
+	releasePins := []artifacts.Pin{plan.From}
+	if !r.c.PartR {
+		releasePins = append(releasePins, plan.To)
 	}
-	for _, p := range []struct{ version, commit, archive, manifest string }{{plan.From.Version, plan.From.Commit, plan.From.ArchiveSHA256, plan.From.ManifestSHA256}, {plan.To.Version, plan.To.Commit, plan.To.ArchiveSHA256, plan.To.ManifestSHA256}} {
-		r.pins = append(r.pins, inventory.Pin{Architecture: "x86_64", Version: p.version, Commit: p.commit, ArchiveSHA256: p.archive, ManifestSHA256: p.manifest, BootSHA256: hash(boot)})
+	for _, p := range releasePins {
+		r.pins = append(r.pins, inventory.Pin{Architecture: "x86_64", Version: p.Version, Commit: p.Commit, ArchiveSHA256: p.ArchiveSHA256, ManifestSHA256: p.ManifestSHA256, BootSHA256: hash(boot)})
 	}
 	var id [10]byte
 	if _, e = rand.Read(id[:]); e != nil {
@@ -423,10 +488,7 @@ func (r *rehearsal) setup(ctx context.Context) error {
 	return e
 }
 func duration(g operator.Gate) int {
-	if g == operator.RelayDeploy {
-		return 600
-	}
-	return 1020
+	return int(operatorgates.CampaignDuration(g) / time.Second)
 }
 func campaignMinimum(g operator.Gate) time.Duration {
 	return operatorgates.CampaignMinimum(g)
@@ -442,6 +504,9 @@ func (r *rehearsal) parameters() operatorgates.ProcessParameters {
 	for _, w := range []string{"w1", "w2"} {
 		ip := r.topology.Hosts[w].IP
 		p.Workers[w] = operatorgates.WorkerEndpoint{HTTP: "http://" + ip + ":24701", Media: netip.MustParseAddrPort(ip + ":24711")}
+	}
+	if r.topology.Config.RelayTwo {
+		p.RelayTwo = "http://" + r.topology.Hosts["relay-two"].IP + ":24700"
 	}
 	return p
 }
@@ -624,7 +689,7 @@ func (r *rehearsal) close(ctx context.Context) bool {
 		// Only fixed unit state, PIDs and chrony diagnostics are uploaded. No unit
 		// environments, credential files, command lines or raw mailbox are collected.
 		for slot, id := range r.deployment.ContainerIDs() {
-			if slot != "relay" && slot != "w1" && slot != "w2" && slot != "shared" {
+			if !slices.Contains(r.topology.Slots(), slot) {
 				continue
 			}
 			out := r.runner.Run(ctx, Command{Label: "host-diagnostics", Args: []string{"docker", "exec", id, "sh", "-c", "systemctl show 'relais-*' -p Id -p ActiveState -p SubState -p MainPID; chronyc -n tracking; chronyc -n sources"}})

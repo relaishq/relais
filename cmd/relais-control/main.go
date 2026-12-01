@@ -23,7 +23,8 @@ func (w *workers) Set(s string) error { *w = append(*w, s); return nil }
 func run() error {
 	var storeConfig processrun.StoreConfig
 	storeConfig.Flags(flag.CommandLine)
-	relayURL := flag.String("relay", processrun.Env("RELAIS_RELAY_URL", ""), "relay control HTTP URL")
+	var relayURLs workers
+	flag.Var(&relayURLs, "relay", "relay control HTTP URL, or name=URL repeated for several relay slots")
 	httpAddr := flag.String("http", processrun.Env("RELAIS_CONTROL_HTTP", "127.0.0.1:0"), "WHIP and private heartbeat HTTP address")
 	demoRegister := flag.Bool("demo-register", false, "enable loopback demo replacement registration")
 	clockProber := flag.Bool("clock-prober", false, "enable private GET /clock for recorded frontend probes")
@@ -31,19 +32,33 @@ func run() error {
 	flag.Var(&testWorkers, "test-register-worker", "enable private test registration for IP=HTTP-first-last,UDP-first-last (repeat per host)")
 	var registered workers
 	flag.Var(&registered, "worker", "name=http://worker-address or name=dial-out (repeat for each worker)")
+	dynamic := flag.Bool("worker-registration", false, "accept authenticated workers by name without fixed addresses")
+	retirementGrace := flag.Duration("worker-retirement-grace", 0, "time to retain a recovered dynamic worker after last contact (0 uses 2m)")
 	workerCallCap := flag.Int("worker-call-cap", 0, "hard calls plus incoming reservations per worker (0 = unlimited)")
 	version := buildinfo.VersionFlag(flag.CommandLine)
 	flag.Parse()
 	if *version {
 		return buildinfo.PrintVersion(os.Stdout, "relais-control")
 	}
-	if *relayURL == "" || len(registered) < 1 {
-		return errors.New("control requires -relay and at least one -worker")
+	if len(relayURLs) == 0 {
+		if endpoint := processrun.Env("RELAIS_RELAY_URL", ""); endpoint != "" {
+			relayURLs = append(relayURLs, endpoint)
+		}
+	}
+	if len(relayURLs) == 0 || len(registered) < 1 && !*dynamic {
+		return errors.New("control requires -relay and either -worker or -worker-registration")
 	}
 	if *workerCallCap < 0 {
 		return errors.New("worker-call-cap must be nonnegative")
 	}
+	if *retirementGrace < 0 {
+		return errors.New("worker-retirement-grace must be nonnegative")
+	}
 	fixed, err := parseWorkers(registered)
+	if err != nil {
+		return err
+	}
+	relays, err := parseRelays(relayURLs)
 	if err != nil {
 		return err
 	}
@@ -54,18 +69,28 @@ func run() error {
 		return err
 	}
 	defer func() { _ = listener.Close() }()
+	credential, err := controlplane.LoadWorkerCredential()
+	if err != nil {
+		return err
+	}
 	store, err := storeConfig.Open(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = store.Close() }()
-	r := &controlplane.RemoteRelay{URL: *relayURL}
+	r := relays[0].remote
 	frames, err := storeConfig.OpenFrames(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = frames.Close() }()
-	plane := controlplane.NewWithConfig(r, store, controlplane.Config{FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget, WorkerCallCap: *workerCallCap})
+	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
+		FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
+		WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
+	})
+	if err := configureRelaySet(ctx, plane, relays); err != nil {
+		return err
+	}
 	names := make([]string, 0, len(fixed))
 	for _, entry := range fixed {
 		names = append(names, entry.name)
@@ -82,6 +107,7 @@ func run() error {
 			dialOut = append(dialOut, entry.name)
 		}
 	}
+	plane.ConfigureWorkerRegistration(credential, *dynamic)
 	links := plane.ConfigureDialOut(dialOut, r)
 	handler := links.Handler(controlHandler(plane, r, *demoRegister, testWorkers, testWorkerClient(), *clockProber))
 	var handlers sync.WaitGroup
@@ -119,7 +145,18 @@ func run() error {
 	}()
 	firstRelay := make(chan struct{})
 	registrationDone := make(chan struct{})
-	go func() { defer close(registrationDone); registerRestartedRelay(ctx, plane, r, firstRelay) }()
+	go func() {
+		defer close(registrationDone)
+		var registrations sync.WaitGroup
+		for _, entry := range relays {
+			var first chan<- struct{}
+			if entry.remote == r {
+				first = firstRelay
+			}
+			registrations.Go(func() { registerRestartedRelay(ctx, plane, entry.id, entry.remote, first) })
+		}
+		registrations.Wait()
+	}()
 	defer func() { cancel(); <-registrationDone }()
 	select {
 	case <-firstRelay:
@@ -165,8 +202,12 @@ func main() {
 
 // A new relay process loses its private-leg registry. Re-register live workers
 // on each tick, including late registrations and rejoins in the same instance.
-func registerRestartedRelay(ctx context.Context, plane *controlplane.Plane, r *controlplane.RemoteRelay, first chan<- struct{}) {
-	var registry controlplane.RelayWorkerRegistry
+func registerRestartedRelay(ctx context.Context, plane *controlplane.Plane, slot string, r *controlplane.RemoteRelay, first chan<- struct{}) {
+	registerRelayLoop(ctx, plane, slot, r, first, plane.AuthorityChanges())
+}
+
+func registerRelayLoop(ctx context.Context, plane *controlplane.Plane, slot string, r *controlplane.RemoteRelay, first chan<- struct{}, authority <-chan struct{}) {
+	registry := controlplane.RelayWorkerRegistry{Slot: slot}
 	healthy := false
 	lastInstance, lastRegistered := "", 0
 	for attempt, delay := 1, 100*time.Millisecond; ; attempt++ {
@@ -181,10 +222,10 @@ func registerRestartedRelay(ctx context.Context, plane *controlplane.Plane, r *c
 			log.Printf("relay bootstrap attempt=%d instance=%s workers=%d result=%s", attempt, instance, registered, bootstrapResult(err))
 		}
 		healthy, lastInstance, lastRegistered = err == nil, instance, registered
-		if attempt == 1 {
+		if attempt == 1 && first != nil {
 			close(first)
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, controlplane.ErrNotReady) {
 			delay = min(delay*2, 5*time.Second)
 		} else {
 			delay = 100 * time.Millisecond
@@ -194,7 +235,7 @@ func registerRestartedRelay(ctx context.Context, plane *controlplane.Plane, r *c
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-plane.AuthorityChanges():
+		case <-authority:
 			timer.Stop()
 			delay = 100 * time.Millisecond
 		case <-timer.C:

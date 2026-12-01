@@ -88,7 +88,7 @@ func TestBootPlanUsesTLSActualTemplateAndServiceAffinity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, directive := range []string{"log tracking\n", "logdir /var/log/chrony\n", "maxclockerror 1\n"} {
+		for _, directive := range []string{"server " + TimeIP + " prefer iburst minpoll 3 maxpoll 3\n", "log tracking\n", "logdir /var/log/chrony\n", "maxclockerror 1\n"} {
 			if !strings.Contains(string(config), directive) {
 				t.Fatal("tracking log configuration missing", slot, directive)
 			}
@@ -270,7 +270,7 @@ func TestTemplateChronyScriptMatchesInstallBlock(t *testing.T) {
 		pass          bool
 	}{
 		{"template", string(written), true},
-		{"rehearsal-reference", "server 10.42.0.5 prefer iburst minpoll 0 maxpoll 0\n", false},
+		{"rehearsal-reference", "server " + TimeIP + " prefer iburst minpoll 3 maxpoll 3\n", false},
 		{"slower-poll", strings.Replace(string(written), "minpoll 3 maxpoll 3", "minpoll 4 maxpoll 4", 1), false},
 	} {
 		if err = os.WriteFile(conf, []byte(row.content), 0644); err != nil {
@@ -380,7 +380,7 @@ func TestContainerTemplateBoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config := Config{Name: fmt.Sprintf("relais-template-%d", os.Getpid()), Version: os.Getenv("RELAIS_REHEARSAL_VERSION"), Architecture: os.Getenv("RELAIS_REHEARSAL_ARCH"), ArchiveSHA256: os.Getenv("RELAIS_REHEARSAL_SHA256"), StorePort: 16379}
+	config := Config{Name: fmt.Sprintf("relais-template-%d", os.Getpid()), Version: os.Getenv("RELAIS_REHEARSAL_VERSION"), Architecture: os.Getenv("RELAIS_REHEARSAL_ARCH"), ArchiveSHA256: os.Getenv("RELAIS_REHEARSAL_SHA256"), StorePort: 16379, RelayTwo: os.Getenv("RELAIS_REHEARSAL_RELAY_TWO") == "1"}
 	topology, err := Load(os.DirFS("../.."), config)
 	if err != nil {
 		t.Fatal(err)
@@ -400,11 +400,16 @@ func TestContainerTemplateBoot(t *testing.T) {
 			t.Error(x)
 		}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
+	budget := 25 * time.Minute
+	if deadline, ok := t.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)-2*time.Minute)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	if err = d.Boot(ctx); err != nil {
 		t.Fatal(err)
 	}
+	verifyRelayIsolation(t, ctx, d)
 	if err = d.NegativeControls(ctx, func(context.Context, string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}

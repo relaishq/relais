@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,7 +32,13 @@ const (
 
 // CallOptions shape the call the caller makes.
 type CallOptions struct {
-	RelayChange bool // advertise relay-change support and open the event stream
+	// ExternalWorker selects a named worker on an external control endpoint.
+	// Empty preserves the existing Worker index/automatic placement behavior.
+	ExternalWorker string
+	// RelayLossEvidence enables the dedicated operator caller's episode record.
+	// It does not change the shared Report JSON or enable relay changes itself.
+	RelayLossEvidence bool
+	RelayChange       bool // advertise relay-change support and open the event stream
 	// MediaProgress declares A (ADR 0016 section 5) and reports per-MID
 	// progress after each restart. The Pion caller has no audio decoder, so
 	// its report uses fresh per-MID packet progress: a protocol stand-in for
@@ -111,6 +119,9 @@ type Call struct {
 	inboundMedia      atomic.Pointer[time.Time]
 	liveMedia         atomic.Bool
 	iceStalled        atomic.Bool
+	// iceRestarts is odd while CreateOffer restarts the caller's ICE agent;
+	// it advances once on entry and once on return (see restartRaced).
+	iceRestarts atomic.Uint64
 
 	eventsCancel context.CancelFunc
 	restartErr   error
@@ -167,6 +178,7 @@ type Call struct {
 // is a *DialError that carries what the caller observed.
 func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err error) {
 	rec := newRecorder()
+	rec.relayLossEvidence = opts.RelayLossEvidence
 	// A failed dial reads its evidence before it closes the call, so the
 	// teardown does not appear in the report.
 	defer func() {
@@ -218,21 +230,6 @@ func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err e
 	}
 	pc.SCTP().Transport().OnStateChange(call.dtlsStateChange)
 
-	call.audio, call.audioSSRC, err = call.addTrack(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: opusSampleRate, Channels: 2}, kindAudio)
-	if err != nil {
-		return call, err
-	}
-	rec.sentAudio.SSRC = call.audioSSRC
-	if opts.Video {
-		call.video, call.videoSSRC, err = call.addTrack(
-			webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: vp8ClockRate}, kindVideo)
-		if err != nil {
-			return call, err
-		}
-		rec.sentVideo.SSRC = call.videoSSRC
-	}
-
 	connected := make(chan struct{})
 	var connectedOnce sync.Once
 	failed := make(chan webrtc.PeerConnectionState, 1)
@@ -254,10 +251,33 @@ func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err e
 		rec.iceConnectionState(state)
 		iceStalled.Store(state == webrtc.ICEConnectionStateDisconnected || state == webrtc.ICEConnectionStateFailed)
 	})
-	pc.OnSignalingStateChange(rec.signalingState)
-	pc.OnNegotiationNeeded(rec.negotiationNeeded)
 	pc.OnTrack(call.onTrack)
 
+	pc.OnNegotiationNeeded(rec.negotiationNeeded)
+	call.audio, call.audioSSRC, err = call.addTrack(
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: opusSampleRate, Channels: 2}, kindAudio)
+	if err != nil {
+		return call, err
+	}
+	rec.sentAudio.SSRC = call.audioSSRC
+	if opts.Video {
+		call.video, call.videoSSRC, err = call.addTrack(
+			webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: vp8ClockRate}, kindVideo)
+		if err != nil {
+			return call, err
+		}
+		rec.sentVideo.SSRC = call.videoSSRC
+	}
+
+	// Applying the offer can suppress the initial negotiationneeded event.
+	// Let the initial tracks request it before starting their exchange.
+	select {
+	case <-rec.initialNegotiationNeeded:
+	case state := <-failed:
+		return call, fmt.Errorf("callharness: connection %s before initial offer", state)
+	case <-ctx.Done():
+		return call, ctx.Err()
+	}
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
 		return call, err
@@ -274,7 +294,7 @@ func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err e
 
 	call.offer = pc.LocalDescription().SDP
 	rec.offerAnswerExchange()
-	answer, resourceURL, err := h.postOffer(ctx, opts.Worker, call.offer, opts.RelayChange, opts.RelayChange && (opts.MediaProgress || opts.WithholdMediaProgress))
+	answer, resourceURL, err := h.postOfferWithWorker(ctx, opts.Worker, opts.ExternalWorker, call.offer, opts.RelayChange, opts.RelayChange && (opts.MediaProgress || opts.WithholdMediaProgress))
 	if err != nil {
 		return call, err
 	}
@@ -285,7 +305,7 @@ func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err e
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
 		return call, err
 	}
-	rec.markNegotiated()
+	rec.markNegotiated(pc)
 	call.localUfrag = iceUfrag(pc.LocalDescription())
 	call.remoteUfrag = iceUfrag(pc.RemoteDescription())
 	if opts.RelayChange {
@@ -520,11 +540,15 @@ func (c *Call) sendAudio(ctx context.Context, end time.Time) error {
 		if err != nil {
 			return err
 		}
+		restarts := c.iceRestarts.Load()
 		if err := c.audio.WriteSample(media.Sample{Data: frame, Duration: frameDuration}); err != nil {
-			return fmt.Errorf("callharness: send audio: %w", err)
+			if !c.restartRaced(err, restarts) {
+				return fmt.Errorf("callharness: send audio: %w", err)
+			}
+		} else {
+			c.rec.sent(kindAudio, false)
+			pacer.sentFrame()
 		}
-		c.rec.sent(kindAudio, false)
-		pacer.sentFrame()
 
 		select {
 		case <-ctx.Done():
@@ -535,6 +559,37 @@ func (c *Call) sendAudio(ctx context.Context, end time.Time) error {
 	}
 
 	return nil
+}
+
+// restartRaced reports a media write that failed only because the caller's
+// own ICE restart overlapped it: Pion's Agent.Restart closes the old pair's
+// connection, and a write that already chose that pair fails with
+// io.ErrClosedPipe. A browser keeps sending through its ICE restart, so the
+// caller drops that frame (it is not counted as sent) and continues. restarts
+// is iceRestarts read before the write. Any other failure, a closed pipe
+// joined with any other error, or a closed pipe outside a restart, still
+// ends the send.
+func (c *Call) restartRaced(err error, restarts uint64) bool {
+	return onlyClosedPipe(err) && (restarts%2 == 1 || c.iceRestarts.Load() != restarts)
+}
+
+// onlyClosedPipe reports an error made only of io.ErrClosedPipe. WriteSample
+// joins its per-packet errors into one value that matches io.ErrClosedPipe
+// when any part does, and does not expose the parts; its message has one
+// line per part, so every line must be the closed-pipe message. This is a
+// narrow check for the pinned Pion stale-pair path, which returns the bare
+// sentinel: a wrapped closed pipe with extra text fails closed (the send ends),
+// and an unrelated error whose text equals the sentinel's is not told apart.
+func onlyClosedPipe(err error) bool {
+	if !errors.Is(err, io.ErrClosedPipe) {
+		return false
+	}
+	for _, line := range strings.Split(err.Error(), "\n") {
+		if line != io.ErrClosedPipe.Error() {
+			return false
+		}
+	}
+	return true
 }
 
 // sendVideo sends one VP8 frame per frame interval. When the worker asks for
@@ -574,11 +629,15 @@ func (c *Call) sendVideo(ctx context.Context, end time.Time) error {
 			return err
 		}
 		frame = c.rec.sendingVideo(frame, requestedAt, src.frameDuration) // records the observable PictureID before writing
+		restarts := c.iceRestarts.Load()
 		if err := c.video.WriteSample(media.Sample{Data: frame, Duration: src.frameDuration}); err != nil {
-			return fmt.Errorf("callharness: send video: %w", err)
+			if !c.restartRaced(err, restarts) {
+				return fmt.Errorf("callharness: send video: %w", err)
+			}
+		} else {
+			c.rec.sent(kindVideo, keyframe)
+			pacer.sentFrame()
 		}
-		c.rec.sent(kindVideo, keyframe)
-		pacer.sentFrame()
 
 		select {
 		case <-ctx.Done():
@@ -628,6 +687,10 @@ func (c *Call) RequestKeyframe(request KeyframeRequest) error {
 // briefly for the last echoed packets, stops recording, sends the WHIP-style
 // DELETE, closes the PeerConnection and runs the full video decode.
 func (c *Call) Hangup(ctx context.Context) (*Report, error) {
+	return c.hangup(ctx, nil)
+}
+
+func (c *Call) hangup(ctx context.Context, stopSending func()) (*Report, error) {
 	select {
 	case <-time.After(echoDrain):
 	case <-ctx.Done():
@@ -638,6 +701,9 @@ func (c *Call) Hangup(ctx context.Context) (*Report, error) {
 		c.rec.iceRestartObserved()
 	}
 	takeoverErr := c.collectFinalTakeovers(ctx)
+	if stopSending != nil {
+		stopSending()
+	}
 	c.rec.hangup()
 	remoteAddr := c.selectedRemoteAddr()
 
@@ -705,11 +771,11 @@ func newCallerAPI(rec *recorder, browserLike bool, socket *callerSocket, iceChec
 	}
 
 	registry := &interceptor.Registry{}
-	if err := webrtc.RegisterDefaultInterceptors(mediaEngine, registry); err != nil {
+	if err := webrtc.RegisterDefaultInterceptorsWithOptions(mediaEngine, registry, webrtc.WithInterceptorLoggerFactory(socket.loggers)); err != nil {
 		return nil, err
 	}
 
-	settings := webrtc.SettingEngine{LoggerFactory: newCallerLoggerFactory(rec)}
+	settings := webrtc.SettingEngine{LoggerFactory: socket.loggers}
 	if rec.crypto != nil {
 		// The writer consumes secrets in memory only; it never logs them.
 		settings.SetDTLSKeyLogWriter(rec.crypto)

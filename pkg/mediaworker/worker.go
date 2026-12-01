@@ -82,6 +82,7 @@ package mediaworker
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -265,16 +266,19 @@ type RelayConfig struct {
 // Worker is a media worker. It owns one UDP socket, or shares one with other
 // workers (see Socket), and the sessions that run over it.
 type Worker struct {
-	relaySlots  map[string]RelaySlot
-	byRelayPath map[relayPath]*session
-	splitLimits SnapshotLimits
-	taskDrain   taskDrain
-	moveBytes   atomic.Int64
-	agents      agentCounters
-	metrics     workerMetrics
-	cfg         Config
-	log         logging.LeveledLogger
-	conn        packetConn // its own UDP socket, a port on a shared Socket, or the relay leg (relayConn)
+	instance     string
+	relaySlots   map[string]RelaySlot
+	relayEpochs  map[string]uint64
+	relayCutoffs map[string]uint64
+	byRelayPath  map[relayPath]*session
+	splitLimits  SnapshotLimits
+	taskDrain    taskDrain
+	moveBytes    atomic.Int64
+	agents       agentCounters
+	metrics      workerMetrics
+	cfg          Config
+	log          logging.LeveledLogger
+	conn         packetConn // its own UDP socket, a port on a shared Socket, or the relay leg (relayConn)
 	// localAddr is the UDP socket the worker reads: its own or the shared
 	// Socket's. mediaAddr is where callers send: localAddr, or behind a
 	// relay the relay's public address.
@@ -404,6 +408,7 @@ func start(cfg Config, conn packetConn, localAddr netip.AddrPort) *Worker {
 		mediaAddr = cfg.Relay.PublicAddr
 	}
 	worker := &Worker{
+		instance:      rand.Text(),
 		cfg:           cfg,
 		splitLimits:   cfg.splitLimits,
 		log:           cfg.LoggerFactory.NewLogger("mediaworker"),
@@ -545,6 +550,7 @@ func (w *Worker) createSession(ctx context.Context, offerSDP, slotID string, pla
 			sess.close()
 			return "", "", err
 		}
+		traceRestartOffer("worker-restart-initial", sess.id, offerSDP)
 	}
 	answer, err := buildAnswer(offer, sess.answerParams())
 	if err != nil {

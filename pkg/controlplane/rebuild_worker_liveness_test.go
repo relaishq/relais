@@ -3,7 +3,6 @@ package controlplane
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -24,7 +23,7 @@ func TestRebuildSlowStatusWorkerKeepsHeartbeats(t *testing.T) {
 			live, err := store.Claim(context.Background(), "slow-live-status", source, time.Minute)
 			require.NoError(t, err)
 			var slowReplies atomic.Int32
-			slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			slow := fixtureServer("slow", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !restartWait(r.Context(), delay) {
 					return
 				}
@@ -32,11 +31,12 @@ func TestRebuildSlowStatusWorkerKeepsHeartbeats(t *testing.T) {
 				privateapi.Write(w, mediaworker.WorkerStatus{Address: source, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: live.SessionID, Owner: source, Epoch: live.Epoch}}})
 			}))
 			defer slow.Close()
-			fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fast := fixtureServer("fast", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				privateapi.Write(w, mediaworker.WorkerStatus{Address: target, InventoryKnown: true})
 			}))
 			defer fast.Close()
 			p := New(&fakeRelay{}, store)
+			p.ConfigureWorkerRegistration(fixtureCredential, false)
 			require.NoError(t, p.EnableRestart())
 			p.SetRelayReady(true)
 			// Restore the same worker identities, as a successor does.
@@ -68,7 +68,7 @@ func TestRebuildSlowStatusWorkerKeepsHeartbeats(t *testing.T) {
 							exists := p.workers[worker.Name] != nil
 							p.mu.Unlock()
 							if exists {
-								if _, err := p.remoteHeartbeat(worker.Name, HeartbeatRequest{Address: worker.Address}); err != nil {
+								if _, err := p.remoteHeartbeat(context.Background(), worker.Name, HeartbeatRequest{Address: worker.Address}); err != nil {
 									heartbeatFailures.Add(1)
 								}
 							}
@@ -108,9 +108,10 @@ func TestRebuildSlowStatusWorkerKeepsHeartbeats(t *testing.T) {
 func TestRebuildUnknownWorkerWaitsForHeartbeatBeforePlacement(t *testing.T) {
 	store := sessionstore.NewMemory()
 	source := netip.MustParseAddrPort("127.0.0.1:23523")
-	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	slow := fixtureServer("slow", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
 	defer slow.Close()
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeTestControl(t, p)
 	p.SetRelayReady(true)
 	require.NoError(t, p.controlRecord(context.Background(), "worker:a", FixedWorker{Name: "a", URL: slow.URL, Address: source}))
@@ -125,7 +126,7 @@ func TestRebuildUnknownWorkerWaitsForHeartbeatBeforePlacement(t *testing.T) {
 	status, err := p.Status(context.Background())
 	require.NoError(t, err)
 	require.True(t, status.Workers[0].LivenessUnknown)
-	_, err = p.remoteHeartbeat("a", HeartbeatRequest{Address: source, Token: "prior-completed-token"})
+	_, err = p.remoteHeartbeat(context.Background(), "a", HeartbeatRequest{Address: source, Token: "prior-completed-token"})
 	require.NoError(t, err, "a slow status response must not reject the worker's prior heartbeat token")
 	worker, err := p.pick(context.Background(), "a", netip.AddrPort{})
 	require.NoError(t, err)
@@ -152,9 +153,10 @@ func TestRebuildHeartbeatDoesNotRepeatFailedCreateObservation(t *testing.T) {
 	store := &heartbeatDuringRebuildStore{Memory: sessionstore.NewMemory()}
 	addr := netip.MustParseAddrPort("127.0.0.1:23524")
 	var reads atomic.Int32
-	worker := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { reads.Add(1); <-r.Context().Done() }))
+	worker := fixtureServer("a", http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { reads.Add(1); <-r.Context().Done() }))
 	defer worker.Close()
 	p := New(&fakeRelay{}, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	require.NoError(t, p.EnableRestart())
 	lease, err := store.ClaimControl(context.Background(), "rebuild", 30*time.Second)
 	require.NoError(t, err)
@@ -163,7 +165,10 @@ func TestRebuildHeartbeatDoesNotRepeatFailedCreateObservation(t *testing.T) {
 	p.SetRelayReady(true)
 	require.NoError(t, p.controlRecord(context.Background(), "worker:a", FixedWorker{Name: "a", URL: worker.URL, Address: addr}))
 	require.NoError(t, p.controlRecord(context.Background(), "create:interrupted", createIntent{Worker: "a"}))
-	store.heartbeat = func() { _, err := p.remoteHeartbeat("a", HeartbeatRequest{Address: addr}); require.NoError(t, err) }
+	store.heartbeat = func() {
+		_, err := p.remoteHeartbeat(context.Background(), "a", HeartbeatRequest{Address: addr})
+		require.NoError(t, err)
+	}
 	started := time.Now()
 	require.NoError(t, p.rebuild(context.Background(), []FixedWorker{{Name: "a", URL: worker.URL}}))
 	elapsed := time.Since(started)

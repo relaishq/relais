@@ -5,11 +5,67 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestBootRetriesOnlyBaseImageRateLimits(t *testing.T) {
+	throttled := CommandResult{Code: code(1), Stderr: []byte("#2 ERROR: unexpected status from HEAD request to https://registry-1.docker.io/v2/library/base/manifests/tag: 429 Too Many Requests")}
+	packageLimit := CommandResult{Code: code(1), Stderr: []byte("#2 [internal] load metadata for docker.io/library/base:tag\n#2 DONE\n#4 ERROR: package mirror: 429 Too Many Requests")}
+	for _, tc := range []struct {
+		name     string
+		results  []CommandResult
+		deadline time.Duration
+		want     string
+	}{
+		{"recovered", []CommandResult{throttled, {Code: code(0)}}, time.Minute, ""},
+		{"package mirror", []CommandResult{packageLimit}, time.Minute, "container-step-failed:image"},
+		{"different second failure", []CommandResult{throttled, packageLimit}, time.Minute, "container-step-failed:image"},
+		{"unconfirmed", []CommandResult{{Err: errors.New("lost exit status"), Stderr: throttled.Stderr}}, time.Minute, "container-step-failed:image"},
+		{"truncated", []CommandResult{{Code: code(1), Truncated: true, Stderr: throttled.Stderr}}, time.Minute, "container-step-failed:image"},
+		{"deadline during backoff", []CommandResult{throttled}, time.Second, context.DeadlineExceeded.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				hosts := &serialBootRunner{runner: &bootRunner{}}
+				d := identityDeployment(t, commandRunner(func(ctx context.Context, c Command) CommandResult {
+					if c.Label != "image" {
+						return hosts.Run(ctx, c)
+					}
+					if attempts >= len(tc.results) {
+						t.Fatalf("unexpected build after %d attempts", attempts)
+					}
+					attempts++
+					return tc.results[attempts-1]
+				}))
+				data := []byte("release archive")
+				if err := os.WriteFile(d.Archive, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				d.Topology.Config.ArchiveSHA256 = hash(data)
+				ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
+				defer cancel()
+				err := d.Boot(ctx)
+				if tc.want == "" {
+					require.NoError(t, err)
+				} else {
+					require.EqualError(t, err, tc.want)
+				}
+				require.Equal(t, len(tc.results), attempts)
+			})
+		})
+	}
+}
 
 func TestImageUsesAL2023CurlProvider(t *testing.T) {
 	raw, err := assets.ReadFile("assets/Dockerfile")
@@ -19,6 +75,39 @@ func TestImageUsesAL2023CurlProvider(t *testing.T) {
 	for _, word := range strings.Fields(string(raw)) {
 		if word == "curl" || word == "--allowerasing" {
 			t.Fatal("image must retain the base curl-minimal provider")
+		}
+	}
+}
+
+func TestRehearsalLeavesNftInstallationToSSMRelayBoot(t *testing.T) {
+	raw, err := assets.ReadFile("assets/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "RUN ") && strings.Contains(line, "dnf install") && strings.Contains(line, "nftables") {
+			t.Fatal("image pre-installs the relay isolation prerequisite")
+		}
+	}
+	if !strings.Contains(string(raw), "RUN ! command -v nft\n") {
+		t.Fatal("image must refuse an already installed nft")
+	}
+	c := fixtureConfig()
+	c.RelayTwo = true
+	topology, err := Load(os.DirFS("../.."), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, slot := range []string{"relay", "relay-two"} {
+		var node struct {
+			SSM        string   `json:"ssm"`
+			Components []string `json:"components"`
+		}
+		if err := json.Unmarshal([]byte(topology.Hosts[slot].Metadata.Files["/etc/relais/node.json"].Content), &node); err != nil {
+			t.Fatal(err)
+		}
+		if node.SSM != "true" || !slices.Equal(node.Components, []string{"relay"}) {
+			t.Fatalf("%s does not select the template's operator relay install: %+v", slot, node)
 		}
 	}
 }

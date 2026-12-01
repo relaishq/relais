@@ -172,6 +172,23 @@ class DocsOnlyReaders(unittest.TestCase):
                 self.assertTrue(self.errors('pkg/a/a_test.go', source))
         self.assertFalse(self.errors('pkg/a/a_test.go', '"../../docs/[x]emo.md" "../../docs/*.png"'))
 
+    def test_quoted_markdown_paths_with_spaces(self):
+        doc = 'docs/Release Notes.md'
+        root_doc = 'Release Notes.md'
+        quoted_doc = 'docs/"Draft" Notes.md'
+        files = [doc, root_doc, quoted_doc, 'Notes.md']
+        for path, source, expected in (
+            ('pkg/a/a_test.go', 'os.ReadFile("../../docs/Release Notes.md")', doc),
+            ('pkg/a/a_test.go', 'os.ReadFile(`../../Release Notes.md`)', root_doc),
+            ('scripts/x/test_page.py', "Path('docs/Release Notes.md').read_text()", doc),
+            ('scripts/x/run.sh', 'cat "./Release Notes.md"', root_doc),
+            ('scripts/x/test_page.py', r'Path("docs/\"Draft\" Notes.md").read_text()', quoted_doc),
+            ('scripts/x/run.sh', r'cat "docs/\"Draft\" Notes.md"', quoted_doc),
+        ):
+            with self.subTest(path=path, source=source):
+                self.assertTrue(doc_reader_errors(path, source, ['Notes.md'], files))
+                self.assertFalse(doc_reader_errors(path, source, [expected], files))
+
     def test_joined_path_readers_fail(self):
         for path, source in (('pkg/a/a_test.go', 'os.ReadFile(filepath.Join("..", "..", "docs", name))'),
                              ('pkg/a/a.go', 'root := filepath.Join(repo, `docs`)'),

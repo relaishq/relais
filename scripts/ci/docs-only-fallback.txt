@@ -9,6 +9,8 @@ docs/api_reference.md
 docs/build-an-agent.md
 # Read by pkg/mediaworker/agent_limits_snapshot_interval_test.go.
 docs/adr/0010-pluggable-agents.md
+# Read by scripts/ci/test_rehearsal_flakes.py to verify the tracking issue.
+docs/dev/ci.md
 # Ships in release archives (scripts/release/build-archives.sh).
 README.md
 

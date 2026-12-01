@@ -33,6 +33,7 @@ type moveTransfer struct {
 	candidate               *sessionstore.Lease
 	plannedState            []byte
 	planned                 bool
+	plannedStart            *time.Time // Original control-clock start, retained across retries.
 	held                    bool
 	plannedHoldTarget       *registration // A planned hold may auto-release to this possibly adopted target.
 	snapshot                recoverySnapshot
@@ -119,6 +120,14 @@ func (m *moveRecovery) recover(ctx context.Context, source *registration, listed
 // the call was already terminal (its pending work is then cleared).
 func (m *moveRecovery) continueLocked(ctx context.Context, source *registration, c *call, listed sessionstore.Lease, detected time.Time) (outcome *MoveResult) {
 	p := m.plane
+	// The listed worker can be the unconfirmed target of another source's
+	// retained transfer. Its recovery must settle that original operation.
+	p.mu.Lock()
+	otherSource := len(p.relaySet) > 0 && m.pending[source][c.id] == nil && m.pendingLocked(c.id)
+	p.mu.Unlock()
+	if otherSource {
+		return nil
+	}
 	if err := p.beginIntent(ctx, c, "takeover", listed); err != nil {
 		return nil
 	}
@@ -219,7 +228,15 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 			}
 		} else if err == nil {
 			if existing != nil && existing.held {
-				_, _ = p.relay.ReleaseSession(c.id, lease.Worker)
+				if existing.relay == nil {
+					// An interrupted operation can lose its listed tenure before
+					// rebuild has resolved the relay for its retained hold.
+					existing.relay, err = p.handoffRelay(ctx, c, lease, false)
+					if err != nil {
+						return
+					}
+				}
+				_, _ = existing.relay.ReleaseSession(c.id, lease.Worker)
 			}
 			m.finishPending(source, c.id)
 		}
@@ -266,7 +283,6 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 	if pending.unrequested {
 		detected = pending.firstDetection
 	}
-	r := p.relay
 	lastHeartbeat := source.observation.recoveryHeartbeat()
 	p.mu.Unlock()
 	res := MoveResult{Kind: "takeover", ID: c.id, From: source.name, Start: detected,
@@ -359,7 +375,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 						o := &w.observation
 						// Before the first heartbeat, lastHeartbeat dates registration,
 						// not liveness. Only the rebuild deadline bounds that wait.
-						if p.links != nil && p.links.entries[w.name] != nil && !excluded[w.addr] &&
+						if p.links != nil && p.links.entry(w.name) != nil && !excluded[w.addr] &&
 							(o.linkDown || o.livenessUnknown) && !o.dead && !o.draining && !o.recovering &&
 							(o.livenessUnknown || m.observationTime().Sub(o.lastHeartbeat) < p.config.DeadAfter) {
 							returning = true
@@ -453,10 +469,14 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 			pending.lease = transferred
 			p.mu.Unlock()
 		}
-		if err = p.settleDeadRelayChange(ctx, transferred); err != nil {
-			p.unreserve(target)
-			return
+		if pending.relay == nil {
+			pending.relay, err = p.handoffRelay(ctx, c, transferred, true)
+			if err != nil {
+				p.unreserve(target)
+				return
+			}
 		}
+		r := pending.relay
 		// A planned hold may already have flushed to this target after its
 		// resume reply was lost. Confirmation must never replay its live input
 		// against the old export checkpoint. A different target can still replay.
@@ -695,6 +715,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 				now := time.Now()
 				c.stateMu.Lock()
 				c.lastMove, c.lastMoveKind = &now, res.Kind
+				c.lastMoveStart = pending.plannedStart
 				c.moveCount++
 				if !pending.planned {
 					c.takeoverCount++
@@ -876,6 +897,9 @@ func (m *moveRecovery) finishPending(source *registration, id string) {
 // retainCleanupLocked runs under the call and registry locks, before pending
 // removal or cleanup consumes the retained route and hold.
 func (m *moveRecovery) retainCleanupLocked(c *call, pending *moveTransfer) {
+	if pending.relay != nil {
+		c.cleanupRelay = pending.relay
+	}
 	c.cleanupPlanned = c.cleanupPlanned || pending.held || pending.planned
 	routed := pending.routedLease
 	if routed.Epoch == 0 || sameTenure(routed, c.lossLease) {
@@ -960,6 +984,9 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 	}
 	current, err := p.store.Get(ctx, intent.ID)
 	if errors.Is(err, sessionstore.ErrEnded) || errors.Is(err, sessionstore.ErrNotFound) {
+		if err := p.forgetInterruptedTenures(ctx, intent); err != nil {
+			return err
+		}
 		if err := p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token); err != nil {
 			return err
 		}
@@ -979,10 +1006,14 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 		if ok && installed.Owner == current.Worker {
 			// Route repair/release is idempotent coordination. Never re-export or
 			// re-resume a tenure that the store and live worker both confirm.
-			if err := moveAtEpoch(p.relay, intent.ID, netip.AddrPort{}, current.Worker, current.Epoch); err != nil {
+			r, err := p.handoffRelay(ctx, c, current, false)
+			if err != nil {
 				return err
 			}
-			if _, err := p.relay.ReleaseSession(intent.ID, current.Worker); err != nil && !errors.Is(err, privateapi.ErrUncertain) {
+			if err := moveAtEpoch(r, intent.ID, netip.AddrPort{}, current.Worker, current.Epoch); err != nil {
+				return err
+			}
+			if _, err := r.ReleaseSession(intent.ID, current.Worker); err != nil && !errors.Is(err, privateapi.ErrUncertain) {
 				// No hold is normal when the operation stopped before its barrier.
 				// The relay backstop also expires holds while control is absent.
 				if !errors.Is(err, relay.ErrHoldExpired) {

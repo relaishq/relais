@@ -8,23 +8,27 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/relaishq/relais/internal/operatorevidence"
 	"github.com/relaishq/relais/internal/operatorgates"
 	"github.com/relaishq/relais/internal/operatorgates/clocks"
+	"github.com/relaishq/relais/internal/relayloss"
 	"github.com/relaishq/relais/pkg/operator"
 )
 
 func passingReport() Report {
-	r := Report{ScenarioSHA256: strings.Repeat("a", 64), Cleanup: true, CPU: CPUReport{Calibration: Calibration{Passed: true}}, Pool: &operatorevidence.Summary{CompleteMedia: true, Status: operator.Passed, QualifiedMoves: 20, QualifiedTakeovers: 10, ExpectedCalls: 4, CompletedCalls: 4, RelayCalls: 1, MetricCount: 1, EventCount: 30, IncludedPhases: 4}}
+	r := Report{ScenarioSHA256: strings.Repeat("a", 64), Cleanup: true, CPU: CPUReport{Calibration: Calibration{Passed: true}}, Pool: &operatorevidence.Summary{CompleteMedia: true, Status: operator.Passed, QualifiedMoves: 20, QualifiedTakeovers: 16, ExpectedCalls: 4, CompletedCalls: 4, RelayCalls: 1, MetricCount: 1, EventCount: 36, IncludedPhases: 4}}
+	r.RelayLoss = &relayloss.Report{Completed: true}
+	for i := range relayloss.CallCount {
+		r.RelayLoss.Calls = append(r.RelayLoss.Calls, relayloss.Call{Number: i + 1, Gap: time.Second, Recovered: true})
+	}
 	for _, g := range CoveredGates {
 		r.Gates = append(r.Gates, GateReport{Gate: g, ProcedureCompleted: true, ProcedureResult: operatorgates.ProcedureResult{Status: operator.Passed, Process: operatorgates.ProcessEvidence{CompletedSteps: 1}, Media: &operatorgates.MediaSummary{Status: operator.Passed}}, CallerStopped: true})
 	}
 	for i, g := range CoveredGates {
-		n := 10
-		if i == 3 {
-			n = 0
-		}
+		target := operatorgates.TrialTargets(g)
+		n := target.Moves + target.Takeovers
 		r.Pool.PhaseDiagnostics = append(r.Pool.PhaseDiagnostics, operatorevidence.PhaseDiagnostic{Phase: i, Gate: string(g), EventCount: n, Included: true})
 	}
 	zero, one := uint64(0), uint64(1)
@@ -125,6 +129,10 @@ func TestRehearsalPassRule(t *testing.T) {
 		t.Fatal(r)
 	}
 	for name, mutate := range map[string]func(*Report){
+		"relay loss missing":     func(r *Report) { r.RelayLoss = nil },
+		"relay loss slow":        func(r *Report) { r.RelayLoss.Calls[7].Gap = 5*time.Second + 1 },
+		"relay loss incomplete":  func(r *Report) { r.RelayLoss.Completed = false },
+		"relay loss unknown":     func(r *Report) { r.RelayLoss.Calls[7].Recovered = false },
 		"unknown":                func(r *Report) { r.Latched = true },
 		"precondition":           func(r *Report) { r.Gates[0].Reason = "precondition-failed" },
 		"known failure":          func(r *Report) { r.Gates[0].Status = operator.Failure },
@@ -164,6 +172,7 @@ func TestRehearsalPassRule(t *testing.T) {
 func TestReportDropsFreeText(t *testing.T) {
 	r := passingReport()
 	secret := "BEARER-private-value"
+	r.RelayLoss.FailedPhase = secret
 	r.Errors = []string{"error " + secret}
 	r.Gates[0].Reason = secret
 	r.Gates[1].Category = secret
@@ -203,6 +212,17 @@ func TestReportPreservesRestoreFailedReason(t *testing.T) {
 	}
 }
 
+func TestBootReportsOnlyKnownReadinessCauses(t *testing.T) {
+	for _, cause := range []string{"template-chrony-missing", "container-unready:store-ready", "container-step-failed:template-chrony-w1", "container-step-failed:clock-resync-shared", "container-step-failed:verify-relay-two"} {
+		if PublicCode(cause) != cause {
+			t.Errorf("lost boot cause %q", cause)
+		}
+		if PublicCode(cause+":private-detail") != "unclassified" {
+			t.Errorf("free-form boot detail escaped for %q", cause)
+		}
+	}
+}
+
 func TestReportPreservesPreconditionCategories(t *testing.T) {
 	for _, category := range []string{"inventory", "relay-manifest-identity", "w1-not-running", "ssl-cert-verification-error", "store-incomplete", "observation", "compatibility-refused", "precondition-failed:inventory", "precondition-failed:status", "precondition-failed:live-calls", "precondition-failed:w2-local-inventory"} {
 		r := passingReport()
@@ -234,7 +254,7 @@ func TestReportPreservesSafeUnknownContext(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &saved); err != nil {
 		t.Fatal(err)
 	}
-	if len(saved.Uncertainties) != 1 || saved.Uncertainties[0] != r.Uncertainties[0] {
+	if len(saved.Uncertainties) != 1 || !reflect.DeepEqual(saved.Uncertainties[0], r.Uncertainties[0]) {
 		t.Fatal("unknown context lost from report", out.String())
 	}
 	secret := "BEARER-private-value"

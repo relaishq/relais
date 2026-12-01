@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/relaishq/relais/internal/workerauth"
+
 	"github.com/pion/logging"
 
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -34,13 +36,14 @@ const workerParam = "worker"
 // store it routes by. The store outlives relay restarts, as a shared store
 // outlives a relay process.
 type relayTopology struct {
-	links         *controlplane.WorkerLinks
-	linkURL       string
-	linkDone      chan struct{}
-	linkWorkers   sync.WaitGroup
-	linkBlocked   *sync.Map
-	owners        sessionstore.Store
-	loggerFactory logging.LoggerFactory
+	links          *controlplane.WorkerLinks
+	linkCredential workerauth.Credential
+	linkURL        string
+	linkDone       chan struct{}
+	linkWorkers    sync.WaitGroup
+	linkBlocked    *sync.Map
+	owners         sessionstore.Store
+	loggerFactory  logging.LoggerFactory
 
 	mu                   sync.Mutex
 	relay                *relay.Relay

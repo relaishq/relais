@@ -62,6 +62,7 @@ func testLoopbackProcessCut(t *testing.T, binary, addr, cut string) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
 	plane := controlplane.New(r, store)
+	configureProcessCredential(t, plane)
 	control := httptest.NewServer(plane.ProcessHandler())
 	t.Cleanup(control.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -99,7 +100,7 @@ func testLoopbackProcessCut(t *testing.T, binary, addr, cut string) {
 		select {
 		case value := <-ready:
 			p.addr = netip.MustParseAddrPort(value["media"])
-			p.remote = &controlplane.RemoteWorker{URL: value["http"]}
+			p.remote = plane.HTTPWorker(name, value["http"], nil)
 		case <-ctx.Done():
 			t.Fatal("example worker readiness timeout")
 		}

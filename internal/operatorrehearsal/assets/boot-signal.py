@@ -14,6 +14,9 @@ try:
         raise ValueError("outside scope")
     output = Path("/var/lib/rehearsal")
     output.mkdir(mode=0o700, exist_ok=True)
+    if scope["resource"] == "WorkerPool" and Path("/rehearsal/creation-complete").exists():
+        (output / "closed-signal-refused").touch(exist_ok=False)
+        sys.exit(1)
     with (output / "boot-status").open("x") as stream:
         stream.write(args[1] + "\n")
 except (ValueError, KeyError, OSError):

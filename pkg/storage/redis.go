@@ -37,6 +37,7 @@ import (
 // The client connection is safe for concurrent use by multiple goroutines.
 type RedisStorage struct {
 	client           redis.UniversalClient // Redis client connection (single or cluster)
+	stopRefresh      func()                // ends a cluster client's slot-map refresh
 	prefix           string                // Key prefix for namespacing (e.g., "myapp:")
 	sessionMaxFrames int                   // Trim window for session-wide list
 	trackMaxFrames   int                   // Trim window for per-track list
@@ -548,6 +549,15 @@ type RedisConfig struct {
 	Prefix    string      // Key prefix for namespacing (optional)
 }
 
+// redisDialTimeout bounds each connection attempt, including the TLS
+// handshake. go-redis dials in a goroutine detached from the command, so a node
+// that drops connection attempts (as an old primary can after a failover) would
+// otherwise hold a command for the five-second default and end it with only
+// the command's own deadline. Well under the two-second session store command
+// limit, a dial attempt instead fails as a dial error the caller can retry on a
+// refreshed slot map.
+const redisDialTimeout = 500 * time.Millisecond
+
 // ConnectionOptions is the common transport/auth builder for all Redis stores.
 // Retry and instrumentation policy remain with each caller.
 func (c RedisConfig) ConnectionOptions() (*redis.UniversalOptions, error) {
@@ -576,7 +586,7 @@ func (c RedisConfig) ConnectionOptions() (*redis.UniversalOptions, error) {
 	return &redis.UniversalOptions{
 		Addrs: addrs, Username: c.Username, Password: c.Password, DB: c.DB, TLSConfig: transport,
 		Protocol: 2, DisableIdentity: true, ContextTimeoutEnabled: true, DialerRetries: 1, PipelinePoolSize: -1,
-		ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second,
+		DialTimeout: redisDialTimeout, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second,
 		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 	}, nil
 }
@@ -604,14 +614,18 @@ func NewRedisStorage(config interface{}) (*RedisStorage, error) {
 		return nil, err
 	}
 	var client redis.UniversalClient
+	stopRefresh := func() {}
 	if cfg.Cluster || len(cfg.Addrs) > 0 {
-		client = redis.NewClusterClient(RedisClusterOptions(options))
+		cluster := redis.NewClusterClient(RedisClusterOptions(options))
+		stopRefresh = RefreshRedisClusterState(cluster)
+		client = cluster
 	} else {
 		client = redis.NewClient(options.Simple())
 	}
 
 	// Verify connection
 	if err := client.Ping(context.Background()).Err(); err != nil {
+		stopRefresh()
 		_ = client.Close()
 		return nil, fmt.Errorf("redis connection failed: %v", err)
 	}
@@ -623,6 +637,7 @@ func NewRedisStorage(config interface{}) (*RedisStorage, error) {
 
 	return &RedisStorage{
 		client:           client,
+		stopRefresh:      stopRefresh,
 		prefix:           prefix,
 		sessionMaxFrames: 5000,
 		trackMaxFrames:   5000,
@@ -880,5 +895,6 @@ func (s *RedisStorage) DeleteSession(ctx context.Context, sessionID string) erro
 //
 // Returns an error if the Redis connection cannot be closed cleanly.
 func (s *RedisStorage) Close() error {
+	s.stopRefresh()
 	return s.client.Close()
 }

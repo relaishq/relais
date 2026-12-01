@@ -1,6 +1,6 @@
 # Try the browser demos
 
-[Back to Relais](../README.md). Build first with `make build`; install Go 1.26+
+[Back to Relais](../README.md). Build first with `make build`; install Go 1.27+
 and `redis-server` on PATH (`brew install redis` or `sudo apt install redis-server`).
 The multi-process demo needs Redis and never uses port 6379. Current Chrome is
 the tested browser; Safari is untested.
@@ -13,7 +13,7 @@ make demo-agent
 make demo-agent DEMO_CLUSTER_FLAGS="-http=127.0.0.1:9201"
 ```
 
-Requires Go 1.26+ and `redis-server`. Open the printed URL in Chrome, click
+Requires Go 1.27+ and `redis-server`. Open the printed URL in Chrome, click
 **Start call**, and keep **Play returned audio** enabled. The worker plays an
 owned ten-note scale: one count per 500 ms of consumed audio. The scale rises
 through counts 1–9; every tenth count plays a two-tone pulse. A high chime
@@ -37,7 +37,7 @@ or tone/count checks; the page marks custom application continuity inconclusive.
 
 ## Browser cluster demo: move, drain and kill
 
-Run `make demo-cluster` with Go 1.26+ and `redis-server` on PATH, then open
+Run `make demo-cluster` with Go 1.27+ and `redis-server` on PATH, then open
 [the demo](http://localhost:9101/?source=test&autostart=0) in current Chrome.
 Click **Start call** to publish a canvas test pattern and synthetic tone, or
 select **Camera with counter and tone (720p)** to publish your camera. The page plays the
@@ -45,9 +45,12 @@ echoed video and audio; use headphones for the synthetic tone.
 The Start click also unlocks Chrome's audio autoplay policy. Keep the tab
 visible for presentation-gap measurements. This demo requires no bundler or CDN.
 
-The launcher starts its own throwaway Redis, one relay, one control plane and
+The launcher starts its own throwaway Redis, two relays, one control plane and
 **three workers as separate processes**. By default it binds HTTP and media to loopback
-and refuses Redis port **6379**. `make demo` continues to run the older
+and refuses Redis port **6379**. Each relay has distinct public UDP, private
+leg and HTTP ports. Control receives `-relay r1=URL -relay r2=URL`; each relay
+uses the matching slot and lease key. A caller still uses one public relay
+address at a time. `make demo` continues to run the older
 shared-socket page. The two demos use the same default HTTP port, so run one at
 a time or override the cluster address:
 
@@ -75,10 +78,13 @@ registrations remain in control-plane status, while `worker_pids` lists only
 live launcher-owned workers. No media or lease policy is changed.
 
 `GET /demo/status` proxies control-plane status and adds `worker_pids`, the
-`pool_size`, `expected_pool_size`, the relay media address, and dedicated Redis address. `POST /demo/kill` and
-`POST /demo/drain` take JSON `{"id":"call-id"}`; an omitted ID is accepted only
-when exactly one call exists. The launcher also forwards call creation, call moves, worker drains and
-`/status`. Creating a call requires `X-Relais-Demo-Launch-ID` with the launch
+`pool_size`, `expected_pool_size`, both relay media addresses (`relays`), and
+the dedicated Redis address. The legacy `relay` field keeps the first address.
+The startup JSON also lists both addresses in `relays`; the page shows them.
+`POST /demo/kill` and `POST /demo/drain` take JSON `{"id":"call-id"}`.
+An omitted ID is accepted only when exactly one call exists. The launcher
+forwards call creation, call moves, worker drains and `/status`. Creating a
+call requires `X-Relais-Demo-Launch-ID` with the launch
 identifier; it is not an unrestricted external signaling endpoint. Use
 [relais-signal](connect-an-app.md) for an app or an external caller. Replacement
 work belongs to the launcher lifetime even if the browser disconnects.

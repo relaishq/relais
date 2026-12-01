@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -28,15 +27,16 @@ func TestCreateRecordForDownWorkerRebuilds(t *testing.T) {
 			addrB := netip.MustParseAddrPort("127.0.0.1:23462")
 			_, err := store.Claim(ctx, "live-on-a", addrA, time.Minute)
 			require.NoError(t, err)
-			down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			down := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}))
 			defer down.Close()
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			up := fixtureServer("b", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				privateapi.Write(w, mediaworker.WorkerStatus{Address: addrB, InventoryKnown: true})
 			}))
 			defer up.Close()
 			p := New(&fakeRelay{}, store)
+			p.ConfigureWorkerRegistration(fixtureCredential, false)
 			require.NoError(t, p.EnableRestart())
 			started := time.Now()
 			lease, err := store.ClaimControl(ctx, "test-control", ControlLeaseTTL)

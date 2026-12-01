@@ -5,6 +5,7 @@ package operatorevidence
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/relaishq/relais/internal/loadgen"
@@ -168,9 +169,11 @@ func DecodeSummary(raw []byte) (Summary, error) {
 }
 
 type RawMedia struct {
-	CallerJSONL string                   `json:"callerJsonl"`
-	Events      []loadgen.EventResult    `json:"events"`
-	Receipts    []operatorcaller.Receipt `json:"receipts"`
+	CallerJSONL      string                            `json:"callerJsonl"`
+	Events           []loadgen.EventResult             `json:"events"`
+	Receipts         []operatorcaller.Receipt          `json:"receipts"`
+	CallerCompletion *operatorcaller.CompletionReceipt `json:"callerCompletion,omitempty"`
+	CallerStop       *operatorcaller.StopReceipt       `json:"callerStop,omitempty"`
 }
 type Phase struct {
 	Gate         operator.Gate
@@ -178,7 +181,9 @@ type Phase struct {
 	Registration operatorcaller.Registration
 	Raw          []byte
 	FirstFaultAt time.Time
-	DeployedSHA  string
+	// DeployedSHA names the server release. ReadPool requires it to be nonempty
+	// and to match every participant in the FreshInventory result.
+	DeployedSHA string
 	// Clocks and Inventory are successful results from Session.FreshClocks and
 	// Session.FreshInventory. Their zero values mean evidence is unavailable.
 	Clocks    clocks.Evidence
@@ -207,7 +212,7 @@ type Pool struct {
 func ReadPool(run string, phases []Phase, missing bool) (Pool, string, error) {
 	pool := Pool{RunID: run, Phases: []MediaInput{}, Missing: missing}
 	sha := ""
-	// Mixed pins are not one pool. Each release gets its own unchanged judge.
+	// Mixed caller sources are not one pool. The judge uses that same source.
 	for _, p := range phases {
 		if sha != "" && sha != p.Plan.PublicSHA {
 			return pool, "", errors.New("mixed-pool-source")
@@ -218,9 +223,13 @@ func ReadPool(run string, phases []Phase, missing bool) (Pool, string, error) {
 	for _, p := range phases {
 		r := p.Registration
 		expected, err := operatorcaller.Register(p.Plan, r.RunID, r.Sessions, r.Burst, r.Host, time.UnixMilli(r.RegisteredAt), &p.FirstFaultAt)
-		if err != nil || p.FirstFaultAt.IsZero() || p.DeployedSHA != p.Plan.PublicSHA || r.RunID != run || r.Phase != p.Plan.Phase || r.PublicSHA != p.Plan.PublicSHA || r.Near != expected.Near || !r.Near || p.Plan.Phase != operatorcaller.Survivor {
+		if err != nil || p.FirstFaultAt.IsZero() || r.RunID != run || r.Phase != p.Plan.Phase || r.PublicSHA != p.Plan.PublicSHA || r.Near != expected.Near || !r.Near || p.Plan.Phase != operatorcaller.Survivor {
 			pool.Missing = true
 			continue
+		}
+		serverMismatch := p.DeployedSHA == "" || slices.ContainsFunc(p.Inventory.Participants, func(row releasecompat.Participant) bool { return row.Commit != p.DeployedSHA })
+		if serverMismatch {
+			pool.Missing = true
 		}
 		if p.Clocks.At.IsZero() || !p.Inventory.Complete {
 			pool.Missing = true

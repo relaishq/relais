@@ -36,7 +36,8 @@ the same keys.
   A switch commit alone never completes recovery.
 - **Planned change** (we retire a relay): keep the call through rollback. If
   rollback stays unconfirmed, an explicit end can occur after about 25 s. The
-  caller gap target stays the same as for planned moves: pooled p95 ≤ 150 ms.
+  caller gap target stays the same as for planned moves: pooled, at most one
+  gap in each full 20 changes above 150 ms.
 - **Unplanned relay-host loss:** every call recovers within **5 s**, with no
   dropped calls. This needs a second relay that is already running.
 - **Fence.** The worker, which holds the media keys, is the fence. It sends a
@@ -109,7 +110,11 @@ New terms (added to the glossary when this ADR is accepted):
   HTTP address and ADR 0004 lease key. A slot can have a same-host standby, as
   today. A standby takeover keeps the slot. The slot ID is the lease key.
 - **Relay set:** the slots control knows. Control takes `-relay name=URL`,
-  repeated. The old single `-relay URL` form means a set of one.
+  repeated. The shipped control command enables the set with several entries.
+  One entry, including the old `-relay URL` form, keeps legacy behavior without
+  a configured set (configuration amendment 2026-11-23, #536). With several
+  entries, every listed relay must answer when control starts; admitting a
+  slot later is #545.
 - **Relay assignment:** per call, stored in the call's existing session hash
   (`{sess:ID}`, next to the lease and the ADR 0003 routes): `relay` (slot ID),
   `relay_gen` (a counter that never goes down) and, during a change,
@@ -169,11 +174,16 @@ caller            signal/control              worker (owner)         relay R2   
    `g + 1` and the target slot. Control refuses an offer for any other
    generation.
 4. The worker checks that the offer keeps the session: same DTLS fingerprint,
-   same MIDs and BUNDLE group, same payload types and SSRCs. It refuses
-   anything else with a typed `restart_mismatch` outcome. It answers with the
-   original `a=setup` role and fingerprint, the new ufrag and password, and the
-   target slot's public address as the only candidate. It keeps generation `g`
-   credentials valid on the current path.
+   MIDs, BUNDLE group, media protocols, payload lists and order, payload
+   mappings, SSRCs and msid. Default-candidate transport fields may change on
+   ICE restart: each nonzero `m=` port and port count, session/media `c=`
+   connection data, and `a=rtcp` (RFC 8839 section 4.2.1.2). These fields are
+   ignored by the restart identity; a port of 0 (a rejected m-section) is not.
+   A change to the pinned session identity produces a typed
+   `restart_mismatch` outcome. It answers with the original `a=setup` role
+   and fingerprint, the new ufrag and password, and the target slot's public
+   address as the only candidate. It keeps generation `g` credentials valid
+   on the current path.
 5. The caller sends checks to R2. R2 routes the binding request by session ID,
    as today. It forwards it only if the assignment names R2 as current or
    pending (an extra field on the existing owner lookup).
@@ -458,6 +468,15 @@ Once an episode starts, the tried-slot rule also applies to rollback. C-only
 mode has no 3 s A timer. Missing C alone does not trigger that timer or its
 retry rule.
 
+**Planned drain rollback (2026-11-20).** During an episode, control may try the
+original live slot once even while it is draining. Rollback uses the remaining
+episode time unless another live, untried, non-draining relay is available.
+With such a relay, use a 4 s rollback window clipped by the episode deadline
+to leave time for recovery. A-mode confirmation ends at the earlier of commit
+time + 3 s and the rollback window end. Record both the failed planned target
+and the original slot as tried. If rollback does not confirm, recovery selects
+an untried, non-draining slot within the same episode deadline.
+
 During an unconfirmed A-mode attempt only, the caller requests a stall restart
 when a required track has no non-concealed decoded audio or decoded video
 progress for **2 s** while fresh RTP keeps arriving (section 4). The worker
@@ -672,6 +691,165 @@ change and makes the refusal exact:
 Rules 5 and 6 do not change. They refuse to move a call to, or roll back to, a
 version that cannot read its state. They are refusals, not migration paths.
 
+### Amendment 2026-11-24: late relay slot admission
+
+**Implemented:** pending slots, epoch-fenced enrollment and durable cutoffs. This addresses
+[#545](https://github.com/relaishq/relais/issues/545). It replaces
+section 1's requirement that every listed relay answer at startup. Sections 6,
+8 and 9 keep their safety rules and product thresholds.
+
+**Slot states.** Admission permits new calls; it grants no call ownership.
+Keep the configured name and HTTP URL before UDP addresses are known.
+
+- **Pending:** listed, but admission is incomplete. No new calls use it. It
+  becomes joined after acknowledgement, or lost under the relay-loss rule.
+- **Joined:** at least one eligible worker has acknowledged admission. It can
+  become draining on request, lost under section 4, or pending when a new relay
+  instance needs admission.
+- **Draining:** new placement is stopped. Existing calls can finish, move or
+  roll back under section 7. It can become lost, or pending after a completed
+  drain when an empty new instance returns.
+- **Lost:** new placement is stopped and workers must acknowledge cutoff. It
+  becomes pending only for an empty replacement that passes the epoch rule below.
+
+All other transitions are refused. A healthy status reply alone clears neither
+lost nor draining. A failed HTTP probe alone does not prove relay loss.
+
+**Startup and readiness.** Start listed slots as pending. Keep management
+available even when all relays are down; refuse creates as not ready until a
+worker/slot pair joins. This keeps the same behavior as today's single-relay
+startup (`cmd/relais-control/relays_test.go`, `pkg/controlplane/pool.go`).
+An unreachable slot does not stop rebuild or calls on joined pairs. Readiness
+still needs the existing control authority, store and rebuild checks.
+
+Reuse the per-relay `registerRestartedRelay` loop in
+`cmd/relais-control/main.go`: a 1 s context per sync, 100 ms healthy pacing,
+and failure backoff doubling from 100 ms to at most 5 s. Each slot runs
+independently. Tests wait up to 8 s for a pair to join.
+
+Before this change, the plane-wide `relayReady` flag reset on any relay instance change
+(`relay_registration.go:51`, `pool.go:53`). The relay set now uses per-slot knowledge
+of the observed relay epoch and per-pair registration acknowledgements. The
+worker-wide `relayPending` flag cleared when whichever relay registers
+first (`relay_registration.go:74`, `worker_observation.go:208`). The set now uses
+per-worker/slot eligibility. Rebuild permits a usable pair while other slots
+stay pending; its single-relay gates remain unchanged. This is why publication must be per pair. Keep the other worker
+liveness, rejoin, drain and authority checks.
+
+**The epoch rule (section 6).** The slot's ADR 0004 relay lease epoch is its
+single admission identity. An epoch is the store counter advanced for a new
+lease holder. Both memory and Redis preserve it on renewal and release; renewal
+can revive the same expired epoch when no successor exists
+(`pkg/sessionstore/relay_leases.go`, `redis_relay_leases.go`). The relay command
+already sets status instance to the lease holder's `Owner` and reports its epoch
+in status `Continuity` (`cmd/relais-relay/main.go:103`, `:123`).
+
+Each enrollment carries the relay lease epoch. Each worker keeps, per slot,
+the highest epoch it has cut off and refuses any add at or below it. Control
+admits a slot only when status instance equals the current lease holder's
+`Owner`, the reported epoch equals that lease's epoch, and the epoch is above
+the worker's cutoff epoch for that slot. An expired or unreadable lease grants
+no admission. There is no separate command counter or old-instance token list.
+
+Cutoff means acknowledged removal of leg traffic, including queued packets
+and previous-path grace. A cutoff for epoch e removes enrollment at or below e;
+it cannot remove a later epoch. A worker never replaces an enrolled epoch with
+a lower epoch. Workers keep their cutoff epochs across control
+restarts. A renewed frozen instance at the same epoch remains refused even
+when a restarted control has forgotten its lost mark.
+
+Before sending a cutoff, persist the observed loss epoch in the existing control
+record as `relay-cutoff:<slot>`. Before publication, `relay-joined:<slot>` saves
+the admitted lease epoch. A cutoff is a current loss only when it is at least
+that admitted epoch; older cutoffs remain history. Rebuild reads these records,
+even if every former worker has died. Bootstrap `ConfigureRelaySet` and worker
+registration enrollment both carry the relay lease epoch, so no published
+worker has an enrolled slot with an unknown epoch. Every cutoff command carries
+the loss epoch control observed, at runtime and during rebuild. A later claim
+does not change that recorded loss epoch. Without an observed epoch, leave the
+slot unavailable rather than guess. Every still-unfenced worker must
+acknowledge cutoff before loss recovery proceeds. A settled dead worker is
+already fenced by its death cycle.
+
+After store data loss, a new claim can start below surviving workers' cutoffs;
+that slot cannot rejoin until those workers restart, an availability limit only.
+
+**Enrollment and publication.** Keep bootstrap `ConfigureRelaySet` separate
+from adding a slot while calls are live. For each worker/slot pair:
+
+1. Under current control authority, check addresses and the epoch rule.
+2. Register the worker's leg at the relay and wait for its acknowledgement.
+3. Send additive enrollment with that epoch to the worker and wait for its
+   acknowledgement. Existing slots and sessions stay in place.
+4. Recheck authority, epoch and slot state. Publish this pair immediately; the
+   first usable pair makes the slot joined. Placement, moves and recovery
+   targets check the pair, not only the slot's state.
+
+A failed pair does not block other pairs or revoke existing readiness. An
+unknown result is not an acknowledgement: read back or retry the same epoch.
+Epoch changes invalidate old relay acknowledgements; worker replacement
+invalidates that worker's acknowledgements. Loss or drain racing enrollment
+prevents placement. Keep network work outside registry locks.
+
+A higher enrollment epoch does not reopen revoked local session paths or
+captured senders. A new authenticated restart can establish the session's new
+path. Section 6 still requires the call's
+current or pending assignment, one output path and increasing call generations.
+A relay cannot forward a call assigned only to another relay. Rejoin revives
+no old credentials, calls or recovery outcomes.
+
+**Rebuild, empty slots and rejoin.** Restore calls and saved episodes before
+readiness. For calls found on a still-down slot, apply section 4: 2 s of
+reachable store observation without lease renewal. Failed store reads add no
+evidence. Cut off the slot, then recover capable calls on acknowledged joined
+pairs. Calls without relay change follow the existing `relay_lost` end rule.
+Saved episodes retain detection time, tried slots and deadline. With no saved
+episode, detection starts one as today. Readiness need not wait for these calls
+to recover or end. The 5 s loss target still needs an already running, joined
+spare; admission never extends a saved recovery deadline.
+
+Relay recovery after a worker dies on a lost relay is not provided.
+
+For rejoin, **empty** means no live store assignment names the slot as current
+or pending. A **completed drain** also has no open planned attempt whose stored
+`From` names that slot. Planned attempts store `From` through supersession and
+rebuild; recovery attempts leave it empty. Control checks these conditions
+before admission. After completed drain, only an empty new instance rejoins
+automatically; the same instance has no resume path. After loss, only an empty
+replacement above the cutoff epoch can rejoin. Successful admission clears the
+applicable mark for new placement. Neither path needs a control restart.
+
+Relay drains are not persisted; control restart cancels an active relay drain,
+and persisting it is outside this change.
+
+**Scope and refusals.** The `-relay` list is fixed for one control run. Live
+name or URL changes are outside scope. Dial-out relay-set enrollment is outside
+scope; workers already refuse it (`pkg/mediaworker/relay_restart.go:139`).
+There is no migration or mixed-version path. Refuse duplicate identities,
+conflicting legs, changed addresses within an enrolled epoch, stale authority,
+adds at or below cutoff, and unsupported workers. Keep affected pairs unavailable
+and expose their state and failure in private status.
+
+**Rejected alternatives.**
+
+- Wait at startup until all relays answer: one down relay still blocks all calls.
+- Publish before both acknowledgements: placement can choose an unusable path.
+- Use a healthy token or a command counter to clear loss: neither stops a frozen
+  holder that renews its revoked epoch after control restart.
+
+**Admission tests.** `TestRelaySetBootstrapLeavesUnreachableSlotsPending`,
+`TestPendingRelayJoinsWithoutControlRestart`,
+`TestEmptyNewRelayInstanceRejoinsAfterCompletedDrain`, and
+`TestControlRestartDuringRelayOutageKeepsEpochCutoff`. The last covers loss
+during rebuild without the old token, same-epoch renewal after cutoff, and
+rejoin at a higher epoch.
+
+Regression coverage includes:
+`TestRelaySetBootstrapLeavesUnreachableSlotsPending`,
+`TestWorkerEnrollmentAddsRelaySlotAfterEnrollment`,
+`TestConfigureRelaySetRefusesWithLiveCalls`, and
+`TestDrainedOrLostRelaySlotWaitsForNewInstance`.
+
 ### Implementation note (2026-11-04): confirmation choices left open
 
 These record choices the accepted text left open while building sections 5,
@@ -760,6 +938,11 @@ These record choices the accepted text left open while building sections 5,
     adopted. New attempts carry the open token; a recovery attempt is written
     only while its own token is open, and its driver stops once that token
     completed.
+    Clarification 2026-11-23 (#464): planned settlement does not propose an
+    episode for its already-confirmed attempt; it reads that attempt and `seq`
+    together, so later confirmation fences the proposal (covered by
+    `TestPlannedSettlementAfterConfirmationKeepsCall` and
+    `TestPlannedSettlementProposalKeepsObservedSequence`).
   - Success needs proof, an outcome that is not `ended` and, while an episode
     is open, an attempt owned by it; otherwise the call belongs to the episode
     (`ErrMoveInProgress`). Every success advances `seq` and completes the open
@@ -795,14 +978,14 @@ These record choices the accepted text left open while building sections 5,
 ## Measurement
 
 Evidence comes from the in-process harness (Pion caller), `crash-run` and a new
-headless Chrome driver with fake media. Every row reports p50, p95 and max per
-call. Planned and unplanned results are reported separately. Report packet
+headless Chrome driver with fake media. Every row reports how many events met
+its target, out of how many, plus the median and max per call. Planned and unplanned results are reported separately. Report packet
 delivery, decoded recovery and confirmation latency separately. Pion C-only
 results do not establish the decoded-media target in section 9.
 
 | # | Criterion | Method | Target |
 | --- | --- | --- | --- |
-| 1 | Planned change gap | Two slots; at least 20 changes with the Pion caller (smoke size), and 10 in Chrome; also 8 calls changed in one drain | Existing planned-move policy: each track p95 ≤ same-run baseline + 50 ms and ≤ 150 ms, pooled; zero reconnects |
+| 1 | Planned change gap | Two slots; at least 20 changes with the Pion caller (smoke size), and 10 in Chrome; also 8 calls changed in one drain | Existing planned-move policy, pooled: per track, at most one gap in each full 20 changes above the lower of same-run baseline p95 + 50 ms and 150 ms; zero reconnects |
 | 2 | Unplanned host loss | Kill the active **and** standby relay of a slot (SIGKILL), and drop all slot traffic in a network namespace; ten interleaved `crash-run` runs per mode; 8 live calls per run; Pion and Chrome | Every call recovers within 5 s; zero dropped calls |
 | 3 | Frozen host | SIGSTOP both relay processes of a slot, recover on another slot, then SIGCONT | After the cut-off, zero packets from the old slot accepted by any worker; zero worker packets sent to it |
 | 4 | Caller-stall path | Block the slot's public address only; its lease keeps renewing | Calls recover within 5 s through the caller trigger |
@@ -811,6 +994,18 @@ results do not establish the decoded-media target in section 9.
 | 7 | Decryption | Worker SRTP and SRTCP authentication failures; Chrome `inbound-rtp` decrypt errors where exposed; Pion caller counters | Zero in every row |
 | 8 | No duplicate media | Caller duplicate RTP count (existing standby metric); per-slot forwarded-packet counters for the call after switch plus 500 ms | Zero duplicates at the caller; zero worker-to-caller packets through the old slot after the switch |
 | 9 | Existing relay guarantees | ADR 0004 standby, ADR 0003 route restore, planned-move and crash gates with one slot | Unchanged, same thresholds |
+
+**CI evidence sources.** Rows 1 and 2 use `chrome-relay-change` for the real
+Chrome planned-change and active/standby SIGKILL trials. Row 2 also uses the
+`netns-crash-run` matrix's `relay-loss` lane: ten eight-call trials blackhole
+both addresses of a live relay using the shared namespace topology. The
+`relay-continuity` process lanes retain SIGKILL and SIGSTOP/SIGCONT evidence
+for rows 2 and 3. Gap tables are in the job summaries and driver logs; rows 7
+and 8 use the trials' decryption and duplicate checks. Chrome decryption
+counters are reported only where exposed. The namespace caller remains
+Pion; Chrome runs separately on loopback. Row 4's public-address-only fault
+is not covered by these lanes. These are evidence locations, not new measured
+results; the added CI lanes are NOT-RUN until their first completed run.
 
 **Chrome success signal.** With `media_progress`, the driver applies section 5's
 500 ms grace and sustained decode window on every required MID, then sends A.

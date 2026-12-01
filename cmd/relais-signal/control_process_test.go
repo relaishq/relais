@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -87,7 +88,7 @@ func TestRoutedControlRealProcesses(t *testing.T) {
 	manager := &clusterprocess.Manager{}
 	defer manager.Stop(false)
 	// Fresh namespace and synthetic encryption key belong to this test only.
-	env := append(os.Environ(), "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX=control-process:"+filepath.Base(filepath.Dir(dir))+":", "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
+	env := append(os.Environ(), "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX=control-process:"+filepath.Base(filepath.Dir(dir))+":", "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
 	start := func(name string, args ...string) (*clusterprocess.Child, clusterprocess.Ready) {
 		child, err := manager.Start(dir, name, env, args...)
 		require.NoError(t, err)

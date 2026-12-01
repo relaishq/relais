@@ -21,6 +21,8 @@ const (
 // offsets from the moment the caller started dialing. Nothing is recorded
 // after hangup, so tearing the call down does not show up as a failure.
 type recorder struct {
+	relayLossEvidence          bool
+	relayEpisodes              []relayEpisodeRecord
 	distributed                *DistributedOptions
 	armed                      map[OperationIdentity]time.Time
 	audioSends, videoSends     []evidenceRef
@@ -40,6 +42,8 @@ type recorder struct {
 	consentBaseResponses   uint64
 	freshnessPolicy        FreshnessPolicy
 	start                  time.Time
+
+	initialNegotiationNeeded chan struct{}
 
 	mu sync.Mutex
 
@@ -63,6 +67,7 @@ type recorder struct {
 	// history; event summaries retain their finite observation horizon.
 	sentAudio             SentTrack
 	sentVideo             SentTrack
+	videoAttempts         uint64 // video frames identified for sending, written or not
 	sentFrames            map[string]map[string]struct{}
 	firstVideoSentAt      time.Duration
 	sentVideoFrames       map[uint16]sentVideoFrame
@@ -150,6 +155,7 @@ func newRecorder() *recorder {
 			kindAudio: {},
 			kindVideo: {},
 		},
+		initialNegotiationNeeded: make(chan struct{}),
 	}
 }
 
@@ -163,10 +169,13 @@ func (r *recorder) offerAnswerExchange() {
 	r.offerAnswerExchanges++
 }
 
-func (r *recorder) markNegotiated() {
+func (r *recorder) markNegotiated(pc *webrtc.PeerConnection) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.negotiated = true
+	r.mu.Unlock()
+	// Pion captures the handler before scheduling each signaling callback.
+	// Only later offers should have a handler that counts them.
+	pc.OnSignalingStateChange(r.signalingState)
 }
 
 func (r *recorder) hangup() {
@@ -231,6 +240,12 @@ func (r *recorder) signalingState(state webrtc.SignalingState) {
 func (r *recorder) negotiationNeeded() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	select {
+	case <-r.initialNegotiationNeeded:
+	default:
+		close(r.initialNegotiationNeeded)
+		return
+	}
 	if r.hungUp || !r.negotiated {
 		return
 	}
@@ -287,7 +302,7 @@ func (r *recorder) sent(kind string, keyframe bool) {
 		track = &r.sentVideo
 	}
 	if kind == kindVideo {
-		id := uint16(track.Frames & 0x7fff)
+		id := uint16((r.videoAttempts - 1) & 0x7fff) // the frame sendingVideo identified last
 		source := r.sentVideoFrames[id]
 		source.written = true
 		r.sentVideoFrames[id] = source

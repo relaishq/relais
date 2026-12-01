@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/relaishq/relais/internal/workerauth"
+
 	"github.com/prometheus/common/expfmt"
 
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -28,6 +30,8 @@ func (t *relayTopology) startLinks(ctx context.Context, indices []int, count int
 		names = append(names, strconv.Itoa(i))
 	}
 	relayAPI := httptest.NewServer(t.relay.PrivateHandler())
+	t.linkCredential = workerauth.New()
+	t.plane.ConfigureWorkerRegistration(t.linkCredential, false)
 	t.links = t.plane.ConfigureDialOut(names, &controlplane.RemoteRelay{URL: relayAPI.URL})
 	var blocked sync.Map
 	t.linkBlocked = &blocked
@@ -59,7 +63,7 @@ func (t *relayTopology) startLinks(ctx context.Context, indices []int, count int
 	return nil
 }
 func (t *relayTopology) startDialOut(ctx context.Context, index int, worker *mediaworker.Worker) error {
-	link := &controlplane.DialOut{URL: t.linkURL, Name: strconv.Itoa(index), Worker: worker, Ready: make(chan struct{})}
+	link := &controlplane.DialOut{Credential: t.linkCredential, URL: t.linkURL, Name: strconv.Itoa(index), Worker: worker, Ready: make(chan struct{})}
 	t.linkWorkers.Go(func() { _ = link.Run(ctx) })
 	t.linkWorkers.Go(func() { worker.KeepRelayBinding(ctx) })
 	select {

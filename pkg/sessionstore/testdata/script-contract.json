@@ -1,5 +1,5 @@
 {
-  "contract_version": 3,
+  "contract_version": 6,
   "scripts": {
     "clearInvalidRelayConfirmationLua": {
       "sha": "f657ebaf57aa1827c2200f90e629fb4c1f7a3d03",
@@ -15,7 +15,7 @@
       "sha": "fcc8459b250c1f3e9db82f7c62bd42360feec707"
     },
     "controlLeaseLua": {
-      "sha": "d17072be87680c6f5b1da9eac3cfd033e68d8933"
+      "sha": "c6de5d5b4a5fa0be9295f4c8211d03790e2f65ab"
     },
     "deleteRouteLua": {
       "sha": "fc9eb1fef7c80cccc8b7da1c177d1ccfb99ba28d"
@@ -41,7 +41,7 @@
       "sha": "c1b1ca5a1ac1d42c65879c6f5de5bb0390368b5e"
     },
     "relayAssignmentLua": {
-      "sha": "9d91df7544746c09c88b3847c16c18db05b6ec00"
+      "sha": "675e2f2b0e7eab8b7516e3cfc5fc1d355173ff60"
     },
     "relayConfirmationLua": {
       "sha": "ebcefb64aa5b2a5fca82bc80359c6225bff93845"
@@ -50,7 +50,7 @@
       "sha": "729fabf7a7b59137a645cda3ec06b0a07b5fc7e2"
     },
     "sessionLua": {
-      "sha": "7d0ccfd07287ccd4902324f0224e85195f0e6da9"
+      "sha": "6a177697d9e9c43d6640eacf55d1ed5cd55a2106"
     },
     "storeClockLua": {
       "sha": "104ae65debf45156ded1e8e613705534c8e62c17"

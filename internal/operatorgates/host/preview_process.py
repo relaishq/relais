@@ -3,6 +3,7 @@ import json
 import os
 import re
 import resource
+import selectors
 import signal
 import time
 from urllib.parse import urlparse
@@ -10,11 +11,33 @@ import pathlib
 import socket
 import ssl
 import subprocess
+import urllib.error
 import urllib.request
 
 
 def command(args):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=30).stdout.strip()
+
+
+WORKER_RESTART_OVERRIDE = pathlib.Path("/run/systemd/system/relais-worker.service.d/90-operator-fault.conf")
+
+
+def worker_restart(enabled):
+    # Keep faulted workers down through takeover/consent; worker-start restores
+    # the product policy. No automatic restoration follows an uncertain fault.
+    if enabled:
+        WORKER_RESTART_OVERRIDE.unlink(missing_ok=True)
+    else:
+        WORKER_RESTART_OVERRIDE.parent.mkdir(parents=True, exist_ok=True)
+        WORKER_RESTART_OVERRIDE.write_text("[Service]\nRestart=no\n")
+    command(["systemctl", "daemon-reload"])
+    if enabled:
+        paths = command(["systemctl", "show", "--value", "-p", "DropInPaths", "relais-worker.service"]).split()
+        unconfirmed = str(WORKER_RESTART_OVERRIDE) in paths
+    else:
+        unconfirmed = command(["systemctl", "show", "--value", "-p", "Restart", "relais-worker.service"]) != "no"
+    if unconfirmed:
+        raise ValueError("worker restart policy unconfirmed")
 
 
 def http(url, method="GET"):
@@ -161,15 +184,71 @@ def read_failure(error):
     return name if re.fullmatch(r"[a-z][a-z0-9-]{0,39}", name) else "unclassified"
 
 
-def execute(op, p):
+def http_failure(error):
+    """Status and up to four public codes of a definite HTTP error reply. Its free text never leaves the host."""
+    if not isinstance(error, urllib.error.HTTPError):
+        return {}
+    evidence = {"httpStatus": error.code}
+    try:
+        body = error.read(16_001)
+        codes = json.loads(body).get("codes") if len(body) <= 16_000 else None
+    except Exception:
+        return evidence
+    if isinstance(codes, list):
+        public = [c for c in codes if isinstance(c, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", c)][:4]
+        if public:
+            evidence["codes"] = public
+    return evidence
+
+
+def service_journals():
+    """Private diagnostics only: last 300 service lines, capped at 12 KB and 5 s."""
+    args = ["journalctl", "--unit=relais-*.service", "--lines=300", "--no-pager", "--output=short-iso"]
+    tail, total = b"", 0
+    until = time.monotonic() + 5
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(child.stdout, selectors.EVENT_READ)
+                while True:
+                    left = until - time.monotonic()
+                    if left <= 0 or not ready.select(left):
+                        raise TimeoutError("journal read deadline")
+                    chunk = os.read(child.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    tail = (tail + chunk)[-12000:]
+            left = until - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("journal read deadline")
+            if child.wait(timeout=left) != 0:
+                raise subprocess.CalledProcessError(child.returncode, args)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+    # A byte cap can split the first UTF-8 character; discard only that fragment.
+    return {"tail": tail.decode("utf-8", errors="ignore"), "truncated": total > 12000}
+
+
+def execute(op, p, evidence=None):
+    if evidence is None:
+        evidence = {}
+    if op == "service-journals":
+        return service_journals()
     if op == "telemetry":
         return telemetry(p)
+    if op in ("relay-isolate", "relay-restore"):
+        return relay_isolation(op, p, command)
     worker = p.get("worker")
     if op == "move":
+        evidence["phase"] = "status"
         status = http(p["control"] + "/status")
         calls = [c for c in status["calls"] if c["id"] == p["session"]]
         if len(calls) != 1 or calls[0]["owner"] != p["owner"] or calls[0]["lease_epoch"] != p["epoch"]:
             raise ValueError("trial ownership changed")
+        evidence["phase"] = "post"
         return http(p["control"] + "/calls/" + p["session"] + "/move?to=" + worker, "POST")
     if op == "status":
         return http(p["control"] + "/status")
@@ -178,7 +257,7 @@ def execute(op, p):
     if op == "worker-status":
         return http(p["workers"][worker]["http"] + "/status")
     if op == "relay-status":
-        return http(p["relay"] + "/status")
+        return http((p["relayTwo"] if p.get("slot") == "relay-two" else p["relay"]) + "/status")
     if op in ("freeze", "unfreeze", "signal-stop", "signal-start"):
         if op == "signal-start":
             configure("relais-signal.service", "signal", p["targetDir"])
@@ -209,6 +288,8 @@ def execute(op, p):
     elif op in ("worker-start", "control-start"):
         role = "worker" if op == "worker-start" else "control"
         configure("relais-" + role + ".service", role, p["targetDir"])
+        if role == "worker":
+            worker_restart(True)
         started = time.monotonic()
         command(["systemctl", "start", "relais-" + role + ".service"])
         if role == "control":
@@ -223,6 +304,8 @@ def execute(op, p):
     elif op in ("control-stop", "worker-down"):
         role = "control" if op == "control-stop" else "worker"
         unit = "relais-" + role + ".service"
+        if op == "worker-down":
+            worker_restart(False)
         old = int(command(["systemctl", "show", "--value", "-p", "MainPID", unit]))
         if old <= 0:
             raise ValueError("missing predecessor")

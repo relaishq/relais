@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,16 +23,48 @@ import (
 
 var ErrRelayRolledBack = errors.New("controlplane: relay_change_rolled_back")
 
+// relayRollbackRecoveryWindow leaves episode time for another eligible relay after rollback.
+const relayRollbackRecoveryWindow = 4 * time.Second
+
+// relayPlannedFailure identifies an attempt whose pending assignment was
+// accepted. Other operations can advance a generation without this attempt
+// starting, so a generation comparison cannot establish that it ran.
+type relayPlannedFailure struct{ error }
+
+func (e *relayPlannedFailure) Unwrap() error { return e.error }
+
+// relayCleanupFailure identifies old-relay cleanup that failed after the move
+// itself confirmed. A failed move or rollback never gets this classification.
+type relayCleanupFailure struct{ error }
+
+func (e *relayCleanupFailure) Unwrap() error { return e.error }
+
+type relayPairAck struct {
+	epoch    uint64
+	instance string
+}
+
 type RelayBinding struct {
+	joinedEpoch    uint64
+	admissionError string
 	Slot           mediaworker.RelaySlot
+	epoch          uint64
+	instance       string
+	pending        bool
+	cutoff         uint64
+	cutoffDone     bool
+	pairs          map[*registration]relayPairAck
+	syncMu         *sync.Mutex
 	Relay          Relay
 	draining       bool
+	drainActive    bool
+	drainEpoch     uint64
 	lost           bool
 	lostAt         time.Time
 	lossUnaffected map[string]bool // guarded by Plane.mu
 }
 type relayChangeWorker interface {
-	ConfigureRelays(context.Context, []mediaworker.RelaySlot) error
+	ConfigureRelays(context.Context, mediaworker.RelaySetRequest) error
 	CreateSessionAtRelay(context.Context, string, string) (string, string, sessionstore.Lease, error)
 	AbortRelayRestart(context.Context, string, uint64) error
 	RestartSession(context.Context, string, mediaworker.RestartRequest) (string, error)
@@ -61,49 +95,38 @@ func (p *Plane) ConfigureRelaySet(ctx context.Context, bindings []RelayBinding) 
 		return mediaworker.ErrRelayUnsupported
 	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if len(p.calls) != 0 {
-		p.mu.Unlock()
 		return ErrMoveInProgress
 	}
-	var workers []relayChangeWorker
-	for _, w := range p.workers {
-		worker, ok := w.worker.(relayChangeWorker)
-		if !ok {
-			p.mu.Unlock()
-			return mediaworker.ErrRelayUnsupported
-		}
-		workers = append(workers, worker)
-	}
-	p.mu.Unlock()
-	slots := make([]mediaworker.RelaySlot, 0, len(bindings))
 	next := make(map[string]RelayBinding, len(bindings))
 	for _, b := range bindings {
 		if b.Relay == nil || b.Slot.ID == "" || next[b.Slot.ID].Relay != nil {
 			return mediaworker.ErrRelayUnsupported
 		}
+		b.pending, b.pairs, b.syncMu = true, map[*registration]relayPairAck{}, &sync.Mutex{}
 		next[b.Slot.ID] = b
-		slots = append(slots, b.Slot)
 	}
-	for _, w := range workers {
-		if err := w.ConfigureRelays(ctx, slots); err != nil {
-			return err
-		}
-	}
-	p.mu.Lock()
 	p.relaySet = next
-	p.mu.Unlock()
+	for _, worker := range p.workers {
+		worker.observation.relayRegistered()
+	}
+	for id := range next {
+		p.relayMetrics.exposeSlot(id)
+	}
 	return nil
 }
 
-// Registration and loss marking serialize through relayPlacement. Publish a
-// fresh worker only after it accepts the current view, including prior losses.
+// Enrollment precedes publication of a worker. Relay acknowledgements follow
+// independently for each pair in the existing registration loops.
 func (p *Plane) configureWorkerRelays(ctx context.Context, worker Worker) error {
 	p.mu.Lock()
 	enabled := len(p.relaySet) > 0
-	var slots []mediaworker.RelaySlot
-	for _, binding := range p.relaySet {
-		if !binding.lost {
-			slots = append(slots, binding.Slot)
+	req := mediaworker.RelaySetRequest{Epochs: map[string]uint64{}, Cutoffs: p.relayCutoffsLocked()}
+	for id, b := range p.relaySet {
+		if !b.lost && b.epoch > b.cutoff && b.Slot.Leg.IsValid() {
+			req.Slots = append(req.Slots, b.Slot)
+			req.Epochs[id] = b.epoch
 		}
 	}
 	p.mu.Unlock()
@@ -114,10 +137,10 @@ func (p *Plane) configureWorkerRelays(ctx context.Context, worker Worker) error 
 	if !ok {
 		return mediaworker.ErrRelayUnsupported
 	}
-	return w.ConfigureRelays(ctx, slots)
+	return w.ConfigureRelays(ctx, req)
 }
 
-func (p *Plane) ChangeRelay(ctx context.Context, id, target string) error {
+func (p *Plane) ChangeRelay(ctx context.Context, id, target string) (changeErr error) {
 	if err := p.requireMutationReady(); err != nil {
 		return err
 	}
@@ -125,6 +148,13 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if changeErr == nil {
+			c.stateMu.Lock()
+			c.relayNotMovableSlot, c.relayNotMovableReason = "", ""
+			c.stateMu.Unlock()
+		}
+	}()
 	// Request cancellation starts recovery; takeover cancellation stops it.
 	// Publish the detached recovery cancellation with ownership of the call.
 	recoveryBase, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -145,6 +175,9 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) error {
 		c.controlMu.Unlock()
 		cancel()
 	}()
+	if p.recovery.pendingHandoff(c.id) {
+		return ErrMoveInProgress
+	}
 	mode, err := p.relayMode(ctx, c)
 	if err != nil {
 		return err
@@ -152,8 +185,9 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) error {
 	capable := mode == sessionstore.RelayConfirmDelivery || mode == sessionstore.RelayConfirmDecode
 	p.mu.Lock()
 	b, known := p.relaySet[target]
+	pair := p.callRelayPairLocked(c, target)
 	p.mu.Unlock()
-	if !capable || !known || b.draining || b.lost {
+	if !capable || !known || b.draining || b.lost || b.pending || !pair {
 		return mediaworker.ErrRelayUnsupported
 	}
 	a := p.store.(sessionstore.RelayAssignments)
@@ -185,7 +219,12 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) error {
 	if err = p.setRelay(ctx, lease, from, pending); err != nil {
 		return errors.Join(err, p.cleanupRelayPending(ctx, lease, pending))
 	}
-	planned := relayAttemptOptions{kind: "planned", outer: time.Now().Add(relayPlannedLimit)}
+	defer func() {
+		if changeErr != nil {
+			changeErr = &relayPlannedFailure{changeErr}
+		}
+	}()
+	planned := relayAttemptOptions{kind: "planned", from: from.Slot, outer: time.Now().Add(relayPlannedLimit), tried: []string{target}}
 	firstOuter := planned.outer // never extended by a fresh rollback window
 	err = p.waitRelayChange(ctx, c, pending, relayPlannedLimit, planned)
 	cleanup := from.Slot
@@ -214,14 +253,20 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) error {
 				// A switched worker retries its fenced commit. Never send it back.
 				// The call left its path: arm the episode first, so settlement
 				// can never push its end past the first planned deadline + 15 s.
-				e, armErr := p.relayRecoveryEpisode(recovery, c, firstOuter)
+				e, armErr := p.relayRecoveryEpisodeFor(recovery, c, firstOuter, &pending)
 				if armErr != nil {
 					return errors.Join(err, armErr)
 				}
-				if err = p.waitRelayChange(recovery, c, pending, min(sessionstore.StoreOutageBudget(0), time.Until(e.deadline)), planned); err == nil {
+				deadline := firstOuter.Add(relayRecoveryLimit)
+				if e != nil {
+					deadline = e.deadline
+				}
+				if err = p.waitRelayChange(recovery, c, pending, min(sessionstore.StoreOutageBudget(0), time.Until(deadline)), planned); err == nil {
 					relayWatchEvent(c, "settlement-confirmed")
-					if err = p.completeRelayEpisode(recovery, c, e); err != nil {
-						return err // the episode ended at its deadline
+					if e != nil {
+						if err = p.completeRelayEpisode(recovery, c, e); err != nil {
+							return err // the episode ended at its deadline
+						}
 					}
 					ctx = recovery
 					break
@@ -237,7 +282,7 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) error {
 				// caller that dropped its old pair gets one restart on the old
 				// slot in a fresh planned window (ADR 0016 section 7).
 				current, switched = rolled, false
-				planned = relayAttemptOptions{kind: "planned", outer: time.Now().Add(relayPlannedLimit)}
+				planned = relayAttemptOptions{kind: "planned", from: from.Slot, outer: time.Now().Add(relayPlannedLimit), tried: []string{target}}
 			}
 		}
 		if current.Slot != "" {
@@ -249,6 +294,7 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) error {
 			cleanup = target
 			ctx = recovery
 			err = errors.Join(ErrRelayRolledBack, err)
+			p.relayMetrics.event(target, relayRolledBack)
 		}
 	}
 	p.mu.Lock()
@@ -257,22 +303,25 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) error {
 	if r, ok := old.(interface {
 		ForgetSessionTenure(context.Context, sessionstore.Lease) error
 	}); ok {
-		return errors.Join(err, r.ForgetSessionTenure(ctx, lease))
+		cleanupErr := r.ForgetSessionTenure(ctx, lease)
+		if err == nil && cleanupErr != nil {
+			return &relayCleanupFailure{cleanupErr}
+		}
+		return errors.Join(err, cleanupErr)
 	}
 	return err
 }
 
-// rollbackRelay restarts on the original live slot with higher generations
-// until one is confirmed. switched reports that the call already left its
-// original working path through a committed but unconfirmed attempt. Only
+// rollbackRelay makes one higher-generation attempt on the original live
+// slot, then hands its tried slots to recovery. switched reports that the
+// call left its original working path through an unconfirmed attempt. Only
 // when it did not may a rollback that fails before switching simply keep the
 // caller's old pair. Otherwise, and when the call is still switched and
 // unconfirmed at the planned deadline, it enters a stall episode detected no
 // later than the first planned deadline, so the 10 s + 15 s bound holds.
 func (p *Plane) rollbackRelay(ctx context.Context, c *call, lease sessionstore.Lease, current sessionstore.RelayAssignment, original string, planned relayAttemptOptions, firstOuter time.Time, switched bool) error {
-	var err error
 	var episode *relayEpisode
-	confirmed := false
+	tried := slices.Clone(planned.tried)
 	// arm fixes the hard end as soon as the call has left its original path:
 	// detection is the first planned deadline, so no wait below (settlement,
 	// rollback attempts) can move the end past it + 15 s.
@@ -288,65 +337,85 @@ func (p *Plane) rollbackRelay(ctx context.Context, c *call, lease sessionstore.L
 		return nil
 	}
 	if switched {
-		if err = arm(); err != nil {
+		if err := arm(); err != nil {
 			return err
 		}
+		// Reserve time for another relay only when recovery can use one.
+		select {
+		case <-episode.armed:
+		case <-episode.done:
+			return errRelayEpisodeClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		bound := episode.deadline
+		p.mu.Lock()
+		for slot, binding := range p.relaySet {
+			if slot != original && !binding.lost && !binding.draining && !binding.pending && p.callRelayPairLocked(c, slot) && !slices.Contains(tried, slot) {
+				if attempt := time.Now().Add(relayRollbackRecoveryWindow); attempt.Before(bound) {
+					bound = attempt
+				}
+				break
+			}
+		}
+		p.mu.Unlock()
+		proposal := episode.proposal()
+		// Rollback remains planned even when the episode owns its bounds.
+		planned = relayAttemptOptions{kind: "planned", from: original, outer: bound, detected: proposal.Started, episode: proposal.Token}
 	}
 	settle := func() time.Duration {
 		if episode == nil {
 			return sessionstore.StoreOutageBudget(0)
 		}
-		return min(sessionstore.StoreOutageBudget(0), time.Until(episode.deadline))
+		// Settlement stops at this window; recovery owns any later fenced commit.
+		return min(sessionstore.StoreOutageBudget(0), time.Until(planned.outer))
 	}
-	for time.Now().Before(planned.outer) {
+	var episodeErr error
+	attemptRollback := func() (bool, error) {
+		if !time.Now().Before(planned.outer) {
+			return false, nil
+		}
 		p.mu.Lock()
-		lost := p.relaySet[original].lost
+		lost := p.relaySet[original].lost || !p.callRelayPairLocked(c, original)
 		p.mu.Unlock()
 		if lost {
-			break
+			return false, nil
 		}
 		next := current
 		next.Pending = original
-		if err = p.setRelay(ctx, lease, current, next); err != nil {
-			err = errors.Join(err, p.cleanupRelayPending(ctx, lease, next))
-			break
+		if err := p.setRelay(ctx, lease, current, next); err != nil {
+			return false, errors.Join(err, p.cleanupRelayPending(ctx, lease, next))
 		}
-		err = p.waitRelayChange(ctx, c, next, time.Until(planned.outer), planned)
+		tried = append(tried, original)
+		planned.tried = tried
+		err := p.waitRelayChange(ctx, c, next, time.Until(planned.outer), planned)
 		if err == nil {
-			confirmed = true
-			break
+			return true, nil
 		}
 		if errors.Is(err, errRelayUnconfirmed) {
-			current, switched = sessionstore.RelayAssignment{Slot: original, Generation: next.Generation + 1}, true
-			if err = arm(); err != nil {
-				return err
-			}
-			continue
+			switched = true
+			episodeErr = arm()
+			return false, nil
 		}
 		if errors.Is(err, ErrConfirmationUnsupported) {
-			err = errors.Join(err, p.cleanupRelayPending(ctx, lease, next))
-			break
+			return false, errors.Join(err, p.cleanupRelayPending(ctx, lease, next))
 		}
 		_, abortErr := p.abortRelayPending(ctx, lease, next)
 		if errors.Is(abortErr, mediaworker.ErrRelaySwitched) {
 			// The worker switched: arm the episode before waiting for its
 			// fenced commit, and never wait past the episode deadline.
 			switched = true
-			if err = arm(); err != nil {
-				return err
+			if episodeErr = arm(); episodeErr != nil {
+				return false, nil
 			}
-			if err = p.waitRelayChange(ctx, c, next, settle(), planned); err == nil {
-				confirmed = true
-				break
-			}
-			if errors.Is(err, errRelayUnconfirmed) {
-				current = sessionstore.RelayAssignment{Slot: original, Generation: next.Generation + 1}
-				continue
-			}
-			break
+			err = p.waitRelayChange(ctx, c, next, settle(), planned)
+			return err == nil, err
 		}
-		err = errors.Join(err, abortErr)
-		break // the rollback failed before switching
+		return false, errors.Join(err, abortErr) // the rollback failed before switching
+	}
+	confirmed, err := attemptRollback()
+	if episodeErr != nil {
+		return episodeErr
 	}
 	if confirmed {
 		if episode != nil {
@@ -363,15 +432,11 @@ func (p *Plane) rollbackRelay(ctx context.Context, c *call, lease sessionstore.L
 		}
 		return err // the original working path was kept
 	}
-	seed := current.Slot
-	if _, a, e := p.store.(sessionstore.RelayAssignments).RelayOwner(ctx, c.id); e == nil {
-		seed = a.Slot
-	}
 	detected := time.Now()
 	if firstOuter.Before(detected) {
 		detected = firstOuter
 	}
-	if e := p.startRelayRecoveryFrom(ctx, c, false, detected, []string{seed}); e != nil {
+	if e := p.startRelayRecoveryFrom(ctx, c, false, detected, tried, ""); e != nil {
 		return errors.Join(err, e)
 	}
 	return errors.Join(errRelayUnconfirmed, err)
@@ -388,9 +453,12 @@ func (p *Plane) cleanupRelayPending(ctx context.Context, lease sessionstore.Leas
 }
 func (p *Plane) abortRelayPending(ctx context.Context, lease sessionstore.Lease, pending sessionstore.RelayAssignment) (sessionstore.RelayAssignment, error) {
 	a := p.store.(sessionstore.RelayAssignments)
-	_, current, err := a.RelayOwner(ctx, lease.SessionID)
+	ownerLease, current, err := a.RelayOwner(ctx, lease.SessionID)
 	if err != nil {
 		return current, err
+	}
+	if !sameTenure(lease, ownerLease) {
+		return current, sessionstore.ErrLeaseLost
 	}
 	if current != pending {
 		if current.Pending == "" && current.Slot == pending.Pending && current.Generation >= pending.Generation+1 {
@@ -418,37 +486,71 @@ func (p *Plane) abortRelayPending(ctx context.Context, lease sessionstore.Lease,
 	return rolled, err
 }
 
-// Transfer has fenced the old owner before an unacknowledged/dead-owner
-// generation is retired. A resumed checkpoint never contains pending creds.
-func (p *Plane) settleDeadRelayChange(ctx context.Context, lease sessionstore.Lease) error {
+// handoffRelay runs under the call lock. A live source can finish a pending
+// switch until it acknowledges abort. After a transfer the old lease can no
+// longer commit, so retire any remaining pending generation under the new lease.
+func (p *Plane) handoffRelay(ctx context.Context, c *call, lease sessionstore.Lease, sourceFenced bool) (Relay, error) {
 	p.mu.Lock()
-	enabled := len(p.relaySet) > 0
+	if len(p.relaySet) == 0 {
+		r := p.relay
+		p.mu.Unlock()
+		return r, nil
+	}
 	p.mu.Unlock()
-	if !enabled {
-		return nil
-	}
-	_, a, err := p.store.(sessionstore.RelayAssignments).RelayOwner(ctx, lease.SessionID)
+	current, at, err := p.store.(sessionstore.RelayAssignments).RelayOwner(ctx, c.id)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if a.Pending == "" {
-		return nil
+	if !sameTenure(lease, current) {
+		return nil, sessionstore.ErrLeaseLost
 	}
-	return p.setRelay(ctx, lease, a, sessionstore.RelayAssignment{Slot: a.Slot, Generation: a.Generation + 1})
+	if at.Pending != "" {
+		if sourceFenced {
+			retired := sessionstore.RelayAssignment{Slot: at.Slot, Generation: at.Generation + 1}
+			err = p.setRelay(ctx, lease, at, retired)
+		} else {
+			at, err = p.abortRelayPending(ctx, lease, at)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	c.stateMu.Lock()
+	c.relaySlot = at.Slot
+	c.stateMu.Unlock()
+	return p.configuredRelay(at.Slot)
+}
+
+// An unknown slot has no binding and cannot receive handoff commands.
+func (p *Plane) configuredRelay(slot string) (Relay, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if b, ok := p.relaySet[slot]; ok {
+		return b.Relay, nil
+	}
+	return nil, fmt.Errorf("controlplane: unconfigured call relay %q: %w", slot, sessionstore.ErrRelayConflict)
 }
 
 func (p *Plane) setRelay(ctx context.Context, lease sessionstore.Lease, from, to sessionstore.RelayAssignment) error {
 	a := p.store.(sessionstore.RelayAssignments)
-	for {
-		err := a.CASRelay(ctx, lease, from, to)
-		if err == nil {
-			return nil
+	err := a.CASRelay(ctx, lease, from, to)
+	for err != nil {
+		current, got, readErr := a.RelayOwner(ctx, lease.SessionID)
+		if errors.Is(readErr, sessionstore.ErrNotFound) || errors.Is(readErr, sessionstore.ErrEnded) {
+			return sessionstore.ErrLeaseLost
 		}
-		_, got, e := a.RelayOwner(ctx, lease.SessionID)
-		if e == nil && got == to {
-			return nil
+		if readErr == nil {
+			if !sameTenure(lease, current) {
+				return sessionstore.ErrLeaseLost
+			}
+			if got == to {
+				return nil
+			}
+			if got != from {
+				return err
+			}
 		}
-		if errors.Is(err, sessionstore.ErrLeaseLost) || errors.Is(err, sessionstore.ErrRelayTransition) || e == nil && got != from {
+		if errors.Is(err, sessionstore.ErrLeaseLost) || errors.Is(err, sessionstore.ErrRelayTransition) {
 			return err
 		}
 		select {
@@ -456,16 +558,23 @@ func (p *Plane) setRelay(ctx context.Context, lease sessionstore.Lease, from, to
 			return errors.Join(err, ctx.Err())
 		case <-time.After(50 * time.Millisecond):
 		}
+		// A lost reply followed by an unavailable read is still unknown.
+		// Only an observation of the original assignment permits a second CAS.
+		if readErr == nil {
+			err = a.CASRelay(ctx, lease, from, to)
+		}
 	}
+	return nil
 }
 
 func (p *Plane) relayHandlers(mux *http.ServeMux) {
 	mux.HandleFunc("POST /relays/{id}/drain", func(w http.ResponseWriter, r *http.Request) {
-		if err := p.DrainRelay(r.Context(), r.PathValue("id")); err != nil {
+		result, err := p.drainRelay(r.Context(), r.PathValue("id"))
+		if err != nil && result.Moves == nil {
 			writeError(w, err)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
+		writeJSON(w, result)
 	})
 	mux.HandleFunc("POST /calls/{id}/relay", func(w http.ResponseWriter, r *http.Request) {
 		if err := p.ChangeRelay(r.Context(), r.PathValue("id"), r.URL.Query().Get("to")); err != nil {
@@ -632,8 +741,8 @@ func (p *Plane) relayHandlers(mux *http.ServeMux) {
 	})
 }
 
-func (w *RemoteWorker) ConfigureRelays(ctx context.Context, slots []mediaworker.RelaySlot) error {
-	return privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/relays", mediaworker.RelaySetRequest{Slots: slots}, nil, RemoteErrors)
+func (w *RemoteWorker) ConfigureRelays(ctx context.Context, req mediaworker.RelaySetRequest) error {
+	return privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/relays", req, nil, RemoteErrors)
 }
 func (w *RemoteWorker) RestartSession(ctx context.Context, id string, req mediaworker.RestartRequest) (string, error) {
 	var reply mediaworker.RestartReply
@@ -647,14 +756,14 @@ func (w *RemoteWorker) AbortRelayRestart(ctx context.Context, id string, generat
 
 func (w *RemoteWorker) CreateSessionAtRelay(ctx context.Context, offer, slot string) (string, string, sessionstore.Lease, error) {
 	var reply mediaworker.CreateReply
-	err := privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/sessions", mediaworker.CreateRequest{Offer: offer, RelaySlot: slot}, &reply, mediaworker.RemoteErrors)
+	err := privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/sessions", mediaworker.CreateRequest{Offer: offer, RelaySlot: slot, Reservation: sessionstore.CreateReservation(ctx)}, &reply, mediaworker.RemoteErrors)
 	return reply.ID, reply.Answer, reply.Lease, err
 }
 
 // pickRelay keeps one-slot placement unchanged. Reads happen outside registry
 // and packet locks. Known assignments are local placement hints; authorization
 // and all relay transitions still use the authoritative store.
-func (p *Plane) pickRelay(ctx context.Context, exclude string) (string, error) {
+func (p *Plane) pickRelay(ctx context.Context, exclude, name string) (string, error) {
 	p.mu.Lock()
 	if len(p.relaySet) == 0 {
 		p.mu.Unlock()
@@ -663,8 +772,18 @@ func (p *Plane) pickRelay(ctx context.Context, exclude string) (string, error) {
 	var slots []string
 	var calls []*call
 	for id, b := range p.relaySet {
-		if !b.draining && !b.lost && id != exclude {
-			slots = append(slots, id)
+		if b.draining || b.lost || b.pending || id == exclude {
+			continue
+		}
+		for _, w := range p.workers {
+			eligible := w.observation.knowledge().eligible
+			if name != "" {
+				eligible = w.name == name && w.observation.knowledge().relayEligible
+			}
+			if eligible && p.relayPairLocked(w, id) {
+				slots = append(slots, id)
+				break
+			}
 		}
 	}
 	for _, c := range p.calls {
@@ -705,63 +824,291 @@ func (p *Plane) pickRelay(ctx context.Context, exclude string) (string, error) {
 	return best, nil
 }
 
+// RelayMoveResult reports a call's outcome in one planned relay drain.
+// Error names the final failure; To is set only for a confirmed move.
+type RelayMoveResult struct {
+	ID         string `json:"id"`
+	From       string `json:"from"`
+	To         string `json:"to,omitempty"`
+	NotMovable bool   `json:"not_movable,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// RelayDrainResult includes every call selected on the draining slot.
+// HTTP returns 200 for these per-call outcomes, including cancellation.
+// Request-level failures return the existing error response instead.
+type RelayDrainResult struct {
+	Moves      []RelayMoveResult `json:"moves"`
+	NotMovable int               `json:"not_movable"`
+}
+
+// DrainRelay preserves the error-only API for in-process callers. HTTP also
+// exposes each call's result, so a partial drain never hides confirmed moves.
 func (p *Plane) DrainRelay(ctx context.Context, slot string) error {
+	_, err := p.drainRelay(ctx, slot)
+	return err
+}
+
+// Bound the whole drain, including queued calls and waits for a live target or
+// ownership. An earlier caller deadline wins. ChangeRelay retains its detached,
+// bounded rollback/recovery when this budget expires; reporting waits for that
+// safety work rather than abandoning a call between paths.
+const relayDrainLimit = 2 * time.Minute
+
+func (p *Plane) drainRelay(ctx context.Context, slot string) (RelayDrainResult, error) {
 	if err := p.requireMutationReady(); err != nil {
-		return err
+		return RelayDrainResult{}, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, relayDrainLimit)
+	defer cancel()
 	p.relayPlacement.Lock()
 	p.mu.Lock()
 	b, ok := p.relaySet[slot]
 	if !ok {
 		p.mu.Unlock()
 		p.relayPlacement.Unlock()
-		return mediaworker.ErrRelayUnsupported
+		return RelayDrainResult{}, fmt.Errorf("controlplane: unknown relay slot %q: %w", slot, sessionstore.ErrNotFound)
 	}
-	b.draining = true
+	available := false
+	for id, other := range p.relaySet {
+		if id != slot && !other.draining && !other.lost && !other.pending {
+			available = true
+			break
+		}
+	}
+	if !available {
+		p.mu.Unlock()
+		p.relayPlacement.Unlock()
+		return RelayDrainResult{}, fmt.Errorf("controlplane: cannot drain relay %q: no other healthy relay: %w", slot, ErrNoTarget)
+	}
+	b.draining, b.drainActive, b.drainEpoch = true, true, b.epoch
 	p.relaySet[slot] = b
-	ids := make([]string, 0, len(p.calls))
-	for id := range p.calls {
-		ids = append(ids, id)
+	calls := make([]*call, 0, len(p.calls))
+	for _, c := range p.calls {
+		calls = append(calls, c)
 	}
 	p.mu.Unlock()
 	p.relayPlacement.Unlock()
+	defer func() { p.mu.Lock(); b := p.relaySet[slot]; b.drainActive = false; p.relaySet[slot] = b; p.mu.Unlock() }()
+	sort.Slice(calls, func(i, j int) bool { return calls[i].id < calls[j].id })
+	jobs := make([]*call, 0, len(calls))
+	for _, c := range calls {
+		_, a, err := p.store.(sessionstore.RelayAssignments).RelayOwner(ctx, c.id)
+		if errors.Is(err, sessionstore.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				return RelayDrainResult{}, err
+			}
+			// Cancellation can prevent the authoritative read. Retain known calls
+			// on this slot in the report, without starting another change.
+			c.stateMu.Lock()
+			a.Slot = c.relaySlot
+			c.stateMu.Unlock()
+		}
+		if a.Slot == slot {
+			jobs = append(jobs, c)
+		}
+	}
+	result := RelayDrainResult{Moves: make([]RelayMoveResult, len(jobs))}
+	errs := make([]error, len(jobs))
 	var wg sync.WaitGroup
-	defer wg.Wait()
 	sem := make(chan struct{}, 8)
-	out := make(chan error, len(ids))
-	for _, id := range ids {
-		_, a, e := p.store.(sessionstore.RelayAssignments).RelayOwner(ctx, id)
-		if errors.Is(e, sessionstore.ErrNotFound) {
-			continue
+	for i, c := range jobs {
+		c.stateMu.Lock()
+		c.relayNotMovableSlot, c.relayNotMovableReason = "", ""
+		c.stateMu.Unlock()
+		wg.Go(func() {
+			result.Moves[i], errs[i] = p.drainRelayCall(ctx, c, slot, sem)
+		})
+	}
+	wg.Wait()
+	var joined error
+	for i, c := range jobs {
+		if err := errs[i]; err != nil {
+			joined = errors.Join(joined, err)
+			reason := strings.Join(strings.Fields(err.Error()), " ")
+			result.Moves[i].Error = reason
+			if result.Moves[i].NotMovable {
+				result.NotMovable++
+				c.stateMu.Lock()
+				c.relayNotMovableSlot, c.relayNotMovableReason = slot, reason
+				c.stateMu.Unlock()
+			}
 		}
-		if e != nil {
-			return e
+	}
+	return result, joined
+}
+
+// relayDrainState observes ownership and episode authority before any new
+// planned attempt. Success requires durable confirmation and episode settlement,
+// even when the worker has already committed an assignment off the draining slot.
+func (p *Plane) relayDrainState(ctx context.Context, id string) (sessionstore.RelayAssignment, bool, bool, error) {
+	_, a, err := p.store.(sessionstore.RelayAssignments).RelayOwner(ctx, id)
+	if err != nil {
+		return a, false, false, err
+	}
+	if store, ok := p.store.(sessionstore.RelayConfirmations); ok {
+		current, rec, err := store.RelayConfirmation(ctx, id)
+		if err != nil {
+			return a, false, false, err
 		}
-		if a.Slot != slot {
-			continue
+		if rec.Episode != nil && rec.Episode.Outcome == sessionstore.RelayEpisodeEnded {
+			return current, false, false, errRelayEpisodeEnded
 		}
+		confirmed := rec.Attempt != nil && rec.Attempt.Phase == sessionstore.RelayPhaseConfirmed &&
+			rec.Switched(current) && rec.Confirmed(current)
+		return current, rec.Episode.Open(), confirmed, nil
+	}
+	return a, false, false, nil
+}
+
+func relayDrainEnded(err error) bool {
+	return errors.Is(err, ErrUnknownCall) || errors.Is(err, sessionstore.ErrNotFound) ||
+		errors.Is(err, mediaworker.ErrUnknownSession) || errors.Is(err, sessionstore.ErrEnded) || errors.Is(err, errRelayEpisodeEnded)
+}
+
+func (p *Plane) drainRelayCall(ctx context.Context, c *call, slot string, sem chan struct{}) (res RelayMoveResult, err error) {
+	res = RelayMoveResult{ID: c.id, From: slot}
+	backoff := [...]time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+	failures := 0
+	backoffStep := 0
+	for {
+		if err = ctx.Err(); err != nil {
+			return res, err
+		}
+		// Hold capacity for observation and the planned attempt, never for backoff.
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			wg.Wait()
-			return ctx.Err()
+			return res, ctx.Err()
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		settled, stepErr := func() (bool, error) {
 			defer func() { <-sem }()
-			target, e := p.pickRelay(ctx, slot)
-			if e == nil {
-				e = p.ChangeRelay(ctx, id, target)
+			if err := ctx.Err(); err != nil {
+				return true, err
 			}
-			out <- e
+			before, open, confirmed, err := p.relayDrainState(ctx, c.id)
+			if errors.Is(err, sessionstore.ErrLeaseLost) {
+				return false, nil
+			}
+			if err != nil {
+				return true, err
+			}
+			if open {
+				return false, nil
+			}
+			if before.Slot != slot {
+				if confirmed {
+					res.To = before.Slot
+					return true, nil
+				}
+				return false, nil
+			}
+			c.stateMu.Lock()
+			addr := c.lease.Worker
+			c.stateMu.Unlock()
+			p.mu.Lock()
+			owner := p.owner(addr)
+			name := ""
+			if owner != nil {
+				name = owner.name
+			}
+			p.mu.Unlock()
+			target, err := p.pickRelay(ctx, slot, name)
+			if err == nil {
+				err = p.ChangeRelay(ctx, c.id, target)
+				if err == nil {
+					res.To = target
+					return true, nil
+				}
+			}
+			if relayDrainEnded(err) {
+				return true, err
+			}
+			readCtx := ctx
+			if ctx.Err() != nil {
+				// Cleanup can outlast the request after media has confirmed. Keep
+				// that outcome, with one bounded read independent of cancellation.
+				var cancel context.CancelFunc
+				readCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), privateapi.Timeout)
+				defer cancel()
+			}
+			after, open, confirmed, readErr := p.relayDrainState(readCtx, c.id)
+			if ctx.Err() != nil && (readErr != nil || open || !confirmed || after.Slot == slot) {
+				return true, ctx.Err()
+			}
+			if errors.Is(readErr, sessionstore.ErrLeaseLost) {
+				return false, nil
+			}
+			if readErr != nil {
+				return true, readErr
+			}
+			if open {
+				return false, nil
+			}
+			if after.Slot != slot {
+				if confirmed {
+					res.To = after.Slot
+					var cleanup *relayCleanupFailure
+					if errors.As(err, &cleanup) {
+						return true, err
+					}
+					return true, nil // recovery supersedes a failed pick or planned attempt
+				}
+				return false, nil
+			}
+			// An unconfirmed attempt still owned by recovery does not count.
+			// A confirmed rollback settled it on this slot, so that planned
+			// failure must consume the allowance even with unconfirmed evidence.
+			// Busy/conflicting operations did not run a planned attempt.
+			if errors.Is(err, errRelayUnconfirmed) && !errors.Is(err, ErrRelayRolledBack) ||
+				errors.Is(err, ErrMoveInProgress) || errors.Is(err, sessionstore.ErrRelayConflict) ||
+				errors.Is(err, ErrNoTarget) || errors.Is(err, sessionstore.ErrLeaseLost) {
+				return false, nil
+			}
+			unsupported := errors.Is(err, ErrConfirmationUnsupported)
+			if errors.Is(err, mediaworker.ErrRelayUnsupported) {
+				mode, modeErr := p.relayMode(ctx, c)
+				if modeErr != nil {
+					return true, modeErr
+				}
+				unsupported = unsupported || mode == sessionstore.RelayConfirmNone
+				if !unsupported && (mode == sessionstore.RelayConfirmDelivery || mode == sessionstore.RelayConfirmDecode) {
+					return false, nil // the selected target became unavailable
+				}
+			}
+			if unsupported {
+				res.NotMovable = true
+				return true, err
+			}
+			// Only this call's acknowledged planned attempt counts. A write
+			// refused before it starts stays an error, even if another
+			// operation consumed a generation in the meantime.
+			var failed *relayPlannedFailure
+			if !errors.As(err, &failed) {
+				return true, err
+			}
+			failures++
+			if failures >= len(backoff) {
+				res.NotMovable = true
+				return true, err
+			}
+			return false, nil
 		}()
+		if settled {
+			return res, stepErr
+		}
+		// Observations advance the delay without consuming planned failures.
+		// Once the schedule is exhausted, keep waiting at its final delay.
+		timer := time.NewTimer(backoff[backoffStep])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return res, ctx.Err()
+		case <-timer.C:
+			backoffStep = min(backoffStep+1, len(backoff)-1)
+		}
 	}
-	wg.Wait()
-	close(out)
-	var err error
-	for e := range out {
-		err = errors.Join(err, e)
-	}
-	return err
 }
