@@ -92,7 +92,7 @@ func (i inventory) row(run, sha string, t Trial) (Row, *callharness.MoveReport) 
 			row.Move = &MoveRow{Excluded: row.Status}
 			for _, r := range batch {
 				if r.Identity.bound(run, t) {
-					if m := moveEvidence(t, r); m != nil && m.Failure != "" {
+					if m, _ := moveEvidence(t, r, false); m != nil && m.Failure != "" {
 						row.Move.Failure = "bound failure in duplicate receipts"
 					}
 				}
@@ -107,9 +107,6 @@ func (i inventory) row(run, sha string, t Trial) (Row, *callharness.MoveReport) 
 		return row, nil
 	}
 	row.Identity = &id
-	if t.Phase == "move" {
-		row.Move = moveEvidence(t, r)
-	}
 	if r.Status == "timeout" || r.Status == "failed" {
 		row.Status = r.Status
 	} else if r.Status != "observed" || id.Invocation == "" || id.Session == "" || id.Epoch == 0 || r.WorkerSHA256 != sha || r.MemoryMiB == nil || *r.MemoryMiB != t.MemoryMiB {
@@ -133,19 +130,25 @@ func (i inventory) row(run, sha string, t Trial) (Row, *callharness.MoveReport) 
 				row.Status = "incomplete"
 			}
 		case "move":
+			var report *callharness.MoveReport
+			row.Move, report = moveEvidence(t, r, true)
 			row.Status = "incomplete"
 			if row.Move != nil && row.Move.Included {
 				row.Status = "observed"
 				if row.Move.Failure != "" {
 					row.Status = "fail"
 				}
-				return row, &r.Move.Report
+				return row, report
 			}
+			return row, nil
 		}
 	}
-	if row.Move != nil && row.Move.Included {
-		row.Move.Included = false
-		row.Move.Excluded = row.Status
+	if t.Phase == "move" {
+		row.Move, _ = moveEvidence(t, r, false)
+		if row.Move != nil && row.Move.Included {
+			row.Move.Included = false
+			row.Move.Excluded = row.Status
+		}
 	}
 	return row, nil
 }

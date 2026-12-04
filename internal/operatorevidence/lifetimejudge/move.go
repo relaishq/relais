@@ -9,11 +9,12 @@ import (
 )
 
 type MoveRow struct {
-	Included bool                                    `json:"included"`
-	Failure  string                                  `json:"failure,omitempty"`
-	Excluded string                                  `json:"excluded,omitempty"`
-	Window   string                                  `json:"window,omitempty"`
-	Gaps     map[string]callharness.DurationInterval `json:"gaps,omitempty"`
+	Included        bool                                    `json:"included"`
+	Failure         string                                  `json:"failure,omitempty"`
+	Excluded        string                                  `json:"excluded,omitempty"`
+	Window          string                                  `json:"window,omitempty"`
+	Gaps            map[string]callharness.DurationInterval `json:"gaps,omitempty"`
+	BoundaryMetrics []BoundaryMetric                        `json:"boundaryMetrics,omitempty"`
 }
 
 type MoveSummary struct {
@@ -67,21 +68,22 @@ func validGap(g callharness.DistributedGap) bool {
 }
 
 // Called only for a receipt bound to the planned trial and caller.
-func moveEvidence(t Trial, r Receipt) *MoveRow {
+func moveEvidence(t Trial, r Receipt, observed bool) (*MoveRow, *callharness.MoveReport) {
 	if r.Status == "failed" && r.Move == nil {
-		return &MoveRow{Failure: "planned move failed before completion", Excluded: "no move observation"}
+		return &MoveRow{Failure: "planned move failed before completion", Excluded: "no move observation"}, nil
 	}
 	if r.Move == nil || r.Identity.Session == "" || r.Identity.Epoch == 0 {
-		return nil
+		return nil, nil
 	}
-	m := moveRow(t, r.Identity, r.Move)
-	return &m
+	m := *r.Move
+	row := moveRow(t, r.Identity, &m, observed)
+	return &row, &m.Report
 }
 
-func moveRow(t Trial, id Identity, m *Move) MoveRow {
+func moveRow(t Trial, id Identity, m *Move, observed bool) MoveRow {
 	row := MoveRow{}
 	expected := callharness.OperationIdentity{RunID: id.RunID, OperationID: t.ID, SessionID: id.Session, Worker: t.Worker, Epoch: id.Epoch}
-	if m == nil || m.Report.Kind != "move" || m.Report.Identity == nil || *m.Report.Identity != expected {
+	if m.Report.Kind != "move" || m.Report.Identity == nil || *m.Report.Identity != expected {
 		row.Excluded = "missing bound caller move"
 		return row
 	}
@@ -131,11 +133,20 @@ func moveRow(t Trial, id Identity, m *Move) MoveRow {
 	}
 	if len(row.Gaps) != 2 {
 		row.Excluded = "missing audio or video gap"
-	} else if (row.Window != "pass" && row.Window != "fail" && row.Window != "inconclusive") ||
-		(row.Window == "pass" && (!d.AudioLoss.Trusted || !d.VideoLoss.Trusted)) {
+		return row
+	}
+	var metrics []BoundaryMetric
+	if observed {
+		m.Report, metrics = SettleBoundaryMove(m.Report)
+	}
+	window := m.Report.Distributed.WindowOutcome
+	if (window != "pass" && window != "fail" && window != "inconclusive") ||
+		(window == "pass" && (!d.AudioLoss.Trusted || !d.VideoLoss.Trusted)) {
 		row.Excluded = "missing caller window verdict"
 	} else {
 		row.Included = true
+		row.Window = window
+		row.BoundaryMetrics = metrics
 	}
 	return row
 }
