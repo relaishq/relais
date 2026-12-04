@@ -30,7 +30,7 @@ Each row in `receipts` binds the actual run, trial, worker and caller ordinal to
 
 ## Output and replay
 
-The move rows show both ten-move cohorts and their combined twenty moves. Each uses the distributed judge's per-track baseline and event-gap bounds, pause guard and caller window verdict. The observed pool remains available when a planned cohort is incomplete. The standard mixed campaign is judged separately on the admitted reports. On a clean move-only run it reports twenty moves and zero of ten required takeovers.
+The move rows show both ten-move cohorts and their combined twenty moves. Each uses the distributed judge's per-track baseline and event-gap bounds, pause guard and caller window verdict. Before grading, an observed move's first-content verdicts get the label-only rule of the owner decision of 2026-11-14 ([move label at the event boundary](operator-gates.md#move-label-at-the-event-boundary)). An included row lists each settled metric and its fixed cause codes in `boundaryMetrics`, also when another cause keeps its window inconclusive. The observed pool remains available when a planned cohort is incomplete. The standard mixed campaign is judged separately on the admitted reports. On a clean move-only run it reports twenty moves and zero of ten required takeovers.
 
 From the repository root, replay the stored synthetic capture and compare it with the independent reference rows.
 
