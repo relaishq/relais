@@ -26,8 +26,7 @@ func TestLifetimeMoveSettlementMatchesPinnedRule(t *testing.T) {
 		untrustedFreshness bool
 		untrusted          string // one non-content verdict left untrusted
 	}
-	var cases []testCase
-	for _, tc := range []testCase{
+	cases := []testCase{
 		{"all trusted", trusted, trusted, "pass", nil, false, ""},
 		{"one reason", verdict(label), trusted, "inconclusive", []string{label}, false, ""},
 		{"two reasons", trusted, verdict(label, bounds), "inconclusive", []string{label, bounds}, false, ""},
@@ -41,8 +40,6 @@ func TestLifetimeMoveSettlementMatchesPinnedRule(t *testing.T) {
 		{"window already pass", verdict(label), trusted, "pass", nil, false, ""},
 		{"window already fail", trusted, verdict(label), "fail", []string{extra}, false, ""},
 		{"inconclusive window without causes", verdict(label), trusted, "inconclusive", nil, false, ""},
-	} {
-		cases = append(cases, tc)
 	}
 	for _, name := range []string{"AudioLoss", "VideoLoss", "Video", "Resume", "FirstLive"} {
 		cases = append(cases, testCase{"untrusted " + name, verdict(label), trusted, "inconclusive", []string{label}, false, name})
