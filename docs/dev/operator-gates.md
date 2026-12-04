@@ -1972,10 +1972,6 @@ scenarios). `TestFrameInFlightAtMoveStartLeavesOnlyIntervalReasons` and
 move's reason shape. The change is in the judge overlay only. The release pins
 do not change, and the judge executable hash does.
 
-The [lifetime-limited worker judge](lifetime-limited-worker.md) applies the same
-rule to each observed planned move before grading its row window, the size and
-combined pools and the mixed campaign.
-
 Signal brackets optionally retain `signalDiagnostics`: helper CPU IDs before/after,
 thread involuntary/voluntary context-switch deltas, thread CPU time, and priority.
 `threadCPUTimeNs` comes from `ru_utime`/`ru_stime` at microsecond resolution.
