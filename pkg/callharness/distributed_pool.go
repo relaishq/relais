@@ -21,27 +21,7 @@ type PooledTrack struct {
 	GapP95      DurationInterval `json:"gapP95"`
 }
 
-// FailsAbsoluteLimit remains true even if every missing move has zero gap.
-func (p PooledTrack) FailsAbsoluteLimit(expected int) bool { return p.OverCeiling > expected/20 }
-
 // HasBaselineSamples reports whether a track can enter the distributed pool.
 func (g DistributedGap) HasBaselineSamples() bool {
 	return len(g.BaselineCertain) >= baselineMinSamples
-}
-
-// JudgeDistributedMoves applies window and pooled-gap policy to moves only.
-// The experiment owns its planned population and must check its completeness.
-func JudgeDistributedMoves(trials []MoveReport) DistributedPool {
-	var moves []MoveReport
-	for _, m := range trials {
-		if m.Kind == "move" {
-			moves = append(moves, m)
-		}
-	}
-	result, count := judgeDistributedPool(moves, false)
-	if count == 0 {
-		result.Outcome = "inconclusive"
-		result.Causes = append(result.Causes, "no distributed moves")
-	}
-	return result
 }

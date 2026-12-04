@@ -40,11 +40,6 @@ func TestDistributedCampaignBoundaries(t *testing.T) {
 			observed, observedCauses := JudgeObservedTrials(trials[:1])
 			require.Equal(t, tc.outcome, observed)
 			require.Equal(t, tc.causes, observedCauses)
-			pool := JudgeDistributedMoves(trials)
-			require.Equal(t, outcome, pool.Outcome)
-			require.Equal(t, causes, pool.Causes)
-			require.Equal(t, DurationInterval{Lower: tc.lo, Upper: tc.hi}, pool.Tracks["audio"].GapP95)
-			require.Equal(t, DurationInterval{Lower: tc.base, Upper: tc.base}, pool.Tracks["audio"].BaselineP95)
 		})
 	}
 
@@ -63,7 +58,6 @@ func TestDistributedCampaignBoundaries(t *testing.T) {
 	outcome, causes = JudgeDistributedTrials(trials[:29])
 	require.Equal(t, "fail", outcome)
 	require.Equal(t, []string{"video pause reaches 2s for every mapped window", "event window evidence incomplete", "clock unavailable", "too few distributed trials: moves 20/20, takeovers 9/10"}, causes)
-	require.Equal(t, "pass", JudgeDistributedMoves(trials[:29]).Outcome)
 	outcome, causes = JudgeObservedTrials(trials[:29])
 	require.Equal(t, "fail", outcome)
 	require.Equal(t, []string{"video pause reaches 2s for every mapped window", "event window evidence incomplete", "clock unavailable"}, causes)
