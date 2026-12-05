@@ -73,6 +73,7 @@ func componentCluster(t *testing.T, addrs []string) *Redis {
 }
 func forComponentStores(t *testing.T, test func(*testing.T, Store)) {
 	t.Helper()
+	t.Attr("store.backends", "memory redis cluster")
 	t.Run("memory", func(t *testing.T) { test(t, NewMemory()) })
 	t.Run("redis", func(t *testing.T) { test(t, testRedis(t)) })
 	t.Run("cluster", func(t *testing.T) { addrs := redistestcluster.Addresses(t); test(t, componentCluster(t, addrs)) })

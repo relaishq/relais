@@ -58,6 +58,7 @@ func (*componentFaultHook) BeforeProcessPipeline(ctx context.Context, _ []redis.
 func (*componentFaultHook) AfterProcessPipeline(context.Context, []redis.Cmder) error { return nil }
 func forComponentRedis(t *testing.T, test func(*testing.T, *Redis)) {
 	t.Helper()
+	t.Attr("store.backends", "redis cluster")
 	t.Run("redis", func(t *testing.T) { test(t, testRedis(t)) })
 	t.Run("cluster", func(t *testing.T) { addrs := redistestcluster.Addresses(t); test(t, componentCluster(t, addrs)) })
 }
