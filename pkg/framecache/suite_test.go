@@ -18,6 +18,7 @@ import (
 
 func testRedis(t *testing.T, limits Limits, options ...RedisOptions) *Redis {
 	t.Helper()
+	t.Attr("store.backend", "redis")
 	addr := redistestenv.Address(t)
 	if addr == "" {
 		if os.Getenv("RELAIS_TEST_REDIS_REQUIRE") == "1" {
@@ -46,6 +47,7 @@ func testRedis(t *testing.T, limits Limits, options ...RedisOptions) *Redis {
 }
 func forStores(t *testing.T, fn func(*testing.T, func(Limits) Store)) {
 	t.Helper()
+	t.Attr("store.backends", "memory redis")
 	t.Run("memory", func(t *testing.T) { fn(t, func(l Limits) Store { return NewMemory(l) }) })
 	t.Run("redis", func(t *testing.T) { fn(t, func(l Limits) Store { return testRedis(t, l) }) })
 }

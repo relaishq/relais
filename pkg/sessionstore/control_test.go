@@ -97,6 +97,7 @@ func TestControlIntentPersistsCandidateBeforeTransfer(t *testing.T) {
 	})
 }
 func TestControlRecordsAreBounded(t *testing.T) {
+	t.Attr("store.backend", "memory")
 	store := NewMemory()
 	ctx := context.Background()
 	lease, err := store.ClaimControl(ctx, "holder", time.Second)
