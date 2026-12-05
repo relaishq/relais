@@ -1,0 +1,157 @@
+package sessionstore
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"time"
+	"unicode/utf8"
+)
+
+// MaxWakeReservations bounds pending requests per deployment, including
+// uncertain creates. A retry of an existing reservation consumes no new slot.
+const MaxWakeReservations = 64
+
+var (
+	ErrWakeCapacity   = errors.New("sessionstore: wake reservation quota exhausted")
+	ErrWakeConflict   = errors.New("sessionstore: wake reservation conflicts with stored request or state")
+	ErrWakeExpired    = errors.New("sessionstore: wake reservation expired or replaced")
+	ErrWakeDispatched = errors.New("sessionstore: call may already have been dispatched")
+)
+
+// WakeRequest identifies an authenticated first call. The trusted ingress binds
+// ID to its caller and Digest to the offer and negotiated request options.
+type WakeRequest struct {
+	ID     string
+	Digest [sha256.Size]byte
+}
+
+// WakeReservation names one incarnation of a request in an activation generation.
+// Starting the runtime is retryable by Generation. Dispatching the create is
+// a separate, one-way transition. A stale Attempt cannot dispatch a later retry.
+type WakeReservation struct {
+	RequestID  string `json:"id"`
+	Generation string `json:"generation"`
+	Attempt    string `json:"attempt"`
+	Dispatched bool   `json:"dispatched"`
+}
+
+// WakeStore is the deployment gate for first signaling. Only ReserveWake may
+// run before a control lease exists. Reserve does not refresh an existing TTL.
+// A controller marks dispatch before issuing any create effect. After a lost
+// reply, the next controller reconciles marked entries with the create journal.
+// SettleWake removes an exact entry only after the caller has proved its outcome.
+type WakeStore interface {
+	ReserveWake(context.Context, WakeRequest, time.Duration) (WakeReservation, error)
+	PendingWakes(context.Context, ControlLease) ([]WakeReservation, error)
+	// MarkWakeDispatched returns the marked receipt for settlement on success.
+	MarkWakeDispatched(context.Context, ControlLease, WakeReservation) (WakeReservation, error)
+	SettleWake(context.Context, ControlLease, WakeReservation) error
+}
+
+func (req WakeRequest) validate(ttl time.Duration) error {
+	if req.ID == "" || len(req.ID) > 128 || !utf8.ValidString(req.ID) || ttl < time.Millisecond || ttl > 10*time.Second {
+		return errors.New("sessionstore: invalid wake request or lifetime")
+	}
+	return nil
+}
+
+type wakeEntry struct {
+	WakeReservation
+	digest  [sha256.Size]byte
+	expires time.Time
+}
+
+func (m *Memory) pruneWakes(now time.Time) {
+	for id, entry := range m.wakes {
+		if !entry.Dispatched && !now.Before(entry.expires) {
+			delete(m.wakes, id)
+		}
+	}
+}
+
+func (m *Memory) ReserveWake(ctx context.Context, req WakeRequest, ttl time.Duration) (WakeReservation, error) {
+	if err := req.validate(ttl); err != nil {
+		return WakeReservation{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return WakeReservation{}, err
+	}
+	now := time.Now()
+	m.pruneWakes(now)
+	if entry, ok := m.wakes[req.ID]; ok {
+		if entry.digest != req.Digest {
+			return WakeReservation{}, ErrWakeConflict
+		}
+		return entry.WakeReservation, nil
+	}
+	if len(m.wakes) >= MaxWakeReservations {
+		return WakeReservation{}, ErrWakeCapacity
+	}
+	if m.wakes == nil {
+		m.wakes = make(map[string]wakeEntry)
+		m.wakeGeneration = rand.Text()
+	}
+	res := WakeReservation{RequestID: req.ID, Generation: m.wakeGeneration, Attempt: rand.Text()}
+	m.wakes[req.ID] = wakeEntry{res, req.Digest, now.Add(ttl)}
+	return res, nil
+}
+
+func (m *Memory) PendingWakes(ctx context.Context, lease ControlLease) ([]WakeReservation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !m.holdsControl(lease) {
+		return nil, ErrLeaseLost
+	}
+	m.pruneWakes(time.Now())
+	out := make([]WakeReservation, 0, len(m.wakes))
+	for _, entry := range m.wakes {
+		out = append(out, entry.WakeReservation)
+	}
+	return out, nil
+}
+
+func (m *Memory) updateWake(ctx context.Context, lease ControlLease, res WakeReservation, settle bool) (WakeReservation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return WakeReservation{}, err
+	}
+	if !m.holdsControl(lease) {
+		return WakeReservation{}, ErrLeaseLost
+	}
+	m.pruneWakes(time.Now())
+	entry, ok := m.wakes[res.RequestID]
+	if !ok || entry.Attempt != res.Attempt || entry.Generation != res.Generation {
+		return WakeReservation{}, ErrWakeExpired
+	}
+	if settle {
+		// A proof of non-dispatch is stale if another goroutine won dispatch.
+		if entry.Dispatched != res.Dispatched {
+			return WakeReservation{}, ErrWakeConflict
+		}
+		delete(m.wakes, res.RequestID)
+		return entry.WakeReservation, nil
+	}
+	if entry.Dispatched {
+		return WakeReservation{}, ErrWakeDispatched
+	}
+	entry.Dispatched = true
+	m.wakes[res.RequestID] = entry
+	return entry.WakeReservation, nil
+}
+
+func (m *Memory) MarkWakeDispatched(ctx context.Context, lease ControlLease, res WakeReservation) (WakeReservation, error) {
+	return m.updateWake(ctx, lease, res, false)
+}
+
+func (m *Memory) SettleWake(ctx context.Context, lease ControlLease, res WakeReservation) error {
+	_, err := m.updateWake(ctx, lease, res, true)
+	return err
+}

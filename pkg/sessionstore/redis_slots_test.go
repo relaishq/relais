@@ -15,7 +15,7 @@ import (
 // operation. Keys come from the same builders and slices as the production call.
 // Pipelines batch independent commands and do not require a common slot.
 func TestRedisScriptSlotSafety(t *testing.T) {
-	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua")
+	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua", "wakeLua")
 	r := &Redis{prefix: "slot-test:"}
 	// The read branch returns before the assignment write touches the terminal receipt.
 	relayRead, _, found := strings.Cut(relayAssignmentLua, "if v[1]~=ARGV[2]")
@@ -27,6 +27,7 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			keys      []string
 		}{
 			{"session transitions and recovery", sessionLua, keys},
+			{"lease-checked wake operations", wakeLua, r.wakeKeys("dispatch")},
 			{"control authority and records", controlLeaseLua, []string{r.controlKey()}},
 			{"control session intent", controlIntentLua, []string{r.intentKey(id)}},
 			{"worker-index fenced EVALSHA check", sessionLua, keys},
