@@ -16,6 +16,14 @@ import (
 type RedisOwners struct{ leases *Redis }
 
 func NewRedisOwners(ctx context.Context, cfg storage.RedisConfig) (*RedisOwners, error) {
+	store, err := newKeylessRedis(ctx, cfg, "owners")
+	if err != nil {
+		return nil, err
+	}
+	return &RedisOwners{leases: store}, nil
+}
+
+func newKeylessRedis(ctx context.Context, cfg storage.RedisConfig, label string) (*Redis, error) {
 	if strings.TrimSpace(cfg.Addr) == "" && len(cfg.Addrs) == 0 {
 		return nil, errors.New("sessionstore: Redis address required")
 	}
@@ -27,7 +35,7 @@ func NewRedisOwners(ctx context.Context, cfg storage.RedisConfig) (*RedisOwners,
 	if strings.ContainsAny(cfg.Prefix, "{}") {
 		return nil, errors.New("sessionstore: prefix cannot contain braces")
 	}
-	client, stopRefresh, err := connectRedis(cfg, "owners")
+	client, stopRefresh, err := connectRedis(cfg, label)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +45,7 @@ func NewRedisOwners(ctx context.Context, cfg storage.RedisConfig) (*RedisOwners,
 		_ = client.Close()
 		return nil, err
 	}
-	return &RedisOwners{leases: leases}, nil
+	return leases, nil
 }
 func (r *RedisOwners) Owner(ctx context.Context, id string) (netip.AddrPort, error) {
 	return r.leases.Owner(ctx, id)
