@@ -149,7 +149,21 @@ test-cluster: ## Run opt-in Redis Cluster tests (RELAIS_TEST_REDIS_CLUSTER=1; bu
 UNIT_PKGS=$(shell $(GOCMD) list ./pkg/... ./internal/... ./cmd/... ./examples/... ./test/... | awk '$$0 != "github.com/relaishq/relais/pkg/callharness"')
 JUDGE_FLAGS ?=
 
-test-unit: ## Run all non-harness tests with the race detector; set RELAIS_TEST_REDIS_ADDR for Redis suites
+# Tests rebuild these commits' sources with GOPROXY=off (release A judge, its
+# slice-6 peer, the legacy measurement characterization). Their go.sum can name
+# module versions the current go.mod no longer uses, so download them first.
+PINNED_SOURCE_COMMITS=9243cf5736d81d139da5e4bd4bc828df3fb79c50 24daff7755299b864bdf8082a9e182749394f5d4 51759133a89f18ebce7a5333fdda0c20bbaaff7f
+
+.PHONY: pinned-modules
+pinned-modules: ## Download the Go modules of pinned source commits that tests build offline
+	@mkdir -p bin/pinned-modules
+	@set -e; for pin in $(PINNED_SOURCE_COMMITS); do \
+		git show "$$pin:go.mod" > "bin/pinned-modules/$$pin.mod"; \
+		git show "$$pin:go.sum" > "bin/pinned-modules/$$pin.sum"; \
+		$(GOCMD) mod download -modfile="bin/pinned-modules/$$pin.mod"; \
+	done
+
+test-unit: pinned-modules ## Run all non-harness tests with the race detector; set RELAIS_TEST_REDIS_ADDR for Redis suites
 	# The slowest packages take about 7 min on a CI runner (operatorgates 418 s,
 	# controlplane 440 s); 10m timed out on slow runners. Keep about 2x headroom.
 	$(GOTEST) -race -v -count=1 -timeout 20m $(filter-out github.com/relaishq/relais/internal/operatorevidence/judge-src,$(UNIT_PKGS))
