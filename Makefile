@@ -170,7 +170,7 @@ test-unit: pinned-modules ## Run all non-harness tests with the race detector; s
 	$(MAKE) test-unit-judge
 
 .PHONY: test-unit-judge
-test-unit-judge: ## Run evidence judge race tests alone; JUDGE_FLAGS=-short samples exhaustive sweeps for PRs
+test-unit-judge: pinned-modules ## Run evidence judge race tests alone; JUDGE_FLAGS=-short samples exhaustive sweeps for PRs
 	# Keep cached-verdict waiters and file reads from occupying every test slot on small runners.
 	# The full sweep takes 14-20 min on a 4-CPU main runner (b5fac95: 1172 s); allow headroom.
 	$(GOTEST) -race -parallel=8 -v -count=1 -timeout 30m $(JUDGE_FLAGS) ./internal/operatorevidence/judge-src
