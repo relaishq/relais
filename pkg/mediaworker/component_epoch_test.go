@@ -19,7 +19,7 @@ func plaintextCheckpointSession(t *testing.T) *session {
 	snap := dtlsFixture(t)
 	serialized, err := decodeDTLSSerializedState(snap.DTLSConnection)
 	require.NoError(t, err)
-	serialized.LocalEpoch = 0
+	serialized.LocalEpoch, serialized.HandshakeComplete = 0, true
 	var wire bytes.Buffer
 	require.NoError(t, gob.NewEncoder(&wire).Encode(serialized))
 	plaintext := wire.Bytes()

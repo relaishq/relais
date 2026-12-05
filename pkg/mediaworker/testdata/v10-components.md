@@ -16,6 +16,8 @@ synthesized v8 source layout. The setup fixture contains only existing test keys
 
 - Setup: session identity, ICE credentials, local certificate/private key, caller
   identity and all pinned Pion v3.1.8 DTLS fields except the three changing fields.
+  The v3.1.14 fields (`RemoteSequenceNumber`, `HandshakeComplete`) are not
+  persisted; resume derives the flag and restores no replay cutoff.
 - Transport: nominated address; LocalEpoch, RemoteEpoch and SequenceNumber; SRTP
   profile, inbound counters and receive masks; all audio/video negotiation,
   rewrite, SRTP/SRTCP counters and replay floors; checkpoint observations;
@@ -26,7 +28,7 @@ synthesized v8 source layout. The setup fixture contains only existing test keys
   shared app State.Version is in authenticated metadata, not either payload.
 
 Setup and transport have independent canonical encodings. Reassembly uses the
-same `session.resume` as v9: its existing `advanceDTLSSequence` reserves 64 on
+same `session.resume` as v9: its existing `resumeDTLSState` reserves 64 on
 crash restore; confirmed planned moves stay exact. There is no second jump rule.
 The outgoing guard remains below Pion. Setup changes are an explicit refusal.
 Assembly shares legacy snapshot invariants, then re-splits to require identical

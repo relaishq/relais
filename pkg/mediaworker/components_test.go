@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/dtls/v3"
 	"github.com/relaishq/relais/pkg/agent"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
@@ -294,6 +295,7 @@ func TestComponentDTLSAdapterPreservesPinnedFields(t *testing.T) {
 	source, err := decodeDTLSSerializedState(dtlsFixture(t).DTLSConnection)
 	require.NoError(t, err)
 	source.LocalEpoch, source.RemoteEpoch, source.SequenceNumber = 2, 3, 255
+	source.RemoteSequenceNumber, source.HandshakeComplete = 77, true
 	source.IdentityHint = []byte("identity")
 	source.SessionID = []byte("session")
 	source.LocalConnectionID = []byte("local")
@@ -314,9 +316,16 @@ func TestComponentDTLSAdapterPreservesPinnedFields(t *testing.T) {
 	require.NoError(t, unmarshalComponent(progressBytes, componentTransport, &decodedProgress))
 	joined, err := joinDTLSComponents(decodedSetup, decodedProgress)
 	require.NoError(t, err)
-	actual, err := decodeDTLSSerializedState(joined)
+	// v10 keeps its frozen layout: the replay cutoff is not persisted, and the
+	// resume boundary derives HandshakeComplete from the encrypted epoch.
+	resumable, err := resumeDTLSState(joined, false)
 	require.NoError(t, err)
+	actual, err := decodeDTLSSerializedState(resumable)
+	require.NoError(t, err)
+	source.RemoteSequenceNumber = 0
 	require.Equal(t, source, actual)
+	var state dtls.State
+	require.NoError(t, state.UnmarshalBinary(resumable))
 }
 
 func TestComponentCodecLeavesLegacyGoldenBytesUnchanged(t *testing.T) {

@@ -540,10 +540,11 @@ func TestDTLSGuardChecksWholeDatagram(t *testing.T) {
 func TestDTLSAdapterPreservesPinnedState(t *testing.T) {
 	manifest, err := os.ReadFile("../../go.mod")
 	require.NoError(t, err)
-	require.Contains(t, string(manifest), "\tgithub.com/pion/dtls/v3 v3.1.8\n", "update the serialization adapter contract when upgrading Pion")
+	require.Contains(t, string(manifest), "\tgithub.com/pion/dtls/v3 v3.1.14\n", "update the serialization adapter contract when upgrading Pion")
 	source, err := decodeDTLSSerializedState(dtlsFixture(t).DTLSConnection)
 	require.NoError(t, err)
 	source.LocalEpoch, source.RemoteEpoch, source.SequenceNumber = 2, 2, 255
+	source.RemoteSequenceNumber, source.HandshakeComplete = 77, true
 	source.IdentityHint = []byte("identity")
 	source.SessionID = []byte("session")
 	source.LocalConnectionID = []byte("local")
@@ -556,7 +557,7 @@ func TestDTLSAdapterPreservesPinnedState(t *testing.T) {
 	require.NoError(t, state.UnmarshalBinary(original.Bytes()))
 	keys, err := state.ExportKeyingMaterial("EXTRACTOR-dtls_srtp", nil, 60)
 	require.NoError(t, err)
-	advanced, err := advanceDTLSSequence(original.Bytes())
+	advanced, err := resumeDTLSState(original.Bytes(), true)
 	require.NoError(t, err)
 	require.NoError(t, state.UnmarshalBinary(advanced))
 	reencoded, err := state.MarshalBinary()
@@ -585,7 +586,7 @@ func TestDTLSSequenceExhaustionRefusesRestore(t *testing.T) {
 		source.SequenceNumber = tc.next
 		var encoded bytes.Buffer
 		require.NoError(t, gob.NewEncoder(&encoded).Encode(source))
-		actual, err := advanceDTLSSequence(encoded.Bytes())
+		actual, err := resumeDTLSState(encoded.Bytes(), true)
 		if tc.want == nil {
 			require.NoError(t, err)
 			decoded, err := decodeDTLSSerializedState(actual)
@@ -595,7 +596,7 @@ func TestDTLSSequenceExhaustionRefusesRestore(t *testing.T) {
 			require.ErrorIs(t, err, tc.want)
 		}
 	}
-	_, err := advanceDTLSSequence([]byte("invalid"))
+	_, err := resumeDTLSState([]byte("invalid"), true)
 	require.ErrorIs(t, err, errBadState)
 	require.ErrorIs(t, RemoteErrors["dtls_exhausted"], ErrDTLSSequenceExhausted)
 }

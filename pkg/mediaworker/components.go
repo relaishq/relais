@@ -25,8 +25,12 @@ const (
 )
 
 // Only the three mutable serialized DTLS fields live in transport. This wire
-// adapter is pinned to pion/dtls v3.1.8, like dtlsSerializedState. Epoch/sequence
-// ownership must never be copied into the setup component.
+// adapter follows dtlsSerializedState, whose fields were pinned at pion/dtls
+// v3.1.8 when the v10 layout froze. Epoch/sequence ownership must never be
+// copied into the setup component. The v3.1.14 fields are not persisted, so
+// releases on v3.1.8 still read every component: resumeDTLSState derives
+// HandshakeComplete, and RemoteSequenceNumber restores as zero (no replay
+// cutoff, as on v3.1.8).
 type componentDTLSSetup = componentcodec.DTLSSetup
 type componentDTLSProgress = componentcodec.DTLSProgress
 type connectionSetupComponent = componentcodec.ConnectionSetup
@@ -128,7 +132,7 @@ func splitSessionComponents(snap snapshot, history, expectedSetup []byte) (sessi
 
 // The result is the internal restore input for the self-contained v10 envelope.
 // Callers must feed it to session.resume with the original ResumeOptions. That
-// single existing path performs advanceDTLSSequence on crash restore and keeps
+// single existing path performs resumeDTLSState's advance on crash restore and keeps
 // confirmed planned moves exact; the adapter contains no second sequence rule.
 func assembleSessionComponents(c sessionComponents, stateVersion uint32) (snapshot, []byte, error) {
 	var setup connectionSetupComponent
