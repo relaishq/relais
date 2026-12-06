@@ -49,7 +49,7 @@ exit 5
 		store Reserver
 		want  string
 	}{
-		{unavailableStore{}, "activation wake store reservation failed"},
+		{unavailableStore{}, "activation wake store reservation failed: kind=other"},
 		{sessionstore.NewMemory(), `activation driver failed: exit_status=5 stderr="unit unavailable\n\n"`},
 	} {
 		logs.Reset()
@@ -61,4 +61,34 @@ exit 5
 		require.Contains(t, logs.String(), tc.want)
 		require.NotContains(t, logs.String(), "test-secret")
 	}
+}
+
+type driverFunc func(context.Context, string) error
+
+func (f driverFunc) EnsureRunning(ctx context.Context, generation string) error {
+	return f(ctx, generation)
+}
+
+// A reported launch failure frees the receipt while its generation remains supervised.
+func TestFailedLaunchAbandonsReservationAndRetainsGeneration(t *testing.T) {
+	store := sessionstore.NewMemory()
+	req := Request{Request: sessionstore.WakeRequest{ID: mediaworker.NewCreateKey()}, Deadline: time.Now().Add(10 * time.Second)}
+	body, err := json.Marshal(req)
+	require.NoError(t, err)
+	var requested string
+	w := httptest.NewRecorder()
+	Handler(store, driverFunc(func(_ context.Context, generation string) error {
+		requested = generation
+		return errors.New("launcher unavailable")
+	})).ServeHTTP(w, httptest.NewRequest("POST", "/private/wake", bytes.NewReader(body)))
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.NotEmpty(t, requested)
+	lease, err := store.ClaimControl(t.Context(), "successor", time.Second)
+	require.NoError(t, err)
+	rows, err := store.PendingWakes(t.Context(), lease)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	generation, err := store.DesiredGeneration(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, requested, generation)
 }

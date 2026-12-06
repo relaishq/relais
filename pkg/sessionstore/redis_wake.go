@@ -23,7 +23,7 @@ local OPERANDS, AFTER_PAYLOAD = 5, 8
 local op, holder, epoch, id = unpack(ARGV)
 local clock = redis.call('TIME')
 local now = tonumber(clock[1])*1000 + math.floor(tonumber(clock[2])/1000)
-if op ~= 'reserve' and op ~= 'abandon' then
+if op ~= 'reserve' and op ~= 'abandon' and op ~= 'supervise' then
  local lease = redis.call('HMGET',KEYS[2],'holder','epoch','expires')
  if holder == '' or lease[1] ~= holder or lease[2] ~= epoch or tonumber(lease[3]) <= now then
   return {'lease_lost'}
@@ -41,7 +41,7 @@ local function live(field, value)
 end
 
 local field = 'request:'..id
-if op == 'reserve' or op == 'list' then
+if op == 'reserve' or op == 'list' or op == 'supervise' then
  -- The hash contains at most the pending quota plus one generation field.
  local rows = redis.call('HGETALL',KEYS[1])
  local pending = {'ok'}
@@ -53,6 +53,7 @@ if op == 'reserve' or op == 'list' then
   end
  end
  if op == 'list' then return pending end
+ if op == 'supervise' then return {'ok',redis.call('HGET',KEYS[1],'generation') or ''} end
  local digest, generation, attempt, ttl, limit = unpack(ARGV,OPERANDS)
  local value = redis.call('HGET',KEYS[1],field)
  if value then
@@ -147,7 +148,7 @@ var wakeScript = redis.NewScript(wakeLua)
 func (r *Redis) wakeKeys(op, id string) []string {
 	key := r.controlKey()
 	keys := []string{key + ":wake"}
-	if op != "reserve" && op != "abandon" {
+	if op != "reserve" && op != "abandon" && op != "supervise" {
 		keys = append(keys, key)
 	}
 	switch op {
@@ -166,6 +167,9 @@ func (r *Redis) wakeOperation(ctx context.Context, op string, lease ControlLease
 	args := append([]any{op, lease.Holder, strconv.FormatUint(lease.Epoch, 10), id}, extra...)
 	keys := r.wakeKeys(op, id)
 	reply, err := wakeScript.Run(ctx, r.client, keys, args...).StringSlice()
+	if err != nil && (op == "reserve" || op == "supervise") && ctx.Err() == nil {
+		reply, err = r.retryWakeIngress(ctx, err, keys, args)
+	}
 	if err != nil {
 		return nil, classify("wake_"+op, err)
 	}
@@ -188,6 +192,21 @@ func (r *Redis) wakeOperation(ctx context.Context, op string, lease ControlLease
 		}
 	}
 	return nil, errors.New("sessionstore: invalid wake reply")
+}
+
+// MOVED and failed dials prove the script did not run. Retry with the same
+// reservation IDs and deadline, letting the normal client route the script.
+func (r *Redis) retryWakeIngress(ctx context.Context, cause error, keys []string, args []any) ([]string, error) {
+	if !redis.HasErrorPrefix(cause, "MOVED ") && !storage.IsRedisDialError(cause) {
+		return nil, cause
+	}
+	if cluster, ok := r.client.(*redis.ClusterClient); ok {
+		// ForEachMaster reloads the slot map synchronously. ReloadState only schedules a refresh.
+		if err := cluster.ForEachMaster(ctx, func(context.Context, *redis.Client) error { return nil }); err != nil {
+			return nil, err
+		}
+	}
+	return wakeScript.Run(ctx, r.client, keys, args...).StringSlice()
 }
 
 func (r *Redis) ReserveWake(ctx context.Context, req WakeRequest, ttl time.Duration) (WakeReservation, error) {
@@ -249,8 +268,8 @@ func (r *Redis) FinishWakeCreate(ctx context.Context, lease ControlLease, res Wa
 }
 
 // RedisWakeIngress is the trusted activation service's pre-lease store client.
-// It needs a store connection but no snapshot keys. It exposes only reserve
-// and cancellation of an undispatched attempt. Dispatch requires control authority.
+// It manages undispatched reservations, reads the desired generation and checks
+// whether a create was recorded. Dispatch and settlement require the control lease.
 type RedisWakeIngress struct{ store *Redis }
 
 func NewRedisWakeIngress(ctx context.Context, cfg storage.RedisConfig) (*RedisWakeIngress, error) {
@@ -258,6 +277,9 @@ func NewRedisWakeIngress(ctx context.Context, cfg storage.RedisConfig) (*RedisWa
 	if err != nil {
 		return nil, err
 	}
+	// Idle activation must send no store commands. Cluster routing still
+	// refreshes on commands and failed dials. Other clients keep their timer.
+	store.stopRefresh()
 	return &RedisWakeIngress{store: store}, nil
 }
 
@@ -280,6 +302,19 @@ func (r *RedisWakeIngress) CreateRecorded(ctx context.Context, key string) (bool
 
 func (r *RedisWakeIngress) AbandonWake(ctx context.Context, res WakeReservation) error {
 	return r.store.AbandonWake(ctx, res)
+}
+
+// DesiredGeneration reads the same primary and field that ReserveWake installs.
+// No reservation count or control readiness observation can retire that field.
+func (r *RedisWakeIngress) DesiredGeneration(ctx context.Context) (string, error) {
+	reply, err := r.store.wakeOperation(ctx, "supervise", ControlLease{}, "")
+	if err != nil {
+		return "", err
+	}
+	if len(reply) != 1 {
+		return "", errors.New("sessionstore: missing desired generation")
+	}
+	return reply[0], nil
 }
 
 func (r *RedisWakeIngress) Close() error { return r.store.Close() }

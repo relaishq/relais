@@ -62,7 +62,8 @@
       "sha": "104ae65debf45156ded1e8e613705534c8e62c17"
     },
     "wakeLua": {
-      "sha": "b9bf0d04e819b49749510ea2358333042c0b2fc8"
+      "sha": "cd206027bfc9e299b1e333e5ab50bafbfd43b098",
+      "unchanged_tuples": "Supervision reads the existing generation and applies the same expiry rule as reserve. Valid persisted tuples and existing wire behaviour are unchanged."
     }
   },
   "private_http_contract": 20,

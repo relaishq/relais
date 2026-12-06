@@ -255,3 +255,14 @@ func (m *Memory) writeWakeCreate(ctx context.Context, lease ControlLease, res Wa
 	m.createRecords[res.RequestID] = bytes.Clone(data)
 	return nil
 }
+
+// DesiredGeneration is the supervisor's pre-lease view of the deployment.
+func (m *Memory) DesiredGeneration(ctx context.Context) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	m.pruneWakes(time.Now())
+	return m.wakeGeneration, nil
+}
