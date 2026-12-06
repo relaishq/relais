@@ -266,6 +266,7 @@ type RelayConfig struct {
 // Worker is a media worker. It owns one UDP socket, or shares one with other
 // workers (see Socket), and the sessions that run over it.
 type Worker struct {
+	creates      createResults
 	instance     string
 	relaySlots   map[string]RelaySlot
 	relayEpochs  map[string]uint64

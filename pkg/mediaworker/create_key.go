@@ -1,0 +1,207 @@
+package mediaworker
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/pkg/sessionstore"
+)
+
+// CreateRetryWindow is measured from key issuance, including time spent in admission.
+const CreateRetryWindow = time.Minute
+
+// maxCreateResults bounds retained answers and in-flight commands per worker.
+const maxCreateResults = 1024
+
+const scopedCreatePrefix = "create:k1."
+
+// IsScopedCreateKey distinguishes keyed commands from legacy placement markers.
+func IsScopedCreateKey(key string) bool { return strings.HasPrefix(key, scopedCreatePrefix) }
+
+var (
+	ErrCreateConflict  = errors.New("mediaworker: create key does not match request")
+	ErrCreateExpired   = errors.New("mediaworker: create key expired")
+	ErrCreatePending   = errors.New("mediaworker: create result pending")
+	ErrCreateAbsent    = errors.New("mediaworker: original instance refuses this expired, unknown create")
+	ErrCreateFailed    = errors.New("mediaworker: create completed without a session")
+	ErrCreateRecovered = errors.New("mediaworker: create settled by recovery; original answer unavailable")
+	ErrCreateCapacity  = errors.New("mediaworker: create result cache full")
+)
+
+// NewCreateKey issues an opaque reservation. Its immutable timestamp lets a
+// worker reject a delayed command even after discarding the retained answer.
+func NewCreateKey() string {
+	var nonce [16]byte
+	_, _ = rand.Read(nonce[:])
+	return scopedCreatePrefix + strconv.FormatInt(time.Now().UnixMilli(), 16) + "-" + hex.EncodeToString(nonce[:])
+}
+
+func CreateKeyExpiry(key string) (time.Time, error) {
+	expiry, err := parseCreateExpiry(key)
+	if err == nil && expiry.After(time.Now().Add(CreateRetryWindow+time.Second)) {
+		return time.Time{}, ErrCreateConflict
+	}
+	return expiry, err
+}
+
+func parseCreateExpiry(key string) (time.Time, error) {
+	stamp, nonce, ok := strings.Cut(strings.TrimPrefix(key, scopedCreatePrefix), "-")
+	ms, err := strconv.ParseInt(stamp, 16, 64)
+	if !ok || !IsScopedCreateKey(key) || len(stamp) > 12 || err != nil || ms <= 0 || len(nonce) != 32 {
+		return time.Time{}, ErrCreateConflict
+	}
+	if _, err := hex.DecodeString(nonce); err != nil {
+		return time.Time{}, ErrCreateConflict
+	}
+	return time.UnixMilli(ms).Add(CreateRetryWindow), nil
+}
+
+type CreateLookup struct {
+	Instance    string `json:"instance"`
+	Reservation string `json:"reservation"`
+	Binding     string `json:"binding"`
+}
+
+type workerCreate struct {
+	lookup  CreateLookup
+	offer   [sha256.Size]byte
+	slot    string
+	expires time.Time
+	done    bool
+	reply   CreateReply
+	err     error
+}
+
+type createResults struct {
+	latest  time.Time
+	mu      sync.Mutex
+	entries map[string]*workerCreate
+}
+
+// The worker must continue refusing expired commands after a backward clock
+// step, including keys whose entries have already been pruned. Caller holds mu.
+func (c *createResults) now() time.Time {
+	if now := time.Now().Round(0); now.After(c.latest) {
+		c.latest = now
+	}
+	return c.latest
+}
+
+func (q CreateLookup) deadline() (time.Time, error) {
+	if len(q.Binding) != 2*sha256.Size {
+		return time.Time{}, ErrCreateConflict
+	}
+	return parseCreateExpiry(q.Reservation)
+}
+
+func (e *workerCreate) result(q CreateLookup) (CreateReply, error) {
+	if e == nil {
+		return CreateReply{}, ErrCreatePending
+	}
+	if e.lookup != q {
+		return CreateReply{}, ErrCreateConflict
+	}
+	if !e.done {
+		return CreateReply{}, ErrCreatePending
+	}
+	return e.reply, e.err
+}
+
+// LookupCreate is read-only, including when a delayed create has not arrived yet.
+func (w *Worker) LookupCreate(_ context.Context, q CreateLookup) (CreateReply, error) {
+	w.creates.mu.Lock()
+	defer w.creates.mu.Unlock()
+	// Only the original process can attest to commands it never received.
+	if q.Instance != w.instance {
+		return CreateReply{}, ErrCreatePending
+	}
+	expiry, err := q.deadline()
+	if err != nil {
+		return CreateReply{}, err
+	}
+	e := w.creates.entries[q.Reservation]
+	if w.creates.now().Before(expiry) {
+		return e.result(q)
+	}
+	if e == nil {
+		return CreateReply{}, ErrCreateAbsent
+	}
+	if e.lookup != q {
+		return CreateReply{}, ErrCreateConflict
+	}
+	if !e.done {
+		return CreateReply{}, ErrCreatePending
+	}
+	if e.err != nil {
+		return CreateReply{}, e.err
+	}
+	return CreateReply{}, ErrCreateExpired
+}
+
+func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateReply, error) {
+	q := CreateLookup{Instance: req.Instance, Reservation: req.Reservation, Binding: req.Binding}
+	offer := sha256.Sum256([]byte(req.Offer))
+	c := &w.creates
+	c.mu.Lock()
+	expiry, err := q.deadline()
+	if err != nil {
+		c.mu.Unlock()
+		return CreateReply{}, err
+	}
+	now := c.now()
+	if !now.Before(expiry) {
+		c.mu.Unlock()
+		return CreateReply{}, ErrCreateExpired
+	}
+	if expiry.After(now.Add(CreateRetryWindow+time.Second)) || req.Instance != w.instance || !req.Target.IsValid() || req.Target != w.LocalAddr() {
+		c.mu.Unlock()
+		return CreateReply{}, ErrCreateConflict
+	}
+	if e := c.entries[q.Reservation]; e != nil {
+		defer c.mu.Unlock()
+		if e.offer != offer || e.slot != req.RelaySlot {
+			return CreateReply{}, ErrCreateConflict
+		}
+		return e.result(q)
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*workerCreate)
+	}
+	for k, e := range c.entries {
+		if e.done && !now.Before(e.expires) {
+			delete(c.entries, k)
+		}
+	}
+	if len(c.entries) >= maxCreateResults {
+		c.mu.Unlock()
+		return CreateReply{}, ErrCreateCapacity
+	}
+	e := &workerCreate{lookup: q, offer: offer, slot: req.RelaySlot, expires: expiry}
+	c.entries[q.Reservation] = e
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ownershipTimeout)
+	defer cancel()
+	ctx = sessionstore.WithCreateReservation(ctx, req.Reservation)
+	id, answer, lease, err := w.CreateSessionAtRelay(ctx, req.Offer, req.RelaySlot)
+	// The worker has returned and can no longer install a session for this
+	// command. Give stored failures their own wire code, distinct from a
+	// lost HTTP reply or a transport deadline.
+	if err != nil && (errors.Is(err, privateapi.ErrUncertain) || !errors.Is(err, ErrDraining) && !errors.Is(err, ErrUnsupportedOffer)) {
+		err = fmt.Errorf("%w: %v", ErrCreateFailed, err)
+	}
+	reply := CreateReply{ID: id, Answer: answer, Lease: lease}
+	c.mu.Lock()
+	e.done, e.reply, e.err = true, reply, err
+	c.mu.Unlock()
+	return reply, err
+}

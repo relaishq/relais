@@ -49,16 +49,28 @@ func (w *RemoteWorker) CreateSession(ctx context.Context, offer string) (string,
 	return id, answer, err
 }
 func (w *RemoteWorker) CreateSessionWithLease(ctx context.Context, offer string) (string, string, sessionstore.Lease, error) {
+	reply, err := w.dispatchCreate(ctx, mediaworker.CreateRequest{Offer: offer, Reservation: sessionstore.CreateReservation(ctx)})
+	return reply.ID, reply.Answer, reply.Lease, err
+}
+func (w *RemoteWorker) CreateKeyed(ctx context.Context, req mediaworker.CreateRequest) (mediaworker.CreateReply, error) {
+	return w.dispatchCreate(ctx, req)
+}
+func (w *RemoteWorker) dispatchCreate(ctx context.Context, req mediaworker.CreateRequest) (mediaworker.CreateReply, error) {
 	if err := ctx.Err(); err != nil {
-		return "", "", sessionstore.Lease{}, errors.Join(ErrCreateNotSent, err)
+		return mediaworker.CreateReply{}, errors.Join(ErrCreateNotSent, err)
 	}
 	var reply mediaworker.CreateReply
-	err := privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/sessions", mediaworker.CreateRequest{Offer: offer, Reservation: sessionstore.CreateReservation(ctx)}, &reply, mediaworker.RemoteErrors)
+	err := privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/sessions", req, &reply, mediaworker.RemoteErrors)
 	var dial *net.OpError
 	if errors.As(err, &dial) && dial.Op == "dial" {
 		err = errors.Join(ErrCreateNotSent, dial)
 	}
-	return reply.ID, reply.Answer, reply.Lease, err
+	return reply, err
+}
+func (w *RemoteWorker) LookupCreate(ctx context.Context, q mediaworker.CreateLookup) (mediaworker.CreateReply, error) {
+	var reply mediaworker.CreateReply
+	err := privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodPost, "/create-result", q, &reply, mediaworker.RemoteErrors)
+	return reply, err
 }
 func (w *RemoteWorker) EndSession(id string) error {
 	return privateapi.Do(context.Background(), remoteClient(w.Client), w.URL, http.MethodDelete, "/sessions/"+url.PathEscape(id), nil, nil, mediaworker.RemoteErrors)

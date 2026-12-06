@@ -51,8 +51,14 @@ type FixedWorker struct {
 	Address         netip.AddrPort  `json:"address"`
 }
 type createIntent struct {
-	Worker  string    `json:"worker"`
-	Started time.Time `json:"started"`
+	Instance    string         `json:"instance,omitempty"`
+	Binding     string         `json:"binding,omitempty"`
+	Address     netip.AddrPort `json:"address,omitzero"`
+	Slot        string         `json:"slot,omitempty"`
+	Retain      bool           `json:"retain,omitempty"`
+	Disposition string         `json:"disposition,omitempty"`
+	Worker      string         `json:"worker"`
+	Started     time.Time      `json:"started"`
 }
 
 var errCreateStatus = errors.New("controlplane: create worker status unavailable")
@@ -90,6 +96,7 @@ type restartState struct {
 	stopping       atomic.Bool
 	authority      chan struct{}
 	logs           map[string]time.Time
+	busyKeys       map[string]chan struct{}
 	creates        map[string]*pendingCreate
 }
 
@@ -200,6 +207,10 @@ func (p *Plane) controlRecord(ctx context.Context, key string, value any) error 
 	if err != nil {
 		return err
 	}
+	return p.putControlRecord(ctx, lease, key, value)
+}
+func (p *Plane) putControlRecord(ctx context.Context, lease sessionstore.ControlLease, key string, value any) error {
+	var err error
 	var data []byte
 	if value != nil {
 		data, err = json.Marshal(value)
@@ -1009,16 +1020,37 @@ func (p *Plane) finishIntent(c *call) {
 }
 
 func (p *Plane) startCreate(ctx context.Context, worker *registration) (string, error) {
-	key := "create:" + randomToken()
+	return p.startCreateIntent(ctx, worker, "create:"+randomToken(), createIntent{Worker: worker.name, Started: time.Now()}, sessionstore.ControlLease{})
+}
+func (p *Plane) startCreateIntent(ctx context.Context, worker *registration, key string, intent createIntent, authority sessionstore.ControlLease) (string, error) {
 	if p.restart != nil {
 		worker.createMu.RLock()
 		p.restart.mu.Lock()
 		if p.restart.creates == nil {
 			p.restart.creates = map[string]*pendingCreate{}
 		}
-		p.restart.creates[key] = &pendingCreate{worker: worker, active: true, reserved: true}
+		p.restart.creates[key] = &pendingCreate{worker: worker, active: true, reserved: true, intent: intent}
 		p.restart.mu.Unlock()
-		if err := p.controlRecord(ctx, key, createIntent{Worker: worker.name, Started: time.Now()}); err != nil {
+		var err error
+		if authority.Holder == "" {
+			authority, err = p.controlLease()
+		}
+		if err == nil {
+			err = p.putControlRecord(ctx, authority, key, intent)
+		}
+		if err != nil {
+			if intent.Binding != "" && authority.Holder != "" {
+				// The intent write may have landed. The worker never received a
+				// command. Settle with the same authority used for that write.
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+				var record any
+				if intent.Retain {
+					intent.Disposition = "not_sent"
+					record = intent
+				}
+				_ = p.putControlRecord(cleanup, authority, key, record)
+				cancel()
+			}
 			p.restart.mu.Lock()
 			delete(p.restart.creates, key)
 			p.restart.mu.Unlock()
@@ -1036,6 +1068,7 @@ func (p *Plane) startCreate(ctx context.Context, worker *registration) (string, 
 }
 
 type pendingCreate struct {
+	intent   createIntent
 	worker   *registration
 	active   bool
 	reserved bool
@@ -1050,7 +1083,7 @@ func (p *Plane) unknownCreateReservations(worker *registration) int {
 	defer p.restart.mu.Unlock()
 	count := 0
 	for _, pending := range p.restart.creates {
-		if pending.worker == worker && !pending.active && pending.reserved {
+		if pending.worker == worker && !pending.active && !pending.settled && pending.reserved {
 			count++
 		}
 	}
@@ -1062,30 +1095,35 @@ func (p *Plane) finishCreate(_ context.Context, key string, worker *registration
 		return nil
 	}
 	defer worker.createMu.RUnlock()
-	definite := cause == nil || errors.Is(cause, ErrCreateNotSent) || !errors.Is(cause, privateapi.ErrUncertain) && (errors.Is(cause, mediaworker.ErrUnsupportedOffer) || errors.Is(cause, mediaworker.ErrDraining))
-	if definite {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		err := p.controlRecord(ctx, key, nil)
-		cancel()
-		if err == nil {
-			p.restart.mu.Lock()
-			delete(p.restart.creates, key)
-			p.restart.mu.Unlock()
-			return nil
-		}
-		p.restartLog("create-clear", "create journal clear pending: %v", err)
-	}
 	p.restart.mu.Lock()
-	if pending := p.restart.creates[key]; pending != nil {
-		pending.active = false
-		pending.settled = definite
-		pending.reserved = !definite
+	local := p.restart.creates[key]
+	var intent createIntent
+	if local != nil {
+		intent = local.intent
+	}
+	if mediaworker.IsScopedCreateKey(key) {
+		intent.Disposition = createDisposition(cause)
+	} else if cause == nil || errors.Is(cause, ErrCreateNotSent) || !errors.Is(cause, privateapi.ErrUncertain) && (errors.Is(cause, mediaworker.ErrUnsupportedOffer) || errors.Is(cause, mediaworker.ErrDraining)) {
+		intent.Disposition = "settled" // one-shot create uses the original definite reply rules
+	}
+	if intent.Disposition == "" {
+		if local != nil {
+			local.active = false
+		}
+		p.restart.mu.Unlock()
+		if intent.Binding != "" {
+			return errors.Join(mediaworker.ErrCreatePending, privateapi.Uncertain(cause))
+		}
+		return privateapi.Uncertain(cause)
+	}
+	// The dispatch caller owns its reservation and releases it on a known
+	// worker reply, even if the journal acknowledgement is lost.
+	if local != nil {
+		local.reserved = false
 	}
 	p.restart.mu.Unlock()
-	if definite {
-		return nil
-	} // the caller releases its reservation and keeps success
-	return privateapi.Uncertain(cause)
+	_ = p.saveCreateDisposition(key, intent)
+	return nil
 }
 
 func (p *Plane) reconcileCreates(ctx context.Context) error {
@@ -1107,7 +1145,7 @@ func (p *Plane) reconcileCreatesObserved(ctx context.Context, observed map[strin
 	for key, local := range p.restart.creates {
 		if !local.active {
 			if _, ok := records[key]; !ok {
-				records[key], _ = json.Marshal(createIntent{Worker: local.worker.name})
+				records[key], _ = json.Marshal(local.intent)
 			}
 		}
 	}
@@ -1123,6 +1161,14 @@ func (p *Plane) reconcileCreatesObserved(ctx context.Context, observed map[strin
 		p.mu.Lock()
 		worker := p.workers[create.Worker]
 		p.mu.Unlock()
+		status, known := observed[create.Worker]
+		readStatus := observed == nil || known && worker != nil && status.Address == worker.addr
+		if create.Binding != "" {
+			if err := p.reconcileScopedCreate(ctx, key, create, worker, readStatus); err != nil {
+				return err
+			}
+			continue
+		}
 		if worker == nil {
 			return fmt.Errorf("controlplane: create record references unconfigured worker %s", create.Worker)
 		}
@@ -1131,8 +1177,6 @@ func (p *Plane) reconcileCreatesObserved(ctx context.Context, observed map[strin
 		if !worker.createMu.TryLock() {
 			continue
 		}
-		status, known := observed[worker.name]
-		readStatus := observed == nil || known && status.Address == worker.addr
 		err := p.reconcileCreate(ctx, key, worker, readStatus)
 		worker.createMu.Unlock()
 		if errors.Is(err, errCreateStatus) {
@@ -1220,6 +1264,10 @@ func (p *Plane) reconcileCreate(ctx context.Context, key string, worker *registr
 				p.rebuildCall(lease)
 				entry, ok := installed[lease.SessionID]
 				if ok && entry.Owner == lease.Worker && entry.Epoch == lease.Epoch || moving[lease.SessionID] {
+					continue
+				}
+				// A keyed command may still be publishing its worker session.
+				if mediaworker.IsScopedCreateKey(lease.CreateReservation) {
 					continue
 				}
 				if err := p.store.Release(ctx, lease); err != nil {

@@ -474,9 +474,15 @@ func (p *Plane) owner(addr netip.AddrPort) *registration {
 
 // Create starts a call on the least-loaded non-draining worker. name can
 // pin a worker for a test, but cannot bypass draining.
-func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answerResult string, createErr error) {
+func (p *Plane) Create(ctx context.Context, offer, name string) (string, string, error) {
+	reply, err := p.create(ctx, CreateInput{Caller: "control", Offer: offer, Worker: name}, "", sessionstore.ControlLease{})
+	return reply.ID, reply.Answer, err
+}
+
+func (p *Plane) create(ctx context.Context, in CreateInput, key string, authority sessionstore.ControlLease) (result mediaworker.CreateReply, createErr error) {
+	offer, name := in.Offer, in.Worker
 	if err := p.requireMutationReady(); err != nil {
-		return "", "", err
+		return mediaworker.CreateReply{}, err
 	}
 	defer func() {
 		if createErr != nil {
@@ -497,13 +503,13 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 	ready := p.readyLocked()
 	p.mu.Unlock()
 	if !ready {
-		return "", "", ErrNoTarget
+		return mediaworker.CreateReply{}, ErrNoTarget
 	}
 	p.relayPlacement.RLock()
 	defer p.relayPlacement.RUnlock()
 	slot, slotErr := p.pickRelay(ctx, "", name)
 	if slotErr != nil {
-		return "", "", slotErr
+		return mediaworker.CreateReply{}, slotErr
 	}
 	excluded := make(map[netip.AddrPort]bool, attempts)
 	var w *registration
@@ -514,16 +520,49 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 		var err error
 		w, err = p.pickCapacityAtRelay(ctx, name, excluded, slot)
 		if err != nil {
-			return "", "", err
+			return mediaworker.CreateReply{}, err
 		}
-		createKey, err = p.startCreate(ctx, w)
+		keyed, supported := w.worker.(keyedWorker)
+		scoped := key != "" && supported && p.restart != nil
+		var intent createIntent
+		if scoped {
+			intent = p.scopedIntent(w, in.binding(), slot, true)
+			if intent.Instance == "" {
+				// In-process registrations may not have a heartbeat identity.
+				if local, ok := w.worker.(*mediaworker.Worker); ok {
+					intent.Instance = local.StatusSnapshot().Instance
+				}
+			}
+			if intent.Instance == "" {
+				// No authenticated process can receive this key. Keep the binding
+				// and refusal through its window, including across restart.
+				intent.Disposition = "not_sent"
+				err = p.putControlRecord(ctx, authority, key, intent)
+				if err == nil {
+					err = ErrCreateNotSent
+				}
+			} else {
+				createKey, err = p.startCreateIntent(ctx, w, key, intent, authority)
+			}
+		} else if key != "" {
+			err = ErrNoTarget
+		} else {
+			createKey, err = p.startCreate(ctx, w)
+		}
 		if err != nil {
 			p.unreserve(w)
-			return "", "", err
+			return mediaworker.CreateReply{}, err
 		}
 		createCtx := sessionstore.WithCreateReservation(ctx, createKey)
 		placed = sessionstore.Lease{}
-		if worker, ok := w.worker.(relayChangeWorker); ok && slot != "" {
+		if scoped {
+			var reply mediaworker.CreateReply
+			reply, err = keyed.CreateKeyed(createCtx, mediaworker.CreateRequest{Instance: intent.Instance, Offer: offer, Reservation: createKey, Binding: intent.Binding, RelaySlot: slot, Target: w.addr})
+			id, answer, placed = reply.ID, reply.Answer, reply.Lease
+			if err == nil && (reply.Answer == "" || reply.ID == "" || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != w.addr) {
+				err = mediaworker.ErrCreatePending
+			}
+		} else if worker, ok := w.worker.(relayChangeWorker); ok && slot != "" {
 			id, answer, placed, err = worker.CreateSessionAtRelay(createCtx, offer, slot)
 		} else if worker, ok := w.worker.(interface {
 			CreateSessionWithLease(context.Context, string) (string, string, sessionstore.Lease, error)
@@ -533,7 +572,7 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 			id, answer, err = w.worker.CreateSession(createCtx, offer)
 		}
 		if finishErr := p.finishCreate(ctx, createKey, w, id, err); finishErr != nil {
-			return "", "", finishErr
+			return mediaworker.CreateReply{}, finishErr
 		}
 		if err == nil {
 			break
@@ -542,31 +581,28 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (idResult, answe
 		// Only the worker's definite draining refusal proves nothing was
 		// accepted. Never replay uncertain, canceled, timed-out or unknown
 		// create outcomes, even if they also wrap the draining sentinel.
-		if !errors.Is(err, mediaworker.ErrDraining) || errors.Is(err, privateapi.ErrUncertain) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return "", "", err
+		if key != "" || !errors.Is(err, mediaworker.ErrDraining) || errors.Is(err, privateapi.ErrUncertain) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return mediaworker.CreateReply{}, err
 		}
 		excluded[w.addr] = true
 		name = "" // A raced pinned create may use a different live worker.
 		w = nil
 	}
 	if w == nil {
-		return "", "", ErrNoTarget
+		return mediaworker.CreateReply{}, ErrNoTarget
 	}
 	defer p.unreserveCreate(w, createKey)
 
-	p.mu.Lock()
 	if placed.Epoch == 0 {
 		placed = sessionstore.Lease{SessionID: id, Worker: w.addr}
 	}
-	c := &call{id: id, lease: placed, relaySlot: slot}
-	p.calls[id] = c
-	p.mu.Unlock()
+	c := p.adoptCreatedCall(placed, slot)
 	if placed.Epoch == 0 {
 		if lease, err := p.store.Get(ctx, id); err == nil {
 			c.rememberLease(lease)
 		}
 	}
-	return id, answer, nil
+	return mediaworker.CreateReply{ID: id, Answer: answer, Lease: placed}, nil
 }
 
 // End waits for a move already in progress, then hangs up the current owner.

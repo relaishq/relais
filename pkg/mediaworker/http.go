@@ -17,6 +17,8 @@ import (
 
 // RemoteErrors identifies coordination errors across the private HTTP boundary.
 var RemoteErrors = map[string]error{
+	"create_absent": ErrCreateAbsent, "create_failed": ErrCreateFailed,
+	"create_conflict": ErrCreateConflict, "create_expired": ErrCreateExpired, "create_pending": ErrCreatePending, "create_capacity": ErrCreateCapacity,
 	"relay_switched":   ErrRelaySwitched,
 	"relay_conflict":   sessionstore.ErrRelayConflict,
 	"restart_mismatch": ErrRestartMismatch, "relay_unsupported": ErrRelayUnsupported,
@@ -44,9 +46,12 @@ var RemoteErrors = map[string]error{
 }
 
 type CreateRequest struct {
-	Offer       string `json:"offer"`
-	RelaySlot   string `json:"relay_slot,omitempty"`
-	Reservation string `json:"reservation,omitempty"`
+	Instance    string         `json:"instance,omitempty"`
+	Target      netip.AddrPort `json:"target,omitzero"`
+	Binding     string         `json:"binding,omitempty"`
+	Offer       string         `json:"offer"`
+	RelaySlot   string         `json:"relay_slot,omitempty"`
+	Reservation string         `json:"reservation,omitempty"`
 }
 type CreateReply struct {
 	Lease  sessionstore.Lease `json:"lease"`
@@ -161,6 +166,21 @@ func (w *Worker) PrivateHandler() http.Handler {
 		if !privateapi.Read(rw, r, &req) {
 			return
 		}
+		if req.Binding != "" || IsScopedCreateKey(req.Reservation) {
+			reply, err := w.CreateKeyed(r.Context(), req)
+			if errors.Is(err, ErrCreateCapacity) {
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(http.StatusServiceUnavailable)
+				privateapi.Write(rw, privateapi.Failure{Code: "create_capacity", Message: err.Error()})
+				return
+			}
+			if err != nil {
+				workerAPIError(rw, err)
+				return
+			}
+			privateapi.Write(rw, reply)
+			return
+		}
 		if len(req.Reservation) > 64 {
 			http.Error(rw, "create reservation too long", http.StatusBadRequest)
 			return
@@ -172,6 +192,18 @@ func (w *Worker) PrivateHandler() http.Handler {
 			return
 		}
 		privateapi.Write(rw, CreateReply{ID: id, Answer: answer, Lease: lease})
+	})
+	mux.HandleFunc("POST /create-result", func(rw http.ResponseWriter, r *http.Request) {
+		var q CreateLookup
+		if !privateapi.Read(rw, r, &q) {
+			return
+		}
+		reply, err := w.LookupCreate(r.Context(), q)
+		if err != nil {
+			workerAPIError(rw, err)
+			return
+		}
+		privateapi.Write(rw, reply)
 	})
 	mux.HandleFunc("DELETE /sessions/{id}", func(rw http.ResponseWriter, r *http.Request) {
 		if err := w.EndSession(r.PathValue("id")); err != nil {
