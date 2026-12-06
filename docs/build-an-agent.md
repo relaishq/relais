@@ -630,15 +630,20 @@ control-authentication guarantee. The private worker endpoint is
 under the existing call lock.
 
 
-Control error classes (codes preserve the existing HTTP status):
+The signaling error policy preserves the existing HTTP status. No public endpoint
+accepts a create key yet. The reserved column applies only to keyed call creation.
+Agent Control and ICE restart do not produce those codes.
 
-| Class | Codes | Client action |
-| --- | --- | --- |
-| retryable | `create_pending`, `create_capacity`, `worker_link_unavailable`, `worker_command_not_sent`, `stale_tenure`, `agent_backpressure`, `agent_capacity`, `barrier_timeout`, `canceled`, `checkpoint_clock`, `closed`, `control_not_ready`, `control_rejected`, `deadline`, `export_not_flushed`, `held`, `hold_expired`, `hold_limit`, `lease_lost`, `move_in_progress`, `no_target`, `at_capacity`, `not_established`, `replay_in_progress`, `replay_not_ready`, `replay_target_changed`, `session_exists`, `stale_move`, `transient`, `unknown_session` | Retry the identical message with bounded backoff and a deadline. |
-| definite | `create_absent`, `create_conflict`, `create_expired`, `create_failed`, `relay_switched`, `relay_change_rolled_back`, `restart_mismatch`, `relay_unsupported`, `relay_conflict`, `move_budget`, `agent_incompatible`, `agent_oversize`, `agent_restore`, `agent_save`, `agent_version`, `buffer_disabled`, `bridge_revoked`, `control_conflict`, `control_invalid`, `control_order`, `control_stale`, `control_unsupported`, `ended`, `export_incompatible`, `not_found`, `sequence_budget`, `srtcp_exhausted`, `dtls_exhausted`, `unknown_call`, `unsupported_offer` | Stop automatic retries; resolve ordering, registration, limits or call state. For control_stale, acceptance is durable. bridge_revoked requires a replacement generation; pending activation uses retryable export_not_flushed. |
-| uncertain | `internal`, `uncertain` | Acceptance is unknown; retry the identical message. Internal is exposed as uncertain. |
+| Class | Reserved for keyed call creation | Other codes | Client action |
+| --- | --- | --- | --- |
+| retryable | `create_pending` | `worker_link_unavailable`, `worker_command_not_sent`, `stale_tenure`, `agent_backpressure`, `agent_capacity`, `barrier_timeout`, `canceled`, `checkpoint_clock`, `closed`, `control_not_ready`, `control_rejected`, `deadline`, `export_not_flushed`, `held`, `hold_expired`, `hold_limit`, `lease_lost`, `move_in_progress`, `no_target`, `at_capacity`, `not_established`, `replay_in_progress`, `replay_not_ready`, `replay_target_changed`, `session_exists`, `stale_move`, `transient`, `unknown_session` | Retry the identical message with bounded backoff and a deadline. |
+| definite | `create_absent`, `create_capacity`, `create_conflict`, `create_expired`, `create_failed` | `relay_switched`, `relay_change_rolled_back`, `restart_mismatch`, `relay_unsupported`, `relay_conflict`, `move_budget`, `agent_incompatible`, `agent_oversize`, `agent_restore`, `agent_save`, `agent_version`, `buffer_disabled`, `bridge_revoked`, `control_conflict`, `control_invalid`, `control_order`, `control_stale`, `control_unsupported`, `ended`, `export_incompatible`, `not_found`, `sequence_budget`, `srtcp_exhausted`, `dtls_exhausted`, `unknown_call`, `unsupported_offer` | Stop automatic retries; resolve ordering, registration, limits or call state. For control_stale, acceptance is durable. bridge_revoked requires a replacement generation; pending activation uses retryable export_not_flushed. |
+| uncertain | — | `internal`, `uncertain` | Acceptance is unknown; retry the identical message. Internal is exposed as uncertain. |
 
-For `create_pending`, retry the identical request with the same create key to obtain its result.
+For `create_pending`, retry the identical request with the same create key to
+obtain its result. For `create_capacity`, the key retains the refusal. Back off
+and use a new create key for another attempt. For `create_expired`, stop automatic
+retries. The call may exist even though its answer is unavailable.
 
 `control_order` is retryable while an earlier sequence from this controller is
 unconfirmed (neither a checkpointed 200 nor `control_stale`). A takeover can
