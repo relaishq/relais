@@ -1,0 +1,444 @@
+package controlplane
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"time"
+
+	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
+)
+
+// CreateInput is supplied by trusted signaling after authorization. Caller is
+// its authenticated principal. The two flags describe the request, before
+// signaling negotiates the final capabilities against the placed call.
+type CreateInput struct {
+	Caller        string
+	Offer         string
+	Worker        string
+	RelayChange   bool
+	MediaProgress bool
+}
+
+func (in CreateInput) binding() string {
+	// Hash the SDP bytes separately: JSON string encoding replaces invalid
+	// UTF-8, which would otherwise give distinct offers the same binding.
+	data, _ := json.Marshal(struct {
+		Caller, Offer, Worker      [sha256.Size]byte
+		RelayChange, MediaProgress bool
+	}{sha256.Sum256([]byte(in.Caller)), sha256.Sum256([]byte(in.Offer)), sha256.Sum256([]byte(in.Worker)), in.RelayChange, in.MediaProgress})
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+type keyedWorker interface {
+	CreateKeyed(context.Context, mediaworker.CreateRequest) (mediaworker.CreateReply, error)
+	LookupCreate(context.Context, mediaworker.CreateLookup) (mediaworker.CreateReply, error)
+}
+
+// CreateWithKey dispatches once per key issued by mediaworker.NewCreateKey.
+// Reuse the same key and authenticated input after a timeout or control
+// restart. ErrCreatePending means the effect may still be in flight. A
+// draining refusal is final for this placement; request another worker with
+// a new key.
+func (p *Plane) CreateWithKey(ctx context.Context, key string, in CreateInput) (mediaworker.CreateReply, error) {
+	var empty mediaworker.CreateReply
+	if p.restart == nil || !p.mutationReady() {
+		return empty, ErrNotReady
+	}
+	if in.Caller == "" {
+		return empty, mediaworker.ErrCreateConflict
+	}
+	expires, err := mediaworker.CreateKeyExpiry(key)
+	if err != nil {
+		return empty, err
+	}
+	if !time.Now().Before(expires) {
+		return empty, mediaworker.ErrCreateExpired
+	}
+	if !p.lockCreateKey(key) {
+		return empty, mediaworker.ErrCreatePending
+	}
+	defer p.unlockCreateKey(key)
+	lease, err := p.controlLease()
+	if err != nil {
+		return empty, err
+	}
+	records, err := p.restart.store.ControlRecords(ctx, lease)
+	if err != nil {
+		return empty, err
+	}
+	if data, ok := records[key]; ok {
+		var intent createIntent
+		if err := json.Unmarshal(data, &intent); err != nil {
+			return empty, err
+		}
+		if intent.Binding != in.binding() || !intent.Retain {
+			return empty, mediaworker.ErrCreateConflict
+		}
+		p.mu.Lock()
+		w := p.workers[intent.Worker]
+		p.mu.Unlock()
+		return p.observeScopedCreate(ctx, key, intent, w)
+	}
+	return p.create(ctx, in, key, lease)
+}
+
+// Serialize a key across callers and journal reconciliation. Other keys can
+// use the same worker while this request waits for its reply.
+func (p *Plane) lockCreateKey(key string) bool {
+	_, acquired := p.acquireCreateKey(key)
+	return acquired
+}
+
+func (p *Plane) acquireCreateKey(key string) (<-chan struct{}, bool) {
+	p.restart.mu.Lock()
+	defer p.restart.mu.Unlock()
+	if busy := p.restart.busyKeys[key]; busy != nil {
+		return busy, false
+	}
+	if p.restart.busyKeys == nil {
+		p.restart.busyKeys = make(map[string]chan struct{})
+	}
+	done := make(chan struct{})
+	p.restart.busyKeys[key] = done
+	return done, true
+}
+
+func (p *Plane) unlockCreateKey(key string) {
+	p.restart.mu.Lock()
+	close(p.restart.busyKeys[key])
+	delete(p.restart.busyKeys, key)
+	p.restart.mu.Unlock()
+}
+
+func createDisposition(err error) string {
+	switch {
+	case err == nil:
+		return "created"
+	case errors.Is(err, ErrCreateNotSent), errors.Is(err, privateapi.ErrNotSent):
+		return "not_sent"
+	case errors.Is(err, privateapi.ErrUncertain), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return ""
+	case errors.Is(err, mediaworker.ErrUnsupportedOffer):
+		return "unsupported"
+	case errors.Is(err, mediaworker.ErrDraining):
+		return "draining"
+	case errors.Is(err, mediaworker.ErrCreateExpired), errors.Is(err, mediaworker.ErrCreateAbsent):
+		return "expired"
+	case errors.Is(err, mediaworker.ErrCreateConflict):
+		return "conflict"
+	case errors.Is(err, mediaworker.ErrCreateFailed):
+		return "failed"
+	case errors.Is(err, mediaworker.ErrCreateCapacity):
+		return "capacity"
+	}
+	return ""
+}
+
+func (p *Plane) saveCreateDisposition(key string, intent createIntent) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var record any
+	if intent.Retain {
+		record = intent // retain the protected worker locator through the retry window
+	}
+	err := p.controlRecord(ctx, key, record)
+	if err != nil {
+		p.restartLog("create-clear", "create journal settlement pending: %v", err)
+	}
+	p.restart.mu.Lock()
+	defer p.restart.mu.Unlock()
+	if err == nil {
+		delete(p.restart.creates, key)
+	} else if local := p.restart.creates[key]; local != nil {
+		local.active = false
+		local.settled = true
+		local.intent = intent
+	}
+	return err
+}
+
+func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent createIntent, w *registration) (mediaworker.CreateReply, error) {
+	var empty mediaworker.CreateReply
+	switch intent.Disposition {
+	case "expired":
+		return empty, mediaworker.ErrCreateExpired
+	case "conflict":
+		return empty, mediaworker.ErrCreateConflict
+	case "failed":
+		return empty, mediaworker.ErrCreateFailed
+	case "recovered":
+		return empty, mediaworker.ErrCreateRecovered
+	case "not_sent":
+		return empty, ErrCreateNotSent
+	case "draining":
+		return empty, mediaworker.ErrDraining
+	case "unsupported":
+		return empty, mediaworker.ErrUnsupportedOffer
+	case "capacity":
+		return empty, mediaworker.ErrCreateCapacity
+	}
+	if w == nil || intent.Instance == "" {
+		return empty, mediaworker.ErrCreatePending
+	}
+	worker, ok := w.worker.(keyedWorker)
+	if !ok {
+		return empty, mediaworker.ErrCreatePending
+	}
+	reply, err := worker.LookupCreate(ctx, mediaworker.CreateLookup{Instance: intent.Instance, Reservation: key, Binding: intent.Binding})
+	if err != nil {
+		// A lookup transport failure proves nothing about the original command.
+		switch disposition := createDisposition(err); disposition {
+		case "draining", "unsupported", "failed", "conflict", "capacity", "expired":
+			// An expired, pruned receipt can still have a live session. Account
+			// for its exact claim before releasing the admission reservation.
+			if disposition == "expired" || disposition == "failed" {
+				if err := p.accountFinishedCreate(ctx, key, intent); err != nil {
+					return empty, errors.Join(mediaworker.ErrCreatePending, err)
+				}
+			}
+			intent.Disposition = disposition
+			p.settleObservedCreate(key, intent)
+			if errors.Is(err, mediaworker.ErrCreateAbsent) {
+				return empty, mediaworker.ErrCreateExpired
+			}
+			return empty, err
+		}
+		return empty, fmt.Errorf("%w: lookup: %v", mediaworker.ErrCreatePending, err)
+	}
+	if reply.ID == "" || reply.Answer == "" || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != intent.Address {
+		return empty, mediaworker.ErrCreatePending
+	}
+	if intent.Disposition == "" {
+		// A retained receipt is evidence of the original create only. Adopt
+		// the current tenure, since the call could already have moved or ended.
+		current, err := p.store.Get(ctx, reply.ID)
+		if err != nil && !errors.Is(err, sessionstore.ErrEnded) && !errors.Is(err, sessionstore.ErrNotFound) {
+			return empty, errors.Join(mediaworker.ErrCreatePending, err)
+		}
+		if err == nil {
+			p.adoptCreatedCall(current, intent.Slot)
+		}
+		intent.Disposition = "created"
+		p.settleObservedCreate(key, intent)
+	}
+	return reply, nil
+}
+
+// Account for claims a completed command left in the store. Only a lease
+// carrying this key can belong to the operation. Ownership recovery handles
+// any subsequent move, end or orphan cleanup.
+func (p *Plane) accountFinishedCreate(ctx context.Context, key string, intent createIntent) error {
+	leases, err := p.store.ListByWorker(ctx, intent.Address)
+	if err != nil {
+		return err
+	}
+	for _, lease := range leases {
+		if lease.CreateReservation == key {
+			p.adoptCreatedCall(lease, intent.Slot)
+		}
+	}
+	return nil
+}
+
+// Transfer clears the lease's placement marker. Persist the outcome before
+// the recovery job returns so a new controller can read it immediately.
+func (p *Plane) recoveredCreate(ctx context.Context, key string) {
+	if p.restart == nil || !mediaworker.IsScopedCreateKey(key) {
+		return
+	}
+	for {
+		done, acquired := p.acquireCreateKey(key)
+		if acquired {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+		}
+	}
+	defer p.unlockCreateKey(key)
+	p.restart.mu.Lock()
+	local := p.restart.creates[key]
+	if local == nil || local.active || !local.reserved {
+		p.restart.mu.Unlock()
+		return
+	}
+	intent := local.intent
+	p.restart.mu.Unlock()
+	intent.Disposition = "recovered"
+	p.settleObservedCreate(key, intent)
+}
+
+func (p *Plane) settleObservedCreate(key string, intent createIntent) {
+	p.restart.mu.Lock()
+	local := p.restart.creates[key]
+	reserved := local != nil && local.reserved
+	p.restart.mu.Unlock()
+	if err := p.saveCreateDisposition(key, intent); err == nil && reserved {
+		p.unreserveCreate(local.worker, key)
+	}
+}
+
+func (p *Plane) adoptCreatedCall(lease sessionstore.Lease, slot string) *call {
+	c := p.rebuildCall(lease)
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if lease.Epoch < c.lease.Epoch {
+		return c
+	}
+	if lease.Epoch > c.lease.Epoch || lease.ExpiresAt.After(c.lease.ExpiresAt) {
+		c.lease = lease
+	}
+	// Fill a missing placement hint. A later relay change or lease renewal
+	// can already have updated this call while the create reply was lost.
+	if c.relaySlot == "" {
+		c.relaySlot = slot
+	}
+	return c
+}
+
+// Persist only the digest and placement. SDP and authorization data stay out of the journal.
+func (p *Plane) scopedIntent(w *registration, binding, slot string, retain bool) createIntent {
+	intent := createIntent{Worker: w.name, Address: w.addr, Started: time.Now(), Binding: binding, Slot: slot, Retain: retain}
+	if p.links != nil {
+		if entry := p.links.entry(w.name); entry != nil && entry.remote == w.worker {
+			entry.mu.Lock()
+			intent.Instance = entry.activeInstance
+			entry.mu.Unlock()
+			return intent
+		}
+	}
+	p.mu.Lock()
+	intent.Instance = w.instance
+	p.mu.Unlock()
+	return intent
+}
+
+func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent createIntent, w *registration, readStatus bool) error {
+	expiry, err := mediaworker.CreateKeyExpiry(key)
+	if err != nil {
+		return err
+	}
+	expired := !time.Now().Before(expiry)
+	if !p.lockCreateKey(key) {
+		return nil
+	}
+	defer p.unlockCreateKey(key)
+	if w != nil {
+		if !w.createMu.TryLock() {
+			return nil
+		}
+		defer w.createMu.Unlock()
+	}
+
+	p.restart.mu.Lock()
+	local := p.restart.creates[key]
+	if local != nil && local.settled {
+		settled := local.intent
+		p.restart.mu.Unlock()
+		p.settleObservedCreate(key, settled)
+		return nil
+	}
+	p.restart.mu.Unlock()
+	// The scan can predate the dispatcher's final write. In particular, a
+	// cleared not-sent request must never regain a reservation from that scan.
+	if local == nil && intent.Disposition == "" {
+		guard, err := p.controlLease()
+		if err != nil {
+			return err
+		}
+		records, err := p.restart.store.ControlRecords(ctx, guard)
+		if err != nil {
+			return err
+		}
+		if records[key] == nil {
+			return nil
+		}
+		if err := json.Unmarshal(records[key], &intent); err != nil {
+			return err
+		}
+	}
+	if intent.Disposition != "" {
+		if expired {
+			return p.controlRecord(ctx, key, nil)
+		}
+		return nil
+	}
+	if w == nil {
+		return nil // leave this record pending while other workers reconcile
+	}
+	if local == nil {
+		p.mu.Lock()
+		if w.createKeys == nil {
+			w.createKeys = make(map[string]bool)
+		}
+		w.createKeys[key] = true
+		w.reserved++
+		p.loadVersion++
+		p.mu.Unlock()
+		p.restart.mu.Lock()
+		if p.restart.creates == nil {
+			p.restart.creates = make(map[string]*pendingCreate)
+		}
+		p.restart.creates[key] = &pendingCreate{worker: w, reserved: true, intent: intent}
+		p.restart.mu.Unlock()
+	}
+	p.mu.Lock()
+	knowledge := w.observation.knowledge()
+	p.mu.Unlock()
+	retired := knowledge.replacementReady
+	if !retired {
+		if !readStatus || knowledge.dead {
+			return nil
+		}
+		_, err := p.observeScopedCreate(ctx, key, intent, w)
+		if !errors.Is(err, mediaworker.ErrCreatePending) {
+			return nil
+		}
+	} else if settler, ok := p.store.(interface {
+		SettleWorkerTransitions(context.Context, netip.AddrPort) error
+	}); ok {
+		if err := settler.SettleWorkerTransitions(ctx, intent.Address); err != nil {
+			return err
+		}
+	}
+	// A claim precedes installation. On a live worker, require its matching
+	// installed tenure. After recovery, require absence of the old claim.
+	leases, err := p.store.ListByWorker(ctx, intent.Address)
+	if err != nil {
+		return err
+	}
+	for _, lease := range leases {
+		if lease.CreateReservation != key {
+			continue
+		}
+		if retired {
+			return nil
+		}
+		status, err := w.recoveryInventory(ctx)
+		if err != nil || status.Instance != intent.Instance || !completeRecoveryInventory(status, w) || !slices.ContainsFunc(status.Inventory, func(e mediaworker.InstalledSession) bool {
+			return e.ID == lease.SessionID && e.Epoch == lease.Epoch && e.Owner == lease.Worker
+		}) {
+			return nil
+		}
+		p.adoptCreatedCall(lease, intent.Slot)
+		intent.Disposition = "created"
+		p.settleObservedCreate(key, intent)
+		return nil
+	}
+	if retired {
+		intent.Disposition = "recovered"
+		p.settleObservedCreate(key, intent)
+	}
+	return nil
+}

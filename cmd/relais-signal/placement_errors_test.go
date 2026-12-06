@@ -10,7 +10,7 @@ import (
 
 func TestCreateErrorsKeepMainPublicResponse(t *testing.T) {
 	for _, status := range []int{400, 409, 500, 503} {
-		for _, code := range []string{"worker_draining", "no_target", "unknown"} {
+		for _, code := range []string{"worker_draining", "no_target", "unknown", "create_pending", "create_capacity", "create_absent", "create_conflict", "create_expired", "create_failed"} {
 			server, client := frontend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(status)
 				_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "retryable": true, "message": "private detail"})

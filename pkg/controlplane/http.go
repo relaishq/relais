@@ -188,11 +188,15 @@ func writeError(w http.ResponseWriter, err error) {
 		writeJSON(w, privateapi.Failure{Code: "control_not_ready", Message: err.Error()})
 		return
 	}
-	if errors.Is(err, ErrAtCapacity) {
+	if errors.Is(err, ErrAtCapacity) || errors.Is(err, mediaworker.ErrCreateCapacity) {
+		code := "at_capacity"
+		if errors.Is(err, mediaworker.ErrCreateCapacity) {
+			code = "create_capacity"
+		}
 		w.Header().Set("Retry-After", "1")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		writeJSON(w, privateapi.Failure{Code: "at_capacity", Message: ErrAtCapacity.Error()})
+		writeJSON(w, privateapi.Failure{Code: code, Message: err.Error()})
 		return
 	}
 	http.Error(w, err.Error(), errorStatus(err))
@@ -202,7 +206,7 @@ func errorStatus(err error) int {
 	code := http.StatusInternalServerError
 	var unknown *unknownWorkerError
 	switch {
-	case errors.Is(err, ErrNotReady), errors.Is(err, ErrAtCapacity):
+	case errors.Is(err, ErrNotReady), errors.Is(err, ErrAtCapacity), errors.Is(err, mediaworker.ErrCreateCapacity):
 		code = http.StatusServiceUnavailable
 	case errors.As(err, &unknown):
 		code = http.StatusInternalServerError

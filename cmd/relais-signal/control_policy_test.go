@@ -18,8 +18,8 @@ import (
 func TestControlErrorPolicyCompleteness(t *testing.T) {
 	classes := map[string]string{}
 	groups := map[string]string{
-		"retryable": "worker_link_unavailable worker_command_not_sent stale_tenure control_not_ready control_rejected agent_backpressure agent_capacity closed not_established unknown_session lease_lost move_in_progress no_target at_capacity transient deadline canceled session_exists checkpoint_clock export_not_flushed barrier_timeout held hold_limit hold_expired replay_in_progress replay_not_ready replay_target_changed stale_move",
-		"definite":  "relay_switched relay_change_rolled_back restart_mismatch relay_unsupported relay_conflict control_invalid control_conflict control_order control_stale control_unsupported move_budget agent_incompatible agent_save agent_restore agent_version agent_oversize unknown_call not_found ended unsupported_offer sequence_budget srtcp_exhausted dtls_exhausted export_incompatible buffer_disabled bridge_revoked",
+		"retryable": "create_pending worker_link_unavailable worker_command_not_sent stale_tenure control_not_ready control_rejected agent_backpressure agent_capacity closed not_established unknown_session lease_lost move_in_progress no_target at_capacity transient deadline canceled session_exists checkpoint_clock export_not_flushed barrier_timeout held hold_limit hold_expired replay_in_progress replay_not_ready replay_target_changed stale_move",
+		"definite":  "create_absent create_capacity create_conflict create_expired create_failed relay_switched relay_change_rolled_back restart_mismatch relay_unsupported relay_conflict control_invalid control_conflict control_order control_stale control_unsupported move_budget agent_incompatible agent_save agent_restore agent_version agent_oversize unknown_call not_found ended unsupported_offer sequence_budget srtcp_exhausted dtls_exhausted export_incompatible buffer_disabled bridge_revoked",
 		"uncertain": "uncertain internal",
 	}
 	for class, codes := range groups {
@@ -46,6 +46,7 @@ func TestControlErrorPolicyCompleteness(t *testing.T) {
 		t.Run(code, func(t *testing.T) {
 			class, ok := classes[code]
 			require.True(t, ok, "unclassified emitted code %s", code)
+			require.Equal(t, class, controlErrors[code].class)
 			for file, body := range docs {
 				var documented bool
 				for _, line := range strings.Split(body, "\n") {
@@ -59,7 +60,8 @@ func TestControlErrorPolicyCompleteness(t *testing.T) {
 				w.WriteHeader(http.StatusConflict)
 				_ = json.NewEncoder(w).Encode(privateapi.Failure{Code: code, Message: "private address"})
 			}))
-			_, body := request(t, client, http.MethodPost, server.URL+"/calls/id/agent/control", `{"id":"a","sequence":1,"name":"stop"}`, testToken)
+			resp, body := request(t, client, http.MethodPost, server.URL+"/calls/id/agent/control", `{"id":"a","sequence":1,"name":"stop"}`, testToken)
+			require.Equal(t, http.StatusConflict, resp.StatusCode)
 			var failure struct{ Code, Message string }
 			require.NoError(t, json.Unmarshal([]byte(body), &failure))
 			expected := code
@@ -72,6 +74,14 @@ func TestControlErrorPolicyCompleteness(t *testing.T) {
 				require.Contains(t, failure.Message, "retry the identical message")
 			case "definite":
 				require.NotContains(t, failure.Message, "retry the identical message")
+			}
+			switch code {
+			case "create_capacity":
+				require.Contains(t, failure.Message, "back off")
+				require.Contains(t, failure.Message, "new create key")
+			case "create_expired":
+				require.Contains(t, failure.Message, "outcome is unknown")
+				require.Contains(t, failure.Message, "stop automatic retries")
 			}
 			require.NotContains(t, body, "private address")
 		})
