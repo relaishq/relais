@@ -228,7 +228,8 @@ func TestWakeReclaimsAbandonedCapacityBeforeControlExists(t *testing.T) {
 	})
 }
 
-// Reserve is the only operation available to a pre-lease ingress credential.
+// Existing wake-only credentials can reserve. A separate selector permits
+// checking journal existence while protecting the journal contents.
 func TestRedisWakeIngressReservesWithOnlyWakeHashAccess(t *testing.T) {
 	ctx := context.Background()
 	control := testRedis(t)
@@ -249,6 +250,15 @@ func TestRedisWakeIngressReservesWithOnlyWakeHashAccess(t *testing.T) {
 	require.Greater(t, bytes, beforeBytes)
 	lease, err := control.ClaimControl(ctx, "controller", 10*time.Second)
 	require.NoError(t, err)
+	_, err = ingress.CreateRecorded(ctx, "create:test")
+	require.ErrorContains(t, err, "NOPERM")
+	// Permit only an existence check on the separate create hash.
+	require.NoError(t, control.client.Do(ctx, "ACL", "SETUSER", user, "(+hexists ~"+control.createRecordsKey()+")").Err())
+	require.NoError(t, control.PutControlRecord(ctx, lease, "create:test", json.RawMessage(`true`)))
+	present, err := ingress.CreateRecorded(ctx, "create:test")
+	require.NoError(t, err)
+	require.True(t, present)
+	require.ErrorContains(t, ingress.store.client.HGet(ctx, control.createRecordsKey(), "record:create:test").Err(), "NOPERM")
 	_, err = ingress.store.MarkWakeDispatched(ctx, lease, res)
 	require.ErrorContains(t, err, "NOPERM")
 	require.ErrorContains(t, ingress.store.SettleWake(ctx, lease, res), "NOPERM")
@@ -342,7 +352,7 @@ func TestRedisWakeCreateRefusesPartialJournalWrites(t *testing.T) {
 	// errors, which do not roll back commands already executed.
 	require.NoError(t, admin.client.Do(ctx, "ACL", "SETUSER", user, "on", ">"+password,
 		"+ping", "+hello", "+eval", "+evalsha", "+time", "+hmget", "+hget", "+hexists", "+hlen",
-		"~"+controlKey, "~"+controlKey+":wake", "(+hset ~"+controlKey+":wake)").Err())
+		"~"+controlKey, "~"+admin.createRecordsKey(), "~"+controlKey+":wake", "(+hset ~"+controlKey+":wake)").Err())
 	t.Cleanup(func() { require.NoError(t, admin.client.Do(context.Background(), "ACL", "DELUSER", user).Err()) })
 	control, err := NewRedis(ctx, storage.RedisConfig{Addr: redistestenv.Address(t), Prefix: admin.prefix, Username: user, Password: password}, make([]byte, 32))
 	require.NoError(t, err)
@@ -371,4 +381,29 @@ func TestRedisWakeCreateRefusesPartialJournalWrites(t *testing.T) {
 	require.True(t, rows[0].Dispatched)
 	require.NoError(t, admin.client.Do(ctx, "ACL", "SETUSER", user, "+hdel").Err())
 	require.NoError(t, control.FinishWakeCreate(ctx, lease, res, outcome))
+}
+
+func TestAbandonWakeOnlyReleasesExactUndispatchedAttempt(t *testing.T) {
+	forComponentStores(t, func(t *testing.T, store Store) {
+		ctx := t.Context()
+		wakes := store.(interface {
+			WakeStore
+			AbandonWake(context.Context, WakeReservation) error
+		})
+		req := WakeRequest{ID: "abandon"}
+		first, err := wakes.ReserveWake(ctx, req, 10*time.Second)
+		require.NoError(t, err)
+		require.NoError(t, wakes.AbandonWake(ctx, first))
+		next, err := wakes.ReserveWake(ctx, req, 10*time.Second)
+		require.NoError(t, err)
+		require.ErrorIs(t, wakes.AbandonWake(ctx, first), ErrWakeExpired)
+		lease, err := store.(ControlStore).ClaimControl(ctx, "owner", time.Second)
+		require.NoError(t, err)
+		marked, err := wakes.MarkWakeDispatched(ctx, lease, next)
+		require.NoError(t, err)
+		require.ErrorIs(t, wakes.AbandonWake(ctx, next), ErrWakeDispatched)
+		rows, err := wakes.PendingWakes(ctx, lease)
+		require.NoError(t, err)
+		require.Equal(t, []WakeReservation{marked}, rows)
+	})
 }

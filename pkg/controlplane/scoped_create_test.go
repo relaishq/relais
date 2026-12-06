@@ -600,3 +600,19 @@ func TestRecoveredCreateWaitsForDurableSettlement(t *testing.T) {
 	require.NoError(t, json.Unmarshal(records[key], &saved))
 	require.Equal(t, "recovered", saved.Disposition)
 }
+
+// CreateWithKey exposes the worker receipt before public capability settlement.
+func (p *Plane) CreateWithKey(ctx context.Context, key string, in CreateInput) (mediaworker.CreateReply, error) {
+	if err := p.lockCreateRequest(key, in); err != nil {
+		return mediaworker.CreateReply{}, err
+	}
+	defer p.unlockCreateKey(key)
+	lease, prior, err := p.readCreateRequest(ctx, key, &in)
+	if err != nil {
+		return mediaworker.CreateReply{}, err
+	}
+	if prior != nil {
+		return p.observeCreateReceipt(ctx, key, *prior)
+	}
+	return p.create(ctx, in, key, lease)
+}

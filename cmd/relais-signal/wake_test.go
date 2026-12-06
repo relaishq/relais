@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,7 +78,9 @@ func wakeFixture(t *testing.T, store activation.Reserver, driver activation.Driv
 	})
 	target, err := url.Parse("http://127.0.0.1:1")
 	require.NoError(t, err)
-	f := &wakeFrontend{launcher: &http.Client{Transport: launch}, control: &http.Client{Transport: control}, target: target.String(), slots: make(chan struct{}, 1)}
+	f := newWakeFrontend("", target.String(), control)
+	f.launcher = &http.Client{Transport: launch}
+	f.slots = make(chan struct{}, 1)
 	h, err := signalingHandler(target, testToken, control, time.Now, f)
 	require.NoError(t, err)
 	return h, f
@@ -140,6 +143,93 @@ func TestColdValidationNeverReservesOrStarts(t *testing.T) {
 	require.Contains(t, out.Body.String(), `"code":"at_capacity"`)
 	require.Equal(t, "1", out.Header().Get("Retry-After"))
 	require.Zero(t, store.count.Load())
+}
+
+// Control has authority throughout. Relay readiness first prevents placement,
+// then makes the same worker eligible while this HTTP attempt is still live.
+func TestColdFirstCallWaitsForEligibleWorker(t *testing.T) {
+	for _, phase := range []string{"before-probe", "after-probe"} {
+		t.Run(phase, func(t *testing.T) {
+			store := &countedWake{Memory: sessionstore.NewMemory()}
+			plane, worker := productionPlane(t, store)
+			worker.StartHeartbeats(plane)
+			plane.BeginBootstrap([]string{"0"})
+			plane.SetRelayReady(phase == "after-probe")
+			control := plane.Handler()
+			var receipts []sessionstore.WakeReservation
+			var deadlines []time.Time
+			h, _ := wakeFixture(t, store, startFunc(func(context.Context, string) error { return nil }), signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+				out := httptest.NewRecorder()
+				if r.Method == http.MethodHead {
+					control.ServeHTTP(out, r)
+					require.Equal(t, phase == "after-probe", out.Code == http.StatusNoContent)
+					plane.SetRelayReady(false)
+				} else {
+					body, err := io.ReadAll(r.Body)
+					require.NoError(t, err)
+					var call controlplane.ReservedCall
+					require.NoError(t, json.Unmarshal(body, &call))
+					r.Body = io.NopCloser(bytes.NewReader(body))
+					control.ServeHTTP(out, r)
+					deadlines = append(deadlines, call.Deadline)
+					if call.Input.Wake != nil {
+						receipts = append(receipts, *call.Input.Wake)
+						if len(receipts) == 1 {
+							require.Equal(t, "ready", plane.RebuildStatus().Phase)
+							require.NotEqual(t, http.StatusOK, out.Code, "no worker can be placed yet")
+							plane.SetRelayReady(true)
+						}
+					}
+				}
+				return out.Result(), nil
+			}))
+			out := publicOffer(t.Context(), h, validOffer(t), "")
+			require.Equal(t, http.StatusCreated, out.Code, out.Body.String())
+			require.Len(t, receipts, 2)
+			require.Equal(t, receipts[0], receipts[1])
+			for _, deadline := range deadlines {
+				require.Equal(t, deadlines[0], deadline)
+			}
+			require.EqualValues(t, 1, store.count.Load())
+			require.Equal(t, 1, worker.SessionCount())
+		})
+	}
+}
+
+func TestNoTargetEndsAtColdDeadlineOrImmediatelyWithoutLauncher(t *testing.T) {
+	for _, path := range []string{"cold", "without-launcher"} {
+		t.Run(path, func(t *testing.T) {
+			store := &countedWake{Memory: sessionstore.NewMemory()}
+			ctx, cancel := context.WithTimeout(t.Context(), 600*time.Millisecond)
+			defer cancel()
+			var attempts int
+			h, f := wakeFixture(t, store, startFunc(func(context.Context, string) error { return nil }), signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+				out := httptest.NewRecorder()
+				if r.Method == http.MethodHead {
+					out.WriteHeader(http.StatusServiceUnavailable)
+				} else {
+					attempts++
+					privateapi.Error(out, controlplane.ErrNoTarget, controlplane.RemoteErrors)
+				}
+				return out.Result(), nil
+			}))
+			if path == "without-launcher" {
+				f.launcher = nil
+			}
+			out := publicOffer(ctx, h, validOffer(t), "")
+			require.Equal(t, http.StatusServiceUnavailable, out.Code)
+			require.Contains(t, out.Body.String(), `"code":"startup_unavailable"`)
+			require.NotEmpty(t, out.Header().Get(requestIDHeader))
+			if path == "cold" {
+				require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+				require.Greater(t, attempts, 1)
+				require.EqualValues(t, 1, store.count.Load())
+			} else {
+				require.Equal(t, 1, attempts)
+				require.Zero(t, store.count.Load())
+			}
+		})
+	}
 }
 
 func TestPublicWakeWaitUsesRemainingDeadline(t *testing.T) {
@@ -206,7 +296,7 @@ func TestColdRetryAfterLostRepliesUsesSameGenerationAndCreate(t *testing.T) {
 	require.Equal(t, "/calls/original", third.Header().Get("Location"))
 	require.Len(t, calls, 2)
 	require.Equal(t, calls[0], calls[1])
-	require.Equal(t, key, calls[0].Wake.RequestID)
+	require.True(t, strings.HasPrefix(key, calls[0].Wake.RequestID+"~"))
 	require.Equal(t, []string{generations[0], generations[0], generations[0]}, generations)
 }
 
@@ -219,8 +309,8 @@ func TestPublicColdFallbackRequiresProofOfNonDispatch(t *testing.T) {
 		return nil, io.ErrUnexpectedEOF
 	}))
 	out := publicOffer(t.Context(), h, validOffer(t), "")
-	require.Equal(t, 502, out.Code)
-	require.Contains(t, out.Body.String(), "uncertain")
+	require.Equal(t, 503, out.Code)
+	require.Contains(t, out.Body.String(), `"code":"pending"`)
 	require.Zero(t, store.count.Load())
 }
 
@@ -314,7 +404,7 @@ func TestListeningControlStalledBeforeAdmissionCannotReceiveOffer(t *testing.T) 
 	require.Zero(t, store.count.Load())
 }
 
-func TestWakeWarmCreatePreservesProxyResponse(t *testing.T) {
+func TestWarmCreateUsesReservedControlWithoutColdQuota(t *testing.T) {
 	var requests []string
 	control := signalTransportFunc(func(r *http.Request) (*http.Response, error) {
 		requests = append(requests, r.Method+" "+r.URL.Path)
@@ -322,10 +412,7 @@ func TestWakeWarmCreatePreservesProxyResponse(t *testing.T) {
 		if r.Method == http.MethodHead {
 			out.WriteHeader(http.StatusNoContent)
 		} else {
-			out.Header().Set("Location", "/calls/original")
-			out.Header().Set("Relais-Relay-Change", "true")
-			out.WriteHeader(http.StatusCreated)
-			_, _ = out.WriteString("original SDP")
+			privateapi.Write(out, controlplane.ReservedAnswer{ID: "original", Answer: "original SDP", RelayChange: true})
 		}
 		resp := out.Result()
 		resp.Request = r
@@ -333,12 +420,12 @@ func TestWakeWarmCreatePreservesProxyResponse(t *testing.T) {
 	})
 	target, err := url.Parse("http://127.0.0.1:1")
 	require.NoError(t, err)
-	warm, err := newHandler(target, testToken, control)
+	warm, err := signalingHandler(target, testToken, control, time.Now, newWakeFrontend("", target.String(), control))
 	require.NoError(t, err)
 	offer := validOffer(t)
 	want := publicOffer(t.Context(), warm, offer, "")
 	require.Equal(t, http.StatusCreated, want.Code)
-	require.Equal(t, []string{"POST /calls"}, requests)
+	require.Equal(t, []string{"POST /private/reserved-calls"}, requests)
 	for _, name := range []string{"available", "full"} {
 		t.Run(name, func(t *testing.T) {
 			requests = nil
@@ -350,9 +437,13 @@ func TestWakeWarmCreatePreservesProxyResponse(t *testing.T) {
 			}
 			got := publicOffer(t.Context(), h, offer, "")
 			require.Equal(t, want.Code, got.Code)
-			require.Equal(t, want.Header(), got.Header())
+			for _, header := range []string{"Location", "Content-Type", "Relais-Relay-Change", "Relais-Media-Progress", "Cache-Control"} {
+				require.Equal(t, want.Header().Values(header), got.Header().Values(header))
+			}
+			require.NotEmpty(t, got.Header().Get(requestIDHeader))
+			require.NotEmpty(t, got.Header().Get("Relais-Retry-Deadline"))
 			require.Equal(t, want.Body.String(), got.Body.String())
-			require.Equal(t, []string{"HEAD /private/admission", "POST /calls"}, requests)
+			require.Equal(t, []string{"HEAD /private/admission", "POST /private/reserved-calls"}, requests)
 			require.Zero(t, starts)
 			require.Zero(t, store.count.Load())
 		})
@@ -391,7 +482,7 @@ func TestColdFallbackHonorsWakeQuota(t *testing.T) {
 	}))
 	f.slots <- struct{}{}
 	out := publicOffer(t.Context(), h, validOffer(t), "")
-	require.Equal(t, []string{"HEAD /private/admission", "POST /calls"}, attempts)
+	require.Equal(t, []string{"HEAD /private/admission", "POST /private/reserved-calls"}, attempts)
 	require.Equal(t, http.StatusServiceUnavailable, out.Code)
 	require.Equal(t, "1", out.Header().Get("Retry-After"))
 	require.Contains(t, out.Body.String(), `"code":"at_capacity"`)

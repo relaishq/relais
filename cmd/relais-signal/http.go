@@ -46,6 +46,9 @@ func signalingHandler(target *url.URL, token string, transport http.RoundTripper
 	}
 	expectedToken := sha256.Sum256([]byte(token))
 	caller := fmt.Sprintf("%x", expectedToken)
+	derivation := hmac.New(sha256.New, []byte(token))
+	_, _ = derivation.Write([]byte("relais create-id v1"))
+	bindingKey := derivation.Sum(nil)
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Transport:     transport,
@@ -76,10 +79,6 @@ func signalingHandler(target *url.URL, token string, transport http.RoundTripper
 		},
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		if call, ok := r.Context().Value(coldCreateContextKey{}).(coldCreate); ok && refusedDial(err) {
-			wake.serve(w, r, call)
-			return
-		}
 		http.Error(w, "signaling unavailable; operation outcome may be uncertain", http.StatusBadGateway)
 	}
 	proxy.ModifyResponse = func(r *http.Response) error {
@@ -224,7 +223,7 @@ func signalingHandler(target *url.URL, token string, transport http.RoundTripper
 			http.Error(w, "method refused", http.StatusMethodNotAllowed)
 			return
 		}
-		if !validQuery(r) {
+		if !validQuery(r, wake != nil) {
 			http.Error(w, "query refused", http.StatusBadRequest)
 			return
 		}
@@ -240,7 +239,7 @@ func signalingHandler(target *url.URL, token string, transport http.RoundTripper
 		var retryID string
 		if r.URL.Path == "/calls" {
 			var valid bool
-			retryID, valid = retryIdentity(w, r.Header.Values(requestIDHeader))
+			retryID, valid = retryIdentity(w, r.Header.Values(requestIDHeader), received)
 			if !valid {
 				return
 			}
@@ -292,15 +291,34 @@ func signalingHandler(target *url.URL, token string, transport http.RoundTripper
 			return
 		}
 		if wakeCreate {
-			call, ok := validateColdCreate(w, r, data, caller, retryID)
+			call, ok := validateColdCreate(w, r, data, caller, retryID, bindingKey)
 			if !ok {
 				return
 			}
-			if call.retry || !wake.admissionOpen(ctx) {
-				wake.serve(w, r, call)
+			if r.URL.Query().Has("prepare") {
+				if retryID == "" && !wake.rememberPrepared(call) {
+					w.Header().Del(requestIDHeader)
+					w.Header().Del("Relais-Retry-Deadline")
+					writeColdFailure(w, "at_capacity", http.StatusServiceUnavailable, "")
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
 				return
 			}
-			r = r.WithContext(context.WithValue(ctx, coldCreateContextKey{}, call))
+			if call.retry {
+				first, busy := wake.claimPrepared(call.key)
+				if busy {
+					writeColdFailure(w, "pending", http.StatusServiceUnavailable, call.id)
+					return
+				}
+				if first {
+					call.retry = false
+					defer func() { wake.finishPrepared(call.key, call.submitted) }()
+				}
+			}
+			activate := wake.launcher != nil && !wake.admissionOpen(ctx)
+			wake.serve(w, r, &call, activate)
+			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(data))
 		r.ContentLength = int64(len(data))
@@ -426,12 +444,15 @@ func isIDChar(char rune) bool {
 	return (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9') || char == '-' || char == '_'
 }
 
-func validQuery(r *http.Request) bool {
+func validQuery(r *http.Request, managed bool) bool {
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return false
 	}
 	for key, values := range query {
+		if managed && r.Method == http.MethodPost && r.URL.Path == "/calls" && key == "prepare" && len(values) == 1 && values[0] == "true" {
+			continue
+		}
 		if r.Method == http.MethodPost && restartPath(r.URL.Path) && key == "generation" && len(values) == 1 {
 			g, e := strconv.ParseUint(values[0], 10, 64)
 			if e != nil || g == 0 {

@@ -1,14 +1,17 @@
 package sessionstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
 const (
 	MaxControlRecords     = 1024
+	MaxCreateRecords      = 1024
 	MaxControlRecordBytes = 4096
 	MaxControlIntents     = 8192
 )
@@ -140,7 +143,10 @@ func (m *Memory) ControlRecords(ctx context.Context, lease ControlLease) (map[st
 	if !m.holdsControl(lease) {
 		return nil, ErrLeaseLost
 	}
-	out := make(map[string]json.RawMessage, len(m.controlRecords))
+	out := make(map[string]json.RawMessage, len(m.controlRecords)+len(m.createRecords))
+	for k, v := range m.createRecords {
+		out[k] = bytes.Clone(v)
+	}
 	for k, v := range m.controlRecords {
 		out[k] = append(json.RawMessage(nil), v...)
 	}
@@ -158,17 +164,22 @@ func (m *Memory) PutControlRecord(ctx context.Context, lease ControlLease, key s
 	if !m.holdsControl(lease) {
 		return ErrLeaseLost
 	}
+	records, limit := &m.controlRecords, MaxControlRecords
+	if strings.HasPrefix(key, "create:") {
+		records, limit = &m.createRecords, MaxCreateRecords
+	}
 	if len(data) == 0 {
-		delete(m.controlRecords, key)
+		delete(*records, key)
+		delete(m.createAnswers, key)
 		return nil
 	}
-	if m.controlRecords == nil {
-		m.controlRecords = map[string]json.RawMessage{}
+	if *records == nil {
+		*records = map[string]json.RawMessage{}
 	}
-	if _, ok := m.controlRecords[key]; !ok && len(m.controlRecords) >= MaxControlRecords {
+	if _, ok := (*records)[key]; !ok && len(*records) >= limit {
 		return ErrControlLimit
 	}
-	m.controlRecords[key] = append(json.RawMessage(nil), data...)
+	(*records)[key] = append(json.RawMessage(nil), data...)
 	return nil
 }
 func (m *Memory) DeleteWorkerRegistration(ctx context.Context, lease ControlLease, name string) error {

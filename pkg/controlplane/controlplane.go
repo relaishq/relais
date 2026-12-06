@@ -527,6 +527,7 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		var intent createIntent
 		if scoped {
 			intent = p.scopedIntent(w, in.binding(), slot, true)
+			intent.Public = in.public
 			if in.Wake != nil {
 				res := *in.Wake
 				res.Dispatched = true // persisted only by the atomic begin operation
