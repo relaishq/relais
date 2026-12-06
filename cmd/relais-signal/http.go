@@ -417,6 +417,12 @@ type controlErrorPolicy struct {
 // Every private worker/control/store code has an explicit public policy. Keep
 // this exhaustive: the completeness test also checks the documented classes.
 var controlErrors = map[string]controlErrorPolicy{
+	"create_pending":           {"retryable", "call creation is pending. To check its result, retry the identical message with the same key"},
+	"create_capacity":          {"retryable", "call creation is at capacity. After backoff, retry the identical message"},
+	"create_absent":            {"definite", "no result is available for this expired request"},
+	"create_conflict":          {"definite", "create key does not match the request"},
+	"create_expired":           {"definite", "create key expired"},
+	"create_failed":            {"definite", "call creation failed"},
 	"relay_switched":           {"definite", "relay change has already switched"},
 	"relay_change_rolled_back": {"definite", "relay change rolled back"},
 	"restart_mismatch":         {"definite", "ICE restart does not match the call"},
