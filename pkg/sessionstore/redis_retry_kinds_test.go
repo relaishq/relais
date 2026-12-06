@@ -214,3 +214,29 @@ func TestRedisMixedDialThenBusyKeepsThreeAttemptCap(t *testing.T) {
 	require.Equal(t, int32(7), hook.attempts.Load())
 	require.Less(t, elapsed, transitionCommandLimit/2)
 }
+
+func TestWakeIngressRetriesOnlyBeforeExecution(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int32
+	}{
+		{"untyped_moved", errors.New("MOVED 42 old.invalid:1234"), 1},
+		{"untyped_ask", errors.New("ASK 42 old.invalid:1234"), 1},
+		{"dial", refusedDial(), 2},
+		{"reply_lost", io.EOF, 1},
+		{"read_timeout", &net.OpError{Op: "read", Err: timeoutError{}}, 1},
+		{"server_busy", errors.New("BUSY script"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := redis.NewClient(&redis.Options{Addr: "old.invalid:1234", MaxRetries: -1})
+			defer func() { _ = client.Close() }()
+			fault := &injectedErrorHook{err: tc.err}
+			client.AddHook(fault)
+			ingress := &RedisWakeIngress{store: &Redis{client: client}}
+			_, err := ingress.ReserveWake(t.Context(), WakeRequest{ID: "first"}, time.Second)
+			require.Error(t, err)
+			require.Equal(t, tc.want, fault.attempts.Load())
+		})
+	}
+}

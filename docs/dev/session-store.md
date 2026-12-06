@@ -82,12 +82,11 @@ Redis unavailability can delay a call until recovery or lease expiry.
 
 ## Cold first-call creation
 
-Store contract 8 links a wake reservation to the controller's create journal.
-The private activation service belongs beside the runtime supervisor. It must
+Store script contract 9 links cold wake reservations to the separate create journal.
+The private activation service supervises the desired control generation. It must
 stay reachable while control is stopped. Its Redis credential needs access to
 the deployment's wake hash and a field-existence check on the create journal.
-The public signaling process needs neither a
-Redis credential nor a snapshot key.
+The public signaling process needs neither a Redis credential nor a snapshot key.
 See [ADR 0017 §2](../adr/0017-scale-to-zero-store-and-control.md#2-first-signaling-owns-wake-control-owns-admission).
 
 Trusted signaling issues a key with `mediaworker.NewCreateKey()` before the
@@ -132,19 +131,46 @@ returns one bit and grants no access to the journal contents or SDP. See
 `TestRedisWakeIngressReservesWithOnlyWakeHashAccess`. Use a supervisor-owned
 runtime directory accessible only to activation and signaling. For systemd,
 set `RuntimeDirectory=relais-wake` and `RuntimeDirectoryMode=0750` on the
-activation service so a restart cleans up a stale socket. The socket uses
-mode 0660. Give activation and signaling access to the socket group.
+activation service so a restart cleans up a stale socket. Set
+`Restart=on-failure` on activation. The socket uses mode 0660. Give activation
+and signaling access to the socket group. If activation cannot bind the socket,
+it logs the error and retries the socket each second. It continues supervising
+the desired generation while the socket is unavailable.
 
-Configure one systemd template, `relais-control@.service`, to run the deployment's
-normal control command, fixed private HTTP address, worker and relay registrations,
-and control credentials. Set `Restart=on-failure`. Give the activation process
-permission to start instances of that template. The instance name is the store's
-desired generation. Its template instance must be the deployment's only control
-unit. A request that cannot reach ready control asks the driver to start that instance. The supervisor coalesces repeated starts.
-The supervisor owns the control process after the HTTP request ends.
-For a public `startup_unavailable` response, check the activation service log
-for a wake store reservation failure or a driver failure. A failed systemctl
-command records its exit status and up to 1024 bytes of stderr.
+Configure one systemd template, `relais-control@.service`, with the deployment's
+normal control command, fixed private HTTP address, worker and relay
+registrations, and control credentials. Set `Restart=on-failure` for prompt
+crash recovery. Give activation permission to start instances of this template.
+The instance name is the store's desired generation. Use it as the deployment's
+only control unit. The service manager coalesces repeated starts.
+
+On startup, activation reads the desired generation once. If ingress died
+after reserving a generation, the restarted activation service starts control
+without another caller. An empty read puts supervision to sleep. A local wake
+request resumes it after the reservation attempt, including when the store reply
+was lost. An idle activation service sends no periodic store commands.
+
+On a failed dial or a Redis Cluster `MOVED` reply, wake ingress retries the
+script once within its original deadline. In cluster mode it refreshes the slot
+map first.
+During slot migration, an `ASK` reply returns retryable `startup_unavailable` to the caller.
+If the connection loses the script reply, the caller receives an error.
+
+While a generation exists, activation asks the driver to start it and rechecks
+one second after each attempt. The read also reclaims expired undispatched
+reservations using the primary's clock. Dispatched reservations need control
+to settle them. An unknown read retries after one second. Each read and start
+share a two-second deadline.
+
+The first reservation installs the generation. It remains through startup,
+live calls and a clean control exit. Only a committed idle decision may retire
+it. Idle commit is not implemented yet. A replacement must acquire the control
+lease and finish rebuilding before it opens admission.
+
+For a public `startup_unavailable` response, check the activation service log.
+Reservation and supervision failures report the store error kind. Direct and
+supervised launch failures report the systemctl exit status and up to 1024
+bytes of escaped stderr when systemctl exits with an error.
 
 On the signaling process, set `-activation-socket /run/relais-wake/activate.sock`
 and retain the usual `-control` origin. Use the `wake` signal profile for
@@ -168,7 +194,13 @@ expires. Status, heartbeats, usage and raw media have no activation route.
 `TestColdFirstCallThroughPublicSignal` exercises HTTPS, a restricted activation Redis ACL,
 the activation and control executables, and decrypted media using a test service
 manager. `TestConcurrentColdOffersShareOneRuntimeStart` covers simultaneous
-offers and a lost start reply.
+offers and a lost start reply. `TestSupervisedControlProcesses` kills ingress
+before launch, kills starting and active controllers, and observes returned
+audio after the replacement detects and takes over a failed worker's call.
+`TestSupervisedControlInterruptedOperationsProcesses` covers a lost create
+reply on a dead worker, a lost transfer or resume reply, interrupted end and
+partial drain. `TestSupervisedLaunchersRaceProcesses` checks that two starts
+for one generation produce a single lease holder with open admission.
 
 ## Component checkpoints (v10)
 

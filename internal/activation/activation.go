@@ -50,6 +50,10 @@ type Request struct {
 }
 
 func Handler(store Reserver, driver Driver) http.Handler {
+	return handler(store, driver, nil)
+}
+
+func handler(store Reserver, driver Driver, wake chan<- struct{}) http.Handler {
 	mux := http.NewServeMux()
 	slots := make(chan struct{}, sessionstore.MaxWakeReservations)
 	// A saturated launch queue must still distinguish an existing worker effect
@@ -107,6 +111,12 @@ func Handler(store Reserver, driver Driver) http.Handler {
 			return
 		}
 		res, err := store.ReserveWake(ctx, in.Request, ttl)
+		// Even a failed reply can follow a committed reservation. Notify only
+		// after the store call, independently of this HTTP request's lifetime.
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
 		if err != nil {
 			switch {
 			case errors.Is(err, sessionstore.ErrWakeConflict):
@@ -115,18 +125,13 @@ func Handler(store Reserver, driver Driver) http.Handler {
 				writeQuota(w)
 				return
 			default:
-				log.Print("activation wake store reservation failed")
+				log.Printf("activation wake store reservation failed: kind=%s", storeErrorKind(err))
 			}
 			privateapi.Error(w, err, mediaworker.RemoteErrors)
 			return
 		}
 		if err := driver.EnsureRunning(ctx, res.Generation); err != nil {
-			var exit *exec.ExitError
-			if errors.As(err, &exit) {
-				log.Printf("activation driver failed: exit_status=%d stderr=%q", exit.ExitCode(), exit.Stderr[:min(len(exit.Stderr), 1024)])
-			} else {
-				log.Print("activation driver failed without an exit status")
-			}
+			logDriverFailure("activation", err)
 			if err := store.AbandonWake(ctx, res); err != nil {
 				privateapi.Error(w, mediaworker.ErrCreatePending, mediaworker.RemoteErrors)
 				return
@@ -144,4 +149,26 @@ func writeQuota(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusTooManyRequests)
 	privateapi.Write(w, privateapi.Failure{Code: "at_capacity", Message: "wake admission quota reached"})
+}
+
+func logDriverFailure(source string, err error) {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		log.Printf("%s driver failed: exit_status=%d stderr=%q", source, exit.ExitCode(), exit.Stderr[:min(len(exit.Stderr), 1024)])
+	} else {
+		log.Printf("%s driver failed without an exit status", source)
+	}
+}
+
+func storeErrorKind(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, sessionstore.ErrTransient):
+		return "transient"
+	default:
+		return "other"
+	}
 }

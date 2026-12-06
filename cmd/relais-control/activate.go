@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -14,7 +16,7 @@ import (
 )
 
 // runActivation is a separate process with only the wake credential. The
-// supervisor supplies the controller's credentials to the launched unit.
+// service manager supplies the controller's credentials to the launched unit.
 func runActivation(args []string) error {
 	flags := flag.NewFlagSet("relais-control activate", flag.ContinueOnError)
 	var storeConfig processrun.StoreConfig
@@ -26,18 +28,8 @@ func runActivation(args []string) error {
 	if flags.NArg() != 0 {
 		return errors.New("activation does not accept positional arguments")
 	}
-	if !filepath.IsAbs(*socket) {
-		return errors.New("-socket requires an absolute path")
-	}
 	if storeConfig.Username == "" || storeConfig.Password == "" {
 		return errors.New("activation requires the deployment wake-only Redis ACL credential")
-	}
-	dir, err := os.Stat(filepath.Dir(*socket))
-	if err != nil {
-		return err
-	}
-	if !dir.IsDir() || dir.Mode().Perm()&0007 != 0 {
-		return errors.New("activation socket directory must exclude other users")
 	}
 	ctx, cancel := processrun.Context()
 	defer cancel()
@@ -46,19 +38,48 @@ func runActivation(args []string) error {
 		return errors.New("activation could not open the wake store; check the Redis address, TLS configuration and wake ACL")
 	}
 	defer func() { _ = store.Close() }()
-	l, err := net.Listen("unix", *socket)
+	handler, stopSupervisor := activation.SupervisedHandler(ctx, store, activation.LocalDriver{})
+	defer stopSupervisor()
+
+	var lastError string
+	for ctx.Err() == nil {
+		err := serveActivationSocket(ctx, *socket, handler)
+		if ctx.Err() != nil {
+			break
+		}
+		if err.Error() != lastError {
+			log.Printf("activation socket unavailable: %v", err)
+			lastError = err.Error()
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+	return nil
+}
+
+func serveActivationSocket(ctx context.Context, socket string, handler http.Handler) error {
+	if !filepath.IsAbs(socket) {
+		return errors.New("-socket requires an absolute path")
+	}
+	dir, err := os.Stat(filepath.Dir(socket))
+	if err != nil {
+		return err
+	}
+	if !dir.IsDir() || dir.Mode().Perm()&0007 != 0 {
+		return errors.New("activation socket directory must exclude other users")
+	}
+	l, err := net.Listen("unix", socket)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = l.Close() }()
-	if err := os.Chmod(*socket, 0660); err != nil {
+	if err := os.Chmod(socket, 0660); err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: activation.Handler(store, activation.LocalDriver{}), ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
-	go func() { <-ctx.Done(); _ = srv.Close() }()
-	err = srv.Serve(l)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
+	srv := &http.Server{Handler: handler, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
+	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
+	defer stop()
+	return srv.Serve(l)
 }

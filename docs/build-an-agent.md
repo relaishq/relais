@@ -651,6 +651,13 @@ activation could not dispatch the call. A completed retry returns the original
 status, Location, content type, answer and negotiated headers. If capability
 persistence failed and control ended the call, the retry returns that failure.
 
+The private activation service also restores control during a live call.
+Workers continue media and checkpoints while the replacement rebuilds. A
+caller does not need to signal again to trigger recovery. Configure the
+service manager to restart activation after a crash. Activation checks for a
+reserved generation on startup and sleeps after an empty read until a local
+wake request arrives. See [local runtime setup](dev/session-store.md#local-runtime-setup).
+
 | Class | Keyed call creation | Other codes | Client action |
 | --- | --- | --- | --- |
 | retryable | `startup_unavailable`, `pending`, `create_pending` | `worker_link_unavailable`, `worker_command_not_sent`, `stale_tenure`, `agent_backpressure`, `agent_capacity`, `barrier_timeout`, `canceled`, `checkpoint_clock`, `closed`, `control_not_ready`, `control_rejected`, `deadline`, `export_not_flushed`, `held`, `hold_expired`, `hold_limit`, `lease_lost`, `move_in_progress`, `no_target`, `at_capacity`, `not_established`, `replay_in_progress`, `replay_not_ready`, `replay_target_changed`, `session_exists`, `stale_move`, `transient`, `unknown_session` | Retry the identical message with bounded backoff and a deadline. |

@@ -228,8 +228,8 @@ func TestWakeReclaimsAbandonedCapacityBeforeControlExists(t *testing.T) {
 	})
 }
 
-// Existing wake-only credentials can reserve. A separate selector permits
-// checking journal existence while protecting the journal contents.
+// Reservation and supervision need only the wake hash. A separate selector
+// permits checking journal existence while protecting the contents.
 func TestRedisWakeIngressReservesWithOnlyWakeHashAccess(t *testing.T) {
 	ctx := context.Background()
 	control := testRedis(t)
@@ -242,6 +242,9 @@ func TestRedisWakeIngressReservesWithOnlyWakeHashAccess(t *testing.T) {
 	ingress, err := NewRedisWakeIngress(ctx, cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ingress.Close()) })
+	generation, err := ingress.DesiredGeneration(ctx)
+	require.NoError(t, err)
+	require.Empty(t, generation)
 	beforeCommands, beforeBytes := storeTraffic(t, "wake_ingress")
 	res, err := ingress.ReserveWake(ctx, WakeRequest{ID: "first"}, 10*time.Second)
 	require.NoError(t, err)
@@ -265,6 +268,10 @@ func TestRedisWakeIngressReservesWithOnlyWakeHashAccess(t *testing.T) {
 	rows, err := control.PendingWakes(ctx, lease)
 	require.NoError(t, err)
 	require.Equal(t, []WakeReservation{res}, rows)
+	require.NoError(t, control.SettleWake(ctx, lease, res))
+	generation, err = ingress.DesiredGeneration(ctx)
+	require.NoError(t, err)
+	require.Equal(t, res.Generation, generation, "an empty wake queue before committed idle still needs service")
 }
 
 // A dispatched attempt survives a controller change. Its successor must prove
@@ -406,4 +413,47 @@ func TestAbandonWakeOnlyReleasesExactUndispatchedAttempt(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []WakeReservation{marked}, rows)
 	})
+}
+
+// An unleased launcher can reclaim an expired undispatched row, but even an
+// expired dispatched row must keep its exact receipt until control settles it.
+func TestWakeIngressReclaimsOnlyProvableAbandonment(t *testing.T) {
+	for _, operation := range []string{"reserve", "supervise"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := t.Context()
+			control := testRedis(t)
+			ingress, err := NewRedisWakeIngress(ctx, storage.RedisConfig{Addr: redistestenv.Address(t), Prefix: control.prefix})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, ingress.Close()) }()
+			lease, err := control.ClaimControl(ctx, "control", 5*time.Second)
+			require.NoError(t, err)
+			sent, err := ingress.ReserveWake(ctx, WakeRequest{ID: "sent"}, time.Second)
+			require.NoError(t, err)
+			sent, err = control.MarkWakeDispatched(ctx, lease, sent)
+			require.NoError(t, err)
+			orphan, err := ingress.ReserveWake(ctx, WakeRequest{ID: "abandoned"}, time.Millisecond)
+			require.NoError(t, err)
+			require.NoError(t, control.ReleaseControl(ctx, lease))
+			time.Sleep(time.Second)
+			var generation string
+			if operation == "reserve" {
+				next, err := ingress.ReserveWake(ctx, WakeRequest{ID: "next"}, time.Second)
+				require.NoError(t, err)
+				generation = next.Generation
+			} else {
+				generation, err = ingress.DesiredGeneration(ctx)
+				require.NoError(t, err)
+			}
+			require.Equal(t, orphan.Generation, generation)
+			hash := control.controlKey() + ":wake"
+			exists, err := control.client.HExists(ctx, hash, "request:"+orphan.RequestID).Result()
+			require.NoError(t, err)
+			require.False(t, exists)
+			raw, err := control.client.HGet(ctx, hash, "request:"+sent.RequestID).Bytes()
+			require.NoError(t, err)
+			var retained WakeReservation
+			require.NoError(t, json.Unmarshal(raw, &retained))
+			require.Equal(t, sent, retained)
+		})
+	}
 }
