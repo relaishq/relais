@@ -527,6 +527,11 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		var intent createIntent
 		if scoped {
 			intent = p.scopedIntent(w, in.binding(), slot, true)
+			if in.Wake != nil {
+				res := *in.Wake
+				res.Dispatched = true // persisted only by the atomic begin operation
+				intent.Wake = &res
+			}
 			if intent.Instance == "" {
 				// In-process registrations may not have a heartbeat identity.
 				if local, ok := w.worker.(*mediaworker.Worker); ok {
@@ -534,8 +539,11 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 				}
 			}
 			if intent.Instance == "" {
-				// No authenticated process can receive this key. Keep the binding
-				// and refusal through its window, including across restart.
+				if in.Wake != nil {
+					p.unreserve(w)
+					return mediaworker.CreateReply{}, ErrNoTarget
+				}
+				// Keep a one-shot placement refusal through its retry window.
 				intent.Disposition = "not_sent"
 				err = p.putControlRecord(ctx, authority, key, intent)
 				if err == nil {

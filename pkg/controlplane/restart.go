@@ -51,14 +51,15 @@ type FixedWorker struct {
 	Address         netip.AddrPort  `json:"address"`
 }
 type createIntent struct {
-	Instance    string         `json:"instance,omitempty"`
-	Binding     string         `json:"binding,omitempty"`
-	Address     netip.AddrPort `json:"address,omitzero"`
-	Slot        string         `json:"slot,omitempty"`
-	Retain      bool           `json:"retain,omitempty"`
-	Disposition string         `json:"disposition,omitempty"`
-	Worker      string         `json:"worker"`
-	Started     time.Time      `json:"started"`
+	Wake        *sessionstore.WakeReservation `json:"wake,omitempty"`
+	Instance    string                        `json:"instance,omitempty"`
+	Binding     string                        `json:"binding,omitempty"`
+	Address     netip.AddrPort                `json:"address,omitzero"`
+	Slot        string                        `json:"slot,omitempty"`
+	Retain      bool                          `json:"retain,omitempty"`
+	Disposition string                        `json:"disposition,omitempty"`
+	Worker      string                        `json:"worker"`
+	Started     time.Time                     `json:"started"`
 }
 
 var errCreateStatus = errors.New("controlplane: create worker status unavailable")
@@ -1036,10 +1037,17 @@ func (p *Plane) startCreateIntent(ctx context.Context, worker *registration, key
 			authority, err = p.controlLease()
 		}
 		if err == nil {
-			err = p.putControlRecord(ctx, authority, key, intent)
+			err = p.putCreateIntent(ctx, authority, key, intent)
 		}
 		if err != nil {
-			if intent.Binding != "" && authority.Holder != "" {
+			if intent.Wake != nil {
+				// An unacknowledged begin can arrive after this goroutine
+				// returns. A retry can win the same attempt in the meantime.
+				// Only the installed journal can authorize its settlement.
+				if errors.Is(err, sessionstore.ErrTransient) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					err = errors.Join(mediaworker.ErrCreatePending, err)
+				}
+			} else if intent.Binding != "" && authority.Holder != "" {
 				// The intent write may have landed. The worker never received a
 				// command. Settle with the same authority used for that write.
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)

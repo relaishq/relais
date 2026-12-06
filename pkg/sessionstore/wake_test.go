@@ -256,3 +256,119 @@ func TestRedisWakeIngressReservesWithOnlyWakeHashAccess(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []WakeReservation{res}, rows)
 }
+
+// A dispatched attempt survives a controller change. Its successor must prove
+// settlement against the same receipt even if the controller wrote no other rows.
+func TestControlRestartKeepsDispatchedWakeWithoutJournal(t *testing.T) {
+	forComponentStores(t, func(t *testing.T, store Store) {
+		ctx := t.Context()
+		wakes, control := store.(WakeStore), store.(ControlStore)
+		res, err := wakes.ReserveWake(ctx, WakeRequest{ID: "first"}, 10*time.Second)
+		require.NoError(t, err)
+		first, err := control.ClaimControl(ctx, "first", 10*time.Second)
+		require.NoError(t, err)
+		marked, err := wakes.MarkWakeDispatched(ctx, first, res)
+		require.NoError(t, err)
+		require.NoError(t, control.ReleaseControl(ctx, first))
+		next, err := control.ClaimControl(ctx, "next", 10*time.Second)
+		require.NoError(t, err)
+		records, err := control.ControlRecords(ctx, next)
+		require.NoError(t, err)
+		require.Empty(t, records)
+		pending, err := wakes.PendingWakes(ctx, next)
+		require.NoError(t, err)
+		require.Equal(t, []WakeReservation{marked}, pending)
+		require.ErrorIs(t, wakes.SettleWake(ctx, next, res), ErrWakeConflict)
+	})
+}
+
+func TestWakeCreateJournalTransitions(t *testing.T) {
+	forComponentStores(t, func(t *testing.T, store Store) {
+		ctx := t.Context()
+		wakes, control := store.(WakeCreateStore), store.(ControlStore)
+		req := WakeRequest{ID: "create:first", Digest: sha256.Sum256([]byte("bound request"))}
+		res, err := wakes.ReserveWake(ctx, req, 10*time.Second)
+		require.NoError(t, err)
+		intent := json.RawMessage(`{"worker":"a"}`)
+		outcome := json.RawMessage(`{"worker":"a","result":"created"}`)
+		binding := fmt.Sprintf("%x", req.Digest)
+		require.ErrorIs(t, wakes.BeginWakeCreate(ctx, ControlLease{}, res, binding, intent), ErrLeaseLost)
+		lease, err := control.ClaimControl(ctx, "control", 10*time.Second)
+		require.NoError(t, err)
+		require.ErrorIs(t, wakes.BeginWakeCreate(ctx, lease, res, "other offer", intent), ErrWakeConflict)
+		require.ErrorIs(t, wakes.FinishWakeCreate(ctx, lease, res, outcome), ErrWakeConflict)
+		stale := res
+		stale.Attempt += "-old"
+		require.ErrorIs(t, wakes.BeginWakeCreate(ctx, lease, stale, binding, intent), ErrWakeExpired)
+		records, err := control.ControlRecords(ctx, lease)
+		require.NoError(t, err)
+		require.Empty(t, records)
+		rows, err := wakes.PendingWakes(ctx, lease)
+		require.NoError(t, err)
+		require.Equal(t, []WakeReservation{res}, rows)
+		require.NoError(t, wakes.BeginWakeCreate(ctx, lease, res, binding, intent))
+		require.ErrorIs(t, wakes.BeginWakeCreate(ctx, lease, res, binding, intent), ErrWakeConflict)
+		require.ErrorIs(t, wakes.FinishWakeCreate(ctx, lease, stale, outcome), ErrWakeExpired)
+		require.ErrorIs(t, wakes.FinishWakeCreate(ctx, ControlLease{}, res, outcome), ErrLeaseLost)
+		records, err = control.ControlRecords(ctx, lease)
+		require.NoError(t, err)
+		require.JSONEq(t, string(intent), string(records[req.ID]))
+		marked := res
+		marked.Dispatched = true
+		rows, err = wakes.PendingWakes(ctx, lease)
+		require.NoError(t, err)
+		require.Equal(t, []WakeReservation{marked}, rows)
+		require.NoError(t, wakes.FinishWakeCreate(ctx, lease, marked, outcome))
+		fresh, err := wakes.ReserveWake(ctx, req, 10*time.Second)
+		require.NoError(t, err)
+		require.NotEqual(t, res.Attempt, fresh.Attempt)
+		require.NoError(t, wakes.FinishWakeCreate(ctx, lease, marked, outcome), "lost acknowledgement")
+		require.ErrorIs(t, wakes.BeginWakeCreate(ctx, lease, fresh, binding, intent), ErrWakeConflict)
+		records, err = control.ControlRecords(ctx, lease)
+		require.NoError(t, err)
+		require.JSONEq(t, string(outcome), string(records[req.ID]))
+		rows, err = wakes.PendingWakes(ctx, lease)
+		require.NoError(t, err)
+		require.Equal(t, []WakeReservation{fresh}, rows)
+	})
+}
+
+func TestRedisWakeCreateRefusesPartialJournalWrites(t *testing.T) {
+	ctx := t.Context()
+	admin := testRedis(t)
+	user, password := "wake-control-"+rand.Text(), rand.Text()
+	controlKey := admin.controlKey()
+	// The first write is allowed. Deny the second to exercise Redis script
+	// errors, which do not roll back commands already executed.
+	require.NoError(t, admin.client.Do(ctx, "ACL", "SETUSER", user, "on", ">"+password,
+		"+ping", "+hello", "+eval", "+evalsha", "+time", "+hmget", "+hget", "+hexists", "+hlen",
+		"~"+controlKey, "~"+controlKey+":wake", "(+hset ~"+controlKey+":wake)").Err())
+	t.Cleanup(func() { require.NoError(t, admin.client.Do(context.Background(), "ACL", "DELUSER", user).Err()) })
+	control, err := NewRedis(ctx, storage.RedisConfig{Addr: redistestenv.Address(t), Prefix: admin.prefix, Username: user, Password: password}, make([]byte, 32))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, control.Close()) })
+	req := WakeRequest{ID: "create:acl"}
+	res, err := admin.ReserveWake(ctx, req, 10*time.Second)
+	require.NoError(t, err)
+	lease, err := admin.ClaimControl(ctx, "control", 10*time.Second)
+	require.NoError(t, err)
+	binding := fmt.Sprintf("%x", req.Digest)
+	intent := json.RawMessage(`{"worker":"a"}`)
+	require.Error(t, control.BeginWakeCreate(ctx, lease, res, binding, intent))
+	records, err := admin.ControlRecords(ctx, lease)
+	require.NoError(t, err)
+	require.Empty(t, records)
+	require.NoError(t, admin.BeginWakeCreate(ctx, lease, res, binding, intent), "failed journal write must restore the undispatched row")
+	require.NoError(t, admin.client.Do(ctx, "ACL", "SETUSER", user, "+hset").Err())
+	outcome := json.RawMessage(`{"result":"created"}`)
+	require.Error(t, control.FinishWakeCreate(ctx, lease, res, outcome))
+	records, err = admin.ControlRecords(ctx, lease)
+	require.NoError(t, err)
+	require.JSONEq(t, string(intent), string(records[req.ID]))
+	rows, err := admin.PendingWakes(ctx, lease)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.True(t, rows[0].Dispatched)
+	require.NoError(t, admin.client.Do(ctx, "ACL", "SETUSER", user, "+hdel").Err())
+	require.NoError(t, control.FinishWakeCreate(ctx, lease, res, outcome))
+}

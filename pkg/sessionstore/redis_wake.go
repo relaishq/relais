@@ -64,9 +64,30 @@ if op == 'reserve' or op == 'list' then
  return {'ok',value}
 end
 
-local row = live(field,redis.call('HGET',KEYS[1],field))
-if not row or row.generation ~= ARGV[5] or row.attempt ~= ARGV[6] then return {'expired'} end
-if op == 'settle' then
+local raw = redis.call('HGET',KEYS[1],field)
+local row = live(field,raw)
+local record = 'record:'..ARGV[4]
+if not row or row.generation ~= ARGV[5] or row.attempt ~= ARGV[6] then
+ if op == 'finish_create' and redis.call('HGET',KEYS[2],record) == ARGV[7] then return {'ok'} end
+ return {'expired'}
+end
+if op == 'begin_create' then
+ if row.dispatched or row.digest ~= ARGV[8] or redis.call('HEXISTS',KEYS[2],record) == 1 then return {'conflict'} end
+ if redis.call('HLEN',KEYS[2]) >= tonumber(ARGV[9])+3 then return {'control_limit'} end
+ row.dispatched = true
+ local value = cjson.encode(row)
+ -- Scripts isolate concurrent requests, but Redis does not roll back an
+ -- earlier command on error. Restore the prior bytes before returning.
+ redis.call('HSET',KEYS[1],field,value)
+ local saved = redis.pcall('HSET',KEYS[2],record,ARGV[7])
+ if type(saved) == 'table' and saved.err then redis.call('HSET',KEYS[1],field,raw); return saved end
+elseif op == 'finish_create' then
+ local prior = redis.call('HGET',KEYS[2],record)
+ if not row.dispatched or not prior then return {'conflict'} end
+ redis.call('HSET',KEYS[2],record,ARGV[7])
+ local removed = redis.pcall('HDEL',KEYS[1],field)
+ if type(removed) == 'table' and removed.err then redis.call('HSET',KEYS[2],record,prior); return removed end
+elseif op == 'settle' then
  if row.dispatched ~= (ARGV[7] == 'true') then return {'conflict'} end
  redis.call('HDEL',KEYS[1],field)
 elseif op == 'dispatch' then
@@ -108,6 +129,8 @@ func (r *Redis) wakeOperation(ctx context.Context, op string, lease ControlLease
 			return nil, ErrWakeExpired
 		case "dispatched":
 			return nil, ErrWakeDispatched
+		case "control_limit":
+			return nil, ErrControlLimit
 		case "capacity":
 			return nil, ErrWakeCapacity
 		case "conflict":
@@ -156,6 +179,22 @@ func (r *Redis) MarkWakeDispatched(ctx context.Context, lease ControlLease, res 
 
 func (r *Redis) SettleWake(ctx context.Context, lease ControlLease, res WakeReservation) error {
 	_, err := r.wakeOperation(ctx, "settle", lease, res.RequestID, res.Generation, res.Attempt, strconv.FormatBool(res.Dispatched))
+	return err
+}
+
+func (r *Redis) BeginWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, binding string, data json.RawMessage) error {
+	if !validWakeRecord(res.RequestID, data) {
+		return ErrControlLimit
+	}
+	_, err := r.wakeOperation(ctx, "begin_create", lease, res.RequestID, res.Generation, res.Attempt, string(data), binding, MaxControlRecords)
+	return err
+}
+
+func (r *Redis) FinishWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, data json.RawMessage) error {
+	if !validWakeRecord(res.RequestID, data) {
+		return ErrControlLimit
+	}
+	_, err := r.wakeOperation(ctx, "finish_create", lease, res.RequestID, res.Generation, res.Attempt, string(data))
 	return err
 }
 

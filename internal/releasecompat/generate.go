@@ -312,7 +312,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 		// A pre-lease reservation lives alongside the control journal. All store
 		// participants can read and continue the current contract. The worker
 		// still writes placed creates in contract 6.
-		fs["store_contract"] = Format{Reads: []int{1, 3, 4, 5, 6, m.StoreContract}, Writes: []int{1}, Continues: []int{1, 4, 6, m.StoreContract}}
+		fs["store_contract"] = Format{Reads: []int{1, 3, 4, 5, 6, 7, m.StoreContract}, Writes: []int{1}, Continues: []int{1, 4, 6, 7, m.StoreContract}}
 		return fs
 	}
 	// Echo's app marker is separate from the host snapshot version.
@@ -364,7 +364,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	cp := worker(false, false)
 	cp.Formats["snapshot"] = state(nil)
 	store := cp.Formats["store_contract"]
-	store.Writes = []int{1, 4}
+	store.Writes = []int{1, 4, m.StoreContract}
 	cp.Formats["store_contract"] = store
 	relayProfile := Profile{Formats: platform()}
 	relayProfile.Formats["relay_udp"] = Format{Reads: []int{1, 2, m.UDPContract}, Writes: []int{1}, Continues: []int{1, 2}}
@@ -402,7 +402,10 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 			if role == "worker" {
 				writes = append(writes, 6)
 			}
-			formats["store_contract"] = Format{Reads: []int{1, 3, 4, 5, 6, m.StoreContract}, Writes: writes, Continues: []int{1, 3, 4, 5, 6, m.StoreContract}}
+			if role == "control" {
+				writes = append(writes, m.StoreContract)
+			}
+			formats["store_contract"] = Format{Reads: []int{1, 3, 4, 5, 6, 7, m.StoreContract}, Writes: writes, Continues: []int{1, 3, 4, 5, 6, 7, m.StoreContract}}
 		}
 		if role == "worker" || role == "control" {
 			formats["snapshot"] = Format{Reads: reads, Writes: []int{relayState}, Continues: []int{relayState}}
