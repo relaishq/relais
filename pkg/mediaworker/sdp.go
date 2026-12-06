@@ -82,6 +82,12 @@ type codec struct {
 	rtcpFeedback []string // e.g. "nack pli", answered as a=rtcp-fb
 }
 
+// ValidateOffer checks the worker's offer contract before activating compute.
+func ValidateOffer(raw string) error {
+	_, err := parseOffer(raw)
+	return err
+}
+
 // parseOffer validates an SDP offer and picks the media the worker answers:
 // the first sendrecv audio m-line that offers Opus and the first sendrecv
 // video m-line that offers VP8. Both must be in one BUNDLE group. Every
@@ -149,6 +155,9 @@ func parseOffer(raw string) (*remoteOffer, error) {
 		return nil, fmt.Errorf("%w: Opus and VP8 share payload type %d", ErrUnsupportedOffer, audio.codec.payloadType)
 	}
 
+	if len(offer.bundle) == 0 {
+		return nil, fmt.Errorf("%w: no accepted bundled media", ErrUnsupportedOffer)
+	}
 	transport := offer.byMID(offer.bundle[0]).desc
 	offer.iceUfrag = attribute(&desc, transport, "ice-ufrag")
 	offer.icePwd = attribute(&desc, transport, "ice-pwd")

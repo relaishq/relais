@@ -36,11 +36,16 @@ func newHandler(target *url.URL, token string, transport http.RoundTripper) (htt
 
 // Clock injection is local test tooling; production always uses time.Now.
 func newHandlerWithClock(target *url.URL, token string, transport http.RoundTripper, now func() time.Time) (http.Handler, error) {
+	return signalingHandler(target, token, transport, now, nil)
+}
+
+func signalingHandler(target *url.URL, token string, transport http.RoundTripper, now func() time.Time, wake *wakeFrontend) (http.Handler, error) {
 	var workerKey [32]byte
 	if _, err := rand.Read(workerKey[:]); err != nil {
 		return nil, err
 	}
 	expectedToken := sha256.Sum256([]byte(token))
+	caller := fmt.Sprintf("%x", expectedToken)
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Transport:     transport,
@@ -70,7 +75,11 @@ func newHandlerWithClock(target *url.URL, token string, transport http.RoundTrip
 			}
 		},
 	}
-	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if call, ok := r.Context().Value(coldCreateContextKey{}).(coldCreate); ok && refusedDial(err) {
+			wake.serve(w, r, call)
+			return
+		}
 		http.Error(w, "signaling unavailable; operation outcome may be uncertain", http.StatusBadGateway)
 	}
 	proxy.ModifyResponse = func(r *http.Response) error {
@@ -169,6 +178,7 @@ func newHandlerWithClock(target *url.URL, token string, transport http.RoundTrip
 	}
 	client := &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deadline := time.Now().Add(requestTimeout)
 		received := now().UTC()
 		w.Header().Set("Cache-Control", "no-store")
 		auth := r.Header.Values("Authorization")
@@ -223,9 +233,27 @@ func newHandlerWithClock(target *url.URL, token string, transport http.RoundTrip
 			proxy.ServeHTTP(w, r)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
 		defer cancel()
 		r = r.WithContext(ctx)
+		wakeCreate := wake != nil && r.URL.Path == "/calls"
+		var retryID string
+		if r.URL.Path == "/calls" {
+			var valid bool
+			retryID, valid = retryIdentity(w, r.Header.Values(requestIDHeader))
+			if !valid {
+				return
+			}
+			if retryID != "" && wake == nil {
+				writeColdFailure(w, "pending", http.StatusServiceUnavailable, retryID)
+				return
+			}
+		}
+		if wakeCreate {
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(deadline)
+			defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+		}
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
@@ -262,6 +290,17 @@ func newHandlerWithClock(target *url.URL, token string, transport http.RoundTrip
 			}
 			writeJSON(w, sanitizeStatus(status, workerKey[:]))
 			return
+		}
+		if wakeCreate {
+			call, ok := validateColdCreate(w, r, data, caller, retryID)
+			if !ok {
+				return
+			}
+			if call.retry || !wake.admissionOpen(ctx) {
+				wake.serve(w, r, call)
+				return
+			}
+			r = r.WithContext(context.WithValue(ctx, coldCreateContextKey{}, call))
 		}
 		r.Body = io.NopCloser(bytes.NewReader(data))
 		r.ContentLength = int64(len(data))
@@ -417,6 +456,8 @@ type controlErrorPolicy struct {
 // Every private worker/control/store code has an explicit public policy. Keep
 // this exhaustive: the completeness test also checks the documented classes.
 var controlErrors = map[string]controlErrorPolicy{
+	"startup_unavailable":      {"retryable", "control startup unavailable; retry the identical message with the same request ID"},
+	"pending":                  {"retryable", "call creation may be in progress; retry the identical message with the same request ID"},
 	"create_pending":           {"retryable", "call creation is pending. To check its result, retry the identical message with the same key"},
 	"create_capacity":          {"definite", "call creation is at capacity. Please back off and retry with a new create key"},
 	"create_absent":            {"definite", "no result is available for this expired request"},

@@ -229,3 +229,12 @@ func (c StoreConfig) validate() error {
 	}
 	return nil
 }
+
+// OpenWakeIngress opens only the pre-lease reservation client.
+func (c StoreConfig) OpenWakeIngress(ctx context.Context) (*sessionstore.RedisWakeIngress, error) {
+	cfg, err := c.redisConfig()
+	if err != nil {
+		return nil, err
+	}
+	return sessionstore.NewRedisWakeIngress(ctx, cfg)
+}

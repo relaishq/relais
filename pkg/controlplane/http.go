@@ -52,6 +52,7 @@ type MoveFailure struct {
 func (p *Plane) Handler() http.Handler {
 	mux := http.NewServeMux()
 	p.relayHandlers(mux)
+	p.reservedCalls(mux)
 	mux.HandleFunc("POST /calls", func(w http.ResponseWriter, r *http.Request) {
 		ct, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if err != nil || ct != "application/sdp" {

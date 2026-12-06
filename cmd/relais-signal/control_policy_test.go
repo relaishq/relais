@@ -18,7 +18,7 @@ import (
 func TestControlErrorPolicyCompleteness(t *testing.T) {
 	classes := map[string]string{}
 	groups := map[string]string{
-		"retryable": "create_pending worker_link_unavailable worker_command_not_sent stale_tenure control_not_ready control_rejected agent_backpressure agent_capacity closed not_established unknown_session lease_lost move_in_progress no_target at_capacity transient deadline canceled session_exists checkpoint_clock export_not_flushed barrier_timeout held hold_limit hold_expired replay_in_progress replay_not_ready replay_target_changed stale_move",
+		"retryable": "startup_unavailable pending create_pending worker_link_unavailable worker_command_not_sent stale_tenure control_not_ready control_rejected agent_backpressure agent_capacity closed not_established unknown_session lease_lost move_in_progress no_target at_capacity transient deadline canceled session_exists checkpoint_clock export_not_flushed barrier_timeout held hold_limit hold_expired replay_in_progress replay_not_ready replay_target_changed stale_move",
 		"definite":  "create_absent create_capacity create_conflict create_expired create_failed relay_switched relay_change_rolled_back restart_mismatch relay_unsupported relay_conflict control_invalid control_conflict control_order control_stale control_unsupported move_budget agent_incompatible agent_save agent_restore agent_version agent_oversize unknown_call not_found ended unsupported_offer sequence_budget srtcp_exhausted dtls_exhausted export_incompatible buffer_disabled bridge_revoked",
 		"uncertain": "uncertain internal",
 	}
@@ -27,7 +27,7 @@ func TestControlErrorPolicyCompleteness(t *testing.T) {
 			classes[code] = class
 		}
 	}
-	emitted := map[string]bool{"internal": true, "uncertain": true}
+	emitted := map[string]bool{"startup_unavailable": true, "pending": true, "internal": true, "uncertain": true}
 	for _, codes := range []map[string]error{privateapi.CommonErrors, mediaworker.RemoteErrors, controlplane.RemoteErrors} {
 		for code := range codes {
 			emitted[code] = true

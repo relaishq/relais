@@ -80,17 +80,18 @@ Redis unavailability can delay a call until recovery or lease expiry.
 `not_yet_scanned` until a sample is available. Scans run only while
 `controlplane.Run` is active and are canceled when that lifetime ends.
 
-## Reserved first-call creation
+## Cold first-call creation
 
 Store contract 8 links a wake reservation to the controller's create journal.
 The private activation service belongs beside the runtime supervisor. It must
 stay reachable while control is stopped. Its Redis credential needs access to
 the deployment's wake hash only. The public signaling process needs neither a
-Redis credential nor a snapshot key. The public launcher integration is pending.
+Redis credential nor a snapshot key.
 See [ADR 0017 §2](../adr/0017-scale-to-zero-store-and-control.md#2-first-signaling-owns-wake-control-owns-admission).
 
-Trusted activation issues a key with `mediaworker.NewCreateKey()` for the first
-attempt and reuses it on retries. It passes `input.WakeRequest(key)` to
+Trusted signaling issues a key with `mediaworker.NewCreateKey()` before the
+first activation RPC so it can return the identity even after a lost reply.
+The private activation process passes `input.WakeRequest(key)` to
 `ReserveWake`. The digest binds the authenticated
 caller, offer bytes, placement and requested capabilities. After control is
 ready, supply the returned receipt in `input.Wake` to `Plane.CreateWithKey`.
@@ -105,6 +106,45 @@ The worker holds the answer. The store holds the request digest and locator.
 `TestDispatchedWakeRecoversAnswerAndSettlesOnControlRestart` covers that retry.
 `TestReservedCreateReturnsDecryptedAudio` exercises the controller seam with a
 Pion caller and a test signaling adapter.
+
+### Local runtime setup
+
+Run `relais-control activate -socket /run/relais-wake/activate.sock` beside the
+local systemd manager. Give it the deployment Redis address, prefix, TLS
+settings and a dedicated ACL username and password. Limit that user to
+`<prefix>control:{control}:wake` with the permissions exercised by
+`TestRedisWakeIngressReservesWithOnlyWakeHashAccess`. Use a supervisor-owned
+runtime directory accessible only to activation and signaling. For systemd,
+set `RuntimeDirectory=relais-wake` and `RuntimeDirectoryMode=0750` on the
+activation service so a restart cleans up a stale socket. The socket uses
+mode 0660. Give activation and signaling access to the socket group.
+
+Configure one systemd template, `relais-control@.service`, to run the deployment's
+normal control command, fixed private HTTP address, worker and relay registrations,
+and control credentials. Set `Restart=on-failure`. Give the activation process
+permission to start instances of that template. The instance name is the store's
+desired generation. Its template instance must be the deployment's only control
+unit. Each retry with a request ID asks the driver to start that instance, even
+when control is already running. The supervisor coalesces repeated starts.
+The supervisor owns the control process after the HTTP request ends.
+For a public `startup_unavailable` response, check the activation service log
+for a wake store reservation failure or a driver failure. A failed systemctl
+command records its exit status and up to 1024 bytes of stderr.
+
+On the signaling process, set `-activation-socket /run/relais-wake/activate.sock`
+and retain the usual `-control` origin. Use the `wake` signal profile for
+compatibility checks. This local driver requires signaling to reach the Unix socket.
+A validated new offer checks private admission before ordinary forwarding.
+When admission is closed, activation reserves the digest and starts the unit.
+Signaling forwards the receipt and offer to private control. Only control can
+mark dispatch or settle the request. A retry carrying `Relais-Request-ID`
+always follows keyed admission. Both the local in-flight limit and the store's
+deployment limit are 64. Status, heartbeats, usage and raw media have no activation route.
+
+`TestColdFirstCallThroughPublicSignal` exercises HTTPS, a wake-only Redis ACL,
+the activation and control executables, and decrypted media using a test service
+manager. `TestConcurrentColdOffersShareOneRuntimeStart` covers simultaneous
+offers and a lost start reply.
 
 ## Component checkpoints (v10)
 

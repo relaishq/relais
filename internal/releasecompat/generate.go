@@ -304,7 +304,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 		// Versions 3/4/5 add optional responses and dial-out-only endpoints. Inbound
 		// requests retain v2 bodies. Older tools validate every profile, including
 		// unselected ones, so mode support uses profiles in the existing v2 schema.
-		return map[string]Format{"private_http": {Reads: []int{2, 3, 4, 5, 6, 16, 17, m.HTTPContract}, Writes: []int{2}, Continues: []int{2, 3, 4, 5, 6, 16, 17, m.HTTPContract}}}
+		return map[string]Format{"private_http": {Reads: []int{2, 3, 4, 5, 6, 16, 17, 18, m.HTTPContract}, Writes: []int{2}, Continues: []int{2, 3, 4, 5, 6, 16, 17, 18, m.HTTPContract}}}
 	}
 	platform := func() map[string]Format {
 		fs := common()
@@ -370,6 +370,13 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	relayProfile.Formats["relay_udp"] = Format{Reads: []int{1, 2, m.UDPContract}, Writes: []int{1}, Continues: []int{1, 2}}
 	delete(cp.Formats, "relay_udp")
 	m.Roles = map[string]map[string]Profile{"worker": {"legacy": worker(false, false), "split": worker(true, false)}, "control": {"default": cp}, "relay": {"default": relayProfile}, "signal": {"default": {Formats: common()}}}
+
+	// Cold signaling sends reserved creates using the current private HTTP contract.
+	wakeFormats := common()
+	wakeHTTP := wakeFormats["private_http"]
+	wakeHTTP.Writes = []int{2, m.HTTPContract}
+	wakeFormats["private_http"] = wakeHTTP
+	m.Roles["signal"]["wake"] = Profile{Formats: wakeFormats}
 
 	// The dial-out profile selects worker_link v3, including asynchronous rebind drain acknowledgement.
 	// Both modes still exchange the existing private API and media payloads.

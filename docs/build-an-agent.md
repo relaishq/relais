@@ -630,19 +630,23 @@ control-authentication guarantee. The private worker endpoint is
 under the existing call lock.
 
 
-The signaling error policy preserves the existing HTTP status. No public endpoint
-accepts a create key yet. The reserved column applies only to keyed call creation.
-Agent Control and ICE restart do not produce those codes.
+With cold activation configured, an authenticated `POST /calls` can return a
+`Relais-Request-ID` response header. On `startup_unavailable` or `pending`,
+send that header and the identical offer, placement and capabilities to the
+same URL. Use bounded backoff within the one-minute create-key lifetime.
+`startup_unavailable` means this first request did not dispatch a create.
+`pending` means the worker may still create the call. A successful retry returns
+the original answer and Location. Each HTTP request has a ten-second deadline.
 
-| Class | Reserved for keyed call creation | Other codes | Client action |
+| Class | Keyed call creation | Other codes | Client action |
 | --- | --- | --- | --- |
-| retryable | `create_pending` | `worker_link_unavailable`, `worker_command_not_sent`, `stale_tenure`, `agent_backpressure`, `agent_capacity`, `barrier_timeout`, `canceled`, `checkpoint_clock`, `closed`, `control_not_ready`, `control_rejected`, `deadline`, `export_not_flushed`, `held`, `hold_expired`, `hold_limit`, `lease_lost`, `move_in_progress`, `no_target`, `at_capacity`, `not_established`, `replay_in_progress`, `replay_not_ready`, `replay_target_changed`, `session_exists`, `stale_move`, `transient`, `unknown_session` | Retry the identical message with bounded backoff and a deadline. |
+| retryable | `startup_unavailable`, `pending`, `create_pending` | `worker_link_unavailable`, `worker_command_not_sent`, `stale_tenure`, `agent_backpressure`, `agent_capacity`, `barrier_timeout`, `canceled`, `checkpoint_clock`, `closed`, `control_not_ready`, `control_rejected`, `deadline`, `export_not_flushed`, `held`, `hold_expired`, `hold_limit`, `lease_lost`, `move_in_progress`, `no_target`, `at_capacity`, `not_established`, `replay_in_progress`, `replay_not_ready`, `replay_target_changed`, `session_exists`, `stale_move`, `transient`, `unknown_session` | Retry the identical message with bounded backoff and a deadline. |
 | definite | `create_absent`, `create_capacity`, `create_conflict`, `create_expired`, `create_failed` | `relay_switched`, `relay_change_rolled_back`, `restart_mismatch`, `relay_unsupported`, `relay_conflict`, `move_budget`, `agent_incompatible`, `agent_oversize`, `agent_restore`, `agent_save`, `agent_version`, `buffer_disabled`, `bridge_revoked`, `control_conflict`, `control_invalid`, `control_order`, `control_stale`, `control_unsupported`, `ended`, `export_incompatible`, `not_found`, `sequence_budget`, `srtcp_exhausted`, `dtls_exhausted`, `unknown_call`, `unsupported_offer` | Stop automatic retries; resolve ordering, registration, limits or call state. For control_stale, acceptance is durable. bridge_revoked requires a replacement generation; pending activation uses retryable export_not_flushed. |
 | uncertain | — | `internal`, `uncertain` | Acceptance is unknown; retry the identical message. Internal is exposed as uncertain. |
 
-For `create_pending`, retry the identical request with the same create key to
-obtain its result. For `create_capacity`, the key retains the refusal. Back off
-and use a new create key for another attempt. For `create_expired`, stop automatic
+For a worker `create_pending` result, cold signaling returns public `pending`
+and the request ID. A worker `create_capacity` refusal is retained for that
+key. Back off and omit the request ID to start a new attempt. For `create_expired`, stop automatic
 retries. The call may exist even though its answer is unavailable.
 
 `control_order` is retryable while an earlier sequence from this controller is
