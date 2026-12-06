@@ -1,0 +1,108 @@
+// Package activation owns the private, pre-lease reservation and local runtime start.
+package activation
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os/exec"
+	"time"
+
+	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
+)
+
+type Reserver interface {
+	ReserveWake(context.Context, sessionstore.WakeRequest, time.Duration) (sessionstore.WakeReservation, error)
+}
+
+type Driver interface {
+	EnsureRunning(context.Context, string) error
+}
+
+// LocalDriver starts the same supervisor unit on every request for a generation.
+// The service manager coalesces active and queued starts even across launcher restarts.
+type LocalDriver struct{}
+
+func (LocalDriver) EnsureRunning(ctx context.Context, generation string) error {
+	cmd := exec.CommandContext(ctx, "systemctl", "start", "--no-block", "--no-ask-password", "--", "relais-control@"+generation+".service")
+	// The local system manager needs only the unit name. Keep the activation
+	// process's store credentials out of the child and its diagnostics.
+	cmd.Env = []string{"LC_ALL=C"}
+	_, err := cmd.Output() // ExitError retains bounded stderr.
+	return err
+}
+
+type Request struct {
+	Request  sessionstore.WakeRequest `json:"request"`
+	Deadline time.Time                `json:"deadline"`
+}
+
+func Handler(store Reserver, driver Driver) http.Handler {
+	mux := http.NewServeMux()
+	slots := make(chan struct{}, sessionstore.MaxWakeReservations)
+	mux.HandleFunc("POST /private/wake", func(w http.ResponseWriter, r *http.Request) {
+		var in Request
+		if !privateapi.Read(w, r, &in) {
+			return
+		}
+		expiry, err := mediaworker.CreateKeyExpiry(in.Request.ID)
+		if err != nil {
+			privateapi.Error(w, err, mediaworker.RemoteErrors)
+			return
+		}
+		if !time.Now().Before(expiry) {
+			privateapi.Error(w, mediaworker.ErrCreateExpired, mediaworker.RemoteErrors)
+			return
+		}
+		ttl := min(10*time.Second, time.Until(in.Deadline), time.Until(expiry))
+		if ttl < time.Millisecond {
+			http.Error(w, "deadline", http.StatusServiceUnavailable)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), ttl)
+		defer cancel()
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			writeQuota(w)
+			return
+		}
+		res, err := store.ReserveWake(ctx, in.Request, ttl)
+		if err != nil {
+			switch {
+			case errors.Is(err, sessionstore.ErrWakeConflict):
+				err = mediaworker.ErrCreateConflict
+			case errors.Is(err, sessionstore.ErrWakeCapacity):
+				writeQuota(w)
+				return
+			default:
+				log.Print("activation wake store reservation failed")
+			}
+			privateapi.Error(w, err, mediaworker.RemoteErrors)
+			return
+		}
+		if err := driver.EnsureRunning(ctx, res.Generation); err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				log.Printf("activation driver failed: exit_status=%d stderr=%q", exit.ExitCode(), exit.Stderr[:min(len(exit.Stderr), 1024)])
+			} else {
+				log.Print("activation driver failed without an exit status")
+			}
+			http.Error(w, "runtime unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		privateapi.Write(w, res)
+	})
+	return mux
+}
+
+// A refused reservation has no retained worker outcome.
+func writeQuota(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	privateapi.Write(w, privateapi.Failure{Code: "at_capacity", Message: "wake admission quota reached"})
+}

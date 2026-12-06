@@ -50,7 +50,7 @@ func checkedHTTPPackages(t *testing.T) map[string]checkedHTTPPackage {
 func checkHTTPPackages() (map[string]checkedHTTPPackage, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "list", "-deps", "-export", "-json", "./pkg/mediaworker", "./pkg/relay", "./pkg/controlplane", "./internal/privateapi")
+	cmd := exec.CommandContext(ctx, "go", "list", "-deps", "-export", "-json", "./internal/activation", "./pkg/mediaworker", "./pkg/relay", "./pkg/controlplane", "./internal/privateapi")
 	cmd.Dir = "../.."
 	data, err := cmd.Output()
 	if err != nil {
@@ -80,7 +80,7 @@ func checkHTTPPackages() (map[string]checkedHTTPPackage, error) {
 	result := map[string]checkedHTTPPackage{}
 	for _, p := range packages {
 		rel := strings.TrimPrefix(p.ImportPath, "github.com/relaishq/relais/")
-		if rel != "pkg/mediaworker" && rel != "pkg/relay" && rel != "pkg/controlplane" && rel != "internal/privateapi" {
+		if rel != "internal/activation" && rel != "pkg/mediaworker" && rel != "pkg/relay" && rel != "pkg/controlplane" && rel != "internal/privateapi" {
 			continue
 		}
 		files := map[string]*ast.File{}

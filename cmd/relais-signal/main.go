@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,6 +28,7 @@ type config struct {
 	Version                       bool
 	Listen, Control, AdvertiseIPs string
 	TokenEnv, TokenFile           string
+	ActivationSocket              string
 	CertFile, KeyFile, CertOut    string
 	ClockProber                   bool
 	ClockTargets                  clockprobe.Targets
@@ -38,6 +40,7 @@ func parseConfig(args []string) (config, error) {
 	flags := flag.NewFlagSet("relais-signal", flag.ContinueOnError)
 	version := buildinfo.VersionFlag(flags)
 	flags.StringVar(&c.Listen, "listen", "", "explicit private or loopback IP:port for HTTPS (for example 127.0.0.1:9443)")
+	flags.StringVar(&c.ActivationSocket, "activation-socket", "", "private Unix socket of relais-control activate for cold first calls")
 	flags.StringVar(&c.Control, "control", "", "private control-plane HTTP(S) origin with a literal IP")
 	flags.StringVar(&c.AdvertiseIPs, "advertise-ips", "", "comma-separated advertised IP SANs; required for generated certificates")
 	flags.StringVar(&c.TokenEnv, "token-env", "RELAIS_SIGNAL_TOKEN", "environment variable containing the bearer token")
@@ -62,6 +65,9 @@ func privateIP(ip netip.Addr) bool {
 	return ip.IsValid() && (ip.IsPrivate() || ip.IsLoopback()) && ip.Zone() == ""
 }
 func (c config) validate() (*url.URL, error) {
+	if c.ActivationSocket != "" && !filepath.IsAbs(c.ActivationSocket) {
+		return nil, errors.New("-activation-socket requires an absolute path")
+	}
 	if err := c.ClockTargets.Validate(c.ClockProber, c.ClockProbeFile); err != nil {
 		return nil, err
 	}
@@ -166,7 +172,12 @@ func run(ctx context.Context, c config, output io.Writer) error {
 	}
 	transport := upstreamTransport()
 	defer transport.CloseIdleConnections()
-	handler, err := newHandler(target, token, transport)
+	var wake *wakeFrontend
+	if c.ActivationSocket != "" {
+		wake = newWakeFrontend(c.ActivationSocket, target.String(), transport)
+		defer wake.launcher.CloseIdleConnections()
+	}
+	handler, err := signalingHandler(target, token, transport, time.Now, wake)
 	if err != nil {
 		return err
 	}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/activation"
 	"github.com/relaishq/relais/internal/privateapi"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -42,6 +43,9 @@ type fixture struct {
 
 func endpoints() []endpoint {
 	return []endpoint{
+		{"activation", "POST /private/wake", activation.Request{}, sessionstore.WakeReservation{}, []int{200, 400, 409, 429, 503}},
+		{"control", "HEAD /private/admission", nil, nil, []int{204, 503}},
+		{"control", "POST /private/reserved-calls", controlplane.ReservedCall{}, controlplane.ReservedAnswer{}, []int{200, 400, 409, 503}},
 		{"worker", "DELETE /sessions/{id}/restart", nil, nil, []int{204, 400, 409}},
 		{"control", "POST /relays/{id}/drain", nil, controlplane.RelayDrainResult{}, []int{200, 404, 409, 500, 503}},
 		{"worker", "POST /relays", mediaworker.RelaySetRequest{}, nil, []int{204, 400, 409}},

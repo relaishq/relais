@@ -21,12 +21,12 @@ import (
 // signaling negotiates the final capabilities against the placed call.
 type CreateInput struct {
 	// Wake is supplied only by trusted activation, after reserving WakeRequest(key).
-	Wake          *sessionstore.WakeReservation
-	Caller        string
-	Offer         string
-	Worker        string
-	RelayChange   bool
-	MediaProgress bool
+	Wake          *sessionstore.WakeReservation `json:"wake"`
+	Caller        string                        `json:"caller"`
+	Offer         string                        `json:"offer"`
+	Worker        string                        `json:"worker"`
+	RelayChange   bool                          `json:"relay_change"`
+	MediaProgress bool                          `json:"media_progress"`
 }
 
 // WakeRequest binds an ingress-issued create key to the authenticated caller,

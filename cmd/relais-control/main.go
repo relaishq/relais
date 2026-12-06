@@ -21,6 +21,9 @@ type workers []string
 func (w *workers) String() string     { return strings.Join(*w, ",") }
 func (w *workers) Set(s string) error { *w = append(*w, s); return nil }
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "activate" {
+		return runActivation(os.Args[2:])
+	}
 	var storeConfig processrun.StoreConfig
 	storeConfig.Flags(flag.CommandLine)
 	var relayURLs workers

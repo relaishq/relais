@@ -185,7 +185,7 @@ func actualHTTPWire(t *testing.T) httpWire {
 	t.Helper()
 	checked := checkedHTTPPackages(t)
 	result := httpWire{Statuses: map[string][]string{}, Unavailable: controlUnavailableResponse(t)}
-	for service, dir := range map[string]string{"worker": "pkg/mediaworker", "relay": "pkg/relay", "control": "pkg/controlplane", "transport": "internal/privateapi"} {
+	for service, dir := range map[string]string{"activation": "internal/activation", "worker": "pkg/mediaworker", "relay": "pkg/relay", "control": "pkg/controlplane", "transport": "internal/privateapi"} {
 		paths, err := filepath.Glob(filepath.Join("../..", dir, "*.go"))
 		if err != nil {
 			t.Fatal(err)
@@ -302,7 +302,7 @@ func actualHTTPWire(t *testing.T) httpWire {
 func verifyDecodedRequests(fixtures []endpoint, handlers []handlerWire) error {
 	var covered, registered []string
 	for _, e := range fixtures {
-		if e.Service == "worker" || e.Service == "relay" || e.Service == "control" {
+		if e.Service == "activation" || e.Service == "worker" || e.Service == "relay" || e.Service == "control" {
 			covered = append(covered, e.Service+" "+e.Route)
 		}
 	}
