@@ -307,3 +307,97 @@ skip, a missing backend result, a failed test or unreadable Go test output
 makes the command exit nonzero. A failed endpoint check stops the run before
 the package fixtures write. ADR 0017 requires separate evidence for deployment
 failover durability, clock skew and latency under load.
+
+### Measure the local reference under load
+
+With the dedicated reference primary above running, use a freshly started
+primary for the study so the first arm includes cold script loads. Only that
+first arm (echo) pays the cold-load cost; later arms run with warm scripts. From
+the repository root run
+
+```sh
+RELAIS_TEST_REDIS_ADDR="127.0.0.1:$PORT" make measure-store-load
+```
+
+The driver checks the live role, AOF and eviction settings before admitting
+calls. Five arms share the primary and its script cache. Each uses a separate
+key prefix of equal length. Each arm starts fresh relay, control, worker and
+caller processes. The operator retains ownership of Redis and stops it after
+the run. Allow about six minutes plus build time.
+
+The offered load is two concurrent callers, one per generator process. All
+arms use the same seeded Opus and VP8 input, media rates and 30-second media
+window. The first three arms move one call at six seconds. They use stock
+echo, the 3,072-byte working state / 8,192-byte history agent, and its churn
+fixture. The agent requests a forced intent checkpoint every 250 inputs.
+Starting at input 400, the churn fixture changes history on every audio input
+and counts the typed capacity refusal after rollback. The churn measurement
+begins at nine seconds. The final two arms place both calls on one worker to
+measure crash takeover followed by a move, and a drain. Generator validity
+applies independently to each arm.
+
+The command prints the path to `raw.verdict.json` beside `raw.json`. A pass
+exits zero. A measured failure exits nonzero and takes precedence over
+incomplete evidence. An inconclusive result also exits nonzero. Keep the raw
+caller and diagnostic records locally. To grade the same bytes again, run
+`python3 scripts/ci/store_load_report.py path/to/raw.json`.
+
+- The verdict records the Git revision and dirty flag of the driver, all five
+  executable digests, Redis settings, fixture, sample cadence, call count,
+  generator limits and verdict, and digests of the raw report and grading code.
+- `ages` records nearest-rank p99, maximum and coverage across per-call 100 ms
+  samples. Checkpoint age starts at the last successful write. Snapshot age
+  starts at capture of the corresponding media counters. Both p99 limits are
+  550 ms. The individual takeover decisions retain their own safety verdict,
+  ages, loss cause and session ID. Per-arm results include moves, drains, live
+  and lost calls, decryption and cleanup.
+- `traffic.totals` compares exact command, request-byte and reply-byte sums
+  across all phases and all one-second bins. Phase boundaries use elapsed
+  seconds on the observer clock. On macOS, each arm's raw
+  `measurement.store.host_load` records the one-minute `vm.loadavg` at setup,
+  each phase change, and the end of cleanup. A missing sample means the
+  host load was unavailable. The grader does not read it; it lets a move-gap
+  failure be told apart from host load (see #633). Setup, hangup and cleanup count toward
+  lifecycle traffic per **media call-second**. The whole media window includes
+  the scheduled events. Steady and churn rates and each measured phase's
+  worst contiguous ten full seconds are graded separately. No window crosses
+  a phase boundary. Limits are 100 commands and 131,072 request plus reply
+  bytes per call-second. Every wire attempt counts, including retries,
+  NOSCRIPT replies and script reloads. Driver probes bypass the wire observer.
+
+A hosted deployment needs a separate run record tied to its own revision,
+builds, settings and topology. Before running it, privately record the owner's
+approval, cost cap, workload, repetitions, time limit, abort triggers, retained
+resources and cleanup owner. Apply the same age and traffic ceilings to
+that deployment's raw measurements. The shared `trace_totals`,
+`validate_phase_tiling` and `rolling_phase` functions in
+`scripts/ci/split_capacity_report.py` accept the phase and second-bin records
+described above. Keep observed billing units in the private run record.
+Local load evidence covers this primary on this machine. A1 covers integrated
+store outages.
+
+#### Local measurement, 2026-12-05
+
+One run of the uncommitted measurement driver on base
+`b86b5175e09afa8fd077cd17a93a1915db8e4446` used Redis 7.0.11 and took
+341 seconds of observation. The raw report has SHA-256 digest
+`3ef5db011b2e28d4b0401c8a92875e275d9266acb6b06dce7aaeb8e65f82aeea`.
+The raw report records the five executable digests for this dirty build.
+All five two-call generators were valid and all phase totals reconciled.
+
+| Arm | Checkpoint p99 / max (ms) | Snapshot p99 / max (ms) | Lifecycle commands / call-s | Lifecycle bytes / call-s | Worst main-phase 10 s bytes / call-s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Echo | 32.8 / 36.0 | 42.1 / 45.9 | 91.98 | 69,286 | 60,828 |
+| Steady agent | 122.2 / 127.4 | 131.6 / 137.7 | 89.75 | 104,638 | 97,176 |
+| History churn | 125.1 / 133.8 | 139.2 / 151.3 | 93.23 | 127,784 | 128,180 |
+| Crash takeover and move | 123.9 / 136.0 | 134.2 / 146.9 | 89.58 | 104,378 | 96,544 |
+| Drain | 133.1 / 141.8 | 142.6 / 156.7 | 89.62 | 104,134 | 95,916 |
+
+**Overall verdict — fail.** All five arms met the store limits. During churn,
+the observer counted 161 history writes, 80.52 commands and 127,412 bytes per
+call-second. The agent recorded 1,789 capacity refusals. All ten forced
+checkpoints in the steady arm succeeded. Both crash takeovers succeeded.
+Every arm ended with zero lost calls, zero observed decryption failures and a
+passing cleanup check. Echo, steady agent, crash takeover/move and drain
+failed the existing video move-gap threshold. These results apply to this
+single local run.

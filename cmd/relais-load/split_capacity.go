@@ -34,6 +34,7 @@ type studyAges struct {
 	Samples       int     `json:"samples"`
 }
 type splitObservation struct {
+	Takeovers           []controlplane.MoveResult   `json:"takeovers"`
 	OperatorBudgetError string                      `json:"operator_budget_error,omitempty"`
 	OperatorBudgets     map[string]int              `json:"operator_budgets"`
 	FixtureEnvironment  map[string]string           `json:"fixture_environment,omitempty"`
@@ -73,6 +74,7 @@ type splitCapacityStep struct {
 	Measurement *splitObservation `json:"measurement"`
 }
 type splitCapacityReport struct {
+	Reference        *referenceConfig    `json:"reference,omitempty"`
 	Kind             string              `json:"kind"`
 	Runner           string              `json:"runner"`
 	GOOS             string              `json:"goos"`
@@ -115,6 +117,15 @@ func runSplitCapacity(ctx context.Context, m *clusterprocess.Manager, c config, 
 	}
 	// Each matched pair is adjacent and has identical duration and placement.
 	cases := [][2]string{{"before", "steady"}, {"after", "steady"}, {"before", "echo"}, {"after", "echo"}, {"after", "history-churn"}, {"after", "rotation"}, {"after", "n-plus-one"}, {"after", "drain"}}
+	if c.ReferenceAddr != "" {
+		reference, err := readReferenceConfig(ctx, c)
+		if err != nil {
+			return err
+		}
+		result.Kind, result.Reference = "local-store-load", reference
+		result.Note = "Local reference only. Each arm uses an isolated namespace on the same primary. Redis script cache persists across arms."
+		cases = [][2]string{{"after", "echo"}, {"after", "steady"}, {"after", "history-churn"}, {"after", "n-plus-one"}, {"after", "drain"}}
+	}
 	var allErr error
 	for i, item := range cases {
 		if err := ctx.Err(); err != nil {
@@ -165,7 +176,9 @@ func runSplitCapacity(ctx context.Context, m *clusterprocess.Manager, c config, 
 		collectFixtureEvidence(raw, stepConfig.Study)
 		if runErr != nil {
 			judged.Causes = append(judged.Causes, runErr.Error())
-			judged.Verdict = "inconclusive"
+			if judged.Verdict != "fail" {
+				judged.Verdict = "inconclusive"
+			}
 			allErr = errors.Join(allErr, runErr)
 		}
 		if !raw.Leaks.Checked {
@@ -326,6 +339,7 @@ func observeStudySurvivors(ctx context.Context, t *topology, c config) error {
 	for _, call := range status.Calls {
 		c.Study.Survivors[call.Owner]++
 	}
+	c.Study.Takeovers = status.Takeovers
 	c.Study.LiveCalls = len(status.Calls)
 	c.Study.LostCalls = uint64(status.LostCount)
 	return nil

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -167,11 +168,23 @@ func TestObserverForwardsPipelineAndStops(t *testing.T) {
 		require.Equal(t, "PONG", string(reply.text))
 	}
 	require.NoError(t, client.Close())
+	o.mark("move")
 	trace := o.close()
 	<-done
 	require.EqualValues(t, 2, trace.Phases["setup"].Commands)
 	require.Positive(t, trace.PhaseSeconds["setup"])
 	require.Empty(t, trace.Errors)
+	if runtime.GOOS == "darwin" {
+		require.Len(t, trace.HostLoad, 3)
+		for i, phase := range []string{"setup", "move", "end"} {
+			require.Equal(t, phase, trace.HostLoad[i].Phase)
+			require.GreaterOrEqual(t, trace.HostLoad[i].Load1, 0.0)
+		}
+		move := trace.PhaseIntervals["move"][0]
+		require.Zero(t, trace.HostLoad[0].ElapsedSeconds)
+		require.Equal(t, move.Start, trace.HostLoad[1].ElapsedSeconds)
+		require.Equal(t, move.End, trace.HostLoad[2].ElapsedSeconds)
+	}
 }
 
 func TestScriptProtocolCountersDistinguishBodySubmissions(t *testing.T) {
@@ -201,4 +214,23 @@ func TestStorePhaseIntervalsKeepSeparateSteadySegments(t *testing.T) {
 	require.Equal(t, []storePhaseInterval{{Start: 0, End: 6}, {Start: 6.5, End: 30}}, o.trace.PhaseIntervals["steady"])
 	require.Equal(t, 29.5, o.trace.PhaseSeconds["steady"])
 	require.Equal(t, []storePhaseInterval{{Start: 6, End: 6.5}}, o.trace.PhaseIntervals["move"])
+}
+
+func TestStoreTraceCountsColdScriptAndRetrySeparately(t *testing.T) {
+	w := newWireWindow()
+	requests := []wireValue{wireCommand("EVALSHA", "digest", "0"), wireCommand("SCRIPT", "LOAD", "return 1"), wireCommand("EVALSHA", "digest", "0")}
+	replies := []string{"-NOSCRIPT missing\r\n", "+digest\r\n", ":1\r\n"}
+	var requestBytes, replyBytes int
+	for i, req := range requests {
+		reply, err := readWire(bufio.NewReader(strings.NewReader(replies[i])), 0)
+		require.NoError(t, err)
+		w.observe(req, reply, nil, time.Millisecond)
+		requestBytes += len(req.raw)
+		replyBytes += len(reply.raw)
+	}
+	require.EqualValues(t, 3, w.Commands)
+	require.EqualValues(t, 1, w.NoScriptReplies)
+	require.EqualValues(t, 1, w.ScriptLoads)
+	require.EqualValues(t, requestBytes, w.RequestBytes)
+	require.EqualValues(t, replyBytes, w.ReplyBytes)
 }

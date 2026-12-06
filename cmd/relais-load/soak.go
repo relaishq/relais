@@ -904,7 +904,9 @@ func (t *topology) checkSoakLeaks(generators []generator) loadgen.LeakReport {
 			endpoints[strings.TrimPrefix(target.URL, "http://")] = "tcp"
 		}
 	}
-	endpoints[t.RedisAddr] = "tcp"
+	if t.redisProcess != nil {
+		endpoints[t.RedisAddr] = "tcp"
+	}
 	if t.Observer != nil {
 		endpoints[t.Observer.listener.Addr().String()] = "tcp"
 	}
@@ -917,6 +919,9 @@ func (t *topology) checkSoakLeaks(generators []generator) loadgen.LeakReport {
 		}
 	}
 	children := append([]*clusterprocess.Child(nil), t.processes...)
+	if t.redisProcess != nil {
+		children = append(children, t.redisProcess)
+	}
 	for _, g := range generators {
 		g.child.Stop()
 		children = append(children, g.child)
@@ -925,9 +930,7 @@ func (t *topology) checkSoakLeaks(generators []generator) loadgen.LeakReport {
 	// Shut down services, but keep the owned Redis alive for an actual prefix
 	// SCAN and TTL checks. Never delete keys before this observation or wait
 	// for store TTLs.
-	for i := len(t.processes) - 1; i >= 1; i-- {
-		t.processes[i].Stop()
-	}
+	t.stopServices()
 	client := redis.NewClient(&redis.Options{Protocol: 2, DisableIdentity: true, ContextTimeoutEnabled: true, DialerRetries: 1, PipelinePoolSize: -1, Addr: t.RedisAddr, Password: t.RedisPassword, MaxRetries: -1, ReadTimeout: time.Second, WriteTimeout: time.Second})
 	keys, err := scanSoakKeys(ctx, client, t.Prefix)
 	l.StoreKeys = keys

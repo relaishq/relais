@@ -31,6 +31,7 @@ import (
 )
 
 type config struct {
+	ReferenceAddr                                 string
 	Study                                         *splitObservation
 	SplitCapacity                                 bool
 	Worker                                        workerdriver.Options
@@ -354,7 +355,7 @@ func execute(ctx context.Context, m *clusterprocess.Manager, c config, dir strin
 			report.Causes = append(report.Causes, runErr.Error())
 		}
 	}()
-	t, err := startConfiguredTopology(ctx, m, c.Bin, dir, c.Workers, c.Topology, c.Worker, c.Study != nil)
+	t, err := startConfiguredTopology(ctx, m, c.Bin, dir, c.Workers, c.Topology, c.Worker, c.Study != nil, c.ReferenceAddr)
 	if err != nil {
 		return report, err
 	}
@@ -363,7 +364,12 @@ func execute(ctx context.Context, m *clusterprocess.Manager, c config, dir strin
 		report.MemoryMetric = processrss.TrendMetric()
 	}
 	defer func() { report.WorkerRejoins = append([]loadgen.WorkerRejoin(nil), t.Rejoins...) }()
-	defer func() { runErr = errors.Join(runErr, t.close()) }()
+	defer func() {
+		runErr = errors.Join(runErr, t.close())
+		if c.Study != nil {
+			c.Study.Store = t.Trace
+		}
+	}()
 	defer func() {
 		report.DriverStatusRequests = t.statusRequests
 		if c.Duration > 0 {
@@ -536,7 +542,6 @@ func execute(ctx context.Context, m *clusterprocess.Manager, c config, dir strin
 	if c.Study != nil {
 		t.Observer.mark("cleanup")
 		report.Leaks = t.checkSoakLeaks(generators)
-		c.Study.Store = t.Trace
 	}
 	return report, nil
 }
@@ -618,6 +623,7 @@ func runArgs(args []string) error {
 	fs.Int64Var(&c.Seed, "seed", 41, "reproducible soak schedule and caller start-offset seed")
 	fs.IntVar(&c.WorkerFloor, "worker-floor", 8, "measured per-worker call floor; supply matching capacity evidence")
 	fs.IntVar(&c.RelayFloor, "relay-floor", 8, "measured relay call floor; supply matching capacity evidence")
+	fs.StringVar(&c.ReferenceAddr, "store-load", "", "local store load study on a dedicated redis-reference primary (127.0.0.1:port)")
 	fs.BoolVar(&c.SplitCapacity, "split-capacity", false, "matched legacy/split traffic and recovery on one runner")
 	fs.BoolVar(&c.Capacity, "capacity", false, "bounded service ramps followed by derived N+1 kill/move and drain")
 	fs.StringVar(&c.Topology, "topology", "loopback", "loopback or Linux netns (unshaped LAN)")
@@ -633,6 +639,12 @@ func runArgs(args []string) error {
 	fs.Var(&events, "event", "repeat after,move|kill|drain,count,worker; move count=0 means all eligible calls")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if flagWasSet(fs, "store-load") {
+		if err := validateStoreLoad(fs, c.ReferenceAddr); err != nil {
+			return err
+		}
+		c.SplitCapacity = true
 	}
 	if flagWasSet(fs, "lean-plan") && !*leanScheduleOnly {
 		return errors.New("lean-plan requires true")

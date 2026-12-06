@@ -147,6 +147,13 @@ STORE_PROFILE ?= redis-reference
 qualify-store: ## Qualify the reference store on a dedicated durable Redis primary
 	@python3 scripts/dev/store-profile/qualify.py "$(STORE_PROFILE)"
 
+.PHONY: measure-store-load
+measure-store-load: build ## Measure matched calls on an operator-owned local redis-reference primary
+	@dir=$$(mktemp -d "$(BIN_DIR)/store-load-XXXXXX") || exit 1; \
+	"$(BIN_DIR)/relais-load" -bin="$(BIN_DIR)" -store-load="$(RELAIS_TEST_REDIS_ADDR)" \
+	  -callers=2 -processes=2 -duration=30s -output="$$dir/raw.json"; run_status=$$?; \
+	python3 scripts/ci/store_load_report.py "$$dir/raw.json" && exit "$$run_status"
+
 test-cluster: ## Run opt-in Redis Cluster tests (RELAIS_TEST_REDIS_CLUSTER=1; build process binaries first)
 	$(GOTEST) -race -p 1 -v -count=1 -timeout 10m -run '^Test(Cluster|RedisCluster|Redis.*Slot|SlotCRC16)' ./pkg/storage ./pkg/sessionstore ./pkg/framecache ./internal/processrun ./internal/redistestcluster ./cmd/crash-run ./cmd/relais-control
 
