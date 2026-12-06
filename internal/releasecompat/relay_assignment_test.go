@@ -14,15 +14,19 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 	// relay_confirmation_state). Contract 4 adds atomic worker retirement for
 	// control. Contract 5 retains the terminal slot for named calls.
 	// Contract 6 records a create reservation on a worker's new lease.
-	require.Equal(t, 6, m.StoreContract)
+	// Contract 7 adds pre-lease wake records under key layout 2.
+	// Every store participant can read and continue the deployment format.
+	require.Equal(t, 7, m.StoreContract)
+	require.Equal(t, 2, m.KeyContract)
 	for role, profiles := range m.Roles {
 		for name, profile := range profiles {
 			if f, exists := profile.Formats["store_contract"]; exists {
+				require.Equal(t, Format{Reads: []int{m.KeyContract}, Writes: []int{m.KeyContract}, Continues: []int{m.KeyContract}}, profile.Formats["redis_keys"], role+"/"+name)
 				writes := []int{1}
-				continues := []int{1, 4, 6}
+				continues := []int{1, 4, 6, m.StoreContract}
 				if name == "relay-change" {
 					writes = []int{3}
-					continues = []int{1, 3, 4, 5, 6}
+					continues = []int{1, 3, 4, 5, 6, m.StoreContract}
 				}
 				if role == "control" {
 					writes = append(writes, 4)
@@ -35,7 +39,7 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 				}
 				require.Equal(t, writes, f.Writes, role+"/"+name)
 				require.Equal(t, continues, f.Continues, role+"/"+name)
-				require.Contains(t, f.Reads, 3)
+				require.Equal(t, []int{1, 3, 4, 5, 6, m.StoreContract}, f.Reads, role+"/"+name)
 			}
 		}
 	}

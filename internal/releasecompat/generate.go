@@ -309,10 +309,10 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	platform := func() map[string]Format {
 		fs := common()
 		fs["redis_keys"] = Format{Reads: []int{m.KeyContract}, Writes: []int{m.KeyContract}, Continues: []int{m.KeyContract}}
-		// Store contract 3 adds relay confirmation state. Contract 4 lets
-		// control retire a worker and drain flag together. Its persisted
-		// result uses the existing key layout and is readable by all roles.
-		fs["store_contract"] = Format{Reads: []int{1, 3, 4, 5, m.StoreContract}, Writes: []int{1}, Continues: []int{1, 4, m.StoreContract}}
+		// A pre-lease reservation lives alongside the control journal. All store
+		// participants can read and continue the current contract. The worker
+		// still writes placed creates in contract 6.
+		fs["store_contract"] = Format{Reads: []int{1, 3, 4, 5, 6, m.StoreContract}, Writes: []int{1}, Continues: []int{1, 4, 6, m.StoreContract}}
 		return fs
 	}
 	// Echo's app marker is separate from the host snapshot version.
@@ -334,7 +334,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 		fs := platform()
 		// Placed creates record their reservation on the claimed tenure.
 		claims := fs["store_contract"]
-		claims.Writes = []int{1, m.StoreContract}
+		claims.Writes = []int{1, 6}
 		fs["store_contract"] = claims
 		// Every process worker and control now writes authenticated registration
 		// requests. A peer predating this contract cannot complete admission.
@@ -400,9 +400,9 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 				writes = append(writes, 5)
 			}
 			if role == "worker" {
-				writes = append(writes, m.StoreContract)
+				writes = append(writes, 6)
 			}
-			formats["store_contract"] = Format{Reads: []int{1, 3, 4, 5, m.StoreContract}, Writes: writes, Continues: []int{1, 3, 4, 5, m.StoreContract}}
+			formats["store_contract"] = Format{Reads: []int{1, 3, 4, 5, 6, m.StoreContract}, Writes: writes, Continues: []int{1, 3, 4, 5, 6, m.StoreContract}}
 		}
 		if role == "worker" || role == "control" {
 			formats["snapshot"] = Format{Reads: reads, Writes: []int{relayState}, Continues: []int{relayState}}
