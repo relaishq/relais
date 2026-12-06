@@ -22,11 +22,13 @@ import (
 
 func forStores(t *testing.T, test func(*testing.T, func(*testing.T) Store)) {
 	t.Helper()
+	t.Attr("store.backends", "memory redis")
 	t.Run("memory", func(t *testing.T) { test(t, func(*testing.T) Store { return NewMemory() }) })
 	t.Run("redis", func(t *testing.T) { test(t, func(t *testing.T) Store { return testRedis(t) }) })
 }
 func testRedis(t *testing.T, options ...RedisOptions) *Redis {
 	t.Helper()
+	t.Attr("store.backend", "redis")
 	addr := redistestenv.Address(t)
 	if addr == "" {
 		if os.Getenv("RELAIS_TEST_REDIS_REQUIRE") == "1" {

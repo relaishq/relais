@@ -266,3 +266,44 @@ Fault tests cover dropped replies, failed settlement, delayed commands and
 snapshot replay. Encryption tests scan all keys for synthetic DTLS/SRTP secret
 fixtures in raw and base64 forms. `TestLeaseOperationLatency` logs local p50/p99
 API latency from 100 samples; these are not production network measurements.
+
+### Qualify the reference store
+
+Select `STORE_PROFILE=redis-reference` to exercise the standalone Redis adapter
+and encrypted Redis frame cache on one isolated primary. This matches the
+process settings `-redis=<primary-host:port> -redis-cluster=false` with the
+worker frame cache enabled. For qualification, start a dedicated Redis from
+the repository root. Set `PORT` to an unused loopback port other than 6379 and
+use an empty data directory on a filesystem that supports fsync.
+
+```sh
+redis-server scripts/dev/store-profile/redis-reference.conf \
+  --port "$PORT" --dir "$(mktemp -d)"
+```
+
+Run the qualification from the repository root in another terminal with the same port.
+
+```sh
+RELAIS_TEST_REDIS_ADDR="127.0.0.1:$PORT" \
+  make qualify-store STORE_PROFILE=redis-reference > qualification.json
+```
+
+The runner checks the primary role, standalone topology, AOF status,
+`appendfsync always`, fsync during rewrites and `noeviction` before exercising
+the store. It then runs both complete test packages under the race detector with
+a 20-minute timeout per package. The shared fixtures declare their backends.
+New tests run automatically. The delayed-write fixture must also report a pass
+from the selected Redis endpoint.
+
+After the run, stop the dedicated server with `redis-cli -p "$PORT" shutdown nosave`.
+Go test output goes to stderr. The JSON on stdout includes total wall time in
+seconds and terminal case results grouped by backend. The `local` group covers
+offline fixtures such as script goldens, key-slot audits and simulated peers.
+Passing grouping parents are omitted from the counts.
+
+Cluster cases and the two standalone subtests that start another Redis appear
+as `not-selected`. Each has a reason in `not_selected_reasons`. An unexpected
+skip, a missing backend result, a failed test or unreadable Go test output
+makes the command exit nonzero. A failed endpoint check stops the run before
+the package fixtures write. ADR 0017 requires separate evidence for deployment
+failover durability, clock skew and latency under load.
