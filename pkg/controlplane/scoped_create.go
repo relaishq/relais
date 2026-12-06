@@ -373,11 +373,19 @@ func (p *Plane) settleObservedCreate(key string, intent createIntent) {
 }
 
 func (p *Plane) adoptCreatedCall(lease sessionstore.Lease, slot string) *call {
-	c := p.rebuildCall(lease)
+	// Publish the observed epoch under the same registry lock that detaches a
+	// retired incarnation. A reclaim racing that detach must remain reachable.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := p.rebuildCallLocked(lease)
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	if lease.Epoch < c.lease.Epoch {
 		return c
+	}
+	if c.forgottenDuringCleanup && lease.Epoch > c.lease.Epoch {
+		c.forgottenDuringCleanup = false
+		c.hungUp.Store(false)
 	}
 	if lease.Epoch > c.lease.Epoch || lease.ExpiresAt.After(c.lease.ExpiresAt) {
 		c.lease = lease

@@ -60,6 +60,14 @@ type Store interface {
 	DeleteSession(context.Context, string) error
 }
 
+// ConditionalDeleteStore removes frames only when the supplied ownership
+// check confirms retirement and no append raced that check.
+type ConditionalDeleteStore interface {
+	DeleteSessionIf(context.Context, string, func() (bool, error)) error
+}
+
+var ErrSessionChanged = errors.New("framecache: session changed during conditional deletion")
+
 // Limits bounds retained payload per track and, for Memory, across sessions.
 // Redis uses Bytes, Frames and IdleTTL; TotalBytes and Sessions are Memory-only.
 // Zero values select 8 MiB/300 frames per track, 64 MiB/1024 sessions globally,
@@ -81,6 +89,7 @@ type group struct {
 }
 type groups struct{ current group }
 type cachedSession struct {
+	writes  uint64
 	id      string
 	tracks  map[Track]*groups
 	bytes   int
@@ -144,6 +153,7 @@ func (m *Memory) Append(ctx context.Context, id string, frame Frame) error {
 		session.element = m.lru.PushBack(session)
 		m.sessions[id] = session
 	}
+	session.writes++
 	g := session.tracks[frame.Track]
 	if g == nil {
 		g = &groups{}
@@ -207,6 +217,34 @@ func (m *Memory) DeleteSession(ctx context.Context, id string) error {
 	if session := m.sessions[id]; session != nil {
 		m.remove(session)
 	}
+	return nil
+}
+
+func (m *Memory) DeleteSessionIf(ctx context.Context, id string, retired func() (bool, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	session := m.sessions[id]
+	if session == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	writes := session.writes
+	m.mu.Unlock()
+	ok, err := retired()
+	if !ok || err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.sessions[id] != session || session.writes != writes {
+		return ErrSessionChanged
+	}
+	m.remove(session)
 	return nil
 }
 

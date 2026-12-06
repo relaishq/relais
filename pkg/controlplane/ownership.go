@@ -40,6 +40,11 @@ func (p *Plane) reconcileOwnership(ctx context.Context) {
 			calls = append(calls, c)
 		}
 	}
+	if p.restart != nil {
+		for _, c := range p.restart.cleanups {
+			calls = append(calls, c)
+		}
+	}
 	p.mu.Unlock()
 	for _, c := range calls {
 		if ctx.Err() != nil {
@@ -72,9 +77,12 @@ func (p *Plane) reconcileOwnership(ctx context.Context) {
 // The caller holds c.mu. Re-read under that lock: a stale status read must not
 // declare a racing transfer lost. Moves, recovery and End share this lock.
 func (p *Plane) expiredLocked(ctx context.Context, c *call) {
-	if c.terminal || c.hungUp.Load() {
+	if c.terminal || c.hungUp.Load() || c.observedCleanup != nil {
 		return
 	}
+	c.stateMu.Lock()
+	lost := c.lease
+	c.stateMu.Unlock()
 	lease, err := p.store.Get(ctx, c.id)
 	if err == nil {
 		c.rememberLease(lease)
@@ -83,9 +91,6 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 	if !errors.Is(err, sessionstore.ErrNotFound) && !errors.Is(err, sessionstore.ErrEnded) {
 		return
 	}
-	c.stateMu.Lock()
-	lost := c.lease
-	c.stateMu.Unlock()
 	p.mu.Lock()
 	tracked := p.calls[c.id] == c
 	tracked = tracked && !p.recovery.pendingLocked(c.id)
@@ -93,20 +98,64 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 		p.mu.Unlock()
 		return
 	}
-	if errors.Is(err, sessionstore.ErrEnded) {
-		// Explicit release is authoritative evidence of a normal worker-side end.
-		c.hungUp.Store(true)
-		c.terminal, c.lossLease, c.cleanupPending = true, lease, true
-		p.mu.Unlock()
-		return
+	ended := errors.Is(err, sessionstore.ErrEnded)
+	remembered := lost
+	if ended {
+		lost = lease
 	}
+	var debt *observedCleanup
+	attached := false
+	if c.intent == nil && lost.Epoch != 0 && p.canJournalObservedCleanupLocked() {
+		debt = p.observedCleanupLocked(lost)
+		if remembered.Epoch != 0 && remembered.Epoch < lost.Epoch {
+			debt.Previous = &remembered
+		}
+		// A newer create can already have adopted the ID during the ownership
+		// read. Give the old receipt its own job in that case. Otherwise detach
+		// the old call before any journal I/O so a new create gets a fresh call.
+		c.stateMu.Lock()
+		reclaimed := c.lease.Epoch > lost.Epoch
+		c.stateMu.Unlock()
+		if len(p.restart.cleanups) >= sessionstore.MaxCleanupRecords {
+			attached = true
+			// Reuse the existing call for non-journaled retry at saturation.
+			// It already occupies the registry; do not grow the detached job set.
+			c.cleanupWithoutJournal = true
+		} else if reclaimed {
+			c = &call{id: c.id}
+			c.mu.Lock()
+			defer c.mu.Unlock()
+		} else {
+			delete(p.calls, c.id)
+		}
+		c.observedCleanup, c.cleanupJournalPending = debt, !c.cleanupWithoutJournal
+		if !c.cleanupWithoutJournal {
+			p.restart.cleanups[debt.key()] = c
+		}
+	}
+	// At saturation the same registry object can already hold a newer live
+	// incarnation. The retiring tenure stays on it only until fallback settles.
+	c.terminal, c.lossLease, c.cleanupPending = !attached, lost, true
+	if ended {
+		if !attached {
+			c.hungUp.Store(true)
+		}
+	} else {
+		p.recordExpiredLossLocked(c, lost)
+	}
+	p.mu.Unlock()
+	if debt != nil && c.cleanupJournalPending {
+		if err := p.persistObservedCleanup(ctx, c); err != nil {
+			p.reportCleanupFailure(c, err)
+		}
+	}
+}
+
+func (p *Plane) recordExpiredLossLocked(c *call, lost sessionstore.Lease) {
 	from := ""
 	if owner := p.owner(lost.Worker); owner != nil {
 		from = owner.name
 	}
-	// Accounting does not wait for a relay or store cleanup reply. Keep the
-	// exact lost token in the registry until conditional cleanup can finish.
-	c.terminal, c.lossLease, c.cleanupPending = true, lost, true
 	now := time.Now()
 	res := MoveResult{Kind: "takeover", ID: c.id, From: from, Start: now, End: now,
 		Lost: true, LossCause: "ownership_expired", Error: "controlplane: ownership expired",
@@ -114,7 +163,6 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 	p.lostCount++
 	p.lossesByCause[res.LossCause]++
 	p.recordTakeover(res)
-	p.mu.Unlock()
 }
 
 // terminalRelay reads the committed slot retained with the released or expired
@@ -142,7 +190,7 @@ func (p *Plane) terminalRelay(ctx context.Context, lease sessionstore.Lease) (Re
 func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 	p.mu.Lock()
 	pending := c.cleanupPending
-	if pending {
+	if pending && c.observedCleanup == nil {
 		for _, entries := range p.recovery.pending {
 			if transfer := entries[c.id]; transfer != nil {
 				p.recovery.retainCleanupLocked(c, transfer)
@@ -162,6 +210,12 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 	c.cleanupAfter = time.Now().Add(c.cleanupDelay)
 	cleanupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	if c.observedCleanup != nil {
+		if err := p.finishObservedCleanup(cleanupCtx, c); err != nil {
+			p.reportCleanupFailure(c, err)
+		}
+		return
+	}
 	lost := c.lossLease
 	if err := p.store.Release(cleanupCtx, lost); err != nil {
 		return

@@ -244,3 +244,29 @@ func TestStoreAtomicConcurrentGroups(t *testing.T) {
 		}
 	})
 }
+
+func TestConditionalFrameDeletionPreservesConcurrentAppend(t *testing.T) {
+	forStores(t, func(t *testing.T, newStore func(Limits) Store) {
+		ctx := t.Context()
+		store := newStore(Limits{})
+		cleanup := store.(ConditionalDeleteStore)
+		const id = "reused{session}"
+		require.NoError(t, store.Append(ctx, id, testFrame(1, true)))
+		require.ErrorIs(t, cleanup.DeleteSessionIf(ctx, id, func() (bool, error) {
+			// A successor wrote to the same frame group while the ownership
+			// observation was returning its earlier terminal result.
+			require.NoError(t, store.Append(ctx, id, testFrame(2, true)))
+			return true, nil
+		}), ErrSessionChanged)
+		require.NoError(t, cleanup.DeleteSessionIf(ctx, id, func() (bool, error) { return false, nil }))
+		require.ErrorIs(t, cleanup.DeleteSessionIf(ctx, id, func() (bool, error) { return false, context.DeadlineExceeded }), context.DeadlineExceeded)
+		frames, err := store.Current(ctx, id, testTrack)
+		require.NoError(t, err)
+		require.Len(t, frames, 1)
+		require.Equal(t, testFrame(2, true).Packets, frames[0].Packets)
+		require.NoError(t, cleanup.DeleteSessionIf(ctx, id, func() (bool, error) { return true, nil }))
+		frames, err = store.Current(ctx, id, testTrack)
+		require.NoError(t, err)
+		require.Empty(t, frames)
+	})
+}

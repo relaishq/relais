@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
@@ -123,5 +124,36 @@ func TestControlClaimRetryRefreshesSameTenure(t *testing.T) {
 		require.True(t, retry.ExpiresAt.After(first.ExpiresAt.Add(900*time.Millisecond)))
 		_, err = control.ClaimControl(ctx, "contender", time.Second)
 		require.ErrorIs(t, err, ErrLeaseHeld)
+	})
+}
+
+func TestCleanupJournalUsesDeploymentAuthorityAndIndependentCapacity(t *testing.T) {
+	forComponentStores(t, func(t *testing.T, s Store) {
+		ctx := t.Context()
+		journal := s.(CleanupJournal)
+		first, err := journal.ClaimControl(ctx, "first", 30*time.Second)
+		require.NoError(t, err)
+		for i := range MaxControlRecords {
+			require.NoError(t, journal.PutControlRecord(ctx, first, strconv.Itoa(i), json.RawMessage("true")))
+		}
+		const key = "cleanup:observed:7:retired"
+		body := json.RawMessage(`{"epoch":7}`)
+		require.NoError(t, journal.PutCleanupRecord(ctx, first, key, body))
+		records, err := journal.ControlRecords(ctx, first)
+		require.NoError(t, err)
+		require.NotContains(t, records, key)
+		require.NoError(t, journal.ReleaseControl(ctx, first))
+		next, err := journal.ClaimControl(ctx, "next", time.Second)
+		require.NoError(t, err)
+		require.ErrorIs(t, journal.PutCleanupRecord(ctx, first, key, nil), ErrLeaseLost)
+		_, err = journal.CleanupRecords(ctx, first)
+		require.ErrorIs(t, err, ErrLeaseLost)
+		debts, err := journal.CleanupRecords(ctx, next)
+		require.NoError(t, err)
+		require.Equal(t, map[string]json.RawMessage{key: body}, debts)
+		require.NoError(t, journal.PutCleanupRecord(ctx, next, key, nil))
+		debts, err = journal.CleanupRecords(ctx, next)
+		require.NoError(t, err)
+		require.Empty(t, debts)
 	})
 }

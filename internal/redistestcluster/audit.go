@@ -52,7 +52,31 @@ func AuditScripts(t *testing.T, allowed ...string) {
 				if len(call.Args) > 2 || call.Ellipsis.IsValid() {
 					t.Errorf("%s: atomic multi-key delete needs a slot audit", fset.Position(call.Pos()))
 				}
-			case "MGet", "MSet", "MSetNX", "Rename", "RenameNX", "SMove", "RPopLPush", "BRPopLPush", "TxPipeline", "TxPipelined":
+			case "Watch":
+				// The transaction body and the key being watched are independent:
+				// watching a different key leaves a concurrent append unprotected.
+				if len(call.Args) != 3 || call.Ellipsis.IsValid() {
+					t.Errorf("%s: WATCH requires exactly one audited key", fset.Position(call.Pos()))
+					break
+				}
+				var key bytes.Buffer
+				if err := format.Node(&key, fset, call.Args[2]); err != nil {
+					t.Fatal(err)
+				}
+				if !known["Watch:"+key.String()] {
+					t.Errorf("%s: WATCH key %s is missing from the slot audit", fset.Position(call.Pos()), key.String())
+				}
+			case "TxPipelined":
+				// An audited transaction must expose every command here. A
+				// named callback could acquire another key without changing the call.
+				if len(call.Args) == 2 {
+					if _, ok := call.Args[1].(*ast.FuncLit); ok {
+						index = 1
+						break
+					}
+				}
+				t.Errorf("%s: transaction requires an audited inline callback", fset.Position(call.Pos()))
+			case "MGet", "MSet", "MSetNX", "Rename", "RenameNX", "SMove", "RPopLPush", "BRPopLPush", "TxPipeline":
 				t.Errorf("%s: new atomic multi-key operation %s needs a slot audit", fset.Position(call.Pos()), selector.Sel.Name)
 			}
 			if index >= 0 && len(call.Args) > index {
@@ -61,7 +85,7 @@ func AuditScripts(t *testing.T, allowed ...string) {
 					t.Fatal(err)
 				}
 				if !known[expression.String()] {
-					t.Errorf("%s: script %s is missing from the slot audit", fset.Position(call.Pos()), expression.String())
+					t.Errorf("%s: operation %s is missing from the slot audit", fset.Position(call.Pos()), expression.String())
 				}
 			}
 			return true

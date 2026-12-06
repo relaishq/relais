@@ -28,6 +28,7 @@ func TestRedisKeyContractGolden(t *testing.T) {
 		}
 	}
 	entries["control"] = r.controlKey()
+	entries["control_cleanups"] = r.cleanupRecordsKey()
 	entries["wake"] = r.wakeKeys("reserve", "")
 	entries["public_create"] = r.wakeKeys("public_create", "create:request")
 	capture := &epochKeyCapture{}

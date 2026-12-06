@@ -80,6 +80,71 @@ Redis unavailability can delay a call until recovery or lease expiry.
 `not_yet_scanned` until a sample is available. Scans run only while
 `controlplane.Run` is active and are canceled when that lifetime ends.
 
+## Ownership work visible at restart
+
+| Producer | Durable evidence before the effect | How control settles it after restart |
+| --- | --- | --- |
+| One-shot inbound or dial-out create | Managed placement writes `create:<token>` in the deployment create hash before the HTTP or command-link request. Worker claim carries the reservation in its index. | A definite reply clears the row. An uncertain reply retains it while control settles staged claims and compares ownership with worker inventory or hands committed claims to crash recovery. |
+| Keyed create, warm public create, cold public create | The create row binds the request digest, worker and instance before dispatch. Cold dispatch also marks the wake receipt in that deployment-slot write. | Lookup uses the original key and instance. Public finalization compares the journal row, retains the result for replay and settles the wake. A retained successful reply can outlive the call. |
+| Dynamic HTTP registration, dial-out hello and reconnect | First dynamic joins must show an empty inventory. Control journals worker identity and address. Link sequence, death cycle, rebind target and drain records cover replacement and rejoin. | Saved registration permits observation. Control checks current ownership, inventory and rejoin before using the worker. Registration itself grants no session tenure. Fixed discovery and restored registrations can find existing calls. |
+| Direct worker signaling or private create | The standalone worker handler and embedded worker API can claim directly. The private handler also accepts a reservation supplied by its caller. They do not verify a deployment reservation before claim. | A started worker can expose a live lease to discovery. These entry points require fencing or exclusion before enabling the scale-to-zero profile. |
+| Rebuild and crash takeover | Rebuild discovers leases from installed inventory, worker indexes and route owners. Takeover journals its source tenure in a session-slot intent before transfer. The store journals the allocated candidate before publishing it. | Control settles the candidate against the current lease and checks installation before further worker commands. A worker index or a missing heartbeat alone cannot settle a transfer. |
+| Move, export, rollback and drain | The deployment drain flag fences placement. A move writes a session-slot intent before its hold and export. Transfers attach their candidate to that intent. | Rebuild uses the candidate, ownership and observed installation to settle the handoff. The drain flag survives an interrupted sequence. |
+| Explicit end | A session-slot end intent precedes the worker command. Release of a live matching lease leaves an ended marker. | Rebuild settles any candidate and reads ownership. The baseline can release a newer tenure returned for the same ID. Exact-incarnation end recovery remains open. |
+| Relay change and confirmation | Relay assignment, pending generation and confirmation decisions live in the session slot. Recovery episodes also write a proposal intent. Relay loss records a deployment cutoff. | Control restores open episodes and evaluates their durable decisions. A cutoff identifies a relay event, not the complete set of affected calls. |
+| Observed worker-side end or ownership expiry | An ended marker identifies an explicit release. For expiry, control retains the last known tenure in its call registry. Previously, an ordinary observed terminal call had no durable cleanup row. | The managed path described below retains the exact observed tenure independently of live calls. Losses during a move, takeover or relay episode still use their existing intent and recovery paths. |
+
+The deployment create hash describes attempts and bounded replay. There is
+currently no complete deployment-slot membership set after admission. An empty
+deployment journal cannot establish idle or supply a call peak.
+
+### Observed terminal cleanup
+
+Store script contract 10 and Redis key contract 4 add
+`control:{control}:cleanups`. Control uses it when managed restart is enabled,
+the store implements `CleanupJournal`, every configured relay implements
+`TenureCleanupRelay`, and the optional frame cache implements
+`ConditionalDeleteStore` if installed. The observation must have an exact
+tenure and no outstanding ownership intent. Embedded adapters that lack these
+capabilities keep their existing terminal cleanup path.
+
+Each hash field identifies an epoch and a session ID. The journal uses the
+logical key `cleanup:observed:<epoch>:<sessionID>`. An ended marker supplies
+the terminal tenure. If control last saw an earlier epoch, one row retains
+both tenures and their possible relay targets. The row also records whether
+control owes frame eviction.
+
+The journal holds up to `MaxCleanupRecords` (8,192) rows independently of
+registration and create/replay capacity. Rebuild reads them from the deployment
+slot under the control lease. A blocked relay can delay cleanup while other
+calls are admitted. Private HTTP contract 21 adds cleanup status fields.
+`RebuildStatus.pending_cleanups` includes all observed
+cleanup awaiting settlement. `stuck_cleanups` counts those whose last attempt
+failed. `cleanup_error` identifies one such session, epoch and cause. A
+missing relay slot remains owed until the target is restored and cleanup succeeds.
+
+On a transient journal write failure, control retries before touching the
+route or frames. A definitive `ErrControlLimit` instead runs the same
+tenure-checked cleanup without a journal receipt. When the detached retry set
+reaches 8,192 entries, control retries new observations on the original
+call records. This bounds the separate retry queue. Reacquiring control can
+also load up to 8,192 current store rows alongside locally retained work.
+A failed fallback keeps its call record until the target recovers. The number
+of retained call records can grow if new admissions continue throughout a
+sustained fallback outage. Failed fallback work is process-local. A control
+exit can lose an observation whose journal write never succeeded. This window requires durable live membership at admission.
+
+Control retries conditional release and relay cleanup using the old tenure.
+Frame eviction watches the frame hash while checking session ownership.
+A successor write invalidates the deletion. Memory checks the session object
+and its write count. Control acknowledges the row under its own lease only
+after these operations settle.
+
+`TestObservedTerminalRebuildPreservesReclaimedCall` exercises an end and an
+expiry followed by blocked cleanup, a second admission with the same session
+ID and rebuild. `TestConditionalFrameDeletionPreservesConcurrentAppend`
+covers an append during the ownership check on both frame caches.
+
 ## Cold first-call creation
 
 Store script contract 9 links cold wake reservations to the separate create journal.
