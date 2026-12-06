@@ -177,21 +177,7 @@ func (p *Plane) finishObservedCleanup(ctx context.Context, c *call) error {
 		}
 	}
 	if d.Frames {
-		conditional, ok := p.config.FrameCache.(framecache.ConditionalDeleteStore)
-		if !ok {
-			return errors.New("controlplane: observed cleanup requires conditional frame deletion")
-		}
-		err := conditional.DeleteSessionIf(ctx, c.id, func() (bool, error) {
-			lease, err := p.store.Get(ctx, c.id)
-			if errors.Is(err, sessionstore.ErrEnded) {
-				return sameTenure(lease, d.Lease), nil
-			}
-			if errors.Is(err, sessionstore.ErrNotFound) {
-				return true, nil
-			}
-			return false, err
-		})
-		if err != nil {
+		if err := p.deleteRetiredFrames(ctx, d.Lease); err != nil {
 			return err
 		}
 	}
@@ -204,7 +190,10 @@ func (p *Plane) finishObservedCleanup(ctx context.Context, c *call) error {
 	if p.restart.cleanups[d.key()] == c {
 		delete(p.restart.cleanups, d.key())
 	}
-	if p.calls[c.id] == c {
+	// A takeover can lose a reclaimed incarnation while this older cleanup
+	// still occupies the call. Leave its intent and retry reachable.
+	c.cleanupPending = c.lossLease.Epoch > d.Lease.Epoch
+	if p.calls[c.id] == c && !c.cleanupPending {
 		c.stateMu.Lock()
 		reclaimed := c.lease.Epoch > d.Lease.Epoch
 		c.stateMu.Unlock()
@@ -217,7 +206,23 @@ func (p *Plane) finishObservedCleanup(ctx context.Context, c *call) error {
 	c.cleanupError = ""
 	c.cleanupAfter = time.Time{}
 	c.cleanupDelay = 0
-	c.cleanupPending = false
 	p.mu.Unlock()
 	return nil
+}
+
+func (p *Plane) deleteRetiredFrames(ctx context.Context, retired sessionstore.Lease) error {
+	conditional, ok := p.config.FrameCache.(framecache.ConditionalDeleteStore)
+	if !ok {
+		return errors.New("controlplane: terminal cleanup requires conditional frame deletion")
+	}
+	return conditional.DeleteSessionIf(ctx, retired.SessionID, func() (bool, error) {
+		current, err := p.store.Get(ctx, retired.SessionID)
+		if errors.Is(err, sessionstore.ErrEnded) {
+			return sameTenure(current, retired), nil
+		}
+		if errors.Is(err, sessionstore.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	})
 }

@@ -872,63 +872,7 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 			continue
 		}
 
-		if intent.Candidate != nil {
-			resolver, ok := p.store.(sessionstore.TransitionResolver)
-			if !ok {
-				return errors.New("controlplane: transition settlement unavailable")
-			}
-			if _, _, err := resolver.Settle(ctx, *intent.Candidate); err != nil {
-				return err
-			}
-		}
-		current, err := p.store.Get(ctx, intent.ID)
-		if errors.Is(err, sessionstore.ErrEnded) || errors.Is(err, sessionstore.ErrNotFound) {
-			// A previous release may have committed before cleanup replied.
-			if err := p.forgetInterruptedTenures(ctx, intent); err != nil {
-				return err
-			}
-			if err := p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token); err != nil {
-				return err
-			}
-			p.restartOutcome(intent.Kind, intent.ID, "ended", "interrupted")
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		c := p.rebuildCall(current)
-		if err := func() error {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			c.intent = &intent
-			if intent.Kind == "end" {
-				// Commit the termination in the fenced store. The worker may have
-				// already ended; never resend an unknown worker-side effect.
-				if err := p.store.Release(ctx, current); err != nil {
-					return err
-				}
-				ended, readErr := p.store.Get(ctx, intent.ID)
-				if !errors.Is(readErr, sessionstore.ErrEnded) {
-					if readErr != nil {
-						return readErr
-					}
-					return sessionstore.ErrTransient
-				}
-				if err := p.forgetTerminalTenure(ctx, ended); err != nil {
-					return err
-				}
-				c.hungUp.Store(true)
-				p.forget(c)
-				p.deleteFrames(c.id)
-				if err := p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token); err != nil {
-					return err
-				}
-				c.intent = nil
-				p.restartOutcome(intent.Kind, intent.ID, "ended", "interrupted")
-				return nil
-			}
-			return nil
-		}(); err != nil {
+		if err := p.rebuildEnd(ctx, intent); err != nil {
 			return err
 		}
 	}
@@ -1052,7 +996,7 @@ func (p *Plane) finishIntent(c *call) {
 	}
 	p.mu.Lock()
 	// An observed cleanup predating this intent belongs to an older tenure.
-	pending := c.cleanupPending && c.observedCleanup == nil
+	pending := c.cleanupPending && (c.observedCleanup == nil || c.lossLease.Epoch > c.observedCleanup.Lease.Epoch)
 	pending = pending || p.recovery.pendingLocked(c.id)
 	p.mu.Unlock()
 	if pending {

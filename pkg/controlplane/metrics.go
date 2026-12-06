@@ -17,13 +17,13 @@ type planeMetrics struct {
 
 func (p *Plane) metricSamples() []metrics.Sample {
 	p.mu.Lock()
-	calls := len(p.calls)
-	// Lost and hung-up calls stay finished even when intent cleanup clears
-	// cleanupPending before removing them from the registry.
+	calls := 0
 	for _, c := range p.calls {
-		if c.terminal || c.hungUp.Load() {
-			calls--
+		c.stateMu.Lock()
+		if c.liveAtEpochLocked(c.lease.Epoch) {
+			calls++
 		}
+		c.stateMu.Unlock()
 	}
 	losses := make([]metrics.Sample, 0, 3)
 	for _, cause := range []string{"ownership_expired", "checkpoint_unsafe", "checkpoint_missing", "recovery_failed"} {
