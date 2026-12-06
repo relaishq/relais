@@ -20,6 +20,8 @@ import (
 // its authenticated principal. The two flags describe the request, before
 // signaling negotiates the final capabilities against the placed call.
 type CreateInput struct {
+	// Wake is supplied only by trusted activation, after reserving WakeRequest(key).
+	Wake          *sessionstore.WakeReservation
 	Caller        string
 	Offer         string
 	Worker        string
@@ -27,15 +29,21 @@ type CreateInput struct {
 	MediaProgress bool
 }
 
-func (in CreateInput) binding() string {
+// WakeRequest binds an ingress-issued create key to the authenticated caller,
+// exact SDP bytes, placement and requested capabilities.
+func (in CreateInput) WakeRequest(key string) sessionstore.WakeRequest {
 	// Hash the SDP bytes separately: JSON string encoding replaces invalid
 	// UTF-8, which would otherwise give distinct offers the same binding.
 	data, _ := json.Marshal(struct {
 		Caller, Offer, Worker      [sha256.Size]byte
 		RelayChange, MediaProgress bool
 	}{sha256.Sum256([]byte(in.Caller)), sha256.Sum256([]byte(in.Offer)), sha256.Sum256([]byte(in.Worker)), in.RelayChange, in.MediaProgress})
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return sessionstore.WakeRequest{ID: key, Digest: sha256.Sum256(data)}
+}
+
+func (in CreateInput) binding() string {
+	digest := in.WakeRequest("").Digest
+	return hex.EncodeToString(digest[:])
 }
 
 type keyedWorker interface {
@@ -53,7 +61,7 @@ func (p *Plane) CreateWithKey(ctx context.Context, key string, in CreateInput) (
 	if p.restart == nil || !p.mutationReady() {
 		return empty, ErrNotReady
 	}
-	if in.Caller == "" {
+	if in.Caller == "" || in.Wake != nil && in.Wake.RequestID != key {
 		return empty, mediaworker.ErrCreateConflict
 	}
 	expires, err := mediaworker.CreateKeyExpiry(key)
@@ -80,8 +88,21 @@ func (p *Plane) CreateWithKey(ctx context.Context, key string, in CreateInput) (
 		if err := json.Unmarshal(data, &intent); err != nil {
 			return empty, err
 		}
-		if intent.Binding != in.binding() || !intent.Retain {
+		if intent.Binding != in.binding() || !intent.Retain || (intent.Wake == nil) != (in.Wake == nil) {
 			return empty, mediaworker.ErrCreateConflict
+		}
+		// ReserveWake after settlement issues a fresh, undispatched attempt.
+		// The journal still owns this request ID for its entire retry window.
+		if in.Wake != nil && intent.Disposition != "" && in.Wake.Attempt != intent.Wake.Attempt {
+			wakes, ok := p.store.(sessionstore.WakeCreateStore)
+			if !ok {
+				return empty, ErrNotReady
+			}
+			unsent := *in.Wake
+			unsent.Dispatched = false
+			if err := wakes.SettleWake(ctx, lease, unsent); err != nil && !errors.Is(err, sessionstore.ErrWakeExpired) {
+				return empty, errors.Join(mediaworker.ErrCreatePending, err)
+			}
 		}
 		p.mu.Lock()
 		w := p.workers[intent.Worker]
@@ -146,11 +167,14 @@ func createDisposition(err error) string {
 func (p *Plane) saveCreateDisposition(key string, intent createIntent) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	var record any
-	if intent.Retain {
-		record = intent // retain the protected worker locator through the retry window
+	lease, err := p.controlLease()
+	if err == nil {
+		if intent.Retain {
+			err = p.putCreateIntent(ctx, lease, key, intent)
+		} else {
+			err = p.putControlRecord(ctx, lease, key, nil)
+		}
 	}
-	err := p.controlRecord(ctx, key, record)
 	if err != nil {
 		p.restartLog("create-clear", "create journal settlement pending: %v", err)
 	}
@@ -164,6 +188,26 @@ func (p *Plane) saveCreateDisposition(key string, intent createIntent) error {
 		local.intent = intent
 	}
 	return err
+}
+
+// The journal row and wake mark share the deployment slot. Only an acknowledged
+// begin authorizes a worker command. Finish retains the locator for HTTP retries.
+func (p *Plane) putCreateIntent(ctx context.Context, lease sessionstore.ControlLease, key string, intent createIntent) error {
+	if intent.Wake == nil {
+		return p.putControlRecord(ctx, lease, key, intent)
+	}
+	wakes, ok := p.store.(sessionstore.WakeCreateStore)
+	if !ok {
+		return ErrNotReady
+	}
+	data, err := json.Marshal(intent)
+	if err != nil {
+		return err
+	}
+	if intent.Disposition == "" {
+		return wakes.BeginWakeCreate(ctx, lease, *intent.Wake, intent.Binding, data)
+	}
+	return wakes.FinishWakeCreate(ctx, lease, *intent.Wake, data)
 }
 
 func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent createIntent, w *registration) (mediaworker.CreateReply, error) {

@@ -1,10 +1,14 @@
 package sessionstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -48,6 +52,19 @@ type WakeStore interface {
 	// MarkWakeDispatched returns the marked receipt for settlement on success.
 	MarkWakeDispatched(context.Context, ControlLease, WakeReservation) (WakeReservation, error)
 	SettleWake(context.Context, ControlLease, WakeReservation) error
+}
+
+// WakeCreateStore couples the exact wake attempt to its keyed create journal
+// record. Begin publishes both before dispatch. Finish retains the outcome and
+// releases the wake slot together. The request ID is the journal key.
+type WakeCreateStore interface {
+	WakeStore
+	BeginWakeCreate(context.Context, ControlLease, WakeReservation, string, json.RawMessage) error
+	FinishWakeCreate(context.Context, ControlLease, WakeReservation, json.RawMessage) error
+}
+
+func validWakeRecord(id string, data json.RawMessage) bool {
+	return strings.HasPrefix(id, "create:") && len(data) > 0 && controlRecordValid(id, data)
 }
 
 func (req WakeRequest) validate(ttl time.Duration) error {
@@ -154,4 +171,55 @@ func (m *Memory) MarkWakeDispatched(ctx context.Context, lease ControlLease, res
 func (m *Memory) SettleWake(ctx context.Context, lease ControlLease, res WakeReservation) error {
 	_, err := m.updateWake(ctx, lease, res, true)
 	return err
+}
+
+func (m *Memory) BeginWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, binding string, data json.RawMessage) error {
+	return m.writeWakeCreate(ctx, lease, res, &binding, data)
+}
+
+func (m *Memory) FinishWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, data json.RawMessage) error {
+	return m.writeWakeCreate(ctx, lease, res, nil, data)
+}
+
+func (m *Memory) writeWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, binding *string, data json.RawMessage) error {
+	if !validWakeRecord(res.RequestID, data) {
+		return ErrControlLimit
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !m.holdsControl(lease) {
+		return ErrLeaseLost
+	}
+	m.pruneWakes(time.Now())
+	old := m.controlRecords[res.RequestID]
+	entry, ok := m.wakes[res.RequestID]
+	if !ok || entry.Generation != res.Generation || entry.Attempt != res.Attempt {
+		if binding == nil && bytes.Equal(old, data) {
+			return nil // lost finish acknowledgement, possibly followed by a new reservation
+		}
+		return ErrWakeExpired
+	}
+	if binding == nil {
+		if old == nil || !entry.Dispatched {
+			return ErrWakeConflict
+		}
+		delete(m.wakes, res.RequestID)
+	} else {
+		if entry.Dispatched || old != nil || hex.EncodeToString(entry.digest[:]) != *binding {
+			return ErrWakeConflict
+		}
+		if len(m.controlRecords) >= MaxControlRecords {
+			return ErrControlLimit
+		}
+		entry.Dispatched = true
+		m.wakes[res.RequestID] = entry
+		if m.controlRecords == nil {
+			m.controlRecords = make(map[string]json.RawMessage)
+		}
+	}
+	m.controlRecords[res.RequestID] = bytes.Clone(data)
+	return nil
 }

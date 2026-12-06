@@ -80,6 +80,32 @@ Redis unavailability can delay a call until recovery or lease expiry.
 `not_yet_scanned` until a sample is available. Scans run only while
 `controlplane.Run` is active and are canceled when that lifetime ends.
 
+## Reserved first-call creation
+
+Store contract 8 links a wake reservation to the controller's create journal.
+The private activation service belongs beside the runtime supervisor. It must
+stay reachable while control is stopped. Its Redis credential needs access to
+the deployment's wake hash only. The public signaling process needs neither a
+Redis credential nor a snapshot key. The public launcher integration is pending.
+See [ADR 0017 §2](../adr/0017-scale-to-zero-store-and-control.md#2-first-signaling-owns-wake-control-owns-admission).
+
+Trusted activation issues a key with `mediaworker.NewCreateKey()` for the first
+attempt and reuses it on retries. It passes `input.WakeRequest(key)` to
+`ReserveWake`. The digest binds the authenticated
+caller, offer bytes, placement and requested capabilities. After control is
+ready, supply the returned receipt in `input.Wake` to `Plane.CreateWithKey`.
+Admission verifies the receipt and digest under the control lease and writes
+the worker locator in the same transaction that marks the attempt dispatched.
+
+If a worker reply is lost, recovery looks up that key on the original worker
+instance. A definite result updates the journal and releases the wake slot in
+one transaction. During the one-minute key lifetime, a repeated reservation for
+a settled request uses the retained locator to recover the original answer.
+The worker holds the answer. The store holds the request digest and locator.
+`TestDispatchedWakeRecoversAnswerAndSettlesOnControlRestart` covers that retry.
+`TestReservedCreateReturnsDecryptedAudio` exercises the controller seam with a
+Pion caller and a test signaling adapter.
+
 ## Component checkpoints (v10)
 
 `relais-worker -agent-split-checkpoints` opts new calls into v10; it is off by
