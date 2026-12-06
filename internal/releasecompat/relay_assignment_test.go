@@ -18,8 +18,9 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 	// Every store participant can read and continue the deployment format.
 	// Contract 8 journals a wake and a keyed create atomically.
 	// Contract 9 retains the final public decision and encrypted answer under key layout 3.
-	require.Equal(t, 9, m.StoreContract)
-	require.Equal(t, 3, m.KeyContract)
+	// Contract 10 journals exact-tenure terminal cleanup under key layout 4.
+	require.Equal(t, 10, m.StoreContract)
+	require.Equal(t, 4, m.KeyContract)
 	for role, profiles := range m.Roles {
 		for name, profile := range profiles {
 			if f, exists := profile.Formats["store_contract"]; exists {
