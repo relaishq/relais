@@ -137,9 +137,11 @@ type WorkerIndexRefresher interface {
 
 // Memory is a single-process store. Use NewMemory, not its zero value.
 type Memory struct {
+	createAnswers      map[string]publicAnswer // encrypted replies, removed with their journal rows
 	wakeGeneration     string
 	wakes              map[string]wakeEntry
 	controlLease       ControlLease
+	createRecords      map[string]json.RawMessage
 	controlRecords     map[string]json.RawMessage
 	controlIntents     map[string]ControlIntent
 	relayLeases        map[string]RelayLease

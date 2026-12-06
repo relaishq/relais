@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,6 +65,12 @@ func replayColdAnswer(base http.RoundTripper) http.RoundTripper {
 		if second.StatusCode != http.StatusCreated || second.Header.Get(requestIDHeader) != key || first.Header.Get("Location") != second.Header.Get("Location") || !bytes.Equal(original, recovered) {
 			return nil, errors.New("cold retry did not recover the original call and answer")
 		}
+		for _, name := range []string{"Content-Type", "Relais-Relay-Change", "Relais-Media-Progress", "Relais-Retry-Deadline"} {
+			if !slices.Equal(first.Header.Values(name), second.Header.Values(name)) {
+				return nil, errors.New("cold retry changed " + name)
+			}
+		}
+
 		second.Body = io.NopCloser(bytes.NewReader(recovered))
 		return second, nil
 	})
@@ -112,7 +119,7 @@ func TestColdFirstCallThroughPublicSignal(t *testing.T) {
 	defer func() { _ = admin.Close() }()
 	user, password := "wake-"+rand.Text(), rand.Text()
 	wakeHash := prefix + "control:{control}:wake"
-	require.NoError(t, admin.Do(ctx, "ACL", "SETUSER", user, "on", ">"+password, "~"+wakeHash, "+ping", "+hello", "+eval", "+evalsha", "+time", "+hgetall", "+hget", "+hmget", "+hset", "+hsetnx", "+hdel").Err())
+	require.NoError(t, admin.Do(ctx, "ACL", "SETUSER", user, "on", ">"+password, "~"+wakeHash, "+ping", "+hello", "+eval", "+evalsha", "+time", "+hgetall", "+hget", "+hmget", "+hset", "+hsetnx", "+hdel", "(+hexists ~"+prefix+"control:{control}:creates)").Err())
 	defer func() { require.NoError(t, admin.Do(context.Background(), "ACL", "DELUSER", user).Err()) }()
 	// Stand in for systemd's idempotent start-unit operation on hosts without
 	// a service manager. A launch for an unreserved generation must fail.

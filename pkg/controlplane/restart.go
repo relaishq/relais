@@ -51,6 +51,7 @@ type FixedWorker struct {
 	Address         netip.AddrPort  `json:"address"`
 }
 type createIntent struct {
+	Public      *publicCreateState            `json:"public,omitempty"`
 	Wake        *sessionstore.WakeReservation `json:"wake,omitempty"`
 	Instance    string                        `json:"instance,omitempty"`
 	Binding     string                        `json:"binding,omitempty"`

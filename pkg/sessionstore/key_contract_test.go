@@ -28,7 +28,8 @@ func TestRedisKeyContractGolden(t *testing.T) {
 		}
 	}
 	entries["control"] = r.controlKey()
-	entries["wake"] = r.wakeKeys("reserve")
+	entries["wake"] = r.wakeKeys("reserve", "")
+	entries["public_create"] = r.wakeKeys("public_create", "create:request")
 	capture := &epochKeyCapture{}
 	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
 	defer func() { _ = client.Close() }()

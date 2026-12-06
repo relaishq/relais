@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,6 +21,7 @@ import (
 // its authenticated principal. The two flags describe the request, before
 // signaling negotiates the final capabilities against the placed call.
 type CreateInput struct {
+	public *publicCreateState
 	// Wake is supplied only by trusted activation, after reserving WakeRequest(key).
 	Wake          *sessionstore.WakeReservation `json:"wake"`
 	Caller        string                        `json:"caller"`
@@ -51,65 +53,79 @@ type keyedWorker interface {
 	LookupCreate(context.Context, mediaworker.CreateLookup) (mediaworker.CreateReply, error)
 }
 
-// CreateWithKey dispatches once per key issued by mediaworker.NewCreateKey.
-// Reuse the same key and authenticated input after a timeout or control
-// restart. ErrCreatePending means the effect may still be in flight. A
-// draining refusal is final for this placement; request another worker with
-// a new key.
-func (p *Plane) CreateWithKey(ctx context.Context, key string, in CreateInput) (mediaworker.CreateReply, error) {
-	var empty mediaworker.CreateReply
-	if p.restart == nil || !p.mutationReady() {
-		return empty, ErrNotReady
-	}
+// lockCreateRequest admits a single observer or dispatcher for a live key.
+// The caller holds the key until it has read or settled the outcome.
+func (p *Plane) lockCreateRequest(key string, in CreateInput) error {
 	if in.Caller == "" || in.Wake != nil && in.Wake.RequestID != key {
-		return empty, mediaworker.ErrCreateConflict
+		return mediaworker.ErrCreateConflict
 	}
-	expires, err := mediaworker.CreateKeyExpiry(key)
+	expiry, err := mediaworker.CreateKeyExpiry(key)
 	if err != nil {
-		return empty, err
+		return err
 	}
-	if !time.Now().Before(expires) {
-		return empty, mediaworker.ErrCreateExpired
+	if !time.Now().Before(expiry) {
+		return mediaworker.ErrCreateExpired
+	}
+	if p.restart == nil || !p.mutationReady() {
+		return ErrNotReady
 	}
 	if !p.lockCreateKey(key) {
-		return empty, mediaworker.ErrCreatePending
+		return mediaworker.ErrCreatePending
 	}
-	defer p.unlockCreateKey(key)
+	return nil
+}
+
+// readCreateRequest binds the retained row and any replacement cold receipt
+// under the same control lease. A nil intent means placement has no journal entry.
+func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInput) (sessionstore.ControlLease, *createIntent, error) {
 	lease, err := p.controlLease()
 	if err != nil {
-		return empty, err
+		return lease, nil, err
 	}
-	records, err := p.restart.store.ControlRecords(ctx, lease)
+	store, ok := p.store.(sessionstore.PublicCreateStore)
+	if !ok {
+		return lease, nil, ErrNotReady
+	}
+	binding := in.binding()
+	data, wake, err := store.CreateRecord(ctx, lease, key, binding)
 	if err != nil {
-		return empty, err
+		return lease, nil, err
 	}
-	if data, ok := records[key]; ok {
-		var intent createIntent
-		if err := json.Unmarshal(data, &intent); err != nil {
-			return empty, err
-		}
-		if intent.Binding != in.binding() || !intent.Retain || (intent.Wake == nil) != (in.Wake == nil) {
-			return empty, mediaworker.ErrCreateConflict
-		}
-		// ReserveWake after settlement issues a fresh, undispatched attempt.
-		// The journal still owns this request ID for its entire retry window.
-		if in.Wake != nil && intent.Disposition != "" && in.Wake.Attempt != intent.Wake.Attempt {
-			wakes, ok := p.store.(sessionstore.WakeCreateStore)
-			if !ok {
-				return empty, ErrNotReady
-			}
-			unsent := *in.Wake
-			unsent.Dispatched = false
-			if err := wakes.SettleWake(ctx, lease, unsent); err != nil && !errors.Is(err, sessionstore.ErrWakeExpired) {
-				return empty, errors.Join(mediaworker.ErrCreatePending, err)
-			}
-		}
-		p.mu.Lock()
-		w := p.workers[intent.Worker]
-		p.mu.Unlock()
-		return p.observeScopedCreate(ctx, key, intent, w)
+	if in.public != nil && in.Wake == nil {
+		in.Wake = wake
 	}
-	return p.create(ctx, in, key, lease)
+	if len(data) == 0 {
+		return lease, nil, nil
+	}
+	var intent createIntent
+	if err := json.Unmarshal(data, &intent); err != nil {
+		return lease, nil, err
+	}
+	if !intent.Retain || intent.Binding != binding || (intent.Public == nil) != (in.public == nil) {
+		return lease, nil, mediaworker.ErrCreateConflict
+	}
+	expectsLocator := in.public != nil || in.Wake != nil
+	if expectsLocator != (intent.Wake != nil) {
+		return lease, nil, mediaworker.ErrCreateConflict
+	}
+	if in.Wake != nil && in.Wake.Attempt != intent.Wake.Attempt {
+		if intent.Wake.Generation != "" && (intent.Disposition == "" || intent.Disposition == "ending") {
+			return lease, nil, mediaworker.ErrCreateConflict
+		}
+		unsent := *in.Wake
+		unsent.Dispatched = false
+		if err := store.SettleWake(ctx, lease, unsent); err != nil && !errors.Is(err, sessionstore.ErrWakeExpired) {
+			return lease, nil, err
+		}
+	}
+	return lease, &intent, nil
+}
+
+func (p *Plane) observeCreateReceipt(ctx context.Context, key string, intent createIntent) (mediaworker.CreateReply, error) {
+	p.mu.Lock()
+	w := p.workers[intent.Worker]
+	p.mu.Unlock()
+	return p.observeScopedCreate(ctx, key, intent, w)
 }
 
 // Serialize a key across callers and journal reconciliation. Other keys can
@@ -204,8 +220,31 @@ func (p *Plane) putCreateIntent(ctx context.Context, lease sessionstore.ControlL
 	if err != nil {
 		return err
 	}
+	if intent.Public != nil && intent.Disposition == "created" {
+		// The worker has finished. Public signaling still owns the dispatched
+		// wake until negotiation and its durable final decision complete.
+		return nil
+	}
 	if intent.Disposition == "" {
-		return wakes.BeginWakeCreate(ctx, lease, *intent.Wake, intent.Binding, data)
+		err := wakes.BeginWakeCreate(ctx, lease, *intent.Wake, intent.Binding, data)
+		if intent.Public != nil && errors.Is(err, sessionstore.ErrControlLimit) {
+			return ErrAtCapacity
+		}
+		return err
+	}
+	if intent.Public != nil && intent.Wake.Generation == "" {
+		// Warm calls have no wake receipt to fence a delayed worker refusal.
+		// Compare the original dispatch bytes before choosing that disposition.
+		prior := intent
+		prior.Disposition = ""
+		err := p.advancePublic(ctx, prior, intent, true, "")
+		if err != nil {
+			stored, _, readErr := p.store.(sessionstore.PublicCreateStore).CreateRecord(ctx, lease, key, "")
+			if readErr == nil && bytes.Equal(stored, data) {
+				return nil
+			}
+		}
+		return err
 	}
 	return wakes.FinishWakeCreate(ctx, lease, *intent.Wake, data)
 }
@@ -401,16 +440,27 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		if err != nil {
 			return err
 		}
-		records, err := p.restart.store.ControlRecords(ctx, guard)
+		var data json.RawMessage
+		if store, ok := p.store.(sessionstore.PublicCreateStore); ok {
+			data, _, err = store.CreateRecord(ctx, guard, key, "")
+		} else {
+			var rows map[string]json.RawMessage
+			rows, err = p.restart.store.ControlRecords(ctx, guard)
+			data = rows[key]
+		}
 		if err != nil {
 			return err
 		}
-		if records[key] == nil {
+		if len(data) == 0 {
 			return nil
 		}
-		if err := json.Unmarshal(records[key], &intent); err != nil {
+		if err := json.Unmarshal(data, &intent); err != nil {
 			return err
 		}
+	}
+	if intent.Disposition == "ending" {
+		_, _ = p.finishPublicEnd(ctx, intent)
+		return nil
 	}
 	if intent.Disposition != "" {
 		if expired {
@@ -445,7 +495,10 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		if !readStatus || knowledge.dead {
 			return nil
 		}
-		_, err := p.observeScopedCreate(ctx, key, intent, w)
+		reply, err := p.observeScopedCreate(ctx, key, intent, w)
+		if err == nil && intent.Public != nil {
+			_, _ = p.finishPublicCreate(ctx, intent, reply)
+		}
 		if !errors.Is(err, mediaworker.ErrCreatePending) {
 			return nil
 		}
@@ -476,7 +529,13 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 			return nil
 		}
 		p.adoptCreatedCall(lease, intent.Slot)
+		if intent.Public != nil && !expired {
+			return nil // original worker receipt still needed for the public answer
+		}
 		intent.Disposition = "created"
+		if intent.Public != nil {
+			intent.Disposition = "expired"
+		}
 		p.settleObservedCreate(key, intent)
 		return nil
 	}

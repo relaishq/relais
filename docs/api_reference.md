@@ -243,12 +243,14 @@ of an already-exported planned move uses the same overflow rule.
 | Admission outcome | HTTP status | Body | Retry-After |
 | --- | --- | --- | --- |
 | Ready destinations are full, or Signal has reached its cold activation quota | 503 | JSON `{"code":"at_capacity","message":...}` | `1` |
-| No ready destination on ordinary placement, including bootstrap waiting for the relay | 409 | Existing text `controlplane: no non-draining target worker` (`no_target`) | None |
-| Activation enabled, control is running but no worker or relay becomes ready within the 10 s first-call deadline | 503 | JSON `startup_unavailable` and a `Relais-Request-ID` response header for an undispatched first request | None |
+| Activation disabled and no eligible worker or ready relay for the first attempt | 503 | JSON `startup_unavailable` | None |
+| Create journal full (1,024 entries per deployment, independent of the 64 cold wake reservations and 1,024 control safety records) | 503 | JSON `at_capacity` | `1` |
+| Activation enabled and no eligible placement by the single 10 s first-call deadline | 503 | JSON `startup_unavailable` and a `Relais-Request-ID` response header for an undispatched first request | None |
 
 Signal preserves the 503 `at_capacity` code and fixed `Retry-After: 1`.
-Without activation, Signal returns a generic 409 for `no_target`. With activation,
-a new request waits for readiness until its deadline. Retry `startup_unavailable`
+Without activation, an initial keyed request that cannot reach ready control
+returns 503 `startup_unavailable`. With activation, a new request waits for
+readiness until its deadline. Retry `startup_unavailable`
 with the same offer and request ID. If dispatch is uncertain, Signal returns
 503 `pending` with the request ID.
 
@@ -412,13 +414,31 @@ See [the agent guide](build-an-agent.md#routed-control) for pending byte account
 retry rules, and the unchanged deployment/authentication limits.
 
 
-With cold activation configured, an authenticated `POST /calls` can return a
-`Relais-Request-ID` response header. On `startup_unavailable` or `pending`,
-send that header and the identical offer, placement and capabilities to the
-same URL. Use bounded backoff within the one-minute create-key lifetime.
-`startup_unavailable` means this first request did not dispatch a create.
-`pending` means the worker may still create the call. A successful retry returns
-the original answer and Location. Each HTTP request has a ten-second deadline.
+Warm and cold creates return a `Relais-Request-ID` and an absolute RFC 3339
+`Relais-Retry-Deadline`. Most clients can simply POST their offer.
+
+To recover if the entire first response is lost, add `prepare=true` to the
+authenticated POST query. Its 204 response gives you the ID and deadline
+before any reservation, activation or call. Each signaling process holds up to
+1,024 unused prepared IDs. When full, it refuses a new preparation with
+503 `at_capacity`, `Retry-After: 1`, and no request ID or retry deadline.
+
+Remove the preparation parameter and send the ID with the offer to create the
+call. Its first use can receive a definite startup or capacity refusal. After
+signaling restarts, if control is unreachable and activation cannot read the
+create journal, even an unused prepared ID can return `pending` until it expires.
+Signaling checks the ID binding using a separate key derived with the label
+`relais create-id v1`. Control checks the stored request binding before it can
+disclose a result or dispatch a worker.
+
+Retry with the same bearer credential, exact SDP bytes, worker selection and
+requested capabilities. A changed binding returns 409 `create_conflict`.
+After the one-minute retry window, 409 `create_expired` means the outcome may
+be unknown. Each HTTP attempt has a single ten-second deadline. On `pending`,
+retain the ID and retry with bounded backoff. On an initial `startup_unavailable`,
+activation could not dispatch the call. A completed retry returns the original
+status, Location, content type, answer and negotiated headers. If capability
+persistence failed and control ended the call, the retry returns that failure.
 
 | Class | Keyed call creation | Other codes | Client action |
 | --- | --- | --- | --- |
@@ -426,7 +446,7 @@ the original answer and Location. Each HTTP request has a ten-second deadline.
 | definite | `create_absent`, `create_capacity`, `create_conflict`, `create_expired`, `create_failed` | `relay_switched`, `relay_change_rolled_back`, `restart_mismatch`, `relay_unsupported`, `relay_conflict`, `move_budget`, `agent_incompatible`, `agent_oversize`, `agent_restore`, `agent_save`, `agent_version`, `buffer_disabled`, `bridge_revoked`, `control_conflict`, `control_invalid`, `control_order`, `control_stale`, `control_unsupported`, `ended`, `export_incompatible`, `not_found`, `sequence_budget`, `srtcp_exhausted`, `dtls_exhausted`, `unknown_call`, `unsupported_offer` | Stop automatic retries; resolve ordering, registration, limits or call state. For control_stale, acceptance is durable. bridge_revoked requires a replacement generation; pending activation uses retryable export_not_flushed. |
 | uncertain | — | `internal`, `uncertain` | Acceptance is unknown; retry the identical message. Internal is exposed as uncertain. |
 
-For a worker `create_pending` result, cold signaling returns public `pending`
+For a worker `create_pending` result, signaling returns public `pending`
 and the request ID. A worker `create_capacity` refusal is retained for that
 key. Back off and omit the request ID to start a new attempt. For `create_expired`, stop automatic
 retries. The call may exist even though its answer is unavailable.

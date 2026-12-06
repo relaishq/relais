@@ -17,12 +17,15 @@ import (
 // the control journal's size limit. Generation outlives all reservations:
 // only the final idle decision may retire a generation (ADR 0017 section 3).
 const wakeLua = `
-local op = ARGV[1]
+-- Common header: operation, control holder, epoch, request ID. Each operation
+-- names the remaining arguments where it consumes them.
+local OPERANDS, AFTER_PAYLOAD = 5, 8
+local op, holder, epoch, id = unpack(ARGV)
 local clock = redis.call('TIME')
 local now = tonumber(clock[1])*1000 + math.floor(tonumber(clock[2])/1000)
-if op ~= 'reserve' then
+if op ~= 'reserve' and op ~= 'abandon' then
  local lease = redis.call('HMGET',KEYS[2],'holder','epoch','expires')
- if ARGV[2] == '' or lease[1] ~= ARGV[2] or lease[2] ~= ARGV[3] or tonumber(lease[3]) <= now then
+ if holder == '' or lease[1] ~= holder or lease[2] ~= epoch or tonumber(lease[3]) <= now then
   return {'lease_lost'}
  end
 end
@@ -37,7 +40,7 @@ local function live(field, value)
  return row
 end
 
-local field = 'request:'..ARGV[4]
+local field = 'request:'..id
 if op == 'reserve' or op == 'list' then
  -- The hash contains at most the pending quota plus one generation field.
  local rows = redis.call('HGETALL',KEYS[1])
@@ -50,45 +53,84 @@ if op == 'reserve' or op == 'list' then
   end
  end
  if op == 'list' then return pending end
+ local digest, generation, attempt, ttl, limit = unpack(ARGV,OPERANDS)
  local value = redis.call('HGET',KEYS[1],field)
  if value then
-  if cjson.decode(value).digest ~= ARGV[5] then return {'conflict'} end
+  if cjson.decode(value).digest ~= digest then return {'conflict'} end
   return {'ok',value}
  end
- if count >= tonumber(ARGV[9]) then return {'capacity'} end
- redis.call('HSETNX',KEYS[1],'generation',ARGV[6])
- local row = {id=ARGV[4],generation=redis.call('HGET',KEYS[1],'generation'),
-  attempt=ARGV[7],digest=ARGV[5],expires=now+tonumber(ARGV[8]),dispatched=false}
+ if count >= tonumber(limit) then return {'capacity'} end
+ redis.call('HSETNX',KEYS[1],'generation',generation)
+ local row = {id=id,generation=redis.call('HGET',KEYS[1],'generation'),
+  attempt=attempt,digest=digest,expires=now+tonumber(ttl),dispatched=false}
  value = cjson.encode(row)
  redis.call('HSET',KEYS[1],field,value)
  return {'ok',value}
 end
 
+if op == 'public_answer' then
+ local answer = redis.call('GET',KEYS[3])
+ if not answer then return {'expired'} end
+ return {'ok',answer}
+end
 local raw = redis.call('HGET',KEYS[1],field)
+if op == 'abandon' then
+ local generation, attempt = unpack(ARGV,OPERANDS)
+ if not raw then return {'expired'} end
+ local row = cjson.decode(raw)
+ if row.generation ~= generation or row.attempt ~= attempt then return {'expired'} end
+ if row.dispatched then return {'dispatched'} end
+ redis.call('HDEL',KEYS[1],field)
+ return {'ok'}
+end
 local row = live(field,raw)
-local record = 'record:'..ARGV[4]
-if not row or row.generation ~= ARGV[5] or row.attempt ~= ARGV[6] then
- if op == 'finish_create' and redis.call('HGET',KEYS[2],record) == ARGV[7] then return {'ok'} end
+local record = 'record:'..id
+local journal = KEYS[3]
+if op == 'create_record' then
+ local binding = unpack(ARGV,OPERANDS)
+ if row and binding ~= '' and row.digest ~= binding then return {'conflict'} end
+ return {'ok',redis.call('HGET',journal,record) or '',row and raw or ''}
+end
+local generation, attempt, payload = unpack(ARGV,OPERANDS)
+-- An empty generation identifies a warm journal operation. It has no wake row.
+local warm = generation == '' and attempt == '' and (op == 'begin_create' or op == 'public_create')
+if not warm and (not row or row.generation ~= generation or row.attempt ~= attempt) then
+ if op == 'finish_create' and redis.call('HGET',journal,record) == payload then return {'ok'} end
  return {'expired'}
 end
 if op == 'begin_create' then
- if row.dispatched or row.digest ~= ARGV[8] or redis.call('HEXISTS',KEYS[2],record) == 1 then return {'conflict'} end
- if redis.call('HLEN',KEYS[2]) >= tonumber(ARGV[9])+3 then return {'control_limit'} end
- row.dispatched = true
- local value = cjson.encode(row)
- -- Scripts isolate concurrent requests, but Redis does not roll back an
- -- earlier command on error. Restore the prior bytes before returning.
- redis.call('HSET',KEYS[1],field,value)
- local saved = redis.pcall('HSET',KEYS[2],record,ARGV[7])
- if type(saved) == 'table' and saved.err then redis.call('HSET',KEYS[1],field,raw); return saved end
-elseif op == 'finish_create' then
- local prior = redis.call('HGET',KEYS[2],record)
- if not row.dispatched or not prior then return {'conflict'} end
- redis.call('HSET',KEYS[2],record,ARGV[7])
- local removed = redis.pcall('HDEL',KEYS[1],field)
- if type(removed) == 'table' and removed.err then redis.call('HSET',KEYS[2],record,prior); return removed end
+ local binding, limit = unpack(ARGV,AFTER_PAYLOAD)
+ if (warm and row) or (not warm and (row.dispatched or row.digest ~= binding)) or redis.call('HEXISTS',journal,record) == 1 then return {'conflict'} end
+ if redis.call('HLEN',journal) >= tonumber(limit) then return {'control_limit'} end
+ if not warm then
+  row.dispatched = true
+  redis.call('HSET',KEYS[1],field,cjson.encode(row))
+ end
+ local saved = redis.pcall('HSET',journal,record,payload)
+ if type(saved) == 'table' and saved.err then
+  if not warm then redis.call('HSET',KEYS[1],field,raw) end
+  return saved
+ end
+elseif op == 'public_create' or op == 'finish_create' then
+ local prior = redis.call('HGET',journal,record)
+ if (not warm and not row.dispatched) or not prior then return {'conflict'} end
+ local next, final = payload, true
+ if op == 'public_create' then
+  local decision, terminal, answer, expiry = unpack(ARGV,AFTER_PAYLOAD)
+  if prior ~= payload then return {'conflict'} end
+  if answer ~= '' then
+   if tonumber(expiry) <= now then return {'expired'} end
+   redis.call('SET',KEYS[4],answer,'PX',tonumber(expiry)-now)
+  end
+  next, final = decision, terminal == '1'
+ end
+ redis.call('HSET',journal,record,next)
+ if final and not warm then
+  local removed = redis.pcall('HDEL',KEYS[1],field)
+  if type(removed) == 'table' and removed.err then redis.call('HSET',journal,record,prior); return removed end
+ end
 elseif op == 'settle' then
- if row.dispatched ~= (ARGV[7] == 'true') then return {'conflict'} end
+ if row.dispatched ~= (payload == 'true') then return {'conflict'} end
  redis.call('HDEL',KEYS[1],field)
 elseif op == 'dispatch' then
  if row.dispatched then return {'dispatched'} end
@@ -102,11 +144,18 @@ return {'ok'}
 
 var wakeScript = redis.NewScript(wakeLua)
 
-func (r *Redis) wakeKeys(op string) []string {
+func (r *Redis) wakeKeys(op, id string) []string {
 	key := r.controlKey()
 	keys := []string{key + ":wake"}
-	if op != "reserve" {
+	if op != "reserve" && op != "abandon" {
 		keys = append(keys, key)
+	}
+	switch op {
+	case "begin_create", "finish_create", "public_create", "create_record":
+		keys = append(keys, r.createRecordsKey())
+	}
+	if op == "public_create" || op == "public_answer" {
+		keys = append(keys, r.controlKey()+":answer:"+id)
 	}
 	return keys
 }
@@ -115,7 +164,8 @@ func (r *Redis) wakeOperation(ctx context.Context, op string, lease ControlLease
 	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
 	defer cancel()
 	args := append([]any{op, lease.Holder, strconv.FormatUint(lease.Epoch, 10), id}, extra...)
-	reply, err := wakeScript.Run(ctx, r.client, r.wakeKeys(op), args...).StringSlice()
+	keys := r.wakeKeys(op, id)
+	reply, err := wakeScript.Run(ctx, r.client, keys, args...).StringSlice()
 	if err != nil {
 		return nil, classify("wake_"+op, err)
 	}
@@ -186,7 +236,7 @@ func (r *Redis) BeginWakeCreate(ctx context.Context, lease ControlLease, res Wak
 	if !validWakeRecord(res.RequestID, data) {
 		return ErrControlLimit
 	}
-	_, err := r.wakeOperation(ctx, "begin_create", lease, res.RequestID, res.Generation, res.Attempt, string(data), binding, MaxControlRecords)
+	_, err := r.wakeOperation(ctx, "begin_create", lease, res.RequestID, res.Generation, res.Attempt, string(data), binding, MaxCreateRecords)
 	return err
 }
 
@@ -200,7 +250,7 @@ func (r *Redis) FinishWakeCreate(ctx context.Context, lease ControlLease, res Wa
 
 // RedisWakeIngress is the trusted activation service's pre-lease store client.
 // It needs a store connection but no snapshot keys. It exposes only reserve
-// and close; dispatch and settlement belong to the controller's lease.
+// and cancellation of an undispatched attempt. Dispatch requires control authority.
 type RedisWakeIngress struct{ store *Redis }
 
 func NewRedisWakeIngress(ctx context.Context, cfg storage.RedisConfig) (*RedisWakeIngress, error) {
@@ -213,6 +263,23 @@ func NewRedisWakeIngress(ctx context.Context, cfg storage.RedisConfig) (*RedisWa
 
 func (r *RedisWakeIngress) ReserveWake(ctx context.Context, req WakeRequest, ttl time.Duration) (WakeReservation, error) {
 	return r.store.ReserveWake(ctx, req, ttl)
+}
+
+func (r *Redis) AbandonWake(ctx context.Context, res WakeReservation) error {
+	_, err := r.wakeOperation(ctx, "abandon", ControlLease{}, res.RequestID, res.Generation, res.Attempt)
+	return err
+}
+
+// The ingress credential can test a single journal field for existence.
+// It needs no read or write access to the field contents or the answer keys.
+func (r *RedisWakeIngress) CreateRecorded(ctx context.Context, key string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	return r.store.client.HExists(ctx, r.store.createRecordsKey(), "record:"+key).Result()
+}
+
+func (r *RedisWakeIngress) AbandonWake(ctx context.Context, res WakeReservation) error {
+	return r.store.AbandonWake(ctx, res)
 }
 
 func (r *RedisWakeIngress) Close() error { return r.store.Close() }

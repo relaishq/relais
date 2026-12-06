@@ -41,7 +41,7 @@ type WakeReservation struct {
 	Dispatched bool   `json:"dispatched"`
 }
 
-// WakeStore is the deployment gate for first signaling. Only ReserveWake may
+// WakeStore is the deployment gate for first signaling. ReserveWake may
 // run before a control lease exists. Reserve does not refresh an existing TTL.
 // A controller marks dispatch before issuing any create effect. After a lost
 // reply, the next controller reconciles marked entries with the create journal.
@@ -115,6 +115,35 @@ func (m *Memory) ReserveWake(ctx context.Context, req WakeRequest, ttl time.Dura
 	res := WakeReservation{RequestID: req.ID, Generation: m.wakeGeneration, Attempt: rand.Text()}
 	m.wakes[req.ID] = wakeEntry{res, req.Digest, now.Add(ttl)}
 	return res, nil
+}
+
+// CreateRecorded is a pre-lease existence check for signaling admission errors.
+func (m *Memory) CreateRecorded(ctx context.Context, key string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.createRecords[key] != nil, nil
+}
+
+// AbandonWake is the pre-lease launcher's proof of non-dispatch. It cannot
+// release a newer attempt or any row control has already marked.
+func (m *Memory) AbandonWake(ctx context.Context, res WakeReservation) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	entry, ok := m.wakes[res.RequestID]
+	if !ok || entry.Generation != res.Generation || entry.Attempt != res.Attempt {
+		return ErrWakeExpired
+	}
+	if entry.Dispatched {
+		return ErrWakeDispatched
+	}
+	delete(m.wakes, res.RequestID)
+	return nil
 }
 
 func (m *Memory) PendingWakes(ctx context.Context, lease ControlLease) ([]WakeReservation, error) {
@@ -194,9 +223,10 @@ func (m *Memory) writeWakeCreate(ctx context.Context, lease ControlLease, res Wa
 		return ErrLeaseLost
 	}
 	m.pruneWakes(time.Now())
-	old := m.controlRecords[res.RequestID]
+	old := m.createRecords[res.RequestID]
 	entry, ok := m.wakes[res.RequestID]
-	if !ok || entry.Generation != res.Generation || entry.Attempt != res.Attempt {
+	warm := binding != nil && res.Generation == "" && res.Attempt == ""
+	if !warm && (!ok || entry.Generation != res.Generation || entry.Attempt != res.Attempt) {
 		if binding == nil && bytes.Equal(old, data) {
 			return nil // lost finish acknowledgement, possibly followed by a new reservation
 		}
@@ -208,18 +238,20 @@ func (m *Memory) writeWakeCreate(ctx context.Context, lease ControlLease, res Wa
 		}
 		delete(m.wakes, res.RequestID)
 	} else {
-		if entry.Dispatched || old != nil || hex.EncodeToString(entry.digest[:]) != *binding {
+		if old != nil || warm && ok || !warm && (entry.Dispatched || hex.EncodeToString(entry.digest[:]) != *binding) {
 			return ErrWakeConflict
 		}
-		if len(m.controlRecords) >= MaxControlRecords {
+		if len(m.createRecords) >= MaxCreateRecords {
 			return ErrControlLimit
 		}
-		entry.Dispatched = true
-		m.wakes[res.RequestID] = entry
-		if m.controlRecords == nil {
-			m.controlRecords = make(map[string]json.RawMessage)
+		if !warm {
+			entry.Dispatched = true
+			m.wakes[res.RequestID] = entry
+		}
+		if m.createRecords == nil {
+			m.createRecords = make(map[string]json.RawMessage)
 		}
 	}
-	m.controlRecords[res.RequestID] = bytes.Clone(data)
+	m.createRecords[res.RequestID] = bytes.Clone(data)
 	return nil
 }

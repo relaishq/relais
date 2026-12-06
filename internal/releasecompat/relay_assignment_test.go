@@ -17,8 +17,9 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 	// Contract 7 adds pre-lease wake records under key layout 2.
 	// Every store participant can read and continue the deployment format.
 	// Contract 8 journals a wake and a keyed create atomically.
-	require.Equal(t, 8, m.StoreContract)
-	require.Equal(t, 2, m.KeyContract)
+	// Contract 9 retains the final public decision and encrypted answer under key layout 3.
+	require.Equal(t, 9, m.StoreContract)
+	require.Equal(t, 3, m.KeyContract)
 	for role, profiles := range m.Roles {
 		for name, profile := range profiles {
 			if f, exists := profile.Formats["store_contract"]; exists {
@@ -46,5 +47,13 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 				require.Equal(t, []int{1, 3, 4, 5, 6, 7, m.StoreContract}, f.Reads, role+"/"+name)
 			}
 		}
+	}
+}
+
+func TestDefaultSignalRequiresReservedCreateContract(t *testing.T) {
+	m, err := Generate("../..", "0.3.2", strings.Repeat("f", 40), "darwin", "arm64")
+	require.NoError(t, err)
+	for _, profile := range []string{"default", "wake"} {
+		require.Contains(t, m.Roles["signal"][profile].Formats["private_http"].Writes, m.HTTPContract)
 	}
 }

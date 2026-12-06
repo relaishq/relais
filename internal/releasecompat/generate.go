@@ -369,13 +369,14 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	relayProfile := Profile{Formats: platform()}
 	relayProfile.Formats["relay_udp"] = Format{Reads: []int{1, 2, m.UDPContract}, Writes: []int{1}, Continues: []int{1, 2}}
 	delete(cp.Formats, "relay_udp")
-	m.Roles = map[string]map[string]Profile{"worker": {"legacy": worker(false, false), "split": worker(true, false)}, "control": {"default": cp}, "relay": {"default": relayProfile}, "signal": {"default": {Formats: common()}}}
+	m.Roles = map[string]map[string]Profile{"worker": {"legacy": worker(false, false), "split": worker(true, false)}, "control": {"default": cp}, "relay": {"default": relayProfile}, "signal": {}}
 
-	// Cold signaling sends reserved creates using the current private HTTP contract.
+	// Both signaling profiles submit keyed reserved creates, even on a warm start.
 	wakeFormats := common()
 	wakeHTTP := wakeFormats["private_http"]
 	wakeHTTP.Writes = []int{2, m.HTTPContract}
 	wakeFormats["private_http"] = wakeHTTP
+	m.Roles["signal"]["default"] = Profile{Formats: wakeFormats}
 	m.Roles["signal"]["wake"] = Profile{Formats: wakeFormats}
 
 	// The dial-out profile selects worker_link v3, including asynchronous rebind drain acknowledgement.

@@ -20,6 +20,14 @@ import (
 
 type unavailableStore struct{}
 
+func (unavailableStore) CreateRecorded(context.Context, string) (bool, error) {
+	return false, errors.New("store unavailable")
+}
+
+func (unavailableStore) AbandonWake(context.Context, sessionstore.WakeReservation) error {
+	panic("no reservation")
+}
+
 func (unavailableStore) ReserveWake(context.Context, sessionstore.WakeRequest, time.Duration) (sessionstore.WakeReservation, error) {
 	return sessionstore.WakeReservation{}, errors.New("private store error with test-secret")
 }

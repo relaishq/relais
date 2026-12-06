@@ -15,6 +15,8 @@ import (
 )
 
 type Reserver interface {
+	CreateRecorded(context.Context, string) (bool, error)
+	AbandonWake(context.Context, sessionstore.WakeReservation) error
 	ReserveWake(context.Context, sessionstore.WakeRequest, time.Duration) (sessionstore.WakeReservation, error)
 }
 
@@ -35,6 +37,13 @@ func (LocalDriver) EnsureRunning(ctx context.Context, generation string) error {
 	return err
 }
 
+type RecordQuery struct {
+	Key string `json:"key"`
+}
+type RecordStatus struct {
+	Recorded *bool `json:"recorded"`
+}
+
 type Request struct {
 	Request  sessionstore.WakeRequest `json:"request"`
 	Deadline time.Time                `json:"deadline"`
@@ -43,6 +52,32 @@ type Request struct {
 func Handler(store Reserver, driver Driver) http.Handler {
 	mux := http.NewServeMux()
 	slots := make(chan struct{}, sessionstore.MaxWakeReservations)
+	// A saturated launch queue must still distinguish an existing worker effect
+	// from the first use of a prepared key. This read cannot reserve or launch.
+	reads := make(chan struct{}, sessionstore.MaxWakeReservations)
+	mux.HandleFunc("POST /private/wake-status", func(w http.ResponseWriter, r *http.Request) {
+		var in RecordQuery
+		if !privateapi.Read(w, r, &in) {
+			return
+		}
+		if _, err := mediaworker.CreateKeyExpiry(in.Key); err != nil {
+			privateapi.Error(w, err, mediaworker.RemoteErrors)
+			return
+		}
+		select {
+		case reads <- struct{}{}:
+			defer func() { <-reads }()
+		default:
+			writeQuota(w)
+			return
+		}
+		recorded, err := store.CreateRecorded(r.Context(), in.Key)
+		if err != nil {
+			http.Error(w, "create status unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		privateapi.Write(w, RecordStatus{Recorded: &recorded})
+	})
 	mux.HandleFunc("POST /private/wake", func(w http.ResponseWriter, r *http.Request) {
 		var in Request
 		if !privateapi.Read(w, r, &in) {
@@ -91,6 +126,10 @@ func Handler(store Reserver, driver Driver) http.Handler {
 				log.Printf("activation driver failed: exit_status=%d stderr=%q", exit.ExitCode(), exit.Stderr[:min(len(exit.Stderr), 1024)])
 			} else {
 				log.Print("activation driver failed without an exit status")
+			}
+			if err := store.AbandonWake(ctx, res); err != nil {
+				privateapi.Error(w, mediaworker.ErrCreatePending, mediaworker.RemoteErrors)
+				return
 			}
 			http.Error(w, "runtime unavailable", http.StatusServiceUnavailable)
 			return

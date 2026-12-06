@@ -797,23 +797,29 @@ func (r *Redis) PutState(ctx context.Context, lease Lease, state []byte) error {
 		return err
 	}
 	seq := result[1].(string)
-	seal, err := r.aead(lease.SessionID, r.activeKey)
+	header := []byte{1, r.activeKey}
+	blob, err := r.sealState(lease.SessionID, seq, header, state)
 	if err != nil {
 		return err
 	}
-	header := []byte{1, r.activeKey}
-	nonce := make([]byte, seal.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return err
-	}
-	blob := append(header, nonce...)
-	blob = seal.Seal(blob, nonce, state, stateAAD(lease.SessionID, seq, header))
 	digest, err := r.stateDigest(lease.SessionID, r.activeKey, state)
 	if err != nil {
 		return err
 	}
 	_, err = r.run(ctx, "put", lease.SessionID, lease.Worker.String(), strconv.FormatUint(lease.Epoch, 10), 0, blob, seq, digest)
 	return err
+}
+func (r *Redis) sealState(id, seq string, header, state []byte) ([]byte, error) {
+	seal, err := r.aead(id, header[1])
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, seal.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	blob := append(header, nonce...)
+	return seal.Seal(blob, nonce, state, stateAAD(id, seq, header)), nil
 }
 func (r *Redis) GetState(ctx context.Context, id string) ([]byte, error) {
 	result, err := r.run(ctx, "state", id, "", "", 0)

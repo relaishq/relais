@@ -85,7 +85,8 @@ Redis unavailability can delay a call until recovery or lease expiry.
 Store contract 8 links a wake reservation to the controller's create journal.
 The private activation service belongs beside the runtime supervisor. It must
 stay reachable while control is stopped. Its Redis credential needs access to
-the deployment's wake hash only. The public signaling process needs neither a
+the deployment's wake hash and a field-existence check on the create journal.
+The public signaling process needs neither a
 Redis credential nor a snapshot key.
 See [ADR 0017 §2](../adr/0017-scale-to-zero-store-and-control.md#2-first-signaling-owns-wake-control-owns-admission).
 
@@ -94,7 +95,7 @@ first activation RPC so it can return the identity even after a lost reply.
 The private activation process passes `input.WakeRequest(key)` to
 `ReserveWake`. The digest binds the authenticated
 caller, offer bytes, placement and requested capabilities. After control is
-ready, supply the returned receipt in `input.Wake` to `Plane.CreateWithKey`.
+ready, signaling sends the receipt to `POST /private/reserved-calls`.
 Admission verifies the receipt and digest under the control lease and writes
 the worker locator in the same transaction that marks the attempt dispatched.
 
@@ -102,17 +103,32 @@ If a worker reply is lost, recovery looks up that key on the original worker
 instance. A definite result updates the journal and releases the wake slot in
 one transaction. During the one-minute key lifetime, a repeated reservation for
 a settled request uses the retained locator to recover the original answer.
-The worker holds the answer. The store holds the request digest and locator.
+The worker holds the private create receipt. The journal holds the digest and locator.
 `TestDispatchedWakeRecoversAnswerAndSettlesOnControlRestart` covers that retry.
 `TestReservedCreateReturnsDecryptedAudio` exercises the controller seam with a
 Pion caller and a test signaling adapter.
+
+Public signaling retains the dispatched reservation through capability
+negotiation. Under the control lease, an exact journal comparison chooses the
+final outcome. Success publishes the call ID and accepted mode with the
+encrypted SDP answer and releases the wake slot. Redis keeps the answer under
+`<prefix>control:{control}:answer:<create-key>` until the immutable retry
+deadline. Each answer is at most 64 KiB. The separate create hash
+`<prefix>control:{control}:creates` holds at most 1,024 entries. Filling it
+leaves all 1,024 control-record slots available for worker, drain and relay state.
+A persistence failure records the decision to end before invoking End. A
+successor finishes any pending end and retains the final failure for retries.
+`TestPublicCreateCrashThroughSignal` covers two worker successes across a
+control process exit, exact HTTPS replay and capability persistence failure.
 
 ### Local runtime setup
 
 Run `relais-control activate -socket /run/relais-wake/activate.sock` beside the
 local systemd manager. Give it the deployment Redis address, prefix, TLS
-settings and a dedicated ACL username and password. Limit that user to
-`<prefix>control:{control}:wake` with the permissions exercised by
+settings and a dedicated ACL username and password. Scope the wake commands to
+`<prefix>control:{control}:wake`. Add a separate Redis ACL selector
+`(+hexists ~<prefix>control:{control}:creates)` for the cold retry check. It
+returns one bit and grants no access to the journal contents or SDP. See
 `TestRedisWakeIngressReservesWithOnlyWakeHashAccess`. Use a supervisor-owned
 runtime directory accessible only to activation and signaling. For systemd,
 set `RuntimeDirectory=relais-wake` and `RuntimeDirectoryMode=0750` on the
@@ -124,8 +140,7 @@ normal control command, fixed private HTTP address, worker and relay registratio
 and control credentials. Set `Restart=on-failure`. Give the activation process
 permission to start instances of that template. The instance name is the store's
 desired generation. Its template instance must be the deployment's only control
-unit. Each retry with a request ID asks the driver to start that instance, even
-when control is already running. The supervisor coalesces repeated starts.
+unit. A request that cannot reach ready control asks the driver to start that instance. The supervisor coalesces repeated starts.
 The supervisor owns the control process after the HTTP request ends.
 For a public `startup_unavailable` response, check the activation service log
 for a wake store reservation failure or a driver failure. A failed systemctl
@@ -134,14 +149,23 @@ command records its exit status and up to 1024 bytes of stderr.
 On the signaling process, set `-activation-socket /run/relais-wake/activate.sock`
 and retain the usual `-control` origin. Use the `wake` signal profile for
 compatibility checks. This local driver requires signaling to reach the Unix socket.
-A validated new offer checks private admission before ordinary forwarding.
+A validated offer checks private admission. Ready control journals
+the request directly in the create journal on the warm path, without a cold wake slot.
 When admission is closed, activation reserves the digest and starts the unit.
-Signaling forwards the receipt and offer to private control. Only control can
-mark dispatch or settle the request. A retry carrying `Relais-Request-ID`
+Signaling forwards the receipt and offer to private control. Only control can mark dispatch or settle a dispatched request. A failed
+launcher can cancel its exact undispatched receipt. A retry carrying `Relais-Request-ID`
 always follows keyed admission. Both the local in-flight limit and the store's
-deployment limit are 64. Status, heartbeats, usage and raw media have no activation route.
+deployment limit are 64. Cold retries can check one journal field through
+`POST /private/wake-status` even when all launch slots are occupied. Up to
+64 concurrent checks can run at each service. This read cannot start the
+runtime. A signaling process retains up to 1,024 unsubmitted preparations
+until their one-minute deadlines. If signaling restarts, cold admission can
+use the journal existence check to distinguish first use from retry. If
+neither the issuing process nor the journal can establish first use, a
+supplied ID gets a conservative `pending` until authority returns or the key
+expires. Status, heartbeats, usage and raw media have no activation route.
 
-`TestColdFirstCallThroughPublicSignal` exercises HTTPS, a wake-only Redis ACL,
+`TestColdFirstCallThroughPublicSignal` exercises HTTPS, a restricted activation Redis ACL,
 the activation and control executables, and decrypted media using a test service
 manager. `TestConcurrentColdOffersShareOneRuntimeStart` covers simultaneous
 offers and a lost start reply.

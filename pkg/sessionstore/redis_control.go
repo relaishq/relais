@@ -38,16 +38,18 @@ if not live or c[1]~=holder or c[2]~=epoch then return {2} end
 if op=='renew' then
  c[3]=string.format('%.0f',now+ttl); redis.call('HSET',KEYS[1],'expires',c[3]); return reply()
 elseif op=='release' then redis.call('HSET',KEYS[1],'holder','','expires','0'); return {1}
-elseif op=='records' then return {1,redis.call('HGETALL',KEYS[1])}
+elseif op=='records' then return {1,redis.call('HGETALL',KEYS[1]),redis.call('HGETALL',KEYS[2])}
 elseif op=='retire_worker' then
  redis.call('HDEL',KEYS[1],'record:worker:'..ARGV[5],'record:drain:'..ARGV[5]); return {1}
 elseif op=='put' then
  local field='record:'..ARGV[5]
- if ARGV[6]=='' then redis.call('HDEL',KEYS[1],field); return {1} end
- if redis.call('HEXISTS',KEYS[1],field)==0 then
-  if redis.call('HLEN',KEYS[1])>=tonumber(ARGV[7])+3 then return {3} end
+ local journal = KEYS[2] or KEYS[1]
+ local overhead = KEYS[2] and 0 or 3
+ if ARGV[6]=='' then redis.call('HDEL',journal,field); return {1} end
+ if redis.call('HEXISTS',journal,field)==0 then
+  if redis.call('HLEN',journal)>=tonumber(ARGV[7])+overhead then return {3} end
  end
- redis.call('HSET',KEYS[1],field,ARGV[6]); return {1}
+ redis.call('HSET',journal,field,ARGV[6]); return {1}
 end
 return {4}
 `
@@ -72,7 +74,8 @@ return 0
 var controlLeaseScript = redis.NewScript(controlLeaseLua)
 var controlIntentScript = redis.NewScript(controlIntentLua)
 
-func (r *Redis) controlKey() string { return r.prefix + "control:{control}" }
+func (r *Redis) controlKey() string       { return r.prefix + "control:{control}" }
+func (r *Redis) createRecordsKey() string { return r.controlKey() + ":creates" }
 func (r *Redis) intentKey(id string) string {
 	return strings.Replace(r.keys(id)[0], r.prefix+"lease:", r.prefix+"control-intent:", 1)
 }
@@ -81,7 +84,11 @@ func (r *Redis) controlOperation(ctx context.Context, op string, lease ControlLe
 	defer cancel()
 	args := []interface{}{op, lease.Holder, strconv.FormatUint(lease.Epoch, 10), ttl.Milliseconds()}
 	args = append(args, extra...)
-	reply, err := controlLeaseScript.Run(ctx, r.client, []string{r.controlKey()}, args...).Slice()
+	keys := []string{r.controlKey()}
+	if op == "records" || op == "put" && strings.HasPrefix(extra[0].(string), "create:") {
+		keys = append(keys, r.createRecordsKey())
+	}
+	reply, err := controlLeaseScript.Run(ctx, r.client, keys, args...).Slice()
 	if err != nil {
 		return nil, classify("control_"+op, err)
 	}
@@ -145,25 +152,27 @@ func (r *Redis) ControlRecords(ctx context.Context, lease ControlLease) (map[str
 	if err != nil {
 		return nil, err
 	}
-	if len(reply) != 2 {
-		return nil, errors.New("sessionstore: invalid control records")
-	}
-	values, ok := reply[1].([]interface{})
-	if !ok || len(values)%2 != 0 {
+	if len(reply) != 3 {
 		return nil, errors.New("sessionstore: invalid control records")
 	}
 	out := map[string]json.RawMessage{}
-	for i := 0; i < len(values); i += 2 {
-		key := fmt.Sprint(values[i])
-		if strings.HasPrefix(key, "record:") {
-			data := json.RawMessage(fmt.Sprint(values[i+1]))
-			if !controlRecordValid(strings.TrimPrefix(key, "record:"), data) {
-				return nil, ErrControlLimit
+	for _, hash := range reply[1:] {
+		values, ok := hash.([]interface{})
+		if !ok || len(values)%2 != 0 {
+			return nil, errors.New("sessionstore: invalid control records")
+		}
+		for i := 0; i < len(values); i += 2 {
+			key := fmt.Sprint(values[i])
+			if strings.HasPrefix(key, "record:") {
+				data := json.RawMessage(fmt.Sprint(values[i+1]))
+				if !controlRecordValid(strings.TrimPrefix(key, "record:"), data) {
+					return nil, ErrControlLimit
+				}
+				out[strings.TrimPrefix(key, "record:")] = data
 			}
-			out[strings.TrimPrefix(key, "record:")] = data
 		}
 	}
-	if len(out) > MaxControlRecords {
+	if len(out) > MaxControlRecords+MaxCreateRecords {
 		return nil, ErrControlLimit
 	}
 	return out, nil
@@ -172,7 +181,11 @@ func (r *Redis) PutControlRecord(ctx context.Context, lease ControlLease, key st
 	if !controlRecordValid(key, data) {
 		return ErrControlLimit
 	}
-	_, err := r.controlOperation(ctx, "put", lease, 0, key, string(data), MaxControlRecords)
+	limit := MaxControlRecords
+	if strings.HasPrefix(key, "create:") {
+		limit = MaxCreateRecords
+	}
+	_, err := r.controlOperation(ctx, "put", lease, 0, key, string(data), limit)
 	return err
 }
 func (r *Redis) DeleteWorkerRegistration(ctx context.Context, lease ControlLease, name string) error {

@@ -172,9 +172,8 @@ func run(ctx context.Context, c config, output io.Writer) error {
 	}
 	transport := upstreamTransport()
 	defer transport.CloseIdleConnections()
-	var wake *wakeFrontend
-	if c.ActivationSocket != "" {
-		wake = newWakeFrontend(c.ActivationSocket, target.String(), transport)
+	wake := newWakeFrontend(c.ActivationSocket, target.String(), transport)
+	if wake.launcher != nil {
 		defer wake.launcher.CloseIdleConnections()
 	}
 	handler, err := signalingHandler(target, token, transport, time.Now, wake)
