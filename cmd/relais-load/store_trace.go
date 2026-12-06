@@ -113,7 +113,14 @@ type wireWindow struct {
 	CheckpointHSETFields map[string]*byteSizes `json:"checkpoint_hset_fields"`
 	CommitLatencyMS      []float64             `json:"commit_request_reply_ms,omitempty"`
 }
+type phaseLoad struct {
+	Phase          string  `json:"phase"`
+	ElapsedSeconds float64 `json:"elapsed_seconds"`
+	Load1          float64 `json:"load_1m"`
+}
+
 type storeTrace struct {
+	HostLoad       []phaseLoad                     `json:"host_load,omitempty"`
 	PhaseIntervals map[string][]storePhaseInterval `json:"phase_intervals"`
 	PhaseSeconds   map[string]float64              `json:"phase_seconds"`
 	Phases         map[string]*wireWindow          `json:"phases"`
@@ -152,6 +159,7 @@ func startStoreObserver(backend string) (*storeObserver, error) {
 	}
 	o := &storeObserver{listener: listener, backend: backend, phase: "setup", started: time.Now(), conns: map[net.Conn]bool{}, phaseAt: time.Now(), trace: storeTrace{PhaseSeconds: map[string]float64{}, Phases: map[string]*wireWindow{}, Seconds: map[int64]*wireWindow{}, Note: "Exact plaintext RESP request/reply sizes at an observing proxy on one runner. A separate MONITOR stream counts actual Lua HSET field/value lengths, including initialization and lease metadata. MONITOR overhead is outside application traffic but consumes this same runner. Both arms use the same observer; forwarding adds overhead. Client metrics remain authoritative by session/frame/owners. Script body submissions count every EVAL/SCRIPT LOAD, including warm repeated EVAL bodies. Script loads count actual SCRIPT LOAD commands; NOSCRIPT replies are separate. No Redis internal compilation/cache-hit count is inferred from a warm EVAL submission. Successful v10 commits supply ciphertext lengths and the full published metadata length (decoded from raw/delta arguments for six-argument commits). Transaction payloads sum ciphertext and full metadata; server-generated t and field names are counted separately in HSET evidence. HSET b/m/t field names are one byte each and t is the frozen eight-byte store-clock field. No plaintext or ciphertext values are retained. Failed/unknown replies count attempts but no successful component write. No TLS/NIC/log bytes measured."}}
 	o.phaseAt = o.started
+	o.recordHostLoad(o.started, o.phase)
 	o.trace.PhaseIntervals = map[string][]storePhaseInterval{}
 	o.wg.Add(1)
 	go func() {
@@ -179,9 +187,17 @@ func startStoreObserver(backend string) (*storeObserver, error) {
 	}
 	return o, nil
 }
+func (o *storeObserver) recordHostLoad(now time.Time, phase string) {
+	if load, ok := oneMinuteHostLoad(); ok {
+		o.trace.HostLoad = append(o.trace.HostLoad, phaseLoad{Phase: phase, ElapsedSeconds: now.Sub(o.started).Seconds(), Load1: load})
+	}
+}
+
 func (o *storeObserver) mark(phase string) {
 	o.mu.Lock()
-	o.finishPhase(time.Now())
+	now := time.Now()
+	o.finishPhase(now)
+	o.recordHostLoad(now, phase)
 	o.phase = phase
 	o.mu.Unlock()
 }
@@ -254,7 +270,9 @@ func (o *storeObserver) problem(err error) {
 func (o *storeObserver) close() storeTrace {
 	o.mu.Lock()
 	if !o.closed {
-		o.finishPhase(time.Now())
+		now := time.Now()
+		o.finishPhase(now)
+		o.recordHostLoad(now, "end")
 	}
 	o.closed = true
 	_ = o.listener.Close()

@@ -44,6 +44,7 @@ type topology struct {
 	Workers                               map[int]*clusterprocess.Child
 	Killed                                map[int]bool
 	statusRequests                        uint64
+	redisProcess                          *clusterprocess.Child
 	processes                             []*clusterprocess.Child
 	Network                               *nettopology.Topology
 	Targets                               []capacity.Target
@@ -57,9 +58,9 @@ func startTopology(ctx context.Context, m *clusterprocess.Manager, bin, dir stri
 	if len(selections) > 0 {
 		worker = selections[0]
 	}
-	return startConfiguredTopology(ctx, m, bin, dir, workers, mode, worker, false)
+	return startConfiguredTopology(ctx, m, bin, dir, workers, mode, worker, false, "")
 }
-func startConfiguredTopology(ctx context.Context, m *clusterprocess.Manager, bin, dir string, workers int, mode string, worker workerdriver.Options, observe bool) (_ *topology, runErr error) {
+func startConfiguredTopology(ctx context.Context, m *clusterprocess.Manager, bin, dir string, workers int, mode string, worker workerdriver.Options, observe bool, referenceAddr string) (_ *topology, runErr error) {
 	t := &topology{Workers: map[int]*clusterprocess.Child{}, Launch: map[int]*workerLaunch{}, Manager: m, Dir: dir}
 	defer func() {
 		if runErr != nil {
@@ -73,48 +74,24 @@ func startConfiguredTopology(ctx context.Context, m *clusterprocess.Manager, bin
 			return nil, err
 		}
 	}
-	addr, err := redisAddress(t.Network)
-	if err != nil {
-		return nil, err
-	}
-	if err := redisendpoint.ValidateDev(addr); err != nil {
-		return nil, err
-	}
-	_, port, _ := net.SplitHostPort(addr)
-	password := ""
-	if t.Network != nil {
-		var secret [32]byte
-		if _, err := rand.Read(secret[:]); err != nil {
+	addr, password := referenceAddr, ""
+	if referenceAddr == "" {
+		addr, password, err = t.startRedis(ctx, dir)
+		if err != nil {
 			return nil, err
 		}
-		password = hex.EncodeToString(secret[:])
+	} else {
+		t.Targets = append(t.Targets, capacity.Target{Name: "store", RedisAddr: addr})
 	}
-	redisArgs, removeConfig, err := redisCommand(t.Network, "redis-server", port, dir, password)
-	if err != nil {
-		return nil, err
-	}
-	defer removeConfig()
-	redis, err := startRole(m, t.Network, dir, "redis", os.Environ(), redisArgs...)
-	if err != nil {
-		return nil, err
-	}
-	t.processes = append(t.processes, redis)
-	startup, stop := context.WithTimeout(ctx, 10*time.Second)
-	err = clusterprocess.WaitTCP(startup, addr, redis)
-	stop()
-	if err != nil {
-		return nil, err
-	}
-	if err := pingRedis(ctx, addr, password); err != nil {
-		return nil, err
-	}
-	t.Targets = append(t.Targets, capacity.Target{Name: "store", PID: redis.PID(), Done: redis.Done(), Err: redis.Err, RedisAddr: addr, RedisPassword: password})
 	var key [32]byte
 	if _, err := rand.Read(key[:]); err != nil {
 		return nil, err
 	}
 	t.RedisAddr, t.RedisPassword, t.Prefix = addr, password, "relais:load:"+filepath.Base(dir)+":"
-	if observe {
+	if referenceAddr != "" {
+		// Each arm has an isolated namespace of the same wire length.
+		t.Prefix = "relais:load:" + rand.Text()[:7] + ":"
+	} else if observe {
 		t.Prefix = "relais:load:matched:"
 	}
 	t.OldKey = key
@@ -226,6 +203,46 @@ func startConfiguredTopology(ctx context.Context, m *clusterprocess.Manager, bin
 	return t, err
 }
 
+func (t *topology) startRedis(ctx context.Context, dir string) (string, string, error) {
+	addr, err := redisAddress(t.Network)
+	if err != nil {
+		return "", "", err
+	}
+	if err := redisendpoint.ValidateDev(addr); err != nil {
+		return "", "", err
+	}
+	_, port, _ := net.SplitHostPort(addr)
+	password := ""
+	if t.Network != nil {
+		var secret [32]byte
+		if _, err := rand.Read(secret[:]); err != nil {
+			return "", "", err
+		}
+		password = hex.EncodeToString(secret[:])
+	}
+	redisArgs, removeConfig, err := redisCommand(t.Network, "redis-server", port, dir, password)
+	if err != nil {
+		return "", "", err
+	}
+	defer removeConfig()
+	redis, err := startRole(t.Manager, t.Network, dir, "redis", os.Environ(), redisArgs...)
+	if err != nil {
+		return "", "", err
+	}
+	t.redisProcess = redis
+	startup, stop := context.WithTimeout(ctx, 10*time.Second)
+	err = clusterprocess.WaitTCP(startup, addr, redis)
+	stop()
+	if err != nil {
+		return "", "", err
+	}
+	if err := pingRedis(ctx, addr, password); err != nil {
+		return "", "", err
+	}
+	t.Targets = append(t.Targets, capacity.Target{Name: "store", PID: redis.PID(), Done: redis.Done(), Err: redis.Err, RedisAddr: addr, RedisPassword: password})
+	return addr, password, nil
+}
+
 func serviceEnv(key, addr, prefix string) []string {
 	env := []string{}
 	for _, entry := range os.Environ() {
@@ -262,16 +279,20 @@ func (t *topology) kill(worker int) error {
 	return nil
 }
 
-func (t *topology) close() error {
-	for i := len(t.processes) - 1; i >= 1; i-- {
+func (t *topology) stopServices() {
+	for i := len(t.processes) - 1; i >= 0; i-- {
 		t.processes[i].Stop()
 	}
+}
+
+func (t *topology) close() error {
+	t.stopServices()
 	if t.Observer != nil {
 		t.Trace = t.Observer.close()
 		t.Observer = nil
 	}
-	if len(t.processes) > 0 {
-		t.processes[0].Stop()
+	if t.redisProcess != nil {
+		t.redisProcess.Stop()
 	}
 	if t.Network != nil {
 		return t.Network.Close()
