@@ -141,6 +141,7 @@ type Memory struct {
 	wakeGeneration     string
 	wakes              map[string]wakeEntry
 	controlLease       ControlLease
+	cleanupRecords     map[string]json.RawMessage
 	createRecords      map[string]json.RawMessage
 	controlRecords     map[string]json.RawMessage
 	controlIntents     map[string]ControlIntent

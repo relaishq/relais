@@ -14,6 +14,10 @@ const (
 	MaxCreateRecords      = 1024
 	MaxControlRecordBytes = 4096
 	MaxControlIntents     = 8192
+	MaxCleanupRecords     = 8192
+	maxControlKeyBytes    = 256
+	// Cleanup keys include the full session ID and a decimal uint64 epoch.
+	maxCleanupKeyBytes = len("cleanup:observed:") + 20 + 1 + maxControlKeyBytes
 )
 
 var ErrControlLimit = errors.New("sessionstore: control metadata limit exceeded")
@@ -57,6 +61,14 @@ type ControlStore interface {
 	DeleteControlIntent(context.Context, string, string) error
 }
 
+// CleanupJournal extends managed restart with deployment-slot terminal work.
+// Cleanup rows have their own capacity and retain the exact old tenure.
+type CleanupJournal interface {
+	ControlStore
+	CleanupRecords(context.Context, ControlLease) (map[string]json.RawMessage, error)
+	PutCleanupRecord(context.Context, ControlLease, string, json.RawMessage) error
+}
+
 type transitionIntentKey struct{}
 type transitionIntent struct{ ID, Token string }
 
@@ -70,7 +82,10 @@ func validControl(holder string, ttl time.Duration) bool {
 	return holder != "" && len(holder) <= 128 && ttl >= time.Millisecond && ttl <= 30*time.Second
 }
 func controlRecordValid(key string, data []byte) bool {
-	return key != "" && len(key) <= 256 && len(data) <= MaxControlRecordBytes && (len(data) == 0 || json.Valid(data))
+	return recordValid(key, data, maxControlKeyBytes)
+}
+func recordValid(key string, data []byte, keyLimit int) bool {
+	return key != "" && len(key) <= keyLimit && len(data) <= MaxControlRecordBytes && (len(data) == 0 || json.Valid(data))
 }
 func intentBody(intent ControlIntent) ([]byte, error) {
 	if intent.ID == "" || len(intent.ID) > 256 || intent.Token == "" || len(intent.Token) > 128 || intent.Kind == "" {
@@ -152,11 +167,38 @@ func (m *Memory) ControlRecords(ctx context.Context, lease ControlLease) (map[st
 	}
 	return out, nil
 }
+func (m *Memory) CleanupRecords(ctx context.Context, lease ControlLease) (map[string]json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.holdsControl(lease) {
+		return nil, ErrLeaseLost
+	}
+	out := make(map[string]json.RawMessage, len(m.cleanupRecords))
+	for k, v := range m.cleanupRecords {
+		out[k] = bytes.Clone(v)
+	}
+	return out, nil
+}
+
 func (m *Memory) PutControlRecord(ctx context.Context, lease ControlLease, key string, data json.RawMessage) error {
+	if strings.HasPrefix(key, "create:") {
+		return m.putRecord(ctx, lease, &m.createRecords, MaxCreateRecords, maxControlKeyBytes, key, data)
+	}
+	return m.putRecord(ctx, lease, &m.controlRecords, MaxControlRecords, maxControlKeyBytes, key, data)
+}
+
+func (m *Memory) PutCleanupRecord(ctx context.Context, lease ControlLease, key string, data json.RawMessage) error {
+	return m.putRecord(ctx, lease, &m.cleanupRecords, MaxCleanupRecords, maxCleanupKeyBytes, key, data)
+}
+
+func (m *Memory) putRecord(ctx context.Context, lease ControlLease, records *map[string]json.RawMessage, limit, keyLimit int, key string, data json.RawMessage) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !controlRecordValid(key, data) {
+	if !recordValid(key, data, keyLimit) {
 		return ErrControlLimit
 	}
 	m.mu.Lock()
@@ -164,13 +206,11 @@ func (m *Memory) PutControlRecord(ctx context.Context, lease ControlLease, key s
 	if !m.holdsControl(lease) {
 		return ErrLeaseLost
 	}
-	records, limit := &m.controlRecords, MaxControlRecords
-	if strings.HasPrefix(key, "create:") {
-		records, limit = &m.createRecords, MaxCreateRecords
-	}
 	if len(data) == 0 {
 		delete(*records, key)
-		delete(m.createAnswers, key)
+		if records == &m.createRecords {
+			delete(m.createAnswers, key)
+		}
 		return nil
 	}
 	if *records == nil {

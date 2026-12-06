@@ -328,6 +328,29 @@ func (r *Redis) DeleteSession(ctx context.Context, id string) error {
 	return r.client.Del(ctx, r.key(id)).Err()
 }
 
+// WATCH covers only the frame hash. Ownership can be on a different primary.
+// Any successor append between the observation and EXEC invalidates deletion.
+func (r *Redis) DeleteSessionIf(ctx context.Context, id string, retired func() (bool, error)) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	key := r.key(id)
+	err := r.client.Watch(ctx, func(tx *redis.Tx) error {
+		ok, err := retired()
+		if !ok || err != nil {
+			return err
+		}
+		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.Del(ctx, key)
+			return nil
+		})
+		return err
+	}, key)
+	if errors.Is(err, redis.TxFailedErr) {
+		return ErrSessionChanged
+	}
+	return err
+}
+
 // Redis TIME returns seconds plus microseconds, without zero padding.
 func redisTime(raw string) (time.Time, error) {
 	sec, micros, ok := strings.Cut(raw, ".")

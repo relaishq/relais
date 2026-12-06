@@ -148,6 +148,14 @@ type call struct {
 	cleanupPlanned bool
 	cleanupAfter   time.Time
 	cleanupDelay   time.Duration
+
+	observedCleanup        *observedCleanup // guarded by mu
+	cleanupJournalPending  bool             // retry the journal before conditional effects
+	forgottenDuringCleanup bool             // registry lock; keep only the pending fallback on this call
+	cleanupRestored        bool             // introduced by the last durable rebuild
+	cleanupWithoutJournal  bool             // capacity fallback; never acknowledge a journal row
+	cleanupError           string           // last failed attempt, guarded by the plane registry lock
+
 	// hungUp records a completed End; retained retries keep this call.
 	hungUp atomic.Bool
 	mu     sync.Mutex // serializes moves, takeovers, End and terminal reconciliation
@@ -446,7 +454,12 @@ func (p *Plane) forget(c *call) {
 	defer p.mu.Unlock()
 
 	if p.calls[c.id] == c {
-		delete(p.calls, c.id)
+		if c.observedCleanup != nil {
+			// A successor can end while the original call still owes cleanup.
+			c.forgottenDuringCleanup = true
+		} else {
+			delete(p.calls, c.id)
+		}
 	}
 }
 
@@ -455,7 +468,7 @@ func (p *Plane) lookup(id string) (*call, error) {
 	defer p.mu.Unlock()
 
 	c := p.calls[id]
-	if c == nil {
+	if c == nil || c.forgottenDuringCleanup {
 		return nil, ErrUnknownCall
 	}
 
@@ -602,15 +615,15 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 	}
 	defer p.unreserveCreate(w, createKey)
 
+	observed := placed
 	if placed.Epoch == 0 {
 		placed = sessionstore.Lease{SessionID: id, Worker: w.addr}
-	}
-	c := p.adoptCreatedCall(placed, slot)
-	if placed.Epoch == 0 {
+		observed = placed
 		if lease, err := p.store.Get(ctx, id); err == nil {
-			c.rememberLease(lease)
+			observed = lease
 		}
 	}
+	p.adoptCreatedCall(observed, slot)
 	return mediaworker.CreateReply{ID: id, Answer: answer, Lease: placed}, nil
 }
 
@@ -1056,7 +1069,7 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 		workers = append(workers, w)
 	}
 	// Copy registry flags here; metadata uses its own brief lock below.
-	status := Status{Rebuild: p.RebuildStatus(), SessionStoreKeys: inventory, Workers: []WorkerStatus{}, Calls: []CallStatus{}, Takeovers: p.recentTakeovers(), LostCount: p.lostCount}
+	status := Status{SessionStoreKeys: inventory, Workers: []WorkerStatus{}, Calls: []CallStatus{}, Takeovers: p.recentTakeovers(), LostCount: p.lostCount}
 	for _, w := range workers {
 		knowledge := w.observation.knowledge()
 		worker := WorkerStatus{Link: p.linkStatusLocked(w), Name: w.name, Address: w.addr, Draining: knowledge.draining, Dead: knowledge.dead, LivenessUnknown: knowledge.livenessUnknown, Recovering: knowledge.recovering, LastHeartbeat: knowledge.lastHeartbeat}
@@ -1126,11 +1139,12 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 	live := status.Calls[:0]
 	for _, cs := range status.Calls {
 		c := calls[cs.ID]
-		if p.calls[cs.ID] == c && !c.terminal {
+		if p.calls[cs.ID] == c && !c.terminal && !c.forgottenDuringCleanup && (c.observedCleanup == nil || cs.Epoch > c.observedCleanup.Lease.Epoch) {
 			live = append(live, cs)
 		}
 	}
 	status.Calls = live
+	status.Rebuild = p.rebuildStatusLocked()
 	status.Ready, status.Pool = p.readyLocked(), p.poolLocked(time.Now())
 	status.Takeovers, status.LostCount = p.recentTakeovers(), p.lostCount
 	for name, binding := range p.relaySet {

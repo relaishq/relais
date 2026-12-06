@@ -39,9 +39,10 @@ if op=='renew' then
  c[3]=string.format('%.0f',now+ttl); redis.call('HSET',KEYS[1],'expires',c[3]); return reply()
 elseif op=='release' then redis.call('HSET',KEYS[1],'holder','','expires','0'); return {1}
 elseif op=='records' then return {1,redis.call('HGETALL',KEYS[1]),redis.call('HGETALL',KEYS[2])}
+elseif op=='cleanups' then return {1,redis.call('HGETALL',KEYS[2])}
 elseif op=='retire_worker' then
  redis.call('HDEL',KEYS[1],'record:worker:'..ARGV[5],'record:drain:'..ARGV[5]); return {1}
-elseif op=='put' then
+elseif op=='put' or op=='put_cleanup' then
  local field='record:'..ARGV[5]
  local journal = KEYS[2] or KEYS[1]
  local overhead = KEYS[2] and 0 or 3
@@ -74,8 +75,9 @@ return 0
 var controlLeaseScript = redis.NewScript(controlLeaseLua)
 var controlIntentScript = redis.NewScript(controlIntentLua)
 
-func (r *Redis) controlKey() string       { return r.prefix + "control:{control}" }
-func (r *Redis) createRecordsKey() string { return r.controlKey() + ":creates" }
+func (r *Redis) controlKey() string        { return r.prefix + "control:{control}" }
+func (r *Redis) createRecordsKey() string  { return r.controlKey() + ":creates" }
+func (r *Redis) cleanupRecordsKey() string { return r.controlKey() + ":cleanups" }
 func (r *Redis) intentKey(id string) string {
 	return strings.Replace(r.keys(id)[0], r.prefix+"lease:", r.prefix+"control-intent:", 1)
 }
@@ -87,6 +89,8 @@ func (r *Redis) controlOperation(ctx context.Context, op string, lease ControlLe
 	keys := []string{r.controlKey()}
 	if op == "records" || op == "put" && strings.HasPrefix(extra[0].(string), "create:") {
 		keys = append(keys, r.createRecordsKey())
+	} else if op == "cleanups" || op == "put_cleanup" {
+		keys = append(keys, r.cleanupRecordsKey())
 	}
 	reply, err := controlLeaseScript.Run(ctx, r.client, keys, args...).Slice()
 	if err != nil {
@@ -155,8 +159,22 @@ func (r *Redis) ControlRecords(ctx context.Context, lease ControlLease) (map[str
 	if len(reply) != 3 {
 		return nil, errors.New("sessionstore: invalid control records")
 	}
+	return decodeControlRecords(reply[1:], MaxControlRecords+MaxCreateRecords, maxControlKeyBytes)
+}
+func (r *Redis) CleanupRecords(ctx context.Context, lease ControlLease) (map[string]json.RawMessage, error) {
+	reply, err := r.controlOperation(ctx, "cleanups", lease, 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(reply) != 2 {
+		return nil, errors.New("sessionstore: invalid cleanup records")
+	}
+	return decodeControlRecords(reply[1:], MaxCleanupRecords, maxCleanupKeyBytes)
+}
+
+func decodeControlRecords(hashes []interface{}, limit, keyLimit int) (map[string]json.RawMessage, error) {
 	out := map[string]json.RawMessage{}
-	for _, hash := range reply[1:] {
+	for _, hash := range hashes {
 		values, ok := hash.([]interface{})
 		if !ok || len(values)%2 != 0 {
 			return nil, errors.New("sessionstore: invalid control records")
@@ -165,14 +183,14 @@ func (r *Redis) ControlRecords(ctx context.Context, lease ControlLease) (map[str
 			key := fmt.Sprint(values[i])
 			if strings.HasPrefix(key, "record:") {
 				data := json.RawMessage(fmt.Sprint(values[i+1]))
-				if !controlRecordValid(strings.TrimPrefix(key, "record:"), data) {
+				if !recordValid(strings.TrimPrefix(key, "record:"), data, keyLimit) {
 					return nil, ErrControlLimit
 				}
 				out[strings.TrimPrefix(key, "record:")] = data
 			}
 		}
 	}
-	if len(out) > MaxControlRecords+MaxCreateRecords {
+	if len(out) > limit {
 		return nil, ErrControlLimit
 	}
 	return out, nil
@@ -186,6 +204,13 @@ func (r *Redis) PutControlRecord(ctx context.Context, lease ControlLease, key st
 		limit = MaxCreateRecords
 	}
 	_, err := r.controlOperation(ctx, "put", lease, 0, key, string(data), limit)
+	return err
+}
+func (r *Redis) PutCleanupRecord(ctx context.Context, lease ControlLease, key string, data json.RawMessage) error {
+	if !recordValid(key, data, maxCleanupKeyBytes) {
+		return ErrControlLimit
+	}
+	_, err := r.controlOperation(ctx, "put_cleanup", lease, 0, key, string(data), MaxCleanupRecords)
 	return err
 }
 func (r *Redis) DeleteWorkerRegistration(ctx context.Context, lease ControlLease, name string) error {

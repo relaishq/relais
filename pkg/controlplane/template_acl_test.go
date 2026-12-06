@@ -15,6 +15,7 @@ import (
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/redisendpoint"
 	"github.com/relaishq/relais/internal/redistestenv"
+	"github.com/relaishq/relais/pkg/framecache"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/relaishq/relais/pkg/storage"
@@ -146,6 +147,15 @@ func TestControlTemplateACLMutationReadiness(t *testing.T) {
 			require.NoError(t, err)
 			require.Contains(t, records, "worker:worker")
 			require.NoError(t, plane.MarkDraining("worker"))
+			cache, err := framecache.NewRedis(ctx, storage.RedisConfig{Addr: address, Username: user, Password: password, Prefix: prefix}, make([]byte, 32), framecache.Limits{})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, cache.Close()) })
+			frame := framecache.Frame{Track: framecache.Track{Kind: "video", SSRC: 1}, Keyframe: true, Packets: []framecache.Packet{{Marker: true, Payload: []byte{1}}}}
+			require.NoError(t, cache.Append(ctx, "retired", frame))
+			require.NoError(t, cache.DeleteSessionIf(ctx, "retired", func() (bool, error) { return true, nil }))
+			frames, err := cache.Current(ctx, "retired", frame.Track)
+			require.NoError(t, err)
+			require.Empty(t, frames)
 		})
 	}
 }

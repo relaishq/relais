@@ -74,19 +74,23 @@ type RestartOutcome struct {
 	Code      string `json:"code,omitempty"`
 }
 type RebuildStatus struct {
-	Phase     string           `json:"phase"`
-	Started   time.Time        `json:"started"`
-	ReadyAt   time.Time        `json:"ready_at,omitempty"`
-	Duration  time.Duration    `json:"duration"`
-	LeaseWait time.Duration    `json:"lease_wait"`
-	Error     string           `json:"error,omitempty"`
-	Outcomes  []RestartOutcome `json:"outcomes"`
+	PendingCleanups int              `json:"pending_cleanups"`
+	StuckCleanups   int              `json:"stuck_cleanups"`
+	CleanupError    string           `json:"cleanup_error,omitempty"`
+	Phase           string           `json:"phase"`
+	Started         time.Time        `json:"started"`
+	ReadyAt         time.Time        `json:"ready_at,omitempty"`
+	Duration        time.Duration    `json:"duration"`
+	LeaseWait       time.Duration    `json:"lease_wait"`
+	Error           string           `json:"error,omitempty"`
+	Outcomes        []RestartOutcome `json:"outcomes"`
 }
 type controlGuard struct {
 	lease    sessionstore.ControlLease
 	deadline time.Time // local monotonic time; never compare clocks across hosts
 }
 type restartState struct {
+	cleanupJournal sessionstore.CleanupJournal
 	store          sessionstore.ControlStore
 	guard          atomic.Pointer[controlGuard]
 	ready          atomic.Bool
@@ -100,6 +104,7 @@ type restartState struct {
 	logs           map[string]time.Time
 	busyKeys       map[string]chan struct{}
 	creates        map[string]*pendingCreate
+	cleanups       map[string]*call // guarded by the plane registry lock, independent of live calls
 }
 
 func randomToken() string {
@@ -117,7 +122,8 @@ func (p *Plane) EnableRestart() error {
 	if !ok {
 		return errors.New("controlplane: restart requires a durable control store")
 	}
-	p.restart = &restartState{store: store, authority: make(chan struct{}, 1), status: RebuildStatus{Phase: "waiting_lease", Started: time.Now(), Outcomes: []RestartOutcome{}}}
+	cleanupJournal, _ := store.(sessionstore.CleanupJournal)
+	p.restart = &restartState{store: store, cleanupJournal: cleanupJournal, cleanups: make(map[string]*call), authority: make(chan struct{}, 1), status: RebuildStatus{Phase: "waiting_lease", Started: time.Now(), Outcomes: []RestartOutcome{}}}
 	return nil
 }
 func (p *Plane) controlAuthority() bool {
@@ -154,13 +160,37 @@ func (p *Plane) controlLease() (sessionstore.ControlLease, error) {
 	return guard.lease, nil
 }
 func (p *Plane) RebuildStatus() *RebuildStatus {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rebuildStatusLocked()
+}
+
+func (p *Plane) rebuildStatusLocked() *RebuildStatus {
 	if p.restart == nil {
 		return nil
 	}
 	p.restart.mu.Lock()
-	defer p.restart.mu.Unlock()
 	status := p.restart.status
 	status.Outcomes = append([]RestartOutcome{}, status.Outcomes...)
+	p.restart.mu.Unlock()
+	count := func(c *call) {
+		if !c.cleanupPending || c.observedCleanup == nil {
+			return
+		}
+		status.PendingCleanups++
+		if c.cleanupError != "" {
+			status.StuckCleanups++
+			if status.CleanupError == "" || c.cleanupError < status.CleanupError {
+				status.CleanupError = c.cleanupError
+			}
+		}
+	}
+	for _, c := range p.restart.cleanups {
+		count(c)
+	}
+	for _, c := range p.calls {
+		count(c)
+	}
 	if status.ReadyAt.IsZero() {
 		status.Duration = time.Since(status.Started)
 	}
@@ -664,6 +694,15 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	if err != nil {
 		return err
 	}
+	if p.restart.cleanupJournal != nil {
+		records, err := p.restart.cleanupJournal.CleanupRecords(ctx, lease)
+		if err != nil {
+			return err
+		}
+		if err := p.restoreObservedCleanups(records); err != nil {
+			return err
+		}
+	}
 	if err := p.restoreRelayCutoffs(records); err != nil {
 		return err
 	}
@@ -969,6 +1008,10 @@ func (p *Plane) forgetTerminalTenure(ctx context.Context, lease sessionstore.Lea
 func (p *Plane) rebuildCall(lease sessionstore.Lease) *call {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.rebuildCallLocked(lease)
+}
+
+func (p *Plane) rebuildCallLocked(lease sessionstore.Lease) *call {
 	c := p.calls[lease.SessionID]
 	if c == nil {
 		c = &call{id: lease.SessionID, lease: lease}
@@ -1008,7 +1051,8 @@ func (p *Plane) finishIntent(c *call) {
 		return
 	}
 	p.mu.Lock()
-	pending := c.cleanupPending
+	// An observed cleanup predating this intent belongs to an older tenure.
+	pending := c.cleanupPending && c.observedCleanup == nil
 	pending = pending || p.recovery.pendingLocked(c.id)
 	p.mu.Unlock()
 	if pending {

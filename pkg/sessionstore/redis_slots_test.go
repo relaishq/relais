@@ -29,6 +29,7 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"session transitions and recovery", sessionLua, keys},
 			{"lease-checked wake and replay operations", wakeLua, r.wakeKeys("public_create", id)},
 			{"control authority and records", controlLeaseLua, []string{r.controlKey(), r.createRecordsKey()}},
+			{"terminal cleanup records", controlLeaseLua, []string{r.controlKey(), r.cleanupRecordsKey()}},
 			{"control session intent", controlIntentLua, []string{r.intentKey(id)}},
 			{"worker-index fenced EVALSHA check", sessionLua, keys},
 			{"route-restore owner read", sessionLua, keys},
