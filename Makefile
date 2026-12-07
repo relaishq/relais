@@ -20,7 +20,7 @@ BUILD_TIME ?= $(shell date -u '+%Y-%m-%d_%H:%M:%S')
 # Linker flags (populate pkg/buildinfo)
 LDFLAGS=-ldflags "-X github.com/relaishq/relais/pkg/buildinfo.Version=$(VERSION) -X github.com/relaishq/relais/pkg/buildinfo.Commit=$(COMMIT) -X github.com/relaishq/relais/pkg/buildinfo.Date=$(BUILD_TIME)"
 
-.PHONY: check check-quality check-rules test-external-module test-ci-scripts test-python-agent test-demo-page test-unit-local all build clean test coverage deps lint lint-install vet fmt bench profile test-streams test-stream-groups test-cluster test-unit test-harness test-harness-short test-harness-timing test-harness-smoke test-full demo demo-cluster demo-agent crash-run release-pair release-pair-source help
+.PHONY: check check-quality check-rules test-external-module test-ci-scripts test-python-agent test-demo-page test-inventories test-affected test-unit-local all build clean test coverage deps lint lint-install vet fmt bench profile test-streams test-stream-groups test-cluster test-unit test-harness test-harness-short test-harness-timing test-harness-smoke test-full demo demo-cluster demo-agent crash-run release-pair release-pair-source help
 
 all: test build
 
@@ -97,6 +97,7 @@ check-quality: ## Run every PR quality gate in CI order
 	$(MAKE) test-ci-scripts
 	$(MAKE) test-python-agent
 	$(MAKE) test-demo-page
+	$(MAKE) test-inventories
 	$(MAKE) test-operator
 	$(MAKE) check-rules
 
@@ -114,6 +115,9 @@ test-python-agent: ## Test the pinned Python agent in a throwaway Python 3.12 ve
 
 test-demo-page: ## Test demo page verdict logic
 	node --test cmd/relais-demo/*.test.cjs
+
+test-inventories: ## Check cross-package inventories (error classes in signaling and docs); no Redis
+	$(GOTEST) -count=1 -run '^TestControlErrorPolicyCompleteness$$' ./cmd/relais-signal
 
 test-unit-local: ## Run race units with an owned Redis and CI test requirements
 	python3 scripts/dev/with-redis.py $(MAKE) test-unit
@@ -180,6 +184,20 @@ test-unit: pinned-modules ## Run all non-harness tests with the race detector; s
 	# controlplane 440 s); 10m timed out on slow runners. Keep about 2x headroom.
 	$(GOTEST) -race -v -count=1 -timeout 20m $(filter-out github.com/relaishq/relais/internal/operatorevidence/judge-src,$(UNIT_PKGS))
 	$(MAKE) test-unit-judge
+
+# Before handover: race-test changed packages, packages whose tests read a changed file,
+# and every package that imports them; the call harness and the evidence judge run through
+# their own targets (test-harness-short, test-unit-judge with -short as on PRs).
+# Set RELAIS_TEST_REDIS_ADDR for Redis suites.
+BASE ?= origin/main
+test-affected: ## Race-test packages a change can break (BASE=origin/main)
+	@set -e; pkgs="$$(python3 scripts/ci/affected_packages.py "$(BASE)")"; \
+	harness=github.com/relaishq/relais/pkg/callharness; judge=github.com/relaishq/relais/internal/operatorevidence/judge-src; \
+	rest="$$(printf '%s\n' $$pkgs | grep -vx -e "$$harness" -e "$$judge" || true)"; \
+	if [ -z "$$pkgs" ]; then echo "no affected Go packages"; fi; \
+	if [ -n "$$rest" ]; then echo "$$rest"; $(MAKE) pinned-modules; $(GOTEST) -race -count=1 -timeout 20m $$rest; fi; \
+	if printf '%s\n' $$pkgs | grep -qx "$$harness"; then $(MAKE) test-harness-short; fi; \
+	if printf '%s\n' $$pkgs | grep -qx "$$judge"; then $(MAKE) test-unit-judge JUDGE_FLAGS=-short; fi
 
 .PHONY: test-unit-judge
 test-unit-judge: pinned-modules ## Run evidence judge race tests alone; JUDGE_FLAGS=-short samples exhaustive sweeps for PRs

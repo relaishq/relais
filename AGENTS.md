@@ -2,7 +2,7 @@
 
 This file provides guidance to coding agents when working with code in this repository.
 
-Before handing over a change, run `make check-quality` and the tests of the packages you changed. CI on the exact revision (the PR head, or the batch head when PRs merge in a batch) is the final validation; run the full `make check` locally only when CI cannot run it. See [CODING_STANDARDS.md](CODING_STANDARDS.md) for the review checklist.
+Before handing over a change, run `make check-quality` and `make test-affected`. A change can break packages it does not touch: process tests in `cmd/` exercise `pkg/` code, and inventory tests read docs. `make test-affected` race-tests the changed packages, packages whose tests read a changed file, and every package that imports them (`python3 scripts/ci/affected_packages.py` lists them). When that list is large or the machine is busy, push and let CI run them; CI on this public repository is free. CI on the exact revision (the PR head, or the batch head when PRs merge in a batch) is the final validation; run the full `make check` locally only when CI cannot run it. See [CODING_STANDARDS.md](CODING_STANDARDS.md) for the review checklist.
 
 ## Build Commands
 
