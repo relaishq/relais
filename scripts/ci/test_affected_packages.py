@@ -46,6 +46,12 @@ class AffectedPackagesTests(unittest.TestCase):
         self.package('cmd/other', tests={'other_test.go': 'nothing'})
         self.assertEqual(affected({'docs/api_reference.md'}, self.packages, self.root), [f'{M}/cmd/signal'])
 
+    def test_go_source_read_as_text_selects_its_reader(self):
+        self.package('cmd/load')
+        self.package('internal/compat', tests={'preflight_test.go': 'os.ReadFile("../../cmd/load/soak.go")'})
+        self.assertEqual(affected({'cmd/load/soak.go'}, self.packages, self.root),
+                         [f'{M}/cmd/load', f'{M}/internal/compat'])
+
     def test_path_built_with_filepath_join_selects_its_reader(self):
         self.package('internal/rehearsal', tests={'flake_test.go':
             'filepath.Join("..", "..", "scripts", "ci", "fixtures", "refusal.json")'})

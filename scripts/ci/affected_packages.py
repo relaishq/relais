@@ -6,7 +6,7 @@ inventory tests read docs that another change edits. This lists:
 
 - each package that owns a changed Go or testdata file, and each package whose //go:embed
   patterns cover a changed path (including a deleted one),
-- each package whose test files name a changed non-Go file (repository-relative, or
+- each package whose test files name a changed file (Go source included) (repository-relative, or
   relative to the test package's directory, such as ../../docs/api_reference.md),
 - every package that imports any of those, directly or transitively, including through tests.
 
@@ -84,7 +84,7 @@ def affected(changed, packages, root):
     """Return sorted import paths affected by changed repository-relative paths."""
     root = Path(root)
     by_dir = {str(Path(p['Dir']).relative_to(root)): p for p in packages}
-    seeds, other = set(), []
+    seeds = set()
     for path in changed:
         owner = owner_of(path, by_dir)
         if owner:
@@ -92,14 +92,12 @@ def affected(changed, packages, root):
             if path.endswith('.go') or 'testdata' in Path(local).parts:
                 seeds.add(owner['ImportPath'])
         seeds.update(p['ImportPath'] for p in packages if embeds(p, root / path))
-        if not path.endswith('.go'):
-            other.append(path)
     for p in packages:
         names = p.get('TestGoFiles', []) + p.get('XTestGoFiles', [])
-        if not names or not other:
+        if not names:
             continue
         references = set()
-        for path in other:
+        for path in changed:
             references.add(path)
             references.add(os.path.relpath(root / path, p['Dir']))
         for name in names:
