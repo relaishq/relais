@@ -53,16 +53,25 @@ def owner_of(path, by_dir):
 
 
 def embeds(package, path):
-    """Whether a //go:embed pattern of the package covers path, even a deleted one."""
+    """Whether a //go:embed pattern of the package covers path, even a deleted one.
+
+    Follows go:embed: glob components match one path component each; a pattern that names a
+    directory covers the files below it, except names starting with . or _ unless the pattern
+    has the all: prefix.
+    """
     try:
-        local = Path(path).relative_to(package['Dir']).as_posix()
+        parts = Path(path).relative_to(package['Dir']).parts
     except ValueError:
         return False
     patterns = package.get('EmbedPatterns', []) + package.get('TestEmbedPatterns', []) + package.get(
         'XTestEmbedPatterns', [])
     for pattern in patterns:
-        pattern = pattern.removeprefix('all:')
-        if fnmatch.fnmatchcase(local, pattern) or local.startswith(pattern.rstrip('/') + '/'):
+        include_hidden = pattern.startswith('all:')
+        glob = pattern.removeprefix('all:').strip('/').split('/')
+        if len(parts) < len(glob) or not all(fnmatch.fnmatchcase(p, g) for p, g in zip(parts, glob)):
+            continue
+        below = parts[len(glob):]
+        if include_hidden or not any(name[0] in '._' for name in below):
             return True
     return False
 
