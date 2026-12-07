@@ -205,6 +205,12 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 		http.Error(rw, "invalid link hello", http.StatusConflict)
 		return
 	}
+	if l.plane.producerCoverage != nil {
+		if err := coveredWorkerStatus(name, hello.Status); err != nil || hello.Status.Instance != hello.Instance {
+			http.Error(rw, "scale-to-zero store profile requires a covered worker and matching instance", http.StatusConflict)
+			return
+		}
+	}
 	if entry == nil {
 		p := l.plane
 		p.joinMu.Lock()
@@ -365,7 +371,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 			}
 		}
 		if old == nil {
-			if err := p.Register(name, address.Address, entry.remote); err != nil {
+			if err := p.register(name, address.Address, entry.remote, "", true); err != nil {
 				return
 			}
 		} else if old.addr != address.Address || old.worker != entry.remote || instanceChanged {
@@ -374,7 +380,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 					return
 				}
 			}
-			if !canReplace || p.Replace(name, address.Address, entry.remote) != nil {
+			if !canReplace || p.replaceWorker(name, address.Address, entry.remote) != nil {
 				return
 			}
 		}

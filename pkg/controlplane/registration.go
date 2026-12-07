@@ -84,6 +84,11 @@ func (p *Plane) joinHTTPWorker(ctx context.Context, name, peer string, hb Heartb
 	if err != nil {
 		return err
 	}
+	if p.producerCoverage != nil {
+		if err := coveredWorkerStatus(name, status); err != nil {
+			return err
+		}
+	}
 	// Serialize first admissions and endpoint changes so concurrent announcements
 	// cannot overwrite each other's durable registration.
 	p.joinMu.Lock()
@@ -105,7 +110,7 @@ func (p *Plane) joinHTTPWorker(ctx context.Context, name, peer string, hb Heartb
 		return nil
 	}
 	if old != nil {
-		return p.Replace(name, hb.Address, worker)
+		return p.replaceWorker(name, hb.Address, worker)
 	}
 	return p.registerFirstHTTPWorker(name, worker, status, verifiedChallenge)
 }

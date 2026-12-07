@@ -257,6 +257,9 @@ func (s *Socket) lockRoute(sessionID string) *route {
 // Worker.SignalingHandler) for the workers on the socket: offers create
 // sessions on newCalls, and a hangup reaches the session's current owner.
 func (s *Socket) SignalingHandler(newCalls *Worker) http.Handler {
+	if newCalls.cfg.StoreProfile {
+		return newCalls.SignalingHandler()
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+CallsPath, newCalls.handleOffer)
 	mux.HandleFunc("DELETE "+CallsPath+"/{id}", func(rw http.ResponseWriter, r *http.Request) {

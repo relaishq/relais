@@ -18,6 +18,7 @@ type workerFlags struct {
 	bridgeURL, bridgeToken                                           *string
 	name, listen, leg, public, control, httpAddr, agentName, connect *string
 	cacheOff, cryptoTrace, split, version                            *bool
+	storeProfile                                                     *bool
 	clockProber                                                      *bool
 	drainTimeout, taskBudget, moveReserve                            *time.Duration
 }
@@ -28,6 +29,7 @@ func newWorkerFlags(options Options) (*flag.FlagSet, *workerFlags) {
 	f := &workerFlags{}
 	flags := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
 	f.storeConfig.Flags(flags)
+	f.storeProfile = flags.Bool("scale-to-zero-store", false, "require control-reserved admission for all worker creates")
 	f.connect = flags.String("connect", "inbound", "worker connection mode: inbound or dial-out")
 	f.name = flags.String("name", processrun.Env("RELAIS_WORKER_NAME", ""), "unique worker name")
 	f.listen = flags.String("media", processrun.Env("RELAIS_WORKER_MEDIA", "127.0.0.1:0"), "private UDP address")

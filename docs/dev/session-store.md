@@ -116,7 +116,8 @@ Managed control generates a scoped key for each one-shot dispatch, including
 dial-out commands. Retriable requests keep their caller's key. Both use the
 existing worker receipt bound to the key, request digest and process instance.
 The unkeyed reservation path remains only for protected recovery of old rows.
-With managed restart enabled, a registration without keyed-create support returns a definite no-target refusal before dispatch. An unmanaged embedded plane can still call that worker directly. A definite
+Managed restart refuses placement on workers without keyed-create support. An
+unmanaged embedded plane can still use its legacy admission path. A definite
 undispatched decision can remain in the create hash until key expiry to fence
 a delayed reservation write. It occupies no membership field.
 
@@ -164,8 +165,9 @@ for new calls up to those limits.
 | One-shot inbound or dial-out create | Control writes the generated key, digest, worker instance and pending field before dispatch. | A definite reply exchanges pending for live or clears the refusal. A lost reply retains the reservation. Rebuild looks up the original exact receipt. |
 | Keyed create, warm public create, cold public create | The keyed dispatch reserves membership. Cold dispatch marks the wake in the same write. | A separate replay row can outlive the call. Public negotiation retains the reservation until the answer or decision to end is durable. |
 | Dynamic HTTP registration, dial-out hello and reconnect | First dynamic joins must show an empty inventory. Control journals worker identity and address. Link sequence, death cycle, rebind target and drain records cover replacement and rejoin. | Saved registration permits observation. Control checks current ownership, inventory and rejoin before using the worker. Registration itself grants no session tenure. Fixed discovery and restored registrations can find existing calls. |
-| Registered worker without keyed-create support | An unmanaged embedded plane can dispatch a legacy create with no deployment membership. Managed restart refuses placement on that worker before dispatch. | Uncovered producer for the scale-to-zero profile. The producer-coverage startup check must reject this configuration. |
-| Direct worker signaling or private create | The standalone worker handler and embedded worker API can claim directly. The private handler also accepts a reservation supplied by its caller. They do not verify a deployment reservation before claim. | A started worker can expose a live lease to discovery. These entry points require fencing or exclusion before enabling the scale-to-zero profile. |
+| Unmanaged plane or worker without keyed create and receipt lookup | Excluded. Profile startup requires managed restart and checks every existing worker. Later registrations and replacements must also satisfy the check. | A fixed or restored inbound worker reports its admission mode through authenticated status. Dial-out checks the signed hello before accepting the command link. |
+| Direct worker signaling and embedded unkeyed create | Excluded. Worker signaling returns HTTP 403. Direct create methods return `ErrControlAdmission` before allocating a session. | No claim or cleanup is created. Send offers and hangups to control. |
+| Private worker create, including dial-out commands | An unreserved request is refused. For a new keyed effect the worker checks the current control lease, dispatch record and pending field. It matches the worker instance, target address, relay slot, request binding and offer digest. | A caller-supplied key cannot publish a new session. A repeated valid command uses the original worker receipt. |
 | Rebuild and crash takeover | A lost create reply may leave only a pending field. The session intent records the source and its create key. Control promotes that claim before transferring it. | Control verifies the committed tenure before replacing membership. Worker indexes, routes and inventory also discover legacy calls. |
 | Move, export, rollback and drain | The deployment drain flag fences placement. The session intent covers export. Before transferring a keyed source, control consumes any pending reservation into live membership. The session slot records the transfer candidate. | An observed transfer replaces the exact old live field. Rebuild settles an interrupted candidate before resume or route repair. |
 | Explicit end | A live field and session-slot End intent precede the worker command. | Confirmed End hands membership to exact cleanup. Rebuild settles the source or candidate and preserves an independently reclaimed ID. |
@@ -181,9 +183,44 @@ recovery retains its intent. A public End decision from an earlier version
 can contain only the session ID. Control looks up the original keyed receipt
 before sending that End to a worker.
 
-Deployment membership covers managed admissions. Direct worker signaling and
-pre-existing calls still need the producer-coverage gate before an empty hash
-can establish deployment idle.
+### Enable producer coverage
+
+Enable the profile on a **fresh store namespace**. Set `-scale-to-zero-store`
+on control and every worker in that namespace. In-place migration of an existing
+deployment is unsupported. Embedded control calls `EnableRestart` then `EnableStoreProfile`
+before serving, starts `RunManaged`, and waits for the returned channel or a
+startup error. Embedded relay-backed workers set `mediaworker.Config.StoreProfile`.
+The profile requires exact-tenure relay cleanup and conditional deletion for
+each configured frame cache. Control refuses demo and test registration flags.
+
+Control checks configured and restored workers before serving HTTP. A
+previously verified registration can retain its recovery identity while down.
+On first start, HTTP stays closed while control retries an unavailable fixed
+inbound worker. An authenticated status that lacks profile coverage causes
+startup to fail. Each dial-out process must pass hello on its first connection
+and every reconnect. A newly announced HTTP worker must pass its authenticated
+inventory check. Use one deployment credential for the pool.
+
+On subsequent starts in the same profile namespace, control can recover a
+pending keyed admission or an interrupted transfer with covered source membership.
+The startup check enables producer coverage. The idle decision also requires
+the other conditions in ADR 0017 §3.
+
+Private HTTP contract 23 adds worker coverage to status and the dispatching
+control lease to a reserved create. A refused unreserved private create returns
+HTTP 409 with code `control_admission_required`. Worker and control use the same
+process instance for dial-out hello and keyed receipts. The verification reads
+use the existing deployment slot. Session claims still use the session slot.
+
+`TestStoreProfileControlStartupRefusal`, `TestStoreProfileRefusesUncoveredProducers`
+and `TestStoreProfileRefusesUncoveredRestartWork` exercise startup refusal.
+`TestStoreProfileExcludesDirectAdmission` and `TestStoreProfileManagedCreate`
+exercise the worker boundary and both command transports.
+`TestControlRestartAcrossWorkerExport` and `TestControlRestartAcrossRelayConfirmation`
+exercise a fresh controller on either side of each operation with an independent
+cleanup still owed. `TestRebuildPublishesCommittedTransferMembership` checks the
+same cleanup across move, takeover and rollback. `TestTransferredPendingCreateStaysVisible`
+checks profile startup with an outstanding create and transfer candidate.
 
 ### Observed terminal cleanup
 
@@ -676,3 +713,4 @@ Every arm ended with zero lost calls, zero observed decryption failures and a
 passing cleanup check. Echo, steady agent, crash takeover/move and drain
 failed the existing video move-gap threshold. These results apply to this
 single local run.
+Each new profile create adds two control-slot reads to the admission budget, one for the dispatch record and one for pending membership.

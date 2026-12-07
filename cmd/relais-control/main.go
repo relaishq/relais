@@ -29,6 +29,7 @@ func run() error {
 	var relayURLs workers
 	flag.Var(&relayURLs, "relay", "relay control HTTP URL, or name=URL repeated for several relay slots")
 	httpAddr := flag.String("http", processrun.Env("RELAIS_CONTROL_HTTP", "127.0.0.1:0"), "WHIP and private heartbeat HTTP address")
+	profile := flag.Bool("scale-to-zero-store", false, "require all producers to use managed membership and exact cleanup")
 	demoRegister := flag.Bool("demo-register", false, "enable loopback demo replacement registration")
 	clockProber := flag.Bool("clock-prober", false, "enable private GET /clock for recorded frontend probes")
 	var testWorkers testWorkerAllowlist
@@ -50,6 +51,9 @@ func run() error {
 	}
 	if len(relayURLs) == 0 || len(registered) < 1 && !*dynamic {
 		return errors.New("control requires -relay and either -worker or -worker-registration")
+	}
+	if *profile && (*demoRegister || len(testWorkers) > 0) {
+		return errors.New("-scale-to-zero-store excludes -demo-register and -test-register-worker")
 	}
 	if *workerCallCap < 0 {
 		return errors.New("worker-call-cap must be nonnegative")
@@ -112,6 +116,13 @@ func run() error {
 	}
 	plane.ConfigureWorkerRegistration(credential, *dynamic)
 	links := plane.ConfigureDialOut(dialOut, r)
+	var coverage <-chan struct{}
+	if *profile {
+		coverage, err = plane.EnableStoreProfile(ctx)
+		if err != nil {
+			return err
+		}
+	}
 	handler := links.Handler(controlHandler(plane, r, *demoRegister, testWorkers, testWorkerClient(), *clockProber))
 	var handlers sync.WaitGroup
 	tracked := http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -119,13 +130,6 @@ func run() error {
 		defer handlers.Done()
 		handler.ServeHTTP(w, request)
 	})
-	served := make(chan struct{})
-	serveErr := make(chan error, 1)
-	// Keep command links and heartbeats available while BeginShutdown joins
-	// applied moves. The signal requests shutdown; it must not close their IO.
-	serveCtx, stopServe := context.WithCancel(context.WithoutCancel(ctx))
-	go func() { defer close(served); serveErr <- processrun.Serve(serveCtx, listener, tracked) }()
-	defer func() { stopServe(); cancel(); <-served }()
 	managed := make([]controlplane.FixedWorker, 0, len(fixed))
 	for _, worker := range fixed {
 		managed = append(managed, controlplane.FixedWorker{Name: worker.name, URL: worker.endpoint})
@@ -135,16 +139,34 @@ func run() error {
 	managedCtx, stopManaged := context.WithCancel(context.WithoutCancel(ctx))
 	go func() { defer close(done); managedErr <- plane.RunManaged(managedCtx, managed) }()
 	defer func() {
-		plane.BeginShutdown()
-		stopServe()
-		cancel()
-		<-served
-		handlers.Wait()
 		stopManaged()
 		<-done
 		releaseCtx, stop := context.WithTimeout(context.Background(), time.Second)
 		defer stop()
 		_ = plane.ReleaseControl(releaseCtx)
+	}()
+	if coverage != nil {
+		select {
+		case <-coverage:
+		case <-done:
+			return <-managedErr
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	served := make(chan struct{})
+	serveErr := make(chan error, 1)
+	// Keep command links and heartbeats available while BeginShutdown joins
+	// applied moves. The signal requests shutdown; it must not close their IO.
+	serveCtx, stopServe := context.WithCancel(context.WithoutCancel(ctx))
+
+	go func() { defer close(served); serveErr <- processrun.Serve(serveCtx, listener, tracked) }()
+	defer func() {
+		plane.BeginShutdown()
+		stopServe()
+		cancel()
+		<-served
+		handlers.Wait()
 	}()
 	firstRelay := make(chan struct{})
 	registrationDone := make(chan struct{})

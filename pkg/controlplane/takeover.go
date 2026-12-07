@@ -310,6 +310,15 @@ func (p *Plane) lose(c *call, lease sessionstore.Lease, planned bool, routed ...
 // The replacement starts empty; old addresses must be removed from the relay
 // registry by the application after every old lease has been handled.
 func (p *Plane) Replace(name string, addr netip.AddrPort, worker Worker) error {
+	if p.producerCoverage != nil {
+		if err := checkWorkerProducer(context.Background(), name, worker); err != nil {
+			return err
+		}
+	}
+	return p.replaceWorker(name, addr, worker)
+}
+
+func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) error {
 	if !addr.IsValid() || worker == nil {
 		return errors.New("controlplane: invalid replacement")
 	}

@@ -13,6 +13,7 @@ package controlplane
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -184,6 +185,9 @@ type call struct {
 // Plane owns the registry and call metadata. The store remains authoritative
 // for ownership. New and Register must be called before accepting calls.
 type Plane struct {
+	// Non-nil after the startup capability check. Closed when durable
+	// registrations have been checked under the claimed control lease.
+	producerCoverage    chan struct{}
 	relayPlacement      sync.RWMutex // orders create admission against relay drain
 	relaySet            map[string]RelayBinding
 	relayControlEpoch   uint64
@@ -251,6 +255,11 @@ func NewWithConfig(r Relay, store sessionstore.Store, config Config) *Plane {
 
 // Register names a worker by its unique private relay-leg address.
 func (p *Plane) Register(name string, addr netip.AddrPort, worker Worker) error {
+	if p.producerCoverage != nil {
+		if err := checkWorkerProducer(context.Background(), name, worker); err != nil {
+			return err
+		}
+	}
 	return p.register(name, addr, worker, "", true)
 }
 
@@ -509,6 +518,13 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 	if err := p.requireMutationReady(); err != nil {
 		return mediaworker.CreateReply{}, err
 	}
+	if p.producerCoverage != nil && authority.Holder == "" {
+		var err error
+		authority, err = p.controlLease()
+		if err != nil {
+			return mediaworker.CreateReply{}, err
+		}
+	}
 	defer func() {
 		if createErr != nil {
 			p.metrics.callErrors.Add(1)
@@ -556,6 +572,9 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		var intent createIntent
 		if scoped {
 			intent = p.scopedIntent(w, in.binding(), slot, key != "")
+			if p.producerCoverage != nil {
+				intent.OfferDigest = fmt.Sprintf("%x", sha256.Sum256([]byte(offer)))
+			}
 			intent.Public = in.public
 			if in.Wake != nil {
 				res := *in.Wake
@@ -617,7 +636,11 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		placed = sessionstore.Lease{}
 		if scoped {
 			var reply mediaworker.CreateReply
-			reply, err = dispatchScopedCreate(createCtx, keyed, intent, mediaworker.CreateRequest{Instance: intent.Instance, Offer: offer, Reservation: createKey, Binding: intent.Binding, RelaySlot: slot, Target: w.addr})
+			request := mediaworker.CreateRequest{Instance: intent.Instance, Offer: offer, Reservation: createKey, Binding: intent.Binding, RelaySlot: slot, Target: w.addr}
+			if p.producerCoverage != nil {
+				request.Authority = authority
+			}
+			reply, err = dispatchScopedCreate(createCtx, keyed, intent, request)
 			id, answer, placed = reply.ID, reply.Answer, reply.Lease
 			if err == nil && (reply.Answer == "" || reply.ID == "" || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != w.addr || reply.Lease.Epoch == 0) {
 				err = mediaworker.ErrCreatePending

@@ -27,7 +27,6 @@ type DialOut struct {
 	Worker     *mediaworker.Worker
 	Handler    http.Handler
 	Ready      chan struct{}
-	instance   string
 	cycle      atomic.Uint64
 	sequence   uint64
 	started    bool
@@ -38,7 +37,6 @@ func (d *DialOut) Run(ctx context.Context) error {
 	if !d.Credential.Set() {
 		return errors.New("worker credential required")
 	}
-	d.instance = randomToken()
 	transport := workerlink.Transport()
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -77,7 +75,8 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 		return err
 	}
 	d.sequence++
-	hello := LinkHello{Instance: d.instance, Sequence: d.sequence, Release: buildinfo.Version, Contract: workerlink.ContractVersion, DeathCycle: d.cycle.Load(), Status: d.Worker.StatusSnapshot()}
+	status := d.Worker.StatusSnapshot()
+	hello := LinkHello{Instance: status.Instance, Sequence: d.sequence, Release: buildinfo.Version, Contract: workerlink.ContractVersion, DeathCycle: d.cycle.Load(), Status: status}
 	var frame bytes.Buffer
 	if err := workerlink.WriteValue(&frame, "hello", hello); err != nil {
 		return err

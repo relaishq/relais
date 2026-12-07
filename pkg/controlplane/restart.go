@@ -40,6 +40,7 @@ const rebuildStatusTimeout = 250 * time.Millisecond
 // FixedWorker names an operator-configured private HTTP endpoint. Saved relay
 // addresses let a restart recover calls even when that worker is unreachable.
 type FixedWorker struct {
+	StoreProfile    bool            `json:"store_profile,omitempty"`
 	Dynamic         bool            `json:"dynamic,omitempty"`
 	RebindTarget    *netip.AddrPort `json:"rebind_target,omitempty"`
 	Instance        string          `json:"instance,omitempty"`
@@ -51,6 +52,7 @@ type FixedWorker struct {
 	Address         netip.AddrPort  `json:"address"`
 }
 type createIntent struct {
+	OfferDigest string                        `json:"offer_digest,omitempty"`
 	Public      *publicCreateState            `json:"public,omitempty"`
 	Wake        *sessionstore.WakeReservation `json:"wake,omitempty"`
 	Instance    string                        `json:"instance,omitempty"`
@@ -279,6 +281,7 @@ func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.Ad
 		if err != nil {
 			return err
 		}
+		saved.StoreProfile = p.producerCoverage != nil
 		saved.Name, saved.URL, saved.Address = name, "dial-out", addr
 		saved.Dynamic = p.dynamicWorkers && !p.fixedWorkers[name]
 		return p.controlRecord(ctx, "worker:"+name, saved)
@@ -290,6 +293,7 @@ func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.Ad
 	if saved.Address != addr {
 		saved.Instance = ""
 	}
+	saved.StoreProfile = p.producerCoverage != nil
 	saved.Name, saved.URL, saved.Address = name, remote.URL, addr
 	if len(instances) != 0 && instances[0] != "" {
 		saved.Instance = instances[0]
@@ -525,6 +529,9 @@ func (p *Plane) RunManaged(ctx context.Context, workers []FixedWorker) error {
 			if built != guard.lease.Epoch {
 				stop()
 				if err := p.rebuild(ctx, workers); err != nil {
+					if errors.Is(err, errProducerCoverage) {
+						return err
+					}
 					p.rebuildPhase("rebuilding", err)
 				} else if current := p.restart.guard.Load(); current != nil && current.lease.Holder == guard.lease.Holder && current.lease.Epoch == guard.lease.Epoch && p.controlAuthority() && p.controlMutationAuthority() {
 					built = guard.lease.Epoch
@@ -626,6 +633,24 @@ func (p *Plane) discoverWorker(ctx context.Context, fixed FixedWorker, saved *Fi
 }
 
 func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, saved *FixedWorker, worker *RemoteWorker, status mediaworker.WorkerStatus, err error) error {
+	if p.producerCoverage != nil {
+		if err == nil {
+			if e := coveredWorkerStatus(fixed.Name, status); e != nil {
+				return e
+			}
+			if saved != nil && !saved.StoreProfile && (saved.Address != status.Address || saved.Instance != status.Instance) {
+				return fmt.Errorf("%w: previous unverified instance of worker %q differs from the current worker (profile activation requires a fresh namespace)", errProducerCoverage, fixed.Name)
+			}
+		} else {
+			if saved != nil && (!saved.StoreProfile || saved.URL != fixed.URL) {
+				return fmt.Errorf("%w: saved registration for worker %q has no coverage for this endpoint (profile activation requires a fresh namespace)", errProducerCoverage, fixed.Name)
+			}
+			if saved == nil && fixed.URL != "dial-out" && !p.restart.ready.Load() {
+				// Retry an unseen inbound worker before opening the HTTP gate.
+				return fmt.Errorf("controlplane: waiting for fixed worker %q to report store profile coverage: %w", fixed.Name, err)
+			}
+		}
+	}
 	p.restart.registrationMu.Lock()
 	defer p.restart.registrationMu.Unlock()
 	p.mu.Lock()
@@ -643,7 +668,7 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 			canReplace := old.observation.knowledge().replacementReady
 			p.mu.Unlock()
 			if canReplace {
-				return p.Replace(fixed.Name, status.Address, worker)
+				return p.replaceWorker(fixed.Name, status.Address, worker)
 			}
 		}
 		return nil
@@ -746,7 +771,11 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 			continue
 		}
 		if !configured[name] {
-			return fmt.Errorf("controlplane: saved worker %s missing from -worker; restore its fixed entry to recover its calls before removing it", name)
+			err := fmt.Errorf("controlplane: saved worker %s missing from -worker; restore its fixed entry to recover its calls before removing it", name)
+			if p.producerCoverage != nil {
+				return fmt.Errorf("%w: %w", errProducerCoverage, err)
+			}
+			return err
 		}
 	}
 	var wg sync.WaitGroup
@@ -784,8 +813,12 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 		workerStatuses[item.name] = item.status
 	}
 	close(failures)
+	var discoveryErr error
 	for err := range failures {
-		return err
+		discoveryErr = errors.Join(discoveryErr, err)
+	}
+	if discoveryErr != nil {
+		return discoveryErr
 	}
 	p.mu.Lock()
 	registrations := make([]*registration, 0, len(p.workers))
@@ -803,7 +836,7 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 		}
 	}
 	p.mu.Unlock()
-	if len(p.relaySet) == 0 && !relayReady {
+	if p.producerCoverage == nil && len(p.relaySet) == 0 && !relayReady {
 		return fmt.Errorf("controlplane: relay workers not registered: %w", ErrNotReady)
 	}
 	observations := map[string]mediaworker.InstalledSession{}
@@ -858,6 +891,14 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	intents, err := p.restart.store.ControlIntents(ctx)
 	if err != nil {
 		return err
+	}
+	if p.producerCoverage != nil {
+		if err := p.checkRecoveredCoverage(ctx, lease, records, intents); err != nil {
+			return err
+		}
+		if len(p.relaySet) == 0 && !relayReady {
+			return fmt.Errorf("controlplane: relay workers not registered: %w", ErrNotReady)
+		}
 	}
 	for _, intent := range intents {
 		if strings.HasPrefix(intent.Kind, "relay-recovery") {
