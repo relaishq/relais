@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"time"
@@ -34,6 +35,9 @@ func (p *Plane) remoteHeartbeat(ctx context.Context, name string, req HeartbeatR
 	w := p.workers[name]
 	if w == nil || w.retiring || w.addr != req.Address && w.previousAddr != req.Address {
 		return HeartbeatReply{}, errors.New("controlplane: unknown worker heartbeat")
+	}
+	if p.producerCoverage != nil && req.Instance == "" && !p.workerUsesLink(name, w.worker) {
+		return HeartbeatReply{}, fmt.Errorf("%w: worker %q heartbeat requires instance identity", errProducerCoverage, name)
 	}
 	if w.observation.dead {
 		w.lastContact = time.Now()

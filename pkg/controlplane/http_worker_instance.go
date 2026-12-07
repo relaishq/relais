@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"time"
 )
@@ -35,6 +36,24 @@ func (p *Plane) observeHTTPInstance(ctx context.Context, name string, address ne
 	if w.instance == instance {
 		p.mu.Unlock()
 		return nil
+	}
+	if p.producerCoverage != nil && !p.workerUsesLink(name, w.worker) {
+		p.mu.Unlock()
+		status, err := w.recoveryInventory(ctx)
+		if err != nil {
+			return err
+		}
+		if err := coveredWorkerStatus(name, status); err != nil {
+			return err
+		}
+		if status.Instance != instance || status.Address != address {
+			return fmt.Errorf("%w: worker %q changed during rejoin", errProducerCoverage, name)
+		}
+		p.mu.Lock()
+		if p.workers[name] != w {
+			p.mu.Unlock()
+			return errors.New("controlplane: worker registration changed")
+		}
 	}
 	if w.instance != "" && !w.observation.dead {
 		p.workerInstanceDiedLocked(w)

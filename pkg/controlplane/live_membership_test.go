@@ -235,13 +235,8 @@ func TestRebuildPublishesCommittedTransferMembership(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/published=%t", kind, published), func(t *testing.T) {
 				forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
 					ctx := t.Context()
-					first, a, b, r := setup(t)
-					first.store, a.store, b.store = store, store, store
-					authorizeTestControl(t, first)
-					id, _, err := first.Create(ctx, "offer", "a")
-					require.NoError(t, err)
-					old, err := store.Get(ctx, id)
-					require.NoError(t, err)
+					first, a, b, debt, old := createWithBlockedDebt(t, store)
+					id := old.SessionID
 					c, err := first.lookup(id)
 					require.NoError(t, err)
 					intentKind := kind
@@ -277,16 +272,12 @@ func TestRebuildPublishesCommittedTransferMembership(t *testing.T) {
 						privateapi.Write(w, mediaworker.WorkerStatus{Instance: name, Address: target, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: id, Epoch: next.Epoch, Owner: target}}})
 					}))
 					defer server.Close()
-					fresh := New(r, store)
+					fresh := New(first.relay, store)
 					fresh.ConfigureWorkerRegistration(fixtureCredential, false)
 					authorizeTestControl(t, fresh)
 					fresh.SetRelayReady(true)
 					require.NoError(t, fresh.rebuild(ctx, []FixedWorker{{Name: name, URL: server.URL}}))
-					guard := fresh.restart.guard.Load().lease
-					live, err := store.(sessionstore.MembershipJournal).LiveTenures(ctx, guard)
-					require.NoError(t, err)
-					require.Len(t, live, 1)
-					require.True(t, sameTenure(next, live[0]))
+					requireRestartMembership(t, fresh, next, debt)
 					require.NoError(t, fresh.publishTransferred(ctx, old, next))
 					current, err := store.Get(ctx, id)
 					require.NoError(t, err)

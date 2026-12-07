@@ -167,7 +167,7 @@ func createDisposition(err error) string {
 	switch {
 	case err == nil:
 		return "created"
-	case errors.Is(err, ErrCreateNotSent), errors.Is(err, privateapi.ErrNotSent):
+	case errors.Is(err, mediaworker.ErrControlAdmission), errors.Is(err, ErrCreateNotSent), errors.Is(err, privateapi.ErrNotSent):
 		return "not_sent"
 	case errors.Is(err, privateapi.ErrUncertain), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return ""

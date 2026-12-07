@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,13 +30,14 @@ const scopedCreatePrefix = "create:k1."
 func IsScopedCreateKey(key string) bool { return strings.HasPrefix(key, scopedCreatePrefix) }
 
 var (
-	ErrCreateConflict  = errors.New("mediaworker: create key does not match request")
-	ErrCreateExpired   = errors.New("mediaworker: create key expired")
-	ErrCreatePending   = errors.New("mediaworker: create result pending")
-	ErrCreateAbsent    = errors.New("mediaworker: original instance refuses this expired, unknown create")
-	ErrCreateFailed    = errors.New("mediaworker: create completed without a session")
-	ErrCreateRecovered = errors.New("mediaworker: create settled by recovery; original answer unavailable")
-	ErrCreateCapacity  = errors.New("mediaworker: create result cache full")
+	ErrControlAdmission = errors.New("mediaworker: store profile requires a reserved create from control")
+	ErrCreateConflict   = errors.New("mediaworker: create key does not match request")
+	ErrCreateExpired    = errors.New("mediaworker: create key expired")
+	ErrCreatePending    = errors.New("mediaworker: create result pending")
+	ErrCreateAbsent     = errors.New("mediaworker: original instance refuses this expired, unknown create")
+	ErrCreateFailed     = errors.New("mediaworker: create completed without a session")
+	ErrCreateRecovered  = errors.New("mediaworker: create settled by recovery; original answer unavailable")
+	ErrCreateCapacity   = errors.New("mediaworker: create result cache full")
 )
 
 // NewCreateKey issues an opaque reservation. Its immutable timestamp lets a
@@ -158,10 +161,51 @@ func (w *Worker) LookupCreate(_ context.Context, q CreateLookup) (CreateReply, e
 	return CreateReply{}, ErrCreateExpired
 }
 
+type createReservationReader interface {
+	HasPendingCreate(context.Context, sessionstore.ControlLease, string) (bool, error)
+	CreateRecord(context.Context, sessionstore.ControlLease, string, string) (json.RawMessage, *sessionstore.WakeReservation, error)
+}
+
+// A caller-supplied key alone grants no authority. The deployment record binds
+// the reservation to this installation before any session-slot effect.
+func (w *Worker) checkReservedCreate(ctx context.Context, req CreateRequest, offer [sha256.Size]byte) error {
+	store := w.cfg.Relay.Owners.(createReservationReader)
+	raw, _, err := store.CreateRecord(ctx, req.Authority, req.Reservation, req.Binding)
+	if err != nil {
+		return err
+	}
+	var row struct {
+		OfferDigest                          string `json:"offer_digest"`
+		Address                              netip.AddrPort
+		Instance, Binding, Slot, Disposition string
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &row) != nil || row.Disposition != "" ||
+		row.OfferDigest != hex.EncodeToString(offer[:]) || row.Instance != req.Instance || row.Address != req.Target || row.Binding != req.Binding || row.Slot != req.RelaySlot {
+		return ErrControlAdmission
+	}
+	ok, err := store.HasPendingCreate(ctx, req.Authority, req.Reservation)
+	if err == nil && !ok {
+		return ErrControlAdmission
+	}
+	return err
+}
+
 func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateReply, error) {
 	q := CreateLookup{Instance: req.Instance, Reservation: req.Reservation, Binding: req.Binding}
 	offer := sha256.Sum256([]byte(req.Offer))
 	c := &w.creates
+	var dispatchErr error
+	if w.cfg.StoreProfile {
+		if req.Authority.Holder == "" {
+			return CreateReply{}, ErrControlAdmission
+		}
+		c.mu.Lock()
+		cached := c.entries[q.Reservation] != nil
+		c.mu.Unlock()
+		if !cached {
+			dispatchErr = w.checkReservedCreate(ctx, req, offer)
+		}
+	}
 	c.mu.Lock()
 	expiry, err := q.deadline()
 	if err != nil {
@@ -184,6 +228,12 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 		}
 		return e.result(q)
 	}
+	// Another request can finish and promote this reservation during the
+	// store read. Its exact cached receipt above also settles that race.
+	if dispatchErr != nil {
+		c.mu.Unlock()
+		return CreateReply{}, dispatchErr
+	}
 	if c.entries == nil {
 		c.entries = make(map[string]*workerCreate)
 	}
@@ -203,7 +253,8 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ownershipTimeout)
 	defer cancel()
 	ctx = sessionstore.WithCreateReservation(ctx, req.Reservation)
-	id, answer, lease, err := w.CreateSessionAtRelay(ctx, req.Offer, req.RelaySlot)
+	var lease sessionstore.Lease
+	id, answer, err := w.admitSession(ctx, req.Offer, req.RelaySlot, func(l sessionstore.Lease) { lease = l })
 	// The worker has returned and can no longer install a session for this
 	// command. Give stored failures their own wire code, distinct from a
 	// lost HTTP reply or a transport deadline.

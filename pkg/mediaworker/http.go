@@ -18,7 +18,7 @@ import (
 // RemoteErrors identifies coordination errors across the private HTTP boundary.
 var RemoteErrors = map[string]error{
 	"create_absent": ErrCreateAbsent, "create_failed": ErrCreateFailed,
-	"create_conflict": ErrCreateConflict, "create_expired": ErrCreateExpired, "create_pending": ErrCreatePending, "create_capacity": ErrCreateCapacity,
+	"control_admission_required": ErrControlAdmission, "create_conflict": ErrCreateConflict, "create_expired": ErrCreateExpired, "create_pending": ErrCreatePending, "create_capacity": ErrCreateCapacity,
 	"relay_switched":   ErrRelaySwitched,
 	"relay_conflict":   sessionstore.ErrRelayConflict,
 	"restart_mismatch": ErrRestartMismatch, "relay_unsupported": ErrRelayUnsupported,
@@ -46,12 +46,13 @@ var RemoteErrors = map[string]error{
 }
 
 type CreateRequest struct {
-	Instance    string         `json:"instance,omitempty"`
-	Target      netip.AddrPort `json:"target,omitzero"`
-	Binding     string         `json:"binding,omitempty"`
-	Offer       string         `json:"offer"`
-	RelaySlot   string         `json:"relay_slot,omitempty"`
-	Reservation string         `json:"reservation,omitempty"`
+	Authority   sessionstore.ControlLease `json:"control_authority,omitzero"`
+	Instance    string                    `json:"instance,omitempty"`
+	Target      netip.AddrPort            `json:"target,omitzero"`
+	Binding     string                    `json:"binding,omitempty"`
+	Offer       string                    `json:"offer"`
+	RelaySlot   string                    `json:"relay_slot,omitempty"`
+	Reservation string                    `json:"reservation,omitempty"`
 }
 type CreateReply struct {
 	Lease  sessionstore.Lease `json:"lease"`
@@ -95,6 +96,7 @@ type InstalledSession struct {
 }
 
 type WorkerStatus struct {
+	StoreProfile   bool                `json:"store_profile,omitempty"`
 	Instance       string              `json:"instance,omitempty"`
 	Draining       bool                `json:"draining"`
 	Inventory      []InstalledSession  `json:"inventory"`
@@ -270,9 +272,7 @@ func (w *Worker) PrivateHandler() http.Handler {
 		privateapi.Write(rw, ResumeReply{ID: id})
 	})
 	mux.HandleFunc("GET /status", func(rw http.ResponseWriter, r *http.Request) {
-		status := WorkerStatus{Instance: w.instance, Address: w.LocalAddr(), Sessions: w.SessionCount(), Replay: w.ReplayStats(), Agents: w.AgentStats()}
-		status.Draining, status.Inventory, status.Truncated = w.installedSessions()
-		status.InventoryKnown = true
+		status := w.StatusSnapshot()
 		if id := r.URL.Query().Get("agent-session"); id != "" {
 			var err error
 			status.AgentSession, err = w.agentSessionStatus(id)

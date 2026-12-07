@@ -19,6 +19,11 @@ const CallsPath = "/calls"
 //	                    201 Created, body: SDP answer, Location: /calls/{id}
 //	DELETE /calls/{id}  hangs up
 func (w *Worker) SignalingHandler() http.Handler {
+	if w.cfg.StoreProfile {
+		return http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+			http.Error(rw, ErrControlAdmission.Error(), http.StatusForbidden)
+		})
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+CallsPath, w.handleOffer)
 	mux.HandleFunc("DELETE "+CallsPath+"/{id}", w.handleHangup)

@@ -59,9 +59,11 @@ func TestTransferredPendingCreateStaysVisible(t *testing.T) {
 					require.NoError(t, store.Release(ctx, target))
 				}
 				require.NoError(t, p.ReleaseControl(ctx))
-				next := New(r, store)
+				next := New(&unavailableCleanupRelay{terminalTenureRelay: &terminalTenureRelay{fakeRelay: r}, blocked: true}, store)
 				next.ConfigureWorkerRegistration(fixtureCredential, false)
 				authorizeLongControl(t, next)
+				_, err = next.EnableStoreProfile(ctx)
+				require.NoError(t, err)
 				next.SetRelayReady(true)
 				intents, err := next.restart.store.ControlIntents(ctx)
 				require.NoError(t, err)
@@ -78,7 +80,7 @@ func TestTransferredPendingCreateStaysVisible(t *testing.T) {
 							return
 						}
 						status := worker.StatusSnapshot()
-						status.InventoryKnown = true
+						status.InventoryKnown, status.StoreProfile = true, true
 						if worker == b && cut != "target_ended_before_rebuild" {
 							status.Inventory = []mediaworker.InstalledSession{{ID: id, Owner: target.Worker, Epoch: target.Epoch}}
 						}

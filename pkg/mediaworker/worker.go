@@ -147,6 +147,8 @@ type Heartbeats interface{ Heartbeat(netip.AddrPort) error }
 
 // Config configures a media worker.
 type Config struct {
+	// StoreProfile limits admission to dispatches reserved by managed control.
+	StoreProfile bool
 	// PacketTrace optionally records ciphertext metadata after successful sends.
 	// It is for fault investigations; the callback must return promptly.
 	PacketTrace func(PacketTrace)
@@ -310,6 +312,14 @@ type Worker struct {
 
 // New starts a media worker listening on cfg.ListenAddr.
 func New(cfg Config) (*Worker, error) {
+	if cfg.StoreProfile {
+		if cfg.Relay == nil {
+			return nil, errors.New("mediaworker: store profile requires a relay and managed create journal")
+		}
+		if _, ok := cfg.Relay.Owners.(createReservationReader); !ok {
+			return nil, errors.New("mediaworker: store profile requires a managed create journal")
+		}
+	}
 	if err := cfg.Agent.BridgeOutput.Validate(); err != nil {
 		return nil, err
 	}
@@ -511,6 +521,13 @@ func (w *Worker) CreateSessionWithLease(ctx context.Context, offerSDP string) (i
 }
 
 func (w *Worker) createSession(ctx context.Context, offerSDP, slotID string, placed func(sessionstore.Lease)) (sessionID, answerSDP string, err error) {
+	if w.cfg.StoreProfile {
+		return "", "", ErrControlAdmission
+	}
+	return w.admitSession(ctx, offerSDP, slotID, placed)
+}
+
+func (w *Worker) admitSession(ctx context.Context, offerSDP, slotID string, placed func(sessionstore.Lease)) (sessionID, answerSDP string, err error) {
 	if w.cfg.Relay != nil && w.cfg.Relay.DialOut && w.observed.Load() == nil {
 		return "", "", ErrNotEstablished
 	}
