@@ -90,9 +90,16 @@ Redis unavailability can delay a call until recovery or lease expiry.
 | Direct worker signaling or private create | The standalone worker handler and embedded worker API can claim directly. The private handler also accepts a reservation supplied by its caller. They do not verify a deployment reservation before claim. | A started worker can expose a live lease to discovery. These entry points require fencing or exclusion before enabling the scale-to-zero profile. |
 | Rebuild and crash takeover | Rebuild discovers leases from installed inventory, worker indexes and route owners. Takeover journals its source tenure in a session-slot intent before transfer. The store journals the allocated candidate before publishing it. | Control settles the candidate against the current lease and checks installation before further worker commands. A worker index or a missing heartbeat alone cannot settle a transfer. |
 | Move, export, rollback and drain | The deployment drain flag fences placement. A move writes a session-slot intent before its hold and export. Transfers attach their candidate to that intent. | Rebuild uses the candidate, ownership and observed installation to settle the handoff. The drain flag survives an interrupted sequence. |
-| Explicit end | A session-slot end intent precedes the worker command. Release of a live matching lease leaves an ended marker. | Rebuild settles any candidate and reads ownership. The baseline can release a newer tenure returned for the same ID. Exact-incarnation end recovery remains open. |
+| Explicit end | A session-slot end intent precedes the worker command. Release of a live matching lease leaves an ended marker. | Rebuild settles the candidate and releases only a live source or candidate named by the intent. It cleans routes by exact tenure and checks ownership before deleting frames. A new claim can reuse the ID while cleanup is pending. |
 | Relay change and confirmation | Relay assignment, pending generation and confirmation decisions live in the session slot. Recovery episodes also write a proposal intent. Relay loss records a deployment cutoff. | Control restores open episodes and evaluates their durable decisions. A cutoff identifies a relay event, not the complete set of affected calls. |
 | Observed worker-side end or ownership expiry | An ended marker identifies an explicit release. For expiry, control retains the last known tenure in its call registry. Previously, an ordinary observed terminal call had no durable cleanup row. | The managed path described below retains the exact observed tenure independently of live calls. Losses during a move, takeover or relay episode still use their existing intent and recovery paths. |
+
+`TestInterruptedEndPreservesReusedID` exercises End recovery on memory and
+Redis after another call reuses the ID. `TestReclaimedCallSurvivesEndCleanupAfterRelease`
+covers a new claim during route cleanup. End recovery deletes frames when the
+cache supports conditional deletion. Other caches retain frames until their TTL
+expires, and rebuild can finish. A failed cleanup operation keeps the intent
+for the next rebuild.
 
 The deployment create hash describes attempts and bounded replay. There is
 currently no complete deployment-slot membership set after admission. An empty

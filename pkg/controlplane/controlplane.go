@@ -452,7 +452,10 @@ func (p *Plane) unreserveCreate(w *registration, key string) {
 func (p *Plane) forget(c *call) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.forgetLocked(c)
+}
 
+func (p *Plane) forgetLocked(c *call) {
 	if p.calls[c.id] == c {
 		if c.observedCleanup != nil {
 			// A successor can end while the original call still owes cleanup.
@@ -1139,7 +1142,7 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 	live := status.Calls[:0]
 	for _, cs := range status.Calls {
 		c := calls[cs.ID]
-		if p.calls[cs.ID] == c && !c.terminal && !c.forgottenDuringCleanup && (c.observedCleanup == nil || cs.Epoch > c.observedCleanup.Lease.Epoch) {
+		if p.calls[cs.ID] == c && c.liveAtEpochLocked(cs.Epoch) {
 			live = append(live, cs)
 		}
 	}
@@ -1169,6 +1172,11 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 	sort.Slice(status.Workers, func(i, j int) bool { return status.Workers[i].Name < status.Workers[j].Name })
 	sort.Slice(status.Calls, func(i, j int) bool { return status.Calls[i].ID < status.Calls[j].ID })
 	return status, nil
+}
+
+// The registry lock protects terminal accounting and the attached cleanup.
+func (c *call) liveAtEpochLocked(epoch uint64) bool {
+	return !c.terminal && !c.hungUp.Load() && !c.forgottenDuringCleanup && (c.observedCleanup == nil || epoch > c.observedCleanup.Lease.Epoch)
 }
 
 // Redis can refuse fresh sockets briefly while draining connections queued

@@ -467,13 +467,7 @@ func TestFullCleanupQueueStillSettlesReclaimedSession(t *testing.T) {
 			p.SetRelay(relay)
 			authorizeTestControl(t, p)
 			ctx := t.Context()
-			started := time.Now()
-			authority, err := p.restart.store.RenewControl(ctx, p.restart.guard.Load().lease, 30*time.Second)
-			require.NoError(t, err)
-			p.restart.guard.Store(&controlGuard{lease: authority, deadline: started.Add(30 * time.Second)})
-			// Restore a full set of operator-blocked obligations. The fallback must
-			// not displace any of them or consume one more detached retry slot.
-			require.NoError(t, p.restoreObservedCleanups(fullCleanupRows(t, a.addr)))
+			restoreFullCleanupQueue(t, p, a.addr)
 			id, _, err := p.Create(ctx, "first", "a")
 			require.NoError(t, err)
 			old, err := p.store.Get(ctx, id)
@@ -520,6 +514,17 @@ func TestFullCleanupQueueStillSettlesReclaimedSession(t *testing.T) {
 	}
 }
 
+// Restoring 8,192 rows under the race detector can outlast the ordinary
+// control TTL. These fixtures have no background lease keeper.
+func restoreFullCleanupQueue(t *testing.T, p *Plane, addr netip.AddrPort) {
+	t.Helper()
+	started := time.Now()
+	authority, err := p.restart.store.RenewControl(t.Context(), p.restart.guard.Load().lease, 30*time.Second)
+	require.NoError(t, err)
+	p.restart.guard.Store(&controlGuard{lease: authority, deadline: started.Add(30 * time.Second)})
+	require.NoError(t, p.restoreObservedCleanups(fullCleanupRows(t, addr)))
+}
+
 func fullCleanupRows(t *testing.T, addr netip.AddrPort) map[string]json.RawMessage {
 	t.Helper()
 	rows := make(map[string]json.RawMessage, sessionstore.MaxCleanupRecords)
@@ -530,4 +535,84 @@ func fullCleanupRows(t *testing.T, addr netip.AddrPort) map[string]json.RawMessa
 		rows[d.key()] = body
 	}
 	return rows
+}
+
+func TestAttachedEndShowsOnlyReclaimedCall(t *testing.T) {
+	p, a, _, r := setup(t)
+	p.SetRelay(&terminalTenureRelay{fakeRelay: r})
+	authorizeTestControl(t, p)
+	// Occupy all detached slots, forcing this observation to stay on its call.
+	restoreFullCleanupQueue(t, p, a.addr)
+	ctx := t.Context()
+	id, _, err := p.Create(ctx, "first", "a")
+	require.NoError(t, err)
+	old, err := p.store.Get(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, p.store.Release(ctx, old))
+	status, err := p.Status(ctx)
+	require.NoError(t, err)
+	require.Empty(t, status.Calls)
+	c := p.calls[id]
+	require.NotNil(t, c.observedCleanup)
+	require.Contains(t, planeMetricsBody(p), "relais_control_active_calls 0\n")
+	a.next = 0
+	next, _, err := p.Create(ctx, "second", "a")
+	require.NoError(t, err)
+	require.Equal(t, id, next)
+	status, err = p.Status(ctx)
+	require.NoError(t, err)
+	require.Len(t, status.Calls, 1)
+	require.Greater(t, status.Calls[0].Epoch, old.Epoch)
+	require.Contains(t, planeMetricsBody(p), "relais_control_active_calls 1\n")
+	require.Same(t, c, p.calls[id])
+}
+
+func TestAttachedCleanupRetainsReclaimedTakeoverLoss(t *testing.T) {
+	p, a, _, r := setup(t)
+	relay := &unavailableCleanupRelay{terminalTenureRelay: &terminalTenureRelay{fakeRelay: r}, blocked: true}
+	p.SetRelay(relay)
+	authorizeTestControl(t, p)
+	restoreFullCleanupQueue(t, p, a.addr)
+	ctx := t.Context()
+	id, _, err := p.Create(ctx, "first", "a")
+	require.NoError(t, err)
+	old, err := p.store.Get(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, p.store.Release(ctx, old))
+	_, err = p.Status(ctx)
+	require.NoError(t, err)
+	a.next = 0
+	newID, _, err := p.Create(ctx, "second", "a")
+	require.NoError(t, err)
+	require.Equal(t, id, newID)
+	next, err := p.store.Get(ctx, id)
+	require.NoError(t, err)
+	source := p.workers["a"]
+	expireObservedWorker(t, source)
+	out := p.recovery.recover(ctx, source, next, time.Now())
+	require.NotNil(t, out)
+	require.True(t, out.Lost)
+	c := p.calls[id]
+	lost := c.lossLease
+	require.GreaterOrEqual(t, lost.Epoch, next.Epoch)
+	relay.blocked = false
+	c.cleanupAfter = time.Time{}
+	c.mu.Lock()
+	p.cleanupExpired(ctx, c)
+	c.mu.Unlock()
+	require.True(t, c.cleanupPending, "successor still owes its own cleanup")
+	intents, err := p.restart.store.ControlIntents(ctx)
+	require.NoError(t, err)
+	require.Len(t, intents, 1, "the takeover must remain recoverable")
+	c.mu.Lock()
+	p.cleanupExpired(ctx, c)
+	c.mu.Unlock()
+	require.NotContains(t, p.calls, id)
+	ended, err := p.store.Get(ctx, id)
+	require.ErrorIs(t, err, sessionstore.ErrEnded)
+	require.True(t, sameTenure(lost, ended))
+	require.True(t, sameTenure(lost, relay.forgottenTenures[len(relay.forgottenTenures)-1]))
+	intents, err = p.restart.store.ControlIntents(ctx)
+	require.NoError(t, err)
+	require.Empty(t, intents)
 }
