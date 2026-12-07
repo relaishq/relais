@@ -118,6 +118,10 @@ jobs:
       - name: Run demo page tests
         run: make test-demo-page
 
+      # Error codes must stay classified in signaling and documented.
+      - name: Check cross-package inventories
+        run: make test-inventories
+
       - name: Check repository rules
         run: make check-rules
 
