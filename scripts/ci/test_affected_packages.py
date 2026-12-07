@@ -52,6 +52,31 @@ class AffectedPackagesTests(unittest.TestCase):
         self.assertEqual(affected({'cmd/load/soak.go'}, self.packages, self.root),
                          [f'{M}/cmd/load', f'{M}/internal/compat'])
 
+    def test_process_tests_that_build_a_command_by_name_are_selected(self):
+        self.package('cmd/relais-control')
+        self.packages[-1]['Name'] = 'main'
+        self.package('cmd/relais-demo', tests={'smoke_test.go':
+            'for _, name := range []string{"relais-relay", "relais-control"} { build("./cmd/"+name) }'})
+        self.package('pkg/control', tests={'p_test.go': 'build("../../cmd/relais-control")'})
+        self.package('pkg/other', tests={'o_test.go': 'os.ReadFile("..")'})
+        self.assertEqual(affected({'cmd/relais-control/main.go'}, self.packages, self.root),
+                         [f'{M}/cmd/relais-control', f'{M}/cmd/relais-demo', f'{M}/pkg/control'])
+
+    def test_tests_reading_a_folder_or_a_case_list_are_selected(self):
+        self.package('internal/rehearsal', tests={'t_test.go': 'readAll("deploy/aws/boot")'})
+        self.package('scripts/ci/mutation', tests={'m_test.go': 'json.Unmarshal(cases)'})
+        (self.root / 'scripts/ci/mutation/cases.json').write_text('{"file": "cmd/gates/main.go"}')
+        self.assertEqual(affected({'deploy/aws/boot/install.sh', 'cmd/gates/main.go'}, self.packages, self.root),
+                         [f'{M}/internal/rehearsal', f'{M}/scripts/ci/mutation'])
+
+    def test_repository_scanners_follow_any_go_change(self):
+        self.package('pkg/x')
+        self.package('internal/releasecompat')
+        self.packages[-1]['ImportPath'] = 'github.com/relaishq/relais/internal/releasecompat'
+        self.assertEqual(affected({'pkg/x/a.go'}, self.packages, self.root),
+                         [f'{M}/pkg/x', 'github.com/relaishq/relais/internal/releasecompat'])
+        self.assertEqual(affected({'docs/a.md'}, self.packages, self.root), [])
+
     def test_path_built_with_filepath_join_selects_its_reader(self):
         self.package('internal/rehearsal', tests={'flake_test.go':
             'filepath.Join("..", "..", "scripts", "ci", "fixtures", "refusal.json")'})

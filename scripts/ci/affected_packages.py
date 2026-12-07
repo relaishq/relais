@@ -22,6 +22,11 @@ import sys
 from pathlib import Path
 
 JOINED_LITERALS = re.compile(r'"\s*,\s*"')
+MODULE = 'github.com/relaishq/relais/'
+# Tests that scan the whole module's Go source (store scripts, contract inventories) and so
+# depend on every Go file; the reader search cannot see that through their helper calls.
+REPOSITORY_SCANNERS = {MODULE + 'internal/releasecompat', MODULE + 'scripts/release/compat',
+                       MODULE + 'pkg/sessionstore'}
 
 
 def git_changes(base):
@@ -84,29 +89,19 @@ def affected(changed, packages, root):
     """Return sorted import paths affected by changed repository-relative paths."""
     root = Path(root)
     by_dir = {str(Path(p['Dir']).relative_to(root)): p for p in packages}
-    seeds = set()
+    # Changed code reaches its importers; a changed test input reaches only the tests reading it.
+    seeds, tests = set(), set()
     for path in changed:
         owner = owner_of(path, by_dir)
         if owner:
             local = str(Path(path).relative_to(Path(owner['Dir']).relative_to(root)))
-            if path.endswith('.go') or 'testdata' in Path(local).parts:
+            if 'testdata' in Path(local).parts or path.endswith('_test.go'):
+                tests.add(owner['ImportPath'])
+            elif path.endswith('.go'):
                 seeds.add(owner['ImportPath'])
         seeds.update(p['ImportPath'] for p in packages if embeds(p, root / path))
-    for p in packages:
-        names = p.get('TestGoFiles', []) + p.get('XTestGoFiles', [])
-        if not names:
-            continue
-        references = set()
-        for path in changed:
-            references.add(path)
-            references.add(os.path.relpath(root / path, p['Dir']))
-        for name in names:
-            source = (Path(p['Dir']) / name).read_text(errors='replace')
-            # filepath.Join("..", "..", "docs", "x.md") names ../../docs/x.md.
-            source += '\n' + JOINED_LITERALS.sub('/', source)
-            if any(ref in source for ref in references):
-                seeds.add(p['ImportPath'])
-                break
+    if any(path.endswith('.go') or path.startswith('scripts/release/') for path in changed):
+        tests.update(p['ImportPath'] for p in packages if p['ImportPath'] in REPOSITORY_SCANNERS)
     importers = {}
     for p in packages:
         for dep in set(p.get('Imports', []) + p.get('TestImports', []) + p.get('XTestImports', [])):
@@ -117,7 +112,38 @@ def affected(changed, packages, root):
             if importer not in result:
                 result.add(importer)
                 queue.append(importer)
-    return sorted(result)
+    # What a test can name for the change: each changed path and enclosing directory (tests that
+    # read a whole folder), and for each affected command its directory and quoted binary name
+    # (process tests build it with go build ./cmd/<name>).
+    named = set()
+    for path in changed:
+        parts = Path(path).parts
+        named.update(str(Path(*parts[:n])) for n in range(2, len(parts) + 1))
+    for p in packages:
+        if p['ImportPath'] in result and p.get('Name') == 'main':
+            named.add(str(Path(p['Dir']).relative_to(root)))
+            named.add(f'"{Path(p["Dir"]).name}"')
+    for p in packages:
+        names = p.get('TestGoFiles', []) + p.get('XTestGoFiles', [])
+        if not names:
+            continue
+        references = set()
+        for ref in named:
+            references.add(ref)
+            if not ref.startswith('"'):
+                relative = os.path.relpath(root / ref, p['Dir'])
+                if set(Path(relative).parts) - {'.', '..'}:  # "..", "." would match everything
+                    references.add(relative)
+        # Test inputs listed in data files beside the tests (for example cases.json).
+        files = [Path(p['Dir']) / n for n in names] + sorted(Path(p['Dir']).glob('*.json'))
+        for file in files:
+            source = file.read_text(errors='replace')
+            # filepath.Join("..", "..", "docs", "x.md") names ../../docs/x.md.
+            source += '\n' + JOINED_LITERALS.sub('/', source)
+            if any(ref in source for ref in references):
+                tests.add(p['ImportPath'])
+                break
+    return sorted(result | tests)
 
 
 def main():
