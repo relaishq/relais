@@ -4,27 +4,28 @@
 A package's own tests are not enough. Process tests in cmd/ exercise pkg/ code, and
 inventory tests read docs that another change edits. This lists:
 
-- each package that contains a changed file (or a changed testdata file),
-- each package whose test files name a changed non-Go file (for example docs/api_reference.md),
+- each package that owns a changed Go file, testdata file or embedded file,
+- each package whose test files name a changed non-Go file (repository-relative, or
+  relative to the test package's directory, such as ../../docs/api_reference.md),
 - every package that imports any of those, directly or transitively, including through tests.
 
 Usage: affected_packages.py [BASE]   (default origin/main; compares BASE...HEAD plus the working tree)
+A failure (for example an unknown BASE) exits non-zero; an empty result prints nothing.
 """
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-# The call harness has its own targets (test-harness*); test-unit leaves it out too.
-EXCLUDED = {'github.com/relaishq/relais/pkg/callharness'}
-
 
 def git_changes(base):
-    def lines(*args):
-        out = subprocess.run(['git', *args], check=True, capture_output=True, text=True).stdout
-        return [line for line in out.splitlines() if line]
-    return set(lines('diff', '--name-only', f'{base}...HEAD')) | set(lines('diff', '--name-only', 'HEAD')) | set(
-        lines('ls-files', '--others', '--exclude-standard'))
+    def paths(*args):
+        out = subprocess.run(['git', *args, '-z'], check=True, capture_output=True, text=True).stdout
+        return [p for p in out.split('\0') if p]
+    # --no-renames keeps both the old and the new path of a rename.
+    return set(paths('diff', '--no-renames', '--name-only', f'{base}...HEAD')) | set(
+        paths('diff', '--no-renames', '--name-only', 'HEAD')) | set(paths('ls-files', '--others', '--exclude-standard'))
 
 
 def go_packages():
@@ -40,29 +41,42 @@ def go_packages():
     return packages
 
 
+def owner_of(path, by_dir):
+    parts = Path(path).parts
+    for n in range(len(parts) - 1, -1, -1):
+        candidate = str(Path(*parts[:n])) if n else '.'
+        if candidate in by_dir:
+            return by_dir[candidate]
+    return None
+
+
 def affected(changed, packages, root):
     """Return sorted import paths affected by changed repository-relative paths."""
+    root = Path(root)
     by_dir = {str(Path(p['Dir']).relative_to(root)): p for p in packages}
-    seeds = set()
-    other = []
+    seeds, other = set(), []
     for path in changed:
-        parts = Path(path).parts
-        owner = None
-        for n in range(len(parts) - 1, -1, -1):
-            candidate = str(Path(*parts[:n])) if n else '.'
-            if candidate in by_dir:
-                owner = by_dir[candidate]
-                break
-        if path.endswith('.go') or (owner and 'testdata' in parts):
-            if owner:
+        owner = owner_of(path, by_dir)
+        if owner:
+            local = str(Path(path).relative_to(Path(owner['Dir']).relative_to(root)))
+            embedded = {*owner.get('EmbedFiles', []), *owner.get('TestEmbedFiles', []), *owner.get('XTestEmbedFiles', [])}
+            if path.endswith('.go') or 'testdata' in Path(local).parts or local in embedded:
                 seeds.add(owner['ImportPath'])
-        else:
+        if not path.endswith('.go'):
             other.append(path)
     for p in packages:
-        for name in p.get('TestGoFiles', []) + p.get('XTestGoFiles', []):
+        names = p.get('TestGoFiles', []) + p.get('XTestGoFiles', [])
+        if not names or not other:
+            continue
+        references = set()
+        for path in other:
+            references.add(path)
+            references.add(os.path.relpath(root / path, p['Dir']))
+        for name in names:
             source = (Path(p['Dir']) / name).read_text(errors='replace')
-            if any(path in source for path in other):
+            if any(ref in source for ref in references):
                 seeds.add(p['ImportPath'])
+                break
     importers = {}
     for p in packages:
         for dep in set(p.get('Imports', []) + p.get('TestImports', []) + p.get('XTestImports', [])):
@@ -73,7 +87,7 @@ def affected(changed, packages, root):
             if importer not in result:
                 result.add(importer)
                 queue.append(importer)
-    return sorted(result - EXCLUDED)
+    return sorted(result)
 
 
 def main():

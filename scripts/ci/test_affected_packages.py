@@ -1,4 +1,6 @@
 """affected_packages lists changed packages, packages whose tests read a changed file, and their importers."""
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,6 +8,7 @@ from pathlib import Path
 from affected_packages import affected
 
 M = 'example.com/m'
+SCRIPT = Path(__file__).resolve().parent / 'affected_packages.py'
 
 
 class AffectedPackagesTests(unittest.TestCase):
@@ -13,7 +16,7 @@ class AffectedPackagesTests(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp())
         self.packages = []
 
-    def package(self, rel, imports=(), test_imports=(), tests=None):
+    def package(self, rel, imports=(), test_imports=(), tests=None, embeds=()):
         directory = self.root / rel
         directory.mkdir(parents=True, exist_ok=True)
         names = []
@@ -21,7 +24,7 @@ class AffectedPackagesTests(unittest.TestCase):
             (directory / name).write_text(body)
             names.append(name)
         self.packages.append({'Dir': str(directory), 'ImportPath': f'{M}/{rel}', 'Imports': list(imports),
-                              'TestImports': list(test_imports), 'TestGoFiles': names})
+                              'TestImports': list(test_imports), 'TestGoFiles': names, 'EmbedFiles': list(embeds)})
 
     def test_importers_are_transitive_and_include_test_imports(self):
         self.package('pkg/store')
@@ -31,19 +34,28 @@ class AffectedPackagesTests(unittest.TestCase):
         self.assertEqual(affected({'pkg/store/redis.go'}, self.packages, self.root),
                          [f'{M}/cmd/control', f'{M}/pkg/control', f'{M}/pkg/store'])
 
-    def test_testdata_change_selects_its_package(self):
-        self.package('internal/api')
-        self.assertEqual(affected({'internal/api/testdata/contract.json'}, self.packages, self.root), [f'{M}/internal/api'])
+    def test_testdata_change_selects_its_owner_and_other_readers(self):
+        self.package('pkg/harness')
+        self.package('pkg/opus', tests={'reader_test.go': 'open("../harness/testdata/tts.packets")'})
+        self.package('pkg/other', tests={'other_test.go': 'nothing'})
+        self.assertEqual(affected({'pkg/harness/testdata/tts.packets'}, self.packages, self.root),
+                         [f'{M}/pkg/harness', f'{M}/pkg/opus'])
 
     def test_doc_change_selects_packages_whose_tests_read_it(self):
         self.package('cmd/signal', tests={'policy_test.go': 'os.ReadFile("../../docs/api_reference.md")'})
         self.package('cmd/other', tests={'other_test.go': 'nothing'})
         self.assertEqual(affected({'docs/api_reference.md'}, self.packages, self.root), [f'{M}/cmd/signal'])
 
-    def test_harness_package_is_left_to_its_own_targets(self):
-        self.package('pkg/callharness')
-        self.packages[-1]['ImportPath'] = 'github.com/relaishq/relais/pkg/callharness'
-        self.assertEqual(affected({'pkg/callharness/call.go'}, self.packages, self.root), [])
+    def test_embedded_file_change_selects_its_package(self):
+        self.package('cmd/demo', embeds=['web/demo.js'])
+        self.package('cmd/other')
+        self.assertEqual(affected({'cmd/demo/web/demo.js'}, self.packages, self.root), [f'{M}/cmd/demo'])
+
+    def test_unknown_base_fails_instead_of_printing_nothing(self):
+        result = subprocess.run([sys.executable, str(SCRIPT), 'no-such-ref-for-affected-test'], capture_output=True,
+                                text=True, cwd=SCRIPT.parent)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
 
 
 if __name__ == '__main__':

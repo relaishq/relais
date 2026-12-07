@@ -186,11 +186,16 @@ test-unit: pinned-modules ## Run all non-harness tests with the race detector; s
 	$(MAKE) test-unit-judge
 
 # Before handover: race-test changed packages, packages whose tests read a changed file,
-# and every package that imports them. Set RELAIS_TEST_REDIS_ADDR for Redis suites.
+# and every package that imports them; the call harness runs through test-harness-short.
+# Set RELAIS_TEST_REDIS_ADDR for Redis suites.
 BASE ?= origin/main
 test-affected: pinned-modules ## Race-test packages a change can break (BASE=origin/main)
-	@pkgs="$$(python3 scripts/ci/affected_packages.py $(BASE))"; \
-	if [ -z "$$pkgs" ]; then echo "no affected Go packages"; else echo "$$pkgs"; $(GOTEST) -race -count=1 -timeout 20m $$pkgs; fi
+	@set -e; pkgs="$$(python3 scripts/ci/affected_packages.py "$(BASE)")"; \
+	harness=github.com/relaishq/relais/pkg/callharness; \
+	rest="$$(printf '%s\n' $$pkgs | grep -vx "$$harness" || true)"; \
+	if [ -z "$$pkgs" ]; then echo "no affected Go packages"; fi; \
+	if [ -n "$$rest" ]; then echo "$$rest"; $(GOTEST) -race -count=1 -timeout 20m $$rest; fi; \
+	if printf '%s\n' $$pkgs | grep -qx "$$harness"; then $(MAKE) test-harness-short; fi
 
 .PHONY: test-unit-judge
 test-unit-judge: pinned-modules ## Run evidence judge race tests alone; JUDGE_FLAGS=-short samples exhaustive sweeps for PRs
