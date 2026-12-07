@@ -16,9 +16,12 @@ A failure (for example an unknown BASE) exits non-zero; an empty result prints n
 import fnmatch
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+JOINED_LITERALS = re.compile(r'"\s*,\s*"')
 
 
 def git_changes(base):
@@ -101,6 +104,8 @@ def affected(changed, packages, root):
             references.add(os.path.relpath(root / path, p['Dir']))
         for name in names:
             source = (Path(p['Dir']) / name).read_text(errors='replace')
+            # filepath.Join("..", "..", "docs", "x.md") names ../../docs/x.md.
+            source += '\n' + JOINED_LITERALS.sub('/', source)
             if any(ref in source for ref in references):
                 seeds.add(p['ImportPath'])
                 break

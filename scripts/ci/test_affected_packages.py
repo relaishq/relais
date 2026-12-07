@@ -46,6 +46,12 @@ class AffectedPackagesTests(unittest.TestCase):
         self.package('cmd/other', tests={'other_test.go': 'nothing'})
         self.assertEqual(affected({'docs/api_reference.md'}, self.packages, self.root), [f'{M}/cmd/signal'])
 
+    def test_path_built_with_filepath_join_selects_its_reader(self):
+        self.package('internal/rehearsal', tests={'flake_test.go':
+            'filepath.Join("..", "..", "scripts", "ci", "fixtures", "refusal.json")'})
+        self.assertEqual(affected({'scripts/ci/fixtures/refusal.json'}, self.packages, self.root),
+                         [f'{M}/internal/rehearsal'])
+
     def test_embedded_file_change_or_deletion_selects_its_package(self):
         self.package('cmd/demo', embeds=['web'])
         self.package('cmd/other')
