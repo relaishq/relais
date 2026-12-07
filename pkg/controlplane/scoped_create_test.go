@@ -588,8 +588,19 @@ func TestRecoveredCreateWaitsForDurableSettlement(t *testing.T) {
 	_, err := p.startCreateIntent(ctx, w, key, intent, p.restart.guard.Load().lease)
 	require.NoError(t, err)
 	require.ErrorIs(t, p.finishCreate(ctx, key, w, "", context.DeadlineExceeded), mediaworker.ErrCreatePending)
+	claim, err := p.store.Claim(sessionstore.WithCreateReservation(ctx, key), "call", w.addr, time.Minute)
+	require.NoError(t, err)
+	c := p.rebuildCall(claim)
+	require.NoError(t, p.beginIntent(ctx, c, "takeover", claim))
 	journal.fail.Store(true)
-	p.recoveredCreate(ctx, key)
+	_, err = p.recovery.transfer(ctx, claim, p.workers["b"].addr)
+	require.ErrorIs(t, err, sessionstore.ErrTransient)
+	current, err := p.store.Get(ctx, claim.SessionID)
+	require.NoError(t, err)
+	require.True(t, sameTenure(claim, current))
+	pending, err := p.pendingMembership(ctx, key)
+	require.NoError(t, err)
+	require.True(t, pending)
 	require.Equal(t, 1, w.reserved, "replacement must wait until the takeover outcome is durable")
 	journal.fail.Store(false)
 	require.NoError(t, p.reconcileCreates(ctx))
@@ -599,6 +610,12 @@ func TestRecoveredCreateWaitsForDurableSettlement(t *testing.T) {
 	var saved createIntent
 	require.NoError(t, json.Unmarshal(records[key], &saved))
 	require.Equal(t, "recovered", saved.Disposition)
+	moved, err := p.recovery.transfer(ctx, claim, p.workers["b"].addr)
+	require.NoError(t, err)
+	live, err := journal.LiveTenures(ctx, p.restart.guard.Load().lease)
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	require.True(t, sameTenure(moved, live[0]))
 }
 
 // CreateWithKey exposes the worker receipt before public capability settlement.

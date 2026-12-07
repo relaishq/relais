@@ -50,6 +50,23 @@ func (w *fakeWorker) CreateSession(ctx context.Context, _ string) (string, strin
 	return id, "answer", nil
 }
 
+func (w *fakeWorker) StatusSnapshot() mediaworker.WorkerStatus {
+	return mediaworker.WorkerStatus{Instance: w.addr.String(), Address: w.addr}
+}
+
+func (w *fakeWorker) CreateKeyed(ctx context.Context, req mediaworker.CreateRequest) (mediaworker.CreateReply, error) {
+	id, answer, err := w.CreateSession(ctx, req.Offer)
+	if err != nil {
+		return mediaworker.CreateReply{}, err
+	}
+	lease, err := w.store.Get(ctx, id)
+	return mediaworker.CreateReply{ID: id, Answer: answer, Lease: lease}, err
+}
+
+func (*fakeWorker) LookupCreate(context.Context, mediaworker.CreateLookup) (mediaworker.CreateReply, error) {
+	return mediaworker.CreateReply{}, mediaworker.ErrCreatePending
+}
+
 func (w *fakeWorker) EndSession(id string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

@@ -34,12 +34,16 @@ type ControlLease struct {
 // Candidate is saved before a transfer can reach Redis. A successor settles it
 // even when the old process never received the transition's reply.
 type ControlIntent struct {
-	ID        string    `json:"id"`
-	Token     string    `json:"token"`
-	Kind      string    `json:"kind"`
-	Started   time.Time `json:"started"`
-	Lease     Lease     `json:"lease"`
-	Candidate *Lease    `json:"candidate,omitempty"`
+	// CreateReservation keeps the original placement key on the operation
+	// when transfer or release removes it from the worker index.
+	CreateReservation string    `json:"create_reservation,omitempty"`
+	ID                string    `json:"id"`
+	Token             string    `json:"token"`
+	Kind              string    `json:"kind"`
+	Started           time.Time `json:"started"`
+	Lease             Lease     `json:"lease"`
+	Candidate         *Lease    `json:"candidate,omitempty"`
+	TransferSource    *Lease    `json:"transfer_source,omitempty"` // immediately preceding tenure on a retry or rollback
 	// Seq is a relay episode proposal's decision number (ADR 0016 section 7):
 	// begin succeeds only when it is the session record's seq + 1.
 	Seq uint64 `json:"seq,omitempty"`
@@ -87,6 +91,18 @@ func controlRecordValid(key string, data []byte) bool {
 func recordValid(key string, data []byte, keyLimit int) bool {
 	return key != "" && len(key) <= keyLimit && len(data) <= MaxControlRecordBytes && (len(data) == 0 || json.Valid(data))
 }
+func (intent *ControlIntent) retainCreateReservation() {
+	if intent.CreateReservation != "" {
+		return
+	}
+	for _, l := range []*Lease{&intent.Lease, intent.TransferSource, intent.Candidate} {
+		if l != nil && l.CreateReservation != "" {
+			intent.CreateReservation = l.CreateReservation
+			return
+		}
+	}
+}
+
 func intentBody(intent ControlIntent) ([]byte, error) {
 	if intent.ID == "" || len(intent.ID) > 256 || intent.Token == "" || len(intent.Token) > 128 || intent.Kind == "" {
 		return nil, errors.New("sessionstore: invalid control intent")
@@ -206,6 +222,29 @@ func (m *Memory) putRecord(ctx context.Context, lease ControlLease, records *map
 	if !m.holdsControl(lease) {
 		return ErrLeaseLost
 	}
+	if _, exists := (*records)[key]; !exists && len(data) != 0 && len(*records) >= limit {
+		return ErrControlLimit
+	}
+	if records == &m.createRecords {
+		if err := m.changeMembership(key, membershipChange(ctx)); err != nil {
+			return err
+		}
+	}
+	if records == &m.cleanupRecords && len(data) != 0 {
+		d, _ := ctx.Value(retiredMembershipKey{}).(retiredMembership)
+		held := m.liveMembers[liveField(d.current)] == d.current.Worker.String() || m.liveMembers[liveField(d.previous)] == d.previous.Worker.String()
+		if !held && (*records)[key] == nil && len(m.liveMembers)+len(m.cleanupRecords) >= MaxCleanupRecords {
+			return ErrControlLimit
+		}
+		for _, l := range []Lease{d.current, d.previous} {
+			if field := liveField(l); field != "" && m.liveMembers[field] == l.Worker.String() {
+				delete(m.liveMembers, field)
+			}
+		}
+		if (*records)[key] != nil && d.current.Epoch != 0 && d.previous.Epoch == 0 {
+			return nil
+		}
+	}
 	if len(data) == 0 {
 		delete(*records, key)
 		if records == &m.createRecords {
@@ -215,9 +254,6 @@ func (m *Memory) putRecord(ctx context.Context, lease ControlLease, records *map
 	}
 	if *records == nil {
 		*records = map[string]json.RawMessage{}
-	}
-	if _, ok := (*records)[key]; !ok && len(*records) >= limit {
-		return ErrControlLimit
 	}
 	(*records)[key] = append(json.RawMessage(nil), data...)
 	return nil
@@ -237,6 +273,7 @@ func (m *Memory) DeleteWorkerRegistration(ctx context.Context, lease ControlLeas
 }
 
 func (m *Memory) PutControlIntent(ctx context.Context, intent ControlIntent) error {
+	intent.retainCreateReservation()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -261,6 +298,10 @@ func (m *Memory) PutControlIntent(ctx context.Context, intent ControlIntent) err
 	return nil
 }
 func cloneControlIntent(intent ControlIntent) ControlIntent {
+	if intent.TransferSource != nil {
+		from := *intent.TransferSource
+		intent.TransferSource = &from
+	}
 	if intent.Candidate != nil {
 		candidate := *intent.Candidate
 		intent.Candidate = &candidate

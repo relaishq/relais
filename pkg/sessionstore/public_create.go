@@ -115,6 +115,11 @@ func (m *Memory) AdvancePublicCreate(ctx context.Context, lease ControlLease, re
 		}
 		m.createAnswers[res.RequestID] = publicAnswer{blob, expiry}
 	}
+	if final || membershipChange(ctx).admit.Epoch != 0 {
+		if err := m.changeMembership(res.RequestID, membershipChange(ctx)); err != nil {
+			return err
+		}
+	}
 	m.createRecords[res.RequestID] = bytes.Clone(next)
 	if final && !warm {
 		delete(m.wakes, res.RequestID)
@@ -146,7 +151,7 @@ func (r *Redis) AdvancePublicCreate(ctx context.Context, lease ControlLease, res
 	if err != nil {
 		return err
 	}
-	_, err = r.wakeOperation(ctx, "public_create", lease, res.RequestID, res.Generation, res.Attempt, string(prior), string(next), final, blob, expiry.UnixMilli())
+	_, err = r.wakeOperation(ctx, "public_create", lease, res.RequestID, res.Generation, res.Attempt, string(prior), string(next), final, blob, expiry.UnixMilli(), liveField(membershipChange(ctx).admit), membershipChange(ctx).admit.Worker.String())
 	return err
 }
 

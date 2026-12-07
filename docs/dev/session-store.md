@@ -82,28 +82,108 @@ Redis unavailability can delay a call until recovery or lease expiry.
 
 ## Ownership work visible at restart
 
+### Managed membership transitions
+
+Store script contract 11 and Redis key contract 5 add the bounded deployment
+hash `control:{control}:live`. All transitions check the current control lease.
+
+- `controlLeaseLua` writes the keyed dispatch record and an empty
+  `pending:<create key>` field together. `wakeLua` does the same for warm
+  public and wake-bound dispatch, including the cold wake mark when present.
+- A definite worker admission consumes that field and writes
+  `live:<decimal epoch>:<sessionID>` with the worker address and port as its
+  value. A definite refusal consumes only the pending field. Public signaling
+  couples promotion to its durable answer or decision to end the call.
+- After the session slot commits a move, takeover or rollback,
+  `controlLeaseLua` compares the exact old field and worker before replacing
+  them. A multi-hop transfer saves its immediate source in the session intent.
+  When the source claim still has pending membership, control first uses its
+  create key to promote the exact source under the control lease. Only then
+  can transfer remove the key from the session slot. An interrupted intent
+  supplies the same binding to rebuild before it settles the candidate.
+  A pending candidate, export or relay confirmation retains membership.
+- Confirmed End and terminal loss exchange the live field for
+  `cleanup:observed:<epoch>:<sessionID>` in `control:{control}:cleanups`.
+  The cleanup receipt records its exact tenure, relay targets and pending frame
+  deletion. Takeover and relay loss publish the handoff before counting the
+  loss. An uncertain handoff retains its source and retries the decision.
+  Conditional cleanup and acknowledgment can run in a later term.
+- Rebuild loads cleanup and membership under its own lease. It settles
+  candidates against session ownership, compares claims by exact tenure and
+  reconciles missing or reused IDs. No script includes both slots.
+
+Managed control generates a scoped key for each one-shot dispatch, including
+dial-out commands. Retriable requests keep their caller's key. Both use the
+existing worker receipt bound to the key, request digest and process instance.
+The unkeyed reservation path remains only for protected recovery of old rows.
+With managed restart enabled, a registration without keyed-create support returns a definite no-target refusal before dispatch. An unmanaged embedded plane can still call that worker directly. A definite
+undispatched decision can remain in the create hash until key expiry to fence
+a delayed reservation write. It occupies no membership field.
+
+Before this change a lost one-shot reply followed by worker-side end lost the
+cleanup obligation even without ID reuse. The worker index had dropped the
+claim and the reservation contained no exact tenure. The keyed receipt survives
+End within the worker's retry window. Private HTTP contract 22 allows an
+expired lookup to request only the exact tenure while the worker still holds
+the receipt. Rebuild uses it to restore membership or hand off exact cleanup.
+The signaling answer expires at the original deadline.
+
+If the original instance has retired or reports its receipt absent, control
+waits until key expiry plus the configured worker lease TTL and store index
+grace (five minutes by default). It then reads the original worker's complete
+index and the session-slot intents, including transfer sources and candidates.
+New intents retain the existing create key from their source tenure. A blocked
+operation with a different key can proceed independently. An older unlabelled
+reference that cannot be identified stays protected until its operation settles.
+An unreadable index, a possibly related intent, or a matching claim preserves
+the reservation. Once the evidence is clear, the fenced journal settlement
+releases membership and wake capacity with the typed outcome `not_admitted`.
+Expired replay rows can then be pruned. A different process answering pending
+is insufficient on its own. Rebuild verifies replacement identity and inventory.
+
+`RebuildStatus.pending_reservations` counts outstanding create reservations
+known to this controller. `unmatched_reservations` counts those whose last
+worker-index observation found no matching claim. `settled_reservations`
+counts bounded `not_admitted` settlements acknowledged by this controller.
+`unmatched_live_members` counts ambiguous rows in the last complete membership
+scan. Each retains its live field. Rebuild logs the ambiguity and continues
+with the remaining calls.
+An attempt whose dispatch record started after key expiry cannot have reached
+the worker. Control checks the recorded start and the current time before
+sending the command. Rebuild can settle that attempt on the original worker's
+expiry response. It does not send another create.
+
+`MaxLiveRecords` bounds pending and live fields together at 4,096. Reservation
+also checks that each occupied field can still become one of the 8,192 cleanup
+rows. Legacy cleanup writes cannot consume that reserved room. Exhaustion
+returns `at_capacity` before the worker command. A blocked cleanup leaves room
+for new calls up to those limits.
+
 | Producer | Durable evidence before the effect | How control settles it after restart |
 | --- | --- | --- |
-| One-shot inbound or dial-out create | Managed placement writes `create:<token>` in the deployment create hash before the HTTP or command-link request. Worker claim carries the reservation in its index. | A definite reply clears the row. An uncertain reply retains it while control settles staged claims and compares ownership with worker inventory or hands committed claims to crash recovery. |
-| Keyed create, warm public create, cold public create | The create row binds the request digest, worker and instance before dispatch. Cold dispatch also marks the wake receipt in that deployment-slot write. | Lookup uses the original key and instance. Public finalization compares the journal row, retains the result for replay and settles the wake. A retained successful reply can outlive the call. |
+| One-shot inbound or dial-out create | Control writes the generated key, digest, worker instance and pending field before dispatch. | A definite reply exchanges pending for live or clears the refusal. A lost reply retains the reservation. Rebuild looks up the original exact receipt. |
+| Keyed create, warm public create, cold public create | The keyed dispatch reserves membership. Cold dispatch marks the wake in the same write. | A separate replay row can outlive the call. Public negotiation retains the reservation until the answer or decision to end is durable. |
 | Dynamic HTTP registration, dial-out hello and reconnect | First dynamic joins must show an empty inventory. Control journals worker identity and address. Link sequence, death cycle, rebind target and drain records cover replacement and rejoin. | Saved registration permits observation. Control checks current ownership, inventory and rejoin before using the worker. Registration itself grants no session tenure. Fixed discovery and restored registrations can find existing calls. |
+| Registered worker without keyed-create support | An unmanaged embedded plane can dispatch a legacy create with no deployment membership. Managed restart refuses placement on that worker before dispatch. | Uncovered producer for the scale-to-zero profile. The producer-coverage startup check must reject this configuration. |
 | Direct worker signaling or private create | The standalone worker handler and embedded worker API can claim directly. The private handler also accepts a reservation supplied by its caller. They do not verify a deployment reservation before claim. | A started worker can expose a live lease to discovery. These entry points require fencing or exclusion before enabling the scale-to-zero profile. |
-| Rebuild and crash takeover | Rebuild discovers leases from installed inventory, worker indexes and route owners. Takeover journals its source tenure in a session-slot intent before transfer. The store journals the allocated candidate before publishing it. | Control settles the candidate against the current lease and checks installation before further worker commands. A worker index or a missing heartbeat alone cannot settle a transfer. |
-| Move, export, rollback and drain | The deployment drain flag fences placement. A move writes a session-slot intent before its hold and export. Transfers attach their candidate to that intent. | Rebuild uses the candidate, ownership and observed installation to settle the handoff. The drain flag survives an interrupted sequence. |
-| Explicit end | A session-slot end intent precedes the worker command. Release of a live matching lease leaves an ended marker. | Rebuild settles the candidate and releases only a live source or candidate named by the intent. It cleans routes by exact tenure and checks ownership before deleting frames. A new claim can reuse the ID while cleanup is pending. |
+| Rebuild and crash takeover | A lost create reply may leave only a pending field. The session intent records the source and its create key. Control promotes that claim before transferring it. | Control verifies the committed tenure before replacing membership. Worker indexes, routes and inventory also discover legacy calls. |
+| Move, export, rollback and drain | The deployment drain flag fences placement. The session intent covers export. Before transferring a keyed source, control consumes any pending reservation into live membership. The session slot records the transfer candidate. | An observed transfer replaces the exact old live field. Rebuild settles an interrupted candidate before resume or route repair. |
+| Explicit end | A live field and session-slot End intent precede the worker command. | Confirmed End hands membership to exact cleanup. Rebuild settles the source or candidate and preserves an independently reclaimed ID. |
 | Relay change and confirmation | Relay assignment, pending generation and confirmation decisions live in the session slot. Recovery episodes also write a proposal intent. Relay loss records a deployment cutoff. | Control restores open episodes and evaluates their durable decisions. A cutoff identifies a relay event, not the complete set of affected calls. |
-| Observed worker-side end or ownership expiry | An ended marker identifies an explicit release. For expiry, control retains the last known tenure in its call registry. Previously, an ordinary observed terminal call had no durable cleanup row. | The managed path described below retains the exact observed tenure independently of live calls. Losses during a move, takeover or relay episode still use their existing intent and recovery paths. |
+| Observed worker-side end or ownership expiry | The live field retains the last published tenure when the worker disappears or releases its lease. | Control replaces observed membership with an exact cleanup receipt. Route and frame retries remain independent of later admissions. |
 
 `TestInterruptedEndPreservesReusedID` exercises End recovery on memory and
 Redis after another call reuses the ID. `TestReclaimedCallSurvivesEndCleanupAfterRelease`
 covers a new claim during route cleanup. End recovery deletes frames when the
 cache supports conditional deletion. Other caches retain frames until their TTL
-expires, and rebuild can finish. A failed cleanup operation keeps the intent
-for the next rebuild.
+expires, and rebuild can finish. Managed End retains the cleanup row when a relay is unavailable. Legacy End
+recovery retains its intent. A public End decision from an earlier version
+can contain only the session ID. Control looks up the original keyed receipt
+before sending that End to a worker.
 
-The deployment create hash describes attempts and bounded replay. There is
-currently no complete deployment-slot membership set after admission. An empty
-deployment journal cannot establish idle or supply a call peak.
+Deployment membership covers managed admissions. Direct worker signaling and
+pre-existing calls still need the producer-coverage gate before an empty hash
+can establish deployment idle.
 
 ### Observed terminal cleanup
 
@@ -131,7 +211,7 @@ failed. `cleanup_error` identifies one such session, epoch and cause. A
 missing relay slot remains owed until the target is restored and cleanup succeeds.
 
 On a transient journal write failure, control retries before touching the
-route or frames. A definitive `ErrControlLimit` instead runs the same
+route or frames. For a legacy call without membership, a definitive `ErrControlLimit` runs the same
 tenure-checked cleanup without a journal receipt. When the detached retry set
 reaches 8,192 entries, control retries new observations on the original
 call records. This bounds the separate retry queue. Reacquiring control can
@@ -139,7 +219,8 @@ also load up to 8,192 current store rows alongside locally retained work.
 A failed fallback keeps its call record until the target recovers. The number
 of retained call records can grow if new admissions continue throughout a
 sustained fallback outage. Failed fallback work is process-local. A control
-exit can lose an observation whose journal write never succeeded. This window requires durable live membership at admission.
+exit can lose a legacy observation whose journal write never succeeded.
+Managed admissions retain their durable source field until the cleanup write commits.
 
 Control retries conditional release and relay cleanup using the old tenure.
 Frame eviction watches the frame hash while checking session ownership.

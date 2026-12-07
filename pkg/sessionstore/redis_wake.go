@@ -100,9 +100,11 @@ if not warm and (not row or row.generation ~= generation or row.attempt ~= attem
  return {'expired'}
 end
 if op == 'begin_create' then
- local binding, limit = unpack(ARGV,AFTER_PAYLOAD)
+ local binding, limit, liveLimit, cleanupLimit = unpack(ARGV,AFTER_PAYLOAD)
  if (warm and row) or (not warm and (row.dispatched or row.digest ~= binding)) or redis.call('HEXISTS',journal,record) == 1 then return {'conflict'} end
- if redis.call('HLEN',journal) >= tonumber(limit) then return {'control_limit'} end
+ local count=redis.call('HLEN',KEYS[#KEYS])
+ if count+redis.call('HLEN',KEYS[#KEYS-1]) >= tonumber(cleanupLimit) or count >= tonumber(liveLimit) or redis.call('HLEN',journal) >= tonumber(limit) then return {'control_limit'} end
+ if not redis.acl_check_cmd('HSET',KEYS[#KEYS],'pending:'..id,'') then return redis.error_reply('NOPERM membership reservation') end
  if not warm then
   row.dispatched = true
   redis.call('HSET',KEYS[1],field,cjson.encode(row))
@@ -112,10 +114,15 @@ if op == 'begin_create' then
   if not warm then redis.call('HSET',KEYS[1],field,raw) end
   return saved
  end
+ redis.call('HSET',KEYS[#KEYS],'pending:'..id,'')
 elseif op == 'public_create' or op == 'finish_create' then
  local prior = redis.call('HGET',journal,record)
  if (not warm and not row.dispatched) or not prior then return {'conflict'} end
  local next, final = payload, true
+ local pending='pending:'..id
+ local reserved=redis.call('HEXISTS',KEYS[#KEYS],pending)
+ local member, worker = ARGV[#ARGV-1], ARGV[#ARGV]
+ if reserved==1 and (not redis.acl_check_cmd('HDEL',KEYS[#KEYS],pending) or (member~='' and not redis.acl_check_cmd('HSET',KEYS[#KEYS],member,worker))) then return redis.error_reply('NOPERM membership decision') end
  if op == 'public_create' then
   local decision, terminal, answer, expiry = unpack(ARGV,AFTER_PAYLOAD)
   if prior ~= payload then return {'conflict'} end
@@ -129,6 +136,10 @@ elseif op == 'public_create' or op == 'finish_create' then
  if final and not warm then
   local removed = redis.pcall('HDEL',KEYS[1],field)
   if type(removed) == 'table' and removed.err then redis.call('HSET',journal,record,prior); return removed end
+ end
+ if (final or member~='') and reserved==1 then
+  if member~='' then redis.call('HSET',KEYS[#KEYS],member,worker) end
+  redis.call('HDEL',KEYS[#KEYS],pending)
  end
 elseif op == 'settle' then
  if row.dispatched ~= (payload == 'true') then return {'conflict'} end
@@ -157,6 +168,12 @@ func (r *Redis) wakeKeys(op, id string) []string {
 	}
 	if op == "public_create" || op == "public_answer" {
 		keys = append(keys, r.controlKey()+":answer:"+id)
+	}
+	if op == "begin_create" || op == "finish_create" || op == "public_create" {
+		if op == "begin_create" {
+			keys = append(keys, r.cleanupRecordsKey())
+		}
+		keys = append(keys, r.liveKey())
 	}
 	return keys
 }
@@ -255,7 +272,7 @@ func (r *Redis) BeginWakeCreate(ctx context.Context, lease ControlLease, res Wak
 	if !validWakeRecord(res.RequestID, data) {
 		return ErrControlLimit
 	}
-	_, err := r.wakeOperation(ctx, "begin_create", lease, res.RequestID, res.Generation, res.Attempt, string(data), binding, MaxCreateRecords)
+	_, err := r.wakeOperation(ctx, "begin_create", lease, res.RequestID, res.Generation, res.Attempt, string(data), binding, MaxCreateRecords, MaxLiveRecords, MaxCleanupRecords)
 	return err
 }
 
@@ -263,7 +280,7 @@ func (r *Redis) FinishWakeCreate(ctx context.Context, lease ControlLease, res Wa
 	if !validWakeRecord(res.RequestID, data) {
 		return ErrControlLimit
 	}
-	_, err := r.wakeOperation(ctx, "finish_create", lease, res.RequestID, res.Generation, res.Attempt, string(data))
+	_, err := r.wakeOperation(ctx, "finish_create", lease, res.RequestID, res.Generation, res.Attempt, string(data), liveField(membershipChange(ctx).admit), membershipChange(ctx).admit.Worker.String())
 	return err
 }
 

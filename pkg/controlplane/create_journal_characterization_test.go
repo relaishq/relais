@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
+
+	"github.com/relaishq/relais/pkg/sessionstore"
 
 	"github.com/stretchr/testify/require"
 )
@@ -36,4 +39,13 @@ func TestCreateJournalsSelectedWorkerBeforePublication(t *testing.T) {
 		require.Len(t, leases, 1)
 		require.Equal(t, key, leases[0].CreateReservation)
 	}
+}
+
+// Exercise recovery of reservations written before managed one-shot dispatch used keyed receipts.
+func (p *Plane) startCreate(ctx context.Context, worker *registration) (string, error) {
+	return p.startCreateIntent(ctx, worker, "create:"+randomToken(), createIntent{Worker: worker.name, Started: time.Now()}, sessionstore.ControlLease{})
+}
+
+func (p *Plane) finishCreate(_ context.Context, key string, worker *registration, _ string, cause error) error {
+	return p.finishDispatchedCreate(key, worker, sessionstore.Lease{}, cause)
 }

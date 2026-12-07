@@ -166,7 +166,6 @@ func TestCreateAdoptionRetainsCurrentTenureAndRelay(t *testing.T) {
 
 func TestCreateWithoutLeaseReplyTracksStoreTenure(t *testing.T) {
 	p, _, _, _ := setup(t)
-	authorizeTestControl(t, p)
 	reply, err := p.create(t.Context(), CreateInput{Offer: "offer", Worker: "a"}, "", sessionstore.ControlLease{})
 	require.NoError(t, err)
 	require.Zero(t, reply.Lease.Epoch)
@@ -367,19 +366,23 @@ func TestObservedEndWithFullJournalStillCleans(t *testing.T) {
 			p.SetRelay(relay)
 			cache := framecache.NewMemory(framecache.Limits{})
 			p.config.FrameCache = cache
-			authorizeTestControl(t, p)
 			ctx := t.Context()
+			// Legacy admissions have no reserved cleanup capacity.
+			id, _, err := p.Create(ctx, "offer", "a")
+			require.NoError(t, err)
+			authorizeTestControl(t, p)
 			journal := p.restart.cleanupJournal
 			authority := p.restart.guard.Load().lease
 			started := time.Now()
-			authority, err := journal.RenewControl(ctx, authority, 30*time.Second)
+			authority, err = journal.RenewControl(ctx, authority, 30*time.Second)
 			require.NoError(t, err)
 			p.restart.guard.Store(&controlGuard{lease: authority, deadline: started.Add(30 * time.Second)})
 			for key, data := range fullCleanupRows(t, a.addr) {
 				require.NoError(t, journal.PutCleanupRecord(ctx, authority, key, data))
 			}
-			id, _, err := p.Create(ctx, "offer", "a")
-			require.NoError(t, err)
+			_, _, err = p.Create(ctx, "full", "a")
+			require.ErrorIs(t, err, ErrAtCapacity)
+			require.Equal(t, 1, a.next)
 			l, err := p.store.Get(ctx, id)
 			require.NoError(t, err)
 			frame := framecache.Frame{Track: framecache.Track{Kind: "video", SSRC: 3}, Keyframe: true, Packets: []framecache.Packet{{Marker: true, Payload: []byte("terminal")}}}
@@ -500,7 +503,15 @@ func TestFullCleanupQueueStillSettlesReclaimedSession(t *testing.T) {
 				p.reconcileOwnership(ctx)
 				return len(relay.forgottenTenures) > 1
 			}, 3*time.Second, 20*time.Millisecond)
-			require.True(t, sameTenure(old, relay.forgottenTenures[1]))
+			require.Eventually(t, func() bool {
+				p.reconcileOwnership(ctx)
+				for _, l := range relay.forgottenTenures[1:] {
+					if sameTenure(old, l) {
+						return true
+					}
+				}
+				return false
+			}, 3*time.Second, 20*time.Millisecond)
 			status, err = p.Status(ctx)
 			require.NoError(t, err)
 			if endSuccessor {
@@ -611,6 +622,7 @@ func TestAttachedCleanupRetainsReclaimedTakeoverLoss(t *testing.T) {
 	ended, err := p.store.Get(ctx, id)
 	require.ErrorIs(t, err, sessionstore.ErrEnded)
 	require.True(t, sameTenure(lost, ended))
+	p.reconcileOwnership(ctx) // settle the successor's detached exact-tenure debt
 	require.True(t, sameTenure(lost, relay.forgottenTenures[len(relay.forgottenTenures)-1]))
 	intents, err = p.restart.store.ControlIntents(ctx)
 	require.NoError(t, err)

@@ -12,11 +12,12 @@ import (
 // Only request options and the final response metadata enter the restart scan.
 // The answer bytes live in a separately protected record until key expiry.
 type publicCreateState struct {
-	RelayChange   bool   `json:"relay_change,omitempty"`
-	MediaProgress bool   `json:"media_progress,omitempty"`
-	ID            string `json:"id,omitempty"`
-	Mode          string `json:"mode,omitempty"`
-	Failure       string `json:"failure,omitempty"`
+	RelayChange   bool                `json:"relay_change,omitempty"`
+	MediaProgress bool                `json:"media_progress,omitempty"`
+	ID            string              `json:"id,omitempty"`
+	Mode          string              `json:"mode,omitempty"`
+	Lease         *sessionstore.Lease `json:"lease,omitempty"`
+	Failure       string              `json:"failure,omitempty"`
 }
 
 func (s publicCreateState) answer(sdp string) ReservedAnswer {
@@ -132,9 +133,17 @@ func (p *Plane) finishPublicCreate(ctx context.Context, intent createIntent, rep
 	var err error
 	state := *intent.Public
 	state.ID = reply.ID
+	state.Lease = &reply.Lease
 	next := intent
 	next.Public = &state
-	state.Mode, err = p.reservedMode(ctx, CreateInput{RelayChange: state.RelayChange, MediaProgress: state.MediaProgress}, reply.ID)
+	current, readErr := p.store.Get(ctx, reply.ID)
+	if readErr == nil && !sameTenure(current, reply.Lease) {
+		err = mediaworker.ErrCreateFailed
+	} else if readErr != nil && !errors.Is(readErr, sessionstore.ErrNotFound) {
+		return empty, mediaworker.ErrCreatePending
+	} else {
+		state.Mode, err = p.reservedMode(ctx, CreateInput{RelayChange: state.RelayChange, MediaProgress: state.MediaProgress}, reply.ID)
+	}
 	if errors.Is(err, mediaworker.ErrCreatePending) {
 		return empty, err
 	}
@@ -147,13 +156,13 @@ func (p *Plane) finishPublicCreate(ctx context.Context, intent createIntent, rep
 		if errors.Is(err, mediaworker.ErrRelayUnsupported) {
 			state.Failure = "relay_unsupported"
 		}
-		if err := p.advancePublic(ctx, intent, next, false, ""); err != nil {
+		if err := p.advancePublic(sessionstore.WithMembershipAdmission(ctx, reply.Lease), intent, next, false, ""); err != nil {
 			return empty, err
 		}
 		return p.finishPublicEnd(ctx, next)
 	}
 	next.Disposition = "answered"
-	if err := p.advancePublic(ctx, intent, next, true, reply.Answer); err != nil {
+	if err := p.advancePublic(sessionstore.WithMembershipAdmission(ctx, reply.Lease), intent, next, true, reply.Answer); err != nil {
 		return empty, err
 	}
 	return state.answer(reply.Answer), nil
@@ -162,15 +171,35 @@ func (p *Plane) finishPublicCreate(ctx context.Context, intent createIntent, rep
 func (p *Plane) finishPublicEnd(ctx context.Context, intent createIntent) (ReservedAnswer, error) {
 	var empty ReservedAnswer
 	id := intent.Public.ID
-	// A crash can separate the End effect from its acknowledgment.
-	lease, err := p.store.Get(ctx, id)
-	if err == nil {
-		p.adoptCreatedCall(lease, intent.Slot)
-		if err := p.End(ctx, id); err != nil {
+	expected := intent.Public.Lease
+	if expected == nil {
+		// Older End decisions contain the ID alone. Resolve the same keyed
+		// receipt before sending any command to the current worker.
+		if intent.Wake == nil {
 			return empty, mediaworker.ErrCreatePending
 		}
-	} else if !errors.Is(err, sessionstore.ErrEnded) && !errors.Is(err, sessionstore.ErrNotFound) {
+		reply, err := p.observeCreateReceipt(ctx, intent.Wake.RequestID, intent)
+		if err != nil || reply.ID != id {
+			return empty, mediaworker.ErrCreatePending
+		}
+		expected = &reply.Lease
+	}
+	// A crash can separate the End effect from its acknowledgment.
+	lease, err := p.store.Get(ctx, id)
+	if err == nil && sameTenure(lease, *expected) {
+		p.adoptCreatedCall(lease, intent.Slot)
+		if err := p.requireMutationReady(); err != nil {
+			return empty, mediaworker.ErrCreatePending
+		}
+		if err := p.end(ctx, id, expected); err != nil {
+			return empty, mediaworker.ErrCreatePending
+		}
+	} else if err != nil && !errors.Is(err, sessionstore.ErrEnded) && !errors.Is(err, sessionstore.ErrNotFound) {
 		return empty, mediaworker.ErrCreatePending
+	} else {
+		if err := p.retireMember(ctx, *expected, nil); err != nil {
+			return empty, mediaworker.ErrCreatePending
+		}
 	}
 	next := intent
 	next.Disposition = "ended"

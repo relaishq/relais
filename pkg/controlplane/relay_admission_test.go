@@ -110,7 +110,7 @@ func registerAdmissionWorker(t *testing.T, p *Plane, store *sessionstore.Memory,
 	if p.restart != nil {
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /status", func(rw http.ResponseWriter, r *http.Request) {
-			privateapi.Write(rw, mediaworker.WorkerStatus{Address: media.LocalAddr(), InventoryKnown: true})
+			privateapi.Write(rw, mediaworker.WorkerStatus{Address: media.LocalAddr(), Instance: media.StatusSnapshot().Instance, InventoryKnown: true})
 		})
 		mux.HandleFunc("POST /relays", func(rw http.ResponseWriter, r *http.Request) {
 			var req mediaworker.RelaySetRequest
@@ -128,7 +128,7 @@ func registerAdmissionWorker(t *testing.T, p *Plane, store *sessionstore.Memory,
 			if !privateapi.Read(rw, r, &req) {
 				return
 			}
-			id, answer, lease, err := w.CreateSessionAtRelay(r.Context(), req.Offer, req.RelaySlot)
+			id, answer, lease, err := w.CreateSessionAtRelay(sessionstore.WithCreateReservation(r.Context(), req.Reservation), req.Offer, req.RelaySlot)
 			if err != nil {
 				privateapi.Error(rw, err, mediaworker.RemoteErrors)
 				return

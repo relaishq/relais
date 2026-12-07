@@ -633,8 +633,16 @@ func (p *Plane) finishRelayEnd(c *call, e *relayEpisode, reason string) {
 			c.stateMu.Lock()
 			lease := c.lease
 			c.stateMu.Unlock()
-			p.endRelayFailure(c, lease, reason)
+			committed := p.endRelayFailure(c, lease, reason)
 			c.mu.Unlock()
+			if !committed {
+				select {
+				case <-e.done:
+					return
+				case <-time.After(250 * time.Millisecond):
+					continue
+				}
+			}
 			p.cleanupRelayEpisode(context.Background(), c, e)
 			return
 		}
@@ -958,7 +966,9 @@ func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried 
 		return err
 	}
 	if mode != sessionstore.RelayConfirmDelivery && mode != sessionstore.RelayConfirmDecode {
-		p.endRelayFailure(c, lease, "relay_lost")
+		if !p.endRelayFailure(c, lease, "relay_lost") {
+			return sessionstore.ErrTransient
+		}
 		return nil
 	}
 	if p.recovery.pendingHandoff(c.id) {
@@ -1051,7 +1061,9 @@ func (p *Plane) recoverRelay(ctx context.Context, c *call, sameSlot bool, tried 
 		switch outcome {
 		case relayEnded:
 			p.publishRelayEnd(c, "relay_change_failed")
-			p.endRelayFailure(c, lease, "relay_change_failed")
+			if !p.endRelayFailure(c, lease, "relay_change_failed") {
+				return sessionstore.ErrTransient
+			}
 			p.cleanupRelayEpisode(ctx, c, e)
 			return errRelayEpisodeEnded
 		case relayCompleted:

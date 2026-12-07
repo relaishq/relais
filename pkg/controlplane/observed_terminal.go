@@ -33,7 +33,7 @@ func (d *observedCleanup) persist(ctx context.Context, journal sessionstore.Clea
 	if err != nil {
 		return err
 	}
-	return journal.PutCleanupRecord(ctx, authority, d.key(), data)
+	return journal.PutCleanupRecord(sessionstore.WithRetiredMembership(ctx, d.Lease, d.Previous), authority, d.key(), data)
 }
 
 // Embedded deployments can keep their existing managed restart adapter. Only
@@ -79,7 +79,7 @@ func (p *Plane) persistObservedCleanup(ctx context.Context, c *call) error {
 	}
 	// The committed slot narrows the work. An expired or unavailable terminal
 	// receipt leaves all configured targets covered by the exact tenure check.
-	if d.Previous == nil && d.Slots[0] != "" {
+	if d.Previous == nil && len(d.Slots) > 0 && d.Slots[0] != "" {
 		slot, err := p.store.(sessionstore.RelayAssignments).TerminalRelaySlot(ctx, d.Lease)
 		if err == nil {
 			d.Slots = []string{slot}
@@ -91,6 +91,19 @@ func (p *Plane) persistObservedCleanup(ctx context.Context, c *call) error {
 func (p *Plane) writeObservedCleanup(ctx context.Context, c *call, authority sessionstore.ControlLease) error {
 	err := c.observedCleanup.persist(ctx, p.restart.cleanupJournal, authority)
 	if errors.Is(err, sessionstore.ErrControlLimit) {
+		tracked, readErr := p.hasMember(ctx, c.observedCleanup.Lease)
+		if readErr != nil {
+			return readErr
+		}
+		if !tracked && c.observedCleanup.Previous != nil {
+			tracked, readErr = p.hasMember(ctx, *c.observedCleanup.Previous)
+			if readErr != nil {
+				return readErr
+			}
+		}
+		if tracked {
+			return err
+		} // keep the source row until durable handoff succeeds
 		c.cleanupWithoutJournal = true
 		p.restartOutcome("observed-cleanup", c.observedCleanup.key(), "non_journaled", "journal_limit")
 	} else if err != nil {
@@ -127,7 +140,7 @@ func (p *Plane) restoreObservedCleanups(records map[string]json.RawMessage) erro
 		if d.Previous != nil && (d.Previous.SessionID != d.Lease.SessionID || !d.Previous.Worker.IsValid() || d.Previous.Epoch == 0 || d.Previous.Epoch >= d.Lease.Epoch) {
 			return fmt.Errorf("controlplane: invalid previous tenure in cleanup record %q", key)
 		}
-		if key != d.key() || d.Lease.Epoch == 0 || d.Lease.SessionID == "" || !d.Lease.Worker.IsValid() || len(d.Slots) == 0 {
+		if key != d.key() || d.Lease.Epoch == 0 || d.Lease.SessionID == "" || !d.Lease.Worker.IsValid() || d.Slots == nil {
 			return fmt.Errorf("controlplane: invalid observed cleanup record %q", key)
 		}
 		p.mu.Lock()

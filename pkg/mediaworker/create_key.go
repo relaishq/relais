@@ -66,9 +66,11 @@ func parseCreateExpiry(key string) (time.Time, error) {
 }
 
 type CreateLookup struct {
-	Instance    string `json:"instance"`
-	Reservation string `json:"reservation"`
-	Binding     string `json:"binding"`
+	// RecoverTenure requests ownership evidence after the signaling answer expires.
+	RecoverTenure bool   `json:"recover_tenure,omitempty"`
+	Instance      string `json:"instance"`
+	Reservation   string `json:"reservation"`
+	Binding       string `json:"binding"`
 }
 
 type workerCreate struct {
@@ -124,13 +126,19 @@ func (w *Worker) LookupCreate(_ context.Context, q CreateLookup) (CreateReply, e
 	if q.Instance != w.instance {
 		return CreateReply{}, ErrCreatePending
 	}
+	recoverTenure := q.RecoverTenure
+	q.RecoverTenure = false // observation mode is not part of the create binding
 	expiry, err := q.deadline()
 	if err != nil {
 		return CreateReply{}, err
 	}
 	e := w.creates.entries[q.Reservation]
 	if w.creates.now().Before(expiry) {
-		return e.result(q)
+		reply, err := e.result(q)
+		if recoverTenure {
+			reply.Answer = ""
+		}
+		return reply, err
 	}
 	if e == nil {
 		return CreateReply{}, ErrCreateAbsent
@@ -143,6 +151,9 @@ func (w *Worker) LookupCreate(_ context.Context, q CreateLookup) (CreateReply, e
 	}
 	if e.err != nil {
 		return CreateReply{}, e.err
+	}
+	if recoverTenure {
+		return CreateReply{ID: e.reply.ID, Lease: e.reply.Lease}, nil
 	}
 	return CreateReply{}, ErrCreateExpired
 }

@@ -236,6 +236,9 @@ func (m *Memory) writeWakeCreate(ctx context.Context, lease ControlLease, res Wa
 		if old == nil || !entry.Dispatched {
 			return ErrWakeConflict
 		}
+		if err := m.changeMembership(res.RequestID, membershipChange(ctx)); err != nil {
+			return err
+		}
 		delete(m.wakes, res.RequestID)
 	} else {
 		if old != nil || warm && ok || !warm && (entry.Dispatched || hex.EncodeToString(entry.digest[:]) != *binding) {
@@ -243,6 +246,9 @@ func (m *Memory) writeWakeCreate(ctx context.Context, lease ControlLease, res Wa
 		}
 		if len(m.createRecords) >= MaxCreateRecords {
 			return ErrControlLimit
+		}
+		if err := m.changeMembership(res.RequestID, createMembership{reserve: true}); err != nil {
+			return err
 		}
 		if !warm {
 			entry.Dispatched = true
