@@ -4,7 +4,8 @@
 A package's own tests are not enough. Process tests in cmd/ exercise pkg/ code, and
 inventory tests read docs that another change edits. This lists:
 
-- each package that owns a changed Go file, testdata file or embedded file,
+- each package that owns a changed Go or testdata file, and each package whose //go:embed
+  patterns cover a changed path (including a deleted one),
 - each package whose test files name a changed non-Go file (repository-relative, or
   relative to the test package's directory, such as ../../docs/api_reference.md),
 - every package that imports any of those, directly or transitively, including through tests.
@@ -12,6 +13,7 @@ inventory tests read docs that another change edits. This lists:
 Usage: affected_packages.py [BASE]   (default origin/main; compares BASE...HEAD plus the working tree)
 A failure (for example an unknown BASE) exits non-zero; an empty result prints nothing.
 """
+import fnmatch
 import json
 import os
 import subprocess
@@ -50,6 +52,21 @@ def owner_of(path, by_dir):
     return None
 
 
+def embeds(package, path):
+    """Whether a //go:embed pattern of the package covers path, even a deleted one."""
+    try:
+        local = Path(path).relative_to(package['Dir']).as_posix()
+    except ValueError:
+        return False
+    patterns = package.get('EmbedPatterns', []) + package.get('TestEmbedPatterns', []) + package.get(
+        'XTestEmbedPatterns', [])
+    for pattern in patterns:
+        pattern = pattern.removeprefix('all:')
+        if fnmatch.fnmatchcase(local, pattern) or local.startswith(pattern.rstrip('/') + '/'):
+            return True
+    return False
+
+
 def affected(changed, packages, root):
     """Return sorted import paths affected by changed repository-relative paths."""
     root = Path(root)
@@ -59,9 +76,9 @@ def affected(changed, packages, root):
         owner = owner_of(path, by_dir)
         if owner:
             local = str(Path(path).relative_to(Path(owner['Dir']).relative_to(root)))
-            embedded = {*owner.get('EmbedFiles', []), *owner.get('TestEmbedFiles', []), *owner.get('XTestEmbedFiles', [])}
-            if path.endswith('.go') or 'testdata' in Path(local).parts or local in embedded:
+            if path.endswith('.go') or 'testdata' in Path(local).parts:
                 seeds.add(owner['ImportPath'])
+        seeds.update(p['ImportPath'] for p in packages if embeds(p, root / path))
         if not path.endswith('.go'):
             other.append(path)
     for p in packages:

@@ -16,7 +16,7 @@ class AffectedPackagesTests(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp())
         self.packages = []
 
-    def package(self, rel, imports=(), test_imports=(), tests=None, embeds=()):
+    def package(self, rel, imports=(), test_imports=(), tests=None, embeds=()):  # embeds: //go:embed patterns
         directory = self.root / rel
         directory.mkdir(parents=True, exist_ok=True)
         names = []
@@ -24,7 +24,7 @@ class AffectedPackagesTests(unittest.TestCase):
             (directory / name).write_text(body)
             names.append(name)
         self.packages.append({'Dir': str(directory), 'ImportPath': f'{M}/{rel}', 'Imports': list(imports),
-                              'TestImports': list(test_imports), 'TestGoFiles': names, 'EmbedFiles': list(embeds)})
+                              'TestImports': list(test_imports), 'TestGoFiles': names, 'EmbedPatterns': list(embeds)})
 
     def test_importers_are_transitive_and_include_test_imports(self):
         self.package('pkg/store')
@@ -46,10 +46,17 @@ class AffectedPackagesTests(unittest.TestCase):
         self.package('cmd/other', tests={'other_test.go': 'nothing'})
         self.assertEqual(affected({'docs/api_reference.md'}, self.packages, self.root), [f'{M}/cmd/signal'])
 
-    def test_embedded_file_change_selects_its_package(self):
-        self.package('cmd/demo', embeds=['web/demo.js'])
+    def test_embedded_file_change_or_deletion_selects_its_package(self):
+        self.package('cmd/demo', embeds=['web'])
         self.package('cmd/other')
+        # The file may be deleted, so only the pattern can match it.
         self.assertEqual(affected({'cmd/demo/web/demo.js'}, self.packages, self.root), [f'{M}/cmd/demo'])
+
+    def test_go_file_embedded_by_a_parent_selects_both_packages(self):
+        self.package('internal/evidence', embeds=['judge-src/*.go'])
+        self.package('internal/evidence/judge-src')
+        self.assertEqual(affected({'internal/evidence/judge-src/numbers.go'}, self.packages, self.root),
+                         [f'{M}/internal/evidence', f'{M}/internal/evidence/judge-src'])
 
     def test_unknown_base_fails_instead_of_printing_nothing(self):
         result = subprocess.run([sys.executable, str(SCRIPT), 'no-such-ref-for-affected-test'], capture_output=True,
