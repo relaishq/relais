@@ -67,7 +67,8 @@ def embeds(package, path):
         'XTestEmbedPatterns', [])
     for pattern in patterns:
         include_hidden = pattern.startswith('all:')
-        glob = pattern.removeprefix('all:').strip('/').split('/')
+        # Go negates a class with [^...]; fnmatch spells it [!...].
+        glob = pattern.removeprefix('all:').strip('/').replace('[^', '[!').split('/')
         if len(parts) < len(glob) or not all(fnmatch.fnmatchcase(p, g) for p, g in zip(parts, glob)):
             continue
         below = parts[len(glob):]

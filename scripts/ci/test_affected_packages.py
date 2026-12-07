@@ -57,12 +57,15 @@ class AffectedPackagesTests(unittest.TestCase):
         self.package('cmd/b', embeds=['assets/*.svg'])
         self.package('cmd/c', embeds=['web'])
         self.package('cmd/d', embeds=['all:web'])
+        self.package('cmd/e', embeds=['assets/[^x].svg'])
         pick = lambda path: affected({path}, self.packages, self.root)
         self.assertEqual(pick('cmd/a/assets/theme-a/logo.svg'), [f'{M}/cmd/a'])
         self.assertEqual(pick('cmd/b/assets/logo.svg'), [f'{M}/cmd/b'])
         self.assertEqual(pick('cmd/b/assets/dark/logo.svg'), [])
         self.assertEqual(pick('cmd/c/web/.draft'), [])
         self.assertEqual(pick('cmd/d/web/.draft'), [f'{M}/cmd/d'])
+        self.assertEqual(pick('cmd/e/assets/y.svg'), [f'{M}/cmd/e'])
+        self.assertEqual(pick('cmd/e/assets/x.svg'), [])
 
     def test_go_file_embedded_by_a_parent_selects_both_packages(self):
         self.package('internal/evidence', embeds=['judge-src/*.go'])
