@@ -49,7 +49,7 @@ type Lease struct {
 	Epoch     uint64         `json:"epoch"`
 	ExpiresAt time.Time      `json:"expires_at"`
 	// CreateReservation identifies the placement that claimed this tenure.
-	// Placement reads it from ListByWorker. It grants no ownership.
+	// Reconciliation reads it from the live lease or its worker index. It grants no ownership.
 	CreateReservation string `json:"-"`
 }
 
@@ -142,6 +142,7 @@ type Memory struct {
 	wakes              map[string]wakeEntry
 	controlLease       ControlLease
 	cleanupRecords     map[string]json.RawMessage
+	liveMembers        map[string]string
 	createRecords      map[string]json.RawMessage
 	controlRecords     map[string]json.RawMessage
 	controlIntents     map[string]ControlIntent
@@ -358,6 +359,13 @@ func (m *Memory) Release(ctx context.Context, lease Lease) error {
 	}
 
 	return nil
+}
+
+// Use the same recovery horizon for in-memory and default Redis deployments.
+func (m *Memory) IndexGrace() time.Duration { return DefaultIndexGrace }
+
+func (m *Memory) CreateRecoveryClaims(ctx context.Context, worker netip.AddrPort) ([]Lease, error) {
+	return m.ListByWorker(ctx, worker)
 }
 
 // ListByWorker implements Store.

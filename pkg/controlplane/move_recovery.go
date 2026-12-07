@@ -453,7 +453,9 @@ func (m *moveRecovery) rollback(move *moveTransfer, result *mediaworker.Handover
 	}
 	if err != nil {
 		loss := fmt.Errorf("controlplane: call lost: move failed (%v), rollback failed: %w", cause, err)
-		m.complete(source, c, lease, &res, true, loss)
+		if !m.complete(source, c, lease, &res, true, loss) {
+			return sessionstore.ErrTransient
+		}
 		return loss
 	}
 
@@ -485,6 +487,19 @@ func (m *moveRecovery) transfer(ctx context.Context, from sessionstore.Lease, to
 		if c.intent == nil {
 			return sessionstore.Lease{}, errors.New("controlplane: transfer missing durable intent")
 		}
+		if err := p.coverIntentCreate(ctx, *c.intent); err != nil {
+			return sessionstore.Lease{}, &sessionstore.TransientError{Op: "publish create before transfer", Err: err}
+		}
+		if !sameTenure(from, c.intent.Lease) {
+			// A rollback or second target has a different source. Record it
+			// before this candidate can replace the previous session-slot token.
+			next := *c.intent
+			next.TransferSource = &from
+			if err := p.restart.store.PutControlIntent(ctx, next); err != nil {
+				return sessionstore.Lease{}, err
+			}
+			c.intent = &next
+		}
 		ctx = sessionstore.WithTransitionIntent(ctx, c.id, c.intent.Token)
 	}
 	p.mu.Lock()
@@ -504,18 +519,18 @@ func (m *moveRecovery) transfer(ctx context.Context, from sessionstore.Lease, to
 		p.mu.Unlock()
 	}()
 	lease, err := p.store.Transfer(ctx, from, to, p.ttl)
-	defer func() {
-		if err == nil {
-			if c, e := p.lookup(from.SessionID); e == nil {
-				c.rememberLease(lease)
-			}
-		}
-	}()
 	var transient *sessionstore.TransientError
-	if !errors.As(err, &transient) || transient.Candidate == nil {
-		return lease, err
+	if errors.As(err, &transient) && transient.Candidate != nil {
+		lease, err = m.resolveCandidate(ctx, *transient.Candidate, err)
 	}
-	lease, err = m.resolveCandidate(ctx, *transient.Candidate, err)
+	if err == nil {
+		if c, e := p.lookup(from.SessionID); e == nil {
+			c.rememberLease(lease)
+		}
+		if err := p.publishTransferred(ctx, from, lease); err != nil {
+			return sessionstore.Lease{}, &sessionstore.TransientError{Op: "publish transferred membership", Err: err, Candidate: &lease}
+		}
+	}
 	return lease, err
 }
 

@@ -359,7 +359,7 @@ func TestRedisWakeCreateRefusesPartialJournalWrites(t *testing.T) {
 	// errors, which do not roll back commands already executed.
 	require.NoError(t, admin.client.Do(ctx, "ACL", "SETUSER", user, "on", ">"+password,
 		"+ping", "+hello", "+eval", "+evalsha", "+time", "+hmget", "+hget", "+hexists", "+hlen",
-		"~"+controlKey, "~"+admin.createRecordsKey(), "~"+controlKey+":wake", "(+hset ~"+controlKey+":wake)").Err())
+		"~"+controlKey, "~"+admin.createRecordsKey(), "~"+admin.cleanupRecordsKey(), "~"+admin.liveKey(), "~"+controlKey+":wake", "(+hset ~"+controlKey+":wake)").Err())
 	t.Cleanup(func() { require.NoError(t, admin.client.Do(context.Background(), "ACL", "DELUSER", user).Err()) })
 	control, err := NewRedis(ctx, storage.RedisConfig{Addr: redistestenv.Address(t), Prefix: admin.prefix, Username: user, Password: password}, make([]byte, 32))
 	require.NoError(t, err)

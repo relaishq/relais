@@ -228,9 +228,7 @@ func (p *Plane) recoverWorker(ctx context.Context, w *registration, detected tim
 	for range min(len(leases), p.config.TakeoverParallelism) {
 		wg.Go(func() {
 			for lease := range jobs {
-				if outcome := p.recovery.recover(ctx, w, lease, detected, cycle); outcome != nil {
-					p.recoveredCreate(ctx, lease.CreateReservation)
-				}
+				p.recovery.recover(ctx, w, lease, detected, cycle)
 			}
 		})
 	}

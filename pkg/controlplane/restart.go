@@ -61,6 +61,7 @@ type createIntent struct {
 	Disposition string                        `json:"disposition,omitempty"`
 	Worker      string                        `json:"worker"`
 	Started     time.Time                     `json:"started"`
+	admitted    sessionstore.Lease            // exact receipt retained for a local settlement retry
 }
 
 var errCreateStatus = errors.New("controlplane: create worker status unavailable")
@@ -74,16 +75,20 @@ type RestartOutcome struct {
 	Code      string `json:"code,omitempty"`
 }
 type RebuildStatus struct {
-	PendingCleanups int              `json:"pending_cleanups"`
-	StuckCleanups   int              `json:"stuck_cleanups"`
-	CleanupError    string           `json:"cleanup_error,omitempty"`
-	Phase           string           `json:"phase"`
-	Started         time.Time        `json:"started"`
-	ReadyAt         time.Time        `json:"ready_at,omitempty"`
-	Duration        time.Duration    `json:"duration"`
-	LeaseWait       time.Duration    `json:"lease_wait"`
-	Error           string           `json:"error,omitempty"`
-	Outcomes        []RestartOutcome `json:"outcomes"`
+	PendingReservations   int              `json:"pending_reservations"`
+	UnmatchedReservations int              `json:"unmatched_reservations"`
+	SettledReservations   uint64           `json:"settled_reservations"`
+	UnmatchedLiveMembers  int              `json:"unmatched_live_members"`
+	PendingCleanups       int              `json:"pending_cleanups"`
+	StuckCleanups         int              `json:"stuck_cleanups"`
+	CleanupError          string           `json:"cleanup_error,omitempty"`
+	Phase                 string           `json:"phase"`
+	Started               time.Time        `json:"started"`
+	ReadyAt               time.Time        `json:"ready_at,omitempty"`
+	Duration              time.Duration    `json:"duration"`
+	LeaseWait             time.Duration    `json:"lease_wait"`
+	Error                 string           `json:"error,omitempty"`
+	Outcomes              []RestartOutcome `json:"outcomes"`
 }
 type controlGuard struct {
 	lease    sessionstore.ControlLease
@@ -102,7 +107,7 @@ type restartState struct {
 	stopping       atomic.Bool
 	authority      chan struct{}
 	logs           map[string]time.Time
-	busyKeys       map[string]chan struct{}
+	busyKeys       map[string]bool
 	creates        map[string]*pendingCreate
 	cleanups       map[string]*call // guarded by the plane registry lock, independent of live calls
 }
@@ -171,6 +176,12 @@ func (p *Plane) rebuildStatusLocked() *RebuildStatus {
 	}
 	p.restart.mu.Lock()
 	status := p.restart.status
+	for _, create := range p.restart.creates {
+		status.PendingReservations++
+		if create.unmatched {
+			status.UnmatchedReservations++
+		}
+	}
 	status.Outcomes = append([]RestartOutcome{}, status.Outcomes...)
 	p.restart.mu.Unlock()
 	count := func(c *call) {
@@ -225,6 +236,9 @@ func (p *Plane) restartLogLocked(key, format string, args ...any) {
 func (p *Plane) restartOutcome(kind, id, outcome, code string) {
 	p.restart.mu.Lock()
 	defer p.restart.mu.Unlock()
+	p.restartOutcomeLocked(kind, id, outcome, code)
+}
+func (p *Plane) restartOutcomeLocked(kind, id, outcome, code string) {
 	status := &p.restart.status
 	if len(status.Outcomes) == recentTakeoverLimit {
 		status.Outcomes = status.Outcomes[1:]
@@ -881,6 +895,9 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	if err := p.reconcileCreatesObserved(ctx, workerStatuses); err != nil {
 		return err
 	}
+	if err := p.reconcileLiveTenures(ctx, lease); err != nil {
+		return err
+	}
 	// Drains keep their placement fence. A restart reports a typed partial result
 	// instead of replaying the operator's sequence; a later Drain resumes it.
 	for _, worker := range registrations {
@@ -983,7 +1000,7 @@ func (p *Plane) beginIntent(ctx context.Context, c *call, kind string, lease ses
 		}
 		return nil
 	}
-	intent := sessionstore.ControlIntent{ID: c.id, Token: randomToken(), Kind: kind, Started: time.Now(), Lease: lease}
+	intent := sessionstore.ControlIntent{ID: c.id, Token: randomToken(), Kind: kind, Started: time.Now(), Lease: lease, CreateReservation: lease.CreateReservation}
 	if err := p.restart.store.PutControlIntent(ctx, intent); err != nil {
 		return err
 	}
@@ -1009,9 +1026,6 @@ func (p *Plane) finishIntent(c *call) {
 	}
 }
 
-func (p *Plane) startCreate(ctx context.Context, worker *registration) (string, error) {
-	return p.startCreateIntent(ctx, worker, "create:"+randomToken(), createIntent{Worker: worker.name, Started: time.Now()}, sessionstore.ControlLease{})
-}
 func (p *Plane) startCreateIntent(ctx context.Context, worker *registration, key string, intent createIntent, authority sessionstore.ControlLease) (string, error) {
 	if p.restart != nil {
 		worker.createMu.RLock()
@@ -1026,26 +1040,30 @@ func (p *Plane) startCreateIntent(ctx context.Context, worker *registration, key
 			authority, err = p.controlLease()
 		}
 		if err == nil {
-			err = p.putCreateIntent(ctx, authority, key, intent)
+			if intent.Binding != "" {
+				err = p.putCreateIntent(sessionstore.WithMembershipReservation(ctx), authority, key, intent)
+			} else {
+				err = p.putCreateIntent(ctx, authority, key, intent)
+			}
 		}
 		if err != nil {
-			if intent.Wake != nil {
+			if errors.Is(err, sessionstore.ErrControlLimit) || errors.Is(err, ErrAtCapacity) {
+				err = ErrAtCapacity
+			} else if intent.Wake != nil {
 				// An unacknowledged begin can arrive after this goroutine
 				// returns. A retry can win the same attempt in the meantime.
 				// Only the installed journal can authorize its settlement.
 				if errors.Is(err, sessionstore.ErrTransient) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					err = errors.Join(mediaworker.ErrCreatePending, err)
 				}
-			} else if intent.Binding != "" && authority.Holder != "" {
+			} else if intent.Binding != "" && authority.Holder != "" && !errors.Is(err, sessionstore.ErrWakeConflict) {
 				// The intent write may have landed. The worker never received a
 				// command. Settle with the same authority used for that write.
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-				var record any
-				if intent.Retain {
-					intent.Disposition = "not_sent"
-					record = intent
-				}
-				_ = p.putControlRecord(cleanup, authority, key, record)
+				// Keep the refusal until key expiry. A delayed begin must find
+				// this decision even when the caller had no retry key.
+				intent.Disposition = "not_sent"
+				_ = p.putControlRecord(cleanup, authority, key, intent)
 				cancel()
 			}
 			p.restart.mu.Lock()
@@ -1065,11 +1083,12 @@ func (p *Plane) startCreateIntent(ctx context.Context, worker *registration, key
 }
 
 type pendingCreate struct {
-	intent   createIntent
-	worker   *registration
-	active   bool
-	reserved bool
-	settled  bool // a definite reply only needs a background journal clear
+	intent    createIntent
+	worker    *registration
+	active    bool
+	reserved  bool
+	unmatched bool // last index observation had no matching claim
+	settled   bool // a definite reply only needs a background journal clear
 }
 
 func (p *Plane) unknownCreateReservations(worker *registration) int {
@@ -1087,7 +1106,7 @@ func (p *Plane) unknownCreateReservations(worker *registration) int {
 	return count
 }
 
-func (p *Plane) finishCreate(_ context.Context, key string, worker *registration, _ string, cause error) error {
+func (p *Plane) finishDispatchedCreate(key string, worker *registration, placed sessionstore.Lease, cause error) error {
 	if p.restart == nil {
 		return nil
 	}
@@ -1097,6 +1116,9 @@ func (p *Plane) finishCreate(_ context.Context, key string, worker *registration
 	var intent createIntent
 	if local != nil {
 		intent = local.intent
+	}
+	if cause == nil {
+		intent.admitted = placed
 	}
 	if mediaworker.IsScopedCreateKey(key) {
 		intent.Disposition = createDisposition(cause)
@@ -1147,6 +1169,7 @@ func (p *Plane) reconcileCreatesObserved(ctx context.Context, observed map[strin
 		}
 	}
 	p.restart.mu.Unlock()
+	proof := make(createAbsenceScan)
 	for key, data := range records {
 		if !strings.HasPrefix(key, "create:") {
 			continue
@@ -1161,7 +1184,7 @@ func (p *Plane) reconcileCreatesObserved(ctx context.Context, observed map[strin
 		status, known := observed[create.Worker]
 		readStatus := observed == nil || known && worker != nil && status.Address == worker.addr
 		if create.Binding != "" {
-			if err := p.reconcileScopedCreate(ctx, key, create, worker, readStatus); err != nil {
+			if err := p.reconcileScopedCreate(ctx, key, create, worker, readStatus, proof); err != nil {
 				return err
 			}
 			continue

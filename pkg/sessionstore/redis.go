@@ -86,6 +86,11 @@ type RedisOptions struct {
 // It does not revoke the writer's lease.
 const transitionCommandLimit = 2 * time.Second
 
+// DefaultIndexGrace is the prepublished worker index retention window.
+const DefaultIndexGrace = 5 * time.Minute
+
+func (r *Redis) IndexGrace() time.Duration { return r.indexGrace }
+
 var errEpochOvertaken = errors.New("epoch allocation overtaken")
 
 var ErrStateSuperseded = errors.New("sessionstore: snapshot superseded")
@@ -135,7 +140,7 @@ func NewRedis(ctx context.Context, cfg storage.RedisConfig, key []byte, options 
 		}
 	}
 	if opts.IndexGrace == 0 {
-		opts.IndexGrace = 5 * time.Minute
+		opts.IndexGrace = DefaultIndexGrace
 	}
 	if opts.IndexGrace <= transitionCommandLimit {
 		return nil, errors.New("sessionstore: index grace must exceed two-second command lifetime")
@@ -291,7 +296,11 @@ elseif op=='get' or op=='state' or op=='checkpoint' then
   end
   return {0}
  end
- if op=='get' then return reply() end
+ if op=='get' then
+  local live=reply()
+  live[5]=redis.call('HGET',KEYS[1],'create_reservation') or ''
+  return live
+ end
  if redis.call('HGET',KEYS[1],'layout')=='10' then return {-5} end
  if op=='checkpoint' then
   local stored=redis.call('HGET',KEYS[1],'checkpoint_at')
@@ -681,12 +690,32 @@ func (r *Redis) Get(ctx context.Context, id string) (Lease, error) {
 	if err != nil {
 		return Lease{}, err
 	}
-	lease, err := decodeLease(id, result)
-	if err == nil && result[0].(int64) == 4 {
+	if result[0].(int64) == 4 {
+		lease, err := decodeLease(id, result)
+		if err != nil {
+			return Lease{}, err
+		}
 		return lease, ErrEnded
 	}
-	return lease, err
+	return decodeClaimLease(id, result)
 }
+
+func decodeClaimLease(id string, result []interface{}) (Lease, error) {
+	if len(result) != 5 {
+		return Lease{}, errors.New("sessionstore: invalid lease reservation reply")
+	}
+	key, ok := result[4].(string)
+	if !ok {
+		return Lease{}, errors.New("sessionstore: invalid lease reservation")
+	}
+	lease, err := decodeLease(id, result)
+	if err != nil {
+		return Lease{}, err
+	}
+	lease.CreateReservation = key
+	return lease, nil
+}
+
 func (r *Redis) Owner(ctx context.Context, id string) (netip.AddrPort, error) {
 	lease, err := r.Get(ctx, id)
 	return lease.Worker, err
@@ -847,6 +876,17 @@ func (r *Redis) openLegacyState(id string, blob []byte, seq string) ([]byte, err
 	return state, nil
 }
 func (r *Redis) ListByWorker(ctx context.Context, worker netip.AddrPort) ([]Lease, error) {
+	return r.listWorkerClaims(ctx, worker, false)
+}
+
+// CreateRecoveryClaims requires a complete index before proving an expired
+// create absent. Ordinary worker discovery can still return healthy entries
+// alongside an unreadable or uncommitted one.
+func (r *Redis) CreateRecoveryClaims(ctx context.Context, worker netip.AddrPort) ([]Lease, error) {
+	return r.listWorkerClaims(ctx, worker, true)
+}
+
+func (r *Redis) listWorkerClaims(ctx context.Context, worker netip.AddrPort, complete bool) ([]Lease, error) {
 	var members []redis.Z
 	err := r.retryRead(ctx, "session_index_list", func() error {
 		var err error
@@ -933,20 +973,28 @@ func (r *Redis) ListByWorker(ctx context.Context, worker netip.AddrPort) ([]Leas
 	for _, c := range checks {
 		result, e := c.cmd.Slice()
 		if e != nil {
+			if complete {
+				return nil, e
+			}
 			continue
 		} // keep unreadable records; never prune uncertain membership
 		if result[0].(int64) == 3 {
+			if complete {
+				return nil, ErrTransient
+			}
 			continue
 		}
 		if result[0].(int64) != 1 {
 			stale = append(stale, c.member)
 			continue
 		}
-		lease, e := decodeLease(c.id, result)
+		lease, e := decodeClaimLease(c.id, result)
 		if e != nil {
+			if complete {
+				return nil, e
+			}
 			continue
 		}
-		lease.CreateReservation, _ = result[4].(string)
 		leases = append(leases, lease)
 	}
 	if len(stale) > 0 {

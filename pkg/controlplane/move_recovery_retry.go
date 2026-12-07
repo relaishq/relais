@@ -128,6 +128,9 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 	if otherSource {
 		return nil
 	}
+	if c.deferredLoss != nil {
+		return m.retryLoss(c)
+	}
 	if err := p.beginIntent(ctx, c, "takeover", listed); err != nil {
 		return nil
 	}
@@ -159,6 +162,9 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 	if existing != nil && existing.candidate != nil {
 		candidate := *existing.candidate
 		if err == nil && lease.Worker == candidate.Worker && lease.Epoch == candidate.Epoch {
+			if p.publishTransferred(ctx, existing.lease, lease) != nil {
+				return nil
+			}
 			p.mu.Lock()
 			existing.lease = lease
 			existing.candidate = nil
@@ -167,6 +173,9 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 		} else {
 			settled, settleErr := m.resolveCandidate(ctx, candidate, &sessionstore.TransientError{Op: "pending transfer", Err: err, Candidate: &candidate})
 			if settleErr == nil {
+				if p.publishTransferred(ctx, existing.lease, settled) != nil {
+					return nil
+				}
 				p.mu.Lock()
 				existing.lease = settled
 				existing.candidate = nil
@@ -222,9 +231,10 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 						err = ErrMoveBudgetExhausted
 					}
 				}
-				m.complete(source, c, pending.lease, &res, lost,
-					fmt.Errorf("controlplane: pending takeover lease vanished: %w", err))
-				outcome = &res
+				if m.complete(source, c, pending.lease, &res, lost,
+					fmt.Errorf("controlplane: pending takeover lease vanished: %w", err)) {
+					outcome = &res
+				}
 			}
 		} else if err == nil {
 			if existing != nil && existing.held {
@@ -298,8 +308,9 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 		if errors.Is(cause, ErrTargetWaitExpired) && pending.agentFailure != nil {
 			cause = fmt.Errorf("controlplane: no compatible agent target: %w", errors.Join(cause, pending.agentFailure))
 		}
-		m.complete(source, c, pending.lease, &res, lost, cause)
-		outcome = &res
+		if m.complete(source, c, pending.lease, &res, lost, cause) {
+			outcome = &res
+		}
 	}
 
 	for noTargetAttempts := 0; pending.transientResume || !pending.budgetStarted.IsZero() || pending.attempts < pending.attemptLimit; {
@@ -781,16 +792,51 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 	return
 }
 
+type deferredLoss struct {
+	source *registration
+	report MoveResult
+	cause  error
+}
+
+func (m *moveRecovery) retryLoss(c *call) *MoveResult {
+	d := c.deferredLoss
+	if m.complete(d.source, c, c.lossLease, &d.report, true, d.cause) {
+		return &d.report
+	}
+	return nil
+}
+
 // completeTakeover runs under the call lock; loss cleanup outlives detector
 // cancellation. Expired pending leases are terminal too, never silent exits.
 func (m *moveRecovery) complete(source *registration, c *call, lease sessionstore.Lease,
-	res *MoveResult, lost bool, cause error) {
+	res *MoveResult, lost bool, cause error) bool {
 	p := m.plane
 	if c.terminal {
 		m.finishPending(source, c.id)
-		return
+		return true
 	}
 	if lost {
+		p.mu.Lock()
+		var routed sessionstore.Lease
+		if transfer := m.pending[source][c.id]; transfer != nil {
+			routed = transfer.routedLease
+		}
+		p.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		var err error
+		if c.intent != nil {
+			err = p.coverIntentCreate(ctx, *c.intent)
+		}
+		if err == nil {
+			_, err = p.commitTerminalLoss(ctx, c, lease, routed)
+		}
+		cancel()
+		if err != nil {
+			p.lose(c, lease, res.Kind == "move", routed)
+			c.deferredLoss = &deferredLoss{source: source, report: *res, cause: cause}
+			return false
+		}
+		c.deferredLoss = nil
 		p.mu.Lock()
 		c.terminal = true
 		p.mu.Unlock()
@@ -879,6 +925,7 @@ func (m *moveRecovery) complete(source *registration, c *call, lease sessionstor
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	p.cleanupExpired(ctx, c)
+	return true
 }
 
 func (m *moveRecovery) finishPending(source *registration, id string) {
@@ -973,6 +1020,9 @@ func alignReplayIndex(high uint64, seq uint16) uint64 {
 // Candidate settlement precedes ownership observation; inventory grants no authority.
 func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlIntent, observations map[string]mediaworker.InstalledSession) error {
 	p := m.plane
+	if err := p.coverIntentCreate(ctx, intent); err != nil {
+		return err
+	}
 	if intent.Candidate != nil {
 		resolver, ok := p.store.(sessionstore.TransitionResolver)
 		if !ok {
@@ -984,8 +1034,14 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 	}
 	current, err := p.store.Get(ctx, intent.ID)
 	if errors.Is(err, sessionstore.ErrEnded) || errors.Is(err, sessionstore.ErrNotFound) {
-		if err := p.forgetInterruptedTenures(ctx, intent); err != nil {
+		handedOff, err := p.retireIntentMembers(ctx, intent)
+		if err != nil {
 			return err
+		}
+		if !handedOff {
+			if err := p.forgetInterruptedTenures(ctx, intent); err != nil {
+				return err
+			}
 		}
 		if err := p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token); err != nil {
 			return err
@@ -995,6 +1051,31 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 	}
 	if err != nil {
 		return err
+	}
+	sourceTenure := committedIntentSource(intent)
+	if !sameTenure(sourceTenure, current) && (intent.Candidate == nil || !sameTenure(*intent.Candidate, current)) {
+		// The session slot belongs to another claim. The old intent has no
+		// authority to export, resume, or clear that installation.
+		handedOff, err := p.retireIntentMembers(ctx, intent)
+		if err != nil {
+			return err
+		}
+		if !handedOff {
+			handedOff, err = p.hasMember(ctx, current)
+			if err != nil {
+				return err
+			}
+		}
+		if handedOff {
+			return p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token)
+		}
+		// A legacy operation without managed membership can still reconcile
+		// its installed target through the original recovery inventory.
+	}
+	if intent.Candidate != nil && sameTenure(*intent.Candidate, current) {
+		if err := p.publishTransferred(ctx, sourceTenure, current); err != nil {
+			return err
+		}
 	}
 	c := p.rebuildCall(current)
 	if err := func() error {

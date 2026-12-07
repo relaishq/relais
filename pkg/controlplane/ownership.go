@@ -91,6 +91,10 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 	if !errors.Is(err, sessionstore.ErrNotFound) && !errors.Is(err, sessionstore.ErrEnded) {
 		return
 	}
+	member, readErr := p.hasMember(ctx, lost)
+	if readErr != nil {
+		return
+	}
 	p.mu.Lock()
 	tracked := p.calls[c.id] == c
 	tracked = tracked && !p.recovery.pendingLocked(c.id)
@@ -105,8 +109,12 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 	}
 	var debt *observedCleanup
 	attached := false
-	if c.intent == nil && lost.Epoch != 0 && p.canJournalObservedCleanupLocked() {
-		debt = p.observedCleanupLocked(lost)
+	if c.intent == nil && lost.Epoch != 0 && (member || p.canJournalObservedCleanupLocked()) {
+		if member {
+			debt = p.membershipCleanupLocked(lost)
+		} else {
+			debt = p.observedCleanupLocked(lost)
+		}
 		if remembered.Epoch != 0 && remembered.Epoch < lost.Epoch {
 			debt.Previous = &remembered
 		}
@@ -118,9 +126,7 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 		c.stateMu.Unlock()
 		if len(p.restart.cleanups) >= sessionstore.MaxCleanupRecords {
 			attached = true
-			// Reuse the existing call for non-journaled retry at saturation.
-			// It already occupies the registry; do not grow the detached job set.
-			c.cleanupWithoutJournal = true
+			// Preserve the registry object while the detached retry set is full.
 		} else if reclaimed {
 			c = &call{id: c.id}
 			c.mu.Lock()
@@ -128,8 +134,8 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 		} else {
 			delete(p.calls, c.id)
 		}
-		c.observedCleanup, c.cleanupJournalPending = debt, !c.cleanupWithoutJournal
-		if !c.cleanupWithoutJournal {
+		c.observedCleanup, c.cleanupJournalPending = debt, true
+		if !attached {
 			p.restart.cleanups[debt.key()] = c
 		}
 	}
@@ -217,6 +223,21 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 		return
 	}
 	lost := c.lossLease
+	if c.pendingRelayLoss != "" && !p.endRelayFailure(c, lost, c.pendingRelayLoss) {
+		return
+	}
+	if c.deferredLoss != nil {
+		p.recovery.retryLoss(c)
+		return
+	}
+	managed, err := p.commitTerminalLoss(cleanupCtx, c, lost, c.previousLossLease())
+	if err != nil {
+		return
+	}
+	if managed {
+		p.finishLostCall(c)
+		return
+	}
 	if err := p.store.Release(cleanupCtx, lost); err != nil {
 		return
 	}
@@ -263,6 +284,19 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 	} else {
 		p.deleteFrames(c.id)
 	}
+	p.finishLostCall(c)
+}
+
+func (c *call) previousLossLease() sessionstore.Lease {
+	for _, l := range c.cleanupLeases {
+		if l.Epoch != 0 && l.Epoch < c.lossLease.Epoch {
+			return l
+		}
+	}
+	return sessionstore.Lease{}
+}
+
+func (p *Plane) finishLostCall(c *call) {
 	p.mu.Lock()
 	c.cleanupPending = false
 	p.mu.Unlock()
@@ -273,7 +307,15 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 		// Conditional lease/route cleanup is safe to retry after an unknown reply.
 		c.cleanupPending = true
 	} else if p.calls[c.id] == c {
-		delete(p.calls, c.id)
+		c.stateMu.Lock()
+		if c.lease.Epoch > c.lossLease.Epoch {
+			c.terminal = false
+			c.hungUp.Store(false)
+			c.retiringMembership = false
+		} else {
+			delete(p.calls, c.id)
+		}
+		c.stateMu.Unlock()
 	}
 	p.mu.Unlock()
 }

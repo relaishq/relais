@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
@@ -51,6 +52,19 @@ func (in CreateInput) binding() string {
 type keyedWorker interface {
 	CreateKeyed(context.Context, mediaworker.CreateRequest) (mediaworker.CreateReply, error)
 	LookupCreate(context.Context, mediaworker.CreateLookup) (mediaworker.CreateReply, error)
+}
+
+// Placement and the journal write can outlast the request's initial expiry
+// check. Its persisted start time also fences a later backward clock step.
+func dispatchScopedCreate(ctx context.Context, worker keyedWorker, intent createIntent, req mediaworker.CreateRequest) (mediaworker.CreateReply, error) {
+	expiry, err := mediaworker.CreateKeyExpiry(req.Reservation)
+	if err != nil {
+		return mediaworker.CreateReply{}, err
+	}
+	if !intent.Started.Before(expiry) || !time.Now().Before(expiry) {
+		return mediaworker.CreateReply{}, mediaworker.ErrCreateExpired
+	}
+	return worker.CreateKeyed(ctx, req)
 }
 
 // lockCreateRequest admits a single observer or dispatcher for a live key.
@@ -131,27 +145,20 @@ func (p *Plane) observeCreateReceipt(ctx context.Context, key string, intent cre
 // Serialize a key across callers and journal reconciliation. Other keys can
 // use the same worker while this request waits for its reply.
 func (p *Plane) lockCreateKey(key string) bool {
-	_, acquired := p.acquireCreateKey(key)
-	return acquired
-}
-
-func (p *Plane) acquireCreateKey(key string) (<-chan struct{}, bool) {
 	p.restart.mu.Lock()
 	defer p.restart.mu.Unlock()
-	if busy := p.restart.busyKeys[key]; busy != nil {
-		return busy, false
+	if p.restart.busyKeys[key] {
+		return false
 	}
 	if p.restart.busyKeys == nil {
-		p.restart.busyKeys = make(map[string]chan struct{})
+		p.restart.busyKeys = make(map[string]bool)
 	}
-	done := make(chan struct{})
-	p.restart.busyKeys[key] = done
-	return done, true
+	p.restart.busyKeys[key] = true
+	return true
 }
 
 func (p *Plane) unlockCreateKey(key string) {
 	p.restart.mu.Lock()
-	close(p.restart.busyKeys[key])
 	delete(p.restart.busyKeys, key)
 	p.restart.mu.Unlock()
 }
@@ -183,6 +190,7 @@ func createDisposition(err error) string {
 func (p *Plane) saveCreateDisposition(key string, intent createIntent) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	ctx = sessionstore.WithMembershipAdmission(ctx, intent.admitted)
 	lease, err := p.controlLease()
 	if err == nil {
 		if intent.Retain {
@@ -197,6 +205,10 @@ func (p *Plane) saveCreateDisposition(key string, intent createIntent) error {
 	p.restart.mu.Lock()
 	defer p.restart.mu.Unlock()
 	if err == nil {
+		if intent.Disposition == createNotAdmitted && p.restart.creates[key] != nil {
+			p.restart.status.SettledReservations++
+			p.restartOutcomeLocked("create", key, createNotAdmitted, "reservation_expired")
+		}
 		delete(p.restart.creates, key)
 	} else if local := p.restart.creates[key]; local != nil {
 		local.active = false
@@ -252,7 +264,7 @@ func (p *Plane) putCreateIntent(ctx context.Context, lease sessionstore.ControlL
 func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent createIntent, w *registration) (mediaworker.CreateReply, error) {
 	var empty mediaworker.CreateReply
 	switch intent.Disposition {
-	case "expired":
+	case "expired", createNotAdmitted:
 		return empty, mediaworker.ErrCreateExpired
 	case "conflict":
 		return empty, mediaworker.ErrCreateConflict
@@ -276,20 +288,46 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 	if !ok {
 		return empty, mediaworker.ErrCreatePending
 	}
-	reply, err := worker.LookupCreate(ctx, mediaworker.CreateLookup{Instance: intent.Instance, Reservation: key, Binding: intent.Binding})
+	expiry, _ := mediaworker.CreateKeyExpiry(key)
+	recoverTenure := !time.Now().Before(expiry)
+	reply, err := worker.LookupCreate(ctx, mediaworker.CreateLookup{RecoverTenure: recoverTenure, Instance: intent.Instance, Reservation: key, Binding: intent.Binding})
 	if err != nil {
+		// An existing End decision can use a receipt as positive evidence only.
+		// A missing receipt cannot override that durable decision.
+		if intent.Disposition == "ending" {
+			return empty, errors.Join(mediaworker.ErrCreatePending, err)
+		}
 		// A lookup transport failure proves nothing about the original command.
 		switch disposition := createDisposition(err); disposition {
 		case "draining", "unsupported", "failed", "conflict", "capacity", "expired":
 			// An expired, pruned receipt can still have a live session. Account
 			// for its exact claim before releasing the admission reservation.
 			if disposition == "expired" || disposition == "failed" {
-				if err := p.accountFinishedCreate(ctx, key, intent); err != nil {
+				if err := p.accountFinishedCreate(ctx, key, &intent); err != nil {
 					return empty, errors.Join(mediaworker.ErrCreatePending, err)
 				}
 			}
+			if disposition == "expired" && intent.Started.Before(expiry) && (!intent.Retain || !time.Now().Before(expiry)) && intent.admitted.Epoch == 0 {
+				// Pruning the original receipt also removes its exact tenure.
+				// Absence cannot prove that the command never installed a session.
+				pending, readErr := p.pendingMembership(ctx, key)
+				if readErr != nil || pending {
+					if readErr == nil && errors.Is(err, mediaworker.ErrCreateAbsent) {
+						return empty, errors.Join(mediaworker.ErrCreatePending, errOriginalReceiptAbsent)
+					}
+					return empty, errors.Join(mediaworker.ErrCreatePending, readErr)
+				}
+			}
+			if disposition == "failed" && intent.admitted.Epoch != 0 {
+				// A failed installation can leave its exact claim. Keep the
+				// pending reservation until its cleanup obligation is durable.
+				if err := p.retireMember(ctx, intent.admitted, nil); err != nil {
+					return empty, errors.Join(mediaworker.ErrCreatePending, err)
+				}
+				intent.admitted = sessionstore.Lease{}
+			}
 			intent.Disposition = disposition
-			p.settleObservedCreate(key, intent)
+			_ = p.settleObservedCreate(key, intent)
 			if errors.Is(err, mediaworker.ErrCreateAbsent) {
 				return empty, mediaworker.ErrCreateExpired
 			}
@@ -297,7 +335,7 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 		}
 		return empty, fmt.Errorf("%w: lookup: %v", mediaworker.ErrCreatePending, err)
 	}
-	if reply.ID == "" || reply.Answer == "" || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != intent.Address {
+	if reply.ID == "" || (reply.Answer == "" && !recoverTenure) || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != intent.Address || reply.Lease.Epoch == 0 {
 		return empty, mediaworker.ErrCreatePending
 	}
 	if intent.Disposition == "" {
@@ -307,11 +345,25 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 		if err != nil && !errors.Is(err, sessionstore.ErrEnded) && !errors.Is(err, sessionstore.ErrNotFound) {
 			return empty, errors.Join(mediaworker.ErrCreatePending, err)
 		}
+		intent.admitted = reply.Lease
 		if err == nil {
 			p.adoptCreatedCall(current, intent.Slot)
 		}
 		intent.Disposition = "created"
-		p.settleObservedCreate(key, intent)
+		if recoverTenure && reply.Answer == "" {
+			intent.Disposition = "expired"
+		}
+		if saveErr := p.settleObservedCreate(key, intent); saveErr != nil {
+			return empty, errors.Join(mediaworker.ErrCreatePending, saveErr)
+		}
+		if (intent.Public == nil || intent.Disposition == "expired") && (err != nil || !sameTenure(reply.Lease, current)) {
+			if err := p.reconcileAdmitted(ctx, reply.Lease); err != nil {
+				return empty, errors.Join(mediaworker.ErrCreatePending, err)
+			}
+		}
+		if intent.Disposition == "expired" {
+			return empty, mediaworker.ErrCreateExpired
+		}
 	}
 	return reply, nil
 }
@@ -319,57 +371,121 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 // Account for claims a completed command left in the store. Only a lease
 // carrying this key can belong to the operation. Ownership recovery handles
 // any subsequent move, end or orphan cleanup.
-func (p *Plane) accountFinishedCreate(ctx context.Context, key string, intent createIntent) error {
+func (p *Plane) accountFinishedCreate(ctx context.Context, key string, intent *createIntent) error {
 	leases, err := p.store.ListByWorker(ctx, intent.Address)
 	if err != nil {
 		return err
 	}
 	for _, lease := range leases {
 		if lease.CreateReservation == key {
+			intent.admitted = lease
 			p.adoptCreatedCall(lease, intent.Slot)
 		}
 	}
 	return nil
 }
 
-// Transfer clears the lease's placement marker. Persist the outcome before
-// the recovery job returns so a new controller can read it immediately.
-func (p *Plane) recoveredCreate(ctx context.Context, key string) {
+// The source claim or a persisted ownership intent proves admission even when
+// the dispatcher lost its reply. Publish that tenure before transfer can erase
+// the claim's key. A successor uses the durable dispatch row without relying
+// on the old controller's in-memory reservation.
+func (p *Plane) coverIntentCreate(ctx context.Context, op sessionstore.ControlIntent) error {
+	key := op.CreateReservation
 	if p.restart == nil || !mediaworker.IsScopedCreateKey(key) {
-		return
+		return nil
 	}
-	for {
-		done, acquired := p.acquireCreateKey(key)
-		if acquired {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-done:
-		}
+	pending, err := p.pendingMembership(ctx, key)
+	if err != nil || !pending {
+		return err
+	}
+	if !p.lockCreateKey(key) {
+		return sessionstore.ErrTransient
 	}
 	defer p.unlockCreateKey(key)
+
 	p.restart.mu.Lock()
 	local := p.restart.creates[key]
-	if local == nil || local.active || !local.reserved {
-		p.restart.mu.Unlock()
-		return
-	}
-	intent := local.intent
+	active := local != nil && local.active
 	p.restart.mu.Unlock()
+	if active {
+		return sessionstore.ErrTransient
+	}
+	guard, err := p.controlLease()
+	if err != nil {
+		return err
+	}
+	intent, err := p.loadCreateIntent(ctx, guard, key)
+	if err != nil {
+		return err
+	}
+	if intent == nil || intent.Disposition != "" {
+		// The dispatcher or receipt observer may have settled the key before
+		// we acquired it. Only the consumed field proves the handoff.
+		pending, err = p.pendingMembership(ctx, key)
+		if err == nil && pending {
+			return sessionstore.ErrTransient
+		}
+		return err
+	}
 	intent.Disposition = "recovered"
-	p.settleObservedCreate(key, intent)
+	intent.admitted = committedIntentSource(op)
+	return p.settleObservedCreate(key, *intent)
 }
 
-func (p *Plane) settleObservedCreate(key string, intent createIntent) {
+func (p *Plane) loadCreateIntent(ctx context.Context, guard sessionstore.ControlLease, key string) (*createIntent, error) {
+	var data json.RawMessage
+	var err error
+	if store, ok := p.store.(sessionstore.PublicCreateStore); ok {
+		data, _, err = store.CreateRecord(ctx, guard, key, "")
+	} else {
+		var rows map[string]json.RawMessage
+		rows, err = p.restart.store.ControlRecords(ctx, guard)
+		data = rows[key]
+	}
+	if err != nil || len(data) == 0 {
+		return nil, err
+	}
+	var intent createIntent
+	if err := json.Unmarshal(data, &intent); err != nil {
+		return nil, err
+	}
+	return &intent, nil
+}
+
+func (p *Plane) reconcileAdmitted(ctx context.Context, claim sessionstore.Lease) error {
+	journal, ok := p.store.(sessionstore.MembershipJournal)
+	if !ok {
+		return ErrNotReady
+	}
+	guard, err := p.controlLease()
+	if err != nil {
+		return err
+	}
+	present, err := journal.HasLiveTenure(ctx, guard, claim)
+	if err != nil || !present {
+		return err
+	}
+	return p.reconcileMember(ctx, guard, journal, claim)
+}
+
+func (p *Plane) settleObservedCreate(key string, intent createIntent) error {
 	p.restart.mu.Lock()
 	local := p.restart.creates[key]
 	reserved := local != nil && local.reserved
+	// A dispatched caller with a definite reply already released its worker
+	// reservation. Retrying only that journal write is ordinary housekeeping.
+	reportOneShot := !intent.Retain && (reserved || local == nil || local.worker == nil)
 	p.restart.mu.Unlock()
-	if err := p.saveCreateDisposition(key, intent); err == nil && reserved {
+	if err := p.saveCreateDisposition(key, intent); err != nil {
+		return err
+	}
+	if reserved {
 		p.unreserveCreate(local.worker, key)
 	}
+	if reportOneShot && intent.Disposition != createNotAdmitted {
+		p.restartOutcome("create", strings.TrimPrefix(key, "create:"), "reconciled", "interrupted")
+	}
+	return nil
 }
 
 func (p *Plane) adoptCreatedCall(lease sessionstore.Lease, slot string) *call {
@@ -400,22 +516,24 @@ func (p *Plane) adoptCreatedCall(lease sessionstore.Lease, slot string) *call {
 
 // Persist only the digest and placement. SDP and authorization data stay out of the journal.
 func (p *Plane) scopedIntent(w *registration, binding, slot string, retain bool) createIntent {
-	intent := createIntent{Worker: w.name, Address: w.addr, Started: time.Now(), Binding: binding, Slot: slot, Retain: retain}
+	return createIntent{Worker: w.name, Address: w.addr, Started: time.Now(), Binding: binding, Slot: slot, Retain: retain, Instance: p.createWorkerInstance(w)}
+}
+
+func (p *Plane) createWorkerInstance(w *registration) string {
 	if p.links != nil {
 		if entry := p.links.entry(w.name); entry != nil && entry.remote == w.worker {
 			entry.mu.Lock()
-			intent.Instance = entry.activeInstance
+			instance := entry.activeInstance
 			entry.mu.Unlock()
-			return intent
+			return instance
 		}
 	}
 	p.mu.Lock()
-	intent.Instance = w.instance
-	p.mu.Unlock()
-	return intent
+	defer p.mu.Unlock()
+	return w.instance
 }
 
-func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent createIntent, w *registration, readStatus bool) error {
+func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent createIntent, w *registration, readStatus bool, proof createAbsenceScan) error {
 	expiry, err := mediaworker.CreateKeyExpiry(key)
 	if err != nil {
 		return err
@@ -437,7 +555,7 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 	if local != nil && local.settled {
 		settled := local.intent
 		p.restart.mu.Unlock()
-		p.settleObservedCreate(key, settled)
+		_ = p.settleObservedCreate(key, settled)
 		return nil
 	}
 	p.restart.mu.Unlock()
@@ -448,23 +566,11 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		if err != nil {
 			return err
 		}
-		var data json.RawMessage
-		if store, ok := p.store.(sessionstore.PublicCreateStore); ok {
-			data, _, err = store.CreateRecord(ctx, guard, key, "")
-		} else {
-			var rows map[string]json.RawMessage
-			rows, err = p.restart.store.ControlRecords(ctx, guard)
-			data = rows[key]
-		}
-		if err != nil {
+		stored, err := p.loadCreateIntent(ctx, guard, key)
+		if err != nil || stored == nil {
 			return err
 		}
-		if len(data) == 0 {
-			return nil
-		}
-		if err := json.Unmarshal(data, &intent); err != nil {
-			return err
-		}
+		intent = *stored
 	}
 	if intent.Disposition == "ending" {
 		_, _ = p.finishPublicEnd(ctx, intent)
@@ -477,9 +583,17 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		return nil
 	}
 	if w == nil {
-		return nil // leave this record pending while other workers reconcile
+		p.restart.mu.Lock()
+		if p.restart.creates == nil {
+			p.restart.creates = make(map[string]*pendingCreate)
+		}
+		if local == nil {
+			p.restart.creates[key] = &pendingCreate{intent: intent}
+		}
+		p.restart.mu.Unlock()
+		return nil // visible even while no worker can supply evidence
 	}
-	if local == nil {
+	if local == nil || local.worker == nil {
 		p.mu.Lock()
 		if w.createKeys == nil {
 			w.createKeys = make(map[string]bool)
@@ -499,6 +613,7 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 	knowledge := w.observation.knowledge()
 	p.mu.Unlock()
 	retired := knowledge.replacementReady
+	var absent bool
 	if !retired {
 		if !readStatus || knowledge.dead {
 			return nil
@@ -507,6 +622,7 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		if err == nil && intent.Public != nil {
 			_, _ = p.finishPublicCreate(ctx, intent, reply)
 		}
+		absent = errors.Is(err, errOriginalReceiptAbsent)
 		if !errors.Is(err, mediaworker.ErrCreatePending) {
 			return nil
 		}
@@ -527,6 +643,11 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		if lease.CreateReservation != key {
 			continue
 		}
+		p.restart.mu.Lock()
+		if local := p.restart.creates[key]; local != nil {
+			local.unmatched = false
+		}
+		p.restart.mu.Unlock()
 		if retired {
 			return nil
 		}
@@ -537,6 +658,7 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 			return nil
 		}
 		p.adoptCreatedCall(lease, intent.Slot)
+		intent.admitted = lease
 		if intent.Public != nil && !expired {
 			return nil // original worker receipt still needed for the public answer
 		}
@@ -544,12 +666,41 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		if intent.Public != nil {
 			intent.Disposition = "expired"
 		}
-		p.settleObservedCreate(key, intent)
+		_ = p.settleObservedCreate(key, intent)
 		return nil
+	}
+	p.restart.mu.Lock()
+	if pending := p.restart.creates[key]; pending != nil {
+		pending.unmatched = true
+	}
+	p.restart.mu.Unlock()
+	if !expired && !retired {
+		return nil
+	}
+	pending, err := p.pendingMembership(ctx, key)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return p.settleUnmatchedCreate(ctx, key, intent, w, expiry, retired, absent, proof)
 	}
 	if retired {
 		intent.Disposition = "recovered"
-		p.settleObservedCreate(key, intent)
+		_ = p.settleObservedCreate(key, intent)
 	}
 	return nil
+}
+
+// Legacy records can settle through their original recovery rules. A pending
+// membership field requires evidence of the exact claim or a definite refusal.
+func (p *Plane) pendingMembership(ctx context.Context, key string) (bool, error) {
+	journal, ok := p.store.(sessionstore.MembershipJournal)
+	if !ok {
+		return false, nil
+	}
+	guard, err := p.controlLease()
+	if err != nil {
+		return false, err
+	}
+	return journal.HasPendingCreate(ctx, guard, key)
 }

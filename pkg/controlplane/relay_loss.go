@@ -259,22 +259,41 @@ func (p *Plane) loseRelay(ctx context.Context, slot string, observed uint64) err
 	return err
 }
 
-func (p *Plane) endRelayFailure(c *call, lease sessionstore.Lease, reason string) {
+func (p *Plane) endRelayFailure(c *call, lease sessionstore.Lease, reason string) bool {
 	c.stateMu.Lock()
 	c.relayEndReason = reason
 	c.stateMu.Unlock()
 	p.mu.Lock()
 	if c.terminal || c.hungUp.Load() {
 		p.mu.Unlock()
-		return
+		return true
 	}
-	c.terminal = true
-	p.lostCount++
-	p.lossesByCause[reason]++
 	owner := p.owner(lease.Worker)
 	p.mu.Unlock()
-	if owner != nil {
-		_ = owner.worker.EndSession(c.id)
+	if c.pendingRelayLoss == "" {
+		c.pendingRelayLoss = reason
+		p.lose(c, lease, false)
+		p.mu.Lock()
+		for _, work := range p.recovery.pending {
+			if transfer := work[c.id]; transfer != nil {
+				p.recovery.retainCleanupLocked(c, transfer)
+			}
+		}
+		p.mu.Unlock()
+		if owner != nil {
+			_ = owner.worker.EndSession(c.id)
+		}
 	}
-	p.lose(c, lease, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := p.commitTerminalLoss(ctx, c, c.lossLease, c.previousLossLease()); err != nil {
+		return false
+	}
+	p.mu.Lock()
+	c.terminal = true
+	p.lostCount++
+	p.lossesByCause[c.pendingRelayLoss]++
+	p.mu.Unlock()
+	c.pendingRelayLoss = ""
+	return true
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -160,4 +162,21 @@ func TestUnkeyedWorkerCreateDoesNotRetainAnswer(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, reply.Answer)
 	require.Empty(t, w.creates.entries)
+}
+
+func TestExpiredReceiptCanRecoverExactTenureWithoutAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var w Worker
+		q := CreateLookup{Reservation: NewCreateKey(), Binding: strings.Repeat("a", 64)}
+		lease := sessionstore.Lease{SessionID: "ended", Worker: netip.MustParseAddrPort("127.0.0.1:9"), Epoch: 7}
+		w.creates.entries = map[string]*workerCreate{q.Reservation: {lookup: q, done: true, reply: CreateReply{ID: "ended", Lease: lease, Answer: "private answer"}}}
+		time.Sleep(CreateRetryWindow)
+		reply, err := w.LookupCreate(t.Context(), q)
+		require.ErrorIs(t, err, ErrCreateExpired)
+		require.Empty(t, reply)
+		q.RecoverTenure = true
+		reply, err = w.LookupCreate(t.Context(), q)
+		require.NoError(t, err)
+		require.Equal(t, CreateReply{ID: "ended", Lease: lease}, reply)
+	})
 }

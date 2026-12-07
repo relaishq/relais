@@ -153,6 +153,10 @@ type call struct {
 	cleanupJournalPending  bool             // retry the journal before conditional effects
 	forgottenDuringCleanup bool             // registry lock; keep only the pending fallback on this call
 	cleanupRestored        bool             // introduced by the last durable rebuild
+	pendingRelayLoss       string           // retain the exact End attempt while the deployment handoff retries
+	committedLossEpoch     uint64           // exact terminal handoff acknowledged by the deployment slot
+	deferredLoss           *deferredLoss    // retry only the terminal decision after an uncertain write
+	retiringMembership     bool             // keep retrying the same durable handoff after an unknown write reply
 	cleanupWithoutJournal  bool             // capacity fallback; never acknowledge a journal row
 	cleanupError           string           // last failed attempt, guarded by the plane registry lock
 
@@ -497,6 +501,11 @@ func (p *Plane) Create(ctx context.Context, offer, name string) (string, string,
 
 func (p *Plane) create(ctx context.Context, in CreateInput, key string, authority sessionstore.ControlLease) (result mediaworker.CreateReply, createErr error) {
 	offer, name := in.Offer, in.Worker
+	if p.restart != nil {
+		if _, ok := p.store.(sessionstore.MembershipJournal); !ok || p.restart.cleanupJournal == nil {
+			return mediaworker.CreateReply{}, ErrNotReady
+		}
+	}
 	if err := p.requireMutationReady(); err != nil {
 		return mediaworker.CreateReply{}, err
 	}
@@ -539,10 +548,14 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 			return mediaworker.CreateReply{}, err
 		}
 		keyed, supported := w.worker.(keyedWorker)
-		scoped := key != "" && supported && p.restart != nil
+		attemptKey := key
+		if p.restart != nil && key == "" {
+			attemptKey = mediaworker.NewCreateKey()
+		}
+		scoped := attemptKey != "" && supported && p.restart != nil
 		var intent createIntent
 		if scoped {
-			intent = p.scopedIntent(w, in.binding(), slot, true)
+			intent = p.scopedIntent(w, in.binding(), slot, key != "")
 			intent.Public = in.public
 			if in.Wake != nil {
 				res := *in.Wake
@@ -551,7 +564,9 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 			}
 			if intent.Instance == "" {
 				// In-process registrations may not have a heartbeat identity.
-				if local, ok := w.worker.(*mediaworker.Worker); ok {
+				if local, ok := w.worker.(interface {
+					StatusSnapshot() mediaworker.WorkerStatus
+				}); ok {
 					intent.Instance = local.StatusSnapshot().Instance
 				}
 			}
@@ -560,19 +575,39 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 					p.unreserve(w)
 					return mediaworker.CreateReply{}, ErrNoTarget
 				}
-				// Keep a one-shot placement refusal through its retry window.
+				if key == "" {
+					// A directly registered HTTP worker may precede its first
+					// heartbeat. Bind its process identity before dispatch.
+					remote, ok := w.worker.(*RemoteWorker)
+					if !ok {
+						p.unreserve(w)
+						return mediaworker.CreateReply{}, ErrCreateNotSent
+					}
+					status, statusErr := remote.Status(ctx)
+					if statusErr != nil || status.Instance == "" || status.Address != w.addr {
+						p.unreserve(w)
+						if errors.Is(statusErr, privateapi.ErrUncertain) {
+							statusErr = errors.Unwrap(statusErr)
+						}
+						return mediaworker.CreateReply{}, errors.Join(ErrCreateNotSent, statusErr)
+					}
+					intent.Instance = status.Instance
+				}
+			}
+			if intent.Instance == "" {
+				// Keep a placement refusal through the caller's retry window.
 				intent.Disposition = "not_sent"
 				err = p.putControlRecord(ctx, authority, key, intent)
 				if err == nil {
 					err = ErrCreateNotSent
 				}
 			} else {
-				createKey, err = p.startCreateIntent(ctx, w, key, intent, authority)
+				createKey, err = p.startCreateIntent(ctx, w, attemptKey, intent, authority)
 			}
-		} else if key != "" {
+		} else if attemptKey != "" {
 			err = ErrNoTarget
 		} else {
-			createKey, err = p.startCreate(ctx, w)
+			createKey, err = p.startCreateIntent(ctx, w, "create:"+randomToken(), createIntent{}, authority)
 		}
 		if err != nil {
 			p.unreserve(w)
@@ -582,9 +617,9 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		placed = sessionstore.Lease{}
 		if scoped {
 			var reply mediaworker.CreateReply
-			reply, err = keyed.CreateKeyed(createCtx, mediaworker.CreateRequest{Instance: intent.Instance, Offer: offer, Reservation: createKey, Binding: intent.Binding, RelaySlot: slot, Target: w.addr})
+			reply, err = dispatchScopedCreate(createCtx, keyed, intent, mediaworker.CreateRequest{Instance: intent.Instance, Offer: offer, Reservation: createKey, Binding: intent.Binding, RelaySlot: slot, Target: w.addr})
 			id, answer, placed = reply.ID, reply.Answer, reply.Lease
-			if err == nil && (reply.Answer == "" || reply.ID == "" || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != w.addr) {
+			if err == nil && (reply.Answer == "" || reply.ID == "" || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != w.addr || reply.Lease.Epoch == 0) {
 				err = mediaworker.ErrCreatePending
 			}
 		} else if worker, ok := w.worker.(relayChangeWorker); ok && slot != "" {
@@ -596,7 +631,7 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		} else {
 			id, answer, err = w.worker.CreateSession(createCtx, offer)
 		}
-		if finishErr := p.finishCreate(ctx, createKey, w, id, err); finishErr != nil {
+		if finishErr := p.finishDispatchedCreate(createKey, w, placed, err); finishErr != nil {
 			return mediaworker.CreateReply{}, finishErr
 		}
 		if err == nil {
@@ -635,9 +670,9 @@ func (p *Plane) End(ctx context.Context, id string) error {
 	if err := p.requireMutationReady(); err != nil {
 		return err
 	}
-	return p.end(ctx, id)
+	return p.end(ctx, id, nil)
 }
-func (p *Plane) end(ctx context.Context, id string) (endErr error) {
+func (p *Plane) end(ctx context.Context, id string, expected *sessionstore.Lease) (endErr error) {
 	c, err := p.lookup(id)
 	if err != nil {
 		return err
@@ -665,6 +700,9 @@ func (p *Plane) end(ctx context.Context, id string) (endErr error) {
 		return err
 	}
 
+	if expected != nil && !sameTenure(lease, *expected) {
+		return sessionstore.ErrLeaseLost
+	}
 	p.mu.Lock()
 	w := p.owner(lease.Worker)
 	p.mu.Unlock()
@@ -705,9 +743,9 @@ func (p *Plane) end(ctx context.Context, id string) (endErr error) {
 				// committed marker, not a nil reply alone, proves a normal end.
 				_, releaseReadErr := p.store.Get(ctx, id)
 				if errors.Is(releaseReadErr, sessionstore.ErrEnded) {
-					c.hungUp.Store(true)
-					p.forget(c)
-					p.deleteFrames(id)
+					if err := p.finishEndedCall(ctx, c, lease); err != nil {
+						return err
+					}
 				} else if errors.Is(releaseReadErr, sessionstore.ErrNotFound) {
 					p.expiredLocked(ctx, c)
 				}
@@ -722,10 +760,7 @@ func (p *Plane) end(ctx context.Context, id string) (endErr error) {
 	releaseErr := p.store.Release(ctx, lease)
 	current, readErr := p.store.Get(ctx, id)
 	if errors.Is(readErr, sessionstore.ErrEnded) {
-		c.hungUp.Store(true)
-		p.forget(c)
-		p.deleteFrames(id)
-		return nil
+		return p.finishEndedCall(ctx, c, lease)
 	}
 	if errors.Is(readErr, sessionstore.ErrNotFound) {
 		p.expiredLocked(ctx, c)
@@ -742,6 +777,25 @@ func (p *Plane) end(ctx context.Context, id string) (endErr error) {
 		return releaseErr
 	}
 	return fmt.Errorf("controlplane: end release unconfirmed: %w", sessionstore.ErrTransient)
+}
+
+func (p *Plane) finishEndedCall(ctx context.Context, c *call, lease sessionstore.Lease) error {
+	if p.restart != nil && p.restart.cleanupJournal != nil {
+		if err := p.retireMember(ctx, lease, nil); err != nil {
+			return err
+		}
+	} else {
+		p.deleteFrames(c.id)
+	}
+	p.mu.Lock()
+	c.stateMu.Lock()
+	if c.lease.Epoch <= lease.Epoch {
+		c.hungUp.Store(true)
+		p.forgetLocked(c)
+	}
+	c.stateMu.Unlock()
+	p.mu.Unlock()
+	return nil
 }
 
 // MoveResult records coordination timings; the harness measures media gaps

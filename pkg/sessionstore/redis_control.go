@@ -39,18 +39,56 @@ if op=='renew' then
  c[3]=string.format('%.0f',now+ttl); redis.call('HSET',KEYS[1],'expires',c[3]); return reply()
 elseif op=='release' then redis.call('HSET',KEYS[1],'holder','','expires','0'); return {1}
 elseif op=='records' then return {1,redis.call('HGETALL',KEYS[1]),redis.call('HGETALL',KEYS[2])}
-elseif op=='cleanups' then return {1,redis.call('HGETALL',KEYS[2])}
+elseif op=='has_live' then return {1,redis.call('HGET',KEYS[2],ARGV[5])==ARGV[6] and 1 or 0}
+elseif op=='replace_live' then
+ if redis.call('HGET',KEYS[2],ARGV[5])==ARGV[6] then
+  if not redis.acl_check_cmd('HDEL',KEYS[2],ARGV[5]) then return redis.error_reply('NOPERM replacement') end
+  redis.call('HSET',KEYS[2],ARGV[7],ARGV[8]); redis.call('HDEL',KEYS[2],ARGV[5])
+ end
+ return {1}
+elseif op=='members' or op=='cleanups' then return {1,redis.call('HGETALL',KEYS[2])}
 elseif op=='retire_worker' then
  redis.call('HDEL',KEYS[1],'record:worker:'..ARGV[5],'record:drain:'..ARGV[5]); return {1}
 elseif op=='put' or op=='put_cleanup' then
  local field='record:'..ARGV[5]
  local journal = KEYS[2] or KEYS[1]
  local overhead = KEYS[2] and 0 or 3
- if ARGV[6]=='' then redis.call('HDEL',journal,field); return {1} end
- if redis.call('HEXISTS',journal,field)==0 then
-  if redis.call('HLEN',journal)>=tonumber(ARGV[7])+overhead then return {3} end
+ local payload=ARGV[6]
+ local exists=redis.call('HEXISTS',journal,field)==1
+ if payload~='' and not exists and redis.call('HLEN',journal)>=tonumber(ARGV[7])+overhead then return {3} end
+ local function write()
+  if payload=='' then redis.call('HDEL',journal,field) else redis.call('HSET',journal,field,payload) end
  end
- redis.call('HSET',journal,field,ARGV[6]); return {1}
+ if not KEYS[3] then write(); return {1} end
+ local members=KEYS[3]
+ if op=='put_cleanup' then
+  local remove={}
+  for i=8,10,2 do
+   if ARGV[i]~='' and redis.call('HGET',members,ARGV[i])==ARGV[i+1] then table.insert(remove,ARGV[i]) end
+  end
+  if #remove==0 and not exists and payload~='' and redis.call('HLEN',members)+redis.call('HLEN',journal)>=tonumber(ARGV[7]) then return {3} end
+  if #remove>0 and not redis.acl_check_cmd('HDEL',members,unpack(remove)) then return redis.error_reply('NOPERM retirement') end
+  -- Preserve an existing two-tenure obligation on a single-tenure retry.
+  if not exists or payload=='' or ARGV[8]=='' or ARGV[10]~='' then write() end
+  if #remove>0 then redis.call('HDEL',members,unpack(remove)) end
+  return {1}
+ end
+ local pending='pending:'..ARGV[5]
+ local reserved=redis.call('HEXISTS',members,pending)==1
+ if ARGV[8]=='1' then
+  if exists or reserved then return {5} end
+  local count=redis.call('HLEN',members)
+  if count>=tonumber(ARGV[11]) or count+redis.call('HLEN',KEYS[#KEYS])>=tonumber(ARGV[12]) then return {3} end
+  if not redis.acl_check_cmd('HSET',members,pending,'') then return redis.error_reply('NOPERM reservation') end
+  write()
+  redis.call('HSET',members,pending,'')
+ elseif reserved then
+  if not redis.acl_check_cmd('HDEL',members,pending) or (ARGV[9]~='' and not redis.acl_check_cmd('HSET',members,ARGV[9],ARGV[10])) then return redis.error_reply('NOPERM promotion') end
+  write()
+  if ARGV[9]~='' then redis.call('HSET',members,ARGV[9],ARGV[10]) end
+  redis.call('HDEL',members,pending)
+ else write() end
+ return {1}
 end
 return {4}
 `
@@ -78,6 +116,7 @@ var controlIntentScript = redis.NewScript(controlIntentLua)
 func (r *Redis) controlKey() string        { return r.prefix + "control:{control}" }
 func (r *Redis) createRecordsKey() string  { return r.controlKey() + ":creates" }
 func (r *Redis) cleanupRecordsKey() string { return r.controlKey() + ":cleanups" }
+func (r *Redis) liveKey() string           { return r.controlKey() + ":live" }
 func (r *Redis) intentKey(id string) string {
 	return strings.Replace(r.keys(id)[0], r.prefix+"lease:", r.prefix+"control-intent:", 1)
 }
@@ -92,6 +131,12 @@ func (r *Redis) controlOperation(ctx context.Context, op string, lease ControlLe
 	} else if op == "cleanups" || op == "put_cleanup" {
 		keys = append(keys, r.cleanupRecordsKey())
 	}
+	if op == "has_live" || op == "replace_live" || op == "members" || op == "put_cleanup" || op == "put" && len(keys) == 2 {
+		keys = append(keys, r.liveKey())
+	}
+	if op == "put" && len(keys) == 3 && extra[3] == true {
+		keys = append(keys, r.cleanupRecordsKey())
+	}
 	reply, err := controlLeaseScript.Run(ctx, r.client, keys, args...).Slice()
 	if err != nil {
 		return nil, classify("control_"+op, err)
@@ -104,6 +149,8 @@ func (r *Redis) controlOperation(ctx context.Context, op string, lease ControlLe
 		return nil, ErrLeaseHeld
 	case int64(2):
 		return nil, ErrLeaseLost
+	case int64(5):
+		return nil, ErrWakeConflict
 	case int64(3):
 		return nil, ErrControlLimit
 	}
@@ -203,14 +250,16 @@ func (r *Redis) PutControlRecord(ctx context.Context, lease ControlLease, key st
 	if strings.HasPrefix(key, "create:") {
 		limit = MaxCreateRecords
 	}
-	_, err := r.controlOperation(ctx, "put", lease, 0, key, string(data), limit)
+	change := membershipChange(ctx)
+	_, err := r.controlOperation(ctx, "put", lease, 0, key, string(data), limit, change.reserve, liveField(change.admit), change.admit.Worker.String(), MaxLiveRecords, MaxCleanupRecords)
 	return err
 }
 func (r *Redis) PutCleanupRecord(ctx context.Context, lease ControlLease, key string, data json.RawMessage) error {
 	if !recordValid(key, data, maxCleanupKeyBytes) {
 		return ErrControlLimit
 	}
-	_, err := r.controlOperation(ctx, "put_cleanup", lease, 0, key, string(data), MaxCleanupRecords)
+	d, _ := ctx.Value(retiredMembershipKey{}).(retiredMembership)
+	_, err := r.controlOperation(ctx, "put_cleanup", lease, 0, key, string(data), MaxCleanupRecords, liveField(d.current), d.current.Worker.String(), liveField(d.previous), d.previous.Worker.String())
 	return err
 }
 func (r *Redis) DeleteWorkerRegistration(ctx context.Context, lease ControlLease, name string) error {
@@ -219,6 +268,7 @@ func (r *Redis) DeleteWorkerRegistration(ctx context.Context, lease ControlLease
 }
 
 func (r *Redis) PutControlIntent(ctx context.Context, intent ControlIntent) error {
+	intent.retainCreateReservation()
 	data, err := intentBody(intent)
 	if err != nil {
 		return err

@@ -19,6 +19,9 @@ func (p *Plane) rebuildEnd(ctx context.Context, intent sessionstore.ControlInten
 		defer c.mu.Unlock()
 	}
 
+	if err := p.coverIntentCreate(ctx, intent); err != nil {
+		return err
+	}
 	if intent.Candidate != nil {
 		resolver, ok := p.store.(sessionstore.TransitionResolver)
 		if !ok {
@@ -51,22 +54,31 @@ func (p *Plane) rebuildEnd(ctx context.Context, intent sessionstore.ControlInten
 		p.rebuildCall(current).rememberLease(current)
 	}
 
-	if err := p.forgetEndRoute(ctx, intent.Lease); err != nil {
+	if ended && sameTenure(current, intent.Lease) {
+		intent.Candidate = nil
+	}
+	handedOff, err := p.retireIntentMembers(ctx, intent)
+	if err != nil {
 		return err
 	}
-	if intent.Candidate != nil && !sameTenure(*intent.Candidate, intent.Lease) {
-		if err := p.forgetEndRoute(ctx, *intent.Candidate); err != nil {
+	if !handedOff {
+		if err := p.forgetEndRoute(ctx, intent.Lease); err != nil {
 			return err
 		}
-	}
-	// Caches without tenure-safe deletion expire the frames by TTL.
-	if _, ok := p.config.FrameCache.(framecache.ConditionalDeleteStore); ok && !live && (!hasMarker || ended) {
-		retired := intent.Lease
-		if ended {
-			retired = current
+		if intent.Candidate != nil && !sameTenure(*intent.Candidate, intent.Lease) {
+			if err := p.forgetEndRoute(ctx, *intent.Candidate); err != nil {
+				return err
+			}
 		}
-		if err := p.deleteRetiredFrames(ctx, retired); err != nil {
-			return err
+		// Caches without tenure-safe deletion expire the frames by TTL.
+		if _, ok := p.config.FrameCache.(framecache.ConditionalDeleteStore); ok && !live && (!hasMarker || ended) {
+			retired := intent.Lease
+			if ended {
+				retired = current
+			}
+			if err := p.deleteRetiredFrames(ctx, retired); err != nil {
+				return err
+			}
 		}
 	}
 	if err := p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token); err != nil {
