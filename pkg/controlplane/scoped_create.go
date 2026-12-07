@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
@@ -471,12 +472,20 @@ func (p *Plane) settleObservedCreate(key string, intent createIntent) error {
 	p.restart.mu.Lock()
 	local := p.restart.creates[key]
 	reserved := local != nil && local.reserved
+	// A dispatched caller with a definite reply already released its worker
+	// reservation. Retrying only that journal write is ordinary housekeeping.
+	reportOneShot := !intent.Retain && (reserved || local == nil || local.worker == nil)
 	p.restart.mu.Unlock()
-	err := p.saveCreateDisposition(key, intent)
-	if err == nil && reserved {
+	if err := p.saveCreateDisposition(key, intent); err != nil {
+		return err
+	}
+	if reserved {
 		p.unreserveCreate(local.worker, key)
 	}
-	return err
+	if reportOneShot && intent.Disposition != createNotAdmitted {
+		p.restartOutcome("create", strings.TrimPrefix(key, "create:"), "reconciled", "interrupted")
+	}
+	return nil
 }
 
 func (p *Plane) adoptCreatedCall(lease sessionstore.Lease, slot string) *call {
