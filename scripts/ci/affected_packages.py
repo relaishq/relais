@@ -22,9 +22,12 @@ import sys
 from pathlib import Path
 
 JOINED_LITERALS = re.compile(r'"\s*,\s*"')
+IMPORTS = re.compile(r'^import\s*(\([^)]*\)|"[^"]*")', re.MULTILINE)
+MODULE_FILES = {'go.mod', 'go.sum'}
 MODULE = 'github.com/relaishq/relais/'
 # Tests that scan the whole module's Go source (store scripts, contract inventories) and so
 # depend on every Go file; the reader search cannot see that through their helper calls.
+# releasecompat also hashes the private API and relay-leg contract fixtures.
 REPOSITORY_SCANNERS = {MODULE + 'internal/releasecompat', MODULE + 'scripts/release/compat',
                        MODULE + 'pkg/sessionstore'}
 
@@ -100,7 +103,10 @@ def affected(changed, packages, root):
             elif path.endswith('.go'):
                 seeds.add(owner['ImportPath'])
         seeds.update(p['ImportPath'] for p in packages if embeds(p, root / path))
-    if any(path.endswith('.go') or path.startswith('scripts/release/') for path in changed):
+    if MODULE_FILES & set(changed):  # a dependency change can reach any package
+        seeds.update(p['ImportPath'] for p in packages)
+    if any(path.endswith('.go') or path.startswith('scripts/release/') or '/testdata/contract-' in path
+           for path in changed):
         tests.update(p['ImportPath'] for p in packages if p['ImportPath'] in REPOSITORY_SCANNERS)
     importers = {}
     for p in packages:
@@ -137,7 +143,8 @@ def affected(changed, packages, root):
         # Test inputs listed in data files beside the tests (for example cases.json).
         files = [Path(p['Dir']) / n for n in names] + sorted(Path(p['Dir']).glob('*.json'))
         for file in files:
-            source = file.read_text(errors='replace')
+            # Import declarations name packages, not files the test reads.
+            source = IMPORTS.sub('', file.read_text(errors='replace'))
             # filepath.Join("..", "..", "docs", "x.md") names ../../docs/x.md.
             source += '\n' + JOINED_LITERALS.sub('/', source)
             if any(ref in source for ref in references):

@@ -13,7 +13,9 @@ SCRIPT = Path(__file__).resolve().parent / 'affected_packages.py'
 
 class AffectedPackagesTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp())
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
         self.packages = []
 
     def package(self, rel, imports=(), test_imports=(), tests=None, embeds=()):  # embeds: //go:embed patterns
@@ -69,6 +71,16 @@ class AffectedPackagesTests(unittest.TestCase):
         self.assertEqual(affected({'deploy/aws/boot/install.sh', 'cmd/gates/main.go'}, self.packages, self.root),
                          [f'{M}/internal/rehearsal', f'{M}/scripts/ci/mutation'])
 
+    def test_module_file_change_selects_every_package(self):
+        self.package('pkg/a')
+        self.package('cmd/b')
+        self.assertEqual(affected({'go.mod'}, self.packages, self.root), [f'{M}/cmd/b', f'{M}/pkg/a'])
+
+    def test_import_declarations_are_not_file_reads(self):
+        self.package('pkg/media')
+        self.package('cmd/echo', tests={'relay_test.go': 'import (\n\t"example.com/m/pkg/media"\n)\n'})
+        self.assertEqual(affected({'pkg/media/dtls_test.go'}, self.packages, self.root), [f'{M}/pkg/media'])
+
     def test_repository_scanners_follow_any_go_change(self):
         self.package('pkg/x')
         self.package('internal/releasecompat')
@@ -76,6 +88,8 @@ class AffectedPackagesTests(unittest.TestCase):
         self.assertEqual(affected({'pkg/x/a.go'}, self.packages, self.root),
                          [f'{M}/pkg/x', 'github.com/relaishq/relais/internal/releasecompat'])
         self.assertEqual(affected({'docs/a.md'}, self.packages, self.root), [])
+        self.assertEqual(affected({'internal/api/testdata/contract-v22.json'}, self.packages, self.root),
+                         ['github.com/relaishq/relais/internal/releasecompat'])
 
     def test_path_built_with_filepath_join_selects_its_reader(self):
         self.package('internal/rehearsal', tests={'flake_test.go':
