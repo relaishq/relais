@@ -133,7 +133,8 @@ func (g *simulatedGroup) watchRetirement(ctx context.Context, victim j.Worker) {
 		_ = pollWorker(watch, 100*time.Millisecond, func() (bool, error) {
 			start := time.Now()
 			s, err := g.status(watch)
-			if err != nil {
+			// A reply without a worker list proves nothing about absence.
+			if err != nil || s.Workers == nil {
 				return false, nil
 			}
 			for _, w := range s.Workers {
@@ -176,7 +177,14 @@ func (g *simulatedGroup) Retirement(ctx context.Context, b j.Binding, s j.Snapsh
 		if err != nil || p.present.IsZero() || p.absent.IsZero() {
 			return j.Retirement{}, errors.New("retirement-clock-missing")
 		}
-		return j.Retirement{Binding: b, Control: g.control, Worker: p.victim, Recovered: p.recovered, Leases: p.leases, LastContact: j.Bounds{Lower: last.Sub(g.origin), Upper: last.Sub(g.origin)}, LastPresent: p.present.Sub(g.origin), FirstAbsent: p.absent.Sub(g.origin)}, nil
+		// The contact is a wall time and the polls are monotonic. Widen the contact by
+		// how far the two clocks have diverged since origin, so a wall step cannot
+		// shorten or lengthen the grace.
+		now := time.Now()
+		step := now.Sub(g.origin) - now.Round(0).Sub(g.origin.Round(0))
+		at := last.Sub(g.origin)
+		contact := j.Bounds{Lower: at - step.Abs(), Upper: at + step.Abs()}
+		return j.Retirement{Binding: b, Control: g.control, Worker: p.victim, Recovered: p.recovered, Leases: p.leases, LastContact: contact, LastPresent: p.present.Sub(g.origin), FirstAbsent: p.absent.Sub(g.origin)}, nil
 	}
 	return j.Retirement{}, errors.New("retirement-event-missing")
 }

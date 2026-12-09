@@ -151,7 +151,9 @@ type Admission struct {
 
 // Retirement times share the caller generation's monotonic origin. Polls bound
 // disappearance. LastContact bounds the control plane's own last-contact record
-// mapped onto that origin.
+// mapped onto that origin. The judge reads two minutes on the caller clock as the
+// control's grace, so the interval must also absorb any rate difference between
+// the two clocks over the grace.
 type Retirement struct {
 	Binding     Binding       `json:"binding"`
 	Control     string        `json:"control"`

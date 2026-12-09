@@ -124,7 +124,8 @@ func TestMembershipAdmissionAndOwnership(t *testing.T) {
 		}},
 		{"inverted contact bounds", "A", uncertain, "retirement-proof", func(c *Case) { c.Retired.LastContact.Upper = c.Retired.LastContact.Lower - 1 }},
 		{"present before earliest contact", "A", uncertain, "retirement-proof", func(c *Case) { c.Retired.LastPresent = c.Retired.LastContact.Lower - 1 }},
-		{"leases still held", "A", fail, "premature-retirement", func(c *Case) { *c.Retired.Leases = 1 }},
+		// Recovered and a held lease contradict each other; neither proves a lease outlived retirement.
+		{"leases still held", "A", uncertain, "retirement-proof", func(c *Case) { *c.Retired.Leases = 1 }},
 		{"setup retire", "B", uncertain, "activity-attribution", func(c *Case) { c.Actions[0].Activities[1].Action = "setup" }},
 		{"old activity cursor", "B", uncertain, "activity-attribution", func(c *Case) { c.Actions[0].Activities[0].Cursor = c.Before.Cursor }},
 		{"health replacement", "B", uncertain, "activity-attribution", func(c *Case) { c.Actions[0].Activities[1].Cause = "unhealthy" }},
