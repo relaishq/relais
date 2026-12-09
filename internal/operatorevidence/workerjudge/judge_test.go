@@ -108,9 +108,22 @@ func TestMembershipAdmissionAndOwnership(t *testing.T) {
 		{"old relay epoch", "A", uncertain, "restored-membership", func(c *Case) { c.After.Members[1].Ready[1].Epoch++ }},
 		{"early retirement", "A", fail, "premature-retirement", func(c *Case) {
 			c.Retired.LastPresent -= 2 * time.Second
-			c.Retired.FirstAbsent = c.Retired.LastContact + 2*time.Minute - 1
+			c.Retired.FirstAbsent = c.Retired.LastContact.Lower + 2*time.Minute - 1
 		}},
 		{"poll straddles grace", "A", uncertain, "retirement-grace-unproven", func(c *Case) { c.Retired.LastPresent-- }},
+		// Attempt 8: short only against the latest possible contact.
+		{"contact bound straddles grace", "A", uncertain, "retirement-grace-unproven", func(c *Case) {
+			c.Retired.LastContact.Lower -= 38 * time.Millisecond
+			c.Retired.LastPresent = c.Retired.LastContact.Upper + 2*time.Minute - 107*time.Millisecond
+			c.Retired.FirstAbsent = c.Retired.LastContact.Upper + 2*time.Minute - 1103*time.Microsecond
+		}},
+		{"contact spread short against earliest contact", "A", fail, "premature-retirement", func(c *Case) {
+			c.Retired.LastContact.Upper += 38 * time.Millisecond
+			c.Retired.LastPresent = c.Retired.LastContact.Lower + 2*time.Minute - 107*time.Millisecond
+			c.Retired.FirstAbsent = c.Retired.LastContact.Lower + 2*time.Minute - 1
+		}},
+		{"inverted contact bounds", "A", uncertain, "retirement-proof", func(c *Case) { c.Retired.LastContact.Upper = c.Retired.LastContact.Lower - 1 }},
+		{"present before earliest contact", "A", uncertain, "retirement-proof", func(c *Case) { c.Retired.LastPresent = c.Retired.LastContact.Lower - 1 }},
 		{"leases still held", "A", fail, "premature-retirement", func(c *Case) { *c.Retired.Leases = 1 }},
 		{"setup retire", "B", uncertain, "activity-attribution", func(c *Case) { c.Actions[0].Activities[1].Action = "setup" }},
 		{"old activity cursor", "B", uncertain, "activity-attribution", func(c *Case) { c.Actions[0].Activities[0].Cursor = c.Before.Cursor }},

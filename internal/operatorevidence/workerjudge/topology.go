@@ -142,11 +142,13 @@ func (j caseJudge) topology(r *CaseResult) transition {
 	}
 	ret := c.Retired
 	switch {
-	case !j.bound(ret.Binding, "retirement") || ret.Control != pre.Control || ret.Worker != t.victim || !ret.Recovered || ret.Leases == nil || ret.LastContact <= 0 || ret.LastPresent < ret.LastContact || ret.FirstAbsent <= ret.LastPresent:
+	case !j.bound(ret.Binding, "retirement") || ret.Control != pre.Control || ret.Worker != t.victim || !ret.Recovered || ret.Leases == nil || ret.LastContact.Lower <= 0 || ret.LastContact.Upper < ret.LastContact.Lower || ret.LastPresent < ret.LastContact.Lower || ret.FirstAbsent <= ret.LastPresent:
 		r.add(uncertain, "retirement-proof")
-	case *ret.Leases > 0 || ret.FirstAbsent-ret.LastContact < 2*time.Minute:
+	// Fail only when even the longest possible grace is short; pass only when
+	// even the shortest possible grace is long enough.
+	case *ret.Leases > 0 || ret.FirstAbsent-ret.LastContact.Lower < 2*time.Minute:
 		r.add(fail, "premature-retirement")
-	case *ret.Leases != 0 || ret.LastPresent-ret.LastContact < 2*time.Minute:
+	case *ret.Leases != 0 || ret.LastPresent-ret.LastContact.Upper < 2*time.Minute:
 		r.add(uncertain, "retirement-grace-unproven")
 	}
 	return t

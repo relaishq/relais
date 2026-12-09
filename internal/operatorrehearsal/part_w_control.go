@@ -176,7 +176,7 @@ func (g *simulatedGroup) Retirement(ctx context.Context, b j.Binding, s j.Snapsh
 		if err != nil || p.present.IsZero() || p.absent.IsZero() {
 			return j.Retirement{}, errors.New("retirement-clock-missing")
 		}
-		return j.Retirement{Binding: b, Control: g.control, Worker: p.victim, Recovered: p.recovered, Leases: p.leases, LastContact: last.Sub(g.origin), LastPresent: p.present.Sub(g.origin), FirstAbsent: p.absent.Sub(g.origin)}, nil
+		return j.Retirement{Binding: b, Control: g.control, Worker: p.victim, Recovered: p.recovered, Leases: p.leases, LastContact: j.Bounds{Lower: last.Sub(g.origin), Upper: last.Sub(g.origin)}, LastPresent: p.present.Sub(g.origin), FirstAbsent: p.absent.Sub(g.origin)}, nil
 	}
 	return j.Retirement{}, errors.New("retirement-event-missing")
 }
