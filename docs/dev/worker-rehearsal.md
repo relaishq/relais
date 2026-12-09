@@ -44,9 +44,66 @@ gh workflow run operator-rehearsal.yml --repo relaishq/relais --ref "$PIN_ALIAS"
 The privileged step on each runner uses the binary built from that checkout.
 
 ```sh
-sudo -n ./bin/relais-gates rehearse -part-w="$SHUTDOWN" -prepared \
+sudo -n ./bin/relais-gates rehearse -part-w="$SHUTDOWN" -prepared -trace-workers \
   -assets runtime/part-w-releases -output runtime/part-w-report \
   -commit="$GITHUB_SHA" -execution="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 ```
 
 Admission requires three distinct run IDs, identical operator, template/boot and release pins, passing call rows, both shutdown paths, no latch and confirmed cleanup. Container observations cover the rehearsal only.
+
+## Packet tracing
+
+Part W dispatches enable tracing in the operator. The runner opens a filtered
+Linux packet socket on its caller bridge and on each media host's service
+interface. It arms both relays and both initial workers before dialing.
+Replacement workers get a distinct collector between container creation and
+service boot. The operator retains the sockets when a container exits and
+finalizes capture before group cleanup. The published v0.4.4 release pins
+and the delivery judge apply to both dispatch modes.
+
+| Dispatch inputs | Expected evidence |
+| --- | --- |
+| `part_w=true`, `part_w_omit_echo=true` | One orderly job runs. Case A call 3 loses one settled audio write. Both neighboring payloads match. Its worker echo reaches caller interface ingress. The first absent receipt is the caller socket read. The rule counter is one. The judge records `audio-content-lost` and case B stays unstarted. A successful diagnostic sets `diagnosticOmission.verified=true` and `passed=false`. |
+| `part_w=true`, `part_w_omit_echo=false` | A normal traced dispatch runs both shutdown modes. Use three distinct dispatches on the same operator commit for qualification. |
+
+The diagnostic installs one runner-local input rule for a future Opus echo
+after two consecutive payload matches agree on its sequence and timestamp
+progress. The rule matches the caller port, relay endpoint, SSRC, sequence and
+timestamp. Its named counter is read separately before the table is removed.
+The offline analyzer receives the ordinary delivery inventory and trace.
+Only after analysis does the operator compare the finding with the chosen
+ordinal and rule counter.
+
+Each matrix artifact contains `report.json`, `trace.json.gz` and
+`trace-manifest.json` once tracing starts. Compare the compressed file's
+SHA-256 with `traceSha256` in the report and `sha256` in the manifest.
+To reproduce the per-call findings offline, run:
+
+```sh
+go run ./cmd/relais-packettrace analyze trace.json.gz
+```
+
+The manifest lists settled writes, losses, localized losses and incomplete
+coverage for each collected call. Call aliases 1–3 are case A calls 1–3.
+Aliases 4–5 are case B calls 1–2. The archive groups numeric events in
+chunks of at most 512 per source. Source 1 is the caller application, 2 is
+its bridge, 3–4 are the relays, 5–6 are initial workers and 7 onward are
+replacement incarnations. Each event carries the caller UDP port, a boundary
+code and runner monotonic nanoseconds. Header receipts carry the RTP SSRC,
+sequence and timestamp. Socket writes include requested length, actual byte
+count and a fixed error code (OK, closed, timeout or other). The kernel filter selects Opus on the rehearsal's
+IPv4 UDP legs and adjusts its capture length for the private caller address
+family. The artifact stores numeric fields only.
+
+A finding brackets a loss between two observations. A worker ingress/egress
+gap includes the socket queues and worker processing. Inconclusive anchors,
+replay, conflicting paths or an owner change across the missing write yield
+`unlocalized`. The analyzer can establish a new mapping from adjacent
+payload matches on the new owner. Missing source or chunk receipts, parse
+failures, capture drops and the 128 MiB job cap withhold localization. Read
+the ready/final times and cumulative kernel statistics with the chunk counts.
+Compare the hosted step time with a clean baseline to measure the two-minute
+overhead target. The manifest records arming and finalization time, peak
+caller CPU per allocated core, peak interval p99 lateness, sent frames and
+skipped ticks per case. Before the measured procedure, the dispatch checks
+the Linux socket filter in a fresh loopback-only network namespace.

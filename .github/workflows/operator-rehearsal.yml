@@ -20,6 +20,8 @@ on:
       - 'internal/operator*/**'
       - 'pkg/operator/**'
       - 'internal/loadgen/**'
+      - 'internal/packettrace/**'
+      - 'cmd/relais-packettrace/**'
       - 'pkg/callharness/**'
       - 'internal/releasecompat/**'
       - 'pkg/buildinfo/**'
@@ -44,6 +46,10 @@ on:
     inputs:
       part_w:
         description: Run both simulated worker-group shutdown modes
+        type: boolean
+        default: false
+      part_w_omit_echo:
+        description: Run one non-qualifying Part W job with one dropped echo
         type: boolean
         default: false
 
@@ -239,7 +245,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shutdown: [orderly, abrupt]
+        shutdown: ${{ fromJSON(inputs.part_w_omit_echo && '["orderly"]' || '["orderly","abrupt"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -251,7 +257,7 @@ jobs:
       - uses: ./.github/actions/ubuntu-packages
         timeout-minutes: 10
         with:
-          packages: ffmpeg
+          packages: ffmpeg nftables iproute2
       - name: Build the operator with its real media caller and offline judge
         timeout-minutes: 10
         run: |
@@ -260,6 +266,8 @@ jobs:
           mkdir -p runtime
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X github.com/relaishq/relais/pkg/buildinfo.Commit=$GITHUB_SHA" -o bin/relais-gates ./cmd/relais-gates
           sha256sum bin/relais-gates > "$RUNNER_TEMP/part-w.sha256"
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/part-w-capture.test" ./internal/packettrace
+          sudo -n unshare --net sh -ec 'ip link set lo up; RELAIS_TEST_PACKET_CAPTURE=1 exec "$1" -test.run "^TestLinuxCollectorCountsOnlyMatchingAudio$"' sh "$RUNNER_TEMP/part-w-capture.test"
       - name: Verify both published architectures and stage the runner archive
         timeout-minutes: 5
         env:
@@ -276,7 +284,7 @@ jobs:
           log=$(mktemp "$RUNNER_TEMP/part-w-output.XXXXXX")
           trap 'rm -f "$log"' EXIT
           status=0
-          sudo -n ./bin/relais-gates rehearse -part-w=${{ matrix.shutdown }} -prepared \
+          sudo -n ./bin/relais-gates rehearse -part-w=${{ matrix.shutdown }} -prepared -trace-workers -omit-echo=${{ inputs.part_w_omit_echo }} \
             -assets runtime/part-w-releases -output runtime/part-w-report \
             -commit="$GITHUB_SHA" -execution="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >"$log" 2>&1 || status=$?
           if LC_ALL=C grep -aqvxE 'release-lacks-control-receipts|worker-rehearsal-incomplete' "$log"; then
@@ -303,6 +311,9 @@ jobs:
         if: always()
         with:
           name: operator-part-w-${{ matrix.shutdown }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: runtime/part-w-report/report.json
+          path: |
+            runtime/part-w-report/report.json
+            runtime/part-w-report/trace.json.gz
+            runtime/part-w-report/trace-manifest.json
           if-no-files-found: error
           retention-days: 14

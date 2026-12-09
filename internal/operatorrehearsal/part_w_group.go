@@ -14,6 +14,7 @@ import (
 
 	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
 	"github.com/relaishq/relais/internal/operatorgates/workerloss"
+	"github.com/relaishq/relais/internal/packettrace"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/relay"
 )
@@ -281,6 +282,11 @@ func (g *simulatedGroup) launch(ctx context.Context) error {
 	topology, err := g.d.newGroupHost(ctx, slot, ip)
 	if err != nil {
 		return err
+	}
+	if g.d.trace != nil {
+		if err = g.d.armTrace(ctx, slot, ip, packettrace.ReplacementOne+packettrace.Source(g.next-1)); err != nil {
+			return err
+		}
 	}
 	if err = g.d.bootHost(ctx, topology, slot, true); err != nil {
 		return err

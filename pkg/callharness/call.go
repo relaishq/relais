@@ -32,6 +32,9 @@ const (
 
 // CallOptions shape the call the caller makes.
 type CallOptions struct {
+	// AudioTrace observes audio boundaries synchronously. It must be fast,
+	// concurrent-safe and must not call back into the caller.
+	AudioTrace func(AudioReceipt)
 	// ExternalWorker selects a named worker on an external control endpoint.
 	// Empty preserves the existing Worker index/automatic placement behavior.
 	ExternalWorker string
@@ -178,6 +181,9 @@ type Call struct {
 // is a *DialError that carries what the caller observed.
 func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err error) {
 	rec := newRecorder()
+	if opts.AudioTrace != nil {
+		rec.trace = &audioTrace{record: opts.AudioTrace, rec: rec}
+	}
 	rec.relayLossEvidence = opts.RelayLossEvidence
 	// A failed dial reads its evidence before it closes the call, so the
 	// teardown does not appear in the report.
@@ -462,6 +468,9 @@ func (c *Call) onTrack(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 					continue
 				}
 				return
+			}
+			if c.rec.trace != nil && record.kind == kindAudio {
+				c.rec.trace.header(AudioTrackRead, &pkt.Header, contentUnit{})
 			}
 			c.inboundMedia.Store(timePointer(arrived))
 			c.rec.packet(record, pkt, arrived)
@@ -775,6 +784,9 @@ func newCallerAPI(rec *recorder, browserLike bool, socket *callerSocket, iceChec
 		return nil, err
 	}
 
+	if rec.trace != nil {
+		registry.Add(rec.trace)
+	}
 	settings := webrtc.SettingEngine{LoggerFactory: socket.loggers}
 	if rec.crypto != nil {
 		// The writer consumes secrets in memory only; it never logs them.

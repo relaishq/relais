@@ -26,6 +26,7 @@ import (
 )
 
 type RehearseConfig struct {
+	TraceWorkers, InjectEcho                                                           bool
 	PartR                                                                              bool
 	Checkout, Assets, Output, GoExecutable, RedisExecutable, Commit, HeadCommit, Event string
 }

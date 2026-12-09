@@ -94,6 +94,8 @@ type workerReport struct {
 	Stage          string   `json:"stage"`
 	Result         j.Result `json:"result"`
 
+	Omission      *omissionReceipt                `json:"diagnosticOmission,omitempty"`
+	TraceSHA256   string                          `json:"traceSha256,omitempty"`
 	HandoffRelays map[string]*workerHandoffRelays `json:"handoffRelays,omitempty"`
 }
 
@@ -190,14 +192,27 @@ func rehearseWorkersWithin(parent context.Context, c RehearseConfig, mode, execu
 	// Even a setup refusal keeps the planned rows for both cases.
 	in := workerloss.PlannedInput(plan)
 	var private []string
+	var traceResult traceManifest
+	if c.InjectEcho {
+		r.Omission = &omissionReceipt{}
+	}
 	defer func() {
 		in.A.Cleanup, in.B.Cleanup = "failed", "failed"
 		if r.Cleanup {
 			in.A.Cleanup, in.B.Cleanup = "confirmed", "confirmed"
 		}
 		r.Result = j.Judge(in)
+		if c.TraceWorkers && err == nil && !traceResult.covers(r.Result) {
+			err = errors.New("trace-delivery-counts-differ")
+		}
 		r.Passed = err == nil && r.BootControls && r.Cleanup && workerRunPassed(r.Result, mode)
-		if !r.Passed && err == nil {
+		if r.Omission != nil {
+			r.Passed = false
+			r.Omission.Verified = err == nil && r.BootControls && r.Cleanup && r.Omission.verified(traceResult, r.Result)
+			if !r.Omission.Verified && err == nil {
+				err = errors.New("echo-omission-unproven")
+			}
+		} else if !r.Passed && err == nil {
 			err = errors.New("worker-judge-refused")
 		}
 		// A stopped subprocess can report its own failure after its context expires.
@@ -286,9 +301,25 @@ func rehearseWorkersWithin(parent context.Context, c RehearseConfig, mode, execu
 		if e == nil {
 			e = d.confirmWorkerCleanup(clean)
 		}
-		r.Cleanup = e == nil
+		r.Cleanup = e == nil && (d.trace == nil || d.trace.drop == nil || d.trace.drop.table == "")
 		err = errors.Join(err, e)
 	}()
+	if c.TraceWorkers || c.InjectEcho {
+		d.trace = newWorkerTrace(c.InjectEcho)
+		defer func() {
+			omitErr := d.finishOmission()
+			var traceErr error
+			traceResult, traceErr = d.trace.finish(c.Output)
+			r.TraceSHA256 = traceResult.SHA256
+			if c.InjectEcho {
+				r.Omission = &d.trace.drop.receipt
+			}
+			if !traceResult.Complete && traceErr == nil {
+				traceErr = errors.New("packet-trace-incomplete")
+			}
+			err = errors.Join(err, omitErr, traceErr)
+		}()
+	}
 	r.Stage = "initial-boot"
 	if err = d.Boot(ctx); err != nil {
 		return err
@@ -320,6 +351,12 @@ func rehearseWorkersWithin(parent context.Context, c RehearseConfig, mode, execu
 	cancelReady()
 	if err != nil {
 		return err
+	}
+	if d.trace != nil {
+		r.Stage = "trace-readiness"
+		if err = d.armInitialTraces(ctx); err != nil {
+			return err
+		}
 	}
 	r.Stage = "caller"
 	p, err := newWorkerCaller(g)

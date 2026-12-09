@@ -1,0 +1,221 @@
+package operatorrehearsal
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
+	pt "github.com/relaishq/relais/internal/packettrace"
+	"github.com/relaishq/relais/pkg/callharness"
+)
+
+// The deployment owns the collectors. Source aliases identify a physical
+// member incarnation, including a new worker placed in an old logical slot.
+type workerTrace struct {
+	armElapsed time.Duration
+	pacing     []tracePacing
+	journal    *pt.Journal
+	app        *pt.Writer
+	collectors map[string]*pt.Collector
+	drop       *echoOmission
+}
+type tracePacing struct {
+	Case      string        `json:"case"`
+	Intervals int           `json:"intervals"`
+	PeakCPU   float64       `json:"peakCpuPerCore"`
+	PeakP99   time.Duration `json:"peakIntervalP99Ns"`
+	Sent      uint64        `json:"sentFrames"`
+	Skipped   uint64        `json:"skippedTicks"`
+}
+type traceManifest struct {
+	Arm      time.Duration    `json:"armNs"`
+	Finalize time.Duration    `json:"finalizeNs"`
+	Pacing   []tracePacing    `json:"generator"`
+	Version  int              `json:"version"`
+	SHA256   string           `json:"sha256"`
+	Complete bool             `json:"complete"`
+	Calls    []pt.CallSummary `json:"calls"`
+}
+
+// Match the published counts to the ordinary judge's measured rows,
+// including runs where case A stopped the procedure before B.
+func (m traceManifest) covers(result j.Result) bool {
+	if !m.Complete {
+		return false
+	}
+	var rows int
+	for _, c := range result.Cases {
+		for _, row := range c.Calls {
+			if row.Audio.Settled == 0 {
+				continue
+			}
+			rows++
+			call := traceCall(c.Case, row.Ordinal)
+			if !slices.ContainsFunc(m.Calls, func(s pt.CallSummary) bool {
+				return s.Call == call && !s.Incomplete && s.Settled == row.Audio.Settled && s.Losses == row.Audio.Settled-row.Audio.Returned
+			}) {
+				return false
+			}
+		}
+	}
+	return rows > 0 && rows == len(m.Calls)
+}
+
+func newWorkerTrace(inject bool) *workerTrace {
+	j := pt.NewJournal()
+	t := &workerTrace{journal: j, app: j.Open(pt.Application), collectors: map[string]*pt.Collector{}}
+	if inject {
+		t.drop = newEchoOmission()
+	}
+	return t
+}
+func (d *Deployment) armTrace(ctx context.Context, slot, ip string, source pt.Source) error {
+	start := time.Now()
+	defer func() { d.trace.armElapsed += time.Since(start) }()
+	d.trace.journal.Expect(source)
+	config := pt.CaptureConfig{Source: source, LocalIP: netip.MustParseAddr(ip), CallerIP: netip.MustParseAddr("10.42.0.1"),
+		Relays: [2]netip.Addr{netip.MustParseAddr(d.Topology.Hosts["relay"].IP), netip.MustParseAddr(d.Topology.Hosts["relay-two"].IP)}}
+	if source == pt.Caller {
+		if !dockerID.MatchString(d.networkID) {
+			return errors.New("trace-network-unconfirmed")
+		}
+		config.Interface = "br-" + d.networkID[:12]
+	} else {
+		id := d.containerIDs[slot]
+		if !dockerID.MatchString(id) {
+			return errors.New("trace-member-unconfirmed")
+		}
+		r, err := d.command(ctx, "trace-namespace", []string{"docker", "inspect", "--format", "{{.State.Pid}}", id}, nil)
+		if err != nil {
+			return err
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(r.Stdout)))
+		if err != nil || pid <= 1 {
+			return errors.New("trace-namespace-unavailable")
+		}
+		config.NamespacePID, config.Interface = pid, "eth0"
+	}
+	c, err := pt.Start(d.trace.journal, config)
+	if err != nil {
+		return err
+	}
+	d.trace.collectors[slot] = c
+	return nil
+}
+func (d *Deployment) armInitialTraces(ctx context.Context) error {
+	for _, s := range []struct {
+		slot, ip string
+		source   pt.Source
+	}{
+		{"caller", "10.42.0.1", pt.Caller},
+		{"relay", d.Topology.Hosts["relay"].IP, pt.RelayOne}, {"relay-two", d.Topology.Hosts["relay-two"].IP, pt.RelayTwo},
+		{"w1", d.Topology.Hosts["w1"].IP, pt.WorkerOne}, {"w2", d.Topology.Hosts["w2"].IP, pt.WorkerTwo},
+	} {
+		if err := d.armTrace(ctx, s.slot, s.ip, s.source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func traceCall(caseName string, n int) uint8 {
+	if caseName == "B" {
+		return uint8(3 + n)
+	}
+	return uint8(n)
+}
+
+var callerHops = [...]pt.Hop{0, callharness.AudioPacketized: pt.Packetized, callharness.AudioSocketWrite: pt.SocketWrite, callharness.AudioSocketRead: pt.SocketRead, callharness.AudioTrackRead: pt.TrackRead, callharness.AudioMatched: pt.Matched, callharness.AudioSampleWritten: pt.SampleWritten}
+
+func (t *workerTrace) observe(call uint8) func(callharness.AudioReceipt) {
+	return func(r callharness.AudioReceipt) {
+		e := pt.Event{Header: pt.Header{SSRC: r.SSRC, Seq: r.Sequence, TS: r.Timestamp}, Hop: callerHops[r.Boundary], Call: call, Flow: r.Port, Ordinal: r.Ordinal, SentAt: int64(r.SentAt), Length: r.Length, Bytes: r.Bytes, ErrorCode: uint8(r.ErrorCode)}
+		t.app.Add(e)
+		if call == 3 && t.drop != nil {
+			t.drop.observe(e)
+		}
+	}
+}
+func (t *workerTrace) delivery(call uint8, d callharness.ContentDelivery) {
+	v := pt.Delivery{Call: call, Settled: d.Sent, Lost: d.Lost}
+	for _, at := range d.LostAt {
+		v.LostAt = append(v.LostAt, int64(at))
+	}
+	t.journal.RecordDelivery(v)
+}
+
+func (t *workerTrace) recordPacing(caseName string, samples []j.Sample) {
+	p := tracePacing{Case: caseName}
+	for _, s := range samples {
+		if s.CPU == nil || s.P99 == nil || s.Skipped == nil {
+			continue
+		}
+		p.Intervals++
+		p.PeakCPU = max(p.PeakCPU, *s.CPU)
+		p.PeakP99 = max(p.PeakP99, *s.P99)
+		p.Sent += s.Sent
+		p.Skipped += *s.Skipped
+	}
+	t.pacing = append(t.pacing, p)
+}
+
+// Only fully written, schema-checked files acquire the upload names. Setup
+// failures can still publish a valid artifact with incomplete coverage.
+func (t *workerTrace) finish(output string) (traceManifest, error) {
+	started := time.Now()
+	for _, c := range t.collectors {
+		c.Close()
+	}
+	t.app.Close()
+
+	if err := os.MkdirAll(output, 0700); err != nil {
+		return traceManifest{}, err
+	}
+	f, err := os.CreateTemp(output, ".trace-")
+	if err != nil {
+		return traceManifest{}, err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err = t.journal.Archive().Write(f); err != nil {
+		return traceManifest{}, err
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		return traceManifest{}, err
+	}
+	h := sha256.New()
+	a, err := pt.Read(io.TeeReader(f, h))
+	if err != nil {
+		return traceManifest{}, err
+	}
+	m := traceManifest{Version: 1, SHA256: hex.EncodeToString(h.Sum(nil)), Calls: pt.Analyze(a)}
+	m.Complete = len(m.Calls) > 0 && !slices.ContainsFunc(m.Calls, func(call pt.CallSummary) bool { return call.Incomplete })
+	m.Arm, m.Finalize, m.Pacing = t.armElapsed, time.Since(started), t.pacing
+	b, err := json.Marshal(m)
+	if err != nil {
+		return m, err
+	}
+	if err = os.Rename(f.Name(), filepath.Join(output, "trace.json.gz")); err != nil {
+		return m, err
+	}
+	mf, err := os.CreateTemp(output, ".manifest-")
+	if err != nil {
+		return m, err
+	}
+	defer os.Remove(mf.Name())
+	_, err = mf.Write(append(b, '\n'))
+	if err = errors.Join(err, mf.Close()); err != nil {
+		return m, err
+	}
+	return m, os.Rename(mf.Name(), filepath.Join(output, "trace-manifest.json"))
+}

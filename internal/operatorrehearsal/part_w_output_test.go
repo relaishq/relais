@@ -24,7 +24,7 @@ func TestWorkerWorkflowRejectsPrivateOutput(t *testing.T) {
 	var step string
 	for _, s := range workflow.Jobs["part-w"].Steps {
 		if strings.Contains(s.Run, "-prepared") {
-			step = strings.ReplaceAll(s.Run, "${{ matrix.shutdown }}", "abrupt")
+			step = strings.NewReplacer("${{ matrix.shutdown }}", "abrupt", "${{ inputs.part_w_omit_echo }}", "false").Replace(s.Run)
 		}
 	}
 	require.NotEmpty(t, step)

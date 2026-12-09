@@ -1,0 +1,30 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/relaishq/relais/internal/packettrace"
+	"github.com/stretchr/testify/require"
+)
+
+func TestOfflineCommandPreservesUnlocalizedLoss(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trace.json.gz")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	j := packettrace.NewJournal()
+	j.RecordDelivery(packettrace.Delivery{Call: 3, Settled: 10, Lost: 1, LostAt: []int64{1000}})
+	require.NoError(t, j.Archive().Write(f))
+	require.NoError(t, f.Close())
+	var output bytes.Buffer
+	require.NoError(t, run([]string{"analyze", path}, nil, &output))
+	var calls []packettrace.CallSummary
+	require.NoError(t, json.Unmarshal(output.Bytes(), &calls))
+	require.Len(t, calls, 1)
+	require.Equal(t, 10, calls[0].Settled)
+	require.True(t, calls[0].Incomplete)
+	require.Equal(t, "unlocalized", calls[0].Findings[0].Result)
+}

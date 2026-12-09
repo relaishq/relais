@@ -62,6 +62,9 @@ func (h *Harness) wrapCallerSocket(rec *recorder, conn net.PacketConn) *callerSo
 	loggers := h.callerLoggers(rec)
 	udpbuffer.Apply(conn, udpbuffer.Caller) // the echo arrives here; best effort, silent
 	observer := newStunObserver(conn, rec)
+	if rec.trace != nil {
+		rec.trace.bind(conn.LocalAddr())
+	}
 
 	return &callerSocket{
 		mux: ice.NewUDPMuxDefault(ice.UDPMuxParams{
@@ -119,6 +122,9 @@ func (o *stunObserver) WriteTo(p []byte, addr net.Addr) (int, error) {
 	txID, isRequest := stunMessage(p, stunBindingRequest)
 	if !isRequest {
 		n, err := o.conn.WriteTo(p, addr)
+		if o.rec.trace != nil {
+			o.rec.trace.socket(AudioSocketWrite, p, n, err)
+		}
 		if err == nil {
 			o.observeMediaSend(p[:n], time.Now())
 			o.mu.Lock()
@@ -163,6 +169,9 @@ func (o *stunObserver) WriteTo(p []byte, addr net.Addr) (int, error) {
 
 func (o *stunObserver) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := o.conn.ReadFrom(p)
+	if o.rec.trace != nil && n > 0 {
+		o.rec.trace.socket(AudioSocketRead, p[:n], n, err)
+	}
 	if err != nil {
 		return n, addr, err
 	}
