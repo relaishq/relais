@@ -183,7 +183,7 @@ func TestWorkerClosedRequiresReadySettledIdleGroup(t *testing.T) {
 }
 
 func TestWorkerRetirementBindsPresenceAndJournal(t *testing.T) {
-	for _, mode := range []string{"retired", "never present", "address reused", "still recovering", "foreign event", "worker list missing"} {
+	for _, mode := range []string{"retired", "never present", "address reused", "still recovering", "foreign event", "worker list missing", "unnamed worker row"} {
 		t.Run(mode, func(t *testing.T) {
 			g, s := readyWorkerGroup()
 			worker := s.Workers[0]
@@ -195,6 +195,11 @@ func TestWorkerRetirementBindsPresenceAndJournal(t *testing.T) {
 				reads++
 				if mode == "worker list missing" && reads > 1 {
 					return controlplane.Status{}
+				}
+				if mode == "unnamed worker row" && reads > 1 {
+					unnamed := worker
+					unnamed.Name = ""
+					return controlplane.Status{Workers: []controlplane.WorkerStatus{unnamed, s.Workers[1]}}
 				}
 				if reads > 1 || mode == "never present" {
 					return controlplane.Status{Workers: s.Workers[1:]}
@@ -218,7 +223,7 @@ func TestWorkerRetirementBindsPresenceAndJournal(t *testing.T) {
 				return CommandResult{Code: code(0), Stdout: []byte(fmt.Sprintf(`{"MESSAGE":%q}`, msg))}
 			})
 			wait := 5 * time.Second
-			if mode == "worker list missing" {
+			if mode == "worker list missing" || mode == "unnamed worker row" {
 				wait = time.Second
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), wait)
@@ -228,7 +233,7 @@ func TestWorkerRetirementBindsPresenceAndJournal(t *testing.T) {
 			b := j.Binding{Run: g.name, Step: "retirement"}
 			r, err := g.Retirement(ctx, b, j.Snapshot{Control: g.control}, victim.Instance)
 			switch mode {
-			case "worker list missing":
+			case "worker list missing", "unnamed worker row":
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 			case "never present", "address reused":
 				require.EqualError(t, err, "retirement-clock-missing")
