@@ -181,7 +181,8 @@ func (g *simulatedGroup) Retirement(ctx context.Context, b j.Binding, s j.Snapsh
 		}
 		// The contact is a wall time and the polls are monotonic. Widen the contact by
 		// the largest divergence of the two clocks from origin seen at any poll or now,
-		// so a wall step, even one later reversed, cannot shorten or lengthen the grace.
+		// so a wall step seen by any sample, even one later reversed, cannot shorten or
+		// lengthen the grace. A step that starts and reverses between samples is missed.
 		now := time.Now()
 		step := max(p.skew, (now.Sub(g.origin) - now.Round(0).Sub(g.origin.Round(0))).Abs())
 		at := last.Sub(g.origin)
