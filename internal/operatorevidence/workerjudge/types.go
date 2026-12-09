@@ -223,11 +223,25 @@ type Transport struct {
 	IntegrityErrors *int `json:"integrityErrors"`
 }
 
+// Unanswered brackets, in start order, the writes of requests still without
+// an answer at hangup; the caller lists at most MaxUnanswered. Incomplete
+// means the caller's list may miss or misattribute a request.
 type Consent struct {
-	First    time.Duration `json:"firstAnswerNs"`
-	Last     time.Duration `json:"lastAnswerNs"`
-	Requests int           `json:"requests"`
-	Answers  int           `json:"answers"`
+	First      time.Duration `json:"firstAnswerNs"`
+	Last       time.Duration `json:"lastAnswerNs"`
+	Requests   int           `json:"requests"`
+	Answers    int           `json:"answers"`
+	Unanswered []ConsentSend `json:"unanswered,omitempty"`
+	Incomplete bool          `json:"unansweredIncomplete,omitempty"`
+}
+
+// MaxUnanswered bounds Consent.Unanswered. A takeover leaves about one.
+const MaxUnanswered = 16
+
+// ConsentSend brackets one request's UDP write.
+type ConsentSend struct {
+	Start time.Duration `json:"startNs"`
+	End   time.Duration `json:"endNs"`
 }
 
 // Live contains identified sends with qualifying returns. For video, only

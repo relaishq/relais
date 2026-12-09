@@ -14,6 +14,7 @@ import (
 	"time"
 
 	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
+	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
@@ -254,4 +255,20 @@ func TestWorkerReportRefusesLiveCredentialAndChallenge(t *testing.T) {
 		_, err = os.Stat(filepath.Join(dir, "report.json"))
 		require.ErrorIs(t, err, os.ErrNotExist)
 	}
+}
+
+func TestWorkerConsentExportsUnansweredWrites(t *testing.T) {
+	const offset = 5 * time.Second
+	h := callharness.MediaHistory{FirstConsent: time.Second, LastConsent: 9 * time.Second, Requests: 6, Answers: 5, Unanswered: []callharness.ConsentSend{{Start: 3 * time.Second, End: 3*time.Second + 1}}}
+	require.Equal(t, &j.Consent{First: 6 * time.Second, Last: 14 * time.Second, Requests: 6, Answers: 5, Unanswered: []j.ConsentSend{{Start: 8 * time.Second, End: 8*time.Second + 1}}}, workerConsent(h, offset))
+
+	h.UnansweredIncomplete = true
+	require.True(t, workerConsent(h, offset).Incomplete, "recorder loss")
+	h.UnansweredIncomplete = false
+	h.Unanswered = make([]callharness.ConsentSend, j.MaxUnanswered+1)
+	c := workerConsent(h, offset)
+	require.True(t, c.Incomplete)
+	require.Len(t, c.Unanswered, j.MaxUnanswered)
+	h.Unanswered = h.Unanswered[:j.MaxUnanswered]
+	require.False(t, workerConsent(h, offset).Incomplete)
 }

@@ -90,6 +90,11 @@ type recorder struct {
 	// Handovers and consent checks; see handover.go.
 	moves   []moveRecord
 	consent []consentSample
+	// By STUN transaction: writes of counted requests without a counted
+	// answer, and answers counted before their own request (see WriteTo).
+	consentOpen       map[[stunTransactionSize]byte]ConsentSend
+	consentEarly      map[[stunTransactionSize]byte]struct{}
+	consentIncomplete bool // consentOpen may miss or misattribute a request
 }
 
 type trackRecord struct {
@@ -151,6 +156,8 @@ func newRecorder() *recorder {
 		sentVideoFrames:   make(map[uint16]sentVideoFrame),
 		sentAudioUnits:    make(map[string]contentUnit),
 		contentAssemblies: make(map[videoAssemblyKey]*contentAssembly),
+		consentOpen:       make(map[[stunTransactionSize]byte]ConsentSend),
+		consentEarly:      make(map[[stunTransactionSize]byte]struct{}),
 		sentFrames: map[string]map[string]struct{}{
 			kindAudio: {},
 			kindVideo: {},
