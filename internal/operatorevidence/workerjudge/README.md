@@ -21,7 +21,7 @@ Keep the group's settled activity cursor in each snapshot. An action carries the
 Receipt producers for #578 and #579 have two source requirements.
 
 - Emit `first-registration` and `verified` from the running control's first-registration decision and credential verifier. Capture the results when the heartbeat and inventory challenge are checked.
-- Populate `Retirement.LastContact` from the control plane's own last-contact record for that worker. Keep any worker-reported timestamp separate.
+- Populate `Retirement.LastContact` from the control plane's own last-contact record for that worker, as the interval it maps to on the caller's origin. Keep any worker-reported timestamp separate. Retirement fails only when the longest possible grace (first absent poll minus the earliest contact) is under two minutes, and passes only when the shortest possible grace (last present poll minus the latest contact) is at least two minutes; otherwise it is inconclusive.
 
 Use one monotonic origin for the caller generation, including its generator samples. Record the submission bracket and mapped control completion. A move also needs the mapped control start from the bound control process. A measured kill identifies the departing worker process. Leave `actualStart` absent for a takeover when the actual kill was unobserved. Store decrypted packet arrivals for each track, identified audio returns, decoded non-repeated video returns, the latest successful send, settled delivery counts and answered consent through hangup. An explicitly complete empty history records observed silence. Omit missing evidence.
 

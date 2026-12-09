@@ -183,7 +183,7 @@ func TestWorkerClosedRequiresReadySettledIdleGroup(t *testing.T) {
 }
 
 func TestWorkerRetirementBindsPresenceAndJournal(t *testing.T) {
-	for _, mode := range []string{"retired", "never present", "address reused", "still recovering", "foreign event"} {
+	for _, mode := range []string{"retired", "never present", "address reused", "still recovering", "foreign event", "worker list missing", "unnamed worker row"} {
 		t.Run(mode, func(t *testing.T) {
 			g, s := readyWorkerGroup()
 			worker := s.Workers[0]
@@ -193,8 +193,16 @@ func TestWorkerRetirementBindsPresenceAndJournal(t *testing.T) {
 			reads := 0
 			g.client = workerStatusClient(func() controlplane.Status {
 				reads++
-				if reads > 1 || mode == "never present" {
+				if mode == "worker list missing" && reads > 1 {
 					return controlplane.Status{}
+				}
+				if mode == "unnamed worker row" && reads > 1 {
+					unnamed := worker
+					unnamed.Name = ""
+					return controlplane.Status{Workers: []controlplane.WorkerStatus{unnamed, s.Workers[1]}}
+				}
+				if reads > 1 || mode == "never present" {
+					return controlplane.Status{Workers: s.Workers[1:]}
 				}
 				if mode == "address reused" {
 					worker.Address = s.Workers[1].Address
@@ -214,13 +222,19 @@ func TestWorkerRetirementBindsPresenceAndJournal(t *testing.T) {
 				msg := fmt.Sprintf("INFO registration-retired registration=%s process=%s address=%s last_control_contact=%s", victim.Registration, eventProcess, victim.Address, last.Format(time.RFC3339Nano))
 				return CommandResult{Code: code(0), Stdout: []byte(fmt.Sprintf(`{"MESSAGE":%q}`, msg))}
 			})
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			wait := 5 * time.Second
+			if mode == "worker list missing" || mode == "unnamed worker row" {
+				wait = time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), wait)
 			defer cancel()
 			g.watchRetirement(ctx, victim)
 			t.Cleanup(func() { g.presence.cancel(); <-g.presence.done })
 			b := j.Binding{Run: g.name, Step: "retirement"}
 			r, err := g.Retirement(ctx, b, j.Snapshot{Control: g.control}, victim.Instance)
 			switch mode {
+			case "worker list missing", "unnamed worker row":
+				require.ErrorIs(t, err, context.DeadlineExceeded)
 			case "never present", "address reused":
 				require.EqualError(t, err, "retirement-clock-missing")
 			case "foreign event":
@@ -230,8 +244,10 @@ func TestWorkerRetirementBindsPresenceAndJournal(t *testing.T) {
 				require.Equal(t, b, r.Binding)
 				require.Equal(t, victim, r.Worker)
 				require.Equal(t, g.control, r.Control)
-				require.Equal(t, time.Second, r.LastContact)
-				require.Greater(t, r.LastPresent, r.LastContact)
+				require.LessOrEqual(t, r.LastContact.Lower, time.Second)
+				require.GreaterOrEqual(t, r.LastContact.Upper, time.Second)
+				require.Less(t, r.LastContact.Upper-r.LastContact.Lower, time.Millisecond)
+				require.Greater(t, r.LastPresent, r.LastContact.Upper)
 				require.Greater(t, r.FirstAbsent, r.LastPresent)
 				require.Equal(t, mode == "retired", r.Recovered)
 				require.NotNil(t, r.Leases)

@@ -116,6 +116,7 @@ type retirementPoll struct {
 	present, absent time.Time
 	leases          *int
 	recovered       bool
+	skew            time.Duration // largest wall/monotonic divergence from origin seen while watching
 }
 
 func (g *simulatedGroup) watchRetirement(ctx context.Context, victim j.Worker) {
@@ -132,8 +133,10 @@ func (g *simulatedGroup) watchRetirement(ctx context.Context, victim j.Worker) {
 		// last_control_contact is an independent clock on the same kernel.
 		_ = pollWorker(watch, 100*time.Millisecond, func() (bool, error) {
 			start := time.Now()
+			p.skew = max(p.skew, (start.Sub(g.origin) - start.Round(0).Sub(g.origin.Round(0))).Abs())
 			s, err := g.status(watch)
-			if err != nil {
+			// A reply without a complete worker list proves nothing about absence.
+			if err != nil || s.Workers == nil || slices.ContainsFunc(s.Workers, func(w controlplane.WorkerStatus) bool { return w.Name == "" }) {
 				return false, nil
 			}
 			for _, w := range s.Workers {
@@ -176,7 +179,15 @@ func (g *simulatedGroup) Retirement(ctx context.Context, b j.Binding, s j.Snapsh
 		if err != nil || p.present.IsZero() || p.absent.IsZero() {
 			return j.Retirement{}, errors.New("retirement-clock-missing")
 		}
-		return j.Retirement{Binding: b, Control: g.control, Worker: p.victim, Recovered: p.recovered, Leases: p.leases, LastContact: last.Sub(g.origin), LastPresent: p.present.Sub(g.origin), FirstAbsent: p.absent.Sub(g.origin)}, nil
+		// The contact is a wall time and the polls are monotonic. Widen the contact by
+		// the largest divergence of the two clocks from origin seen at any poll or now,
+		// so a wall step seen by any sample, even one later reversed, cannot shorten or
+		// lengthen the grace. A step that starts and reverses between samples is missed.
+		now := time.Now()
+		step := max(p.skew, (now.Sub(g.origin) - now.Round(0).Sub(g.origin.Round(0))).Abs())
+		at := last.Sub(g.origin)
+		contact := j.Bounds{Lower: at - step, Upper: at + step}
+		return j.Retirement{Binding: b, Control: g.control, Worker: p.victim, Recovered: p.recovered, Leases: p.leases, LastContact: contact, LastPresent: p.present.Sub(g.origin), FirstAbsent: p.absent.Sub(g.origin)}, nil
 	}
 	return j.Retirement{}, errors.New("retirement-event-missing")
 }
