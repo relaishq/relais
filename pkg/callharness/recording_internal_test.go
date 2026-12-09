@@ -3,7 +3,10 @@ package callharness
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"image"
+	"net"
 	"os/exec"
 	"testing"
 	"time"
@@ -265,9 +268,10 @@ func TestRecordingConsentPrefixKeepsTotalsAndSilentGaps(t *testing.T) {
 	r.connectedAt = time.Millisecond
 	for i := 1; i <= 100; i++ {
 		at := time.Duration(i) * time.Second
-		r.consentRequest(r.start.Add(at))
+		txID := [stunTransactionSize]byte{byte(i)}
+		r.consentRequest(r.start.Add(at), r.start.Add(at), txID)
 		if i != 8 && i != 9 {
-			r.consentResponse(r.start.Add(at + time.Millisecond))
+			r.consentResponse(r.start.Add(at+time.Millisecond), txID)
 		}
 		r.compact(at + 2*time.Millisecond)
 	}
@@ -278,6 +282,177 @@ func TestRecordingConsentPrefixKeepsTotalsAndSilentGaps(t *testing.T) {
 	require.EqualValues(t, 98, rep.ResponsesAfter)
 	require.Equal(t, 3*time.Second, rep.LongestWithoutResponse)
 	require.LessOrEqual(t, len(r.consent), 34)
+}
+
+// The caller keeps the write of each request still unanswered at hangup,
+// including one whose answer was read before its request was recorded.
+func TestConsentHistoryListsUnansweredWrites(t *testing.T) {
+	r := newRecorder()
+	c := &Call{rec: r}
+	at := func(d time.Duration) time.Time { return r.start.Add(d) }
+	tx := func(b byte) [stunTransactionSize]byte { return [stunTransactionSize]byte{b} }
+	r.consentRequest(at(time.Second), at(time.Second), tx(1))
+	r.consentResponse(at(time.Second+time.Millisecond), tx(1))
+	r.consentResponse(at(3*time.Second+time.Millisecond), tx(2))
+	r.consentRequest(at(3*time.Second), at(3*time.Second), tx(2))
+	r.consentRequest(at(5*time.Second), at(5*time.Second+time.Millisecond), tx(3))
+	r.consentRequest(at(7*time.Second), at(7*time.Second+time.Millisecond), tx(4))
+	r.consentRequest(at(9*time.Second), at(9*time.Second), tx(5))
+	r.consentResponse(at(9*time.Second+time.Millisecond), tx(5))
+	r.hangup()
+	r.consentResponse(at(7*time.Second+time.Millisecond), tx(4)) // after hangup
+	r.consentRequest(r.start.Add(r.hungUpAt+time.Millisecond), time.Now(), tx(6))
+
+	m := c.MediaHistory()
+	require.EqualValues(t, 5, m.Requests)
+	require.EqualValues(t, 3, m.Answers)
+	require.Equal(t, []ConsentSend{{5 * time.Second, 5*time.Second + time.Millisecond}, {7 * time.Second, 7*time.Second + time.Millisecond}}, m.Unanswered)
+	require.False(t, m.UnansweredIncomplete)
+	require.Equal(t, time.Second+time.Millisecond, m.FirstConsent)
+}
+
+// An answer that matches no recorded request, a request the list cannot
+// hold, or one that hangup discards marks the list incomplete. The counts
+// stay as before.
+func TestConsentHistoryIncomplete(t *testing.T) {
+	tx := [stunTransactionSize]byte{1}
+	for _, tc := range []struct {
+		name              string
+		requests, answers uint64
+		record            func(r *recorder, at func(time.Duration) time.Time)
+	}{
+		{"answer matches no recorded request", 0, 1, func(r *recorder, at func(time.Duration) time.Time) {
+			r.consentResponse(at(time.Second), tx)
+		}},
+		{"list bound reached", maxUnansweredChecks + 1, 0, func(r *recorder, at func(time.Duration) time.Time) {
+			for i := range maxUnansweredChecks + 1 {
+				id := [stunTransactionSize]byte{byte(i), byte(i >> 8)}
+				r.consentRequest(at(time.Duration(i+1)*time.Millisecond), at(time.Duration(i+1)*time.Millisecond), id)
+			}
+		}},
+		{"hangup discards a write that began during the call", 1, 1, func(r *recorder, at func(time.Duration) time.Time) {
+			r.consentRequest(at(time.Second), at(time.Second), tx)
+			r.consentResponse(at(time.Second), tx)
+			sent := time.Now()
+			r.hangup()
+			r.consentRequest(sent, time.Now(), [stunTransactionSize]byte{2})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecorder()
+			tc.record(r, func(d time.Duration) time.Time { return r.start.Add(d) })
+			m := (&Call{rec: r}).MediaHistory()
+			require.True(t, m.UnansweredIncomplete)
+			require.Equal(t, tc.requests, m.Requests)
+			require.Equal(t, tc.answers, m.Answers)
+		})
+	}
+}
+
+// failingConn fails writes while fail is set. afterWrite runs after a
+// successful write, before WriteTo returns to the observer.
+type failingConn struct {
+	net.PacketConn
+	fail       bool
+	afterWrite func()
+}
+
+func (c *failingConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.fail {
+		return 0, errors.New("write failed")
+	}
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if c.afterWrite != nil {
+		c.afterWrite()
+	}
+	return n, err
+}
+
+func stunPacket(messageType uint16, id int) []byte {
+	p := make([]byte, stunHeaderSize)
+	binary.BigEndian.PutUint16(p[0:2], messageType)
+	binary.BigEndian.PutUint32(p[4:8], stunMagicCookie)
+	binary.BigEndian.PutUint16(p[8:10], uint16(id))
+	return p
+}
+
+// The observer brackets each request's write. Any request that reuses a
+// transaction ID the caller already tried, answered or not, written or not,
+// marks the list incomplete for the rest of the call.
+func TestStunObserverBracketsWritesAndFlagsReusedIDs(t *testing.T) {
+	setup := func(t *testing.T) (*stunObserver, *failingConn, func(id int)) {
+		local, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		peer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, local.Close()); require.NoError(t, peer.Close()) })
+		conn := &failingConn{PacketConn: local}
+		o := newStunObserver(conn, newRecorder())
+		answer := func(id int) {
+			_, err := peer.WriteTo(stunPacket(stunBindingSuccess, id), local.LocalAddr())
+			require.NoError(t, err)
+			buf := make([]byte, 1500)
+			require.NoError(t, local.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, _, err = o.ReadFrom(buf)
+			require.NoError(t, err)
+		}
+		return o, conn, answer
+	}
+	history := func(o *stunObserver) MediaHistory { return (&Call{rec: o.rec}).MediaHistory() }
+	request := func(t *testing.T, o *stunObserver, id int) error {
+		_, err := o.WriteTo(stunPacket(stunBindingRequest, id), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9})
+		return err
+	}
+
+	t.Run("write bracket", func(t *testing.T) {
+		o, _, _ := setup(t)
+		before := time.Since(o.rec.start)
+		require.NoError(t, request(t, o, 1))
+		after := time.Since(o.rec.start)
+		m := history(o)
+		require.False(t, m.UnansweredIncomplete)
+		require.Len(t, m.Unanswered, 1)
+		send := m.Unanswered[0]
+		require.True(t, before <= send.Start && send.Start <= send.End && send.End <= after, "%+v not within [%s, %s]", send, before, after)
+	})
+	t.Run("failed retry then retry with the same ID", func(t *testing.T) {
+		o, conn, answer := setup(t)
+		require.NoError(t, request(t, o, 1)) // unanswered before the event
+		conn.fail = true
+		require.Error(t, request(t, o, 1))
+		conn.fail = false
+		// The answer is read before the observer records the retry, so it
+		// removes the first request's entry.
+		conn.afterWrite = func() { answer(1) }
+		require.NoError(t, request(t, o, 1)) // inside the event
+		m := history(o)
+		require.True(t, m.UnansweredIncomplete)
+		require.EqualValues(t, 2, m.Requests)
+		require.EqualValues(t, 1, m.Answers)
+	})
+	t.Run("reuse after an answer", func(t *testing.T) {
+		o, _, answer := setup(t)
+		require.NoError(t, request(t, o, 1))
+		answer(1)
+		require.False(t, history(o).UnansweredIncomplete)
+		require.NoError(t, request(t, o, 1))
+		answer(1) // a delayed duplicate of the first answer
+		require.NoError(t, request(t, o, 2))
+		m := history(o)
+		require.True(t, m.UnansweredIncomplete)
+		require.EqualValues(t, 3, m.Requests)
+		require.EqualValues(t, 2, m.Answers)
+	})
+	t.Run("ID bound", func(t *testing.T) {
+		o, conn, _ := setup(t)
+		conn.fail = true // only the ID set grows
+		for id := range maxWrittenChecks {
+			require.Error(t, request(t, o, id))
+		}
+		require.False(t, history(o).UnansweredIncomplete)
+		require.Error(t, request(t, o, maxWrittenChecks))
+		require.True(t, history(o).UnansweredIncomplete)
+	})
 }
 
 func TestVP8AssemblyWholeFrameReordering(t *testing.T) {

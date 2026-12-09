@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -390,5 +391,93 @@ func TestPauseWithoutAttributionRequiresQualifiedEvidence(t *testing.T) {
 			require.Equal(t, tc.outcome, r.Outcome, r.Causes)
 			require.Equal(t, tc.outcome == fail, slices.Contains(r.Calls[0].Audio.Causes, "pause-ceiling"))
 		})
+	}
+}
+
+// Characterizes the rule before unanswered send times existed: any request
+// without an answer leaves the call's consent uncertain.
+func TestConsentOneUnansweredWithoutSendTimes(t *testing.T) {
+	in := fixture(t)
+	in.A.Calls[0].Consent.Requests, in.A.Calls[0].Consent.Answers = 100, 99
+	r := Judge(in).Cases[0]
+	require.Equal(t, uncertain, r.Outcome)
+	require.Contains(t, r.Calls[0].Causes, "consent-evidence")
+}
+
+// Case A's takeover has no measured kill, so its window runs from the
+// earliest submission marker, 3 s, through the latest completion, 4 s.
+func TestConsentUnansweredDuringTakeover(t *testing.T) {
+	const s, ms = time.Second, time.Millisecond
+	at := func(t time.Duration) ConsentSend { return ConsentSend{Start: t, End: t + ms} }
+	unanswered := func(sends ...ConsentSend) func(*Consent) {
+		return func(c *Consent) { c.Requests += len(sends); c.Unanswered = sends }
+	}
+	inside := at(3500 * ms)
+	for _, tc := range []struct {
+		name   string
+		call   int
+		excuse bool
+		change func(*Consent)
+	}{
+		{"inside", 0, true, unanswered(inside)},
+		{"at kill bound", 0, true, unanswered(ConsentSend{Start: 3 * s, End: 3 * s})},
+		{"at live bound", 0, true, unanswered(ConsentSend{Start: 4 * s, End: 4 * s})},
+		{"two inside", 0, true, unanswered(at(3*s), at(3900*ms))},
+		{"just before", 0, false, unanswered(at(3*s - 1))},
+		{"just after", 0, false, unanswered(ConsentSend{Start: 4*s + 1, End: 4*s + 1})},
+		{"write ends after completion", 0, false, unanswered(ConsentSend{Start: 3900 * ms, End: 4*s + 1})},
+		{"inside and outside", 0, false, unanswered(inside, at(30*s))},
+		{"count mismatch", 0, false, func(c *Consent) { unanswered(inside)(c); c.Requests++ }},
+		{"listed with equal counts", 0, false, func(c *Consent) { c.Unanswered = []ConsentSend{inside} }},
+		{"unsorted", 0, false, unanswered(at(3900*ms), at(3100*ms))},
+		{"write ends before it starts", 0, false, unanswered(ConsentSend{Start: 3500 * ms, End: 3400 * ms})},
+		{"outside call", 0, false, unanswered(at(72 * s))},
+		{"incomplete", 0, false, func(c *Consent) { unanswered(inside)(c); c.Incomplete = true }},
+		{"more than the caller lists", 0, false, unanswered(slices.Repeat([]ConsentSend{inside}, MaxUnanswered+1)...)},
+		{"wrapping counts", 0, false, func(c *Consent) {
+			c.Requests, c.Answers, c.Unanswered = math.MinInt, math.MaxInt, []ConsentSend{inside}
+		}},
+		{"more answers than requests", 0, false, func(c *Consent) { c.Answers = c.Requests + 1 }},
+		{"steady call", 1, false, unanswered(inside)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := fixture(t)
+			tc.change(in.A.Calls[tc.call].Consent)
+			r := Judge(in).Cases[0]
+			if tc.excuse {
+				require.Equal(t, pass, r.Outcome, r.Causes)
+			} else {
+				require.Equal(t, uncertain, r.Outcome)
+				require.Contains(t, r.Calls[tc.call].Causes, "consent-evidence")
+			}
+		})
+	}
+	in := fixture(t)
+	unanswered(slices.Repeat([]ConsentSend{inside}, MaxUnanswered)...)(in.A.Calls[0].Consent)
+	require.Equal(t, pass, Judge(in).Cases[0].Outcome, "the caller's full list")
+	// A fully answered call passes even when the recorder lost track of IDs:
+	// there is nothing to excuse.
+	for _, call := range []int{0, 1} {
+		in = fixture(t)
+		in.A.Calls[call].Consent.Incomplete = true
+		require.Equal(t, pass, Judge(in).Cases[0].Outcome, "fully answered call %d", call)
+	}
+}
+
+// A measured kill narrows the window to start at the kill, 3.5 s.
+func TestConsentExcuseStartsAtMeasuredKill(t *testing.T) {
+	for _, tc := range []struct {
+		at      time.Duration
+		outcome string
+	}{{3500 * time.Millisecond, pass}, {3500*time.Millisecond - 1, uncertain}} {
+		in := fixture(t)
+		h := &in.B.Handoff
+		h.Path, h.Origin, h.OriginProcess = "takeover", "worker-kill", h.From.Process
+		c := in.B.Calls[0].Consent
+		c.Requests++
+		c.Unanswered = []ConsentSend{{Start: tc.at, End: tc.at + time.Millisecond}}
+		r := Judge(in).Cases[1]
+		require.Equal(t, tc.outcome, r.Outcome, r.Causes)
+		require.Equal(t, tc.outcome == uncertain, slices.Contains(r.Calls[0].Causes, "consent-evidence"))
 	}
 }

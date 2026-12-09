@@ -33,6 +33,7 @@ func TestWorkerMediaHistoryFromCaller(t *testing.T) {
 	require.True(t, m.Complete)
 	require.Equal(t, r.StartedAt, m.Start)
 	require.Positive(t, m.Answers)
+	require.Len(t, m.Unanswered, int(m.Requests-m.Answers))
 	for _, track := range []ObservedTrack{m.Audio, m.Video} {
 		require.NotEmpty(t, track.Arrivals)
 		require.NotEmpty(t, track.Returns)

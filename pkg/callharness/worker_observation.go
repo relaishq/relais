@@ -14,9 +14,16 @@ type MediaHistory struct {
 	Complete                  bool
 	FirstConsent, LastConsent time.Duration
 	Requests, Answers         uint64
-	IdentityErrors            int
-	Audio, Video              ObservedTrack
+	// Writes of requests still unanswered at hangup, in start order.
+	// UnansweredIncomplete means the list may miss or misattribute one.
+	Unanswered           []ConsentSend
+	UnansweredIncomplete bool
+	IdentityErrors       int
+	Audio, Video         ObservedTrack
 }
+
+// ConsentSend brackets one consent request's UDP write.
+type ConsentSend struct{ Start, End time.Duration }
 
 type ObservedTrack struct {
 	Arrivals  []time.Duration
@@ -52,6 +59,12 @@ func (c *Call) MediaHistory() MediaHistory {
 		}
 		m.Requests, m.Answers = s.requests, s.responses
 	}
+	for _, send := range r.consentOpen {
+		m.Unanswered = append(m.Unanswered, send)
+	}
+	slices.SortFunc(m.Unanswered, func(a, b ConsentSend) int { return cmp.Compare(a.Start, b.Start) })
+	// An answer whose request was never recorded matched nothing.
+	m.UnansweredIncomplete = r.consentIncomplete || len(r.consentEarly) > 0
 	for _, t := range r.tracks {
 		out := &m.Audio
 		if t.video != nil {

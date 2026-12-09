@@ -252,6 +252,15 @@ func (p *workerCaller) close() error {
 	return p.harness.Close()
 }
 
+// The judge excuses no unanswered request from an incomplete list.
+func workerConsent(h callharness.MediaHistory, offset time.Duration) *j.Consent {
+	c := &j.Consent{First: offset + h.FirstConsent, Last: offset + h.LastConsent, Requests: int(h.Requests), Answers: int(h.Answers), Incomplete: h.UnansweredIncomplete || len(h.Unanswered) > j.MaxUnanswered}
+	for _, send := range h.Unanswered[:min(len(h.Unanswered), j.MaxUnanswered)] {
+		c.Unanswered = append(c.Unanswered, j.ConsentSend{Start: offset + send.Start, End: offset + send.End})
+	}
+	return c
+}
+
 func workerTrack(h callharness.ObservedTrack, offset time.Duration, complete bool, written int, d *callharness.ContentDelivery) *j.Track {
 	t := &j.Track{Complete: complete, Written: written, Arrivals: []time.Duration{}, Live: []j.Return{}}
 	if d != nil {
@@ -299,7 +308,7 @@ func (p *workerCaller) Collect(_ context.Context, b j.Binding) ([]j.Call, j.Gene
 		}
 		c.Transport = &j.Transport{Complete: r.OfferAnswerExchanges == 1, Reconnects: &reconnects, Renegotiations: &r.Renegotiations, Restarts: &r.ICERestarts, IntegrityErrors: &integrity}
 		if h.Answers > 0 {
-			c.Consent = &j.Consent{First: offset + h.FirstConsent, Last: offset + h.LastConsent, Requests: int(h.Requests), Answers: int(h.Answers)}
+			c.Consent = workerConsent(h, offset)
 		}
 		if d := r.Recording.Delivery; d != nil {
 			c.Audio = workerTrack(h.Audio, offset, h.Complete, r.SentAudio.Frames, &d.Audio)

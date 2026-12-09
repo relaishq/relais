@@ -181,7 +181,8 @@ func (row *Row) judgeHold(call *Call, w *window) {
 	if consent == nil {
 		row.add(uncertain, "consent-evidence")
 	} else {
-		answersComplete := consent.Answers >= 2 && consent.Answers == consent.Requests
+		excused, listed := unansweredConsent(consent, call, row.Path, w)
+		answersComplete := consent.Answers >= 2 && listed && consent.Answers+excused == consent.Requests
 		withinCall := consent.First >= call.Started && consent.Last >= consent.First && consent.Last <= call.Hangup
 		beforeEvent := isNew || w == nil || consent.First < w.start.Lower
 		if !answersComplete || !withinCall || !beforeEvent {
@@ -193,6 +194,36 @@ func (row *Row) judgeHold(call *Call, w *window) {
 			}
 		}
 	}
+}
+
+// unansweredConsent reports whether the caller listed every unanswered
+// request, in order and within the call, and counts those excused: a request
+// written entirely between the earliest possible kill and the latest bound on
+// control completion of a takeover, when the dead owner cannot answer. Any
+// other unanswered request leaves consent uncertain.
+func unansweredConsent(c *Consent, call *Call, path string, w *window) (excused int, listed bool) {
+	if c.Answers < 2 || c.Requests < c.Answers {
+		return 0, false
+	}
+	if c.Requests == c.Answers {
+		// Every request was answered: there is nothing to excuse, so recorder
+		// completeness cannot change the verdict.
+		return 0, len(c.Unanswered) == 0
+	}
+	if c.Incomplete || len(c.Unanswered) > MaxUnanswered || len(c.Unanswered) != c.Requests-c.Answers {
+		return 0, false
+	}
+	previous := call.Started
+	for _, send := range c.Unanswered {
+		if send.Start < previous || send.End < send.Start || send.End > call.Hangup {
+			return 0, false
+		}
+		previous = send.Start
+		if path == "takeover" && w != nil && send.Start >= w.start.Lower && send.End <= w.end.Upper {
+			excused++
+		}
+	}
+	return excused, true
 }
 
 // A generator delay can shorten the measured gap. Saturation attribution is
