@@ -19,23 +19,31 @@ import (
 func TestOmissionChoosesOneFutureEchoAfterAgreeingPairs(t *testing.T) {
 	o := newEchoOmission()
 	o.listening = true
-	send := func(ord uint32, outSSRC uint32) {
-		e := pt.Event{Hop: pt.Packetized, Flow: 53000, Ordinal: ord, Header: pt.Header{SSRC: 42, Seq: uint16(65532 + ord), TS: ord * 960}}
+	send := func(ord uint32, outSSRC uint32, at time.Duration) {
+		e := pt.Event{Hop: pt.Packetized, Flow: 53000, Ordinal: ord, SentAt: int64(at), Header: pt.Header{SSRC: 42, Seq: uint16(65532 + ord), TS: ord * 960}}
 		o.observe(e)
 		e.Hop, e.SSRC, e.Seq, e.TS = pt.Matched, outSSRC, e.Seq+4, e.TS+3000
 		o.observe(e)
 	}
-	send(1, 23)
-	send(2, 24)
+	// Even agreeing echoes immediately after call 3 starts cannot arm the drop.
+	send(1, 23, 0)
+	send(2, 23, 20*time.Millisecond)
 	require.Empty(t, o.chosen)
-	send(3, 24)
+	send(3, 23, 3*time.Second-time.Nanosecond)
+	require.Empty(t, o.chosen)
+	send(4, 23, 3*time.Second)
+	require.Empty(t, o.chosen)
+	send(5, 24, 3020*time.Millisecond)
+	require.Empty(t, o.chosen)
+	send(6, 24, 3040*time.Millisecond)
+	require.Len(t, o.chosen, 1)
 	e := <-o.chosen
-	require.EqualValues(t, 103, e.Ordinal)
-	require.EqualValues(t, 103, e.Seq)
-	require.EqualValues(t, 103*960+3000, e.TS)
+	require.EqualValues(t, 106, e.Ordinal)
+	require.EqualValues(t, 106, e.Seq)
+	require.EqualValues(t, 106*960+3000, e.TS)
 	require.EqualValues(t, 53000, e.Flow)
 	require.EqualValues(t, 24, e.SSRC)
-	send(4, 24)
+	send(7, 24, 3060*time.Millisecond)
 	require.Empty(t, o.chosen)
 }
 func TestOmissionCounterFailureStillRemovesScopedTable(t *testing.T) {
@@ -94,6 +102,12 @@ func TestOmissionNeedsIndependentCounterFindingAndJudge(t *testing.T) {
 	target.Returned++
 	require.False(t, r.verified(m, result))
 	target.Returned--
+	for i := range 2 {
+		audio := &result.Cases[0].Calls[i].Audio
+		audio.Returned--
+		require.False(t, r.verified(m, result), "extra judge audio loss on call %d", i+1)
+		audio.Returned++
+	}
 	result.Cases[0].Calls[1].Video = j.TrackResult{Settled: 2000, Returned: 1999, BudgetedLosses: 1}
 	require.False(t, r.verified(m, result))
 }

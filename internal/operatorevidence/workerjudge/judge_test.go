@@ -227,6 +227,48 @@ func TestSettledLossWindow(t *testing.T) {
 	}
 }
 
+func TestSettledLossWindowUsesObservedWorkerKill(t *testing.T) {
+	in := fixture(t)
+	h := &in.A.Handoff
+	h.Origin, h.OriginProcess = "worker-kill", h.From.Process
+	h.ActualStart = &Bounds{Lower: 3500 * time.Millisecond, Upper: 3600 * time.Millisecond}
+	d := in.A.Calls[0].Audio.Delivery
+	d.Lost, d.Returned = 1, d.Returned-1
+	// Both sends are inside the window measured from the 3 s request.
+	// Only the second is inside the window measured from the observed kill.
+	d.LostAt = []time.Duration{2500*time.Millisecond - time.Nanosecond}
+	a := Judge(in).Cases[0]
+	require.Equal(t, pass, a.Outcome, a.Causes)
+	require.Equal(t, 1, a.Calls[0].Audio.BudgetedLosses)
+
+	d.LostAt[0] = 2500 * time.Millisecond
+	a = Judge(in).Cases[0]
+	require.Equal(t, fail, a.Outcome)
+	require.Equal(t, []string{"content-lost"}, a.Calls[0].Audio.Causes)
+	require.Zero(t, a.Calls[0].Audio.BudgetedLosses)
+}
+
+func TestBudgetedLossWithUnqualifiedLossAndOverflow(t *testing.T) {
+	in := fixture(t)
+	call := &in.A.Calls[0]
+	d := call.Audio.Delivery
+	d.LostAt = []time.Duration{8 * time.Second, call.Hangup - time.Millisecond}
+	d.Lost, d.Returned = 2, d.Returned-2
+	audio := Judge(in).Cases[0].Calls[0].Audio
+	require.Equal(t, uncertain, audio.Outcome)
+	require.Equal(t, []string{"loss-unqualified"}, audio.Causes)
+	require.Equal(t, 1, audio.BudgetedLosses)
+
+	d.LostOverflow++
+	d.Lost++
+	d.Returned--
+	audio = Judge(in).Cases[0].Calls[0].Audio
+	require.Equal(t, fail, audio.Outcome)
+	require.ElementsMatch(t, []string{"loss-unqualified", "lost-inventory-overflow"}, audio.Causes)
+	require.Equal(t, 1, audio.BudgetedLosses)
+	require.Equal(t, 3, audio.Settled-audio.Returned)
+}
+
 func TestMediaEvidence(t *testing.T) {
 	const ms = time.Millisecond
 	for _, tc := range []struct {
