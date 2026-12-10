@@ -231,7 +231,12 @@ func (r *recorder) sendingAudio(frame []byte, duration time.Duration) ([]byte, e
 	key := string(packet)
 	r.pendingAudio = key
 	r.sentFrames[kindAudio][key] = struct{}{}
-	r.sentAudioUnits[key] = contentUnit{at: r.since(time.Now()), duration: duration}
+	unit := contentUnit{at: r.since(time.Now()), duration: duration}
+	if r.trace != nil {
+		r.trace.next++
+		unit.traceOrdinal = r.trace.next
+	}
+	r.sentAudioUnits[key] = unit
 	r.audioSends = append(r.audioSends, evidenceRef{at: r.sentAudioUnits[key].at, audio: key})
 	return packet, nil
 }

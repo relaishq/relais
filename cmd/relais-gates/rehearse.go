@@ -37,10 +37,15 @@ func rehearseWithReadiness(args []string, check func() error, diagnostics io.Wri
 	event := flags.String("event", "local", "workflow event")
 	partR := flags.Bool("part-r", false, "rehearse part R alone with published v0.4.1 servers and both relay hosts")
 	partW := flags.String("part-w", "", "run the worker rehearsal with orderly or abrupt zone-return shutdown")
+	trace := flags.Bool("trace-workers", false, "collect bounded worker rehearsal packet headers")
+	inject := flags.Bool("omit-echo", false, "non-qualifying single-echo diagnostic")
 	execution := flags.String("execution", "", "workflow run ID and attempt")
 	prepare := flags.Bool("prepare-only", false, "read and verify fixed releases, then exit")
 	prepared := flags.Bool("prepared", false, "use releases from the separate release-read stage")
 	if flags.Parse(args) != nil || flags.NArg() != 0 {
+		return 2
+	}
+	if (*trace || *inject) && *partW == "" || *inject && !*trace {
 		return 2
 	}
 	if *partW != "" && (*partR || (*partW != "orderly" && *partW != "abrupt")) {
@@ -94,7 +99,7 @@ func rehearseWithReadiness(args []string, check func() error, diagnostics io.Wri
 		return 0
 	}
 	if *partW != "" {
-		err := operatorrehearsal.RehearseWorkers(ctx, operatorrehearsal.RehearseConfig{Checkout: abs(*checkout), Assets: abs(*assets), Output: abs(*output), Commit: *commit}, *partW, *execution)
+		err := operatorrehearsal.RehearseWorkers(ctx, operatorrehearsal.RehearseConfig{TraceWorkers: *trace, InjectEcho: *inject, Checkout: abs(*checkout), Assets: abs(*assets), Output: abs(*output), Commit: *commit}, *partW, *execution)
 		if err != nil {
 			if errors.Is(err, operatorrehearsal.ErrReleaseLacksControlReceipts) {
 				fmt.Fprintln(diagnostics, "release-lacks-control-receipts")

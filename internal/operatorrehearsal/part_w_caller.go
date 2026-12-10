@@ -129,7 +129,11 @@ func (p *workerCaller) Dial(ctx context.Context, b j.Binding, n int, worker stri
 			return j.Placement{}, err
 		}
 	}
-	c, err := p.harness.Dial(ctx, callharness.CallOptions{Worker: -1, ExternalWorker: worker, Video: true, SendTiming: p.meter.Observe, SendPacing: p.meter.ObservePacing, Recording: callharness.RecordingOptions{History: life, DecodeEvery: 30}})
+	opts := callharness.CallOptions{Worker: -1, ExternalWorker: worker, Video: true, SendTiming: p.meter.Observe, SendPacing: p.meter.ObservePacing, Recording: callharness.RecordingOptions{History: life, DecodeEvery: 30}}
+	if t := p.group.d.trace; t != nil {
+		opts.AudioTrace = t.observe(traceCall(b.Case, n))
+	}
+	c, err := p.harness.Dial(ctx, opts)
 	if err != nil {
 		return j.Placement{}, err
 	}
@@ -139,7 +143,10 @@ func (p *workerCaller) Dial(ctx context.Context, b j.Binding, n int, worker stri
 		a.placement = "ordinary"
 	}
 	p.calls = append(p.calls, a)
-	go func() { a.sendDone <- c.SendMedia(media, life) }()
+	go func() {
+		defer close(a.sendDone)
+		a.sendDone <- c.SendMedia(media, life)
+	}()
 	view, err := p.group.Read(ctx, b, p.group.name)
 	if err == nil {
 		for _, o := range view.Owners {
@@ -175,6 +182,11 @@ func (p *workerCaller) Mark(_ context.Context, b j.Binding) (workerloss.Marker, 
 	return workerloss.Marker{Binding: b, At: time.Since(p.origin)}, nil
 }
 func (p *workerCaller) Hold(ctx context.Context, b j.Binding, ids []j.CallID, hold time.Duration) error {
+	if t := p.group.d.trace; t != nil && t.drop != nil && b.Case == "A" && b.Step == "service" && len(ids) == 1 && ids[0].Ordinal == 3 {
+		if err := p.group.armOmission(ctx, ids[0]); err != nil {
+			return err
+		}
+	}
 	start := time.Now()
 	err := pollWorker(ctx, time.Second, func() (bool, error) {
 		for _, id := range ids {
@@ -249,7 +261,13 @@ func (p *workerCaller) close() error {
 		a.stop()
 	}
 	p.endSamples()
-	return p.harness.Close()
+	err := p.harness.Close()
+	if p.group.d.trace != nil {
+		for _, a := range p.calls {
+			<-a.sendDone
+		}
+	}
+	return err
 }
 
 // The judge excuses no unanswered request from an incomplete list.
@@ -311,6 +329,9 @@ func (p *workerCaller) Collect(_ context.Context, b j.Binding) ([]j.Call, j.Gene
 			c.Consent = workerConsent(h, offset)
 		}
 		if d := r.Recording.Delivery; d != nil {
+			if t := p.group.d.trace; t != nil {
+				t.delivery(traceCall(b.Case, a.id.Ordinal), d.Audio)
+			}
 			c.Audio = workerTrack(h.Audio, offset, h.Complete, r.SentAudio.Frames, &d.Audio)
 			c.Video = workerTrack(h.Video, offset, h.Complete, r.SentVideo.Frames, &d.Video)
 		}
@@ -327,6 +348,9 @@ func (p *workerCaller) Collect(_ context.Context, b j.Binding) ([]j.Call, j.Gene
 			g.Samples = g.Samples[:i]
 			break
 		}
+	}
+	if t := p.group.d.trace; t != nil {
+		t.recordPacing(b.Case, g.Samples)
 	}
 	return calls, g, p.sampleErr
 }

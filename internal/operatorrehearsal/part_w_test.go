@@ -193,7 +193,7 @@ func TestWorkerWorkflowAndPublicReport(t *testing.T) {
 		Jobs map[string]struct {
 			Runner   string `yaml:"runs-on"`
 			Timeout  int    `yaml:"timeout-minutes"`
-			Strategy struct{ Matrix struct{ Shutdown []string } }
+			Strategy struct{ Matrix struct{ Shutdown string } }
 			Steps    []struct {
 				Uses, Run string
 				Timeout   int `yaml:"timeout-minutes"`
@@ -208,7 +208,7 @@ func TestWorkerWorkflowAndPublicReport(t *testing.T) {
 	require.NoError(t, doc.Decode(&wf))
 	job := wf.Jobs["part-w"]
 	require.Equal(t, "ubuntu-24.04", job.Runner)
-	require.Equal(t, []string{"orderly", "abrupt"}, job.Strategy.Matrix.Shutdown)
+	require.Equal(t, `${{ fromJSON(inputs.part_w_omit_echo && '["orderly"]' || '["orderly","abrupt"]') }}`, job.Strategy.Matrix.Shutdown)
 	var artifacts []string
 	limits := map[string]int{}
 	for _, step := range job.Steps {
@@ -223,7 +223,7 @@ func TestWorkerWorkflowAndPublicReport(t *testing.T) {
 			limits["rehearse"] = step.Timeout
 		}
 		if strings.HasPrefix(step.Uses, "actions/upload-artifact@") {
-			artifacts = append(artifacts, step.With["path"])
+			artifacts = append(artifacts, strings.Fields(step.With["path"])...)
 		}
 		if len(step.Env) > 0 {
 			require.Contains(t, step.Run, "-prepare-only")
@@ -233,7 +233,7 @@ func TestWorkerWorkflowAndPublicReport(t *testing.T) {
 	require.Equal(t, 72*time.Minute, workerRehearsalBudget)
 	require.Greater(t, time.Duration(limits["rehearse"])*time.Minute, workerRehearsalBudget+3*time.Minute)
 	require.Greater(t, job.Timeout, limits["packages"]+limits["build"]+limits["prepare"]+limits["rehearse"])
-	require.Equal(t, []string{"runtime/part-w-report/report.json"}, artifacts)
+	require.Equal(t, []string{"runtime/part-w-report/report.json", "runtime/part-w-report/trace.json.gz", "runtime/part-w-report/trace-manifest.json"}, artifacts)
 	sentinel := "private-proof-fixture"
 	input := j.Input{Run: sentinel}
 	input.A.Binding.Generation = sentinel

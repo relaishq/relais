@@ -187,6 +187,7 @@ func (p FreshnessPolicy) defaults() FreshnessPolicy {
 }
 
 type contentUnit struct {
+	traceOrdinal             uint32
 	at, duration, returnedAt time.Duration
 	identity                 string
 	ordinal                  int // measurement-view identity; zero uses the string fallback

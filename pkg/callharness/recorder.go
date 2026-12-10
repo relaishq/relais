@@ -21,6 +21,7 @@ const (
 // offsets from the moment the caller started dialing. Nothing is recorded
 // after hangup, so tearing the call down does not show up as a failure.
 type recorder struct {
+	trace                      *audioTrace
 	relayLossEvidence          bool
 	relayEpisodes              []relayEpisodeRecord
 	distributed                *DistributedOptions
@@ -316,6 +317,9 @@ func (r *recorder) sent(kind string, keyframe bool) {
 	} else {
 		if unit, ok := r.sentAudioUnits[r.pendingAudio]; ok && r.pendingAudio != "" {
 			unit.written = true
+			if r.trace != nil {
+				r.trace.record(AudioReceipt{Boundary: AudioSampleWritten, Port: r.trace.port, Ordinal: unit.traceOrdinal, SentAt: unit.at})
+			}
 			r.sentAudioUnits[r.pendingAudio] = unit
 		}
 		r.pendingAudio = ""
@@ -428,6 +432,9 @@ func (r *recorder) packet(track *trackRecord, pkt *rtp.Packet, arrived time.Time
 	if track.video != nil {
 		r.returnedVideo(track, pkt, at)
 	} else if unit, ok := r.sentAudioUnits[string(pkt.Payload)]; ok {
+		if r.trace != nil {
+			r.trace.header(AudioMatched, &pkt.Header, unit)
+		}
 		if unit.returnedAt == 0 {
 			unit.returnedAt = at
 			r.sentAudioUnits[string(pkt.Payload)] = unit

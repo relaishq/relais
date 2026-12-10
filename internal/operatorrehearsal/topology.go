@@ -29,6 +29,7 @@ type Deployment struct {
 	owner         string
 	networkID     string
 	containerIDs  map[string]string
+	trace         *workerTrace
 	aclNegative   bool
 	diagnosticMu  sync.Mutex
 }

@@ -48,6 +48,11 @@ func (d *Deployment) removeMember(ctx context.Context, slot string, orderly bool
 	if !dockerID.MatchString(id) {
 		return nil, errors.New("worker-container-unconfirmed")
 	}
+	if d.trace != nil {
+		if c := d.trace.collectors[slot]; c != nil {
+			c.Retiring()
+		}
+	}
 	var end *j.Bounds
 	if orderly {
 		// The image stop signal asks systemd to shut down the whole host.
