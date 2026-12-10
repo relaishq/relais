@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -168,6 +169,64 @@ func pause(t *Track, at, length time.Duration) {
 	slices.Sort(t.Arrivals)
 }
 
+func TestSettledLossWindow(t *testing.T) {
+	const second = time.Second
+	for _, tc := range []struct {
+		name     string
+		settled  int
+		losses   []time.Duration
+		noWindow bool
+		cause    string
+		budgeted int
+	}{
+		{"inside takeover", 2000, []time.Duration{4 * second}, false, "content-lost", 0},
+		{"outside takeover at budget", 2000, []time.Duration{8 * second}, false, "", 1},
+		{"missing completion", 2000, []time.Duration{8 * second}, true, "content-lost", 0},
+		{"lower edge", 2000, []time.Duration{2 * second}, false, "content-lost", 0},
+		{"upper edge", 2000, []time.Duration{6 * second}, false, "content-lost", 0},
+		{"both just outside", 4000, []time.Duration{2*second - 1, 6*second + 1}, false, "", 2},
+		{"over rounded down budget", 3999, []time.Duration{7 * second, 8 * second}, false, "content-loss-budget", 1},
+		{"no whole unit in budget", 1999, []time.Duration{8 * second}, false, "content-loss-budget", 0},
+		{"inside and outside", 2000, []time.Duration{4 * second, 8 * second}, false, "content-lost", 1},
+		{"unqualified send", 2000, []time.Duration{0}, false, "loss-unqualified", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := fixture(t)
+			if tc.noWindow {
+				in.A.Handoff.Completion = nil
+			}
+			track := in.A.Calls[0].Audio
+			d := track.Delivery
+			d.Sent, d.LostAt, d.Lost = tc.settled, tc.losses, len(tc.losses)
+			d.Returned = d.Sent - d.Lost
+			d.Unsettled = 1 // a recent write cannot increase the loss allowance
+			track.Written = d.Sent + d.Unsettled
+			a := Judge(in).Cases[0]
+			got := a.Calls[0].Audio
+			want := pass
+			if tc.cause != "" {
+				want = fail
+				if tc.cause == "loss-unqualified" {
+					want = uncertain
+				}
+				require.Equal(t, []string{tc.cause}, got.Causes)
+			}
+			require.Equal(t, want, a.Outcome, a.Causes)
+			require.Equal(t, want, got.Outcome)
+			require.Equal(t, len(tc.losses), got.Settled-got.Returned)
+			wire, err := json.Marshal(got)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(wire, &fields))
+			if tc.budgeted == 0 {
+				require.NotContains(t, fields, "budgetedLosses")
+			} else {
+				require.JSONEq(t, strconv.Itoa(tc.budgeted), string(fields["budgetedLosses"]))
+			}
+		})
+	}
+}
+
 func TestMediaEvidence(t *testing.T) {
 	const ms = time.Millisecond
 	for _, tc := range []struct {
@@ -217,7 +276,23 @@ func TestMediaEvidence(t *testing.T) {
 		}},
 		{"generator missing with corruption", "A", fail, "media-integrity", func(c *Case) { c.Generator.Samples = nil; *c.Calls[0].Transport.IntegrityErrors = 1 }},
 		{"unsettled accounting", "A", uncertain, "audio-delivery-accounting", func(c *Case) { c.Calls[1].Audio.Delivery.Unsettled++ }},
-		{"outside content loss", "B", fail, "video-content-lost", func(c *Case) {
+		{"lost inventory overflow", "A", fail, "audio-lost-inventory-overflow", func(c *Case) {
+			d := c.Calls[1].Audio.Delivery
+			d.Lost, d.LostOverflow, d.Returned = 1, 1, d.Returned-1
+		}},
+		{"unaffected call on move lower edge", "B", fail, "audio-content-lost", func(c *Case) {
+			d := c.Calls[1].Audio.Delivery
+			d.LostAt = []time.Duration{c.Handoff.ActualStart.Lower - time.Second}
+			d.Lost, d.Returned = 1, d.Returned-1
+		}},
+		{"new call within completion margin", "A", fail, "audio-content-lost", func(c *Case) {
+			call := c.Calls[2]
+			c.Handoff.Completion.Upper = call.Started - time.Second
+			d := call.Audio.Delivery
+			d.LostAt = []time.Duration{call.Started + time.Second}
+			d.Lost, d.Returned = 1, d.Returned-1
+		}},
+		{"outside content loss", "B", fail, "video-content-loss-budget", func(c *Case) {
 			d := c.Calls[1].Video.Delivery
 			d.LostAt = []time.Duration{8 * time.Second}
 			d.Returned--
@@ -362,7 +437,7 @@ func TestNewCallNeedsThirtySecondsOfService(t *testing.T) {
 			c.Video.Live[1] = Return{Sent: end - 1, Received: end + time.Millisecond}
 		}},
 		{"new call gap", fail, "video-outside-gap", func(c *Call) { pause(c.Video, c.Started+time.Second, 151*time.Millisecond) }},
-		{"new call lost content", fail, "audio-content-lost", func(c *Call) {
+		{"new call lost content", fail, "audio-content-loss-budget", func(c *Call) {
 			d := c.Audio.Delivery
 			d.LostAt = []time.Duration{c.Started + time.Second}
 			d.Lost++

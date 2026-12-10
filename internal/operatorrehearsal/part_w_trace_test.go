@@ -56,9 +56,15 @@ func TestOmissionCounterFailureStillRemovesScopedTable(t *testing.T) {
 }
 func TestOmissionNeedsIndependentCounterFindingAndJudge(t *testing.T) {
 	r := omissionReceipt{Ordinal: 135, Packets: 1}
-	cause := []string{"audio-content-lost"}
-	m := traceManifest{traceCoverage: traceCoverage{Complete: true}, Calls: []pt.CallSummary{{Call: 1, Settled: 90}, {Call: 2, Settled: 90}, {Call: 3, Settled: 90, Losses: 1, Localized: 1, Findings: []pt.Finding{{Ordinal: 135, Result: "localized", LastPresent: "caller-ingress", FirstAbsent: "socket-read"}}}}}
-	result := j.Result{Cases: []j.CaseResult{{Case: "A", Procedure: "complete", Cleanup: "confirmed", Verdict: j.Verdict{Outcome: "fail", Causes: cause}, Calls: []j.Row{{Ordinal: 1, Audio: j.TrackResult{Settled: 90, Returned: 90}}, {Ordinal: 2, Audio: j.TrackResult{Settled: 90, Returned: 90}}, {Ordinal: 3, Audio: j.TrackResult{Settled: 90, Returned: 89}, Verdict: j.Verdict{Outcome: "fail", Causes: cause}}}}, {Verdict: j.Verdict{Outcome: "not-run"}}}}
+	m := traceManifest{traceCoverage: traceCoverage{Complete: true}, Calls: []pt.CallSummary{{Call: 1, Settled: 90}, {Call: 2, Settled: 90}, {Call: 3, Settled: 2000, Losses: 1, Localized: 1, Findings: []pt.Finding{{Ordinal: 135, Result: "localized", LastPresent: "caller-ingress", FirstAbsent: "socket-read"}}}}}
+	result := j.Result{Cases: []j.CaseResult{
+		{Case: "A", Procedure: "complete", Cleanup: "confirmed", Verdict: j.Verdict{Outcome: "pass"}, Calls: []j.Row{
+			{Ordinal: 1, Audio: j.TrackResult{Settled: 90, Returned: 90}},
+			{Ordinal: 2, Audio: j.TrackResult{Settled: 90, Returned: 90}},
+			{Ordinal: 3, Audio: j.TrackResult{Settled: 2000, Returned: 1999, BudgetedLosses: 1}},
+		}},
+		{Case: "B", Verdict: j.Verdict{Outcome: "not-run"}},
+	}}
 	require.True(t, r.verified(m, result))
 	dir := t.TempDir()
 	report := workerReport{Result: result, Cleanup: true, BootControls: true, Omission: &r}
@@ -81,7 +87,14 @@ func TestOmissionNeedsIndependentCounterFindingAndJudge(t *testing.T) {
 	m.Calls[2].Findings[0].FirstAbsent = "track-read"
 	require.False(t, r.verified(m, result))
 	m.Calls[2].Findings[0].FirstAbsent = "socket-read"
-	result.Cases[0].Calls[2].Causes = []string{"audio-loss-unqualified"}
+	target := &result.Cases[0].Calls[2].Audio
+	target.BudgetedLosses = 0
+	require.False(t, r.verified(m, result))
+	target.BudgetedLosses = 1
+	target.Returned++
+	require.False(t, r.verified(m, result))
+	target.Returned--
+	result.Cases[0].Calls[1].Video = j.TrackResult{Settled: 2000, Returned: 1999, BudgetedLosses: 1}
 	require.False(t, r.verified(m, result))
 }
 func TestTraceSetupFailurePublishesIncompleteValidatedArchive(t *testing.T) {

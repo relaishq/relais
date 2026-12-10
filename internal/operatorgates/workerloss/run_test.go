@@ -427,6 +427,7 @@ func TestProceduresThroughWorkerJudge(t *testing.T) {
 		latched           bool
 	}{
 		{"pass", "pass", "pass", "", false},
+		{"stop-after-A", "pass", "not-run", "", false},
 		{"second-victim", "pass", "pass", "", false},
 		{"move-to-takeover", "pass", "pass", "", false},
 		{"lost-call", "fail", "not-run", "call-lost", false},
@@ -442,7 +443,12 @@ func TestProceduresThroughWorkerJudge(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g := newGroup(t, tc.name)
+				g.plan.StopAfterCaseA = tc.name == "stop-after-A"
 				in, err := Run(t.Context(), g.plan, Ports{g, g, g})
+				if g.plan.StopAfterCaseA {
+					require.NoError(t, err)
+					require.Equal(t, []string{"A-dial", "A-dial", "terminate instance-1", "A-dial", "A-hangup"}, g.writes)
+				}
 				if tc.name == "pass" {
 					body, encodeErr := json.Marshal(in)
 					require.NoError(t, encodeErr)

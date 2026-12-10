@@ -52,7 +52,7 @@ func Run(ctx context.Context, plan Plan, ports Ports) (j.Input, error) {
 	if err := r.runCase(ctx); err != nil {
 		return in, err
 	}
-	if j.Judge(in).Cases[0].Outcome != "pass" {
+	if plan.StopAfterCaseA || j.Judge(in).Cases[0].Outcome != "pass" {
 		return in, nil
 	}
 	r.c = &in.B

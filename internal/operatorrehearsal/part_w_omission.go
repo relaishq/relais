@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
@@ -161,12 +160,19 @@ func (r omissionReceipt) verified(m traceManifest, result j.Result) bool {
 		return false
 	}
 	a, b := result.Cases[0], result.Cases[1]
-	if a.Case != "A" || a.Procedure != "complete" || a.Cleanup != "confirmed" || a.Outcome != "fail" || !slices.Equal(a.Causes, []string{"audio-content-lost"}) || len(a.Calls) != 3 || b.Outcome != "not-run" {
+	if a.Case != "A" || a.Procedure != "complete" || a.Cleanup != "confirmed" || a.Outcome != "pass" || len(a.Calls) != 3 || b.Outcome != "not-run" {
 		return false
 	}
 	target := a.Calls[2]
-	if target.Ordinal != 3 || target.Audio.Settled-target.Audio.Returned != 1 || !slices.Equal(target.Causes, []string{"audio-content-lost"}) {
+	if target.Ordinal != 3 || target.Audio.Settled-target.Audio.Returned != 1 || target.Audio.BudgetedLosses != 1 {
 		return false
+	}
+	// The trace checks every audio track. A budgeted video loss would also
+	// let the case pass, but would contradict the single-omission control.
+	for _, row := range a.Calls {
+		if row.Video.Settled != row.Video.Returned {
+			return false
+		}
 	}
 	found := false
 	for _, call := range m.Calls {

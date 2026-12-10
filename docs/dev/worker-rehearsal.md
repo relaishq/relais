@@ -63,7 +63,7 @@ and the delivery judge apply to both dispatch modes.
 
 | Dispatch inputs | Expected evidence |
 | --- | --- |
-| `part_w_omit_echo=true` (either value of `part_w`) | One orderly job runs. Case A call 3 loses one settled audio write. Both neighboring payloads match. Its worker echo reaches caller interface ingress. The first absent receipt is the caller socket read. The rule counter is one. The judge records `audio-content-lost` and case B stays unstarted. A successful diagnostic sets `diagnosticOmission.verified=true` and `passed=false`. |
+| `part_w_omit_echo=true` (either value of `part_w`) | One orderly job runs case A only. Call 3 loses one settled audio write after the protected handoff interval. Both neighboring payloads match. Its worker echo reaches caller interface ingress. The first absent receipt is the caller socket read. The rule counter is one. Case A passes with one fewer audio unit returned than settled and `budgetedLosses=1` on call 3. A successful diagnostic sets `diagnosticOmission.verified=true` and `passed=false`. |
 | `part_w=true`, `part_w_omit_echo=false` | A normal traced dispatch runs both shutdown modes. Use three distinct dispatches on the same operator commit for qualification. |
 
 The diagnostic installs one runner-local input rule for a future Opus echo
