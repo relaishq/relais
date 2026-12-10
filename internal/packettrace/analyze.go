@@ -1,5 +1,7 @@
 package packettrace
 
+import "math"
+
 // Finding names the adjacent observations that bound a settled loss. Zero
 // boundaries mean unlocalized. The analyzer has no input for injected rules.
 type Finding struct {
@@ -9,15 +11,17 @@ type Finding struct {
 	LastPresent string `json:"lastPresent,omitempty"`
 	FirstAbsent string `json:"firstAbsent,omitempty"`
 	LastSource  Source `json:"lastSource,omitempty"`
+	Incomplete  bool   `json:"incompleteCoverage,omitempty"`
 	FirstSource Source `json:"firstSource,omitempty"`
 }
 type CallSummary struct {
-	Call       uint8     `json:"call"`
-	Settled    int       `json:"settled"`
-	Losses     int       `json:"losses"`
-	Localized  int       `json:"localized"`
-	Incomplete bool      `json:"incompleteCoverage"`
-	Findings   []Finding `json:"findings,omitempty"`
+	Call           uint8     `json:"call"`
+	Settled        int       `json:"settled"`
+	Losses         int       `json:"losses"`
+	Localized      int       `json:"localized"`
+	Incomplete     bool      `json:"incompleteCoverage"`
+	UncoveredTails []Tail    `json:"uncoveredTails,omitempty"`
+	Findings       []Finding `json:"findings,omitempty"`
 }
 
 var hopName = [...]string{"", "packetized", "socket-write", "caller-egress", "relay-public-ingress", "relay-private-egress", "worker-ingress", "worker-egress", "relay-private-ingress", "relay-public-egress", "caller-ingress", "socket-read", "track-read", "payload-match"}
@@ -28,9 +32,9 @@ type point struct {
 }
 type path [Matched + 1]Source
 type traceIndex struct {
+	coverage  coverage
 	written   [6]int
 	witness   [6]bool
-	streams   map[Source]*Stream
 	byHeader  map[wireKey][]point
 	byOrdinal map[unitKey][]Event
 	byTime    map[sendKey][]uint32
@@ -49,27 +53,32 @@ type sendKey struct {
 }
 
 func Analyze(a *Archive) []CallSummary {
-	complete := a.Complete()
+	if a.Validate() != nil {
+		return nil
+	}
+	complete := a.complete()
 	idx := indexTrace(a)
 	var out []CallSummary
 	for _, d := range a.Calls {
 		// A quiet socket can have perfect drop counters even if its filter
 		// selected the wrong flow. Require a known matched packet across the
 		// whole path and enough successful write receipts for this call.
-		covered := complete && idx.witness[d.Call] && idx.written[d.Call] >= d.Settled
-		r := CallSummary{Call: d.Call, Settled: d.Settled, Losses: d.Lost, Incomplete: !covered || d.Lost != len(d.LostAt)}
+		covered := idx.witness[d.Call] && idx.written[d.Call] >= d.Settled
+		r := CallSummary{Call: d.Call, Settled: d.Settled, Losses: d.Lost, Incomplete: !covered || d.Lost != len(d.LostAt) || idx.coverage.missing || (d.Lost == 0 && !complete), UncoveredTails: idx.coverage.tails}
 		for _, at := range d.LostAt {
 			f := Finding{Result: "unlocalized"}
 			ords := idx.byTime[sendKey{d.Call, at}]
 			if len(ords) == 1 {
-				f.Ordinal = ords[0]
-				if covered {
-					f = idx.locate(d.Call, ords[0])
-				}
+				// A damaged earlier application chunk can lower this call's
+				// write count. The target and both anchors carry their own
+				// write receipts; only their path can establish this finding.
+				f = idx.locate(d.Call, ords[0], d.Through)
 			}
 			f.SentAt = at
 			if f.LastPresent != "" {
 				r.Localized++
+			} else if !complete || f.Incomplete {
+				r.Incomplete = true
 			}
 			r.Findings = append(r.Findings, f)
 		}
@@ -78,9 +87,8 @@ func Analyze(a *Archive) []CallSummary {
 	return out
 }
 func indexTrace(a *Archive) traceIndex {
-	i := traceIndex{streams: map[Source]*Stream{}, byHeader: map[wireKey][]point{}, byOrdinal: map[unitKey][]Event{}, byTime: map[sendKey][]uint32{}}
+	i := traceIndex{coverage: coverageFor(a), byHeader: map[wireKey][]point{}, byOrdinal: map[unitKey][]Event{}, byTime: map[sendKey][]uint32{}}
 	for _, s := range a.Streams {
-		i.streams[s.Source] = s
 		for _, chunk := range s.Chunks {
 			for _, e := range chunk.Events {
 				if e.Ordinal != 0 {
@@ -100,7 +108,7 @@ func indexTrace(a *Archive) traceIndex {
 	}
 	for k := range i.byOrdinal {
 		if !i.witness[k.call] {
-			_, i.witness[k.call] = i.anchor(k.call, k.ordinal)
+			_, _, i.witness[k.call] = i.anchor(k.call, k.ordinal)
 		}
 	}
 	return i
@@ -168,29 +176,29 @@ type anchor struct {
 	hops                     path
 }
 
-func (i traceIndex) anchor(call uint8, ord uint32) (anchor, bool) {
+func (i traceIndex) anchor(call uint8, ord uint32) (anchor, int64, bool) {
 	p, ok := i.pair(call, ord)
 	if !ok || p.echo.Hop != Matched || p.input.Flow != p.echo.Flow {
-		return anchor{}, false
+		return anchor{}, 0, false
 	}
 	hops, ok := i.receipts(p)
 	for _, s := range hops[1:] {
 		if s == 0 {
-			return anchor{}, false
+			return anchor{}, 0, false
 		}
 	}
 	if !ok || hops[WorkerIn] != hops[WorkerOut] || hops[RelayPublicIn] != hops[RelayPrivateOut] || hops[RelayPublicIn] != hops[RelayPrivateIn] || hops[RelayPublicIn] != hops[RelayPublicOut] {
-		return anchor{}, false
+		return anchor{}, 0, false
 	}
-	return anchor{p.input.Flow, p.input.SSRC, p.echo.SSRC, p.echo.TS - p.input.TS, p.echo.Seq - p.input.Seq, hops}, true
+	return anchor{p.input.Flow, p.input.SSRC, p.echo.SSRC, p.echo.TS - p.input.TS, p.echo.Seq - p.input.Seq, hops}, p.input.At, true
 }
-func (i traceIndex) locate(call uint8, ord uint32) Finding {
+func (i traceIndex) locate(call uint8, ord uint32, through int64) Finding {
 	f := Finding{Ordinal: ord, Result: "unlocalized"}
-	left, ok := i.anchor(call, ord-1)
+	left, leftAt, ok := i.anchor(call, ord-1)
 	if !ok {
 		return f
 	}
-	right, ok := i.anchor(call, ord+1)
+	right, rightAt, ok := i.anchor(call, ord+1)
 	if !ok || left != right {
 		return f
 	}
@@ -205,10 +213,6 @@ func (i traceIndex) locate(call uint8, ord uint32) Finding {
 	}
 	var missing Hop
 	for h := Packetized; h <= Matched; h++ {
-		stream := i.streams[left.hops[h]]
-		if p.input.At < stream.Ready || p.input.At > stream.Final {
-			return f
-		}
 		if hops[h] == 0 {
 			if missing == 0 {
 				missing = h
@@ -216,6 +220,16 @@ func (i traceIndex) locate(call uint8, ord uint32) Finding {
 		} else if missing != 0 || hops[h] != left.hops[h] {
 			return f
 		}
+	}
+	// The inferred echo header also depends on the two neighboring writes.
+	// A missing replay during either anchor can invalidate that mapping.
+	if i.coverage.version == 1 {
+		// Shared-clock archives have only whole-source final receipts.
+		through = max(leftAt, rightAt, p.input.At)
+	}
+	if !i.coverage.covers(left.hops, missing, interval{min(leftAt, rightAt, p.input.At), through}) {
+		f.Incomplete = true
+		return f
 	}
 	if missing == WorkerOut && !i.clearWorkerGap(call, ord, left.hops[WorkerIn], p) {
 		return f
@@ -246,12 +260,12 @@ func (i traceIndex) clearWorkerGap(call uint8, ord uint32, worker Source, target
 		return 0
 	}
 	before, after, ingress := workerAt(left.echo, WorkerOut), workerAt(right.echo, WorkerOut), workerAt(target.input, WorkerIn)
-	stream := i.streams[worker]
+	stream := i.coverage.streams[worker]
 	start, end := min(before, after, ingress), max(before, after)
 	if ingress >= end {
 		// Both returned neighbors preceded the reordered input. There is
 		// no later adjacent anchor to rule out a subsequent rewritten echo.
-		end = stream.Final
+		end = math.MaxInt64 // inspect every later recorded output
 	}
 	for _, chunk := range stream.Chunks {
 		for _, e := range chunk.Events {
@@ -271,7 +285,7 @@ func (i traceIndex) clearWorkerGap(call uint8, ord uint32, worker Source, target
 func (i traceIndex) explainedEgress(worker Source, e Event) bool {
 	for _, p := range i.byHeader[wireKey{e.Flow, e.Header}] {
 		if p.Hop == Matched {
-			a, ok := i.anchor(p.Call, p.Ordinal)
+			a, _, ok := i.anchor(p.Call, p.Ordinal)
 			return ok && a.hops[WorkerOut] == worker
 		}
 	}

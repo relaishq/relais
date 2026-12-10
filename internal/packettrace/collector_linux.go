@@ -55,7 +55,7 @@ func Start(j *Journal, c CaptureConfig) (*Collector, error) {
 		return nil, err
 	}
 	h := &Collector{stop: make(chan struct{}), done: make(chan struct{})}
-	go h.drain(r.fd, legs, j.open(c.Source, effective))
+	go h.drain(r.fd, legs, j.open(c.Source, effective, func() Stats { return socketStats(r.fd) }))
 	return h, nil
 }
 
@@ -115,20 +115,25 @@ func captureSocket(c CaptureConfig, legs []leg) (fd int, err error) {
 	err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: proto, Ifindex: iface.Index})
 	return fd, err
 }
+func (w *Writer) malformedPacket() {
+	w.j.mu.Lock()
+	defer w.j.mu.Unlock()
+	w.received++
+	w.account(Stats{ParseFailures: 1})
+}
+
+func socketStats(fd int) Stats {
+	stats, err := unix.GetsockoptTpacketStats(fd, unix.SOL_PACKET, unix.PACKET_STATISTICS)
+	if err != nil {
+		return Stats{ParseFailures: 1}
+	}
+	return Stats{Reads: 1, Packets: uint64(stats.Packets), KernelDrops: uint64(stats.Drops)}
+}
+
 func (c *Collector) drain(fd int, legs []leg, w *Writer) {
 	defer close(c.done)
-	defer w.Close()
 	defer unix.Close(fd)
-	account := func() {
-		stats, err := unix.GetsockoptTpacketStats(fd, unix.SOL_PACKET, unix.PACKET_STATISTICS)
-		if err != nil {
-			w.Account(Stats{ParseFailures: 1})
-			return
-		}
-		// Linux resets these counters after each successful getsockopt.
-		w.Account(Stats{Reads: 1, Packets: uint64(stats.Packets), KernelDrops: uint64(stats.Drops)})
-	}
-	defer account()
+	defer w.Close() // final statistics while the socket is still open
 	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	buf := make([]byte, 60)
 	received := 0
@@ -148,12 +153,12 @@ func (c *Collector) drain(fd int, legs []leg, w *Writer) {
 		n, _, err := unix.Recvfrom(fd, buf, 0)
 		if err == nil {
 			received++
-			if received%chunkSize == 0 {
-				account()
+			if w.j.writers == nil && received%chunkSize == 0 {
+				w.Account(socketStats(fd))
 			}
 			e, err := parseCapture(buf[:n], legs)
 			if err != nil {
-				w.Account(Stats{ParseFailures: 1})
+				w.malformedPacket()
 			} else {
 				w.Add(e)
 			}
@@ -176,7 +181,9 @@ func (c *Collector) drain(fd int, legs []leg, w *Writer) {
 		if stopping {
 			return
 		}
-		account()
+		if w.j.writers == nil {
+			w.Account(socketStats(fd))
+		}
 		_, err = unix.Poll(poll, 100)
 		if err != nil && !errors.Is(err, unix.EINTR) {
 			w.Account(Stats{ParseFailures: 1})

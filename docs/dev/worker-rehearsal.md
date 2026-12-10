@@ -109,9 +109,29 @@ gap includes the socket queues and worker processing. Inconclusive anchors,
 unexplained worker egress between anchors, a conflicting echo timestamp,
 replay, conflicting paths or an owner change across the missing write yield
 `unlocalized`. The analyzer can establish a new mapping from adjacent
-payload matches on the new owner. Missing source or chunk receipts, parse
-failures, capture drops and the 128 MiB job cap withhold localization. Read
-the ready/final times and cumulative kernel statistics with the chunk counts.
+payload matches on the new owner. A missing final receipt on a retired worker can coexist with a finding on a
+replacement. The analyzer reports the open tail in source-local nanoseconds.
+Version 1 uses the shared runner clock and requires final, clean receipts on
+the path between the two matched neighbors.
+
+For hosts that can disappear before finalization, use
+`packettrace.NewCheckpointJournal`. Call `Checkpoint(source, sequence)`
+starting at one, and save each returned chunk before advancing the sequence.
+On each timed poll, read through the first chunk with fewer than 512 events,
+then wait for the next poll. This seals an interval even on a quiet socket.
+The call returns detached data and supports retrying a sequence. Close the collector and fetch the remaining
+chunks through the final receipt when possible. Preserve the expected source
+inventory, sequence numbers, cumulative counters, call delivery cutoffs and
+missing final receipts when assembling the version 2 archive.
+
+Supply each remote stream's offset to the application journal and its maximum
+uncertainty over capture. `Journal.Now()` reads the clock to calibrate.
+A missing clock bound withholds localization. The analyzer widens each
+loss window from the earliest packetization of the target and its two anchors
+through delivery collection by that uncertainty.
+Reordered echoes can arrive after both neighbors. Only continuous checkpoints
+on the observed path can certify the entire window. Missing chunks, capture
+drops, parse failures and cap hits leave their intervals uncovered.
 Each packet socket requests a 32 MiB receive buffer before binding. Its stream
 receipt records the kernel-reported effective size in `receiveBufferBytes`.
 Compare the hosted step time with a clean baseline to measure the two-minute

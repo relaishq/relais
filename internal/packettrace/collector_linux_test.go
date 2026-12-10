@@ -17,6 +17,11 @@ func TestLinuxCollectorCountsOnlyMatchingAudio(t *testing.T) {
 	if os.Getenv("RELAIS_TEST_PACKET_CAPTURE") != "1" {
 		t.Skip("requires an isolated Linux network namespace and permission to enter it and open packet sockets")
 	}
+	t.Run("finalized", func(t *testing.T) { checkLinuxAudioCapture(t, NewJournal()) })
+	t.Run("checkpointed", func(t *testing.T) { checkLinuxAudioCapture(t, NewCheckpointJournal()) })
+}
+
+func checkLinuxAudioCapture(t *testing.T, j *Journal) {
 	c := CaptureConfig{Source: Caller, Interface: "lo", NamespacePID: os.Getpid(), CallerIP: netip.MustParseAddr("127.0.0.1"), Relays: [2]netip.Addr{netip.MustParseAddr("127.77.0.2"), netip.MustParseAddr("127.77.0.3")}}
 	c.LocalIP = c.CallerIP
 	open := func(a netip.Addr, port uint16) *net.UDPConn {
@@ -27,7 +32,6 @@ func TestLinuxCollectorCountsOnlyMatchingAudio(t *testing.T) {
 		return conn
 	}
 	client, server := open(c.CallerIP, 0), open(c.Relays[0], publicPort)
-	j := NewJournal()
 	collector, err := Start(j, c)
 	require.NoError(t, err)
 	defer func() {
@@ -49,6 +53,22 @@ func TestLinuxCollectorCountsOnlyMatchingAudio(t *testing.T) {
 	send(server, client)
 	payload[1] = 96
 	send(server, client)
+	if j.writers != nil {
+		var in, out bool
+		sequence := 1
+		require.Eventually(t, func() bool {
+			receipt, ok := j.Checkpoint(Caller, sequence)
+			if !ok || receipt.Final != 0 {
+				return false
+			}
+			sequence++
+			for _, e := range receipt.Chunks[0].Events {
+				in = in || e.Hop == CallerIn
+				out = out || e.Hop == CallerOut
+			}
+			return in && out
+		}, 5*time.Second, 10*time.Millisecond)
+	}
 	collector.Close()
 	collector = nil
 	stream := j.Archive().Streams[0]
@@ -113,7 +133,7 @@ func TestLinuxCollectorDrainsRetiringInterface(t *testing.T) {
 	collector := &Collector{stop: make(chan struct{}), done: make(chan struct{})}
 	collector.Retiring()
 	close(collector.stop)
-	collector.drain(fd, legs, j.Open(Caller))
+	collector.drain(fd, legs, j.open(Caller, 0, func() Stats { return socketStats(fd) }))
 	fd = -1 // drain closed it
 	stream := j.Archive().Streams[0]
 	require.Positive(t, stream.Stats.Packets)
