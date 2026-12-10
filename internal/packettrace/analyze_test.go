@@ -57,7 +57,7 @@ func pathFixture(t *testing.T, owners []Source, observed []uint32, lost uint32, 
 		s.Close()
 	}
 	a := j.Archive()
-	a.Calls = []Delivery{{3, len(owners), 1, []int64{int64(lost) * 20}}}
+	a.Calls = []Delivery{{Call: 3, Settled: len(owners), Lost: 1, LostAt: []int64{int64(lost) * 20}}}
 	return a
 }
 func TestAdjacentHopRequiresCompleteReanchoredPath(t *testing.T) {

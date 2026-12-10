@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
 	pt "github.com/relaishq/relais/internal/packettrace"
+	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/stretchr/testify/require"
 )
 
@@ -237,4 +239,18 @@ func TestNormalWorkerVerdictReportsDiagnosticGaps(t *testing.T) {
 			require.False(t, r.Passed)
 		})
 	}
+}
+
+func TestCallerTraceHooksKeepCaseAndCallAliases(t *testing.T) {
+	trace := newWorkerTrace(false)
+	var hooks callerTrace = trace
+	hooks.audio("B", 1)(callharness.AudioReceipt{Boundary: callharness.AudioSocketRead, Port: 23000})
+	hooks.delivered("B", 1, callharness.ContentDelivery{Sent: 1, Lost: 1, LostAt: []time.Duration{20}})
+	trace.app.Close()
+	a := trace.journal.Archive()
+	require.NoError(t, a.Validate())
+	event := a.Streams[0].Chunks[0].Events[0]
+	require.Equal(t, uint8(4), event.Call)
+	require.Equal(t, pt.SocketRead, event.Hop)
+	require.Equal(t, []pt.Delivery{{Call: 4, Settled: 1, Lost: 1, LostAt: []int64{20}}}, a.Calls)
 }

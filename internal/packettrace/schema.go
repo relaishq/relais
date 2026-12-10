@@ -57,7 +57,7 @@ type Header struct {
 }
 type Event struct {
 	Header
-	At        int64  `json:"at"` // nanoseconds on the runner's monotonic clock
+	At        int64  `json:"at"` // nanoseconds on the source journal's monotonic clock
 	Hop       Hop    `json:"h"`
 	Flow      uint16 `json:"f"`           // caller UDP port, including on the private leg
 	Call      uint8  `json:"c,omitempty"` // A1..A3 = 1..3, B1..B2 = 4..5
@@ -68,6 +68,7 @@ type Event struct {
 	SentAt    int64  `json:"w,omitempty"` // recorder-local send time, joins the judge's loss list
 }
 type Stats struct {
+	Late                                                           [6]uint64 `json:",omitzero"` // application callbacks after delivery, by call
 	Reads, Packets, KernelDrops, UserDrops, ParseFailures, CapHits uint64
 }
 
@@ -75,11 +76,13 @@ func (s Stats) clean() bool { return s.KernelDrops|s.UserDrops|s.ParseFailures|s
 
 type Chunk struct {
 	Sequence int
+	Window   *Window `json:",omitempty"`
 	Events   []Event
 	Stats    Stats // cumulative at the checkpoint
 }
 type Stream struct {
-	ReceiveBufferBytes int `json:"receiveBufferBytes,omitempty"` // effective Linux SO_RCVBUF
+	ReceiveBufferBytes int          `json:"receiveBufferBytes,omitempty"` // effective Linux SO_RCVBUF
+	Clock              *ClockOffset `json:",omitempty"`
 	Source             Source
 	Ready, Final       int64
 	ChunkCount         int
@@ -91,6 +94,7 @@ type Delivery struct {
 	Call          uint8
 	Settled, Lost int
 	LostAt        []int64
+	Through       int64 `json:",omitempty"` // delivery observation cutoff on the application journal clock
 }
 type Archive struct {
 	Version  int
@@ -106,6 +110,9 @@ type Journal struct {
 	origin       time.Time
 	archive      Archive
 	count, limit int
+	writers      map[Source]*Writer
+	chunks       int
+	delivered    uint32
 }
 
 func NewJournal() *Journal {
@@ -113,8 +120,11 @@ func NewJournal() *Journal {
 }
 
 type Writer struct {
-	j *Journal
-	s *Stream
+	j        *Journal
+	s        *Stream
+	sample   func() Stats
+	received uint64 // selected datagrams consumed, including malformed and over-budget ones
+	begin    boundary
 }
 
 // Expect preserves a missing source even when the socket cannot be armed.
@@ -123,14 +133,19 @@ func (j *Journal) Expect(source Source) {
 	defer j.mu.Unlock()
 	j.archive.Expected |= 1 << source
 }
-func (j *Journal) Open(source Source) *Writer { return j.open(source, 0) }
-func (j *Journal) open(source Source, receiveBufferBytes int) *Writer {
+func (j *Journal) Open(source Source) *Writer { return j.open(source, 0, nil) }
+func (j *Journal) open(source Source, receiveBufferBytes int, sample func() Stats) *Writer {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.archive.Expected |= 1 << source
 	s := &Stream{Source: source, ReceiveBufferBytes: receiveBufferBytes, Ready: time.Since(j.origin).Nanoseconds() + 1}
 	j.archive.Streams = append(j.archive.Streams, s)
-	return &Writer{j, s}
+	w := &Writer{j: j, s: s, sample: sample}
+	if j.writers != nil {
+		j.writers[source] = w
+		w.begin = boundary{after: s.Ready, drained: true}
+	}
+	return w
 }
 func (w *Writer) Add(e Event) {
 	j, s := w.j, w.s
@@ -141,11 +156,20 @@ func (w *Writer) Add(e Event) {
 		// neither append to it nor change its final receipt.
 		return
 	}
+	w.received++
+	if s.Source == Application && e.Call < 6 && j.delivered&(1<<e.Call) != 0 {
+		s.Stats.Late[e.Call]++
+	}
 	if j.count >= j.limit {
 		s.Stats.CapHits++
 		return
 	}
-	if len(s.Chunks) == 0 || len(s.Chunks[len(s.Chunks)-1].Events) == chunkSize {
+	if j.writers != nil {
+		if !w.active() && !w.newChunk() {
+			s.Stats.CapHits++
+			return
+		}
+	} else if len(s.Chunks) == 0 || len(s.Chunks[len(s.Chunks)-1].Events) == chunkSize {
 		s.ChunkCount++
 		s.Chunks = append(s.Chunks, Chunk{Sequence: s.ChunkCount, Events: make([]Event, 0, chunkSize)})
 	}
@@ -155,28 +179,58 @@ func (w *Writer) Add(e Event) {
 	c.Stats = s.Stats
 	j.count++
 	s.Records++
+	if j.writers != nil && len(c.Events) == chunkSize {
+		w.seal()
+	}
 }
 func (w *Writer) Account(delta Stats) {
 	w.j.mu.Lock()
 	defer w.j.mu.Unlock()
+	if w.s.Final == 0 {
+		w.account(delta)
+	}
+}
+
+func (w *Writer) account(delta Stats) {
 	s := &w.s.Stats
+	for call, count := range delta.Late {
+		s.Late[call] += count
+	}
 	s.Reads += delta.Reads
 	s.Packets += delta.Packets
 	s.KernelDrops += delta.KernelDrops
+	s.UserDrops += delta.UserDrops
 	s.ParseFailures += delta.ParseFailures
-	if n := len(w.s.Chunks); n > 0 {
-		w.s.Chunks[n-1].Stats = *s
+	s.CapHits += delta.CapHits
+	if w.active() {
+		w.s.Chunks[len(w.s.Chunks)-1].Stats = *s
 	}
 }
 func (w *Writer) Close() {
 	w.j.mu.Lock()
 	defer w.j.mu.Unlock()
-	w.s.Final = time.Since(w.j.origin).Nanoseconds() + 1
+	if w.s.Final != 0 {
+		return
+	}
+	if w.j.writers != nil {
+		if w.active() || w.newChunk() {
+			w.seal()
+		} else {
+			w.s.Stats.CapHits++
+		}
+	} else if w.sample != nil {
+		w.account(w.sample())
+	}
+	w.s.Final = w.j.Now()
 }
 
 func (j *Journal) RecordDelivery(d Delivery) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.writers != nil {
+		d.Through = j.Now()
+		j.delivered |= 1 << d.Call
+	}
 	j.archive.Calls = append(j.archive.Calls, d)
 }
 
@@ -199,10 +253,20 @@ func validSource(s Source, h Hop) bool {
 
 var errSchema = errors.New("invalid packet trace")
 
-func (s *Stream) validReceipt(expected uint32) bool {
+func (s *Stream) validReceipt(expected uint32, version int) bool {
 	expectedSource := s.Source >= Application && s.Source < 32 && expected&(1<<s.Source) != 0
 	validWindow := s.Ready > 0 && (s.Final == 0 || s.Final >= s.Ready)
-	boundedChunks := s.ChunkCount >= 0 && s.ChunkCount <= maxEvents/chunkSize+32
+	limit := maxEvents/chunkSize + 32
+	if version == 2 {
+		limit = maxCheckpoints
+		if s.Records > maxCheckpointEvents {
+			return false
+		}
+	}
+	if s.Stats.Late[0] != 0 || (s.Source != Application || version != 2) && s.Stats.Late != ([6]uint64{}) {
+		return false
+	}
+	boundedChunks := s.ChunkCount >= 0 && s.ChunkCount <= limit
 	validBuffer := s.ReceiveBufferBytes >= 0 && (s.Source != Application || s.ReceiveBufferBytes == 0)
 	return expectedSource && validWindow && boundedChunks && validBuffer
 }
@@ -214,20 +278,23 @@ func (s *Stream) validEvent(e Event, previous int64) bool {
 }
 
 func (a *Archive) Validate() error {
-	if a.Version != 1 || a.Expected&1 != 0 || len(a.Streams) > 31 || len(a.Calls) > 5 {
+	if (a.Version != 1 && a.Version != 2) || a.Expected&1 != 0 || len(a.Streams) > 31 || len(a.Calls) > 5 {
 		return errSchema
 	}
 	seen := map[Source]bool{}
 	total := 0
 	for _, s := range a.Streams {
-		if s == nil || seen[s.Source] || !s.validReceipt(a.Expected) {
+		if s == nil || seen[s.Source] || !s.validReceipt(a.Expected, a.Version) {
 			return errSchema
 		}
 		seen[s.Source] = true
+		if !s.validCheckpoints(a.Version) {
+			return errSchema
+		}
 		prev := 0
 		at := s.Ready
 		for _, c := range s.Chunks {
-			if c.Sequence <= prev || c.Sequence > s.ChunkCount || len(c.Events) == 0 || len(c.Events) > chunkSize {
+			if c.Sequence <= prev || c.Sequence > s.ChunkCount || (len(c.Events) == 0 && c.Window == nil) || len(c.Events) > chunkSize {
 				return errSchema
 			}
 			prev = c.Sequence
@@ -240,14 +307,14 @@ func (a *Archive) Validate() error {
 			}
 		}
 	}
-	if total > maxEvents {
+	if a.Version == 1 && total > maxEvents {
 		return errSchema
 	}
 	var calls [6]bool
 	for _, c := range a.Calls {
 		uniqueCall := c.Call >= 1 && c.Call <= 5 && !calls[c.Call]
 		validCounts := len(c.LostAt) <= c.Lost && c.Lost <= c.Settled && len(c.LostAt) <= 4096
-		if !uniqueCall || !validCounts {
+		if !uniqueCall || !validCounts || c.Through < 0 || (c.Through != 0 && a.Version == 1) {
 			return errSchema
 		}
 		calls[c.Call] = true
@@ -255,25 +322,26 @@ func (a *Archive) Validate() error {
 	return nil
 }
 func (a *Archive) Complete() bool {
-	if a.Validate() != nil {
-		return false
-	}
+	return a.Validate() == nil && a.complete()
+}
+
+func (a *Archive) complete() bool {
 	var observed uint32
 	const initial = (1 << (WorkerTwo + 1)) - 2
 	for _, s := range a.Streams {
 		observed |= 1 << s.Source
-		if s.Final == 0 || !s.Stats.clean() || len(s.Chunks) != s.ChunkCount {
+		if !s.complete() {
 			return false
 		}
-		var count uint64
-		for _, c := range s.Chunks {
-			if !c.Stats.clean() {
+		if a.Version == 2 && (s.Source != Application && s.Clock == nil || len(s.Chunks) == 0 || !s.Chunks[len(s.Chunks)-1].Window.EndDrained) {
+			return false
+		}
+	}
+	if a.Version == 2 {
+		for _, call := range a.Calls {
+			if call.Through == 0 {
 				return false
 			}
-			count += uint64(len(c.Events))
-		}
-		if count != s.Records || s.Source != Application && (s.Stats.Reads == 0 || count != s.Stats.Packets) {
-			return false
 		}
 	}
 	return observed == a.Expected && observed&initial == initial
@@ -295,15 +363,5 @@ func Read(r io.Reader) (*Archive, error) {
 		return nil, err
 	}
 	defer z.Close()
-	l := &io.LimitedReader{R: z, N: MaxBytes + 1}
-	d := json.NewDecoder(l)
-	d.DisallowUnknownFields()
-	var a Archive
-	if err = d.Decode(&a); err != nil {
-		return nil, err
-	}
-	if d.Decode(new(any)) != io.EOF || l.N <= 0 {
-		return nil, errSchema
-	}
-	return &a, a.Validate()
+	return decodeArchive(z, MaxBytes)
 }

@@ -140,6 +140,13 @@ func (d *Deployment) armInitialTraces(ctx context.Context) error {
 	}
 	return nil
 }
+func (g *simulatedGroup) omitDuringService(ctx context.Context, b j.Binding, ids []j.CallID) error {
+	if b.Case == "A" && b.Step == "service" && len(ids) == 1 && ids[0].Ordinal == 3 {
+		return g.armOmission(ctx, ids[0])
+	}
+	return nil
+}
+
 func traceCall(caseName string, n int) uint8 {
 	if caseName == "B" {
 		return uint8(3 + n)
@@ -149,7 +156,8 @@ func traceCall(caseName string, n int) uint8 {
 
 var callerHops = [...]pt.Hop{0, callharness.AudioPacketized: pt.Packetized, callharness.AudioSocketWrite: pt.SocketWrite, callharness.AudioSocketRead: pt.SocketRead, callharness.AudioTrackRead: pt.TrackRead, callharness.AudioMatched: pt.Matched, callharness.AudioSampleWritten: pt.SampleWritten}
 
-func (t *workerTrace) observe(call uint8) func(callharness.AudioReceipt) {
+func (t *workerTrace) audio(caseName string, n int) func(callharness.AudioReceipt) {
+	call := traceCall(caseName, n)
 	return func(r callharness.AudioReceipt) {
 		e := pt.Event{Header: pt.Header{SSRC: r.SSRC, Seq: r.Sequence, TS: r.Timestamp}, Hop: callerHops[r.Boundary], Call: call, Flow: r.Port, Ordinal: r.Ordinal, SentAt: int64(r.SentAt), Length: r.Length, Bytes: r.Bytes, ErrorCode: uint8(r.ErrorCode)}
 		t.app.Add(e)
@@ -158,7 +166,8 @@ func (t *workerTrace) observe(call uint8) func(callharness.AudioReceipt) {
 		}
 	}
 }
-func (t *workerTrace) delivery(call uint8, d callharness.ContentDelivery) {
+func (t *workerTrace) delivered(caseName string, n int, d callharness.ContentDelivery) {
+	call := traceCall(caseName, n)
 	v := pt.Delivery{Call: call, Settled: d.Sent, Lost: d.Lost}
 	for _, at := range d.LostAt {
 		v.LostAt = append(v.LostAt, int64(at))
@@ -211,7 +220,7 @@ func (t *workerTrace) finish(output string) (traceManifest, error) {
 		return traceManifest{}, err
 	}
 	m := traceManifest{Calls: pt.Analyze(a)}
-	m.Complete = len(m.Calls) > 0 && !slices.ContainsFunc(m.Calls, func(call pt.CallSummary) bool { return call.Incomplete })
+	m.Complete = a.Complete() && len(m.Calls) > 0 && !slices.ContainsFunc(m.Calls, func(call pt.CallSummary) bool { return call.Incomplete })
 	m.Arm, m.Finalize, m.Pacing = t.armElapsed, time.Since(started), t.pacing
 	if err = os.Rename(f.Name(), filepath.Join(output, "trace.json.gz")); err != nil {
 		return m, err

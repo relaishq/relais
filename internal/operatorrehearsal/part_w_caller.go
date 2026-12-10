@@ -35,7 +35,15 @@ type localWorkerCall struct {
 	served        bool
 }
 
+type callerTrace interface {
+	audio(string, int) func(callharness.AudioReceipt)
+	delivered(string, int, callharness.ContentDelivery)
+	recordPacing(string, []j.Sample)
+}
+
 type workerCaller struct {
+	trace        callerTrace
+	beforeHold   func(context.Context, j.Binding, []j.CallID) error
 	group        *simulatedGroup
 	harness      *callharness.Harness
 	generation   string
@@ -80,7 +88,14 @@ func newWorkerCaller(g *simulatedGroup) (*workerCaller, error) {
 			return net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("10.42.0.1")})
 		},
 	}})
-	return &workerCaller{group: g, harness: h}, err
+	p := &workerCaller{group: g, harness: h}
+	if g.d.trace != nil {
+		p.trace = g.d.trace
+		if g.d.trace.drop != nil {
+			p.beforeHold = g.omitDuringService
+		}
+	}
+	return p, err
 }
 
 func (p *workerCaller) startGeneration(ctx context.Context, b j.Binding) error {
@@ -130,8 +145,8 @@ func (p *workerCaller) Dial(ctx context.Context, b j.Binding, n int, worker stri
 		}
 	}
 	opts := callharness.CallOptions{Worker: -1, ExternalWorker: worker, Video: true, SendTiming: p.meter.Observe, SendPacing: p.meter.ObservePacing, Recording: callharness.RecordingOptions{History: life, DecodeEvery: 30}}
-	if t := p.group.d.trace; t != nil {
-		opts.AudioTrace = t.observe(traceCall(b.Case, n))
+	if t := p.trace; t != nil {
+		opts.AudioTrace = t.audio(b.Case, n)
 	}
 	c, err := p.harness.Dial(ctx, opts)
 	if err != nil {
@@ -182,8 +197,8 @@ func (p *workerCaller) Mark(_ context.Context, b j.Binding) (workerloss.Marker, 
 	return workerloss.Marker{Binding: b, At: time.Since(p.origin)}, nil
 }
 func (p *workerCaller) Hold(ctx context.Context, b j.Binding, ids []j.CallID, hold time.Duration) error {
-	if t := p.group.d.trace; t != nil && t.drop != nil && b.Case == "A" && b.Step == "service" && len(ids) == 1 && ids[0].Ordinal == 3 {
-		if err := p.group.armOmission(ctx, ids[0]); err != nil {
+	if p.beforeHold != nil {
+		if err := p.beforeHold(ctx, b, ids); err != nil {
 			return err
 		}
 	}
@@ -262,7 +277,7 @@ func (p *workerCaller) close() error {
 	}
 	p.endSamples()
 	err := p.harness.Close()
-	if p.group.d.trace != nil {
+	if p.trace != nil {
 		for _, a := range p.calls {
 			<-a.sendDone
 		}
@@ -329,8 +344,8 @@ func (p *workerCaller) Collect(_ context.Context, b j.Binding) ([]j.Call, j.Gene
 			c.Consent = workerConsent(h, offset)
 		}
 		if d := r.Recording.Delivery; d != nil {
-			if t := p.group.d.trace; t != nil {
-				t.delivery(traceCall(b.Case, a.id.Ordinal), d.Audio)
+			if t := p.trace; t != nil {
+				t.delivered(b.Case, a.id.Ordinal, d.Audio)
 			}
 			c.Audio = workerTrack(h.Audio, offset, h.Complete, r.SentAudio.Frames, &d.Audio)
 			c.Video = workerTrack(h.Video, offset, h.Complete, r.SentVideo.Frames, &d.Video)
@@ -349,7 +364,7 @@ func (p *workerCaller) Collect(_ context.Context, b j.Binding) ([]j.Call, j.Gene
 			break
 		}
 	}
-	if t := p.group.d.trace; t != nil {
+	if t := p.trace; t != nil {
 		t.recordPacing(b.Case, g.Samples)
 	}
 	return calls, g, p.sampleErr

@@ -36,3 +36,14 @@ func TestCollectCommandCannotCreateSpool(t *testing.T) {
 	require.NoFileExists(t, path)
 	require.Empty(t, out.Bytes())
 }
+
+func TestOfflineCommandReportsOpenTailBesideLocalizedLoss(t *testing.T) {
+	path := filepath.Join("..", "..", "internal", "packettrace", "testdata", "retired-no-final.json.gz")
+	var output bytes.Buffer
+	require.NoError(t, run([]string{"analyze", path}, &output))
+	var calls []packettrace.CallSummary
+	require.NoError(t, json.Unmarshal(output.Bytes(), &calls))
+	require.Len(t, calls, 1)
+	require.Equal(t, 1, calls[0].Localized)
+	require.Equal(t, []packettrace.Tail{{Source: packettrace.WorkerOne}}, calls[0].UncoveredTails)
+}
