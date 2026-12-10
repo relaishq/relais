@@ -38,22 +38,24 @@ type tracePacing struct {
 	Sent      uint64        `json:"sentFrames"`
 	Skipped   uint64        `json:"skippedTicks"`
 }
+type traceCoverage struct {
+	Complete        bool `json:"complete"`
+	CountsMatch     bool `json:"countsMatch"`
+	ArtifactFailure bool `json:"artifactFailure,omitempty"`
+}
 type traceManifest struct {
+	traceCoverage
 	Arm      time.Duration    `json:"armNs"`
 	Finalize time.Duration    `json:"finalizeNs"`
 	Pacing   []tracePacing    `json:"generator"`
 	Version  int              `json:"version"`
 	SHA256   string           `json:"sha256"`
-	Complete bool             `json:"complete"`
 	Calls    []pt.CallSummary `json:"calls"`
 }
 
 // Match the published counts to the ordinary judge's measured rows,
 // including runs where case A stopped the procedure before B.
-func (m traceManifest) covers(result j.Result) bool {
-	if !m.Complete {
-		return false
-	}
+func (m traceManifest) matchesCounts(result j.Result) bool {
 	var rows int
 	for _, c := range result.Cases {
 		for _, row := range c.Calls {
@@ -63,7 +65,7 @@ func (m traceManifest) covers(result j.Result) bool {
 			rows++
 			call := traceCall(c.Case, row.Ordinal)
 			if !slices.ContainsFunc(m.Calls, func(s pt.CallSummary) bool {
-				return s.Call == call && !s.Incomplete && s.Settled == row.Audio.Settled && s.Losses == row.Audio.Settled-row.Audio.Returned
+				return s.Call == call && s.Settled == row.Audio.Settled && s.Losses == row.Audio.Settled-row.Audio.Returned
 			}) {
 				return false
 			}
@@ -82,8 +84,18 @@ func newWorkerTrace(inject bool) *workerTrace {
 }
 func (d *Deployment) armTrace(ctx context.Context, slot, ip string, source pt.Source) error {
 	start := time.Now()
-	defer func() { d.trace.armElapsed += time.Since(start) }()
 	d.trace.journal.Expect(source)
+	err := d.startTrace(ctx, slot, ip, source)
+	d.trace.armElapsed += time.Since(start)
+	if d.trace.drop != nil {
+		return err
+	}
+	// Failed arming leaves an expected source without a stream. Normal
+	// rehearsals continue and publish that gap in coverage.
+	return nil
+}
+
+func (d *Deployment) startTrace(ctx context.Context, slot, ip string, source pt.Source) error {
 	config := pt.CaptureConfig{Source: source, LocalIP: netip.MustParseAddr(ip), CallerIP: netip.MustParseAddr("10.42.0.1"),
 		Relays: [2]netip.Addr{netip.MustParseAddr(d.Topology.Hosts["relay"].IP), netip.MustParseAddr(d.Topology.Hosts["relay-two"].IP)}}
 	if source == pt.Caller {
@@ -198,24 +210,30 @@ func (t *workerTrace) finish(output string) (traceManifest, error) {
 	if err != nil {
 		return traceManifest{}, err
 	}
-	m := traceManifest{Version: 1, SHA256: hex.EncodeToString(h.Sum(nil)), Calls: pt.Analyze(a)}
+	m := traceManifest{Calls: pt.Analyze(a)}
 	m.Complete = len(m.Calls) > 0 && !slices.ContainsFunc(m.Calls, func(call pt.CallSummary) bool { return call.Incomplete })
 	m.Arm, m.Finalize, m.Pacing = t.armElapsed, time.Since(started), t.pacing
-	b, err := json.Marshal(m)
-	if err != nil {
-		return m, err
-	}
 	if err = os.Rename(f.Name(), filepath.Join(output, "trace.json.gz")); err != nil {
 		return m, err
 	}
+	m.SHA256 = hex.EncodeToString(h.Sum(nil))
+	return m, nil
+}
+
+// Publish after cleanup, when the ordinary judge has its final rows.
+func (m traceManifest) save(output string) error {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
 	mf, err := os.CreateTemp(output, ".manifest-")
 	if err != nil {
-		return m, err
+		return err
 	}
 	defer os.Remove(mf.Name())
 	_, err = mf.Write(append(b, '\n'))
 	if err = errors.Join(err, mf.Close()); err != nil {
-		return m, err
+		return err
 	}
-	return m, os.Rename(mf.Name(), filepath.Join(output, "trace-manifest.json"))
+	return os.Rename(mf.Name(), filepath.Join(output, "trace-manifest.json"))
 }

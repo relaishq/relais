@@ -20,11 +20,19 @@ func TestOfflineCommandPreservesUnlocalizedLoss(t *testing.T) {
 	require.NoError(t, j.Archive().Write(f))
 	require.NoError(t, f.Close())
 	var output bytes.Buffer
-	require.NoError(t, run([]string{"analyze", path}, nil, &output))
+	require.NoError(t, run([]string{"analyze", path}, &output))
 	var calls []packettrace.CallSummary
 	require.NoError(t, json.Unmarshal(output.Bytes(), &calls))
 	require.Len(t, calls, 1)
 	require.Equal(t, 10, calls[0].Settled)
 	require.True(t, calls[0].Incomplete)
 	require.Equal(t, "unlocalized", calls[0].Findings[0].Result)
+}
+
+func TestCollectCommandCannotCreateSpool(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "spool")
+	var out bytes.Buffer
+	require.Error(t, run([]string{"collect", "-source", "2", "-output", path}, &out))
+	require.NoFileExists(t, path)
+	require.Empty(t, out.Bytes())
 }

@@ -4,10 +4,12 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // The dispatch runs this in a fresh network namespace with only loopback up.
@@ -50,6 +52,8 @@ func TestLinuxCollectorCountsOnlyMatchingAudio(t *testing.T) {
 	collector.Close()
 	collector = nil
 	stream := j.Archive().Streams[0]
+	// Linux reports twice the requested size for socket bookkeeping.
+	require.Equal(t, 64<<20, stream.ReceiveBufferBytes)
 	require.True(t, stream.Stats.clean())
 	require.Greater(t, stream.Stats.Reads, uint64(0))
 	seen := map[Hop]bool{}
@@ -65,4 +69,54 @@ func TestLinuxCollectorCountsOnlyMatchingAudio(t *testing.T) {
 	// Loopback can expose both PACKET_OUTGOING and the looped-back copy.
 	require.Equal(t, map[Hop]bool{CallerOut: true, CallerIn: true}, seen)
 	require.Equal(t, total, stream.Stats.Packets)
+}
+
+// Run in the workflow's disposable network namespace. Queue a real datagram
+// before taking the interface down, so the socket has both sk_err and data.
+func TestLinuxCollectorDrainsRetiringInterface(t *testing.T) {
+	if os.Getenv("RELAIS_TEST_PACKET_CAPTURE") != "1" {
+		t.Skip("requires the isolated capture rehearsal")
+	}
+	initNS, err := os.Stat("/proc/1/ns/net")
+	require.NoError(t, err)
+	here, err := os.Stat("/proc/self/ns/net")
+	require.NoError(t, err)
+	require.False(t, os.SameFile(initNS, here), "requires an isolated namespace")
+	interfaces, err := net.Interfaces()
+	require.NoError(t, err)
+	require.Len(t, interfaces, 1)
+	require.Equal(t, "lo", interfaces[0].Name)
+	c := CaptureConfig{Source: Caller, Interface: "lo", CallerIP: netip.MustParseAddr("127.0.0.1"), Relays: [2]netip.Addr{netip.MustParseAddr("127.77.0.2"), netip.MustParseAddr("127.77.0.3")}}
+	c.LocalIP = c.CallerIP
+	legs := c.legs()
+	fd, err := captureSocket(c, legs)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+	})
+	sender, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(c.CallerIP, 0)))
+	require.NoError(t, err)
+	defer sender.Close()
+	data := make([]byte, 24)
+	data[0], data[1] = 0x80, 111
+	_, err = sender.WriteToUDPAddrPort(data, netip.AddrPortFrom(c.Relays[0], publicPort))
+	require.NoError(t, err)
+	n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 1000)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.NoError(t, exec.Command("ip", "link", "set", "lo", "down").Run())
+	t.Cleanup(func() { require.NoError(t, exec.Command("ip", "link", "set", "lo", "up").Run()) })
+
+	j := NewJournal()
+	collector := &Collector{stop: make(chan struct{}), done: make(chan struct{})}
+	collector.Retiring()
+	close(collector.stop)
+	collector.drain(fd, legs, j.Open(Caller))
+	fd = -1 // drain closed it
+	stream := j.Archive().Streams[0]
+	require.Positive(t, stream.Stats.Packets)
+	require.Equal(t, stream.Stats.Packets, stream.Records)
+	require.True(t, stream.Stats.clean())
 }

@@ -14,9 +14,9 @@ import (
 const (
 	MaxBytes  = 128 << 20
 	chunkSize = 512
-	// Upper bound on the JSON bytes of one numeric event, including chunk
-	// overhead amortized across a full chunk. Reserve space for final receipts.
-	maxEvents = (MaxBytes - (1 << 20)) / 256
+	// Budget 160 bytes per JSON event including its separator. Reserve
+	// another MiB for chunk metadata, stream receipts and delivery summaries.
+	maxEvents = (MaxBytes - (1 << 20)) / 160
 )
 
 type Hop uint8
@@ -79,12 +79,13 @@ type Chunk struct {
 	Stats    Stats // cumulative at the checkpoint
 }
 type Stream struct {
-	Source       Source
-	Ready, Final int64
-	ChunkCount   int
-	Records      uint64
-	Chunks       []Chunk
-	Stats        Stats
+	ReceiveBufferBytes int `json:"receiveBufferBytes,omitempty"` // effective Linux SO_RCVBUF
+	Source             Source
+	Ready, Final       int64
+	ChunkCount         int
+	Records            uint64
+	Chunks             []Chunk
+	Stats              Stats
 }
 type Delivery struct {
 	Call          uint8
@@ -122,11 +123,12 @@ func (j *Journal) Expect(source Source) {
 	defer j.mu.Unlock()
 	j.archive.Expected |= 1 << source
 }
-func (j *Journal) Open(source Source) *Writer {
+func (j *Journal) Open(source Source) *Writer { return j.open(source, 0) }
+func (j *Journal) open(source Source, receiveBufferBytes int) *Writer {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.archive.Expected |= 1 << source
-	s := &Stream{Source: source, Ready: time.Since(j.origin).Nanoseconds() + 1}
+	s := &Stream{Source: source, ReceiveBufferBytes: receiveBufferBytes, Ready: time.Since(j.origin).Nanoseconds() + 1}
 	j.archive.Streams = append(j.archive.Streams, s)
 	return &Writer{j, s}
 }
@@ -135,7 +137,8 @@ func (w *Writer) Add(e Event) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if s.Final != 0 {
-		s.Stats.UserDrops++
+		// The published interval ended at Close. Late caller callbacks can
+		// neither append to it nor change its final receipt.
 		return
 	}
 	if j.count >= j.limit {
@@ -177,7 +180,7 @@ func (j *Journal) RecordDelivery(d Delivery) {
 	j.archive.Calls = append(j.archive.Calls, d)
 }
 
-// Archive is read only after all producers have joined.
+// Archive can be read after finalizing the writers and delivery inventory.
 func (j *Journal) Archive() *Archive { return &j.archive }
 
 func validSource(s Source, h Hop) bool {
@@ -196,6 +199,20 @@ func validSource(s Source, h Hop) bool {
 
 var errSchema = errors.New("invalid packet trace")
 
+func (s *Stream) validReceipt(expected uint32) bool {
+	expectedSource := s.Source >= Application && s.Source < 32 && expected&(1<<s.Source) != 0
+	validWindow := s.Ready > 0 && (s.Final == 0 || s.Final >= s.Ready)
+	boundedChunks := s.ChunkCount >= 0 && s.ChunkCount <= maxEvents/chunkSize+32
+	validBuffer := s.ReceiveBufferBytes >= 0 && (s.Source != Application || s.ReceiveBufferBytes == 0)
+	return expectedSource && validWindow && boundedChunks && validBuffer
+}
+func (s *Stream) validEvent(e Event, previous int64) bool {
+	validError := e.ErrorCode == 0 || (e.ErrorCode <= 3 && (e.Hop == SocketRead || e.Hop == SocketWrite))
+	withinWindow := e.At >= previous && (s.Final == 0 || e.At <= s.Final)
+	validFlow := e.Flow != 0 && e.Call <= 5 && (s.Source == Application) == (e.Call != 0)
+	return validError && withinWindow && validFlow && validSource(s.Source, e.Hop)
+}
+
 func (a *Archive) Validate() error {
 	if a.Version != 1 || a.Expected&1 != 0 || len(a.Streams) > 31 || len(a.Calls) > 5 {
 		return errSchema
@@ -203,7 +220,7 @@ func (a *Archive) Validate() error {
 	seen := map[Source]bool{}
 	total := 0
 	for _, s := range a.Streams {
-		if s == nil || s.Source < Application || s.Source >= 32 || seen[s.Source] || a.Expected&(1<<s.Source) == 0 || s.Ready <= 0 || s.Final < 0 || s.Final != 0 && s.Final < s.Ready || s.ChunkCount < 0 || s.ChunkCount > maxEvents/chunkSize+32 {
+		if s == nil || seen[s.Source] || !s.validReceipt(a.Expected) {
 			return errSchema
 		}
 		seen[s.Source] = true
@@ -216,7 +233,7 @@ func (a *Archive) Validate() error {
 			prev = c.Sequence
 			total += len(c.Events)
 			for _, e := range c.Events {
-				if e.ErrorCode > 3 || e.ErrorCode != 0 && e.Hop != SocketRead && e.Hop != SocketWrite || !validSource(s.Source, e.Hop) || e.At < at || s.Final > 0 && e.At > s.Final || e.Flow == 0 || e.Call > 5 || (s.Source == Application) != (e.Call != 0) {
+				if !s.validEvent(e, at) {
 					return errSchema
 				}
 				at = e.At
@@ -228,7 +245,9 @@ func (a *Archive) Validate() error {
 	}
 	var calls [6]bool
 	for _, c := range a.Calls {
-		if c.Call < 1 || c.Call > 5 || calls[c.Call] || c.Settled < 0 || c.Lost < len(c.LostAt) || c.Lost > c.Settled || len(c.LostAt) > 4096 {
+		uniqueCall := c.Call >= 1 && c.Call <= 5 && !calls[c.Call]
+		validCounts := len(c.LostAt) <= c.Lost && c.Lost <= c.Settled && len(c.LostAt) <= 4096
+		if !uniqueCall || !validCounts {
 			return errSchema
 		}
 		calls[c.Call] = true

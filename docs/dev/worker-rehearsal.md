@@ -63,7 +63,7 @@ and the delivery judge apply to both dispatch modes.
 
 | Dispatch inputs | Expected evidence |
 | --- | --- |
-| `part_w=true`, `part_w_omit_echo=true` | One orderly job runs. Case A call 3 loses one settled audio write. Both neighboring payloads match. Its worker echo reaches caller interface ingress. The first absent receipt is the caller socket read. The rule counter is one. The judge records `audio-content-lost` and case B stays unstarted. A successful diagnostic sets `diagnosticOmission.verified=true` and `passed=false`. |
+| `part_w_omit_echo=true` (either value of `part_w`) | One orderly job runs. Case A call 3 loses one settled audio write. Both neighboring payloads match. Its worker echo reaches caller interface ingress. The first absent receipt is the caller socket read. The rule counter is one. The judge records `audio-content-lost` and case B stays unstarted. A successful diagnostic sets `diagnosticOmission.verified=true` and `passed=false`. |
 | `part_w=true`, `part_w_omit_echo=false` | A normal traced dispatch runs both shutdown modes. Use three distinct dispatches on the same operator commit for qualification. |
 
 The diagnostic installs one runner-local input rule for a future Opus echo
@@ -83,6 +83,15 @@ To reproduce the per-call findings offline, run:
 go run ./cmd/relais-packettrace analyze trace.json.gz
 ```
 
+For a normal run, the procedure, judge and cleanup determine `passed`.
+Trace coverage and counts are diagnostic. A collector that cannot start
+leaves an expected source missing. The other collectors and rehearsal continue.
+The report's `trace` object and the manifest record `complete` for capture
+coverage and `countsMatch` for agreement with every measured judge row.
+An archive or manifest write failure sets `trace.artifactFailure` in the report.
+The omission diagnostic requires complete coverage, matching counts and
+successful publication in addition to its independent omission evidence.
+
 The manifest lists settled writes, losses, localized losses and incomplete
 coverage for each collected call. Call aliases 1–3 are case A calls 1–3.
 Aliases 4–5 are case B calls 1–2. The archive groups numeric events in
@@ -97,11 +106,14 @@ family. The artifact stores numeric fields only.
 
 A finding brackets a loss between two observations. A worker ingress/egress
 gap includes the socket queues and worker processing. Inconclusive anchors,
+unexplained worker egress between anchors, a conflicting echo timestamp,
 replay, conflicting paths or an owner change across the missing write yield
 `unlocalized`. The analyzer can establish a new mapping from adjacent
 payload matches on the new owner. Missing source or chunk receipts, parse
 failures, capture drops and the 128 MiB job cap withhold localization. Read
 the ready/final times and cumulative kernel statistics with the chunk counts.
+Each packet socket requests a 32 MiB receive buffer before binding. Its stream
+receipt records the kernel-reported effective size in `receiveBufferBytes`.
 Compare the hosted step time with a clean baseline to measure the two-minute
 overhead target. The manifest records arming and finalization time, peak
 caller CPU per allocated core, peak interval p99 lateness, sent frames and

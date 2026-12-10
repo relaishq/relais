@@ -239,7 +239,7 @@ jobs:
           retention-days: 14
 
   part-w:
-    if: github.event_name == 'workflow_dispatch' && inputs.part_w
+    if: github.event_name == 'workflow_dispatch' && (inputs.part_w || inputs.part_w_omit_echo)
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     strategy:
@@ -267,7 +267,7 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X github.com/relaishq/relais/pkg/buildinfo.Commit=$GITHUB_SHA" -o bin/relais-gates ./cmd/relais-gates
           sha256sum bin/relais-gates > "$RUNNER_TEMP/part-w.sha256"
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/part-w-capture.test" ./internal/packettrace
-          sudo -n unshare --net sh -ec 'ip link set lo up; RELAIS_TEST_PACKET_CAPTURE=1 exec "$1" -test.run "^TestLinuxCollectorCountsOnlyMatchingAudio$"' sh "$RUNNER_TEMP/part-w-capture.test"
+          sudo -n unshare --net sh -ec 'ip link set lo up; RELAIS_TEST_PACKET_CAPTURE=1 exec "$1" -test.run "^TestLinuxCollector(CountsOnlyMatchingAudio|DrainsRetiringInterface)$"' sh "$RUNNER_TEMP/part-w-capture.test"
       - name: Verify both published architectures and stage the runner archive
         timeout-minutes: 5
         env:

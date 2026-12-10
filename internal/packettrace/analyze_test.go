@@ -166,3 +166,57 @@ func TestNewOwnerReanchorsAfterPriorOwner(t *testing.T) {
 	require.Equal(t, ReplacementOne, f.LastSource)
 	require.Equal(t, ReplacementOne, f.FirstSource)
 }
+
+func TestWorkerEgressGapRequiresExplainedHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		header  Header
+		outside bool
+		owner   Source
+		want    string
+	}{
+		{"sequence-with-different-timestamp-outside-gap", Header{81, 7, 12345}, true, WorkerOne, "unlocalized"},
+		{"unmatched-egress-in-gap", Header{82, 99, 5678}, false, WorkerOne, "unlocalized"},
+		{"unmatched-egress-outside-gap", Header{82, 99, 5678}, true, WorkerOne, "localized"},
+		{"different-worker", Header{81, 7, 12345}, false, WorkerTwo, "localized"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := pathFixture(t, []Source{WorkerOne, WorkerOne, WorkerOne}, []uint32{1, 2, 3}, 2, WorkerOut)
+			s := a.Streams[tc.owner-1]
+			at := a.Streams[WorkerOne-1].Chunks[0].Events[2].At // target ingress
+			if tc.outside {
+				at = s.Final
+			}
+			e := Event{At: at, Hop: WorkerOut, Header: tc.header, Flow: 23000}
+			if len(s.Chunks) == 0 {
+				s.Chunks = []Chunk{{Sequence: 1}}
+				s.ChunkCount = 1
+			}
+			c := &s.Chunks[0]
+			pos := 0
+			for pos < len(c.Events) && c.Events[pos].At <= at {
+				pos++
+			}
+			c.Events = slices.Insert(c.Events, pos, e)
+			s.Records++
+			s.Stats.Packets++
+			require.True(t, a.Complete())
+			require.Equal(t, tc.want, Analyze(a)[0].Findings[0].Result)
+		})
+	}
+	t.Run("unexplained-output-after-reordered-ingress", func(t *testing.T) {
+		a := fixture(t, [3]Source{WorkerOne, WorkerOne, WorkerOne}, WorkerOut)
+		s := a.Streams[WorkerOne-1]
+		c := &s.Chunks[0]
+		c.Events = append(c.Events, Event{At: s.Final, Hop: WorkerOut, Flow: 23000, Header: Header{82, 99, 5678}})
+		s.Records++
+		s.Stats.Packets++
+		require.True(t, a.Complete())
+		require.Equal(t, "unlocalized", Analyze(a)[0].Findings[0].Result)
+	})
+
+	// Ordinal 4 returns between the two adjacent anchors for the missing
+	// ordinal. Its payload match explains that independently reordered echo.
+	a := pathFixture(t, []Source{WorkerOne, WorkerOne, WorkerOne, WorkerOne}, []uint32{1, 4, 2, 3}, 2, WorkerOut)
+	require.Equal(t, "localized", Analyze(a)[0].Findings[0].Result)
+}

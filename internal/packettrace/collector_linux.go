@@ -24,7 +24,6 @@ func Start(j *Journal, c CaptureConfig) (*Collector, error) {
 		fd  int
 		err error
 	}
-	j.Expect(c.Source)
 	ready := make(chan result, 1)
 	legs := c.legs()
 	go func() {
@@ -50,8 +49,13 @@ func Start(j *Journal, c CaptureConfig) (*Collector, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
+	effective, err := unix.GetsockoptInt(r.fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+	if err != nil {
+		_ = unix.Close(r.fd)
+		return nil, err
+	}
 	h := &Collector{stop: make(chan struct{}), done: make(chan struct{})}
-	go h.drain(r.fd, legs, j.Open(c.Source))
+	go h.drain(r.fd, legs, j.open(c.Source, effective))
 	return h, nil
 }
 
@@ -95,6 +99,14 @@ func captureSocket(c CaptureConfig, legs []leg) (fd int, err error) {
 			_ = unix.Close(socket)
 		}
 	}(fd)
+	const bufferBytes = 32 << 20
+	err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, bufferBytes)
+	if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+		err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, bufferBytes)
+	}
+	if err != nil {
+		return -1, err
+	}
 	if err = setFilter(fd, socketFilter(legs)); err != nil {
 		return -1, err
 	}
@@ -152,9 +164,13 @@ func (c *Collector) drain(fd int, legs []leg, w *Writer) {
 		}
 		if !errors.Is(err, unix.EAGAIN) {
 			interfaceGone := errors.Is(err, unix.ENETDOWN) || errors.Is(err, unix.ENODEV)
-			if !c.retiring.Load() || !interfaceGone {
-				w.Account(Stats{ParseFailures: 1})
+			if c.retiring.Load() && interfaceGone {
+				// sk_err is delivered before already queued datagrams. Drain
+				// through EAGAIN before taking the final statistics receipt.
+				stopping = true
+				continue
 			}
+			w.Account(Stats{ParseFailures: 1})
 			return
 		}
 		if stopping {
@@ -167,9 +183,11 @@ func (c *Collector) drain(fd int, legs []leg, w *Writer) {
 			return
 		}
 		if poll[0].Revents&(unix.POLLERR|unix.POLLHUP) != 0 && poll[0].Revents&unix.POLLIN == 0 {
-			if !c.retiring.Load() {
-				w.Account(Stats{ParseFailures: 1})
+			if c.retiring.Load() {
+				stopping = true
+				continue
 			}
+			w.Account(Stats{ParseFailures: 1})
 			return
 		}
 	}

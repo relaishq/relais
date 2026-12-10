@@ -217,6 +217,9 @@ func (i traceIndex) locate(call uint8, ord uint32) Finding {
 			return f
 		}
 	}
+	if missing == WorkerOut && !i.clearWorkerGap(call, ord, left.hops[WorkerIn], p) {
+		return f
+	}
 	if missing > Packetized {
 		f.Result = "localized"
 		f.LastSource = left.hops[missing-1]
@@ -225,4 +228,52 @@ func (i traceIndex) locate(call uint8, ord uint32) Finding {
 		f.FirstAbsent = hopName[missing]
 	}
 	return f
+}
+
+// clearWorkerGap is called only after proving both neighboring paths and
+// the target ingress. A different timestamp on the predicted sequence can
+// be a rewrite even outside the interval. Within it, every worker output
+// needs a known returned payload, including reordered or overlapping calls.
+func (i traceIndex) clearWorkerGap(call uint8, ord uint32, worker Source, target pair) bool {
+	left, _ := i.pair(call, ord-1)
+	right, _ := i.pair(call, ord+1)
+	workerAt := func(e Event, hop Hop) int64 {
+		for _, p := range i.byHeader[wireKey{e.Flow, e.Header}] {
+			if p.Source == worker && p.Hop == hop {
+				return p.At
+			}
+		}
+		return 0
+	}
+	before, after, ingress := workerAt(left.echo, WorkerOut), workerAt(right.echo, WorkerOut), workerAt(target.input, WorkerIn)
+	stream := i.streams[worker]
+	start, end := min(before, after, ingress), max(before, after)
+	if ingress >= end {
+		// Both returned neighbors preceded the reordered input. There is
+		// no later adjacent anchor to rule out a subsequent rewritten echo.
+		end = stream.Final
+	}
+	for _, chunk := range stream.Chunks {
+		for _, e := range chunk.Events {
+			if e.Hop != WorkerOut {
+				continue
+			}
+			if e.SSRC == target.echo.SSRC && e.Seq == target.echo.Seq && e.TS != target.echo.TS {
+				return false
+			}
+			if e.At >= start && e.At <= end && !i.explainedEgress(worker, e) {
+				return false
+			}
+		}
+	}
+	return true
+}
+func (i traceIndex) explainedEgress(worker Source, e Event) bool {
+	for _, p := range i.byHeader[wireKey{e.Flow, e.Header}] {
+		if p.Hop == Matched {
+			a, ok := i.anchor(p.Call, p.Ordinal)
+			return ok && a.hops[WorkerOut] == worker
+		}
+	}
+	return false
 }

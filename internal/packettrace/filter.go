@@ -150,7 +150,9 @@ func parseCapture(p []byte, legs []leg) (Event, error) {
 	src, dst := netip.AddrFrom4([4]byte(p[12:16])), netip.AddrFrom4([4]byte(p[16:20]))
 	sport, dport := binary.BigEndian.Uint16(p[20:22]), binary.BigEndian.Uint16(p[22:24])
 	for _, l := range legs {
-		if l.src.IsValid() && src != l.src || l.dst.IsValid() && dst != l.dst || l.sport != 0 && l.sport != sport || l.dport != 0 && l.dport != dport {
+		sourceMatches := (!l.src.IsValid() || src == l.src) && (l.sport == 0 || sport == l.sport)
+		destinationMatches := (!l.dst.IsValid() || dst == l.dst) && (l.dport == 0 || dport == l.dport)
+		if !sourceMatches || !destinationMatches {
 			continue
 		}
 		flow := sport
@@ -164,7 +166,8 @@ func parseCapture(p []byte, legs []leg) (Event, error) {
 		} else if l.sport == publicPort {
 			flow = dport
 		}
-		if flow == 0 || len(raw) != 12 || raw[0]>>6 != 2 || raw[1]&127 != 111 {
+		opusHeader := len(raw) == 12 && raw[0]>>6 == 2 && raw[1]&127 == 111
+		if flow == 0 || !opusHeader {
 			return Event{}, errSchema
 		}
 		return Event{Hop: l.hop, Flow: flow, Length: length - 8, Header: Header{binary.BigEndian.Uint32(raw[8:]), binary.BigEndian.Uint16(raw[2:]), binary.BigEndian.Uint32(raw[4:])}}, nil
