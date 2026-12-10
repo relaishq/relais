@@ -54,7 +54,7 @@ func (w *Writer) active() bool {
 	return len(c) > 0 && c[len(c)-1].Window == nil
 }
 func (w *Writer) newChunk() bool {
-	if w.j.chunks >= maxCheckpoints || w.s.ChunkCount >= maxEvents/chunkSize+32 {
+	if w.j.chunks >= maxCheckpoints {
 		return false
 	}
 	w.j.chunks++
@@ -69,6 +69,8 @@ func (w *Writer) newChunk() bool {
 func (w *Writer) seal() {
 	end := w.j.Now()
 	if w.sample != nil {
+		// getsockopt resets the kernel counters. Keep that read and the
+		// comparison with w.received atomic with respect to Add and other seals.
 		w.account(w.sample())
 	}
 	s := w.s
@@ -118,6 +120,11 @@ func (j *Journal) Checkpoint(source Source, sequence int) (Stream, bool) {
 }
 
 func (s Stats) precedes(t Stats) bool {
+	for call, count := range s.Late {
+		if count > t.Late[call] {
+			return false
+		}
+	}
 	return s.Reads <= t.Reads && s.Packets <= t.Packets && s.KernelDrops <= t.KernelDrops &&
 		s.UserDrops <= t.UserDrops && s.ParseFailures <= t.ParseFailures && s.CapHits <= t.CapHits
 }

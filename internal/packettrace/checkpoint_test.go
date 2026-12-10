@@ -219,12 +219,16 @@ func TestPendingSocketCannotCertifyAnUnshippedDatagram(t *testing.T) {
 	first, ok := j.Checkpoint(Caller, 1)
 	require.True(t, ok)
 	require.False(t, first.Chunks[0].Window.EndDrained)
-	require.Empty(t, certified(&first))
+	windows, last := certified(&first)
+	require.Empty(t, windows)
+	require.Zero(t, last)
 	w.Add(Event{Flow: 2, Hop: CallerIn})
 	w.Close()
 	s := j.Archive().Streams[0]
 	require.NoError(t, j.Archive().Validate())
-	require.Equal(t, []interval{{s.Ready, s.Chunks[1].Window.End}}, certified(s))
+	windows, last = certified(s)
+	require.Equal(t, []interval{{s.Ready, s.Chunks[1].Window.End}}, windows)
+	require.Equal(t, 2, last)
 }
 
 func TestCheckpointReaderRejectsContradictoryBoundaries(t *testing.T) {

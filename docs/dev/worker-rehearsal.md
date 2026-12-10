@@ -122,7 +122,15 @@ then wait for the next poll. This seals an interval even on a quiet socket.
 The call returns detached data and supports retrying a sequence. Close the collector and fetch the remaining
 chunks through the final receipt when possible. Preserve the expected source
 inventory, sequence numbers, cumulative counters, call delivery cutoffs and
-missing final receipts when assembling the version 2 archive.
+missing final receipts when assembling the version 2 archive. Each source can
+contribute one full journal budget (128 MiB of uncompressed JSON). A quiet
+checkpoint advances the last interval that survives loss of its host.
+
+The application stream counts callbacks that arrive after each call's
+delivery cutoff. The analyzer reports `lateApplicationEvents` for that call.
+A late receipt that matches a lost packet or either mapping anchor withholds
+the finding. If only its counter survives, every loss on that call remains
+unlocalized.
 
 Supply each remote stream's offset to the application journal and its maximum
 uncertainty over capture. `Journal.Now()` reads the clock to calibrate.

@@ -11,17 +11,18 @@ type Finding struct {
 	LastPresent string `json:"lastPresent,omitempty"`
 	FirstAbsent string `json:"firstAbsent,omitempty"`
 	LastSource  Source `json:"lastSource,omitempty"`
-	Incomplete  bool   `json:"incompleteCoverage,omitempty"`
 	FirstSource Source `json:"firstSource,omitempty"`
+	Incomplete  bool   `json:"incompleteCoverage,omitempty"`
 }
 type CallSummary struct {
-	Call           uint8     `json:"call"`
-	Settled        int       `json:"settled"`
-	Losses         int       `json:"losses"`
-	Localized      int       `json:"localized"`
-	Incomplete     bool      `json:"incompleteCoverage"`
-	UncoveredTails []Tail    `json:"uncoveredTails,omitempty"`
-	Findings       []Finding `json:"findings,omitempty"`
+	LateApplicationEvents uint64    `json:"lateApplicationEvents,omitempty"`
+	Call                  uint8     `json:"call"`
+	Settled               int       `json:"settled"`
+	Losses                int       `json:"losses"`
+	Localized             int       `json:"localized"`
+	Incomplete            bool      `json:"incompleteCoverage"`
+	UncoveredTails        []Tail    `json:"uncoveredTails,omitempty"`
+	Findings              []Finding `json:"findings,omitempty"`
 }
 
 var hopName = [...]string{"", "packetized", "socket-write", "caller-egress", "relay-public-ingress", "relay-private-egress", "worker-ingress", "worker-egress", "relay-private-ingress", "relay-public-egress", "caller-ingress", "socket-read", "track-read", "payload-match"}
@@ -32,6 +33,7 @@ type point struct {
 }
 type path [Matched + 1]Source
 type traceIndex struct {
+	late      lateReceipts
 	coverage  coverage
 	written   [6]int
 	witness   [6]bool
@@ -64,7 +66,7 @@ func Analyze(a *Archive) []CallSummary {
 		// selected the wrong flow. Require a known matched packet across the
 		// whole path and enough successful write receipts for this call.
 		covered := idx.witness[d.Call] && idx.written[d.Call] >= d.Settled
-		r := CallSummary{Call: d.Call, Settled: d.Settled, Losses: d.Lost, Incomplete: !covered || d.Lost != len(d.LostAt) || idx.coverage.missing || (d.Lost == 0 && !complete), UncoveredTails: idx.coverage.tails}
+		r := CallSummary{LateApplicationEvents: idx.late.count(d.Call), Call: d.Call, Settled: d.Settled, Losses: d.Lost, Incomplete: !covered || d.Lost != len(d.LostAt) || idx.coverage.missing || (d.Lost == 0 && !complete), UncoveredTails: idx.coverage.tails}
 		for _, at := range d.LostAt {
 			f := Finding{Result: "unlocalized"}
 			ords := idx.byTime[sendKey{d.Call, at}]
@@ -87,10 +89,13 @@ func Analyze(a *Archive) []CallSummary {
 	return out
 }
 func indexTrace(a *Archive) traceIndex {
-	i := traceIndex{coverage: coverageFor(a), byHeader: map[wireKey][]point{}, byOrdinal: map[unitKey][]Event{}, byTime: map[sendKey][]uint32{}}
+	i := traceIndex{late: newLateReceipts(a), coverage: coverageFor(a), byHeader: map[wireKey][]point{}, byOrdinal: map[unitKey][]Event{}, byTime: map[sendKey][]uint32{}}
 	for _, s := range a.Streams {
 		for _, chunk := range s.Chunks {
 			for _, e := range chunk.Events {
+				if i.late.observe(e) {
+					continue
+				}
 				if e.Ordinal != 0 {
 					k := unitKey{e.Call, e.Ordinal}
 					i.byOrdinal[k] = append(i.byOrdinal[k], e)
@@ -178,7 +183,7 @@ type anchor struct {
 
 func (i traceIndex) anchor(call uint8, ord uint32) (anchor, int64, bool) {
 	p, ok := i.pair(call, ord)
-	if !ok || p.echo.Hop != Matched || p.input.Flow != p.echo.Flow {
+	if !ok || p.echo.Hop != Matched || p.input.Flow != p.echo.Flow || i.late.affects(call, ord, p) {
 		return anchor{}, 0, false
 	}
 	hops, ok := i.receipts(p)
@@ -194,6 +199,17 @@ func (i traceIndex) anchor(call uint8, ord uint32) (anchor, int64, bool) {
 }
 func (i traceIndex) locate(call uint8, ord uint32, through int64) Finding {
 	f := Finding{Ordinal: ord, Result: "unlocalized"}
+	if i.late.count(call) > 0 {
+		// Conflicting evidence for either neighbor also invalidates the
+		// predicted echo header, even when the target itself has no ordinal receipt.
+		for _, n := range [...]uint32{ord - 1, ord, ord + 1} {
+			p, _ := i.pair(call, n)
+			if i.late.affects(call, n, p) {
+				f.Incomplete = true
+				return f
+			}
+		}
+	}
 	left, leftAt, ok := i.anchor(call, ord-1)
 	if !ok {
 		return f
@@ -207,6 +223,10 @@ func (i traceIndex) locate(call uint8, ord uint32, through int64) Finding {
 		return f
 	}
 	p.echo = Event{Flow: left.flow, Header: Header{left.outSSRC, p.input.Seq + left.seqDelta, p.input.TS + left.tsDelta}}
+	if i.late.affects(call, ord, p) {
+		f.Incomplete = true
+		return f
+	}
 	hops, ok := i.receipts(p)
 	if !ok {
 		return f

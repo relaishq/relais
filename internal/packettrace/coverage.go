@@ -41,8 +41,9 @@ func coverageFor(a *Archive) coverage {
 	for _, s := range a.Streams {
 		observed |= 1 << s.Source
 		c.streams[s.Source] = s
+		var lastCertified int
 		if a.Version == 2 {
-			c.windows[s.Source] = certified(s)
+			c.windows[s.Source], lastCertified = certified(s)
 		} else if s.complete() {
 			c.windows[s.Source] = []interval{{s.Ready, s.Final}}
 		}
@@ -51,10 +52,10 @@ func coverageFor(a *Archive) coverage {
 		if len(spans) > 0 {
 			after = spans[len(spans)-1].end
 		}
-		tailMissing := len(s.Chunks) == 0 && s.ChunkCount > 0
+		tailMissing := len(spans) == 0
 		if n := len(s.Chunks); n > 0 {
 			last := s.Chunks[n-1]
-			tailMissing = last.Sequence != s.ChunkCount || last.Window != nil && (last.Window.End != after || last.Stats != s.Stats)
+			tailMissing = tailMissing || last.Sequence != s.ChunkCount || last.Window != nil && (lastCertified != s.ChunkCount || last.Stats != s.Stats)
 		}
 		if s.Final == 0 || tailMissing {
 			c.tails = append(c.tails, Tail{Source: s.Source, After: after, Until: s.Final})
@@ -74,14 +75,15 @@ func coverageFor(a *Archive) coverage {
 // interval across internal sampling boundaries only while sequence, record
 // inventory and cumulative counters agree. At both outer edges the socket
 // must have accounted for every selected datagram.
-func certified(s *Stream) []interval {
+func certified(s *Stream) ([]interval, int) {
+	var last int
 	var out []interval
 	var first, published *Window
 	prev := 0
 	for _, chunk := range s.Chunks {
 		w := chunk.Window
 		if w == nil {
-			return nil
+			return nil, 0
 		}
 		if chunk.Sequence != prev+1 {
 			first = nil
@@ -103,6 +105,7 @@ func certified(s *Stream) []interval {
 			first = nil
 			continue
 		}
+		last = chunk.Sequence
 		if published == first {
 			out[len(out)-1].end = w.End
 		} else {
@@ -110,7 +113,7 @@ func certified(s *Stream) []interval {
 			published = first
 		}
 	}
-	return out
+	return out, last
 }
 
 func (c coverage) covers(hops path, missing Hop, window interval) bool {
