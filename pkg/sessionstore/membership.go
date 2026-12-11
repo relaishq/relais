@@ -77,6 +77,7 @@ func (m *Memory) changeMembership(key string, change createMembership) error {
 		if m.liveMembers == nil {
 			m.liveMembers = make(map[string]string)
 		}
+		m.admitIdleRequest()
 		m.liveMembers[pending] = ""
 		return nil
 	}

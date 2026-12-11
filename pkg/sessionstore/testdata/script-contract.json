@@ -1,5 +1,5 @@
 {
-  "contract_version": 12,
+  "contract_version": 13,
   "scripts": {
     "clearInvalidRelayConfirmationLua": {
       "sha": "f657ebaf57aa1827c2200f90e629fb4c1f7a3d03",
@@ -15,7 +15,7 @@
       "sha": "fcc8459b250c1f3e9db82f7c62bd42360feec707"
     },
     "controlLeaseLua": {
-      "sha": "31c0a86f72debaf950f1714d747f4cc414f2aac4"
+      "sha": "04bfa2f4368caf03796b3b2758f28a221917162a"
     },
     "deleteRouteLua": {
       "sha": "fc9eb1fef7c80cccc8b7da1c177d1ccfb99ba28d"
@@ -59,7 +59,7 @@
       "sha": "f05e9e5220e6c292c863592f001f2492ba11c57c"
     },
     "wakeLua": {
-      "sha": "011147690521314adda91fb3b0dc6ef157f4c141"
+      "sha": "bf1280b58955c5c140c0ee0fa1ee94983544719d"
     }
   }
 }

@@ -275,6 +275,35 @@ the last call ends, even across long periods with no store writes.
 `TestUsageReadsOrderedFactsAcrossMissingEvidence` and
 `TestUsageCommandReadsStoppedDeploymentWithRestrictedACL` exercise these paths.
 
+### Idle proposals
+
+Set a positive `-idle-quiet-interval` on control with `-scale-to-zero-store`
+to enable proposals. Zero disables the timer. Embedded control uses
+`Config.IdleQuietInterval`. Rebuild installs or recovers the desired service
+generation before opening admission.
+
+Store script contract 13 and key contract 7 use the existing
+`control:{control}:wake` hash. The gate records the desired generation, a
+mutation sequence and whether admission at that sequence is closed. After
+two clear observations separated by the quiet interval, control proposes idle
+by comparing its lease, generation and sequence. The primary checks the local
+authority cutoff and rechecks wake, pending/live membership and exact cleanup
+in the same operation. Admission of a new wake, warm public create or keyed
+create advances the sequence and clears the proposal before dispatch. The
+supervisor continues to see the same desired generation throughout.
+
+Control checks worker identity and complete inventories, incoming assignments,
+worker lease indexes, routes, session intents, create outcomes and relay work.
+An incomplete scan restarts the quiet interval. A fresh controller checks
+an outstanding proposal against current evidence. New requests can invalidate
+it while control is down. A proposal keeps the deployment runnable. Participant
+quiescence and the final idle commit belong to the later idle protocol.
+
+`TestIdleProposalOrdersEveryReservation` and
+`TestDelayedWorkerCreateAcrossIdleProposal` exercise the admission boundary.
+`TestIdleRequiresCompleteQuietInventory` and
+`TestIdleProposalSurvivesControllerCrash` cover reconciliation and restart.
+
 ### Observed terminal cleanup
 
 Store script contract 10 and Redis key contract 4 add

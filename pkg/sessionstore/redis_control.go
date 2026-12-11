@@ -17,7 +17,7 @@ import (
 
 // All global coordination fits one persistent hash. TIME is evaluated on its
 // primary. Only numeric millisecond timestamps are ordered; epochs are strings.
-const controlLeaseLua = usageWriterLua + `
+const controlLeaseLua = usageWriterLua + idleAdmissionLua + `
 local op,holder,epoch,ttl=ARGV[1],ARGV[2],ARGV[3],tonumber(ARGV[4])
 local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
 local c=redis.call('HMGET',KEYS[1],'holder','epoch','expires','usage_width')
@@ -93,8 +93,9 @@ elseif op=='put' or op=='put_cleanup' then
  if ARGV[8]=='1' then
   if exists or reserved then return {5} end
   local count=redis.call('HLEN',members)
-  if count>=tonumber(ARGV[11]) or count+redis.call('HLEN',KEYS[#KEYS])>=tonumber(ARGV[12]) then return {3} end
+  if count>=tonumber(ARGV[11]) or count+redis.call('HLEN',KEYS[4])>=tonumber(ARGV[12]) then return {3} end
   if not redis.acl_check_cmd('HSET',members,pending,'') then return redis.error_reply('NOPERM reservation') end
+  admit(KEYS[5])
   write()
   redis.call('HSET',members,pending,'')
  elseif reserved then
@@ -153,7 +154,7 @@ func (r *Redis) controlOperation(ctx context.Context, op string, lease ControlLe
 		keys = append(keys, r.liveKey())
 	}
 	if op == "put" && len(keys) == 3 && extra[3] == true {
-		keys = append(keys, r.cleanupRecordsKey())
+		keys = append(keys, r.cleanupRecordsKey(), r.controlKey()+":wake")
 	}
 	if width := r.windowMS.Load(); width > 0 {
 		switch {

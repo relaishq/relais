@@ -110,6 +110,9 @@ func (m *Memory) ReserveWake(ctx context.Context, req WakeRequest, ttl time.Dura
 	}
 	if m.wakes == nil {
 		m.wakes = make(map[string]wakeEntry)
+	}
+	m.admitIdleRequest()
+	if m.wakeGeneration == "" {
 		m.wakeGeneration = rand.Text()
 	}
 	res := WakeReservation{RequestID: req.ID, Generation: m.wakeGeneration, Attempt: rand.Text()}

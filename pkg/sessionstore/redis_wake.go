@@ -13,10 +13,21 @@ import (
 	"github.com/relaishq/relais/pkg/storage"
 )
 
-// Both keys are in the deployment's {control} slot. Keep wake rows out of
-// the control journal's size limit. Generation outlives all reservations:
-// only the final idle decision may retire a generation (ADR 0017 section 3).
-const wakeLua = usageWriterLua + `
+// All three admission paths use the same wake hash. Use the ingress's existing
+// HGET/HSET permissions. Integer formatting is exact within Lua's safe range.
+const idleAdmissionLua = `
+local function admit(key)
+ local seq = redis.call('HGET',key,'sequence')
+ if seq then
+  assert(tonumber(seq)<9007199254740991,'idle sequence exhausted')
+  redis.call('HSET',key,'sequence',string.format('%.0f',tonumber(seq)+1),'proposed','0')
+ end
+end
+`
+
+// Wake rows and control share a deployment slot. Only the final idle decision
+// may retire the desired generation (ADR 0017 section 3).
+const wakeLua = usageWriterLua + idleAdmissionLua + `
 -- Common header: operation, control holder, epoch, request ID. Each operation
 -- names the remaining arguments where it consumes them.
 local OPERANDS, AFTER_PAYLOAD = 5, 8
@@ -42,17 +53,37 @@ local function live(field, value)
  return row
 end
 
+if op=='withdraw_idle' then
+ local gate=redis.call('HMGET',KEYS[1],'generation','sequence','proposed')
+ if gate[1]==ARGV[5] and gate[2]==ARGV[6] and gate[3]=='1' then admit(KEYS[1]) end
+ return {'ok'}
+end
 local field = 'request:'..id
-if op == 'reserve' or op == 'list' or op == 'supervise' then
- -- The hash contains at most the pending quota plus one generation field.
+local idle = op == 'observe_idle' or op == 'propose_idle'
+if idle or op == 'reserve' or op == 'list' or op == 'supervise' then
+ -- Only request rows consume the pending quota.
  local rows = redis.call('HGETALL',KEYS[1])
  local pending = {'ok'}
  local count = 0
  for i=1,#rows,2 do
-  if rows[i] ~= 'generation' and live(rows[i],rows[i+1]) then
+  if rows[i] ~= 'generation' and rows[i] ~= 'sequence' and rows[i] ~= 'proposed' and live(rows[i],rows[i+1]) then
    count = count + 1
    if op == 'list' then table.insert(pending,rows[i+1]) end
   end
+ end
+ if idle then
+  local gate=redis.call('HMGET',KEYS[1],'generation','sequence','proposed')
+  local busy=count>0 or redis.call('HLEN',KEYS[3])>0 or redis.call('HLEN',KEYS[4])>0
+  if op=='observe_idle' then
+   if not gate[2] then
+    gate={gate[1] or ARGV[5],'1','0'}
+    redis.call('HSET',KEYS[1],'generation',gate[1],'sequence',gate[2],'proposed',gate[3])
+   end
+   return {'ok',gate[1],gate[2],gate[3],busy and '1' or '0',tostring(now)}
+  end
+  if busy or gate[1]~=ARGV[5] or gate[2]~=ARGV[6] or now<tonumber(ARGV[7]) or now>=tonumber(ARGV[8]) then return {'ok','0'} end
+  redis.call('HSET',KEYS[1],'proposed','1')
+  return {'ok','1'}
  end
  if op == 'list' then return pending end
  if op == 'supervise' then return {'ok',redis.call('HGET',KEYS[1],'generation') or ''} end
@@ -63,6 +94,7 @@ if op == 'reserve' or op == 'list' or op == 'supervise' then
   return {'ok',value}
  end
  if count >= tonumber(limit) then return {'capacity'} end
+ admit(KEYS[1])
  redis.call('HSETNX',KEYS[1],'generation',generation)
  local row = {id=id,generation=redis.call('HGET',KEYS[1],'generation'),
   attempt=attempt,digest=digest,expires=now+tonumber(ttl),dispatched=false}
@@ -107,6 +139,7 @@ if op == 'begin_create' then
  local count=redis.call('HLEN',KEYS[#KEYS])
  if count+redis.call('HLEN',KEYS[#KEYS-1]) >= tonumber(cleanupLimit) or count >= tonumber(liveLimit) or redis.call('HLEN',journal) >= tonumber(limit) then return {'control_limit'} end
  if not redis.acl_check_cmd('HSET',KEYS[#KEYS],'pending:'..id,'') then return redis.error_reply('NOPERM membership reservation') end
+ admit(KEYS[1])
  if not warm then
   row.dispatched = true
   redis.call('HSET',KEYS[1],field,cjson.encode(row))
@@ -170,6 +203,8 @@ func (r *Redis) wakeKeys(op, id string) []string {
 		keys = append(keys, key)
 	}
 	switch op {
+	case "observe_idle", "propose_idle":
+		keys = append(keys, r.liveKey(), r.cleanupRecordsKey())
 	case "begin_create", "finish_create", "public_create", "create_record":
 		keys = append(keys, r.createRecordsKey())
 	}
