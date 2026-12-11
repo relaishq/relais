@@ -25,6 +25,8 @@ import (
 // unfenced live source or settles and requires the existing drop/rejoin ACK.
 // Preservation is one decision for the whole worker death cycle (ADR 0013).
 type Config struct {
+	// UsageWindow is the fixed UTC reporting interval in the managed store profile.
+	UsageWindow time.Duration
 	// WorkerCallCap limits calls plus incoming reservations; zero is unlimited.
 	WorkerCallCap int
 	// PoolSampleMaxAge marks cached telemetry stale (default five seconds).

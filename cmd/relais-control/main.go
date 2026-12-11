@@ -14,6 +14,7 @@ import (
 	"github.com/relaishq/relais/internal/processrun"
 	"github.com/relaishq/relais/pkg/buildinfo"
 	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 type workers []string
@@ -24,11 +25,15 @@ func run() error {
 	if len(os.Args) > 1 && os.Args[1] == "activate" {
 		return runActivation(os.Args[2:])
 	}
+	if len(os.Args) > 1 && os.Args[1] == "usage" {
+		return runUsage(os.Args[2:], os.Stdout)
+	}
 	var storeConfig processrun.StoreConfig
 	storeConfig.Flags(flag.CommandLine)
 	var relayURLs workers
 	flag.Var(&relayURLs, "relay", "relay control HTTP URL, or name=URL repeated for several relay slots")
 	httpAddr := flag.String("http", processrun.Env("RELAIS_CONTROL_HTTP", "127.0.0.1:0"), "WHIP and private heartbeat HTTP address")
+	usageWindow := flag.Duration("usage-window", sessionstore.DefaultUsageWindow, "fixed UTC reporting interval with -scale-to-zero-store")
 	profile := flag.Bool("scale-to-zero-store", false, "require all producers to use managed membership and exact cleanup")
 	demoRegister := flag.Bool("demo-register", false, "enable loopback demo replacement registration")
 	clockProber := flag.Bool("clock-prober", false, "enable private GET /clock for recorded frontend probes")
@@ -43,6 +48,9 @@ func run() error {
 	flag.Parse()
 	if *version {
 		return buildinfo.PrintVersion(os.Stdout, "relais-control")
+	}
+	if !*profile && *usageWindow != sessionstore.DefaultUsageWindow {
+		return errors.New("a non-default -usage-window requires -scale-to-zero-store")
 	}
 	if len(relayURLs) == 0 {
 		if endpoint := processrun.Env("RELAIS_RELAY_URL", ""); endpoint != "" {
@@ -92,7 +100,7 @@ func run() error {
 	}
 	defer func() { _ = frames.Close() }()
 	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
-		FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
+		UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
 		WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
 	})
 	if err := configureRelaySet(ctx, plane, relays); err != nil {

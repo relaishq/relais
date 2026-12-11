@@ -124,6 +124,7 @@ func (m *Memory) ClaimControl(ctx context.Context, holder string, ttl time.Durat
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
+	m.usage.begin(now.UnixMilli(), m.windowMS.Load(), m.controlLease.Epoch == 0)
 	if now.Before(m.controlLease.ExpiresAt) {
 		if m.controlLease.Holder == holder {
 			m.controlLease.ExpiresAt = now.Add(ttl)
@@ -238,6 +239,7 @@ func (m *Memory) putRecord(ctx context.Context, lease ControlLease, records *map
 		}
 		for _, l := range []Lease{d.current, d.previous} {
 			if field := liveField(l); field != "" && m.liveMembers[field] == l.Worker.String() {
+				m.usage.change(field, "")
 				delete(m.liveMembers, field)
 			}
 		}

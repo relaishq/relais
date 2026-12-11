@@ -238,3 +238,12 @@ func (c StoreConfig) OpenWakeIngress(ctx context.Context) (*sessionstore.RedisWa
 	}
 	return sessionstore.NewRedisWakeIngress(ctx, cfg)
 }
+
+// UsagePeak reads the deployment journal using only the operator credential.
+func (c StoreConfig) UsagePeak(ctx context.Context, durable bool) (sessionstore.UsageReport, error) {
+	cfg, err := c.redisConfig()
+	if err != nil {
+		return sessionstore.UsageReport{}, err
+	}
+	return sessionstore.ReadUsagePeak(ctx, cfg, durable)
+}
