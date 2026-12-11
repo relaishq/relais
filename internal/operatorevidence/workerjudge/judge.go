@@ -68,15 +68,16 @@ type Row struct {
 
 type TrackResult struct {
 	Verdict
-	Packets      int           `json:"packets"`
-	Returned     int           `json:"returned"`
-	Settled      int           `json:"settled"`
-	Event        *Bounds       `json:"eventGap"`
-	Baseline     int           `json:"baselineIntervals"`
-	Outside      time.Duration `json:"outsideGapNs"`
-	Tail         time.Duration `json:"tailNs"`
-	LastLiveSent time.Duration `json:"lastLiveSentNs,omitempty"`
-	FirstLive    time.Duration `json:"firstLiveNs,omitempty"`
+	Packets        int           `json:"packets"`
+	Returned       int           `json:"returned"`
+	Settled        int           `json:"settled"`
+	BudgetedLosses int           `json:"budgetedLosses,omitempty"`
+	Event          *Bounds       `json:"eventGap"`
+	Baseline       int           `json:"baselineIntervals"`
+	Outside        time.Duration `json:"outsideGapNs"`
+	Tail           time.Duration `json:"tailNs"`
+	LastLiveSent   time.Duration `json:"lastLiveSentNs,omitempty"`
+	FirstLive      time.Duration `json:"firstLiveNs,omitempty"`
 }
 
 var digestPattern = regexp.MustCompile("^[0-9a-f]{64}$")

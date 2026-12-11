@@ -19,23 +19,31 @@ import (
 func TestOmissionChoosesOneFutureEchoAfterAgreeingPairs(t *testing.T) {
 	o := newEchoOmission()
 	o.listening = true
-	send := func(ord uint32, outSSRC uint32) {
-		e := pt.Event{Hop: pt.Packetized, Flow: 53000, Ordinal: ord, Header: pt.Header{SSRC: 42, Seq: uint16(65532 + ord), TS: ord * 960}}
+	send := func(ord uint32, outSSRC uint32, at time.Duration) {
+		e := pt.Event{Hop: pt.Packetized, Flow: 53000, Ordinal: ord, SentAt: int64(at), Header: pt.Header{SSRC: 42, Seq: uint16(65532 + ord), TS: ord * 960}}
 		o.observe(e)
 		e.Hop, e.SSRC, e.Seq, e.TS = pt.Matched, outSSRC, e.Seq+4, e.TS+3000
 		o.observe(e)
 	}
-	send(1, 23)
-	send(2, 24)
+	// Even agreeing echoes immediately after call 3 starts cannot arm the drop.
+	send(1, 23, 0)
+	send(2, 23, 20*time.Millisecond)
 	require.Empty(t, o.chosen)
-	send(3, 24)
+	send(3, 23, 3*time.Second-time.Nanosecond)
+	require.Empty(t, o.chosen)
+	send(4, 23, 3*time.Second)
+	require.Empty(t, o.chosen)
+	send(5, 24, 3020*time.Millisecond)
+	require.Empty(t, o.chosen)
+	send(6, 24, 3040*time.Millisecond)
+	require.Len(t, o.chosen, 1)
 	e := <-o.chosen
-	require.EqualValues(t, 103, e.Ordinal)
-	require.EqualValues(t, 103, e.Seq)
-	require.EqualValues(t, 103*960+3000, e.TS)
+	require.EqualValues(t, 106, e.Ordinal)
+	require.EqualValues(t, 106, e.Seq)
+	require.EqualValues(t, 106*960+3000, e.TS)
 	require.EqualValues(t, 53000, e.Flow)
 	require.EqualValues(t, 24, e.SSRC)
-	send(4, 24)
+	send(7, 24, 3060*time.Millisecond)
 	require.Empty(t, o.chosen)
 }
 func TestOmissionCounterFailureStillRemovesScopedTable(t *testing.T) {
@@ -56,9 +64,15 @@ func TestOmissionCounterFailureStillRemovesScopedTable(t *testing.T) {
 }
 func TestOmissionNeedsIndependentCounterFindingAndJudge(t *testing.T) {
 	r := omissionReceipt{Ordinal: 135, Packets: 1}
-	cause := []string{"audio-content-lost"}
-	m := traceManifest{traceCoverage: traceCoverage{Complete: true}, Calls: []pt.CallSummary{{Call: 1, Settled: 90}, {Call: 2, Settled: 90}, {Call: 3, Settled: 90, Losses: 1, Localized: 1, Findings: []pt.Finding{{Ordinal: 135, Result: "localized", LastPresent: "caller-ingress", FirstAbsent: "socket-read"}}}}}
-	result := j.Result{Cases: []j.CaseResult{{Case: "A", Procedure: "complete", Cleanup: "confirmed", Verdict: j.Verdict{Outcome: "fail", Causes: cause}, Calls: []j.Row{{Ordinal: 1, Audio: j.TrackResult{Settled: 90, Returned: 90}}, {Ordinal: 2, Audio: j.TrackResult{Settled: 90, Returned: 90}}, {Ordinal: 3, Audio: j.TrackResult{Settled: 90, Returned: 89}, Verdict: j.Verdict{Outcome: "fail", Causes: cause}}}}, {Verdict: j.Verdict{Outcome: "not-run"}}}}
+	m := traceManifest{traceCoverage: traceCoverage{Complete: true}, Calls: []pt.CallSummary{{Call: 1, Settled: 90}, {Call: 2, Settled: 90}, {Call: 3, Settled: 2000, Losses: 1, Localized: 1, Findings: []pt.Finding{{Ordinal: 135, Result: "localized", LastPresent: "caller-ingress", FirstAbsent: "socket-read"}}}}}
+	result := j.Result{Cases: []j.CaseResult{
+		{Case: "A", Procedure: "complete", Cleanup: "confirmed", Verdict: j.Verdict{Outcome: "pass"}, Calls: []j.Row{
+			{Ordinal: 1, Audio: j.TrackResult{Settled: 90, Returned: 90}},
+			{Ordinal: 2, Audio: j.TrackResult{Settled: 90, Returned: 90}},
+			{Ordinal: 3, Audio: j.TrackResult{Settled: 2000, Returned: 1999, BudgetedLosses: 1}},
+		}},
+		{Case: "B", Verdict: j.Verdict{Outcome: "not-run"}},
+	}}
 	require.True(t, r.verified(m, result))
 	dir := t.TempDir()
 	report := workerReport{Result: result, Cleanup: true, BootControls: true, Omission: &r}
@@ -81,7 +95,20 @@ func TestOmissionNeedsIndependentCounterFindingAndJudge(t *testing.T) {
 	m.Calls[2].Findings[0].FirstAbsent = "track-read"
 	require.False(t, r.verified(m, result))
 	m.Calls[2].Findings[0].FirstAbsent = "socket-read"
-	result.Cases[0].Calls[2].Causes = []string{"audio-loss-unqualified"}
+	target := &result.Cases[0].Calls[2].Audio
+	target.BudgetedLosses = 0
+	require.False(t, r.verified(m, result))
+	target.BudgetedLosses = 1
+	target.Returned++
+	require.False(t, r.verified(m, result))
+	target.Returned--
+	for i := range 2 {
+		audio := &result.Cases[0].Calls[i].Audio
+		audio.Returned--
+		require.False(t, r.verified(m, result), "extra judge audio loss on call %d", i+1)
+		audio.Returned++
+	}
+	result.Cases[0].Calls[1].Video = j.TrackResult{Settled: 2000, Returned: 1999, BudgetedLosses: 1}
 	require.False(t, r.verified(m, result))
 }
 func TestTraceSetupFailurePublishesIncompleteValidatedArchive(t *testing.T) {

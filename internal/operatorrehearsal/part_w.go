@@ -195,6 +195,7 @@ func rehearseWorkersWithin(parent context.Context, c RehearseConfig, mode, execu
 	var private []string
 	var traceResult *traceManifest
 	if c.InjectEcho {
+		plan.StopAfterCaseA = true
 		r.Omission = &omissionReceipt{}
 	}
 	defer func() {

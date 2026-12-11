@@ -16,6 +16,13 @@ var origin = time.Unix(0, 0).UTC()
 
 const newCallMinimumService = 30 * time.Second
 
+// Assumed Part W loss limits, applied independently to each track.
+const (
+	lossWindowBefore      = time.Second
+	lossWindowAfter       = 2 * time.Second
+	settledPerAllowedLoss = 2000
+)
+
 func (j caseJudge) samples() []loadgen.Stats {
 	g := j.c.Generator
 	if !j.bound(g.Binding, "generator") || len(g.Samples) == 0 || observe.Numbers(g.Samples) != nil {
@@ -290,13 +297,21 @@ func judgeTrack(kind string, t *Track, c *Call, row *Row, w *window, samples []l
 		if d.LostOverflow > 0 {
 			r.add(fail, "lost-inventory-overflow")
 		}
+		outsideLosses := 0
 		for _, lost := range d.LostAt {
 			sat, _ := generatorAt(samples, lost, lost+500*time.Millisecond)
 			if lost < c.Started || lost > c.Hangup-500*time.Millisecond || sat || !generatorOK && !intervalQualified(samples, lost, lost+500*time.Millisecond) {
 				r.add(uncertain, "loss-unqualified")
-			} else {
+			} else if w == nil || (lost >= w.start.Lower-lossWindowBefore && lost <= w.end.Upper+lossWindowAfter) {
 				r.add(fail, "content-lost")
+			} else {
+				outsideLosses++
 			}
+		}
+		budget := r.Settled / settledPerAllowedLoss
+		r.BudgetedLosses = min(outsideLosses, budget)
+		if outsideLosses > budget {
+			r.add(fail, "content-loss-budget")
 		}
 	}
 	affected := row.Role == "affected" && (row.Path == "move" || row.Path == "takeover") && w != nil

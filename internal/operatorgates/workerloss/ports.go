@@ -13,11 +13,12 @@ import (
 // Plan identifies the authorized group and its original placement. The first
 // zone stays enabled during setup for B. Each case uses a fresh caller generation.
 type Plan struct {
-	Run         string
-	Builds      j.Builds
-	Group       string
-	Zones       [2]string
-	Generations [2]string
+	Run            string
+	Builds         j.Builds
+	Group          string
+	Zones          [2]string
+	Generations    [2]string
+	StopAfterCaseA bool // single-case omission rehearsal
 }
 
 // View joins one private control observation to the identified group. Policy

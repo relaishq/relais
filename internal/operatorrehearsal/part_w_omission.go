@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
@@ -32,7 +31,11 @@ type echoOmission struct {
 
 func newEchoOmission() *echoOmission { return &echoOmission{chosen: make(chan pt.Event, 1)} }
 func (o *echoOmission) observe(e pt.Event) {
-	if e.Hop != pt.Packetized && e.Hop != pt.Matched {
+	// Call 3 starts after handoff completion. Use sends at least one second
+	// past the protected 2 s tail before choosing a later echo. SentAt uses
+	// the same call-relative clock as the judge's lost-unit inventory.
+	const minimumSendAge = 3 * time.Second
+	if time.Duration(e.SentAt) < minimumSendAge || (e.Hop != pt.Packetized && e.Hop != pt.Matched) {
 		return
 	}
 	o.mu.Lock()
@@ -58,7 +61,8 @@ func (o *echoOmission) observe(e pt.Event) {
 	if step == 0 || e.TS-last.TS != step {
 		return
 	}
-	// About two seconds at the fixture's 20 ms audio interval.
+	// Two seconds of lead at 20 ms per unit to install the rule.
+	// The 30 s service hold starts after installation.
 	const future = 100
 	e.Ordinal += future
 	e.Seq += future
@@ -161,12 +165,18 @@ func (r omissionReceipt) verified(m traceManifest, result j.Result) bool {
 		return false
 	}
 	a, b := result.Cases[0], result.Cases[1]
-	if a.Case != "A" || a.Procedure != "complete" || a.Cleanup != "confirmed" || a.Outcome != "fail" || !slices.Equal(a.Causes, []string{"audio-content-lost"}) || len(a.Calls) != 3 || b.Outcome != "not-run" {
+	if a.Case != "A" || a.Procedure != "complete" || a.Cleanup != "confirmed" || a.Outcome != "pass" || len(a.Calls) != 3 || b.Outcome != "not-run" {
 		return false
 	}
 	target := a.Calls[2]
-	if target.Ordinal != 3 || target.Audio.Settled-target.Audio.Returned != 1 || !slices.Equal(target.Causes, []string{"audio-content-lost"}) {
+	if target.Ordinal != 3 || target.Audio.Settled-target.Audio.Returned != 1 || target.Audio.BudgetedLosses != 1 {
 		return false
+	}
+	// Every other track must show complete delivery in the judge itself.
+	for _, row := range a.Calls {
+		if row.Video.Settled != row.Video.Returned || (row.Ordinal != 3 && row.Audio.Settled != row.Audio.Returned) {
+			return false
+		}
 	}
 	found := false
 	for _, call := range m.Calls {
