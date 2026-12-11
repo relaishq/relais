@@ -16,15 +16,17 @@ import (
 // Both keys are in the deployment's {control} slot. Keep wake rows out of
 // the control journal's size limit. Generation outlives all reservations:
 // only the final idle decision may retire a generation (ADR 0017 section 3).
-const wakeLua = `
+const wakeLua = usageWriterLua + `
 -- Common header: operation, control holder, epoch, request ID. Each operation
 -- names the remaining arguments where it consumes them.
 local OPERANDS, AFTER_PAYLOAD = 5, 8
 local op, holder, epoch, id = unpack(ARGV)
 local clock = redis.call('TIME')
 local now = tonumber(clock[1])*1000 + math.floor(tonumber(clock[2])/1000)
+local usageWidth
 if op ~= 'reserve' and op ~= 'abandon' and op ~= 'supervise' then
- local lease = redis.call('HMGET',KEYS[2],'holder','epoch','expires')
+ local lease = redis.call('HMGET',KEYS[2],'holder','epoch','expires','usage_width')
+ usageWidth=lease[4]
  if holder == '' or lease[1] ~= holder or lease[2] ~= epoch or tonumber(lease[3]) <= now then
   return {'lease_lost'}
  end
@@ -116,13 +118,18 @@ if op == 'begin_create' then
  end
  redis.call('HSET',KEYS[#KEYS],'pending:'..id,'')
 elseif op == 'public_create' or op == 'finish_create' then
+ local hasUsage=(op=='public_create' and #KEYS==6) or (op=='finish_create' and #KEYS==5)
+ local members=KEYS[hasUsage and #KEYS-1 or #KEYS]
  local prior = redis.call('HGET',journal,record)
  if (not warm and not row.dispatched) or not prior then return {'conflict'} end
  local next, final = payload, true
  local pending='pending:'..id
- local reserved=redis.call('HEXISTS',KEYS[#KEYS],pending)
+ local reserved=redis.call('HEXISTS',members,pending)
  local member, worker = ARGV[#ARGV-1], ARGV[#ARGV]
- if reserved==1 and (not redis.acl_check_cmd('HDEL',KEYS[#KEYS],pending) or (member~='' and not redis.acl_check_cmd('HSET',KEYS[#KEYS],member,worker))) then return redis.error_reply('NOPERM membership decision') end
+ if reserved==1 and (not redis.acl_check_cmd('HDEL',members,pending) or (member~='' and not redis.acl_check_cmd('HSET',members,member,worker))) then return redis.error_reply('NOPERM membership decision') end
+ if reserved==1 and member~='' and usageWidth and not hasUsage then return redis.error_reply('usage journal required for admission') end
+ local recordUsage
+ if reserved==1 and member~='' then recordUsage=usage_change(hasUsage and KEYS[#KEYS],nil,member,now,usageWidth) end
  if op == 'public_create' then
   local decision, terminal, answer, expiry = unpack(ARGV,AFTER_PAYLOAD)
   if prior ~= payload then return {'conflict'} end
@@ -138,8 +145,8 @@ elseif op == 'public_create' or op == 'finish_create' then
   if type(removed) == 'table' and removed.err then redis.call('HSET',journal,record,prior); return removed end
  end
  if (final or member~='') and reserved==1 then
-  if member~='' then redis.call('HSET',KEYS[#KEYS],member,worker) end
-  redis.call('HDEL',KEYS[#KEYS],pending)
+  if member~='' then redis.call('HSET',members,member,worker); recordUsage() end
+  redis.call('HDEL',members,pending)
  end
 elseif op == 'settle' then
  if row.dispatched ~= (payload == 'true') then return {'conflict'} end
@@ -174,6 +181,9 @@ func (r *Redis) wakeKeys(op, id string) []string {
 			keys = append(keys, r.cleanupRecordsKey())
 		}
 		keys = append(keys, r.liveKey())
+	}
+	if r.windowMS.Load() > 0 && (op == "public_create" || op == "finish_create") {
+		keys = append(keys, r.usageKey())
 	}
 	return keys
 }

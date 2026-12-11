@@ -222,6 +222,59 @@ cleanup still owed. `TestRebuildPublishesCommittedTransferMembership` checks the
 same cleanup across move, takeover and rollback. `TestTransferredPendingCreateStaysVisible`
 checks profile startup with an outstanding create and transfer candidate.
 
+### Read the call peak while control is stopped
+
+In a fresh managed store profile, control sets the UTC reporting window on
+its first claim. The `-usage-window` flag takes a fixed duration in whole
+milliseconds and defaults to 24 hours. A non-default value requires
+`-scale-to-zero-store`. Windows align to the Unix epoch.
+Subsequent controllers must use the same configuration.
+
+Store script contract 12 and key contract 6 add
+`control:{control}:usage` in the deployment slot. Promoting pending membership
+appends an admission fact. Exchanging a live tenure for its cleanup receipt
+appends a terminal fact. A move transfers the incarnation to the successor.
+The event ID combines the fact kind with the opaque identity of the first
+admitted tenure. Each fact also records the sequence, store time, preceding
+decision time and window start. Signaling answers and cleanup payloads stay in
+their existing journals.
+
+Run `relais-control usage` with the normal Redis address, prefix and TLS
+settings. Supply a dedicated reader through `RELAIS_REDIS_USERNAME` and
+`RELAIS_REDIS_PASSWORD`. For standalone Redis its ACL needs `+ping +eval_ro
++time +hgetall` and access to the exact prefixed usage key. Cluster readers
+also need topology discovery with `+cluster|slots +command`. The command
+reads one primary snapshot and its clock, then prints JSON. It can run with
+all media and control processes stopped.
+
+Pass `-durable-store` only when every acknowledged write has survived since
+the deployment's usage origin. Losing an earlier terminal write can leave a
+call counted as active in later windows. The JSON field `origin` gives the
+store time when the deployment initialized usage. The reader omits it if the
+origin is unknown. The `durability` field is `"operator_asserted"` when the
+flag is set and `"unverified"` otherwise. Without the assertion both windows
+are incomplete.
+
+Each window includes its start, exclusive end, peak and last covered sequence.
+An incomplete peak is JSON `null`. The current window covers decisions through
+`observed_at`. If the window configuration is missing, the reader omits both
+windows’ unknown start and end times.
+
+When the store clock steps backward between decisions, a window that overlaps
+the reversed time span is incomplete. Later windows can be complete once
+their start passes the previous clock high. If the facts for a reversal are
+missing, the reader uses the retained high to bound the uncertainty.
+
+The store retains the most recent 4,096 decisions in a fixed ring and one
+binding per admitted tenure. A full ring overwrites its oldest fact in the
+same write. The reader replays from the empty deployment, or walks back from
+current membership through a contiguous suffix. A gap that prevents proof
+leaves the affected window incomplete. An idle window can report zero after
+the last call ends, even across long periods with no store writes.
+`TestUsageCountsOnlyCommittedMembershipEdges`, `TestUsageRolloverAndIdleEvidence`,
+`TestUsageReadsOrderedFactsAcrossMissingEvidence` and
+`TestUsageCommandReadsStoppedDeploymentWithRestrictedACL` exercise these paths.
+
 ### Observed terminal cleanup
 
 Store script contract 10 and Redis key contract 4 add

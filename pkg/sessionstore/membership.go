@@ -82,6 +82,7 @@ func (m *Memory) changeMembership(key string, change createMembership) error {
 	}
 	if _, exists := m.liveMembers[pending]; exists {
 		if field := liveField(change.admit); field != "" {
+			m.usage.change("", field)
 			m.liveMembers[field] = change.admit.Worker.String()
 		}
 		delete(m.liveMembers, pending)
@@ -125,6 +126,7 @@ func (m *Memory) ReplaceLiveTenure(ctx context.Context, lease ControlLease, from
 		return ErrLeaseLost
 	}
 	if field := liveField(from); m.liveMembers[field] == from.Worker.String() {
+		m.usage.change(field, liveField(to))
 		m.liveMembers[liveField(to)] = to.Worker.String()
 		delete(m.liveMembers, field)
 	}

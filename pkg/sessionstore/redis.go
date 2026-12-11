@@ -56,6 +56,7 @@ func (e *TransientError) Is(target error) bool { return target == ErrTransient }
 // Snapshots use per-session HKDF-SHA256 keys, version/key-ID headers and a
 // fenced per-put sequence authenticated with the session ID and header.
 type Redis struct {
+	usageConfig
 	client           redis.UniversalClient
 	stopRefresh      func()
 	prefix           string

@@ -35,6 +35,13 @@ func (p *Plane) EnableStoreProfile(ctx context.Context) (<-chan struct{}, error)
 			return nil, err
 		}
 	}
+	journal, ok := p.store.(sessionstore.UsageJournal)
+	if !ok {
+		return nil, fmt.Errorf("%w requires the usage journal", errProducerCoverage)
+	}
+	if err := journal.ConfigureUsage(p.config.UsageWindow); err != nil {
+		return nil, err
+	}
 	if p.producerCoverage == nil {
 		p.producerCoverage = make(chan struct{})
 	}

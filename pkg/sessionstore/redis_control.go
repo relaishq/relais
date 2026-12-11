@@ -17,13 +17,22 @@ import (
 
 // All global coordination fits one persistent hash. TIME is evaluated on its
 // primary. Only numeric millisecond timestamps are ordered; epochs are strings.
-const controlLeaseLua = `
+const controlLeaseLua = usageWriterLua + `
 local op,holder,epoch,ttl=ARGV[1],ARGV[2],ARGV[3],tonumber(ARGV[4])
 local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
-local c=redis.call('HMGET',KEYS[1],'holder','epoch','expires')
+local c=redis.call('HMGET',KEYS[1],'holder','epoch','expires','usage_width')
 local live=c[1] and c[1]~='' and tonumber(c[3])>now
 local function reply() return {1,c[1],c[2],c[3]} end
 if op=='claim' then
+ if c[4] and c[4]~=ARGV[5] then return {6} end
+ if KEYS[2] and not c[4] and (not live or c[1]==holder) then
+  local key=KEYS[2]
+  if not redis.acl_check_cmd('HSET',KEYS[1],'usage_width',ARGV[5]) or not redis.acl_check_cmd('HINCRBY',KEYS[1],'epoch',1) then return redis.error_reply('NOPERM usage initialization') end
+  local prior=redis.call('HLEN',key)>0
+  redis.call('HSET',key,'width',ARGV[5],'origin',now,'last',now,'seq',0,'active',0)
+  if c[2] or prior then redis.call('HSET',key,'uncertain',1) end
+  redis.call('HSET',KEYS[1],'usage_width',ARGV[5])
+ end
  if live then
   if c[1]==holder then
    c[3]=string.format('%.0f',now+ttl); redis.call('HSET',KEYS[1],'expires',c[3]); return reply()
@@ -41,9 +50,11 @@ elseif op=='release' then redis.call('HSET',KEYS[1],'holder','','expires','0'); 
 elseif op=='records' then return {1,redis.call('HGETALL',KEYS[1]),redis.call('HGETALL',KEYS[2])}
 elseif op=='has_live' then return {1,redis.call('HGET',KEYS[2],ARGV[5])==ARGV[6] and 1 or 0}
 elseif op=='replace_live' then
+ if c[4] and not KEYS[3] then return {6} end
  if redis.call('HGET',KEYS[2],ARGV[5])==ARGV[6] then
   if not redis.acl_check_cmd('HDEL',KEYS[2],ARGV[5]) then return redis.error_reply('NOPERM replacement') end
-  redis.call('HSET',KEYS[2],ARGV[7],ARGV[8]); redis.call('HDEL',KEYS[2],ARGV[5])
+  local record=usage_change(KEYS[3],ARGV[5],ARGV[7],now,c[4])
+  redis.call('HSET',KEYS[2],ARGV[7],ARGV[8]); redis.call('HDEL',KEYS[2],ARGV[5]); record()
  end
  return {1}
 elseif op=='members' or op=='cleanups' then return {1,redis.call('HGETALL',KEYS[2])}
@@ -52,7 +63,7 @@ elseif op=='retire_worker' then
 elseif op=='put' or op=='put_cleanup' then
  local field='record:'..ARGV[5]
  local journal = KEYS[2] or KEYS[1]
- local overhead = KEYS[2] and 0 or 3
+ local overhead = KEYS[2] and 0 or (c[4] and 4 or 3)
  local payload=ARGV[6]
  local exists=redis.call('HEXISTS',journal,field)==1
  if payload~='' and not exists and redis.call('HLEN',journal)>=tonumber(ARGV[7])+overhead then return {3} end
@@ -64,13 +75,17 @@ elseif op=='put' or op=='put_cleanup' then
  if op=='put_cleanup' then
   local remove={}
   for i=8,10,2 do
-   if ARGV[i]~='' and redis.call('HGET',members,ARGV[i])==ARGV[i+1] then table.insert(remove,ARGV[i]) end
+   if ARGV[i]~='' and ARGV[i]~=remove[1] and redis.call('HGET',members,ARGV[i])==ARGV[i+1] then table.insert(remove,ARGV[i]) end
   end
   if #remove==0 and not exists and payload~='' and redis.call('HLEN',members)+redis.call('HLEN',journal)>=tonumber(ARGV[7]) then return {3} end
   if #remove>0 and not redis.acl_check_cmd('HDEL',members,unpack(remove)) then return redis.error_reply('NOPERM retirement') end
+  if #remove>0 and c[4] and #KEYS<4 then return {6} end
+  local changes={}
+  for i,f in ipairs(remove) do changes[i]=usage_change(#KEYS>3 and KEYS[#KEYS],f,nil,now,c[4],i-1) end
   -- Preserve an existing two-tenure obligation on a single-tenure retry.
   if not exists or payload=='' or ARGV[8]=='' or ARGV[10]~='' then write() end
   if #remove>0 then redis.call('HDEL',members,unpack(remove)) end
+  for _,record in ipairs(changes) do record() end
   return {1}
  end
  local pending='pending:'..ARGV[5]
@@ -84,8 +99,11 @@ elseif op=='put' or op=='put_cleanup' then
   redis.call('HSET',members,pending,'')
  elseif reserved then
   if not redis.acl_check_cmd('HDEL',members,pending) or (ARGV[9]~='' and not redis.acl_check_cmd('HSET',members,ARGV[9],ARGV[10])) then return redis.error_reply('NOPERM promotion') end
+  if ARGV[9]~='' and c[4] and #KEYS<4 then return {6} end
+  local record
+  if ARGV[9]~='' then record=usage_change(#KEYS>3 and KEYS[#KEYS],nil,ARGV[9],now,c[4]) end
   write()
-  if ARGV[9]~='' then redis.call('HSET',members,ARGV[9],ARGV[10]) end
+  if record then redis.call('HSET',members,ARGV[9],ARGV[10]); record() end
   redis.call('HDEL',members,pending)
  else write() end
  return {1}
@@ -137,6 +155,15 @@ func (r *Redis) controlOperation(ctx context.Context, op string, lease ControlLe
 	if op == "put" && len(keys) == 3 && extra[3] == true {
 		keys = append(keys, r.cleanupRecordsKey())
 	}
+	if width := r.windowMS.Load(); width > 0 {
+		switch {
+		case op == "claim":
+			args = append(args, width)
+			keys = append(keys, r.usageKey())
+		case op == "replace_live" || op == "put_cleanup" || op == "put" && len(keys) == 3 && extra[4] != "":
+			keys = append(keys, r.usageKey())
+		}
+	}
 	reply, err := controlLeaseScript.Run(ctx, r.client, keys, args...).Slice()
 	if err != nil {
 		return nil, classify("control_"+op, err)
@@ -149,6 +176,8 @@ func (r *Redis) controlOperation(ctx context.Context, op string, lease ControlLe
 		return nil, ErrLeaseHeld
 	case int64(2):
 		return nil, ErrLeaseLost
+	case int64(6):
+		return nil, errors.New("sessionstore: usage window differs from deployment configuration")
 	case int64(5):
 		return nil, ErrWakeConflict
 	case int64(3):
