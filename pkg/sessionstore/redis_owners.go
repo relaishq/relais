@@ -50,4 +50,11 @@ func newKeylessRedis(ctx context.Context, cfg storage.RedisConfig, label string)
 func (r *RedisOwners) Owner(ctx context.Context, id string) (netip.AddrPort, error) {
 	return r.leases.Owner(ctx, id)
 }
+
+// ObserveIdle lets the runtime check the existing control-fenced proposal
+// without loading snapshot keys on the relay host.
+func (r *RedisOwners) ObserveIdle(ctx context.Context, guard ControlLease) (IdleObservation, error) {
+	return r.leases.ObserveIdle(ctx, guard)
+}
+
 func (r *RedisOwners) Close() error { return r.leases.Close() }

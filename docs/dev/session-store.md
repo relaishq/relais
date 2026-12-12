@@ -296,11 +296,57 @@ Control checks worker identity and complete inventories, incoming assignments,
 worker lease indexes, routes, session intents, create outcomes and relay work.
 An incomplete scan restarts the quiet interval. A fresh controller checks
 an outstanding proposal against current evidence. New requests can invalidate
-it while control is down. A proposal keeps the deployment runnable. Participant
-quiescence and the final idle commit belong to the later idle protocol.
+it while control is down. A proposal keeps the deployment runnable. The
+runtime can explicitly prepare a relay slot for retirement.
+The final deployment stop decision belongs to the idle coordinator.
 
 `TestIdleProposalOrdersEveryReservation` and
 `TestDelayedWorkerCreateAcrossIdleProposal` exercise the admission boundary.
+
+#### Relay slot retirement
+
+The runtime owns the slot roster and serializes launches, replacements and
+retirement. Start every eligible relay with its usual lease and address flags,
+plus `-runtime-generation GENERATION -runtime-socket PATH`. Use a separate Unix
+socket for each member in a runtime-owned mode-0700 directory. Connecting
+returns a JSON line containing the slot, fresh process instance and generation.
+Record the instance and socket for **each configured member** at launch. An
+unreachable member stays in the inventory. Replacing an instance requires
+reconciling the roster before another attempt.
+
+The coordinator invokes the relay stage after closing call admission and
+settling in-flight work. A quiet-interval proposal alone does not trigger it.
+On the relay host, run `relais-control stop-relay-slot -inventory FILE` with the
+deployment Redis settings. Its credential needs the existing fenced idle
+observation and relay tenure operations. It uses no session snapshot key.
+The runtime supplies the full inventory as a JSON array
+of `{"instance":"...","socket":"..."}` entries. On standard input pass the
+proposal and the active tenure captured for this attempt, for example
+
+```json
+{"slot":"r1","generation":"generation-id","sequence":12,"control":{"holder":"controller-instance","epoch":3},"forwarder":"relay-instance","epoch":5}
+```
+
+The command checks the fenced proposal and relay tenure, obtains a joined
+receipt from each observer, then requests one from the active forwarder. The
+forwarder disables forwarding, closes its shared listeners and joins packet,
+lookup and renewal work. The coordinator releases the exact tenure and returns
+the receipts on stdout. An error vetoes idle. Retry with the same plan and
+inventory while the proposal is current. A stopped process retains only its
+runtime listener to answer retries. The coordinator can resolve a lost release
+reply from the retained epoch and matching receipts.
+
+A new reservation can supersede the proposal during preparation. The runtime
+must keep admissions fenced until it has reconciled or replaced partially
+retired members. On wake, launch fresh instances with the normal relay command.
+Use generation-specific runtime paths, or retire the old receipt listeners
+before reusing their paths. Wait for the relay's normal readiness and fresh
+worker-leg enrollment before dispatching calls. The runtime must retain shared
+media and worker-leg addresses across starts. Deployment-wide admission and
+the final stop commit are coordinated separately from this relay stage.
+
+`TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes` exercises two
+standbys, delayed delivery, route recovery, dial-out enrollment and a real call.
 `TestIdleRequiresCompleteQuietInventory` and
 `TestIdleProposalSurvivesControllerCrash` cover reconciliation and restart.
 

@@ -1,0 +1,231 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/relaishq/relais/internal/clusterprocess"
+	"github.com/relaishq/relais/internal/relaylease"
+	"github.com/relaishq/relais/internal/relayruntime"
+	"github.com/relaishq/relais/internal/workerauth"
+	"github.com/relaishq/relais/pkg/callharness"
+	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
+	"github.com/relaishq/relais/pkg/storage"
+	"github.com/stretchr/testify/require"
+)
+
+func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
+	owners, addr, prefix := commandStore(t)
+	ctx := t.Context()
+	s, err := sessionstore.NewRedis(ctx, storage.RedisConfig{Addr: addr, Prefix: prefix}, make([]byte, 32))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s.Close()) }()
+	guard, err := s.ClaimControl(ctx, "controller", 30*time.Second)
+	require.NoError(t, err)
+	obs, err := s.ObserveIdle(ctx, guard)
+	require.NoError(t, err)
+	ok, err := s.ProposeIdle(ctx, guard, obs, obs.StoreTime.Add(time.Second))
+	require.NoError(t, err)
+	require.True(t, ok)
+	// Keep paths below the Unix socket address limit on macOS.
+	dir, err := os.MkdirTemp("/tmp", "relay-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.Remove(dir)) })
+	start := func(name, generation string, args ...string) (*clusterprocess.Child, relayruntime.Member) {
+		path := filepath.Join(dir, name)
+		c := startCommand(t, addr, prefix, append(args, "-host-id", "runtime-host", "-runtime-generation", generation, "-runtime-socket", path)...)
+		var identity relayruntime.Identity
+		require.Eventually(t, func() bool {
+			conn, e := net.DialTimeout("unix", path, time.Second)
+			if e != nil {
+				return false
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(time.Second))
+			return json.NewDecoder(conn).Decode(&identity) == nil
+		}, 5*time.Second, 10*time.Millisecond)
+		require.Equal(t, generation, identity.Generation)
+		require.Equal(t, "default", identity.Slot)
+		require.NotEmpty(t, identity.Instance)
+		return c, relayruntime.Member{Instance: identity.Instance, Socket: path}
+	}
+	a, active := start("a", obs.Generation)
+	ready := readyCommand(t, a)
+	fixed := []string{"-media", ready.Media, "-leg", ready.Leg, "-http", strings.TrimPrefix(ready.HTTP, "http://")}
+	b, first := start("b", obs.Generation, append([]string{"-standby"}, fixed...)...)
+	_, second := start("c", obs.Generation, append([]string{"-standby"}, fixed...)...)
+	initial, err := owners.GetRelay(ctx, "default")
+	require.NoError(t, err)
+	plan := relayruntime.Slot{Control: guard, Generation: obs.Generation, Sequence: obs.Sequence, Slot: "default", Epoch: initial.Epoch, Forwarder: active.Instance, Members: []relayruntime.Member{active, first, second}}
+	// A real paused standby cannot acknowledge. Active must keep renewing.
+	require.NoError(t, b.SignalGroup(syscall.SIGSTOP))
+	t.Cleanup(func() { _ = b.SignalGroup(syscall.SIGCONT) })
+	before, err := owners.GetRelay(ctx, "default")
+	require.NoError(t, err)
+	brief, cancel := context.WithTimeout(ctx, 360*time.Millisecond)
+	_, err = relayruntime.StopSlot(brief, owners, plan)
+	cancel()
+	require.Error(t, err)
+	require.Eventually(t, func() bool {
+		after, err := owners.GetRelay(ctx, "default")
+		return err == nil && after.Holder == before.Holder && after.ExpiresAt.After(before.ExpiresAt)
+	}, 2*time.Second, 20*time.Millisecond)
+	require.NoError(t, b.SignalGroup(syscall.SIGCONT))
+	// Deliver a stop then discard its reply. Retry must obtain the joined receipt.
+	old := relayruntime.Stop{Identity: relayruntime.Identity{Slot: plan.Slot, Instance: second.Instance, Generation: obs.Generation}, Sequence: obs.Sequence}
+	dropped, err := deliverStop(t, second, old)
+	require.NoError(t, err)
+	require.Equal(t, old, dropped.Stopped)
+	// A retry may recover this receipt only for the original stop attempt.
+	relabeled := old
+	relabeled.Sequence++
+	_, err = deliverStop(t, second, relabeled)
+	require.ErrorIs(t, err, io.EOF)
+	stillActive, err := s.GetRelay(ctx, plan.Slot)
+	require.NoError(t, err)
+	require.Equal(t, initial.Holder, stillActive.Holder)
+	// With both observers joined, an unresponsive forwarder still vetoes release,
+	// even if its renewal expires while it is paused.
+	firstStop := old
+	firstStop.Instance = first.Instance
+	acknowledged, err := deliverStop(t, first, firstStop)
+	require.NoError(t, err)
+	require.Equal(t, firstStop, acknowledged.Stopped)
+	require.NoError(t, a.SignalGroup(syscall.SIGSTOP))
+	t.Cleanup(func() { _ = a.SignalGroup(syscall.SIGCONT) })
+	bounded, stop := context.WithTimeout(ctx, 2*relaylease.DefaultTTL)
+	_, err = relayruntime.StopSlot(bounded, owners, plan)
+	stop()
+	require.Error(t, err)
+	stalled, err := owners.GetRelay(ctx, plan.Slot)
+	require.NoError(t, err)
+	require.Equal(t, initial.Holder, stalled.Forwarder)
+	require.Equal(t, initial.Epoch, stalled.Epoch)
+	require.True(t, stalled.Expired)
+	require.NoError(t, a.SignalGroup(syscall.SIGCONT))
+	receipts, err := relayruntime.StopSlot(ctx, owners, plan)
+	require.NoError(t, err)
+	require.Len(t, receipts, 3)
+	time.Sleep(2 * relaylease.DefaultTTL)
+	released, err := owners.GetRelay(ctx, "default")
+	require.NoError(t, err)
+	require.Equal(t, initial.Epoch, released.Epoch)
+	require.Empty(t, released.Forwarder)
+	require.Empty(t, released.Holder)
+	// Retire the runtime endpoints, then reuse a configured socket for a fresh instance.
+	// A delayed request carrying the old identity must leave the new relay serving.
+	a.Stop()
+	wake, err := s.ReserveWake(ctx, sessionstore.WakeRequest{ID: "after-idle"}, 10*time.Second)
+	require.NoError(t, err)
+	// A reservation can also rescind a proposal in the same deployment generation.
+	require.Equal(t, obs.Generation, wake.Generation)
+	// Exercise startup route recovery with fresh, still-valid evidence in the wake fixture.
+	lease, err := s.Claim(ctx, "wake-route", netip.MustParseAddrPort("127.0.0.1:30101"), 30*time.Second)
+	require.NoError(t, err)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	route := sessionstore.Route{Caller: netip.MustParseAddrPort("127.0.0.1:30102"), SessionID: lease.SessionID, Generation: lease.Epoch, ConfirmedAt: now, LastAuthenticated: now, ExpiresAt: now.Add(20 * time.Second)}
+	require.NoError(t, s.PutRoute(ctx, route, true))
+	fresh, member := start("a", wake.Generation, fixed...)
+	next := readyCommand(t, fresh)
+	b.Stop()
+	_, newObserver := start("b", wake.Generation, append([]string{"-standby"}, fixed...)...)
+	// Same slot, generation and observer role: only the instance distinguishes this delayed stop.
+	_, err = deliverStop(t, newObserver, firstStop)
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, ready.Media, next.Media)
+	require.Equal(t, ready.Leg, next.Leg)
+	delayed := receipts[len(receipts)-1]
+	// Bypass the client identity check to deliver the actual delayed bytes.
+	_, err = deliverStop(t, member, delayed)
+	require.ErrorIs(t, err, io.EOF)
+	current, err := owners.GetRelay(ctx, "default")
+	require.NoError(t, err)
+	require.Equal(t, member.Instance, current.Forwarder.Owner)
+	require.Greater(t, current.Epoch, initial.Epoch)
+	saved, err := s.LoadRoutes(ctx, 8)
+	require.NoError(t, err)
+	require.Len(t, saved, 1)
+	require.True(t, saved[0].ExpiresAt.Equal(route.ExpiresAt))
+	verifyAwakeMedia(t, s, next)
+}
+
+// deliverStop writes even a stale request onto the selected socket.
+func deliverStop(t *testing.T, target relayruntime.Member, cmd relayruntime.Stop) (relayruntime.Receipt, error) {
+	t.Helper()
+	conn, err := net.Dial("unix", target.Socket)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+	reader := json.NewDecoder(conn)
+	var hello relayruntime.Identity
+	require.NoError(t, reader.Decode(&hello))
+	require.Equal(t, target.Instance, hello.Instance)
+	require.NoError(t, json.NewEncoder(conn).Encode(cmd))
+	var reply relayruntime.Receipt
+	err = reader.Decode(&reply)
+	return reply, err
+}
+
+func verifyAwakeMedia(t *testing.T, store sessionstore.Store, ready clusterprocess.Ready) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	remote := &controlplane.RemoteRelay{URL: ready.HTTP}
+	pub := netip.MustParseAddrPort(ready.Media)
+	worker, err := mediaworker.New(mediaworker.Config{ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: netip.MustParseAddrPort(ready.Leg), PublicAddr: pub, Owners: store, DialOut: true}})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, worker.Close()) }()
+	plane := controlplane.New(remote, store)
+	status, err := remote.Status(ctx)
+	require.NoError(t, err)
+	require.Zero(t, status.Stats.Workers)
+	require.EqualValues(t, 1, status.Stats.RoutesRestored)
+	credential := workerauth.New()
+	plane.ConfigureWorkerRegistration(credential, false)
+	links := plane.ConfigureDialOut([]string{"0"}, remote)
+	signal := httptest.NewUnstartedServer(links.Handler(plane.ProcessHandler()))
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	signal.Config.Protocols = protocols
+	signal.Start()
+	defer signal.Close()
+	defer links.Close()
+	link := &controlplane.DialOut{Credential: credential, URL: signal.URL, Name: "0", Worker: worker, Ready: make(chan struct{})}
+	joined := make(chan struct{})
+	go func() { defer close(joined); _ = link.Run(ctx) }()
+	defer func() { cancel(); <-joined }()
+	select {
+	case <-link.Ready:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	status, err = remote.Status(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, status.Stats.Workers)
+	harness, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: signal.URL + "/calls", RelayAddr: pub}})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, harness.Close()) }()
+	call, err := harness.Dial(ctx, callharness.CallOptions{Worker: 0})
+	require.NoError(t, err)
+	require.NoError(t, call.SendMedia(ctx, 500*time.Millisecond))
+	report, err := call.Hangup(ctx)
+	require.NoError(t, err)
+	require.True(t, report.ConnectedThroughout())
+	require.Zero(t, report.DecryptionFailures.Total())
+	require.Len(t, report.Tracks, 1)
+	require.Positive(t, report.Tracks[0].Packets)
+}
