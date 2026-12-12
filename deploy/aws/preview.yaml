@@ -11,7 +11,7 @@ Parameters:
   ReleaseVersion:
     Type: String
     AllowedPattern: 0\.4\.([2-9]|[1-9][0-9]+)|0\.([5-9]|[1-9][0-9]+)\.[0-9]+|[1-9][0-9]*\.[0-9]+\.[0-9]+
-    Description: Requires a release with authenticated worker registration and the public /health endpoint.
+    Description: Requires a release with authenticated worker registration and the signal /health endpoint.
   ArchiveSHA256:
     Type: String
     AllowedPattern: '[a-f0-9]{64}'
@@ -1827,7 +1827,6 @@ Resources:
         - /calls/*
         - /status
         - /clock
-        - /health
       Actions:
       - Type: forward
         TargetGroupArn:
@@ -2114,6 +2113,7 @@ Resources:
             import subprocess
             import sys
             import time
+            import urllib.error
             import urllib.request
 
 
@@ -2156,6 +2156,25 @@ Resources:
                         raise RuntimeError('store requires maxmemory-policy=noeviction')
 
 
+            def component_ready(role, url):
+                try:
+                    response = urllib.request.urlopen(url, timeout=2, context=ssl._create_unverified_context())
+                except urllib.error.HTTPError as error:
+                    response = error
+                with response:
+                    if role == 'signal':
+                        states = {200: ('serving', 'intentionally_idle', 'relay_redundancy_missing'),
+                                  503: ('control_unavailable', 'cannot_activate')}.get(response.status, ())
+                        if not states:
+                            return False
+                        data = json.load(response)
+                        return isinstance(data, dict) and data.get('state') in states
+                    if not 200 <= response.status < 300:
+                        return False
+                    data = json.load(response)
+                    return role != 'control' or data.get('ready') is True
+
+
             def ready(config_path, env_path, timeout=180):
                 components = json.loads(Path(config_path).read_text())['components']
                 settings = dict(line.split('=', 1) for line in Path(env_path).read_text().splitlines() if line and not line.startswith('#'))
@@ -2169,13 +2188,8 @@ Resources:
                     url = ('https' if role == 'signal' else 'http') + '://' + address + ':' + settings.get(key, str(default)) + path
                     while time.monotonic() < deadline:
                         try:
-                            with urllib.request.urlopen(url, timeout=2, context=ssl._create_unverified_context()) as response:
-                                data = json.load(response)
-                                if role == 'signal':
-                                    if response.status == 200 and data.get('state') in ('serving', 'intentionally_idle', 'relay_redundancy_missing'):
-                                        break
-                                elif role != 'control' or data.get('ready') is True:
-                                    break
+                            if component_ready(role, url):
+                                break
                         except (OSError, ValueError):
                             pass
                         time.sleep(0.2)

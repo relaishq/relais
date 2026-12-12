@@ -323,7 +323,7 @@ def check(template):
                 assert p['SignalTargets']['HealthCheckPath'] == '/health'
                 assert p['SignalTargets']['Matcher'] == {'HttpCode': '200'}
                 route, = p['SignalRoutes']['Conditions']
-                assert route['Field'] == 'path-pattern' and set(route['Values']) == {'/calls', '/calls/*', '/status', '/clock', '/health'}
+                assert route['Field'] == 'path-pattern' and set(route['Values']) == {'/calls', '/calls/*', '/status', '/clock'}
                 assert p['SignalWafAssociation']['ResourceArn'] == 'SignalAlb'
                 assert p['SignalWaf']['Rules'][0]['Statement']['RateBasedStatement']['AggregateKeyType'] == 'IP'
                 assert store['UserGroupIds'] == ['StoreUsers']
@@ -374,7 +374,7 @@ def regression_tests(template):
     mutations += [
         ('health_path', lambda t: t['Resources']['SignalTargets']['Properties'].update(HealthCheckPath='/status')),
         ('health_rejects_401', lambda t: t['Resources']['SignalTargets']['Properties'].update(Matcher={'HttpCode': '200,401'})),
-        ('health_public_route', lambda t: t['Resources']['SignalRoutes']['Properties']['Conditions'][0]['Values'].remove('/health')),
+        ('health_public_route', lambda t: t['Resources']['SignalRoutes']['Properties']['Conditions'][0]['Values'].append('/health')),
         ('relay_set_release_floor', lambda t: t['Parameters']['ReleaseVersion'].update(AllowedPattern=r'0\.3\.[0-9]+|0\.4\.[0-9]+')),
         ('second_relay_always_on', lambda t: t['Resources']['RelayTwoHost'].update(Condition='Resilience')),
         ('second_relay_private_paths', lambda t: t['Resources']['RelayTwoInterface']['Properties'].update(GroupSet=[{'Ref': 'HostGroup'}])),

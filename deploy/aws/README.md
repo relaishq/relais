@@ -55,7 +55,7 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | Parameter | Selection |
 | --- | --- |
 | `Profile` | `lean` or `resilience`; default `lean` |
-| `ReleaseVersion` | Required stable version with public `/health` and authenticated registration, newer than `0.4.1`, without `v`; **no default** |
+| `ReleaseVersion` | Required stable version with signal `/health` and authenticated registration, newer than `0.4.1`, without `v`; **no default** |
 | `ArchiveSHA256` | Required lowercase SHA-256 of that release's Linux archive for the selected architecture |
 | `Architecture` | `arm64` (Graviton default) or `x86_64` (archive suffix `amd64`) |
 | `ArmInstanceType`, `X86InstanceType` | Defaults `m7g.large` and `m7i.large`; check regional availability and architecture compatibility |
@@ -82,7 +82,7 @@ checksum manifest. Boot downloads
 `https://github.com/relaishq/relais/releases/download/vVERSION/relais_VERSION_linux_ARCH.tar.gz`,
 checks its exact SHA-256, rejects unsafe archive members and starts nothing on
 a mismatch. This template requires a release newer than **v0.4.1** that includes
-authenticated worker registration and the public health endpoint. Older releases need the template from their own tag.
+authenticated worker registration and the signal health endpoint. Older releases need the template from their own tag.
 No release is selected by this template.
 
 Cloud-init uses the standard AL2023 AMI's AWS CLI v2, system Python and
@@ -179,9 +179,10 @@ poll interval, not measured; the paid acceptance run must confirm it.
 
 The only public ingress is relay **UDP 24780** and ALB **TCP 443**. HTTPS on
 the ALB reaches signaling over private HTTPS 24743. The target's certificate is
-self-signed; ALB does not verify backend certificates. Both profiles probe unauthenticated `GET /health` and accept only HTTP 200.
-The signal boot check uses the same endpoint. ALB forwards `/calls`, `/calls/*`, `/status`, `/clock` and `/health`;
-the existing signaling handler further limits methods and exact paths. WAF uses
+self-signed; ALB does not verify backend certificates. In both profiles, the target
+group probes unauthenticated `GET /health` directly on signal and accepts only
+HTTP 200. The public listener forwards only `/calls`, `/calls/*`, `/status` and
+`/clock`. The signaling handler further limits methods and exact paths. WAF uses
 the direct source IP, disables sampled requests and blocks excess requests.
 Rate enforcement is approximate; clients behind one NAT share a budget.
 [ALB target TLS](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html)
@@ -191,8 +192,10 @@ describe these limits (read 2026-10-19).
 ### Signaling health
 
 `GET /health` returns one JSON field, for example `{"state":"serving"}`.
-It sends one read-only request to control with a one-second deadline. The probe
-does not contact the activation service, read the session store or place a call.
+At boot, a valid state with its matching 200 or 503 response confirms that signal
+is listening, even while control is starting. For each probe, signal sends one
+read-only request to control with a one-second deadline. The probe does not
+contact the activation service, read the session store or place a call.
 
 | State | HTTP | Meaning and load-balancer decision |
 | --- | --- | --- |

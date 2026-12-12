@@ -126,7 +126,7 @@ class BootContracts(unittest.TestCase):
             env.update(extra or {})
             return subprocess.check_output(['bash', str(ROOT / 'boot/run.sh'), component], env=env, text=True).splitlines()
 
-    def test_signal_boot_probes_health_and_rejects_401(self):
+    def test_signal_boot_accepts_listening_even_when_control_unavailable(self):
         spec = importlib.util.spec_from_file_location('readiness', ROOT / 'boot/ready.py')
         readiness = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(readiness)
@@ -150,8 +150,13 @@ class BootContracts(unittest.TestCase):
                     self.assertEqual(fetch.call_args.args, ('https://127.0.0.1:24743/health',))
             for state in ('serving', 'relay_redundancy_missing', 'intentionally_idle'):
                 check(('{"state":"' + state + '"}').encode(), True)
+            for state in ('control_unavailable', 'cannot_activate'):
+                body = io.BytesIO(json.dumps({'state': state}).encode())
+                check(urllib.error.HTTPError('', 503, 'Unavailable', {}, body), True)
+            for body in (b'unknown upstream', b'[]', b'{"state":"unknown"}', b'{"state":"serving"}'):
+                check(urllib.error.HTTPError('', 503, 'Unavailable', {}, io.BytesIO(body)), False)
             check(b'{"ready":true}', False)
-            check(urllib.error.HTTPError('', 401, 'Unauthorized', {}, None), False)
+            check(urllib.error.HTTPError('', 401, 'Unauthorized', {}, io.BytesIO(b'{"state":"serving"}')), False)
 
     def test_replacement_signal_preserves_boot_result(self):
         prefix = (ROOT / 'boot/user-data.sh').read_text().split('trap finish EXIT')[0]

@@ -202,6 +202,38 @@ func TestPendingRelayJoinsWithoutControlRestart(t *testing.T) {
 	require.Equal(t, Serving, p.health().State)
 }
 
+func TestHealthCountsRelayPathsForPlaceableWorkers(t *testing.T) {
+	ctx := t.Context()
+	store := sessionstore.NewMemory()
+	relays := newAdmissionRelays(t, store)
+	p := New(relays[0], store)
+	configureAdmission(t, p, relays)
+	registerAdmissionWorker(t, p, store, relays[0].slot)
+	for _, r := range relays {
+		require.NoError(t, syncAdmission(ctx, p, r))
+	}
+
+	addr := netip.MustParseAddrPort("127.0.0.1:18004")
+	joining := &relayProtocolWorker{fakeWorker: &fakeWorker{addr: addr, store: store}}
+	require.NoError(t, p.Register("joining", addr, joining))
+	require.Equal(t, Serving, p.health().State, "the second worker has no acknowledged path yet")
+
+	require.NoError(t, syncAdmission(ctx, p, relays[0]))
+	require.Equal(t, RelayRedundancyMissing, p.health().State, "new placements on the second worker have only one path")
+
+	p.mu.Lock()
+	p.workers["joining"].observation.observeStatus(mediaworker.WorkerStatus{}, true, true)
+	p.mu.Unlock()
+	require.Equal(t, Serving, p.health().State, "a worker with unknown liveness cannot receive placements")
+	require.NoError(t, p.Heartbeat(addr))
+	require.Equal(t, RelayRedundancyMissing, p.health().State, "the heartbeat restores eligibility")
+
+	require.NoError(t, p.MarkDraining("joining"))
+	require.Equal(t, Serving, p.health().State, "the draining worker is excluded")
+	require.NoError(t, p.DrainRelay(ctx, relays[1].slot.ID))
+	require.Equal(t, RelayRedundancyMissing, p.health().State, "the draining relay leaves the first worker one path")
+}
+
 func TestEmptyNewRelayInstanceRejoinsAfterCompletedDrain(t *testing.T) {
 	store := sessionstore.NewMemory()
 	relays := newAdmissionRelays(t, store)

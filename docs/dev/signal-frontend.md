@@ -82,7 +82,7 @@ status, clock and requests for unknown paths. Invalid tokens return 401.
 | --- | --- |
 | `POST /calls` | Forward the SDP offer to control; return its SDP answer and relative `Location: /calls/{id}`. Use `Content-Type: application/sdp`. Only one `worker` query parameter is allowed; its value must contain 1 to 256 letters, digits, `-` or `_`. |
 | `DELETE /calls/{id}` | Hang up through control. IDs must be one segment using letters, digits, `-` or `_`. |
-| `GET /health` | Unauthenticated. Return one deployment state with HTTP 200 or 503. The probe reads control admission and relay pairing without waking the deployment. See [signaling health](../../deploy/aws/README.md#signaling-health). |
+| `GET /health` | Return one deployment state with HTTP 200 or 503 without authentication or wake. The AWS target group probes the signal port directly. The public ALB listener returns 404 for this path. See [signaling health](../../deploy/aws/README.md#signaling-health). |
 | `GET /status` | Fetch control status and return the sanitized polling view. |
 | `GET /clock` | Return frontend-host `received_at` and `sent_at` UTC timestamps in RFC 3339 format. |
 
