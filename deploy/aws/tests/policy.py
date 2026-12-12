@@ -39,7 +39,7 @@ EXPECTED_ACLS = {
         +hincrby +hdel +get +set +del +exists +incr +pttl +pexpire +pexpireat +zadd +zrange +zrem +scan
         ~relais:preview:* +type +hexists +hlen +watch +unwatch +multi +exec""".split(),
 }
-RETAINED = {'WorkerCredential', 'Store', 'StoreUsers', 'RelayPassword', 'SnapshotKey', 'WorkerStoreUser', 'SignalToken', 'PrivateB', 'StoreSubnets', 'RelayStoreUser', 'ControlPassword', 'Vpc', 'RelayAddress', 'RelayTwoAddress', 'ControlStoreUser', 'PrivateA', 'StoreGroup', 'WorkerPassword'}
+RETAINED = {'WorkerCredential', 'Store', 'StoreParameters', 'StoreUsers', 'RelayPassword', 'SnapshotKey', 'WorkerStoreUser', 'SignalToken', 'PrivateB', 'StoreSubnets', 'RelayStoreUser', 'ControlPassword', 'Vpc', 'RelayAddress', 'RelayTwoAddress', 'ControlStoreUser', 'PrivateA', 'StoreGroup', 'WorkerPassword'}
 
 SSM_ACTIONS = {'ssmmessages:CreateControlChannel', 'ssmmessages:CreateDataChannel',
                'ssmmessages:OpenControlChannel', 'ssmmessages:OpenDataChannel'}
@@ -281,6 +281,11 @@ def check(template):
                     assert store[field] is True, field
                 assert store['Durability'] == 'sync' and store['ClusterMode'] == 'enabled'
                 assert store['Engine'] == 'valkey' and store['EngineVersion'] == '9.0'
+                assert resources['Store']['Properties']['CacheParameterGroupName'] == {'Ref': 'StoreParameters'}
+                assert r['StoreParameters']['Type'] == 'AWS::ElastiCache::ParameterGroup'
+                parameters = p['StoreParameters']
+                assert parameters['CacheParameterGroupFamily'] == 'valkey9'
+                assert parameters['Properties'] == {'cluster-enabled': 'yes', 'maxmemory-policy': 'noeviction'}
                 # ElastiCache refuses ReplicasPerNodeGroup together with NodeGroupConfiguration ReplicaCount.
                 assert 'ReplicasPerNodeGroup' not in store
                 assert store['NumNodeGroups'] == len(store['NodeGroupConfiguration']) == 1
@@ -371,6 +376,8 @@ def regression_tests(template):
         ('no_fleet', lambda t: t['Resources'].update(FleetPool={'Type': 'AWS::EC2::EC2Fleet', 'Properties': {}})),
         ('no_spot_fleet', lambda t: t['Resources'].update(SpotPool={'Type': 'AWS::EC2::SpotFleet', 'Properties': {}})),
         ('no_managed_role_policy', lambda t: t['Resources']['WorkerRole']['Properties'].update(ManagedPolicyArns=['AdministratorAccess'])),
+        ('store_parameter_group_bound', lambda t: t['Resources']['Store']['Properties'].pop('CacheParameterGroupName')),
+        ('store_eviction_disabled', lambda t: t['Resources']['StoreParameters']['Properties']['Properties'].update({'maxmemory-policy': 'volatile-lru'})),
         ('store_role_group_attached', lambda t: t['Resources']['Store']['Properties'].pop('UserGroupIds')),
         ('no_extra_embedded_secret_file', lambda t: t['Resources']['BootFiles']['Metadata']['RelaisFiles'].update({'/etc/extra': {'content': 'RELAIS_SESSIONSTORE_KEY=literal', 'mode':'000600'}})),
         ('waf_blocks_excess', lambda t: t['Resources']['SignalWaf']['Properties']['Rules'][0].update(Action={'Count':{}})),

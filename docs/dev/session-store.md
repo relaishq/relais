@@ -824,6 +824,12 @@ API latency from 100 samples; these are not production network measurements.
 
 ### Qualify the reference store
 
+Redis and Valkey must use `maxmemory-policy=noeviction` to preserve Relais
+state under memory pressure. The AWS preview binds this policy in the template.
+After deployment, acceptance requires each store member's applied parameter
+group to report `noeviction` through ElastiCache. See the
+[preview store acceptance check](../../deploy/aws/README.md#store-acls-and-durability).
+
 Select `STORE_PROFILE=redis-reference` to exercise the standalone Redis adapter
 and encrypted Redis frame cache on one isolated primary. This matches the
 process settings `-redis=<primary-host:port> -redis-cluster=false` with the
