@@ -122,22 +122,32 @@ func launch(ctx context.Context, manager *clusterprocess.Manager, cfg config) (*
 		ready, err := readyChild(startup, child)
 		return child, ready, err
 	}
-	relayFlags := append(relayArgs(cfg), "-relay-lease", "r1", "-relay-slot", "r1")
+	singleRelay := workerdriver.IsCustom(selectedAgent(cfg))
+	relayFlags := relayArgs(cfg)
+	if !singleRelay {
+		relayFlags = append(relayFlags, "-relay-lease", "r1", "-relay-slot", "r1")
+	}
 	_, relay, err := start(ctx, "relay", processEnv("", addr, prefix, false), append([]string{filepath.Join(bin, "relais-relay")}, relayFlags...)...)
 	if err != nil {
 		return nil, err
 	}
-	secondFlags := append(relayArgs(cfg), "-relay-lease", "r2", "-relay-slot", "r2")
-	_, secondRelay, err := start(ctx, "relay-r2", processEnv("", addr, prefix, false), append([]string{filepath.Join(bin, "relais-relay")}, secondFlags...)...)
-	if err != nil {
-		return nil, err
+	relayMedia := []string{relay.Media}
+	controlRelays := []string{"-relay", relay.HTTP}
+	if !singleRelay {
+		secondFlags := append(relayArgs(cfg), "-relay-lease", "r2", "-relay-slot", "r2")
+		_, secondRelay, err := start(ctx, "relay-r2", processEnv("", addr, prefix, false), append([]string{filepath.Join(bin, "relais-relay")}, secondFlags...)...)
+		if err != nil {
+			return nil, err
+		}
+		relayMedia = append(relayMedia, secondRelay.Media)
+		controlRelays = []string{"-relay", "r1=" + relay.HTTP, "-relay", "r2=" + secondRelay.HTTP}
 	}
 	controlAddr, err := clusterprocess.FreeTCP()
 	if err != nil {
 		return nil, err
 	}
 	d := &demo{ctx: ctx, client: &http.Client{Timeout: 10 * time.Second}, control: "http://" + controlAddr, relay: relay.Media, redis: addr, dir: dir, workers: map[string]*workerProcess{}, publicHost: cfg.LocalNetwork, launchToken: token, launchID: id, agentName: selectedAgent(cfg), relayBuffer: selectedRelayBuffer(cfg)}
-	d.relays = []string{relay.Media, secondRelay.Media}
+	d.relays = relayMedia
 	if err := d.prepareResults(cfg.ResultsDir); err != nil {
 		return nil, err
 	}
@@ -157,7 +167,7 @@ func launch(ctx context.Context, manager *clusterprocess.Manager, cfg config) (*
 		}
 		return &workerProcess{child: child, URL: ready.HTTP}, nil
 	}
-	args := []string{filepath.Join(bin, "relais-control"), "-http", controlAddr, "-relay", "r1=" + relay.HTTP, "-relay", "r2=" + secondRelay.HTTP, "-demo-register"}
+	args := append([]string{filepath.Join(bin, "relais-control"), "-http", controlAddr, "-demo-register"}, controlRelays...)
 	for i := 0; i < 3; i++ {
 		name := fmt.Sprintf("%d", i)
 		worker, err := d.spawn(ctx, name)

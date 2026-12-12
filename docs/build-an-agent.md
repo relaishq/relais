@@ -40,7 +40,8 @@ SDK with `go get github.com/relaishq/relais@v0.4.1`. Copy
 
 ## Hear it in your browser
 
-Start an owned three-worker demo on a separate loopback port:
+Start the custom-agent demo on a separate loopback port. It launches one relay
+and three workers.
 
 ```sh
 ./bin/relais-demo -http=127.0.0.1:19101 -worker-bin=bin/delayed-loopback -agent=delayed-loopback/v1
@@ -62,11 +63,28 @@ or Drain preserves accepted buffered playback. The scripted API smoke verifies
 returned encoded audio, decoded video, Move/Drain/Kill, and process cleanup.
 It does not prove browser microphone capture or that a person heard playback.
 
-Run it in the local topology with the same overrides (use a private state
-folder and separate ports):
+## Run a custom Go agent locally
+
+With `-single-relay`, the launcher runs one relay and two workers with the
+same agent registration.
+This profile supports planned moves, worker drains and worker crash takeover.
+Move and drain carry accepted buffered audio. After a worker crash, the next
+worker resumes from the checkpoint and loses move-only audio. **Losing the
+relay host ends its calls.**
+
+Start the example from the repository root with a private state directory.
 
 ```sh
-PORT_BASE=35600 deploy/local/start.sh -bin bin -worker-bin bin/delayed-loopback -agent delayed-loopback/v1 -state /tmp/relais-custom-local -redis-port 19380
+PORT_BASE=35600 deploy/local/start.sh -single-relay -bin bin -worker-bin bin/delayed-loopback -agent delayed-loopback/v1 -state /tmp/relais-custom-local -redis-port 19380
+```
+
+Use the printed signal URL, CA certificate and token for the call. Without
+`-single-relay`, the launcher starts a relay set. Creating a call with a v2
+agent on that set returns HTTP 400 with code `relay_unsupported` and the
+message “unsupported relay configuration for this call (custom Go agents
+require a single relay)”. Stop the topology before changing profiles.
+
+```sh
 deploy/local/stop.sh -state /tmp/relais-custom-local
 ```
 

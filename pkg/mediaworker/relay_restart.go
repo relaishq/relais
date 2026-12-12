@@ -22,6 +22,7 @@ const relaySessionStateVersion = 11
 var ErrRestartMismatch = errors.New("mediaworker: restart_mismatch")
 var ErrRelaySwitched = errors.New("mediaworker: relay already switched")
 var ErrRelayUnsupported = errors.New("mediaworker: relay change unsupported")
+var errAgentRelaySet = fmt.Errorf("%w: custom Go agents require a single relay", ErrRelayUnsupported)
 
 type RelaySlot struct {
 	ID     string         `json:"id"`

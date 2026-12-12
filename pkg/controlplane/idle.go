@@ -251,7 +251,7 @@ func (p *Plane) idleInventoriesClear(ctx context.Context, guard sessionstore.Con
 				return false, err
 			}
 			switch intent.Disposition {
-			case "answered", "ended", "expired", createNotAdmitted, "conflict", "failed", "recovered", "not_sent", "draining", "unsupported", "capacity", "created":
+			case "answered", "ended", "expired", createNotAdmitted, "conflict", "failed", "recovered", "not_sent", "draining", "unsupported", "relay_unsupported", "capacity", "created":
 				// A completed receipt can outlive the call.
 			default:
 				return false, nil
