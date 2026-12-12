@@ -81,8 +81,8 @@ PORT_BASE=35600 deploy/local/start.sh -single-relay -bin bin -worker-bin bin/del
 Use the printed signal URL, CA certificate and token for the call. Without
 `-single-relay`, the launcher starts a relay set. Creating a call with a v2
 agent on that set returns HTTP 400 with code `relay_unsupported` and the
-message “unsupported relay configuration for this call (custom Go agents
-require a single relay)”. Stop the topology before changing profiles.
+message “unsupported relay configuration for this call (for example, custom Go
+agents require a single relay)”. Stop the topology before changing profiles.
 
 ```sh
 deploy/local/stop.sh -state /tmp/relais-custom-local

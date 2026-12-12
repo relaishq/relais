@@ -30,7 +30,8 @@ processes on Ctrl-C. No external audio service, data channel, native codec
 installation, or runtime encoder is needed.
 
 For a source-built custom worker, the launcher accepts `-worker-bin` and a
-custom `-agent` name, including replacement workers. See
+custom `-agent` name, including replacement workers. With `deploy/local/start.sh`,
+add `-single-relay` because custom Go agents require one relay. See
 [Hear it in your browser](build-an-agent.md#hear-it-in-your-browser) for the
 keyless delayed-loopback command. Its delayed audio does not satisfy echo gap
 or tone/count checks; the page marks custom application continuity inconclusive.

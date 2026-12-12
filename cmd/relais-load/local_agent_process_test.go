@@ -81,7 +81,7 @@ func TestLocalCustomAgentCall(t *testing.T) {
 			if profile == "relay-set" {
 				require.ErrorContains(t, err, "400 Bad Request")
 				require.ErrorContains(t, err, `"code":"relay_unsupported"`)
-				require.ErrorContains(t, err, "custom Go agents require a single relay")
+				require.ErrorContains(t, err, "for example, custom Go agents require a single relay")
 				return
 			}
 			require.NoError(t, err)

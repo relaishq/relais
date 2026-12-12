@@ -1,6 +1,7 @@
 package mediaworker
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
@@ -151,6 +153,72 @@ func TestStoredCreateFailureReturnsDefiniteResult(t *testing.T) {
 	require.ErrorIs(t, err, ErrCreateFailed)
 	require.Empty(t, reply)
 	require.Zero(t, w.SessionCount())
+}
+
+// Expose only Store, so a successful claim reaches the missing RelayAssignments check.
+type createClaimRecorder struct {
+	sessionstore.Store
+	claimed sessionstore.Lease
+}
+
+func (s *createClaimRecorder) Claim(ctx context.Context, id string, owner netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+	lease, err := s.Store.Claim(ctx, id, owner, ttl)
+	s.claimed = lease
+	return lease, err
+}
+
+func TestKeyedCreateRetainsRelayRefusal(t *testing.T) {
+	var v2 AgentConfig
+	v2UnitRegistration(&v2UnitAgent{state: agent.State{Version: 1}}, agent.Limits{}, nil)(&v2)
+	for _, tc := range []struct {
+		name, code string
+		cfg        Config
+		wantClaim  bool
+	}{
+		{"v2 agent", "relay_unsupported", Config{Agent: v2}, false},
+		{"component mode", "create_failed", Config{SplitCheckpoints: true}, false},
+		{"missing relay assignments after claim", "create_failed", Config{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := &createClaimRecorder{Store: sessionstore.NewMemory()}
+			first := netip.MustParseAddrPort("127.0.0.1:1")
+			second := netip.MustParseAddrPort("127.0.0.1:2")
+			tc.cfg.Relay = &RelayConfig{Owners: store, Addr: first, PublicAddr: first}
+			w, err := New(tc.cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, w.Close()) })
+			// Exercise create admission itself. ConfigureRelays would already
+			// refuse to enroll a worker in component mode.
+			w.mu.Lock()
+			w.relaySlots = map[string]RelaySlot{
+				"r1": {ID: "r1", Leg: first, Public: first},
+				"r2": {ID: "r2", Leg: second, Public: second},
+			}
+			w.mu.Unlock()
+
+			server := httptest.NewServer(w.PrivateHandler())
+			t.Cleanup(server.Close)
+			req := CreateRequest{Instance: w.instance, Target: w.LocalAddr(), Offer: testOffer(testOfferAttrs{}), RelaySlot: "r1", Reservation: NewCreateKey(), Binding: strings.Repeat("a", 64)}
+			var reply CreateReply
+			err = privateapi.Do(ctx, server.Client(), server.URL, http.MethodPost, "/sessions", req, &reply, RemoteErrors)
+			require.ErrorIs(t, err, RemoteErrors[tc.code])
+			require.ErrorContains(t, err, ErrRelayUnsupported.Error())
+			require.Empty(t, reply)
+			reply, err = w.LookupCreate(ctx, CreateLookup{Instance: req.Instance, Reservation: req.Reservation, Binding: req.Binding})
+			require.ErrorIs(t, err, RemoteErrors[tc.code])
+			require.Empty(t, reply)
+			require.Zero(t, w.SessionCount())
+			if tc.wantClaim {
+				require.Equal(t, req.Reservation, store.claimed.CreateReservation)
+				ended, err := store.Get(ctx, store.claimed.SessionID)
+				require.ErrorIs(t, err, sessionstore.ErrEnded)
+				require.Equal(t, store.claimed.Epoch, ended.Epoch)
+			} else {
+				require.Zero(t, store.claimed)
+			}
+		})
+	}
 }
 
 func TestUnkeyedWorkerCreateDoesNotRetainAnswer(t *testing.T) {
