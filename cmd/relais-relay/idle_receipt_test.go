@@ -191,6 +191,39 @@ func TestJoinedRelayPersistsReceiptBeforeReply(t *testing.T) {
 	requireStopRefusal(t, observer, stop, relayruntime.Superseded)
 }
 
+func TestWithdrawnFirstStopKeepsStandbyEligibleForTakeover(t *testing.T) {
+	owners, addr, prefix := commandStore(t)
+	db, guard, obs := proposeRelayIdle(t, addr, prefix)
+	ctx := t.Context()
+	active := startCommand(t, addr, prefix, "-host-id", "receipt-host")
+	ready := readyCommand(t, active)
+	before, err := owners.GetRelay(ctx, "default")
+	require.NoError(t, err)
+
+	path := filepath.Join(shortRuntimeDir(t), "standby")
+	standby := startCommand(t, addr, prefix, "-standby", "-host-id", "receipt-host",
+		"-runtime-generation", obs.Generation, "-runtime-socket", path,
+		"-media", ready.Media, "-leg", ready.Leg, "-http", strings.TrimPrefix(ready.HTTP, "http://"))
+	id := runtimeIdentity(t, path)
+	stop := relayruntime.Stop{Identity: id, Sequence: obs.Sequence}
+	require.NoError(t, db.FreezeRelayIdle(ctx, guard, sessionstore.RelayIdleRoster{
+		RelayIdleProposal: stop.StoreReceipt().RelayIdleProposal,
+		Members:           []string{before.Forwarder.Owner, id.Instance},
+		Forwarder:         before.Forwarder.Owner,
+		Epoch:             before.Epoch,
+	}))
+	require.NoError(t, db.WithdrawIdle(ctx, guard, obs))
+	requireStopRefusal(t, relayruntime.Member{Instance: id.Instance, Socket: path}, stop, relayruntime.Superseded)
+
+	// A standby that joined and only then refused the receipt cannot take over.
+	active.Stop()
+	readyCommand(t, standby)
+	after, err := owners.GetRelay(ctx, id.Slot)
+	require.NoError(t, err)
+	require.Equal(t, id.Instance, after.Forwarder.Owner)
+	require.Greater(t, after.Epoch, before.Epoch)
+}
+
 func TestStandbyWinningInFlightClaimCannotSignObserverStop(t *testing.T) {
 	owners, addr, prefix := commandStore(t)
 	db, guard, obs := proposeRelayIdle(t, addr, prefix)

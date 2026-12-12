@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -84,6 +85,49 @@ func TestRelayIdleReceiptRequiresExactMemberAndProposal(t *testing.T) {
 		require.NoError(t, coordinator.FreezeRelayIdle(ctx, guard, roster))
 		require.ErrorIs(t, coordinator.CompleteRelayIdle(ctx, guard, roster), ErrWakeConflict)
 		require.ErrorIs(t, member.RecordRelayIdleReceipt(ctx, b), ErrWakeConflict)
+	})
+}
+
+func TestRelayIdleRequiresProposalExactRosterAndCurrentControl(t *testing.T) {
+	forComponentStores(t, func(t *testing.T, s Store) {
+		ctx := t.Context()
+		control, idle := s.(ControlStore), s.(IdleStore)
+		coordinator, relay := s.(RelayIdleStore), s.(RelayIdleMember)
+		guard, err := control.ClaimControl(ctx, "control", 30*time.Second)
+		require.NoError(t, err)
+		obs, err := idle.ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		require.False(t, obs.Proposed)
+		p := RelayIdleProposal{Slot: "one", Generation: obs.Generation, Sequence: obs.Sequence}
+		roster := RelayIdleRoster{RelayIdleProposal: p, Forwarder: "a", Epoch: 7, Members: []string{"a"}}
+		receipt := RelayIdleReceipt{RelayIdleProposal: p, Instance: "a", Epoch: 7}
+
+		t.Run("observed only", func(t *testing.T) {
+			assert.ErrorIs(t, coordinator.FreezeRelayIdle(ctx, guard, roster), ErrWakeConflict)
+			assert.ErrorIs(t, relay.RecordRelayIdleReceipt(ctx, receipt), ErrWakeConflict)
+		})
+		ok, err := idle.ProposeIdle(ctx, guard, obs, obs.StoreTime.Add(time.Second))
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.NoError(t, coordinator.FreezeRelayIdle(ctx, guard, roster))
+		require.NoError(t, relay.RecordRelayIdleReceipt(ctx, receipt))
+		require.NoError(t, coordinator.CheckRelayIdleReceipts(ctx, guard, roster))
+
+		t.Run("changed epoch after all receipts", func(t *testing.T) {
+			changed := roster
+			changed.Epoch++
+			assert.ErrorIs(t, coordinator.CheckRelayIdleReceipts(ctx, guard, changed), ErrWakeConflict)
+			assert.ErrorIs(t, coordinator.CompleteRelayIdle(ctx, guard, changed), ErrWakeConflict)
+			requireRelayReleaseMarker(t, s, p.Slot, false)
+		})
+		t.Run("previous control tenure", func(t *testing.T) {
+			require.NoError(t, control.ReleaseControl(ctx, guard))
+			next, err := control.ClaimControl(ctx, guard.Holder, 30*time.Second)
+			require.NoError(t, err)
+			require.Greater(t, next.Epoch, guard.Epoch)
+			require.ErrorIs(t, coordinator.CheckRelayIdleReceipts(ctx, guard, roster), ErrLeaseLost)
+			require.NoError(t, coordinator.CheckRelayIdleReceipts(ctx, next, roster))
+		})
 	})
 }
 
