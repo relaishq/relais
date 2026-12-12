@@ -114,15 +114,11 @@ func stopSlot(ctx context.Context, s store, p Slot, exchange func(context.Contex
 		return l, nil
 	}
 	var receipts []Stop
-	for i, m := range append(observers, active) {
-		l, err := check()
-		if err != nil {
+	for _, m := range append(observers, active) {
+		// A joined forwarder no longer renews, even if its receipt or release
+		// failed. Match the tenure and collect its exact receipt on retry.
+		if _, err := check(); err != nil {
 			return nil, err
-		}
-		// Keep standbys eligible to take over a stale forwarder. A released
-		// tenure at this epoch can still settle an earlier lost release reply.
-		if i == 0 && l.Holder.Owner != "" && l.Expired {
-			return nil, sessionstore.ErrLeaseLost
 		}
 		cmd := Stop{Identity: Identity{Slot: p.Slot, Instance: m.Instance, Generation: p.Generation}, Sequence: p.Sequence}
 		if m == active {

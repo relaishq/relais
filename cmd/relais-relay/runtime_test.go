@@ -118,10 +118,6 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	require.Equal(t, initial.Epoch, stalled.Epoch)
 	require.True(t, stalled.Expired)
 	require.NoError(t, a.SignalGroup(syscall.SIGCONT))
-	require.Eventually(t, func() bool {
-		renewed, err := owners.GetRelay(ctx, plan.Slot)
-		return err == nil && renewed.Holder == initial.Holder && !renewed.Expired
-	}, 2*time.Second, 20*time.Millisecond)
 	receipts, err := relayruntime.StopSlot(ctx, owners, plan)
 	require.NoError(t, err)
 	require.Len(t, receipts, 3)

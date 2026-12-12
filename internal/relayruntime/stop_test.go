@@ -146,6 +146,73 @@ func (s *lostRelease) ReleaseRelay(ctx context.Context, l sessionstore.RelayLeas
 	return err
 }
 
+// A failed write leaves the joined forwarder recorded as the holder.
+type failedRelease struct{ testStore }
+
+var errReleaseUnavailable = errors.New("release unavailable")
+
+func (failedRelease) ReleaseRelay(context.Context, sessionstore.RelayLease) error {
+	return errReleaseUnavailable
+}
+
+func TestRetryReleasesExpiredJoinedForwarder(t *testing.T) {
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			for _, fault := range []string{"lost forwarder receipt", "release failed before write"} {
+				t.Run(fault, func(t *testing.T) {
+					ctx := t.Context()
+					s := runtimeTestStore(t, backend)
+					plan, lease := proposedSlot(t, s)
+					var first store = s
+					wantErr := io.EOF
+					if fault == "release failed before write" {
+						first = failedRelease{s}
+						wantErr = errReleaseUnavailable
+					}
+					// Each member retains its joined receipt at its own socket.
+					joined := map[string]Stop{}
+					receipts, err := stopSlot(ctx, first, plan, func(ctx context.Context, path string, cmd Stop) (Stop, error) {
+						joined[path] = cmd
+						if cmd.Instance == plan.Forwarder {
+							_, err := s.RenewRelay(ctx, lease, 300*time.Millisecond)
+							require.NoError(t, err)
+							if fault == "lost forwarder receipt" {
+								return Stop{}, io.EOF
+							}
+						}
+						return cmd, nil
+					})
+					require.ErrorIs(t, err, wantErr)
+					require.Empty(t, receipts)
+					want := []Stop{
+						{Identity: Identity{plan.Slot, "b", plan.Generation}, Sequence: plan.Sequence},
+						{Identity: Identity{plan.Slot, "c", plan.Generation}, Sequence: plan.Sequence},
+						{Identity: Identity{plan.Slot, "a", plan.Generation}, Sequence: plan.Sequence, Epoch: lease.Epoch},
+					}
+					require.Equal(t, want, []Stop{joined["/observer1"], joined["/observer2"], joined["/active"]})
+					time.Sleep(400 * time.Millisecond)
+					expired, err := s.GetRelay(ctx, plan.Slot)
+					require.NoError(t, err)
+					require.True(t, expired.Expired)
+					require.Equal(t, lease.Holder, expired.Holder)
+					require.Equal(t, lease.Epoch, expired.Epoch)
+
+					receipts, err = stopSlot(ctx, s, plan, func(_ context.Context, path string, _ Stop) (Stop, error) {
+						return joined[path], nil
+					})
+					require.NoError(t, err)
+					require.Equal(t, want, receipts)
+					released, err := s.GetRelay(ctx, plan.Slot)
+					require.NoError(t, err)
+					require.Equal(t, lease.Epoch, released.Epoch)
+					require.Empty(t, released.Holder)
+					require.Empty(t, released.Forwarder)
+				})
+			}
+		})
+	}
+}
+
 func TestUnsettledHolderCannotRetirePossibleForwarder(t *testing.T) {
 	for _, backend := range []string{"memory", "redis"} {
 		t.Run(backend, func(t *testing.T) { testUnsettledHolder(t, runtimeTestStore(t, backend)) })
@@ -253,7 +320,7 @@ func TestStopSlotDistinguishesRefusalFromDisconnect(t *testing.T) {
 func TestStopRejectsInvalidInitialEvidence(t *testing.T) {
 	for _, backend := range []string{"memory", "redis"} {
 		t.Run(backend, func(t *testing.T) {
-			for _, state := range []string{"current sequence without proposal", "busy proposal", "empty newer epoch", "expired forwarder"} {
+			for _, state := range []string{"current sequence without proposal", "busy proposal", "empty newer epoch"} {
 				t.Run(state, func(t *testing.T) {
 					ctx := t.Context()
 					s := runtimeTestStore(t, backend)
@@ -280,13 +347,6 @@ func TestStopRejectsInvalidInitialEvidence(t *testing.T) {
 						require.NoError(t, err)
 						require.Greater(t, next.Epoch, plan.Epoch)
 						require.NoError(t, s.ReleaseRelay(ctx, next))
-					case "expired forwarder":
-						_, err := s.RenewRelay(ctx, lease, time.Millisecond)
-						require.NoError(t, err)
-						require.Eventually(t, func() bool {
-							l, err := s.GetRelay(ctx, plan.Slot)
-							return err == nil && l.Expired
-						}, time.Second, time.Millisecond)
 					}
 					before, err := s.GetRelay(ctx, plan.Slot)
 					require.NoError(t, err)

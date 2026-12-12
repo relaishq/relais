@@ -360,10 +360,12 @@ The runtime owns the slot roster and serializes launches, replacements and
 retirement. Start every eligible relay with its usual lease and address flags,
 plus `-runtime-generation GENERATION -runtime-socket PATH`. Use a separate Unix
 socket for each member in a mode-0700 directory owned by the relay's effective
-user. The relay rejects symlinks at the directory or socket path. On restart the
-relay can reclaim a socket left by a dead process if a dial returns
-`ECONNREFUSED`. A live listener keeps its path. Connecting
-returns a JSON line containing the slot, fresh process instance and generation.
+user. The relay rejects symlinks at the directory, socket or lock file. Before
+probing the socket, it takes an exclusive lock on `PATH.lock` and holds it until
+the runtime listener closes. A competing launch fails immediately. Leave the
+lock file in place across restarts. The relay can reclaim a socket left by a
+dead process if a dial returns `ECONNREFUSED`. A live listener keeps its path.
+Connecting returns a JSON line with the slot, fresh process instance and generation.
 Record the instance and socket for **each configured member** at launch. An
 unreachable member stays in the inventory. Replacing an instance requires
 reconciling the roster before another attempt.
@@ -384,15 +386,16 @@ proposal and the active tenure captured for this attempt, for example
 {"slot":"r1","generation":"generation-id","sequence":12,"control":{"holder":"controller-instance","epoch":3},"forwarder":"relay-instance","epoch":5}
 ```
 
-The command checks the fenced proposal and requires a fresh lease to begin
-stopping a forwarder that still holds tenure. It obtains a joined
-receipt from each observer, then requests one from the active forwarder. The
-forwarder disables forwarding, closes its shared listeners and joins packet,
+The command checks the fenced proposal and the matching relay tenure. It obtains
+a joined receipt from each observer, then requests one from the active forwarder.
+The forwarder disables forwarding, closes its shared listeners and joins packet,
 lookup and renewal work. The coordinator releases the exact tenure and returns
 the receipts on stdout. An error vetoes idle. Retry with the same plan and
-inventory while the proposal is current. A stopped process retains only its
-runtime listener to answer retries. A refusal identifies a wrong identity,
-epoch or sequence, or a superseded stop. A disconnect leaves the outcome
+inventory while the proposal is current. A joined forwarder stops renewing.
+If its receipt is lost or release fails before taking effect, the same plan
+can collect the receipts and release that tenure after its lease expires.
+A stopped process retains its runtime listener to answer retries. A refusal
+identifies a wrong identity, epoch or sequence, or a superseded stop. A disconnect leaves the outcome
 unknown. The coordinator can resolve a lost release reply from an empty
 tenure at the retained epoch and matching receipts.
 

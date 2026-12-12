@@ -17,8 +17,16 @@ func privateRuntimeDir(info os.FileInfo) bool {
 	return ok && info.IsDir() && info.Mode().Perm() == 0700 && stat.Uid == uint32(os.Geteuid())
 }
 
-// The runtime serializes launches at this path. A process that was fenced
-// cannot unlink its listener. Reclaim only a refused socket in our directory.
+type lockedRuntimeListener struct {
+	net.Listener
+	lock *os.File
+}
+
+func (l *lockedRuntimeListener) Close() error {
+	// Closing the Unix listener unlinks its path while we still own the lock.
+	return errors.Join(l.Listener.Close(), l.lock.Close())
+}
+
 func listenRuntimeSocket(path string) (net.Listener, error) {
 	dir, err := os.Lstat(filepath.Dir(path))
 	if err != nil {
@@ -27,7 +35,32 @@ func listenRuntimeSocket(path string) (net.Listener, error) {
 	if !privateRuntimeDir(dir) {
 		return nil, errors.New("relay runtime socket requires a mode-0700 directory owned by the current user")
 	}
-	info, err := os.Lstat(path)
+	// Leave the lock file in place across restarts so all launches lock the
+	// same inode. The kernel drops the lock if its owner dies.
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, err
+	}
+	listener, err := lockAndListen(path, lock)
+	if err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	return &lockedRuntimeListener{listener, lock}, nil
+}
+
+func lockAndListen(path string, lock *os.File) (net.Listener, error) {
+	info, err := lock.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("runtime lock %s is not a regular file", lock.Name())
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, fmt.Errorf("lock runtime socket %s: %w", path, err)
+	}
+	info, err = os.Lstat(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
