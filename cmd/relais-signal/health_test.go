@@ -1,0 +1,109 @@
+package main
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestHealthHTTPMapping(t *testing.T) {
+	for _, tc := range []struct {
+		state string
+		code  int
+	}{
+		{"serving", 200}, {"relay_redundancy_missing", 200},
+		{"intentionally_idle", 200}, {"cannot_activate", 503}, {"control_unavailable", 503},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			writeHealth(w, tc.state)
+			require.Equal(t, tc.code, w.Code)
+			require.JSONEq(t, `{"state":"`+tc.state+`"}`, w.Body.String())
+		})
+	}
+}
+
+func TestHealthProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		code       int
+		body, want string
+	}{
+		{"ready", 200, `{"state":"serving","call_id":"private"}`, "serving"},
+		{"degraded", 200, `{"state":"relay_redundancy_missing"}`, "relay_redundancy_missing"},
+		{"not ready", 200, `{"state":"control_unavailable"}`, "control_unavailable"},
+		{"unexpected status", 503, `{"state":"serving"}`, "control_unavailable"},
+		{"missing state", 200, "{}", "control_unavailable"},
+		{"malformed", 200, `{"state":"serving"}x`, "control_unavailable"},
+		{"oversize", 200, strings.Repeat(" ", 128) + `{"state":"serving"}`, "control_unavailable"},
+		{"unrecognized", 200, `{"state":"private"}`, "control_unavailable"},
+		{"idle requires independent evidence", 200, `{"state":"intentionally_idle"}`, "control_unavailable"},
+		{"failure requires activation evidence", 200, `{"state":"cannot_activate"}`, "control_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, err := url.Parse("http://127.0.0.1:1234")
+			require.NoError(t, err)
+			transport := signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "GET", r.Method)
+				require.Equal(t, target.String()+"/private/health", r.URL.String())
+				require.Empty(t, r.Header)
+				return &http.Response{StatusCode: tc.code, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			handler, err := newHandler(target, testToken, transport)
+			require.NoError(t, err)
+			r := httptest.NewRequest("GET", "/health", nil)
+			r.Header.Set("Authorization", "Bearer private")
+			r.Header.Set("Cookie", "private")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			wantCode := http.StatusOK
+			if tc.want == "control_unavailable" {
+				wantCode = http.StatusServiceUnavailable
+			}
+			require.Equal(t, wantCode, w.Code)
+			require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+			require.JSONEq(t, `{"state":"`+tc.want+`"}`, w.Body.String())
+		})
+	}
+}
+
+func TestHealthTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client := &http.Client{Transport: signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		require.True(t, ok)
+		require.LessOrEqual(t, time.Until(deadline), time.Second)
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	require.Equal(t, "control_unavailable", probeHealth(ctx, client, "http://127.0.0.1"))
+}
+
+func TestOnlyCanonicalHealthGETBypassesAuthentication(t *testing.T) {
+	target, err := url.Parse("http://127.0.0.1:1234")
+	require.NoError(t, err)
+	handler, err := newHandler(target, testToken, signalTransportFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("unexpected upstream probe")
+		return nil, nil
+	}))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		method, path string
+		code         int
+	}{
+		{"GET", "/health?", 400}, {"GET", "/health?worker=x", 400}, {"POST", "/health", 405},
+		{"HEAD", "/health", 405}, {"GET", "/%68ealth", 401}, {"GET", "/health/", 401}, {"GET", "/status", 401},
+	} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		require.Equal(t, tc.code, w.Code, tc.path)
+	}
+}

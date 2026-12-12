@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from template import ROOT, load
@@ -36,6 +37,33 @@ class BootContracts(unittest.TestCase):
                    'CONTROL_PRIVATE': '10.42.10.20', 'WORKER_CALL_CAP': '2'}
             env.update(extra or {})
             return subprocess.check_output(['bash', str(ROOT / 'boot/run.sh'), component], env=env, text=True).splitlines()
+
+    def test_signal_boot_probes_health_and_rejects_401(self):
+        spec = importlib.util.spec_from_file_location('readiness', ROOT / 'boot/ready.py')
+        readiness = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(readiness)
+        with tempfile.TemporaryDirectory() as directory:
+            config, settings = Path(directory) / 'config', Path(directory) / 'settings'
+            config.write_text('{"components":["signal"]}')
+            settings.write_text('NODE_PRIVATE=127.0.0.1')
+            def check(reply, healthy):
+                with patch.object(readiness.time, 'monotonic', side_effect=[0, 0, 2]), \
+                        patch.object(readiness.time, 'sleep'), patch.object(readiness.urllib.request, 'urlopen') as fetch:
+                    if isinstance(reply, Exception):
+                        fetch.side_effect = reply
+                    else:
+                        fetch.return_value = io.BytesIO(reply)
+                        fetch.return_value.status = 200
+                    if healthy:
+                        readiness.ready(config, settings, timeout=1)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'signal'):
+                            readiness.ready(config, settings, timeout=1)
+                    self.assertEqual(fetch.call_args.args, ('https://127.0.0.1:24743/health',))
+            for state in ('serving', 'relay_redundancy_missing', 'intentionally_idle'):
+                check(('{"state":"' + state + '"}').encode(), True)
+            check(b'{"ready":true}', False)
+            check(urllib.error.HTTPError('', 401, 'Unauthorized', {}, None), False)
 
     def test_replacement_signal_preserves_boot_result(self):
         prefix = (ROOT / 'boot/user-data.sh').read_text().split('trap finish EXIT')[0]

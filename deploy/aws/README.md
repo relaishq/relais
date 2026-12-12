@@ -55,7 +55,7 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | Parameter | Selection |
 | --- | --- |
 | `Profile` | `lean` or `resilience`; default `lean` |
-| `ReleaseVersion` | Required stable version with authenticated registration, newer than `0.4.1`, without `v`; **no default** |
+| `ReleaseVersion` | Required stable version with public `/health` and authenticated registration, newer than `0.4.1`, without `v`; **no default** |
 | `ArchiveSHA256` | Required lowercase SHA-256 of that release's Linux archive for the selected architecture |
 | `Architecture` | `arm64` (Graviton default) or `x86_64` (archive suffix `amd64`) |
 | `ArmInstanceType`, `X86InstanceType` | Defaults `m7g.large` and `m7i.large`; check regional availability and architecture compatibility |
@@ -82,7 +82,7 @@ checksum manifest. Boot downloads
 `https://github.com/relaishq/relais/releases/download/vVERSION/relais_VERSION_linux_ARCH.tar.gz`,
 checks its exact SHA-256, rejects unsafe archive members and starts nothing on
 a mismatch. This template requires a release newer than **v0.4.1** that includes
-authenticated worker registration. Older releases need the template from their own tag.
+authenticated worker registration and the public health endpoint. Older releases need the template from their own tag.
 No release is selected by this template.
 
 Cloud-init uses the standard AL2023 AMI's AWS CLI v2, system Python and
@@ -178,15 +178,42 @@ poll interval, not measured; the paid acceptance run must confirm it.
 
 The only public ingress is relay **UDP 24780** and ALB **TCP 443**. HTTPS on
 the ALB reaches signaling over private HTTPS 24743. The target's certificate is
-self-signed; ALB does not verify backend certificates. Health checks expect
-unauthenticated `/status` to return 401, which checks the HTTPS listener, not
-control readiness. ALB forwards only `/calls`, `/calls/*`, `/status` and `/clock`;
+self-signed; ALB does not verify backend certificates. Both profiles probe unauthenticated `GET /health` and accept only HTTP 200.
+The signal boot check uses the same endpoint. ALB forwards `/calls`, `/calls/*`, `/status`, `/clock` and `/health`;
 the existing signaling handler further limits methods and exact paths. WAF uses
 the direct source IP, disables sampled requests and blocks excess requests.
 Rate enforcement is approximate; clients behind one NAT share a budget.
 [ALB target TLS](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html)
 and [WAF rate rules](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-rate-based.html)
 describe these limits (read 2026-10-19).
+
+### Signaling health
+
+`GET /health` returns one JSON field, for example `{"state":"serving"}`.
+It sends one read-only request to control with a one-second deadline. The probe
+does not contact the activation service, read the session store or place a call.
+
+| State | HTTP | Meaning and load-balancer decision |
+| --- | --- | --- |
+| `serving` | 200 | Control is ready for admission and has an eligible worker and relay path. The target stays healthy. |
+| `relay_redundancy_missing` | 200 | In a configured multi-slot pool, at least one placeable worker has only one usable relay slot. Alert on the state and keep routing to the surviving capacity. |
+| `control_unavailable` | 503 | Control has no ready admission path, or signal could not obtain a valid health response by the deadline. The target fails the probe. |
+| `intentionally_idle` | 200 | Reserved for a primary-store observation of a committed idle stop with no newer wake reservation. The target stays healthy so the next authenticated call can wake it. |
+| `cannot_activate` | 503 | Reserved for the runtime's latest definitive failure to activate the current desired generation, observed without requesting another start. The target fails the probe. |
+
+A usable relay slot has a current worker/relay pairing and accepts placement.
+Single-relay setups report admission readiness. This probe does not observe
+same-host standby processes, free call capacity or end-to-end media.
+
+The idle commit and generation-specific activation health report are pending in
+[#609](https://github.com/relaishq/relais/issues/609). Until that evidence is
+available, a missing control listener reports `control_unavailable`, including
+when a launcher is configured. Zero calls, an idle proposal and individual
+retirement receipts cannot establish an intentional stop.
+
+`TestPublicHealthProcesses` checks serving, a drained relay and killed control
+through HTTPS. `TestColdFirstCallThroughPublicSignal` checks that a probe with
+stopped control leaves the wake record absent and the launch count at zero.
 
 | Source group | Destination group | Allowed private path |
 | --- | --- | --- |

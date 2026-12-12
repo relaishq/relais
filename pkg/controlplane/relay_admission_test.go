@@ -171,6 +171,7 @@ func TestPendingRelayJoinsWithoutControlRestart(t *testing.T) {
 	p := New(relays[0], store)
 	configureAdmission(t, p, relays)
 	w := registerAdmissionWorker(t, p, store, relays[0].slot)
+	require.Equal(t, ControlUnavailable, p.health().State, "no acknowledged path")
 	relays[0].online.Store(false)
 	require.Error(t, syncAdmission(t.Context(), p, relays[0]))
 	require.NoError(t, syncAdmission(t.Context(), p, relays[1]))
@@ -186,6 +187,7 @@ func TestPendingRelayJoinsWithoutControlRestart(t *testing.T) {
 	require.Equal(t, "r2", relayStatusOf(t, p, id).Slot, "relay registration must acknowledge first")
 	close(relays[0].release)
 	awaitAdmission(t, w.entered)
+	require.Equal(t, RelayRedundancyMissing, p.health().State, "worker has acknowledged only one slot")
 	id = createAdmissionCall(t, p)
 	require.Equal(t, "r2", relayStatusOf(t, p, id).Slot, "worker enrollment must acknowledge too")
 	close(w.release)
@@ -197,6 +199,7 @@ func TestPendingRelayJoinsWithoutControlRestart(t *testing.T) {
 	}
 	id = createAdmissionCall(t, p)
 	require.Equal(t, "r1", relayStatusOf(t, p, id).Slot)
+	require.Equal(t, Serving, p.health().State)
 }
 
 func TestEmptyNewRelayInstanceRejoinsAfterCompletedDrain(t *testing.T) {

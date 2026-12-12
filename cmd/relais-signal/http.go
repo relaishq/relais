@@ -180,6 +180,19 @@ func signalingHandler(target *url.URL, token string, transport http.RoundTripper
 		deadline := time.Now().Add(requestTimeout)
 		received := now().UTC()
 		w.Header().Set("Cache-Control", "no-store")
+		if r.URL.Path == "/health" && r.URL.RawPath == "" {
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", http.MethodGet)
+				http.Error(w, "method refused", http.StatusMethodNotAllowed)
+				return
+			}
+			if r.URL.RawQuery != "" || r.URL.ForceQuery {
+				http.Error(w, "query refused", http.StatusBadRequest)
+				return
+			}
+			writeHealth(w, probeHealth(r.Context(), client, target.String()))
+			return
+		}
 		auth := r.Header.Values("Authorization")
 		presented := ""
 		if len(auth) == 1 {
