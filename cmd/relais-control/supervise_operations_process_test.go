@@ -142,6 +142,7 @@ func TestSupervisedControlInterruptedOperationsProcesses(t *testing.T) {
 			f.firstWake()
 			control := f.nextControl()
 			sys.waitReady()
+			sys.waitPlaceable("0")
 			h := sys.harness(t)
 			call, err := h.Dial(ctx, callharness.CallOptions{Worker: 0})
 			require.NoError(t, err)
