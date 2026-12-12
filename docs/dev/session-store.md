@@ -283,9 +283,11 @@ control yet. Add receiver-side authentication of control before usage feeds bill
 Use one logical receiver per deployment and retain its deduplication state
 when changing its address.
 
-Control starts a background pass after local admission opens. Each pass reads
-one snapshot on the store primary and sends up to four sequential JSON POSTs
-with at most 64 facts per POST. Each request has a five-second timeout.
+Control starts a background pass after local admission opens. Each pass checks
+the journal head and delivery receipt on the primary. If the cursor is caught up,
+the pass ends there. With pending facts, control reads a full snapshot and
+sends up to four sequential JSON POSTs with at most 64 facts per POST. Each
+request has a five-second timeout.
 When all four batches succeed, control starts the next pass immediately.
 After a shorter pass, a failed send, or a failed receipt write, control waits
 one minute. Each pass checks admission readiness and resumes

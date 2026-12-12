@@ -28,6 +28,7 @@ func blockedUsageSink(t *testing.T, addr, prefix string, admin *redis.Client, wo
 			t.Error(err)
 			return
 		}
+		// This test finishes before the one-minute interval for the next pass.
 		if sends.Add(1) != 1 {
 			t.Error("unexpected reporting retry")
 			return

@@ -112,6 +112,12 @@ func (u usageEvidence) batches(now int64, durable bool) ([]UsageBatch, error) {
 }
 
 func (m *Memory) PendingUsage(ctx context.Context, durable bool) ([]UsageBatch, error) {
+	m.mu.RLock()
+	caughtUp := m.usage.width > 0 && m.usage.Acknowledged == m.usage.head
+	m.mu.RUnlock()
+	if caughtUp {
+		return nil, ctx.Err()
+	}
 	u, now, err := m.usageSnapshot(ctx)
 	if err != nil {
 		return nil, err

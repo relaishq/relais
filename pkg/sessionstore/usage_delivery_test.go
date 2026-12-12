@@ -1,6 +1,7 @@
 package sessionstore
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -152,4 +154,55 @@ func TestUsageDeliveryCorruptAcknowledgedFact(t *testing.T) {
 		_, err = d.PendingUsage(ctx, false)
 		require.ErrorContains(t, err, "invalid retained usage fact")
 	})
+}
+
+func TestPendingUsageAfterCatchUp(t *testing.T) {
+	forStores(t, func(t *testing.T, newStore func(*testing.T) Store) {
+		ctx := t.Context()
+		s := newStore(t)
+		f := newUsageFixture(t, s, DefaultUsageWindow)
+		d := s.(UsageDeliveryStore)
+		member := Lease{SessionID: "call", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:9001")}
+		f.admit(t, "create:first", member)
+		pages, err := d.PendingUsage(ctx, false)
+		require.NoError(t, err)
+		require.Len(t, pages, 1)
+		require.NoError(t, d.AcknowledgeUsage(ctx, pages[0]))
+
+		var commands usagePollCommands
+		if r, ok := s.(*Redis); ok {
+			r.client.AddHook(&commands)
+		}
+		pages, err = d.PendingUsage(ctx, false)
+		require.NoError(t, err)
+		require.Empty(t, pages)
+		if r, ok := s.(*Redis); ok {
+			require.Equal(t, [][]any{{"hmget", r.usageKey(), "seq", usageReceiptField}}, commands.calls)
+		}
+
+		f.retire(t, member)
+		pages, err = d.PendingUsage(ctx, false)
+		require.NoError(t, err)
+		require.Len(t, pages, 1)
+		require.Len(t, pages[0].Events, 1)
+		require.EqualValues(t, 2, pages[0].Events[0].Sequence)
+	})
+}
+
+type usagePollCommands struct{ calls [][]any }
+
+func (h *usagePollCommands) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *usagePollCommands) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		h.calls = append(h.calls, cmd.Args())
+		return next(ctx, cmd)
+	}
+}
+func (h *usagePollCommands) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, cmd := range cmds {
+			h.calls = append(h.calls, cmd.Args())
+		}
+		return next(ctx, cmds)
+	}
 }

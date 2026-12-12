@@ -130,12 +130,31 @@ func (r *Redis) usageSnapshot(ctx context.Context) (usageEvidence, int64, error)
 	u.activeUnverified = err != nil || projected != u.active
 	u.uncertain = u.uncertain || meta["uncertain"] != ""
 	if raw, ok := meta[usageReceiptField]; ok {
-		u.unknownDeliveryBoundary = u.unknownDeliveryBoundary || json.Unmarshal([]byte(raw), &u.deliveryReceipt) != nil || u.Acknowledged <= 0
+		u.unknownDeliveryBoundary = u.unknownDeliveryBoundary || !u.decodeReceipt(raw)
 	}
 	return u, now, nil
 }
 
+func (d *deliveryReceipt) decodeReceipt(raw string) bool {
+	return json.Unmarshal([]byte(raw), d) == nil && d.Acknowledged > 0
+}
+
 func (r *Redis) PendingUsage(ctx context.Context, durable bool) ([]UsageBatch, error) {
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	fields, err := r.client.HMGet(ctx, r.usageKey(), "seq", usageReceiptField).Result()
+	if err != nil {
+		return nil, err
+	}
+	var receipt deliveryReceipt // No receipt means nothing has been acknowledged yet.
+	if raw, ok := fields[1].(string); ok && !receipt.decodeReceipt(raw) {
+		return nil, errors.New("sessionstore: unknown usage delivery boundary")
+	}
+	if receipt.Acknowledged < 1<<53 && fields[0] == strconv.FormatInt(receipt.Acknowledged, 10) {
+		return nil, nil
+	}
+	// New facts or acknowledgements can arrive after HMGET. Build the pass
+	// from the snapshot's own head and receipt.
 	u, now, err := r.usageSnapshot(ctx)
 	if err != nil {
 		return nil, err
