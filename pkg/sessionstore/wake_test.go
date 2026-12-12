@@ -272,6 +272,20 @@ func TestRedisWakeIngressReservesWithOnlyWakeHashAccess(t *testing.T) {
 	generation, err = ingress.DesiredGeneration(ctx)
 	require.NoError(t, err)
 	require.Equal(t, res.Generation, generation, "an empty wake queue before committed idle still needs service")
+
+	obs, err := control.ObserveIdle(ctx, lease)
+	require.NoError(t, err)
+	ok, err := control.ProposeIdle(ctx, lease, obs, lease.ExpiresAt)
+	require.NoError(t, err)
+	require.True(t, ok)
+	obs.Proposed = true
+	require.NoError(t, control.SwapWorkerIdle(ctx, lease, obs, "worker", nil, json.RawMessage(`{"instance":"old"}`)))
+	queued, err := ingress.ReserveWake(ctx, WakeRequest{ID: "during-stop"}, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, generation, queued.Generation)
+	_, err = control.MarkWakeDispatched(ctx, lease, queued)
+	require.ErrorIs(t, err, ErrDispatchFenced)
+	require.ErrorContains(t, ingress.store.client.HGetAll(ctx, control.retirementKey()).Err(), "NOPERM")
 }
 
 // A dispatched attempt survives a controller change. Its successor must prove
@@ -359,7 +373,7 @@ func TestRedisWakeCreateRefusesPartialJournalWrites(t *testing.T) {
 	// errors, which do not roll back commands already executed.
 	require.NoError(t, admin.client.Do(ctx, "ACL", "SETUSER", user, "on", ">"+password,
 		"+ping", "+hello", "+eval", "+evalsha", "+time", "+hmget", "+hget", "+hexists", "+hlen",
-		"~"+controlKey, "~"+admin.createRecordsKey(), "~"+admin.cleanupRecordsKey(), "~"+admin.liveKey(), "~"+controlKey+":wake", "(+hset ~"+controlKey+":wake)").Err())
+		"%R~"+admin.retirementKey(), "~"+controlKey, "~"+admin.createRecordsKey(), "~"+admin.cleanupRecordsKey(), "~"+admin.liveKey(), "~"+controlKey+":wake", "(+hset ~"+controlKey+":wake)").Err())
 	t.Cleanup(func() { require.NoError(t, admin.client.Do(context.Background(), "ACL", "DELUSER", user).Err()) })
 	control, err := NewRedis(ctx, storage.RedisConfig{Addr: redistestenv.Address(t), Prefix: admin.prefix, Username: user, Password: password}, make([]byte, 32))
 	require.NoError(t, err)

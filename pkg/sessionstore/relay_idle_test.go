@@ -80,9 +80,9 @@ func TestRelayIdleReceiptRequiresExactMemberAndProposal(t *testing.T) {
 		require.NoError(t, err)
 		ok, err = gate.ProposeIdle(ctx, guard, next, next.StoreTime.Add(time.Second))
 		require.NoError(t, err)
-		require.True(t, ok)
+		require.False(t, ok, "a new proposal would overwrite the interrupted stop")
 		roster.Sequence = next.Sequence
-		require.NoError(t, coordinator.FreezeRelayIdle(ctx, guard, roster))
+		require.ErrorIs(t, coordinator.FreezeRelayIdle(ctx, guard, roster), ErrWakeConflict)
 		require.ErrorIs(t, coordinator.CompleteRelayIdle(ctx, guard, roster), ErrWakeConflict)
 		require.ErrorIs(t, member.RecordRelayIdleReceipt(ctx, b), ErrWakeConflict)
 	})

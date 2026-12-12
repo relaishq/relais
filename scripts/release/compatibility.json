@@ -5,7 +5,7 @@
   "os": "any",
   "arch": "any",
   "archive_layout": 1,
-  "store_contract": 16,
+  "store_contract": 17,
   "scripts": {
     "clearInvalidRelayConfirmationLua": {
       "sha": "f657ebaf57aa1827c2200f90e629fb4c1f7a3d03",
@@ -21,7 +21,7 @@
       "sha": "fcc8459b250c1f3e9db82f7c62bd42360feec707"
     },
     "controlLeaseLua": {
-      "sha": "04bfa2f4368caf03796b3b2758f28a221917162a"
+      "sha": "3c7b0658cd968d9685d7b56ff7c1aca0e40691b5"
     },
     "deleteRouteLua": {
       "sha": "fc9eb1fef7c80cccc8b7da1c177d1ccfb99ba28d"
@@ -53,7 +53,7 @@
       "sha": "ebcefb64aa5b2a5fca82bc80359c6225bff93845"
     },
     "relayIdleLua": {
-      "sha": "226ad2c91293ad257b76308d20a017e6b90730ab"
+      "sha": "6432f09d8fd83ac75ab0618b03299f5ace87b625"
     },
     "relayLeaseLua": {
       "sha": "729fabf7a7b59137a645cda3ec06b0a07b5fc7e2"
@@ -71,14 +71,14 @@
       "sha": "f05e9e5220e6c292c863592f001f2492ba11c57c"
     },
     "wakeLua": {
-      "sha": "4314f0c7a87b53f3e48eaecb713444aa834a37d8"
+      "sha": "55a8f16a6a1276aad80e28d5f2e25c6135d508f6"
     }
   },
   "private_http_contract": 24,
-  "redis_key_contract": 10,
+  "redis_key_contract": 11,
   "redis_key_golden_sha256": {
     "framecache": "7df2f4606485a52e42840e7aa63f6f731db1f8dfeab858f41829b4119ad0dc35",
-    "sessionstore": "ade92e8b5457daa921155200e9e41a9d31cb3b0a825c1c7f7132b00270bc31f1"
+    "sessionstore": "8ef524e296633964b4feeb0884188224732fa7467fbb4f2b54e0c13f8f079c0e"
   },
   "relay_udp_contract": 3,
   "relay_udp_golden_sha256": "3ff7baf9748f6b962e224bbc3e76b5489b4e12afbccd1428168da034409fe154",
@@ -156,13 +156,13 @@
           },
           "redis_keys": {
             "reads": [
-              10
+              11
             ],
             "writes": [
-              10
+              11
             ],
             "continues": [
-              10
+              11
             ]
           },
           "snapshot": {
@@ -190,19 +190,19 @@
               5,
               6,
               7,
-              16
+              17
             ],
             "writes": [
               1,
               4,
-              16
+              17
             ],
             "continues": [
               1,
               4,
               6,
               7,
-              16
+              17
             ]
           }
         }
@@ -278,13 +278,13 @@
           },
           "redis_keys": {
             "reads": [
-              10
+              11
             ],
             "writes": [
-              10
+              11
             ],
             "continues": [
-              10
+              11
             ]
           },
           "snapshot": {
@@ -312,19 +312,19 @@
               5,
               6,
               7,
-              16
+              17
             ],
             "writes": [
               1,
               4,
-              16
+              17
             ],
             "continues": [
               1,
               4,
               6,
               7,
-              16
+              17
             ]
           }
         }
@@ -384,13 +384,13 @@
           },
           "redis_keys": {
             "reads": [
-              10
+              11
             ],
             "writes": [
-              10
+              11
             ],
             "continues": [
-              10
+              11
             ]
           },
           "snapshot": {
@@ -415,13 +415,13 @@
               5,
               6,
               7,
-              16
+              17
             ],
             "writes": [
               3,
               4,
               5,
-              16
+              17
             ],
             "continues": [
               1,
@@ -430,7 +430,7 @@
               5,
               6,
               7,
-              16
+              17
             ]
           }
         }
@@ -468,13 +468,13 @@
           },
           "redis_keys": {
             "reads": [
-              10
+              11
             ],
             "writes": [
-              10
+              11
             ],
             "continues": [
-              10
+              11
             ]
           },
           "relay_udp": {
@@ -499,18 +499,18 @@
               5,
               6,
               7,
-              16
+              17
             ],
             "writes": [
               1,
-              16
+              17
             ],
             "continues": [
               1,
               4,
               6,
               7,
-              16
+              17
             ]
           }
         }
@@ -546,13 +546,13 @@
           },
           "redis_keys": {
             "reads": [
-              10
+              11
             ],
             "writes": [
-              10
+              11
             ],
             "continues": [
-              10
+              11
             ]
           },
           "relay_udp": {
@@ -577,18 +577,18 @@
               5,
               6,
               7,
-              16
+              17
             ],
             "writes": [
               1,
-              16
+              17
             ],
             "continues": [
               1,
               4,
               6,
               7,
-              16
+              17
             ]
           }
         }
@@ -608,13 +608,13 @@
           },
           "redis_keys": {
             "reads": [
-              10
+              11
             ],
             "writes": [
-              10
+              11
             ],
             "continues": [
-              10
+              11
             ]
           },
           "relay_udp": {
@@ -636,11 +636,11 @@
               5,
               6,
               7,
-              16
+              17
             ],
             "writes": [
               3,
-              16
+              17
             ],
             "continues": [
               1,
@@ -649,7 +649,7 @@
               5,
               6,
               7,
-              16
+              17
             ]
           }
         }
@@ -808,13 +808,13 @@
           },
           "redis_keys": {
             "reads": [
-              10
+              11
             ],
             "writes": [
-              10
+              11
             ],
             "continues": [
-              10
+              11
             ]
           },
           "relay_udp": {
@@ -860,7 +860,7 @@
               5,
               6,
               7,
-              16
+              17
             ],
             "writes": [
               1,
@@ -871,7 +871,7 @@
               4,
               6,
               7,
-              16
+              17
             ]
           }
         }
@@ -947,13 +947,13 @@
           },
           "redis_keys": {
             "reads": [
-              10
+              11
             ],
             "writes": [
-              10
+              11
             ],
             "continues": [
-              10
+              11
             ]
           },
           "relay_udp": {
@@ -999,7 +999,7 @@
               5,
               6,
               7,
-              16
+              17
             ],
             "writes": [
               1,
@@ -1010,7 +1010,7 @@
               4,
               6,
               7,
-              16
+              17
             ]
           }
         }
@@ -1070,13 +1070,13 @@
           },
           "redis_keys": {
             "reads": [
-              10
+              11
             ],
             "writes": [
-              10
+              11
             ],
             "continues": [
-              10
+              11
             ]
           },
           "relay_udp": {
@@ -1114,7 +1114,7 @@
               5,
               6,
               7,
-              16
+              17
             ],
             "writes": [
               3,
@@ -1128,7 +1128,7 @@
               5,
               6,
               7,
-              16
+              17
             ]
           }
         }
@@ -1208,13 +1208,13 @@
           },
           "redis_keys": {
             "reads": [
-              10
+              11
             ],
             "writes": [
-              10
+              11
             ],
             "continues": [
-              10
+              11
             ]
           },
           "relay_udp": {
@@ -1261,7 +1261,7 @@
               5,
               6,
               7,
-              16
+              17
             ],
             "writes": [
               1,
@@ -1272,7 +1272,7 @@
               4,
               6,
               7,
-              16
+              17
             ]
           }
         }

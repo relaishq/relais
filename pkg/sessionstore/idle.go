@@ -9,8 +9,8 @@ import (
 )
 
 // IdleObservation is a fenced snapshot of the deployment admission gate.
-// Proposed closes this observation to new admissions. Every successful new
-// reservation advances Sequence and reopens admission in its own transaction.
+// A new reservation advances Sequence and withdraws the proposal.
+// Outstanding stop intents independently fence dispatch.
 // Generation remains the supervisor's desired generation throughout.
 type IdleObservation struct {
 	Generation string
@@ -63,7 +63,7 @@ func (m *Memory) ProposeIdle(ctx context.Context, guard ControlLease, observed I
 		return false, ErrLeaseLost
 	}
 	current := m.observeIdleLocked(time.Now())
-	if current.Busy || current.Generation != observed.Generation || current.Sequence != observed.Sequence ||
+	if (!current.Proposed && m.dispatchFenced()) || current.Busy || current.Generation != observed.Generation || current.Sequence != observed.Sequence ||
 		current.StoreTime.Before(observed.StoreTime) || !current.StoreTime.Before(cutoff) {
 		return false, nil
 	}
@@ -93,11 +93,18 @@ func (r *Redis) WithdrawIdle(ctx context.Context, guard ControlLease, observed I
 	return err
 }
 
+// Stop intents outlive withdrawal and the request that won the race.
+func (m *Memory) dispatchFenced() bool {
+	return len(m.retiringWorkers) != 0 || len(m.retiringRelays) != 0
+}
+
 func (m *Memory) admitIdleRequest() {
 	if m.idleSequence != 0 {
 		m.idleSequence++
 		m.idleProposed = false
-		m.idleRelays = nil
+		if len(m.retiringRelays) == 0 {
+			m.idleRelays = nil
+		}
 	}
 }
 

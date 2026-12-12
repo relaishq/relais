@@ -74,6 +74,9 @@ func (m *Memory) changeMembership(key string, change createMembership) error {
 		if len(m.liveMembers) >= MaxLiveRecords || len(m.liveMembers)+len(m.cleanupRecords) >= MaxCleanupRecords {
 			return ErrControlLimit
 		}
+		if m.dispatchFenced() {
+			return ErrDispatchFenced
+		}
 		if m.liveMembers == nil {
 			m.liveMembers = make(map[string]string)
 		}

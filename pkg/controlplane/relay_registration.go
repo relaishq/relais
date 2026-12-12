@@ -62,12 +62,19 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 			p.relaySet[s.Slot] = b
 		}
 		s.instance, s.registered = b.instance, map[netip.AddrPort]*registration{}
+		var rejoined []*registration
 		for worker, ack := range b.pairs {
 			if ack.epoch == b.epoch && ack.instance == worker.instance && p.workers[worker.name] == worker {
 				s.registered[worker.addr] = worker
+				if worker.rejoinedIdle != nil {
+					rejoined = append(rejoined, worker)
+				}
 			}
 		}
 		p.mu.Unlock()
+		for _, w := range rejoined {
+			err = errors.Join(err, p.finishWorkerWake(ctx, w))
+		}
 		return err
 	}
 	status, err := r.Status(ctx)
@@ -106,7 +113,13 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 			p.loadVersion++
 			p.observationChangedLocked()
 		}
+		rejoined := w.rejoinedIdle != nil
 		p.mu.Unlock()
+		if rejoined {
+			if err := p.finishWorkerWake(ctx, w); err != nil {
+				return err
+			}
+		}
 	}
 	p.SetRelayReady(true)
 	return nil

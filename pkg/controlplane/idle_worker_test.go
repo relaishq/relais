@@ -205,7 +205,13 @@ func TestWakeReenrollsReusedAddressAndRejectsRetiredHeartbeat(t *testing.T) {
 		_, err = p.remoteHeartbeat(ctx, "w", hb)
 		require.NoError(t, err)
 		requirePending()
+		probe := sessionstore.WakeReservation{RequestID: "create:enrollment"}
+		begin := func() error {
+			return s.(sessionstore.WakeCreateStore).BeginWakeCreate(ctx, p.restart.guard.Load().lease, probe, "digest", json.RawMessage(`{}`))
+		}
+		require.ErrorIs(t, begin(), sessionstore.ErrDispatchFenced, "fresh inventory and rejoin alone cannot open dispatch")
 		require.NoError(t, registry.Sync(ctx, p, r))
+		require.NoError(t, begin(), "fresh leg enrollment clears the worker fence")
 		require.Equal(t, 2, r.enrolled, "same address still needs a fresh relay acknowledgement")
 		require.True(t, p.workers["w"].observation.knowledge().eligible)
 		_, err = p.remoteHeartbeat(ctx, "w", HeartbeatRequest{Address: addr, Instance: "old", Token: challenge.Token})
