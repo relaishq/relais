@@ -173,6 +173,8 @@ func createDisposition(err error) string {
 		return ""
 	case errors.Is(err, mediaworker.ErrUnsupportedOffer):
 		return "unsupported"
+	case errors.Is(err, mediaworker.ErrRelayUnsupported):
+		return "relay_unsupported"
 	case errors.Is(err, mediaworker.ErrDraining):
 		return "draining"
 	case errors.Is(err, mediaworker.ErrCreateExpired), errors.Is(err, mediaworker.ErrCreateAbsent):
@@ -278,6 +280,8 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 		return empty, mediaworker.ErrDraining
 	case "unsupported":
 		return empty, mediaworker.ErrUnsupportedOffer
+	case "relay_unsupported":
+		return empty, mediaworker.ErrRelayUnsupported
 	case "capacity":
 		return empty, mediaworker.ErrCreateCapacity
 	}
@@ -299,7 +303,7 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 		}
 		// A lookup transport failure proves nothing about the original command.
 		switch disposition := createDisposition(err); disposition {
-		case "draining", "unsupported", "failed", "conflict", "capacity", "expired":
+		case "draining", "unsupported", "relay_unsupported", "failed", "conflict", "capacity", "expired":
 			// An expired, pruned receipt can still have a live session. Account
 			// for its exact claim before releasing the admission reservation.
 			if disposition == "expired" || disposition == "failed" {

@@ -9,16 +9,18 @@ redis_port=${REDIS_PORT:-16380}
 port_base=${PORT_BASE:-25700}
 agent=${AGENT:-}
 worker_bin=${WORKER_BIN:-}
+single_relay=0
 restart=''
 while [[ $# -gt 0 ]]; do
   case $1 in
     -bin|--bin) bin=$2; shift 2 ;;
     -worker-bin|--worker-bin) worker_bin=$2; shift 2 ;;
     -agent|--agent) agent=$2; shift 2 ;;
+    -single-relay|--single-relay) single_relay=1; shift ;;
     -state|--state) state=$2; shift 2 ;;
     -redis-port|--redis-port) redis_port=$2; shift 2 ;;
     -restart-worker|--restart-worker) restart=$2; shift 2 ;;
-    -h|--help) echo "usage: $0 [-bin DIR] [-worker-bin PATH -agent NAME] [-agent NAME] [-state DIR] [-redis-port PORT] [-restart-worker w1|w2]"; exit 0 ;;
+    -h|--help) echo "usage: $0 [-bin DIR] [-worker-bin PATH -agent NAME] [-agent NAME] [-single-relay] [-state DIR] [-redis-port PORT] [-restart-worker w1|w2]"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -81,8 +83,9 @@ export RELAIS_REDIS_ADDR="127.0.0.1:$redis_port"
 export RELAIS_REDIS_PREFIX="relais:local:$redis_port:"
 ctrl="http://127.0.0.1:$((port_base+10))"
 start() {
-  local name=$1 pid stamp comm identity_recorded=0 i
+  local name=$1 pid stamp comm expected identity_recorded=0 i
   shift
+  expected=${1##*/}
   if [[ -f $state/logs/$name.log ]]; then mv "$state/logs/$name.log" "$state/logs/$name.previous.log"; fi
   nohup "$@" > "$state/logs/$name.log" 2>&1 < /dev/null &
   pid=$!
@@ -95,7 +98,11 @@ start() {
     # Keep only the executable name: macOS ps reports a rewritten process
     # title (redis-server shows "redis-server 127.0.0.1:PORT").
     comm=${comm%% *}
-    if [[ $comm == "${1##*/}" ]]; then identity_recorded=1; break; fi
+    # Linux can truncate comm to 15 bytes (delayed-loopback is 16). Verify
+    # the executable itself before recording the short name for stop.sh.
+    if [[ $comm == "$expected" || ( $comm == "${expected:0:15}" && /proc/$pid/exe -ef $1 ) ]]; then
+      identity_recorded=1; break
+    fi
     sleep 0.01
   done
   if [[ $identity_recorded != 1 ]]; then
@@ -145,17 +152,25 @@ started=1
 start redis redis-server --bind 127.0.0.1 --port "$redis_port" --save '' --appendonly no --dir "$state/redis"
 wait_ready redis 'Ready to accept connections'
 unset RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_ID RELAIS_SESSIONSTORE_OLD_KEYS
-start relay "$bin/relais-relay" -relay-lease r1 -relay-slot r1 -media "127.0.0.1:$((port_base+80))" -leg "127.0.0.1:$((port_base+81))" -http "127.0.0.1:$port_base"
+relay_args=(-media "127.0.0.1:$((port_base+80))" -leg "127.0.0.1:$((port_base+81))" -http "127.0.0.1:$port_base")
+control_relays=(-relay "http://127.0.0.1:$port_base")
+if [[ $single_relay == 0 ]]; then
+  relay_args+=(-relay-lease r1 -relay-slot r1)
+  control_relays=(-relay "r1=http://127.0.0.1:$port_base" -relay "r2=http://127.0.0.1:$((port_base+3))")
+fi
+start relay "$bin/relais-relay" "${relay_args[@]}"
 wait_ready relay '"pid"'
-start relay-r2 "$bin/relais-relay" -relay-lease r2 -relay-slot r2 -media "127.0.0.1:$((port_base+82))" -leg "127.0.0.1:$((port_base+83))" -http "127.0.0.1:$((port_base+3))"
-wait_ready relay-r2 '"pid"'
+if [[ $single_relay == 0 ]]; then
+  start relay-r2 "$bin/relais-relay" -relay-lease r2 -relay-slot r2 -media "127.0.0.1:$((port_base+82))" -leg "127.0.0.1:$((port_base+83))" -http "127.0.0.1:$((port_base+3))"
+  wait_ready relay-r2 '"pid"'
+fi
 worker 1
 worker 2
 RELAIS_SESSIONSTORE_KEY=$(cat "$state/secrets/sessionstore.key")
 RELAIS_WORKER_CREDENTIAL=$(cat "$state/secrets/worker.credential")
 export RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY
 start control "$bin/relais-control" \
-  -http "127.0.0.1:$((port_base+10))" -relay "r1=http://127.0.0.1:$port_base" -relay "r2=http://127.0.0.1:$((port_base+3))" \
+  -http "127.0.0.1:$((port_base+10))" "${control_relays[@]}" \
   -worker "w1=http://127.0.0.1:$((port_base+1))" -worker "w2=http://127.0.0.1:$((port_base+2))"
 unset RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_ID RELAIS_SESSIONSTORE_OLD_KEYS
 wait_ready control '"pid"'

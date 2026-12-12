@@ -564,9 +564,13 @@ func (w *Worker) admitSession(ctx context.Context, offerSDP, slotID string, plac
 	if path != nil {
 		sess.mu.Lock()
 		if sess.componentMode || sess.state.Agent.V2 != nil {
+			err := ErrRelayUnsupported
+			if sess.state.Agent.V2 != nil {
+				err = errAgentRelaySet
+			}
 			sess.mu.Unlock()
 			sess.close()
-			return "", "", ErrRelayUnsupported
+			return "", "", err
 		}
 		sess.state.Version = relaySessionStateVersion
 		sess.state.ICE.Relay = path

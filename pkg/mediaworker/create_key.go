@@ -258,7 +258,10 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 	// The worker has returned and can no longer install a session for this
 	// command. Give stored failures their own wire code, distinct from a
 	// lost HTTP reply or a transport deadline.
-	if err != nil && (errors.Is(err, privateapi.ErrUncertain) || !errors.Is(err, ErrDraining) && !errors.Is(err, ErrUnsupportedOffer)) {
+	// Only the agent's pre-claim refusal is safe to retain as relay_unsupported.
+	// Other relay failures may need failed-create accounting for a claim.
+	refused := errors.Is(err, ErrDraining) || errors.Is(err, ErrUnsupportedOffer) || errors.Is(err, errAgentRelaySet)
+	if err != nil && (errors.Is(err, privateapi.ErrUncertain) || !refused) {
 		err = fmt.Errorf("%w: %v", ErrCreateFailed, err)
 	}
 	reply := CreateReply{ID: id, Answer: answer, Lease: lease}

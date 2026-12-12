@@ -451,7 +451,10 @@ func TestWarmCreateUsesReservedControlWithoutColdQuota(t *testing.T) {
 }
 
 func TestColdUnsupportedStatus(t *testing.T) {
-	for _, code := range []string{"unsupported_offer", "relay_unsupported"} {
+	for code, message := range map[string]string{
+		"unsupported_offer": "call offer unsupported",
+		"relay_unsupported": "unsupported relay configuration for this call (for example, custom Go agents require a single relay)",
+	} {
 		t.Run(code, func(t *testing.T) {
 			control := signalTransportFunc(func(r *http.Request) (*http.Response, error) {
 				if r.Method == http.MethodHead {
@@ -466,6 +469,7 @@ func TestColdUnsupportedStatus(t *testing.T) {
 			out := publicOffer(t.Context(), h, validOffer(t), "")
 			require.Equal(t, http.StatusBadRequest, out.Code)
 			require.Contains(t, out.Body.String(), `"code":"`+code+`"`)
+			require.Contains(t, out.Body.String(), `"message":"`+message+`"`)
 		})
 	}
 }

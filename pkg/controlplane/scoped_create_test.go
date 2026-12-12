@@ -524,6 +524,7 @@ func TestScopedWorkerRefusalsSettleWithoutRedispatch(t *testing.T) {
 	}{
 		{"failed", mediaworker.ErrCreateFailed}, {"conflict", mediaworker.ErrCreateConflict},
 		{"expired", mediaworker.ErrCreateExpired}, {"capacity", mediaworker.ErrCreateCapacity},
+		{"relay_unsupported", mediaworker.ErrRelayUnsupported},
 	} {
 		for _, lost := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/lost-reply=%t", tc.name, lost), func(t *testing.T) {

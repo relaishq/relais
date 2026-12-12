@@ -36,6 +36,13 @@ guarantee. **#51 remains open**; **#127 is fixed by [PR #146][move-fix-pr]**;
 
 ## How to read the matrix
 
+**Custom Go agents.** The supported profile uses a single relay. Planned worker
+moves and drains transfer the agent's move-only state, including accepted
+buffered audio. Worker crash takeover restores checkpointed state and loses
+move-only audio. **Relay-host loss ends calls on that relay.** See the
+[custom-agent guide](build-an-agent.md#run-a-custom-go-agent-locally) and the
+[delayed-loopback move and takeover tests](../pkg/callharness/delayed_loopback_test.go).
+
 - **Pass** means the cited sample met its acceptance rules. It does not mean
   that every deployment or every failure path has passed.
 - **Fail/inconclusive** records a known failure or evidence that cannot prove
