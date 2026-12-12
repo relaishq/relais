@@ -388,8 +388,9 @@ reconciling the roster before another attempt.
 The coordinator explicitly invokes the relay stage against a quiet-interval
 proposal. That proposal is advisory.
 On the relay host, run `relais-control stop-relay-slot -inventory FILE` with the
-deployment Redis settings. Its credential needs the existing fenced idle
-observation and relay tenure operations. In Redis, `observe_idle` can initialize
+deployment Redis settings. Its credential needs the fenced idle
+observation, roster freeze and completion operations, and exact relay tenure
+read and release. In Redis, `observe_idle` can initialize
 the wake gate and prune expired reservations. The relay-host credential can
 also invoke other wake-script operations permitted by its Redis ACL. The
 command uses no session snapshot key.
@@ -401,18 +402,50 @@ proposal and the active tenure captured for this attempt, for example
 {"slot":"r1","generation":"generation-id","sequence":12,"control":{"holder":"controller-instance","epoch":3},"forwarder":"relay-instance","epoch":5}
 ```
 
-The command checks the fenced proposal and the matching relay tenure. It obtains
-a joined receipt from each observer, then requests one from the active forwarder.
-The forwarder disables forwarding, closes its shared listeners and joins packet,
-lookup and renewal work. The coordinator releases the exact tenure and returns
-the receipts on stdout. An error vetoes idle. Retry with the same plan and
-inventory while the proposal is current. A joined forwarder stops renewing.
-If its receipt is lost or release fails before taking effect, the same plan
-can collect the receipts and release that tenure after its lease expires.
-A stopped process retains its runtime listener to answer retries. A refusal
-identifies a wrong identity, epoch or sequence, or a superseded stop. A disconnect leaves the outcome
-unknown. The coordinator can resolve a lost release reply from an empty
-tenure at the retained epoch and matching receipts.
+Store script contract 16 and key contract 10 add the persistent deployment
+hash `control:{control}:idle-relays`. Before sending the first stop, the
+command checks the control lease, current proposal and exact forwarding tenure.
+It freezes every configured instance for the slot, including unreachable ones.
+A retry can reorder members. Changing an instance, role, epoch or member count
+under the same proposal is a conflict.
+
+| Hash field | Value |
+| --- | --- |
+| `generation`, `sequence` | Exact deployment proposal. The first freeze under a new proposal replaces stale rows. |
+| `roster:<slot>` | Canonical JSON object from process instance to decimal epoch string. An observer has `"0"`. The single forwarder has its exact nonzero epoch. |
+| `state:<slot>` | JSON object with a `joined` map from instance to `true` and a separate `released` boolean. |
+
+The hash holds up to 64 slots per proposal and 64 members per slot. Slot,
+generation and instance IDs are UTF-8 strings of at most 256 bytes. Each
+operation checks the wake gate on its primary. Freezing, checking all receipts
+and marking a slot released also check the control lease on the store clock.
+A proposal change invalidates the old receipts immediately.
+
+The same-host runtime socket triggers each observer before the forwarder.
+Each relay checks its frozen identity before it accepts a stop. Once its own
+role has joined, the relay records its receipt with a separate two-second
+store deadline, then acknowledges on the socket. A standby that wins an
+in-flight claim cannot attest an observer stop. The forwarder closes its
+listeners and joins packet, lookup and renewal work before recording its epoch.
+A joined process keeps its socket for exact retries. A disconnect or unknown
+store result vetoes the attempt. A retry can confirm the same receipt while
+the proposal is current.
+
+In addition to normal forwarding permissions, a runtime-enabled relay needs
+`EVAL`/`EVALSHA` over the wake and idle-relays hashes, `HMGET` on both,
+and `HGET`/`HSET` on idle-relays. The same-host coordinator also needs
+`HLEN` and `DEL` on idle-relays to enforce capacity and replace stale rows.
+The member operation uses the relay's keyless owners client. It takes the
+instance and role from the local relay.
+
+After collecting every socket reply, the runtime verifies the complete set
+of stored receipts and rechecks the proposal and relay tenure. It releases
+the exact forwarder, then marks the slot released in the deployment hash and
+returns the receipts on stdout. If release fails before taking effect, the
+same plan can release the joined forwarder even after its lease expires. If
+the release reply is lost, the runtime can settle it by reading the empty
+tenure at the same epoch from the primary. A successor epoch vetoes settlement.
+Relay tenure stays in its own Redis Cluster slot.
 
 A successful new `ReserveWake` reopens admission during preparation. It
 advances the sequence and clears the proposal in the same generation. Some
@@ -425,6 +458,10 @@ runtime must retain shared media and worker-leg addresses across starts.
 
 `TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes` exercises two
 standbys, delayed delivery, route recovery, dial-out enrollment and a real call.
+`TestJoinedRelayPersistsReceiptBeforeReply` checks primary readback, lost
+store and socket replies, an omitted member, and lost-release settlement.
+`TestStandbyWinningInFlightClaimCannotSignObserverStop` checks that a winning
+standby leaves its observer receipt absent.
 `TestIdleRequiresCompleteQuietInventory` and
 `TestIdleProposalSurvivesControllerCrash` cover reconciliation and restart.
 

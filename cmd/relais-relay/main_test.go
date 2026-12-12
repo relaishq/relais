@@ -63,11 +63,32 @@ func TestRelayCommandHelper(t *testing.T) {
 			return next(ctx, standby, hostID, cfg)
 		}
 	}
+	if os.Getenv("RELAIS_TEST_HOLD_CLAIM_UNTIL_STOP") == "1" {
+		next := acquire
+		acquire = func(ctx context.Context, standby bool, host string, cfg relaylease.Config) (commandGuard, error) {
+			cfg.Store = heldCommandClaim{cfg.Store, cfg.StopObserving}
+			return next(ctx, standby, host, cfg)
+		}
+	}
 	if err := runWithLease(acquire); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	os.Exit(0)
+}
+
+type heldCommandClaim struct {
+	sessionstore.RelayLeases
+	stop <-chan struct{}
+}
+
+func (s heldCommandClaim) ClaimRelay(ctx context.Context, key string, p sessionstore.RelayProcess, ttl time.Duration) (sessionstore.RelayLease, error) {
+	l, err := s.RelayLeases.ClaimRelay(ctx, key, p, ttl)
+	if err == nil {
+		fmt.Fprintln(os.Stderr, "HOLD_CLAIM_REPLY")
+		<-s.stop
+	}
+	return l, err
 }
 
 type commandActivationHold struct{ sessionstore.RelayLeases }
@@ -390,20 +411,25 @@ func TestCommandSelfFencesOnObservedSuccessor(t *testing.T) {
 // redisProxy cuts all existing Redis transports and refuses future ones. It
 // isolates the outage test without stopping or changing the shared test Redis.
 type redisProxy struct {
-	listener net.Listener
-	target   string
-	mu       sync.Mutex
-	offline  bool
-	closed   bool
-	conns    []net.Conn
-	wg       sync.WaitGroup
+	listener    net.Listener
+	target      string
+	mu          sync.Mutex
+	replyFilter func() bool
+	offline     bool
+	closed      bool
+	conns       []net.Conn
+	wg          sync.WaitGroup
 }
 
 func newRedisProxy(t *testing.T, target string) *redisProxy {
+	return newRedisReplyProxy(t, target, nil)
+}
+
+func newRedisReplyProxy(t *testing.T, target string, dropReply func() bool) *redisProxy {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	p := &redisProxy{listener: listener, target: target}
+	p := &redisProxy{listener: listener, target: target, replyFilter: dropReply}
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -445,7 +471,11 @@ func (p *redisProxy) forward(in net.Conn) {
 	p.mu.Unlock()
 	done := make(chan struct{})
 	go func() { _, _ = io.Copy(out, in); _ = out.Close(); close(done) }()
-	_, _ = io.Copy(in, out)
+	var replies io.Writer = in
+	if p.replyFilter != nil {
+		replies = filteredRedisReplies{in, p.replyFilter}
+	}
+	_, _ = io.Copy(replies, out)
 	_ = in.Close()
 	<-done
 }

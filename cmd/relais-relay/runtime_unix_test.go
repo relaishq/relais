@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/relayruntime"
+	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,13 +32,13 @@ func TestRuntimeSocketRequiresPrivateOwnedDirectory(t *testing.T) {
 
 func TestRuntimeSocketCompetingLaunchLeavesOwnerReachable(t *testing.T) {
 	path := filepath.Join(shortRuntimeDir(t), "member")
-	first, err := newRuntimeMember(t.Context(), path, "slot", "first", "gen")
+	first, err := newRuntimeMember(t.Context(), path, "slot", "first", "gen", sessionstore.NewMemory())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, first.finish(nil)) })
 
 	done := make(chan error, 1)
 	go func() {
-		second, err := newRuntimeMember(t.Context(), path, "slot", "second", "gen")
+		second, err := newRuntimeMember(t.Context(), path, "slot", "second", "gen", sessionstore.NewMemory())
 		if err == nil {
 			_ = second.finish(nil)
 		}

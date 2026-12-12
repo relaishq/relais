@@ -34,6 +34,8 @@ func TestRedisKeyContractGolden(t *testing.T) {
 	entries["control_live"] = r.liveKey()
 	entries["control_cleanups"] = r.cleanupRecordsKey()
 	entries["idle_proposal"] = r.wakeKeys("propose_idle", "")
+	entries["relay_idle"] = r.relayIdleKeys("freeze")
+	entries["relay_idle_member"] = r.relayIdleKeys("record")
 	entries["worker_idle"] = r.wakeKeys("worker_idle", "worker")
 	entries["wake"] = r.wakeKeys("reserve", "")
 	entries["begin_create"] = r.wakeKeys("begin_create", "create:request")

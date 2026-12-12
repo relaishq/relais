@@ -12,25 +12,28 @@ import (
 
 	"github.com/relaishq/relais/internal/relaylease"
 	"github.com/relaishq/relais/internal/relayruntime"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 var errRuntimeStop = errors.New("runtime stopped forwarder")
 
-// One runtime socket per process. Requests are serialized. Only the relay
-// command's outermost defer can publish joined, after sockets and store close.
+// One runtime socket per process. Requests are serialized. The relay's shutdown path
+// publishes joined after its packet sockets and lease work have stopped.
 type runtimeMember struct {
+	store         sessionstore.RelayIdleMember
 	parent, run   context.Context
 	cancel        context.CancelCauseFunc
 	id            relayruntime.Identity
 	epoch         atomic.Uint64
-	accepted      relayruntime.Stop // Owned by the serial runtime listener.
+	accepted      relayruntime.Stop // Published before signaling the role to stop.
 	stopObserving chan struct{}
 	joined        chan struct{}
+	receiptErr    error // Published by closing joined.
 	listener      net.Listener
 	done          chan struct{}
 }
 
-func newRuntimeMember(parent context.Context, path, slot, instance, generation string) (*runtimeMember, error) {
+func newRuntimeMember(parent context.Context, path, slot, instance, generation string, store sessionstore.RelayIdleMember) (*runtimeMember, error) {
 	if path == "" && generation == "" {
 		return nil, nil
 	}
@@ -43,7 +46,7 @@ func newRuntimeMember(parent context.Context, path, slot, instance, generation s
 	}
 	run, cancel := context.WithCancelCause(parent)
 	m := &runtimeMember{
-		parent: parent, run: run, cancel: cancel,
+		store: store, parent: parent, run: run, cancel: cancel,
 		id:            relayruntime.Identity{Slot: slot, Instance: instance, Generation: generation},
 		stopObserving: make(chan struct{}), joined: make(chan struct{}),
 		listener: l, done: make(chan struct{}),
@@ -78,7 +81,18 @@ func (m *runtimeMember) handle(conn net.Conn) {
 		_ = enc.Encode(relayruntime.Receipt{Refused: reason})
 		return
 	}
-	if m.accepted != cmd {
+	first := m.accepted != cmd
+	if first {
+		// A delayed socket command cannot stop a member for a withdrawn proposal.
+		ctx, cancel := context.WithDeadline(m.parent, deadline)
+		err := m.store.CheckRelayIdleMember(ctx, cmd.StoreReceipt())
+		cancel()
+		if err != nil {
+			if errors.Is(err, sessionstore.ErrWakeConflict) {
+				_ = enc.Encode(relayruntime.Receipt{Refused: relayruntime.Superseded})
+			}
+			return
+		}
 		// A candidate can win an in-flight claim after an observer stop.
 		// Its new role then needs its own epoch-bound forwarder command.
 		m.accepted = cmd
@@ -90,11 +104,21 @@ func (m *runtimeMember) handle(conn net.Conn) {
 	}
 	select {
 	case <-m.joined:
-		// A poll in progress could win its claim while the observer command was
-		// in flight. Only the role that actually joined may sign its receipt.
-		if cmd.Epoch == m.epoch.Load() {
+		if cmd.Epoch != m.epoch.Load() {
+			_ = enc.Encode(relayruntime.Receipt{Refused: relayruntime.Superseded})
+			return
+		}
+		err := m.receiptErr
+		if !first {
+			// Re-establish the exact receipt under the current gate, including
+			// after an unknown store outcome or a lost socket reply.
+			ctx, cancel := context.WithDeadline(m.parent, deadline)
+			defer cancel()
+			err = m.store.RecordRelayIdleReceipt(ctx, cmd.StoreReceipt())
+		}
+		if err == nil {
 			_ = enc.Encode(relayruntime.Receipt{Stopped: cmd})
-		} else {
+		} else if errors.Is(err, sessionstore.ErrWakeConflict) {
 			_ = enc.Encode(relayruntime.Receipt{Refused: relayruntime.Superseded})
 		}
 	case <-m.parent.Done():
@@ -124,6 +148,15 @@ func (m *runtimeMember) finish(err error) error {
 		<-m.done
 	}()
 	if errors.Is(err, relaylease.ErrObservationStopped) || err == nil && errors.Is(context.Cause(m.run), errRuntimeStop) {
+		// The actual role has joined. Publish even if the socket already timed out.
+		// The accepted command happens-before this join via stopObserving or cancel.
+		cmd := m.accepted
+		if cmd.Epoch != m.epoch.Load() {
+			return relayruntime.Superseded
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		m.receiptErr = m.store.RecordRelayIdleReceipt(ctx, cmd.StoreReceipt())
+		cancel()
 		close(m.joined)
 		// Keep only this local receipt endpoint alive until the runtime retires
 		// the process. A lost reply is recoverable without any store polling.

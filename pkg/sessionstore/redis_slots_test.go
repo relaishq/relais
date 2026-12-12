@@ -15,7 +15,7 @@ import (
 // operation. Keys come from the same builders and slices as the production call.
 // Pipelines batch independent commands and do not require a common slot.
 func TestRedisScriptSlotSafety(t *testing.T) {
-	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua", "wakeLua", "usageAckLua")
+	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua", "wakeLua", "relayIdleLua", "usageAckLua")
 	r := &Redis{prefix: "slot-test:"}
 	require.NoError(t, r.ConfigureUsage(DefaultUsageWindow))
 	redistestcluster.SameSlot(t, "{control}", r.controlKey(), r.usageKey())
@@ -33,6 +33,8 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 	promotion := common + decision
 	workerIdle, _, found := strings.Cut(wakeLua, "if op=='withdraw_idle' then")
 	require.True(t, found, "audit must include the worker retirement CAS")
+	_, memberIdle, found := strings.Cut(relayIdleLua, "local gate=")
+	require.True(t, found, "member operations skip the control lease check")
 	for _, id := range []string{"call", "{untrusted}", "~encoded", "", "a}b{c"} {
 		keys := r.lifecycleKeys(id)
 		operations := []struct {
@@ -49,6 +51,8 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"usage report", usageReadLua, []string{r.usageKey()}},
 			{"profile membership decisions", promotion, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.usageKey()}},
 			{"idle worker record", workerIdle, r.wakeKeys("worker_idle", id)},
+			{"relay retirement", relayIdleLua, r.relayIdleKeys("complete")},
+			{"relay member receipt", memberIdle, r.relayIdleKeys("record")},
 			{"idle proposal", wakeLua, r.wakeKeys("propose_idle", id)},
 			{"control session intent", controlIntentLua, []string{r.intentKey(id)}},
 			{"worker-index fenced EVALSHA check", sessionLua, keys},

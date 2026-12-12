@@ -19,6 +19,8 @@ import (
 )
 
 type testStore interface {
+	sessionstore.RelayIdleStore
+	sessionstore.RelayIdleMember
 	sessionstore.RelayLeases
 	sessionstore.CleanupJournal
 	sessionstore.IdleStore
@@ -101,6 +103,9 @@ func testStopEvidence(t *testing.T, backend string) {
 					return Stop{}, context.DeadlineExceeded
 				}
 				stopped = append(stopped, cmd.Instance)
+				if err := s.RecordRelayIdleReceipt(ctx, cmd.StoreReceipt()); err != nil {
+					return Stop{}, err
+				}
 				return cmd, nil
 			}
 			store := &lostRelease{testStore: s, lose: fault == "lost release reply"}
@@ -120,6 +125,9 @@ func testStopEvidence(t *testing.T, backend string) {
 			stopped = nil
 			receipts, err := stopSlot(ctx, store, plan, func(_ context.Context, _ string, cmd Stop) (Stop, error) {
 				stopped = append(stopped, cmd.Instance)
+				if err := s.RecordRelayIdleReceipt(ctx, cmd.StoreReceipt()); err != nil {
+					return Stop{}, err
+				}
 				return cmd, nil
 			})
 			require.NoError(t, err)
@@ -173,6 +181,7 @@ func TestRetryReleasesExpiredJoinedForwarder(t *testing.T) {
 					joined := map[string]Stop{}
 					receipts, err := stopSlot(ctx, first, plan, func(ctx context.Context, path string, cmd Stop) (Stop, error) {
 						joined[path] = cmd
+						require.NoError(t, s.RecordRelayIdleReceipt(ctx, cmd.StoreReceipt()))
 						if cmd.Instance == plan.Forwarder {
 							_, err := s.RenewRelay(ctx, lease, 300*time.Millisecond)
 							require.NoError(t, err)
@@ -257,6 +266,8 @@ func TestReservationDuringForwarderStopVetoesRelease(t *testing.T) {
 			plan, lease := proposedSlot(t, s)
 			var joined []string
 			receipts, err := stopSlot(ctx, s, plan, func(ctx context.Context, _ string, cmd Stop) (Stop, error) {
+				// Deliver the reservation after publication but before the last socket reply.
+				require.NoError(t, s.RecordRelayIdleReceipt(ctx, cmd.StoreReceipt()))
 				if cmd.Instance == plan.Forwarder {
 					_, err := s.ReserveWake(ctx, sessionstore.WakeRequest{ID: "during-forwarder-stop"}, time.Second)
 					require.NoError(t, err)
@@ -361,6 +372,26 @@ func TestStopRejectsInvalidInitialEvidence(t *testing.T) {
 					require.Equal(t, before, after)
 				})
 			}
+		})
+	}
+}
+
+func TestReleaseRequiresEveryStoredReceipt(t *testing.T) {
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			s := runtimeTestStore(t, backend)
+			plan, tenure := proposedSlot(t, s)
+			_, err := stopSlot(ctx, s, plan, func(ctx context.Context, _ string, cmd Stop) (Stop, error) {
+				if cmd.Instance != "b" {
+					require.NoError(t, s.RecordRelayIdleReceipt(ctx, cmd.StoreReceipt()))
+				}
+				return cmd, nil
+			})
+			require.ErrorIs(t, err, sessionstore.ErrWakeConflict)
+			current, err := s.GetRelay(ctx, plan.Slot)
+			require.NoError(t, err)
+			require.Equal(t, tenure, current)
 		})
 	}
 }
