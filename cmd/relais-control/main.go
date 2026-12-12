@@ -34,7 +34,7 @@ func run() error {
 	flag.Var(&relayURLs, "relay", "relay control HTTP URL, or name=URL repeated for several relay slots")
 	httpAddr := flag.String("http", processrun.Env("RELAIS_CONTROL_HTTP", "127.0.0.1:0"), "WHIP and private heartbeat HTTP address")
 	usageWindow := flag.Duration("usage-window", sessionstore.DefaultUsageWindow, "fixed UTC reporting interval with -scale-to-zero-store")
-	sink := flag.String("usage-sink", "", "HTTP(S) destination for retained usage on managed control wake")
+	sink := flag.String("usage-sink", "", "destination for retained usage while managed control is awake (HTTPS required outside loopback)")
 	durable := flag.Bool("durable-store", false, "assert that all acknowledged writes have survived since the deployment's usage origin")
 	profile := flag.Bool("scale-to-zero-store", false, "require all producers to use managed membership and exact cleanup")
 	demoRegister := flag.Bool("demo-register", false, "enable loopback demo replacement registration")
@@ -53,6 +53,9 @@ func run() error {
 	}
 	if !*profile && *usageWindow != sessionstore.DefaultUsageWindow {
 		return errors.New("a non-default -usage-window requires -scale-to-zero-store")
+	}
+	if *durable && !*profile {
+		return errors.New("-durable-store requires -scale-to-zero-store")
 	}
 	if err := validateUsageSink(*sink, *profile); err != nil {
 		return err
@@ -182,11 +185,11 @@ func run() error {
 		handlers.Wait()
 	}()
 	if *sink != "" {
-		client := &http.Client{Timeout: usageSendTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		client := newUsageClient()
 		exportDone := make(chan struct{})
 		go func() {
 			defer close(exportDone)
-			runUsageOnWake(ctx, plane.AdmissionReady, func(ctx context.Context) error {
+			runUsageOnWake(ctx, plane.AdmissionReady, func(ctx context.Context) (bool, error) {
 				return exportUsage(ctx, store, *sink, *durable, client)
 			})
 		}()

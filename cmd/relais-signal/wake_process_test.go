@@ -129,7 +129,7 @@ func testColdFirstCall(t *testing.T, export bool) {
 	worker := start("worker", workerArgs...)
 	workerURL := worker.HTTP
 	var controlArgs []string
-	var checkUsage func()
+	var checkUsage func(time.Time)
 	admin := redis.NewClient(&redis.Options{Addr: addr})
 	defer func() { _ = admin.Close() }()
 	if export {
@@ -216,6 +216,7 @@ exec curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$5"
 	dialCtx, stop := context.WithTimeout(ctx, 12*time.Second)
 	defer stop()
 	call, err := h.Dial(dialCtx, callharness.CallOptions{})
+	dialComplete := time.Now()
 	require.NoError(t, err)
 	require.EqualValues(t, 1, starts.Load())
 	mediaCtx := ctx
@@ -223,7 +224,7 @@ exec curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$5"
 		mediaCtx = dialCtx
 	}
 	require.NoError(t, call.SendMedia(mediaCtx, 300*time.Millisecond))
-	report, err := call.Hangup(mediaCtx)
+	report, err := call.Hangup(ctx)
 	require.NoError(t, err)
 	require.Len(t, report.Tracks, 1)
 	require.Equal(t, "audio", report.Tracks[0].Kind)
@@ -231,7 +232,7 @@ exec curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$5"
 	require.Zero(t, report.Tracks[0].UnmatchedPayloads)
 	require.Zero(t, report.DecryptionFailures.Total())
 	if checkUsage != nil {
-		checkUsage()
+		checkUsage(dialComplete)
 	}
 	require.Equal(t, []string{"generation"}, admin.HKeys(ctx, wakeHash).Val(), "control settled the wake")
 }

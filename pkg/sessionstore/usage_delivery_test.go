@@ -2,6 +2,7 @@ package sessionstore
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -115,5 +116,40 @@ func TestUsageDeliveryExpiresAcrossIdle(t *testing.T) {
 		pages, err = d.PendingUsage(ctx, false)
 		require.NoError(t, err)
 		require.Empty(t, pages)
+	})
+}
+
+func TestUsageDeliveryCorruptAcknowledgedFact(t *testing.T) {
+	forStores(t, func(t *testing.T, newStore func(*testing.T) Store) {
+		s := newStore(t)
+		f := newUsageFixture(t, s, DefaultUsageWindow)
+		ctx := t.Context()
+		d := s.(UsageDeliveryStore)
+		member := Lease{SessionID: "first", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:9001")}
+		f.admit(t, "create:first", member)
+		pages, err := d.PendingUsage(ctx, false)
+		require.NoError(t, err)
+		require.Len(t, pages, 1)
+		require.NoError(t, d.AcknowledgeUsage(ctx, pages[0]))
+		f.retire(t, member)
+
+		corrupt := func(seq int64) {
+			switch store := s.(type) {
+			case *Memory:
+				store.usage.facts[seq] = UsageFact{}
+			case *Redis:
+				require.NoError(t, store.client.HSet(ctx, store.usageKey(), fmt.Sprintf("f:%d", seq), "malformed").Err())
+			}
+		}
+		corrupt(1)
+		pages, err = d.PendingUsage(ctx, false)
+		require.NoError(t, err)
+		require.Len(t, pages, 1)
+		require.EqualValues(t, 1, pages[0].After)
+		require.Len(t, pages[0].Events, 1)
+		require.EqualValues(t, 2, pages[0].Events[0].Sequence)
+		corrupt(2)
+		_, err = d.PendingUsage(ctx, false)
+		require.ErrorContains(t, err, "invalid retained usage fact")
 	})
 }

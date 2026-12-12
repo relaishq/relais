@@ -115,7 +115,7 @@ func (r *Redis) usageSnapshot(ctx context.Context) (usageEvidence, int64, error)
 		n, err := strconv.ParseInt(meta[key], 10, 64)
 		if err != nil {
 			u.uncertain = true
-			u.invalidReceipt = true
+			u.unknownDeliveryBoundary = true
 		}
 		*target = n
 	}
@@ -130,7 +130,7 @@ func (r *Redis) usageSnapshot(ctx context.Context) (usageEvidence, int64, error)
 	u.activeUnverified = err != nil || projected != u.active
 	u.uncertain = u.uncertain || meta["uncertain"] != ""
 	if raw, ok := meta[usageReceiptField]; ok {
-		u.invalidReceipt = u.invalidReceipt || json.Unmarshal([]byte(raw), &u.deliveryReceipt) != nil || u.Acknowledged <= 0
+		u.unknownDeliveryBoundary = u.unknownDeliveryBoundary || json.Unmarshal([]byte(raw), &u.deliveryReceipt) != nil || u.Acknowledged <= 0
 	}
 	return u, now, nil
 }

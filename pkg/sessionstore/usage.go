@@ -80,7 +80,7 @@ func (f UsageFact) delta() int {
 // The sequence head and previous decision times bound gaps in the retained ring.
 type usageEvidence struct {
 	deliveryReceipt
-	invalidReceipt            bool
+	unknownDeliveryBoundary   bool
 	width, origin, head, last int64
 	reversedUntil             int64
 	active                    int

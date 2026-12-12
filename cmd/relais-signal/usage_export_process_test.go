@@ -17,10 +17,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func blockedUsageSink(t *testing.T, addr, prefix string, admin *redis.Client, workerURL string) (string, string, func()) {
+func blockedUsageSink(t *testing.T, addr, prefix string, admin *redis.Client, workerURL string) (string, string, func(time.Time)) {
 	t.Helper()
 	journal := seedIdleUsage(t, addr, prefix, admin)
-	blocked, timedOut := make(chan struct{}), make(chan struct{})
+	blocked, timedOut := make(chan struct{}), make(chan time.Time, 1)
 	var sends atomic.Int32
 	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var batch sessionstore.UsageBatch
@@ -37,7 +37,7 @@ func blockedUsageSink(t *testing.T, addr, prefix string, admin *redis.Client, wo
 		}
 		close(blocked)
 		<-r.Context().Done()
-		close(timedOut)
+		timedOut <- time.Now()
 	}))
 	t.Cleanup(sink.Close)
 
@@ -57,19 +57,15 @@ func blockedUsageSink(t *testing.T, addr, prefix string, admin *redis.Client, wo
 		proxy.ServeHTTP(w, r)
 	}))
 	t.Cleanup(gate.Close)
-	return gate.URL, sink.URL, func() {
+	return gate.URL, sink.URL, func(dialComplete time.Time) {
 		report, err := journal.UsagePeak(t.Context(), true)
 		require.NoError(t, err)
 		require.True(t, report.Current.Complete)
 		require.Equal(t, 1, *report.Current.Peak)
 		require.Zero(t, report.Delivery.Acknowledged)
 		select {
-		case <-timedOut:
-			t.Fatal("first media waited for usage timeout")
-		default:
-		}
-		select {
-		case <-timedOut:
+		case end := <-timedOut:
+			require.True(t, dialComplete.Before(end), "first dial waited for usage timeout")
 		case <-time.After(7 * time.Second):
 			t.Fatal("usage request exceeded its timeout")
 		}

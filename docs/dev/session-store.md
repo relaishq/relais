@@ -278,13 +278,19 @@ the last call ends, even across long periods with no store writes.
 ### Export retained usage on wake
 
 Set `-usage-sink=https://receiver.example/usage` on managed control to
-enable delivery. Use one logical receiver per deployment and retain its
-deduplication state when changing its address. Control starts one background
-pass after local admission opens. It reads one snapshot on the store primary
-and sends up to four sequential JSON POSTs with at most 64 facts per POST.
-Each request has a five-second timeout. A failed send or receipt write ends
-the pass. The next control start reads the stored cursor. Shutdown cancels
-the pass. Pending delivery has no activation route.
+enable delivery. Use HTTPS outside loopback. The receiver cannot authenticate
+control yet. Add receiver-side authentication of control before usage feeds billing.
+Use one logical receiver per deployment and retain its deduplication state
+when changing its address.
+
+Control starts a background pass after local admission opens. Each pass reads
+one snapshot on the store primary and sends up to four sequential JSON POSTs
+with at most 64 facts per POST. Each request has a five-second timeout.
+When all four batches succeed, control starts the next pass immediately.
+After a shorter pass, a failed send, or a failed receipt write, control waits
+one minute. Each pass checks admission readiness and resumes
+from the stored cursor. Shutdown cancels delivery and its timer. Pending
+delivery has no activation route.
 
 A batch includes the deployment's `origin`, the exclusive starting cursor
 `after`, the inclusive end `through`, and `durability`. Control's
@@ -293,6 +299,9 @@ query. Within the batch, an optional inclusive `gap` precedes ordered
 `events`. Each fact's `event` field is its stable ID. The receiver must
 persist the facts and gap before returning HTTP 204, deduplicate facts by
 event ID within the deployment, and merge overlapping gap ranges on replay.
+A gap identifies sequences the store can no longer supply. The receiver treats
+a sequence as missing only when it holds no event with that sequence. This
+includes replayed gaps that overlap events already accepted by the receiver.
 Other responses, including redirects, leave the cursor in place.
 
 At the snapshot's store time, delivery covers the newest 4,096 journal facts

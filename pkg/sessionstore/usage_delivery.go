@@ -7,10 +7,10 @@ import (
 )
 
 const (
-	usageDeliveryAge  = 7 * 24 * time.Hour
-	usageBatchSize    = 64
-	usageWakeBatches  = 4
-	usageReceiptField = "delivery_receipt"
+	usageDeliveryAge    = 7 * 24 * time.Hour
+	usageBatchSize      = 64
+	UsageBatchesPerPass = 4
+	usageReceiptField   = "delivery_receipt"
 )
 
 type UsageDeliveryStore interface {
@@ -66,13 +66,13 @@ func (u usageEvidence) gapAfter(cursor, now int64) *UsageRange {
 }
 
 func (u usageEvidence) deliveryStatus(now int64) (*UsageDeliveryStatus, error) {
-	if u.invalidReceipt || u.origin <= 0 || u.width <= 0 || u.head < 0 || u.head >= 1<<53 || u.Acknowledged > u.head {
+	if u.unknownDeliveryBoundary || u.origin <= 0 || u.width <= 0 || u.head < 0 || u.head >= 1<<53 || u.Acknowledged > u.head {
 		return nil, errors.New("sessionstore: unknown usage delivery boundary")
 	}
 	status := &UsageDeliveryStatus{deliveryReceipt: u.deliveryReceipt}
 	for seq := max(int64(1), u.head-usageCapacity+1); seq <= u.head; seq++ {
 		f := u.facts[seq]
-		if !f.valid(seq, u.width) {
+		if seq > u.Acknowledged && !f.valid(seq, u.width) {
 			return nil, errors.New("sessionstore: invalid retained usage fact")
 		}
 		if status.OldestRetained == 0 && f.Time > now-usageDeliveryAge.Milliseconds() {
@@ -89,7 +89,7 @@ func (u usageEvidence) batches(now int64, durable bool) ([]UsageBatch, error) {
 	}
 	var batches []UsageBatch
 	receipt := u.deliveryReceipt
-	for len(batches) < usageWakeBatches && receipt.Acknowledged < u.head {
+	for len(batches) < UsageBatchesPerPass && receipt.Acknowledged < u.head {
 		cursor := receipt.Acknowledged
 		b := UsageBatch{Origin: utcMillis(u.origin), Durability: durabilityClaim(durable), After: cursor, Gap: u.gapAfter(cursor, now)}
 		if b.Gap != nil {

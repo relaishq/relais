@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -33,7 +36,7 @@ func TestUsageExportReplaysLostAcknowledgementOnNextWake(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 	if childSink != "" {
-		if err := exportUsage(ctx, s, childSink, false, &http.Client{Timeout: time.Second}); err != nil {
+		if _, err := exportUsage(ctx, s, childSink, false, &http.Client{Timeout: time.Second}); err != nil {
 			os.Exit(43)
 		}
 		return
@@ -46,7 +49,8 @@ func TestUsageExportReplaysLostAcknowledgementOnNextWake(t *testing.T) {
 
 	var mu sync.Mutex
 	var attempts []string
-	counted := map[string]bool{}
+	seen := map[string]bool{}
+	var accepted int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var batch sessionstore.UsageBatch
 		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
@@ -60,7 +64,10 @@ func TestUsageExportReplaysLostAcknowledgementOnNextWake(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		id := batch.Events[0].Event
-		counted[id] = true
+		if !seen[id] {
+			seen[id] = true
+			accepted++
+		}
 		attempts = append(attempts, id)
 		if len(attempts) == 1 {
 			conn, _, err := http.NewResponseController(w).Hijack()
@@ -98,7 +105,7 @@ func TestUsageExportReplaysLostAcknowledgementOnNextWake(t *testing.T) {
 	require.Len(t, attempts, 2)
 	require.NotEmpty(t, attempts[0])
 	require.Equal(t, attempts[0], attempts[1])
-	require.Len(t, counted, 1)
+	require.Equal(t, 1, accepted)
 }
 
 func TestUsageExporterWaitsForAdmissionAndCancelsOnExit(t *testing.T) {
@@ -127,12 +134,12 @@ func TestUsageExporterWaitsForAdmissionAndCancelsOnExit(t *testing.T) {
 	defer cancel() // cancel the request before closing the test server on failure
 	var ready atomic.Bool
 	exited := make(chan struct{})
-	run := func(ctx context.Context) {
-		runUsageOnWake(ctx, ready.Load, func(ctx context.Context) error {
+	go func() {
+		defer close(exited)
+		runUsageOnWake(ctx, ready.Load, func(ctx context.Context) (bool, error) {
 			return exportUsage(ctx, s, server.URL, false, server.Client())
 		})
-	}
-	go func() { defer close(exited); run(ctx) }()
+	}()
 	select {
 	case <-started:
 		t.Fatal("export before admission opened")
@@ -150,9 +157,136 @@ func TestUsageExporterWaitsForAdmissionAndCancelsOnExit(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("pending delivery held shutdown")
 	}
-	run(ctx) // Stopped control cannot initiate a retry.
+	// Retry timers live in the control process and have no activation path.
 	report, err := s.UsagePeak(t.Context(), false)
 	require.NoError(t, err)
 	require.Zero(t, report.Delivery.Acknowledged)
 	require.EqualValues(t, 1, report.Delivery.OldestRetained)
+}
+
+func TestUsageExporterDrainsBacklogWhileAwake(t *testing.T) {
+	s := sessionstore.NewMemory()
+	ctx := t.Context()
+	require.NoError(t, s.ConfigureUsage(time.Hour))
+	g, err := s.ClaimControl(ctx, "control", 10*time.Second)
+	require.NoError(t, err)
+	member := sessionstore.Lease{SessionID: "call", Worker: netip.MustParseAddrPort("127.0.0.1:8080")}
+	for range 129 {
+		member.Epoch++
+		require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipReservation(ctx), g, "create:fill", json.RawMessage("{}")))
+		require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipAdmission(ctx, member), g, "create:fill", nil))
+		require.NoError(t, s.PutCleanupRecord(sessionstore.WithRetiredMembership(ctx, member, nil), g, "cleanup:fill", json.RawMessage("{}")))
+		require.NoError(t, s.PutCleanupRecord(ctx, g, "cleanup:fill", nil))
+	}
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer sink.Close()
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var cursors []int64
+	runUsageOnWake(ctx, func() bool { return true }, func(ctx context.Context) (bool, error) {
+		full, err := exportUsage(ctx, s, sink.URL, false, sink.Client())
+		require.NoError(t, err)
+		report, err := s.UsagePeak(ctx, false)
+		require.NoError(t, err)
+		cursors = append(cursors, report.Delivery.Acknowledged)
+		if report.Delivery.Acknowledged == 258 {
+			cancel()
+		}
+		return full, nil
+	})
+	require.Equal(t, []int64{256, 258}, cursors)
+}
+
+func TestValidateUsageSink(t *testing.T) {
+	for _, tc := range []struct {
+		url   string
+		valid bool
+	}{
+		{"https://receiver.example/usage", true},
+		{"http://127.0.0.2:8090/usage", true},
+		{"http://[::1]/", true},
+		{"http://LOCALHOST/usage", true},
+		{"http://receiver.example/usage", false},
+		{"http://192.0.2.1/usage", false},
+		{"http://localhost.example/usage", false},
+		{"https://receiver.example/usage?q=a", false},
+		{"https://receiver.example/usage?", false},
+		{"https://receiver.example/usage#fragment", false},
+		{"https://receiver.example/usage#", false},
+		{"https://user@receiver.example/usage", false},
+	} {
+		t.Run(tc.url, func(t *testing.T) {
+			err := validateUsageSink(tc.url, true)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+func TestUsageExportRequiresNoContent(t *testing.T) {
+	s := sessionstore.NewMemory()
+	ctx := t.Context()
+	require.NoError(t, s.ConfigureUsage(time.Hour))
+	g, err := s.ClaimControl(ctx, "prior", 10*time.Second)
+	require.NoError(t, err)
+	member := sessionstore.Lease{SessionID: "call", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:8080")}
+	require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipReservation(ctx), g, "create:first", json.RawMessage("{}")))
+	require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipAdmission(ctx, member), g, "create:first", nil))
+	for _, status := range []int{http.StatusOK, http.StatusFound, http.StatusInternalServerError} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/accepted" {
+					t.Error("followed a usage redirect")
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				w.Header().Set("Location", "/accepted")
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			full, err := exportUsage(ctx, s, server.URL, false, newUsageClient())
+			require.ErrorContains(t, err, strconv.Itoa(status))
+			require.False(t, full)
+			report, err := s.UsagePeak(ctx, false)
+			require.NoError(t, err)
+			require.Zero(t, report.Delivery.Acknowledged)
+		})
+	}
+}
+
+func TestUsageExporterRechecksAdmissionAndRetriesWhileAwake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var ready atomic.Bool
+		var calls atomic.Int32
+		ready.Store(true)
+		go runUsageOnWake(ctx, ready.Load, func(context.Context) (bool, error) {
+			if calls.Add(1) == 1 {
+				return false, errors.New("sink unavailable")
+			}
+			return false, nil
+		})
+		synctest.Wait()
+		require.EqualValues(t, 1, calls.Load())
+		time.Sleep(usagePassInterval - time.Millisecond)
+		synctest.Wait()
+		require.EqualValues(t, 1, calls.Load(), "a failed pass must wait before retrying")
+		ready.Store(false)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 1, calls.Load(), "admission closed before the retry")
+		ready.Store(true)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 2, calls.Load())
+		time.Sleep(usagePassInterval)
+		synctest.Wait()
+		require.EqualValues(t, 3, calls.Load(), "a short successful pass still schedules a later pass")
+	})
 }
