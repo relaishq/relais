@@ -73,27 +73,35 @@ func ReadUsagePeak(ctx context.Context, cfg storage.RedisConfig, durable bool) (
 }
 
 func (r *Redis) UsagePeak(ctx context.Context, durable bool) (UsageReport, error) {
+	u, now, err := r.usageSnapshot(ctx)
+	if err != nil {
+		return UsageReport{}, err
+	}
+	return u.report(now, durable), nil
+}
+
+func (r *Redis) usageSnapshot(ctx context.Context) (usageEvidence, int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
 	defer cancel()
 	rows, err := r.client.EvalRO(ctx, usageReadLua, []string{r.usageKey()}).Slice()
 	if err != nil {
-		return UsageReport{}, err
+		return usageEvidence{}, 0, err
 	}
 	if len(rows) != 2 {
-		return UsageReport{}, errors.New("sessionstore: invalid usage reply")
+		return usageEvidence{}, 0, errors.New("sessionstore: invalid usage reply")
 	}
 	now, ok := rows[0].(int64)
 	entries, valid := rows[1].([]any)
 	if !ok || !valid || len(entries)%2 != 0 {
-		return UsageReport{}, errors.New("sessionstore: invalid usage evidence")
+		return usageEvidence{}, 0, errors.New("sessionstore: invalid usage evidence")
 	}
-	u := usageEvidence{facts: make(map[int64]usageFact)}
+	u := usageEvidence{facts: make(map[int64]UsageFact)}
 	meta := make(map[string]string)
 	for i := 0; i < len(entries); i += 2 {
 		key := fmt.Sprint(entries[i])
 		value := fmt.Sprint(entries[i+1])
 		if strings.HasPrefix(key, "f:") {
-			var f usageFact
+			var f UsageFact
 			if json.Unmarshal([]byte(value), &f) == nil && key == fmt.Sprintf("f:%d", f.Sequence%usageCapacity) {
 				u.facts[f.Sequence] = f
 			}
@@ -107,6 +115,7 @@ func (r *Redis) UsagePeak(ctx context.Context, durable bool) (UsageReport, error
 		n, err := strconv.ParseInt(meta[key], 10, 64)
 		if err != nil {
 			u.uncertain = true
+			u.invalidReceipt = true
 		}
 		*target = n
 	}
@@ -120,5 +129,40 @@ func (r *Redis) UsagePeak(ctx context.Context, durable bool) (UsageReport, error
 	projected, err := strconv.Atoi(meta["active"])
 	u.activeUnverified = err != nil || projected != u.active
 	u.uncertain = u.uncertain || meta["uncertain"] != ""
-	return u.report(now, durable), nil
+	if raw, ok := meta[usageReceiptField]; ok {
+		u.invalidReceipt = u.invalidReceipt || json.Unmarshal([]byte(raw), &u.deliveryReceipt) != nil || u.Acknowledged <= 0
+	}
+	return u, now, nil
+}
+
+func (r *Redis) PendingUsage(ctx context.Context, durable bool) ([]UsageBatch, error) {
+	u, now, err := r.usageSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return u.batches(now, durable)
+}
+
+const usageAckLua = `
+local m=redis.call('HMGET',KEYS[1],'origin','seq',ARGV[1])
+if m[1]~=ARGV[2] then return 0 end
+local cursor=m[3] and cjson.decode(m[3]).acknowledged or 0
+local next=cjson.decode(ARGV[4]).acknowledged
+if cursor~=tonumber(ARGV[3]) or next<=cursor or next>tonumber(m[2]) then return 0 end
+redis.call('HSET',KEYS[1],ARGV[1],ARGV[4])
+return 1
+`
+
+func (r *Redis) AcknowledgeUsage(ctx context.Context, b UsageBatch) error {
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	raw, err := json.Marshal(b.receipt)
+	if err != nil {
+		return err
+	}
+	n, err := r.client.Eval(ctx, usageAckLua, []string{r.usageKey()}, usageReceiptField, b.Origin.UnixMilli(), b.After, raw).Int()
+	if err == nil && n != 1 {
+		return errUsageCursor
+	}
+	return err
 }

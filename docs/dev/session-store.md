@@ -275,6 +275,46 @@ the last call ends, even across long periods with no store writes.
 `TestUsageReadsOrderedFactsAcrossMissingEvidence` and
 `TestUsageCommandReadsStoppedDeploymentWithRestrictedACL` exercise these paths.
 
+### Export retained usage on wake
+
+Set `-usage-sink=https://receiver.example/usage` on managed control to
+enable delivery. Use one logical receiver per deployment and retain its
+deduplication state when changing its address. Control starts one background
+pass after local admission opens. It reads one snapshot on the store primary
+and sends up to four sequential JSON POSTs with at most 64 facts per POST.
+Each request has a five-second timeout. A failed send or receipt write ends
+the pass. The next control start reads the stored cursor. Shutdown cancels
+the pass. Pending delivery has no activation route.
+
+A batch includes the deployment's `origin`, the exclusive starting cursor
+`after`, the inclusive end `through`, and `durability`. Control's
+`-durable-store` flag sets this claim under the same condition as the usage
+query. Within the batch, an optional inclusive `gap` precedes ordered
+`events`. Each fact's `event` field is its stable ID. The receiver must
+persist the facts and gap before returning HTTP 204, deduplicate facts by
+event ID within the deployment, and merge overlapping gap ranges on replay.
+Other responses, including redirects, leave the cursor in place.
+
+At the snapshot's store time, delivery covers the newest 4,096 journal facts
+that are less than seven days old. Older evidence in the ring remains available
+to the peak calculation. Overwritten or expired unacknowledged sequences
+produce an exact gap, including when every fact has expired. Control advances
+the cursor across that gap only when the receiver acknowledges the batch.
+Store script 13 and key contract 7 add one bounded receipt field in the
+deployment usage hash. Reporting consumes no wake, create, membership,
+cleanup, or session lease slots.
+
+The offline usage query includes `delivery.acknowledged`,
+`oldest_retained` (zero if none), the next `pending_gap` when the prefix
+is missing, and the most recent `last_acknowledged_gap`. A missing or
+invalid journal boundary leaves delivery status unavailable.
+`TestUsageDeliveryOverflowPreservesAuthority` and
+`TestUsageDeliveryExpiresAcrossIdle` cover both stores.
+`TestUsageExportReplaysLostAcknowledgementOnNextWake` exercises a lost
+HTTP response and exporter process exit.
+`TestColdFirstCallWithBlockedUsageSink` checks returned media and the
+stored peak with a full ring and an unresponsive destination.
+
 ### Observed terminal cleanup
 
 Store script contract 10 and Redis key contract 4 add

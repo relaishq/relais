@@ -79,6 +79,14 @@ func replayColdAnswer(base http.RoundTripper) http.RoundTripper {
 // The test service manager starts the real control executable on the local
 // driver's request. All signaling, store and media legs are live.
 func TestColdFirstCallThroughPublicSignal(t *testing.T) {
+	testColdFirstCall(t, false)
+}
+
+func TestColdFirstCallWithBlockedUsageSink(t *testing.T) {
+	testColdFirstCall(t, true)
+}
+
+func testColdFirstCall(t *testing.T, export bool) {
 	if testing.Short() {
 		t.Skip("standalone activation and control processes")
 	}
@@ -114,9 +122,21 @@ func TestColdFirstCallThroughPublicSignal(t *testing.T) {
 	require.NoError(t, err)
 	target, err := url.Parse("http://" + control)
 	require.NoError(t, err)
-	worker := start("worker", filepath.Join(dir, "relais-worker"), "-name", "0", "-control", target.String(), "-http", "127.0.0.1:0", "-media", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off")
+	workerArgs := []string{filepath.Join(dir, "relais-worker"), "-name", "0", "-control", target.String(), "-http", "127.0.0.1:0", "-media", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off"}
+	if export {
+		workerArgs = append(workerArgs, "-scale-to-zero-store")
+	}
+	worker := start("worker", workerArgs...)
+	workerURL := worker.HTTP
+	var controlArgs []string
+	var checkUsage func()
 	admin := redis.NewClient(&redis.Options{Addr: addr})
 	defer func() { _ = admin.Close() }()
+	if export {
+		var sinkURL string
+		workerURL, sinkURL, checkUsage = blockedUsageSink(t, addr, prefix, admin, workerURL)
+		controlArgs = []string{"-scale-to-zero-store", "-durable-store", "-usage-sink", sinkURL}
+	}
 	user, password := "wake-"+rand.Text(), rand.Text()
 	wakeHash := prefix + "control:{control}:wake"
 	require.NoError(t, admin.Do(ctx, "ACL", "SETUSER", user, "on", ">"+password, "~"+wakeHash, "+ping", "+hello", "+eval", "+evalsha", "+time", "+hgetall", "+hget", "+hmget", "+hset", "+hsetnx", "+hdel", "(+hexists ~"+prefix+"control:{control}:creates)").Err())
@@ -134,7 +154,8 @@ func TestColdFirstCallThroughPublicSignal(t *testing.T) {
 		}
 		startUnit.Do(func() {
 			starts.Add(1)
-			_, startErr = manager.Start(dir, "control", env, filepath.Join(dir, "relais-control"), "-http", control, "-relay", relay.HTTP, "-worker", "0="+worker.HTTP)
+			args := []string{filepath.Join(dir, "relais-control"), "-http", control, "-relay", relay.HTTP, "-worker", "0=" + workerURL}
+			_, startErr = manager.Start(dir, "control", env, append(args, controlArgs...)...)
 		})
 		if startErr != nil {
 			http.Error(w, "control start failed", http.StatusServiceUnavailable)
@@ -197,13 +218,20 @@ exec curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$5"
 	call, err := h.Dial(dialCtx, callharness.CallOptions{})
 	require.NoError(t, err)
 	require.EqualValues(t, 1, starts.Load())
-	require.NoError(t, call.SendMedia(ctx, 300*time.Millisecond))
-	report, err := call.Hangup(ctx)
+	mediaCtx := ctx
+	if export {
+		mediaCtx = dialCtx
+	}
+	require.NoError(t, call.SendMedia(mediaCtx, 300*time.Millisecond))
+	report, err := call.Hangup(mediaCtx)
 	require.NoError(t, err)
 	require.Len(t, report.Tracks, 1)
 	require.Equal(t, "audio", report.Tracks[0].Kind)
 	require.Positive(t, report.Tracks[0].Packets)
 	require.Zero(t, report.Tracks[0].UnmatchedPayloads)
 	require.Zero(t, report.DecryptionFailures.Total())
+	if checkUsage != nil {
+		checkUsage()
+	}
 	require.Equal(t, []string{"generation"}, admin.HKeys(ctx, wakeHash).Val(), "control settled the wake")
 }

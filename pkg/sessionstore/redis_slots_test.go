@@ -15,7 +15,7 @@ import (
 // operation. Keys come from the same builders and slices as the production call.
 // Pipelines batch independent commands and do not require a common slot.
 func TestRedisScriptSlotSafety(t *testing.T) {
-	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua", "wakeLua")
+	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua", "wakeLua", "usageAckLua")
 	r := &Redis{prefix: "slot-test:"}
 	require.NoError(t, r.ConfigureUsage(DefaultUsageWindow))
 	// The read branch returns before the assignment write touches the terminal receipt.
@@ -32,6 +32,7 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"wake create capacity and dispatch", wakeLua, r.wakeKeys("begin_create", id)},
 			{"control authority and records", controlLeaseLua, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.cleanupRecordsKey()}},
 			{"terminal cleanup records", controlLeaseLua, []string{r.controlKey(), r.cleanupRecordsKey(), r.liveKey()}},
+			{"usage delivery acknowledgement", usageAckLua, []string{r.usageKey()}},
 			{"usage report", usageReadLua, []string{r.usageKey()}},
 			{"profile membership decisions", controlLeaseLua, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.usageKey()}},
 			{"control session intent", controlIntentLua, []string{r.intentKey(id)}},
