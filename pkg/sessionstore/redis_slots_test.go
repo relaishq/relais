@@ -31,6 +31,8 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 	_, decision, found := strings.Cut(reservation, " elseif reserved then")
 	require.True(t, found)
 	promotion := common + decision
+	workerIdle, _, found := strings.Cut(wakeLua, "if op=='withdraw_idle' then")
+	require.True(t, found, "audit must include the worker retirement CAS")
 	for _, id := range []string{"call", "{untrusted}", "~encoded", "", "a}b{c"} {
 		keys := r.lifecycleKeys(id)
 		operations := []struct {
@@ -46,6 +48,7 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"usage delivery acknowledgement", usageAckLua, []string{r.usageKey()}},
 			{"usage report", usageReadLua, []string{r.usageKey()}},
 			{"profile membership decisions", promotion, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.usageKey()}},
+			{"idle worker record", workerIdle, r.wakeKeys("worker_idle", id)},
 			{"idle proposal", wakeLua, r.wakeKeys("propose_idle", id)},
 			{"control session intent", controlIntentLua, []string{r.intentKey(id)}},
 			{"worker-index fenced EVALSHA check", sessionLua, keys},

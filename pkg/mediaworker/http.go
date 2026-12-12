@@ -113,6 +113,17 @@ type WorkerStatus struct {
 // Session snapshots contain key material: this API must stay private.
 func (w *Worker) PrivateHandler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /idle-retirement", func(rw http.ResponseWriter, r *http.Request) {
+		var cmd IdleWorkerCommand
+		if !privateapi.Read(rw, r, &cmd) {
+			return
+		}
+		if err := w.idleCommand(r.Context(), cmd); err != nil {
+			workerAPIError(rw, err)
+			return
+		}
+		privateapi.Write(rw, cmd.Target)
+	})
 	mux.HandleFunc("POST /relays", func(rw http.ResponseWriter, r *http.Request) {
 		var req RelaySetRequest
 		if !privateapi.Read(rw, r, &req) {
@@ -283,7 +294,7 @@ func (w *Worker) PrivateHandler() http.Handler {
 		}
 		privateapi.Write(rw, status)
 	})
-	return mux
+	return w.guardIdleCommands(mux)
 }
 
 // SessionCount is a synchronized local observation used during process drain.

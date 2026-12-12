@@ -664,7 +664,11 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 	defer p.restart.registrationMu.Unlock()
 	p.mu.Lock()
 	old := p.workers[fixed.Name]
+	fenced := old != nil && old.observation.idle != nil
 	p.mu.Unlock()
+	if fenced {
+		return nil
+	}
 	if old != nil {
 		if err == nil && fixed.URL != "dial-out" && status.Address == old.addr {
 			if e := p.observeHTTPInstance(ctx, fixed.Name, status.Address, status.Instance, ""); e != nil {
@@ -714,7 +718,7 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 	if registration.observation.observeStatus(status, down, true) {
 		p.loadVersion++
 	}
-	registration.operatorDraining = status.Draining
+	registration.operatorDraining = registration.observation.idle == nil && status.Draining
 	if fixed.URL == "dial-out" && saved != nil {
 		if saved.RebindTarget != nil {
 			registration.rebindTarget = *saved.RebindTarget
@@ -857,9 +861,10 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 			}
 			p.mu.Lock()
 			worker.observation.observeStatus(status, false, false)
-			worker.operatorDraining = worker.operatorDraining || status.Draining
+			draining := worker.observation.idle == nil && status.Draining
+			worker.operatorDraining = worker.operatorDraining || draining
 			p.mu.Unlock()
-			if status.Draining {
+			if draining {
 				if err := p.controlRecord(ctx, "drain:"+worker.name, true); err != nil {
 					return err
 				}

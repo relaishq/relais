@@ -156,18 +156,23 @@ func Run(ctx context.Context, args []string, options Options) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = store.Close() }()
+	closeStore := sync.OnceValue(store.Close)
+	defer func() { _ = closeStore() }()
+	closeResources := closeStore
 	var frames framecache.Store
 	if !*cacheOff {
 		client, err := storeConfig.OpenFrames(ctx)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = client.Close() }()
+		closeFrames := sync.OnceValue(client.Close)
+		defer func() { _ = closeFrames() }()
+		closeResources = func() error { return errors.Join(closeFrames(), closeStore()) }
 		frames = client
 	}
 	cfg := f.mediaConfig(agentConfig, frames, &mediaworker.RelayConfig{DialOut: *f.connect == "dial-out", Addr: legAddr, PublicAddr: mediaAddr, Owners: store, StoreOutageBudget: storeConfig.OutageBudget})
 	cfg.StoreProfile = *f.storeProfile
+	cfg.CloseIdleResources = closeResources
 	worker, err := mediaworker.New(cfg)
 	if err != nil {
 		return err
@@ -220,10 +225,12 @@ func Run(ctx context.Context, args []string, options Options) error {
 			return err
 		}
 	} else {
-		worker.StartHeartbeats(&controlplane.RemoteHeartbeats{Credential: credential, HTTPPort: listener.Addr().(*net.TCPAddr).AddrPort().Port(), URL: *control, Name: *name, Instance: worker.StatusSnapshot().Instance})
+		worker.StartHeartbeats(&controlplane.RemoteHeartbeats{Credential: credential, HTTPPort: listener.Addr().(*net.TCPAddr).AddrPort().Port(), URL: *control, Name: *name, Instance: worker.StatusSnapshot().Instance, ObserveCycle: worker.ObserveControlCycle})
 	}
 	processrun.Ready(ready)
 	select {
+	case <-worker.IdleExit():
+		return nil
 	case err := <-done:
 		return err
 	case <-ctx.Done():

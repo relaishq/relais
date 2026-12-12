@@ -25,7 +25,7 @@ func (p *Plane) observeHTTPInstance(ctx context.Context, name string, address ne
 	p.mu.Lock()
 	// Observation during rebuild must not revive a generation with an
 	// unconfirmed deletion or block the reconciliation that will retry it.
-	if w.retiring && p.workers[name] == w {
+	if (w.retiring || w.observation.idle != nil) && p.workers[name] == w {
 		p.mu.Unlock()
 		return nil
 	}

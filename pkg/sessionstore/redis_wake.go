@@ -53,6 +53,19 @@ local function live(field, value)
  return row
 end
 
+if op=='worker_idle' then
+ local gate=redis.call('HMGET',KEYS[1],'generation','sequence','proposed')
+ local field='record:idle-worker:'..id
+ local prior=redis.call('HGET',KEYS[2],field) or ''
+ if gate[1]~=ARGV[5] or (ARGV[7]=='1' and gate[2]~=ARGV[6]) or gate[3]~=ARGV[7] or prior~=ARGV[8] then return {'conflict'} end
+ if prior==ARGV[9] then return {'ok'} end
+ if ARGV[9]=='' then redis.call('HDEL',KEYS[2],field)
+ else
+  if prior=='' and redis.call('HLEN',KEYS[2])>=tonumber(ARGV[10])+(usageWidth and 4 or 3) then return {'control_limit'} end
+  redis.call('HSET',KEYS[2],field,ARGV[9])
+ end
+ return {'ok'}
+end
 if op=='withdraw_idle' then
  local gate=redis.call('HMGET',KEYS[1],'generation','sequence','proposed')
  if gate[1]==ARGV[5] and gate[2]==ARGV[6] and gate[3]=='1' then admit(KEYS[1]) end

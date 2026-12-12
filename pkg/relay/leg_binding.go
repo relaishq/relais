@@ -42,6 +42,9 @@ func (r *Relay) ExpectWorker(token string) error {
 	return nil
 }
 func (r *Relay) AddBoundWorker(address netip.AddrPort, token string) error {
+	return r.addBoundInstance(address, token, "")
+}
+func (r *Relay) addBoundInstance(address netip.AddrPort, token, instance string) error {
 	r.registryMu.Lock()
 	defer r.registryMu.Unlock()
 	b, ok := r.bindings[token]
@@ -56,7 +59,7 @@ func (r *Relay) AddBoundWorker(address netip.AddrPort, token string) error {
 	b.expires = time.Time{}
 	b.drainFor = netip.AddrPort{}
 	r.bindings[token] = b
-	r.registry[address] = struct{}{}
+	r.enrollLegLocked(address, instance)
 	delete(r.drainTargets, address)
 	return nil
 }

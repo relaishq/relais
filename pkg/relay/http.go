@@ -30,8 +30,9 @@ type RebindRequest struct {
 	Token string         `json:"token"`
 }
 type WorkerRequest struct {
-	Address netip.AddrPort `json:"address"`
-	Token   string         `json:"token,omitempty"`
+	Instance string         `json:"instance,omitempty"`
+	Address  netip.AddrPort `json:"address"`
+	Token    string         `json:"token,omitempty"`
 }
 
 // ReleaseReply reports a hold release. Packets counts held arrivals. A
@@ -139,12 +140,12 @@ func (r *Relay) PrivateHandler() http.Handler {
 			return
 		}
 		if body.Token != "" {
-			if err := r.AddBoundWorker(body.Address, body.Token); err != nil {
+			if err := r.addBoundInstance(body.Address, body.Token, body.Instance); err != nil {
 				privateapi.Error(w, err, RemoteErrors)
 				return
 			}
 		} else {
-			r.AddWorker(body.Address)
+			r.addWorkerInstance(body.Address, body.Instance)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -157,7 +158,7 @@ func (r *Relay) PrivateHandler() http.Handler {
 			http.Error(w, "invalid worker address", http.StatusBadRequest)
 			return
 		}
-		r.RemoveWorker(body.Address)
+		r.removeWorkerInstance(body.Address, body.Instance)
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /sessions/{id}/hold", func(w http.ResponseWriter, req *http.Request) {

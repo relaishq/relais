@@ -27,16 +27,33 @@ type HeartbeatReply struct {
 // A token belongs to one registration and one death/recovery cycle. Recovery
 // must settle first, then the worker must fence/drop before echoing the token.
 func (p *Plane) remoteHeartbeat(ctx context.Context, name string, req HeartbeatRequest) (HeartbeatReply, error) {
-	if err := p.observeHTTPInstance(ctx, name, req.Address, req.Instance, req.Token); err != nil {
-		return HeartbeatReply{}, err
+	p.mu.Lock()
+	worker := p.workers[name]
+	waking := worker != nil && worker.observation.idle != nil
+	link := worker != nil && p.workerUsesLink(name, worker.worker)
+	if waking && !worker.observation.idle.Confirmed && worker.observation.idle.Target.Instance == req.Instance && worker.processInstanceLocked() == req.Instance && worker.addr == req.Address {
+		// Retirement fences intake, not independent evidence of liveness.
+		worker.observation.recordHeartbeat(time.Now())
+	}
+	p.mu.Unlock()
+	if waking {
+		return p.wakeHeartbeat(ctx, worker, req)
+	}
+	if !link {
+		if err := p.observeHTTPInstance(ctx, name, req.Address, req.Instance, req.Token); err != nil {
+			return HeartbeatReply{}, err
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	w := p.workers[name]
-	if w == nil || w.retiring || w.addr != req.Address && w.previousAddr != req.Address {
+	if w == nil || w.retiring || w.observation.idle != nil || w.addr != req.Address && w.previousAddr != req.Address {
 		return HeartbeatReply{}, errors.New("controlplane: unknown worker heartbeat")
 	}
-	if p.producerCoverage != nil && req.Instance == "" && !p.workerUsesLink(name, w.worker) {
+	if link && (worker != w || req.Instance != "" && w.processInstanceLocked() != req.Instance) {
+		return HeartbeatReply{}, ErrNotReady
+	}
+	if p.producerCoverage != nil && req.Instance == "" && (p.config.IdleQuietInterval > 0 || !p.workerUsesLink(name, w.worker)) {
 		return HeartbeatReply{}, fmt.Errorf("%w: worker %q heartbeat requires instance identity", errProducerCoverage, name)
 	}
 	if w.observation.dead {

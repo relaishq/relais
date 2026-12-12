@@ -27,7 +27,7 @@ import (
 type Config struct {
 	// UsageWindow is the fixed UTC reporting interval in the managed store profile.
 	UsageWindow time.Duration
-	// IdleQuietInterval enables idle proposals on a managed store profile. Zero disables them.
+	// IdleQuietInterval enables idle proposals and empty worker retirement on a managed store profile.
 	IdleQuietInterval time.Duration
 	// WorkerCallCap limits calls plus incoming reservations; zero is unlimited.
 	WorkerCallCap int
@@ -337,7 +337,7 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 	old.instanceMu.Lock()
 	defer old.instanceMu.Unlock()
 	p.mu.Lock()
-	if p.workers[name] != old || old.retiring || !old.observation.canReplace(old.reserved) {
+	if p.workers[name] != old || old.retiring || !old.observation.canReplaceInstance(old.reserved) {
 		p.mu.Unlock()
 		return errors.New("controlplane: replacement requires a recovered dead worker")
 	}
@@ -361,11 +361,16 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 		return err
 	}
 
-	if err := p.controlRecord(ctx, "drain:"+name, nil); err != nil {
-		return err
+	p.mu.Lock()
+	idleReplacement := old.observation.idle != nil
+	p.mu.Unlock()
+	if !idleReplacement {
+		if err := p.controlRecord(ctx, "drain:"+name, nil); err != nil {
+			return err
+		}
 	}
 	p.mu.Lock()
-	if p.workers[name] != old || !old.observation.canReplace(old.reserved) {
+	if p.workers[name] != old || !old.observation.canReplaceInstance(old.reserved) {
 		p.mu.Unlock()
 		return errors.New("controlplane: replacement raced with rejoin or recovery")
 	}
@@ -376,8 +381,13 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 		}
 	}
 	observation := newWorkerObservation(time.Now(), false)
+	observation.idle = old.observation.idle
 	observation.linkDown = p.workerUsesLink(name, worker)
-	p.workers[name] = &registration{name: name, addr: addr, worker: worker, observation: observation}
+	if idleReplacement {
+		observation.deathCycle = old.observation.deathCycle
+		observation.draining = old.operatorDraining
+	}
+	p.workers[name] = &registration{name: name, addr: addr, worker: worker, observation: observation, operatorDraining: idleReplacement && old.operatorDraining}
 	p.mu.Unlock()
 	if w, ok := worker.(interface{ StartHeartbeats(mediaworker.Heartbeats) }); ok {
 		w.StartHeartbeats(p)

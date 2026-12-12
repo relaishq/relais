@@ -262,13 +262,13 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	entry.mu.Lock()
 	p.mu.Lock()
 	old := p.workers[name]
-	if old != nil && old.retiring {
+	if old != nil && (old.retiring || old.observation.idle != nil && old.observation.idle.Confirmed && old.observation.idle.Target.Instance == hello.Instance) {
 		p.mu.Unlock()
 		entry.mu.Unlock()
 		http.Error(rw, "worker retirement in progress", http.StatusServiceUnavailable)
 		return
 	}
-	canReplace := old != nil && old.observation.canReplace(old.reserved)
+	canReplace := old != nil && old.observation.canReplaceInstance(old.reserved)
 	cycle := uint64(0)
 	if old != nil {
 		cycle = old.observation.deathCycle
@@ -302,6 +302,10 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	}
 	instanceChanged := entry.activeInstance != "" && entry.activeInstance != hello.Instance
 	entry.mu.Unlock()
+	legInstance := ""
+	if p.producerCoverage != nil {
+		legInstance = hello.Instance
+	}
 	token := randomToken()
 	if err := l.relay.ExpectWorker(req.Context(), token); err != nil {
 		http.Error(rw, "relay unavailable", http.StatusServiceUnavailable)
@@ -322,7 +326,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	p.mu.Lock()
 	old = p.workers[name]
 	duplicate := p.owner(address.Address)
-	canReplace = old != nil && old.observation.canReplace(old.reserved)
+	canReplace = old != nil && old.observation.canReplaceInstance(old.reserved)
 	flapBack := old != nil && old.addr == address.Address && old.rebindTarget.IsValid() && !old.previousAddr.IsValid() && !instanceChanged
 	p.mu.Unlock()
 	if duplicate != nil && duplicate != old || !p.controlAuthority() {
@@ -345,7 +349,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 			if err := p.readdress(req.Context(), name, old, address.Address); err != nil {
 				return
 			}
-			if err := l.relay.AddBoundWorker(req.Context(), address.Address, token); err != nil {
+			if err := l.relay.enrollInstance(req.Context(), address.Address, token, legInstance); err != nil {
 				return
 			}
 
@@ -361,7 +365,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 		if old != nil && (old.addr != address.Address || instanceChanged) && !canReplace {
 			return
 		}
-		if err := l.relay.AddBoundWorker(req.Context(), address.Address, token); err != nil {
+		if err := l.relay.enrollInstance(req.Context(), address.Address, token, legInstance); err != nil {
 			return
 		}
 		if flapBack {
@@ -392,10 +396,11 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	entry.restoring = false
 	p.mu.Lock()
 	w := p.workers[name]
+	w.linkInstance, w.linkSequence = hello.Instance, hello.Sequence
 	w.lastContact = time.Now()
 	w.observation.deathCycle = max(w.observation.deathCycle, cycle)
 	w.observation.draining = w.observation.draining || hello.Status.Draining
-	w.operatorDraining = w.operatorDraining || hello.Status.Draining
+	w.operatorDraining = w.operatorDraining || w.observation.idle == nil && hello.Status.Draining
 	w.observation.relayRegistered()
 	p.mu.Unlock()
 	entry.mu.Unlock()
@@ -599,6 +604,15 @@ func (p *Plane) linkStatusLocked(w *registration) *WorkerLinkStatus {
 		duration += time.Since(o.linkDownSince)
 	}
 	return &WorkerLinkStatus{Connected: !o.linkDown, Reconnects: o.linkReconnects, DownSeconds: duration.Seconds()}
+}
+
+// processInstanceLocked is the authenticated command target. Relay pairing
+// has its own identity and survives a dial-out reconnect or readdress.
+func (w *registration) processInstanceLocked() string {
+	if w.linkSequence != 0 {
+		return w.linkInstance
+	}
+	return w.instance
 }
 
 func (p *Plane) workerUsesLink(name string, worker Worker) bool {
