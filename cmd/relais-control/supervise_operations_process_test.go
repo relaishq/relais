@@ -142,7 +142,14 @@ func TestSupervisedControlInterruptedOperationsProcesses(t *testing.T) {
 			f.firstWake()
 			control := f.nextControl()
 			sys.waitReady()
-			sys.waitPlaceable("0")
+			if operation == "end" {
+				// Ready needs only one placeable worker, and each named relay
+				// slot pairs workers one at a time. The dial below pins worker 0.
+				require.Eventually(t, func() bool {
+					status, err := sys.status()
+					return err == nil && status.Pool.Ready == 2
+				}, 12*time.Second, 20*time.Millisecond)
+			}
 			h := sys.harness(t)
 			call, err := h.Dial(ctx, callharness.CallOptions{Worker: 0})
 			require.NoError(t, err)

@@ -134,31 +134,6 @@ func (s *restartProcesses) waitReady() {
 		return err == nil && status.Ready && (os.Getenv("RELAIS_TEST_CONTROL_BINARY") != "" || status.Rebuild != nil && status.Rebuild.Phase == "ready")
 	}, 12*time.Second, 20*time.Millisecond)
 }
-
-// waitPlaceable waits until control can place a call pinned to the named
-// worker. Control is ready once any worker is paired, and relay slots pair
-// workers one at a time, so a pinned dial right after waitReady can race.
-func (s *restartProcesses) waitPlaceable(name string) {
-	s.t.Helper()
-	require.Eventually(s.t, func() bool {
-		status, err := s.status()
-		if err != nil {
-			return false
-		}
-		for _, w := range status.Workers {
-			if w.Name != name || w.Draining || w.Dead || w.Recovering || w.LivenessUnknown {
-				continue
-			}
-			for _, relay := range status.Relays {
-				if _, ok := w.RelayPairEpochs[relay.Name]; !ok {
-					return false
-				}
-			}
-			return true
-		}
-		return false
-	}, 12*time.Second, 20*time.Millisecond)
-}
 func (s *restartProcesses) kill(child *clusterprocess.Child) {
 	s.t.Helper()
 	require.NoError(s.t, child.SignalGroup(syscall.SIGKILL))
