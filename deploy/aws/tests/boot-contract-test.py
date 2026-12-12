@@ -13,7 +13,8 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 from template import ROOT, load, resolve
 from policy import check_component_ports
@@ -113,27 +114,86 @@ class StorePolicyCheck(unittest.TestCase):
             self.run_check(False)
 
 
-class BootContracts(unittest.TestCase):
+class WorkerSmokeContracts(unittest.TestCase):
+    def setUp(self):
+        self.smoke = runpy.run_path(str(ROOT / 'boot/worker_smoke.py'))['smoke']
+        self.settings = {'NODE_PRIVATE': '10.42.10.11', 'CONTROL_PRIVATE': '10.42.10.20',
+                         'WORKER_NAME': 'worker-one', 'WORKER_AGENT': 'custom/v1'}
+        self.call = 'http://10.42.10.20:24710/calls/probe1'
+
+    def answer(self, audio_port=24780):
+        response = io.BytesIO(f'v=0\r\nm=audio {audio_port} UDP/TLS/RTP/SAVPF 111\r\n'.encode())
+        response.status = 201
+        response.headers = Message()
+        response.headers['Content-Type'] = 'application/sdp'
+        response.headers['Location'] = '/calls/probe1'
+        return response
+
+    def session(self, name):
+        return io.BytesIO(json.dumps({'agent_session': {'id': 'probe1', 'name': name}}).encode())
+
+    def run_smoke(self, responses):
+        self.open = Mock(side_effect=responses)
+        with patch.dict(self.smoke.__globals__, urlopen=self.open), patch('time.sleep'):
+            self.smoke(self.settings)
+
     def test_worker_smoke_refuses_rejected_audio_and_ends_the_call(self):
-        smoke = runpy.run_path(str(ROOT / 'boot/worker_smoke.py'))['smoke']
-        answer = io.BytesIO(b'v=0\r\nm=audio 0 UDP/TLS/RTP/SAVPF 111\r\n')
-        answer.status = 201
-        answer.headers = Message()
-        answer.headers['Content-Type'] = 'application/sdp'
-        answer.headers['Location'] = '/calls/probe1'
-        requests = []
+        with self.assertRaisesRegex(RuntimeError, 'Opus offer'):
+            self.run_smoke([self.answer(0), io.BytesIO()])
+        requests = [call.args[0] for call in self.open.call_args_list]
+        self.assertEqual([(r.get_method(), r.full_url) for r in requests], [
+            ('POST', 'http://10.42.10.20:24710/calls?worker=worker-one'), ('DELETE', self.call)])
 
-        def respond(req, timeout):
-            requests.append((req.get_method(), req.full_url))
-            return answer if req.get_method() == 'POST' else io.BytesIO()
+    def test_transport_retries_delete_known_call_before_next_offer(self):
+        timed_out_answer = self.answer()
+        timed_out_answer.read = Mock(side_effect=TimeoutError('answer read timeout'))
+        self.run_smoke([URLError('no route to host'), OSError('host unreachable'), TimeoutError(),
+                        timed_out_answer, io.BytesIO(), self.answer(), self.session('custom/v1'),
+                        HTTPError(self.call, 404, 'already ended', {}, None)])
+        requests = [call.args[0] for call in self.open.call_args_list]
+        self.assertEqual([r.get_method() if not isinstance(r, str) else 'GET' for r in requests],
+                         ['POST', 'POST', 'POST', 'POST', 'DELETE', 'POST', 'GET', 'DELETE'])
+        self.assertEqual(requests[4].full_url, self.call)
 
-        settings = {'NODE_PRIVATE': '10.42.10.11', 'CONTROL_PRIVATE': '10.42.10.20',
-                    'WORKER_NAME': 'worker-one', 'WORKER_AGENT': 'custom/v1'}
-        with patch.dict(smoke.__globals__, urlopen=respond), self.assertRaisesRegex(RuntimeError, 'Opus offer'):
-            smoke(settings)
-        self.assertEqual(requests, [('POST', 'http://10.42.10.20:24710/calls?worker=worker-one'),
-                                    ('DELETE', 'http://10.42.10.20:24710/calls/probe1')])
+    def test_transport_retries_stop_at_deadline(self):
+        clock = Mock()
+        clock.monotonic.side_effect = [0, 0, 2, 2]
+        opener = Mock(side_effect=URLError('unreachable'))
+        with patch.dict(self.smoke.__globals__, time=clock, urlopen=opener):
+            with self.assertRaisesRegex(RuntimeError, 'timed out.*unreachable'):
+                self.smoke(self.settings, timeout=2)
+        opener.assert_called_once()
+        self.assertEqual(opener.call_args.kwargs['timeout'], 2)
 
+    def test_cleanup_preserves_identity_failure(self):
+        for status in [404, 500]:
+            with self.subTest(status=status):
+                with self.assertRaisesRegex(RuntimeError, 'did not instantiate custom/v1') as failure:
+                    self.run_smoke([self.answer(), self.session('wrong/v1'),
+                                    HTTPError(self.call, status, 'delete failed', {}, None)])
+                if status == 500:
+                    self.assertIn('cleanup failed: HTTP Error 500', str(failure.exception))
+                else:
+                    self.assertNotIn('cleanup failed', str(failure.exception))
+        with self.assertRaisesRegex(RuntimeError, 'cleanup failed.*unreachable'):
+            self.run_smoke([self.answer(), self.session('custom/v1'), URLError('unreachable')])
+
+    def test_demo_requires_its_status_for_this_call(self):
+        self.settings['WORKER_AGENT'] = 'demo'
+        for payload in [b'{"progress": {}}', b'{}']:
+            demo = io.BytesIO(payload)
+            demo.status = 200
+            responses = [self.answer(), self.session(''), demo, io.BytesIO()]
+            if payload == b'{}':
+                with self.assertRaisesRegex(RuntimeError, 'did not instantiate demo'):
+                    self.run_smoke(responses)
+            else:
+                self.run_smoke(responses)
+            self.assertEqual(self.open.call_args_list[2].args[0], 'http://10.42.10.11:24701/demo/agents/probe1')
+            self.assertEqual(self.open.call_args_list[-1].args[0].get_method(), 'DELETE')
+
+
+class BootContracts(unittest.TestCase):
     def launcher(self, component, extra=None):
         # Capture the exact launcher contract without running a media process.
         with tempfile.TemporaryDirectory() as directory:

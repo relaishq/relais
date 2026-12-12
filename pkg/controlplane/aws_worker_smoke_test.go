@@ -31,6 +31,7 @@ func TestAWSWorkerSmokeIdentifiesAnsweringAgent(t *testing.T) {
 		{"echo", "echo", mediaworker.AgentConfig{}},
 		{reg.Name, reg.Name, custom},
 		{"echo", reg.Name, mediaworker.AgentConfig{}},
+		{reg.Name, "echo", custom},
 	} {
 		t.Run(tc.selected+"-expect-"+tc.expect, func(t *testing.T) {
 			system := newHTTPSystemWithSettings(t, nil, nil, nil, httpSystemSettings{agent: tc.config}, 1)
@@ -53,7 +54,7 @@ func TestAWSWorkerSmokeIdentifiesAnsweringAgent(t *testing.T) {
 				require.Contains(t, string(out), "did not instantiate "+tc.expect)
 			}
 			require.Zero(t, system.workers[0].SessionCount(), "smoke call must be released")
-			if tc.selected == reg.Name {
+			if tc.selected == reg.Name && tc.expect == reg.Name {
 				// The universal boot probe stops at signaling. With a known agent we
 				// can also verify its characteristic two-second capture and delayed reply.
 				call, err := system.harness.Dial(ctx, callharness.CallOptions{Worker: 0})

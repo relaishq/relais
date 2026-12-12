@@ -170,6 +170,10 @@ Worker hosts fetch the executable and verify its digest before installing or
 starting it. A mismatch writes `artifact digest mismatch; installation refused`
 to the host's cloud-init output log and sends a failed creation signal for
 `WorkerPool`. Other hosts use the release archive and its separate `ArchiveSHA256`.
+Custom artifacts skip the release archive compatibility check. Build against the
+SDK tag matching `ReleaseVersion`. A protocol mismatch can surface as a worker
+smoke timeout. Switching between release and custom workers, or changing the
+agent, requires a new stack. Stack updates do not support either switch.
 The raw executable has its own digest. It needs its own reviewed compatibility
 manifest for the [upgrade or rollback gate](#compatibility-gate-before-upgrade-or-rollback).
 
@@ -181,7 +185,9 @@ The standby process shares the relay host. **Loss of that host ends its calls.**
 Before each worker signals successful boot, it asks private control to place an
 Opus call on that worker by name. It requires an SDP answer accepting audio,
 checks the answering session's agent identity on the worker, then ends the
-call. This tests signaling and agent creation. Use an outside caller to verify
+call. This smoke check gates stack creation. After creation, a replacement
+worker that fails the smoke check keeps running its digest-pinned executable.
+This tests signaling and agent creation. Use an outside caller to verify
 ALB reachability, ICE/DTLS, and the application's media response. For the
 example, speak for two seconds and listen for delayed playback.
 The [offline smoke test](../../pkg/controlplane/aws_worker_smoke_test.go) also

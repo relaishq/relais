@@ -165,6 +165,11 @@ func load(root fs.FS, c Config, pinnedComparison bool) (*Topology, error) {
 		return nil, errors.New("unsupported-template-subnet")
 	}
 	params := map[string]any{"Profile": "lean", "EnableSessionManager": "true", "WorkerCallCap": "2", "Architecture": c.Architecture, "ReleaseVersion": c.Version, "ArchiveSHA256": c.ArchiveSHA256, "AWS::Region": localRegion, "AWS::StackName": c.Name}
+	for _, name := range []string{"WorkerArtifactURL", "WorkerArtifactSHA256", "WorkerAgent"} {
+		if value, exists := obj(parameters[name])["Default"]; exists {
+			params[name] = value
+		}
+	}
 	for name, raw := range r {
 		if obj(raw)["Type"] == "AWS::SecretsManager::Secret" {
 			s, e := generateSecret(obj(prop(raw)["GenerateSecretString"]))
@@ -390,25 +395,60 @@ type evaluator struct {
 var substitution = regexp.MustCompile(`\$\{([^}]+)\}`)
 
 func (e evaluator) condition(name string) (bool, error) {
-	a := list(obj(e.conditions[name])["Fn::Equals"])
-	if len(a) != 2 {
+	return e.predicate(e.conditions[name])
+}
+
+func (e evaluator) predicate(expr any) (bool, error) {
+	m := obj(expr)
+	if len(m) != 1 {
 		return false, errors.New("unsupported-condition")
 	}
-	x, err := e.value(a[0])
-	if err != nil {
-		return false, err
+	if a := list(m["Fn::Equals"]); len(a) == 2 {
+		x, err := e.value(a[0])
+		if err != nil {
+			return false, err
+		}
+		y, err := e.value(a[1])
+		if err != nil {
+			return false, err
+		}
+		xs, xok := x.(string)
+		ys, yok := y.(string)
+		if !xok || !yok {
+			return false, errors.New("unsupported-condition-values")
+		}
+		return xs == ys, nil
 	}
-	y, err := e.value(a[1])
-	if err != nil {
-		return false, err
+	if a := list(m["Fn::Not"]); len(a) == 1 {
+		value, err := e.predicate(a[0])
+		if err != nil {
+			return false, err
+		}
+		return !value, nil
 	}
-	xs, xok := x.(string)
-	ys, yok := y.(string)
-	if !xok || !yok {
-		return false, errors.New("unsupported-condition-values")
+	for _, op := range []string{"Fn::And", "Fn::Or"} {
+		operands := list(m[op])
+		if len(operands) < 2 || len(operands) > 10 {
+			continue
+		}
+		matches := 0
+		for _, operand := range operands {
+			value, err := e.predicate(operand)
+			if err != nil {
+				return false, err
+			}
+			if value {
+				matches++
+			}
+		}
+		if op == "Fn::And" {
+			return matches == len(operands), nil
+		}
+		return matches > 0, nil
 	}
-	return xs == ys, nil
+	return false, errors.New("unsupported-condition")
 }
+
 func (e evaluator) value(v any) (any, error) {
 	if a, ok := v.([]any); ok {
 		out := make([]any, len(a))

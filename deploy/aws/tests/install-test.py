@@ -136,6 +136,18 @@ shutil.copyfile(Path(os.environ['TMPDIR']) / 'worker-artifact', args[args.index(
         self.assertIn('artifact digest mismatch; installation refused', result.stderr)
         self.assertEqual(trace, ['signal 1'])
 
+    def test_downloader_rejects_http_before_fetching(self):
+        with tempfile.TemporaryDirectory() as work:
+            # Bypass template validation. The downloader must refuse the URL
+            # itself, before invoking any utilities or contacting the host.
+            digest = 'a' * 64
+            result = subprocess.run([shutil.which('bash'), str(ROOT / 'boot/download.sh'),
+                                     '0.4.2', 'arm64', digest, work, 'worker',
+                                     'http://artifacts.example.org/worker', digest],
+                                    env={'PATH': work}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('custom worker requires an HTTPS URL', result.stderr)
+
     @staticmethod
     def non_relay_steps(components, ssm):
         steps = ['download', 'prepare', 'sysctl', 'enable chronyd.service', 'restart chronyd.service']

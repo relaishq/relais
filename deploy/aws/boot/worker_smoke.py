@@ -6,7 +6,7 @@ import re
 import secrets
 import sys
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -25,26 +25,32 @@ def smoke(settings, timeout=180):
     create = Request(control + '/calls?' + urlencode({'worker': settings['WORKER_NAME']}),
                      data=offer, headers={'Content-Type': 'application/sdp'})
     deadline = time.monotonic() + timeout
-    while True:
+    last_error = None
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            response = urlopen(create, timeout=10)
-            break
+            check_call(create, control, worker, agent, min(10, remaining))
+            print('worker answered the Opus offer with agent ' + agent)
+            return
         except HTTPError as exc:
             # Control, relay pairing and worker registration start concurrently.
             if exc.code not in (409, 503):
                 raise
-        except URLError as exc:
-            if not isinstance(exc.reason, ConnectionRefusedError):
-                raise
-        if time.monotonic() >= deadline:
-            raise RuntimeError('worker did not become available for the smoke call')
-        time.sleep(1)
+            exc.close()
+            last_error = exc
+        except OSError as exc:
+            # Includes URLError and TimeoutError while connecting or reading.
+            last_error = exc
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    raise RuntimeError(f'worker smoke call timed out: {last_error}') from last_error
 
-    with response:
+
+def check_call(create, control, worker, agent, timeout):
+    with urlopen(create, timeout=timeout) as response:
         location = response.headers.get('Location', '')
         if response.status != 201 or not re.fullmatch(r'/calls/[A-Za-z0-9]+', location):
             raise RuntimeError('control did not create the smoke call')
         call_id = location.split('/')[-1]
+        check_error = None
         try:
             if (response.headers.get_content_type() != 'application/sdp'
                     or not re.search(rb'^m=audio [1-9][0-9]* UDP/TLS/RTP/SAVPF 111\r?$',
@@ -65,10 +71,27 @@ def smoke(settings, timeout=180):
                 matches = session['name'] == agent
             if not matches:
                 raise RuntimeError('answering worker did not instantiate ' + agent)
+        except Exception as exc:
+            check_error = exc
+            raise
         finally:
-            with urlopen(Request(control + location, method='DELETE'), timeout=10):
-                pass
-    print('worker answered the Opus offer with agent ' + agent)
+            try:
+                end_call(control + location)
+            except Exception as exc:
+                message = f'smoke call cleanup failed: {exc}'
+                if check_error is not None:
+                    message = f'{check_error}; {message}'
+                raise RuntimeError(message) from exc
+
+
+def end_call(url):
+    try:
+        with urlopen(Request(url, method='DELETE'), timeout=10):
+            pass
+    except HTTPError as exc:
+        exc.close()
+        if exc.code != 404:
+            raise
 
 
 if __name__ == '__main__':
