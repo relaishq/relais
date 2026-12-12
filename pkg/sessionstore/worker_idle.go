@@ -8,7 +8,9 @@ import (
 )
 
 // WorkerIdleStore changes a participant record only for the observed admission
-// gate and exact previous bytes. Comparing a record to itself is read-only.
+// generation and exact previous bytes. Writes under a proposal require its
+// exact sequence. Clearing under an open gate tolerates intervening reservations.
+// Comparing a record to itself is read-only.
 type WorkerIdleStore interface {
 	SwapWorkerIdle(context.Context, ControlLease, IdleObservation, string, json.RawMessage, json.RawMessage) error
 }
@@ -31,7 +33,7 @@ func (m *Memory) SwapWorkerIdle(ctx context.Context, guard ControlLease, obs Idl
 		return ErrLeaseLost
 	}
 	k := "idle-worker:" + name
-	if m.wakeGeneration != obs.Generation || m.idleSequence != obs.Sequence || m.idleProposed != obs.Proposed || !bytes.Equal(m.controlRecords[k], from) {
+	if m.wakeGeneration != obs.Generation || (obs.Proposed && m.idleSequence != obs.Sequence) || m.idleProposed != obs.Proposed || !bytes.Equal(m.controlRecords[k], from) {
 		return ErrWakeConflict
 	}
 	if bytes.Equal(from, to) {

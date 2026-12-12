@@ -43,7 +43,14 @@ func (p *Plane) workerIdleRecord(ctx context.Context, name string) (*mediaworker
 	return &record, nil
 }
 
-func (p *Plane) retireIdleWorker(ctx context.Context, guard sessionstore.ControlLease, obs sessionstore.IdleObservation, worker idleWorker) error {
+var errIdleReceipt = errors.New("controlplane: worker retirement receipt unavailable")
+
+// Leave time for a retry before worker exit or independent heartbeat expiry.
+func (p *Plane) idleRetryAfter() time.Duration {
+	return min(privateapi.Timeout, p.config.DeadAfter) / 2
+}
+
+func (p *Plane) retireIdleWorker(ctx context.Context, guard sessionstore.ControlLease, obs sessionstore.IdleObservation, worker idleWorker, receiptTimeout time.Duration) error {
 	w := worker.registration
 	w.instanceMu.Lock()
 	defer w.instanceMu.Unlock()
@@ -91,7 +98,7 @@ func (p *Plane) retireIdleWorker(ctx context.Context, guard sessionstore.Control
 		return ErrWorkerLinkUnavailable
 	}
 	cmd := mediaworker.IdleWorkerCommand{Target: target, Authority: guard}
-	send := func() error {
+	send := func(ctx context.Context) error {
 		var got mediaworker.IdleWorkerTarget
 		if err := privateapi.Do(ctx, remoteClient(remote.Client), remote.URL, http.MethodPost, "/idle-retirement", cmd, &got, mediaworker.RemoteErrors); err != nil {
 			return err
@@ -101,11 +108,21 @@ func (p *Plane) retireIdleWorker(ctx context.Context, guard sessionstore.Control
 		}
 		return nil
 	}
-	if err := send(); err != nil {
-		return err
+	attempt, cancel := context.WithTimeout(ctx, receiptTimeout)
+	err := send(attempt)
+	cancel()
+	if err != nil {
+		return errors.Join(errIdleReceipt, err)
 	}
-	if err := p.revokeIdleLegs(ctx, w, target); err != nil {
-		return err
+	attempt, cancel = context.WithTimeout(ctx, p.idleRetryAfter())
+	err = p.revokeIdleLegs(attempt, w, target)
+	cancel()
+	if err != nil {
+		// The worker may already have exited. Retry the conditional revoke
+		// using the receipt we hold, without asking it to quiesce again.
+		if err := p.revokeIdleLegs(ctx, w, target); err != nil {
+			return err
+		}
 	}
 	confirmed := *record
 	confirmed.Confirmed = true
@@ -126,7 +143,7 @@ func (p *Plane) retireIdleWorker(ctx context.Context, guard sessionstore.Control
 	// The retirement receipt is durable. Closing the stream can race with
 	// this last reply. The worker also has a bounded exit timer.
 	cmd.Close = true
-	if err := send(); err != nil && !errors.Is(err, privateapi.ErrUncertain) {
+	if err := send(ctx); err != nil && !errors.Is(err, privateapi.ErrUncertain) {
 		p.restartLog("idle-close:"+w.name, "idle worker %s retired; close acknowledgement unavailable: %v", w.name, err)
 	}
 	return nil

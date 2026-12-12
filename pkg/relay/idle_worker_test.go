@@ -24,4 +24,8 @@ func TestIdleWorkerLegRemovalCannotRevokeSuccessor(t *testing.T) {
 	r.removeWorkerInstance(addr, "fresh")
 	require.False(t, r.registered(addr))
 	require.False(t, r.observeLeg(fresh, addr))
+	r.addWorkerInstance(addr, "retired")
+	r.AddWorker(addr)
+	r.removeWorkerInstance(addr, "retired")
+	require.True(t, r.registered(addr), "an untagged enrollment supersedes the tagged leg")
 }

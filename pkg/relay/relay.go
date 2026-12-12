@@ -626,6 +626,8 @@ func (r *Relay) enrollLegLocked(addr netip.AddrPort, instance string) {
 			r.legInstances = make(map[netip.AddrPort]string)
 		}
 		r.legInstances[addr] = instance
+	} else {
+		delete(r.legInstances, addr)
 	}
 }
 

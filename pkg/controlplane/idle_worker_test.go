@@ -23,6 +23,7 @@ func TestIdleWorkerLostReceiptKeepsPlacementFenced(t *testing.T) {
 		ctx := t.Context()
 		addr := netip.MustParseAddrPort("127.0.0.1:24494")
 		var mismatch atomic.Bool
+		var loseNext atomic.Bool
 		var lost atomic.Bool
 		lost.Store(true)
 		worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -32,7 +33,7 @@ func TestIdleWorkerLostReceiptKeepsPlacementFenced(t *testing.T) {
 			}
 			var c mediaworker.IdleWorkerCommand
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&c))
-			if lost.Load() || c.Close {
+			if lost.Load() || loseNext.Swap(false) || c.Close {
 				http.Error(w, "receipt lost", http.StatusServiceUnavailable)
 				return
 			}
@@ -42,7 +43,8 @@ func TestIdleWorkerLostReceiptKeepsPlacementFenced(t *testing.T) {
 			privateapi.Write(w, c.Target)
 		}))
 		t.Cleanup(worker.Close)
-		p := NewWithConfig(&idleTestRelay{}, s, Config{IdleQuietInterval: time.Minute})
+		relay := &idleRevokeRelay{}
+		p := NewWithConfig(relay, s, Config{IdleQuietInterval: time.Minute})
 		authorizeLongControl(t, p)
 		_, err := p.EnableStoreProfile(ctx)
 		require.NoError(t, err)
@@ -74,10 +76,32 @@ func TestIdleWorkerLostReceiptKeepsPlacementFenced(t *testing.T) {
 		require.Error(t, p.checkIdle(ctx, nil, &quiet))
 		require.False(t, read().Confirmed)
 		mismatch.Store(false)
+		loseNext.Store(true)
 		require.NoError(t, p.checkIdle(ctx, nil, &quiet), "a lost close acknowledgement cannot undo the durable receipt")
 		require.True(t, read().Confirmed)
+		require.Equal(t, 2, relay.attempts)
+		require.Equal(t, addr, relay.revoked)
+		require.Equal(t, "old", relay.instance)
 		require.False(t, p.workers["w"].observation.dead)
 	})
+}
+
+// The first revoke fails before taking effect. The recorded address and process
+// identify the registration that the second request actually removed.
+type idleRevokeRelay struct {
+	idleTestRelay
+	attempts int
+	revoked  netip.AddrPort
+	instance string
+}
+
+func (r *idleRevokeRelay) removeInstance(_ context.Context, addr netip.AddrPort, instance string) error {
+	r.attempts++
+	if r.attempts == 1 {
+		return sessionstore.ErrTransient
+	}
+	r.revoked, r.instance = addr, instance
+	return nil
 }
 
 func TestWakeReenrollsReusedAddressAndRejectsRetiredHeartbeat(t *testing.T) {
@@ -119,6 +143,16 @@ func TestWakeReenrollsReusedAddressAndRejectsRetiredHeartbeat(t *testing.T) {
 		_, err = gate.ProposeIdle(ctx, guard, obs, time.Now().Add(time.Second))
 		require.NoError(t, err)
 		require.NoError(t, p.checkIdle(ctx, nil, &idleWindow{}))
+		// An open, entirely quiet deployment still has an outstanding worker fence.
+		require.NoError(t, gate.WithdrawIdle(ctx, guard, obs))
+		var quiet idleWindow
+		require.NoError(t, p.checkIdle(ctx, nil, &quiet))
+		quiet.start = time.Now().Add(-2 * p.config.IdleQuietInterval)
+		require.NoError(t, p.checkIdle(ctx, nil, &quiet))
+		active, err := gate.ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		require.False(t, active.Busy)
+		require.False(t, active.Proposed, "a retired worker awaiting wake prevents re-proposal")
 		// A new control must finish rebuilding with the worker still offline.
 		// Neither a saved address nor a cached relay ack grants eligibility.
 		require.NoError(t, p.ReleaseControl(ctx))
@@ -196,6 +230,7 @@ func TestIdleWorkerWakeRequiresCurrentGeneration(t *testing.T) {
 	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
 		ctx := t.Context()
 		addr := netip.MustParseAddrPort("127.0.0.1:24496")
+		retiredAddr := netip.MustParseAddrPort("127.0.0.1:24495")
 		p := NewWithConfig(&idleTestRelay{}, store, Config{IdleQuietInterval: time.Minute})
 		p.ConfigureWorkerRegistration(fixtureCredential, false)
 		authorizeLongControl(t, p)
@@ -205,15 +240,26 @@ func TestIdleWorkerWakeRequiresCurrentGeneration(t *testing.T) {
 		gate, err := store.(sessionstore.IdleStore).ObserveIdle(ctx, guard)
 		require.NoError(t, err)
 		retired := mediaworker.IdleWorkerRecord{Confirmed: true, Target: mediaworker.IdleWorkerTarget{
-			Name: "w", Instance: "old", Address: addr, Generation: "previous", Sequence: 1,
+			Name: "w", Instance: "old", Address: retiredAddr, Generation: "previous", Sequence: 1,
 		}}
 		require.NotEqual(t, retired.Target.Generation, gate.Generation)
 		require.NoError(t, p.putControlRecord(ctx, guard, "idle-worker:w", retired))
+		var burst atomic.Bool
 		srv := fixtureServer("w", http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+			if burst.Swap(false) {
+				for _, id := range []string{"a", "b", "c"} {
+					_, reserveErr := store.(sessionstore.WakeStore).ReserveWake(ctx, sessionstore.WakeRequest{ID: id}, 10*time.Second)
+					if reserveErr != nil {
+						t.Errorf("reserve wake: %v", reserveErr)
+						rw.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+				}
+			}
 			privateapi.Write(rw, mediaworker.WorkerStatus{StoreProfile: true, Instance: "current", Address: addr, InventoryKnown: true})
 		}))
 		t.Cleanup(srv.Close)
-		require.NoError(t, p.register("w", addr, p.HTTPWorker("w", srv.URL, nil), "old", true))
+		require.NoError(t, p.register("w", retiredAddr, p.HTTPWorker("w", srv.URL, nil), "old", true))
 		w := p.workers["w"]
 		w.wakeChallenge = workerWakeChallenge{generation: "previous", instance: "current", address: addr, token: "previous-token"}
 		hb := HeartbeatRequest{Instance: "current", Address: addr, Token: "previous-token"}
@@ -223,6 +269,15 @@ func TestIdleWorkerWakeRequiresCurrentGeneration(t *testing.T) {
 		require.NotEqual(t, hb.Token, fresh.Token)
 		require.False(t, w.observation.knowledge().eligible)
 		hb.Token = fresh.Token
+		for _, owner := range []netip.AddrPort{retiredAddr, addr} {
+			claim, err := store.Claim(ctx, "incoming", owner, time.Minute)
+			require.NoError(t, err)
+			_, err = p.remoteHeartbeat(ctx, "w", hb)
+			require.ErrorIs(t, err, ErrNotReady, "an incoming recovery claim for %s must block an acknowledged wake", owner)
+			require.False(t, p.workers["w"].observation.knowledge().eligible)
+			require.NoError(t, store.Release(ctx, claim))
+		}
+		burst.Store(true) // reservations land during the command-path inventory poll
 		_, err = p.remoteHeartbeat(ctx, "w", hb)
 		require.NoError(t, err)
 		require.Nil(t, p.workers["w"].observation.idle)

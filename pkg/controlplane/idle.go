@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -90,7 +91,15 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 		*quiet = idleWindow{}
 		var failures error
 		for _, worker := range workers {
-			failures = errors.Join(failures, p.retireIdleWorker(ctx, guard.lease, obs, worker))
+			err := p.retireIdleWorker(ctx, guard.lease, obs, worker, p.idleRetryAfter())
+			if errors.Is(err, errIdleReceipt) && ctx.Err() == nil {
+				// Release the registration lock between attempts so a dial-out
+				// peer can finish its authenticated reconnect.
+				if waitErr := p.waitWorkerLink(ctx, worker.addr); waitErr == nil {
+					err = p.retireIdleWorker(ctx, guard.lease, obs, worker, privateapi.Timeout)
+				}
+			}
+			failures = errors.Join(failures, err)
 		}
 		return failures
 	}
