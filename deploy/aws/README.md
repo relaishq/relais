@@ -32,7 +32,7 @@ Both profiles use two AZs. These resources exist with **zero calls**:
 | Secrets Manager generated secrets | 6 | 6 | AWS API; exact role grants |
 | VPC / public subnets / private subnets / internet gateway | 1 / 2 / 2 / 1 | 1 / 2 / 2 / 1 | Dedicated network |
 | Security groups | 7 | 7 | Relay, worker, control, signaling, ALB, store; one host group for the clock probe |
-| Store role users / user group / subnet group | 3 / 1 / 1 | 3 / 1 / 1 | Valkey disables default user automatically |
+| Store role users / user group / subnet group / parameter group | 3 / 1 / 1 / 1 | 3 / 1 / 1 / 1 | Valkey disables default user automatically |
 | Explicit subnet address reservations / metadata handle | 4 / 1 | 4 / 1 | No interfaces or running compute |
 | Worker launch template / fixed-size group | 1 / 1 | 1 / 1 | Replaces lost worker instances |
 | IAM instance roles / instance profiles | 5 / 5 | 5 / 5 | Only the profile's hosts use them |
@@ -117,8 +117,9 @@ failure, and a missing signal times out, causing creation rollback. Each role's
 `cloudformation:SignalResource` grant covers only its own stack ARN. The
 local test checks both success and failure signals. A signal does not establish
 ALB health, outside reachability or AWS durability. Verify ALB target status and
-an outside test call, and require actual `EffectiveDurability=sync`, in paid
-acceptance. Do not expose a public preview until #193 and those gates pass. See
+an outside test call. Paid acceptance also requires `EffectiveDurability=sync`
+and the [store eviction policy check](#store-acls-and-durability). Do not expose a
+public preview until #193 and those gates pass. See
 [CreationPolicy](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-creationpolicy.html)
 and [cfn-signal](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/cfn-signal.html)
 (read 2026-10-20).
@@ -321,6 +322,28 @@ Never substitute `async` or `default`. See
 [CloudFormation replication groups](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-elasticache-replicationgroup.html)
 and [durability prerequisites](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.Limitations.html)
 (read 2026-10-19).
+
+The store binds a Valkey 9 parameter group with `cluster-enabled=yes` and
+`maxmemory-policy=noeviction`. At the memory limit, a write that needs more
+memory can fail. Valkey must preserve ownership leases and resumable state.
+
+After deployment, verify the policy alongside effective durability. The
+component ACLs exclude `CONFIG`. Use the ElastiCache API to read the stack's
+replication group and its member clusters. Require each member's
+`CacheParameterGroup.ParameterApplyStatus` to be `in-sync` with no nodes
+pending reboot. For each attached group, read `DescribeCacheParameters` and
+require `maxmemory-policy` to equal `noeviction`. A missing value, a pending
+change or an eviction-enabled policy fails acceptance.
+
+After stack creation or update, run the template readiness checker from the
+repository root. The operator needs `cloudformation:DescribeStackResource`,
+`elasticache:DescribeReplicationGroups`, `elasticache:DescribeCacheClusters`,
+and `elasticache:DescribeCacheParameters`. The checker exits nonzero if it
+cannot verify either member's effective policy.
+
+```sh
+python3 deploy/aws/boot/ready.py --store-policy "$STACK_NAME" "$AWS_REGION"
+```
 
 | Store identity | ACL boundary |
 | --- | --- |
@@ -675,9 +698,9 @@ approved acceptance evidence is recorded.
 
 `DeletionPolicy: RetainExceptOnCreate` and `UpdateReplacePolicy: Retain` protect
 the store, its subnet/security groups, all six secrets and both relay Elastic IPs.
-The retained store also requires its VPC, two private subnets, three ACL users
-and user group, so these dependencies use the same policies. Component security
-groups, standalone ingress/egress rules, EC2/root volumes, ALB/WAF, public subnets,
+The retained store also requires its VPC, two private subnets, three ACL users,
+user group and parameter group, so these dependencies use the same policies. Component
+security groups, standalone ingress/egress rules, EC2/root volumes, ALB/WAF, public subnets,
 NAT gateways and NAT addresses are deleted. Owner access to the retained store
 must be deliberately restored after its component rules disappear.
 
@@ -719,8 +742,8 @@ verification uses the runner's own `systemd-analyze` and logs its version. Expec
 measured hosted result.
 
 The template job lints both regional schemas, checks public/private paths,
-IAM scope, secrets, IMDSv2, disks, retention and synchronous durability. It
-resolves both profiles, both architectures and SSM off/on. Named unsafe template
+IAM scope, secrets, IMDSv2, disks, retention, synchronous durability and the no-eviction
+parameter group. It resolves both profiles, both architectures and SSM off/on. Named unsafe template
 and restart-policy mutations must fail. Embedded boot-file parity, shell lint
 and unit verification are separate checks.
 
