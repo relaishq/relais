@@ -350,6 +350,10 @@
     "fixture:routes:{sess:雪}",
     "fixture:ended:{sess:雪}"
   ],
+  "usage_delivery_receipt": [
+    "fixture:control:{control}:usage",
+    "delivery_receipt"
+  ],
   "usage_finish_create": [
     "fixture:control:{control}:wake",
     "fixture:control:{control}",
@@ -369,9 +373,5 @@
     "fixture:control:{control}:wake"
   ],
   "worker/192.0.2.1:1234": "fixture:worker:192.0.2.1:1234",
-  "worker/[2001:db8::1]:1234": "fixture:worker:[2001:db8::1]:1234",
-  "worker_idle": [
-    "fixture:control:{control}:wake",
-    "fixture:control:{control}"
-  ]
+  "worker/[2001:db8::1]:1234": "fixture:worker:[2001:db8::1]:1234"
 }

@@ -48,6 +48,13 @@ func (p *Plane) SetRelayReady(ready bool) {
 	p.relayReady = ready
 }
 
+// AdmissionReady samples local admission readiness without reading the store.
+func (p *Plane) AdmissionReady() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.readyLocked()
+}
+
 func (p *Plane) readyLocked() bool {
 	if !p.mutationReady() {
 		return false

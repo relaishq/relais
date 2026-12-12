@@ -15,10 +15,10 @@ import (
 // operation. Keys come from the same builders and slices as the production call.
 // Pipelines batch independent commands and do not require a common slot.
 func TestRedisScriptSlotSafety(t *testing.T) {
-	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua", "wakeLua")
+	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua", "wakeLua", "usageAckLua")
 	r := &Redis{prefix: "slot-test:"}
 	require.NoError(t, r.ConfigureUsage(DefaultUsageWindow))
-	redistestcluster.SameSlot(t, "{control}", r.controlKey())
+	redistestcluster.SameSlot(t, "{control}", r.controlKey(), r.usageKey())
 	// The read branch returns before the assignment write touches the terminal receipt.
 	relayRead, _, found := strings.Cut(relayAssignmentLua, "if v[1]~=ARGV[2]")
 	require.True(t, found)
@@ -45,6 +45,7 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"control authority and records", controlLeaseLua, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.cleanupRecordsKey(), r.controlKey() + ":wake"}},
 			{"terminal cleanup records", terminalCleanup, []string{r.controlKey(), r.cleanupRecordsKey(), r.liveKey()}},
 			{"profile terminal cleanup", terminalCleanup, []string{r.controlKey(), r.cleanupRecordsKey(), r.liveKey(), r.usageKey()}},
+			{"usage delivery acknowledgement", usageAckLua, []string{r.usageKey()}},
 			{"usage report", usageReadLua, []string{r.usageKey()}},
 			{"profile membership decisions", promotion, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.usageKey()}},
 			{"idle worker record", workerIdle, r.wakeKeys("worker_idle", id)},

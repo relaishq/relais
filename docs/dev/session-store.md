@@ -275,6 +275,57 @@ the last call ends, even across long periods with no store writes.
 `TestUsageReadsOrderedFactsAcrossMissingEvidence` and
 `TestUsageCommandReadsStoppedDeploymentWithRestrictedACL` exercise these paths.
 
+### Export retained usage on wake
+
+Set `-usage-sink=https://receiver.example/usage` on managed control to
+enable delivery. Use HTTPS outside loopback. The receiver cannot authenticate
+control yet. Add receiver-side authentication of control before usage feeds billing.
+Use one logical receiver per deployment and retain its deduplication state
+when changing its address.
+
+Control starts a background pass after local admission opens. Each pass checks
+the journal head and delivery receipt on the primary. If the cursor is caught up,
+the pass ends there. With pending facts, control reads a full snapshot and
+sends up to four sequential JSON POSTs with at most 64 facts per POST. Each
+request has a five-second timeout.
+When all four batches succeed, control starts the next pass immediately.
+After a shorter pass, a failed send, or a failed receipt write, control waits
+one minute. Each pass checks admission readiness and resumes
+from the stored cursor. Shutdown cancels delivery and its timer. Pending
+delivery has no activation route.
+
+A batch includes the deployment's `origin`, the exclusive starting cursor
+`after`, the inclusive end `through`, and `durability`. Control's
+`-durable-store` flag sets this claim under the same condition as the usage
+query. Within the batch, an optional inclusive `gap` precedes ordered
+`events`. Each fact's `event` field is its stable ID. The receiver must
+persist the facts and gap before returning HTTP 204, deduplicate facts by
+event ID within the deployment, and merge overlapping gap ranges on replay.
+A gap identifies sequences the store can no longer supply. The receiver treats
+a sequence as missing only when it holds no event with that sequence. This
+includes replayed gaps that overlap events already accepted by the receiver.
+Other responses, including redirects, leave the cursor in place.
+
+At the snapshot's store time, delivery covers the newest 4,096 journal facts
+that are less than seven days old. Older evidence in the ring remains available
+to the peak calculation. Overwritten or expired unacknowledged sequences
+produce an exact gap, including when every fact has expired. Control advances
+the cursor across that gap only when the receiver acknowledges the batch.
+Store script 14 and key contract 8 add one bounded receipt field in the
+deployment usage hash. Reporting consumes no wake, create, membership,
+cleanup, or session lease slots.
+
+The offline usage query includes `delivery.acknowledged`,
+`oldest_retained` (zero if none), the next `pending_gap` when the prefix
+is missing, and the most recent `last_acknowledged_gap`. A missing or
+invalid journal boundary leaves delivery status unavailable.
+`TestUsageDeliveryOverflowPreservesAuthority` and
+`TestUsageDeliveryExpiresAcrossIdle` cover both stores.
+`TestUsageExportReplaysLostAcknowledgementOnNextWake` exercises a lost
+HTTP response and exporter process exit.
+`TestColdFirstCallWithBlockedUsageSink` checks returned media and the
+stored peak with a full ring and an unresponsive destination.
+
 ### Idle proposals
 
 Set a positive `-idle-quiet-interval` on control with `-scale-to-zero-store`
@@ -298,7 +349,7 @@ An incomplete scan restarts the quiet interval. A fresh controller checks
 an outstanding proposal against current evidence. New requests can invalidate
 it while control is down. A proposal keeps the deployment runnable.
 
-With store script contract 14 and key contract 8, control records a pending
+With store script contract 15 and key contract 9, control records a pending
 worker retirement in the deployment slot before sending the stop. The record
 identifies the proposal, worker name, address, process instance and death cycle.
 The worker settles previously dispatched commands, checks the durable proposal

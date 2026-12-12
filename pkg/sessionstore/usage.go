@@ -47,16 +47,17 @@ type UsageWindow struct {
 }
 
 type UsageReport struct {
-	ObservedAt time.Time   `json:"observed_at"`
-	Origin     time.Time   `json:"origin,omitzero"`
-	Durability string      `json:"durability"`
-	Current    UsageWindow `json:"current"`
-	Previous   UsageWindow `json:"previous"`
+	ObservedAt time.Time            `json:"observed_at"`
+	Origin     time.Time            `json:"origin,omitzero"`
+	Durability string               `json:"durability"`
+	Current    UsageWindow          `json:"current"`
+	Previous   UsageWindow          `json:"previous"`
+	Delivery   *UsageDeliveryStatus `json:"delivery,omitempty"`
 }
 
 // Admission and terminal are the two edges of an incarnation. Transfers
 // carry the admission identity forward. Only the deployment can interpret it.
-type usageFact struct {
+type UsageFact struct {
 	Sequence    int64  `json:"seq"`
 	Time        int64  `json:"at"`
 	Previous    int64  `json:"prev"`
@@ -65,7 +66,7 @@ type usageFact struct {
 	Incarnation string `json:"inc"`
 }
 
-func (f usageFact) delta() int {
+func (f UsageFact) delta() int {
 	switch f.Event {
 	case "admit/" + f.Incarnation:
 		return 1
@@ -78,21 +79,21 @@ func (f usageFact) delta() int {
 
 // The sequence head and previous decision times bound gaps in the retained ring.
 type usageEvidence struct {
+	deliveryReceipt
+	unknownDeliveryBoundary   bool
 	width, origin, head, last int64
 	reversedUntil             int64
 	active                    int
 	uncertain                 bool
 	activeUnverified          bool
-	facts                     map[int64]usageFact
+	facts                     map[int64]UsageFact
 }
 
 func utcMillis(ms int64) time.Time { return time.UnixMilli(ms).UTC() }
 
 func (u usageEvidence) report(now int64, durable bool) UsageReport {
-	report := UsageReport{ObservedAt: utcMillis(now), Durability: "unverified"}
-	if durable {
-		report.Durability = "operator_asserted"
-	}
+	report := UsageReport{ObservedAt: utcMillis(now), Durability: durabilityClaim(durable)}
+	report.Delivery, _ = u.deliveryStatus(now)
 	if u.origin > 0 {
 		report.Origin = utcMillis(u.origin)
 	}
@@ -218,7 +219,7 @@ func (u usageEvidence) overlapsReversal(start, end int64) bool {
 	return high != u.reversedUntil
 }
 
-func (f usageFact) valid(seq, width int64) bool {
+func (f UsageFact) valid(seq, width int64) bool {
 	return f.Sequence == seq && f.Incarnation != "" && f.delta() != 0 && f.Window == f.Time-f.Time%width
 }
 
@@ -233,9 +234,9 @@ type memoryUsage struct {
 	members map[string]string
 }
 
-func (m *Memory) UsagePeak(ctx context.Context, durable bool) (UsageReport, error) {
+func (m *Memory) usageSnapshot(ctx context.Context) (usageEvidence, int64, error) {
 	if err := ctx.Err(); err != nil {
-		return UsageReport{}, err
+		return usageEvidence{}, 0, err
 	}
 	m.mu.RLock()
 	evidence := m.usage.usageEvidence
@@ -243,14 +244,14 @@ func (m *Memory) UsagePeak(ctx context.Context, durable bool) (UsageReport, erro
 	evidence.facts = maps.Clone(evidence.facts)
 	now := time.Now().UnixMilli()
 	m.mu.RUnlock()
-	return evidence.report(now, durable), nil
+	return evidence, now, nil
 }
 
 func (u *memoryUsage) begin(now, width int64, fresh bool) {
 	if width == 0 || u.width != 0 {
 		return
 	}
-	u.usageEvidence = usageEvidence{width: width, origin: now, last: now, uncertain: !fresh, facts: make(map[int64]usageFact)}
+	u.usageEvidence = usageEvidence{width: width, origin: now, last: now, uncertain: !fresh, facts: make(map[int64]UsageFact)}
 	u.members = make(map[string]string)
 }
 
@@ -286,6 +287,14 @@ func (u *memoryUsage) change(from, to string) {
 	}
 	u.head++
 	delete(u.facts, u.head-usageCapacity)
-	u.facts[u.head] = usageFact{Sequence: u.head, Time: now, Previous: u.last, Window: now - now%u.width, Event: kind + inc, Incarnation: inc}
+	u.facts[u.head] = UsageFact{Sequence: u.head, Time: now, Previous: u.last, Window: now - now%u.width, Event: kind + inc, Incarnation: inc}
 	u.last = now
+}
+
+func (m *Memory) UsagePeak(ctx context.Context, durable bool) (UsageReport, error) {
+	u, now, err := m.usageSnapshot(ctx)
+	if err != nil {
+		return UsageReport{}, err
+	}
+	return u.report(now, durable), nil
 }
