@@ -92,10 +92,14 @@ type ReplayRelay interface {
 }
 
 type registration struct {
-	retiring         bool      // fenced removal of a recovered dynamic registration
-	lastContact      time.Time // authenticated contact during the rejoin handshake
+	legMu            sync.Mutex          // serializes relay enrollment with retirement
+	wakeChallenge    workerWakeChallenge // guarded by instanceMu
+	retiring         bool                // fenced removal of a recovered dynamic registration
+	lastContact      time.Time           // authenticated contact during the rejoin handshake
 	instanceMu       sync.Mutex
 	instance         string
+	linkSequence     uint64 // process identity from the last authenticated hello, guarded by Plane.mu
+	linkInstance     string
 	rebindTarget     netip.AddrPort
 	operatorDraining bool
 	previousAddr     netip.AddrPort
@@ -292,7 +296,11 @@ func (p *Plane) register(name string, addr netip.AddrPort, worker Worker, instan
 			return err
 		}
 	}
-	err := p.saveRegistration(ctx, name, addr, worker, instance)
+	idle, err := p.workerIdleRecord(ctx, name)
+	if err != nil {
+		return err
+	}
+	err = p.saveRegistration(ctx, name, addr, worker, instance)
 	if err != nil {
 		return err
 	}
@@ -309,6 +317,10 @@ func (p *Plane) register(name string, addr netip.AddrPort, worker Worker, instan
 		}
 	}
 	observation := newWorkerObservation(time.Now(), p.bootstrap && len(p.relaySet) == 0)
+	observation.idle = idle
+	if idle != nil {
+		observation.deathCycle = idle.Target.DeathCycle
+	}
 	observation.linkDown = p.workerUsesLink(name, worker)
 	p.workers[name] = &registration{name: name, addr: addr, worker: worker, observation: observation, instance: instance}
 	delete(p.pendingWorkers, name)

@@ -15,15 +15,15 @@ func (p *Plane) RegisterRelayWorkers(ctx context.Context, relay interface {
 	AddWorker(context.Context, netip.AddrPort) error
 }) error {
 	p.mu.Lock()
-	addresses := make([]netip.AddrPort, 0, len(p.workers))
-	for _, worker := range p.workers {
-		if worker.observation.knowledge().relayEligible {
-			addresses = append(addresses, worker.addr)
+	workers := make([]*registration, 0, len(p.workers))
+	for _, w := range p.workers {
+		if w.observation.knowledge().relayEligible {
+			workers = append(workers, w)
 		}
 	}
 	p.mu.Unlock()
-	for _, address := range addresses {
-		if err := relay.AddWorker(ctx, address); err != nil {
+	for _, w := range workers {
+		if err := p.enrollLeg(ctx, w, relay); err != nil {
 			return err
 		}
 	}
@@ -36,7 +36,7 @@ func (p *Plane) RegisterRelayWorkers(ctx context.Context, relay interface {
 type RelayWorkerRegistry struct {
 	Slot       string
 	instance   string
-	registered map[netip.AddrPort]bool
+	registered map[netip.AddrPort]*registration
 }
 
 func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
@@ -61,10 +61,10 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 			}
 			p.relaySet[s.Slot] = b
 		}
-		s.instance, s.registered = b.instance, map[netip.AddrPort]bool{}
+		s.instance, s.registered = b.instance, map[netip.AddrPort]*registration{}
 		for worker, ack := range b.pairs {
 			if ack.epoch == b.epoch && ack.instance == worker.instance && p.workers[worker.name] == worker {
-				s.registered[worker.addr] = true
+				s.registered[worker.addr] = worker
 			}
 		}
 		p.mu.Unlock()
@@ -79,25 +79,30 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 		// A failed status poll alone does not revoke established readiness.
 		p.SetRelayReady(false)
 		s.instance = status.Instance
-		s.registered = make(map[netip.AddrPort]bool)
+		s.registered = make(map[netip.AddrPort]*registration)
 	}
 	p.mu.Lock()
-	addresses := make([]netip.AddrPort, 0, len(p.workers))
+	for addr, w := range s.registered {
+		if p.workers[w.name] != w || w.observation.idle != nil {
+			delete(s.registered, addr)
+		}
+	}
+	workers := make([]*registration, 0, len(p.workers))
 	for _, w := range p.workers {
 		if w.observation.knowledge().relayEligible {
-			addresses = append(addresses, w.addr)
+			workers = append(workers, w)
 		}
 	}
 	p.mu.Unlock()
-	for _, address := range addresses {
-		if !s.registered[address] {
-			if err := r.AddWorker(ctx, address); err != nil {
+	for _, w := range workers {
+		if s.registered[w.addr] != w {
+			if err := p.enrollLeg(ctx, w, r); err != nil {
 				return err
 			}
-			s.registered[address] = true
+			s.registered[w.addr] = w
 		}
 		p.mu.Lock()
-		if w := p.owner(address); w != nil && w.observation.relayRegistered() {
+		if p.workers[w.name] == w && w.observation.relayRegistered() {
 			p.loadVersion++
 			p.observationChangedLocked()
 		}
@@ -112,3 +117,23 @@ func (s *RelayWorkerRegistry) Instance() string { return s.instance }
 
 // Registered counts successful allowlist entries in the observed instance.
 func (s *RelayWorkerRegistry) Registered() int { return len(s.registered) }
+
+// The address may be reused. Hold this registration's enrollment lock across
+// the acknowledgement so retirement can revoke the exact instance afterwards.
+func (p *Plane) enrollLeg(ctx context.Context, w *registration, r interface {
+	AddWorker(context.Context, netip.AddrPort) error
+}) error {
+	w.legMu.Lock()
+	defer w.legMu.Unlock()
+	p.mu.Lock()
+	current := p.workers[w.name] == w && w.observation.knowledge().relayEligible
+	instance := w.processInstanceLocked()
+	p.mu.Unlock()
+	if !current {
+		return ErrNotReady
+	}
+	if remote, ok := r.(*RemoteRelay); ok && p.producerCoverage != nil {
+		return remote.enrollInstance(ctx, w.addr, "", instance)
+	}
+	return r.AddWorker(ctx, w.addr)
+}

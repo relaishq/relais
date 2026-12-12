@@ -14,6 +14,7 @@ import (
 // store work. Only detect establishes death, and only heartbeat completes rejoin.
 // Replacement constructs fresh knowledge instead of reusing a death cycle.
 type workerObservation struct {
+	idle                *mediaworker.IdleWorkerRecord
 	linkDown            bool
 	linkSeen            bool
 	linkReconnects      uint64
@@ -179,7 +180,7 @@ func (o *workerObservation) recoveryHeartbeat() time.Time {
 }
 
 func (o *workerObservation) detect(now time.Time, deadAfter time.Duration) workerDetection {
-	if o.recovering {
+	if o.recovering || o.idle != nil && o.idle.Confirmed {
 		return workerDetection{}
 	}
 	if (!o.dead && now.Sub(o.lastHeartbeat) >= deadAfter) || (o.dead && !o.recovered) {
@@ -217,6 +218,10 @@ func (o *workerObservation) canReplace(reserved int) bool {
 	return o.dead && o.recovered && !o.recovering && reserved == 0
 }
 
+func (o *workerObservation) canReplaceInstance(reserved int) bool {
+	return o.canReplace(reserved) || o.idle != nil && o.idle.Confirmed && reserved == 0 && !o.recovering
+}
+
 // resetDrain follows the caller's durable deletion and identity/lease recheck.
 func (o *workerObservation) resetDrain() { o.draining = false }
 
@@ -235,6 +240,12 @@ func (o *workerObservation) knowledge() workerKnowledge {
 		k.createDisposition = workerCreateRecover
 	} else if o.livenessUnknown {
 		k.createDisposition = workerCreateWait
+	}
+	if o.idle != nil {
+		k.eligible, k.relayEligible, k.relayRequired = false, false, false
+		k.retryPlanned, k.resumeRetry = false, false
+		k.poolClass = workerPoolPending
+		return k
 	}
 	switch {
 	case o.relayPending:

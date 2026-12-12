@@ -22,8 +22,9 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 	// Contract 11 reserves and publishes managed membership under key layout 5.
 	// Contract 12 records usage with managed membership under key layout 6.
 	// Contract 13 couples idle proposals to admission under key layout 7.
-	require.Equal(t, 13, m.StoreContract)
-	require.Equal(t, 7, m.KeyContract)
+	// Contract 14 fences exact worker retirement receipts under key layout 8.
+	require.Equal(t, 14, m.StoreContract)
+	require.Equal(t, 8, m.KeyContract)
 	for role, profiles := range m.Roles {
 		for name, profile := range profiles {
 			if f, exists := profile.Formats["store_contract"]; exists {

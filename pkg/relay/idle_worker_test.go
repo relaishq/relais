@@ -1,0 +1,27 @@
+package relay
+
+import (
+	"net/netip"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestIdleWorkerLegRemovalCannotRevokeSuccessor(t *testing.T) {
+	r := &Relay{registry: make(map[netip.AddrPort]struct{})}
+	addr := netip.MustParseAddrPort("192.0.2.1:1000")
+	const old = "00112233445566778899aabbccddeeff"
+	const fresh = "ffeeddccbbaa99887766554433221100"
+	for _, entry := range []struct{ token, instance string }{{old, "old"}, {fresh, "fresh"}} {
+		require.NoError(t, r.ExpectWorker(entry.token))
+		require.True(t, r.observeLeg(entry.token, addr))
+		require.NoError(t, r.addBoundInstance(addr, entry.token, entry.instance))
+	}
+	r.removeWorkerInstance(addr, "old")
+	require.True(t, r.registered(addr))
+	require.False(t, r.observeLeg(old, addr))
+	require.True(t, r.observeLeg(fresh, addr))
+	r.removeWorkerInstance(addr, "fresh")
+	require.False(t, r.registered(addr))
+	require.False(t, r.observeLeg(fresh, addr))
+}

@@ -388,6 +388,7 @@ type Relay struct {
 
 	replayPacing map[netip.AddrPort]*replayPacer
 	registryMu   sync.RWMutex
+	legInstances map[netip.AddrPort]string // guarded by registryMu
 	registry     map[netip.AddrPort]struct{}
 	bindings     map[string]legBinding
 	drainTargets map[netip.AddrPort]netip.AddrPort
@@ -612,10 +613,20 @@ func (r *Relay) SocketBuffers() (public, worker udpbuffer.Result) {
 
 // AddWorker registers a media worker's relay-leg address, so the relay
 // accepts its datagrams.
-func (r *Relay) AddWorker(worker netip.AddrPort) {
+func (r *Relay) AddWorker(worker netip.AddrPort) { r.addWorkerInstance(worker, "") }
+func (r *Relay) addWorkerInstance(worker netip.AddrPort, instance string) {
 	r.registryMu.Lock()
 	defer r.registryMu.Unlock()
-	r.registry[unmap(worker)] = struct{}{}
+	r.enrollLegLocked(unmap(worker), instance)
+}
+func (r *Relay) enrollLegLocked(addr netip.AddrPort, instance string) {
+	r.registry[addr] = struct{}{}
+	if instance != "" {
+		if r.legInstances == nil {
+			r.legInstances = make(map[netip.AddrPort]string)
+		}
+		r.legInstances[addr] = instance
+	}
 }
 
 // ErrStaleMove is a definite refusal: the move's lease epoch is older than
@@ -759,12 +770,17 @@ func (r *Relay) MoveSessionAtEpoch(sessionID string, from, to netip.AddrPort, ep
 }
 
 // RemoveWorker stops accepting a media worker's datagrams.
-func (r *Relay) RemoveWorker(worker netip.AddrPort) {
+func (r *Relay) RemoveWorker(worker netip.AddrPort) { r.removeWorkerInstance(worker, "") }
+func (r *Relay) removeWorkerInstance(worker netip.AddrPort, instance string) {
 	r.forwardMu.Lock()
 	defer r.forwardMu.Unlock()
-	delete(r.replayPacing, unmap(worker))
 	r.registryMu.Lock()
 	defer r.registryMu.Unlock()
+	if instance != "" && r.legInstances[unmap(worker)] != instance {
+		return
+	}
+	delete(r.replayPacing, unmap(worker))
+	delete(r.legInstances, unmap(worker))
 	delete(r.registry, unmap(worker))
 	delete(r.drainTargets, unmap(worker))
 	for token, b := range r.bindings {
