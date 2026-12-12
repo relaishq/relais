@@ -98,6 +98,8 @@ func TestUsageWindowRequiresStoreProfile(t *testing.T) {
 		args []string
 		want string
 	}{
+		{[]string{"-durable-store"}, "-durable-store requires -scale-to-zero-store"},
+		{[]string{"-scale-to-zero-store", "-durable-store"}, "control requires -relay and either -worker or -worker-registration"},
 		{[]string{"-usage-window=1h"}, "a non-default -usage-window requires -scale-to-zero-store"},
 		{[]string{"-usage-window=24h"}, "control requires -relay and either -worker or -worker-registration"},
 		{[]string{"-scale-to-zero-store", "-usage-window=1h"}, "control requires -relay and either -worker or -worker-registration"},
