@@ -12,8 +12,9 @@ import urllib.request
 
 def describe(region, service, operation, *args):
     output = subprocess.check_output(
-        ['aws', service, operation, '--region', region, '--output', 'json', *args],
-        stderr=subprocess.PIPE, timeout=30)
+        ['aws', service, operation, '--region', region, '--output', 'json',
+         '--no-cli-pager', '--no-cli-auto-prompt', *args],
+        stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
     return json.loads(output)
 
 

@@ -29,6 +29,7 @@ InstallBootContracts = install.InstallBootContracts
 
 class StorePolicyCheck(unittest.TestCase):
     def setUp(self):
+        self.store = {'ResourceType': 'AWS::ElastiCache::ReplicationGroup', 'PhysicalResourceId': 'preview-store'}
         self.group = {'ReplicationGroupId': 'preview-store', 'MemberClusters': ['node-a', 'node-b']}
         self.clusters = {
             member: {'CacheClusterId': member, 'ReplicationGroupId': 'preview-store',
@@ -38,13 +39,15 @@ class StorePolicyCheck(unittest.TestCase):
         self.parameters = {'applied': [{'ParameterName': 'maxmemory-policy', 'ParameterValue': 'noeviction'}]}
 
     def describe(self, argv, **kwargs):
-        cli, service, operation, region_flag, region, output_flag, output, *target = argv
-        self.assertEqual((cli, region_flag, region, output_flag, output),
-                         ('aws', '--region', 'test-region', '--output', 'json'))
+        self.assertEqual(kwargs.get('timeout'), 30)
+        self.assertEqual(kwargs.get('stdin'), subprocess.DEVNULL)
+        cli, service, operation, *args = argv
+        self.assertEqual(cli, 'aws')
+        self.assertEqual(args[:6], ['--region', 'test-region', '--output', 'json', '--no-cli-pager', '--no-cli-auto-prompt'])
+        target = args[6:]
         if operation == 'describe-stack-resource':
             self.assertEqual((service, target), ('cloudformation', ['--stack-name', 'stack', '--logical-resource-id', 'Store']))
-            result = {'StackResourceDetail': {'ResourceType': 'AWS::ElastiCache::ReplicationGroup',
-                                              'PhysicalResourceId': 'preview-store'}}
+            result = {'StackResourceDetail': self.store}
         else:
             self.assertEqual(service, 'elasticache')
             flag, name = target
@@ -69,6 +72,14 @@ class StorePolicyCheck(unittest.TestCase):
 
     def test_applied_noeviction_on_both_members(self):
         self.run_check(True)
+
+    def test_wrong_stack_resource_type_refuses_acceptance(self):
+        self.store['ResourceType'] = 'AWS::ElastiCache::CacheCluster'
+        self.run_check(False)
+
+    def test_wrong_replication_group_id_refuses_acceptance(self):
+        self.group['ReplicationGroupId'] = 'other'
+        self.run_check(False)
 
     def test_second_member_has_evicting_group(self):
         self.clusters['node-b']['CacheParameterGroup']['CacheParameterGroupName'] = 'different'

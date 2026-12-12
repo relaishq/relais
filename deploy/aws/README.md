@@ -308,9 +308,11 @@ pending reboot. For each attached group, read `DescribeCacheParameters` and
 require `maxmemory-policy` to equal `noeviction`. A missing value, a pending
 change or an eviction-enabled policy fails acceptance.
 
-Run the template readiness checker from the repository root with the operator's
-read-only AWS credentials after stack creation or update. It exits nonzero if
-either member's effective policy cannot be verified.
+After stack creation or update, run the template readiness checker from the
+repository root. The operator needs `cloudformation:DescribeStackResource`,
+`elasticache:DescribeReplicationGroups`, `elasticache:DescribeCacheClusters`,
+and `elasticache:DescribeCacheParameters`. The checker exits nonzero if it
+cannot verify either member's effective policy.
 
 ```sh
 python3 deploy/aws/boot/ready.py --store-policy "$STACK_NAME" "$AWS_REGION"
