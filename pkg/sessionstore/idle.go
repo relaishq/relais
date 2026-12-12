@@ -97,6 +97,7 @@ func (m *Memory) admitIdleRequest() {
 	if m.idleSequence != 0 {
 		m.idleSequence++
 		m.idleProposed = false
+		m.idleRelays = nil
 	}
 }
 

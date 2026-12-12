@@ -27,6 +27,14 @@ type Stop struct {
 	Epoch    uint64 `json:"epoch"`
 }
 
+// StoreReceipt binds the local stop to the same deployment proposal and role.
+func (s Stop) StoreReceipt() sessionstore.RelayIdleReceipt {
+	return sessionstore.RelayIdleReceipt{
+		RelayIdleProposal: sessionstore.RelayIdleProposal{Slot: s.Slot, Generation: s.Generation, Sequence: s.Sequence},
+		Instance:          s.Instance, Epoch: s.Epoch,
+	}
+}
+
 // Refusal identifies a rejected stop. A transport failure leaves its outcome unknown.
 type Refusal string
 
@@ -63,6 +71,7 @@ type Slot struct {
 }
 
 type store interface {
+	sessionstore.RelayIdleStore
 	ObserveIdle(context.Context, sessionstore.ControlLease) (sessionstore.IdleObservation, error)
 	GetRelay(context.Context, string) (sessionstore.RelayLease, error)
 	ReleaseRelay(context.Context, sessionstore.RelayLease) error
@@ -78,6 +87,10 @@ func stopSlot(ctx context.Context, s store, p Slot, exchange func(context.Contex
 	if p.Slot == "" || p.Generation == "" || p.Sequence == 0 || p.Epoch == 0 || p.Forwarder == "" {
 		return nil, errors.New("incomplete relay stop plan")
 	}
+	roster := sessionstore.RelayIdleRoster{
+		RelayIdleProposal: sessionstore.RelayIdleProposal{Slot: p.Slot, Generation: p.Generation, Sequence: p.Sequence},
+		Forwarder:         p.Forwarder, Epoch: p.Epoch,
+	}
 	var active Member
 	var observers []Member
 	instances, paths := map[string]bool{}, map[string]bool{}
@@ -86,6 +99,7 @@ func stopSlot(ctx context.Context, s store, p Slot, exchange func(context.Contex
 			return nil, errors.New("invalid or duplicate relay runtime member")
 		}
 		instances[m.Instance], paths[m.Socket] = true, true
+		roster.Members = append(roster.Members, m.Instance)
 		if m.Instance == p.Forwarder {
 			active = m
 		} else {
@@ -108,17 +122,24 @@ func stopSlot(ctx context.Context, s store, p Slot, exchange func(context.Contex
 			return l, err
 		}
 		// An empty record at the original epoch settles a lost release reply.
-		if l.Epoch != p.Epoch || l.Holder != l.Forwarder || l.PreviousHolder != (sessionstore.RelayProcess{}) || l.Holder.Owner != "" && l.Holder.Owner != p.Forwarder {
+		empty := sessionstore.RelayProcess{}
+		if l.Epoch != p.Epoch || l.Holder != l.Forwarder || l.PreviousHolder != empty ||
+			(l.Holder != empty && l.Holder.Owner != p.Forwarder) {
 			return l, sessionstore.ErrLeaseLost
 		}
 		return l, nil
 	}
 	var receipts []Stop
-	for _, m := range append(observers, active) {
+	for i, m := range append(observers, active) {
 		// A joined forwarder no longer renews, even if its receipt or release
 		// failed. Match the tenure and collect its exact receipt on retry.
 		if _, err := check(); err != nil {
 			return nil, err
+		}
+		if i == 0 {
+			if err := s.FreezeRelayIdle(ctx, p.Control, roster); err != nil {
+				return nil, err
+			}
 		}
 		cmd := Stop{Identity: Identity{Slot: p.Slot, Instance: m.Instance, Generation: p.Generation}, Sequence: p.Sequence}
 		if m == active {
@@ -133,6 +154,9 @@ func stopSlot(ctx context.Context, s store, p Slot, exchange func(context.Contex
 		}
 		receipts = append(receipts, receipt)
 	}
+	if err := s.CheckRelayIdleReceipts(ctx, p.Control, roster); err != nil {
+		return nil, err
+	}
 	l, err := check()
 	if err != nil {
 		return nil, err
@@ -141,6 +165,9 @@ func stopSlot(ctx context.Context, s store, p Slot, exchange func(context.Contex
 		if err := s.ReleaseRelay(ctx, l); err != nil {
 			return nil, err
 		}
+	}
+	if err := s.CompleteRelayIdle(ctx, p.Control, roster); err != nil {
+		return nil, err
 	}
 	return receipts, nil
 }

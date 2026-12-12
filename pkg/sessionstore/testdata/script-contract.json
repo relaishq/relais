@@ -1,5 +1,5 @@
 {
-  "contract_version": 15,
+  "contract_version": 16,
   "scripts": {
     "clearInvalidRelayConfirmationLua": {
       "sha": "f657ebaf57aa1827c2200f90e629fb4c1f7a3d03",
@@ -45,6 +45,9 @@
     },
     "relayConfirmationLua": {
       "sha": "ebcefb64aa5b2a5fca82bc80359c6225bff93845"
+    },
+    "relayIdleLua": {
+      "sha": "226ad2c91293ad257b76308d20a017e6b90730ab"
     },
     "relayLeaseLua": {
       "sha": "729fabf7a7b59137a645cda3ec06b0a07b5fc7e2"

@@ -80,7 +80,13 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	ctx, cancel := processrun.Context()
 	defer cancel()
 	process := sessionstore.RelayProcess{Owner: rand.Text(), PID: os.Getpid()}
-	member, err := newRuntimeMember(ctx, *runtimeSocket, *leaseKey, process.Owner, *generation)
+	store, err := storeConfig.OpenOwners(ctx)
+	if err != nil {
+		return err
+	}
+	// finish records the joined stop and serves exact replays using this client.
+	defer func() { _ = store.Close() }()
+	member, err := newRuntimeMember(ctx, *runtimeSocket, *leaseKey, process.Owner, *generation, store)
 	if err != nil {
 		return err
 	}
@@ -91,11 +97,6 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	// validateAddresses has already refused a non-private HTTP address. Bind
 	// the listener only after the lease is won and the old relay is fenced:
 	// a waiting standby never binds the slot's shared addresses.
-	store, err := storeConfig.OpenOwners(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = store.Close() }()
 	if *standby {
 		log.Printf("STANDBY_WAIT pid=%d lease=%s", os.Getpid(), *leaseKey)
 	}

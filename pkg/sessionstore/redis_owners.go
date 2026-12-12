@@ -57,4 +57,25 @@ func (r *RedisOwners) ObserveIdle(ctx context.Context, guard ControlLease) (Idle
 	return r.leases.ObserveIdle(ctx, guard)
 }
 
+// The runtime and each relay use deployment metadata without snapshot keys.
+func (r *RedisOwners) FreezeRelayIdle(ctx context.Context, guard ControlLease, roster RelayIdleRoster) error {
+	return r.leases.FreezeRelayIdle(ctx, guard, roster)
+}
+
+func (r *RedisOwners) CheckRelayIdleReceipts(ctx context.Context, guard ControlLease, roster RelayIdleRoster) error {
+	return r.leases.CheckRelayIdleReceipts(ctx, guard, roster)
+}
+
+func (r *RedisOwners) CompleteRelayIdle(ctx context.Context, guard ControlLease, roster RelayIdleRoster) error {
+	return r.leases.CompleteRelayIdle(ctx, guard, roster)
+}
+
+func (r *RedisOwners) CheckRelayIdleMember(ctx context.Context, receipt RelayIdleReceipt) error {
+	return r.leases.CheckRelayIdleMember(ctx, receipt)
+}
+
+func (r *RedisOwners) RecordRelayIdleReceipt(ctx context.Context, receipt RelayIdleReceipt) error {
+	return r.leases.RecordRelayIdleReceipt(ctx, receipt)
+}
+
 func (r *RedisOwners) Close() error { return r.leases.Close() }

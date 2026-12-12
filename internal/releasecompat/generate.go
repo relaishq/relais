@@ -367,6 +367,9 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	store.Writes = []int{1, 4, m.StoreContract}
 	cp.Formats["store_contract"] = store
 	relayProfile := Profile{Formats: platform()}
+	relayStore := relayProfile.Formats["store_contract"]
+	relayStore.Writes = []int{1, m.StoreContract}
+	relayProfile.Formats["store_contract"] = relayStore
 	relayProfile.Formats["relay_udp"] = Format{Reads: []int{1, 2, m.UDPContract}, Writes: []int{1}, Continues: []int{1, 2}}
 	delete(cp.Formats, "relay_udp")
 	m.Roles = map[string]map[string]Profile{"worker": {"legacy": worker(false, false), "split": worker(true, false)}, "control": {"default": cp}, "relay": {"default": relayProfile}, "signal": {}}
@@ -410,7 +413,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 			if role == "worker" {
 				writes = append(writes, 6)
 			}
-			if role == "control" {
+			if role == "control" || role == "relay" {
 				writes = append(writes, m.StoreContract)
 			}
 			formats["store_contract"] = Format{Reads: []int{1, 3, 4, 5, 6, 7, m.StoreContract}, Writes: writes, Continues: []int{1, 3, 4, 5, 6, 7, m.StoreContract}}
