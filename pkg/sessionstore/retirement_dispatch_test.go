@@ -54,10 +54,13 @@ func TestRetirementFenceCoversEveryCreatePath(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, obs.Generation, res.Generation)
 				}
+				binding := hex.EncodeToString(req.Digest[:])
+				_, _, err = s.(PublicCreateStore).CreateRecord(ctx, guard, req.ID, binding)
+				require.ErrorIs(t, err, ErrDispatchFenced)
 				if path == "keyed" {
 					err = control.PutControlRecord(WithMembershipReservation(ctx), guard, req.ID, row)
 				} else {
-					err = wakes.BeginWakeCreate(ctx, guard, res, hex.EncodeToString(req.Digest[:]), row)
+					err = wakes.BeginWakeCreate(ctx, guard, res, binding, row)
 				}
 				require.ErrorIs(t, err, ErrDispatchFenced)
 				queue := s.(PublicCreateStore).QueueRetirementWake
