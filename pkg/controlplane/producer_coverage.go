@@ -30,6 +30,17 @@ func (p *Plane) EnableStoreProfile(ctx context.Context) (<-chan struct{}, error)
 	if _, ok := p.store.(sessionstore.PublicCreateStore); !ok {
 		return nil, fmt.Errorf("%w requires the public create journal", errProducerCoverage)
 	}
+	if p.config.IdleQuietInterval < 0 {
+		return nil, fmt.Errorf("%w requires a nonnegative idle quiet interval", errProducerCoverage)
+	}
+	if p.config.IdleQuietInterval > 0 {
+		if _, ok := p.store.(sessionstore.IdleStore); !ok {
+			return nil, fmt.Errorf("%w requires the idle admission gate", errProducerCoverage)
+		}
+		if _, ok := p.store.(sessionstore.Routes); !ok {
+			return nil, fmt.Errorf("%w requires route inventory for idle proposals", errProducerCoverage)
+		}
+	}
 	for _, w := range p.workers {
 		if err := checkWorkerProducer(ctx, w.name, w.worker); err != nil {
 			return nil, err

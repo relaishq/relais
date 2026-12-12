@@ -27,6 +27,8 @@ import (
 type Config struct {
 	// UsageWindow is the fixed UTC reporting interval in the managed store profile.
 	UsageWindow time.Duration
+	// IdleQuietInterval enables idle proposals on a managed store profile. Zero disables them.
+	IdleQuietInterval time.Duration
 	// WorkerCallCap limits calls plus incoming reservations; zero is unlimited.
 	WorkerCallCap int
 	// PoolSampleMaxAge marks cached telemetry stale (default five seconds).

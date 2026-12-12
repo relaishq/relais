@@ -35,6 +35,7 @@ func run() error {
 	httpAddr := flag.String("http", processrun.Env("RELAIS_CONTROL_HTTP", "127.0.0.1:0"), "WHIP and private heartbeat HTTP address")
 	usageWindow := flag.Duration("usage-window", sessionstore.DefaultUsageWindow, "fixed UTC reporting interval with -scale-to-zero-store")
 	profile := flag.Bool("scale-to-zero-store", false, "require all producers to use managed membership and exact cleanup")
+	idleQuiet := flag.Duration("idle-quiet-interval", 0, "propose idle after this quiet interval with -scale-to-zero-store (0 disables proposals)")
 	demoRegister := flag.Bool("demo-register", false, "enable loopback demo replacement registration")
 	clockProber := flag.Bool("clock-prober", false, "enable private GET /clock for recorded frontend probes")
 	var testWorkers testWorkerAllowlist
@@ -62,6 +63,9 @@ func run() error {
 	}
 	if *profile && (*demoRegister || len(testWorkers) > 0) {
 		return errors.New("-scale-to-zero-store excludes -demo-register and -test-register-worker")
+	}
+	if *idleQuiet < 0 || (*idleQuiet > 0 && !*profile) {
+		return errors.New("-idle-quiet-interval must be nonnegative and requires -scale-to-zero-store when enabled")
 	}
 	if *workerCallCap < 0 {
 		return errors.New("worker-call-cap must be nonnegative")
@@ -101,7 +105,7 @@ func run() error {
 	defer func() { _ = frames.Close() }()
 	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
 		UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
-		WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
+		IdleQuietInterval: *idleQuiet, WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
 	})
 	if err := configureRelaySet(ctx, plane, relays); err != nil {
 		return err

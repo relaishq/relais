@@ -36,3 +36,13 @@ func TestStoreProfileControlStartupRefusal(t *testing.T) {
 	os.Args = args
 	require.ErrorContains(t, run(), `worker "legacy" must disable direct admission`)
 }
+
+func TestIdleIntervalRequiresStoreProfile(t *testing.T) {
+	savedArgs, savedFlags := os.Args, flag.CommandLine
+	t.Cleanup(func() { os.Args, flag.CommandLine = savedArgs, savedFlags })
+	for _, flags := range [][]string{{"-idle-quiet-interval=1m"}, {"-scale-to-zero-store", "-idle-quiet-interval=-1s"}} {
+		flag.CommandLine = flag.NewFlagSet("control", flag.ContinueOnError)
+		os.Args = append([]string{"relais-control", "-relay=http://127.0.0.1:1", "-worker-registration"}, flags...)
+		require.ErrorContains(t, run(), "-idle-quiet-interval")
+	}
+}
