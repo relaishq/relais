@@ -128,7 +128,7 @@ func TestUsageCountsOnlyCommittedMembershipEdges(t *testing.T) {
 		require.Empty(t, live)
 		require.NoError(t, f.ReleaseControl(ctx, f.guard))
 		assertUsage(t, f.report(t).Current, 2, 4)
-		var facts []usageFact
+		var facts []UsageFact
 		switch s := f.Store.(type) {
 		case *Memory:
 			require.Empty(t, s.usage.members)
@@ -147,7 +147,7 @@ func TestUsageCountsOnlyCommittedMembershipEdges(t *testing.T) {
 			}
 			for seq := 1; seq <= 4; seq++ {
 				raw := entries[fmt.Sprintf("f:%d", seq)]
-				var fact usageFact
+				var fact UsageFact
 				require.NoError(t, json.Unmarshal([]byte(raw), &fact))
 				var fields map[string]any
 				require.NoError(t, json.Unmarshal([]byte(raw), &fields))
@@ -176,7 +176,7 @@ func TestUsageTerminalBeforeReusedAdmissionSurvivesControlExit(t *testing.T) {
 		b := a
 		b.Epoch++
 		f.admit(t, "create:replacement", b)
-		var first, replacement usageFact
+		var first, replacement UsageFact
 		switch s := f.Store.(type) {
 		case *Memory:
 			first, replacement = s.usage.facts[1], s.usage.facts[3]
@@ -266,22 +266,22 @@ func TestUsageReadsOrderedFactsAcrossMissingEvidence(t *testing.T) {
 
 func TestUsageLossAndRetentionBoundaries(t *testing.T) {
 	const width = int64(100)
-	fact := func(seq, at, prev int64, delta int) usageFact {
+	fact := func(seq, at, prev int64, delta int) UsageFact {
 		inc := fmt.Sprint(seq)
 		kind := "admit/"
 		if delta < 0 {
 			kind = "terminal/"
 		}
-		return usageFact{Sequence: seq, Time: at, Previous: prev, Window: at - at%width, Incarnation: inc, Event: kind + inc}
+		return UsageFact{Sequence: seq, Time: at, Previous: prev, Window: at - at%width, Incarnation: inc, Event: kind + inc}
 	}
-	u := usageEvidence{origin: 100, width: width, head: 3, last: 305, facts: map[int64]usageFact{1: fact(1, 110, 100, 1), 2: fact(2, 210, 110, 1)}}
+	u := usageEvidence{origin: 100, width: width, head: 3, last: 305, facts: map[int64]UsageFact{1: fact(1, 110, 100, 1), 2: fact(2, 210, 110, 1)}}
 	report := u.report(320, true)
 	assertUsage(t, report.Previous, 2, 2)
 	require.Nil(t, report.Current.Peak)
 	require.EqualValues(t, 2, report.Current.Watermark)
 	u.head = usageCapacity + 1
 	u.last = 302
-	u.facts = make(map[int64]usageFact)
+	u.facts = make(map[int64]UsageFact)
 	// The retained suffix spans the entire current window. A hole in the
 	// preceding window must not invalidate the carry at the later boundary.
 	u.facts[u.head] = fact(u.head, 302, 210, -1)
@@ -351,7 +351,7 @@ func TestUsageClockReversalAcrossWindows(t *testing.T) {
 			prior.Time, prior.Window = high.UnixMilli(), high.UnixMilli()
 			s.usage.facts[1], s.usage.last = prior, prior.Time
 		case *Redis:
-			var prior usageFact
+			var prior UsageFact
 			ctx := t.Context()
 			raw, err := s.client.HGet(ctx, s.usageKey(), "f:1").Bytes()
 			require.NoError(t, err)
@@ -383,7 +383,7 @@ func TestUsageClockReversalAcrossWindows(t *testing.T) {
 
 func TestUsageReversalWithinOneWindow(t *testing.T) {
 	u := usageEvidence{origin: 100, width: 100, head: 3, last: 320, reversedUntil: 335, activeUnverified: true,
-		facts: map[int64]usageFact{
+		facts: map[int64]UsageFact{
 			1: {Sequence: 1, Time: 110, Previous: 100, Window: 100, Incarnation: "a", Event: "admit/a"},
 			2: {Sequence: 2, Time: 335, Previous: 110, Window: 300, Incarnation: "b", Event: "admit/b"},
 			3: {Sequence: 3, Time: 320, Previous: 335, Window: 300, Incarnation: "b", Event: "terminal/b"},
