@@ -3,8 +3,12 @@ package relayruntime
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -16,7 +20,7 @@ import (
 
 type testStore interface {
 	sessionstore.RelayLeases
-	sessionstore.ControlStore
+	sessionstore.CleanupJournal
 	sessionstore.IdleStore
 	sessionstore.WakeStore
 }
@@ -45,24 +49,31 @@ func TestStopRequiresEveryMatchingReceiptAndCurrentProposal(t *testing.T) {
 	}
 }
 
+func proposedSlot(t *testing.T, s testStore) (Slot, sessionstore.RelayLease) {
+	t.Helper()
+	ctx := t.Context()
+	guard, err := s.ClaimControl(ctx, "control", 30*time.Second)
+	require.NoError(t, err)
+	obs, err := s.ObserveIdle(ctx, guard)
+	require.NoError(t, err)
+	proposed, err := s.ProposeIdle(ctx, guard, obs, obs.StoreTime.Add(time.Second))
+	require.NoError(t, err)
+	require.True(t, proposed)
+	p := sessionstore.RelayProcess{Owner: "a", PID: 42, Start: "start", Host: "host", Namespace: "ns", Executable: "relay"}
+	l, err := s.ClaimRelay(ctx, "one", p, time.Minute)
+	require.NoError(t, err)
+	l, err = s.ActivateRelay(ctx, l)
+	require.NoError(t, err)
+	plan := Slot{Slot: "one", Generation: obs.Generation, Sequence: obs.Sequence, Control: guard, Forwarder: "a", Epoch: l.Epoch, Members: []Member{{"a", "/active"}, {"b", "/observer1"}, {"c", "/observer2"}}}
+	return plan, l
+}
+
 func testStopEvidence(t *testing.T, backend string) {
 	for _, fault := range []string{"paused", "lost receipt", "active answers for observer", "wrong generation", "wrong sequence", "admission", "unresponsive active", "lost release reply"} {
 		t.Run(fault, func(t *testing.T) {
 			s := runtimeTestStore(t, backend)
 			ctx := t.Context()
-			guard, err := s.ClaimControl(ctx, "control", 30*time.Second)
-			require.NoError(t, err)
-			obs, err := s.ObserveIdle(ctx, guard)
-			require.NoError(t, err)
-			proposed, err := s.ProposeIdle(ctx, guard, obs, obs.StoreTime.Add(time.Second))
-			require.NoError(t, err)
-			require.True(t, proposed)
-			p := sessionstore.RelayProcess{Owner: "a", PID: 42, Start: "start", Host: "host", Namespace: "ns", Executable: "relay"}
-			l, err := s.ClaimRelay(ctx, "one", p, time.Minute)
-			require.NoError(t, err)
-			l, err = s.ActivateRelay(ctx, l)
-			require.NoError(t, err)
-			plan := Slot{Slot: "one", Generation: obs.Generation, Sequence: obs.Sequence, Control: guard, Forwarder: "a", Epoch: l.Epoch, Members: []Member{{"a", "/active"}, {"b", "/observer1"}, {"c", "/observer2"}}}
+			plan, l := proposedSlot(t, s)
 			var stopped []string
 			exchange := func(ctx context.Context, socket string, cmd Stop) (Stop, error) {
 				if cmd.Instance == "c" {
@@ -93,7 +104,7 @@ func testStopEvidence(t *testing.T, backend string) {
 				return cmd, nil
 			}
 			store := &lostRelease{testStore: s, lose: fault == "lost release reply"}
-			_, err = stopSlot(ctx, store, plan, exchange)
+			_, err := stopSlot(ctx, store, plan, exchange)
 			require.Error(t, err)
 			after, err := s.GetRelay(ctx, l.Key)
 			require.NoError(t, err)
@@ -169,4 +180,127 @@ func testUnsettledHolder(t *testing.T, s testStore) {
 	require.NoError(t, err)
 	require.Equal(t, a, current.Forwarder)
 	require.Equal(t, b, current.Holder)
+}
+
+func TestReservationDuringForwarderStopVetoesRelease(t *testing.T) {
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			s := runtimeTestStore(t, backend)
+			plan, lease := proposedSlot(t, s)
+			var joined []string
+			receipts, err := stopSlot(ctx, s, plan, func(ctx context.Context, _ string, cmd Stop) (Stop, error) {
+				if cmd.Instance == plan.Forwarder {
+					_, err := s.ReserveWake(ctx, sessionstore.WakeRequest{ID: "during-forwarder-stop"}, time.Second)
+					require.NoError(t, err)
+				}
+				joined = append(joined, cmd.Instance)
+				return cmd, nil
+			})
+			require.Equal(t, []string{"b", "c", "a"}, joined)
+			require.Error(t, err)
+			require.Empty(t, receipts)
+			current, err := s.GetRelay(ctx, plan.Slot)
+			require.NoError(t, err)
+			require.Equal(t, lease, current)
+		})
+	}
+}
+
+func TestStopSlotDistinguishesRefusalFromDisconnect(t *testing.T) {
+	// A short directory keeps the path within Unix socket limits.
+	dir, err := os.MkdirTemp("/tmp", "stop-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.Remove(dir)) })
+	for _, reply := range []string{"refusal", "disconnect"} {
+		t.Run(reply, func(t *testing.T) {
+			s := runtimeTestStore(t, "memory")
+			plan, lease := proposedSlot(t, s)
+			path := filepath.Join(dir, "member")
+			plan.Members = []Member{{Instance: plan.Forwarder, Socket: path}}
+			listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+			require.NoError(t, err)
+			defer listener.Close()
+			require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
+			done := make(chan error, 1)
+			go func() {
+				_, err := StopSlot(t.Context(), s, plan)
+				done <- err
+			}()
+			conn, err := listener.Accept()
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+			id := Identity{Slot: plan.Slot, Generation: plan.Generation, Instance: plan.Forwarder}
+			require.NoError(t, json.NewEncoder(conn).Encode(id))
+			var cmd Stop
+			require.NoError(t, json.NewDecoder(conn).Decode(&cmd))
+			if reply == "refusal" {
+				// Even an exact echo of the command cannot turn a refusal into a receipt.
+				require.NoError(t, json.NewEncoder(conn).Encode(Receipt{Stopped: cmd, Refused: Superseded}))
+				require.ErrorIs(t, <-done, Superseded)
+			} else {
+				require.NoError(t, conn.Close())
+				require.ErrorIs(t, <-done, io.EOF)
+			}
+			current, err := s.GetRelay(t.Context(), plan.Slot)
+			require.NoError(t, err)
+			require.Equal(t, lease, current)
+		})
+	}
+}
+
+func TestStopRejectsInvalidInitialEvidence(t *testing.T) {
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			for _, state := range []string{"current sequence without proposal", "busy proposal", "empty newer epoch", "expired forwarder"} {
+				t.Run(state, func(t *testing.T) {
+					ctx := t.Context()
+					s := runtimeTestStore(t, backend)
+					plan, lease := proposedSlot(t, s)
+					switch state {
+					case "current sequence without proposal":
+						obs, err := s.ObserveIdle(ctx, plan.Control)
+						require.NoError(t, err)
+						require.NoError(t, s.WithdrawIdle(ctx, plan.Control, obs))
+						obs, err = s.ObserveIdle(ctx, plan.Control)
+						require.NoError(t, err)
+						require.False(t, obs.Proposed)
+						plan.Sequence = obs.Sequence
+					case "busy proposal":
+						require.NoError(t, s.PutCleanupRecord(ctx, plan.Control, "cleanup:observed:7:retired", []byte(`{"epoch":7}`)))
+						obs, err := s.ObserveIdle(ctx, plan.Control)
+						require.NoError(t, err)
+						require.True(t, obs.Proposed)
+						require.True(t, obs.Busy)
+						require.Equal(t, plan.Sequence, obs.Sequence)
+					case "empty newer epoch":
+						require.NoError(t, s.ReleaseRelay(ctx, lease))
+						next, err := s.ClaimRelay(ctx, plan.Slot, lease.Holder, time.Minute)
+						require.NoError(t, err)
+						require.Greater(t, next.Epoch, plan.Epoch)
+						require.NoError(t, s.ReleaseRelay(ctx, next))
+					case "expired forwarder":
+						_, err := s.RenewRelay(ctx, lease, time.Millisecond)
+						require.NoError(t, err)
+						require.Eventually(t, func() bool {
+							l, err := s.GetRelay(ctx, plan.Slot)
+							return err == nil && l.Expired
+						}, time.Second, time.Millisecond)
+					}
+					before, err := s.GetRelay(ctx, plan.Slot)
+					require.NoError(t, err)
+					receipts, err := stopSlot(ctx, s, plan, func(context.Context, string, Stop) (Stop, error) {
+						t.Fatal("sent a stop with invalid initial evidence")
+						return Stop{}, nil
+					})
+					require.Error(t, err)
+					require.Empty(t, receipts)
+					after, err := s.GetRelay(ctx, plan.Slot)
+					require.NoError(t, err)
+					require.Equal(t, before, after)
+				})
+			}
+		})
+	}
 }

@@ -308,17 +308,23 @@ The final deployment stop decision belongs to the idle coordinator.
 The runtime owns the slot roster and serializes launches, replacements and
 retirement. Start every eligible relay with its usual lease and address flags,
 plus `-runtime-generation GENERATION -runtime-socket PATH`. Use a separate Unix
-socket for each member in a runtime-owned mode-0700 directory. Connecting
+socket for each member in a mode-0700 directory owned by the relay's effective
+user. The relay rejects symlinks at the directory or socket path. On restart the
+relay can reclaim a socket left by a dead process if a dial returns
+`ECONNREFUSED`. A live listener keeps its path. Connecting
 returns a JSON line containing the slot, fresh process instance and generation.
 Record the instance and socket for **each configured member** at launch. An
 unreachable member stays in the inventory. Replacing an instance requires
 reconciling the roster before another attempt.
 
-The coordinator invokes the relay stage after closing call admission and
-settling in-flight work. A quiet-interval proposal alone does not trigger it.
+The coordinator explicitly invokes the relay stage against a quiet-interval
+proposal. That proposal is advisory.
 On the relay host, run `relais-control stop-relay-slot -inventory FILE` with the
 deployment Redis settings. Its credential needs the existing fenced idle
-observation and relay tenure operations. It uses no session snapshot key.
+observation and relay tenure operations. In Redis, `observe_idle` can initialize
+the wake gate and prune expired reservations. The relay-host credential can
+also invoke other wake-script operations permitted by its Redis ACL. The
+command uses no session snapshot key.
 The runtime supplies the full inventory as a JSON array
 of `{"instance":"...","socket":"..."}` entries. On standard input pass the
 proposal and the active tenure captured for this attempt, for example
@@ -327,23 +333,26 @@ proposal and the active tenure captured for this attempt, for example
 {"slot":"r1","generation":"generation-id","sequence":12,"control":{"holder":"controller-instance","epoch":3},"forwarder":"relay-instance","epoch":5}
 ```
 
-The command checks the fenced proposal and relay tenure, obtains a joined
+The command checks the fenced proposal and requires a fresh lease to begin
+stopping a forwarder that still holds tenure. It obtains a joined
 receipt from each observer, then requests one from the active forwarder. The
 forwarder disables forwarding, closes its shared listeners and joins packet,
 lookup and renewal work. The coordinator releases the exact tenure and returns
 the receipts on stdout. An error vetoes idle. Retry with the same plan and
 inventory while the proposal is current. A stopped process retains only its
-runtime listener to answer retries. The coordinator can resolve a lost release
-reply from the retained epoch and matching receipts.
+runtime listener to answer retries. A refusal identifies a wrong identity,
+epoch or sequence, or a superseded stop. A disconnect leaves the outcome
+unknown. The coordinator can resolve a lost release reply from an empty
+tenure at the retained epoch and matching receipts.
 
-A new reservation can supersede the proposal during preparation. The runtime
-must keep admissions fenced until it has reconciled or replaced partially
-retired members. On wake, launch fresh instances with the normal relay command.
-Use generation-specific runtime paths, or retire the old receipt listeners
-before reusing their paths. Wait for the relay's normal readiness and fresh
-worker-leg enrollment before dispatching calls. The runtime must retain shared
-media and worker-leg addresses across starts. Deployment-wide admission and
-the final stop commit are coordinated separately from this relay stage.
+A successful new `ReserveWake` reopens admission during preparation. It
+advances the sequence and clears the proposal in the same generation. Some
+relay members may already have stopped. This stage does not enforce an
+admission fence. Issue #609 owns the deployment-wide admission fence and final
+stop commit. On wake, retire any old receipt listeners at the configured paths,
+then launch fresh instances with the normal relay command. Wait for the relay's
+normal readiness and fresh worker-leg enrollment before dispatching calls. The
+runtime must retain shared media and worker-leg addresses across starts.
 
 `TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes` exercises two
 standbys, delayed delivery, route recovery, dial-out enrollment and a real call.

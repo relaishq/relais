@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -41,9 +40,7 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	// Keep paths below the Unix socket address limit on macOS.
-	dir, err := os.MkdirTemp("/tmp", "relay-")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.Remove(dir)) })
+	dir := shortRuntimeDir(t)
 	start := func(name, generation string, args ...string) (*clusterprocess.Child, relayruntime.Member) {
 		path := filepath.Join(dir, name)
 		c := startCommand(t, addr, prefix, append(args, "-host-id", "runtime-host", "-runtime-generation", generation, "-runtime-socket", path)...)
@@ -86,14 +83,19 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	require.NoError(t, b.SignalGroup(syscall.SIGCONT))
 	// Deliver a stop then discard its reply. Retry must obtain the joined receipt.
 	old := relayruntime.Stop{Identity: relayruntime.Identity{Slot: plan.Slot, Instance: second.Instance, Generation: obs.Generation}, Sequence: obs.Sequence}
+	wrongEpoch := old
+	wrongEpoch.Epoch = plan.Epoch
+	requireStopRefusal(t, second, wrongEpoch, relayruntime.WrongEpoch)
+	wrongSequence := old
+	wrongSequence.Sequence = 0
+	requireStopRefusal(t, second, wrongSequence, relayruntime.WrongSequence)
 	dropped, err := deliverStop(t, second, old)
 	require.NoError(t, err)
 	require.Equal(t, old, dropped.Stopped)
 	// A retry may recover this receipt only for the original stop attempt.
 	relabeled := old
 	relabeled.Sequence++
-	_, err = deliverStop(t, second, relabeled)
-	require.ErrorIs(t, err, io.EOF)
+	requireStopRefusal(t, second, relabeled, relayruntime.Superseded)
 	stillActive, err := s.GetRelay(ctx, plan.Slot)
 	require.NoError(t, err)
 	require.Equal(t, initial.Holder, stillActive.Holder)
@@ -116,6 +118,10 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	require.Equal(t, initial.Epoch, stalled.Epoch)
 	require.True(t, stalled.Expired)
 	require.NoError(t, a.SignalGroup(syscall.SIGCONT))
+	require.Eventually(t, func() bool {
+		renewed, err := owners.GetRelay(ctx, plan.Slot)
+		return err == nil && renewed.Holder == initial.Holder && !renewed.Expired
+	}, 2*time.Second, 20*time.Millisecond)
 	receipts, err := relayruntime.StopSlot(ctx, owners, plan)
 	require.NoError(t, err)
 	require.Len(t, receipts, 3)
@@ -143,14 +149,12 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	b.Stop()
 	_, newObserver := start("b", wake.Generation, append([]string{"-standby"}, fixed...)...)
 	// Same slot, generation and observer role: only the instance distinguishes this delayed stop.
-	_, err = deliverStop(t, newObserver, firstStop)
-	require.ErrorIs(t, err, io.EOF)
+	requireStopRefusal(t, newObserver, firstStop, relayruntime.WrongIdentity)
 	require.Equal(t, ready.Media, next.Media)
 	require.Equal(t, ready.Leg, next.Leg)
 	delayed := receipts[len(receipts)-1]
 	// Bypass the client identity check to deliver the actual delayed bytes.
-	_, err = deliverStop(t, member, delayed)
-	require.ErrorIs(t, err, io.EOF)
+	requireStopRefusal(t, member, delayed, relayruntime.WrongIdentity)
 	current, err := owners.GetRelay(ctx, "default")
 	require.NoError(t, err)
 	require.Equal(t, member.Instance, current.Forwarder.Owner)
@@ -177,6 +181,13 @@ func deliverStop(t *testing.T, target relayruntime.Member, cmd relayruntime.Stop
 	var reply relayruntime.Receipt
 	err = reader.Decode(&reply)
 	return reply, err
+}
+
+func requireStopRefusal(t *testing.T, target relayruntime.Member, cmd relayruntime.Stop, want relayruntime.Refusal) {
+	t.Helper()
+	reply, err := deliverStop(t, target, cmd)
+	require.NoError(t, err)
+	require.Equal(t, relayruntime.Receipt{Refused: want}, reply)
 }
 
 func verifyAwakeMedia(t *testing.T, store sessionstore.Store, ready clusterprocess.Ready) {
@@ -228,4 +239,71 @@ func verifyAwakeMedia(t *testing.T, store sessionstore.Store, ready clusterproce
 	require.Zero(t, report.DecryptionFailures.Total())
 	require.Len(t, report.Tracks, 1)
 	require.Positive(t, report.Tracks[0].Packets)
+}
+
+func shortRuntimeDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "relay-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	return dir
+}
+
+func TestRuntimeSocketRestart(t *testing.T) {
+	dir := shortRuntimeDir(t)
+	path := filepath.Join(dir, "member")
+	prior, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	require.NoError(t, err)
+	prior.SetUnlinkOnClose(false)
+	defer prior.Close()
+	start := func(path string) error {
+		m, err := newRuntimeMember(t.Context(), path, "slot", "instance", "gen")
+		if err == nil {
+			t.Cleanup(func() { require.NoError(t, m.finish(nil)) })
+		}
+		return err
+	}
+	require.Error(t, start(path), "a live listener owns its path")
+	conn, err := net.Dial("unix", path)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	require.NoError(t, prior.Close())
+	symlink := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(path, symlink))
+	require.Error(t, start(symlink))
+	target, err := os.Readlink(symlink)
+	require.NoError(t, err)
+	require.Equal(t, path, target)
+	plain := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(plain, []byte("keep"), 0600))
+	require.Error(t, start(plain))
+	data, err := os.ReadFile(plain)
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(data))
+	require.NoError(t, start(path), "a socket left behind by a dead process can be rebound")
+}
+
+func TestRuntimeSocketRefusesSymlinkDirectory(t *testing.T) {
+	dir := shortRuntimeDir(t)
+	link := filepath.Join(dir, "other")
+	require.NoError(t, os.Symlink(dir, link))
+	m, err := newRuntimeMember(t.Context(), filepath.Join(link, "member"), "slot", "instance", "gen")
+	if m != nil {
+		defer func() { require.NoError(t, m.finish(nil)) }()
+	}
+	require.Error(t, err)
+}
+
+func TestRuntimeSocketKeepsActiveAcquireRules(t *testing.T) {
+	t.Setenv("RELAIS_W43_NO_MACHINE_ID", "1")
+	t.Setenv("RELAIS_HOST_ID", "")
+	s, addr, prefix := commandStore(t)
+	dir := shortRuntimeDir(t)
+	active := startCommand(t, addr, prefix, "-runtime-socket", filepath.Join(dir, "active"), "-runtime-generation", "gen")
+	ready := readyCommand(t, active)
+	current, err := s.GetRelay(t.Context(), "default")
+	require.NoError(t, err)
+	require.Equal(t, active.PID(), current.Forwarder.PID)
+	observer := startCommand(t, addr, prefix, "-runtime-socket", filepath.Join(dir, "observer"), "-runtime-generation", "gen", "-standby", "-media", ready.Media, "-leg", ready.Leg, "-http", strings.TrimPrefix(ready.HTTP, "http://"))
+	require.ErrorContains(t, failedCommand(t, observer), "standby requires a host identity")
 }

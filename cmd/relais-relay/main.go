@@ -103,7 +103,7 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	if member != nil {
 		cfg.StopObserving = member.stopObserving
 	}
-	guard, err := acquire(ctx, *standby || member != nil, *hostID, cfg)
+	guard, err := acquire(ctx, *standby, *hostID, cfg)
 	if err != nil {
 		return err
 	}

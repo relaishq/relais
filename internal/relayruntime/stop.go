@@ -27,9 +27,22 @@ type Stop struct {
 	Epoch    uint64 `json:"epoch"`
 }
 
-// Receipt is emitted only after the addressed stop operation has joined.
+// Refusal identifies a rejected stop. A transport failure leaves its outcome unknown.
+type Refusal string
+
+const (
+	WrongIdentity Refusal = "wrong_identity"
+	WrongEpoch    Refusal = "wrong_epoch"
+	WrongSequence Refusal = "wrong_sequence"
+	Superseded    Refusal = "superseded"
+)
+
+func (r Refusal) Error() string { return "relay stop refused: " + string(r) }
+
+// A successful reply identifies the exact stop that joined.
 type Receipt struct {
-	Stopped Stop `json:"stopped"`
+	Stopped Stop    `json:"stopped,omitzero"`
+	Refused Refusal `json:"refused,omitempty"`
 }
 
 type Member struct {
@@ -101,9 +114,15 @@ func stopSlot(ctx context.Context, s store, p Slot, exchange func(context.Contex
 		return l, nil
 	}
 	var receipts []Stop
-	for _, m := range append(observers, active) {
-		if _, err := check(); err != nil {
+	for i, m := range append(observers, active) {
+		l, err := check()
+		if err != nil {
 			return nil, err
+		}
+		// Keep standbys eligible to take over a stale forwarder. A released
+		// tenure at this epoch can still settle an earlier lost release reply.
+		if i == 0 && l.Holder.Owner != "" && l.Expired {
+			return nil, sessionstore.ErrLeaseLost
 		}
 		cmd := Stop{Identity: Identity{Slot: p.Slot, Instance: m.Instance, Generation: p.Generation}, Sequence: p.Sequence}
 		if m == active {
@@ -148,12 +167,17 @@ func exchangeStop(ctx context.Context, socket string, cmd Stop) (Stop, error) {
 		return Stop{}, err
 	}
 	if id != cmd.Identity {
-		return Stop{}, errors.New("runtime socket belongs to another relay")
+		return Stop{}, WrongIdentity
 	}
 	if err := json.NewEncoder(conn).Encode(cmd); err != nil {
 		return Stop{}, err
 	}
 	var receipt Receipt
-	err = dec.Decode(&receipt)
-	return receipt.Stopped, err
+	if err := dec.Decode(&receipt); err != nil {
+		return Stop{}, err
+	}
+	if receipt.Refused != "" {
+		return Stop{}, receipt.Refused
+	}
+	return receipt.Stopped, nil
 }

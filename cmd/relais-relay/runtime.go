@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -38,17 +37,7 @@ func newRuntimeMember(parent context.Context, path, slot, instance, generation s
 	if generation == "" || !filepath.IsAbs(path) {
 		return nil, errors.New("runtime member requires a generation and an absolute socket path")
 	}
-	if err := validatePlatform(true); err != nil {
-		return nil, err
-	}
-	dir, err := os.Stat(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	if !dir.IsDir() || dir.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("relay runtime socket requires an owner-only directory")
-	}
-	l, err := net.Listen("unix", path)
+	l, err := listenRuntimeSocket(path)
 	if err != nil {
 		return nil, err
 	}
@@ -77,19 +66,21 @@ func (m *runtimeMember) serve() {
 
 func (m *runtimeMember) handle(conn net.Conn) {
 	deadline := time.Now().Add(5 * time.Second)
-	if conn.SetDeadline(deadline) != nil || json.NewEncoder(conn).Encode(m.id) != nil {
+	enc := json.NewEncoder(conn)
+	if conn.SetDeadline(deadline) != nil || enc.Encode(m.id) != nil {
 		return
 	}
 	var cmd relayruntime.Stop
-	if json.NewDecoder(io.LimitReader(conn, 4096)).Decode(&cmd) != nil || cmd.Identity != m.id || cmd.Sequence == 0 || cmd.Epoch != m.epoch.Load() {
+	if json.NewDecoder(io.LimitReader(conn, 4096)).Decode(&cmd) != nil {
+		return
+	}
+	if reason := m.refusal(cmd); reason != "" {
+		_ = enc.Encode(relayruntime.Receipt{Refused: reason})
 		return
 	}
 	if m.accepted != cmd {
 		// A candidate can win an in-flight claim after an observer stop.
 		// Its new role then needs its own epoch-bound forwarder command.
-		if m.accepted.Sequence != 0 && m.accepted.Epoch == cmd.Epoch {
-			return
-		}
 		m.accepted = cmd
 		if cmd.Epoch == 0 {
 			close(m.stopObserving)
@@ -102,10 +93,27 @@ func (m *runtimeMember) handle(conn net.Conn) {
 		// A poll in progress could win its claim while the observer command was
 		// in flight. Only the role that actually joined may sign its receipt.
 		if cmd.Epoch == m.epoch.Load() {
-			_ = json.NewEncoder(conn).Encode(relayruntime.Receipt{Stopped: cmd})
+			_ = enc.Encode(relayruntime.Receipt{Stopped: cmd})
+		} else {
+			_ = enc.Encode(relayruntime.Receipt{Refused: relayruntime.Superseded})
 		}
 	case <-m.parent.Done():
 	case <-time.After(time.Until(deadline)):
+	}
+}
+
+func (m *runtimeMember) refusal(cmd relayruntime.Stop) relayruntime.Refusal {
+	switch {
+	case cmd.Identity != m.id:
+		return relayruntime.WrongIdentity
+	case cmd.Epoch != m.epoch.Load():
+		return relayruntime.WrongEpoch
+	case cmd.Sequence == 0:
+		return relayruntime.WrongSequence
+	case m.accepted.Sequence != 0 && m.accepted.Epoch == cmd.Epoch && m.accepted.Sequence != cmd.Sequence:
+		return relayruntime.Superseded
+	default:
+		return ""
 	}
 }
 

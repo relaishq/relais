@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"net"
 
 	"github.com/relaishq/relais/internal/processidentity"
 	"github.com/relaishq/relais/internal/relaylease"
@@ -35,3 +36,5 @@ func validatePlatform(standby bool) error {
 	}
 	return nil
 }
+
+func listenRuntimeSocket(string) (net.Listener, error) { return nil, processidentity.ErrUnsupported }
