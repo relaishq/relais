@@ -18,9 +18,19 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua", "wakeLua", "usageAckLua")
 	r := &Redis{prefix: "slot-test:"}
 	require.NoError(t, r.ConfigureUsage(DefaultUsageWindow))
+	redistestcluster.SameSlot(t, "{control}", r.controlKey(), r.usageKey())
 	// The read branch returns before the assignment write touches the terminal receipt.
 	relayRead, _, found := strings.Cut(relayAssignmentLua, "if v[1]~=ARGV[2]")
 	require.True(t, found)
+	// put_cleanup returns before the create reservation reads the cleanup and wake hashes.
+	terminalCleanup, _, found := strings.Cut(controlLeaseLua, "  return {1}\n end\n local pending=")
+	require.True(t, found, "audit must include the terminal cleanup branch")
+	// Promotion skips the reservation-only cleanup and wake keys. Its last key is the usage hash.
+	common, reservation, found := strings.Cut(controlLeaseLua, " if ARGV[8]=='1' then")
+	require.True(t, found)
+	_, decision, found := strings.Cut(reservation, " elseif reserved then")
+	require.True(t, found)
+	promotion := common + decision
 	for _, id := range []string{"call", "{untrusted}", "~encoded", "", "a}b{c"} {
 		keys := r.lifecycleKeys(id)
 		operations := []struct {
@@ -30,11 +40,13 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"session transitions and recovery", sessionLua, keys},
 			{"lease-checked wake and replay operations", wakeLua, r.wakeKeys("public_create", id)},
 			{"wake create capacity and dispatch", wakeLua, r.wakeKeys("begin_create", id)},
-			{"control authority and records", controlLeaseLua, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.cleanupRecordsKey()}},
-			{"terminal cleanup records", controlLeaseLua, []string{r.controlKey(), r.cleanupRecordsKey(), r.liveKey()}},
+			{"control authority and records", controlLeaseLua, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.cleanupRecordsKey(), r.controlKey() + ":wake"}},
+			{"terminal cleanup records", terminalCleanup, []string{r.controlKey(), r.cleanupRecordsKey(), r.liveKey()}},
+			{"profile terminal cleanup", terminalCleanup, []string{r.controlKey(), r.cleanupRecordsKey(), r.liveKey(), r.usageKey()}},
 			{"usage delivery acknowledgement", usageAckLua, []string{r.usageKey()}},
 			{"usage report", usageReadLua, []string{r.usageKey()}},
-			{"profile membership decisions", controlLeaseLua, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.usageKey()}},
+			{"profile membership decisions", promotion, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.usageKey()}},
+			{"idle proposal", wakeLua, r.wakeKeys("propose_idle", id)},
 			{"control session intent", controlIntentLua, []string{r.intentKey(id)}},
 			{"worker-index fenced EVALSHA check", sessionLua, keys},
 			{"route-restore owner read", sessionLua, keys},

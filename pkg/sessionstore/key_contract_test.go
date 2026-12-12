@@ -33,6 +33,7 @@ func TestRedisKeyContractGolden(t *testing.T) {
 	entries["usage_delivery_receipt"] = []string{r.usageKey(), usageReceiptField}
 	entries["control_live"] = r.liveKey()
 	entries["control_cleanups"] = r.cleanupRecordsKey()
+	entries["idle_proposal"] = r.wakeKeys("propose_idle", "")
 	entries["wake"] = r.wakeKeys("reserve", "")
 	entries["begin_create"] = r.wakeKeys("begin_create", "create:request")
 	entries["public_create"] = r.wakeKeys("public_create", "create:request")

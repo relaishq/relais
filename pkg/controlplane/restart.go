@@ -476,6 +476,9 @@ func (p *Plane) RunManaged(ctx context.Context, workers []FixedWorker) error {
 	if p.restart == nil {
 		return errors.New("controlplane: EnableRestart required")
 	}
+	if p.config.IdleQuietInterval < 0 || (p.config.IdleQuietInterval > 0 && p.producerCoverage == nil) {
+		return errors.New("controlplane: IdleQuietInterval must be nonnegative and positive values require EnableStoreProfile")
+	}
 	lossCtx, stopLoss := context.WithCancel(ctx)
 	lossDone := make(chan struct{})
 	go func() { defer close(lossDone); p.runRelayLoss(lossCtx) }()
@@ -564,6 +567,12 @@ func (p *Plane) RunManaged(ctx context.Context, workers []FixedWorker) error {
 }
 
 func (p *Plane) runManagedWork(ctx context.Context, workers []FixedWorker) error {
+	if p.config.IdleQuietInterval > 0 {
+		idleCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); p.runIdleProposals(idleCtx, workers) }()
+		defer func() { cancel(); <-done }()
+	}
 	discoverDone := make(chan struct{})
 	go func() {
 		defer close(discoverDone)
@@ -893,6 +902,12 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 		return err
 	}
 	if p.producerCoverage != nil {
+		if p.config.IdleQuietInterval > 0 {
+			// Install or recover the desired generation before opening the listener.
+			if _, err := p.store.(sessionstore.IdleStore).ObserveIdle(ctx, lease); err != nil {
+				return err
+			}
+		}
 		if err := p.checkRecoveredCoverage(ctx, lease, records, intents); err != nil {
 			return err
 		}

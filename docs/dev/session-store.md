@@ -311,7 +311,7 @@ that are less than seven days old. Older evidence in the ring remains available
 to the peak calculation. Overwritten or expired unacknowledged sequences
 produce an exact gap, including when every fact has expired. Control advances
 the cursor across that gap only when the receiver acknowledges the batch.
-Store script 13 and key contract 7 add one bounded receipt field in the
+Store script 14 and key contract 8 add one bounded receipt field in the
 deployment usage hash. Reporting consumes no wake, create, membership,
 cleanup, or session lease slots.
 
@@ -325,6 +325,35 @@ invalid journal boundary leaves delivery status unavailable.
 HTTP response and exporter process exit.
 `TestColdFirstCallWithBlockedUsageSink` checks returned media and the
 stored peak with a full ring and an unresponsive destination.
+
+### Idle proposals
+
+Set a positive `-idle-quiet-interval` on control with `-scale-to-zero-store`
+to enable proposals. Zero disables the timer. Embedded control uses
+`Config.IdleQuietInterval`. Rebuild installs or recovers the desired service
+generation before opening admission.
+
+Store script contract 13 and key contract 7 use the existing
+`control:{control}:wake` hash. The gate records the desired generation, a
+mutation sequence and whether admission at that sequence is closed. After
+two clear observations separated by the quiet interval, control proposes idle
+by comparing its lease, generation and sequence. The primary checks the local
+authority cutoff and rechecks wake, pending/live membership and exact cleanup
+in the same operation. Admission of a new wake, warm public create or keyed
+create advances the sequence and clears the proposal before dispatch. The
+supervisor continues to see the same desired generation throughout.
+
+Control checks worker identity and complete inventories, incoming assignments,
+worker lease indexes, routes, session intents, create outcomes and relay work.
+An incomplete scan restarts the quiet interval. A fresh controller checks
+an outstanding proposal against current evidence. New requests can invalidate
+it while control is down. A proposal keeps the deployment runnable. Participant
+quiescence and the final idle commit belong to the later idle protocol.
+
+`TestIdleProposalOrdersEveryReservation` and
+`TestDelayedWorkerCreateAcrossIdleProposal` exercise the admission boundary.
+`TestIdleRequiresCompleteQuietInventory` and
+`TestIdleProposalSurvivesControllerCrash` cover reconciliation and restart.
 
 ### Observed terminal cleanup
 

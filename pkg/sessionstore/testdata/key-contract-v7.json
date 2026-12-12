@@ -162,6 +162,12 @@
     "fixture:history:{sess:雪}:0",
     "fixture:history:{sess:雪}:1"
   ],
+  "idle_proposal": [
+    "fixture:control:{control}:wake",
+    "fixture:control:{control}",
+    "fixture:control:{control}:live",
+    "fixture:control:{control}:cleanups"
+  ],
   "intent/": "fixture:control-intent:{sess:}",
   "intent/call": "fixture:control-intent:{sess:call}",
   "intent/call{tag}": "fixture:control-intent:{sess:~Y2FsbHt0YWd9}",
@@ -343,10 +349,6 @@
     "fixture:epoch:{sess:雪}",
     "fixture:routes:{sess:雪}",
     "fixture:ended:{sess:雪}"
-  ],
-  "usage_delivery_receipt": [
-    "fixture:control:{control}:usage",
-    "delivery_receipt"
   ],
   "usage_finish_create": [
     "fixture:control:{control}:wake",

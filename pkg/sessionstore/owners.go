@@ -140,6 +140,8 @@ type Memory struct {
 	usageConfig
 	usage              memoryUsage
 	createAnswers      map[string]publicAnswer // encrypted replies, removed with their journal rows
+	idleSequence       uint64
+	idleProposed       bool
 	wakeGeneration     string
 	wakes              map[string]wakeEntry
 	controlLease       ControlLease
