@@ -2,6 +2,7 @@
 """Fast regression checks for boot permissions, diagnostics and fixed-port safety."""
 import contextlib
 import copy
+from email.message import Message
 import importlib.util
 import io
 import json
@@ -14,7 +15,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from template import ROOT, load
+from template import ROOT, load, resolve
 from policy import check_component_ports
 
 spec = importlib.util.spec_from_file_location('boot_test', Path(__file__).with_name('boot-test.py'))
@@ -113,6 +114,26 @@ class StorePolicyCheck(unittest.TestCase):
 
 
 class BootContracts(unittest.TestCase):
+    def test_worker_smoke_refuses_rejected_audio_and_ends_the_call(self):
+        smoke = runpy.run_path(str(ROOT / 'boot/worker_smoke.py'))['smoke']
+        answer = io.BytesIO(b'v=0\r\nm=audio 0 UDP/TLS/RTP/SAVPF 111\r\n')
+        answer.status = 201
+        answer.headers = Message()
+        answer.headers['Content-Type'] = 'application/sdp'
+        answer.headers['Location'] = '/calls/probe1'
+        requests = []
+
+        def respond(req, timeout):
+            requests.append((req.get_method(), req.full_url))
+            return answer if req.get_method() == 'POST' else io.BytesIO()
+
+        settings = {'NODE_PRIVATE': '10.42.10.11', 'CONTROL_PRIVATE': '10.42.10.20',
+                    'WORKER_NAME': 'worker-one', 'WORKER_AGENT': 'custom/v1'}
+        with patch.dict(smoke.__globals__, urlopen=respond), self.assertRaisesRegex(RuntimeError, 'Opus offer'):
+            smoke(settings)
+        self.assertEqual(requests, [('POST', 'http://10.42.10.20:24710/calls?worker=worker-one'),
+                                    ('DELETE', 'http://10.42.10.20:24710/calls/probe1')])
+
     def launcher(self, component, extra=None):
         # Capture the exact launcher contract without running a media process.
         with tempfile.TemporaryDirectory() as directory:
@@ -151,6 +172,40 @@ class BootContracts(unittest.TestCase):
             'http://10.42.0.10:24700', '-worker-call-cap', '2', '-worker-registration'])
         args = self.launcher('relay-standby')
         self.assertEqual(args[-3:], ['-relay-lease', 'preview', '-standby'])
+
+    def test_default_worker_boot_uses_release_echo_and_two_relay_hosts(self):
+        template = load()
+        for profile, count in [('lean', 2), ('resilience', 3)]:
+            with self.subTest(profile=profile):
+                resources = resolve(template, profile)
+                pool = resources['WorkerPool']
+                self.assertEqual(pool['Properties']['DesiredCapacity'], str(count))
+                self.assertIn('RelayHost', resources)
+                self.assertIn('RelayTwoHost', resources)
+                files = pool['Metadata']['RelaisFiles']
+                config = json.loads(files['/etc/relais/node.json']['content'])
+                self.assertEqual(config['components'], ['worker'])
+                self.assertEqual(config['sha256'], 'TEST_VALUE')
+                settings = dict(line.split('=', 1) for line in files['/etc/relais/node.env']['content'].splitlines())
+                self.assertEqual(settings['RELAY_TWO_PRIVATE'], '10.42.1.10')
+                args = self.launcher('worker', settings)
+                self.assertEqual(args[args.index('-agent') + 1], 'echo')
+
+    def test_custom_profile_launches_one_unnamed_relay(self):
+        template = load()
+        for profile, control in [('lean', 'SharedHost'), ('resilience', 'ControlHost')]:
+            resources = resolve(template, profile, WorkerAgent='custom/v1',
+                                WorkerArtifactURL='https://artifacts.example.org/worker', WorkerArtifactSHA256='a' * 64)
+            for host, component in [(control, 'control'), ('RelayHost', 'relay'), ('RelayHost', 'relay-standby')]:
+                files = resources[host]['Metadata']['RelaisFiles']
+                settings = dict(line.split('=', 1) for line in files['/etc/relais/node.env']['content'].splitlines())
+                args = self.launcher(component, settings)
+                if component == 'control':
+                    self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == '-relay'],
+                                     ['http://10.42.0.10:24700'])
+                else:
+                    self.assertNotIn('-relay-slot', args)
+                    self.assertEqual(args[args.index('-advertise-media') + 1], 'RelayAddress:24780')
 
     def test_relay_set_launcher_uses_private_urls_and_distinct_leases(self):
         args = self.launcher('control', {'RELAY_TWO_PRIVATE': '10.42.1.10'})

@@ -28,9 +28,10 @@ def load():
     return yaml.load((ROOT / 'preview.yaml').read_text(), Loader=Loader)
 
 
-def resolve(template, profile='lean', architecture='arm64', ssm='false'):
+def resolve(template, profile='lean', architecture='arm64', ssm='false', **parameters):
     values = {k: v.get('Default', 'TEST_VALUE') for k, v in template['Parameters'].items()}
     values.update(Profile=profile, Architecture=architecture, EnableSessionManager=ssm)
+    values.update(parameters)
     values.update({'AWS::Region': 'us-east-1', 'AWS::Partition': 'aws', 'AWS::AccountId': 'ACCOUNT',
                    'AWS::StackName': 'relais-offline', 'AWS::NoValue': None})
     conditions = {}
@@ -75,5 +76,9 @@ def resolve(template, profile='lean', architecture='arm64', ssm='false'):
             conditions[name] = evaluate(template['Conditions'][name])
         return conditions[name]
 
+    for rule in template.get('Rules', {}).values():
+        for assertion in rule['Assertions']:
+            if not evaluate(assertion['Assert']):
+                raise ValueError(assertion['AssertDescription'])
     return {name: evaluate(resource) for name, resource in template['Resources'].items()
             if 'Condition' not in resource or condition(resource['Condition'])}

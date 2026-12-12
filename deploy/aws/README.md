@@ -15,7 +15,10 @@ autoscaling, lifecycle hooks, MemoryDB, SSH ingress, or key pair.
 ## Resources and idle footprint
 
 An Availability Zone (AZ) is a separate failure location within one region.
-Both profiles use two AZs. These resources exist with **zero calls**:
+Both profiles use two AZs. The table shows the default release worker running
+`echo`. A [custom worker deployment](#deploy-a-custom-go-worker) uses one fewer
+relay instance, root volume, network interface and Elastic IP in either profile.
+These resources exist with **zero calls**:
 
 | Resource | `lean` (default) | `resilience` | Reachability |
 | --- | ---: | ---: | --- |
@@ -57,6 +60,9 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | `Profile` | `lean` or `resilience`; default `lean` |
 | `ReleaseVersion` | Required stable version with authenticated registration, newer than `0.4.1`, without `v`; **no default** |
 | `ArchiveSHA256` | Required lowercase SHA-256 of that release's Linux archive for the selected architecture |
+| `WorkerArtifactURL` | Optional public HTTPS URL for a raw Linux worker executable. An empty value selects the release worker. |
+| `WorkerArtifactSHA256` | Supply the executable's 64-digit hexadecimal SHA-256 together with its URL. Leave both empty for the release worker. |
+| `WorkerAgent` | Agent registration passed to `-agent`. Start with a letter or digit. Subsequent characters can also include `.`, `_`, `-` and `/`. Defaults to `echo`. |
 | `Architecture` | `arm64` (Graviton default) or `x86_64` (archive suffix `amd64`) |
 | `ArmInstanceType`, `X86InstanceType` | Defaults `m7g.large` and `m7i.large`; check regional availability and architecture compatibility |
 | `ImageId` | Required explicit **standard AL2023 AMI ID** matching `Architecture`; no default or changing SSM alias |
@@ -126,10 +132,61 @@ and [cfn-signal](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateRe
 
 After a separately approved creation, configure your certificate's DNS name to
 the `SignalLoadBalancer` output. Caller media uses `RelayIPv4:24780` or `RelayTwoIPv4:24780`, as selected by
-control. Each relay binds its private address and advertises its own stable
-public address. Control lists both private relay API URLs. It enrolls every
+control. Only a relay-set deployment has a `RelayTwoIPv4` output.
+Each relay binds its private address and advertises its own stable
+public address. In a relay set, control lists both private relay API URLs. It enrolls every
 worker into both private relay paths before those pairs can carry calls. Outputs
 contain no token, password, snapshot key or credential-bearing URL.
+
+## Deploy a custom Go worker
+
+Build a Go executable that registers your agent with `pkg/workerapp` and
+`pkg/agent/v2`. Use the same Relais SDK tag as the stack's `ReleaseVersion`.
+The [agent guide](../../docs/build-an-agent.md#register-the-factory-and-tasks)
+shows the factory and task registration. To build the keyless example from
+that release's source checkout for the default arm64 stack, run
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o relais-worker ./examples/delayed-loopback
+shasum -a 256 relais-worker
+```
+
+For `Architecture=x86_64`, set `GOARCH=amd64`. For your own module, build
+your worker's main package in place of `./examples/delayed-loopback`.
+Publish the executable bytes at a stable HTTPS URL on any host the worker can
+reach on TCP 443. The URL is stack metadata. Use a URL that allows anonymous
+downloads and contains no credentials. Replacement workers need the same bytes.
+
+In the CloudFormation **Parameters** step for a new stack, supply the usual
+release and network settings and set these three parameters:
+
+| Parameter | Example value |
+| --- | --- |
+| `WorkerArtifactURL` | `https://artifacts.example.org/delayed-loopback/v1/linux-arm64/relais-worker` |
+| `WorkerArtifactSHA256` | The 64 hex digits printed by `shasum` |
+| `WorkerAgent` | `delayed-loopback/v1`, the exact registered name |
+
+Worker hosts fetch the executable and verify its digest before installing or
+starting it. A mismatch writes `artifact digest mismatch; installation refused`
+to the host's cloud-init output log and sends a failed creation signal for
+`WorkerPool`. Other hosts use the release archive and its separate `ArchiveSHA256`.
+The raw executable has its own digest. It needs its own reviewed compatibility
+manifest for the [upgrade or rollback gate](#compatibility-gate-before-upgrade-or-rollback).
+
+Setting a worker URL or selecting an agent other than `echo` automatically
+selects one relay host. Both `lean` and `resilience` keep their normal worker
+counts. Control uses that relay's private API and callers use `RelayIPv4`.
+The standby process shares the relay host. **Loss of that host ends its calls.**
+
+Before each worker signals successful boot, it asks private control to place an
+Opus call on that worker by name. It requires an SDP answer accepting audio,
+checks the answering session's agent identity on the worker, then ends the
+call. This tests signaling and agent creation. Use an outside caller to verify
+ALB reachability, ICE/DTLS, and the application's media response. For the
+example, speak for two seconds and listen for delayed playback.
+The [offline smoke test](../../pkg/controlplane/aws_worker_smoke_test.go) also
+checks that the example returns the caller's Opus payloads after its recording
+and playback delay, and that an echo worker fails the custom-agent check.
 
 ## Operator relay prerequisite
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Install only a caller-pinned archive. Never execute unverified bytes.
+# Install only caller-pinned bytes. Custom worker hosts receive a raw executable.
 set -euo pipefail
 umask 077
-[[ $# == 5 ]] || { echo 'usage: download.sh VERSION arm64|x86_64 SHA256 DEST COMPONENTS' >&2; exit 2; }
+[[ $# == 5 || $# == 7 ]] || { echo 'usage: download.sh VERSION arm64|x86_64 SHA256 DEST COMPONENTS [WORKER_URL WORKER_SHA256]' >&2; exit 2; }
 version=$1 arch=$2 digest=$3 dest=$4 components=$5
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][A-Za-z0-9.+-]+)?$ ]] || exit 2
 [[ $digest =~ ^[a-f0-9]{64}$ ]] || exit 2
@@ -11,15 +11,29 @@ base="relais_${version}_linux_${arch}"
 url="https://github.com/relaishq/relais/releases/download/v${version}/${base}.tar.gz"
 # Local test seam; the stack never sets this variable.
 url=${RELAIS_TEST_ARCHIVE_URL:-$url}
+curl_args=(--globoff --fail --silent --show-error --location --retry 3)
+if [[ -n ${6:-} || -n ${7:-} ]]; then
+  [[ $components == worker && $6 == https://* && $7 =~ ^[a-fA-F0-9]{64}$ ]] || {
+    echo 'custom worker requires an HTTPS URL and SHA-256 on a worker host' >&2; exit 2;
+  }
+  url=$6
+  digest=$(tr 'A-F' 'a-f' <<< "$7")
+  curl_args+=(--proto '=https' --proto-redir '=https')
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-curl --fail --silent --show-error --location --retry 3 --output "$work/archive" "$url"
+curl "${curl_args[@]}" --output "$work/archive" "$url"
 if command -v sha256sum >/dev/null 2>&1; then
   actual=$(sha256sum "$work/archive")
 else
   actual=$(shasum -a 256 "$work/archive")
 fi
 [[ ${actual%% *} == "$digest" ]] || { echo 'artifact digest mismatch; installation refused' >&2; exit 1; }
+if [[ -n ${6:-} ]]; then
+  install -m 0755 "$work/archive" "$dest/relais-worker"
+  echo 'custom worker verified and installed'
+  exit 0
+fi
 # Reject traversal, links, devices and unexpected members before extraction.
 python3 - "$work/archive" "$base" "$work" <<'PY'
 import sys, tarfile

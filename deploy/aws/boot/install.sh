@@ -14,9 +14,10 @@ import json, sys
 c = json.load(open(sys.argv[1]))
 print(c['version']); print(c['architecture']); print(c['sha256'])
 print(' '.join(c['components'])); print(c['ssm'])
+print(c.get('workerURL', '')); print(c.get('workerSHA256', ''))
 PY
 )
-"$boot/download.sh" "${settings[0]}" "${settings[1]}" "${settings[2]}" "$root/opt/relais/bin" "${settings[3]}"
+"$boot/download.sh" "${settings[0]}" "${settings[1]}" "${settings[2]}" "$root/opt/relais/bin" "${settings[3]}" "${settings[5]}" "${settings[6]}"
 # Operator relay isolation requires nft on both relay hosts. Bound the package
 # transaction; any install or executable failure reaches user-data's failure signal.
 if [[ ${settings[4]} == true && " ${settings[3]} " == *" relay "* ]]; then
@@ -66,5 +67,8 @@ if [[ -n ${RELAIS_TEST_READY:-} ]]; then
   "$RELAIS_TEST_READY" readiness
 else
   python3 "$boot/ready.py" "$config" "$root/etc/relais/node.env"
+  if [[ " ${settings[3]} " == *" worker "* ]]; then
+    python3 "$boot/worker_smoke.py" "$root/etc/relais/node.env"
+  fi
 fi
 echo 'boot services started and ready'
