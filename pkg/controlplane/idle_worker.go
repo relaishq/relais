@@ -1,0 +1,307 @@
+package controlplane
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/netip"
+	"time"
+
+	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
+)
+
+// Read the persisted intake fence before publishing a new registration. An
+// unknown outcome at either end of a stop survives control or link restart.
+func (p *Plane) workerIdleRecord(ctx context.Context, name string) (*mediaworker.IdleWorkerRecord, error) {
+	if p.producerCoverage == nil {
+		return nil, nil
+	}
+	rows, err := p.linkRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	raw := rows["idle-worker:"+name]
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if _, ok := p.store.(sessionstore.IdleStore); !ok {
+		return nil, errors.New("controlplane: persisted retirement requires an idle admission gate")
+	}
+	if _, ok := p.store.(sessionstore.WorkerIdleStore); !ok {
+		return nil, errors.New("controlplane: persisted retirement requires worker retirement records")
+	}
+	var record mediaworker.IdleWorkerRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return nil, err
+	}
+	if record.Target.Name != name || record.Target.Instance == "" || record.Target.Generation == "" || record.Target.Sequence == 0 || !record.Target.Address.IsValid() {
+		return nil, errors.New("controlplane: invalid worker retirement record")
+	}
+	return &record, nil
+}
+
+var errIdleReceipt = errors.New("controlplane: worker retirement receipt unavailable")
+
+// Leave time for a retry before worker exit or independent heartbeat expiry.
+func (p *Plane) idleRetryAfter() time.Duration {
+	return min(privateapi.Timeout, p.config.DeadAfter) / 2
+}
+
+func (p *Plane) retireIdleWorker(ctx context.Context, guard sessionstore.ControlLease, obs sessionstore.IdleObservation, worker idleWorker, receiptTimeout time.Duration) error {
+	w := worker.registration
+	w.instanceMu.Lock()
+	defer w.instanceMu.Unlock()
+	p.mu.Lock()
+	if p.workers[w.name] != w || worker.instance != w.processInstanceLocked() || !p.idleLocalClearLocked(nil) || !p.mutationReady() {
+		p.mu.Unlock()
+		return ErrNotReady
+	}
+	record := w.observation.idle
+	if record == nil {
+		record = &mediaworker.IdleWorkerRecord{Target: mediaworker.IdleWorkerTarget{
+			Name: w.name, Instance: worker.instance, Address: w.addr,
+			LinkSequence: w.linkSequence, DeathCycle: w.observation.deathCycle,
+			Generation: obs.Generation, Sequence: obs.Sequence,
+		}}
+		w.observation.idle = record
+		p.loadVersion++
+		p.observationChangedLocked()
+	}
+	target := record.Target
+	currentTarget := target.Address == w.addr && target.Instance == w.processInstanceLocked() && target.DeathCycle == w.observation.deathCycle
+	p.mu.Unlock()
+	if !currentTarget {
+		return ErrNotReady
+	}
+	if target.Generation != obs.Generation || target.Sequence != obs.Sequence {
+		return ErrNotReady
+	}
+	if record.Confirmed {
+		return nil
+	}
+	journal := p.store.(sessionstore.WorkerIdleStore)
+	// A timed out first write may already have installed the identical fence.
+	pending := record.Bytes()
+	if err := journal.SwapWorkerIdle(ctx, guard, obs, w.name, nil, pending); err != nil {
+		if !errors.Is(err, sessionstore.ErrWakeConflict) {
+			return err
+		}
+		if err := journal.SwapWorkerIdle(ctx, guard, obs, w.name, pending, pending); err != nil {
+			return err
+		}
+	}
+	remote, ok := w.worker.(*RemoteWorker)
+	if !ok {
+		return ErrWorkerLinkUnavailable
+	}
+	cmd := mediaworker.IdleWorkerCommand{Target: target, Authority: guard}
+	send := func(ctx context.Context) error {
+		var got mediaworker.IdleWorkerTarget
+		if err := privateapi.Do(ctx, remoteClient(remote.Client), remote.URL, http.MethodPost, "/idle-retirement", cmd, &got, mediaworker.RemoteErrors); err != nil {
+			return err
+		}
+		if got != target {
+			return errors.New("controlplane: worker retirement receipt mismatch")
+		}
+		return nil
+	}
+	attempt, cancel := context.WithTimeout(ctx, receiptTimeout)
+	err := send(attempt)
+	cancel()
+	if err != nil {
+		return errors.Join(errIdleReceipt, err)
+	}
+	attempt, cancel = context.WithTimeout(ctx, p.idleRetryAfter())
+	err = p.revokeIdleLegs(attempt, w, target)
+	cancel()
+	if err != nil {
+		// The worker may already have exited. Retry the conditional revoke
+		// using the receipt we hold, without asking it to quiesce again.
+		if err := p.revokeIdleLegs(ctx, w, target); err != nil {
+			return err
+		}
+	}
+	confirmed := *record
+	confirmed.Confirmed = true
+	p.mu.Lock()
+	current := p.workers[w.name] == w && w.processInstanceLocked() == target.Instance && w.observation.deathCycle == target.DeathCycle
+	p.mu.Unlock()
+	if !current {
+		return ErrNotReady
+	}
+	if err := journal.SwapWorkerIdle(ctx, guard, obs, w.name, pending, confirmed.Bytes()); err != nil {
+		if check := journal.SwapWorkerIdle(ctx, guard, obs, w.name, confirmed.Bytes(), confirmed.Bytes()); check != nil {
+			return err
+		}
+	}
+	p.mu.Lock()
+	w.observation.idle = &confirmed
+	p.mu.Unlock()
+	// The retirement receipt is durable. Closing the stream can race with
+	// this last reply. The worker also has a bounded exit timer.
+	cmd.Close = true
+	if err := send(ctx); err != nil && !errors.Is(err, privateapi.ErrUncertain) {
+		p.restartLog("idle-close:"+w.name, "idle worker %s retired; close acknowledgement unavailable: %v", w.name, err)
+	}
+	return nil
+}
+
+// removeInstance is conditional at the relay. Even a delayed removal cannot
+// revoke a new process that enrolled the same address.
+func (p *Plane) revokeIdleLegs(ctx context.Context, w *registration, target mediaworker.IdleWorkerTarget) error {
+	w.legMu.Lock()
+	defer w.legMu.Unlock()
+	p.mu.Lock()
+	relays := []Relay{p.relay}
+	if len(p.relaySet) > 0 {
+		relays = nil
+		for _, binding := range p.relaySet {
+			relays = append(relays, binding.Relay)
+		}
+	}
+	p.mu.Unlock()
+	for _, leg := range relays {
+		remote, ok := leg.(interface {
+			removeInstance(context.Context, netip.AddrPort, string) error
+		})
+		if !ok {
+			return errors.New("controlplane: relay cannot revoke an idle worker instance")
+		}
+		if err := remote.removeInstance(ctx, target.Address, target.Instance); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type workerWakeChallenge struct {
+	generation, instance, token string
+	address                     netip.AddrPort
+	cycle, linkSequence         uint64
+}
+
+// wakeHeartbeat executes only for a fenced registration. A fresh challenge is
+// bound to the verified process and active generation. It is safe to issue it
+// only after observing a complete empty inventory (the ACK drops sessions).
+func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req HeartbeatRequest) (HeartbeatReply, error) {
+	// Keep the hello, leg token and command peer fixed through the status
+	// challenge and publication. Link admissions use this same lock order.
+	link := p.workerUsesLink(w.name, w.worker)
+	if link {
+		entry := p.links.entry(w.name)
+		select {
+		case entry.admission <- struct{}{}:
+			defer func() { <-entry.admission }()
+		case <-ctx.Done():
+			return HeartbeatReply{}, ctx.Err()
+		}
+	}
+	w.instanceMu.Lock()
+	defer w.instanceMu.Unlock()
+	p.mu.Lock()
+	record := w.observation.idle
+	cycle, sequence := w.observation.deathCycle, w.linkSequence
+	current := p.workers[w.name] == w && record != nil && req.Instance != "" && req.Address.IsValid()
+	if current && record.Confirmed && req.Instance == record.Target.Instance {
+		current = false
+	}
+	linkReady := !link || !w.observation.linkDown && w.processInstanceLocked() == req.Instance && w.addr == req.Address
+	settled := !w.observation.recovering && (!w.observation.dead || w.observation.recovered)
+	owner := p.owner(req.Address)
+	valid := current && linkReady && settled && (owner == nil || owner == w)
+	p.mu.Unlock()
+	if !valid {
+		return HeartbeatReply{}, ErrNotReady
+	}
+	guard, err := p.controlLease()
+	if err != nil {
+		return HeartbeatReply{}, err
+	}
+	obs, err := p.store.(sessionstore.IdleStore).ObserveIdle(ctx, guard)
+	if err != nil {
+		return HeartbeatReply{}, err
+	}
+	if obs.Proposed || obs.Generation == record.Target.Generation && obs.Sequence == record.Target.Sequence {
+		return HeartbeatReply{}, ErrNotReady
+	}
+	if link && req.Instance == record.Target.Instance && sequence <= record.Target.LinkSequence {
+		// The reservation may have beaten a stop on the original process. Its
+		// old peer cannot prove fresh enrollment. Retry through a new hello.
+		p.links.Drop(w.name)
+		return HeartbeatReply{}, ErrWorkerLinkUnavailable
+	}
+	s, err := w.recoveryInventory(ctx)
+	if err != nil {
+		return HeartbeatReply{}, err
+	}
+	if !s.InventoryKnown || s.Truncated || !s.StoreProfile || s.Instance != req.Instance || s.Address != req.Address || s.Draining || len(s.Inventory) != 0 || s.Sessions != 0 {
+		return HeartbeatReply{}, ErrNotReady
+	}
+	ch := w.wakeChallenge
+	if ch.instance != req.Instance || ch.generation != obs.Generation || ch.address != req.Address || ch.cycle != cycle || ch.linkSequence != sequence {
+		ch = workerWakeChallenge{generation: obs.Generation, instance: req.Instance, address: req.Address, cycle: cycle, linkSequence: sequence, token: randomToken()}
+		w.wakeChallenge = ch
+	}
+	if req.Token != ch.token {
+		return HeartbeatReply{Token: ch.token, DeathCycle: cycle}, nil
+	}
+	addresses := []netip.AddrPort{record.Target.Address}
+	if req.Address != record.Target.Address {
+		addresses = append(addresses, req.Address)
+	}
+	for _, address := range addresses {
+		claims, err := p.store.(sessionstore.MembershipJournal).CreateRecoveryClaims(ctx, address)
+		if err != nil {
+			return HeartbeatReply{}, err
+		}
+		if len(claims) != 0 {
+			return HeartbeatReply{}, ErrNotReady
+		}
+	}
+	if err := p.configureWorkerRelays(ctx, w.worker); err != nil {
+		return HeartbeatReply{}, err
+	}
+	if !record.Confirmed && (!link || req.Instance != record.Target.Instance) {
+		if err := p.revokeIdleLegs(ctx, w, record.Target); err != nil {
+			return HeartbeatReply{}, err
+		}
+	}
+	if !link {
+		if err := p.saveRegistration(ctx, w.name, req.Address, w.worker, req.Instance); err != nil {
+			return HeartbeatReply{}, err
+		}
+	}
+	journal := p.store.(sessionstore.WorkerIdleStore)
+	if err := journal.SwapWorkerIdle(ctx, guard, obs, w.name, record.Bytes(), nil); err != nil {
+		// A lost clear reply (or a reservation that beat the initial fence write)
+		// can leave only the local latch. Confirm absence under this same gate.
+		if check := journal.SwapWorkerIdle(ctx, guard, obs, w.name, nil, nil); check != nil {
+			return HeartbeatReply{}, err
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.workers[w.name] != w {
+		return HeartbeatReply{}, ErrNotReady
+	}
+	// Even a reused address needs a new registration. Relay enrollment and
+	// in-flight poll receipts belong to a specific registration.
+	observation := newWorkerObservation(time.Now(), !link && len(p.relaySet) == 0)
+	observation.linkDown = w.observation.linkDown
+	observation.deathCycle = cycle
+	observation.acceptedToken = req.Token
+	observation.heartbeatObserved = true
+	observation.draining = w.operatorDraining
+	next := &registration{name: w.name, addr: req.Address, instance: req.Instance, linkSequence: sequence, worker: w.worker, observation: observation, operatorDraining: w.operatorDraining}
+	if link {
+		next.instance = w.instance // relay pairing identity
+		next.linkInstance = req.Instance
+	}
+	p.workers[w.name] = next
+	p.loadVersion++
+	p.observationChangedLocked()
+	return HeartbeatReply{DeathCycle: cycle}, nil
+}

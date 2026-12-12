@@ -34,6 +34,9 @@ func (p *Plane) EnableStoreProfile(ctx context.Context) (<-chan struct{}, error)
 		return nil, fmt.Errorf("%w requires a nonnegative idle quiet interval", errProducerCoverage)
 	}
 	if p.config.IdleQuietInterval > 0 {
+		if _, ok := p.store.(sessionstore.WorkerIdleStore); !ok {
+			return nil, fmt.Errorf("%w requires worker retirement records", errProducerCoverage)
+		}
 		if _, ok := p.store.(sessionstore.IdleStore); !ok {
 			return nil, fmt.Errorf("%w requires the idle admission gate", errProducerCoverage)
 		}

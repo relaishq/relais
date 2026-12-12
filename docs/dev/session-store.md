@@ -347,8 +347,23 @@ Control checks worker identity and complete inventories, incoming assignments,
 worker lease indexes, routes, session intents, create outcomes and relay work.
 An incomplete scan restarts the quiet interval. A fresh controller checks
 an outstanding proposal against current evidence. New requests can invalidate
-it while control is down. A proposal keeps the deployment runnable. Participant
-quiescence and the final idle commit belong to the later idle protocol.
+it while control is down. A proposal keeps the deployment runnable.
+
+With store script contract 15 and key contract 9, control records a pending
+worker retirement in the deployment slot before sending the stop. The record
+identifies the proposal, worker name, address, process instance and death cycle.
+The worker settles previously dispatched commands, checks the durable proposal
+and its empty inventory, then stops background work. Control revokes that
+instance's relay leg and records confirmation only on a matching receipt.
+The worker keeps its command path open for the receipt acknowledgement, then
+exits. If that reply window expires, the worker exits and an unconfirmed
+retirement stays fenced. The final deployment stop is separate.
+
+After admission reopens, control checks the active generation and challenges
+the returning process over its command and heartbeat paths. Placement waits
+for an empty inventory, a matching rejoin acknowledgement, relay enrollment
+and capacity. Dial-out enrollment uses a fresh authenticated hello and relay
+leg token. These worker transitions do not append usage facts.
 
 `TestIdleProposalOrdersEveryReservation` and
 `TestDelayedWorkerCreateAcrossIdleProposal` exercise the admission boundary.

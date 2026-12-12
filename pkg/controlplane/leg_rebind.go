@@ -140,7 +140,7 @@ func (p *Plane) readdress(ctx context.Context, name string, old *registration, t
 	if other := p.owner(to); other != nil && other != old {
 		return errors.New("controlplane: duplicate rebind address")
 	}
-	next := &registration{name: old.name, addr: to, previousAddr: old.addr, worker: old.worker, observation: old.observation, rebindTarget: old.rebindTarget, operatorDraining: old.operatorDraining}
+	next := &registration{name: old.name, addr: to, linkInstance: old.linkInstance, linkSequence: old.linkSequence, previousAddr: old.addr, worker: old.worker, observation: old.observation, rebindTarget: old.rebindTarget, operatorDraining: old.operatorDraining}
 	next.observation.linkDown = true
 	p.workers[name] = next
 	p.loadVersion++

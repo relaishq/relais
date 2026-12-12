@@ -37,6 +37,15 @@ func (d *DialOut) Run(ctx context.Context) error {
 	if !d.Credential.Set() {
 		return errors.New("worker credential required")
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-d.Worker.IdleExit():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	transport := workerlink.Transport()
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -145,7 +154,7 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 	timer.Stop()
 	d.connected = true
 	if !d.started {
-		d.Worker.StartHeartbeats(&RemoteHeartbeats{URL: d.URL, Name: d.Name, Credential: d.Credential, cycle: &d.cycle})
+		d.Worker.StartHeartbeats(&RemoteHeartbeats{URL: d.URL, Name: d.Name, Instance: status.Instance, ObserveCycle: d.Worker.ObserveControlCycle, Credential: d.Credential, cycle: &d.cycle})
 		d.started = true
 		if d.Ready != nil {
 			close(d.Ready)

@@ -149,6 +149,8 @@ type Heartbeats interface{ Heartbeat(netip.AddrPort) error }
 type Config struct {
 	// StoreProfile limits admission to dispatches reserved by managed control.
 	StoreProfile bool
+	// CloseIdleResources joins process-owned store maintenance before acknowledging retirement.
+	CloseIdleResources func() error
 	// PacketTrace optionally records ciphertext metadata after successful sends.
 	// It is for fault investigations; the callback must return promptly.
 	PacketTrace func(PacketTrace)
@@ -268,6 +270,11 @@ type RelayConfig struct {
 // Worker is a media worker. It owns one UDP socket, or shares one with other
 // workers (see Socket), and the sessions that run over it.
 type Worker struct {
+	commandMu    sync.RWMutex
+	controlCycle atomic.Uint64
+	idleTarget   *IdleWorkerTarget // guarded by commandMu
+	idleExit     chan struct{}
+	idleExitOnce sync.Once
 	creates      createResults
 	instance     string
 	relaySlots   map[string]RelaySlot
@@ -419,6 +426,7 @@ func start(cfg Config, conn packetConn, localAddr netip.AddrPort) *Worker {
 		mediaAddr = cfg.Relay.PublicAddr
 	}
 	worker := &Worker{
+		idleExit:      make(chan struct{}),
 		instance:      rand.Text(),
 		cfg:           cfg,
 		splitLimits:   cfg.splitLimits,

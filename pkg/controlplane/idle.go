@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
 )
@@ -62,7 +64,7 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 	version := p.loadVersion
 	workers := make(map[string]idleWorker, len(p.workers))
 	for _, w := range p.workers {
-		workers[w.name] = idleWorker{w, w.instance}
+		workers[w.name] = idleWorker{w, w.processInstanceLocked(), w.observation.idle}
 	}
 	relays := make([]RelayBinding, 0, max(1, len(p.relaySet)))
 	for _, b := range p.relaySet {
@@ -87,7 +89,24 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 	}
 	if obs.Proposed {
 		*quiet = idleWindow{}
-		return nil
+		var failures error
+		for _, worker := range workers {
+			err := p.retireIdleWorker(ctx, guard.lease, obs, worker, p.idleRetryAfter())
+			if errors.Is(err, errIdleReceipt) && ctx.Err() == nil {
+				// Release the registration lock between attempts so a dial-out
+				// peer can finish its authenticated reconnect.
+				if waitErr := p.waitWorkerLink(ctx, worker.addr); waitErr == nil {
+					err = p.retireIdleWorker(ctx, guard.lease, obs, worker, privateapi.Timeout)
+				}
+			}
+			failures = errors.Join(failures, err)
+		}
+		return failures
+	}
+	for _, worker := range workers {
+		if worker.idle != nil {
+			return blocked(nil)
+		}
 	}
 	if quiet.start.IsZero() || quiet.sequence != obs.Sequence || quiet.version != version {
 		*quiet = idleWindow{time.Now(), obs.Sequence, version}
@@ -125,10 +144,10 @@ func (p *Plane) idleLocalClearLocked(fixed []FixedWorker) bool {
 	for _, w := range p.workers {
 		// A completed operator drain can leave a healthy, empty worker.
 		o := &w.observation
-		if o.dead || o.recovering || o.livenessUnknown || o.relayPending || o.linkDown {
+		if o.idle == nil && (o.dead || o.recovering || o.livenessUnknown || o.relayPending || o.linkDown) {
 			return false
 		}
-		if w.reserved != 0 || len(w.createKeys) != 0 || w.rollbackSlots != 0 || w.outgoingMoves != 0 || w.transfers != 0 || len(w.preservedIntents) != 0 ||
+		if w.retryingMoves || w.reserved != 0 || len(w.createKeys) != 0 || w.rollbackSlots != 0 || w.outgoingMoves != 0 || w.transfers != 0 || len(w.preservedIntents) != 0 ||
 			w.retiring || w.previousAddr.IsValid() || w.rebindTarget.IsValid() {
 			return false
 		}
@@ -141,16 +160,19 @@ func (p *Plane) idleLocalClearLocked(fixed []FixedWorker) bool {
 type idleWorker struct {
 	*registration
 	instance string
+	idle     *mediaworker.IdleWorkerRecord
 }
 
 func (p *Plane) idleInventoriesClear(ctx context.Context, guard sessionstore.ControlLease, workers map[string]idleWorker, relays []RelayBinding) (bool, error) {
 	index := p.store.(sessionstore.MembershipJournal)
 	for _, w := range workers {
-		bounded, cancel := context.WithTimeout(ctx, rebuildStatusTimeout)
-		status, err := w.recoveryInventory(bounded)
-		cancel()
-		if err != nil || !completeRecoveryInventory(status, w.registration) || !status.StoreProfile || status.Instance == "" || status.Instance != w.instance || status.Sessions != 0 || len(status.Inventory) != 0 {
-			return false, err
+		if w.idle == nil {
+			bounded, cancel := context.WithTimeout(ctx, rebuildStatusTimeout)
+			status, err := w.recoveryInventory(bounded)
+			cancel()
+			if err != nil || !completeRecoveryInventory(status, w.registration) || !status.StoreProfile || status.Instance == "" || status.Instance != w.instance || status.Sessions != 0 || len(status.Inventory) != 0 {
+				return false, err
+			}
 		}
 		claims, err := index.CreateRecoveryClaims(ctx, w.addr)
 		if err != nil || len(claims) != 0 {
@@ -199,6 +221,21 @@ func (p *Plane) idleInventoriesClear(ctx context.Context, guard sessionstore.Con
 			return false, nil
 		}
 		switch kind {
+		case "idle-worker":
+			var record mediaworker.IdleWorkerRecord
+			w, ok := workers[name]
+			if !ok || w.idle == nil || json.Unmarshal(row, &record) != nil || record.Target != w.idle.Target || w.instance != record.Target.Instance || w.addr != record.Target.Address || w.idle.Confirmed && !record.Confirmed {
+				return false, nil
+			}
+			// The write may have committed even when both its reply and the
+			// immediate readback were lost. Adopt only this exact receipt.
+			if record.Confirmed && !w.idle.Confirmed {
+				p.mu.Lock()
+				if p.workers[name] == w.registration && w.observation.idle == w.idle {
+					w.observation.idle = &record
+				}
+				p.mu.Unlock()
+			}
 		case "worker":
 			var saved FixedWorker
 			if err := json.Unmarshal(row, &saved); err != nil {

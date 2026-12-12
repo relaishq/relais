@@ -37,7 +37,7 @@ func run() error {
 	sink := flag.String("usage-sink", "", "destination for retained usage while managed control is awake (HTTPS required outside loopback)")
 	durable := flag.Bool("durable-store", false, "assert that all acknowledged writes have survived since the deployment's usage origin")
 	profile := flag.Bool("scale-to-zero-store", false, "require all producers to use managed membership and exact cleanup")
-	idleQuiet := flag.Duration("idle-quiet-interval", 0, "propose idle after this quiet interval with -scale-to-zero-store (0 disables proposals)")
+	idleQuiet := flag.Duration("idle-quiet-interval", 0, "propose idle and retire empty workers after this quiet interval with -scale-to-zero-store (0 disables)")
 	demoRegister := flag.Bool("demo-register", false, "enable loopback demo replacement registration")
 	clockProber := flag.Bool("clock-prober", false, "enable private GET /clock for recorded frontend probes")
 	var testWorkers testWorkerAllowlist

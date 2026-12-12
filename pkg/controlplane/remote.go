@@ -175,6 +175,12 @@ func (r *RemoteRelay) ForgetSessionTenure(ctx context.Context, lease sessionstor
 func (r *RemoteRelay) Forget(ctx context.Context, id string) error {
 	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodDelete, "/sessions/"+url.PathEscape(id), nil, nil, relay.RemoteErrors)
 }
+func (r *RemoteRelay) enrollInstance(ctx context.Context, addr netip.AddrPort, token, instance string) error {
+	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers", relay.WorkerRequest{Address: addr, Token: token, Instance: instance}, nil, relay.RemoteErrors)
+}
+func (r *RemoteRelay) removeInstance(ctx context.Context, addr netip.AddrPort, instance string) error {
+	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodDelete, "/workers", relay.WorkerRequest{Address: addr, Instance: instance}, nil, relay.RemoteErrors)
+}
 func (r *RemoteRelay) AddWorker(ctx context.Context, addr netip.AddrPort) error {
 	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers", relay.WorkerRequest{Address: addr}, nil, relay.RemoteErrors)
 }
@@ -192,13 +198,14 @@ func (r *RemoteRelay) Status(ctx context.Context) (relay.RelayStatus, error) {
 // the token, so receiving a challenge is never itself an acknowledgement.
 // The worker serializes calls to Heartbeat.
 type RemoteHeartbeats struct {
-	Credential WorkerCredential
-	HTTPPort   uint16
-	URL, Name  string
-	Instance   string
-	Client     *http.Client
-	cycle      *atomic.Uint64
-	token      string
+	Credential   WorkerCredential
+	HTTPPort     uint16
+	URL, Name    string
+	Instance     string
+	Client       *http.Client
+	ObserveCycle func(uint64)
+	cycle        *atomic.Uint64
+	token        string
 }
 
 func (h *RemoteHeartbeats) Heartbeat(addr netip.AddrPort) error {
@@ -209,6 +216,9 @@ func (h *RemoteHeartbeats) Heartbeat(addr netip.AddrPort) error {
 	err := privateapi.Do(ctx, client, h.URL, http.MethodPost, "/private/workers/"+url.PathEscape(h.Name)+"/heartbeat", HeartbeatRequest{HTTPPort: h.HTTPPort, Address: addr, Token: h.token, Instance: h.Instance}, &reply, nil)
 	if err != nil {
 		return err
+	}
+	if h.ObserveCycle != nil {
+		h.ObserveCycle(reply.DeathCycle)
 	}
 	if h.cycle != nil {
 		h.cycle.Store(reply.DeathCycle)
