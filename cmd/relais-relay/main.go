@@ -26,7 +26,7 @@ func run() error {
 	return runWithLease(acquireLease)
 }
 
-func runWithLease(acquire func(context.Context, bool, string, relaylease.Config) (commandGuard, error)) error {
+func runWithLease(acquire func(context.Context, bool, string, relaylease.Config) (commandGuard, error)) (result error) {
 	var storeConfig processrun.StoreConfig
 	storeConfig.ConnectionFlags(flag.CommandLine)
 	public := flag.String("media", processrun.Env("RELAIS_RELAY_MEDIA", "127.0.0.1:0"), "public UDP address")
@@ -42,6 +42,8 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	bufferSession := flag.Int("buffer-session-bytes", relay.DefaultMaxBufferedBytes, "maximum buffered bytes per session, including relay headers")
 	bufferTotal := flag.Int("buffer-total-bytes", relay.DefaultMaxTotalBufferedBytes, "maximum buffered bytes across all sessions")
 	bufferSSRCs := flag.Int("buffer-ssrcs", relay.DefaultMaxBufferedSSRCs, "maximum buffered caller SSRCs per session")
+	runtimeSocket := flag.String("runtime-socket", "", "per-member Unix socket in the runtime-owned directory")
+	generation := flag.String("runtime-generation", "", "deployment generation for this runtime member")
 	standby := flag.Bool("standby", false, "wait without binding any sockets, then fence and take over")
 	hostID := flag.String("host-id", processrun.Env("RELAIS_HOST_ID", ""), "unique host identity; overrides machine ID discovery (required for standby when unavailable)")
 	slotID := flag.String("relay-slot", "", "relay-set slot ID; must equal the relay lease key")
@@ -77,19 +79,31 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	}
 	ctx, cancel := processrun.Context()
 	defer cancel()
+	process := sessionstore.RelayProcess{Owner: rand.Text(), PID: os.Getpid()}
+	member, err := newRuntimeMember(ctx, *runtimeSocket, *leaseKey, process.Owner, *generation)
+	if err != nil {
+		return err
+	}
+	if member != nil {
+		defer func() { result = member.finish(result) }()
+		ctx = member.run
+	}
 	// validateAddresses has already refused a non-private HTTP address. Bind
 	// the listener only after the lease is won and the old relay is fenced:
-	// a standby must hold no socket while the active relay owns the port.
+	// a waiting standby never binds the slot's shared addresses.
 	store, err := storeConfig.OpenOwners(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = store.Close() }()
-	process := sessionstore.RelayProcess{Owner: rand.Text(), PID: os.Getpid()}
 	if *standby {
 		log.Printf("STANDBY_WAIT pid=%d lease=%s", os.Getpid(), *leaseKey)
 	}
-	guard, err := acquire(ctx, *standby, *hostID, relaylease.Config{Store: store, Key: *leaseKey, Process: process, TTL: *leaseTTL, Renew: *leaseRenew, Poll: *leasePoll})
+	cfg := relaylease.Config{Store: store, Key: *leaseKey, Process: process, TTL: *leaseTTL, Renew: *leaseRenew, Poll: *leasePoll}
+	if member != nil {
+		cfg.StopObserving = member.stopObserving
+	}
+	guard, err := acquire(ctx, *standby, *hostID, cfg)
 	if err != nil {
 		return err
 	}
@@ -97,6 +111,10 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 		// Later defers close both packet sockets and HTTP before dropping identity
 		// evidence. Stop renewals before release, so they cannot restore the tenure.
 		guard.Close()
+		// The runtime releases after collecting all joined receipts.
+		if errors.Is(context.Cause(ctx), errRuntimeStop) {
+			return
+		}
 		releaseCtx, stop := context.WithTimeout(context.Background(), *leaseRenew)
 		defer stop()
 		if err := guard.Release(releaseCtx); err != nil {
@@ -128,7 +146,7 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	if err != nil {
 		return bindFailed(err)
 	}
-	defer func() { _ = r.Close() }()
+	defer func() { result = errors.Join(result, r.Close()) }()
 	guard.OnLost(r.Fence)
 	if !guard.Allowed() {
 		return sessionstore.ErrLeaseLost
@@ -137,6 +155,9 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	publicBuffers, legBuffers := r.SocketBuffers()
 	udpbuffer.Log(log.Printf, "relay media", publicBuffers)
 	udpbuffer.Log(log.Printf, "relay leg", legBuffers)
+	if member != nil {
+		member.epoch.Store(guard.Lease().Epoch)
+	}
 	processrun.Ready(map[string]any{"instance": process.Owner, "epoch": guard.Lease().Epoch, "http": "http://" + listener.Addr().String(), "media": r.PublicAddr(), "leg": r.WorkerAddr()})
 	err = processrun.Serve(guard.Context(), listener, r.PrivateHandler())
 	if lost := guard.Err(); lost != nil {

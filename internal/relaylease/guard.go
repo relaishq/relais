@@ -31,7 +31,12 @@ func configurationError(err error) error {
 	return err
 }
 
+// ErrObservationStopped is returned only by the acquisition loop before it owns a tenure.
+var ErrObservationStopped = errors.New("relay observation stopped")
+
 type Config struct {
+	// StopObserving stops a waiting candidate. It cannot cancel a won claim or its renewals.
+	StopObserving    <-chan struct{}
 	Store            sessionstore.RelayLeases
 	Key              string
 	Process          sessionstore.RelayProcess
@@ -143,6 +148,11 @@ func Acquire(ctx context.Context, cfg Config) (*Guard, error) {
 	var hadStoreFailure, sawRecord bool
 	var unknownClaim bool
 	for {
+		select {
+		case <-cfg.StopObserving:
+			return nil, ErrObservationStopped
+		default:
+		}
 		op, cancel := context.WithTimeout(ctx, cfg.Poll)
 		current, readErr := cfg.Store.GetRelay(op, cfg.Key)
 		cancel()
@@ -213,6 +223,8 @@ func Acquire(ctx context.Context, cfg Config) (*Guard, error) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-cfg.StopObserving:
+			return nil, ErrObservationStopped
 		case <-tick.C:
 		}
 	}

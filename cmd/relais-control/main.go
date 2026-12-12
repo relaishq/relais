@@ -25,6 +25,9 @@ func run() error {
 	if len(os.Args) > 1 && os.Args[1] == "activate" {
 		return runActivation(os.Args[2:])
 	}
+	if len(os.Args) > 1 && os.Args[1] == "stop-relay-slot" {
+		return runRelayStop(os.Args[2:], os.Stdin, os.Stdout)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "usage" {
 		return runUsage(os.Args[2:], os.Stdout)
 	}
