@@ -1,13 +1,27 @@
 'use strict';
 
+// Only the raw counters are cumulative within one inbound-rtp object.
+// Non-concealed audio is a difference of independently sampled counters.
+function newStream(previous, point, kind) {
+  if (!previous || previous[kind + 'Id'] !== point[kind + 'Id']) return true;
+  const counters = kind === 'audio' ? ['audioTotal','audioConcealed','audioPackets'] : ['video','videoPackets'];
+  return counters.some(key => point[key] < previous[key]);
+}
+
 class RestartDecode {
   observe(now, pair, point) {
-    if (!pair || pair !== this.pair) {
+    const valid = ['audio','video','audioPackets','videoPackets','rate'].every(key => Number.isFinite(point[key])) && point.rate > 0;
+    if (!pair || !valid || pair !== this.pair || ['audio','video'].some(kind => newStream(this.last,point,kind))) {
       this.pair = pair;
       this.since = now;
       this.base = this.middle = undefined;
+      this.audioHigh = point.audio;
     }
-    if (!pair || now - this.since < 500 || !Object.values(point).every(Number.isFinite)) return false;
+    this.last = valid ? point : undefined;
+    if (!valid || !pair) return false;
+    this.audioHigh = Math.max(this.audioHigh,point.audio);
+    point = {...point, audio:this.audioHigh};
+    if (now - this.since < 500) return false;
     if (!this.base) {
       this.base = {...point, now};
       return false;
@@ -35,10 +49,15 @@ class DecodeGaps {
       const value = point[kind];
       if (!Number.isFinite(value)) continue;
       const prev = this.last[kind];
-      if (prev && value < prev.value) throw Error('decode counter reset on ' + kind);
-      if (prev && prev.value === value) continue;
-      if (prev) window[kind] = Math.max(window[kind] ?? 0, now - prev.now);
-      this.last[kind] = {now, value};
+      if (newStream(prev?.point,point,kind)) {
+        this.last[kind] = {point, high:value, now:prev?.now ?? now};
+      } else {
+        prev.point = point;
+        if (value <= prev.high) continue;
+        window[kind] = Math.max(window[kind] ?? 0, now - prev.now);
+        prev.high = value;
+        prev.now = now;
+      }
     }
   }
 }
@@ -47,6 +66,17 @@ function oldPairResult(trial) {
   if (!trial.oldPair || !trial.old && !trial.absent && !trial.other) return 'unobserved';
   if (!trial.old) return 'absent';
   return trial.absent || trial.other ? 'intermittent' : 'retained-in-samples';
+}
+
+// A retired SSRC may still have a stats row for the same MID. Select the
+// stream that most recently received a packet; an ID change resets the witness.
+function inboundTrack(rows, kind, mid) {
+  let newest;
+  for (const row of rows) {
+    if (row.type !== 'inbound-rtp' || row.mid !== mid || row.kind !== kind) continue;
+    if (!newest || (row.lastPacketReceivedTimestamp ?? -Infinity) > (newest.lastPacketReceivedTimestamp ?? -Infinity)) newest = row;
+  }
+  return newest;
 }
 
 async function applyChange(pc, path, mids, params, generation, onOffer) {
@@ -80,16 +110,18 @@ async function applyChange(pc, path, mids, params, generation, onOffer) {
   return {generation, endpoint, type:fields[7], required, decode:new RestartDecode()};
 }
 
-async function changeCall(gate, pc, path, mids, params, initialPair) {
+async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
   const dtls = pc.getReceivers()[0].transport;
   let dtlsChanged = false;
   const onState = () => { if (dtls.state !== 'connected') dtlsChanged = true; };
   dtls.addEventListener('statechange', onState);
   const events = new EventSource(path + '/events');
-  const ids = new Map(), gaps = new DecodeGaps();
+  const gaps = new DecodeGaps();
   const pending = [];
   let applying = Promise.resolve(), attempt, error, requested = 0, confirmed, began, committed, afterRelease;
   let previousPair = initialPair, lastSnapshot = -Infinity, pollAt = 0;
+  let latest;
+  const scenario = params.get('scenario');
   const start = performance.now();
   events.addEventListener('relay-change', event => {
     const {generation} = JSON.parse(event.data);
@@ -115,10 +147,12 @@ async function changeCall(gate, pc, path, mids, params, initialPair) {
       const transport = rows.find(row => row.type === 'transport' && row.selectedCandidatePairId);
       const pair = stats.get(transport?.selectedCandidatePairId);
       previousPair = pair?.id;
-      const audio = rows.find(row => row.type === 'inbound-rtp' && row.mid === mids.audio);
-      const video = rows.find(row => row.type === 'inbound-rtp' && row.mid === mids.video);
-      const point = {audio:decoded(stats,'audio',mids.audio), video:decoded(stats,'video',mids.video),
+      const audio = inboundTrack(rows,'audio',mids.audio);
+      const video = inboundTrack(rows,'video',mids.video);
+      const point = {audio:audio?.totalSamplesReceived - audio?.concealedSamples, video:video?.framesDecoded,
+        audioId:audio?.id, videoId:video?.id, audioTotal:audio?.totalSamplesReceived, audioConcealed:audio?.concealedSamples,
         audioPackets:audio?.packetsReceived, videoPackets:video?.packetsReceived, rate:stats.get(audio?.codecId)?.clockRate};
+      latest = {now, stats, pair, audio, video, generation:requested, rate:point.rate};
       gaps.observe(now, point, began === undefined ? 'baseline' : 'change');
       if (now-lastSnapshot >= 100) {
         gate.samples.push({now, generation:requested, rows:artifactRows(stats,ids)});
@@ -154,9 +188,10 @@ async function changeCall(gate, pc, path, mids, params, initialPair) {
       if (attempt && trial.commitMs && !attempt.ack) {
         const target = selected(stats, attempt.endpoint, attempt.type);
         if (attempt.decode.observe(now, target?.id, point)) {
-          const report = {generation:attempt.generation, decoded_mids:attempt.required};
-          await new ProgressReporter(attempt.generation,attempt.required).post(path,report);
-          attempt.ack = true;
+          const reporting = attempt;
+          const report = {generation:reporting.generation, decoded_mids:reporting.required};
+          await new ProgressReporter(reporting.generation,reporting.required).post(path,report);
+          reporting.ack = true;
           trial.ackMs = performance.now()-start;
         }
       }
@@ -175,6 +210,23 @@ async function changeCall(gate, pc, path, mids, params, initialPair) {
       await delay(25);
     }
     throw Error('change trial did not finish');
+  } catch (err) {
+    const phase = ({'drop-checks':'pre-switch drop','drop-return':'post-switch drop'})[scenario] ?? scenario;
+    const failure = {event:'change-failure', phase, generation:requested, applied:attempt?.generation,
+      committed, target:attempt?.endpoint, selectedPair:null, audioStats:null, videoStats:null};
+    if (latest) {
+      const {now, stats, pair, audio, video, generation, rate} = latest;
+      const rows = artifactRows(stats,ids);
+      const byID = new Map(rows.map(row => [row.id,row]));
+      const redacted = row => byID.get(ids.get(row?.id)) ?? null;
+      Object.assign(failure, {sampleGeneration:generation, selectedPair:redacted(pair), remote:redacted(stats.get(pair?.remoteCandidateId)),
+        audioStats:redacted(audio), videoStats:redacted(video), audioClockRate:rate,
+        videoSender:rows.filter(row => row.type === 'outbound-rtp' && row.mid === mids.video),
+        sinceLastDecodeMs:Object.fromEntries(Object.entries(gaps.last).map(([kind,last]) => [kind, now-last.now]))});
+      if (now !== lastSnapshot) gate.samples.push({now, generation, rows});
+    }
+    gate.samples.push(failure);
+    throw Error(err.message + ' ' + JSON.stringify(failure));
   } finally {
     events.close();
     dtls.removeEventListener('statechange', onState);
@@ -186,4 +238,4 @@ async function changeCall(gate, pc, path, mids, params, initialPair) {
   }
 }
 
-if (typeof module !== 'undefined') module.exports = {RestartDecode, DecodeGaps, oldPairResult, applyChange};
+if (typeof module !== 'undefined') module.exports = {RestartDecode, DecodeGaps, oldPairResult, inboundTrack, applyChange};

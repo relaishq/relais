@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities} = require('./caller.js');
-const {RestartDecode, DecodeGaps, oldPairResult, applyChange} = require('./change.js');
+const {RestartDecode, DecodeGaps, oldPairResult, inboundTrack, applyChange} = require('./change.js');
 
 test('restart exchange admits lite on R1 and fresh full ICE on the original allocation', async t => {
   const allocation = '192.0.2.11:45678', mids = {audio:'0',video:'1'};
@@ -64,6 +64,60 @@ test('old pair results distinguish missed sampling from a dropped pair', () => {
   assert.equal(oldPairResult({...trial,absent:1}),'absent');
   assert.equal(oldPairResult({...trial,old:1}),'retained-in-samples');
   assert.equal(oldPairResult({...trial,old:1,other:1}),'intermittent');
+});
+
+test('concealment and replacement stats preserve the gap until fresh output', () => {
+  const gaps = new DecodeGaps();
+  const sample = (now, id, total, concealed, packets) => gaps.observe(now,
+    {audioId:id, audioTotal:total, audioConcealed:concealed, audio:total-concealed, audioPackets:packets},
+    now < 100 ? 'baseline' : 'change');
+  sample(0,'original',1000,0,1);
+  sample(50,'original',1500,0,2);
+  sample(100,'original',1500,200,2);
+  sample(150,'original',1700,200,2);
+  sample(200,'replacement',8000,0,10);
+  sample(500,'replacement',8000,0,10);
+  assert.equal(gaps.max.change.audio,undefined);
+  sample(1000,'replacement',8500,0,11);
+  assert.equal(gaps.max.change.audio,950);
+});
+
+test('a new inbound stats object needs two fresh intervals before A', () => {
+  const witness = new RestartDecode();
+  const observe = (now,audioId,n) => witness.observe(now,'pair',{
+    audioId,videoId:'video',audio:n*4800,video:n,audioPackets:n,videoPackets:n,rate:48000,
+    audioTotal:n*4800,audioConcealed:0});
+  assert.equal(observe(0,'old',1),false);
+  assert.equal(observe(500,'old',2),false);
+  assert.equal(observe(1000,'old',3),false);
+  assert.equal(observe(1500,'new',10),false);
+  assert.equal(observe(2000,'new',11),false);
+  assert.equal(observe(2500,'new',12),false);
+  assert.equal(observe(3000,'new',13),true);
+});
+
+test('select the latest inbound stream for its MID even when a retired row remains', () => {
+  const row = {type:'inbound-rtp', kind:'video', mid:'1', id:'retired', lastPacketReceivedTimestamp:300};
+  const current = {...row, id:'current', lastPacketReceivedTimestamp:500};
+  const other = {...row, mid:'2', lastPacketReceivedTimestamp:800};
+  assert.equal(inboundTrack([row,other,current],'video','1'),current);
+  assert.equal(inboundTrack([current,other,row],'video','1'),current);
+});
+
+test('same-ID raw resets start a new window and a concealment rebound cannot confirm audio', () => {
+  const witness = new RestartDecode();
+  const observe = (now, count, concealed, n) => witness.observe(now,'pair',{
+    audioId:'a',videoId:'v', audioTotal:count,audioConcealed:concealed,audio:count-concealed,
+    video:n,audioPackets:n,videoPackets:n,rate:48000});
+  assert.equal(observe(0,30000,0,10),false);
+  assert.equal(observe(500,32000,10000,11),false);
+  assert.equal(observe(1000,36000,10000,12),false);
+  assert.equal(observe(1500,40000,10000,13),false);
+  assert.equal(observe(2000,50000,10000,14),false);
+  assert.equal(observe(2500,250,0,1),false);
+  assert.equal(observe(3000,1000,0,2),false);
+  assert.equal(observe(3500,4000,0,3),false);
+  assert.equal(observe(4000,7000,0,4),true);
 });
 
 test('both capability echoes are mandatory', () => {
@@ -144,12 +198,14 @@ test('uploaded stats retain pair links, consent counts and decoded media across 
     {type:'transport',id:'private-transport',selectedCandidatePairId:'private-pair',iceLocalUsernameFragment:'private-ufrag'},
     {type:'inbound-rtp',id:'private-audio',kind:'audio',mid:'0',totalSamplesReceived:456,concealedSamples:12},
     {type:'inbound-rtp',id:'private-video',kind:'video',mid:'1',framesDecoded:23},
+    {type:'outbound-rtp',id:'private-sender',kind:'video',mid:'1',pliCount:2,keyFramesEncoded:3},
     {type:'certificate',id:'private-cert',base64Certificate:'private-cert-data'},
   ].map(r => ({...r, usernameFragment:'private-ufrag', futureField:'private-data'}));
   const ids = new Map();
   const rows = artifactRows(report, ids);
   assert.doesNotMatch(JSON.stringify(rows), /private|10\.0\.0\.5/);
-  assert.equal(rows.length, 6);
+  assert.equal(rows.length, 7);
+  assert.equal(rows.find(r => r.type === 'outbound-rtp').keyFramesEncoded,3);
   const saved = new Map(rows.map(r => [r.id,r]));
   const pair = selected(saved, '192.0.2.11:34567');
   assert.equal(pair.responsesReceived, 9);

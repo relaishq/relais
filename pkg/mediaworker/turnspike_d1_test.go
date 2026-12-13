@@ -10,12 +10,67 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/rtcp"
+	"github.com/pion/srtp/v3"
 	"github.com/pion/stun/v4"
 	"github.com/relaishq/relais/internal/relaytrace"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
+
+// Chrome can nominate before the carrier's outbound check succeeds. The
+// response that completes that rollback must also deliver the switch PLI.
+func TestTURNSpikeRollbackNominationSendsKeyframeRequest(t *testing.T) {
+	leg := listenTestUDP(t)
+	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
+	peer := netip.MustParseAddrPort("127.0.0.1:30113")
+	w, err := New(SpikeD1Config(Config{Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
+	require.NoError(t, err)
+	defer w.Close()
+	id, _, err := w.CreateSession(t.Context(), testOffer(testOfferAttrs{}))
+	require.NoError(t, err)
+	s := w.session(id)
+	c := w.cfg.carrier.(*d1Carrier)
+	key, salt := make([]byte, 16), make([]byte, 12)
+	out := testContext(t, key, salt, srtp.ProtectionProfileAeadAes128Gcm)
+	receiver := testContext(t, key, salt, srtp.ProtectionProfileAeadAes128Gcm)
+	request := stun.MustBuild(stun.TransactionID, stun.BindingRequest)
+	s.mu.Lock()
+	value, _ := c.generations.Load(id)
+	g := value.(*d1Generation)
+	pending := g.creds
+	pending.Relay = &RelaySlot{ID: "turn:cold", Leg: addr, Public: addr}
+	s.pendingRestart = &pendingRestart{ice: pending, epoch: 1, switched: make(chan struct{}), aborted: make(chan struct{})}
+	s.state.ICE.LocalUfrag = "prior-generation"
+	s.state.Video.Anchored, s.state.Video.InboundSSRC = true, 1234
+	s.srtpOut = out
+	pair := g.authenticatedPair(peer)
+	pair.wanted, pair.request = true, request
+	pair.next = time.Now().Add(time.Minute) // inject the reply before retransmission
+	c.transactions.Store(request.TransactionID, g)
+	s.mu.Unlock()
+	response := stun.MustBuild(stun.NewTransactionIDSetter(request.TransactionID), stun.BindingSuccess,
+		&stun.XORMappedAddress{IP: addr.Addr().AsSlice(), Port: int(addr.Port())},
+		stun.NewShortTermIntegrity(testCallerPwd), stun.Fingerprint)
+	c.response(response, peer, addr)
+
+	require.NoError(t, leg.SetReadDeadline(time.Now().Add(time.Second)))
+	buf := make([]byte, receiveMTU)
+	n, err := leg.Read(buf)
+	require.NoError(t, err, "no switch PLI reached the carrier")
+	to, wire, err := relay.ParseHeader(buf[:n])
+	require.NoError(t, err)
+	require.Equal(t, peer, to)
+	require.NoError(t, w.SpikeBridgeSend(peer, wire, func(payload []byte) error {
+		plain, err := receiver.DecryptRTCP(nil, payload, nil)
+		require.NoError(t, err)
+		var pli rtcp.PictureLossIndication
+		require.NoError(t, pli.Unmarshal(plain))
+		require.EqualValues(t, 1234, pli.MediaSSRC)
+		return nil
+	}))
+}
 
 func TestTURNSpikeD1Transactions(t *testing.T) {
 	leg := listenTestUDP(t)

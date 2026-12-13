@@ -397,12 +397,13 @@ func (c *d1Carrier) response(msg *stun.Message, from, leg netip.AddrPort) {
 		}
 		if nominated && g.s.worker.mapRelayAddr(from, g.s, c.leg) {
 			s := g.s
+			switched := false
 			if pending := s.pendingRestart; pending != nil && pending.ice.LocalUfrag == g.creds.LocalUfrag && s.state.ICE.LocalUfrag != g.creds.LocalUfrag {
 				pending.receive = from
-				if !s.switchRelayLocked(relayPath{c.leg, from}) {
+				switched = s.switchRelayLocked(relayPath{c.leg, from})
+				if !switched {
 					return
 				}
-				s.requestKeyframe("relay-change")
 			} else {
 				s.state.ICE.RemoteAddr = from
 				s.nominatedOnce.Do(func() { close(s.nominated) })
@@ -410,6 +411,11 @@ func (c *d1Carrier) response(msg *stun.Message, from, leg netip.AddrPort) {
 			g.selected = from
 			s.consent.Reset(s.worker.cfg.consentTimeout)
 			p.next = d1ConsentAt(p.lastOK)
+			// The PLI uses the same outbound consent fence as media.
+			// Publish selection before sending it on the rollback generation.
+			if switched {
+				s.requestKeyframe("relay-change")
+			}
 		}
 		return
 	}

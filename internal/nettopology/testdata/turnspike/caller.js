@@ -68,8 +68,13 @@ function artifactRows(report, ids) {
           state:r.state, nominated:r.nominated, requestsSent:r.requestsSent, responsesReceived:r.responsesReceived};
         break;
       case 'inbound-rtp':
-        fields = {kind:r.kind, mid:r.mid, framesDecoded:r.framesDecoded,
+        fields = {kind:r.kind, mid:r.mid, framesDecoded:r.framesDecoded, keyFramesDecoded:r.keyFramesDecoded,
+          framesReceived:r.framesReceived, pliCount:r.pliCount,
           totalSamplesReceived:r.totalSamplesReceived, concealedSamples:r.concealedSamples, packetsReceived:r.packetsReceived};
+        break;
+      case 'outbound-rtp':
+        if (r.kind !== 'video') continue;
+        fields = {kind:r.kind, mid:r.mid, pliCount:r.pliCount, firCount:r.firCount, keyFramesEncoded:r.keyFramesEncoded};
         break;
       default:
         continue;
@@ -205,7 +210,7 @@ async function coldCall(gate) {
           ack = true;
           first = last = {now,audio,video,pair:pair.id};
           if (change) {
-            await changeCall(gate, pc, path, mids, params, pair.id);
+            await changeCall(gate, pc, path, mids, params, pair.id, artifactIDs);
             return;
           }
         }
