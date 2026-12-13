@@ -192,6 +192,10 @@ exec curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$5"
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: replayColdAnswer(authenticatedTransport{base: transport})}
 	publicURL := "https://" + signalAddr
+	// With the real launcher reachable, health cannot reserve a wake or start a unit.
+	health, body := request(t, &http.Client{Transport: transport, Timeout: 5 * time.Second}, "GET", publicURL+"/health", "", "")
+	require.Equal(t, http.StatusServiceUnavailable, health.StatusCode)
+	require.JSONEq(t, `{"state":"control_unavailable"}`, body)
 	// A ready relay and worker already send maintenance traffic to stopped control.
 	// Raw media to the actual relay and non-call HTTP must also leave Redis empty.
 	packet, err := net.Dial("udp4", relay.Media)
