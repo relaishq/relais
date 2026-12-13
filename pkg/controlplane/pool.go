@@ -70,6 +70,49 @@ func (p *Plane) readyLocked() bool {
 	return false
 }
 
+// Health is the control observation safe to publish without authentication.
+type Health struct {
+	State string `json:"state"`
+}
+
+const (
+	Serving                = "serving"
+	RelayRedundancyMissing = "relay_redundancy_missing"
+	ControlUnavailable     = "control_unavailable"
+)
+
+// health observes the same placement gate as admission. It never lists calls,
+// reads the store, refreshes registrations or contacts other processes.
+func (p *Plane) health() Health {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.readyLocked() {
+		return Health{State: ControlUnavailable}
+	}
+	if len(p.relaySet) > 1 {
+		for _, w := range p.workers {
+			if !w.observation.knowledge().eligible {
+				continue
+			}
+			paths := 0
+			for id, binding := range p.relaySet {
+				if !binding.draining && p.relayPairLocked(w, id) {
+					paths++
+					if paths == 2 {
+						break
+					}
+				}
+			}
+			// A worker with no path cannot receive a new call. A placeable
+			// worker with just one path cannot switch that call's relay.
+			if paths == 1 {
+				return Health{State: RelayRedundancyMissing}
+			}
+		}
+	}
+	return Health{State: Serving}
+}
+
 type workerLoad struct {
 	leases    int
 	published []string

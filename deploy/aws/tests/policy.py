@@ -39,7 +39,7 @@ EXPECTED_ACLS = {
         +hincrby +hdel +get +set +del +exists +incr +pttl +pexpire +pexpireat +zadd +zrange +zrem +scan
         ~relais:preview:* +type +hexists +hlen +watch +unwatch +multi +exec""".split(),
 }
-RETAINED = {'WorkerCredential', 'Store', 'StoreUsers', 'RelayPassword', 'SnapshotKey', 'WorkerStoreUser', 'SignalToken', 'PrivateB', 'StoreSubnets', 'RelayStoreUser', 'ControlPassword', 'Vpc', 'RelayAddress', 'RelayTwoAddress', 'ControlStoreUser', 'PrivateA', 'StoreGroup', 'WorkerPassword'}
+RETAINED = {'WorkerCredential', 'Store', 'StoreParameters', 'StoreUsers', 'RelayPassword', 'SnapshotKey', 'WorkerStoreUser', 'SignalToken', 'PrivateB', 'StoreSubnets', 'RelayStoreUser', 'ControlPassword', 'Vpc', 'RelayAddress', 'RelayTwoAddress', 'ControlStoreUser', 'PrivateA', 'StoreGroup', 'WorkerPassword'}
 
 SSM_ACTIONS = {'ssmmessages:CreateControlChannel', 'ssmmessages:CreateDataChannel',
                'ssmmessages:OpenControlChannel', 'ssmmessages:OpenDataChannel'}
@@ -281,6 +281,11 @@ def check(template):
                     assert store[field] is True, field
                 assert store['Durability'] == 'sync' and store['ClusterMode'] == 'enabled'
                 assert store['Engine'] == 'valkey' and store['EngineVersion'] == '9.0'
+                assert resources['Store']['Properties']['CacheParameterGroupName'] == {'Ref': 'StoreParameters'}
+                assert r['StoreParameters']['Type'] == 'AWS::ElastiCache::ParameterGroup'
+                parameters = p['StoreParameters']
+                assert parameters['CacheParameterGroupFamily'] == 'valkey9'
+                assert parameters['Properties'] == {'cluster-enabled': 'yes', 'maxmemory-policy': 'noeviction'}
                 # ElastiCache refuses ReplicasPerNodeGroup together with NodeGroupConfiguration ReplicaCount.
                 assert 'ReplicasPerNodeGroup' not in store
                 assert store['NumNodeGroups'] == len(store['NodeGroupConfiguration']) == 1
@@ -314,6 +319,11 @@ def check(template):
                 assert p['SignalListener']['Protocol'] == 'HTTPS' and p['SignalListener']['Port'] == 443
                 assert p['SignalTargets']['Protocol'] == 'HTTPS'
                 assert p['SignalTargets']['Targets'][0]['Id'] == ('SharedHost' if profile == 'lean' else 'SignalHost')
+                assert p['SignalTargets']['HealthCheckProtocol'] == 'HTTPS'
+                assert p['SignalTargets']['HealthCheckPath'] == '/health'
+                assert p['SignalTargets']['Matcher'] == {'HttpCode': '200'}
+                route, = p['SignalRoutes']['Conditions']
+                assert route['Field'] == 'path-pattern' and set(route['Values']) == {'/calls', '/calls/*', '/status', '/clock'}
                 assert p['SignalWafAssociation']['ResourceArn'] == 'SignalAlb'
                 assert p['SignalWaf']['Rules'][0]['Statement']['RateBasedStatement']['AggregateKeyType'] == 'IP'
                 assert store['UserGroupIds'] == ['StoreUsers']
@@ -362,6 +372,9 @@ def regression_tests(template):
              'single_inline_role_policy','no_secret_output','host_uses_own_role']
     mutations = list(zip(names, mutations))
     mutations += [
+        ('health_path', lambda t: t['Resources']['SignalTargets']['Properties'].update(HealthCheckPath='/status')),
+        ('health_rejects_401', lambda t: t['Resources']['SignalTargets']['Properties'].update(Matcher={'HttpCode': '200,401'})),
+        ('health_public_route', lambda t: t['Resources']['SignalRoutes']['Properties']['Conditions'][0]['Values'].append('/health')),
         ('relay_set_release_floor', lambda t: t['Parameters']['ReleaseVersion'].update(AllowedPattern=r'0\.3\.[0-9]+|0\.4\.[0-9]+')),
         ('second_relay_always_on', lambda t: t['Resources']['RelayTwoHost'].update(Condition='Resilience')),
         ('second_relay_private_paths', lambda t: t['Resources']['RelayTwoInterface']['Properties'].update(GroupSet=[{'Ref': 'HostGroup'}])),
@@ -371,6 +384,8 @@ def regression_tests(template):
         ('no_fleet', lambda t: t['Resources'].update(FleetPool={'Type': 'AWS::EC2::EC2Fleet', 'Properties': {}})),
         ('no_spot_fleet', lambda t: t['Resources'].update(SpotPool={'Type': 'AWS::EC2::SpotFleet', 'Properties': {}})),
         ('no_managed_role_policy', lambda t: t['Resources']['WorkerRole']['Properties'].update(ManagedPolicyArns=['AdministratorAccess'])),
+        ('store_parameter_group_bound', lambda t: t['Resources']['Store']['Properties'].pop('CacheParameterGroupName')),
+        ('store_eviction_disabled', lambda t: t['Resources']['StoreParameters']['Properties']['Properties'].update({'maxmemory-policy': 'volatile-lru'})),
         ('store_role_group_attached', lambda t: t['Resources']['Store']['Properties'].pop('UserGroupIds')),
         ('no_extra_embedded_secret_file', lambda t: t['Resources']['BootFiles']['Metadata']['RelaisFiles'].update({'/etc/extra': {'content': 'RELAIS_SESSIONSTORE_KEY=literal', 'mode':'000600'}})),
         ('waf_blocks_excess', lambda t: t['Resources']['SignalWaf']['Properties']['Rules'][0].update(Action={'Count':{}})),

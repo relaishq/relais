@@ -4,11 +4,15 @@ import contextlib
 import copy
 import importlib.util
 import io
+import json
 from pathlib import Path
+import runpy
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from template import ROOT, load
@@ -24,6 +28,91 @@ spec.loader.exec_module(install)
 InstallBootContracts = install.InstallBootContracts
 
 
+class StorePolicyCheck(unittest.TestCase):
+    def setUp(self):
+        self.store = {'ResourceType': 'AWS::ElastiCache::ReplicationGroup', 'PhysicalResourceId': 'preview-store'}
+        self.group = {'ReplicationGroupId': 'preview-store', 'MemberClusters': ['node-a', 'node-b']}
+        self.clusters = {
+            member: {'CacheClusterId': member, 'ReplicationGroupId': 'preview-store',
+                     'CacheParameterGroup': {'CacheParameterGroupName': 'applied',
+                                             'ParameterApplyStatus': 'in-sync'}}
+            for member in self.group['MemberClusters']}
+        self.parameters = {'applied': [{'ParameterName': 'maxmemory-policy', 'ParameterValue': 'noeviction'}]}
+
+    def describe(self, argv, **kwargs):
+        self.assertEqual(kwargs.get('timeout'), 30)
+        self.assertEqual(kwargs.get('stdin'), subprocess.DEVNULL)
+        cli, service, operation, *args = argv
+        self.assertEqual(cli, 'aws')
+        self.assertEqual(args[:6], ['--region', 'test-region', '--output', 'json', '--no-cli-pager', '--no-cli-auto-prompt'])
+        target = args[6:]
+        if operation == 'describe-stack-resource':
+            self.assertEqual((service, target), ('cloudformation', ['--stack-name', 'stack', '--logical-resource-id', 'Store']))
+            result = {'StackResourceDetail': self.store}
+        else:
+            self.assertEqual(service, 'elasticache')
+            flag, name = target
+            if operation == 'describe-replication-groups':
+                self.assertEqual((flag, name), ('--replication-group-id', 'preview-store'))
+                result = {'ReplicationGroups': [self.group]}
+            elif operation == 'describe-cache-clusters':
+                self.assertEqual(flag, '--cache-cluster-id')
+                result = {'CacheClusters': [self.clusters[name]]}
+            else:
+                self.assertEqual((operation, flag), ('describe-cache-parameters', '--cache-parameter-group-name'))
+                result = {'Parameters': self.parameters[name]}
+        return json.dumps(result).encode()
+
+    def run_check(self, success):
+        script = ROOT / 'boot/ready.py'
+        with patch.object(sys, 'argv', [str(script), '--store-policy', 'stack', 'test-region']), \
+                patch('subprocess.check_output', side_effect=self.describe), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
+            runpy.run_path(str(script), run_name='__main__')
+        self.assertEqual(result.exception.code == 0, success)
+
+    def test_applied_noeviction_on_both_members(self):
+        self.run_check(True)
+
+    def test_wrong_stack_resource_type_refuses_acceptance(self):
+        self.store['ResourceType'] = 'AWS::ElastiCache::CacheCluster'
+        self.run_check(False)
+
+    def test_wrong_replication_group_id_refuses_acceptance(self):
+        self.group['ReplicationGroupId'] = 'other'
+        self.run_check(False)
+
+    def test_second_member_has_evicting_group(self):
+        self.clusters['node-b']['CacheParameterGroup']['CacheParameterGroupName'] = 'different'
+        self.parameters['different'] = [{'ParameterName': 'maxmemory-policy', 'ParameterValue': 'volatile-lru'}]
+        self.run_check(False)
+
+    def test_unapplied_or_missing_policy_refuses_acceptance(self):
+        group = self.clusters['node-a']['CacheParameterGroup']
+        for override in ({'ParameterApplyStatus': 'applying'}, {'CacheNodeIdsToReboot': ['0001']}):
+            with self.subTest(override=override), patch.dict(group, override):
+                self.run_check(False)
+        self.parameters['applied'] = []
+        self.run_check(False)
+
+    def test_incomplete_or_unrelated_members_refuse_acceptance(self):
+        with patch.dict(self.group, MemberClusters=['node-a']):
+            self.run_check(False)
+        self.clusters['node-b']['ReplicationGroupId'] = 'other'
+        self.run_check(False)
+
+    def test_unreadable_policy_refuses_acceptance(self):
+        read = self.describe
+
+        def deny_parameters(argv, **kwargs):
+            if argv[2] == 'describe-cache-parameters':
+                raise subprocess.CalledProcessError(1, argv)
+            return read(argv, **kwargs)
+
+        with patch.object(self, 'describe', side_effect=deny_parameters):
+            self.run_check(False)
+
+
 class BootContracts(unittest.TestCase):
     def launcher(self, component, extra=None):
         # Capture the exact launcher contract without running a media process.
@@ -36,6 +125,38 @@ class BootContracts(unittest.TestCase):
                    'CONTROL_PRIVATE': '10.42.10.20', 'WORKER_CALL_CAP': '2'}
             env.update(extra or {})
             return subprocess.check_output(['bash', str(ROOT / 'boot/run.sh'), component], env=env, text=True).splitlines()
+
+    def test_signal_boot_accepts_listening_even_when_control_unavailable(self):
+        spec = importlib.util.spec_from_file_location('readiness', ROOT / 'boot/ready.py')
+        readiness = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(readiness)
+        with tempfile.TemporaryDirectory() as directory:
+            config, settings = Path(directory) / 'config', Path(directory) / 'settings'
+            config.write_text('{"components":["signal"]}')
+            settings.write_text('NODE_PRIVATE=127.0.0.1')
+            def check(reply, healthy):
+                with patch.object(readiness.time, 'monotonic', side_effect=[0, 0, 2]), \
+                        patch.object(readiness.time, 'sleep'), patch.object(readiness.urllib.request, 'urlopen') as fetch:
+                    if isinstance(reply, Exception):
+                        fetch.side_effect = reply
+                    else:
+                        fetch.return_value = io.BytesIO(reply)
+                        fetch.return_value.status = 200
+                    if healthy:
+                        readiness.ready(config, settings, timeout=1)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'signal'):
+                            readiness.ready(config, settings, timeout=1)
+                    self.assertEqual(fetch.call_args.args, ('https://127.0.0.1:24743/health',))
+            for state in ('serving', 'relay_redundancy_missing', 'intentionally_idle'):
+                check(('{"state":"' + state + '"}').encode(), True)
+            for state in ('control_unavailable', 'cannot_activate'):
+                body = io.BytesIO(json.dumps({'state': state}).encode())
+                check(urllib.error.HTTPError('', 503, 'Unavailable', {}, body), True)
+            for body in (b'unknown upstream', b'[]', b'{"state":"unknown"}', b'{"state":"serving"}'):
+                check(urllib.error.HTTPError('', 503, 'Unavailable', {}, io.BytesIO(body)), False)
+            check(b'{"ready":true}', False)
+            check(urllib.error.HTTPError('', 401, 'Unauthorized', {}, io.BytesIO(b'{"state":"serving"}')), False)
 
     def test_replacement_signal_preserves_boot_result(self):
         prefix = (ROOT / 'boot/user-data.sh').read_text().split('trap finish EXIT')[0]

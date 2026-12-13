@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -64,7 +65,16 @@ func TestControlWorkerProcess(t *testing.T) {
 	err := workerapp.Run(ctx, os.Args[marker:], workerapp.Options{DefaultAgent: "control-process/v1", Agents: []workerapp.Registration{{Name: "control-process/v1", Factory: func(agent.FactoryArgs) agent.Agent { return &processControlAgent{} }}}})
 	require.NoError(t, err)
 }
-func TestRoutedControlRealProcesses(t *testing.T) {
+
+type signalTestCluster struct {
+	control               *clusterprocess.Child
+	controlURL, signalURL string
+	relay, target         clusterprocess.Ready
+	transport             *http.Transport
+}
+
+func startSignalTestCluster(t *testing.T, ctx context.Context, relaySet bool) signalTestCluster {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("standalone signal/control/worker process gate")
 	}
@@ -75,8 +85,7 @@ func TestRoutedControlRealProcesses(t *testing.T) {
 		}
 		t.Skip("dedicated Redis not configured")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
+
 	dir := t.TempDir()
 	for _, name := range []string{"relais-relay", "relais-control", "relais-signal"} {
 		cmd := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(dir, name), "./cmd/"+name)
@@ -86,7 +95,7 @@ func TestRoutedControlRealProcesses(t *testing.T) {
 		require.NoError(t, err, "%s", out)
 	}
 	manager := &clusterprocess.Manager{}
-	defer manager.Stop(false)
+	t.Cleanup(func() { manager.Stop(false) })
 	// Fresh namespace and synthetic encryption key belong to this test only.
 	env := append(os.Environ(), "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX=control-process:"+filepath.Base(filepath.Dir(dir))+":", "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
 	start := func(name string, args ...string) (*clusterprocess.Child, clusterprocess.Ready) {
@@ -98,7 +107,17 @@ func TestRoutedControlRealProcesses(t *testing.T) {
 		require.NoError(t, err)
 		return child, ready
 	}
-	_, relay := start("relay", filepath.Join(dir, "relais-relay"), "-media", "127.0.0.1:0", "-leg", "127.0.0.1:0", "-http", "127.0.0.1:0")
+	relayArgs := []string{filepath.Join(dir, "relais-relay"), "-media", "127.0.0.1:0", "-leg", "127.0.0.1:0", "-http", "127.0.0.1:0"}
+	primaryArgs := relayArgs
+	if relaySet {
+		primaryArgs = append(primaryArgs, "-relay-slot", "first", "-relay-lease", "first")
+	}
+	_, relay := start("relay", primaryArgs...)
+	controlRelays := []string{"-relay", relay.HTTP}
+	if relaySet {
+		_, second := start("relay-two", append(relayArgs, "-relay-slot", "second", "-relay-lease", "second")...)
+		controlRelays = []string{"-relay", "first=" + relay.HTTP, "-relay", "second=" + second.HTTP}
+	}
 	controlAddr, err := clusterprocess.FreeTCP()
 	require.NoError(t, err)
 	controlURL := "http://" + controlAddr
@@ -107,7 +126,7 @@ func TestRoutedControlRealProcesses(t *testing.T) {
 	env = append(env, "RELAIS_CONTROL_WORKER_HELPER=1")
 	_, source := start("source", executable, "-test.run=^TestControlWorkerProcess$", "--", "-name", "0", "-control", controlURL, "-media", "127.0.0.1:0", "-http", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off")
 	_, target := start("target", executable, "-test.run=^TestControlWorkerProcess$", "--", "-name", "1", "-control", controlURL, "-media", "127.0.0.1:0", "-http", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off")
-	_, _ = start("control", filepath.Join(dir, "relais-control"), "-http", controlAddr, "-relay", relay.HTTP, "-worker", "0="+source.HTTP, "-worker", "1="+target.HTTP)
+	control, _ := start("control", append([]string{filepath.Join(dir, "relais-control"), "-http", controlAddr, "-worker", "0=" + source.HTTP, "-worker", "1=" + target.HTTP}, controlRelays...)...)
 	signalAddr, err := clusterprocess.FreeTCP()
 	require.NoError(t, err)
 	certFile := filepath.Join(dir, "signal.pem")
@@ -121,27 +140,56 @@ func TestRoutedControlRealProcesses(t *testing.T) {
 	roots := x509.NewCertPool()
 	require.True(t, roots.AppendCertsFromPEM(pem))
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: authenticatedTransport{base: transport}, Timeout: 5 * time.Second}
-	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: "https://" + signalAddr + "/calls", HTTPClient: client, RelayAddr: netip.MustParseAddrPort(relay.Media)}})
+	t.Cleanup(transport.CloseIdleConnections)
+	return signalTestCluster{control: control, controlURL: controlURL, signalURL: "https://" + signalAddr, relay: relay, target: target, transport: transport}
+}
+
+func TestPublicHealthProcesses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	s := startSignalTestCluster(t, ctx, true)
+	client := &http.Client{Transport: s.transport, Timeout: 5 * time.Second}
+	require.Eventually(t, func() bool {
+		resp, body := request(t, client, "GET", s.signalURL+"/health", "", "")
+		return resp.StatusCode == http.StatusOK && strings.TrimSpace(body) == `{"state":"serving"}`
+	}, 10*time.Second, 50*time.Millisecond)
+	require.NoError(t, privateapi.Do(ctx, http.DefaultClient, s.controlURL, "POST", "/relays/second/drain", nil, nil, controlplane.RemoteErrors))
+	resp, body := request(t, client, "GET", s.signalURL+"/health", "", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.JSONEq(t, `{"state":"relay_redundancy_missing"}`, body)
+	require.NoError(t, s.control.SignalGroup(syscall.SIGKILL))
+	<-s.control.Done()
+	resp, _ = request(t, client, "GET", s.signalURL+"/status", "", "")
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode, "the former ALB matcher accepts dead control")
+	resp, body = request(t, client, "GET", s.signalURL+"/health", "", "")
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	require.JSONEq(t, `{"state":"control_unavailable"}`, body)
+}
+
+func TestRoutedControlRealProcesses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	s := startSignalTestCluster(t, ctx, false)
+	client := &http.Client{Transport: authenticatedTransport{base: s.transport}, Timeout: 5 * time.Second}
+	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: s.signalURL + "/calls", HTTPClient: client, RelayAddr: netip.MustParseAddrPort(s.relay.Media)}})
 	require.NoError(t, err)
 	defer h.Close()
 	call, err := h.Dial(ctx, callharness.CallOptions{})
 	require.NoError(t, err)
 	message := agent.ControlMessage{ID: "press", Sequence: 1, Name: "ptt.start"}
-	endpoint := "https://" + signalAddr + "/calls/" + call.SessionID() + "/agent/control"
+	endpoint := s.signalURL + "/calls/" + call.SessionID() + "/agent/control"
 	var receipt agent.ControlReceipt
-	require.NoError(t, privateapi.Do(ctx, client, "https://"+signalAddr, http.MethodPost, "/calls/"+call.SessionID()+"/agent/control", message, &receipt, controlplane.RemoteErrors))
+	require.NoError(t, privateapi.Do(ctx, client, s.signalURL, http.MethodPost, "/calls/"+call.SessionID()+"/agent/control", message, &receipt, controlplane.RemoteErrors))
 	require.NotEmpty(t, receipt.EventID)
 	original := receipt.EventID
 	var moved controlplane.MoveResult
-	require.NoError(t, privateapi.Do(ctx, http.DefaultClient, controlURL, http.MethodPost, "/calls/"+call.SessionID()+"/move?to=1", nil, &moved, controlplane.RemoteErrors))
+	require.NoError(t, privateapi.Do(ctx, http.DefaultClient, s.controlURL, http.MethodPost, "/calls/"+call.SessionID()+"/move?to=1", nil, &moved, controlplane.RemoteErrors))
 	require.Eventually(t, func() bool {
 		return privateapi.Do(ctx, client, endpoint, http.MethodPost, "", message, &receipt, controlplane.RemoteErrors) == nil && receipt.Checkpointed
 	}, 3*time.Second, 10*time.Millisecond)
 	require.Equal(t, original, receipt.EventID)
 	var status mediaworker.WorkerStatus
-	require.NoError(t, privateapi.Do(ctx, http.DefaultClient, target.HTTP, http.MethodGet, "/status?agent-session="+call.SessionID(), nil, &status, mediaworker.RemoteErrors))
+	require.NoError(t, privateapi.Do(ctx, http.DefaultClient, s.target.HTTP, http.MethodGet, "/status?agent-session="+call.SessionID(), nil, &status, mediaworker.RemoteErrors))
 	require.NotNil(t, status.AgentSession)
 	var ids []agent.EventID
 	require.NoError(t, json.Unmarshal(status.AgentSession.App, &ids))

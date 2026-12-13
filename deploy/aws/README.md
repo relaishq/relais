@@ -32,7 +32,7 @@ Both profiles use two AZs. These resources exist with **zero calls**:
 | Secrets Manager generated secrets | 6 | 6 | AWS API; exact role grants |
 | VPC / public subnets / private subnets / internet gateway | 1 / 2 / 2 / 1 | 1 / 2 / 2 / 1 | Dedicated network |
 | Security groups | 7 | 7 | Relay, worker, control, signaling, ALB, store; one host group for the clock probe |
-| Store role users / user group / subnet group | 3 / 1 / 1 | 3 / 1 / 1 | Valkey disables default user automatically |
+| Store role users / user group / subnet group / parameter group | 3 / 1 / 1 / 1 | 3 / 1 / 1 / 1 | Valkey disables default user automatically |
 | Explicit subnet address reservations / metadata handle | 4 / 1 | 4 / 1 | No interfaces or running compute |
 | Worker launch template / fixed-size group | 1 / 1 | 1 / 1 | Replaces lost worker instances |
 | IAM instance roles / instance profiles | 5 / 5 | 5 / 5 | Only the profile's hosts use them |
@@ -55,7 +55,7 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | Parameter | Selection |
 | --- | --- |
 | `Profile` | `lean` or `resilience`; default `lean` |
-| `ReleaseVersion` | Required stable version with authenticated registration, newer than `0.4.1`, without `v`; **no default** |
+| `ReleaseVersion` | Required stable version with signal `/health` and authenticated registration, newer than `0.4.1`, without `v`; **no default** |
 | `ArchiveSHA256` | Required lowercase SHA-256 of that release's Linux archive for the selected architecture |
 | `Architecture` | `arm64` (Graviton default) or `x86_64` (archive suffix `amd64`) |
 | `ArmInstanceType`, `X86InstanceType` | Defaults `m7g.large` and `m7i.large`; check regional availability and architecture compatibility |
@@ -82,7 +82,7 @@ checksum manifest. Boot downloads
 `https://github.com/relaishq/relais/releases/download/vVERSION/relais_VERSION_linux_ARCH.tar.gz`,
 checks its exact SHA-256, rejects unsafe archive members and starts nothing on
 a mismatch. This template requires a release newer than **v0.4.1** that includes
-authenticated worker registration. Older releases need the template from their own tag.
+authenticated worker registration and the signal health endpoint. Older releases need the template from their own tag.
 No release is selected by this template.
 
 Cloud-init uses the standard AL2023 AMI's AWS CLI v2, system Python and
@@ -117,8 +117,9 @@ failure, and a missing signal times out, causing creation rollback. Each role's
 `cloudformation:SignalResource` grant covers only its own stack ARN. The
 local test checks both success and failure signals. A signal does not establish
 ALB health, outside reachability or AWS durability. Verify ALB target status and
-an outside test call, and require actual `EffectiveDurability=sync`, in paid
-acceptance. Do not expose a public preview until #193 and those gates pass. See
+an outside test call. Paid acceptance also requires `EffectiveDurability=sync`
+and the [store eviction policy check](#store-acls-and-durability). Do not expose a
+public preview until #193 and those gates pass. See
 [CreationPolicy](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-creationpolicy.html)
 and [cfn-signal](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/cfn-signal.html)
 (read 2026-10-20).
@@ -178,15 +179,45 @@ poll interval, not measured; the paid acceptance run must confirm it.
 
 The only public ingress is relay **UDP 24780** and ALB **TCP 443**. HTTPS on
 the ALB reaches signaling over private HTTPS 24743. The target's certificate is
-self-signed; ALB does not verify backend certificates. Health checks expect
-unauthenticated `/status` to return 401, which checks the HTTPS listener, not
-control readiness. ALB forwards only `/calls`, `/calls/*`, `/status` and `/clock`;
-the existing signaling handler further limits methods and exact paths. WAF uses
+self-signed; ALB does not verify backend certificates. In both profiles, the target
+group probes unauthenticated `GET /health` directly on signal and accepts only
+HTTP 200. The public listener forwards only `/calls`, `/calls/*`, `/status` and
+`/clock`. The signaling handler further limits methods and exact paths. WAF uses
 the direct source IP, disables sampled requests and blocks excess requests.
 Rate enforcement is approximate; clients behind one NAT share a budget.
 [ALB target TLS](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html)
 and [WAF rate rules](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-rate-based.html)
 describe these limits (read 2026-10-19).
+
+### Signaling health
+
+`GET /health` returns one JSON field, for example `{"state":"serving"}`.
+At boot, a valid state with its matching 200 or 503 response confirms that signal
+is listening, even while control is starting. For each probe, signal sends one
+read-only request to control with a one-second deadline. The probe does not
+contact the activation service, read the session store or place a call.
+
+| State | HTTP | Meaning and load-balancer decision |
+| --- | --- | --- |
+| `serving` | 200 | Control is ready for admission and has an eligible worker and relay path. The target stays healthy. |
+| `relay_redundancy_missing` | 200 | In a configured multi-slot pool, at least one placeable worker has only one usable relay slot. Alert on the state and keep routing to the surviving capacity. |
+| `control_unavailable` | 503 | Control has no ready admission path, or signal could not obtain a valid health response by the deadline. The target fails the probe. |
+| `intentionally_idle` | 200 | Reserved for a primary-store observation of a committed idle stop with no newer wake reservation. The target stays healthy so the next authenticated call can wake it. |
+| `cannot_activate` | 503 | Reserved for the runtime's latest definitive failure to activate the current desired generation, observed without requesting another start. The target fails the probe. |
+
+A usable relay slot has a current worker/relay pairing and accepts placement.
+Single-relay setups report admission readiness. This probe does not observe
+same-host standby processes, free call capacity or end-to-end media.
+
+The idle commit and generation-specific activation health report are pending in
+[#609](https://github.com/relaishq/relais/issues/609). Until that evidence is
+available, a missing control listener reports `control_unavailable`, including
+when a launcher is configured. Zero calls, an idle proposal and individual
+retirement receipts cannot establish an intentional stop.
+
+`TestPublicHealthProcesses` checks serving, a drained relay and killed control
+through HTTPS. `TestColdFirstCallThroughPublicSignal` checks that a probe with
+stopped control leaves the wake record absent and the launch count at zero.
 
 | Source group | Destination group | Allowed private path |
 | --- | --- | --- |
@@ -294,6 +325,28 @@ Never substitute `async` or `default`. See
 [CloudFormation replication groups](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-elasticache-replicationgroup.html)
 and [durability prerequisites](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.Limitations.html)
 (read 2026-10-19).
+
+The store binds a Valkey 9 parameter group with `cluster-enabled=yes` and
+`maxmemory-policy=noeviction`. At the memory limit, a write that needs more
+memory can fail. Valkey must preserve ownership leases and resumable state.
+
+After deployment, verify the policy alongside effective durability. The
+component ACLs exclude `CONFIG`. Use the ElastiCache API to read the stack's
+replication group and its member clusters. Require each member's
+`CacheParameterGroup.ParameterApplyStatus` to be `in-sync` with no nodes
+pending reboot. For each attached group, read `DescribeCacheParameters` and
+require `maxmemory-policy` to equal `noeviction`. A missing value, a pending
+change or an eviction-enabled policy fails acceptance.
+
+After stack creation or update, run the template readiness checker from the
+repository root. The operator needs `cloudformation:DescribeStackResource`,
+`elasticache:DescribeReplicationGroups`, `elasticache:DescribeCacheClusters`,
+and `elasticache:DescribeCacheParameters`. The checker exits nonzero if it
+cannot verify either member's effective policy.
+
+```sh
+python3 deploy/aws/boot/ready.py --store-policy "$STACK_NAME" "$AWS_REGION"
+```
 
 | Store identity | ACL boundary |
 | --- | --- |
@@ -648,9 +701,9 @@ approved acceptance evidence is recorded.
 
 `DeletionPolicy: RetainExceptOnCreate` and `UpdateReplacePolicy: Retain` protect
 the store, its subnet/security groups, all six secrets and both relay Elastic IPs.
-The retained store also requires its VPC, two private subnets, three ACL users
-and user group, so these dependencies use the same policies. Component security
-groups, standalone ingress/egress rules, EC2/root volumes, ALB/WAF, public subnets,
+The retained store also requires its VPC, two private subnets, three ACL users,
+user group and parameter group, so these dependencies use the same policies. Component
+security groups, standalone ingress/egress rules, EC2/root volumes, ALB/WAF, public subnets,
 NAT gateways and NAT addresses are deleted. Owner access to the retained store
 must be deliberately restored after its component rules disappear.
 
@@ -692,8 +745,8 @@ verification uses the runner's own `systemd-analyze` and logs its version. Expec
 measured hosted result.
 
 The template job lints both regional schemas, checks public/private paths,
-IAM scope, secrets, IMDSv2, disks, retention and synchronous durability. It
-resolves both profiles, both architectures and SSM off/on. Named unsafe template
+IAM scope, secrets, IMDSv2, disks, retention, synchronous durability and the no-eviction
+parameter group. It resolves both profiles, both architectures and SSM off/on. Named unsafe template
 and restart-policy mutations must fail. Embedded boot-file parity, shell lint
 and unit verification are separate checks.
 
