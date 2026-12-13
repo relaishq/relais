@@ -72,6 +72,9 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 			http.Error(w, e.Error(), 400)
 			return
 		}
+		f.wire.mu.Lock()
+		t.Logf("at offer: STUN binding requests=%d replies=%d mapped=%v; eligible caller=192.0.2.2", f.wire.stunRequests, f.wire.stunReplies, f.wire.stunMapped)
+		f.wire.mu.Unlock()
 		peers, e := mediaworker.SpikeOfferPeers(string(b), homeIP)
 		if e != nil {
 			refused <- e
@@ -273,6 +276,11 @@ func TestTurnSpikeBrowserProcess(t *testing.T) {
 		require.NoError(t, chromedp.Run(ctx, chromedp.Evaluate("({done:gate.done,error:gate.error,samples:gate.samples.splice(0)})", &g)))
 		for _, sample := range g.Samples {
 			require.NoError(t, json.NewEncoder(log).Encode(sample))
+			var header struct{ Event string }
+			require.NoError(t, json.Unmarshal(sample, &header))
+			if header.Event == "offer-response" {
+				t.Logf("Chrome offer diagnostics: %s", sample)
+			}
 		}
 		if g.Done {
 			require.Empty(t, g.Error)

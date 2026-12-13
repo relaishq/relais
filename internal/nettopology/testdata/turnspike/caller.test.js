@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {selected, decoded, ProgressReporter, checkCapabilities} = require('./caller.js');
+const {candidateLines, candidateStats, selected, decoded, ProgressReporter, checkCapabilities} = require('./caller.js');
 
 test('both capability echoes are mandatory', () => {
   const headers = new Headers({'Relais-Relay-Change':'true','Relais-Media-Progress':'true'});
@@ -51,4 +51,23 @@ test('reporter posts the generation and MIDs and requires a 204 acknowledgement'
   await reporter.post('/calls/id',report);
   status = 409;
   await assert.rejects(reporter.post('/calls/id',report));
+});
+
+test('offer diagnostics keep BUNDLE placement and candidate details without identifying extensions', () => {
+  const sdp = [
+    'a=ice-pwd:secret', 'a=group:BUNDLE 0 1', 'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=mid:0',
+    'a=candidate:foo 1 UDP 100 device.local 49152 typ host generation 0 ufrag secret',
+    'a=candidate:bar 1 udp 99 192.0.2.2 40000 typ srflx raddr 10.1.2.3 rport 49152',
+    'm=video 0 UDP/TLS/RTP/SAVPF 96', 'a=mid:1', 'a=candidate:baz 2 tcp 50 2001:db8::1 9 typ host tcptype active',
+  ];
+  assert.deepEqual(candidateLines(sdp.join('\r\n')), [
+    'a=group:BUNDLE 0 1', 'm=audio 9', 'a=mid:0', 'a=candidate:<foundation> 1 UDP 100 <mDNS> 49152 typ host',
+    'a=candidate:<foundation> 1 udp 99 192.0.2.2 40000 typ srflx',
+    'm=video 0', 'a=mid:1', 'a=candidate:<foundation> 2 tcp 50 <IPv6> 9 typ host',
+  ]);
+  const report = [{type:'local-candidate', candidateType:'srflx', protocol:'udp', address:'192.0.2.2',
+    port:40000, relatedAddress:'10.1.2.3', relatedPort:49152, usernameFragment:'secret', url:'private'},
+    {type:'transport'}];
+  assert.deepEqual(candidateStats(report), [{type:'local-candidate',candidateType:'srflx',protocol:'udp',
+    address:'192.0.2.2',port:40000,relatedAddress:'<IPv4>',relatedPort:49152}]);
 });

@@ -5,7 +5,22 @@ set -euo pipefail
 : "${RELAIS_CHROME:?select the installed Chrome binary}"
 : "${RELAIS_TURN_ARTIFACTS:?select an artifact directory}"
 binary=$(realpath "${1:?path to tagged test binary}")
+# STUN always uses the same translated UDP tuple. A previous Chrome can
+# leave that tuple in conntrack after it exits. Give each trial its own NAT.
+if (( $# == 1 )); then
+  failed=0
+  for scenario in port-change different-ip udp-blocked; do
+    bash "$0" "$binary" "$scenario" || failed=1
+  done
+  exit "$failed"
+fi
+export RELAIS_TURN_CASE="$2"
+case "$RELAIS_TURN_CASE" in
+  port-change|different-ip|udp-blocked) ;;
+  *) echo "Unknown carrier scenario: $RELAIS_TURN_CASE" >&2; exit 2 ;;
+esac
 export RELAIS_TURN_NS="relais-c0a-$$"
+echo "Carrier scenario: $RELAIS_TURN_CASE ($RELAIS_TURN_NS)"
 ns() { echo "$RELAIS_TURN_NS-$1"; }
 inside() { local role=$1; shift; ip netns exec "$(ns "$role")" "$@"; }
 router() { inside "$1" sysctl -qw net.ipv4.ip_forward=1; }
@@ -74,15 +89,13 @@ for role in chrome worker; do
     fi
   done
 done
-run_case() {
-  export RELAIS_TURN_CASE="$1"
-  inside worker "$binary" -test.v -test.run='^TestTurnSpikeChromeCarrier$' -test.timeout=150s
-}
-failed=0
-run_case port-change || failed=1
-inside home iptables -t nat -I POSTROUTING 1 -o wan -p udp -d 192.0.2.11 -j SNAT --to-source 192.0.2.4:40001
-run_case different-ip || failed=1
-inside home iptables -I FORWARD 1 -i lan -p udp -j DROP
-run_case udp-blocked || failed=1
-inside home iptables -nvxL FORWARD | awk '$3 == "DROP" && $1 > 0 {seen=1} END {exit !seen}'
-exit "$failed"
+case "$RELAIS_TURN_CASE" in
+  different-ip)
+    inside home iptables -t nat -I POSTROUTING 1 -o wan -p udp -d 192.0.2.11 -j SNAT --to-source 192.0.2.4:40001 ;;
+  udp-blocked)
+    inside home iptables -I FORWARD 1 -i lan -p udp -j DROP ;;
+esac
+inside worker "$binary" -test.v -test.run='^TestTurnSpikeChromeCarrier$' -test.timeout=150s
+if [[ $RELAIS_TURN_CASE == udp-blocked ]]; then
+  inside home iptables -nvxL FORWARD | awk '$3 == "DROP" && $1 > 0 {seen=1} END {exit !seen}'
+fi

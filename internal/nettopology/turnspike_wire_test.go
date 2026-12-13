@@ -38,16 +38,19 @@ func (c *turnTap) WriteTo(b []byte, peer net.Addr) (int, error) {
 }
 
 type carrierWire struct {
-	mu         sync.Mutex
-	mapped     netip.AddrPort
-	events     []string
-	peer       netip.AddrPort // expected translated caller tuple
-	channel    uint16
-	bind       [12]byte
-	bound      bool
-	peerChecks int
-	lastMedia  time.Time
-	deleted    time.Time
+	mu           sync.Mutex
+	mapped       netip.AddrPort
+	stunRequests int
+	stunReplies  int
+	stunMapped   netip.AddrPort
+	events       []string
+	peer         netip.AddrPort // expected translated caller tuple
+	channel      uint16
+	bind         [12]byte
+	bound        bool
+	peerChecks   int
+	lastMedia    time.Time
+	deleted      time.Time
 }
 
 func udpTuple(a net.Addr) netip.AddrPort {
@@ -69,6 +72,11 @@ func (w *carrierWire) control(b []byte, _ net.Addr, out bool) {
 	}
 	var address stun.XORMappedAddress
 	switch {
+	case !out && m.Type == stun.BindingRequest:
+		w.stunRequests++
+	case out && m.Type == stun.BindingSuccess && address.GetFrom(m) == nil:
+		w.stunReplies++
+		w.stunMapped = udpTuple(&net.UDPAddr{IP: address.IP, Port: address.Port})
 	case out && m.Type == stun.NewType(stun.MethodAllocate, stun.ClassSuccessResponse) && address.GetFrom(m) == nil:
 		w.mapped = udpTuple(&net.UDPAddr{IP: address.IP, Port: address.Port})
 	case out && m.Type == stun.NewType(stun.MethodChannelBind, stun.ClassSuccessResponse) && m.TransactionID == w.bind && w.channel != 0:
@@ -171,4 +179,17 @@ func TestTurnSpikeDirectionalFilter(t *testing.T) {
 	require.False(t, c.observe(req.Raw, peer, false))
 	require.False(t, c.observe(resp.Raw, peer, true))
 	require.Equal(t, 1, c.answered)
+}
+
+func TestTurnSpikeSTUNDiscoveryTrace(t *testing.T) {
+	var w carrierWire
+	mapped := stun.XORMappedAddress{IP: net.IPv4(192, 0, 2, 2), Port: 40000}
+	request := stun.MustBuild(stun.TransactionID, stun.BindingRequest)
+	success := stun.MustBuild(stun.NewTransactionIDSetter(request.TransactionID), stun.BindingSuccess, &mapped)
+	w.control(request.Raw, nil, false)
+	w.control(success.Raw, nil, true)
+	require.Equal(t, 1, w.stunRequests)
+	require.Equal(t, 1, w.stunReplies)
+	require.Equal(t, "192.0.2.2:40000", w.stunMapped.String())
+	require.False(t, w.mapped.IsValid(), "worker Allocate must have separate mapping evidence")
 }

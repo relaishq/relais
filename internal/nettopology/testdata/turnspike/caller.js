@@ -9,6 +9,38 @@ function checkCapabilities(headers) {
   }
 }
 
+// Keep the fixture's addresses recognizable. Chrome can also expose hostnames,
+// ICE credentials and host addresses that don't belong in a public CI log.
+function candidateAddress(address) {
+  if (!address) return '<unavailable>';
+  if (/^(192\.0\.2\.(2|3|4|10|11)|10\.89\.[12]\.[12])$/.test(address)) return address;
+  if (/\.local\.?$/i.test(address)) return '<mDNS>';
+  if (address.includes(':')) return '<IPv6>';
+  if (/^\d+(\.\d+){3}$/.test(address)) return '<IPv4>';
+  return '<hostname>';
+}
+
+function candidateLines(sdp) {
+  const lines = [];
+  for (const line of sdp.split(/\r?\n/)) {
+    const media = /^m=(audio|video|application) (\d+) /.exec(line);
+    if (media) lines.push(`m=${media[1]} ${media[2]}`);
+    if (/^a=(mid:\d+|group:BUNDLE( \d+)+)$/.test(line)) lines.push(line);
+    if (!line.startsWith('a=candidate:')) continue;
+    const match = /^a=candidate:\S+ (\d+) (udp|tcp) (\d+) (\S+) (\d+) typ (host|srflx|prflx|relay)(?: |$)/i.exec(line);
+    if (!match) { lines.push('a=candidate:<unrecognized>'); continue; }
+    const [,component,protocol,priority,address,port,type] = match;
+    lines.push(`a=candidate:<foundation> ${component} ${protocol} ${priority} ${candidateAddress(address)} ${port} typ ${type}`);
+  }
+  return lines;
+}
+
+function candidateStats(report) {
+  return [...report.values()].filter(r => ['local-candidate','remote-candidate'].includes(r.type))
+    .map(r => ({type:r.type, candidateType:r.candidateType, protocol:r.protocol, port:r.port,
+      address:candidateAddress(r.address), relatedAddress:candidateAddress(r.relatedAddress), relatedPort:r.relatedPort}));
+}
+
 function selected(report, allocation) {
   const transport = [...report.values()].find(row => row.type === 'transport' && row.selectedCandidatePairId);
   const pair = report.get(transport?.selectedCandidatePairId);
@@ -64,18 +96,26 @@ async function coldCall(gate) {
     for (const track of stream.getTracks()) pc.addTransceiver(track, {direction:'sendrecv',streams:[stream]});
     if (typeof pc.restartIce !== 'function' || typeof pc.getStats !== 'function') throw Error('missing caller capability');
     const offer = await pc.createOffer();
-    const gatherUntil = performance.now() + 1000;
+    const gatherStart = performance.now();
+    const gatherUntil = gatherStart + 1000;
     let srflxAt;
+    const stunErrors = [];
+    pc.onicecandidateerror = e => stunErrors.push(e.errorCode);
     pc.onicecandidate = e => {
       if (e.candidate?.type === 'srflx' && srflxAt === undefined) srflxAt = performance.now();
     };
     await pc.setLocalDescription(offer);
     while (pc.iceGatheringState !== 'complete' && performance.now() < Math.min(gatherUntil, (srflxAt ?? Infinity) + 100))
       await delay(10);
-    const response = await fetch('/calls', {method:'POST', headers:{'Content-Type':'application/sdp', ...capabilities}, body:pc.localDescription.sdp});
-    gate.samples.push({event:'offer-response', status:response.status, now:performance.now(),
-      candidates:pc.localDescription.sdp.split(/\r?\n/).filter(l => l.startsWith('a=candidate:')),
-      echoes:Object.fromEntries(Object.keys(capabilities).map(k => [k,response.headers.get(k)]))});
+    const posted = pc.localDescription.sdp;
+    const diagnostic = {event:'offer-response', scenario, gatheringState:pc.iceGatheringState,
+      gatherMs:Math.round(performance.now() - gatherStart), srflxSeen:srflxAt !== undefined,
+      candidates:candidateLines(posted), stunErrorsAtPost:[...stunErrors]};
+    const response = await fetch('/calls', {method:'POST', headers:{'Content-Type':'application/sdp', ...capabilities}, body:posted});
+    diagnostic.status = response.status;
+    diagnostic.echoes = Object.fromEntries(Object.keys(capabilities).map(k => [k,response.headers.get(k)]));
+    diagnostic.statsCandidates = candidateStats(await pc.getStats());
+    gate.samples.push(diagnostic);
     if (scenario === 'udp-blocked') {
       if (response.status !== 422 || !(await response.text()).includes('no usable candidate')) throw Error('expected ineligible offer');
       return;
@@ -141,7 +181,7 @@ async function coldCall(gate) {
   }
 }
 
-if (typeof module !== 'undefined') module.exports = {selected, decoded, ProgressReporter, checkCapabilities};
+if (typeof module !== 'undefined') module.exports = {candidateLines, candidateStats, selected, decoded, ProgressReporter, checkCapabilities};
 if (typeof window !== 'undefined') {
   window.gate = {samples:[],done:false,error:''};
   coldCall(window.gate).catch(err => {window.gate.error = String(err);}).finally(() => {window.gate.done = true;});

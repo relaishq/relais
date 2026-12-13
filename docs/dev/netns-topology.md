@@ -141,7 +141,9 @@ on `192.0.2.11`. The worker can route only to TURN control beyond its LAN.
 The Chrome page uses a loopback HTTPS listener opened inside the caller
 namespace. The control handler and worker run together in the worker namespace.
 TURN's control and allocation sockets live on the fixture internet. Each trial
-starts a fresh Chrome profile and a single allocation. There is no Redis or R1.
+starts a fresh Chrome profile, a single allocation and a new set of namespaces.
+This isolates the fixed STUN mapping from the previous trial's UDP conntrack
+state. There is no Redis or R1.
 
 The home NAT maps Chrome to port 40000 toward STUN and 40001 toward the
 allocation. The worker grants a permission for the offered IP, then authenticates
@@ -168,6 +170,8 @@ TEST-NET address. Tagged tests exercise the original public IPv4 policy separate
 
 The `chrome-turn-carrier` artifact contains the runner/browser version, wire
 events for the translated tuple, consent and nomination timings, and Chrome
-getStats samples. On macOS the tagged loopback test exercises the same worker,
-bridge, TURN wire observers and control handler with a Pion caller. Only the
-Linux job exercises kernel NAT and Chrome.
+getStats samples. At admission, the job logs the STUN request and reply counts,
+the mapped address, redacted candidate lines from the submitted SDP, and the
+candidates visible to Chrome getStats after the response. On macOS the tagged
+loopback test exercises the same worker, bridge, TURN wire observers and control
+handler with a Pion caller. Only the Linux job exercises kernel NAT and Chrome.
