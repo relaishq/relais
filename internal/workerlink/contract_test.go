@@ -12,6 +12,7 @@ import (
 	"github.com/relaishq/relais/internal/workerlink"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 func TestLinkContractGolden(t *testing.T) {
@@ -22,6 +23,7 @@ func TestLinkContractGolden(t *testing.T) {
 		{Kind: "request", ID: 8, Timeout: 123456789, Method: "POST", Path: "/resume", Body: []byte("chunk"), More: true},
 		{Kind: "request", ID: 11, Timeout: 123456789, Method: "POST", Path: "/leg-address", Body: []byte(`{"address":"192.0.2.2:17001"}`)},
 		{Kind: "request", ID: 12, Timeout: 123456789, Method: "POST", Path: "/leg-ready", Body: []byte(`{"address":"192.0.2.2:17001"}`)},
+		{Kind: "request", ID: 13, Method: "POST", Path: "/leg-bind", Body: []byte(`{"token":"00112233445566778899aabbccddeeff","owner":{"name":"alice","instance":"dial-out:instance"}}`)},
 		{Kind: "ping"},
 		{Kind: "reply", ID: 9, Error: "not_applied"},
 		{Kind: "reply", ID: 10, Error: "uncertain"},
@@ -38,7 +40,7 @@ func TestLinkContractGolden(t *testing.T) {
 	}
 
 	for kind, value := range map[string]any{
-		"hello":   controlplane.LinkHello{Instance: "instance", Sequence: 2, Release: "0.0.0-test", Contract: workerlink.ContractVersion, DeathCycle: 3, Status: mediaworker.WorkerStatus{InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: "call", Epoch: 9, Owner: netip.MustParseAddrPort("192.0.2.1:17001")}}}},
+		"hello":   controlplane.LinkHello{Instance: "dial-out:instance", Sequence: 2, Release: "0.0.0-test", Contract: workerlink.ContractVersion, DeathCycle: 3, Status: mediaworker.WorkerStatus{Instance: "dial-out:instance", InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: "call", Epoch: 9, Owner: sessionstore.OwnerID{Name: "alice", Instance: "dial-out:instance"}}}}},
 		"welcome": controlplane.LinkWelcome{Token: "00112233445566778899aabbccddeeff", DeathCycle: 3},
 		"address": controlplane.LinkAddress{Address: netip.MustParseAddrPort("192.0.2.1:17001")},
 		"ready":   controlplane.LinkReady{Address: netip.MustParseAddrPort("192.0.2.1:17001"), Activate: true},

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
@@ -29,8 +31,7 @@ func (s *unsettledControlStore) Settle(context.Context, sessionstore.Lease) (ses
 func TestControlRebuildSettlesCandidateBeforeObservingOwner(t *testing.T) {
 	ctx := context.Background()
 	store := &unsettledControlStore{Memory: sessionstore.NewMemory()}
-	owner := netip.MustParseAddrPort("127.0.0.1:23461")
-	lease, err := store.Claim(ctx, "candidate", owner, time.Minute)
+	lease, err := store.Claim(ctx, "candidate", testowner.ID("a"), time.Minute)
 	require.NoError(t, err)
 	intent := sessionstore.ControlIntent{ID: lease.SessionID, Token: "token", Kind: "move", Lease: lease, Candidate: &lease, Started: time.Now()}
 	require.NoError(t, store.PutControlIntent(ctx, intent))
@@ -48,10 +49,10 @@ func TestControlCreateReconciliationPreservesOperationClaims(t *testing.T) {
 	ctx := context.Background()
 	store := sessionstore.NewMemory()
 	owner := netip.MustParseAddrPort("127.0.0.1:23461")
-	lease, err := store.Claim(ctx, "moving", owner, time.Minute)
+	lease, err := store.Claim(ctx, "moving", testowner.ID("a"), time.Minute)
 	require.NoError(t, err)
 	worker := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: owner, InventoryKnown: true})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: owner, Instance: testowner.ID("a").Instance, InventoryKnown: true})
 	}))
 	defer worker.Close()
 	p := New(&fakeRelay{}, store)
@@ -93,10 +94,10 @@ func TestControlRebuildRejectsInventoryForAnotherWorker(t *testing.T) {
 	ctx := context.Background()
 	store := sessionstore.NewMemory()
 	a, b := netip.MustParseAddrPort("127.0.0.1:23461"), netip.MustParseAddrPort("127.0.0.1:23462")
-	lease, err := store.Claim(ctx, "foreign-observation", b, time.Minute)
+	lease, err := store.Claim(ctx, "foreign-observation", testowner.ID("b"), time.Minute)
 	require.NoError(t, err)
 	up := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: a, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: b, Epoch: lease.Epoch}}})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: a, Instance: testowner.ID("a").Instance, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: testowner.ID("b"), Epoch: lease.Epoch}}})
 	}))
 	defer up.Close()
 	down := fixtureServer("b", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
@@ -105,7 +106,7 @@ func TestControlRebuildRejectsInventoryForAnotherWorker(t *testing.T) {
 	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeTestControl(t, p)
 	p.SetRelayReady(true)
-	saved, err := json.Marshal(FixedWorker{Name: "b", URL: down.URL, Address: b})
+	saved, err := json.Marshal(FixedWorker{Name: "b", URL: down.URL, Address: b, Instance: testowner.ID("b").Instance})
 	require.NoError(t, err)
 	require.NoError(t, store.PutControlRecord(ctx, p.restart.guard.Load().lease, "worker:b", saved))
 	require.NoError(t, store.PutControlIntent(ctx, sessionstore.ControlIntent{ID: lease.SessionID, Token: "move", Kind: "move", Lease: lease, Started: time.Now()}))
@@ -146,11 +147,11 @@ func TestControlStatusRetriesTransientLeaseRead(t *testing.T) {
 	ctx := context.Background()
 	store := &resettingStatusRead{Memory: sessionstore.NewMemory()}
 	addr := netip.MustParseAddrPort("127.0.0.1:23461")
-	lease, err := store.Claim(ctx, "live-after-store-resume", addr, time.Minute)
+	lease, err := store.Claim(ctx, "live-after-store-resume", testowner.ID("a"), time.Minute)
 	require.NoError(t, err)
 	p := New(&fakeRelay{}, store)
 	p.ConfigureWorkerRegistration(fixtureCredential, false)
-	require.NoError(t, p.Register("a", addr, &fakeWorker{store: store, addr: addr, running: map[string]bool{}}))
+	require.NoError(t, p.Register("a", addr, &fakeWorker{name: "a", store: store, addr: addr, running: map[string]bool{}}))
 	authorizeTestControl(t, p)
 	p.rebuildCall(lease)
 	status, err := p.Status(ctx)
@@ -164,11 +165,11 @@ func TestControlRebuildWaitsForRelayWorkerRegistration(t *testing.T) {
 	ctx := context.Background()
 	store := &unsettledControlStore{Memory: sessionstore.NewMemory()}
 	owner := netip.MustParseAddrPort("127.0.0.1:23461")
-	lease, err := store.Claim(ctx, "candidate-before-relay", owner, time.Minute)
+	lease, err := store.Claim(ctx, "candidate-before-relay", testowner.ID("a"), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, store.PutControlIntent(ctx, sessionstore.ControlIntent{ID: lease.SessionID, Token: "move", Kind: "move", Lease: lease, Candidate: &lease, Started: time.Now()}))
 	worker := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: owner, InventoryKnown: true})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: owner, Instance: testowner.ID("a").Instance, InventoryKnown: true})
 	}))
 	defer worker.Close()
 	p := New(&fakeRelay{}, store)

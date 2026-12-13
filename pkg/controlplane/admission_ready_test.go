@@ -9,6 +9,7 @@ import (
 
 	"github.com/relaishq/relais/internal/workerlink"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +37,8 @@ func TestReadyFailureKeepsRegisteredInstance(t *testing.T) {
 				cycle = 1
 			}
 			var body bytes.Buffer
-			require.NoError(t, workerlink.WriteValue(&body, "hello", LinkHello{Instance: accepted, Sequence: 1, Contract: workerlink.ContractVersion, Status: mediaworker.WorkerStatus{InventoryKnown: true}}))
+			instance := sessionstore.DialOutInstancePrefix + accepted
+			require.NoError(t, workerlink.WriteValue(&body, "hello", LinkHello{Instance: instance, Sequence: 1, Contract: workerlink.ContractVersion, Status: mediaworker.WorkerStatus{Instance: instance, InventoryKnown: true}}))
 			hello := append([]byte(nil), body.Bytes()...)
 			require.NoError(t, workerlink.WriteValue(&body, "address", LinkAddress{Address: r.addr}))
 			req := httptest.NewRequest(http.MethodPost, "/private/workers/a/link", &body)

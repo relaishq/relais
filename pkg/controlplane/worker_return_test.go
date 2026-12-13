@@ -17,12 +17,12 @@ func TestReturningWorkerAtSameAddressReceivesNewCallsAfterTakeover(t *testing.T)
 	ctx := context.Background()
 	r := newAdmissionRig(t, nil)
 	r.p.SetRelay(&fakeRelay{})
-	source := &fakeWorker{store: r.p.store, addr: r.addr, running: map[string]bool{}}
+	source := &fakeWorker{name: "a", instance: "dial-out:before-crash", store: r.p.store, addr: r.addr, running: map[string]bool{}}
 	stream, err := r.open(t, "before-crash", 1, 0, r.addr)
 	require.NoError(t, err)
 	peer := stream.run(unitWorkerHandler(source))
 	t.Cleanup(peer.Close)
-	target := &takeoverWorker{fakeWorker: &fakeWorker{store: r.p.store, addr: netip.MustParseAddrPort("127.0.0.1:17002"), running: map[string]bool{}}}
+	target := &takeoverWorker{fakeWorker: &fakeWorker{name: "b", store: r.p.store, addr: netip.MustParseAddrPort("127.0.0.1:17002"), running: map[string]bool{}}}
 	require.NoError(t, r.p.Register("b", target.addr, target))
 	// The ready frame confirms the address before control publishes the command link.
 	require.NoError(t, r.p.waitWorkerLink(ctx, r.addr))
@@ -58,13 +58,13 @@ func TestReturningWorkerAtSameAddressReceivesNewCallsAfterTakeover(t *testing.T)
 	old.observation.recoveryFinished(true)
 	r.p.mu.Unlock()
 	require.True(t, target.runs(id), "takeover completes before the worker returns")
-	leases, err := r.p.store.ListByWorker(ctx, r.addr)
+	leases, err := r.p.store.ListByWorker(ctx, source.OwnerID())
 	require.NoError(t, err)
 	require.Empty(t, leases)
 
 	// A fresh instance's hello must invoke Replace even at the same address.
 	// No operator replace request or manual heartbeat acknowledgement is sent.
-	returning := &fakeWorker{store: r.p.store, addr: r.addr, next: 100, running: map[string]bool{}}
+	returning := &fakeWorker{name: "a", instance: "dial-out:after-crash", store: r.p.store, addr: r.addr, next: 100, running: map[string]bool{}}
 	stream, err = r.open(t, "after-crash", 1, 0, r.addr)
 	require.NoError(t, err)
 	peer = stream.run(unitWorkerHandler(returning))
@@ -80,10 +80,10 @@ func TestReturningWorkerAtSameAddressReceivesNewCallsAfterTakeover(t *testing.T)
 	require.True(t, returning.runs(newID))
 	lease, err = r.p.store.Get(ctx, newID)
 	require.NoError(t, err)
-	require.Equal(t, r.addr, lease.Worker)
+	require.Equal(t, returning.OwnerID(), lease.Worker)
 	oldLease, err := r.p.store.Get(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, target.addr, oldLease.Worker)
+	require.Equal(t, target.OwnerID(), oldLease.Worker)
 	status, err := r.p.Status(ctx)
 	require.NoError(t, err)
 	require.Len(t, status.Takeovers, 1)

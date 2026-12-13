@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -533,7 +532,7 @@ func decodeLease(id string, result []interface{}) (Lease, error) {
 	if !workerOK || !epochOK || !expiresOK {
 		return Lease{}, errors.New("sessionstore: malformed lease fields")
 	}
-	worker, err := netip.ParseAddrPort(workerText)
+	worker, err := parseOwnerID(workerText)
 	if err != nil {
 		return Lease{}, err
 	}
@@ -559,7 +558,7 @@ func (r *Redis) allocate(ctx context.Context) (string, error) {
 	}
 	return strconv.FormatInt(epoch, 10), nil
 }
-func (r *Redis) indexKey(worker netip.AddrPort) string { return r.prefix + "worker:" + worker.String() }
+func (r *Redis) indexKey(worker OwnerID) string { return r.prefix + "owner:" + worker.String() }
 func indexMember(lease Lease) string {
 	raw, _ := json.Marshal(struct {
 		ID    string
@@ -602,7 +601,7 @@ const indexRefreshLua = `local remaining=redis.call('PTTL',KEYS[1]); if remainin
 
 var indexRefreshScript = redis.NewScript(indexRefreshLua)
 
-func (r *Redis) RefreshWorkerIndex(ctx context.Context, worker netip.AddrPort, ttl time.Duration) error {
+func (r *Redis) RefreshWorkerIndex(ctx context.Context, worker OwnerID, ttl time.Duration) error {
 	if !worker.IsValid() || ttl <= 0 {
 		return errors.New("sessionstore: index refresh needs a valid worker and positive TTL")
 	}
@@ -638,11 +637,11 @@ func (r *Redis) recoverTransition(candidate Lease, op string, cause error) (Leas
 	r.unindex(candidate)
 	return Lease{}, &TransientError{Op: op, Err: cause}
 }
-func candidateLease(id, epoch string, worker netip.AddrPort) Lease {
+func candidateLease(id, epoch string, worker OwnerID) Lease {
 	n, _ := strconv.ParseUint(epoch, 10, 64)
 	return Lease{SessionID: id, Worker: worker, Epoch: n}
 }
-func (r *Redis) Claim(ctx context.Context, id string, worker netip.AddrPort, ttl time.Duration) (Lease, error) {
+func (r *Redis) Claim(ctx context.Context, id string, worker OwnerID, ttl time.Duration) (Lease, error) {
 	var lease Lease
 	var err error
 	for range 3 {
@@ -653,12 +652,12 @@ func (r *Redis) Claim(ctx context.Context, id string, worker netip.AddrPort, ttl
 	}
 	return lease, err
 }
-func (r *Redis) claim(ctx context.Context, id string, worker netip.AddrPort, ttl time.Duration) (Lease, error) {
+func (r *Redis) claim(ctx context.Context, id string, worker OwnerID, ttl time.Duration) (Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return Lease{}, err
 	}
 	if !valid(id, worker, ttl) {
-		return Lease{}, errors.New("sessionstore: claim needs a session ID, address and positive TTL")
+		return Lease{}, errors.New("sessionstore: claim needs a session ID, owner ID and positive TTL")
 	}
 	epoch, err := r.allocate(ctx)
 	if err != nil {
@@ -717,7 +716,7 @@ func decodeClaimLease(id string, result []interface{}) (Lease, error) {
 	return lease, nil
 }
 
-func (r *Redis) Owner(ctx context.Context, id string) (netip.AddrPort, error) {
+func (r *Redis) Owner(ctx context.Context, id string) (OwnerID, error) {
 	lease, err := r.Get(ctx, id)
 	return lease.Worker, err
 }
@@ -738,7 +737,7 @@ func (r *Redis) Renew(ctx context.Context, lease Lease, ttl time.Duration) (Leas
 	}
 	return renewed, err
 }
-func (r *Redis) Transfer(ctx context.Context, from Lease, to netip.AddrPort, ttl time.Duration) (Lease, error) {
+func (r *Redis) Transfer(ctx context.Context, from Lease, to OwnerID, ttl time.Duration) (Lease, error) {
 	var lease Lease
 	var err error
 	for range 3 {
@@ -749,7 +748,7 @@ func (r *Redis) Transfer(ctx context.Context, from Lease, to netip.AddrPort, ttl
 	}
 	return lease, err
 }
-func (r *Redis) transfer(ctx context.Context, from Lease, to netip.AddrPort, ttl time.Duration) (Lease, error) {
+func (r *Redis) transfer(ctx context.Context, from Lease, to OwnerID, ttl time.Duration) (Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return Lease{}, err
 	}
@@ -876,18 +875,18 @@ func (r *Redis) openLegacyState(id string, blob []byte, seq string) ([]byte, err
 	}
 	return state, nil
 }
-func (r *Redis) ListByWorker(ctx context.Context, worker netip.AddrPort) ([]Lease, error) {
+func (r *Redis) ListByWorker(ctx context.Context, worker OwnerID) ([]Lease, error) {
 	return r.listWorkerClaims(ctx, worker, false)
 }
 
 // CreateRecoveryClaims requires a complete index before proving an expired
 // create absent. Ordinary worker discovery can still return healthy entries
 // alongside an unreadable or uncommitted one.
-func (r *Redis) CreateRecoveryClaims(ctx context.Context, worker netip.AddrPort) ([]Lease, error) {
+func (r *Redis) CreateRecoveryClaims(ctx context.Context, worker OwnerID) ([]Lease, error) {
 	return r.listWorkerClaims(ctx, worker, true)
 }
 
-func (r *Redis) listWorkerClaims(ctx context.Context, worker netip.AddrPort, complete bool) ([]Lease, error) {
+func (r *Redis) listWorkerClaims(ctx context.Context, worker OwnerID, complete bool) ([]Lease, error) {
 	var members []redis.Z
 	err := r.retryRead(ctx, "session_index_list", func() error {
 		var err error

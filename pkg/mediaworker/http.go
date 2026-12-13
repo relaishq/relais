@@ -90,9 +90,9 @@ const SessionInventoryLimit = 4096
 // InstalledSession is a local observation, never evidence of store ownership.
 // ExpiresAt is omitted: renewals do not change an installed tenure.
 type InstalledSession struct {
-	ID    string         `json:"id"`
-	Owner netip.AddrPort `json:"owner"`
-	Epoch uint64         `json:"epoch"`
+	ID    string               `json:"id"`
+	Owner sessionstore.OwnerID `json:"owner"`
+	Epoch uint64               `json:"epoch"`
 }
 
 type WorkerStatus struct {

@@ -110,9 +110,9 @@ func TestOwnershipExpiredStaleStatusPreservesSuccessor(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := p.Status(ctx); done <- err }()
 	<-gated.entered
-	next, err := base.Claim(ctx, id, b.addr, time.Minute)
+	next, err := base.Claim(ctx, id, b.OwnerID(), time.Minute)
 	require.NoError(t, err)
-	next, err = base.Transfer(ctx, next, a.addr, time.Minute)
+	next, err = base.Transfer(ctx, next, a.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, base.PutState(ctx, next, []byte("new tenure")))
 	close(gated.release)

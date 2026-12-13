@@ -50,16 +50,16 @@ func TestLegacyMoveRefusalRollsBackToAdmittedSplitSource(t *testing.T) {
 			return &legacyMovingAgent{state: agent.State{Version: 1, Bytes: []byte("accepted"), HasMoveOnly: true, MoveOnlyLength: 128 << 10}, move: bytes.Repeat([]byte{'m'}, 128<<10)}
 		}})
 	}
-	makeWorker := func(split bool, cap int, target bool) *mediaworker.Worker {
-		w, e := mediaworker.New(mediaworker.Config{SplitCheckpoints: split, SnapshotLimits: mediaworker.SnapshotLimits{MaxBytes: cap, BytesPerSecond: 81920}, Agent: mediaworker.AgentConfig{Factory: factory(target), CallbackTimeout: time.Second}, DisableFrameCache: true, Relay: &mediaworker.RelayConfig{Owners: store, Addr: router.WorkerAddr(), PublicAddr: router.PublicAddr()}})
+	makeWorker := func(name string, split bool, cap int, target bool) *mediaworker.Worker {
+		w, e := mediaworker.New(mediaworker.Config{Name: name, SplitCheckpoints: split, SnapshotLimits: mediaworker.SnapshotLimits{MaxBytes: cap, BytesPerSecond: 81920}, Agent: mediaworker.AgentConfig{Factory: factory(target), CallbackTimeout: time.Second}, DisableFrameCache: true, Relay: &mediaworker.RelayConfig{Owners: store, Addr: router.WorkerAddr(), PublicAddr: router.PublicAddr()}})
 		require.NoError(t, e)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
-		router.AddWorker(w.LocalAddr())
+		require.NoError(t, router.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 		return w
 	}
-	origin := makeWorker(false, 7168, false)
-	source := makeWorker(true, 7168, false)
-	target := makeWorker(true, 3072, true)
+	origin := makeWorker("0", false, 7168, false)
+	source := makeWorker("1", true, 7168, false)
+	target := makeWorker("2", true, 3072, true)
 	require.NoError(t, plane.Register("0", origin.LocalAddr(), origin))
 	server := httptest.NewServer(plane.ProcessHandler())
 	defer server.Close()
@@ -88,7 +88,7 @@ func TestLegacyMoveRefusalRollsBackToAdmittedSplitSource(t *testing.T) {
 	require.Zero(t, targetCreated.Load())
 	owner, err := store.Get(ctx, call.SessionID())
 	require.NoError(t, err)
-	require.Equal(t, source.LocalAddr(), owner.Worker)
+	require.Equal(t, source.OwnerID(), owner.Worker)
 	require.NoError(t, call.SendMedia(ctx, 100*time.Millisecond))
 	_, err = call.Hangup(ctx)
 	require.NoError(t, err)

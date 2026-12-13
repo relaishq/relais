@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/relayleg"
@@ -42,9 +44,9 @@ func TestTestRegistrationAndDemoAllowImmediatePlannedMove(t *testing.T) {
 	sourceServer := fixtureServer("source", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.Method + " " + req.URL.Path {
 		case "GET /status":
-			privateapi.Write(w, mediaworker.WorkerStatus{Address: sourceAddress})
+			privateapi.Write(w, mediaworker.WorkerStatus{Address: sourceAddress, Instance: testowner.ID("source").Instance})
 		case "POST /sessions":
-			lease, claimErr := store.Claim(req.Context(), "existing-call", sourceAddress, time.Minute)
+			lease, claimErr := store.Claim(req.Context(), "existing-call", testowner.ID("source"), time.Minute)
 			require.NoError(t, claimErr)
 			privateapi.Write(w, mediaworker.CreateReply{ID: lease.SessionID, Answer: "answer", Lease: lease})
 		case "POST /sessions/existing-call/export":
@@ -62,12 +64,12 @@ func TestTestRegistrationAndDemoAllowImmediatePlannedMove(t *testing.T) {
 	workerServer := fixtureServer("fresh", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.Method + " " + req.URL.Path {
 		case "GET /status":
-			privateapi.Write(w, mediaworker.WorkerStatus{Address: address})
+			privateapi.Write(w, mediaworker.WorkerStatus{Address: address, Instance: testowner.ID("fresh").Instance})
 		case "POST /resume":
 			var input mediaworker.ResumeRequest
 			if privateapi.Read(w, req, &input) {
 				require.Equal(t, []byte("snapshot"), input.State)
-				require.Equal(t, address, input.Lease.Worker)
+				require.Equal(t, testowner.ID("fresh"), input.Lease.Worker)
 				privateapi.Write(w, mediaworker.ResumeReply{ID: input.Lease.SessionID})
 			}
 		default:
@@ -120,7 +122,7 @@ func TestTestRegistrationAndDemoAllowImmediatePlannedMove(t *testing.T) {
 	require.NoError(t, <-barrierDone)
 	lease, err := store.Get(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, address, lease.Worker)
+	require.Equal(t, testowner.ID("fresh"), lease.Worker)
 }
 
 func TestTestRegistrationRelayFailurePreventsSelection(t *testing.T) {
@@ -137,7 +139,7 @@ func TestTestRegistrationRelayFailurePreventsSelection(t *testing.T) {
 	remoteRelay.URL = relayServer.URL
 	address := netip.MustParseAddrPort("10.0.0.10:41010")
 	workerServer := fixtureServer("fresh", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: address})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: address, Instance: testowner.ID("fresh").Instance})
 	}))
 	t.Cleanup(workerServer.Close)
 	client := testWorkerClient()

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -339,7 +338,7 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 		}
 		return empty, fmt.Errorf("%w: lookup: %v", mediaworker.ErrCreatePending, err)
 	}
-	if reply.ID == "" || (reply.Answer == "" && !recoverTenure) || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != intent.Address || reply.Lease.Epoch == 0 {
+	if reply.ID == "" || (reply.Answer == "" && !recoverTenure) || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != intent.ownerID() || reply.Lease.Epoch == 0 {
 		return empty, mediaworker.ErrCreatePending
 	}
 	if intent.Disposition == "" {
@@ -376,7 +375,7 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 // carrying this key can belong to the operation. Ownership recovery handles
 // any subsequent move, end or orphan cleanup.
 func (p *Plane) accountFinishedCreate(ctx context.Context, key string, intent *createIntent) error {
-	leases, err := p.store.ListByWorker(ctx, intent.Address)
+	leases, err := p.store.ListByWorker(ctx, intent.ownerID())
 	if err != nil {
 		return err
 	}
@@ -631,15 +630,15 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 			return nil
 		}
 	} else if settler, ok := p.store.(interface {
-		SettleWorkerTransitions(context.Context, netip.AddrPort) error
+		SettleWorkerTransitions(context.Context, sessionstore.OwnerID) error
 	}); ok {
-		if err := settler.SettleWorkerTransitions(ctx, intent.Address); err != nil {
+		if err := settler.SettleWorkerTransitions(ctx, intent.ownerID()); err != nil {
 			return err
 		}
 	}
 	// A claim precedes installation. On a live worker, require its matching
 	// installed tenure. After recovery, require absence of the old claim.
-	leases, err := p.store.ListByWorker(ctx, intent.Address)
+	leases, err := p.store.ListByWorker(ctx, intent.ownerID())
 	if err != nil {
 		return err
 	}

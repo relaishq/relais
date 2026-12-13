@@ -158,13 +158,14 @@ func (s *restartProcesses) assertOwners(t *testing.T) {
 			continue
 		}
 		for _, entry := range local.Inventory {
+			require.Equal(t, local.Instance, entry.Owner.Instance)
 			observed[entry.ID] = append(observed[entry.ID], entry)
 		}
 	}
 	for _, call := range status.Calls {
 		var matching int
 		for _, entry := range observed[call.ID] {
-			if entry.Owner == call.Address && entry.Epoch == call.Epoch {
+			if entry.Owner.Name == call.Owner && entry.Epoch == call.Epoch {
 				matching++
 			}
 		}

@@ -26,7 +26,7 @@ func TestHTTPWorkerReplacementRebuildBeforeFirstHeartbeat(t *testing.T) {
 	store := sessionstore.NewMemory()
 	oldAddr := netip.MustParseAddrPort("127.0.0.1:23541")
 	newAddr := netip.MustParseAddrPort("127.0.0.1:23542")
-	returning := &fakeWorker{store: store, addr: newAddr, running: map[string]bool{}}
+	returning := &fakeWorker{name: "a", instance: "replacement", store: store, addr: newAddr, running: map[string]bool{}}
 	server := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/status" {
 			privateapi.Write(w, mediaworker.WorkerStatus{Address: newAddr, Instance: "replacement", InventoryKnown: true})
@@ -72,10 +72,13 @@ func testHTTPWorkerMissedCrash(t *testing.T, mode string) {
 	ctx := context.Background()
 	store := &failingControlJournal{Memory: sessionstore.NewMemory()}
 	addr := netip.MustParseAddrPort("127.0.0.1:23531")
-	lease, err := store.Claim(ctx, "crashed-call", addr, time.Minute)
+	lease, err := store.Claim(ctx, "crashed-call", sessionstore.OwnerID{Name: "a", Instance: "before-crash"}, time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, store.PutState(ctx, lease, takeoverSnapshot(t, lease.SessionID, 0)))
-	returning := &fakeWorker{store: store, addr: addr, next: 100, running: map[string]bool{}}
+	returning := &fakeWorker{name: "a", instance: "after-crash", store: store, addr: addr, next: 100, running: map[string]bool{}}
+	if mode == "same-instance-heartbeat-gap" {
+		returning.instance = lease.Worker.Instance
+	}
 	var crashed atomic.Bool
 	crashed.Store(mode != "paused-death-check" && mode != "status-observation" && mode != "same-instance-heartbeat-gap")
 	// Control missed the crash. Its saved registration names the old process;
@@ -83,7 +86,7 @@ func testHTTPWorkerMissedCrash(t *testing.T, mode string) {
 	worker := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/status" {
 			status := mediaworker.WorkerStatus{Address: addr, Instance: "before-crash", InventoryKnown: true,
-				Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: addr, Epoch: lease.Epoch}}}
+				Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: sessionstore.OwnerID{Name: "a", Instance: "before-crash"}, Epoch: lease.Epoch}}}
 			if crashed.Load() {
 				status.Instance, status.Inventory, status.Sessions = "after-crash", nil, 0
 				if mode == "same-instance-heartbeat-gap" {
@@ -102,11 +105,11 @@ func testHTTPWorkerMissedCrash(t *testing.T, mode string) {
 	p.SetRelayReady(true)
 	const predecessor = "before-crash"
 	require.NoError(t, p.controlRecord(ctx, "worker:a", FixedWorker{Name: "a", URL: worker.URL, Address: addr, Instance: predecessor}))
-	target := &takeoverWorker{fakeWorker: &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:23532"), running: map[string]bool{}}}
+	target := &takeoverWorker{fakeWorker: &fakeWorker{name: "b", store: store, addr: netip.MustParseAddrPort("127.0.0.1:23532"), running: map[string]bool{}}}
 	targetServer := fixtureServer("b", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/status":
-			privateapi.Write(w, mediaworker.WorkerStatus{Address: target.addr, InventoryKnown: true})
+			privateapi.Write(w, mediaworker.WorkerStatus{Address: target.addr, Instance: target.OwnerID().Instance, InventoryKnown: true})
 		case "/resume":
 			var req mediaworker.ResumeRequest
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
@@ -163,7 +166,7 @@ func testHTTPWorkerMissedCrash(t *testing.T, mode string) {
 	require.True(t, target.runs(lease.SessionID))
 	recovered, err := store.Get(ctx, lease.SessionID)
 	require.NoError(t, err)
-	require.Equal(t, target.addr, recovered.Worker)
+	require.Equal(t, target.OwnerID(), recovered.Worker)
 	require.ErrorIs(t, hb.Heartbeat(addr), mediaworker.ErrRejoinRequired)
 	require.True(t, p.workers["a"].observation.dead, "the challenge is not an acknowledgement")
 	if mode == "rejoin-record-error" {

@@ -156,7 +156,7 @@ func newHTTPSystemWithSettings(t *testing.T, source, target, routing *lostReply,
 		if i == 0 && settings.sourceLeg != nil {
 			leg = settings.sourceLeg(leg)
 		}
-		w, err := mediaworker.New(mediaworker.Config{ListenAddr: "127.0.0.1:0", Agent: settings.agent, FrameCache: settings.cache, PacketTrace: settings.packetTrace, Relay: &mediaworker.RelayConfig{Addr: leg, PublicAddr: r.PublicAddr(), Owners: workerStore, DialOut: settings.dialOut && i == 0}})
+		w, err := mediaworker.New(mediaworker.Config{Name: name, ListenAddr: "127.0.0.1:0", Agent: settings.agent, FrameCache: settings.cache, PacketTrace: settings.packetTrace, Relay: &mediaworker.RelayConfig{Addr: leg, PublicAddr: r.PublicAddr(), Owners: workerStore, DialOut: settings.dialOut && i == 0}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		ws := httptest.NewServer(w.PrivateHandler())
@@ -176,7 +176,7 @@ func newHTTPSystemWithSettings(t *testing.T, source, target, routing *lostReply,
 			rw.Client = &http.Client{Transport: settings.targetTransport, Timeout: 2 * time.Second}
 		}
 		if !settings.dialOut || i != 0 {
-			require.NoError(t, rr.AddWorker(context.Background(), w.LocalAddr()))
+			require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 			require.NoError(t, plane.Register(name, w.LocalAddr(), rw))
 		}
 		system.workers = append(system.workers, w)

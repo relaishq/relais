@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"os/exec"
 	"strconv"
@@ -16,6 +15,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/relaishq/relais/pkg/storage"
@@ -45,7 +46,7 @@ func TestUsageExportReplaysLostAcknowledgementOnNextWake(t *testing.T) {
 	g, err := s.ClaimControl(ctx, "control", 10*time.Second)
 	require.NoError(t, err)
 	require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipReservation(ctx), g, "create:first", json.RawMessage("{}")))
-	require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipAdmission(ctx, sessionstore.Lease{SessionID: "call", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:8080")}), g, "create:first", nil))
+	require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipAdmission(ctx, sessionstore.Lease{SessionID: "call", Epoch: 1, Worker: testowner.ID("worker-8080")}), g, "create:first", nil))
 
 	var mu sync.Mutex
 	var attempts []string
@@ -115,7 +116,7 @@ func TestUsageExporterWaitsForAdmissionAndCancelsOnExit(t *testing.T) {
 	g, err := s.ClaimControl(ctx, "prior", time.Second)
 	require.NoError(t, err)
 	require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipReservation(ctx), g, "create:first", json.RawMessage("{}")))
-	member := sessionstore.Lease{SessionID: "first", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:8080")}
+	member := sessionstore.Lease{SessionID: "first", Epoch: 1, Worker: testowner.ID("worker-8080")}
 	require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipAdmission(ctx, member), g, "create:first", nil))
 	require.NoError(t, s.ReleaseControl(ctx, g))
 
@@ -170,7 +171,7 @@ func TestUsageExporterDrainsBacklogWhileAwake(t *testing.T) {
 	require.NoError(t, s.ConfigureUsage(time.Hour))
 	g, err := s.ClaimControl(ctx, "control", 10*time.Second)
 	require.NoError(t, err)
-	member := sessionstore.Lease{SessionID: "call", Worker: netip.MustParseAddrPort("127.0.0.1:8080")}
+	member := sessionstore.Lease{SessionID: "call", Worker: testowner.ID("worker-8080")}
 	for range 129 {
 		member.Epoch++
 		require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipReservation(ctx), g, "create:fill", json.RawMessage("{}")))
@@ -234,7 +235,7 @@ func TestUsageExportRequiresNoContent(t *testing.T) {
 	require.NoError(t, s.ConfigureUsage(time.Hour))
 	g, err := s.ClaimControl(ctx, "prior", 10*time.Second)
 	require.NoError(t, err)
-	member := sessionstore.Lease{SessionID: "call", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:8080")}
+	member := sessionstore.Lease{SessionID: "call", Epoch: 1, Worker: testowner.ID("worker-8080")}
 	require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipReservation(ctx), g, "create:first", json.RawMessage("{}")))
 	require.NoError(t, s.PutControlRecord(sessionstore.WithMembershipAdmission(ctx, member), g, "create:first", nil))
 	for _, status := range []int{http.StatusOK, http.StatusFound, http.StatusInternalServerError} {

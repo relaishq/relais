@@ -39,7 +39,7 @@ func (h *Harness) RestartWorker(worker int) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	old := h.workers.list[worker]
-	cfg := mediaworker.Config{CheckpointEnvelope: t.checkpointEnvelope, LoggerFactory: t.loggerFactory, SnapshotInterval: t.snapshotInterval, SnapshotLimits: harnessSnapshotLimits(t.snapshotInterval),
+	cfg := mediaworker.Config{Name: strconv.Itoa(worker), CheckpointEnvelope: t.checkpointEnvelope, LoggerFactory: t.loggerFactory, SnapshotInterval: t.snapshotInterval, SnapshotLimits: harnessSnapshotLimits(t.snapshotInterval),
 		Agent:      mediaworker.AgentConfig{CallbackTimeout: t.agentCallbackTimeout},
 		FrameCache: t.frames, DisableFrameCache: t.disableFrameCache, DisableResumePLI: t.disableResumePLI,
 		Relay: &mediaworker.RelayConfig{Addr: t.relay.WorkerAddr(), PublicAddr: t.relay.PublicAddr(), Owners: t.owners}}
@@ -56,7 +56,9 @@ func (h *Harness) RestartWorker(worker int) error {
 			return err
 		}
 	}
-	t.relay.AddWorker(fresh.LocalAddr())
+	if err := t.relay.RegisterOwner(fresh.OwnerID(), fresh.LocalAddr()); err != nil {
+		return errors.Join(err, fresh.Close())
+	}
 	if err := t.plane.Replace(strconv.Itoa(worker), fresh.LocalAddr(), fresh); err != nil {
 		t.relay.RemoveWorker(fresh.LocalAddr())
 		_ = fresh.Close()

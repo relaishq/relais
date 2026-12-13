@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,8 +18,8 @@ func TestConcurrentListingAndTransitions(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		s := factory(t)
 		ctx := context.Background()
-		a := netip.MustParseAddrPort("127.0.0.1:1")
-		b := netip.MustParseAddrPort("127.0.0.1:2")
+		a := fixtureOwner("w1")
+		b := fixtureOwner("w2")
 		done := make(chan struct{})
 		var listings sync.WaitGroup
 		listings.Add(1)
@@ -32,7 +31,7 @@ func TestConcurrentListingAndTransitions(t *testing.T) {
 					return
 				default:
 				}
-				for _, w := range []netip.AddrPort{a, b} {
+				for _, w := range []OwnerID{a, b} {
 					_, err := s.ListByWorker(ctx, w)
 					if err != nil {
 						t.Errorf("listing: %v", err)
@@ -91,7 +90,11 @@ func (h *overtakeHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (cont
 		h.attempts++
 		h.epochs = append(h.epochs, epoch)
 		if h.attempts <= 2 {
-			_, _, err := h.store.Settle(ctx, candidateLease(id, epoch, netip.MustParseAddrPort(worker)))
+			owner, err := parseOwnerID(worker)
+			if err != nil {
+				return ctx, err
+			}
+			_, _, err = h.store.Settle(ctx, candidateLease(id, epoch, owner))
 			return ctx, err
 		}
 	}
@@ -102,8 +105,8 @@ func TestRedisRetriesOvertakenEpochWithFreshCandidates(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
-			a := netip.MustParseAddrPort("127.0.0.1:1")
-			b := netip.MustParseAddrPort("127.0.0.1:2")
+			a := fixtureOwner("w1")
+			b := fixtureOwner("w2")
 			require.NoError(t, r.client.ScriptLoad(ctx, sessionLua).Err())
 			var lease Lease
 			var err error
@@ -178,7 +181,7 @@ func (h *listingWireHook) BeforeProcessPipeline(ctx context.Context, cmds []redi
 func TestRedisListingWireSizeAndColdScriptRecovery(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	a := netip.MustParseAddrPort("127.0.0.1:1")
+	a := fixtureOwner("w1")
 	for i := range 1000 {
 		_, err := r.Claim(ctx, fmt.Sprintf("listing-%04d", i), a, time.Minute)
 		require.NoError(t, err)
@@ -228,7 +231,7 @@ func TestRedisPostCommitRepairDoesNotDelayCaller(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	lease, err := r.Claim(ctx, "async-repair", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+	lease, err := r.Claim(ctx, "async-repair", fixtureOwner("w1"), time.Minute)
 	require.NoError(t, err)
 	require.Less(t, time.Since(started), 1500*time.Millisecond)
 	select {

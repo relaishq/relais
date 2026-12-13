@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/operatorgates/bindingtest"
 	"github.com/relaishq/relais/internal/operatorgates/clocks"
 	"github.com/relaishq/relais/internal/operatorgates/inventory"
@@ -432,7 +434,7 @@ func TestMeasurementKnownAllowanceFailureDominates(t *testing.T) {
 	p := MeasurePorts{ProcedurePorts: g.p, Calls: 1}
 	p.Observe = func(context.Context, time.Duration) (MeasurementObservation, error) {
 		s := controlplane.Status{Ready: true, Calls: []controlplane.CallStatus{{ID: "original", Owner: "w1", Epoch: 1}}, Workers: []controlplane.WorkerStatus{{Name: "w1", Address: g.c.Parameters.Workers["w1"].Media}, {Name: "w2", Address: g.c.Parameters.Workers["w2"].Media}}, Pool: controlplane.PoolSample{Cap: 2}}
-		return MeasurementObservation{Status: &s, Local: map[string]mediaworker.WorkerStatus{"w1": {InventoryKnown: true, Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: "original", Epoch: 1, Owner: g.c.Parameters.Workers["w1"].Media}}}, "w2": {InventoryKnown: true, Inventory: []mediaworker.InstalledSession{}}}}, nil
+		return MeasurementObservation{Status: &s, Local: map[string]mediaworker.WorkerStatus{"w1": {Address: g.c.Parameters.Workers["w1"].Media, Instance: testowner.ID("w1").Instance, InventoryKnown: true, Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: "original", Epoch: 1, Owner: testowner.ID("w1")}}}, "w2": {Address: g.c.Parameters.Workers["w2"].Media, Instance: testowner.ID("w2").Instance, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{}}}}, nil
 	}
 	p.Collect = func(context.Context, time.Duration) <-chan MeasurementCollection {
 		ch := make(chan MeasurementCollection, 1)
@@ -851,7 +853,7 @@ func TestCollectionUnknownStopsObservationsAndPreservesFailure(t *testing.T) {
 					return MeasurementObservation{Status: s}, fault("command-result-unknown")
 				}
 				s := controlplane.Status{Ready: true, Calls: []controlplane.CallStatus{{ID: "original", Owner: "w1", Epoch: 1}}, Workers: []controlplane.WorkerStatus{{Name: "w1", Address: g.c.Parameters.Workers["w1"].Media}, {Name: "w2", Address: g.c.Parameters.Workers["w2"].Media}}, Pool: controlplane.PoolSample{Cap: 2}}
-				return MeasurementObservation{Status: &s, Local: map[string]mediaworker.WorkerStatus{"w1": {InventoryKnown: true, Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: "original", Epoch: 1, Owner: g.c.Parameters.Workers["w1"].Media}}}, "w2": {InventoryKnown: true, Inventory: []mediaworker.InstalledSession{}}}}, nil
+				return MeasurementObservation{Status: &s, Local: map[string]mediaworker.WorkerStatus{"w1": {Address: g.c.Parameters.Workers["w1"].Media, Instance: testowner.ID("w1").Instance, InventoryKnown: true, Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: "original", Epoch: 1, Owner: testowner.ID("w1")}}}, "w2": {Address: g.c.Parameters.Workers["w2"].Media, Instance: testowner.ID("w2").Instance, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{}}}}, nil
 			}
 			p.Collect = func(ctx context.Context, _ time.Duration) <-chan MeasurementCollection {
 				if failure == "none" {

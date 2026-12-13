@@ -88,7 +88,7 @@ func TestPersistedRelayMoveUsesCurrentGenerationBothStores(t *testing.T) {
 		record := persistedRoute(t, routes, caller.addr(), func(record sessionstore.Route) bool { return true })
 		lease, err := store.Get(context.Background(), sessionA)
 		require.NoError(t, err)
-		next, err := store.Transfer(context.Background(), lease, b.addr(), time.Minute)
+		next, err := store.Transfer(context.Background(), lease, relayFixtureOwner(b.addr()), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, sys.relay.MoveSession(sessionA, a.addr(), b.addr()))
 		moved := persistedRoute(t, routes, caller.addr(), func(record sessionstore.Route) bool { return record.Generation == next.Epoch })
@@ -119,7 +119,7 @@ func TestPersistedRelayHangupAndNewGenerationInvalidateBothStores(t *testing.T) 
 					require.NoError(t, store.Release(context.Background(), lease))
 					sys.relay.ForgetSession(sessionA)
 				case "new-generation":
-					_, err = store.Transfer(context.Background(), lease, b.addr(), time.Minute)
+					_, err = store.Transfer(context.Background(), lease, relayFixtureOwner(b.addr()), time.Minute)
 					require.NoError(t, err)
 				case "forget":
 					sys.relay.ForgetSession(sessionA)
@@ -226,7 +226,7 @@ func TestRouteWritesAreBoundedAndNeverBlockMedia(t *testing.T) {
 func TestRouteRestoreLimitStartsWithPartialRoutes(t *testing.T) {
 	store := sessionstore.NewMemory()
 	owner := netip.MustParseAddrPort("127.0.0.1:6100")
-	lease, err := store.Claim(context.Background(), sessionA, owner, time.Minute)
+	lease, err := store.Claim(context.Background(), sessionA, relayFixtureOwner(owner), time.Minute)
 	require.NoError(t, err)
 	now := time.Now()
 	for _, port := range []uint16{6101, 6102} {

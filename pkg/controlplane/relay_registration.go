@@ -3,16 +3,20 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/netip"
 
+	"github.com/relaishq/relais/internal/privateapi"
+
 	"github.com/relaishq/relais/pkg/relay"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 // RegisterRelayWorkers restores a restarted relay's private-leg allowlist.
 // It snapshots only live registrations and does not affect heartbeat/rejoin or
 // lease ownership. Network work never holds the plane's registry lock.
 func (p *Plane) RegisterRelayWorkers(ctx context.Context, relay interface {
-	AddWorker(context.Context, netip.AddrPort) error
+	RegisterOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error
 }) error {
 	p.mu.Lock()
 	workers := make([]*registration, 0, len(p.workers))
@@ -41,7 +45,7 @@ type RelayWorkerRegistry struct {
 
 func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 	Status(context.Context) (relay.RelayStatus, error)
-	AddWorker(context.Context, netip.AddrPort) error
+	RegisterOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error
 }) error {
 	if !p.controlAuthority() {
 		return ErrNotReady
@@ -121,19 +125,92 @@ func (s *RelayWorkerRegistry) Registered() int { return len(s.registered) }
 // The address may be reused. Hold this registration's enrollment lock across
 // the acknowledgement so retirement can revoke the exact instance afterwards.
 func (p *Plane) enrollLeg(ctx context.Context, w *registration, r interface {
-	AddWorker(context.Context, netip.AddrPort) error
+	RegisterOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error
 }) error {
 	w.legMu.Lock()
 	defer w.legMu.Unlock()
 	p.mu.Lock()
 	current := p.workers[w.name] == w && w.observation.knowledge().relayEligible
-	instance := w.processInstanceLocked()
+	owner := w.ownerIDLocked()
 	p.mu.Unlock()
 	if !current {
 		return ErrNotReady
 	}
-	if remote, ok := r.(*RemoteRelay); ok && p.producerCoverage != nil {
-		return remote.enrollInstance(ctx, w.addr, "", instance)
+	if p.workerUsesLink(w.name, w.worker) {
+		remote, ok := r.(*RemoteRelay)
+		if !ok {
+			return ErrNotReady
+		}
+		return p.links.enroll(ctx, w, remote)
 	}
-	return r.AddWorker(ctx, w.addr)
+	return r.RegisterOwner(ctx, owner, w.addr)
+}
+
+// enroll issues the first relay token on the already authenticated command stream.
+func (l *WorkerLinks) enroll(ctx context.Context, w *registration, target *RemoteRelay) error {
+	e := l.entry(w.name)
+	select {
+	case e.admission <- struct{}{}:
+		defer func() { <-e.admission }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	e.mu.Lock()
+	peer := e.peer
+	e.mu.Unlock()
+	p := l.plane
+	p.mu.Lock()
+	current := p.workers[w.name] == w && w.observation.knowledge().relayEligible && !w.observation.linkDown
+	owner := w.ownerIDLocked()
+	p.mu.Unlock()
+	if !current || peer == nil || !p.controlAuthority() {
+		return ErrNotReady
+	}
+	if w.addr.IsValid() {
+		if e.legRelay == nil || target.URL != e.legRelay.URL || e.legToken == "" {
+			return ErrNotReady
+		}
+		return target.enrollInstance(ctx, w.addr, e.legToken, owner)
+	}
+	token := randomToken()
+	if err := target.ExpectWorker(ctx, token, owner); err != nil {
+		return err
+	}
+	var observed LinkAddress
+	request := relay.WorkerRequest{Owner: owner, Token: token}
+	err := privateapi.Do(ctx, &http.Client{Transport: peer, Timeout: privateapi.Timeout}, "http://worker", http.MethodPost, "/leg-bind", request, &observed, nil)
+	if err == nil {
+		err = target.enrollInstance(ctx, observed.Address, token, owner)
+	}
+	if err == nil {
+		err = p.installFirstLeg(ctx, w, observed.Address)
+	}
+	if err != nil {
+		peer.Close()
+		return err
+	}
+	e.legRelay, e.legToken = target, token
+	return nil
+}
+
+// The pending registration has no routable address and cannot receive ordinary
+// placements. Its leases may already exist when the first tuple is confirmed.
+func (p *Plane) installFirstLeg(ctx context.Context, old *registration, to netip.AddrPort) error {
+	if !to.IsValid() || old.addr.IsValid() {
+		return ErrNotReady
+	}
+	if err := p.saveLinkRecord(ctx, old.name, to, netip.AddrPort{}, nil, 0); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.workers[old.name] != old || p.owner(to) != nil || !old.observation.knowledge().relayEligible {
+		return ErrNotReady
+	}
+	next := &registration{name: old.name, addr: to, worker: old.worker, instance: old.instance, linkInstance: old.linkInstance, linkSequence: old.linkSequence, observation: old.observation, lastContact: old.lastContact, operatorDraining: old.operatorDraining}
+	next.observation.relayRegistered()
+	p.workers[old.name] = next
+	p.loadVersion++
+	p.observationChangedLocked()
+	return nil
 }

@@ -34,7 +34,7 @@ func (w *droppedCreateReply) CreateKeyed(ctx context.Context, req mediaworker.Cr
 func newWakeCreateWorker(t *testing.T, store sessionstore.Store) (*droppedCreateReply, CreateInput) {
 	t.Helper()
 	addr := netip.MustParseAddrPort("127.0.0.1:1")
-	worker, err := mediaworker.New(mediaworker.Config{ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, Owners: store}})
+	worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, Owners: store}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, worker.Close()) })
 	offer, err := os.ReadFile("../callharness/testdata/chrome-offer.sdp")

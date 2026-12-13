@@ -9,25 +9,36 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
 type fakeWorker struct {
-	store         sessionstore.Store
-	addr          netip.AddrPort
-	running       map[string]bool
-	mu            sync.Mutex
-	next          int
-	exportGate    chan struct{}
-	exportCancel  context.CancelFunc
-	exported      chan struct{}
-	resumeError   bool
-	resumeStarted chan struct{}
-	resumeGate    chan struct{}
-	createStarted chan struct{}
-	createGate    chan struct{}
+	name, instance string
+	store          sessionstore.Store
+	addr           netip.AddrPort
+	running        map[string]bool
+	mu             sync.Mutex
+	next           int
+	exportGate     chan struct{}
+	exportCancel   context.CancelFunc
+	exported       chan struct{}
+	resumeError    bool
+	resumeStarted  chan struct{}
+	resumeGate     chan struct{}
+	createStarted  chan struct{}
+	createGate     chan struct{}
+}
+
+func (w *fakeWorker) OwnerID() sessionstore.OwnerID {
+	owner := testowner.ID(w.name)
+	if w.instance != "" {
+		owner.Instance = w.instance
+	}
+	return owner
 }
 
 func (w *fakeWorker) CreateSession(ctx context.Context, _ string) (string, string, error) {
@@ -43,7 +54,7 @@ func (w *fakeWorker) CreateSession(ctx context.Context, _ string) (string, strin
 	defer w.mu.Unlock()
 	w.next++
 	id := fmt.Sprintf("%s-%d", w.addr, w.next)
-	if _, err := w.store.Claim(ctx, id, w.addr, time.Minute); err != nil {
+	if _, err := w.store.Claim(ctx, id, w.OwnerID(), time.Minute); err != nil {
 		return "", "", err
 	}
 	w.running[id] = true
@@ -51,7 +62,7 @@ func (w *fakeWorker) CreateSession(ctx context.Context, _ string) (string, strin
 }
 
 func (w *fakeWorker) StatusSnapshot() mediaworker.WorkerStatus {
-	return mediaworker.WorkerStatus{Instance: w.addr.String(), Address: w.addr}
+	return mediaworker.WorkerStatus{Instance: w.OwnerID().Instance, Address: w.addr}
 }
 
 func (w *fakeWorker) CreateKeyed(ctx context.Context, req mediaworker.CreateRequest) (mediaworker.CreateReply, error) {
@@ -158,8 +169,8 @@ func setup(t *testing.T) (*Plane, *fakeWorker, *fakeWorker, *fakeRelay) {
 	m := sessionstore.NewMemory()
 	r := &fakeRelay{}
 	p := New(r, m)
-	a := &fakeWorker{store: m, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}
-	b := &fakeWorker{store: m, addr: netip.MustParseAddrPort("127.0.0.1:2"), running: map[string]bool{}}
+	a := &fakeWorker{name: "a", store: m, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}
+	b := &fakeWorker{name: "b", store: m, addr: netip.MustParseAddrPort("127.0.0.1:2"), running: map[string]bool{}}
 	require.NoError(t, p.Register("a", a.addr, a))
 	require.NoError(t, p.Register("b", b.addr, b))
 	return p, a, b, r
@@ -214,7 +225,7 @@ func TestMoveAndRollback(t *testing.T) {
 				require.False(t, b.runs(id))
 				lease, err := p.store.Get(context.Background(), id)
 				require.NoError(t, err)
-				require.Equal(t, a.addr, lease.Worker)
+				require.Equal(t, a.OwnerID(), lease.Worker)
 				if failure == "transfer" {
 					require.EqualValues(t, 1, lease.Epoch)
 				} else {

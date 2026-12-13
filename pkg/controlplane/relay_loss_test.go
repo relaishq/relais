@@ -294,7 +294,7 @@ func TestRelayLossExpiredOwnerLeaseRetriesAfterTakeover(t *testing.T) {
 		require.NoError(t, err)
 		c.relayCapable, c.relayMode = false, sessionstore.RelayConfirmNone
 		ctx := context.Background()
-		owned, err := store.Transfer(ctx, c.lease, b.addr, time.Minute)
+		owned, err := store.Transfer(ctx, c.lease, b.OwnerID(), time.Minute)
 		require.NoError(t, err)
 		c.rememberLease(owned)
 		a.mu.Lock()
@@ -319,7 +319,7 @@ func TestRelayLossExpiredOwnerLeaseRetriesAfterTakeover(t *testing.T) {
 		detected := p.relaySet["r1"].lostAt
 		p.mu.Unlock()
 		// Takeover changes the owner, but preserves the call's relay assignment.
-		resumed, err := store.Transfer(ctx, owned, a.addr, time.Minute)
+		resumed, err := store.Transfer(ctx, owned, a.OwnerID(), time.Minute)
 		require.NoError(t, err)
 		c.rememberLease(resumed)
 		a.mu.Lock()
@@ -338,7 +338,7 @@ func TestRelayLossExpiredOwnerLeaseRetriesAfterTakeover(t *testing.T) {
 		c.relayEpisodeMu.Unlock()
 		require.NotNil(t, episode, "temporary NotFound must not suppress the restored call's watchdog")
 		require.Equal(t, detected.Add(relayRecoveryLimit), episode.deadline)
-		require.Equal(t, a.addr, episode.proposal().Lease.Worker)
+		require.Equal(t, a.OwnerID(), episode.proposal().Lease.Worker)
 		require.EqualValues(t, 3, counted.owners.Load(), "retry missing ownership until takeover restores it")
 		for range 3 {
 			require.ErrorIs(t, p.loseRelay(ctx, "r1", 0), mediaworker.ErrClosed)

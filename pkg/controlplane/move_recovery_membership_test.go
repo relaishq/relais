@@ -49,7 +49,7 @@ func replaceAfterStaleRecoveryWork(t *testing.T, p *Plane) weak.Pointer[registra
 	p.mu.Unlock()
 	require.Len(t, planned, 1)
 	require.Equal(t, planned, death)
-	require.Equal(t, p.workers["b"].addr, death[0].Worker)
+	require.Equal(t, p.ownerID(p.workers["b"]), death[0].Worker)
 	expireObservedWorker(t, source)
 	result := p.recovery.recover(ctx, source, planned[0], time.Now())
 	require.NotNil(t, result)
@@ -59,7 +59,7 @@ func replaceAfterStaleRecoveryWork(t *testing.T, p *Plane) weak.Pointer[registra
 	recovered := p.recoverWorker(ctx, source, time.Now())
 	require.True(t, recovered)
 	source.observation.recoveryFinished(recovered)
-	replacement := &fakeWorker{store: base, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}
+	replacement := &fakeWorker{name: "a", instance: "replacement", store: base, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}
 	require.NoError(t, p.Replace("a", replacement.addr, replacement))
 	require.NotSame(t, source, p.workers["a"])
 	return old

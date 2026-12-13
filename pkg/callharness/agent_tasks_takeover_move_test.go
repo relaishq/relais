@@ -62,13 +62,13 @@ func startTaskHarness3(t *testing.T, store sessionstore.Store, regs []agenthost.
 	plane := controlplane.New(r, store)
 	sys := &agentHarnessSystem{plane: plane, store: store}
 	for i := range 3 {
-		w, err := mediaworker.New(mediaworker.Config{Agent: mediaworker.AgentConfig{Factory: func(id string) legacy.Agent {
+		w, err := mediaworker.New(mediaworker.Config{Name: strconv.Itoa(i), Agent: mediaworker.AgentConfig{Factory: func(id string) legacy.Agent {
 			return agenthost.Factory(regs[i])(id)
 		}}, DisableFrameCache: true, Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 		require.NoError(t, err)
 		sys.workers = append(sys.workers, w)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
-		r.AddWorker(w.LocalAddr())
+		require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 		require.NoError(t, plane.Register(strconv.Itoa(i), w.LocalAddr(), w))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -374,7 +374,7 @@ func runTaskMoveAfterTakeover(t *testing.T, store sessionstore.Store, continuous
 	require.NoError(t, err)
 	owner := -1
 	for i, w := range sys.workers {
-		if w.LocalAddr() == lease.Worker {
+		if w.OwnerID() == lease.Worker {
 			owner = i
 		}
 	}
@@ -390,7 +390,7 @@ func runTaskMoveAfterTakeover(t *testing.T, store sessionstore.Store, continuous
 	require.NoError(t, err)
 	target := -1
 	for i, w := range sys.workers {
-		if i != owner && w.LocalAddr() != lease.Worker {
+		if i != owner && w.OwnerID() != lease.Worker {
 			target = i
 		}
 	}

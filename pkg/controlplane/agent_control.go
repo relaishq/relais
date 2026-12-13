@@ -47,7 +47,7 @@ func (p *Plane) AgentControl(ctx context.Context, id string, message agent.Contr
 		return agent.ControlReceipt{}, err
 	}
 	p.mu.Lock()
-	owner := p.owner(lease.Worker)
+	owner := p.leaseOwnerLocked(lease.Worker)
 	var sender ControlSender
 	unavailable := owner != nil && !owner.observation.knowledge().relayEligible
 	if owner != nil && owner.observation.knowledge().relayEligible {

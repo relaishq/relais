@@ -31,11 +31,11 @@ func authorityStoreCall(t *testing.T, ctx context.Context, store sessionstore.St
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rel.Close()) })
 	factory := agenthost.Factory(b.Registration())
-	w, err := mediaworker.New(mediaworker.Config{SplitCheckpoints: true, Agent: mediaworker.AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"bridge": factory}, CallbackTimeout: 500 * time.Millisecond}, Relay: &mediaworker.RelayConfig{Owners: store, Addr: rel.WorkerAddr(), PublicAddr: rel.PublicAddr(), LeaseRenewInterval: 100 * time.Millisecond}})
+	w, err := mediaworker.New(mediaworker.Config{Name: "worker", SplitCheckpoints: true, Agent: mediaworker.AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"bridge": factory}, CallbackTimeout: 500 * time.Millisecond}, Relay: &mediaworker.RelayConfig{Owners: store, Addr: rel.WorkerAddr(), PublicAddr: rel.PublicAddr(), LeaseRenewInterval: 100 * time.Millisecond}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	b.SetWorker(w)
-	rel.AddWorker(w.LocalAddr())
+	require.NoError(t, rel.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 	var setting webrtc.SettingEngine
 	setting.SetIncludeLoopbackCandidate(true)
 	pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(setting)).NewPeerConnection(webrtc.Configuration{})

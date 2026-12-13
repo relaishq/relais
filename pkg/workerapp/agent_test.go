@@ -71,14 +71,14 @@ func startDemoSystem(t *testing.T, store sessionstore.Store, buffer *relay.Buffe
 	cfg, err := selectAgent("demo")
 	require.NoError(t, err)
 	for i := range 2 {
-		w, err := mediaworker.New(mediaworker.Config{Agent: cfg, DisableFrameCache: true, Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
+		w, err := mediaworker.New(mediaworker.Config{Name: strconv.Itoa(i), Agent: cfg, DisableFrameCache: true, Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 		require.NoError(t, err)
 		sys.workers = append(sys.workers, w)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		server := httptest.NewServer(agentHandler(w, "demo", false))
 		sys.servers = append(sys.servers, server)
 		t.Cleanup(server.Close)
-		r.AddWorker(w.LocalAddr())
+		require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 		require.NoError(t, plane.Register(strconv.Itoa(i), w.LocalAddr(), &controlplane.RemoteWorker{URL: server.URL, Client: server.Client()}))
 		w.StartHeartbeats(&controlplane.RemoteHeartbeats{Credential: credential, URL: control.URL, Name: strconv.Itoa(i), Client: control.Client()})
 	}

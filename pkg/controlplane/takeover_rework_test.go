@@ -19,10 +19,10 @@ type recoveryErrorStore struct {
 	step   string
 	fail   bool
 	cancel context.CancelFunc
-	target netip.AddrPort
+	target sessionstore.OwnerID
 }
 
-func (s *recoveryErrorStore) ListByWorker(ctx context.Context, addr netip.AddrPort) ([]sessionstore.Lease, error) {
+func (s *recoveryErrorStore) ListByWorker(ctx context.Context, addr sessionstore.OwnerID) ([]sessionstore.Lease, error) {
 	if s.fail && s.step == "pick" && addr == s.target {
 		if s.cancel != nil {
 			s.cancel()
@@ -32,7 +32,7 @@ func (s *recoveryErrorStore) ListByWorker(ctx context.Context, addr netip.AddrPo
 	}
 	return s.Store.ListByWorker(ctx, addr)
 }
-func (s *recoveryErrorStore) Transfer(ctx context.Context, lease sessionstore.Lease, to netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *recoveryErrorStore) Transfer(ctx context.Context, lease sessionstore.Lease, to sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	if s.fail && s.step == "transfer" {
 		return sessionstore.Lease{}, errors.New("transient transfer store timeout")
 	}
@@ -55,7 +55,7 @@ func TestTakeoverCancellationDuringPickPreservesLease(t *testing.T) {
 	require.NoError(t, p.store.PutState(context.Background(), lease, takeoverSnapshot(t, id, 0)))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	backing := &recoveryErrorStore{Store: p.store, step: "pick", fail: true, cancel: cancel, target: baseB.addr}
+	backing := &recoveryErrorStore{Store: p.store, step: "pick", fail: true, cancel: cancel, target: baseB.OwnerID()}
 	p.store = backing
 	source := p.workers["a"]
 	expireObservedWorker(t, source)
@@ -87,7 +87,7 @@ func TestTakeoverTransientErrorsRetainTransferredLeaseForRetry(t *testing.T) {
 			lease, err := p.store.Get(ctx, id)
 			require.NoError(t, err)
 			require.NoError(t, p.store.PutState(ctx, lease, takeoverSnapshot(t, id, 0)))
-			backing := &recoveryErrorStore{Store: p.store, step: step, fail: true, target: baseB.addr}
+			backing := &recoveryErrorStore{Store: p.store, step: step, fail: true, target: baseB.OwnerID()}
 			p.store = backing
 			r.fail = step == "route"
 			source := p.workers["a"]
@@ -96,7 +96,7 @@ func TestTakeoverTransientErrorsRetainTransferredLeaseForRetry(t *testing.T) {
 			current, err := p.store.Get(ctx, id)
 			require.NoError(t, err, "transient failure must not release either tenure")
 			if step == "snapshot" || step == "route" {
-				require.Equal(t, baseB.addr, current.Worker)
+				require.Equal(t, baseB.OwnerID(), current.Worker)
 			}
 			status, err := p.Status(ctx)
 			require.NoError(t, err)
@@ -225,8 +225,8 @@ func TestTakeoverRetriesAlternateTargetsWithinMarginBudget(t *testing.T) {
 			p.config.SequenceMargin = tc.margin
 			b := &retryTarget{fakeWorker: baseB, fail: true}
 			p.workers["b"].worker = b
-			c := &retryTarget{fakeWorker: &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}, fail: tc.attempts != 2}
-			d := &retryTarget{fakeWorker: &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:4"), running: map[string]bool{}}}
+			c := &retryTarget{fakeWorker: &fakeWorker{name: "c", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}, fail: tc.attempts != 2}
+			d := &retryTarget{fakeWorker: &fakeWorker{name: "d", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:4"), running: map[string]bool{}}}
 			require.NoError(t, p.Register("c", c.addr, c))
 			require.NoError(t, p.Register("d", d.addr, d))
 			ctx := context.Background()
@@ -279,7 +279,7 @@ func TestTakeoverRecentEventsBoundedAndCountsRetained(t *testing.T) {
 	for i := range 300 {
 		lease, err = p.store.Get(ctx, id)
 		require.NoError(t, err)
-		source := p.owner(lease.Worker)
+		source := p.leaseOwnerLocked(lease.Worker)
 		expireObservedWorker(t, source)
 		p.recovery.recover(ctx, source, lease, time.Unix(int64(i), 0))
 		rejoinObservedWorker(t, source)
@@ -381,7 +381,7 @@ func TestUncertainResumeIneligibleTargetUsesThirdWorker(t *testing.T) {
 			p, _, baseB, _ := setup(t)
 			b := &adoptedLostReply{&retryTarget{fakeWorker: baseB}}
 			p.workers["b"].worker = b
-			c := &retryTarget{fakeWorker: &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}}
+			c := &retryTarget{fakeWorker: &fakeWorker{name: "c", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}}
 			require.NoError(t, p.Register("c", c.addr, c))
 			id, _, err := p.Create(ctx, "offer", "a")
 			require.NoError(t, err)
@@ -435,11 +435,11 @@ func TestUncertainExportLeaseMismatchReleasesHeldPackets(t *testing.T) {
 	require.NoError(t, err)
 	source := p.workers["a"]
 	queueUncertainExport(t, p, id)
-	current, err := p.store.Transfer(ctx, old, b.addr, time.Second)
+	_, err = p.store.Transfer(ctx, old, b.OwnerID(), time.Second)
 	require.NoError(t, err)
 	p.recovery.recover(ctx, source, old, time.Now())
 	require.Empty(t, recoveryWork(p, source))
-	require.Equal(t, []netip.AddrPort{current.Worker}, r.released)
+	require.Equal(t, []netip.AddrPort{b.addr}, r.released)
 	require.Zero(t, p.lostCount)
 }
 

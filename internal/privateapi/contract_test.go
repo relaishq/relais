@@ -82,6 +82,7 @@ func endpoints() []endpoint {
 		{"relay", "POST /sessions/{id}/forget-tenure", sessionstore.Lease{}, nil, []int{204, 400, 409}},
 		{"relay", "GET /status", nil, relay.RelayStatus{}, []int{200}},
 		{"relay", "GET /metrics", nil, "Prometheus text exposition", []int{200}},
+		{"control", "POST /leg-bind", relay.WorkerRequest{}, controlplane.LinkAddress{}, []int{200, 400, 409}},
 		{"control", "POST /calls", "SDP offer", "SDP answer", []int{201, 400, 409, 415, 503}},
 		{"control", "DELETE /calls/{id}", nil, nil, []int{200, 404, 409, 503}},
 		{"control", "POST /calls/{id}/agent/control", agent.ControlMessage{}, agent.ControlReceipt{}, []int{200, 202, 400, 409}},

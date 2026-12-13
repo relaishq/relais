@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"encoding/binary"
-	"net/netip"
 	"os"
 	"strconv"
 	"testing"
@@ -24,7 +23,7 @@ func checkComponentRevisionOrder(t *testing.T, r *Redis) {
 	// Both glibc and macOS en_US.UTF-8 collate letters by alphabet before
 	// case: B follows a, although its byte value (66) precedes a (97).
 	const workRevision, hostRevision uint64 = 'B', 'a'
-	lease, err := r.Claim(ctx, "locale-order", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+	lease, err := r.Claim(ctx, "locale-order", fixtureOwner("w23456"), time.Minute)
 	require.NoError(t, err)
 	first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 	require.NoError(t, err)
@@ -66,7 +65,7 @@ func TestClusterComponentRevisionOrderingUnderUTF8(t *testing.T) {
 func TestComponentInitRefusesUnmarkedLegacyWrite(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "unmarked-legacy", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "unmarked-legacy", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		lua, err := os.ReadFile("testdata/v0.2-session.lua")
 		require.NoError(t, err)

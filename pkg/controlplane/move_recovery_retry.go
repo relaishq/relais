@@ -145,7 +145,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 		p.mu.Unlock()
 		return nil
 	}
-	if existing != nil && existing.routedLease.Epoch == 0 && existing.routed == listed.Worker {
+	if existing != nil && existing.routedLease.Epoch == 0 && existing.routed == source.addr && listed.Worker == source.ownerIDLocked() {
 		existing.routedLease = listed
 	}
 	p.mu.Unlock()
@@ -200,7 +200,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 			lastHeartbeat := source.observation.recoveryHeartbeat()
 			to := ""
 			if pending != nil {
-				if target := p.owner(pending.lease.Worker); target != nil {
+				if target := p.leaseOwnerLocked(pending.lease.Worker); target != nil {
 					to = target.name
 				}
 			}
@@ -246,7 +246,11 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 						return
 					}
 				}
-				_, _ = existing.relay.ReleaseSession(c.id, lease.Worker)
+				endpoint, routeErr := p.ownerAddress(lease.Worker)
+				if routeErr != nil {
+					return
+				}
+				_, _ = existing.relay.ReleaseSession(c.id, endpoint)
 			}
 			m.finishPending(source, c.id)
 		}
@@ -254,7 +258,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 	}
 	p.mu.Lock()
 	pending := m.pending[source][c.id]
-	if pending == nil && lease.Worker != source.addr {
+	if pending == nil && lease.Worker != source.ownerIDLocked() {
 		p.mu.Unlock()
 		return
 	}
@@ -262,7 +266,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 		if m.pending[source] == nil {
 			m.pending[source] = make(map[string]*moveTransfer)
 		}
-		pending = &moveTransfer{call: c, lease: lease, routed: lease.Worker, routedLease: lease,
+		pending = &moveTransfer{call: c, lease: lease, routed: source.addr, routedLease: lease,
 			excluded: map[netip.AddrPort]bool{source.addr: true}, attemptLimit: maxResumeAttempts,
 			unrequested: source.observation.dead, deathCycle: source.observation.deathCycle}
 		m.pending[source][c.id] = pending
@@ -331,14 +335,16 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 		name := ""
 		if pending.transientResume {
 			p.mu.Lock()
-			previous := p.owner(pending.lease.Worker)
+			previous := p.leaseOwnerLocked(pending.lease.Worker)
 			if previous != nil && previous == pending.resume.target && previous.observation.knowledge().resumeRetry {
 				name = previous.name
 			} else {
 				// Confirmation only reuses bytes for the same eligible registration.
 				// Transfer fences the old epoch; another target must reload the
 				// last persisted counters and spend a fresh margin.
-				pending.excluded[pending.lease.Worker] = true
+				if previous != nil {
+					pending.excluded[previous.addr] = true
+				}
 				pending.transientResume = false
 				pending.resume.state, pending.plannedState = nil, nil
 				pending.snapshot = recoveryCheckpoint
@@ -464,8 +470,8 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 		p.mu.Unlock()
 		res.To = target.name
 		transferred := pending.lease
-		if transferred.Worker != target.addr {
-			transferred, err = m.transfer(ctx, pending.lease, target.addr)
+		if transferred.Worker != p.ownerID(target) {
+			transferred, err = m.transfer(ctx, pending.lease, p.ownerID(target))
 			if err != nil {
 				var transient *sessionstore.TransientError
 				if errors.As(err, &transient) && transient.Candidate != nil {
@@ -1091,10 +1097,14 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 			if err != nil {
 				return err
 			}
-			if err := moveAtEpoch(r, intent.ID, netip.AddrPort{}, current.Worker, current.Epoch); err != nil {
+			endpoint, err := p.ownerAddress(current.Worker)
+			if err != nil {
 				return err
 			}
-			if _, err := r.ReleaseSession(intent.ID, current.Worker); err != nil && !errors.Is(err, privateapi.ErrUncertain) {
+			if err := moveAtEpoch(r, intent.ID, netip.AddrPort{}, endpoint, current.Epoch); err != nil {
+				return err
+			}
+			if _, err := r.ReleaseSession(intent.ID, endpoint); err != nil && !errors.Is(err, privateapi.ErrUncertain) {
 				// No hold is normal when the operation stopped before its barrier.
 				// The relay backstop also expires holds while control is absent.
 				if !errors.Is(err, relay.ErrHoldExpired) {
@@ -1120,7 +1130,7 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 		// current tenure before any new resume, using the existing tuple read and
 		// bounded crash-margin recovery. A delayed old adoption cannot own that epoch.
 		p.mu.Lock()
-		source := p.owner(current.Worker)
+		source := p.leaseOwnerLocked(current.Worker)
 		p.mu.Unlock()
 		if source == nil {
 			return fmt.Errorf("controlplane: unknown persisted owner %s", current.Worker)
@@ -1142,7 +1152,7 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 		if linkDeadline.IsZero() {
 			linkDeadline = m.observationTime().Add(takeoverBudget)
 		}
-		m.pending[source][c.id] = &moveTransfer{call: c, lease: current, routed: current.Worker, routedLease: current, excluded: map[netip.AddrPort]bool{current.Worker: true}, attemptLimit: maxResumeAttempts, held: true, outageStarted: intent.Started, rebuilding: true, targetDeadline: linkDeadline}
+		m.pending[source][c.id] = &moveTransfer{call: c, lease: current, routed: source.addr, routedLease: current, excluded: map[netip.AddrPort]bool{source.addr: true}, attemptLimit: maxResumeAttempts, held: true, outageStarted: intent.Started, rebuilding: true, targetDeadline: linkDeadline}
 		p.mu.Unlock()
 		bounded, stop := context.WithTimeout(ctx, takeoverBudget)
 		result := m.continueLocked(bounded, source, c, current, time.Now())

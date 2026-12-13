@@ -1,7 +1,6 @@
 package sessionstore
 
 import (
-	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -70,8 +69,8 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"invalid relay confirmation clear", clearInvalidRelayConfirmationLua, keys[:1]},
 			{"route compare-delete and scan cleanup", deleteRouteLua, []string{keys[4]}},
 			{"route forget DEL", "", []string{keys[4]}},
-			{"worker-index publish", indexLua, []string{r.indexKey(netip.MustParseAddrPort("127.0.0.1:12345"))}},
-			{"worker-index refresh", indexRefreshLua, []string{r.indexKey(netip.MustParseAddrPort("127.0.0.1:12345"))}},
+			{"worker-index publish", indexLua, []string{r.indexKey(fixtureOwner("w12345"))}},
+			{"worker-index refresh", indexRefreshLua, []string{r.indexKey(fixtureOwner("w12345"))}},
 			{"relay tenure transitions", relayLeaseLua, []string{r.relayKey(id)}},
 		}
 		for _, operation := range operations {

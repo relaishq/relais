@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -100,7 +99,7 @@ func (p *Plane) checkRecoveredCoverage(ctx context.Context, guard sessionstore.C
 	default:
 	}
 	journal := p.store.(sessionstore.MembershipJournal)
-	pending := make(map[string]netip.AddrPort)
+	pending := make(map[string]sessionstore.OwnerID)
 	for key, data := range records {
 		if !strings.HasPrefix(key, "create:") {
 			continue
@@ -119,7 +118,7 @@ func (p *Plane) checkRecoveredCoverage(ctx context.Context, guard sessionstore.C
 		if !ok || !mediaworker.IsScopedCreateKey(key) || intent.Binding == "" || intent.Instance == "" || !intent.Address.IsValid() {
 			return fmt.Errorf("%w: uncovered create %q (profile activation requires a fresh namespace)", errProducerCoverage, key)
 		}
-		pending[key] = intent.Address
+		pending[key] = intent.ownerID()
 	}
 	members, err := journal.LiveTenures(ctx, guard)
 	if err != nil {
@@ -128,7 +127,7 @@ func (p *Plane) checkRecoveredCoverage(ctx context.Context, guard sessionstore.C
 	// ID reuse can leave multiple epochs of the same session awaiting rebuild.
 	type tenure struct {
 		id    string
-		owner netip.AddrPort
+		owner sessionstore.OwnerID
 		epoch uint64
 	}
 	identity := func(l sessionstore.Lease) tenure { return tenure{l.SessionID, l.Worker, l.Epoch} }

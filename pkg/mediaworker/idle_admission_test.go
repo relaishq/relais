@@ -19,7 +19,7 @@ func TestDelayedWorkerCreateAcrossIdleProposal(t *testing.T) {
 	forV2Stores(t, func(t *testing.T, store sessionstore.Store) {
 		ctx := t.Context()
 		leg := netip.MustParseAddrPort("127.0.0.1:1")
-		w, err := New(Config{StoreProfile: true, Relay: &RelayConfig{Addr: leg, PublicAddr: leg, Owners: store}})
+		w, err := New(Config{Name: "worker", StoreProfile: true, Relay: &RelayConfig{Addr: leg, PublicAddr: leg, Owners: store}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		control, gate := store.(sessionstore.ControlStore), store.(sessionstore.IdleStore)

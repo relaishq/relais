@@ -106,6 +106,7 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 			dialOut = dialOut || i == index
 		}
 		worker, err := mediaworker.New(mediaworker.Config{
+			Name:                   strconv.Itoa(index),
 			Agent:                  mediaworker.AgentConfig{CallbackTimeout: opts.AgentCallbackTimeout},
 			CheckpointEnvelope:     topology.checkpointEnvelope,
 			ListenAddr:             "127.0.0.1:0",
@@ -132,7 +133,9 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 				return nil, errors.Join(err, ws.close())
 			}
 		} else {
-			r.AddWorker(worker.LocalAddr())
+			if err := r.RegisterOwner(worker.OwnerID(), worker.LocalAddr()); err != nil {
+				return nil, errors.Join(err, ws.close())
+			}
 			if err := topology.plane.Register(strconv.Itoa(index), worker.LocalAddr(), worker); err != nil {
 				return nil, errors.Join(err, ws.close())
 			}
@@ -255,7 +258,7 @@ func (h *Harness) SessionOwner(sessionID string) (int, bool) {
 		return 0, false
 	}
 	for i, worker := range h.workers.list {
-		if worker.LocalAddr() == owner {
+		if worker.OwnerID() == owner {
 			return i, true
 		}
 	}

@@ -12,6 +12,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/workerlink"
 
 	"github.com/relaishq/relais/internal/privateapi"
@@ -242,7 +244,7 @@ func TestRecoveredWorkerKeepsNameThroughRetirementGrace(t *testing.T) {
 		p := New(&fakeRelay{}, sessionstore.NewMemory())
 		p.ConfigureWorkerRegistration(fixtureCredential, true)
 		addr := netip.MustParseAddrPort("127.0.0.1:24131")
-		require.NoError(t, p.Register("dynamic", addr, &fakeWorker{}))
+		require.NoError(t, p.Register("dynamic", addr, &fakeWorker{name: "dynamic"}))
 		time.Sleep(time.Minute)
 		require.NoError(t, p.Heartbeat(addr))
 		w := p.workers["dynamic"]
@@ -298,7 +300,7 @@ func TestRetireDynamicWorkerFencesDeletionAndRebuild(t *testing.T) {
 	}
 	p := newPlane()
 	addr := netip.MustParseAddrPort("127.0.0.1:24131")
-	require.NoError(t, p.Register("fresh", addr, p.HTTPWorker("fresh", "http://127.0.0.1:24132", nil)))
+	require.NoError(t, p.register("fresh", addr, p.HTTPWorker("fresh", "http://127.0.0.1:24132", nil), testowner.ID("fresh").Instance, true))
 	require.NoError(t, p.MarkDraining("fresh"))
 	w := p.workers["fresh"]
 	w.observation.recordHeartbeat(time.Now().Add(-p.config.RetirementGrace))
@@ -307,7 +309,7 @@ func TestRetireDynamicWorkerFencesDeletionAndRebuild(t *testing.T) {
 	require.Same(t, w, p.workers["fresh"], "takeover still running")
 	require.True(t, p.recoverWorker(ctx, w, time.Now()))
 	w.observation.recoveryFinished(true)
-	lease, err := store.Claim(ctx, "held", addr, time.Minute)
+	lease, err := store.Claim(ctx, "held", p.ownerID(w), time.Minute)
 	require.NoError(t, err)
 	p.retireDynamicWorkers(ctx)
 	require.Same(t, w, p.workers["fresh"], "lease still owned")

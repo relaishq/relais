@@ -15,6 +15,7 @@ import (
 	"github.com/relaishq/relais/internal/loadgen"
 	"github.com/relaishq/relais/internal/processrss"
 	"github.com/relaishq/relais/internal/redistestenv"
+	"github.com/relaishq/relais/internal/testowner"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/stretchr/testify/require"
 )
@@ -219,6 +220,13 @@ func TestSoakRedisScanFindsSeededLeftover(t *testing.T) {
 	require.Positive(t, observation.TTLMS)
 	r.Leaks = loadgen.LeakReport{Checked: true, StoreKeys: keys, Keys: []loadgen.RetainedKey{observation}}
 	require.Equal(t, "fail", judgeSoak(c, r).Outcome)
+	ownerIndex := prefix + "owner:" + testowner.ID("source").String()
+	require.NoError(t, client.Set(t.Context(), ownerIndex, "index", time.Minute).Err())
+	defer func() { require.NoError(t, client.Del(context.Background(), ownerIndex).Err()) }()
+	index, err := observeSoakKey(t.Context(), client, prefix, ownerIndex)
+	require.NoError(t, err)
+	require.Equal(t, "worker-index", index.Class)
+	require.Equal(t, soakIndexLimit.Milliseconds(), index.LimitMS)
 	// Exercise real Redis PTTL sentinels and the persistent relay hash schema.
 	for _, tc := range []struct {
 		name string

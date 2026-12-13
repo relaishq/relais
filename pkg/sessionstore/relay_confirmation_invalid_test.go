@@ -2,7 +2,6 @@ package sessionstore
 
 import (
 	"context"
-	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -51,7 +50,7 @@ func (h *replaceBeforeConfirmationClear) BeforeProcess(ctx context.Context, cmd 
 func TestRedisInvalidConfirmationClearPreservesConcurrentValidWrite(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	lease, err := r.Claim(ctx, "replace-before-clear", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+	lease, err := r.Claim(ctx, "replace-before-clear", fixtureOwner("w17001"), time.Minute)
 	require.NoError(t, err)
 	setRawRelayConfirmation(t, r, lease.SessionID, [3]string{"unknown", "", ""})
 	r.maintenance.Wait()
@@ -74,7 +73,7 @@ func TestClearInvalidRelayConfirmation(t *testing.T) {
 				s := factory(t)
 				store := s.(RelayConfirmations)
 				ctx := context.Background()
-				lease, err := s.Claim(ctx, "invalid-confirmation", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+				lease, err := s.Claim(ctx, "invalid-confirmation", fixtureOwner("w17001"), time.Minute)
 				require.NoError(t, err)
 				initial := RelayAssignment{Slot: "r1"}
 				require.NoError(t, store.CASRelay(ctx, lease, RelayAssignment{}, initial))

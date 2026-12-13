@@ -5,7 +5,6 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
-	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -17,7 +16,7 @@ func TestComponentRevisionsRemainExactAboveLuaIntegerRange(t *testing.T) {
 	forComponentStores(t, func(t *testing.T, s Store) {
 		ctx := context.Background()
 		cs := s.(ComponentStore)
-		lease, err := s.Claim(ctx, "large-revision", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := s.Claim(ctx, "large-revision", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		const previous uint64 = 1<<53 + 123
 		if m, ok := s.(*Memory); ok {
@@ -46,7 +45,7 @@ func TestComponentScriptPreflightRefusesBeforeWriting(t *testing.T) {
 		for _, kind := range cases {
 			t.Run(kind, func(t *testing.T) {
 				id := "preflight-" + kind
-				lease, err := r.Claim(ctx, id, netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+				lease, err := r.Claim(ctx, id, fixtureOwner("w23456"), time.Minute)
 				require.NoError(t, err)
 				first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(id), StateVersion: 1})
 				require.NoError(t, err)
@@ -98,7 +97,7 @@ func TestComponentScriptPreflightRefusesBeforeWriting(t *testing.T) {
 					require.NoError(t, r.client.HSet(ctx, r.keys(id)[0], "expires", "1").Err())
 					want = ErrLeaseLost
 				case "transferred":
-					_, err = r.Transfer(ctx, lease, netip.MustParseAddrPort("127.0.0.1:23457"), time.Minute)
+					_, err = r.Transfer(ctx, lease, fixtureOwner("w23457"), time.Minute)
 					require.NoError(t, err)
 					want = ErrLeaseLost
 				case "stale-sequence":
@@ -151,14 +150,14 @@ func TestComponentScriptPreflightRefusesBeforeWriting(t *testing.T) {
 		for _, kind := range []string{"init-other-tenure", "init-missing-bank", "init-generation"} {
 			t.Run(kind, func(t *testing.T) {
 				id := "preflight-" + kind
-				lease, err := r.Claim(ctx, id, netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+				lease, err := r.Claim(ctx, id, fixtureOwner("w23456"), time.Minute)
 				require.NoError(t, err)
 				components := componentFixture(id)
 				if kind != "init-generation" {
 					components = interruptComponentInitialization(t, r, lease)
 				}
 				if kind == "init-other-tenure" {
-					lease, err = r.Transfer(ctx, lease, netip.MustParseAddrPort("127.0.0.1:23457"), time.Minute)
+					lease, err = r.Transfer(ctx, lease, fixtureOwner("w23457"), time.Minute)
 					require.NoError(t, err)
 				}
 				if kind == "init-missing-bank" {
@@ -193,12 +192,12 @@ func TestComponentMetadataIdentityFencedBeforeWriting(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
-			owner := netip.MustParseAddrPort("127.0.0.1:23456")
+			owner := fixtureOwner("w23456")
 			lease, err := r.Claim(ctx, kind, owner, time.Minute)
 			require.NoError(t, err)
 			first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(kind), StateVersion: 1})
 			require.NoError(t, err)
-			current, err := r.Transfer(ctx, lease, netip.MustParseAddrPort("127.0.0.1:23457"), time.Minute)
+			current, err := r.Transfer(ctx, lease, fixtureOwner("w23457"), time.Minute)
 			require.NoError(t, err)
 			require.Greater(t, current.Epoch, lease.Epoch)
 			r.maintenance.Wait()
@@ -210,7 +209,7 @@ func TestComponentMetadataIdentityFencedBeforeWriting(t *testing.T) {
 			require.NoError(t, err)
 			writer := current
 			if kind == "foreign-owner-valid-checksum" {
-				writer.Worker = netip.MustParseAddrPort("127.0.0.1:23458")
+				writer.Worker = fixtureOwner("w23458")
 				require.Equal(t, current.Epoch, writer.Epoch)
 				require.NotEqual(t, current.Worker, writer.Worker)
 			} else {

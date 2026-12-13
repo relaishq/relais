@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -24,7 +23,7 @@ func TestRetriedRetirementPreservesNewAdmissionAndOldDebt(t *testing.T) {
 		ctx := t.Context()
 		g, err := j.ClaimControl(ctx, "first", 10*time.Second)
 		require.NoError(t, err)
-		old := Lease{SessionID: "reused", Epoch: 11, Worker: netip.MustParseAddrPort("127.0.0.1:9001")}
+		old := Lease{SessionID: "reused", Epoch: 11, Worker: fixtureOwner("w9001")}
 		next := old
 		next.Epoch++
 		body := json.RawMessage(`{"exact":11}`)
@@ -101,7 +100,7 @@ func TestUsageCountsOnlyCommittedMembershipEdges(t *testing.T) {
 	forStores(t, func(t *testing.T, newStore func(*testing.T) Store) {
 		f := newUsageFixture(t, newStore(t), DefaultUsageWindow)
 		ctx := t.Context()
-		a := Lease{SessionID: "A", Epoch: 1<<54 + 7, Worker: netip.MustParseAddrPort("127.0.0.1:10001")}
+		a := Lease{SessionID: "A", Epoch: 1<<54 + 7, Worker: fixtureOwner("w10001")}
 		b := a
 		b.SessionID = "B"
 		b.Epoch++
@@ -113,7 +112,7 @@ func TestUsageCountsOnlyCommittedMembershipEdges(t *testing.T) {
 		require.NoError(t, public.BeginWakeCreate(ctx, f.guard, req, "binding", prior))
 		require.NoError(t, public.AdvancePublicCreate(WithMembershipAdmission(ctx, b), f.guard, req, prior, next, true, "sdp-canary", time.Now().Add(time.Minute)))
 		moved := a
-		moved.Worker = netip.MustParseAddrPort("127.0.0.1:10002")
+		moved.Worker = fixtureOwner("w10002")
 		moved.Epoch += 2
 		require.NoError(t, f.ReplaceLiveTenure(ctx, f.guard, a, moved))
 		require.NoError(t, f.ReplaceLiveTenure(ctx, f.guard, a, moved))
@@ -170,7 +169,7 @@ func TestUsageTerminalBeforeReusedAdmissionSurvivesControlExit(t *testing.T) {
 	forStores(t, func(t *testing.T, newStore func(*testing.T) Store) {
 		f := newUsageFixture(t, newStore(t), DefaultUsageWindow)
 		ctx := t.Context()
-		a := Lease{SessionID: "reused", Worker: netip.MustParseAddrPort("127.0.0.1:9001"), Epoch: 5}
+		a := Lease{SessionID: "reused", Worker: fixtureOwner("w9001"), Epoch: 5}
 		f.admit(t, "create:first", a)
 		f.retire(t, a)
 		b := a
@@ -211,7 +210,7 @@ func TestUsageRolloverAndIdleEvidence(t *testing.T) {
 		const width = 500 * time.Millisecond
 		f := newUsageFixture(t, newStore(t), width)
 		ctx := t.Context()
-		a := Lease{SessionID: "carry", Worker: netip.MustParseAddrPort("127.0.0.1:9001"), Epoch: 1}
+		a := Lease{SessionID: "carry", Worker: fixtureOwner("w9001"), Epoch: 1}
 		f.admit(t, "create:carry", a)
 		first := f.report(t)
 		assertUsage(t, first.Current, 1, 1)
@@ -243,7 +242,7 @@ func TestUsageRolloverAndIdleEvidence(t *testing.T) {
 func TestUsageReadsOrderedFactsAcrossMissingEvidence(t *testing.T) {
 	forStores(t, func(t *testing.T, newStore func(*testing.T) Store) {
 		f := newUsageFixture(t, newStore(t), DefaultUsageWindow)
-		a := Lease{SessionID: "A", Worker: netip.MustParseAddrPort("127.0.0.1:9001"), Epoch: 1}
+		a := Lease{SessionID: "A", Worker: fixtureOwner("w9001"), Epoch: 1}
 		f.admit(t, "create:one", a)
 		f.retire(t, a)
 		f.admit(t, "create:two", Lease{SessionID: "B", Worker: a.Worker, Epoch: 2})
@@ -302,7 +301,7 @@ func TestUsageFinishWakeWritesOnlyOnFirstPromotion(t *testing.T) {
 		require.NoError(t, err)
 		body := json.RawMessage(`{}`)
 		require.NoError(t, wakes.BeginWakeCreate(ctx, f.guard, res, fmt.Sprintf("%x", req.Digest), body))
-		l := Lease{SessionID: "cold", Worker: netip.MustParseAddrPort("127.0.0.1:9001"), Epoch: 1}
+		l := Lease{SessionID: "cold", Worker: fixtureOwner("w9001"), Epoch: 1}
 		for range 2 {
 			require.NoError(t, wakes.FinishWakeCreate(WithMembershipAdmission(ctx, l), f.guard, res, body))
 		}
@@ -313,7 +312,7 @@ func TestUsageFinishWakeWritesOnlyOnFirstPromotion(t *testing.T) {
 func TestUsageMissingJournalKeepsUnknownBoundary(t *testing.T) {
 	r := testRedis(t)
 	f := newUsageFixture(t, r, time.Hour)
-	f.admit(t, "create:first", Lease{SessionID: "lost", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:9001")})
+	f.admit(t, "create:first", Lease{SessionID: "lost", Epoch: 1, Worker: fixtureOwner("w9001")})
 	require.NoError(t, r.client.Del(t.Context(), r.usageKey()).Err())
 	report := f.report(t)
 	require.False(t, report.ObservedAt.IsZero())
@@ -326,7 +325,7 @@ func TestUsageMissingJournalKeepsUnknownBoundary(t *testing.T) {
 	require.True(t, report.Current.Start.IsZero())
 	require.False(t, report.Current.Complete)
 	require.Nil(t, report.Previous.Peak)
-	f.admit(t, "create:next", Lease{SessionID: "new", Epoch: 2, Worker: netip.MustParseAddrPort("127.0.0.1:9001")})
+	f.admit(t, "create:next", Lease{SessionID: "new", Epoch: 2, Worker: fixtureOwner("w9001")})
 	// The next decision still produces a fact. Its missing predecessor prevents
 	// any complete historical report.
 	require.True(t, r.client.HExists(t.Context(), r.usageKey(), "f:1").Val())
@@ -342,7 +341,7 @@ func TestUsageClockReversalAcrossWindows(t *testing.T) {
 	forStores(t, func(t *testing.T, newStore func(*testing.T) Store) {
 		const width = 300 * time.Millisecond
 		f := newUsageFixture(t, newStore(t), width)
-		a := Lease{SessionID: "reversed", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:9001")}
+		a := Lease{SessionID: "reversed", Epoch: 1, Worker: fixtureOwner("w9001")}
 		f.admit(t, "create:reversed", a)
 		high := f.report(t).Current.End.Add(2 * width)
 		switch s := f.Store.(type) {

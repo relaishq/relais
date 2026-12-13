@@ -112,6 +112,9 @@ func (w *Worker) StatusSnapshot() WorkerStatus {
 	return status
 }
 
+// MarkLinkReady admits commands after the signed handshake has completed.
+func (w *Worker) MarkLinkReady() { w.linkReady.Store(true) }
+
 // AdoptRelayAddress runs only after control has drained the old identity and
 // acknowledged registration. Heartbeats retain the old address until then.
 func (w *Worker) AdoptRelayAddress(address netip.AddrPort) error {

@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"sync"
 
+	"github.com/relaishq/relais/pkg/sessionstore"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/controlplane"
 )
@@ -41,10 +43,10 @@ func demoHandler(plane *controlplane.Plane, relay *controlplane.RemoteRelay) htt
 		worker := plane.HTTPWorker(req.Name, req.URL, nil)
 		status, err := worker.Status(r.Context())
 		if err == nil {
-			err = relay.AddWorker(r.Context(), status.Address)
+			err = relay.RegisterOwner(r.Context(), sessionstore.OwnerID{Name: req.Name, Instance: status.Instance}, status.Address)
 		}
 		if err == nil {
-			err = plane.Register(req.Name, status.Address, worker)
+			err = plane.RegisterObservedWorker(req.Name, worker, status)
 		}
 		if err != nil {
 			privateapi.Error(w, errors.New("demo registration: "+err.Error()), nil)

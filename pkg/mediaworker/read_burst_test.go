@@ -68,7 +68,7 @@ func newBurstFixture(tb testing.TB, relayed bool, callers int) *burstFixture {
 	addrOf := func(conn *net.UDPConn) netip.AddrPort { return conn.LocalAddr().(*net.UDPAddr).AddrPort() }
 
 	f := &burstFixture{relayed: relayed, datagram: make([]byte, 0, relay.MaxHeaderLen+receiveMTU)}
-	cfg := Config{}
+	cfg := Config{Name: "worker"}
 	if relayed {
 		leg := listen()
 		f.senders, f.sink = []*net.UDPConn{leg}, leg

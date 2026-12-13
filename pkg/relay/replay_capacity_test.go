@@ -52,7 +52,7 @@ func TestReplayLossResult(t *testing.T) {
 			case "restart":
 				// A fresh relay has neither the old cache nor its held replay.
 				fresh := startTestRelay(t, Config{Buffer: &BufferConfig{}})
-				fresh.relay.AddWorker(b.addr())
+				require.NoError(t, fresh.relay.RegisterOwner(relayFixtureOwner(b.addr()), b.addr()))
 				result, err := fresh.relay.ReplaySession(context.Background(), sessionA, b.addr())
 				require.ErrorIs(t, err, ErrHoldExpired)
 				require.True(t, result.Expired)

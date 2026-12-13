@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"github.com/pion/dtls/v3/pkg/protocol/recordlayer"
@@ -51,7 +53,7 @@ func dtlsFixture(t testing.TB) snapshot {
 func dtlsCheckpointSession(t testing.TB, store sessionstore.Store, snap snapshot, lease sessionstore.Lease, opts ResumeOptions) (*session, *dtlsWireConn) {
 	t.Helper()
 	wire := &dtlsWireConn{packets: make(chan []byte, 256)}
-	w := &Worker{conn: wire, localAddr: lease.Worker, cfg: Config{
+	w := &Worker{conn: wire, instance: lease.Worker.Instance, localAddr: netip.MustParseAddrPort("127.0.0.1:10000"), cfg: Config{Name: lease.Worker.Name,
 		LoggerFactory: logging.NewDefaultLoggerFactory(), consentTimeout: time.Hour,
 		Agent: (AgentConfig{}).defaults(), SnapshotLimits: (SnapshotLimits{}).defaults(),
 		Relay: &RelayConfig{Owners: store},
@@ -86,7 +88,7 @@ func dtlsNonceInput(t *testing.T, p []byte) [8]byte {
 func TestCrashRestoreNeverRepeatsDTLSSequence(t *testing.T) {
 	store := sessionstore.NewMemory()
 	snap := dtlsFixture(t)
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	old, oldWire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	require.NoError(t, old.checkpoint.persist(old.ctx, checkpointOptional))
@@ -112,7 +114,7 @@ func TestCrashRestoreNeverRepeatsDTLSSequence(t *testing.T) {
 	}
 	require.NoError(t, old.dtlsConn.Close())
 	record(oldWire) // automatic Pion close alert, through the production endpoint
-	lease, err = store.Transfer(context.Background(), lease, netip.MustParseAddrPort("127.0.0.1:10001"), time.Hour)
+	lease, err = store.Transfer(context.Background(), lease, testowner.ID("worker-10001"), time.Hour)
 	require.NoError(t, err)
 	restored, wire := dtlsCheckpointSession(t, store, saved, lease, ResumeOptions{Kind: agent.Takeover, SequenceMargin: 8192})
 	require.NoError(t, restored.checkpoint.persist(restored.ctx, checkpointOptional)) // production adoption barrier
@@ -151,7 +153,7 @@ func dtlsHandshakenSession(t *testing.T, store sessionstore.Store, lease session
 	require.NoError(t, err)
 	snap.State.DTLS.CallerFingerprint = certificateFingerprint(cert.Certificate[0])
 	wire := &dtlsWireConn{packets: make(chan []byte, 256)}
-	w := &Worker{conn: wire, localAddr: lease.Worker, cfg: Config{
+	w := &Worker{conn: wire, instance: lease.Worker.Instance, localAddr: netip.MustParseAddrPort("127.0.0.1:10000"), cfg: Config{Name: lease.Worker.Name,
 		LoggerFactory: logging.NewDefaultLoggerFactory(), consentTimeout: time.Hour,
 		Agent: (AgentConfig{}).defaults(), SnapshotLimits: (SnapshotLimits{}).defaults(),
 		Relay: &RelayConfig{Owners: store},
@@ -219,7 +221,7 @@ func TestCrashRestoreAfterLostFirstCheckpointReplyNeverRepeatsDTLSSequence(t *te
 	base := sessionstore.NewMemory()
 	store := &dtlsPendingReplyStore{Store: base, committed: make(chan struct{}), reply: make(chan struct{}), result: &sessionstore.TransientError{Op: "put_state", Err: context.DeadlineExceeded}}
 	snap := dtlsFixture(t)
-	lease, err := base.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := base.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	old, wire := dtlsHandshakenSession(t, store, lease)
 	result := make(chan error, 1)
@@ -269,7 +271,7 @@ func TestCrashRestoreAfterLostFirstCheckpointReplyNeverRepeatsDTLSSequence(t *te
 	require.NoError(t, err)
 	old.fenced.Store(true)
 	old.close()
-	lease, err = base.Transfer(context.Background(), lease, netip.MustParseAddrPort("127.0.0.1:10001"), time.Hour)
+	lease, err = base.Transfer(context.Background(), lease, testowner.ID("worker-10001"), time.Hour)
 	require.NoError(t, err)
 	restored, restoredWire := dtlsCheckpointSession(t, base, *saved, lease, ResumeOptions{Kind: agent.Takeover, SequenceMargin: 8192})
 	require.NoError(t, restored.checkpoint.persist(restored.ctx, checkpointOptional))
@@ -281,7 +283,7 @@ func TestCrashRestoreAfterLostFirstCheckpointReplyNeverRepeatsDTLSSequence(t *te
 func TestRepeatedTakeoversNeverRepeatDTLSSequence(t *testing.T) {
 	store := sessionstore.NewMemory()
 	saved := dtlsFixture(t)
-	lease, err := store.Claim(context.Background(), saved.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), saved.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	seen := make(map[[8]byte]bool)
 	for generation, expected := range []uint64{1, 65, 129, 193} {
@@ -308,7 +310,7 @@ func TestRepeatedTakeoversNeverRepeatDTLSSequence(t *testing.T) {
 		seen[pair] = true
 		require.Zero(t, s.worker.metrics.dtlsSequenceDrops.Load())
 		if generation < 3 {
-			lease, err = store.Transfer(context.Background(), lease, netip.AddrPortFrom(lease.Worker.Addr(), uint16(10001+generation)), time.Hour)
+			lease, err = store.Transfer(context.Background(), lease, testowner.ID(fmt.Sprintf("next-%d", generation)), time.Hour)
 			require.NoError(t, err)
 		}
 	}
@@ -335,7 +337,7 @@ func TestDTLSUnknownCheckpointDoesNotAdvanceBound(t *testing.T) {
 			base := sessionstore.NewMemory()
 			store := &dtlsWriteReplyStore{Store: base, commit: true}
 			saved := dtlsFixture(t)
-			lease, err := base.Claim(context.Background(), saved.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+			lease, err := base.Claim(context.Background(), saved.State.ID, testowner.ID("worker-10000"), time.Hour)
 			require.NoError(t, err)
 			s, wire := dtlsCheckpointSession(t, store, saved, lease, ResumeOptions{})
 			require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
@@ -364,7 +366,7 @@ func TestDTLSUnknownCheckpointDoesNotAdvanceBound(t *testing.T) {
 			require.NoError(t, json.Unmarshal(data, &saved))
 			s.fenced.Store(true)
 			s.close()
-			lease, err = base.Transfer(context.Background(), lease, netip.MustParseAddrPort("127.0.0.1:10001"), time.Hour)
+			lease, err = base.Transfer(context.Background(), lease, testowner.ID("worker-10001"), time.Hour)
 			require.NoError(t, err)
 			restored, restoredWire := dtlsCheckpointSession(t, base, saved, lease, ResumeOptions{Kind: agent.Takeover, SequenceMargin: 8192})
 			require.NoError(t, restored.checkpoint.persist(restored.ctx, checkpointOptional))
@@ -383,7 +385,7 @@ func TestDTLSUnknownCheckpointDoesNotAdvanceBound(t *testing.T) {
 func TestDTLSGuardRequestsCheckpointAndResumesAfterAcknowledgment(t *testing.T) {
 	store := sessionstore.NewMemory()
 	snap := dtlsFixture(t)
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	// An observation alone is not a checkpoint write attempt.
@@ -417,7 +419,7 @@ func TestDTLSGuardRequestsOneCheckpointPerBound(t *testing.T) {
 	base := sessionstore.NewMemory()
 	store := &dtlsWriteReplyStore{Store: base, commit: true}
 	snap := dtlsFixture(t)
-	lease, err := base.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := base.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, _ := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointOptional))
@@ -449,7 +451,7 @@ func TestDTLSAutomaticCloseAlertUsesSequenceGuard(t *testing.T) {
 		t.Run(fmt.Sprintf("tail=%d", tail), func(t *testing.T) {
 			store := sessionstore.NewMemory()
 			snap := dtlsFixture(t)
-			lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+			lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 			require.NoError(t, err)
 			s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 			require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
@@ -473,7 +475,7 @@ func TestDTLSAutomaticCloseAlertUsesSequenceGuard(t *testing.T) {
 func TestDTLSAutomaticHandshakeRetransmissionUsesSequenceGuard(t *testing.T) {
 	store := sessionstore.NewMemory()
 	snap := dtlsFixture(t)
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsHandshakenSession(t, store, lease)
 	require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
@@ -509,7 +511,7 @@ func dtlsHeaderRecord(contentType byte, epoch uint16, sequence uint64) []byte {
 func TestDTLSGuardChecksWholeDatagram(t *testing.T) {
 	store := sessionstore.NewMemory()
 	snap := dtlsFixture(t)
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
@@ -605,7 +607,7 @@ func TestDTLSFirstWriteBoundSurvivesRetries(t *testing.T) {
 	base := sessionstore.NewMemory()
 	store := &dtlsWriteReplyStore{Store: base, commit: false, result: &sessionstore.TransientError{Op: "put_state", Err: context.DeadlineExceeded}}
 	snap := dtlsFixture(t)
-	lease, err := base.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := base.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	require.ErrorIs(t, s.checkpoint.persist(s.ctx, checkpointOptional), sessionstore.ErrTransient)
@@ -632,7 +634,7 @@ func TestDTLSAcknowledgmentUsesCapturedSequence(t *testing.T) {
 	base := sessionstore.NewMemory()
 	store := &dtlsPendingReplyStore{Store: base, committed: make(chan struct{}), reply: make(chan struct{})}
 	snap := dtlsFixture(t)
-	lease, err := base.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := base.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	result := make(chan error, 1)
@@ -664,7 +666,7 @@ func TestDTLSAcknowledgmentUsesCapturedSequence(t *testing.T) {
 func TestPlannedRestoreKeepsExactDTLSSequence(t *testing.T) {
 	store := sessionstore.NewMemory()
 	snap := dtlsFixture(t)
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{Kind: agent.PlannedMove})
 	require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))

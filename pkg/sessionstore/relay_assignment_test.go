@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"math"
-	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -23,7 +22,7 @@ func TestRelayAssignmentLifecycle(t *testing.T) {
 		s := factory(t)
 		a := relayAssignments(t, s)
 		ctx := context.Background()
-		lease, err := s.Claim(ctx, "relay-assignment", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+		lease, err := s.Claim(ctx, "relay-assignment", fixtureOwner("w17001"), time.Minute)
 		require.NoError(t, err)
 		current := RelayAssignment{Slot: "r1"}
 		require.NoError(t, a.CASRelay(ctx, lease, RelayAssignment{}, current))
@@ -78,13 +77,13 @@ func TestRelayAssignmentWorkerFence(t *testing.T) {
 		s := factory(t)
 		a := relayAssignments(t, s)
 		ctx := context.Background()
-		old, err := s.Claim(ctx, "relay-worker-fence", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+		old, err := s.Claim(ctx, "relay-worker-fence", fixtureOwner("w17001"), time.Minute)
 		require.NoError(t, err)
 		current := RelayAssignment{Slot: "r1"}
 		require.NoError(t, a.CASRelay(ctx, old, RelayAssignment{}, current))
 		pending := RelayAssignment{Slot: "r1", Pending: "r2"}
 		require.NoError(t, a.CASRelay(ctx, old, current, pending))
-		lease, err := s.Transfer(ctx, old, netip.MustParseAddrPort("127.0.0.1:17002"), time.Minute)
+		lease, err := s.Transfer(ctx, old, fixtureOwner("w17002"), time.Minute)
 		require.NoError(t, err)
 		renewed, err := s.Renew(ctx, lease, time.Minute)
 		require.NoError(t, err)
@@ -103,7 +102,7 @@ func TestRelayAssignmentConcurrentBegin(t *testing.T) {
 		s := factory(t)
 		a := relayAssignments(t, s)
 		ctx := context.Background()
-		lease, err := s.Claim(ctx, "relay-race", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+		lease, err := s.Claim(ctx, "relay-race", fixtureOwner("w17001"), time.Minute)
 		require.NoError(t, err)
 		current := RelayAssignment{Slot: "r1"}
 		require.NoError(t, a.CASRelay(ctx, lease, RelayAssignment{}, current))
@@ -131,7 +130,7 @@ func TestRelayAssignmentRejectsInvalidTransitions(t *testing.T) {
 		s := factory(t)
 		a := relayAssignments(t, s)
 		ctx := context.Background()
-		lease, err := s.Claim(ctx, "relay-invalid", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+		lease, err := s.Claim(ctx, "relay-invalid", fixtureOwner("w17001"), time.Minute)
 		require.NoError(t, err)
 		for _, tc := range []struct{ from, to RelayAssignment }{
 			{RelayAssignment{}, RelayAssignment{Slot: "r1", Generation: 1}},

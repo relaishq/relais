@@ -71,7 +71,7 @@ func TestControlRestartAcrossWorkerExport(t *testing.T) {
 					}
 					status := mediaworker.WorkerStatus{Instance: "a", Address: a.addr, InventoryKnown: true}
 					if a.runs(id) {
-						status.Inventory = []mediaworker.InstalledSession{{ID: id, Owner: a.addr, Epoch: source.Epoch}}
+						status.Inventory = []mediaworker.InstalledSession{{ID: id, Owner: a.OwnerID(), Epoch: source.Epoch}}
 					}
 					privateapi.Write(w, status)
 				}))
@@ -87,7 +87,7 @@ func TestControlRestartAcrossWorkerExport(t *testing.T) {
 				require.NoError(t, err)
 				if exported {
 					require.Equal(t, []string{"b-resume"}, events.events)
-					require.Equal(t, b.addr, current.Worker)
+					require.Equal(t, b.OwnerID(), current.Worker)
 					require.Greater(t, current.Epoch, source.Epoch)
 				} else {
 					require.Empty(t, events.events)

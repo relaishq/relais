@@ -388,7 +388,8 @@ type Relay struct {
 
 	replayPacing map[netip.AddrPort]*replayPacer
 	registryMu   sync.RWMutex
-	legInstances map[netip.AddrPort]string // guarded by registryMu
+	ownerRoutes  map[sessionstore.OwnerID]netip.AddrPort // guarded by registryMu
+	legInstances map[netip.AddrPort]string               // guarded by registryMu
 	registry     map[netip.AddrPort]struct{}
 	bindings     map[string]legBinding
 	drainTargets map[netip.AddrPort]netip.AddrPort
@@ -784,6 +785,11 @@ func (r *Relay) removeWorkerInstance(worker netip.AddrPort, instance string) {
 	delete(r.replayPacing, unmap(worker))
 	delete(r.legInstances, unmap(worker))
 	delete(r.registry, unmap(worker))
+	for owner, endpoint := range r.ownerRoutes {
+		if endpoint == unmap(worker) {
+			delete(r.ownerRoutes, owner)
+		}
+	}
 	delete(r.drainTargets, unmap(worker))
 	for token, b := range r.bindings {
 		if b.address == unmap(worker) || b.drainFor == unmap(worker) {
@@ -1028,17 +1034,17 @@ func (r *Relay) owner(sessionID string) (netip.AddrPort, uint64, error) {
 		if err == nil && !assignment.Allows(r.cfg.SlotID) {
 			err = sessionstore.ErrNotFound
 		}
-		return lease.Worker, lease.Epoch, err
+		return r.resolveOwner(lease.Worker, lease.Epoch, err)
 	}
 
 	if owners, ok := r.cfg.Owners.(interface {
 		Get(context.Context, string) (sessionstore.Lease, error)
 	}); ok {
 		lease, err := owners.Get(ctx, sessionID)
-		return lease.Worker, lease.Epoch, err
+		return r.resolveOwner(lease.Worker, lease.Epoch, err)
 	}
 	owner, err := r.cfg.Owners.Owner(ctx, sessionID)
-	return owner, 0, err
+	return r.resolveOwner(owner, 0, err)
 }
 
 // resolved acts on a session's owner lookup for the callers waiting on it:
@@ -1319,8 +1325,9 @@ func (r *Relay) ForgetSessionTenure(ctx context.Context, lease sessionstore.Leas
 		lookup.generation++
 	}
 	r.lookups.mu.Unlock()
-	if r.flows.forgetTenure(lease) {
-		if h := r.holds[lease.SessionID]; h != nil && h.worker == lease.Worker {
+	endpoint := r.ownerEndpoint(lease.Worker)
+	if r.flows.forgetTenure(lease, endpoint) {
+		if h := r.holds[lease.SessionID]; h != nil && h.worker == endpoint {
 			r.discardHold(h)
 		}
 		if r.buffer != nil {

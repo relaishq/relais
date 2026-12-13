@@ -171,6 +171,7 @@ func Run(ctx context.Context, args []string, options Options) error {
 		frames = client
 	}
 	cfg := f.mediaConfig(agentConfig, frames, &mediaworker.RelayConfig{DialOut: *f.connect == "dial-out", Addr: legAddr, PublicAddr: mediaAddr, Owners: store, StoreOutageBudget: storeConfig.OutageBudget})
+	cfg.Name = *name
 	cfg.StoreProfile = *f.storeProfile
 	cfg.CloseIdleResources = closeResources
 	worker, err := mediaworker.New(cfg)

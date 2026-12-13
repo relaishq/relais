@@ -308,10 +308,10 @@ func TestBridgeOutputWorkerDrainKeepsUnmovedSessionsLive(t *testing.T) {
 			s.state.ID = s.id
 			s.state.ICE.LocalUfrag = s.id
 			scope.SessionID = s.id
-			lease, err := rig.store.Claim(context.Background(), s.id, worker.localAddr, time.Hour)
+			lease, err := rig.store.Claim(context.Background(), s.id, worker.OwnerID(), time.Hour)
 			require.NoError(t, err)
 			if i > 0 {
-				lease, err = worker.cfg.Relay.Owners.Claim(context.Background(), s.id, worker.localAddr, time.Hour)
+				lease, err = worker.cfg.Relay.Owners.Claim(context.Background(), s.id, worker.OwnerID(), time.Hour)
 				require.NoError(t, err)
 			}
 			s.lease = lease

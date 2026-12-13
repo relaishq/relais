@@ -108,7 +108,7 @@ func (m *moveRecovery) preserveSource(ctx context.Context, source *registration,
 	}
 	bounded, stop := context.WithDeadline(ctx, deadline)
 	defer stop()
-	remaining, err := p.store.ListByWorker(bounded, source.addr)
+	remaining, err := p.store.ListByWorker(bounded, p.ownerID(source))
 	if err != nil {
 		return false
 	}

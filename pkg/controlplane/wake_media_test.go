@@ -24,7 +24,7 @@ func TestReservedCreateReturnsDecryptedAudio(t *testing.T) {
 	r, err := relay.New(relay.Config{Owners: store})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
-	w, err := mediaworker.New(mediaworker.Config{Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
+	w, err := mediaworker.New(mediaworker.Config{Name: "a", Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	relayHTTP := httptest.NewServer(r.PrivateHandler())

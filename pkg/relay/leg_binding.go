@@ -6,9 +6,11 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/relayleg"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 type legBinding struct {
+	owner    sessionstore.OwnerID
 	address  netip.AddrPort
 	expires  time.Time
 	observed netip.AddrPort
@@ -17,7 +19,10 @@ type legBinding struct {
 
 // ExpectWorker admits only a hello, never media or a route. Control must still
 // confirm the token/address pair with AddBoundWorker. Pending tokens expire.
-func (r *Relay) ExpectWorker(token string) error {
+func (r *Relay) ExpectWorker(token string, owner sessionstore.OwnerID) error {
+	if !owner.IsValid() || !owner.DialOut() {
+		return errors.New("relay: expected a dial-out owner")
+	}
 	if len(relayleg.Binding(relayleg.Hello, token, netip.AddrPort{})) == 0 {
 		return errors.New("relay: invalid leg token")
 	}
@@ -32,24 +37,27 @@ func (r *Relay) ExpectWorker(token string) error {
 			delete(r.bindings, key)
 		}
 	}
-	if _, ok := r.bindings[token]; ok {
+	if b, ok := r.bindings[token]; ok {
+		if b.owner != owner {
+			return errors.New("relay: token already issued to another owner")
+		}
 		return nil
 	}
 	if len(r.bindings) >= 4096 {
 		return errors.New("relay: leg binding capacity")
 	}
-	r.bindings[token] = legBinding{expires: now.Add(5 * time.Second)}
+	r.bindings[token] = legBinding{owner: owner, expires: now.Add(5 * time.Second)}
 	return nil
 }
-func (r *Relay) AddBoundWorker(address netip.AddrPort, token string) error {
-	return r.addBoundInstance(address, token, "")
-}
-func (r *Relay) addBoundInstance(address netip.AddrPort, token, instance string) error {
+func (r *Relay) AddBoundWorker(address netip.AddrPort, token string, owner sessionstore.OwnerID) error {
 	r.registryMu.Lock()
 	defer r.registryMu.Unlock()
 	b, ok := r.bindings[token]
-	if !ok || b.address != address || !b.expires.IsZero() && time.Now().After(b.expires) {
+	if !ok || b.owner != owner || b.address != address || !b.expires.IsZero() && time.Now().After(b.expires) {
 		return errors.New("relay: leg token not bound to address")
+	}
+	if err := r.installOwnerLocked(owner, address); err != nil {
+		return err
 	}
 	for key, prior := range r.bindings {
 		if key != token && (prior.address == address || prior.drainFor == address) {
@@ -59,7 +67,6 @@ func (r *Relay) addBoundInstance(address netip.AddrPort, token, instance string)
 	b.expires = time.Time{}
 	b.drainFor = netip.AddrPort{}
 	r.bindings[token] = b
-	r.enrollLegLocked(address, instance)
 	delete(r.drainTargets, address)
 	return nil
 }
@@ -105,6 +112,9 @@ func (r *Relay) PrepareRebind(from, to netip.AddrPort, token string) error {
 	if !ok || b.observed != to || !b.expires.IsZero() && time.Now().After(b.expires) {
 		return errors.New("relay: unobserved rebind address")
 	}
+	if r.ownerRoutes[b.owner] != from {
+		return errors.New("relay: rebind owner mismatch")
+	}
 	if _, ok := r.registry[from]; !ok {
 		return errors.New("relay: rebind source not registered")
 	}
@@ -127,4 +137,44 @@ func (r *Relay) barrierEndpoint(from netip.AddrPort) netip.AddrPort {
 		return to
 	}
 	return from
+}
+
+// RegisterOwner authorizes an inbound worker's static endpoint. Dial-out
+// process nonces are reserved for the token-bound enrollment path.
+func (r *Relay) RegisterOwner(owner sessionstore.OwnerID, endpoint netip.AddrPort) error {
+	if !owner.IsValid() || owner.DialOut() || !endpoint.IsValid() {
+		return errors.New("relay: static registration requires an inbound owner and endpoint")
+	}
+	r.registryMu.Lock()
+	defer r.registryMu.Unlock()
+	return r.installOwnerLocked(owner, unmap(endpoint))
+}
+
+func (r *Relay) installOwnerLocked(owner sessionstore.OwnerID, endpoint netip.AddrPort) error {
+	if old := r.ownerRoutes[owner]; old.IsValid() && old != endpoint && r.drainTargets[old] != endpoint {
+		return errors.New("relay: worker endpoint changed before drain")
+	}
+	if r.ownerRoutes == nil {
+		r.ownerRoutes = make(map[sessionstore.OwnerID]netip.AddrPort)
+	}
+	r.ownerRoutes[owner] = endpoint
+	r.enrollLegLocked(endpoint, owner.Instance)
+	return nil
+}
+
+func (r *Relay) ownerEndpoint(owner sessionstore.OwnerID) netip.AddrPort {
+	r.registryMu.RLock()
+	defer r.registryMu.RUnlock()
+	return r.ownerRoutes[owner]
+}
+
+func (r *Relay) resolveOwner(owner sessionstore.OwnerID, epoch uint64, err error) (netip.AddrPort, uint64, error) {
+	if err != nil {
+		return netip.AddrPort{}, 0, err
+	}
+	endpoint := r.ownerEndpoint(owner)
+	if !endpoint.IsValid() {
+		return netip.AddrPort{}, 0, sessionstore.ErrNotFound
+	}
+	return endpoint, epoch, nil
 }

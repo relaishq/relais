@@ -45,6 +45,18 @@ func testDialOutNATRebinding(t *testing.T, store sessionstore.Store) {
 		before, err := s.plane.Status(ctx)
 		require.NoError(t, err)
 		old := before.Calls[0].Address
+		lease, err := store.Get(ctx, call.SessionID())
+		require.NoError(t, err)
+		require.Equal(t, nat.original, s.workers[0].LocalAddr(), "BindRelay adopts the observed endpoint")
+		require.Equal(t, s.workers[0].OwnerID(), lease.Worker, "the worker claims its process identity")
+		index, err := store.ListByWorker(ctx, lease.Worker)
+		require.NoError(t, err)
+		require.Len(t, index, 1)
+		require.Equal(t, lease.SessionID, index[0].SessionID)
+		require.Equal(t, lease.Epoch, index[0].Epoch)
+		// Try another tuple while the call is known to be live. After Rebind
+		// the background drain is allowed to move the call immediately.
+		require.ErrorContains(t, s.workers[0].AdoptRelayAddress(nat.WorkerAddr()), "rebind still has sessions")
 		started := time.Now()
 		next := nat.rebind(t)
 		// Rebinding by itself cannot change ownership or the relay's route.

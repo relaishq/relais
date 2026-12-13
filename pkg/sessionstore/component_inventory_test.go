@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -16,7 +15,7 @@ func TestComponentInventoryKeepsAuthenticatedCountsWithUnverifiableRecords(t *te
 		cs := s.(ComponentStore)
 		engine := componentEngine(s)
 		seed := func(id string) ComponentTuple {
-			lease, err := s.Claim(ctx, id, netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+			lease, err := s.Claim(ctx, id, fixtureOwner("w23456"), time.Minute)
 			require.NoError(t, err)
 			tuple, err := cs.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(id), StateVersion: 1})
 			require.NoError(t, err)
@@ -55,7 +54,7 @@ func TestComponentInventoryKeepsAuthenticatedCountsWithUnverifiableRecords(t *te
 			engine.keysByID[9] = make([]byte, 32)
 			engine.keysByID[9][0] = 9
 			engine.activeKey = 9
-			legacy, err := r.Claim(ctx, "inventory-retired", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+			legacy, err := r.Claim(ctx, "inventory-retired", fixtureOwner("w23456"), time.Minute)
 			require.NoError(t, err)
 			require.NoError(t, r.PutState(ctx, legacy, []byte("legacy encrypted")))
 			engine.activeKey = 0
@@ -77,7 +76,7 @@ func TestComponentInventoryAuthenticatesOldReferencesWithoutTheirDecryptKeys(t *
 		engine.keysByID[9] = make([]byte, 32)
 		engine.keysByID[9][0] = 9
 		engine.activeKey = 9
-		lease, err := s.Claim(ctx, "inventory-old-refs", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := s.Claim(ctx, "inventory-old-refs", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		first, err := cs.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 		require.NoError(t, err)
@@ -97,7 +96,7 @@ func TestComponentInventoryAuthenticatesOldReferencesWithoutTheirDecryptKeys(t *
 func TestLegacyInventoryReadNeverPrunesExpiredSession(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "inventory-observation", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "inventory-observation", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, r.PutState(ctx, lease, []byte("authenticated legacy ciphertext")))
 		counts, err := r.ComponentKeyInventory(ctx)

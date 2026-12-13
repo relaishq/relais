@@ -60,15 +60,19 @@ func TestRebindFlapBackAfterAdmissionAtNewAddress(t *testing.T) {
 	require.NoError(t, err)
 	first := stream.run(statusHandler())
 	// The authoritative call still belongs to O when the link reconnects at N.
-	lease, err := r.p.store.Claim(context.Background(), "call", original, time.Minute)
+	owner := sessionstore.OwnerID{Name: "a", Instance: sessionstore.DialOutInstancePrefix + "A"}
+	lease, err := r.p.store.Claim(context.Background(), "call", owner, time.Minute)
 	require.NoError(t, err)
 	h.observe(next)
 	require.NoError(t, reportLeg(context.Background(), &http.Client{Transport: first}, next))
-	status := mediaworker.WorkerStatus{InventoryKnown: true, Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: "call", Owner: original, Epoch: lease.Epoch}}}
+	status := mediaworker.WorkerStatus{InventoryKnown: true, Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: "call", Owner: owner, Epoch: lease.Epoch}}}
 	stream, err = r.openWorkerWithStatus(t, "a", "A", 2, 0, next, status)
 	require.NoError(t, err)
 	require.Equal(t, original, stream.ready.Address)
 	peer := stream.run(statusHandler())
+	draining, err := r.p.Status(t.Context())
+	require.NoError(t, err)
+	require.True(t, draining.Workers[0].Draining, "a second observation with a live lease must drain the old address")
 	h.observe(original)
 	_ = reportLeg(context.Background(), &http.Client{Transport: peer}, original)
 	select {
@@ -88,7 +92,7 @@ func TestRebindFlapBackAfterAdmissionAtNewAddress(t *testing.T) {
 	require.False(t, target.IsValid(), "fresh original-address admission must clear automatic drain")
 	lease, err = r.p.store.Get(context.Background(), "call")
 	require.NoError(t, err)
-	require.Equal(t, original, lease.Worker)
+	require.Equal(t, owner, lease.Worker)
 	require.Zero(t, state.LostCount)
 }
 
@@ -102,7 +106,8 @@ func TestReplacementRemovesPreAddressRebindRegistration(t *testing.T) {
 	require.NoError(t, err)
 	stream.run(statusHandler())
 	// Live calls force beginRebind rather than readdress during admission.
-	lease, err := r.p.store.Claim(context.Background(), "call", original, time.Minute)
+	owner := sessionstore.OwnerID{Name: "a", Instance: sessionstore.DialOutInstancePrefix + "A"}
+	lease, err := r.p.store.Claim(context.Background(), "call", owner, time.Minute)
 	require.NoError(t, err)
 	h.observe(next)
 	stream, err = r.open(t, "A", 2, 0, next)

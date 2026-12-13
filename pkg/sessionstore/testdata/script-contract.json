@@ -1,5 +1,5 @@
 {
-  "contract_version": 16,
+  "contract_version": 17,
   "scripts": {
     "clearInvalidRelayConfirmationLua": {
       "sha": "f657ebaf57aa1827c2200f90e629fb4c1f7a3d03",

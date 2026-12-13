@@ -112,7 +112,7 @@ func TestStoreProfileManagedCreate(t *testing.T) {
 			forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
 				ctx := t.Context()
 				leg := netip.MustParseAddrPort("127.0.0.1:1")
-				w, err := mediaworker.New(mediaworker.Config{StoreProfile: true, Relay: &mediaworker.RelayConfig{Addr: leg, PublicAddr: leg, Owners: store}})
+				w, err := mediaworker.New(mediaworker.Config{Name: "a", StoreProfile: true, Relay: &mediaworker.RelayConfig{Addr: leg, PublicAddr: leg, Owners: store}})
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, w.Close()) })
 				fixed := FixedWorker{Name: "a", URL: "dial-out"}
@@ -175,8 +175,7 @@ func TestStoreProfileRefusesUncoveredRestartWork(t *testing.T) {
 		require.NoError(t, p.putControlRecord(ctx, guard, key, row))
 		require.ErrorContains(t, p.rebuild(ctx, nil), "uncovered create")
 		require.NoError(t, p.putControlRecord(ctx, guard, key, nil))
-		addr := netip.MustParseAddrPort("127.0.0.1:1")
-		lease, err := store.Claim(ctx, "legacy", addr, time.Minute)
+		lease, err := store.Claim(ctx, "legacy", row.ownerID(), time.Minute)
 		require.NoError(t, err)
 		p.rebuildCall(lease)
 		require.ErrorContains(t, p.rebuild(ctx, nil), "no deployment reservation")

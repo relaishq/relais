@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -32,7 +31,7 @@ func TestStoreStallReaderUsesWorkerKeyRing(t *testing.T) {
 	writer, err := sessionstore.NewRedis(ctx, cfg, old, sessionstore.RedisOptions{KeyID: 6})
 	require.NoError(t, err)
 	defer writer.Close()
-	lease, err := writer.Claim(ctx, "old-ring", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+	lease, err := writer.Claim(ctx, "old-ring", sessionstore.OwnerID{Name: "worker", Instance: "storage-fixture"}, time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, writer.PutState(ctx, lease, []byte("old-key snapshot")))
 	defer func() { require.NoError(t, writer.Release(ctx, lease)) }()

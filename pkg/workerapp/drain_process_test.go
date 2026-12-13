@@ -283,9 +283,8 @@ func testWorkerDrainProcess(t *testing.T, addr, mode string) {
 			}
 		})
 		address := netip.MustParseAddrPort(ready.Media)
-		r.AddWorker(address)
 		remotes[i] = plane.HTTPWorker(strconv.Itoa(i), ready.HTTP, nil)
-		require.NoError(t, plane.Register(strconv.Itoa(i), address, remotes[i]))
+		registerProcessWorker(t, ctx, plane, r, strconv.Itoa(i), address, remotes[i])
 	}
 	runCtx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})

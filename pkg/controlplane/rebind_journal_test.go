@@ -28,7 +28,7 @@ func TestRepeatedLegObservationNeedsNoJournalWrite(t *testing.T) {
 	store := &rebindJournalStore{heldDrainStore: &heldDrainStore{Memory: sessionstore.NewMemory(), entered: make(chan struct{}), release: make(chan struct{})}}
 	r := newPipeAdmissionRig(t, noContentHandler(), store)
 	authorizeLongControl(t, r.p)
-	store.address = r.addr
+	store.owner = sessionstore.OwnerID{Name: "a", Instance: "dial-out:A"}
 	stream, err := r.open(t, "A", 1, 0, r.addr)
 	require.NoError(t, err)
 	peer := stream.run(statusHandler())

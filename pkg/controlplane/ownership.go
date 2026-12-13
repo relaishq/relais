@@ -159,7 +159,7 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 
 func (p *Plane) recordExpiredLossLocked(c *call, lost sessionstore.Lease) {
 	from := ""
-	if owner := p.owner(lost.Worker); owner != nil {
+	if owner := p.leaseOwnerLocked(lost.Worker); owner != nil {
 		from = owner.name
 	}
 	now := time.Now()
@@ -322,4 +322,34 @@ func (p *Plane) finishLostCall(c *call) {
 
 func sameTenure(a, b sessionstore.Lease) bool {
 	return a.Worker == b.Worker && a.Epoch == b.Epoch
+}
+
+func (w *registration) ownerIDLocked() sessionstore.OwnerID {
+	return sessionstore.OwnerID{Name: w.name, Instance: w.processInstanceLocked()}
+}
+
+func (p *Plane) ownerID(w *registration) sessionstore.OwnerID {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return w.ownerIDLocked()
+}
+
+func (p *Plane) leaseOwnerLocked(id sessionstore.OwnerID) *registration {
+	if w := p.workers[id.Name]; w != nil && w.ownerIDLocked() == id {
+		return w
+	}
+	return nil
+}
+
+func (p *Plane) ownerAddress(id sessionstore.OwnerID) (netip.AddrPort, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if w := p.leaseOwnerLocked(id); w != nil && w.addr.IsValid() {
+		return w.addr, nil
+	}
+	return netip.AddrPort{}, ErrNoTarget
+}
+
+func (i createIntent) ownerID() sessionstore.OwnerID {
+	return sessionstore.OwnerID{Name: i.Worker, Instance: i.Instance}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/testowner"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
@@ -107,7 +108,7 @@ func TestRelayListConfiguresNewWorkersWithDiscoveredAddresses(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer worker.Close()
-	require.NoError(t, plane.Register("w", netip.MustParseAddrPort("127.0.0.1:24711"), &controlplane.RemoteWorker{URL: worker.URL}))
+	require.NoError(t, plane.RegisterObservedWorker("w", &controlplane.RemoteWorker{URL: worker.URL}, mediaworker.WorkerStatus{Address: netip.MustParseAddrPort("127.0.0.1:24711"), Instance: testowner.ID("w").Instance}))
 	require.Empty(t, (<-configured).Slots, "pending slots are not enrolled")
 	var got []mediaworker.RelaySlot
 	for _, entry := range relays {

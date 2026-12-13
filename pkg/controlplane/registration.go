@@ -207,15 +207,10 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 			return
 		}
 	}
-	// Recovery fenced new reservations. Check every address of a NAT rebind
-	// before erasing the durable recovery identity.
-	for _, addr := range addresses {
-		if addr.IsValid() {
-			leases, err := p.store.ListByWorker(ctx, addr)
-			if err != nil || len(leases) != 0 {
-				return
-			}
-		}
+	// Every relay endpoint of this incarnation shares one lease index.
+	leases, err := p.store.ListByWorker(ctx, p.ownerID(w))
+	if err != nil || len(leases) != 0 {
+		return
 	}
 	p.mu.Lock()
 	if !p.mayRetireLocked(w) || w.observation.deathCycle != cycle {
@@ -245,4 +240,43 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 		p.links.Drop(w.name)
 		p.links.removeEntry(w.name, entry)
 	}
+}
+
+func staticWorkerInstance(name string, worker Worker) (string, error) {
+	var owner sessionstore.OwnerID
+	switch w := worker.(type) {
+	case interface{ OwnerID() sessionstore.OwnerID }:
+		owner = w.OwnerID()
+	case *RemoteWorker:
+		status, err := w.Status(context.Background())
+		if err != nil {
+			return "", err
+		}
+		owner = sessionstore.OwnerID{Name: name, Instance: status.Instance}
+	default:
+		return "", errors.New("controlplane: worker instance unavailable")
+	}
+	return staticInstance(name, owner)
+}
+
+// RegisterObservedWorker uses the same private status observation that authorized
+// relay enrollment, even if the worker restarts before registration finishes.
+func (p *Plane) RegisterObservedWorker(name string, worker *RemoteWorker, status mediaworker.WorkerStatus) error {
+	if p.producerCoverage != nil {
+		if err := coveredWorkerStatus(name, status); err != nil {
+			return err
+		}
+	}
+	instance, err := staticInstance(name, sessionstore.OwnerID{Name: name, Instance: status.Instance})
+	if err != nil {
+		return err
+	}
+	return p.register(name, status.Address, worker, instance, true)
+}
+
+func staticInstance(name string, owner sessionstore.OwnerID) (string, error) {
+	if !owner.IsValid() || owner.Name != name || owner.DialOut() {
+		return "", errors.New("controlplane: invalid static worker identity")
+	}
+	return owner.Instance, nil
 }

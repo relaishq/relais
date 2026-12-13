@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/pkg/framecache"
 	"github.com/relaishq/relais/pkg/sessionstore"
 
@@ -153,10 +155,10 @@ func TestObservedTerminalRebuildPreservesReclaimedCall(t *testing.T) {
 
 func TestCreateAdoptionRetainsCurrentTenureAndRelay(t *testing.T) {
 	p, a, _, _ := setup(t)
-	first, err := p.store.Claim(t.Context(), "seen", a.addr, time.Minute)
+	first, err := p.store.Claim(t.Context(), "seen", a.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	c := p.adoptCreatedCall(first, "initial")
-	later, err := p.store.Transfer(t.Context(), first, p.workers["b"].addr, time.Minute)
+	later, err := p.store.Transfer(t.Context(), first, p.ownerID(p.workers["b"]), time.Minute)
 	require.NoError(t, err)
 	require.Same(t, c, p.adoptCreatedCall(later, "later"))
 	require.Same(t, c, p.adoptCreatedCall(first, "stale"))
@@ -295,7 +297,7 @@ func TestRestoredCleanupRetriesBlockedRelayWithoutRepeatingLoss(t *testing.T) {
 	p.SetRelay(relay)
 	authorizeTestControl(t, p)
 	ctx := t.Context()
-	lease, err := p.store.Claim(ctx, "already-ended", a.addr, time.Minute)
+	lease, err := p.store.Claim(ctx, "already-ended", a.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, p.store.Release(ctx, lease))
 	d := observedCleanup{Lease: lease, Slots: []string{""}}
@@ -329,7 +331,7 @@ func TestObservedEndAfterUnseenTransferCleansMarker(t *testing.T) {
 			require.NoError(t, err)
 			old, err := p.store.Get(ctx, id)
 			require.NoError(t, err)
-			moved, err := p.store.Transfer(ctx, old, b.addr, time.Minute)
+			moved, err := p.store.Transfer(ctx, old, b.OwnerID(), time.Minute)
 			require.NoError(t, err)
 			require.NoError(t, p.store.Release(ctx, moved))
 			if managed {
@@ -416,7 +418,7 @@ func TestRestoredCleanupReportsUnconfiguredSlot(t *testing.T) {
 	p.SetRelay(&terminalTenureRelay{fakeRelay: r})
 	authorizeTestControl(t, p)
 	ctx := t.Context()
-	lease := sessionstore.Lease{SessionID: "missing-target", Worker: a.addr, Epoch: 42}
+	lease := sessionstore.Lease{SessionID: "missing-target", Worker: a.OwnerID(), Epoch: 42}
 	d := observedCleanup{Lease: lease, Slots: []string{"removed-slot"}}
 	require.NoError(t, d.persist(ctx, p.restart.cleanupJournal, p.restart.guard.Load().lease))
 	p.SetRelayReady(true)
@@ -444,7 +446,7 @@ func TestCleanupReceiptsSeparateSessionsSharingEpoch(t *testing.T) {
 		authority := p.restart.guard.Load().lease
 		ids := []string{"short:session", strings.Repeat("s", 256)}
 		for _, id := range ids {
-			d := observedCleanup{Lease: sessionstore.Lease{SessionID: id, Epoch: 7, Worker: a.addr}, Slots: []string{""}}
+			d := observedCleanup{Lease: sessionstore.Lease{SessionID: id, Epoch: 7, Worker: a.OwnerID()}, Slots: []string{""}}
 			require.NoError(t, d.persist(ctx, journal, authority))
 		}
 		rows, err := journal.CleanupRecords(ctx, authority)
@@ -540,7 +542,7 @@ func fullCleanupRows(t *testing.T, addr netip.AddrPort) map[string]json.RawMessa
 	t.Helper()
 	rows := make(map[string]json.RawMessage, sessionstore.MaxCleanupRecords)
 	for i := range sessionstore.MaxCleanupRecords {
-		d := observedCleanup{Lease: sessionstore.Lease{SessionID: fmt.Sprintf("blocked-%d", i), Epoch: 7, Worker: addr}, Slots: []string{"removed-slot"}}
+		d := observedCleanup{Lease: sessionstore.Lease{SessionID: fmt.Sprintf("blocked-%d", i), Epoch: 7, Worker: testowner.ID("a")}, Slots: []string{"removed-slot"}}
 		body, err := json.Marshal(d)
 		require.NoError(t, err)
 		rows[d.key()] = body

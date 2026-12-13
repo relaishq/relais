@@ -28,7 +28,7 @@ func (s stalledHandshakeTransport) RoundTrip(r *http.Request) (*http.Response, e
 }
 
 func TestDialOutHandshakeDeadlineInterruptsBodyRead(t *testing.T) {
-	w, err := mediaworker.New(mediaworker.Config{ListenAddr: "127.0.0.1:0"})
+	w, err := mediaworker.New(mediaworker.Config{Name: "worker", ListenAddr: "127.0.0.1:0"})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	reader, writer := io.Pipe()

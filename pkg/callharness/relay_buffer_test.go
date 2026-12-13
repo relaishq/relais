@@ -66,7 +66,7 @@ func startBufferHarnessWithAgents(t *testing.T, store sessionstore.Store, cfg re
 		if i < len(agents) {
 			agentConfig = agents[i]
 		}
-		w, err := mediaworker.New(mediaworker.Config{Agent: agentConfig, FrameCache: frames, DisableFrameCache: true, Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
+		w, err := mediaworker.New(mediaworker.Config{Name: strconv.Itoa(i), Agent: agentConfig, FrameCache: frames, DisableFrameCache: true, Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		private := w.PrivateHandler()
@@ -81,7 +81,7 @@ func startBufferHarnessWithAgents(t *testing.T, store sessionstore.Store, cfg re
 		}
 		ws := httptest.NewServer(private)
 		t.Cleanup(ws.Close)
-		require.NoError(t, remote.AddWorker(context.Background(), w.LocalAddr()))
+		require.NoError(t, remote.RegisterOwner(context.Background(), w.OwnerID(), w.LocalAddr()))
 		require.NoError(t, plane.Register(strconv.Itoa(i), w.LocalAddr(), &controlplane.RemoteWorker{URL: ws.URL}))
 		w.StartHeartbeats(plane)
 		sys.workers = append(sys.workers, w)

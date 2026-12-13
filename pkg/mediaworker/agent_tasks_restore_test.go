@@ -227,7 +227,7 @@ func (s *taskClockStore) Clock(context.Context, string) (time.Time, error) {
 func TestTaskForcedRetryStopsAndRespectsPause(t *testing.T) {
 	store := &taskClockStore{Store: sessionstore.NewMemory()}
 	reg := agenthost.Registration{Name: "retry/v1", Factory: func(agent.FactoryArgs) agent.Agent { return &v2UnitAgent{state: agent.State{Version: 1}} }}
-	w, err := New(Config{Agent: AgentConfig{Factory: agenthost.Factory(reg)}, Relay: &RelayConfig{Owners: store, Addr: netip.MustParseAddrPort("127.0.0.1:12345"), PublicAddr: netip.MustParseAddrPort("127.0.0.1:12346")}})
+	w, err := New(Config{Name: "worker", Agent: AgentConfig{Factory: agenthost.Factory(reg)}, Relay: &RelayConfig{Owners: store, Addr: netip.MustParseAddrPort("127.0.0.1:12345"), PublicAddr: netip.MustParseAddrPort("127.0.0.1:12346")}})
 	require.NoError(t, err)
 	defer w.Close()
 	s := sessionFromState(w, sessionState{Version: 7, ID: "retry-unit"})

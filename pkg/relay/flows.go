@@ -121,12 +121,12 @@ func (t *flowTable) noteEpoch(id string, worker netip.AddrPort, epoch uint64) {
 	}
 }
 
-func (t *flowTable) forgetTenure(lease sessionstore.Lease) bool {
+func (t *flowTable) forgetTenure(lease sessionstore.Lease, endpoint netip.AddrPort) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, c := range t.sessions[lease.SessionID] {
 		matches := func(f *flow) bool {
-			return f != nil && f.session == lease.SessionID && f.worker == lease.Worker && (f.epoch == 0 || f.epoch == lease.Epoch)
+			return f != nil && f.session == lease.SessionID && f.worker == endpoint && (f.epoch == 0 || f.epoch == lease.Epoch)
 		}
 		if matches(c.candidate) {
 			t.dropCandidate(c)

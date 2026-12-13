@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/clusterprocess"
 	"github.com/relaishq/relais/internal/relaylease"
 	"github.com/relaishq/relais/internal/relayruntime"
@@ -135,7 +137,7 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	// A reservation can also rescind a proposal in the same deployment generation.
 	require.Equal(t, obs.Generation, wake.Generation)
 	// Exercise startup route recovery with fresh, still-valid evidence in the wake fixture.
-	lease, err := s.Claim(ctx, "wake-route", netip.MustParseAddrPort("127.0.0.1:30101"), 30*time.Second)
+	lease, err := s.Claim(ctx, "wake-route", testowner.ID("worker-30101"), 30*time.Second)
 	require.NoError(t, err)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	route := sessionstore.Route{Caller: netip.MustParseAddrPort("127.0.0.1:30102"), SessionID: lease.SessionID, Generation: lease.Epoch, ConfirmedAt: now, LastAuthenticated: now, ExpiresAt: now.Add(20 * time.Second)}
@@ -192,7 +194,7 @@ func verifyAwakeMedia(t *testing.T, store sessionstore.Store, ready clusterproce
 	defer cancel()
 	remote := &controlplane.RemoteRelay{URL: ready.HTTP}
 	pub := netip.MustParseAddrPort(ready.Media)
-	worker, err := mediaworker.New(mediaworker.Config{ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: netip.MustParseAddrPort(ready.Leg), PublicAddr: pub, Owners: store, DialOut: true}})
+	worker, err := mediaworker.New(mediaworker.Config{Name: "0", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: netip.MustParseAddrPort(ready.Leg), PublicAddr: pub, Owners: store, DialOut: true}})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, worker.Close()) }()
 	plane := controlplane.New(remote, store)

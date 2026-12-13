@@ -248,12 +248,12 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 	if req.Token != ch.token {
 		return HeartbeatReply{Token: ch.token, DeathCycle: cycle}, nil
 	}
-	addresses := []netip.AddrPort{record.Target.Address}
-	if req.Address != record.Target.Address {
-		addresses = append(addresses, req.Address)
+	instances := []string{record.Target.Instance}
+	if req.Instance != record.Target.Instance {
+		instances = append(instances, req.Instance)
 	}
-	for _, address := range addresses {
-		claims, err := p.store.(sessionstore.MembershipJournal).CreateRecoveryClaims(ctx, address)
+	for _, instance := range instances {
+		claims, err := p.store.(sessionstore.MembershipJournal).CreateRecoveryClaims(ctx, sessionstore.OwnerID{Name: w.name, Instance: instance})
 		if err != nil {
 			return HeartbeatReply{}, err
 		}

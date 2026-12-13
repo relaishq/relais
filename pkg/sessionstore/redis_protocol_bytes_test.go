@@ -160,7 +160,7 @@ func scriptCommands(calls []storeWireCommand, script *redis.Script, body string)
 func TestRedisRouteAndIndexScriptCache(t *testing.T) {
 	r, wire := recordedRedis(t)
 	ctx := context.Background()
-	lease, err := r.Claim(ctx, "script-cache", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+	lease, err := r.Claim(ctx, "script-cache", fixtureOwner("w23456"), time.Minute)
 	require.NoError(t, err)
 	r.maintenance.Wait()
 	route := routeFor(lease, netip.MustParseAddrPort("127.0.0.1:34567"), 30*time.Second)
@@ -205,7 +205,8 @@ func TestRedisComponentCommitWireBytes(t *testing.T) {
 	r, wire := recordedRedis(t)
 	ctx := context.Background()
 	const id = "wire-session-001"
-	lease, err := r.Claim(ctx, id, netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+	// This sample uses a 15-byte encoded owner in the fixed-size wire budget.
+	lease, err := r.Claim(ctx, id, OwnerID{Name: "abcde", Instance: "12345"}, time.Minute)
 	require.NoError(t, err)
 	r.maintenance.Wait()
 	require.NoError(t, r.client.HSet(ctx, r.keys(id)[0], "next_seq", "99").Err())

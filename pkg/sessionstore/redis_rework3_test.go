@@ -2,7 +2,6 @@ package sessionstore
 
 import (
 	"context"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -12,7 +11,7 @@ import (
 func TestRedisRenewingWorkerIndexSurvivesDroppedRepairs(t *testing.T) {
 	r := testRedis(t, RedisOptions{Retention: 100 * time.Millisecond, IndexGrace: 2100 * time.Millisecond})
 	ctx := context.Background()
-	worker := netip.MustParseAddrPort("127.0.0.1:1")
+	worker := fixtureOwner("w1")
 	lease, err := r.Claim(ctx, "still-renewing", worker, time.Minute)
 	require.NoError(t, err)
 	r.maintenance.Wait()
@@ -33,7 +32,7 @@ func TestRedisRenewingWorkerIndexSurvivesDroppedRepairs(t *testing.T) {
 		lease, err = r.Renew(ctx, lease, time.Minute)
 		require.NoError(t, err)
 		if refresher, ok := any(r).(interface {
-			RefreshWorkerIndex(context.Context, netip.AddrPort, time.Duration) error
+			RefreshWorkerIndex(context.Context, OwnerID, time.Duration) error
 		}); ok {
 			require.NoError(t, refresher.RefreshWorkerIndex(ctx, worker, time.Minute))
 		}

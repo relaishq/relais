@@ -159,7 +159,7 @@ func TestV2TaskPreparedSlots(t *testing.T) {
 		handler := func(ctx context.Context, _ *agent.TaskRun) error { <-ctx.Done(); return ctx.Err() }
 		regs, _ := taskRegistrations(specs, [2]agent.TaskHandler{handler, handler}, false)
 		sys := startAgentHarness(t, gate, agentHarnessSettings{v2: regs, saveInterval: time.Hour})
-		gate.source = sys.workers[0].LocalAddr()
+		gate.source = sys.workers[0].OwnerID()
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		call, err := sys.h.Dial(ctx, CallOptions{})

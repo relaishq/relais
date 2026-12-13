@@ -174,7 +174,7 @@ func (p *Plane) idleInventoriesClear(ctx context.Context, guard sessionstore.Con
 				return false, err
 			}
 		}
-		claims, err := index.CreateRecoveryClaims(ctx, w.addr)
+		claims, err := index.CreateRecoveryClaims(ctx, sessionstore.OwnerID{Name: w.name, Instance: w.instance})
 		if err != nil || len(claims) != 0 {
 			return false, err
 		}

@@ -50,7 +50,7 @@ func (s *partitionedStore) Renew(c context.Context, l sessionstore.Lease, d time
 	}
 	return s.Store.Renew(c, l, d)
 }
-func (s *partitionedStore) Claim(c context.Context, id string, a netip.AddrPort, d time.Duration) (sessionstore.Lease, error) {
+func (s *partitionedStore) Claim(c context.Context, id string, a sessionstore.OwnerID, d time.Duration) (sessionstore.Lease, error) {
 	if e := s.unavailable(); e != nil {
 		return sessionstore.Lease{}, e
 	}
@@ -81,19 +81,19 @@ func (s *partitionedStore) Release(c context.Context, l sessionstore.Lease) erro
 	return s.Store.Release(c, l)
 }
 
-func (s *partitionedStore) Owner(c context.Context, id string) (netip.AddrPort, error) {
+func (s *partitionedStore) Owner(c context.Context, id string) (sessionstore.OwnerID, error) {
 	if e := s.unavailable(); e != nil {
-		return netip.AddrPort{}, e
+		return sessionstore.OwnerID{}, e
 	}
 	return s.Store.Owner(c, id)
 }
-func (s *partitionedStore) Transfer(c context.Context, l sessionstore.Lease, a netip.AddrPort, d time.Duration) (sessionstore.Lease, error) {
+func (s *partitionedStore) Transfer(c context.Context, l sessionstore.Lease, a sessionstore.OwnerID, d time.Duration) (sessionstore.Lease, error) {
 	if e := s.unavailable(); e != nil {
 		return sessionstore.Lease{}, e
 	}
 	return s.Store.Transfer(c, l, a, d)
 }
-func (s *partitionedStore) ListByWorker(c context.Context, a netip.AddrPort) ([]sessionstore.Lease, error) {
+func (s *partitionedStore) ListByWorker(c context.Context, a sessionstore.OwnerID) ([]sessionstore.Lease, error) {
 	if e := s.unavailable(); e != nil {
 		return nil, e
 	}

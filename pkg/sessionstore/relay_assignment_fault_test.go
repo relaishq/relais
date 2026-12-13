@@ -2,7 +2,6 @@ package sessionstore
 
 import (
 	"context"
-	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -17,7 +16,7 @@ func TestRedisRelayAssignmentLostReplyRemainsUncertain(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
-			lease, err := r.Claim(ctx, "relay-lost-reply", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+			lease, err := r.Claim(ctx, "relay-lost-reply", fixtureOwner("w17001"), time.Minute)
 			require.NoError(t, err)
 			from, to := RelayAssignment{}, RelayAssignment{Slot: "r1"}
 			if stage != "initialize" {
@@ -46,7 +45,7 @@ func TestRedisRelayAssignmentLostReplyRemainsUncertain(t *testing.T) {
 func TestRedisRelayAssignmentPreservesLargeGenerationAndKeylessRead(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	lease, err := r.Claim(ctx, "relay-large-generation", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+	lease, err := r.Claim(ctx, "relay-large-generation", fixtureOwner("w17001"), time.Minute)
 	require.NoError(t, err)
 	// Seed a long-lived call above Lua's exact integer range. The next real
 	// begin/commit must preserve every generation bit.

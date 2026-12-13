@@ -47,11 +47,11 @@ func TestBridgeAttachFaultHasBoundedCallFallback(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { require.NoError(t, rel.Close()) }()
 			factory := agenthost.Factory(b.Registration())
-			w, err := mediaworker.New(mediaworker.Config{SplitCheckpoints: true, Agent: mediaworker.AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"bridge": factory}, CallbackTimeout: time.Second}, Relay: &mediaworker.RelayConfig{Owners: store, Addr: rel.WorkerAddr(), PublicAddr: rel.PublicAddr()}})
+			w, err := mediaworker.New(mediaworker.Config{Name: "worker", SplitCheckpoints: true, Agent: mediaworker.AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"bridge": factory}, CallbackTimeout: time.Second}, Relay: &mediaworker.RelayConfig{Owners: store, Addr: rel.WorkerAddr(), PublicAddr: rel.PublicAddr()}})
 			require.NoError(t, err)
 			defer func() { require.NoError(t, w.Close()) }()
 			b.SetWorker(w)
-			rel.AddWorker(w.LocalAddr())
+			require.NoError(t, rel.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 			var setting webrtc.SettingEngine
 			setting.SetIncludeLoopbackCandidate(true)
 			pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(setting)).NewPeerConnection(webrtc.Configuration{})

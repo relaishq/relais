@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -25,14 +27,14 @@ func TestCreateRecordForDownWorkerRebuilds(t *testing.T) {
 			store := sessionstore.NewMemory()
 			addrA := netip.MustParseAddrPort("127.0.0.1:23461")
 			addrB := netip.MustParseAddrPort("127.0.0.1:23462")
-			_, err := store.Claim(ctx, "live-on-a", addrA, time.Minute)
+			_, err := store.Claim(ctx, "live-on-a", testowner.ID("a"), time.Minute)
 			require.NoError(t, err)
 			down := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}))
 			defer down.Close()
 			up := fixtureServer("b", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				privateapi.Write(w, mediaworker.WorkerStatus{Address: addrB, InventoryKnown: true})
+				privateapi.Write(w, mediaworker.WorkerStatus{Address: addrB, Instance: testowner.ID("b").Instance, InventoryKnown: true})
 			}))
 			defer up.Close()
 			p := New(&fakeRelay{}, store)
@@ -47,8 +49,8 @@ func TestCreateRecordForDownWorkerRebuilds(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, store.PutControlRecord(ctx, lease, key, data))
 			}
-			put("worker:a", FixedWorker{Name: "a", URL: down.URL, Address: addrA})
-			put("worker:b", FixedWorker{Name: "b", URL: up.URL, Address: addrB})
+			put("worker:a", FixedWorker{Name: "a", URL: down.URL, Address: addrA, Instance: testowner.ID("a").Instance})
+			put("worker:b", FixedWorker{Name: "b", URL: up.URL, Address: addrB, Instance: testowner.ID("b").Instance})
 			if withCreate {
 				put("create:interrupted", createIntent{Worker: "a", Started: time.Now()})
 			}
@@ -87,8 +89,8 @@ func TestFailedEndAllowsLaterMoveAndTakeover(t *testing.T) {
 			ctx := context.Background()
 			m := sessionstore.NewMemory()
 			p := New(&fakeRelay{}, m)
-			a := &failingEndWorker{fakeWorker: &fakeWorker{store: m, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}}
-			b := &fakeWorker{store: m, addr: netip.MustParseAddrPort("127.0.0.1:2"), running: map[string]bool{}}
+			a := &failingEndWorker{fakeWorker: &fakeWorker{name: "a", store: m, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}}
+			b := &fakeWorker{name: "b", store: m, addr: netip.MustParseAddrPort("127.0.0.1:2"), running: map[string]bool{}}
 			require.NoError(t, p.Register("a", a.addr, a))
 			require.NoError(t, p.Register("b", b.addr, b))
 			authorizeTestControl(t, p)
@@ -116,7 +118,7 @@ func TestFailedEndAllowsLaterMoveAndTakeover(t *testing.T) {
 				p.recovery.recover(ctx, source, lease, time.Now())
 				current, err := m.Get(ctx, id)
 				require.NoError(t, err)
-				require.Equal(t, b.addr, current.Worker)
+				require.Equal(t, b.OwnerID(), current.Worker)
 				require.True(t, b.runs(id))
 				require.Zero(t, p.lostCount)
 			}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/netip"
 	"os"
 	"reflect"
 	"sort"
@@ -13,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/operator"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 type procedureOracle struct {
@@ -730,6 +733,10 @@ func TestMeasurementDefinitionOracle(t *testing.T) {
 				}
 				p.BeforeFault = func(context.Context, time.Duration) error { return oracleError(o.call(".beforeFault")) }
 				p.MarkFault = func(context.Context) error { return oracleError(o.call(".broker.markFault")) }
+				owners := make(map[netip.AddrPort]sessionstore.OwnerID)
+				for name, worker := range config.Parameters.Workers {
+					owners[worker.Media] = testowner.ID(name)
+				}
 				observations := 0
 				observe := func() (*MeasurementObservation, error) {
 					if o.clock.Elapsed() >= time.Duration(end)*time.Millisecond {
@@ -744,13 +751,32 @@ func TestMeasurementDefinitionOracle(t *testing.T) {
 						At     int64                `json:"at"`
 						Status *controlplane.Status `json:"status"`
 						Hosts  map[string]struct {
-							Local mediaworker.WorkerStatus `json:"local"`
+							Local struct {
+								mediaworker.WorkerStatus
+								Inventory []struct {
+									ID    string
+									Epoch uint64
+									Owner netip.AddrPort
+								} `json:"inventory"`
+							} `json:"local"`
 						} `json:"hosts"`
 					}
-					_ = json.Unmarshal(e.Value, &row)
+					if err := json.Unmarshal(e.Value, &row); err != nil {
+						t.Fatal(err)
+					}
 					r := &MeasurementObservation{At: time.UnixMilli(row.At), Status: row.Status, Local: map[string]mediaworker.WorkerStatus{}}
 					for w, h := range row.Hosts {
-						r.Local[w] = h.Local
+						// The frozen transcript identifies owners by media address. Map each
+						// recorded owner independently so a wrong-worker sample stays wrong.
+						local := h.Local.WorkerStatus
+						local.Instance = testowner.ID(w).Instance
+						if h.Local.Inventory != nil {
+							local.Inventory = make([]mediaworker.InstalledSession, len(h.Local.Inventory))
+							for i, recorded := range h.Local.Inventory {
+								local.Inventory[i] = mediaworker.InstalledSession{ID: recorded.ID, Epoch: recorded.Epoch, Owner: owners[recorded.Owner]}
+							}
+						}
+						r.Local[w] = local
 					}
 					return r, nil
 				}

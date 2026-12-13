@@ -52,7 +52,7 @@ func stopRelayRecoveries(t *testing.T, p *Plane) {
 func TestSingleRelayStallRequestPreservesCall(t *testing.T) {
 	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
 		p := New(&fakeRelay{}, store)
-		w := &relayProtocolWorker{fakeWorker: &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:17001"), running: map[string]bool{}}}
+		w := &relayProtocolWorker{fakeWorker: &fakeWorker{name: "a", store: store, addr: netip.MustParseAddrPort("127.0.0.1:17001"), running: map[string]bool{}}}
 		require.NoError(t, p.Register("a", w.addr, w))
 		id, _, err := p.Create(context.Background(), "offer", "a")
 		require.NoError(t, err)
@@ -142,7 +142,11 @@ func TestLateRelayWorkerStartsWithSurvivingSet(t *testing.T) {
 				p.mu.Lock()
 				old, live := p.relaySet["r1"].Slot, p.relaySet["r2"].Slot
 				p.mu.Unlock()
-				worker, err := mediaworker.New(mediaworker.Config{Relay: &mediaworker.RelayConfig{Owners: store, Addr: old.Leg, PublicAddr: old.Public}})
+				workerName := "late"
+				if replace {
+					workerName = "b"
+				}
+				worker, err := mediaworker.New(mediaworker.Config{Name: workerName, Relay: &mediaworker.RelayConfig{Owners: store, Addr: old.Leg, PublicAddr: old.Public}})
 				require.NoError(t, err)
 				w := &enrolledRelayWorker{Worker: worker}
 				defer w.Close()
@@ -390,7 +394,7 @@ func TestWorkerEnrollmentDoesNotWaitForUnrelatedCreate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
 				p := New(&fakeRelay{}, store)
-				a := &relayProtocolWorker{fakeWorker: &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:17001"), running: map[string]bool{}}}
+				a := &relayProtocolWorker{fakeWorker: &fakeWorker{name: "a", store: store, addr: netip.MustParseAddrPort("127.0.0.1:17001"), running: map[string]bool{}}}
 				if configured {
 					p, a, _, _ = relayFailurePlane(t, store)
 				} else {
@@ -402,7 +406,7 @@ func TestWorkerEnrollmentDoesNotWaitForUnrelatedCreate(t *testing.T) {
 				created, registered := make(chan struct{}), make(chan error, 1)
 				go func() { defer close(created); _, _, _ = p.Create(ctx, "offer", "a") }()
 				<-a.createStarted
-				late := &relayProtocolWorker{fakeWorker: &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:17003"), running: map[string]bool{}}}
+				late := &relayProtocolWorker{fakeWorker: &fakeWorker{name: "late", store: store, addr: netip.MustParseAddrPort("127.0.0.1:17003"), running: map[string]bool{}}}
 				go func() { registered <- p.Register("late", late.addr, late) }()
 				gate := a.createGate
 				var release sync.Once

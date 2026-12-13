@@ -69,6 +69,8 @@ func (r *admissionRig) openWorker(t *testing.T, name, instance string, sequence,
 }
 func (r *admissionRig) openWorkerWithStatus(t *testing.T, name, instance string, sequence, cycle uint64, addr netip.AddrPort, status mediaworker.WorkerStatus) (*admissionStream, error) {
 	t.Helper()
+	instance = sessionstore.DialOutInstancePrefix + instance
+	status.Instance = instance
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	reader, writer := io.Pipe()
@@ -127,6 +129,20 @@ func (r *admissionRig) declareDead() {
 	o.detect(time.Now().Add(time.Second), time.Millisecond)
 	o.recoveryFinished(true)
 	r.p.mu.Unlock()
+}
+
+func TestDialOutWelcomesWithoutRelayToken(t *testing.T) {
+	r := newPipeAdmissionRig(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "relay offline", http.StatusServiceUnavailable)
+	}), sessionstore.NewMemory())
+	stream, err := r.open(t, "instance", 1, 0, netip.AddrPort{})
+	require.NoError(t, err)
+	require.False(t, stream.ready.Address.IsValid())
+	stream.run(statusHandler())
+	require.Eventually(t, func() bool {
+		status, err := r.p.Status(t.Context())
+		return err == nil && len(status.Workers) == 1 && status.Workers[0].Link.Connected
+	}, time.Second, time.Millisecond)
 }
 
 func TestFailedAdmissionDoesNotConsumeIdentity(t *testing.T) {
@@ -222,7 +238,7 @@ func TestControlOwnerMismatchIsNotSent(t *testing.T) {
 	require.NoError(t, err)
 	var called atomic.Bool
 	stream.run(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called.Store(true) }))
-	lease, err := r.p.store.Claim(context.Background(), "call", netip.MustParseAddrPort("127.0.0.1:17002"), time.Minute)
+	lease, err := r.p.store.Claim(context.Background(), "call", sessionstore.OwnerID{Name: "other", Instance: "instance"}, time.Minute)
 	require.NoError(t, err)
 	_, err = r.links.entries["a"].remote.ExportSession(lease.SessionID)
 	require.ErrorIs(t, err, workerlink.ErrNotSent)

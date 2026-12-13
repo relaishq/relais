@@ -107,7 +107,11 @@ func TestRelayCheckpointAgePolicy(t *testing.T) {
 					var echoed atomic.Uint64
 					var sequenceMu sync.Mutex
 					latest := map[uint32]uint16{}
-					require.NoError(t, workerprobe.SetAfterEcho(lease.Worker, func(_ context.Context, id string, raw []byte) {
+					beforeFault, err := h.Status(ctx)
+					require.NoError(t, err)
+					require.Len(t, beforeFault.Calls, 1)
+					require.Equal(t, lease.Worker.Name, beforeFault.Calls[0].Owner)
+					require.NoError(t, workerprobe.SetAfterEcho(beforeFault.Calls[0].Address, func(_ context.Context, id string, raw []byte) {
 						if id == call.SessionID() {
 							echoed.Add(1)
 							var header rtp.Header

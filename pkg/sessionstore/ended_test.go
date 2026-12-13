@@ -2,7 +2,6 @@ package sessionstore
 
 import (
 	"context"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -13,7 +12,7 @@ func TestReleaseTombstoneDistinguishesEndFromExpiry(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		store := factory(t)
 		ctx := context.Background()
-		a, b := netip.MustParseAddrPort("127.0.0.1:4001"), netip.MustParseAddrPort("127.0.0.1:4002")
+		a, b := fixtureOwner("w4001"), fixtureOwner("w4002")
 		lease, err := store.Claim(ctx, "ended", a, time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, store.PutState(ctx, lease, []byte("snapshot")))

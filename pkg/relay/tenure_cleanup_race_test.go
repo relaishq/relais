@@ -49,10 +49,10 @@ func TestTenureCleanupRejectsReadRacingRouteGeneration(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
-		next, err := store.Transfer(ctx, old, b.addr(), time.Minute)
+		next, err := store.Transfer(ctx, old, relayFixtureOwner(b.addr()), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, sys.relay.MoveSession(sessionA, a.addr(), b.addr()))
-		next, err = store.Transfer(ctx, next, a.addr(), time.Minute)
+		next, err = store.Transfer(ctx, next, relayFixtureOwner(a.addr()), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, store.PutState(ctx, next, []byte("successor")))
 		// Legacy trusted moves carry epoch zero. Address equality alone cannot

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -413,7 +412,7 @@ func (r *Redis) ControlIntents(ctx context.Context) ([]ControlIntent, error) {
 
 // SettleWorkerTransitions includes staged worker-index candidates, not merely
 // committed ListByWorker results. This fences delayed creates after a restart.
-func (r *Redis) SettleWorkerTransitions(ctx context.Context, worker netip.AddrPort) error {
+func (r *Redis) SettleWorkerTransitions(ctx context.Context, worker OwnerID) error {
 	members, err := r.client.ZRange(ctx, r.indexKey(worker), 0, -1).Result()
 	if err != nil {
 		return classify("control_worker_candidates", err)

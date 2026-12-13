@@ -69,8 +69,8 @@ func (w *relayProtocolWorker) CreateSessionAtRelay(ctx context.Context, offer, s
 func relayFailurePlane(t *testing.T, store sessionstore.Store, modes ...string) (*Plane, *relayProtocolWorker, *fakeWorker, string) {
 	t.Helper()
 	p := New(&fakeRelay{}, store)
-	a := &relayProtocolWorker{fakeWorker: &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:17001"), running: map[string]bool{}}}
-	b := &relayProtocolWorker{fakeWorker: &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:17002"), running: map[string]bool{}}}
+	a := &relayProtocolWorker{fakeWorker: &fakeWorker{name: "a", store: store, addr: netip.MustParseAddrPort("127.0.0.1:17001"), running: map[string]bool{}}}
+	b := &relayProtocolWorker{fakeWorker: &fakeWorker{name: "b", store: store, addr: netip.MustParseAddrPort("127.0.0.1:17002"), running: map[string]bool{}}}
 	require.NoError(t, p.Register("a", a.addr, a))
 	require.NoError(t, p.Register("b", b.addr, b))
 	configureRelayFixture(t, p, relayTestSlots())
@@ -212,7 +212,7 @@ func TestTakeoverPreemptsRelayChange(t *testing.T) {
 				require.Less(t, time.Since(start), takeoverBudget)
 				current, err := store.Get(context.Background(), id)
 				require.NoError(t, err)
-				require.Equal(t, b.addr, current.Worker)
+				require.Equal(t, b.OwnerID(), current.Worker)
 				_, assignment, err := store.(sessionstore.RelayAssignments).RelayOwner(context.Background(), id)
 				require.NoError(t, err)
 				require.Empty(t, assignment.Pending)
@@ -309,7 +309,7 @@ func TestTakeoverPreemptsRelayRecovery(t *testing.T) {
 		require.Less(t, time.Since(start), takeoverBudget)
 		current, assignment, err := store.(sessionstore.RelayAssignments).RelayOwner(ctx, id)
 		require.NoError(t, err)
-		require.Equal(t, b.addr, current.Worker)
+		require.Equal(t, b.OwnerID(), current.Worker)
 		require.Empty(t, assignment.Pending)
 		require.Equal(t, uint64(2), assignment.Generation)
 		require.True(t, b.runs(id))

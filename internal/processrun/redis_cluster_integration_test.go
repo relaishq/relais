@@ -6,11 +6,12 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
-	"net/netip"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/relaishq/relais/internal/redisendpoint"
@@ -43,7 +44,7 @@ func TestClusterTLSACLIntegration(t *testing.T) {
 	store, err := cfg.Open(ctx)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, store.Close()) }()
-	lease, err := store.Claim(ctx, "tls-call", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+	lease, err := store.Claim(ctx, "tls-call", testowner.ID("worker-23456"), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, store.PutState(ctx, lease, []byte("encrypted snapshot")))
 	state, err := store.GetState(ctx, lease.SessionID)

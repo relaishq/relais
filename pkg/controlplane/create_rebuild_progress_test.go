@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -21,7 +23,7 @@ func TestCreateRecordForWorkerDyingDuringRebuild(t *testing.T) {
 	store := sessionstore.NewMemory()
 	addrA := netip.MustParseAddrPort("127.0.0.1:23493")
 	addrB := netip.MustParseAddrPort("127.0.0.1:23494")
-	_, err := store.Claim(ctx, "live-on-a", addrA, time.Minute)
+	_, err := store.Claim(ctx, "live-on-a", testowner.ID("a"), time.Minute)
 	require.NoError(t, err)
 	var aDown atomic.Bool
 	serverA := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -29,11 +31,11 @@ func TestCreateRecordForWorkerDyingDuringRebuild(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: addrA, InventoryKnown: true})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: addrA, Instance: testowner.ID("a").Instance, InventoryKnown: true})
 	}))
 	defer serverA.Close()
 	serverB := fixtureServer("b", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: addrB, InventoryKnown: true})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: addrB, Instance: testowner.ID("b").Instance, InventoryKnown: true})
 	}))
 	defer serverB.Close()
 	p := New(&fakeRelay{}, store)
@@ -84,7 +86,7 @@ func TestCreateReconciliationContinuesAfterStatusFailure(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			privateapi.Write(w, mediaworker.WorkerStatus{Address: address, InventoryKnown: true})
+			privateapi.Write(w, mediaworker.WorkerStatus{Address: address, Instance: testowner.ID("a").Instance, InventoryKnown: true})
 		}))
 		t.Cleanup(worker.Close)
 		require.NoError(t, p.Register(name, address, &RemoteWorker{URL: worker.URL}))

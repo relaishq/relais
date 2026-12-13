@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/pion/stun/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,7 +28,7 @@ func TestWorkerBehindRelay(t *testing.T) {
 	owners := sessionstore.NewMemory()
 	relayLeg := listenTestUDP(t)
 	public := netip.MustParseAddrPort("192.0.2.10:3478")
-	worker, err := New(Config{
+	worker, err := New(Config{Name: "worker",
 		consentTimeout: testConsentTimeout,
 		Relay: &RelayConfig{
 			Addr:       relayLeg.LocalAddr().(*net.UDPAddr).AddrPort(),
@@ -92,7 +94,7 @@ func TestWorkerBehindRelay(t *testing.T) {
 // and goes unanswered.
 func TestRelayLegCarriesFullSizePackets(t *testing.T) {
 	relayLeg := listenTestUDP(t)
-	worker, err := New(Config{
+	worker, err := New(Config{Name: "worker",
 		consentTimeout: testConsentTimeout,
 		Relay: &RelayConfig{
 			Addr:       relayLeg.LocalAddr().(*net.UDPAddr).AddrPort(),
@@ -134,7 +136,7 @@ func TestRelayConfigIsValidated(t *testing.T) {
 		"unspecified public IP": {Addr: addr, PublicAddr: netip.MustParseAddrPort("0.0.0.0:9"), Owners: owners},
 		"no store":              {Addr: addr, PublicAddr: addr},
 	} {
-		_, err := New(Config{Relay: &cfg})
+		_, err := New(Config{Name: "worker", Relay: &cfg})
 		assert.Error(t, err, name)
 	}
 }
@@ -207,7 +209,7 @@ func listenTestUDP(t *testing.T) *net.UDPConn {
 func TestRelayWorkerRenewsAndFencesLostLease(t *testing.T) {
 	owners := sessionstore.NewMemory()
 	relayLeg := listenTestUDP(t)
-	worker, err := New(Config{Relay: &RelayConfig{
+	worker, err := New(Config{Name: "worker", Relay: &RelayConfig{
 		Addr:       relayLeg.LocalAddr().(*net.UDPAddr).AddrPort(),
 		PublicAddr: netip.MustParseAddrPort("192.0.2.10:3478"), Owners: owners, LeaseTTL: 300 * time.Millisecond,
 	}})
@@ -221,7 +223,7 @@ func TestRelayWorkerRenewsAndFencesLostLease(t *testing.T) {
 		current, err := owners.Get(context.Background(), id)
 		return err == nil && current.ExpiresAt.After(lease.ExpiresAt)
 	}, time.Second, time.Millisecond)
-	successor := netip.MustParseAddrPort("127.0.0.1:40000")
+	successor := testowner.ID("successor")
 	transferred, err := owners.Transfer(context.Background(), lease, successor, time.Minute)
 	require.NoError(t, err)
 	time.Sleep(600 * time.Millisecond) // six renewal intervals, with scheduling headroom

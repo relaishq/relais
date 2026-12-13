@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +15,7 @@ const MaxLiveRecords = 4096
 type MembershipJournal interface {
 	// Expired-create settlement requires a complete index after its grace period.
 	IndexGrace() time.Duration
-	CreateRecoveryClaims(context.Context, netip.AddrPort) ([]Lease, error)
+	CreateRecoveryClaims(context.Context, OwnerID) ([]Lease, error)
 	HasPendingCreate(context.Context, ControlLease, string) (bool, error)
 	HasLiveTenure(context.Context, ControlLease, Lease) (bool, error)
 	LiveTenures(context.Context, ControlLease) ([]Lease, error)
@@ -56,7 +55,7 @@ func liveField(l Lease) string {
 func decodeMember(field, value string) (Lease, error) {
 	epoch, id, ok := strings.Cut(strings.TrimPrefix(field, "live:"), ":")
 	n, err := strconv.ParseUint(epoch, 10, 64)
-	addr, addrErr := netip.ParseAddrPort(value)
+	addr, addrErr := parseOwnerID(value)
 	if !strings.HasPrefix(field, "live:") || !ok || id == "" || len(id) > maxControlKeyBytes || err != nil || n == 0 || addrErr != nil {
 		return Lease{}, errors.New("sessionstore: invalid deployment live tenure")
 	}

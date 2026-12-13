@@ -20,7 +20,7 @@ type unresponsiveDrainStore struct {
 	entered, release chan struct{}
 }
 
-func (s *unresponsiveDrainStore) ListByWorker(ctx context.Context, addr netip.AddrPort) ([]sessionstore.Lease, error) {
+func (s *unresponsiveDrainStore) ListByWorker(ctx context.Context, addr sessionstore.OwnerID) ([]sessionstore.Lease, error) {
 	if s.hold.Load() {
 		s.once.Do(func() { close(s.entered) })
 		// Ignore cancellation, but keep a broken test from leaking forever.

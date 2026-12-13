@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/operator"
@@ -91,9 +93,9 @@ func (w *roundTripWorld) data(op string) any {
 	case "worker-status":
 		installed := []mediaworker.InstalledSession{}
 		if !w.noCalls && w.call.Owner == e.Worker {
-			installed = append(installed, mediaworker.InstalledSession{ID: w.call.ID, Epoch: w.call.Epoch, Owner: w.runtime.Config.Parameters.Workers[e.Worker].Media})
+			installed = append(installed, mediaworker.InstalledSession{ID: w.call.ID, Epoch: w.call.Epoch, Owner: testowner.ID(e.Worker)})
 		}
-		return mediaworker.WorkerStatus{InventoryKnown: true, Sessions: len(installed), Inventory: installed}
+		return mediaworker.WorkerStatus{Address: w.runtime.Config.Parameters.Workers[e.Worker].Media, Instance: testowner.ID(e.Worker).Instance, InventoryKnown: true, Sessions: len(installed), Inventory: installed}
 	case "telemetry":
 		return HostTelemetry{}
 	}

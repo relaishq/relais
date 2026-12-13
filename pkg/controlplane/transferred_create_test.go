@@ -40,7 +40,7 @@ func TestTransferredPendingCreateStaysVisible(t *testing.T) {
 					c, err := p.lookup(id)
 					require.NoError(t, err)
 					require.NoError(t, p.beginIntent(ctx, c, "takeover", source))
-					_, err = p.recovery.transfer(ctx, source, b.addr)
+					_, err = p.recovery.transfer(ctx, source, b.OwnerID())
 					require.NoError(t, err)
 					p.finishIntent(c) // crash before the old post-takeover callback
 				default:
@@ -48,12 +48,12 @@ func TestTransferredPendingCreateStaysVisible(t *testing.T) {
 					// commit and candidate survived, but publication did not.
 					intent := sessionstore.ControlIntent{ID: id, Token: "takeover", Kind: "takeover", Lease: source, Started: time.Now()}
 					require.NoError(t, p.restart.store.PutControlIntent(ctx, intent))
-					_, err = store.Transfer(sessionstore.WithTransitionIntent(ctx, id, intent.Token), source, b.addr, time.Hour)
+					_, err = store.Transfer(sessionstore.WithTransitionIntent(ctx, id, intent.Token), source, b.OwnerID(), time.Hour)
 					require.NoError(t, err)
 				}
 				target, err := store.Get(ctx, id)
 				require.NoError(t, err)
-				require.Equal(t, b.addr, target.Worker)
+				require.Equal(t, b.OwnerID(), target.Worker)
 				require.Greater(t, target.Epoch, source.Epoch)
 				if cut == "target_ended_before_rebuild" {
 					require.NoError(t, store.Release(ctx, target))

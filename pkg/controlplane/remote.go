@@ -175,14 +175,17 @@ func (r *RemoteRelay) ForgetSessionTenure(ctx context.Context, lease sessionstor
 func (r *RemoteRelay) Forget(ctx context.Context, id string) error {
 	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodDelete, "/sessions/"+url.PathEscape(id), nil, nil, relay.RemoteErrors)
 }
-func (r *RemoteRelay) enrollInstance(ctx context.Context, addr netip.AddrPort, token, instance string) error {
-	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers", relay.WorkerRequest{Address: addr, Token: token, Instance: instance}, nil, relay.RemoteErrors)
+func (r *RemoteRelay) enrollInstance(ctx context.Context, addr netip.AddrPort, token string, owner sessionstore.OwnerID) error {
+	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers", relay.WorkerRequest{Address: addr, Token: token, Owner: owner}, nil, relay.RemoteErrors)
 }
+
+// RegisterOwner installs an inbound worker observed through private registration.
+func (r *RemoteRelay) RegisterOwner(ctx context.Context, owner sessionstore.OwnerID, addr netip.AddrPort) error {
+	return r.enrollInstance(ctx, addr, "", owner)
+}
+
 func (r *RemoteRelay) removeInstance(ctx context.Context, addr netip.AddrPort, instance string) error {
 	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodDelete, "/workers", relay.WorkerRequest{Address: addr, Instance: instance}, nil, relay.RemoteErrors)
-}
-func (r *RemoteRelay) AddWorker(ctx context.Context, addr netip.AddrPort) error {
-	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers", relay.WorkerRequest{Address: addr}, nil, relay.RemoteErrors)
 }
 func (r *RemoteRelay) RemoveWorker(ctx context.Context, addr netip.AddrPort) error {
 	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodDelete, "/workers", relay.WorkerRequest{Address: addr}, nil, relay.RemoteErrors)

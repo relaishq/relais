@@ -103,7 +103,7 @@ func (p *routeWrites) write(snapshot routeSnapshot) {
 		}
 		return
 	}
-	if lease.Worker != snapshot.worker || snapshot.record.Generation != 0 && snapshot.record.Generation != lease.Epoch {
+	if r.ownerEndpoint(lease.Worker) != snapshot.worker || snapshot.record.Generation != 0 && snapshot.record.Generation != lease.Epoch {
 		return
 	}
 	current, ok := r.flows.forwardRoute(snapshot.record.Caller)
@@ -195,7 +195,8 @@ func (r *Relay) restoreRoutes() {
 		// The newest record decides this address even when its owner is unknown.
 		// Falling back would route it to a different, older session.
 		lease, ok := leases[route.SessionID]
-		if ok && lease.Epoch == route.Generation && !duplicate && r.flows.restore(route, unmap(lease.Worker), time.Now()) {
+		endpoint := r.ownerEndpoint(lease.Worker)
+		if ok && endpoint.IsValid() && lease.Epoch == route.Generation && !duplicate && r.flows.restore(route, endpoint, time.Now()) {
 			r.routesRestored.Add(1)
 		} else {
 			r.routesRestoreSkipped.Add(1)

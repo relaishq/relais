@@ -2,7 +2,6 @@ package controlplane
 
 import (
 	"context"
-	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,7 +21,7 @@ type pausedPlacementSample struct {
 	entered, release chan struct{}
 }
 
-func (s *pausedPlacementSample) ListByWorker(ctx context.Context, addr netip.AddrPort) ([]sessionstore.Lease, error) {
+func (s *pausedPlacementSample) ListByWorker(ctx context.Context, addr sessionstore.OwnerID) ([]sessionstore.Lease, error) {
 	if s.armed.CompareAndSwap(true, false) {
 		close(s.entered)
 		select {

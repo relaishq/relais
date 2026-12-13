@@ -13,6 +13,8 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/relaishq/relais/pkg/sessionstore"
+
 	"github.com/relaishq/relais/internal/clockprobe"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -168,10 +170,10 @@ func controlHandler(plane *controlplane.Plane, relay *controlplane.RemoteRelay, 
 		}
 		if err == nil {
 			// The relay must accept the address before the plane can select it.
-			err = relay.AddWorker(r.Context(), req.Address)
+			err = relay.RegisterOwner(r.Context(), sessionstore.OwnerID{Name: req.Name, Instance: status.Instance}, req.Address)
 		}
 		if err == nil {
-			err = plane.Register(req.Name, req.Address, worker)
+			err = plane.RegisterObservedWorker(req.Name, worker, status)
 		}
 		if err != nil {
 			privateapi.Error(w, fmt.Errorf("test registration: %w", err), nil)

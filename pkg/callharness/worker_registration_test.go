@@ -44,7 +44,7 @@ func TestAuthenticatedWorkerJoinsAndTakesCall(t *testing.T) {
 	defer links.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	initial, err := mediaworker.New(mediaworker.Config{Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), DialOut: true}})
+	initial, err := mediaworker.New(mediaworker.Config{Name: "0", Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), DialOut: true}})
 	require.NoError(t, err)
 	defer initial.Close()
 	linkCtx, endLink := context.WithCancel(ctx)
@@ -57,7 +57,7 @@ func TestAuthenticatedWorkerJoinsAndTakesCall(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("first worker did not register")
 	}
-	replacement, err := mediaworker.New(mediaworker.Config{Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
+	replacement, err := mediaworker.New(mediaworker.Config{Name: "1", Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 	require.NoError(t, err)
 	defer replacement.Close()
 	require.NotEqual(t, initial.LocalAddr(), replacement.LocalAddr())
@@ -75,7 +75,7 @@ func TestAuthenticatedWorkerJoinsAndTakesCall(t *testing.T) {
 	require.NoError(t, err)
 	lease, err := store.Get(ctx, call.SessionID())
 	require.NoError(t, err)
-	require.Equal(t, replacement.LocalAddr(), lease.Worker)
+	require.Equal(t, replacement.OwnerID(), lease.Worker)
 	require.NoError(t, call.SendMedia(ctx, 400*time.Millisecond))
 	report, err := call.Hangup(ctx)
 	require.NoError(t, err)

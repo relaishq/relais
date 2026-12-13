@@ -15,7 +15,7 @@ func TestRelaySlotsKeepIndependentRoutes(t *testing.T) {
 		a := relayAssignments(t, s)
 		routes := s.(Routes)
 		ctx := context.Background()
-		lease, err := s.Claim(ctx, "relay-route", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+		lease, err := s.Claim(ctx, "relay-route", fixtureOwner("w17001"), time.Minute)
 		require.NoError(t, err)
 		current := RelayAssignment{Slot: "r1"}
 		pending := RelayAssignment{Slot: "r1", Pending: "r2"}
@@ -56,7 +56,7 @@ func TestRelayAssignmentExpiryAndCanceledWrite(t *testing.T) {
 		s := factory(t)
 		a := relayAssignments(t, s)
 		ctx := context.Background()
-		lease, err := s.Claim(ctx, "relay-expiry", netip.MustParseAddrPort("127.0.0.1:17001"), 500*time.Millisecond)
+		lease, err := s.Claim(ctx, "relay-expiry", fixtureOwner("w17001"), 500*time.Millisecond)
 		require.NoError(t, err)
 		current := RelayAssignment{Slot: "r1"}
 		canceled, cancel := context.WithCancel(ctx)

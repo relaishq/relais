@@ -91,7 +91,7 @@ func TestSplitCheckpointWorkerProcess(t *testing.T) {
 	require.NoError(t, err)
 	public, err := netip.ParseAddrPort(os.Getenv("RELAIS_SPLIT_PROCESS_PUBLIC"))
 	require.NoError(t, err)
-	w, err := New(Config{SplitCheckpoints: os.Getenv("RELAIS_SPLIT_PROCESS_ADMIT") == "1", DisableFrameCache: true, Agent: AgentConfig{CallbackTimeout: time.Second, Factory: agenthost.Factory(agenthost.Registration{Name: "history/v1", Factory: func(agent.FactoryArgs) agent.Agent {
+	w, err := New(Config{Name: "worker", SplitCheckpoints: os.Getenv("RELAIS_SPLIT_PROCESS_ADMIT") == "1", DisableFrameCache: true, Agent: AgentConfig{CallbackTimeout: time.Second, Factory: agenthost.Factory(agenthost.Registration{Name: "history/v1", Factory: func(agent.FactoryArgs) agent.Agent {
 		return &splitProcessAgent{value: []byte(os.Getenv("RELAIS_SPLIT_PROCESS_WORKING")), history: []byte(os.Getenv("RELAIS_SPLIT_PROCESS_HISTORY"))}
 	}})}, Relay: &RelayConfig{Owners: store, Addr: leg, PublicAddr: public}})
 	require.NoError(t, err)

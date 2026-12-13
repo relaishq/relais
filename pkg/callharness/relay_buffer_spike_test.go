@@ -34,7 +34,7 @@ func TestRelayBufferSpike(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h.Kill(0))
 	time.Sleep(400 * time.Millisecond)
-	lease, err = topology.owners.Transfer(ctx, lease, b.LocalAddr(), 3*time.Second)
+	lease, err = topology.owners.Transfer(ctx, lease, b.OwnerID(), 3*time.Second)
 	require.NoError(t, err)
 	require.NoError(t, topology.relay.MoveSession(call.SessionID(), a.LocalAddr(), b.LocalAddr()))
 	_, err = b.ResumeSession(state, mediaworker.ResumeOptions{Context: ctx, Lease: lease, SequenceMargin: 8192, SRTCPIndexMargin: 128})

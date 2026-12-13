@@ -278,5 +278,5 @@ func TestMoveRecoveryRebuildInterruptedMoveFencesBeforeResume(t *testing.T) {
 	require.Equal(t, []string{"recipient-resume"}, sequence.events, "restart must not export an unconfirmed installation")
 	current, err := base.Get(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, a.addr, current.Worker)
+	require.Equal(t, a.OwnerID(), current.Worker)
 }

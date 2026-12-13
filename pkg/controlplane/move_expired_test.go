@@ -76,7 +76,7 @@ func TestMoveUnknownExportClassifiesExpiredAndEnded(t *testing.T) {
 					cleanup.before = func(lost sessionstore.Lease) {
 						assert.Equal(t, old.Worker, lost.Worker)
 						assert.Equal(t, old.Epoch, lost.Epoch)
-						next, claimErr := store.Claim(ctx, old.SessionID, s.workers[1].LocalAddr(), time.Minute)
+						next, claimErr := store.Claim(ctx, old.SessionID, s.workers[1].OwnerID(), time.Minute)
 						if assert.NoError(t, claimErr) {
 							successor = next
 							assert.NoError(t, store.PutState(ctx, successor, []byte("successor checkpoint")))

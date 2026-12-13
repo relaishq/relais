@@ -113,7 +113,7 @@ func (s *relayReadStore) RelayOwner(ctx context.Context, id string) (sessionstor
 func TestStatusOmitsRelayWithoutRelaySet(t *testing.T) {
 	store := &relayReadStore{Memory: sessionstore.NewMemory()}
 	p := New(&fakeRelay{}, store)
-	w := &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:17001"), running: map[string]bool{}}
+	w := &fakeWorker{name: "a", store: store, addr: netip.MustParseAddrPort("127.0.0.1:17001"), running: map[string]bool{}}
 	require.NoError(t, p.Register("a", w.addr, w))
 	id, _, err := p.Create(context.Background(), "offer", "a")
 	require.NoError(t, err)
