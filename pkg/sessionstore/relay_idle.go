@@ -31,6 +31,7 @@ type RelayIdleReceipt struct {
 // matching tenure in the separate relay slot.
 type RelayIdleStore interface {
 	FreezeRelayIdle(context.Context, ControlLease, RelayIdleRoster) error
+	PrepareRelayIdleStop(context.Context, ControlLease, RelayIdleReceipt) error
 	CheckRelayIdleReceipts(context.Context, ControlLease, RelayIdleRoster) error
 	CompleteRelayIdle(context.Context, ControlLease, RelayIdleRoster) error
 }
@@ -138,19 +139,27 @@ func (m *Memory) relayIdleRoster(ctx context.Context, guard ControlLease, r Rela
 	return nil
 }
 
+// PrepareRelayIdleStop persists the exact destination before the socket write.
+func (m *Memory) PrepareRelayIdleStop(ctx context.Context, guard ControlLease, r RelayIdleReceipt) error {
+	return m.relayIdleMember(ctx, &guard, r, false)
+}
+
 func (m *Memory) CheckRelayIdleMember(ctx context.Context, r RelayIdleReceipt) error {
-	return m.relayIdleMember(ctx, r, false)
+	return m.relayIdleMember(ctx, nil, r, false)
 }
 
 func (m *Memory) RecordRelayIdleReceipt(ctx context.Context, r RelayIdleReceipt) error {
-	return m.relayIdleMember(ctx, r, true)
+	return m.relayIdleMember(ctx, nil, r, true)
 }
 
-func (m *Memory) relayIdleMember(ctx context.Context, r RelayIdleReceipt, record bool) error {
+func (m *Memory) relayIdleMember(ctx context.Context, guard *ControlLease, r RelayIdleReceipt, record bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if guard != nil && !m.holdsControl(*guard) {
+		return ErrLeaseLost
 	}
 	slot := m.idleRelays[r.Slot]
 	if slot == nil || !m.currentRelayIdle(r.RelayIdleProposal) {
@@ -161,6 +170,11 @@ func (m *Memory) relayIdleMember(ctx context.Context, r RelayIdleReceipt, record
 	}
 	if record {
 		slot.joined[r.Instance] = true
+	} else {
+		if m.retiringRelays == nil {
+			m.retiringRelays = make(map[RelayIdleReceipt]bool)
+		}
+		m.retiringRelays[r] = true
 	}
 	return nil
 }

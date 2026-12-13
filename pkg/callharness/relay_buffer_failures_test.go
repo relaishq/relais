@@ -456,7 +456,7 @@ func testBufferFailure(t *testing.T, store sessionstore.Store, path string) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, replacement.Close()) })
 		for _, w := range sys.workers {
-			replacement.AddWorker(w.LocalAddr())
+			require.NoError(t, replacement.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 		}
 		sys.switcher.set(replacement.PrivateHandler())
 		sys.r = replacement

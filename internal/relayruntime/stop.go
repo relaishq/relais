@@ -145,6 +145,9 @@ func stopSlot(ctx context.Context, s store, p Slot, exchange func(context.Contex
 		if m == active {
 			cmd.Epoch = p.Epoch
 		}
+		if err := s.PrepareRelayIdleStop(ctx, p.Control, cmd.StoreReceipt()); err != nil {
+			return nil, err
+		}
 		receipt, err := exchange(ctx, m.Socket, cmd)
 		if err != nil {
 			return nil, fmt.Errorf("stop member %s: %w", m.Instance, err)

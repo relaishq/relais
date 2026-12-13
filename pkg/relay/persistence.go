@@ -130,12 +130,27 @@ func (r *Relay) persist(caller netip.AddrPort, force bool) {
 		r.persistence.enqueue(snapshot.record.SessionID, &snapshot)
 	}
 }
-func (r *Relay) restoreRoutes() {
-	if r.cfg.Routes == nil || r.cfg.DisableRouteRestore {
-		return
+
+// A pending caller must still belong to this exact session tenure and have
+// current authenticated evidence when its worker eventually enrolls.
+type restoreTenure struct {
+	owner   sessionstore.OwnerID
+	epoch   uint64
+	callers map[netip.AddrPort]bool
+}
+
+func (r *Relay) awaitingOwner(owner sessionstore.OwnerID) bool {
+	r.routeMu.Lock()
+	defer r.routeMu.Unlock()
+	for _, pending := range r.restoreTenures {
+		if pending.owner == owner {
+			return true
+		}
 	}
-	ctx, cancel := context.WithTimeout(r.ctx, r.cfg.RouteRestoreTimeout)
-	defer cancel()
+	return false
+}
+
+func (r *Relay) loadRestoreBatch(ctx context.Context) ([]sessionstore.Route, map[string]sessionstore.Lease, error) {
 	var routes []sessionstore.Route
 	var leases map[string]sessionstore.Lease
 	var loadErr error
@@ -162,6 +177,23 @@ func (r *Relay) restoreRoutes() {
 			}
 		}
 	}
+	return routes, leases, loadErr
+}
+
+// On startup, remember only eligible tenures. An authenticated enrollment
+// reads the bounded batch again: a caller's consent, nomination, assignment
+// or lease may have changed while the relay had no worker endpoint.
+func (r *Relay) restoreRoutes(owner sessionstore.OwnerID) {
+	if r.cfg.Routes == nil || r.cfg.DisableRouteRestore {
+		return
+	}
+	startup := !owner.IsValid()
+	if !startup && !r.awaitingOwner(owner) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, r.cfg.RouteRestoreTimeout)
+	defer cancel()
+	routes, leases, loadErr := r.loadRestoreBatch(ctx)
 	// An address can have records in different session hashes. Pick the most
 	// recently authenticated evidence, independent of SCAN/map iteration order.
 	sort.Slice(routes, func(i, j int) bool {
@@ -187,7 +219,9 @@ func (r *Relay) restoreRoutes() {
 				if err != nil && !errors.Is(err, sessionstore.ErrNotFound) {
 					loadErr = errors.Join(loadErr, err)
 				}
-				r.routesRestoreSkipped.Add(1)
+				if startup {
+					r.routesRestoreSkipped.Add(1)
+				}
 				continue
 			}
 			leases[route.SessionID] = lease
@@ -195,25 +229,68 @@ func (r *Relay) restoreRoutes() {
 		// The newest record decides this address even when its owner is unknown.
 		// Falling back would route it to a different, older session.
 		lease, ok := leases[route.SessionID]
-		endpoint := r.ownerEndpoint(lease.Worker)
-		if ok && endpoint.IsValid() && lease.Epoch == route.Generation && !duplicate && r.flows.restore(route, endpoint, time.Now()) {
-			r.routesRestored.Add(1)
-		} else {
-			r.routesRestoreSkipped.Add(1)
-			// Never delete an otherwise valid record just because startup ran out
-			// of time/space. Expired, fenced and duplicate evidence can be removed.
-			if ok && lease.Epoch != route.Generation || duplicate || !time.Now().Before(route.ExpiresAt) {
-				if ctx.Err() == nil {
-					loadErr = errors.Join(loadErr, r.cfg.Routes.DeleteRoute(ctx, route))
-				}
+		eligible := ok && !duplicate && lease.Epoch == route.Generation && time.Now().Before(route.ExpiresAt)
+		if !startup {
+			if eligible && lease.Worker == owner {
+				r.restoreEnrolledRoute(route, owner)
+			}
+			continue
+		}
+		r.routesRestoreSkipped.Add(1)
+		if eligible {
+			if r.restoreTenures == nil {
+				r.restoreTenures = make(map[string]*restoreTenure)
+			}
+			pending := r.restoreTenures[route.SessionID]
+			if pending == nil {
+				pending = &restoreTenure{owner: lease.Worker, epoch: lease.Epoch, callers: make(map[netip.AddrPort]bool)}
+				r.restoreTenures[route.SessionID] = pending
+			}
+			pending.callers[route.Caller] = true
+		} else if ok && lease.Epoch != route.Generation || duplicate || !time.Now().Before(route.ExpiresAt) {
+			if ctx.Err() == nil {
+				loadErr = errors.Join(loadErr, r.cfg.Routes.DeleteRoute(ctx, route))
 			}
 		}
+	}
+	if !startup && loadErr == nil {
+		r.routeMu.Lock()
+		for id, pending := range r.restoreTenures {
+			if pending.owner == owner {
+				delete(r.restoreTenures, id)
+			}
+		}
+		r.routeMu.Unlock()
 	}
 	if loadErr != nil {
 		r.routesRestoreFailed.Add(1)
 		r.log.Errorf("partial route restore: restored=%d skipped=%d failed=1: %v", r.routesRestored.Load(), r.routesRestoreSkipped.Load(), loadErr)
 	} else {
 		r.log.Infof("route restore: restored=%d skipped=%d failed=0", r.routesRestored.Load(), r.routesRestoreSkipped.Load())
+	}
+}
+
+// Move/forget invalidate the startup tenure under routeMu. Store reads
+// never hold packet-path locks. A fresh flow always wins.
+func (r *Relay) restoreEnrolledRoute(route sessionstore.Route, owner sessionstore.OwnerID) {
+	r.forwardMu.Lock()
+	defer r.forwardMu.Unlock()
+	r.routeMu.Lock()
+	defer r.routeMu.Unlock()
+	pending := r.restoreTenures[route.SessionID]
+	if pending == nil || pending.owner != owner || pending.epoch != route.Generation || !pending.callers[route.Caller] {
+		return
+	}
+	endpoint := r.ownerEndpoint(owner)
+	if !endpoint.IsValid() {
+		return
+	}
+	delete(pending.callers, route.Caller)
+	if len(pending.callers) == 0 {
+		delete(r.restoreTenures, route.SessionID)
+	}
+	if r.flows.restore(route, endpoint, time.Now()) {
+		r.routesRestored.Add(1)
 	}
 }
 

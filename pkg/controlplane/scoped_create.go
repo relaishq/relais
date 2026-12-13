@@ -101,10 +101,13 @@ func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInp
 	}
 	binding := in.binding()
 	data, wake, err := store.CreateRecord(ctx, lease, key, binding)
+	if errors.Is(err, sessionstore.ErrDispatchFenced) {
+		return lease, nil, p.waitForRetirement(ctx, lease, key, *in)
+	}
 	if err != nil {
 		return lease, nil, err
 	}
-	if in.public != nil && in.Wake == nil {
+	if in.Wake == nil && (in.public != nil || len(data) == 0) {
 		in.Wake = wake
 	}
 	if len(data) == 0 {
@@ -116,6 +119,11 @@ func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInp
 	}
 	if !intent.Retain || intent.Binding != binding || (intent.Public == nil) != (in.public == nil) {
 		return lease, nil, mediaworker.ErrCreateConflict
+	}
+	// A retry of a keyed request can arrive after its internally reserved wake
+	// has settled. The retained request binding identifies the same receipt.
+	if in.Wake == nil && intent.Wake != nil && in.public == nil {
+		in.Wake = intent.Wake
 	}
 	expectsLocator := in.public != nil || in.Wake != nil
 	if expectsLocator != (intent.Wake != nil) {
@@ -132,6 +140,33 @@ func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInp
 		}
 	}
 	return lease, &intent, nil
+}
+
+// Retain the caller binding before returning a retryable outcome. Admission
+// may race the final journal write even after placement found a ready worker.
+func (p *Plane) waitForRetirement(ctx context.Context, guard sessionstore.ControlLease, key string, in CreateInput) error {
+	expiry, err := mediaworker.CreateKeyExpiry(key)
+	if err != nil {
+		return err
+	}
+	ttl := min(10*time.Second, time.Until(expiry))
+	if ttl < time.Millisecond {
+		return mediaworker.ErrCreateExpired
+	}
+	if guard.Holder == "" {
+		guard, err = p.controlLease()
+		if err != nil {
+			return err
+		}
+	}
+	var prior sessionstore.WakeReservation
+	if in.Wake != nil {
+		prior = *in.Wake
+	}
+	if err := p.store.(sessionstore.PublicCreateStore).QueueRetirementWake(ctx, guard, in.WakeRequest(key), prior, ttl); err != nil {
+		return err
+	}
+	return mediaworker.ErrCreatePending
 }
 
 func (p *Plane) observeCreateReceipt(ctx context.Context, key string, intent createIntent) (mediaworker.CreateReply, error) {

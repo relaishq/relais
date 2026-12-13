@@ -1,6 +1,8 @@
 # ADR 0015: Worker dial-out mode
 
 Status: **Accepted** 2026-11-02 by the project lead (proposed 2026-10-29).
+[ADR 0018](0018-turn-cold-carrier.md) adds an amendment dated 2026-12-12, **accepted** by the project lead on 2026-12-12, to registration, worker observation, relay routes and mixed-pool leases.
+
 Part of [#276](https://github.com/relaishq/relais/issues/276), first step of
 the scale-to-zero map [#275](https://github.com/relaishq/relais/issues/275).
 **Amends [ADR 0014](0014-python-agent-bridge.md)** (dated amendment there).
@@ -118,6 +120,26 @@ observed leg address `A`. `A` is the worker's identity for leases and relay
 routes, as the private address is today. `Register` already rejects a
 duplicate address.
 
+**Amendment 2026-12-12 (ADR 0018, accepted 2026-12-12).** Control may welcome a dial-out
+worker with no relay and no leg token. This creates an exception to §5 step 4:
+a link-ready function worker can accept its reserved carrier call before it
+knows the observed address `A`. Ordinary placement still requires an
+acknowledged worker/relay pair. The dial-out owner ID combines the signed worker name
+with the worker instance ID defined in §4.
+
+The function launcher will specify how concurrently invoked workers are named
+and authorized under §2's listed-name requirement and §4's refusal of a second
+live instance with the same name. One function can claim the reservation.
+A duplicate from an ambiguous invoke must exit without allocating. See
+[#694](https://github.com/relaishq/relais/issues/694).
+
+In the hello diagram and §3, heartbeats and worker observation use the owner ID
+from registration, including before a relay has observed a tuple. Heartbeats
+stay independent of the command link. The 400 ms heartbeat timeout and 50 ms
+observation tick still establish death. Confirmed worker death on the carrier
+produces a typed end. The ordinary takeover rules apply after release. See
+[owner ID and relay routes](0018-turn-cold-carrier.md#owner-id-and-relay-routes).
+
 ### 3. Lost link versus dead worker
 
 A lost link **never** marks a worker dead and **never** starts a takeover.
@@ -199,6 +221,17 @@ registers again with the new address. Calls on that worker see a media gap from
 the rebinding until their move completes. Keepalives below the NAT timeout make
 rebinding rare.
 
+**Amendment 2026-12-12 (ADR 0018, accepted 2026-12-12).** Steps 3–4 authorize a route for
+each relay. The observed tuple is that relay's destination for the owner ID.
+Bind its token to owner, worker instance ID, observed tuple and current control authority epoch,
+and check the expected relay instance and epoch. Fence both install and delete.
+Accept identical retries and reject stale requests and tuple conflicts. A
+second tuple for a live owner follows the drain/refusal rule. Tokenless static
+registration cannot bind an address to a dial-out owner. Relay restart requires fresh
+evidence before forwarding or restoring routes. Lease renewal and transfer
+use the owner ID. Reverse media admission, holds and replay resolve the
+authorized per-relay route.
+
 ### 6. Python bot attach (amends ADR 0014)
 
 In dial-out mode the worker dials out to the runner and to the bot. There is no
@@ -222,6 +255,21 @@ rendezvous through relay or control.
   runner release lacks it.
 
 ### 7. Release compatibility for mixed pools
+
+**Amendment 2026-12-12 (ADR 0018, accepted 2026-12-12).** The owner summary and this
+section currently retain address-based leases. In the proposed format, every
+worker, inbound and dial-out, uses its owner ID for claims, renewals, transfers
+and the per-worker index. Both modes share one lease format.
+
+For an inbound worker, the owner ID combines its configured name and worker
+instance ID. Control authorizes its route by registering the worker's private
+address under that name and instance ID through the existing static
+`POST /workers` on the private network. This tokenless branch may bind only
+inbound owners. A dial-out route requires the signed hello and the leg token
+bound to the tuple observed by that relay (§5). Planned moves
+work in both directions once the destination has an authorized route to the
+call's relay. Migration of the old record format is out of scope because
+there are no users.
 
 Mode is per worker. Both modes use the same private API bodies, snapshot,
 component and export formats, Redis keys and lease format. A call therefore

@@ -1117,7 +1117,7 @@ func (p *Plane) startCreateIntent(ctx context.Context, worker *registration, key
 				if errors.Is(err, sessionstore.ErrTransient) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					err = errors.Join(mediaworker.ErrCreatePending, err)
 				}
-			} else if intent.Binding != "" && authority.Holder != "" && !errors.Is(err, sessionstore.ErrWakeConflict) {
+			} else if intent.Binding != "" && authority.Holder != "" && !errors.Is(err, sessionstore.ErrWakeConflict) && !errors.Is(err, sessionstore.ErrDispatchFenced) {
 				// The intent write may have landed. The worker never received a
 				// command. Settle with the same authority used for that write.
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)

@@ -7,7 +7,6 @@ import (
 	"net/netip"
 
 	"github.com/relaishq/relais/internal/privateapi"
-
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
 )
@@ -66,12 +65,19 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 			p.relaySet[s.Slot] = b
 		}
 		s.instance, s.registered = b.instance, map[netip.AddrPort]*registration{}
+		var rejoined []*registration
 		for worker, ack := range b.pairs {
 			if ack.epoch == b.epoch && ack.instance == worker.instance && p.workers[worker.name] == worker {
 				s.registered[worker.addr] = worker
+				if worker.rejoinedIdle != nil {
+					rejoined = append(rejoined, worker)
+				}
 			}
 		}
 		p.mu.Unlock()
+		for _, w := range rejoined {
+			err = errors.Join(err, p.finishWorkerWake(ctx, w))
+		}
 		return err
 	}
 	status, err := r.Status(ctx)
@@ -98,10 +104,13 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 		}
 	}
 	p.mu.Unlock()
+	var enrollErr error
 	for _, w := range workers {
 		if s.registered[w.addr] != w {
 			if err := p.enrollLeg(ctx, w, r); err != nil {
-				return err
+				// Start each surviving worker's rejoin on this poll.
+				enrollErr = errors.Join(enrollErr, err)
+				continue
 			}
 			s.registered[w.addr] = w
 		}
@@ -110,7 +119,16 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 			p.loadVersion++
 			p.observationChangedLocked()
 		}
+		rejoined := w.rejoinedIdle != nil
 		p.mu.Unlock()
+		if rejoined {
+			if err := p.finishWorkerWake(ctx, w); err != nil {
+				return err
+			}
+		}
+	}
+	if enrollErr != nil {
+		return enrollErr
 	}
 	p.SetRelayReady(true)
 	return nil
@@ -170,7 +188,14 @@ func (l *WorkerLinks) enroll(ctx context.Context, w *registration, target *Remot
 		if e.legRelay == nil || target.URL != e.legRelay.URL || e.legToken == "" {
 			return ErrNotReady
 		}
-		return target.enrollInstance(ctx, w.addr, e.legToken, owner)
+		err := target.enrollInstance(ctx, w.addr, e.legToken, owner)
+		var refused *privateapi.HTTPError
+		if errors.As(err, &refused) && refused.StatusCode == http.StatusConflict {
+			// A replacement relay has no observation for the old token.
+			// Rejoin through the signed hello, including live rebind refusal.
+			peer.Close()
+		}
+		return err
 	}
 	token := randomToken()
 	if err := target.ExpectWorker(ctx, token, owner); err != nil {

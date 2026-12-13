@@ -85,7 +85,46 @@ def check_restart(role, text):
         assert service['Restart'] == 'no', role + ' must preserve standby fencing'
 
 
+def check_worker_profile(template):
+    params = template['Parameters']
+    url = 'https://artifacts.example.org/workers/agent?version=1'
+    digest = 'aB' * 32
+    for key, valid, invalid in (
+        ('WorkerArtifactURL', ['', url], ['http://host/worker', 'file:///worker', 'https://', 'https://host/a"b']),
+        ('WorkerArtifactSHA256', ['', digest], [digest[:-1], digest + 'a', 'x' * 64]),
+        ('WorkerAgent', ['echo', 'delayed-loopback/v1'], ['', 'two words', 'x\nY=1']),
+    ):
+        pattern = params[key]['AllowedPattern']
+        assert all(re.fullmatch(pattern, s) for s in valid)
+        assert not any(re.fullmatch(pattern, s) for s in invalid)
+    assert [params[key]['Default'] for key in ('WorkerArtifactURL', 'WorkerArtifactSHA256', 'WorkerAgent')] == ['', '', 'echo']
+    for unpaired in ({'WorkerArtifactURL': url}, {'WorkerArtifactSHA256': digest}):
+        try:
+            resolve(template, **unpaired)
+        except ValueError:
+            continue
+        raise AssertionError('unpaired worker artifact parameters accepted')
+    assert template['Outputs']['RelayTwoIPv4']['Condition'] == 'RelaySet'
+    for profile in ('lean', 'resilience'):
+        for agent, artifact in [('delayed-loopback/v1', url), ('echo', url), ('demo', '')]:
+            sha = digest if artifact else ''
+            resources = resolve(template, profile, WorkerArtifactURL=artifact, WorkerArtifactSHA256=sha, WorkerAgent=agent)
+            assert 'RelayHost' in resources and not {'RelayTwoHost', 'RelayTwoAddress', 'RelayTwoInterface', 'RelayTwoAssociation'} & resources.keys()
+            for name, resource in resources.items():
+                if resource['Type'] != 'AWS::EC2::Instance' and name != 'WorkerPool':
+                    continue
+                files = resource['Metadata']['RelaisFiles']
+                settings = dict(line.split('=', 1) for line in files['/etc/relais/node.env']['content'].splitlines())
+                assert settings['RELAY_TWO_PRIVATE'] == ''
+                node = json.loads(files['/etc/relais/node.json']['content'])
+                if name == 'WorkerPool':
+                    assert (settings['WORKER_AGENT'], node['workerURL'], node['workerSHA256']) == (agent, artifact, sha)
+                else:
+                    assert 'workerURL' not in node and 'workerSHA256' not in node
+
+
 def check(template):
+    check_worker_profile(template)
     for role in ('relay', 'relay-standby', 'worker', 'control', 'signal'):
         text = (ROOT / 'units' / ('relais-' + role + '.service')).read_text()
         fields = [line for line in text.splitlines() if line and not line.startswith('[')]
@@ -270,7 +309,7 @@ def check(template):
                     assert set(settings) == {'RELAIS_REDIS_ADDR', 'RELAIS_REDIS_CLUSTER', 'RELAIS_REDIS_TLS',
                         'RELAIS_REDIS_PREFIX', 'RELAIS_PRIVATE_NETS', 'RELAY_PRIVATE', 'RELAY_PUBLIC',
                         'RELAY_TWO_PRIVATE', 'RELAY_SLOT', 'CONTROL_PRIVATE', 'WORKER_CALL_CAP',
-                        'NODE_PRIVATE', 'WORKER_NAME'}
+                        'NODE_PRIVATE', 'WORKER_NAME'} | ({'WORKER_AGENT'} if role == 'worker' else set())
                     assert settings['RELAY_PRIVATE'] == p['RelayTwoInterface' if name == 'RelayTwoHost' else 'RelayInterface']['PrivateIpAddress']
                     assert settings['RELAY_TWO_PRIVATE'] == p['RelayTwoInterface']['PrivateIpAddress']
                     assert settings['RELAY_SLOT'] == ('preview-two' if name == 'RelayTwoHost' else 'preview')
@@ -377,6 +416,8 @@ def regression_tests(template):
         ('health_public_route', lambda t: t['Resources']['SignalRoutes']['Properties']['Conditions'][0]['Values'].append('/health')),
         ('relay_set_release_floor', lambda t: t['Parameters']['ReleaseVersion'].update(AllowedPattern=r'0\.3\.[0-9]+|0\.4\.[0-9]+')),
         ('second_relay_always_on', lambda t: t['Resources']['RelayTwoHost'].update(Condition='Resilience')),
+        ('custom_worker_single_relay', lambda t: t['Resources']['RelayTwoHost'].pop('Condition')),
+        ('pinned_custom_worker', lambda t: t['Rules'].pop('WorkerArtifactPair')),
         ('second_relay_private_paths', lambda t: t['Resources']['RelayTwoInterface']['Properties'].update(GroupSet=[{'Ref': 'HostGroup'}])),
         ('second_relay_distinct_address', lambda t: t['Resources']['RelayTwoInterface']['Properties'].update(PrivateIpAddress='10.42.0.10')),
         ('second_relay_public_address', lambda t: t['Resources']['RelayTwoAssociation']['Properties'].update(NetworkInterfaceId={'Ref': 'RelayInterface'})),

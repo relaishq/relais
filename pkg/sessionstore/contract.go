@@ -4,10 +4,12 @@ package sessionstore
 // shared by the session, component, route, index, control, relay-lease and frame-cache scripts.
 // Bump it for an incompatible change. A script-only optimization may retain it
 // only with a reviewed note that persisted state and wire behaviour are unchanged in testdata/script-contract.json.
-// Contract 17 stores the worker name and instance as the lease owner.
-const ScriptContractVersion = 17
+// Contract 17 fences dispatch across participant retirement.
+// Contract 18 stores the worker name and instance as the lease owner.
+const ScriptContractVersion = 18
 
 // KeyContractVersion identifies Redis key names, escaping and Cluster hash tags.
 // Change it when the versioned sessionstore/framecache key fixtures change.
-// Layout 11 keys each worker index by its owner ID.
-const KeyContractVersion = 11
+// Layout 11 adds the deployment-slot dispatch fence.
+// Layout 12 keys each worker index by its owner ID.
+const KeyContractVersion = 12

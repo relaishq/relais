@@ -157,7 +157,7 @@ type Config struct {
 	// DisableRouteRestore measures the consent-check recovery baseline. Writes
 	// remain enabled so the comparison changes only restart restoration.
 	DisableRouteRestore bool
-	// RouteRestoreTimeout bounds startup store work (default 5 seconds).
+	// RouteRestoreTimeout bounds each startup or enrollment restore scan (default 5 seconds).
 	RouteRestoreTimeout time.Duration
 
 	// PublicAddr is the media UDP bind address. Without AdvertiseAddr, every
@@ -356,6 +356,8 @@ type Relay struct {
 
 	// routeMu serializes generation validation with route application only.
 	routeMu sync.Mutex
+	// Startup tenures awaiting fresh enrollment. Guarded by routeMu after New.
+	restoreTenures map[string]*restoreTenure
 	// Only in-flight cleanup reads retain generations; no ended-session history.
 	cleanupReads map[string]*cleanupRead
 
@@ -483,7 +485,7 @@ func New(cfg Config) (*Relay, error) {
 		r.buffer = newPacketBuffer(*cfg.Buffer)
 		r.buffer.maxSessions = cfg.MaxFlows
 	}
-	r.restoreRoutes()
+	r.restoreRoutes(sessionstore.OwnerID{})
 	r.lookups = newOwnerLookups(r, cfg)
 	if cfg.Routes != nil {
 		r.persistence = newRouteWrites(r)
@@ -752,6 +754,7 @@ func (r *Relay) MoveSessionAtEpoch(sessionID string, from, to netip.AddrPort, ep
 	if r.flows.staleMove(sessionID, epoch) {
 		return ErrStaleMove
 	}
+	delete(r.restoreTenures, sessionID)
 	r.invalidateCleanup(sessionID)
 	r.lookups.mu.Lock()
 	if lookup := r.lookups.pending[sessionID]; lookup != nil {
@@ -1253,6 +1256,7 @@ func (r *Relay) ForgetSession(id string) {
 	}
 	r.routeMu.Lock()
 	defer r.routeMu.Unlock()
+	delete(r.restoreTenures, id)
 	r.invalidateCleanup(id)
 	r.lookups.mu.Lock()
 	if lookup := r.lookups.pending[id]; lookup != nil {
@@ -1319,6 +1323,7 @@ func (r *Relay) ForgetSessionTenure(ctx context.Context, lease sessionstore.Leas
 	if read.generation != generation {
 		return errors.New("relay: tenure cleanup raced with route change")
 	}
+	delete(r.restoreTenures, lease.SessionID)
 	r.invalidateCleanup(lease.SessionID)
 	r.lookups.mu.Lock()
 	if lookup := r.lookups.pending[lease.SessionID]; lookup != nil {

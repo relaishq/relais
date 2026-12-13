@@ -59,6 +59,12 @@ func TestPartRTopologyAndStaging(t *testing.T) {
 	require.Len(t, topology.Hosts, 5)
 	require.Equal(t, []string{"relay", "w1", "w2", "shared", "relay-two"}, topology.Slots())
 	require.Equal(t, "RelayTwoHost", topology.Hosts["relay-two"].Resource)
+	worker := topology.Hosts["w1"].Metadata.Files
+	require.Contains(t, worker["/etc/relais/node.env"].Content, "WORKER_AGENT=echo\n")
+	var config map[string]any
+	require.NoError(t, json.Unmarshal([]byte(worker["/etc/relais/node.json"].Content), &config))
+	require.Equal(t, "", config["workerURL"])
+	require.Equal(t, "", config["workerSHA256"])
 	for _, slot := range topology.Slots() {
 		require.Contains(t, topology.Hosts[slot].Metadata.Files["/etc/relais/node.env"].Content, "RELAY_TWO_PRIVATE=10.42.1.10\n")
 		_, err := topology.Bundle(slot)

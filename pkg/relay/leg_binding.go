@@ -50,6 +50,13 @@ func (r *Relay) ExpectWorker(token string, owner sessionstore.OwnerID) error {
 	return nil
 }
 func (r *Relay) AddBoundWorker(address netip.AddrPort, token string, owner sessionstore.OwnerID) error {
+	if err := r.confirmBinding(address, token, owner); err != nil {
+		return err
+	}
+	r.restoreRoutes(owner)
+	return nil
+}
+func (r *Relay) confirmBinding(address netip.AddrPort, token string, owner sessionstore.OwnerID) error {
 	r.registryMu.Lock()
 	defer r.registryMu.Unlock()
 	b, ok := r.bindings[token]
@@ -146,8 +153,12 @@ func (r *Relay) RegisterOwner(owner sessionstore.OwnerID, endpoint netip.AddrPor
 		return errors.New("relay: static registration requires an inbound owner and endpoint")
 	}
 	r.registryMu.Lock()
-	defer r.registryMu.Unlock()
-	return r.installOwnerLocked(owner, unmap(endpoint))
+	err := r.installOwnerLocked(owner, unmap(endpoint))
+	r.registryMu.Unlock()
+	if err == nil {
+		r.restoreRoutes(owner)
+	}
+	return err
 }
 
 func (r *Relay) installOwnerLocked(owner sessionstore.OwnerID, endpoint netip.AddrPort) error {

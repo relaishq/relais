@@ -16,6 +16,21 @@ Parameters:
     Type: String
     AllowedPattern: '[a-f0-9]{64}'
     Description: Independently verified SHA-256 for the selected Linux architecture archive.
+  WorkerArtifactURL:
+    Type: String
+    Default: ''
+    AllowedPattern: (https://[A-Za-z0-9.-]+(:443)?([/?][A-Za-z0-9._~!$&'()*+,;=:@%/?-]*)?)?
+    Description: Public HTTPS URL of the raw Linux worker executable for Architecture.
+  WorkerArtifactSHA256:
+    Type: String
+    Default: ''
+    AllowedPattern: ([A-Fa-f0-9]{64})?
+    Description: SHA-256 of the executable at WorkerArtifactURL.
+  WorkerAgent:
+    Type: String
+    Default: echo
+    AllowedPattern: '[A-Za-z0-9][A-Za-z0-9._/-]*'
+    Description: Registered agent name passed to the worker.
   Architecture:
     Type: String
     Default: arm64
@@ -54,7 +69,37 @@ Parameters:
   ImageId:
     Type: AWS::EC2::Image::Id
     Description: Required reviewed standard AL2023 AMI, matching Architecture; no automatic alias updates.
+Rules:
+  WorkerArtifactPair:
+    Assertions:
+    - Assert:
+        Fn::Or:
+        - Fn::And:
+          - Fn::Equals:
+            - Ref: WorkerArtifactURL
+            - ''
+          - Fn::Equals:
+            - Ref: WorkerArtifactSHA256
+            - ''
+        - Fn::And:
+          - Fn::Not:
+            - Fn::Equals:
+              - Ref: WorkerArtifactURL
+              - ''
+          - Fn::Not:
+            - Fn::Equals:
+              - Ref: WorkerArtifactSHA256
+              - ''
+      AssertDescription: Supply WorkerArtifactURL and WorkerArtifactSHA256 together.
 Conditions:
+  RelaySet:
+    Fn::And:
+    - Fn::Equals:
+      - Ref: WorkerArtifactURL
+      - ''
+    - Fn::Equals:
+      - Ref: WorkerAgent
+      - echo
   Lean:
     Fn::Equals:
     - Ref: Profile
@@ -1214,7 +1259,8 @@ Resources:
           mode: '000600'
         /etc/relais/node.env:
           content:
-            Fn::Sub: |
+            Fn::Sub:
+            - |
               RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
               RELAIS_REDIS_CLUSTER=1
               RELAIS_REDIS_TLS=1
@@ -1222,12 +1268,17 @@ Resources:
               RELAIS_PRIVATE_NETS=10.42.0.0/16
               RELAY_PRIVATE=10.42.0.10
               RELAY_PUBLIC=${RelayAddress}
-              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_TWO_PRIVATE=${SecondRelay}
               RELAY_SLOT=preview
               CONTROL_PRIVATE=10.42.10.20
               WORKER_CALL_CAP=${WorkerCallCap}
               NODE_PRIVATE=10.42.0.10
               WORKER_NAME=
+            - SecondRelay:
+                Fn::If:
+                - RelaySet
+                - 10.42.1.10
+                - ''
           mode: '000644'
     DependsOn:
     - InternetRoute
@@ -1432,7 +1483,8 @@ Resources:
           mode: '000600'
         /etc/relais/node.env:
           content:
-            Fn::Sub: |
+            Fn::Sub:
+            - |
               RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
               RELAIS_REDIS_CLUSTER=1
               RELAIS_REDIS_TLS=1
@@ -1440,12 +1492,17 @@ Resources:
               RELAIS_PRIVATE_NETS=10.42.0.0/16
               RELAY_PRIVATE=10.42.0.10
               RELAY_PUBLIC=${RelayAddress}
-              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_TWO_PRIVATE=${SecondRelay}
               RELAY_SLOT=preview
               CONTROL_PRIVATE=10.42.10.20
               WORKER_CALL_CAP=${WorkerCallCap}
               NODE_PRIVATE=10.42.10.20
               WORKER_NAME=
+            - SecondRelay:
+                Fn::If:
+                - RelaySet
+                - 10.42.1.10
+                - ''
           mode: '000644'
     DependsOn:
     - PrivateDefaultA
@@ -1571,7 +1628,8 @@ Resources:
           mode: '000600'
         /etc/relais/node.env:
           content:
-            Fn::Sub: |
+            Fn::Sub:
+            - |
               RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
               RELAIS_REDIS_CLUSTER=1
               RELAIS_REDIS_TLS=1
@@ -1579,12 +1637,17 @@ Resources:
               RELAIS_PRIVATE_NETS=10.42.0.0/16
               RELAY_PRIVATE=10.42.0.10
               RELAY_PUBLIC=${RelayAddress}
-              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_TWO_PRIVATE=${SecondRelay}
               RELAY_SLOT=preview
               CONTROL_PRIVATE=10.42.10.20
               WORKER_CALL_CAP=${WorkerCallCap}
               NODE_PRIVATE=10.42.10.20
               WORKER_NAME=
+            - SecondRelay:
+                Fn::If:
+                - RelaySet
+                - 10.42.1.10
+                - ''
           mode: '000644'
     DependsOn:
     - PrivateDefaultA
@@ -1706,7 +1769,8 @@ Resources:
           mode: '000600'
         /etc/relais/node.env:
           content:
-            Fn::Sub: |
+            Fn::Sub:
+            - |
               RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
               RELAIS_REDIS_CLUSTER=1
               RELAIS_REDIS_TLS=1
@@ -1714,12 +1778,17 @@ Resources:
               RELAIS_PRIVATE_NETS=10.42.0.0/16
               RELAY_PRIVATE=10.42.0.10
               RELAY_PUBLIC=${RelayAddress}
-              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_TWO_PRIVATE=${SecondRelay}
               RELAY_SLOT=preview
               CONTROL_PRIVATE=10.42.10.20
               WORKER_CALL_CAP=${WorkerCallCap}
               NODE_PRIVATE=10.42.11.21
               WORKER_NAME=
+            - SecondRelay:
+                Fn::If:
+                - RelaySet
+                - 10.42.1.10
+                - ''
           mode: '000644'
     DependsOn:
     - PrivateDefaultB
@@ -1872,10 +1941,10 @@ Resources:
         /opt/relais/boot/download.sh:
           content: |
             #!/usr/bin/env bash
-            # Install only a caller-pinned archive. Never execute unverified bytes.
+            # Install only caller-pinned bytes. Custom worker hosts receive a raw executable.
             set -euo pipefail
             umask 077
-            [[ $# == 5 ]] || { echo 'usage: download.sh VERSION arm64|x86_64 SHA256 DEST COMPONENTS' >&2; exit 2; }
+            [[ $# == 5 || $# == 7 ]] || { echo 'usage: download.sh VERSION arm64|x86_64 SHA256 DEST COMPONENTS [WORKER_URL WORKER_SHA256]' >&2; exit 2; }
             version=$1 arch=$2 digest=$3 dest=$4 components=$5
             [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][A-Za-z0-9.+-]+)?$ ]] || exit 2
             [[ $digest =~ ^[a-f0-9]{64}$ ]] || exit 2
@@ -1884,15 +1953,29 @@ Resources:
             url="https://github.com/relaishq/relais/releases/download/v${version}/${base}.tar.gz"
             # Local test seam; the stack never sets this variable.
             url=${RELAIS_TEST_ARCHIVE_URL:-$url}
+            curl_args=(--globoff --fail --silent --show-error --location --retry 3)
+            if [[ -n ${6:-} || -n ${7:-} ]]; then
+              [[ $components == worker && $6 == https://* && $7 =~ ^[a-fA-F0-9]{64}$ ]] || {
+                echo 'custom worker requires an HTTPS URL and SHA-256 on a worker host' >&2; exit 2;
+              }
+              url=$6
+              digest=$(tr 'A-F' 'a-f' <<< "$7")
+              curl_args+=(--proto '=https' --proto-redir '=https')
+            fi
             work=$(mktemp -d)
             trap 'rm -rf "$work"' EXIT
-            curl --fail --silent --show-error --location --retry 3 --output "$work/archive" "$url"
+            curl "${curl_args[@]}" --output "$work/archive" "$url"
             if command -v sha256sum >/dev/null 2>&1; then
               actual=$(sha256sum "$work/archive")
             else
               actual=$(shasum -a 256 "$work/archive")
             fi
             [[ ${actual%% *} == "$digest" ]] || { echo 'artifact digest mismatch; installation refused' >&2; exit 1; }
+            if [[ -n ${6:-} ]]; then
+              install -m 0755 "$work/archive" "$dest/relais-worker"
+              echo 'custom worker verified and installed'
+              exit 0
+            fi
             # Reject traversal, links, devices and unexpected members before extraction.
             python3 - "$work/archive" "$base" "$work" <<'PY'
             import sys, tarfile
@@ -1941,9 +2024,10 @@ Resources:
             c = json.load(open(sys.argv[1]))
             print(c['version']); print(c['architecture']); print(c['sha256'])
             print(' '.join(c['components'])); print(c['ssm'])
+            print(c.get('workerURL', '')); print(c.get('workerSHA256', ''))
             PY
             )
-            "$boot/download.sh" "${settings[0]}" "${settings[1]}" "${settings[2]}" "$root/opt/relais/bin" "${settings[3]}"
+            "$boot/download.sh" "${settings[0]}" "${settings[1]}" "${settings[2]}" "$root/opt/relais/bin" "${settings[3]}" "${settings[5]}" "${settings[6]}"
             # Operator relay isolation requires nft on both relay hosts. Bound the package
             # transaction; any install or executable failure reaches user-data's failure signal.
             if [[ ${settings[4]} == true && " ${settings[3]} " == *" relay "* ]]; then
@@ -1993,6 +2077,9 @@ Resources:
               "$RELAIS_TEST_READY" readiness
             else
               python3 "$boot/ready.py" "$config" "$root/etc/relais/node.env"
+              if [[ " ${settings[3]} " == *" worker "* ]]; then
+                python3 "$boot/worker_smoke.py" "$root/etc/relais/node.env"
+              fi
             fi
             echo 'boot services started and ready'
           mode: '000755'
@@ -2225,17 +2312,17 @@ Resources:
               relay|relay-standby)
                 unset RELAIS_SESSIONSTORE_KEY
                 args=(-media "$RELAY_PRIVATE:${RELAY_MEDIA_PORT:-24780}" -leg "$RELAY_PRIVATE:${RELAY_LEG_PORT:-24781}"
-                  -http "$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}" -relay-lease "${RELAY_SLOT:-preview}")
+                  -http "$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}" -advertise-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}" -relay-lease "${RELAY_SLOT:-preview}")
                 [[ $1 == relay ]] || args+=(-standby)
                 if [[ -n ${RELAY_TWO_PRIVATE:-} ]]; then
-                  args+=(-relay-slot "${RELAY_SLOT:-preview}" -advertise-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}")
+                  args+=(-relay-slot "${RELAY_SLOT:-preview}")
                 fi
                 exec "$bin/relais-relay" "${args[@]}"
                 ;;
               worker)
                 exec "$bin/relais-worker" -name "$WORKER_NAME" -media "$NODE_PRIVATE:${WORKER_MEDIA_PORT:-24711}" \
                   -http "$NODE_PRIVATE:${WORKER_HTTP_PORT:-24701}" -relay-leg "$RELAY_PRIVATE:${RELAY_LEG_PORT:-24781}" \
-                  -relay-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}" -control "http://$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" -agent echo
+                  -relay-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}" -control "http://$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" -agent "$WORKER_AGENT"
                 ;;
               control)
                 relays=(-relay "http://$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}")
@@ -2260,6 +2347,111 @@ Resources:
             net.core.rmem_max = 16777216
             net.core.wmem_max = 16777216
           mode: '000644'
+        /opt/relais/boot/worker_smoke.py:
+          content: |
+            #!/usr/bin/env python3
+            """Place one signaling-only call on this worker, check its agent and hang up."""
+            import json
+            from pathlib import Path
+            import re
+            import secrets
+            import sys
+            import time
+            from urllib.error import HTTPError
+            from urllib.parse import urlencode
+            from urllib.request import Request, urlopen
+
+
+            def smoke(settings, timeout=180):
+                worker = 'http://' + settings['NODE_PRIVATE'] + ':' + settings.get('WORKER_HTTP_PORT', '24701')
+                control = 'http://' + settings['CONTROL_PRIVATE'] + ':' + settings.get('CONTROL_HTTP_PORT', '24710')
+                agent = settings['WORKER_AGENT']
+                # No media or DTLS handshake is sent. Each probe has independent ICE credentials.
+                offer = '\r\n'.join((
+                    'v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0', 'a=group:BUNDLE 0',
+                    'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'c=IN IP4 0.0.0.0', 'a=mid:0',
+                    'a=ice-ufrag:' + secrets.token_hex(8), 'a=ice-pwd:' + secrets.token_hex(16),
+                    'a=fingerprint:sha-256 ' + secrets.token_bytes(32).hex(':'),
+                    'a=setup:actpass', 'a=rtcp-mux', 'a=rtpmap:111 opus/48000/2', '')).encode()
+                create = Request(control + '/calls?' + urlencode({'worker': settings['WORKER_NAME']}),
+                                 data=offer, headers={'Content-Type': 'application/sdp'})
+                deadline = time.monotonic() + timeout
+                last_error = None
+                while (remaining := deadline - time.monotonic()) > 0:
+                    try:
+                        check_call(create, control, worker, agent, min(10, remaining))
+                        print('worker answered the Opus offer with agent ' + agent)
+                        return
+                    except HTTPError as exc:
+                        # Control, relay pairing and worker registration start concurrently.
+                        if exc.code not in (409, 503):
+                            raise
+                        exc.close()
+                        last_error = exc
+                    except OSError as exc:
+                        # Includes URLError and TimeoutError while connecting or reading.
+                        last_error = exc
+                    time.sleep(min(1, max(0, deadline - time.monotonic())))
+                raise RuntimeError(f'worker smoke call timed out: {last_error}') from last_error
+
+
+            def check_call(create, control, worker, agent, timeout):
+                with urlopen(create, timeout=timeout) as response:
+                    location = response.headers.get('Location', '')
+                    if response.status != 201 or not re.fullmatch(r'/calls/[A-Za-z0-9]+', location):
+                        raise RuntimeError('control did not create the smoke call')
+                    call_id = location.split('/')[-1]
+                    check_error = None
+                    try:
+                        if (response.headers.get_content_type() != 'application/sdp'
+                                or not re.search(rb'^m=audio [1-9][0-9]* UDP/TLS/RTP/SAVPF 111\r?$',
+                                                 response.read(), re.MULTILINE)):
+                            raise RuntimeError('worker did not answer the Opus offer')
+                        with urlopen(worker + '/status?agent-session=' + call_id, timeout=5) as status:
+                            session = json.load(status)['agent_session']
+                        if session['id'] != call_id:
+                            raise RuntimeError('worker reported a different smoke call')
+                        if agent == 'echo':
+                            # The legacy Echo snapshot uses ECHO as its application identity.
+                            matches = not session['name'] and session['state']['Version'] == 0x4543484f
+                        elif agent == 'demo':
+                            # This route exists only on a worker running the built-in demo.
+                            with urlopen(worker + '/demo/agents/' + call_id, timeout=5) as demo:
+                                matches = demo.status == 200 and bool(json.load(demo))
+                        else:
+                            matches = session['name'] == agent
+                        if not matches:
+                            raise RuntimeError('answering worker did not instantiate ' + agent)
+                    except Exception as exc:
+                        check_error = exc
+                        raise
+                    finally:
+                        try:
+                            end_call(control + location)
+                        except Exception as exc:
+                            message = f'smoke call cleanup failed: {exc}'
+                            if check_error is not None:
+                                message = f'{check_error}; {message}'
+                            raise RuntimeError(message) from exc
+
+
+            def end_call(url):
+                try:
+                    with urlopen(Request(url, method='DELETE'), timeout=10):
+                        pass
+                except HTTPError as exc:
+                    exc.close()
+                    if exc.code != 404:
+                        raise
+
+
+            if __name__ == '__main__':
+                try:
+                    smoke(dict(line.split('=', 1) for line in Path(sys.argv[1]).read_text().splitlines()
+                               if line and not line.startswith('#')))
+                except (KeyError, OSError, RuntimeError, ValueError) as error:
+                    sys.exit('worker smoke call failed: ' + str(error))
+          mode: '000755'
         /etc/systemd/system/relais-control.service:
           content: |
             [Unit]
@@ -2476,6 +2668,7 @@ Resources:
       ReservationType: explicit
       Description: Relais fixed component address
   RelayTwoAddress:
+    Condition: RelaySet
     Type: AWS::EC2::EIP
     Properties:
       Domain: vpc
@@ -2483,6 +2676,7 @@ Resources:
     DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
   RelayTwoInterface:
+    Condition: RelaySet
     Type: AWS::EC2::NetworkInterface
     Properties:
       SubnetId:
@@ -2497,6 +2691,7 @@ Resources:
     - SignalAddressReservation
     - RelayAddressReservation
   RelayTwoAssociation:
+    Condition: RelaySet
     Type: AWS::EC2::EIPAssociation
     Properties:
       AllocationId:
@@ -2514,6 +2709,7 @@ Resources:
       ReservationType: explicit
       Description: Relais fixed component address
   RelayTwoHost:
+    Condition: RelaySet
     Type: AWS::EC2::Instance
     Properties:
       ImageId:
@@ -2703,7 +2899,8 @@ Resources:
           content:
             Fn::Sub:
             - '{"region": "${v0}", "version": "${v1}", "architecture": "${v2}", "sha256": "${v3}", "ssm": "${v4}", "components":
-              ["worker"], "secrets": {"worker": "${v5}", "snapshot": "${v6}", "registration": "${Registration}"}}'
+              ["worker"], "workerURL": "${WorkerArtifactURL}", "workerSHA256": "${WorkerArtifactSHA256}", "secrets": {"worker":
+              "${v5}", "snapshot": "${v6}", "registration": "${Registration}"}}'
             - v0:
                 Ref: AWS::Region
               v1:
@@ -2726,7 +2923,8 @@ Resources:
           mode: '000600'
         /etc/relais/node.env:
           content:
-            Fn::Sub: |
+            Fn::Sub:
+            - |
               RELAIS_REDIS_ADDR=${Store.ConfigurationEndPoint.Address}:${Store.ConfigurationEndPoint.Port}
               RELAIS_REDIS_CLUSTER=1
               RELAIS_REDIS_TLS=1
@@ -2734,12 +2932,18 @@ Resources:
               RELAIS_PRIVATE_NETS=10.42.0.0/16
               RELAY_PRIVATE=10.42.0.10
               RELAY_PUBLIC=${RelayAddress}
-              RELAY_TWO_PRIVATE=10.42.1.10
+              RELAY_TWO_PRIVATE=${SecondRelay}
               RELAY_SLOT=preview
               CONTROL_PRIVATE=10.42.10.20
               WORKER_CALL_CAP=${WorkerCallCap}
               NODE_PRIVATE=auto
               WORKER_NAME=auto
+              WORKER_AGENT=${WorkerAgent}
+            - SecondRelay:
+                Fn::If:
+                - RelaySet
+                - 10.42.1.10
+                - ''
           mode: '000644'
     DependsOn:
     - PrivateDefaultA
@@ -2776,5 +2980,6 @@ Outputs:
       - ConfigurationEndPoint.Address
     Description: Public configuration only; this endpoint is private and uses TLS/Cluster discovery.
   RelayTwoIPv4:
+    Condition: RelaySet
     Value:
       Ref: RelayTwoAddress

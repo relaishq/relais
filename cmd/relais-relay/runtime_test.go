@@ -14,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relaishq/relais/internal/testowner"
-
 	"github.com/relaishq/relais/internal/clusterprocess"
 	"github.com/relaishq/relais/internal/relaylease"
 	"github.com/relaishq/relais/internal/relayruntime"
@@ -136,8 +134,10 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	require.NoError(t, err)
 	// A reservation can also rescind a proposal in the same deployment generation.
 	require.Equal(t, obs.Generation, wake.Generation)
-	// Exercise startup route recovery with fresh, still-valid evidence in the wake fixture.
-	lease, err := s.Claim(ctx, "wake-route", testowner.ID("worker-30101"), 30*time.Second)
+	// The caller record and lease survive the stop. The new relay has never
+	// observed this worker instance on its own leg.
+	owner := sessionstore.OwnerID{Name: "0", Instance: sessionstore.DialOutInstancePrefix + "prior"}
+	lease, err := s.Claim(ctx, "wake-route", owner, 30*time.Second)
 	require.NoError(t, err)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	route := sessionstore.Route{Caller: netip.MustParseAddrPort("127.0.0.1:30102"), SessionID: lease.SessionID, Generation: lease.Epoch, ConfirmedAt: now, LastAuthenticated: now, ExpiresAt: now.Add(20 * time.Second)}
@@ -160,6 +160,9 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	saved, err := s.LoadRoutes(ctx, 8)
 	require.NoError(t, err)
 	require.Len(t, saved, 1)
+	require.Equal(t, route.SessionID, saved[0].SessionID)
+	require.Equal(t, route.Caller, saved[0].Caller)
+	require.Equal(t, route.Generation, saved[0].Generation)
 	require.True(t, saved[0].ExpiresAt.Equal(route.ExpiresAt))
 	verifyAwakeMedia(t, s, next)
 }
@@ -201,7 +204,11 @@ func verifyAwakeMedia(t *testing.T, store sessionstore.Store, ready clusterproce
 	status, err := remote.Status(ctx)
 	require.NoError(t, err)
 	require.Zero(t, status.Stats.Workers)
-	require.EqualValues(t, 1, status.Stats.RoutesRestored)
+	// ADR 0018, "Owner ID and relay routes": restart requires fresh route
+	// evidence. A valid caller record alone cannot supply a worker endpoint.
+	require.Zero(t, status.Stats.RoutesRestored)
+	require.EqualValues(t, 1, status.Stats.RoutesRestoreSkipped)
+	require.Zero(t, status.Stats.RoutesRestoreFailed)
 	credential := workerauth.New()
 	plane.ConfigureWorkerRegistration(credential, false)
 	links := plane.ConfigureDialOut([]string{"0"}, remote)

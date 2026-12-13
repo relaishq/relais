@@ -699,10 +699,12 @@ func (s *testSystem) restart(t *testing.T) {
 	cfg := s.cfg
 	cfg.PublicAddr = s.relay.PublicAddr().String()
 	cfg.WorkerAddr = s.relay.WorkerAddr().String()
-	cfg.Workers = s.workers
 	var err error
 	s.relay, err = New(cfg)
 	require.NoError(t, err)
+	for _, addr := range s.workers {
+		require.NoError(t, s.relay.RegisterOwner(relayFixtureOwner(addr), addr))
+	}
 }
 
 // worker starts a registered test worker that owns a session.

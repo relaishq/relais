@@ -18,6 +18,7 @@ import (
 const MaxWakeReservations = 64
 
 var (
+	ErrDispatchFenced = errors.New("sessionstore: participant retirement fences dispatch")
 	ErrWakeCapacity   = errors.New("sessionstore: wake reservation quota exhausted")
 	ErrWakeConflict   = errors.New("sessionstore: wake reservation conflicts with stored request or state")
 	ErrWakeExpired    = errors.New("sessionstore: wake reservation expired or replaced")
@@ -97,8 +98,18 @@ func (m *Memory) ReserveWake(ctx context.Context, req WakeRequest, ttl time.Dura
 	if err := ctx.Err(); err != nil {
 		return WakeReservation{}, err
 	}
+	return m.reserveWakeLocked(req, ttl, WakeReservation{})
+}
+
+func (m *Memory) reserveWakeLocked(req WakeRequest, ttl time.Duration, prior WakeReservation) (WakeReservation, error) {
 	now := time.Now()
 	m.pruneWakes(now)
+	if prior.Attempt != "" {
+		entry := m.wakes[req.ID]
+		if entry.Attempt != prior.Attempt || entry.Generation != prior.Generation {
+			return WakeReservation{}, ErrWakeExpired
+		}
+	}
 	if entry, ok := m.wakes[req.ID]; ok {
 		if entry.digest != req.Digest {
 			return WakeReservation{}, ErrWakeConflict
@@ -118,6 +129,34 @@ func (m *Memory) ReserveWake(ctx context.Context, req WakeRequest, ttl time.Dura
 	res := WakeReservation{RequestID: req.ID, Generation: m.wakeGeneration, Attempt: rand.Text()}
 	m.wakes[req.ID] = wakeEntry{res, req.Digest, now.Add(ttl)}
 	return res, nil
+}
+
+func (req WakeRequest) validateQueued(prior WakeReservation, ttl time.Duration) error {
+	if prior.RequestID != "" && prior.RequestID != req.ID || (prior.Generation == "") != (prior.Attempt == "") {
+		return ErrWakeConflict
+	}
+	return req.validate(ttl)
+}
+
+// QueueRetirementWake binds a new request with the same control authority that
+// attempted placement. A late delivery after reopening has nothing to queue.
+func (m *Memory) QueueRetirementWake(ctx context.Context, guard ControlLease, req WakeRequest, prior WakeReservation, ttl time.Duration) error {
+	if err := req.validateQueued(prior, ttl); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !m.holdsControl(guard) {
+		return ErrLeaseLost
+	}
+	if !m.dispatchFenced() {
+		return nil
+	}
+	_, err := m.reserveWakeLocked(req, ttl, prior)
+	return err
 }
 
 // CreateRecorded is a pre-lease existence check for signaling admission errors.
@@ -190,6 +229,9 @@ func (m *Memory) updateWake(ctx context.Context, lease ControlLease, res WakeRes
 	}
 	if entry.Dispatched {
 		return WakeReservation{}, ErrWakeDispatched
+	}
+	if m.dispatchFenced() {
+		return WakeReservation{}, ErrDispatchFenced
 	}
 	entry.Dispatched = true
 	m.wakes[res.RequestID] = entry

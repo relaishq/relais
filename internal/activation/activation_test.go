@@ -92,3 +92,19 @@ func TestFailedLaunchAbandonsReservationAndRetainsGeneration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, requested, generation)
 }
+
+func TestLocalDriverDuringPartialStop(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	// Stand in for a manager that already has this generation's control running.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "systemctl"), []byte(`#!/bin/sh
+printf '%s\n' "$*" >> "$0.calls"
+`), 0700))
+	for range 2 {
+		require.NoError(t, (LocalDriver{}).EnsureRunning(t.Context(), "current"))
+	}
+	calls, err := os.ReadFile(filepath.Join(dir, "systemctl.calls"))
+	require.NoError(t, err)
+	const start = "start --no-block --no-ask-password -- relais-control@current.service\n"
+	require.Equal(t, start+start, string(calls))
+}

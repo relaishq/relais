@@ -93,6 +93,7 @@ type ReplayRelay interface {
 
 type registration struct {
 	legMu            sync.Mutex          // serializes relay enrollment with retirement
+	rejoinedIdle     *workerRejoin       // awaiting fresh relay enrollment, guarded by Plane.mu
 	wakeChallenge    workerWakeChallenge // guarded by instanceMu
 	retiring         bool                // fenced removal of a recovered dynamic registration
 	lastContact      time.Time           // authenticated contact during the rejoin handshake
@@ -646,6 +647,9 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		}
 		if err != nil {
 			p.unreserve(w)
+			if errors.Is(err, sessionstore.ErrDispatchFenced) {
+				return mediaworker.CreateReply{}, p.waitForRetirement(ctx, authority, attemptKey, in)
+			}
 			return mediaworker.CreateReply{}, err
 		}
 		createCtx := sessionstore.WithCreateReservation(ctx, createKey)

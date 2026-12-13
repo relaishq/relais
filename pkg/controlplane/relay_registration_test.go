@@ -41,6 +41,15 @@ func TestRelayRestartReRegistersOnlyLiveWorkers(t *testing.T) {
 func (r *registryRecorder) Status(context.Context) (relay.RelayStatus, error) {
 	return relay.RelayStatus{Instance: r.instance}, nil
 }
+func TestRelayRestartAttemptsEveryWorkerOnTheFirstPoll(t *testing.T) {
+	plane, a, b, _ := setup(t)
+	remote := &registryRecorder{instance: "replacement", err: errors.New("worker needs fresh enrollment")}
+	var registry RelayWorkerRegistry
+	require.ErrorIs(t, registry.Sync(t.Context(), plane, remote), remote.err)
+	require.ElementsMatch(t, []netip.AddrPort{a.addr, b.addr}, remote.addresses)
+	require.Zero(t, registry.Registered())
+}
+
 func TestRelayRegistryFindsRejoinsAndLateRegistrationsOnSameInstance(t *testing.T) {
 	plane, a, b, _ := setup(t)
 	plane.mu.Lock()

@@ -722,17 +722,13 @@ func (t *flowTable) restore(record sessionstore.Route, worker netip.AddrPort, no
 	if !now.Before(record.ExpiresAt) || now.Sub(record.LastAuthenticated) >= t.stickinessWindow {
 		return false
 	}
-	c := t.callers[record.Caller]
-	if c != nil && c.route != nil {
-		if !record.LastAuthenticated.After(c.lastAuthenticated) || t.sticky(c, record.SessionID, now) {
-			return false
-		}
-		t.dropRoute(c)
+	if t.callers[record.Caller] != nil {
+		return false
 	}
 	if t.routes.Len()+t.pending.Len() >= t.maxFlows {
 		return false
 	}
-	c = &callerFlows{caller: record.Caller, route: &flow{worker: worker, session: record.SessionID, epoch: record.Generation}, lastSeen: now, lastAuthenticated: record.LastAuthenticated, confirmedAt: record.ConfirmedAt, consentBound: true, consentDeadline: minTime(record.ExpiresAt, record.LastAuthenticated.Add(t.stickinessWindow))}
+	c := &callerFlows{caller: record.Caller, route: &flow{worker: worker, session: record.SessionID, epoch: record.Generation}, lastSeen: now, lastAuthenticated: record.LastAuthenticated, confirmedAt: record.ConfirmedAt, consentBound: true, consentDeadline: minTime(record.ExpiresAt, record.LastAuthenticated.Add(t.stickinessWindow))}
 	t.callers[c.caller] = c
 	c.routeElem = t.routes.PushFront(c)
 	t.index(c, record.SessionID)
