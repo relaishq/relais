@@ -1,7 +1,7 @@
 # ADR 0016: Move live calls to a new relay address through ICE restart
 
 Status: **Accepted** 2026-11-02 by the project lead (proposed 2026-10-29), including the 2026-11-01 amendment and its detail defaults. The 2026-11-05 amendment was accepted by the owner on 2026-11-05.
-[ADR 0018](0018-turn-cold-carrier.md) **proposes an amendment** dated 2026-12-12 for carrier admission, ICE checks and rollback.
+[ADR 0018](0018-turn-cold-carrier.md) adds an amendment dated 2026-12-12, **accepted** by the project lead on 2026-12-12, for carrier admission, ICE checks and rollback.
 
 **Amended 2026-11-01 (owner decision A+C).** Receiver reports give a fast
 delivery signal; a capable caller reports decoded media through signaling.
@@ -976,7 +976,7 @@ These record choices the accepted text left open while building sections 5,
   decision makes impossible. Epoch fencing of journal put/delete (#346, option
   B) and item 2 stay open; stale journal entries are made harmless by `seq`.
 
-### Proposed amendment 2026-12-12: TURN cold carrier
+### Amendment 2026-12-12: TURN cold carrier (accepted 2026-12-12)
 
 [ADR 0018](0018-turn-cold-carrier.md) adds a per-call carrier slot,
 `turn:<call>`, to §1's assignment. It never belongs to the relay set and is
@@ -985,7 +985,7 @@ on cold admission before a relay pair joins. This makes two exceptions to the
 2026-11-24 late-admission amendment. Its startup rule permits a reserved carrier
 create before any worker/relay pair joins. Its dial-out enrollment refusal is
 lifted for a live carrier worker adding its first deployment relay (R1).
-For §8, every worker uses the owner ID defined in ADR 0015's proposed amendment.
+For §8, every worker uses the owner ID defined in ADR 0015's 2026-12-12 amendment.
 R1 must authorize its observed route to that owner before the change.
 
 For §3 step 6, a generation targeting the carrier runs full ICE, initially

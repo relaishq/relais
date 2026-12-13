@@ -1,6 +1,6 @@
 # ADR 0018: TURN cold carrier
 
-Status: **Proposed** 2026-12-12. The project lead chose the design below.
+Status: **Accepted** 2026-12-12 by the project lead (proposed 2026-12-12).
 Acceptance of this ADR is pending. Part of [#684](https://github.com/relaishq/relais/issues/684)
 and [#683](https://github.com/relaishq/relais/issues/683).
 

@@ -1,7 +1,7 @@
 # ADR 0015: Worker dial-out mode
 
 Status: **Accepted** 2026-11-02 by the project lead (proposed 2026-10-29).
-[ADR 0018](0018-turn-cold-carrier.md) **proposes an amendment** dated 2026-12-12 to registration, worker observation, relay routes and mixed-pool leases.
+[ADR 0018](0018-turn-cold-carrier.md) adds an amendment dated 2026-12-12, **accepted** by the project lead on 2026-12-12, to registration, worker observation, relay routes and mixed-pool leases.
 
 Part of [#276](https://github.com/relaishq/relais/issues/276), first step of
 the scale-to-zero map [#275](https://github.com/relaishq/relais/issues/275).
@@ -120,7 +120,7 @@ observed leg address `A`. `A` is the worker's identity for leases and relay
 routes, as the private address is today. `Register` already rejects a
 duplicate address.
 
-**Proposed amendment 2026-12-12 (ADR 0018).** Control may welcome a dial-out
+**Amendment 2026-12-12 (ADR 0018, accepted 2026-12-12).** Control may welcome a dial-out
 worker with no relay and no leg token. This creates an exception to §5 step 4:
 a link-ready function worker can accept its reserved carrier call before it
 knows the observed address `A`. Ordinary placement still requires an
@@ -221,7 +221,7 @@ registers again with the new address. Calls on that worker see a media gap from
 the rebinding until their move completes. Keepalives below the NAT timeout make
 rebinding rare.
 
-**Proposed amendment 2026-12-12 (ADR 0018).** Steps 3–4 authorize a route for
+**Amendment 2026-12-12 (ADR 0018, accepted 2026-12-12).** Steps 3–4 authorize a route for
 each relay. The observed tuple is that relay's destination for the owner ID.
 Bind its token to owner, worker instance ID, observed tuple and current control authority epoch,
 and check the expected relay instance and epoch. Fence both install and delete.
@@ -256,7 +256,7 @@ rendezvous through relay or control.
 
 ### 7. Release compatibility for mixed pools
 
-**Proposed amendment 2026-12-12 (ADR 0018).** The owner summary and this
+**Amendment 2026-12-12 (ADR 0018, accepted 2026-12-12).** The owner summary and this
 section currently retain address-based leases. In the proposed format, every
 worker, inbound and dial-out, uses its owner ID for claims, renewals, transfers
 and the per-worker index. Both modes share one lease format.

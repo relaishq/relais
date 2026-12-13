@@ -1,7 +1,7 @@
 # ADR 0017: Scale-to-zero control and the store seam
 
 Status: **Accepted** 2026-11-02 by the project lead (proposed 2026-10-29; revised 2026-11-02 (owner decision: store outside scale to zero; store seam with two guarantee levels)).
-[ADR 0018](0018-turn-cold-carrier.md) **proposes an amendment** dated 2026-12-12 to wake readiness and the cold first-call budget.
+[ADR 0018](0018-turn-cold-carrier.md) adds an amendment dated 2026-12-12, **accepted** by the project lead on 2026-12-12, to wake readiness and the cold first-call budget.
 
 Part of [#279](https://github.com/relaishq/relais/issues/279) and the
 [#275](https://github.com/relaishq/relais/issues/275) scale-to-zero profile.
@@ -259,7 +259,7 @@ Keep checkpoint age, store outage, active takeover, command and consent limits.
 If the selected worker or relay runtime cannot meet the allowance, #280 must
 bring measured options to the owner before declaring a supported profile.
 
-**Proposed amendment 2026-12-12 (ADR 0018).** Measure first returned media
+**Amendment 2026-12-12 (ADR 0018, accepted 2026-12-12).** Measure first returned media
 separately for the following paths. Keep the same ingress start time and
 report pre-offer candidate gathering separately.
 

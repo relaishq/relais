@@ -29,7 +29,7 @@ _Avoid_: Target retry count, worker-death grace period
 
 ## Carrier
 
-**Carrier** (proposed, ADR 0018): A temporary TURN allocation through which a function worker
+**Carrier** (ADR 0018): A temporary TURN allocation through which a function worker
 serves one cold call while the deployment's media host starts. The worker
 keeps the allocation available for rollback until the call confirms on the
 deployment relay and the release grace elapses.
@@ -37,14 +37,14 @@ _Avoid_: Deployment relay, TURN server (one server can host many allocations)
 
 ## Carrier slot
 
-**Carrier slot** (proposed, ADR 0018): The slot ID `turn:<call>` that a
+**Carrier slot** (ADR 0018): The slot ID `turn:<call>` that a
 call's relay assignment can name for its carrier. It never joins the relay
 set and is never a placement target.
 _Avoid_: Relay assignment, placement target
 
 ## Owner ID
 
-**Owner ID** (proposed, ADR 0018): The worker name and instance ID used in
+**Owner ID** (ADR 0018): The worker name and instance ID used in
 session leases and the per-worker index. An inbound worker uses its configured
 name. Control's private-network registration binds its private address to
 that owner ID. A dial-out worker authenticates its name and instance ID with

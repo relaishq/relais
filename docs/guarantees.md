@@ -1120,11 +1120,11 @@ using the existing namespace topology. Job summaries and retained logs are
 the evidence sources. The new CI lanes are NOT-RUN until CI runs the changed
 revision and publishes their gap measurements.
 
-### Proposed TURN cold carrier
+### TURN cold carrier (accepted design, not implemented)
 
-This row describes the proposed design. It has no guarantee status.
+This row describes the design accepted in ADR 0018. It is not implemented yet and has no guarantee status.
 
-| Cold-call path | Failure boundary in the proposed design | Evidence |
+| Cold-call path | Failure boundary in the accepted design | Evidence |
 | --- | --- | --- |
 | Temporary TURN carrier | A worker crash on the carrier ends the call. After release, a worker crash follows ordinary takeover rules and a relay crash follows the existing relay-loss rules. With a single relay, relay-host loss can end the call. | **NOT-RUN in cloud.** The local Pion loopback spike, 2026-12, measured from just before publication of the original change event. All 20 clean changes confirmed on the deployment relay in 1.21 s. Three fault cases confirmed rollback on the retained allocation in 6.0–8.0 s. Decrypted packet progress served as a proxy for decode. [ADR 0018 spike evidence](adr/0018-turn-cold-carrier.md#local-spike-evidence) |
 
