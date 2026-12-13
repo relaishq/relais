@@ -73,3 +73,19 @@ func TestTenureCleanupRejectsReadRacingRouteGeneration(t *testing.T) {
 		a.expect(t, caller.addr(), media)
 	})
 }
+
+func TestTenureCleanupAfterLegRemoval(t *testing.T) {
+	routeStores(t, func(t *testing.T, store sessionstore.Store, _ sessionstore.Routes) {
+		sys := startTestRelay(t, Config{Owners: store})
+		worker := sys.worker(t, sessionA)
+		caller := newTestCaller(t)
+		sys.connect(t, caller, worker, sessionA)
+		lease, err := store.Get(t.Context(), sessionA)
+		require.NoError(t, err)
+		sys.relay.RemoveWorker(worker.addr())
+		require.NoError(t, store.Release(t.Context(), lease))
+		require.NoError(t, sys.relay.ForgetSessionTenure(t.Context(), lease))
+		_, ok := sys.relay.flows.forwardRoute(caller.addr())
+		require.False(t, ok, "released epoch must be removed even after its endpoint was deregistered")
+	})
+}

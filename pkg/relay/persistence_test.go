@@ -243,7 +243,7 @@ func TestRouteRestoreLimitStartsWithPartialRoutes(t *testing.T) {
 	defer func() { require.NoError(t, r.Close()) }()
 	require.EqualValues(t, 1, r.Stats().RoutesRestoreFailed)
 	require.NoError(t, r.RegisterOwner(relayFixtureOwner(owner), owner))
-	require.EqualValues(t, 1, r.Stats().RoutesRestored)
+	require.Eventually(t, func() bool { return r.Stats().RoutesRestored == 1 && r.Stats().RoutesRestoreFailed == 2 }, time.Second, time.Millisecond)
 	require.EqualValues(t, 2, r.Stats().RoutesRestoreFailed)
 }
 
@@ -637,11 +637,11 @@ func TestOwnerEnrollmentRechecksPersistedCallerAndTenure(t *testing.T) {
 		_, err = store.Transfer(t.Context(), old, relayFixtureOwner(other), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, sys.relay.RegisterOwner(owner, ownerAddr))
-		require.EqualValues(t, 1, sys.relay.Stats().RoutesRestored)
+		require.Eventually(t, func() bool { return sys.relay.Stats().RoutesRestored == 1 }, time.Second, time.Millisecond)
 		route, ok := sys.relay.flows.forwardRoute(netip.AddrPortFrom(ownerAddr.Addr(), 6112))
 		require.True(t, ok)
 		require.Equal(t, "survived", route.session)
 		require.NoError(t, sys.relay.RegisterOwner(owner, ownerAddr))
-		require.EqualValues(t, 1, sys.relay.Stats().RoutesRestored)
+		require.Eventually(t, func() bool { return sys.relay.Stats().RoutesRestored == 1 }, time.Second, time.Millisecond)
 	})
 }

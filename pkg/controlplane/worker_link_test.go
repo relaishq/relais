@@ -18,7 +18,7 @@ func TestLinkAvailabilityNeverDeclaresDeath(t *testing.T) {
 	links := p.ConfigureDialOut([]string{"a"}, nil)
 	entry := links.entries["a"]
 	addr := netip.MustParseAddrPort("127.0.0.1:17001")
-	if err := p.Register("a", addr, entry.remote); err != nil {
+	if err := p.register("a", addr, entry.remote, sessionstore.DialOutInstancePrefix+"a", true); err != nil {
 		t.Fatal(err)
 	}
 	reader, writer := io.Pipe()
@@ -68,7 +68,7 @@ func TestLinkReplacementCannotBeRevokedByOldStream(t *testing.T) {
 	p := New(nil, sessionstore.NewMemory())
 	links := p.ConfigureDialOut([]string{"a"}, nil)
 	e := links.entries["a"]
-	if err := p.Register("a", netip.MustParseAddrPort("127.0.0.1:17001"), e.remote); err != nil {
+	if err := p.register("a", netip.MustParseAddrPort("127.0.0.1:17001"), e.remote, sessionstore.DialOutInstancePrefix+"a", true); err != nil {
 		t.Fatal(err)
 	}
 	old := workerlink.New(nil, nil, func() {}, nil)

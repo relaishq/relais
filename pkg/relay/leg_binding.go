@@ -53,7 +53,7 @@ func (r *Relay) AddBoundWorker(address netip.AddrPort, token string, owner sessi
 	if err := r.confirmBinding(address, token, owner); err != nil {
 		return err
 	}
-	r.restoreRoutes(owner)
+	r.notifyRestore()
 	return nil
 }
 func (r *Relay) confirmBinding(address netip.AddrPort, token string, owner sessionstore.OwnerID) error {
@@ -156,7 +156,7 @@ func (r *Relay) RegisterOwner(owner sessionstore.OwnerID, endpoint netip.AddrPor
 	err := r.installOwnerLocked(owner, unmap(endpoint))
 	r.registryMu.Unlock()
 	if err == nil {
-		r.restoreRoutes(owner)
+		r.notifyRestore()
 	}
 	return err
 }
@@ -169,7 +169,11 @@ func (r *Relay) installOwnerLocked(owner sessionstore.OwnerID, endpoint netip.Ad
 		r.ownerRoutes = make(map[sessionstore.OwnerID]netip.AddrPort)
 	}
 	r.ownerRoutes[owner] = endpoint
-	r.enrollLegLocked(endpoint, owner.Instance)
+	r.registry[endpoint] = struct{}{}
+	if r.legInstances == nil {
+		r.legInstances = make(map[netip.AddrPort]string)
+	}
+	r.legInstances[endpoint] = owner.Instance
 	return nil
 }
 

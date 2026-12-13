@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/workerauth"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -248,7 +249,9 @@ func staticWorkerInstance(name string, worker Worker) (string, error) {
 	case interface{ OwnerID() sessionstore.OwnerID }:
 		owner = w.OwnerID()
 	case *RemoteWorker:
-		status, err := w.Status(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), privateapi.Timeout)
+		defer cancel()
+		status, err := w.Status(ctx)
 		if err != nil {
 			return "", err
 		}

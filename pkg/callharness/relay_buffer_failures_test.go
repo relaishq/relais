@@ -450,6 +450,26 @@ func testBufferFailure(t *testing.T, store sessionstore.Store, path string) {
 	time.Sleep(650 * time.Millisecond)
 	if path == "relay-restart" {
 		require.Eventually(t, func() bool { return sys.r.Stats().RouteWrites > 0 }, time.Second, time.Millisecond)
+		// Pin a packet received after the last checkpoint on the original
+		// relay. A fresh checkpoint could otherwise cover the vanished tail.
+		var blocked atomic.Bool
+		tail := make(chan struct{})
+		observed := sync.OnceFunc(func() { close(tail) })
+		source := sys.workers[0].LocalAddr()
+		require.NoError(t, workerprobe.SetAfterDecrypt(source, func(id string, _ uint32, _ uint64) {
+			if id == call.SessionID() && blocked.Load() {
+				observed()
+			}
+		}))
+		require.NoError(t, workerprobe.SetBeforeSnapshot(source, func(lifetime context.Context, _ string) {
+			blocked.Store(true)
+			<-lifetime.Done()
+		}))
+		select {
+		case <-tail:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 		public, leg := sys.r.PublicAddr(), sys.r.WorkerAddr()
 		require.NoError(t, sys.r.Close())
 		replacement, err := relay.New(relay.Config{PublicAddr: public.String(), WorkerAddr: leg.String(), Owners: store, Routes: store.(sessionstore.Routes), Buffer: &cfg.buffer})
@@ -460,7 +480,7 @@ func testBufferFailure(t *testing.T, store sessionstore.Store, path string) {
 		}
 		sys.switcher.set(replacement.PrivateHandler())
 		sys.r = replacement
-		require.Positive(t, replacement.Stats().RoutesRestored)
+		require.Eventually(t, func() bool { return replacement.Stats().RoutesRestored > 0 }, time.Second, time.Millisecond)
 		// Kill immediately: the replacement has none of the checkpoint's tail.
 	}
 

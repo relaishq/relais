@@ -65,19 +65,17 @@ func (r *admissionRig) open(t *testing.T, instance string, sequence, cycle uint6
 	return r.openWorker(t, "a", instance, sequence, cycle, addr)
 }
 func (r *admissionRig) openWorker(t *testing.T, name, instance string, sequence, cycle uint64, addr netip.AddrPort) (*admissionStream, error) {
-	return r.openWorkerWithStatus(t, name, instance, sequence, cycle, addr, mediaworker.WorkerStatus{InventoryKnown: true})
+	return r.openWorkerWithStatus(t, name, sequence, cycle, addr, mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + instance, InventoryKnown: true})
 }
-func (r *admissionRig) openWorkerWithStatus(t *testing.T, name, instance string, sequence, cycle uint64, addr netip.AddrPort, status mediaworker.WorkerStatus) (*admissionStream, error) {
+func (r *admissionRig) openWorkerWithStatus(t *testing.T, name string, sequence, cycle uint64, addr netip.AddrPort, status mediaworker.WorkerStatus) (*admissionStream, error) {
 	t.Helper()
-	instance = sessionstore.DialOutInstancePrefix + instance
-	status.Instance = instance
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	reader, writer := io.Pipe()
 	t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, r.server.URL+"/private/workers/"+name+"/link", reader)
 	var frame bytes.Buffer
-	require.NoError(t, workerlink.WriteValue(&frame, "hello", LinkHello{Instance: instance, Sequence: sequence, Contract: workerlink.ContractVersion, DeathCycle: cycle, Status: status}))
+	require.NoError(t, workerlink.WriteValue(&frame, "hello", LinkHello{Instance: status.Instance, Sequence: sequence, Contract: workerlink.ContractVersion, DeathCycle: cycle, Status: status}))
 	r.p.credential.Authorize(req, name, frame.Bytes())
 	type response struct {
 		resp *http.Response

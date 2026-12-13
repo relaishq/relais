@@ -705,6 +705,8 @@ func (s *testSystem) restart(t *testing.T) {
 	for _, addr := range s.workers {
 		require.NoError(t, s.relay.RegisterOwner(relayFixtureOwner(addr), addr))
 	}
+	// This fixture returns when enrolled workers can receive restored packets.
+	require.Eventually(t, func() bool { return len(s.relay.pendingRestoreOwners()) == 0 }, time.Second, time.Millisecond)
 }
 
 // worker starts a registered test worker that owns a session.

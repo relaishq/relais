@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/workerauth"
+	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 
 	"github.com/stretchr/testify/require"
@@ -100,7 +101,7 @@ func TestDynamicWorkerRecoveryWaitsForReservations(t *testing.T) {
 	p.ConfigureWorkerRegistration(credential, true)
 	authorizeLongControl(t, p)
 	addr := netip.MustParseAddrPort("127.0.0.1:24156")
-	require.NoError(t, p.Register("dynamic", addr, p.HTTPWorker("dynamic", "http://127.0.0.1:24157", nil)))
+	require.NoError(t, p.RegisterObservedWorker("dynamic", p.HTTPWorker("dynamic", "http://127.0.0.1:24157", nil), mediaworker.WorkerStatus{Address: addr, Instance: "dynamic-instance"}))
 	w := p.workers["dynamic"]
 	w.reserved++
 	when := w.observation.lastHeartbeat.Add(p.config.DeadAfter)

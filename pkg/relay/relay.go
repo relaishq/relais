@@ -173,11 +173,6 @@ type Config struct {
 	// workers send to it and receive from it. Defaults to "127.0.0.1:0".
 	WorkerAddr string
 
-	// Workers are the media workers' relay-leg addresses (their private
-	// socket addresses). The relay accepts relay-leg datagrams only from
-	// registered workers; AddWorker registers more.
-	Workers []netip.AddrPort
-
 	// Owners is the session-owner store the relay routes STUN binding
 	// requests by. Required.
 	Owners sessionstore.Owners
@@ -358,6 +353,7 @@ type Relay struct {
 	routeMu sync.Mutex
 	// Startup tenures awaiting fresh enrollment. Guarded by routeMu after New.
 	restoreTenures map[string]*restoreTenure
+	restoreWake    chan struct{}
 	// Only in-flight cleanup reads retain generations; no ended-session history.
 	cleanupReads map[string]*cleanupRead
 
@@ -478,14 +474,16 @@ func New(cfg Config) (*Relay, error) {
 	if r.instance == "" {
 		r.instance = rand.Text()
 	}
-	for _, worker := range cfg.Workers {
-		r.AddWorker(worker)
-	}
 	if cfg.Buffer != nil {
 		r.buffer = newPacketBuffer(*cfg.Buffer)
 		r.buffer.maxSessions = cfg.MaxFlows
 	}
-	r.restoreRoutes(sessionstore.OwnerID{})
+	r.restoreRoutes(nil)
+	if len(r.restoreTenures) > 0 {
+		r.restoreWake = make(chan struct{}, 1)
+		r.running.Add(1)
+		go r.restoreEnrolledOwners()
+	}
 	r.lookups = newOwnerLookups(r, cfg)
 	if cfg.Routes != nil {
 		r.persistence = newRouteWrites(r)
@@ -612,26 +610,6 @@ func (r *Relay) WorkerAddr() netip.AddrPort {
 // public and worker-leg sockets.
 func (r *Relay) SocketBuffers() (public, worker udpbuffer.Result) {
 	return r.publicBuffers, r.workerBuffers
-}
-
-// AddWorker registers a media worker's relay-leg address, so the relay
-// accepts its datagrams.
-func (r *Relay) AddWorker(worker netip.AddrPort) { r.addWorkerInstance(worker, "") }
-func (r *Relay) addWorkerInstance(worker netip.AddrPort, instance string) {
-	r.registryMu.Lock()
-	defer r.registryMu.Unlock()
-	r.enrollLegLocked(unmap(worker), instance)
-}
-func (r *Relay) enrollLegLocked(addr netip.AddrPort, instance string) {
-	r.registry[addr] = struct{}{}
-	if instance != "" {
-		if r.legInstances == nil {
-			r.legInstances = make(map[netip.AddrPort]string)
-		}
-		r.legInstances[addr] = instance
-	} else {
-		delete(r.legInstances, addr)
-	}
 }
 
 // ErrStaleMove is a definite refusal: the move's lease epoch is older than
@@ -1199,6 +1177,9 @@ func (r *Relay) sweepFlows() {
 			return
 		case now := <-ticker.C:
 			r.flows.sweep(now)
+			if r.restoreWake != nil {
+				r.expirePendingRestores(now)
+			}
 			r.forwardMu.Lock()
 			if r.buffer != nil {
 				r.buffer.expire(now)
@@ -1331,7 +1312,7 @@ func (r *Relay) ForgetSessionTenure(ctx context.Context, lease sessionstore.Leas
 	}
 	r.lookups.mu.Unlock()
 	endpoint := r.ownerEndpoint(lease.Worker)
-	if r.flows.forgetTenure(lease, endpoint) {
+	if empty, endpoint := r.flows.forgetTenure(lease, endpoint); empty {
 		if h := r.holds[lease.SessionID]; h != nil && h.worker == endpoint {
 			r.discardHold(h)
 		}

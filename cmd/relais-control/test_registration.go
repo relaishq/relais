@@ -13,12 +13,11 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/relaishq/relais/pkg/sessionstore"
-
 	"github.com/relaishq/relais/internal/clockprobe"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/metrics"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 type testPortRange struct{ first, last uint16 }

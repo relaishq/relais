@@ -78,7 +78,6 @@ func TestCreateReconciliationContinuesAfterStatusFailure(t *testing.T) {
 	store := sessionstore.NewMemory()
 	p := New(&fakeRelay{}, store)
 	var failFirst atomic.Bool
-	failFirst.Store(true)
 	for i, name := range []string{"a", "b"} {
 		address := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(23511+i))
 		worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -86,7 +85,7 @@ func TestCreateReconciliationContinuesAfterStatusFailure(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			privateapi.Write(w, mediaworker.WorkerStatus{Address: address, Instance: testowner.ID("a").Instance, InventoryKnown: true})
+			privateapi.Write(w, mediaworker.WorkerStatus{Address: address, Instance: testowner.ID(name).Instance, InventoryKnown: true})
 		}))
 		t.Cleanup(worker.Close)
 		require.NoError(t, p.Register(name, address, &RemoteWorker{URL: worker.URL}))
@@ -98,6 +97,7 @@ func TestCreateReconciliationContinuesAfterStatusFailure(t *testing.T) {
 		require.NoError(t, err)
 		require.ErrorIs(t, p.finishCreate(ctx, key, worker, "", privateapi.Uncertain(context.DeadlineExceeded)), privateapi.ErrUncertain)
 	}
+	failFirst.Store(true)
 	require.NoError(t, p.reconcileCreates(ctx))
 	records, err := store.ControlRecords(ctx, p.restart.guard.Load().lease)
 	require.NoError(t, err)

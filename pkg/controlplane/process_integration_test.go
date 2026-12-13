@@ -36,7 +36,7 @@ func TestRemoteCreateCountsOnceBeforeReply(t *testing.T) {
 		held, release := make(chan struct{}), make(chan struct{})
 		var first atomic.Bool
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if first.CompareAndSwap(false, true) {
+			if r.Method == http.MethodPost && r.URL.Path == "/sessions" && first.CompareAndSwap(false, true) {
 				reply := httptest.NewRecorder()
 				handler.ServeHTTP(reply, r)
 				close(held)

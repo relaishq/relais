@@ -52,7 +52,7 @@ func TestScopedCreateRecoversEachWorkerAnswer(t *testing.T) {
 func testScopedWorkerAnswers(t *testing.T, mode string, store sessionstore.Store, recoverFirst bool) {
 	ctx := t.Context()
 	addr := netip.MustParseAddrPort("127.0.0.1:1")
-	worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, Owners: store}})
+	worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{DialOut: mode == "dial-out", Addr: addr, PublicAddr: addr, Owners: store}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, worker.Close()) })
 	sdp, err := os.ReadFile("../callharness/testdata/chrome-offer.sdp")
@@ -120,8 +120,9 @@ func testScopedWorkerAnswers(t *testing.T, mode string, store sessionstore.Store
 			rig := newPipeAdmissionRig(t, noContentHandler(), store)
 			p = rig.p
 			authorizeLongControl(t, p)
-			stream, err := rig.openWorkerWithStatus(t, "a", worker.StatusSnapshot().Instance, sequence, 0, worker.LocalAddr(), worker.StatusSnapshot())
+			stream, err := rig.openWorkerWithStatus(t, "a", sequence, 0, worker.LocalAddr(), worker.StatusSnapshot())
 			require.NoError(t, err)
+			worker.MarkLinkReady()
 			stream.run(handler)
 			require.NoError(t, p.waitWorkerLink(ctx, worker.LocalAddr()))
 		} else {
@@ -469,23 +470,25 @@ func TestScopedCreateAfterWorkerRestartWaitsForTakeover(t *testing.T) {
 
 func TestScopedCreateAfterReaddressUsesOriginalInstance(t *testing.T) {
 	ctx := t.Context()
-	worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0"})
+	store := sessionstore.NewMemory()
+	leg := netip.MustParseAddrPort("127.0.0.1:1")
+	worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{DialOut: true, Addr: leg, PublicAddr: leg, Owners: store}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, worker.Close()) })
-	rig := newPipeAdmissionRig(t, noContentHandler(), sessionstore.NewMemory())
+	rig := newPipeAdmissionRig(t, noContentHandler(), store)
 	p := rig.p
 	authorizeLongControl(t, p)
 	original := rig.addr
 	status := worker.StatusSnapshot()
 	status.Address = original
-	stream, err := rig.openWorkerWithStatus(t, "a", status.Instance, 1, 0, original, status)
+	stream, err := rig.openWorkerWithStatus(t, "a", 1, 0, original, status)
 	require.NoError(t, err)
 	stream.run(worker.PrivateHandler())
 	require.NoError(t, p.waitWorkerLink(ctx, original))
 	w := p.workers["a"]
 	key := fmt.Sprintf("create:k1.%x-%s", time.Now().Add(-2*mediaworker.CreateRetryWindow).UnixMilli(), randomToken())
 	intent := p.scopedIntent(w, CreateInput{Caller: "caller", Offer: "offer"}.binding(), "", true)
-	require.Empty(t, w.instance, "link admission preserves the relay pairing identity")
+	require.Equal(t, worker.OwnerID(), p.ownerID(w))
 	require.Equal(t, status.Instance, intent.Instance)
 	require.NoError(t, p.controlRecord(ctx, key, intent))
 	// The journal outlives this registration. Exercise the same readdress
@@ -495,11 +498,11 @@ func TestScopedCreateAfterReaddressUsesOriginalInstance(t *testing.T) {
 	p.mu.Unlock()
 	require.NoError(t, p.readdress(ctx, "a", w, worker.LocalAddr()))
 	w = p.workers["a"]
-	require.Empty(t, w.instance, "the dial-out link identity is private to its link entry")
+	require.Equal(t, worker.OwnerID(), p.ownerID(w), "readdress preserves the signed owner")
 	require.NoError(t, p.reconcileCreates(ctx))
 	require.Equal(t, 1, w.reserved, "lookup on an unavailable link cannot settle the original create")
 	status.Address = worker.LocalAddr()
-	reconnected, err := rig.openWorkerWithStatus(t, "a", status.Instance, 2, 0, status.Address, status)
+	reconnected, err := rig.openWorkerWithStatus(t, "a", 2, 0, status.Address, status)
 	require.NoError(t, err)
 	reconnected.run(worker.PrivateHandler())
 	require.NoError(t, p.waitWorkerLink(ctx, status.Address))

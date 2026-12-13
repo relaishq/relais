@@ -20,7 +20,7 @@ import (
 
 // TestWorkerBehindRelay drives a worker behind a relay from the relay's side
 // of the relay leg: the test plays the relay. The worker claims each session
-// for its own socket, advertises the relay's public address, answers a
+// with its owner ID, advertises the relay's public address, answers a
 // caller's ICE check through the relay with the caller's own address, ignores
 // datagrams from anywhere but the relay, and releases the session when it
 // ends.
@@ -46,7 +46,7 @@ func TestWorkerBehindRelay(t *testing.T) {
 	require.NoError(t, err)
 	owner, err := owners.Owner(context.Background(), id)
 	require.NoError(t, err, "session claimed before the answer is returned")
-	require.Equal(t, worker.LocalAddr(), owner, "session owner")
+	require.Equal(t, worker.OwnerID(), owner, "session owner")
 	require.Contains(t, answerSDP, "a=candidate:"+hostCandidate(public), "answer advertises the relay")
 
 	call := &testCall{worker: worker, id: id, username: id + ":" + testCallerUfrag, pwd: answerPwd(t, answerSDP)}

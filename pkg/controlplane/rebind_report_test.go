@@ -65,8 +65,8 @@ func TestRebindFlapBackAfterAdmissionAtNewAddress(t *testing.T) {
 	require.NoError(t, err)
 	h.observe(next)
 	require.NoError(t, reportLeg(context.Background(), &http.Client{Transport: first}, next))
-	status := mediaworker.WorkerStatus{InventoryKnown: true, Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: "call", Owner: owner, Epoch: lease.Epoch}}}
-	stream, err = r.openWorkerWithStatus(t, "a", "A", 2, 0, next, status)
+	status := mediaworker.WorkerStatus{Instance: owner.Instance, InventoryKnown: true, Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: "call", Owner: owner, Epoch: lease.Epoch}}}
+	stream, err = r.openWorkerWithStatus(t, "a", 2, 0, next, status)
 	require.NoError(t, err)
 	require.Equal(t, original, stream.ready.Address)
 	peer := stream.run(statusHandler())

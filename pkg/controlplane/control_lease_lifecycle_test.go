@@ -200,7 +200,7 @@ func TestControlShutdownRenewsUntilRecoveryStops(t *testing.T) {
 	}
 	store := &blockedOwnershipRead{Memory: sessionstore.NewMemory(), entered: make(chan struct{}), release: make(chan struct{})}
 	ctx := context.Background()
-	_, err := store.Claim(ctx, "existing", testowner.ID("worker-23463"), time.Minute)
+	_, err := store.Claim(ctx, "existing", testowner.ID("a"), time.Minute)
 	require.NoError(t, err)
 	p, done, cancel := managedLeasePlane(t, store)
 	store.block.Store(true)

@@ -39,7 +39,7 @@ func (p *Plane) RegisterRelayWorkers(ctx context.Context, relay interface {
 type RelayWorkerRegistry struct {
 	Slot       string
 	instance   string
-	registered map[netip.AddrPort]*registration
+	registered map[sessionstore.OwnerID]*registration
 }
 
 func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
@@ -64,11 +64,11 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 			}
 			p.relaySet[s.Slot] = b
 		}
-		s.instance, s.registered = b.instance, map[netip.AddrPort]*registration{}
+		s.instance, s.registered = b.instance, map[sessionstore.OwnerID]*registration{}
 		var rejoined []*registration
 		for worker, ack := range b.pairs {
 			if ack.epoch == b.epoch && ack.instance == worker.instance && p.workers[worker.name] == worker {
-				s.registered[worker.addr] = worker
+				s.registered[worker.ownerIDLocked()] = worker
 				if worker.rejoinedIdle != nil {
 					rejoined = append(rejoined, worker)
 				}
@@ -89,12 +89,12 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 		// A failed status poll alone does not revoke established readiness.
 		p.SetRelayReady(false)
 		s.instance = status.Instance
-		s.registered = make(map[netip.AddrPort]*registration)
+		s.registered = make(map[sessionstore.OwnerID]*registration)
 	}
 	p.mu.Lock()
-	for addr, w := range s.registered {
-		if p.workers[w.name] != w || w.observation.idle != nil {
-			delete(s.registered, addr)
+	for owner, w := range s.registered {
+		if p.workers[w.name] != w || w.ownerIDLocked() != owner || w.observation.idle != nil {
+			delete(s.registered, owner)
 		}
 	}
 	workers := make([]*registration, 0, len(p.workers))
@@ -106,16 +106,17 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 	p.mu.Unlock()
 	var enrollErr error
 	for _, w := range workers {
-		if s.registered[w.addr] != w {
+		owner := p.ownerID(w)
+		if s.registered[owner] != w {
 			if err := p.enrollLeg(ctx, w, r); err != nil {
 				// Start each surviving worker's rejoin on this poll.
 				enrollErr = errors.Join(enrollErr, err)
 				continue
 			}
-			s.registered[w.addr] = w
+			s.registered[owner] = w
 		}
 		p.mu.Lock()
-		if p.workers[w.name] == w && w.observation.relayRegistered() {
+		if p.workers[w.name] == w && w.ownerIDLocked() == owner && w.observation.relayRegistered() {
 			p.loadVersion++
 			p.observationChangedLocked()
 		}

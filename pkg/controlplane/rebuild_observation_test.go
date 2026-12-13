@@ -118,6 +118,7 @@ func TestControlRebuildRejectsInventoryForAnotherWorker(t *testing.T) {
 }
 func TestControlReplacementClearsPersistedDrain(t *testing.T) {
 	p, _, _, _ := setup(t)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeTestControl(t, p)
 	require.NoError(t, p.MarkDraining("a"))
 	p.mu.Lock()
@@ -125,7 +126,12 @@ func TestControlReplacementClearsPersistedDrain(t *testing.T) {
 	expireObservedWorker(t, old)
 	old.observation.recoveryFinished(true)
 	p.mu.Unlock()
-	require.NoError(t, p.Replace("a", netip.MustParseAddrPort("127.0.0.1:23469"), &RemoteWorker{URL: "http://127.0.0.1:23470"}))
+	address := netip.MustParseAddrPort("127.0.0.1:23469")
+	replacement := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: address, Instance: "replacement"})
+	}))
+	t.Cleanup(replacement.Close)
+	require.NoError(t, p.Replace("a", address, p.HTTPWorker("a", replacement.URL, nil)))
 	records, err := p.restart.store.ControlRecords(context.Background(), p.restart.guard.Load().lease)
 	require.NoError(t, err)
 	require.NotContains(t, records, "drain:a")

@@ -21,6 +21,20 @@ func TestHTTPWorkerRestartDuringControlDowntimeRequiresTakeover(t *testing.T) {
 	}
 }
 
+func TestHTTPWorkerRegistrationBoundsIdentityRead(t *testing.T) {
+	plane := New(nil, sessionstore.NewMemory())
+	client := &http.Client{Transport: workerTransportFunc(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, "/status", r.URL.Path)
+		deadline, ok := r.Context().Deadline()
+		require.True(t, ok)
+		require.LessOrEqual(t, time.Until(deadline), privateapi.Timeout)
+		return nil, context.DeadlineExceeded
+	})}
+	err := plane.Register("a", netip.MustParseAddrPort("127.0.0.1:1"), &RemoteWorker{URL: "http://worker", Client: client})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, plane.workers)
+}
+
 func TestHTTPWorkerReplacementRebuildBeforeFirstHeartbeat(t *testing.T) {
 	ctx := context.Background()
 	store := sessionstore.NewMemory()
@@ -57,7 +71,7 @@ func TestHTTPWorkerReplacementRebuildBeforeFirstHeartbeat(t *testing.T) {
 	status, err := next.Status(ctx)
 	require.NoError(t, err)
 	require.False(t, status.Workers[0].Dead, "a replacement must not inherit its predecessor's instance")
-	require.Empty(t, saved.Instance)
+	require.Equal(t, returning.instance, saved.Instance, "static replacement persists the observed incarnation before its first heartbeat")
 	hb := &RemoteHeartbeats{Credential: fixtureCredential, URL: "http://127.0.0.1", Name: "a", Instance: "replacement",
 		Client: &http.Client{Transport: handlerTransport{handler: next.ProcessHandler()}}}
 	require.NoError(t, hb.Heartbeat(newAddr))

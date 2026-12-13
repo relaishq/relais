@@ -7,10 +7,9 @@ import (
 	"net/url"
 	"sync"
 
-	"github.com/relaishq/relais/pkg/sessionstore"
-
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 // demoHandler is opt-in bootstrap for fresh replacement processes. It does

@@ -398,7 +398,8 @@ func TestUncertainResumeIneligibleTargetUsesThirdWorker(t *testing.T) {
 			case "draining":
 				p.workers["b"].observation.markDraining()
 			case "replaced":
-				p.workers["b"] = &registration{name: "b", addr: baseB.addr, worker: b, observation: newWorkerObservation(time.Now(), false)}
+				replacement := &fakeWorker{name: "b", instance: "replacement", addr: baseB.addr, store: p.store, running: map[string]bool{}}
+				p.workers["b"] = &registration{name: "b", instance: replacement.instance, addr: replacement.addr, worker: replacement, observation: newWorkerObservation(time.Now(), false)}
 			}
 			require.True(t, p.recoverWorker(ctx, source, time.Now()))
 			status, err := p.Status(ctx)
@@ -437,6 +438,14 @@ func TestUncertainExportLeaseMismatchReleasesHeldPackets(t *testing.T) {
 	queueUncertainExport(t, p, id)
 	_, err = p.store.Transfer(ctx, old, b.OwnerID(), time.Second)
 	require.NoError(t, err)
+	// The new lease can precede discovery of its owner. Recovery must
+	// retain the hold until the registry supplies its release endpoint.
+	target := p.workers["b"]
+	delete(p.workers, "b")
+	p.recovery.recover(ctx, source, old, time.Now())
+	require.NotEmpty(t, recoveryWork(p, source))
+	require.Empty(t, r.released)
+	p.workers["b"] = target
 	p.recovery.recover(ctx, source, old, time.Now())
 	require.Empty(t, recoveryWork(p, source))
 	require.Equal(t, []netip.AddrPort{b.addr}, r.released)

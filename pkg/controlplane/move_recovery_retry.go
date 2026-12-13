@@ -248,6 +248,8 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 				}
 				endpoint, routeErr := p.ownerAddress(lease.Worker)
 				if routeErr != nil {
+					// Keep the hold and pending operation for the next recovery pass.
+					// Rebuild returns this lookup error to its retry loop instead.
 					return
 				}
 				_, _ = existing.relay.ReleaseSession(c.id, endpoint)
@@ -342,9 +344,9 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 				// Confirmation only reuses bytes for the same eligible registration.
 				// Transfer fences the old epoch; another target must reload the
 				// last persisted counters and spend a fresh margin.
-				if previous != nil {
-					pending.excluded[previous.addr] = true
-				}
+				// The old process may already have left the registry. Exclude
+				// its attempted endpoint even when a replacement now occupies it.
+				pending.excluded[pending.resume.target.addr] = true
 				pending.transientResume = false
 				pending.resume.state, pending.plannedState = nil, nil
 				pending.snapshot = recoveryCheckpoint

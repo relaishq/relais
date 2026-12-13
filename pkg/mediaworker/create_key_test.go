@@ -186,6 +186,7 @@ func TestKeyedCreateRetainsRelayRefusal(t *testing.T) {
 			store := &createClaimRecorder{Store: sessionstore.NewMemory()}
 			first := netip.MustParseAddrPort("127.0.0.1:1")
 			second := netip.MustParseAddrPort("127.0.0.1:2")
+			tc.cfg.Name = "worker"
 			tc.cfg.Relay = &RelayConfig{Owners: store, Addr: first, PublicAddr: first}
 			w, err := New(tc.cfg)
 			require.NoError(t, err)

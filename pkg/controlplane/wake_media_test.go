@@ -24,23 +24,24 @@ func TestReservedCreateReturnsDecryptedAudio(t *testing.T) {
 	r, err := relay.New(relay.Config{Owners: store})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
-	w, err := mediaworker.New(mediaworker.Config{Name: "a", Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
+	const name = "0"
+	w, err := mediaworker.New(mediaworker.Config{Name: name, Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	relayHTTP := httptest.NewServer(r.PrivateHandler())
 	t.Cleanup(relayHTTP.Close)
 	remoteRelay := &controlplane.RemoteRelay{URL: relayHTTP.URL}
 	credential := workerauth.New()
-	private := httptest.NewServer(credential.StatusHandler("0", w.PrivateHandler()))
+	private := httptest.NewServer(credential.StatusHandler(name, w.PrivateHandler()))
 	t.Cleanup(private.Close)
 	p := controlplane.New(remoteRelay, store)
 	p.ConfigureWorkerRegistration(credential, false)
-	p.BeginBootstrap([]string{"0"})
+	p.BeginBootstrap([]string{name})
 	require.NoError(t, p.EnableRestart())
 	w.StartHeartbeats(p)
 	run, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- p.RunManaged(run, []controlplane.FixedWorker{{Name: "0", URL: private.URL}}) }()
+	go func() { done <- p.RunManaged(run, []controlplane.FixedWorker{{Name: name, URL: private.URL}}) }()
 	t.Cleanup(func() { stop(); <-done })
 	registry := controlplane.RelayWorkerRegistry{}
 	require.Eventually(t, func() bool {

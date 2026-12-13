@@ -27,8 +27,8 @@ func TestIdleWorkerLegRemovalCannotRevokeSuccessor(t *testing.T) {
 	r.removeWorkerInstance(addr, sessionstore.DialOutInstancePrefix+"fresh")
 	require.False(t, r.registered(addr))
 	require.False(t, r.observeLeg(fresh, addr))
-	r.addWorkerInstance(addr, "retired")
-	r.AddWorker(addr)
+	require.NoError(t, r.RegisterOwner(sessionstore.OwnerID{Name: "name", Instance: "retired"}, addr))
+	require.NoError(t, r.RegisterOwner(sessionstore.OwnerID{Name: "name", Instance: "replacement"}, addr))
 	r.removeWorkerInstance(addr, "retired")
-	require.True(t, r.registered(addr), "an untagged enrollment supersedes the tagged leg")
+	require.True(t, r.registered(addr), "a delayed removal cannot revoke the replacement static instance")
 }

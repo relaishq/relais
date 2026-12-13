@@ -31,7 +31,7 @@ func TestExistingCallResumesAfterOwnerEnrollment(t *testing.T) {
 		enrolled := time.Now()
 		w := sys.workers[0]
 		require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
-		require.EqualValues(t, 1, r.Stats().RoutesRestored)
+		require.Eventually(t, func() bool { return r.Stats().RoutesRestored == 1 }, time.Second, time.Millisecond)
 		require.NoError(t, call.SendMedia(ctx, 350*time.Millisecond))
 		now, err := store.Get(ctx, call.SessionID())
 		require.NoError(t, err)
