@@ -183,7 +183,7 @@ func (c *d1Carrier) requestLocked(s *session, creds *iceState, msg *stun.Message
 		g.flip()
 	}
 	p := g.authenticatedPair(from)
-	if p.addr != g.selected && p.valid && !time.Now().Before(p.lastOK.Add(defaultConsentTimeout)) {
+	if p.addr != g.selected && p.valid && !time.Now().Before(p.lastOK.Add(s.worker.cfg.consentTimeout)) {
 		p.valid = false
 	}
 	if !p.valid {
@@ -196,7 +196,7 @@ func (c *d1Carrier) requestLocked(s *session, creds *iceState, msg *stun.Message
 	if selectNow && g.selected != from {
 		g.selected = from
 		if s.state.ICE.LocalUfrag == creds.LocalUfrag {
-			s.consent.Reset(time.Until(p.lastOK.Add(defaultConsentTimeout)))
+			s.consent.Reset(time.Until(p.lastOK.Add(s.worker.cfg.consentTimeout)))
 		}
 	}
 	return p.valid, selectNow, nil
@@ -271,7 +271,7 @@ func (g *d1Generation) run() {
 
 func (g *d1Generation) tick(now time.Time) bool {
 	for _, p := range g.pairs {
-		if p.addr == g.selected && now.Sub(p.lastOK) >= defaultConsentTimeout {
+		if p.addr == g.selected && now.Sub(p.lastOK) >= g.s.worker.cfg.consentTimeout {
 			return true
 		}
 	}
@@ -315,7 +315,7 @@ func (g *d1Generation) send(p *d1Pair, now time.Time) {
 	if g.selected == p.addr {
 		g.pruneConsent(now)
 		m := stun.MustBuild(stun.TransactionID, stun.BindingRequest, username, key, stun.Fingerprint)
-		g.consents[m.TransactionID] = d1ConsentRequest{p.addr, now.Add(defaultConsentTimeout)}
+		g.consents[m.TransactionID] = d1ConsentRequest{p.addr, now.Add(g.s.worker.cfg.consentTimeout)}
 		g.carrier.transactions.Store(m.TransactionID, g)
 		_, _ = g.s.worker.sendVia(m.Raw, p.addr, g.carrier.leg)
 		p.next = d1ConsentAt(now)
@@ -356,11 +356,11 @@ func (c *d1Carrier) response(msg *stun.Message, from, leg netip.AddrPort) {
 			return
 		}
 		for _, p := range g.pairs {
-			if p.addr == from && now.Before(p.lastOK.Add(defaultConsentTimeout)) {
+			if p.addr == from && now.Before(p.lastOK.Add(g.s.worker.cfg.consentTimeout)) {
 				delete(g.consents, msg.TransactionID)
 				c.transactions.Delete(msg.TransactionID)
 				p.lastOK = now
-				g.s.consent.Reset(defaultConsentTimeout)
+				g.s.consent.Reset(g.s.worker.cfg.consentTimeout)
 				return
 			}
 		}
@@ -378,7 +378,7 @@ func (c *d1Carrier) response(msg *stun.Message, from, leg netip.AddrPort) {
 			return
 		}
 		var mapped stun.XORMappedAddress
-		if g.selected == from && !time.Now().Before(p.lastOK.Add(defaultConsentTimeout)) {
+		if g.selected == from && !time.Now().Before(p.lastOK.Add(g.s.worker.cfg.consentTimeout)) {
 			return
 		}
 		if mapped.GetFrom(msg) != nil || mapped.String() != g.public.String() {
@@ -390,7 +390,7 @@ func (c *d1Carrier) response(msg *stun.Message, from, leg netip.AddrPort) {
 		p.next = time.Time{}
 		if g.selected == p.addr {
 			if g.s.state.ICE.LocalUfrag == g.creds.LocalUfrag {
-				g.s.consent.Reset(defaultConsentTimeout)
+				g.s.consent.Reset(g.s.worker.cfg.consentTimeout)
 			}
 			p.next = d1ConsentAt(p.lastOK)
 			return

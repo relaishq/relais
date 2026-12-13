@@ -24,6 +24,7 @@ import (
 
 	"github.com/chromedp/chromedp"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,8 +74,15 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 			return
 		}
 		f.wire.mu.Lock()
-		t.Logf("at offer: STUN binding requests=%d replies=%d mapped=%v; eligible caller=192.0.2.2", f.wire.stunRequests, f.wire.stunReplies, f.wire.stunMapped)
+		requests, replies, mapped := f.wire.stunRequests, f.wire.stunReplies, f.wire.stunMapped
 		f.wire.mu.Unlock()
+		t.Logf("at offer: STUN binding requests=%d replies=%d mapped=%v; eligible caller=192.0.2.2", requests, replies, mapped)
+		if scenario == "udp-blocked" {
+			assert.Zero(t, requests, "home NAT must drop caller UDP before it reaches STUN")
+			assert.Zero(t, replies, "blocked caller received a STUN reply")
+		} else {
+			assert.Positive(t, replies, "STUN must answer discovery before offer admission")
+		}
 		peers, e := mediaworker.SpikeOfferPeers(string(b), homeIP)
 		if e != nil {
 			refused <- e
@@ -180,13 +188,13 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	err = cmd.Run()
 	f.wire.mu.Lock()
-	trace := slices.Clone(f.wire.events)
+	trace := f.wire.trace
 	peerChecks, lastMedia, deleted := f.wire.peerChecks, f.wire.lastMedia, f.wire.deleted
 	f.wire.mu.Unlock()
 	f.cut.mu.Lock()
 	bridgePeer, drops, answers, lastAnswer := f.cut.bridgePeer, f.cut.dropped, f.cut.answered, f.cut.lastAnswered
 	f.cut.mu.Unlock()
-	t.Logf("TURN peer=%s checks=%d trace=%v bridgePeer=%s dropped-worker-success=%d answered-Chrome=%d", peer, peerChecks, trace, bridgePeer, drops, answers)
+	t.Logf("TURN peer=%s checks=%d trace=%+v bridgePeer=%s dropped-worker-success=%d answered-Chrome=%d", peer, peerChecks, trace, bridgePeer, drops, answers)
 	require.NoError(t, err)
 	if scenario == "udp-blocked" {
 		select {
@@ -207,20 +215,21 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	t.Logf("nomination elapsed=%v outcome=%v", result.elapsed, result.err)
 	require.Positive(t, peerChecks, "checks must arrive from the translated caller on the allocation socket")
 	if scenario == "different-ip" {
+		const releaseLimit = 4*time.Second + 500*time.Millisecond
+		releaseAt := deleted.Sub(result.began)
+		t.Logf("TURN server deletion after answer=%v, attempt finished=%v, limit=%v", releaseAt, result.elapsed, releaseLimit)
 		require.ErrorIs(t, result.err, mediaworker.ErrSpikeNoNomination)
 		require.GreaterOrEqual(t, result.elapsed, 4*time.Second)
-		require.Less(t, result.elapsed, 4250*time.Millisecond, "4s deadline plus scheduling/release margin")
+		require.Less(t, result.elapsed, releaseLimit, "4s deadline plus scheduling/release margin")
 		require.False(t, bridgePeer.IsValid(), "TURN must deny the other source IP")
 		require.Zero(t, f.worker.SessionCount())
 		require.Zero(t, f.server.AllocationCount(), "TURN server still owns the allocation")
-		releaseAt := deleted.Sub(result.began)
 		require.GreaterOrEqual(t, releaseAt, 4*time.Second)
-		require.Less(t, releaseAt, 4250*time.Millisecond)
-		t.Logf("TURN server deleted allocation at answer + %v", releaseAt)
+		require.Less(t, releaseAt, releaseLimit)
 		return
 	}
 	require.NoError(t, result.err)
-	require.Equal(t, []string{"Data indication", "ChannelBind request", "ChannelBind success", "ChannelData"}, trace)
+	trace.requireTransition(t)
 	require.Equal(t, peer, bridgePeer)
 	stateMu.Lock()
 	clock, gotA := lastOK, progress

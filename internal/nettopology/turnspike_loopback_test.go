@@ -80,12 +80,13 @@ func TestTurnSpikeLoopbackCarrier(t *testing.T) {
 	require.Positive(t, report.Track("video").Video.KeyframesDecoded)
 	f.wire.mu.Lock()
 	defer f.wire.mu.Unlock()
-	require.Equal(t, []string{"Data indication", "ChannelBind request", "ChannelBind success", "ChannelData"}, f.wire.events)
+	t.Logf("TURN peer=%s trace=%+v", peer, f.wire.trace)
+	f.wire.trace.requireTransition(t)
 	require.Positive(t, f.wire.peerChecks)
 	f.cut.mu.Lock()
 	defer f.cut.mu.Unlock()
 	require.Equal(t, peer, f.cut.bridgePeer)
-	t.Logf("worker peer=%s offered=%s wire=%v", peer, stale.LocalAddr(), f.wire.events)
+	t.Logf("worker peer=%s offered=%s", peer, stale.LocalAddr())
 }
 
 func TestTurnSpikeNominationExpiry(t *testing.T) {

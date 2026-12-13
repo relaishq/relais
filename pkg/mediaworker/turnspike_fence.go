@@ -17,7 +17,7 @@ func (g *d1Generation) maySend(peer netip.AddrPort, now time.Time) bool {
 	}
 	for _, p := range g.pairs {
 		if p.addr == peer {
-			return p.valid && now.Before(p.lastOK.Add(defaultConsentTimeout))
+			return p.valid && now.Before(p.lastOK.Add(s.worker.cfg.consentTimeout))
 		}
 	}
 	return false

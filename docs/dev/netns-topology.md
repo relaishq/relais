@@ -85,7 +85,6 @@ resources. Logs remain under `bin/crash-run-*`. The `netns-crash-run` CI job
 runs nightly, manually, and on main pushes. It bounds the driver step at 28
 minutes, asserts no topology namespaces or links remain, restores log ownership,
 and uploads logs on failure or cancellation.
-Existing PR jobs are unchanged.
 
 A local root run leaves root-owned logs. Before normal-user `make clean`,
 restore ownership of this checkout's run directories:
@@ -146,8 +145,8 @@ This isolates the fixed STUN mapping from the previous trial's UDP conntrack
 state. There is no Redis or R1.
 
 The home NAT maps Chrome to port 40000 toward STUN and 40001 toward the
-allocation. The worker grants a permission for the offered IP, then authenticates
-the actual peer tuple. The fixture admits only the home NAT's designated
+allocation. The fixture HTTP handler creates a TURN permission for the offered IP
+using the worker’s TURN client. The worker authenticates the actual peer tuple. The fixture admits only the home NAT's designated
 TEST-NET address. Tagged tests exercise the original public IPv4 policy separately.
 
 - **Port change and consent.** The page checks both capability echoes, the

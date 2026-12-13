@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {candidateLines, candidateStats, selected, decoded, ProgressReporter, checkCapabilities} = require('./caller.js');
+const {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities} = require('./caller.js');
 
 test('both capability echoes are mandatory', () => {
   const headers = new Headers({'Relais-Relay-Change':'true','Relais-Media-Progress':'true'});
@@ -70,4 +70,29 @@ test('offer diagnostics keep BUNDLE placement and candidate details without iden
     {type:'transport'}];
   assert.deepEqual(candidateStats(report), [{type:'local-candidate',candidateType:'srflx',protocol:'udp',
     address:'192.0.2.2',port:40000,relatedAddress:'<IPv4>',relatedPort:49152}]);
+});
+
+test('uploaded stats retain pair links, consent counts and decoded media across redacted samples', () => {
+  const report = [
+    {type:'local-candidate',id:'private-local',address:'private.local',relatedAddress:'10.0.0.5',url:'private-url'},
+    {type:'remote-candidate',id:'private-remote',candidateType:'relay',address:'192.0.2.11',port:34567},
+    {type:'candidate-pair',id:'private-pair',localCandidateId:'private-local',remoteCandidateId:'private-remote',
+      nominated:true,state:'succeeded',responsesReceived:9},
+    {type:'transport',id:'private-transport',selectedCandidatePairId:'private-pair',iceLocalUsernameFragment:'private-ufrag'},
+    {type:'inbound-rtp',id:'private-audio',kind:'audio',mid:'0',totalSamplesReceived:456,concealedSamples:12},
+    {type:'inbound-rtp',id:'private-video',kind:'video',mid:'1',framesDecoded:23},
+    {type:'certificate',id:'private-cert',base64Certificate:'private-cert-data'},
+  ].map(r => ({...r, usernameFragment:'private-ufrag', futureField:'private-data'}));
+  const ids = new Map();
+  const rows = artifactRows(report, ids);
+  assert.doesNotMatch(JSON.stringify(rows), /private|10\.0\.0\.5/);
+  assert.equal(rows.length, 6);
+  const saved = new Map(rows.map(r => [r.id,r]));
+  const pair = selected(saved, '192.0.2.11:34567');
+  assert.equal(pair.responsesReceived, 9);
+  assert.equal(saved.get(pair.localCandidateId).address, '<mDNS>');
+  assert.equal(saved.get(pair.localCandidateId).relatedAddress, '<IPv4>');
+  assert.equal(decoded(saved, 'audio','0'), 444);
+  assert.equal(decoded(saved, 'video','1'), 23);
+  assert.deepEqual(artifactRows([...report].reverse(), ids).reverse(), rows);
 });

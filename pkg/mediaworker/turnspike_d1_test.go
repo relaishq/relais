@@ -137,7 +137,7 @@ func TestTURNSpikeD1Transactions(t *testing.T) {
 func TestTURNSpikeS0dEarlyNomination(t *testing.T) {
 	leg := listenTestUDP(t)
 	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
-	w, e := New(SpikeD1Config(Config{Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
+	w, e := New(SpikeD1Config(Config{consentTimeout: 10 * time.Second, Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
 	require.NoError(t, e)
 	defer w.Close()
 	id, answer, e := w.CreateSession(t.Context(), testOffer(testOfferAttrs{}))
@@ -192,9 +192,14 @@ func TestTURNSpikeS0dEarlyNomination(t *testing.T) {
 	value, _ := w.cfg.carrier.(*d1Carrier).generations.Load(id)
 	g := value.(*d1Generation)
 	pair := g.authenticatedPair(peer)
+	expires := pair.lastOK.Add(w.cfg.consentTimeout)
+	canSendBefore := g.maySend(peer, expires.Add(-time.Nanosecond))
+	canSendAtExpiry := g.maySend(peer, expires)
 	g.send(pair, time.Now())
 	g.send(pair, time.Now())
 	s.mu.Unlock()
+	require.True(t, canSendBefore)
+	require.False(t, canSendAtExpiry)
 	first, second := read(), read()
 	require.NotEqual(t, first.TransactionID, second.TransactionID)
 	clock := func() time.Time { _, at := w.SpikeConsent(id); return at }

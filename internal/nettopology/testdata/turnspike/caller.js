@@ -35,10 +35,48 @@ function candidateLines(sdp) {
   return lines;
 }
 
+function candidateRow(r) {
+  return {type:r.type, candidateType:r.candidateType, protocol:r.protocol, port:r.port,
+    address:candidateAddress(r.address), relatedAddress:candidateAddress(r.relatedAddress), relatedPort:r.relatedPort};
+}
+
 function candidateStats(report) {
-  return [...report.values()].filter(r => ['local-candidate','remote-candidate'].includes(r.type))
-    .map(r => ({type:r.type, candidateType:r.candidateType, protocol:r.protocol, port:r.port,
-      address:candidateAddress(r.address), relatedAddress:candidateAddress(r.relatedAddress), relatedPort:r.relatedPort}));
+  return [...report.values()].filter(r => ['local-candidate','remote-candidate'].includes(r.type)).map(candidateRow);
+}
+
+// Keep the selected-pair and media evidence joinable across samples without
+// publishing browser IDs, ICE credentials, URLs, certificates or track IDs.
+function artifactRows(report, ids) {
+  function ref(id) {
+    if (id === undefined) return undefined;
+    if (!ids.has(id)) ids.set(id, String(ids.size + 1));
+    return ids.get(id);
+  }
+  const rows = [];
+  for (const r of report.values()) {
+    let fields;
+    switch (r.type) {
+      case 'local-candidate':
+      case 'remote-candidate':
+        fields = candidateRow(r);
+        break;
+      case 'transport':
+        fields = {selectedCandidatePairId:ref(r.selectedCandidatePairId)};
+        break;
+      case 'candidate-pair':
+        fields = {localCandidateId:ref(r.localCandidateId), remoteCandidateId:ref(r.remoteCandidateId),
+          state:r.state, nominated:r.nominated, requestsSent:r.requestsSent, responsesReceived:r.responsesReceived};
+        break;
+      case 'inbound-rtp':
+        fields = {kind:r.kind, mid:r.mid, framesDecoded:r.framesDecoded,
+          totalSamplesReceived:r.totalSamplesReceived, concealedSamples:r.concealedSamples, packetsReceived:r.packetsReceived};
+        break;
+      default:
+        continue;
+    }
+    rows.push({type:r.type, id:ref(r.id), transportId:ref(r.transportId), ...fields});
+  }
+  return rows;
 }
 
 function selected(report, allocation) {
@@ -132,14 +170,14 @@ async function coldCall(gate) {
     const reporter = new ProgressReporter(0, [mids.audio,mids.video]);
     let first, last, cut, cutResponses, callerStillAnswered = false, ack = false;
     const start = performance.now();
+    const artifactIDs = new Map();
     while (performance.now() - start < 110000) {
       const stats = await pc.getStats();
       const pair = selected(stats, params.get('allocation'));
       const audio = decoded(stats, 'audio', mids.audio);
       const video = decoded(stats, 'video', mids.video);
       const now = performance.now();
-      const rows = [...stats.values()].filter(r => ['transport','candidate-pair','remote-candidate','local-candidate','inbound-rtp'].includes(r.type));
-      gate.samples.push({now,rows});
+      gate.samples.push({now, rows:artifactRows(stats, artifactIDs)});
       if (scenario === 'different-ip') {
         if (pair || pc.connectionState === 'connected') throw Error('ineligible path nominated');
         if (now - start > 5000) return;
@@ -181,7 +219,7 @@ async function coldCall(gate) {
   }
 }
 
-if (typeof module !== 'undefined') module.exports = {candidateLines, candidateStats, selected, decoded, ProgressReporter, checkCapabilities};
+if (typeof module !== 'undefined') module.exports = {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities};
 if (typeof window !== 'undefined') {
   window.gate = {samples:[],done:false,error:''};
   coldCall(window.gate).catch(err => {window.gate.error = String(err);}).finally(() => {window.gate.done = true;});

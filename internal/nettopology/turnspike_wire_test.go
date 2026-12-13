@@ -43,14 +43,38 @@ type carrierWire struct {
 	stunRequests int
 	stunReplies  int
 	stunMapped   netip.AddrPort
-	events       []string
+	trace        channelTrace
 	peer         netip.AddrPort // expected translated caller tuple
 	channel      uint16
 	bind         [12]byte
-	bound        bool
 	peerChecks   int
 	lastMedia    time.Time
 	deleted      time.Time
+}
+
+// Count only the translated peer's indications and bound channel. Cross-direction
+// packets can interleave while the client is receiving the bind response.
+type channelTrace struct {
+	dataBeforeRequest    int
+	dataAfterSuccess     int
+	bindSucceeded        bool
+	sendBeforeChannel    int
+	sendAfterChannel     int
+	channelBeforeSuccess int
+	channelToWorker      int
+	channelFromWorker    int
+}
+
+func (trace channelTrace) requireTransition(t *testing.T) {
+	t.Helper()
+	require.Positive(t, trace.dataBeforeRequest, "TURN must send a Data indication before ChannelBind")
+	require.True(t, trace.bindSucceeded, "no matching ChannelBind success")
+	require.Zero(t, trace.dataAfterSuccess, "TURN sent a Data indication after ChannelBind success")
+	require.Zero(t, trace.channelBeforeSuccess, "ChannelData preceded ChannelBind success")
+	require.Positive(t, trace.channelToWorker, "TURN never sent ChannelData to worker")
+	require.Positive(t, trace.sendBeforeChannel, "worker never sent a Send indication before ChannelData")
+	require.Positive(t, trace.channelFromWorker, "worker never switched to ChannelData")
+	require.Zero(t, trace.sendAfterChannel, "worker reverted to Send indications after ChannelData")
 }
 
 func udpTuple(a net.Addr) netip.AddrPort {
@@ -61,8 +85,15 @@ func (w *carrierWire) control(b []byte, _ net.Addr, out bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if len(b) >= 4 && b[0]>>6 == 1 {
-		if out && w.bound && binary.BigEndian.Uint16(b) == w.channel && w.events[len(w.events)-1] != "ChannelData" {
-			w.events = append(w.events, "ChannelData")
+		if binary.BigEndian.Uint16(b) == w.channel {
+			if !w.trace.bindSucceeded {
+				w.trace.channelBeforeSuccess++
+			}
+			if out {
+				w.trace.channelToWorker++
+			} else {
+				w.trace.channelFromWorker++
+			}
 		}
 		return
 	}
@@ -80,18 +111,26 @@ func (w *carrierWire) control(b []byte, _ net.Addr, out bool) {
 	case out && m.Type == stun.NewType(stun.MethodAllocate, stun.ClassSuccessResponse) && address.GetFrom(m) == nil:
 		w.mapped = udpTuple(&net.UDPAddr{IP: address.IP, Port: address.Port})
 	case out && m.Type == stun.NewType(stun.MethodChannelBind, stun.ClassSuccessResponse) && m.TransactionID == w.bind && w.channel != 0:
-		w.bound = true
-		w.events = append(w.events, "ChannelBind success")
+		w.trace.bindSucceeded = true
 	case address.GetFromAs(m, stun.AttrXORPeerAddress) == nil && address.String() == w.peer.String():
 		switch {
-		case out && m.Type == stun.NewType(stun.MethodData, stun.ClassIndication) && len(w.events) == 0:
-			w.events = append(w.events, "Data indication")
+		case out && m.Type == stun.NewType(stun.MethodData, stun.ClassIndication):
+			if w.channel == 0 {
+				w.trace.dataBeforeRequest++
+			} else if w.trace.bindSucceeded {
+				w.trace.dataAfterSuccess++
+			}
+		case !out && m.Type == stun.NewType(stun.MethodSend, stun.ClassIndication):
+			if w.trace.channelFromWorker == 0 {
+				w.trace.sendBeforeChannel++
+			} else {
+				w.trace.sendAfterChannel++
+			}
 		case !out && m.Type == stun.NewType(stun.MethodChannelBind, stun.ClassRequest):
 			channel, err := m.Get(stun.AttrChannelNumber)
 			if err == nil && len(channel) == 4 {
 				w.channel = binary.BigEndian.Uint16(channel)
 				w.bind = m.TransactionID
-				w.events = append(w.events, "ChannelBind request")
 			}
 		}
 	}
@@ -192,4 +231,20 @@ func TestTurnSpikeSTUNDiscoveryTrace(t *testing.T) {
 	require.Equal(t, 1, w.stunReplies)
 	require.Equal(t, "192.0.2.2:40000", w.stunMapped.String())
 	require.False(t, w.mapped.IsValid(), "worker Allocate must have separate mapping evidence")
+}
+
+func TestTurnSpikeTraceDetectsLateIndications(t *testing.T) {
+	peer := netip.MustParseAddrPort("192.0.2.2:40001")
+	wire := carrierWire{peer: peer, channel: 0x4001, trace: channelTrace{bindSucceeded: true}}
+	channelData := []byte{0x40, 0x01, 0, 1, 0xff}
+	wire.control(channelData, nil, true)
+	wire.control(channelData, nil, false)
+	address := stun.XORMappedAddress{IP: peer.Addr().AsSlice(), Port: int(peer.Port())}
+	for _, method := range []stun.Method{stun.MethodSend, stun.MethodData} {
+		msg := stun.MustBuild(stun.TransactionID, stun.NewType(method, stun.ClassIndication))
+		require.NoError(t, address.AddToAs(msg, stun.AttrXORPeerAddress))
+		wire.control(msg.Raw, nil, method == stun.MethodData)
+	}
+	require.Equal(t, 1, wire.trace.dataAfterSuccess)
+	require.Equal(t, 1, wire.trace.sendAfterChannel)
 }

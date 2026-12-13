@@ -725,9 +725,9 @@ jobs:
       - name: Test and build the tagged prototype
         run: |
           node --test internal/nettopology/testdata/turnspike/caller.test.js
-          go test -p 2 -tags turnspike ./pkg/mediaworker ./internal/nettopology -run '^Test(TURNSpike|TurnSpike)'
+          go test -p 2 -race -tags turnspike ./pkg/mediaworker ./internal/nettopology -run '^Test(TURNSpike|TurnSpike)'
           mkdir -p bin
-          go test -c -tags turnspike -o bin/turnspike.test ./internal/nettopology
+          go test -p 2 -c -race -tags turnspike -o bin/turnspike.test ./internal/nettopology
       - name: Run Chrome behind the home NAT
         timeout-minutes: 8
         run: |

@@ -97,5 +97,10 @@ case "$RELAIS_TURN_CASE" in
 esac
 inside worker "$binary" -test.v -test.run='^TestTurnSpikeChromeCarrier$' -test.timeout=150s
 if [[ $RELAIS_TURN_CASE == udp-blocked ]]; then
-  inside home iptables -nvxL FORWARD | awk '$3 == "DROP" && $1 > 0 {seen=1} END {exit !seen}'
+  counters=$(inside home iptables -nvxL FORWARD)
+  if ! awk '$3 == "DROP" && $1 > 0 {seen=1} END {exit !seen}' <<<"$counters"; then
+    echo "udp-blocked: expected the home NAT FORWARD DROP counter to record caller UDP" >&2
+    echo "$counters" >&2
+    exit 1
+  fi
 fi
