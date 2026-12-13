@@ -743,6 +743,7 @@ jobs:
           mkdir -p bin/chrome-turn
           { echo "Runner image: $ImageOS $ImageVersion"; "$chrome" --version; } | tee bin/chrome-turn/version.log
           sudo env LC_ALL=C RELAIS_CHROME="$chrome" RELAIS_TURN_ARTIFACTS="$PWD/bin/chrome-turn" \
+            RELAIS_TURN_NO_CHECK="${RELAIS_TURN_NO_CHECK:-}" RELAIS_TURN_OUTER="${RELAIS_TURN_OUTER:-}" \
             bash scripts/ci/chrome-turn-netns.sh bin/turnspike.test "${{ matrix.lane }}" |& tee bin/chrome-turn/fabric.log
       - name: Upload TURN trace, browser stats and case results
         if: always()

@@ -46,15 +46,17 @@ class DecodeGaps {
   observe(now, point, phase) {
     const window = this.max[phase] ??= {};
     for (const kind of ['audio', 'video']) {
+      const prev = this.last[kind];
+      // Count the open interval through this sample even if the stream
+      // disappears or the trial ends before another frame decodes.
+      if (prev) window[kind] = Math.max(window[kind] ?? 0, now - prev.now);
       const value = point[kind];
       if (!Number.isFinite(value)) continue;
-      const prev = this.last[kind];
       if (newStream(prev?.point,point,kind)) {
         this.last[kind] = {point, high:value, now:prev?.now ?? now};
       } else {
         prev.point = point;
         if (value <= prev.high) continue;
-        window[kind] = Math.max(window[kind] ?? 0, now - prev.now);
         prev.high = value;
         prev.now = now;
       }
@@ -186,7 +188,8 @@ async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
         } else trial.other++;
       }
       if (attempt && trial.commitMs && !attempt.ack) {
-        const target = selected(stats, attempt.endpoint, attempt.type);
+        const retained = attempt.generation === 2 ? [initialPair, pending[0].oldPair, trial.oldPair] : [];
+        const target = selected(stats, attempt.endpoint, attempt.type, retained);
         if (attempt.decode.observe(now, target?.id, point)) {
           const reporting = attempt;
           const report = {generation:reporting.generation, decoded_mids:reporting.required};

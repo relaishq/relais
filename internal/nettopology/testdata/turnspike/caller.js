@@ -58,7 +58,7 @@ function artifactRows(report, ids) {
     switch (r.type) {
       case 'local-candidate':
       case 'remote-candidate':
-        fields = candidateRow(r);
+        fields = {...candidateRow(r), priority:r.priority};
         break;
       case 'transport':
         fields = {selectedCandidatePairId:ref(r.selectedCandidatePairId)};
@@ -84,11 +84,11 @@ function artifactRows(report, ids) {
   return rows;
 }
 
-function selected(report, allocation, type = 'relay') {
+function selected(report, allocation, type = 'relay', excludedPairIDs = []) {
   const transport = [...report.values()].find(row => row.type === 'transport' && row.selectedCandidatePairId);
   const pair = report.get(transport?.selectedCandidatePairId);
   const remote = report.get(pair?.remoteCandidateId);
-  if (pair?.state === 'succeeded' && pair.nominated && remote?.candidateType === type &&
+  if (pair?.state === 'succeeded' && pair.nominated && !excludedPairIDs.includes(pair.id) && remote?.candidateType === type &&
       remote.address + ':' + remote.port === allocation) return pair;
 }
 
@@ -127,6 +127,8 @@ async function coldCall(gate) {
   const params = new URLSearchParams(location.search);
   const scenario = params.get('scenario');
   const change = ['healthy','drop-checks','drop-return'].includes(scenario);
+  // Balanced offers both media sections on nonzero ports before BUNDLE is
+  // negotiated. The worker skips port-zero sections; restart A needs both MIDs.
   const pc = new RTCPeerConnection({bundlePolicy:change ? 'balanced' : 'max-bundle', iceServers:[{urls:'stun:' + params.get('stun')}]});
   const stream = await navigator.mediaDevices.getUserMedia({audio:true, video:{width:320,height:240,frameRate:24}});
   pc.ontrack = ({track}) => {

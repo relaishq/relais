@@ -59,6 +59,16 @@ type d1Pair struct {
 const d1Ta = 50 * time.Millisecond
 const d1PeerPriority = 110<<24 | 65535<<8 | 255
 
+// Chrome pairs a new local socket with retained remote candidates. While R1
+// still answers STUN it can keep checking that host and never check a lower
+// priority rollback relay. Order this spike's three advertised candidates
+// by the path requested: cold carrier, then R1, then the rollback carrier.
+const (
+	d1ColdPriority     = 65535<<8 | 255
+	d1R1Priority       = 1<<24 | d1ColdPriority
+	d1RollbackPriority = 2<<24 | d1ColdPriority
+)
+
 // SpikeD1Config enables one bridge per worker for the tagged carrier fixture.
 func SpikeD1Config(cfg Config, mapped netip.AddrPort, eligible func(netip.Addr) bool) Config {
 	cfg.carrier = &d1Carrier{eligible: eligible, leg: cfg.Relay.Addr, mapped: mapped}
@@ -71,6 +81,10 @@ func (c *d1Carrier) answerLocked(s *session, creds *iceState, offer *remoteOffer
 		leg, public = creds.Relay.Leg, creds.Relay.Public
 	}
 	if leg != c.leg {
+		if s.pendingRestart != nil {
+			candidate := fmt.Sprintf("1 1 udp %d %s %d typ host", d1R1Priority, public.Addr(), public.Port())
+			return strings.Replace(answer, hostCandidate(public), candidate, 1)
+		}
 		return answer
 	}
 	g := &d1Generation{consents: map[[12]byte]d1ConsentRequest{}, carrier: c, s: s, creds: *creds, public: public, role: ice.Controlled, tie: d1Tie()}
@@ -89,7 +103,11 @@ func (c *d1Carrier) answerLocked(s *session, creds *iceState, offer *remoteOffer
 	c.packets.Store(g.token, g)
 	c.generations.Store(creds.LocalUfrag, g)
 	go g.run()
-	candidate := fmt.Sprintf("1 1 udp %d %s %d typ relay raddr %s rport %d", 65535<<8|255, public.Addr(), public.Port(), c.mapped.Addr(), c.mapped.Port())
+	priority := d1ColdPriority
+	if s.pendingRestart != nil {
+		priority = d1RollbackPriority
+	}
+	candidate := fmt.Sprintf("2 1 udp %d %s %d typ relay raddr %s rport %d", priority, public.Addr(), public.Port(), c.mapped.Addr(), c.mapped.Port())
 	return strings.Replace(strings.Replace(answer, "a=ice-lite\r\n", "", 1), hostCandidate(public), candidate, 1)
 }
 

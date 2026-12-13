@@ -77,9 +77,21 @@ test('concealment and replacement stats preserve the gap until fresh output', ()
   sample(150,'original',1700,200,2);
   sample(200,'replacement',8000,0,10);
   sample(500,'replacement',8000,0,10);
-  assert.equal(gaps.max.change.audio,undefined);
+  assert.equal(gaps.max.change.audio,450);
   sample(1000,'replacement',8500,0,11);
   assert.equal(gaps.max.change.audio,950);
+});
+
+test('an open video stall contributes to the maximum through the last sample', () => {
+  const gaps = new DecodeGaps();
+  gaps.observe(0,{audio:1,video:1},'baseline');
+  gaps.observe(100,{audio:2,video:2},'baseline');
+  for (let now = 200; now <= 2900; now += 100) {
+    gaps.observe(now,{audio:now,video:2},'change');
+  }
+  assert.deepEqual(gaps.max.change,{audio:100,video:2800});
+  gaps.observe(3000,{audio:3000},'change');
+  assert.deepEqual(gaps.max.change,{audio:100,video:2900});
 });
 
 test('a new inbound stats object needs two fresh intervals before A', () => {
@@ -135,6 +147,12 @@ test('selected nominated relay must match actual allocation address and port', (
   const rows = new Map([['t',{type:'transport',selectedCandidatePairId:'p'}],['p',pair],['r',remote]]);
   const addr = '192.0.2.10:33333';
   assert.equal(selected(rows,addr),pair);
+  const rollback = {...pair,id:'g2'};
+  rows.set(rollback.id,rollback);
+  assert.equal(selected(rows,addr,'relay',[pair.id]),undefined);
+  rows.get('t').selectedCandidatePairId = rollback.id;
+  assert.equal(selected(rows,addr,'relay',[pair.id]),rollback);
+  rows.get('t').selectedCandidatePairId = pair.id;
   assert.equal(selected(rows,'192.0.2.10:33332'),undefined);
   for (const [row,key,bad] of [[remote,'candidateType','host'],[pair,'nominated',false],[pair,'state','waiting']]) {
     const old = row[key]; row[key] = bad;
@@ -192,7 +210,7 @@ test('offer diagnostics keep BUNDLE placement and candidate details without iden
 test('uploaded stats retain pair links, consent counts and decoded media across redacted samples', () => {
   const report = [
     {type:'local-candidate',id:'private-local',address:'private.local',relatedAddress:'10.0.0.5',url:'private-url'},
-    {type:'remote-candidate',id:'private-remote',candidateType:'relay',address:'192.0.2.11',port:34567},
+    {type:'remote-candidate',id:'private-remote',candidateType:'relay',priority:50331647,address:'192.0.2.11',port:34567},
     {type:'candidate-pair',id:'private-pair',localCandidateId:'private-local',remoteCandidateId:'private-remote',
       nominated:true,state:'succeeded',responsesReceived:9},
     {type:'transport',id:'private-transport',selectedCandidatePairId:'private-pair',iceLocalUsernameFragment:'private-ufrag'},
@@ -209,6 +227,7 @@ test('uploaded stats retain pair links, consent counts and decoded media across 
   const saved = new Map(rows.map(r => [r.id,r]));
   const pair = selected(saved, '192.0.2.11:34567');
   assert.equal(pair.responsesReceived, 9);
+  assert.equal(saved.get(pair.remoteCandidateId).priority,50331647);
   assert.equal(saved.get(pair.localCandidateId).address, '<mDNS>');
   assert.equal(saved.get(pair.localCandidateId).relatedAddress, '<IPv4>');
   assert.equal(decoded(saved, 'audio','0'), 444);
