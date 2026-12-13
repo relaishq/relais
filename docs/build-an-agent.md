@@ -38,6 +38,12 @@ SDK with `go get github.com/relaishq/relais@v0.4.1`. Copy
 `examples/delayed-loopback` as a starting point; it builds unchanged with
 `CGO_ENABLED=0` in a separate module.
 
+To deploy your worker with the AWS template, build it for the stack's Linux
+architecture and SDK release. Publish the binary on HTTPS and pass its URL,
+SHA-256 and registered agent name when you create the stack. The template
+starts a single relay and checks the answering agent during worker boot.
+See [Deploy a custom Go worker](../deploy/aws/README.md#deploy-a-custom-go-worker).
+
 ## Hear it in your browser
 
 Start the custom-agent demo on a separate loopback port. It launches one relay

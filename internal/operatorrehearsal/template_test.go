@@ -27,6 +27,30 @@ func fixtureTopology(t *testing.T) *Topology {
 	return topology
 }
 
+func TestTemplateCombinesConditions(t *testing.T) {
+	e := evaluator{params: map[string]any{"WorkerAgent": "echo"}}
+	yes := object{"Fn::Equals": []any{object{"Ref": "WorkerAgent"}, "echo"}}
+	no := object{"Fn::Not": []any{yes}}
+	for _, tc := range []struct {
+		expr object
+		want bool
+	}{
+		{object{"Fn::And": []any{yes, yes}}, true},
+		{object{"Fn::And": []any{yes, no}}, false},
+		{object{"Fn::Or": []any{no, yes}}, true},
+		{object{"Fn::Or": []any{no, no}}, false},
+		{object{"Fn::Not": []any{no}}, true},
+	} {
+		got, err := e.predicate(tc.expr)
+		if err != nil || got != tc.want {
+			t.Errorf("%v returned %t, %v; want %t", tc.expr, got, err, tc.want)
+		}
+	}
+	if _, err := e.predicate(object{"Fn::Or": []any{yes, object{"Fn::Unknown": nil}}}); err == nil {
+		t.Fatal("accepted an unsupported condition operand")
+	}
+}
+
 func requireTemplateTree(t *testing.T, dir, commit string) {
 	t.Helper()
 	if exec.Command("git", "-C", dir, "cat-file", "-e", commit+"^{commit}").Run() != nil {
