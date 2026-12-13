@@ -7,6 +7,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 //go:embed testdata/turnspike/caller.js
@@ -184,9 +186,22 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	// The browser driver also runs in the caller namespace, with its own
 	// ephemeral DevTools port and profile. The page's TLS listener lives there.
 	cmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", prefix+"-chrome", binary, "-test.run=^TestTurnSpikeBrowserProcess$", "-test.v", "-test.timeout=135s")
-	cmd.Env = append(os.Environ(), "RELAIS_TURN_PAGE="+page.URL+"?"+query.Encode())
+	// This test binary runs one scenario and launches no other subprocesses.
+	// Adopt orphaned Chrome helpers so their exit can be proven after cmd.Wait.
+	require.NoError(t, unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0))
+	profile, err := os.MkdirTemp("", "relais-turn-chrome-")
+	require.NoError(t, err)
+	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
+	cmd.Env = append(os.Environ(), "RELAIS_TURN_PROFILE="+profile, "RELAIS_TURN_PAGE="+page.URL+"?"+query.Encode())
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	err = cmd.Run()
+	if err = cmd.Start(); err != nil {
+		t.Fatal(errors.Join(err, os.RemoveAll(profile))) // no browser was started
+	}
+	group := cmd.Process.Pid
+	err = cmd.Wait()
+	exitCtx, stop := context.WithTimeout(context.Background(), 8*time.Second)
+	defer stop()
+	err = errors.Join(err, removeBrowserProfile(exitCtx, group, profile, t.Logf))
 	f.wire.mu.Lock()
 	trace := f.wire.trace
 	peerChecks, lastMedia, deleted := f.wire.peerChecks, f.wire.lastMedia, f.wire.deleted
@@ -258,7 +273,9 @@ func TestTurnSpikeBrowserProcess(t *testing.T) {
 	require.True(t, os.SameFile(current, caller), "Chrome must run in the caller namespace")
 	binary := os.Getenv("RELAIS_CHROME")
 	require.NotEmpty(t, binary)
-	opts := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(binary), chromedp.UserDataDir(t.TempDir()), chromedp.NoSandbox,
+	profile := os.Getenv("RELAIS_TURN_PROFILE")
+	require.NotEmpty(t, profile, "the parent owns the Chrome profile")
+	opts := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(binary), chromedp.UserDataDir(profile), chromedp.NoSandbox,
 		chromedp.Flag("use-fake-device-for-media-stream", true),
 		chromedp.Flag("use-fake-ui-for-media-stream", true),
 		chromedp.Flag("autoplay-policy", "no-user-gesture-required"),
@@ -269,6 +286,15 @@ func TestTurnSpikeBrowserProcess(t *testing.T) {
 	defer cancel()
 	ctx, closeBrowser := chromedp.NewContext(ctx)
 	defer closeBrowser()
+	defer func() {
+		if chromedp.FromContext(ctx).Browser != nil {
+			shutdown, done := context.WithTimeout(ctx, 3*time.Second)
+			defer done()
+			if err := chromedp.Cancel(shutdown); err != nil {
+				t.Logf("Chrome graceful close: %v", err)
+			}
+		}
+	}()
 	require.NoError(t, chromedp.Run(ctx, chromedp.Navigate(page)))
 	// Stream snapshots as they arrive so failed and interrupted cases retain evidence.
 	dest := filepath.Join(os.Getenv("RELAIS_TURN_ARTIFACTS"), os.Getenv("RELAIS_TURN_CASE")+"-getStats.jsonl")
