@@ -159,6 +159,9 @@ func (p *Plane) Handler() http.Handler {
 		}
 		writeJSON(w, reply)
 	})
+	mux.HandleFunc("GET /private/health", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, p.health())
+	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		status, err := p.Status(r.Context())
 		if err != nil {
