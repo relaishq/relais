@@ -486,7 +486,18 @@ func (s *session) send(pkt []byte, to netip.AddrPort) (int, error) {
 	if s.revokedRelayLegs[s.currentLeg()] {
 		return 0, ErrRelayUnsupported
 	}
-	n, err := s.worker.sendVia(pkt, to, s.currentLeg())
+	wire := pkt
+	if c := s.worker.cfg.carrier; turnSpike && c != nil {
+		var err error
+		wire, err = c.frameLocked(s, to, pkt)
+		if err != nil {
+			return 0, err
+		}
+	}
+	n, err := s.worker.sendVia(wire, to, s.currentLeg())
+	if turnSpike && err == nil {
+		n = len(pkt)
+	}
 	if err == nil && relaytrace.Enabled() {
 		relaytrace.Emit("worker-output", s.currentLeg().String(), pkt)
 	}

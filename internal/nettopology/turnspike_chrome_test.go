@@ -1,0 +1,284 @@
+//go:build linux && turnspike
+
+package nettopology
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/chromedp/chromedp"
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/stretchr/testify/require"
+)
+
+//go:embed testdata/turnspike/caller.js
+var carrierPage string
+
+type coldAttempt struct {
+	began   time.Time
+	elapsed time.Duration
+	err     error
+}
+
+func TestTurnSpikeChromeCarrier(t *testing.T) {
+	scenario := os.Getenv("RELAIS_TURN_CASE")
+	if scenario == "" {
+		t.Skip("run through scripts/ci/chrome-turn-netns.sh")
+	}
+	require.Contains(t, []string{"port-change", "different-ip", "udp-blocked"}, scenario)
+	prefix := os.Getenv("RELAIS_TURN_NS")
+	require.NotEmpty(t, prefix)
+	stunAddr := netip.MustParseAddrPort("192.0.2.10:3478")
+	peer := netip.MustParseAddrPort("192.0.2.2:40001")
+	if scenario == "different-ip" {
+		peer = netip.MustParseAddrPort("192.0.2.4:40001")
+	}
+	f := startCarrier(t, prefix+"-inet", stunAddr, netip.MustParseAddrPort("192.0.2.11:0"), netip.MustParseAddrPort("10.89.2.2:0"), peer, homeIP)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, "<!doctype html><body><script src='/caller.js'></script></body>")
+	})
+	mux.HandleFunc("GET /caller.js", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript")
+		fmt.Fprint(w, carrierPage)
+	})
+	var stateMu sync.Mutex
+	var id string
+	var progress bool
+	var lastOK time.Time
+	attempt := make(chan coldAttempt, 1)
+	refused := make(chan error, 1)
+	handler := f.plane.Handler()
+	mux.HandleFunc("POST /calls", func(w http.ResponseWriter, r *http.Request) {
+		b, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if e != nil {
+			http.Error(w, e.Error(), 400)
+			return
+		}
+		peers, e := mediaworker.SpikeOfferPeers(string(b), homeIP)
+		if e != nil {
+			refused <- e
+			http.Error(w, e.Error(), 422)
+			return
+		}
+		if len(peers) != 1 || udpTuple(peers[0]).String() != "192.0.2.2:40000" {
+			http.Error(w, fmt.Sprintf("unexpected STUN-mapped candidate %v", peers), 400)
+			return
+		}
+		t.Logf("permission peer=%s", peers[0])
+		if e = f.client.CreatePermission(peers...); e != nil {
+			http.Error(w, e.Error(), 500)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(b))
+		answer := httptest.NewRecorder()
+		handler.ServeHTTP(answer, r)
+		call := strings.TrimPrefix(answer.Header().Get("Location"), "/calls/")
+		stateMu.Lock()
+		id = call
+		stateMu.Unlock()
+		for k, v := range answer.Header() {
+			w.Header()[k] = v
+		}
+		began := time.Now() // Control committed the answer, ready for signaling.
+		w.WriteHeader(answer.Code)
+		_, _ = w.Write(answer.Body.Bytes())
+		if answer.Code != 201 {
+			return
+		}
+		ctx, cancel := context.WithDeadline(t.Context(), began.Add(4*time.Second))
+		go func() {
+			defer cancel()
+			err := f.worker.SpikeAwaitNomination(ctx, call, f.release)
+			attempt <- coldAttempt{began, time.Since(began), err}
+		}()
+	})
+	mux.HandleFunc("POST /observe/calls/{id}/media-progress", func(w http.ResponseWriter, r *http.Request) {
+		var a struct {
+			Generation *int
+			MIDs       []string `json:"decoded_mids"`
+		}
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&a)
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		if err != nil || a.Generation == nil || *a.Generation != 0 || id == "" || r.PathValue("id") != id {
+			http.Error(w, "invalid initial A report", 400)
+			return
+		}
+		tracks, err := f.worker.RelayDelivery(r.Context(), id, 0)
+		slices.Sort(a.MIDs)
+		if err != nil || len(tracks.Required) != 2 || !slices.Equal(a.MIDs, tracks.Required) {
+			http.Error(w, "decoded MIDs differ from worker tracks", 409)
+			return
+		}
+		progress = true
+		w.WriteHeader(204)
+	})
+	mux.HandleFunc("POST /cut", func(w http.ResponseWriter, r *http.Request) {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		if !progress {
+			http.Error(w, "no A report", 409)
+			return
+		}
+		f.cut.mu.Lock()
+		f.cut.active = true
+		f.cut.mu.Unlock()
+		// Let any response already forwarded to the worker finish on its ordered reader.
+		time.Sleep(100 * time.Millisecond)
+		selected, clock := f.worker.SpikeConsent(id)
+		if selected != peer || clock.IsZero() {
+			http.Error(w, "unexpected selected worker peer or consent clock", 409)
+			return
+		}
+		lastOK = clock
+		w.WriteHeader(204)
+	})
+
+	mux.HandleFunc("GET /stopped", func(w http.ResponseWriter, r *http.Request) {
+		if f.worker.SessionCount() != 0 {
+			http.Error(w, "worker has a live session", 409)
+			return
+		}
+		w.WriteHeader(204)
+	})
+
+	var page *httptest.Server
+	require.NoError(t, withNamespace(prefix+"-chrome", func() error {
+		page = httptest.NewUnstartedServer(mux)
+		return nil
+	}))
+	page.StartTLS()
+	defer page.Close()
+	query := url.Values{"allocation": {f.public.String()}, "scenario": {scenario}, "stun": {stunAddr.String()}}
+	binary, err := os.Executable()
+	require.NoError(t, err)
+	// The browser driver also runs in the caller namespace, with its own
+	// ephemeral DevTools port and profile. The page's TLS listener lives there.
+	cmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", prefix+"-chrome", binary, "-test.run=^TestTurnSpikeBrowserProcess$", "-test.v", "-test.timeout=135s")
+	cmd.Env = append(os.Environ(), "RELAIS_TURN_PAGE="+page.URL+"?"+query.Encode())
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	err = cmd.Run()
+	f.wire.mu.Lock()
+	trace := slices.Clone(f.wire.events)
+	peerChecks, lastMedia, deleted := f.wire.peerChecks, f.wire.lastMedia, f.wire.deleted
+	f.wire.mu.Unlock()
+	f.cut.mu.Lock()
+	bridgePeer, drops, answers, lastAnswer := f.cut.bridgePeer, f.cut.dropped, f.cut.answered, f.cut.lastAnswered
+	f.cut.mu.Unlock()
+	t.Logf("TURN peer=%s checks=%d trace=%v bridgePeer=%s dropped-worker-success=%d answered-Chrome=%d", peer, peerChecks, trace, bridgePeer, drops, answers)
+	require.NoError(t, err)
+	if scenario == "udp-blocked" {
+		select {
+		case err := <-refused:
+			require.ErrorIs(t, err, mediaworker.ErrSpikeNoPeer)
+		default:
+			t.Fatal("missing admission refusal")
+		}
+		require.Zero(t, f.worker.SessionCount())
+		return
+	}
+	var result coldAttempt
+	select {
+	case result = <-attempt:
+	case <-time.After(time.Second):
+		t.Fatal("no nomination outcome")
+	}
+	t.Logf("nomination elapsed=%v outcome=%v", result.elapsed, result.err)
+	require.Positive(t, peerChecks, "checks must arrive from the translated caller on the allocation socket")
+	if scenario == "different-ip" {
+		require.ErrorIs(t, result.err, mediaworker.ErrSpikeNoNomination)
+		require.GreaterOrEqual(t, result.elapsed, 4*time.Second)
+		require.Less(t, result.elapsed, 4250*time.Millisecond, "4s deadline plus scheduling/release margin")
+		require.False(t, bridgePeer.IsValid(), "TURN must deny the other source IP")
+		require.Zero(t, f.worker.SessionCount())
+		require.Zero(t, f.server.AllocationCount(), "TURN server still owns the allocation")
+		releaseAt := deleted.Sub(result.began)
+		require.GreaterOrEqual(t, releaseAt, 4*time.Second)
+		require.Less(t, releaseAt, 4250*time.Millisecond)
+		t.Logf("TURN server deleted allocation at answer + %v", releaseAt)
+		return
+	}
+	require.NoError(t, result.err)
+	require.Equal(t, []string{"Data indication", "ChannelBind request", "ChannelBind success", "ChannelData"}, trace)
+	require.Equal(t, peer, bridgePeer)
+	stateMu.Lock()
+	clock, gotA := lastOK, progress
+	stateMu.Unlock()
+	require.True(t, gotA)
+	require.False(t, clock.IsZero())
+	require.GreaterOrEqual(t, drops, 3)
+	require.GreaterOrEqual(t, answers, 2)
+	require.Greater(t, lastAnswer.Sub(clock), 20*time.Second)
+	require.Greater(t, lastMedia.Sub(clock), 27*time.Second, "media must continue during the unilateral loss")
+	require.LessOrEqual(t, lastMedia.Sub(clock), 31*time.Second)
+	require.Zero(t, f.worker.SessionCount())
+	t.Logf("last TURN RTP %+v after authenticated worker consent, last Chrome check answered at %+v", lastMedia.Sub(clock), lastAnswer.Sub(clock))
+}
+
+func TestTurnSpikeBrowserProcess(t *testing.T) {
+	page := os.Getenv("RELAIS_TURN_PAGE")
+	if page == "" {
+		t.Skip("caller namespace subprocess")
+	}
+	// Match namespace inodes before starting an installed browser.
+	current, err := os.Stat("/proc/self/ns/net")
+	require.NoError(t, err)
+	caller, err := os.Stat(filepath.Join("/run/netns", os.Getenv("RELAIS_TURN_NS")+"-chrome"))
+	require.NoError(t, err)
+	require.True(t, os.SameFile(current, caller), "Chrome must run in the caller namespace")
+	binary := os.Getenv("RELAIS_CHROME")
+	require.NotEmpty(t, binary)
+	opts := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(binary), chromedp.UserDataDir(t.TempDir()), chromedp.NoSandbox,
+		chromedp.Flag("use-fake-device-for-media-stream", true),
+		chromedp.Flag("use-fake-ui-for-media-stream", true),
+		chromedp.Flag("autoplay-policy", "no-user-gesture-required"),
+		chromedp.Flag("ignore-certificate-errors", true),
+		chromedp.Flag("remote-debugging-port", "0"),
+	)
+	ctx, cancel := chromedp.NewExecAllocator(t.Context(), opts...)
+	defer cancel()
+	ctx, closeBrowser := chromedp.NewContext(ctx)
+	defer closeBrowser()
+	require.NoError(t, chromedp.Run(ctx, chromedp.Navigate(page)))
+	// Stream snapshots as they arrive so failed and interrupted cases retain evidence.
+	dest := filepath.Join(os.Getenv("RELAIS_TURN_ARTIFACTS"), os.Getenv("RELAIS_TURN_CASE")+"-getStats.jsonl")
+	log, err := os.Create(dest)
+	require.NoError(t, err)
+	defer log.Close()
+	deadline := time.Now().Add(115 * time.Second)
+	for time.Now().Before(deadline) {
+		var g struct {
+			Done    bool
+			Error   string
+			Samples []json.RawMessage
+		}
+		require.NoError(t, chromedp.Run(ctx, chromedp.Evaluate("({done:gate.done,error:gate.error,samples:gate.samples.splice(0)})", &g)))
+		for _, sample := range g.Samples {
+			require.NoError(t, json.NewEncoder(log).Encode(sample))
+		}
+		if g.Done {
+			require.Empty(t, g.Error)
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	t.Fatal("browser page timed out")
+}
