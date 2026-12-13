@@ -46,6 +46,15 @@ The Redis Cluster job also runs on full-path PRs. It uses disposable local Redis
 on `ubuntu-24.04`, with TLS/ACL and process-topology coverage, and runs packages
 serially to protect the media timing gates. It remains outside the `build` aggregate.
 
+The advisory `chrome-turn-netns` job runs on full-path PRs targeting `main`,
+pushes to `main`, nightly runs and manual dispatches. Installed Chrome makes
+a cold call over TURN in isolated Linux namespaces. Allow about two to five
+minutes with cached dependencies, including roughly two minutes for the three
+browser scenarios. The Chrome step has an eight-minute limit and the whole job
+has a 20-minute limit including setup. While the carrier is a
+prototype, this job runs outside the `build` aggregate and does not gate merges.
+See [Chrome cold call on a TURN carrier](netns-topology.md#chrome-cold-call-on-a-turn-carrier).
+
 ## Main, nightly and manual runs
 
 Nightly at 08:00 UTC, pushes to `main`, and manual `workflow_dispatch` runs

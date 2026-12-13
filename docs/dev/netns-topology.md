@@ -85,7 +85,6 @@ resources. Logs remain under `bin/crash-run-*`. The `netns-crash-run` CI job
 runs nightly, manually, and on main pushes. It bounds the driver step at 28
 minutes, asserts no topology namespaces or links remain, restores log ownership,
 and uploads logs on failure or cancellation.
-Existing PR jobs are unchanged.
 
 A local root run leaves root-owned logs. Before normal-user `make clean`,
 restore ownership of this checkout's run directories:
@@ -125,3 +124,53 @@ isolation, and the existing caller-observed crash thresholds.
 See [network profile acceptance](network-profiles.md) for shaped moves and
 buffered takeovers, per-link settings, verdict rules and nightly/manual CI.
 The existing unshaped LAN cache/PLI lane remains available.
+
+## Chrome cold call on a TURN carrier
+
+The `chrome-turn-netns` PR job exercises the `turnspike` prototype with the
+runner's installed Chrome. The media path crosses two NATs. The fixture has
+five network namespaces and no host-facing link.
+
+```text
+Chrome -- home NAT -- fixture internet (STUN/TURN) -- worker NAT -- cold worker
+```
+
+STUN and TURN control listen at `192.0.2.10:3478`. TURN allocates a UDP port
+on `192.0.2.11`. The worker can route only to TURN control beyond its LAN.
+The Chrome page uses a loopback HTTPS listener opened inside the caller
+namespace. The control handler and worker run together in the worker namespace.
+TURN's control and allocation sockets live on the fixture internet. Each trial
+starts a fresh Chrome profile, a single allocation and a new set of namespaces.
+This isolates the fixed STUN mapping from the previous trial's UDP conntrack
+state. There is no Redis or R1.
+
+The home NAT maps Chrome to port 40000 toward STUN and 40001 toward the
+allocation. The fixture HTTP handler creates a TURN permission for the offered IP
+using the worker’s TURN client. The worker authenticates the actual peer tuple. The fixture admits only the home NAT's designated
+TEST-NET address. Tagged tests exercise the original public IPv4 policy separately.
+
+- **Port change and consent.** The page checks both capability echoes, the
+  exact selected relay candidate, nomination, non-concealed audio samples and
+  decoded video frames. It sends the initial generation's decoded MIDs to a
+  fixture observation endpoint after the 500 ms grace and observation windows.
+  The real control handler negotiates the capabilities. Generation zero has no
+  pending restart to acknowledge. After 60 seconds of advancing media, the
+  bridge discards only responses to the worker's checks. Chrome records further
+  successful checks. The fixture measures the last outbound RTP at the TURN
+  allocation against the last authenticated worker consent (30 s plus 1 s
+  margin) and checks that the worker ended while Chrome remained open.
+- **Destination-specific IP.** The same STUN discovery succeeds. The home
+  NAT then sends checks to the allocation from `192.0.2.4`. The TURN server
+  sees those checks, the worker receives none, and the four-second nomination
+  deadline releases the session and allocation.
+- **Blocked UDP.** The home NAT drops forwarded UDP. Chrome submits its
+  gathered offer, the fixture rejects it before creating a session, and the
+  firewall counter must show traffic. A separate SDP test covers mDNS-only offers.
+
+The `chrome-turn-carrier` artifact contains the runner/browser version, wire
+events for the translated tuple, consent and nomination timings, and Chrome
+getStats samples. At admission, the job logs the STUN request and reply counts,
+the mapped address, redacted candidate lines from the submitted SDP, and the
+candidates visible to Chrome getStats after the response. On macOS the tagged
+loopback test exercises the same worker, bridge, TURN wire observers and control
+handler with a Pion caller. Only the Linux job exercises kernel NAT and Chrome.

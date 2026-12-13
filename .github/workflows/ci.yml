@@ -704,6 +704,46 @@ jobs:
           path: bin/cluster-test-artifacts/
           if-no-files-found: warn
 
+  chrome-turn-netns:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: ./.github/actions/ubuntu-packages
+        timeout-minutes: 10
+        with:
+          packages: iproute2 iptables procps
+      - name: Test and build the tagged prototype
+        run: |
+          node --test internal/nettopology/testdata/turnspike/caller.test.js
+          go test -p 2 -race -tags turnspike ./pkg/mediaworker ./internal/nettopology -run '^Test(TURNSpike|TurnSpike)'
+          mkdir -p bin
+          go test -p 2 -c -race -tags turnspike -o bin/turnspike.test ./internal/nettopology
+      - name: Run Chrome behind the home NAT
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          chrome="$(command -v google-chrome)"
+          mkdir -p bin/chrome-turn
+          { echo "Runner image: $ImageOS $ImageVersion"; "$chrome" --version; } | tee bin/chrome-turn/version.log
+          sudo env LC_ALL=C RELAIS_CHROME="$chrome" RELAIS_TURN_ARTIFACTS="$PWD/bin/chrome-turn" \
+            bash scripts/ci/chrome-turn-netns.sh bin/turnspike.test |& tee bin/chrome-turn/fabric.log
+      - name: Upload TURN trace, browser stats and case results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chrome-turn-carrier
+          path: bin/chrome-turn/
+
   netns-crash-run:
     name: netns-crash-run (${{ matrix.fault }})
     timeout-minutes: 45

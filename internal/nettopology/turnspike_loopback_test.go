@@ -1,0 +1,139 @@
+//go:build turnspike
+
+package nettopology
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/relaishq/relais/pkg/callharness"
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/stretchr/testify/require"
+)
+
+// The caller really sends from a different port than it advertises. This
+// exercises TURN permissions, peer-reflexive nomination, and the same wire
+// observers on a Mac. Only the namespace lane changes ports in the kernel.
+func TestTurnSpikeLoopbackCarrier(t *testing.T) {
+	loop := netip.MustParseAddrPort("127.0.0.1:0")
+	caller, err := carrierUDP("", loop)
+	require.NoError(t, err)
+	defer caller.Close()
+	stale, err := carrierUDP("", loop)
+	require.NoError(t, err)
+	defer stale.Close()
+	peer := udpTuple(caller.LocalAddr())
+	f := startCarrier(t, "", loop, loop, loop, peer, netip.Addr.IsLoopback)
+	handler := f.plane.Handler()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && r.URL.Path == "/calls" {
+			b, e := io.ReadAll(r.Body)
+			if e != nil {
+				http.Error(w, e.Error(), 400)
+				return
+			}
+			lines := strings.Split(string(b), "\r\n")
+			for i, line := range lines {
+				if strings.HasPrefix(line, "a=candidate:") {
+					parts := strings.Fields(line)
+					parts[5] = strings.Split(stale.LocalAddr().String(), ":")[1]
+					lines[i] = strings.Join(parts, " ")
+				}
+			}
+			sdp := strings.Join(lines, "\r\n")
+			peers, e := mediaworker.SpikeOfferPeers(sdp, netip.Addr.IsLoopback)
+			if e == nil {
+				e = f.client.CreatePermission(peers...)
+			}
+			if e != nil {
+				http.Error(w, e.Error(), 422)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewBufferString(sdp))
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: server.URL + "/calls", RelayAddr: f.public, CallerSocket: func() (net.PacketConn, error) { return caller, nil }}})
+	require.NoError(t, err)
+	defer h.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	call, err := h.Dial(ctx, callharness.CallOptions{Worker: -1, Video: true, RelayChange: true, MediaProgress: true})
+	require.NoError(t, err)
+	require.NoError(t, call.SendMedia(ctx, 2*time.Second))
+	selected, clock := f.worker.SpikeConsent(call.SessionID())
+	require.Equal(t, peer, selected)
+	require.False(t, clock.IsZero())
+	report, err := call.Hangup(ctx)
+	require.NoError(t, err)
+	require.Positive(t, report.Track("audio").Packets)
+	require.Positive(t, report.Track("video").Video.KeyframesDecoded)
+	f.wire.mu.Lock()
+	defer f.wire.mu.Unlock()
+	t.Logf("TURN peer=%s trace=%+v", peer, f.wire.trace)
+	f.wire.trace.requireTransition(t)
+	require.Positive(t, f.wire.peerChecks)
+	f.cut.mu.Lock()
+	defer f.cut.mu.Unlock()
+	require.Equal(t, peer, f.cut.bridgePeer)
+	t.Logf("worker peer=%s offered=%s", peer, stale.LocalAddr())
+}
+
+func TestTurnSpikeNominationExpiry(t *testing.T) {
+	loop := netip.MustParseAddrPort("127.0.0.1:0")
+	f := startCarrier(t, "", loop, loop, loop, netip.AddrPort{}, netip.Addr.IsLoopback)
+	raw, err := os.ReadFile("../../pkg/callharness/testdata/chrome-offer.sdp")
+	require.NoError(t, err)
+	id, _, err := f.worker.CreateSession(t.Context(), string(raw))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, f.worker.SpikeAwaitNomination(ctx, id, f.release), mediaworker.ErrSpikeNoNomination)
+	require.Eventually(t, func() bool { return f.server.AllocationCount() == 0 && f.worker.SessionCount() == 0 }, time.Second, time.Millisecond)
+}
+
+func homeIP(ip netip.Addr) bool { return ip == netip.MustParseAddr("192.0.2.2") }
+
+func TestTurnSpikeOfferEligibility(t *testing.T) {
+	raw, err := os.ReadFile("../../pkg/callharness/testdata/chrome-offer.sdp")
+	require.NoError(t, err)
+	var lines []string
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		if !strings.HasPrefix(line, "a=candidate:") {
+			lines = append(lines, line)
+		}
+	}
+	for _, c := range []struct {
+		candidate       string
+		public, fixture bool
+	}{
+		{"1 1 udp 100 host.local 31000 typ host", false, false},
+		{"1 1 tcp 100 192.0.2.2 31000 typ host tcptype active", false, false},
+		{"1 1 udp 100 10.89.1.2 31000 typ host", false, false},
+		{"1 1 udp 100 8.8.8.8 31000 typ srflx", true, false},
+		{"1 1 udp 100 192.0.2.2 31000 typ srflx", false, true},
+		{"1 1 udp 100 198.51.100.2 31000 typ srflx", false, false},
+	} {
+		offer := strings.Replace(strings.Join(lines, "\r\n"), "a=mid:0", "a=mid:0\r\na=candidate:"+c.candidate, 1)
+		for _, policy := range []struct {
+			allow func(netip.Addr) bool
+			want  bool
+		}{{mediaworker.SpikePublicIPv4, c.public}, {homeIP, c.fixture}} {
+			_, e := mediaworker.SpikeOfferPeers(offer, policy.allow)
+			require.Equal(t, policy.want, e == nil, c.candidate)
+			if !policy.want {
+				require.ErrorIs(t, e, mediaworker.ErrSpikeNoPeer)
+			}
+		}
+	}
+}
