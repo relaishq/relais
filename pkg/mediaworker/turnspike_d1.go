@@ -199,7 +199,7 @@ func (c *d1Carrier) requestLocked(s *session, creds *iceState, msg *stun.Message
 			s.consent.Reset(time.Until(p.lastOK.Add(s.worker.cfg.consentTimeout)))
 		}
 	}
-	return p.valid, selectNow, nil
+	return selectNow, selectNow, nil
 }
 
 func (g *d1Generation) clear(p *d1Pair) {

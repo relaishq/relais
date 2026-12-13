@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/chromedp/chromedp"
+	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,6 +33,9 @@ import (
 
 //go:embed testdata/turnspike/caller.js
 var carrierPage string
+
+//go:embed testdata/turnspike/change.js
+var changePage string
 
 type coldAttempt struct {
 	began   time.Time
@@ -44,7 +48,8 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	if scenario == "" {
 		t.Skip("run through scripts/ci/chrome-turn-netns.sh")
 	}
-	require.Contains(t, []string{"port-change", "different-ip", "udp-blocked"}, scenario)
+	change := slices.Contains([]string{"healthy", "drop-checks", "drop-return"}, scenario)
+	require.True(t, change || slices.Contains([]string{"port-change", "different-ip", "udp-blocked"}, scenario))
 	prefix := os.Getenv("RELAIS_TURN_NS")
 	require.NotEmpty(t, prefix)
 	stunAddr := netip.MustParseAddrPort("192.0.2.10:3478")
@@ -52,7 +57,14 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	if scenario == "different-ip" {
 		peer = netip.MustParseAddrPort("192.0.2.4:40001")
 	}
-	f := startCarrier(t, prefix+"-inet", stunAddr, netip.MustParseAddrPort("192.0.2.11:0"), netip.MustParseAddrPort("10.89.2.2:0"), peer, homeIP)
+	var late *lateRelay
+	var bindings []controlplane.RelayBinding
+	if change {
+		peer = netip.AddrPortFrom(peer.Addr(), 0)
+		late = newLateRelay(t)
+		bindings = append(bindings, late.binding())
+	}
+	f := startCarrier(t, prefix+"-inet", stunAddr, netip.MustParseAddrPort("192.0.2.11:0"), netip.MustParseAddrPort("10.89.2.2:0"), peer, homeIP, bindings...)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -60,7 +72,7 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	})
 	mux.HandleFunc("GET /caller.js", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
-		fmt.Fprint(w, carrierPage)
+		fmt.Fprint(w, changePage, "\n", carrierPage)
 	})
 	var stateMu sync.Mutex
 	var id string
@@ -69,6 +81,40 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	attempt := make(chan coldAttempt, 1)
 	refused := make(chan error, 1)
 	handler := f.plane.Handler()
+	if change {
+		noCheck := trialDuration(t, "RELAIS_TURN_NO_CHECK", 3*time.Second)
+		outer := trialDuration(t, "RELAIS_TURN_OUTER", 5*time.Second)
+		require.NoError(t, f.plane.SpikeTurnBounds(noCheck, outer, f.worker.SpikePendingCheck))
+		t.Logf("TURN-origin bounds no-check=%s outer=%s", noCheck, outer)
+		mux.Handle("/calls/", handler)
+		mux.HandleFunc("GET /committed/{id}", func(w http.ResponseWriter, r *http.Request) {
+			_, assignment, err := f.store.RelayOwner(r.Context(), r.PathValue("id"))
+			if err != nil {
+				http.Error(w, err.Error(), 409)
+				return
+			}
+			fmt.Fprint(w, assignment.Generation, " ", assignment.Slot)
+		})
+		mux.HandleFunc("POST /change", func(w http.ResponseWriter, r *http.Request) {
+			stateMu.Lock()
+			call, ready := id, progress
+			stateMu.Unlock()
+			if !ready {
+				http.Error(w, "cold A missing", 409)
+				return
+			}
+			if err := late.start(r.Context(), f, "10.89.2.2:45486", netip.MustParseAddrPort("192.0.2.12:45486")); err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			generation, err := f.change(r.Context(), call, scenario, t.Logf)
+			if err != nil {
+				http.Error(w, err.Error(), 409)
+				return
+			}
+			fmt.Fprint(w, generation)
+		})
+	}
 	mux.HandleFunc("POST /calls", func(w http.ResponseWriter, r *http.Request) {
 		b, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 		if e != nil {
@@ -91,7 +137,8 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 			http.Error(w, e.Error(), 422)
 			return
 		}
-		if len(peers) != 1 || udpTuple(peers[0]).String() != "192.0.2.2:40000" {
+		if len(peers) != 1 || !change && udpTuple(peers[0]).String() != "192.0.2.2:40000" ||
+			change && (udpTuple(peers[0]).Port() < 40010 || udpTuple(peers[0]).Port() > 40019) {
 			http.Error(w, fmt.Sprintf("unexpected STUN-mapped candidate %v", peers), 400)
 			return
 		}
@@ -209,7 +256,11 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	f.cut.mu.Lock()
 	bridgePeer, drops, answers, lastAnswer := f.cut.bridgePeer, f.cut.dropped, f.cut.answered, f.cut.lastAnswered
 	f.cut.mu.Unlock()
-	t.Logf("TURN peer=%s checks=%d trace=%+v bridgePeer=%s dropped-worker-success=%d answered-Chrome=%d", peer, peerChecks, trace, bridgePeer, drops, answers)
+	if change {
+		t.Logf("TURN caller IP=%s checks=%d last bridge peer=%s", peer.Addr(), peerChecks, bridgePeer)
+	} else {
+		t.Logf("TURN peer=%s checks=%d trace=%+v bridgePeer=%s dropped-worker-success=%d answered-Chrome=%d", peer, peerChecks, trace, bridgePeer, drops, answers)
+	}
 	require.NoError(t, err)
 	if scenario == "udp-blocked" {
 		select {
@@ -244,6 +295,10 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 		return
 	}
 	require.NoError(t, result.err)
+	if change {
+		f.requireRelease(t)
+		return
+	}
 	trace.requireTransition(t)
 	require.Equal(t, peer, bridgePeer)
 	stateMu.Lock()
@@ -258,6 +313,16 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	require.LessOrEqual(t, lastMedia.Sub(clock), 31*time.Second)
 	require.Zero(t, f.worker.SessionCount())
 	t.Logf("last TURN RTP %+v after authenticated worker consent, last Chrome check answered at %+v", lastMedia.Sub(clock), lastAnswer.Sub(clock))
+}
+
+func trialDuration(t *testing.T, name string, fallback time.Duration) time.Duration {
+	t.Helper()
+	if value := os.Getenv(name); value != "" {
+		duration, err := time.ParseDuration(value)
+		require.NoError(t, err)
+		return duration
+	}
+	return fallback
 }
 
 func TestTurnSpikeBrowserProcess(t *testing.T) {
@@ -297,7 +362,7 @@ func TestTurnSpikeBrowserProcess(t *testing.T) {
 	}()
 	require.NoError(t, chromedp.Run(ctx, chromedp.Navigate(page)))
 	// Stream snapshots as they arrive so failed and interrupted cases retain evidence.
-	dest := filepath.Join(os.Getenv("RELAIS_TURN_ARTIFACTS"), os.Getenv("RELAIS_TURN_CASE")+"-getStats.jsonl")
+	dest := filepath.Join(os.Getenv("RELAIS_TURN_ARTIFACTS"), os.Getenv("RELAIS_TURN_CASE")+os.Getenv("RELAIS_TURN_TRIAL")+"-getStats.jsonl")
 	log, err := os.Create(dest)
 	require.NoError(t, err)
 	defer log.Close()
@@ -313,8 +378,8 @@ func TestTurnSpikeBrowserProcess(t *testing.T) {
 			require.NoError(t, json.NewEncoder(log).Encode(sample))
 			var header struct{ Event string }
 			require.NoError(t, json.Unmarshal(sample, &header))
-			if header.Event == "offer-response" {
-				t.Logf("Chrome offer diagnostics: %s", sample)
+			if header.Event != "" {
+				t.Logf("Chrome: %s", sample)
 			}
 		}
 		if g.Done {

@@ -225,8 +225,14 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) (changeErr e
 		}
 	}()
 	planned := relayAttemptOptions{kind: "planned", from: from.Slot, outer: time.Now().Add(relayPlannedLimit), tried: []string{target}}
+	if turnSpike {
+		p.planTurnTrial(&planned, mode)
+	}
 	firstOuter := planned.outer // never extended by a fresh rollback window
 	err = p.waitRelayChange(ctx, c, pending, relayPlannedLimit, planned)
+	if turnSpike {
+		planned.turnTrialAttempt = turnTrialAttempt{}
+	}
 	cleanup := from.Slot
 	if err != nil {
 		if recoveryBase.Err() != nil {

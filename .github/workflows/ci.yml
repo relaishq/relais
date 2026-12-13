@@ -705,10 +705,14 @@ jobs:
           if-no-files-found: warn
 
   chrome-turn-netns:
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [cold, changes, rollbacks]
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -721,11 +725,14 @@ jobs:
       - uses: ./.github/actions/ubuntu-packages
         timeout-minutes: 10
         with:
-          packages: iproute2 iptables procps
-      - name: Test and build the tagged prototype
+          packages: iproute2 iptables nftables procps
+      - name: Test the tagged prototype
+        if: matrix.lane == 'cold'
         run: |
           node --test internal/nettopology/testdata/turnspike/caller.test.js
-          go test -p 2 -race -tags turnspike ./pkg/mediaworker ./internal/nettopology -run '^Test(TURNSpike|TurnSpike)'
+          go test -p 2 -race -tags turnspike ./pkg/controlplane ./pkg/mediaworker ./internal/nettopology -run '^Test(TURNSpike|TurnSpike)'
+      - name: Build the tagged browser fixture
+        run: |
           mkdir -p bin
           go test -p 2 -c -race -tags turnspike -o bin/turnspike.test ./internal/nettopology
       - name: Run Chrome behind the home NAT
@@ -736,12 +743,12 @@ jobs:
           mkdir -p bin/chrome-turn
           { echo "Runner image: $ImageOS $ImageVersion"; "$chrome" --version; } | tee bin/chrome-turn/version.log
           sudo env LC_ALL=C RELAIS_CHROME="$chrome" RELAIS_TURN_ARTIFACTS="$PWD/bin/chrome-turn" \
-            bash scripts/ci/chrome-turn-netns.sh bin/turnspike.test |& tee bin/chrome-turn/fabric.log
+            bash scripts/ci/chrome-turn-netns.sh bin/turnspike.test "${{ matrix.lane }}" |& tee bin/chrome-turn/fabric.log
       - name: Upload TURN trace, browser stats and case results
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: chrome-turn-carrier
+          name: chrome-turn-carrier-${{ matrix.lane }}
           path: bin/chrome-turn/
 
   netns-crash-run:

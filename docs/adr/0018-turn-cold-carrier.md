@@ -178,9 +178,10 @@ including silent and paused tracks.
 
 ## Local spike evidence
 
-Source: **local Pion loopback spike, 2026-12**. The prototypes are not in this
-repository yet. The Chrome job ([#685](https://github.com/relaishq/relais/issues/685))
-runs the carrier prototype under the `turnspike` build tag.
+Source: **local Pion loopback spike, 2026-12**. The advisory Chrome job runs
+the tagged cold-call prototype and the carrier-to-R1 change and rollback
+trials. Its per-call browser observations are recorded separately from the
+Pion results in this table. See the [Chrome fixture and artifacts](../dev/netns-topology.md#chrome-carrier-change-and-rollback).
 
 The spike used loopback UDP4 and a local TURN server. Its change reporter
 used decrypted packet progress as a proxy for A. Change and rollback times

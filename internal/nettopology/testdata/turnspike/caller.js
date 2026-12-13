@@ -13,7 +13,7 @@ function checkCapabilities(headers) {
 // ICE credentials and host addresses that don't belong in a public CI log.
 function candidateAddress(address) {
   if (!address) return '<unavailable>';
-  if (/^(192\.0\.2\.(2|3|4|10|11)|10\.89\.[12]\.[12])$/.test(address)) return address;
+  if (/^(192\.0\.2\.(2|3|4|10|11|12)|10\.89\.[12]\.[12])$/.test(address)) return address;
   if (/\.local\.?$/i.test(address)) return '<mDNS>';
   if (address.includes(':')) return '<IPv6>';
   if (/^\d+(\.\d+){3}$/.test(address)) return '<IPv4>';
@@ -79,11 +79,11 @@ function artifactRows(report, ids) {
   return rows;
 }
 
-function selected(report, allocation) {
+function selected(report, allocation, type = 'relay') {
   const transport = [...report.values()].find(row => row.type === 'transport' && row.selectedCandidatePairId);
   const pair = report.get(transport?.selectedCandidatePairId);
   const remote = report.get(pair?.remoteCandidateId);
-  if (pair?.state === 'succeeded' && pair.nominated && remote?.candidateType === 'relay' &&
+  if (pair?.state === 'succeeded' && pair.nominated && remote?.candidateType === type &&
       remote.address + ':' + remote.port === allocation) return pair;
 }
 
@@ -121,7 +121,8 @@ async function coldCall(gate) {
   if (!window.isSecureContext) throw Error('insecure origin');
   const params = new URLSearchParams(location.search);
   const scenario = params.get('scenario');
-  const pc = new RTCPeerConnection({bundlePolicy:'max-bundle', iceServers:[{urls:'stun:' + params.get('stun')}]});
+  const change = ['healthy','drop-checks','drop-return'].includes(scenario);
+  const pc = new RTCPeerConnection({bundlePolicy:change ? 'balanced' : 'max-bundle', iceServers:[{urls:'stun:' + params.get('stun')}]});
   const stream = await navigator.mediaDevices.getUserMedia({audio:true, video:{width:320,height:240,frameRate:24}});
   pc.ontrack = ({track}) => {
     const el = document.createElement(track.kind);
@@ -131,7 +132,15 @@ async function coldCall(gate) {
     document.body.append(el);
   };
   try {
-    for (const track of stream.getTracks()) pc.addTransceiver(track, {direction:'sendrecv',streams:[stream]});
+    for (const track of stream.getTracks()) {
+      const transceiver = pc.addTransceiver(track, {direction:'sendrecv',streams:[stream]});
+      if (change) {
+        const mime = track.kind === 'audio' ? 'audio/opus' : 'video/vp8';
+        const codecs = RTCRtpReceiver.getCapabilities(track.kind).codecs.filter(codec => codec.mimeType.toLowerCase() === mime);
+        if (!codecs.length) throw Error('missing negotiated codec ' + mime);
+        transceiver.setCodecPreferences(codecs);
+      }
+    }
     if (typeof pc.restartIce !== 'function' || typeof pc.getStats !== 'function') throw Error('missing caller capability');
     const offer = await pc.createOffer();
     const gatherStart = performance.now();
@@ -195,6 +204,10 @@ async function coldCall(gate) {
           await reporter.post(path,progress);
           ack = true;
           first = last = {now,audio,video,pair:pair.id};
+          if (change) {
+            await changeCall(gate, pc, path, mids, params, pair.id);
+            return;
+          }
         }
         if (ack) {
           if (pair?.id !== first.pair) throw Error('lost selected carrier pair');
