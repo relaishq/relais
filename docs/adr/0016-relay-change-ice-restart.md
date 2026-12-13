@@ -1,6 +1,7 @@
 # ADR 0016: Move live calls to a new relay address through ICE restart
 
 Status: **Accepted** 2026-11-02 by the project lead (proposed 2026-10-29), including the 2026-11-01 amendment and its detail defaults. The 2026-11-05 amendment was accepted by the owner on 2026-11-05.
+[ADR 0018](0018-turn-cold-carrier.md) **proposes an amendment** dated 2026-12-12 for carrier admission, ICE checks and rollback.
 
 **Amended 2026-11-01 (owner decision A+C).** Receiver reports give a fast
 delivery signal; a capable caller reports decoded media through signaling.
@@ -974,6 +975,44 @@ These record choices the accepted text left open while building sections 5,
   stale watchdog's end write: it needs its own token open, which a successor's
   decision makes impossible. Epoch fencing of journal put/delete (#346, option
   B) and item 2 stay open; stale journal entries are made harmless by `seq`.
+
+### Proposed amendment 2026-12-12: TURN cold carrier
+
+[ADR 0018](0018-turn-cold-carrier.md) adds a per-call carrier slot,
+`turn:<call>`, to §1's assignment. It never belongs to the relay set and is
+never a placement target. Control can accept both confirmation capabilities
+on cold admission before a relay pair joins. This makes two exceptions to the
+2026-11-24 late-admission amendment. Its startup rule permits a reserved carrier
+create before any worker/relay pair joins. Its dial-out enrollment refusal is
+lifted for a live carrier worker adding its first deployment relay (R1).
+For §8, every worker uses the owner ID defined in ADR 0015's proposed amendment.
+R1 must authorize its observed route to that owner before the change.
+
+For §3 step 6, a generation targeting the carrier runs full ICE, initially
+controlled, with a genuine relay candidate. Early USE-CANDIDATE triggers an
+outbound check. Neither that request nor incoming SRTP switches the path
+before the pair passes outbound validation and nomination. A generation
+targeting R1 uses the existing ICE-lite switch rule.
+
+Extend §6 rule 1's Binding-response exception to allow the worker's own STUN
+connectivity checks on the carrier, including a pending rollback while R1 is
+current, and consent requests on the selected carrier pair. Only one path
+sends application media. Keep the same TURN allocation through the R1 commit,
+durable A on all required MIDs and a configurable release grace. Cut off the bridge
+through its last write before release and export. Worker loss on the carrier
+ends the call. After release the normal planned move and recovery rules apply.
+
+For §7, only A-mode planned changes originating on TURN use the configurable
+3 s pre-switch decision and 5 s outer deadline. Abort with fencing and
+readback if unswitched with no authenticated pending check at 3 s. With a
+check, allow the attempt up to the outer bound. Clip the post-commit A timer
+to that bound. For a TURN-origin change, this replaces the §7 planned row's
+option to do nothing after a pre-switch abort when the old pair still works.
+Consume the aborted generation and confirm a fresh full-ICE generation on the
+retained allocation even if the caller kept the old pair. Keep the single 15 s
+recovery episode and retry R1 with backoff only after carrier confirmation.
+Chrome and real-network measurements will inform the production default. See
+[the bounds and spike evidence](0018-turn-cold-carrier.md#turn-origin-change-bounds).
 
 ## Measurement
 

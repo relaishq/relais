@@ -1,6 +1,8 @@
 # ADR 0017: Scale-to-zero control and the store seam
 
 Status: **Accepted** 2026-11-02 by the project lead (proposed 2026-10-29; revised 2026-11-02 (owner decision: store outside scale to zero; store seam with two guarantee levels)).
+[ADR 0018](0018-turn-cold-carrier.md) **proposes an amendment** dated 2026-12-12 to wake readiness and the cold first-call budget.
+
 Part of [#279](https://github.com/relaishq/relais/issues/279) and the
 [#275](https://github.com/relaishq/relais/issues/275) scale-to-zero profile.
 Code baseline: `9496c10`. This is a design draft. This ADR implements no new
@@ -256,6 +258,25 @@ state. A slow store reply cannot make an old capture fresh.
 Keep checkpoint age, store outage, active takeover, command and consent limits.
 If the selected worker or relay runtime cannot meet the allowance, #280 must
 bring measured options to the owner before declaring a supported profile.
+
+**Proposed amendment 2026-12-12 (ADR 0018).** Measure first returned media
+separately for the following paths. Keep the same ingress start time and
+report pre-offer candidate gathering separately.
+
+In the zero-idle tier, every media host stops while the deployment is idle.
+The session store stays on and is outside the zero-idle claim.
+
+| Path | First-call target and measurement |
+| --- | --- |
+| Process-cold, host running | Keep the proposed p95 ≤ 5 s reference-network target and the stage allowances above. |
+| Carrier, host stopped | The target is p95 ≤ 5 s to first decrypted returned media through TURN (owner decision, 2026-12-12: the zero-idle tier requires the carrier for this target; host-wait is the fallback for callers the carrier cannot serve). Start the host in parallel. Budget control authority, function launch and signed hello, credential mint, allocation and permissions, signaling, ICE and first media. Report time on TURN, change to R1 and the subsequent planned worker move separately. Cloud timing is **NOT-RUN**. |
+| Host-cold wait, carrier unavailable or declined | Include host boot and worker/relay readiness. Set a separate target after the host-start measurements in [#613](https://github.com/relaishq/relais/issues/613). The 10 s request deadline bounds a request and does not establish a host boot bound. |
+
+For §4, the carrier path can admit a call before the deployment relay is
+ready. It still requires mutation-ready control, a reservation-bound,
+link-ready function worker and durable admission before the answer. Ordinary
+admission still requires an eligible relay pair. See
+[ADR 0018](0018-turn-cold-carrier.md#caller-and-admission).
 
 ## 6. Usage facts and asynchronous reports
 
