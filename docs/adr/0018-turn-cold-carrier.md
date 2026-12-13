@@ -1,0 +1,234 @@
+# ADR 0018: TURN cold carrier
+
+Status: **Accepted** 2026-12-12 by the project lead (proposed 2026-12-12).
+Acceptance of this ADR is pending. Part of [#684](https://github.com/relaishq/relais/issues/684)
+and [#683](https://github.com/relaishq/relais/issues/683).
+
+## Decision
+
+A caller can start a call while the deployment's media host boots. A short-lived
+function worker answers through one TURN allocation dedicated to that call (the
+**carrier**). The worker terminates DTLS and SRTP. TURN receives no DTLS/SRTP key material.
+The provider can observe peer addresses, timing, packet sizes and clear headers.
+
+| Phase | Media path and transition |
+| --- | --- |
+| Cold admission | Caller ↔ TURN ↔ function worker. The carrier slot `turn:<call>` is private to this assignment. It never joins the relay set and is never a placement target. |
+| Deployment relay (R1) joins | When the function worker and R1 acknowledge their route, control requests an ICE restart on the same peer connection. The worker keeps its lease epoch, DTLS association and SRTP state. It retains the TURN allocation for rollback. |
+| R1 confirmed | After a fenced switch commit and durable caller confirmation for every required media track, wait the configurable release grace (500 ms in the spike), cut off the carrier, release it and persist the acknowledgement. Then use R1's normal planned move to transfer the call to a worker on the media host. |
+
+The function serves only this cold phase. A snapshot cannot restore its live
+allocation. While on the carrier, a worker crash ends the call with a typed
+outcome. Control permits neither a planned move nor crash takeover on TURN.
+If R1 never becomes ready, end with a typed reason 60 s before the function's
+maximum lifetime. After release, ordinary worker takeover and relay-loss rules
+apply. With a single relay, losing that host can still end the call.
+
+## Caller and admission
+
+1. Start the media host on wake. Prefer an eligible worker on a ready relay.
+   Otherwise, carrier admission requires mutation-ready control, a configured
+   provider, a link-ready cold worker or launcher, and an eligible offer. The
+   ordinary worker/relay readiness check still governs ordinary placement.
+   Agent-v2 and split-checkpoint sessions use host-wait until their relay
+   change is qualified.
+2. The caller configures STUN-only ICE servers. Send the offer 100 ms after
+   the first server-reflexive candidate, or at 1 s, whichever comes first.
+   To qualify for the carrier, the offer must contain a usable public IPv4 UDP candidate.
+3. The worker classifies the offered candidates. It creates one TURN permission
+   per eligible IP and keeps distinct IP/port pairs in the ICE checklist. Empty,
+   mDNS-only and IPv6-only offers use host-wait. A changed peer port can be
+   discovered on a permitted IP. A different public IP can prevent nomination.
+4. The caller requests `Relais-Relay-Change: true` and
+   `Relais-Media-Progress: true` and checks that both are echoed. Only callers
+   that can report fresh decoded output for every required MID (media track
+   identifier) qualify. This is ADR 0016's A mode. A delivery-only caller uses
+   host-wait. The caller can also request host-wait on a cold create with
+   `Relais-Cold-Carrier: off`.
+5. Key the function launch to the wake reservation. The function launcher's
+   naming and registration contract is deferred to [#694](https://github.com/relaishq/relais/issues/694).
+   It must address ADR 0015 §2's listed-name check and §4's duplicate-instance
+   rule for concurrent cold calls. Mint the worker's short-lived
+   credential in parallel and deliver it in memory over the authenticated
+   command link. A duplicate function from an uncertain invoke exits without
+   allocating. A launch or mint failure uses host-wait. Persist the lease,
+   assignment, accepted mode and carrier record before handing the answer to
+   signaling.
+6. Start the nomination budget at that handoff. Initially allow 4 s, subject
+   to browser and real-network measurement. If the carrier never nominates,
+   release the allocation and persist the typed end `cold_path_unreachable`.
+   A caller opening `GET /calls/{id}/events` late still receives it. Replaying
+   the original create with the same `Relais-Request-ID` returns the original
+   outcome. For fallback, send a **new create** with a **new request ID** and
+   `Relais-Cold-Carrier: off`. Include this flag in the wake-request digest.
+
+Keep the provider minting secret with authorized ingress control/activation.
+Signal and the media host have no access. Keep the account token operator-only.
+Use a 30 min, non-renewed worker credential and revoke it at release where
+supported. Release on call end, abandon or shutdown. TURN Refresh can renew
+the default 600 s allocation lifetime. Credential expiry and the function's
+maximum lifetime backstop cleanup. Select a provider whose terms permit the
+workload. Confirm web voice-agent use before choosing a production default.
+Exclude telecom and PSTN traffic through any provider whose terms forbid it.
+
+## ICE and the media send fence
+
+The worker's bridge owns the allocation across ICE generations. On the carrier,
+the worker runs full ICE, initially controlled. The answer omits `a=ice-lite`
+and advertises one genuine `typ relay` candidate with the related address from
+Allocate. Check up to four ordinary pairs in priority order at 50 ms pacing.
+Support triggered checks, retransmissions, transaction and tuple matching,
+peer-reflexive discovery, valid pairs and role conflict in either direction.
+An authenticated early USE-CANDIDATE triggers an outbound check. Nomination
+waits for successful validation of that pair.
+
+On the selected carrier pair, send a fresh authenticated STUN Binding request
+every 4–6 s. Only an authenticated success to a live worker transaction on the
+same generation, leg and peer renews the 30 s send deadline. Stop sending media
+when it expires, even if the caller's checks still arrive and receive answers.
+This applies to the old carrier while the R1 restart is pending. Sending the
+worker's checks also maintains the TURN peer permission.
+
+The worker answers the caller's restart onto R1 with ICE-lite. A rollback starts full ICE again
+on the **same allocation**, at a higher generation with fresh credentials,
+transactions, checklist, nomination and consent. Retire outstanding old
+transactions. Creating a new allocation on restart would lose the rollback
+address that the caller can already reach.
+
+Both legs feed the worker's single ordered packet reader so R1's drain barrier
+remains ordered with media. The worker sends application data on one path.
+Each worker-to-bridge datagram carries a random 16-byte generation token.
+Under the session lock, check the token, exact peer tuple, current path,
+cutoff and send consent through the final TURN write. Bound and join
+outstanding writes before acknowledging cutoff. Finish cutoff before export.
+This also fences queued packets after a rollback or reuse of a local port.
+
+## Owner ID and relay routes
+
+Every worker's **owner ID** combines its name and ADR 0015 §4's worker
+instance ID (the random nonce for that worker process). Reconnecting to
+control preserves the ID for that process. Inbound and dial-out workers use
+one lease format for claims, renewals and transfers. The per-worker index,
+heartbeats and death detection use the same owner ID. Planned moves work in
+both directions between the two modes on an authorized relay route.
+
+| Worker mode | How control authorizes the route at each relay |
+| --- | --- |
+| Inbound | The owner ID uses the configured worker name and its instance ID. Control registers the worker's private address under that name and instance ID through the existing tokenless `POST /workers` on the private network. That registration authorizes the inbound route. The static branch must reject any binding for a dial-out owner. |
+| Dial-out | The signed hello authenticates the worker name and instance ID. Control can welcome the worker without a leg token for its reserved carrier call. To install a relay route, the relay also requires the `ExpectWorker` leg token bound to this owner, worker instance ID, current control authority epoch and observed IP/port. That tuple can differ from the worker's local socket address. |
+
+In both modes, require the expected relay instance and epoch. Fence install
+and delete by owner ID, control authority epoch and relay instance/epoch.
+An identical install retry
+returns 204. Reject stale requests and a tuple already bound to another owner.
+If a live owner appears at a second tuple on that relay, use the existing
+drain/refusal rule. After relay restart, require fresh route evidence before forwarding or
+restoring flows. Use this mapping for owner lookup, reverse media admission,
+holds and replay. This is the identity half of [#554](https://github.com/relaishq/relais/issues/554).
+Migration of the old record format is out of scope because there are no users.
+
+## Durable carrier record and control recovery
+
+Write one record per call in the same fenced update as its lease and assignment,
+before returning the cold answer. Record the call ID, owner ID, lease epoch,
+worker instance ID, allocation nonce, carrier slot ID, public and private
+endpoints, slot epoch, attempt generation, absolute store-clock pre-switch and
+outer deadlines, release status and release-after time. ADR 0016 owns the
+durable switch, per-MID A evidence and its store-clock bound.
+
+Every carrier update compares control tenure, owner lease, assignment, generation
+and the previous record in one compare-and-set. Keep the Redis record in the
+session's `{sess:ID}` hash slot and enforce current control authority as for
+other control-fenced writes. Redis Cluster fencing still needs implementation
+and testing. On reconnect the worker reports its carrier inventory over the
+authenticated link. Reconcile that inventory with the record and read back
+uncertain writes before acting.
+
+| Durable state at control restart | Successor action |
+| --- | --- |
+| TURN current, R1 pending | Fence and read back the abort, consume the pending generation, then confirm a higher generation on the original allocation even if the caller kept its old pair. If the switch won, reconcile the committed state below. |
+| R1 committed, full A missing | Honor the saved A bound. If A expires, roll back to the retained allocation at a higher generation. |
+| R1 committed with durable A, release intent unwritten | Derive the release intent from the confirmation, observe the release-after grace, cut off and release, then persist the worker's ACK. |
+| Worker released the allocation, ACK lost | Redeliver the identical release and persist its idempotent ACK. |
+| Owner or allocation confirmed gone (unmeasured) | Persist a typed end if the call still uses the carrier. If already on R1, mark the carrier released and apply ordinary R1 recovery to the call. |
+
+Bind release and ACK to the call, owner tenure, allocation and generation.
+A delayed release or ACK for R1 generation 1 cannot retire an allocation
+reused by TURN generation 2.
+
+## TURN-origin change bounds
+
+For A-mode changes **starting on a carrier slot only**, measure two configurable
+bounds from publication of the planned change event. At 3 s, if the generation
+is unswitched and the worker has seen no authenticated check for that pending
+generation, request a fenced abort and read back the result. Serialize switch
+and abort under the worker's session lock. An authenticated pending check
+allows nomination to continue up to the 5 s outer deadline. After commit,
+ADR 0016's saved 3 s A bound is clipped to that outer deadline. Restart of
+control never resets these stored times.
+
+The 5 s ends the original attempt. Rollback and fresh confirmation take time
+on top of it. Preserve ADR 0016's single 15 s recovery episode. A failed
+rollback can take about 20 s from the original event to a decision, longer
+with uncertain store writes. This case is unmeasured. Retry R1 with backoff
+only after confirming the carrier healthy again. Ordinary relay-origin changes
+keep their existing deadlines. The owner will choose production bounds after
+Chrome and real-network trials measure healthy false aborts and per-track gaps,
+including silent and paused tracks.
+
+## Local spike evidence
+
+Source: **local Pion loopback spike, 2026-12**. The prototypes are not in this
+repository yet. The Chrome job ([#685](https://github.com/relaishq/relais/issues/685))
+runs the carrier prototype under the `turnspike` build tag.
+
+The spike used loopback UDP4 and a local TURN server. Its change reporter
+used decrypted packet progress as a proxy for A. Change and rollback times
+below start just before publication of the original change event.
+
+| Spike observation | Result |
+| --- | --- |
+| Cold media and directional consent | A 61.5 s call returned 3,050 audio and 2,027 video packets, decoded 61 VP8 keyframes and recorded zero decryption failures. With replies to worker checks suppressed, the peer saw the last worker media at +29.995 s from the last authenticated success despite 14 incoming caller checks. |
+| Clean change to R1 | 20/20 calls confirmed in 1.21 s. Per-call maximum packet-gap p95 was 32/39 ms (audio/video), against a same-call baseline of 32/42 ms. |
+| Impaired change | Under independently seeded 2% loss and 0–50 ms delay in each media-path direction, 20/20 confirmed in 1.22–1.48 s. There were zero false aborts in this sample. Packet-gap p95 was 171/231 ms. |
+| Retained allocation | Dropped R1 checks, dropped return media and a delayed answer with missing A led to confirmed rollback at 6.021, 6.031 and 8.031 s respectively. The largest track gap was 5.067 s. A healthy but late nomination committed at 3.315 s and confirmed on R1 at 4.420 s. |
+| Control and route fencing | The first four recovery-table cuts used a surviving worker and the memory store, with one allocation per call. The TURN tap observed zero old sends after cutoff, including 22 stale replays on a reused port. The signed command-link experiment enrolled an exact-match route and refused a translated port. |
+
+## Alternatives considered
+
+- Labeling the allocated address as a host candidate let a Pion caller nominate
+  it on loopback. TURN Allocate produces a relay candidate, so the worker must
+  advertise it as such and run full ICE on that path.
+- Calling `pion/ice` v4.4.2's `Restart` in the spike dropped the only
+  allocation. That version exposes no public API to inject a retained
+  allocation into a new agent. A worker-owned bridge keeps the address live
+  while each generation starts fresh ICE state.
+- A new agent and allocation per generation would require the caller to reach
+  a new address during rollback. Revisit that fallback only if Chrome cannot
+  use the retained-allocation design.
+
+## Deferred
+
+| Work | Decision or evidence needed |
+| --- | --- |
+| Live NAT route replacement | Keep the existing drain/refusal behavior on rebinding. Translated owner-ID routing still needs proof. |
+| Carrier crash takeover and function-to-function moves | A checkpoint cannot recreate the allocation. The first version ends the call on owner loss or at the function cutoff if R1 never readies. |
+| IPv6 and TURN over TCP/TLS | Start with UDP4. IPv6-only and UDP-blocked callers use host-wait. Qualify other transports separately. |
+| Keeping the old pair active until the new pair works | Measure Chrome during change and rollback before optimizing. Browser trials on real networks must also measure false aborts and rendered silence. |
+| Additional TURN providers and telecom use | Qualify providers as needed. SIP/PSTN requires a provider whose terms permit that workload. |
+| Placement during a retirement lease | Defer this optimization to the host-retirement work in [#609](https://github.com/relaishq/relais/issues/609). |
+| Failure and long-idle trials | Rehearse store, worker and host loss on the carrier. Measure provider behavior, function launch and the full cold-call path after 24 hours and seven days idle. [#616](https://github.com/relaishq/relais/issues/616) |
+
+## Consequences
+
+An eligible caller can receive media while the host boots. It must support
+the event stream, restart and per-track decode reports, and handle a fresh
+create if initial nomination fails. Operators need a permitted TURN service,
+worker UDP egress and credential delivery while the host is stopped.
+
+Control must reconcile carrier inventory, lease, confirmation and release
+after restart. The worker keeps the allocation and its consent checks alive
+while the carrier is selected, then completes cutoff before export. The probe
+covered four control-restart cuts with a live worker and an in-memory store.
+Redis recovery, Chrome decode and the end-to-end cloud path await qualification
+under [#683](https://github.com/relaishq/relais/issues/683).
