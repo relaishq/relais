@@ -33,6 +33,8 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 	promotion := common + decision
 	workerIdle, _, found := strings.Cut(wakeLua, "if op=='withdraw_idle' then")
 	require.True(t, found, "audit must include the worker retirement CAS")
+	idleAdmission, _, found := strings.Cut(wakeLua, "if op == 'public_answer' then")
+	require.True(t, found, "idle proposal branch must precede the public answer branch")
 	_, memberIdle, found := strings.Cut(relayIdleLua, "local gate=")
 	require.True(t, found, "member operations skip the control lease check")
 	for _, id := range []string{"call", "{untrusted}", "~encoded", "", "a}b{c"} {
@@ -44,7 +46,7 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"session transitions and recovery", sessionLua, keys},
 			{"lease-checked wake and replay operations", wakeLua, r.wakeKeys("public_create", id)},
 			{"wake create capacity and dispatch", wakeLua, r.wakeKeys("begin_create", id)},
-			{"control authority and records", controlLeaseLua, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.cleanupRecordsKey(), r.controlKey() + ":wake"}},
+			{"control authority and records", controlLeaseLua, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.cleanupRecordsKey(), r.controlKey() + ":wake", r.retirementKey()}},
 			{"terminal cleanup records", terminalCleanup, []string{r.controlKey(), r.cleanupRecordsKey(), r.liveKey()}},
 			{"profile terminal cleanup", terminalCleanup, []string{r.controlKey(), r.cleanupRecordsKey(), r.liveKey(), r.usageKey()}},
 			{"usage delivery acknowledgement", usageAckLua, []string{r.usageKey()}},
@@ -52,8 +54,10 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"profile membership decisions", promotion, []string{r.controlKey(), r.createRecordsKey(), r.liveKey(), r.usageKey()}},
 			{"idle worker record", workerIdle, r.wakeKeys("worker_idle", id)},
 			{"relay retirement", relayIdleLua, r.relayIdleKeys("complete")},
+			{"prepare relay stop", relayIdleLua, r.relayIdleKeys("prepare")},
+			{"relay member check", memberIdle, r.relayIdleKeys("check")},
 			{"relay member receipt", memberIdle, r.relayIdleKeys("record")},
-			{"idle proposal", wakeLua, r.wakeKeys("propose_idle", id)},
+			{"idle proposal", idleAdmission, r.wakeKeys("propose_idle", id)},
 			{"control session intent", controlIntentLua, []string{r.intentKey(id)}},
 			{"worker-index fenced EVALSHA check", sessionLua, keys},
 			{"route-restore owner read", sessionLua, keys},

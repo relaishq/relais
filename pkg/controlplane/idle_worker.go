@@ -177,6 +177,12 @@ func (p *Plane) revokeIdleLegs(ctx context.Context, w *registration, target medi
 	return nil
 }
 
+// The inventory challenge and enrollment must finish under the same generation.
+type workerRejoin struct {
+	record *mediaworker.IdleWorkerRecord
+	gate   sessionstore.IdleObservation
+}
+
 type workerWakeChallenge struct {
 	generation, instance, token string
 	address                     netip.AddrPort
@@ -274,14 +280,6 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 			return HeartbeatReply{}, err
 		}
 	}
-	journal := p.store.(sessionstore.WorkerIdleStore)
-	if err := journal.SwapWorkerIdle(ctx, guard, obs, w.name, record.Bytes(), nil); err != nil {
-		// A lost clear reply (or a reservation that beat the initial fence write)
-		// can leave only the local latch. Confirm absence under this same gate.
-		if check := journal.SwapWorkerIdle(ctx, guard, obs, w.name, nil, nil); check != nil {
-			return HeartbeatReply{}, err
-		}
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.workers[w.name] != w {
@@ -295,7 +293,7 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 	observation.acceptedToken = req.Token
 	observation.heartbeatObserved = true
 	observation.draining = w.operatorDraining
-	next := &registration{name: w.name, addr: req.Address, instance: req.Instance, linkSequence: sequence, worker: w.worker, observation: observation, operatorDraining: w.operatorDraining}
+	next := &registration{rejoinedIdle: &workerRejoin{record: record, gate: obs}, name: w.name, addr: req.Address, instance: req.Instance, linkSequence: sequence, worker: w.worker, observation: observation, operatorDraining: w.operatorDraining}
 	if link {
 		next.instance = w.instance // relay pairing identity
 		next.linkInstance = req.Instance
@@ -304,4 +302,39 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 	p.loadVersion++
 	p.observationChangedLocked()
 	return HeartbeatReply{DeathCycle: cycle}, nil
+}
+
+// finishWorkerWake consumes the durable worker fence only after inventory,
+// challenge and leg enrollment agree. A lost reply is retried on the next sync.
+func (p *Plane) finishWorkerWake(ctx context.Context, w *registration) error {
+	p.mu.Lock()
+	rejoin := w.rejoinedIdle
+	if rejoin == nil || p.workers[w.name] != w || !w.observation.knowledge().relayEligible {
+		p.mu.Unlock()
+		return nil
+	}
+	for id := range p.relaySet {
+		if !p.relayPairLocked(w, id) {
+			p.mu.Unlock()
+			return nil
+		}
+	}
+	p.mu.Unlock()
+	guard, err := p.controlLease()
+	if err != nil {
+		return err
+	}
+	journal := p.store.(sessionstore.WorkerIdleStore)
+	if err := journal.SwapWorkerIdle(ctx, guard, rejoin.gate, w.name, rejoin.record.Bytes(), nil); err != nil {
+		// A lost clear reply (or a reservation that beat the initial fence write)
+		// can leave only the local latch. Confirm absence under this same gate.
+		if check := journal.SwapWorkerIdle(ctx, guard, rejoin.gate, w.name, nil, nil); check != nil {
+			return err
+		}
+	}
+
+	p.mu.Lock()
+	w.rejoinedIdle = nil
+	p.mu.Unlock()
+	return nil
 }

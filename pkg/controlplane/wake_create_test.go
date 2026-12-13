@@ -213,3 +213,112 @@ func TestExpiredUndeliveredWakeSettlesAfterWorkerProof(t *testing.T) {
 	require.Equal(t, "expired", intent.Disposition)
 	require.Zero(t, w.calls)
 }
+
+// The plane can retain a usable placement from an earlier poll. Exercise both
+// views after retirement, using a real keyed worker to count commands.
+func TestCreateDuringParticipantRetirement(t *testing.T) {
+	for _, path := range []string{"warm-public", "keyed", "cold"} {
+		for _, ready := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/placement-ready=%t", path, ready), func(t *testing.T) {
+				ctx := t.Context()
+				store := sessionstore.NewMemory()
+				w, in := newWakeCreateWorker(t, store)
+				p := controlForWakeTest(t, store, w)
+				guard := p.restart.guard.Load().lease
+				obs, err := store.ObserveIdle(ctx, guard)
+				require.NoError(t, err)
+				ok, err := store.ProposeIdle(ctx, guard, obs, guard.ExpiresAt)
+				require.NoError(t, err)
+				require.True(t, ok)
+				proposal := sessionstore.RelayIdleProposal{Slot: "one", Generation: obs.Generation, Sequence: obs.Sequence}
+				roster := sessionstore.RelayIdleRoster{RelayIdleProposal: proposal, Members: []string{"f", "s"}, Forwarder: "f", Epoch: 3}
+				require.NoError(t, store.FreezeRelayIdle(ctx, guard, roster))
+				obs.Proposed = true
+				retired := mediaworker.IdleWorkerRecord{Target: mediaworker.IdleWorkerTarget{Name: "retired", Generation: obs.Generation, Sequence: obs.Sequence, Instance: "retired-1", Address: w.LocalAddr()}, Confirmed: true}
+				require.NoError(t, store.SwapWorkerIdle(ctx, guard, obs, "retired", nil, retired.Bytes()))
+				require.NoError(t, store.RecordRelayIdleReceipt(ctx, sessionstore.RelayIdleReceipt{RelayIdleProposal: proposal, Instance: "s"}))
+				require.NoError(t, store.RecordRelayIdleReceipt(ctx, sessionstore.RelayIdleReceipt{RelayIdleProposal: proposal, Instance: "f", Epoch: 3}))
+				p.bootstrap = true
+				p.SetRelayReady(ready)
+				key := mediaworker.NewCreateKey()
+				if path == "cold" {
+					res, err := store.ReserveWake(ctx, in.WakeRequest(key), 10*time.Second)
+					require.NoError(t, err)
+					in.Wake = &res
+				}
+				if path == "keyed" {
+					_, err = p.CreateWithKey(ctx, key, in)
+				} else {
+					_, err = p.publicCreate(ctx, key, in)
+				}
+				current, readErr := store.ObserveIdle(ctx, guard)
+				require.NoError(t, readErr)
+				require.Equal(t, obs.Generation, current.Generation)
+				require.ErrorIs(t, err, mediaworker.ErrCreatePending)
+				require.Zero(t, w.calls)
+				require.False(t, current.Proposed)
+				pending, err := store.PendingWakes(ctx, guard)
+				require.NoError(t, err)
+				require.Len(t, pending, 1)
+				require.Equal(t, key, pending[0].RequestID)
+				require.Equal(t, obs.Generation, pending[0].Generation)
+				require.False(t, pending[0].Dispatched)
+				if in.Wake != nil {
+					require.Equal(t, *in.Wake, pending[0])
+				}
+			})
+		}
+	}
+}
+
+// A later retry can omit the launcher's receipt. It must still use the original
+// reservation and observe the first worker effect after a lost worker reply.
+func TestRetirementRetryUsesOriginalRequestKey(t *testing.T) {
+	for _, path := range []string{"warm-public", "keyed", "cold"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := t.Context()
+			store := sessionstore.NewMemory()
+			worker, in := newWakeCreateWorker(t, store)
+			plane := controlForWakeTest(t, store, worker)
+			guard := plane.restart.guard.Load().lease
+			obs, err := store.ObserveIdle(ctx, guard)
+			require.NoError(t, err)
+			ok, err := store.ProposeIdle(ctx, guard, obs, guard.ExpiresAt)
+			require.NoError(t, err)
+			require.True(t, ok)
+			obs.Proposed = true
+			target := mediaworker.IdleWorkerRecord{Target: mediaworker.IdleWorkerTarget{Generation: obs.Generation, Sequence: obs.Sequence, Name: "a", Instance: "prior", Address: worker.LocalAddr()}}
+			require.NoError(t, store.SwapWorkerIdle(ctx, guard, obs, "a", nil, target.Bytes()))
+			key := mediaworker.NewCreateKey()
+			if path == "cold" {
+				res, err := store.ReserveWake(ctx, in.WakeRequest(key), 10*time.Second)
+				require.NoError(t, err)
+				in.Wake = &res
+			}
+			create := func() (string, error) {
+				if path == "keyed" {
+					reply, err := plane.CreateWithKey(ctx, key, in)
+					return reply.ID, err
+				}
+				reply, err := plane.publicCreate(ctx, key, in)
+				return reply.ID, err
+			}
+			_, err = create()
+			require.ErrorIs(t, err, mediaworker.ErrCreatePending)
+			require.Zero(t, worker.calls)
+			reopened, err := store.ObserveIdle(ctx, guard)
+			require.NoError(t, err)
+			require.False(t, reopened.Proposed)
+			require.NoError(t, store.SwapWorkerIdle(ctx, guard, reopened, "a", target.Bytes(), nil))
+			_, err = create()
+			require.ErrorIs(t, err, mediaworker.ErrCreatePending, "worker accepted but its reply was lost")
+			id, err := create()
+			require.NoError(t, err)
+			require.Equal(t, worker.reply.ID, id)
+			again, err := create()
+			require.NoError(t, err)
+			require.Equal(t, id, again)
+			require.Equal(t, 1, worker.calls)
+		})
+	}
+}

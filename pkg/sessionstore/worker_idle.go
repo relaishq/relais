@@ -40,6 +40,7 @@ func (m *Memory) SwapWorkerIdle(ctx context.Context, guard ControlLease, obs Idl
 		return nil
 	}
 	if len(to) == 0 {
+		delete(m.retiringWorkers, name)
 		delete(m.controlRecords, k)
 		return nil
 	}
@@ -49,6 +50,10 @@ func (m *Memory) SwapWorkerIdle(ctx context.Context, guard ControlLease, obs Idl
 	if m.controlRecords == nil {
 		m.controlRecords = make(map[string]json.RawMessage)
 	}
+	if m.retiringWorkers == nil {
+		m.retiringWorkers = make(map[string]bool)
+	}
+	m.retiringWorkers[name] = true
 	m.controlRecords[k] = bytes.Clone(to)
 	return nil
 }

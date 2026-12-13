@@ -62,6 +62,10 @@ func (r *RedisOwners) FreezeRelayIdle(ctx context.Context, guard ControlLease, r
 	return r.leases.FreezeRelayIdle(ctx, guard, roster)
 }
 
+func (r *RedisOwners) PrepareRelayIdleStop(ctx context.Context, guard ControlLease, receipt RelayIdleReceipt) error {
+	return r.leases.PrepareRelayIdleStop(ctx, guard, receipt)
+}
+
 func (r *RedisOwners) CheckRelayIdleReceipts(ctx context.Context, guard ControlLease, roster RelayIdleRoster) error {
 	return r.leases.CheckRelayIdleReceipts(ctx, guard, roster)
 }

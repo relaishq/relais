@@ -335,7 +335,7 @@ generation before opening admission.
 
 Store script contract 13 and key contract 7 use the existing
 `control:{control}:wake` hash. The gate records the desired generation, a
-mutation sequence and whether admission at that sequence is closed. After
+mutation sequence and whether control has proposed retirement at that sequence. After
 two clear observations separated by the quiet interval, control proposes idle
 by comparing its lease, generation and sequence. The primary checks the local
 authority cutoff and rechecks wake, pending/live membership and exact cleanup
@@ -360,7 +360,7 @@ exits. If that reply window expires, the worker exits and an unconfirmed
 retirement stays fenced. The runtime can explicitly prepare a relay slot for
 retirement. The final deployment stop decision belongs to the idle coordinator.
 
-After admission reopens, control checks the active generation and challenges
+After a request withdraws the proposal, control checks the active generation and challenges
 the returning process over its command and heartbeat paths. Placement waits
 for an empty inventory, a matching rejoin acknowledgement, relay enrollment
 and capacity. Dial-out enrollment uses a fresh authenticated hello and relay
@@ -417,8 +417,9 @@ under the same proposal is a conflict.
 
 The hash holds up to 64 slots per proposal and 64 members per slot. Slot,
 generation and instance IDs are UTF-8 strings of at most 256 bytes. Each
-operation checks the wake gate on its primary. Freezing, checking all receipts
-and marking a slot released also check the control lease on the store clock.
+operation checks the wake gate on its primary. Freezing, checking all receipts,
+marking a stop for delivery and marking a slot released also check the control
+lease on the store clock.
 A proposal change invalidates the old receipts immediately.
 
 The same-host runtime socket triggers each observer before the forwarder.
@@ -433,7 +434,8 @@ the proposal is current.
 
 In addition to normal forwarding permissions, a runtime-enabled relay needs
 `EVAL`/`EVALSHA` over the wake and idle-relays hashes, `HMGET` on both,
-and `HGET`/`HSET` on idle-relays. The same-host coordinator also needs
+and `HGET`/`HSET` on idle-relays. The pre-stop check also uses
+`HGET`/`HSET` on the retirement hash described below. The same-host coordinator also needs
 `HLEN` and `DEL` on idle-relays to enforce capacity and replace stale rows.
 The member operation uses the relay's keyless owners client. It takes the
 instance and role from the local relay.
@@ -447,14 +449,38 @@ the release reply is lost, the runtime can settle it by reading the empty
 tenure at the same epoch from the primary. A successor epoch vetoes settlement.
 Relay tenure stays in its own Redis Cluster slot.
 
-A successful new `ReserveWake` reopens admission during preparation. It
-advances the sequence and clears the proposal in the same generation. Some
-relay members may already have stopped. This stage does not enforce an
-admission fence. Issue #609 owns the deployment-wide admission fence and final
-stop commit. On wake, retire any old receipt listeners at the configured paths,
-then launch fresh instances with the normal relay command. Wait for the relay's
-normal readiness and fresh worker-leg enrollment before dispatching calls. The
-runtime must retain shared media and worker-leg addresses across starts.
+#### Dispatch during interrupted retirement
+
+Store script contract 17 and key contract 11 add the deployment hash
+`control:{control}:retirement`. Any field in this hash closes dispatch.
+All keys used for a dispatch decision share the deployment slot.
+
+| Field | Written before the stop | Evidence kept after withdrawal |
+| --- | --- | --- |
+| `worker:<name>` | The worker retirement CAS writes the proposal sequence and the exact worker record atomically. | The control record retains the target instance, address, generation, sequence and rejoin identity. |
+| `relay:<slot>` | Before each socket exchange the coordinator adds the exact instance and its decimal role epoch to a JSON object. The member also records its target during its pre-stop check. | The frozen roster and proposal header remain in `idle-relays`. The target remains recorded even when the socket never replies. A joined receipt is separate. |
+
+A winning request reserves its key and offer binding, withdraws the proposal
+and keeps the desired generation. The restricted ingress still uses its existing
+wake-hash permissions. Control checks the dispatch fence in both create journal
+writers and in the stand-alone dispatch mark. A blocked begin writes neither a
+pending membership nor a worker intent. Previously dispatched requests can
+still read and settle their own outcome. A retry can return `pending` while
+participants are unavailable. Undispatched reservations retain the usual TTL.
+Expiry, withdrawal and control turnover leave the stop evidence intact.
+
+For worker-only retirement, a returning worker completes inventory and rejoin.
+Control clears its exact retirement record and fence together after fresh leg
+enrollment. A successor can repeat the handshake after a lost acknowledgement.
+An interrupted relay stop keeps dispatch fenced. The local participant
+supervisor and the relay reopening decision are pending work in #609.
+The activation driver currently starts the control unit for the generation.
+
+`TestDispatchAfterParticipantsJoinProcesses` interrupts retirement after the
+worker exits and the standby and forwarder have joined. It exercises all three
+journal paths before release. `TestUnansweredFirstRelayStopFencesDispatch`
+covers a missing first socket reply. `TestCreateDuringParticipantRetirement`
+exercises stale and unavailable placement in control.
 
 `TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes` exercises two
 standbys, delayed delivery, route recovery, dial-out enrollment and a real call.

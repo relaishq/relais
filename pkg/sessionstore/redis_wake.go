@@ -59,9 +59,15 @@ if op=='worker_idle' then
  local prior=redis.call('HGET',KEYS[2],field) or ''
  if gate[1]~=ARGV[5] or (ARGV[7]=='1' and gate[2]~=ARGV[6]) or gate[3]~=ARGV[7] or prior~=ARGV[8] then return {'conflict'} end
  if prior==ARGV[9] then return {'ok'} end
- if ARGV[9]=='' then redis.call('HDEL',KEYS[2],field)
+ local marker='worker:'..id
+ if ARGV[9]=='' then
+  if not redis.acl_check_cmd('HDEL',KEYS[3],marker) then return redis.error_reply('NOPERM worker retirement fence') end
+  redis.call('HDEL',KEYS[2],field)
+  redis.call('HDEL',KEYS[3],marker)
  else
   if prior=='' and redis.call('HLEN',KEYS[2])>=tonumber(ARGV[10])+(usageWidth and 4 or 3) then return {'control_limit'} end
+  if not redis.acl_check_cmd('HSET',KEYS[2],field,ARGV[9]) then return redis.error_reply('NOPERM worker retirement record') end
+  redis.call('HSET',KEYS[3],marker,ARGV[6])
   redis.call('HSET',KEYS[2],field,ARGV[9])
  end
  return {'ok'}
@@ -73,7 +79,8 @@ if op=='withdraw_idle' then
 end
 local field = 'request:'..id
 local idle = op == 'observe_idle' or op == 'propose_idle'
-if idle or op == 'reserve' or op == 'list' or op == 'supervise' then
+if op=='queue_retirement' and redis.call('HLEN',KEYS[3])==0 then return {'ok'} end
+if idle or op == 'reserve' or op == 'queue_retirement' or op == 'list' or op == 'supervise' then
  -- Only request rows consume the pending quota.
  local rows = redis.call('HGETALL',KEYS[1])
  local pending = {'ok'}
@@ -94,7 +101,7 @@ if idle or op == 'reserve' or op == 'list' or op == 'supervise' then
    end
    return {'ok',gate[1],gate[2],gate[3],busy and '1' or '0',tostring(now)}
   end
-  if busy or gate[1]~=ARGV[5] or gate[2]~=ARGV[6] or now<tonumber(ARGV[7]) or now>=tonumber(ARGV[8]) then return {'ok','0'} end
+  if (gate[3]~='1' and redis.call('HLEN',KEYS[5])>0) or busy or gate[1]~=ARGV[5] or gate[2]~=ARGV[6] or now<tonumber(ARGV[7]) or now>=tonumber(ARGV[8]) then return {'ok','0'} end
   redis.call('HSET',KEYS[1],'proposed','1')
   return {'ok','1'}
  end
@@ -102,8 +109,10 @@ if idle or op == 'reserve' or op == 'list' or op == 'supervise' then
  if op == 'supervise' then return {'ok',redis.call('HGET',KEYS[1],'generation') or ''} end
  local digest, generation, attempt, ttl, limit = unpack(ARGV,OPERANDS)
  local value = redis.call('HGET',KEYS[1],field)
- if value then
-  if cjson.decode(value).digest ~= digest then return {'conflict'} end
+ local row=value and cjson.decode(value)
+ if op=='queue_retirement' and ARGV[11]~='' and (not row or row.attempt~=ARGV[11] or row.generation~=ARGV[10]) then return {'expired'} end
+ if row then
+  if row.digest ~= digest then return {'conflict'} end
   return {'ok',value}
  end
  if count >= tonumber(limit) then return {'capacity'} end
@@ -137,7 +146,9 @@ local journal = KEYS[3]
 if op == 'create_record' then
  local binding = unpack(ARGV,OPERANDS)
  if row and binding ~= '' and row.digest ~= binding then return {'conflict'} end
- return {'ok',redis.call('HGET',journal,record) or '',row and raw or ''}
+ local intent=redis.call('HGET',journal,record)
+ if not intent and binding~='' and redis.call('HLEN',KEYS[4])>0 then return {'fenced'} end
+ return {'ok',intent or '',row and raw or ''}
 end
 local generation, attempt, payload = unpack(ARGV,OPERANDS)
 -- An empty generation identifies a warm journal operation. It has no wake row.
@@ -149,9 +160,11 @@ end
 if op == 'begin_create' then
  local binding, limit, liveLimit, cleanupLimit = unpack(ARGV,AFTER_PAYLOAD)
  if (warm and row) or (not warm and (row.dispatched or row.digest ~= binding)) or redis.call('HEXISTS',journal,record) == 1 then return {'conflict'} end
- local count=redis.call('HLEN',KEYS[#KEYS])
- if count+redis.call('HLEN',KEYS[#KEYS-1]) >= tonumber(cleanupLimit) or count >= tonumber(liveLimit) or redis.call('HLEN',journal) >= tonumber(limit) then return {'control_limit'} end
- if not redis.acl_check_cmd('HSET',KEYS[#KEYS],'pending:'..id,'') then return redis.error_reply('NOPERM membership reservation') end
+ local members,cleanups=KEYS[5],KEYS[4]
+ local count=redis.call('HLEN',members)
+ if count+redis.call('HLEN',cleanups) >= tonumber(cleanupLimit) or count >= tonumber(liveLimit) or redis.call('HLEN',journal) >= tonumber(limit) then return {'control_limit'} end
+ if redis.call('HLEN',KEYS[6])>0 then return {'fenced'} end
+ if not redis.acl_check_cmd('HSET',members,'pending:'..id,'') then return redis.error_reply('NOPERM membership reservation') end
  admit(KEYS[1])
  if not warm then
   row.dispatched = true
@@ -162,7 +175,7 @@ if op == 'begin_create' then
   if not warm then redis.call('HSET',KEYS[1],field,raw) end
   return saved
  end
- redis.call('HSET',KEYS[#KEYS],'pending:'..id,'')
+ redis.call('HSET',members,'pending:'..id,'')
 elseif op == 'public_create' or op == 'finish_create' then
  local hasUsage=(op=='public_create' and #KEYS==6) or (op=='finish_create' and #KEYS==5)
  local members=KEYS[hasUsage and #KEYS-1 or #KEYS]
@@ -199,6 +212,7 @@ elseif op == 'settle' then
  redis.call('HDEL',KEYS[1],field)
 elseif op == 'dispatch' then
  if row.dispatched then return {'dispatched'} end
+ if redis.call('HLEN',KEYS[3])>0 then return {'fenced'} end
  row.dispatched = true
  local value = cjson.encode(row)
  redis.call('HSET',KEYS[1],field,value)
@@ -233,6 +247,10 @@ func (r *Redis) wakeKeys(op, id string) []string {
 	if r.windowMS.Load() > 0 && (op == "public_create" || op == "finish_create") {
 		keys = append(keys, r.usageKey())
 	}
+	switch op {
+	case "begin_create", "dispatch", "worker_idle", "create_record", "propose_idle", "queue_retirement":
+		keys = append(keys, r.retirementKey())
+	}
 	return keys
 }
 
@@ -252,6 +270,8 @@ func (r *Redis) wakeOperation(ctx context.Context, op string, lease ControlLease
 		switch reply[0] {
 		case "ok":
 			return reply[1:], nil
+		case "fenced":
+			return nil, ErrDispatchFenced
 		case "lease_lost":
 			return nil, ErrLeaseLost
 		case "expired":
@@ -289,6 +309,14 @@ func (r *Redis) ReserveWake(ctx context.Context, req WakeRequest, ttl time.Durat
 		return WakeReservation{}, err
 	}
 	return decodeWakeReservation(r.wakeOperation(ctx, "reserve", ControlLease{}, req.ID, hex.EncodeToString(req.Digest[:]), rand.Text(), rand.Text(), ttl.Milliseconds(), MaxWakeReservations))
+}
+
+func (r *Redis) QueueRetirementWake(ctx context.Context, guard ControlLease, req WakeRequest, prior WakeReservation, ttl time.Duration) error {
+	if err := req.validateQueued(prior, ttl); err != nil {
+		return err
+	}
+	_, err := r.wakeOperation(ctx, "queue_retirement", guard, req.ID, hex.EncodeToString(req.Digest[:]), rand.Text(), rand.Text(), ttl.Milliseconds(), MaxWakeReservations, prior.Generation, prior.Attempt)
+	return err
 }
 
 func decodeWakeReservation(reply []string, err error) (WakeReservation, error) {

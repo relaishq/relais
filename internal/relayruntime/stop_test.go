@@ -395,3 +395,28 @@ func TestReleaseRequiresEveryStoredReceipt(t *testing.T) {
 		})
 	}
 }
+
+// Lose the first command before any member produces a receipt. A caller can
+// supersede retirement inside the exchange but cannot acquire dispatch.
+func TestUnansweredFirstRelayStopFencesDispatch(t *testing.T) {
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			s := runtimeTestStore(t, backend)
+			plan, lease := proposedSlot(t, s)
+			_, err := stopSlot(ctx, s, plan, func(ctx context.Context, _ string, cmd Stop) (Stop, error) {
+				require.Equal(t, "b", cmd.Instance)
+				wakes := s.(sessionstore.WakeStore)
+				res, err := wakes.ReserveWake(ctx, sessionstore.WakeRequest{ID: "create:waiting"}, 10*time.Second)
+				require.NoError(t, err)
+				_, err = wakes.MarkWakeDispatched(ctx, plan.Control, res)
+				require.ErrorIs(t, err, sessionstore.ErrDispatchFenced)
+				return Stop{}, io.ErrUnexpectedEOF
+			})
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			current, err := s.GetRelay(ctx, plan.Slot)
+			require.NoError(t, err)
+			require.Equal(t, lease, current)
+		})
+	}
+}

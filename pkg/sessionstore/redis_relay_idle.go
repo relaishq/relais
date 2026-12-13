@@ -13,7 +13,7 @@ import (
 // Roster bytes are canonical, with decimal epochs to preserve uint64 in Lua.
 const relayIdleLua = `
 local op,holder,controlEpoch,generation,seq,slot,argument,epoch=unpack(ARGV)
-if op=='freeze' or op=='complete' or op=='joined' then
+if op=='prepare' or op=='freeze' or op=='complete' or op=='joined' then
  local lease=redis.call('HMGET',KEYS[3],'holder','epoch','expires')
  local clock=redis.call('TIME')
  local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
@@ -45,9 +45,19 @@ if op=='complete' or op=='joined' then
  end
  if op=='joined' or state.released then return 'ok' end
  state.released=true
-elseif op=='check' or op=='record' then
+elseif op=='prepare' or op=='check' or op=='record' then
  if roster[argument]~=epoch then return 'conflict' end
- if op=='check' or state.joined[argument] then return 'ok' end
+ if op~='record' then
+  local key=KEYS[#KEYS]
+  local field='relay:'..slot
+  local sent=cjson.decode(redis.call('HGET',key,field) or '{}')
+  if sent[argument]~=epoch then
+   sent[argument]=epoch
+   redis.call('HSET',key,field,cjson.encode(sent))
+  end
+  return 'ok'
+ end
+ if state.joined[argument] then return 'ok' end
  state.joined[argument]=true
 else return 'conflict' end
 redis.call('HSET',KEYS[2],stateField,cjson.encode(state))
@@ -59,10 +69,13 @@ var relayIdleScript = redis.NewScript(relayIdleLua)
 func (r *Redis) relayIdleKeys(op string) []string {
 	key := r.controlKey()
 	keys := []string{key + ":wake", key + ":idle-relays"}
-	if op == "record" || op == "check" {
-		return keys
+	if op != "record" && op != "check" {
+		keys = append(keys, key)
 	}
-	return append(keys, key)
+	if op == "prepare" || op == "check" {
+		keys = append(keys, r.retirementKey())
+	}
+	return keys
 }
 
 func (r *Redis) relayIdleOperation(ctx context.Context, op string, guard ControlLease, p RelayIdleProposal, arg string, epoch uint64) error {
@@ -121,6 +134,13 @@ func (r *Redis) relayIdleMember(ctx context.Context, op string, receipt RelayIdl
 		return ErrWakeConflict
 	}
 	return r.relayIdleOperation(ctx, op, ControlLease{}, receipt.RelayIdleProposal, receipt.Instance, receipt.Epoch)
+}
+
+func (r *Redis) PrepareRelayIdleStop(ctx context.Context, guard ControlLease, receipt RelayIdleReceipt) error {
+	if !receipt.valid() || !validRelayIdleID(receipt.Instance) {
+		return ErrWakeConflict
+	}
+	return r.relayIdleOperation(ctx, "prepare", guard, receipt.RelayIdleProposal, receipt.Instance, receipt.Epoch)
 }
 
 func (r *Redis) CheckRelayIdleMember(ctx context.Context, receipt RelayIdleReceipt) error {

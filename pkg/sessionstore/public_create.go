@@ -15,6 +15,7 @@ import (
 // from the bounded metadata that control scans during recovery.
 type PublicCreateStore interface {
 	WakeCreateStore
+	QueueRetirementWake(context.Context, ControlLease, WakeRequest, WakeReservation, time.Duration) error
 	CreateRecord(ctx context.Context, lease ControlLease, key, binding string) (json.RawMessage, *WakeReservation, error)
 	AdvancePublicCreate(ctx context.Context, lease ControlLease, res WakeReservation, prior, next json.RawMessage, final bool, answer string, expiry time.Time) error
 	PublicCreateAnswer(ctx context.Context, lease ControlLease, key string) (string, error)
@@ -38,6 +39,9 @@ func (m *Memory) CreateRecord(ctx context.Context, lease ControlLease, key, bind
 		}
 		res := row.WakeReservation
 		wake = &res
+	}
+	if binding != "" && m.createRecords[key] == nil && m.dispatchFenced() {
+		return nil, nil, ErrDispatchFenced
 	}
 	return bytes.Clone(m.createRecords[key]), wake, nil
 }

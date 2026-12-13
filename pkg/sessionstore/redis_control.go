@@ -95,6 +95,7 @@ elseif op=='put' or op=='put_cleanup' then
   local count=redis.call('HLEN',members)
   if count>=tonumber(ARGV[11]) or count+redis.call('HLEN',KEYS[4])>=tonumber(ARGV[12]) then return {3} end
   if not redis.acl_check_cmd('HSET',members,pending,'') then return redis.error_reply('NOPERM reservation') end
+  if redis.call('HLEN',KEYS[6])>0 then return {7} end
   admit(KEYS[5])
   write()
   redis.call('HSET',members,pending,'')
@@ -133,6 +134,7 @@ var controlLeaseScript = redis.NewScript(controlLeaseLua)
 var controlIntentScript = redis.NewScript(controlIntentLua)
 
 func (r *Redis) controlKey() string        { return r.prefix + "control:{control}" }
+func (r *Redis) retirementKey() string     { return r.controlKey() + ":retirement" }
 func (r *Redis) createRecordsKey() string  { return r.controlKey() + ":creates" }
 func (r *Redis) cleanupRecordsKey() string { return r.controlKey() + ":cleanups" }
 func (r *Redis) liveKey() string           { return r.controlKey() + ":live" }
@@ -154,7 +156,7 @@ func (r *Redis) controlOperation(ctx context.Context, op string, lease ControlLe
 		keys = append(keys, r.liveKey())
 	}
 	if op == "put" && len(keys) == 3 && extra[3] == true {
-		keys = append(keys, r.cleanupRecordsKey(), r.controlKey()+":wake")
+		keys = append(keys, r.cleanupRecordsKey(), r.controlKey()+":wake", r.retirementKey())
 	}
 	if width := r.windowMS.Load(); width > 0 {
 		switch {
@@ -177,6 +179,8 @@ func (r *Redis) controlOperation(ctx context.Context, op string, lease ControlLe
 		return nil, ErrLeaseHeld
 	case int64(2):
 		return nil, ErrLeaseLost
+	case int64(7):
+		return nil, ErrDispatchFenced
 	case int64(6):
 		return nil, errors.New("sessionstore: usage window differs from deployment configuration")
 	case int64(5):
