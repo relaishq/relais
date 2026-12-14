@@ -3,7 +3,6 @@ package controlplane
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"time"
 
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -20,7 +19,7 @@ type createAbsenceEvidence struct {
 }
 
 // Share ordered primary reads across expired keys for one worker in one pass.
-type createAbsenceScan map[netip.AddrPort]createAbsenceEvidence
+type createAbsenceScan map[sessionstore.OwnerID]createAbsenceEvidence
 
 func (p *Plane) settleUnmatchedCreate(ctx context.Context, key string, intent createIntent, w *registration, expiry time.Time, retired, absent bool, scan createAbsenceScan) error {
 	index, ok := p.store.(sessionstore.MembershipJournal)
@@ -39,10 +38,10 @@ func (p *Plane) settleUnmatchedCreate(ctx context.Context, key string, intent cr
 			return nil
 		}
 	}
-	evidence, ok := scan[intent.Address]
+	evidence, ok := scan[intent.ownerID()]
 	if !ok {
-		evidence = p.createAbsenceEvidence(ctx, index, intent.Address)
-		scan[intent.Address] = evidence
+		evidence = p.createAbsenceEvidence(ctx, index, intent.ownerID())
+		scan[intent.ownerID()] = evidence
 	}
 	if evidence.err != nil {
 		p.restartLog("create-absence", "create absence evidence unavailable worker=%s: %v", intent.Worker, evidence.err)
@@ -61,7 +60,7 @@ func (p *Plane) settleUnmatchedCreate(ctx context.Context, key string, intent cr
 	return nil
 }
 
-func (p *Plane) createAbsenceEvidence(ctx context.Context, index sessionstore.MembershipJournal, worker netip.AddrPort) createAbsenceEvidence {
+func (p *Plane) createAbsenceEvidence(ctx context.Context, index sessionstore.MembershipJournal, worker sessionstore.OwnerID) createAbsenceEvidence {
 	claims, err := index.CreateRecoveryClaims(ctx, worker)
 	if err != nil {
 		return createAbsenceEvidence{err: err}

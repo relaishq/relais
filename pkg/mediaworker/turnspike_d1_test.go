@@ -23,7 +23,7 @@ import (
 func TestTURNSpikeRestartCandidateOrder(t *testing.T) {
 	leg := listenTestUDP(t)
 	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
-	w, err := New(SpikeD1Config(Config{Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
+	w, err := New(SpikeD1Config(Config{Name: "worker", Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
 	require.NoError(t, err)
 	defer w.Close()
 	raw := testOffer(testOfferAttrs{})
@@ -69,7 +69,7 @@ func pendingCarrierGeneration(t *testing.T) (*d1Generation, *net.UDPConn) {
 	t.Helper()
 	leg := listenTestUDP(t)
 	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
-	w, err := New(SpikeD1Config(Config{Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
+	w, err := New(SpikeD1Config(Config{Name: "worker", Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = w.Close() })
 	id, _, err := w.CreateSession(t.Context(), testOffer(testOfferAttrs{}))
@@ -165,7 +165,7 @@ func TestTURNSpikeRollbackNominationSendsKeyframeRequest(t *testing.T) {
 func TestTURNSpikeD1Transactions(t *testing.T) {
 	leg := listenTestUDP(t)
 	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
-	w, e := New(SpikeD1Config(Config{Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
+	w, e := New(SpikeD1Config(Config{Name: "worker", Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
 	require.NoError(t, e)
 	defer w.Close()
 	// Timestamp the worker write. The test reader can be descheduled with
@@ -282,7 +282,7 @@ func TestTURNSpikeD1Transactions(t *testing.T) {
 func TestTURNSpikeS0dEarlyNomination(t *testing.T) {
 	leg := listenTestUDP(t)
 	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
-	w, e := New(SpikeD1Config(Config{consentTimeout: 10 * time.Second, Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
+	w, e := New(SpikeD1Config(Config{Name: "worker", consentTimeout: 10 * time.Second, Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
 	require.NoError(t, e)
 	defer w.Close()
 	id, answer, e := w.CreateSession(t.Context(), testOffer(testOfferAttrs{}))

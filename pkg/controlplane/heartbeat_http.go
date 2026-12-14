@@ -47,7 +47,8 @@ func (p *Plane) remoteHeartbeat(ctx context.Context, name string, req HeartbeatR
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	w := p.workers[name]
-	if w == nil || w.retiring || w.observation.idle != nil || w.addr != req.Address && w.previousAddr != req.Address {
+	coldLink := link && w == worker && !w.addr.IsValid() && req.Instance == w.processInstanceLocked()
+	if w == nil || w.retiring || w.observation.idle != nil || !coldLink && w.addr != req.Address && w.previousAddr != req.Address {
 		return HeartbeatReply{}, errors.New("controlplane: unknown worker heartbeat")
 	}
 	if link && (worker != w || req.Instance != "" && w.processInstanceLocked() != req.Instance) {

@@ -74,7 +74,7 @@ func TestRelayDeliveryAfterResumeNeedsFreshReport(t *testing.T) {
 	s.state.ICE.Relay = &RelaySlot{ID: "r2", Leg: leg}
 	s.state.ICE.RemoteAddr = caller
 	s.state.Audio = trackState{MID: "0", SSRC: 111, Packets: 50, HighestSentIndex: 2<<16 | 500}
-	w := &Worker{cfg: Config{Relay: &RelayConfig{}}, sessions: map[string]*session{"call": s}}
+	w := &Worker{instance: "unit-instance", cfg: Config{Name: "worker", Relay: &RelayConfig{}}, sessions: map[string]*session{"call": s}}
 	report, err := w.RelayDelivery(context.Background(), "call", 3)
 	require.NoError(t, err)
 	require.True(t, report.Switched)

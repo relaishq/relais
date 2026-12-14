@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"net/netip"
 	"os"
 	"strconv"
 	"sync"
@@ -49,7 +48,7 @@ type retainedHTTPMoveStore struct {
 	failRead atomic.Bool
 }
 
-func (s *retainedHTTPMoveStore) Transfer(ctx context.Context, from sessionstore.Lease, to netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *retainedHTTPMoveStore) Transfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	lease, err := s.Store.Transfer(ctx, from, to, ttl)
 	if err != nil || !s.armed.CompareAndSwap(true, false) {
 		return lease, err
@@ -91,7 +90,7 @@ func TestHTTPRecoveryUncertainAgentCauseConfirmsTarget(t *testing.T) {
 						if workers == 3 {
 							// B owns the uncertain transfer. Give C equal load so
 							// the first recovery selects B, with C still eligible.
-							load, err := store.Claim(context.Background(), "load-on-c", s.workers[2].LocalAddr(), time.Minute)
+							load, err := store.Claim(context.Background(), "load-on-c", s.workers[2].OwnerID(), time.Minute)
 							require.NoError(t, err)
 							t.Cleanup(func() { require.NoError(t, store.Release(context.Background(), load)) })
 						}

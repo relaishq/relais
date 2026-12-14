@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/relaishq/relais/pkg/agent"
 	agentv2 "github.com/relaishq/relais/pkg/agent/v2"
@@ -64,7 +65,7 @@ func componentWriterSession(t *testing.T, store sessionstore.Store, v2 bool) *se
 	if v2 {
 		snap = componentFixture(t)
 	}
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, _ := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	s.componentMode = true
@@ -226,7 +227,7 @@ func TestSplitDTLSGuardUsesCommittedTuple(t *testing.T) {
 	store := sessionstore.NewMemory()
 	s, wire := func() (*session, *dtlsWireConn) {
 		snap := dtlsFixture(t)
-		lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+		lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 		require.NoError(t, err)
 		return dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	}()
@@ -245,7 +246,7 @@ func TestSplitDTLSGuardUsesCommittedTuple(t *testing.T) {
 	require.Positive(t, s.worker.metrics.dtlsSequenceDrops.Load())
 	s.fenced.Store(true)
 	s.close()
-	lease, err := store.Transfer(context.Background(), s.lease, netip.MustParseAddrPort("127.0.0.1:10001"), time.Hour)
+	lease, err := store.Transfer(context.Background(), s.lease, testowner.ID("worker-10001"), time.Hour)
 	require.NoError(t, err)
 	raw, _, err := ReadRecoverySnapshot(context.Background(), store, s.id)
 	require.NoError(t, err)
@@ -284,7 +285,7 @@ func TestSplitUnknownWriteSettlementFencesOldOwner(t *testing.T) {
 	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
 	store.unknown.Store(true)
 	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrTransient)
-	_, err := store.Transfer(context.Background(), s.lease, netip.MustParseAddrPort("127.0.0.1:10001"), time.Hour)
+	_, err := store.Transfer(context.Background(), s.lease, testowner.ID("worker-10001"), time.Hour)
 	require.NoError(t, err)
 	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrLeaseLost)
 	require.True(t, s.fenced.Load())
@@ -304,11 +305,11 @@ func TestAdoptionCheckpointEpochRefusalReturnsNotEstablished(t *testing.T) {
 	router, err := relay.New(relay.Config{Owners: store})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, router.Close()) })
-	w, err := New(Config{Relay: &RelayConfig{Owners: store, Addr: router.WorkerAddr(), PublicAddr: router.PublicAddr()}})
+	w, err := New(Config{Name: "worker", Relay: &RelayConfig{Owners: store, Addr: router.WorkerAddr(), PublicAddr: router.PublicAddr()}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	snap := dtlsFixture(t)
-	lease, err := store.Claim(context.Background(), snap.State.ID, w.LocalAddr(), time.Minute)
+	lease, err := store.Claim(context.Background(), snap.State.ID, w.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	state, err := json.Marshal(snap)
 	require.NoError(t, err)

@@ -211,9 +211,15 @@ func (r *ProcessRuntime) step(ctx context.Context, op, slot string, end time.Dur
 	parameters := struct {
 		ProcessParameters
 		ProcessExtra
-		Slot      string `json:"slot"`
-		TargetDir string `json:"targetDir"`
-	}{r.Config.Parameters, extra, slot, ""}
+		Slot             string `json:"slot"`
+		TargetDir        string `json:"targetDir"`
+		RedisKeyContract int    `json:"redisKeyContract,omitempty"`
+	}{ProcessParameters: r.Config.Parameters, ProcessExtra: extra, Slot: slot}
+	if op == "worker-empty" || op == "store-status" {
+		r.Session.mu.Lock()
+		parameters.RedisKeyContract = r.Session.inventoryKeyContract
+		r.Session.mu.Unlock()
+	}
 	if r.validPinCount() {
 		i := 0
 		if r.Config.Target == "to" {

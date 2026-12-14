@@ -97,7 +97,7 @@ func startBufferFailureSystem(t *testing.T, store sessionstore.Store, cfg buffer
 		count = 3
 	}
 	for i := range count {
-		w, err := mediaworker.New(mediaworker.Config{FrameCache: frames, DisableFrameCache: !cfg.cache, Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
+		w, err := mediaworker.New(mediaworker.Config{Name: strconv.Itoa(i), FrameCache: frames, DisableFrameCache: !cfg.cache, Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		handler := w.PrivateHandler()
@@ -110,7 +110,7 @@ func startBufferFailureSystem(t *testing.T, store sessionstore.Store, cfg buffer
 		if i == 1 && cfg.targetTransport != nil {
 			rw.Client = &http.Client{Transport: cfg.targetTransport, Timeout: 2 * time.Second}
 		}
-		require.NoError(t, remote.AddWorker(context.Background(), w.LocalAddr()))
+		require.NoError(t, remote.RegisterOwner(context.Background(), w.OwnerID(), w.LocalAddr()))
 		require.NoError(t, plane.Register(strconv.Itoa(i), w.LocalAddr(), rw))
 		w.StartHeartbeats(plane)
 		sys.workers = append(sys.workers, w)
@@ -132,10 +132,11 @@ func startBufferFailureSystem(t *testing.T, store sessionstore.Store, cfg buffer
 // store, but before adoption. The next target must reload those counters.
 type bufferAdoptionFault struct {
 	sessionstore.Store
-	target    netip.AddrPort
-	armed     atomic.Bool
-	committed atomic.Bool
-	killErr   atomic.Pointer[error]
+	target     sessionstore.OwnerID
+	targetAddr netip.AddrPort
+	armed      atomic.Bool
+	committed  atomic.Bool
+	killErr    atomic.Pointer[error]
 }
 
 func (s *bufferAdoptionFault) PutState(ctx context.Context, lease sessionstore.Lease, data []byte) error {
@@ -144,7 +145,7 @@ func (s *bufferAdoptionFault) PutState(ctx context.Context, lease sessionstore.L
 	}
 	if lease.Worker == s.target && s.armed.CompareAndSwap(true, false) {
 		s.committed.Store(true)
-		if err := workerprobe.Kill(s.target); err != nil {
+		if err := workerprobe.Kill(s.targetAddr); err != nil {
 			s.killErr.Store(&err)
 		}
 	}
@@ -429,7 +430,8 @@ func testBufferFailure(t *testing.T, store sessionstore.Store, path string) {
 	}
 	sys := startBufferFailureSystem(t, store, cfg)
 	if adoption != nil {
-		adoption.target = sys.workers[1].LocalAddr()
+		adoption.target = sys.workers[1].OwnerID()
+		adoption.targetAddr = sys.workers[1].LocalAddr()
 		adoption.armed.Store(true)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
@@ -448,17 +450,37 @@ func testBufferFailure(t *testing.T, store sessionstore.Store, path string) {
 	time.Sleep(650 * time.Millisecond)
 	if path == "relay-restart" {
 		require.Eventually(t, func() bool { return sys.r.Stats().RouteWrites > 0 }, time.Second, time.Millisecond)
+		// Pin a packet received after the last checkpoint on the original
+		// relay. A fresh checkpoint could otherwise cover the vanished tail.
+		var blocked atomic.Bool
+		tail := make(chan struct{})
+		observed := sync.OnceFunc(func() { close(tail) })
+		source := sys.workers[0].LocalAddr()
+		require.NoError(t, workerprobe.SetAfterDecrypt(source, func(id string, _ uint32, _ uint64) {
+			if id == call.SessionID() && blocked.Load() {
+				observed()
+			}
+		}))
+		require.NoError(t, workerprobe.SetBeforeSnapshot(source, func(lifetime context.Context, _ string) {
+			blocked.Store(true)
+			<-lifetime.Done()
+		}))
+		select {
+		case <-tail:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 		public, leg := sys.r.PublicAddr(), sys.r.WorkerAddr()
 		require.NoError(t, sys.r.Close())
 		replacement, err := relay.New(relay.Config{PublicAddr: public.String(), WorkerAddr: leg.String(), Owners: store, Routes: store.(sessionstore.Routes), Buffer: &cfg.buffer})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, replacement.Close()) })
 		for _, w := range sys.workers {
-			replacement.AddWorker(w.LocalAddr())
+			require.NoError(t, replacement.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 		}
 		sys.switcher.set(replacement.PrivateHandler())
 		sys.r = replacement
-		require.Positive(t, replacement.Stats().RoutesRestored)
+		require.Eventually(t, func() bool { return replacement.Stats().RoutesRestored > 0 }, time.Second, time.Millisecond)
 		// Kill immediately: the replacement has none of the checkpoint's tail.
 	}
 

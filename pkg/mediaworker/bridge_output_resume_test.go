@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/pkg/sessionstore"
+
 	"github.com/relaishq/relais/internal/agenthost"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/stretchr/testify/require"
@@ -14,9 +16,10 @@ import (
 // The established DTLS fixture uses one owner tenure and an observed datagram
 // sink. ResumeSession still owns registration, restore, memory admission,
 // required checkpointing and adoption; this helper replaces only socket I/O.
-func bridgeResumeWorker(cfg Config, owner netip.AddrPort) (*Worker, *dtlsWireConn) {
+func bridgeResumeWorker(cfg Config, owner sessionstore.OwnerID) (*Worker, *dtlsWireConn) {
 	wire := &dtlsWireConn{packets: make(chan []byte, 256)}
-	return &Worker{cfg: cfg, conn: wire, localAddr: owner, sessions: map[string]*session{}, byAddr: map[netip.AddrPort]*session{}, byAddrConsent: map[netip.AddrPort]time.Time{}}, wire
+	cfg.Name = owner.Name
+	return &Worker{cfg: cfg, instance: owner.Instance, conn: wire, localAddr: netip.MustParseAddrPort("127.0.0.1:10001"), sessions: map[string]*session{}, byAddr: map[netip.AddrPort]*session{}, byAddrConsent: map[netip.AddrPort]time.Time{}}, wire
 }
 func stopBridgeResumeWorker(w *Worker, id string) {
 	if s := w.session(id); s != nil {
@@ -42,7 +45,7 @@ func TestBridgeOutputResumeReservesBridgeOnlyScratch(t *testing.T) {
 	cfg := s.worker.cfg
 	cfg.SplitCheckpoints = true
 	cfg.Relay.LeaseTTL = time.Hour
-	target, _ := bridgeResumeWorker(cfg, s.worker.localAddr)
+	target, _ := bridgeResumeWorker(cfg, s.worker.OwnerID())
 	target.paused.Store(true)
 	t.Cleanup(func() { stopBridgeResumeWorker(target, s.id) })
 	target.cfg.Agent.Factory = agenthost.Factory(agenthost.Registration{Name: "bridge", Factory: func(agent.FactoryArgs) agent.Agent {

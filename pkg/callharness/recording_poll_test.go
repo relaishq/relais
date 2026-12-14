@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -111,7 +110,7 @@ type recordingTransferStore struct {
 	release chan struct{}
 }
 
-func (s *recordingTransferStore) Transfer(ctx context.Context, from sessionstore.Lease, to netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *recordingTransferStore) Transfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	if s.armed.CompareAndSwap(true, false) {
 		close(s.entered)
 		select {

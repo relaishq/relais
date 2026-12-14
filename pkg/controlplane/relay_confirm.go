@@ -236,7 +236,7 @@ func (p *Plane) workerConfirms(ctx context.Context, c *call) error {
 		return err
 	}
 	p.mu.Lock()
-	owner := p.owner(lease.Worker)
+	owner := p.leaseOwnerLocked(lease.Worker)
 	p.mu.Unlock()
 	if owner == nil {
 		return ErrNoTarget
@@ -464,7 +464,7 @@ func (p *Plane) beginRelayAttempt(ctx context.Context, c *call, lease sessionsto
 			return nil, sessionstore.ErrRelayConflict
 		}
 		p.mu.Lock()
-		owner := p.owner(lease.Worker)
+		owner := p.leaseOwnerLocked(lease.Worker)
 		p.mu.Unlock()
 		if owner == nil {
 			return nil, ErrNoTarget
@@ -679,7 +679,7 @@ func (p *Plane) confirmStep(ctx context.Context, c *call, a sessionstore.RelayAs
 		poller.last = now
 		if poller.worker == nil {
 			p.mu.Lock()
-			if owner := p.owner(poller.lease.Worker); owner != nil {
+			if owner := p.leaseOwnerLocked(poller.lease.Worker); owner != nil {
 				poller.worker, _ = owner.worker.(relayDeliveryWorker)
 			}
 			p.mu.Unlock()

@@ -15,11 +15,11 @@
     "change": "Retain priority, signal and restoration tests; add offline move phase, bounded journal read and HTTP error evidence tests for #517. For #538, test restart suppression before SIGKILL, explicit restoration and unconfirmed policy refusal. Cover installed Restart=no and on-failure policies and refusal when the operator drop-in remains loaded."
   },
   "preview_process.py": {
-    "sha256": "ccfa96b882dd940d938861e91df84011b0e870dee3a3a5ba019641322420182b",
-    "normalized_ast_sha256": "a6103e6062d75b680d3277e6125234d409cfa023f731bae677e4c6203d671554",
+    "sha256": "6ab15eeea17fa69f08207a59ba06c3dd05d4f5c6ba3b8171c08741dd5280e7b5",
+    "normalized_ast_sha256": "09dc4847fd8d9478c26866444deb913e9c43e756c640a8c0aa7ddbac0a1f4322",
     "ast_serialization": "canonical-json-nonempty-fields-v1",
     "baseline_normalized_ast_sha256": "127b8e479c9e65362523d05097ebe09b1eb830d3f6e23bb439bc524e3460a9e8",
-    "change": "Retain signal diagnostics and scoped priority boost; add move phase and HTTP error status/code evidence and a bounded pure-read service journal tail for #517. For #538, verify a runtime restart override before deliberate worker faults and restore policy only on explicit worker-start. Restoration verifies absence of the operator drop-in without assuming the installed restart policy. For #558, add the optional second relay inventory and fixed bounded isolation dispatch; default host behavior is characterized separately."
+    "change": "Retain signal diagnostics and scoped priority boost; add move phase and HTTP error status/code evidence and a bounded pure-read service journal tail for #517. For #538, verify a runtime restart override before deliberate worker faults and restore policy only on explicit worker-start. Restoration verifies absence of the operator drop-in without assuming the installed restart policy. For #558, add the optional second relay inventory and fixed bounded isolation dispatch; default host behavior is characterized separately. For #688, match live leases to the configured worker name and the process instance reported by that worker. Use verified Redis layout 1 for address leases from pinned releases, and layout 12 for owner IDs."
   },
   "preview_inventory.py": {
     "sha256": "201b75ebb64a4f2ea22357bd3f2158dd5fec300d9a5ac50c75f412bd253eb51c",

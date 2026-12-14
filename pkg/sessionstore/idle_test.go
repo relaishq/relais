@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"encoding/json"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -116,7 +115,7 @@ func TestIdleReservationAndUsageFacts(t *testing.T) {
 		require.Greater(t, after.Sequence, before.Sequence)
 		assertUsage(t, f.report(t).Current, 0, 0)
 
-		member := Lease{SessionID: "incoming", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:10001")}
+		member := Lease{SessionID: "incoming", Epoch: 1, Worker: fixtureOwner("w10001")}
 		for range 2 {
 			require.NoError(t, f.PutControlRecord(WithMembershipAdmission(ctx, member), f.guard, key, nil))
 		}

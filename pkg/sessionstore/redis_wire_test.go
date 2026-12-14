@@ -6,7 +6,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -102,7 +101,7 @@ func TestRedisClusterFencedScriptLostReplyNotResent(t *testing.T) {
 				r = componentCluster(t, redistestcluster.Addresses(t))
 			}
 			ctx := context.Background()
-			lease, err := r.Claim(ctx, "wire-lost-renew", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+			lease, err := r.Claim(ctx, "wire-lost-renew", fixtureOwner("w23456"), time.Minute)
 			require.NoError(t, err)
 			r.maintenance.Wait()
 			fault := &scriptReplyFault{}

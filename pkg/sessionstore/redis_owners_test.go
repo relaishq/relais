@@ -2,7 +2,6 @@ package sessionstore
 
 import (
 	"context"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -21,8 +20,8 @@ func TestRedisOwnersNeedsNoSnapshotKey(t *testing.T) {
 	require.False(t, hasStateAPI)
 	require.Empty(t, owners.leases.keysByID, "owner reader has no decryption keys")
 	ctx := context.Background()
-	a := netip.MustParseAddrPort("127.0.0.1:11111")
-	b := netip.MustParseAddrPort("127.0.0.1:11112")
+	a := fixtureOwner("w11111")
+	b := fixtureOwner("w11112")
 	lease, err := full.Claim(ctx, "owner-only", a, time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, full.PutState(ctx, lease, []byte("encrypted state")))

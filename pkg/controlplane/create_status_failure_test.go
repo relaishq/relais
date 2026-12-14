@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -21,7 +23,7 @@ func TestCreateReconciliationStatusFailureKeepsWorkerLive(t *testing.T) {
 	store := sessionstore.NewMemory()
 	addrA := netip.MustParseAddrPort("127.0.0.1:23481")
 	addrB := netip.MustParseAddrPort("127.0.0.1:23482")
-	live, err := store.Claim(ctx, "live-on-a", addrA, time.Minute)
+	live, err := store.Claim(ctx, "live-on-a", testowner.ID("a"), time.Minute)
 	require.NoError(t, err)
 	var statusFails atomic.Bool
 	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -29,11 +31,11 @@ func TestCreateReconciliationStatusFailureKeepsWorkerLive(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: addrA, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: live.SessionID, Owner: addrA, Epoch: live.Epoch}}})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: addrA, Instance: testowner.ID("a").Instance, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: live.SessionID, Owner: testowner.ID("a"), Epoch: live.Epoch}}})
 	}))
 	defer serverA.Close()
 	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: addrB, InventoryKnown: true})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: addrB, Instance: testowner.ID("b").Instance, InventoryKnown: true})
 	}))
 	defer serverB.Close()
 	p := New(&fakeRelay{}, store)
@@ -79,7 +81,7 @@ func TestCreateReconciliationStatusFailureKeepsWorkerLive(t *testing.T) {
 	current, err := store.Get(ctx, live.SessionID)
 	require.NoError(t, err)
 	require.Equal(t, live.Epoch, current.Epoch)
-	require.Equal(t, addrA, current.Worker)
+	require.Equal(t, live.Worker, current.Worker)
 }
 
 // Recovery must not depend on the reconciliation tick releasing this record.
@@ -103,7 +105,7 @@ func TestTakeoverIgnoresOnlyUnknownCreateReservations(t *testing.T) {
 	require.True(t, p.recoverWorker(ctx, source, time.Now()), "unknown admission must not block recovery")
 	current, err := p.store.Get(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, baseB.addr, current.Worker)
+	require.Equal(t, baseB.OwnerID(), current.Worker)
 	require.True(t, baseB.runs(id))
 	require.Zero(t, p.lostCount)
 	require.Equal(t, 1, source.reserved, "no reconciliation released the reservation")

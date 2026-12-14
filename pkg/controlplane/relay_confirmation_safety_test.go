@@ -302,7 +302,7 @@ func TestCapabilityAcceptanceChecksWorkerAndTopology(t *testing.T) {
 		// default writer stays on store contract 1 and rollback preflight holds.
 		target := sessionstore.NewMemory()
 		q := New(&fakeRelay{}, target)
-		w := &relayProtocolWorker{fakeWorker: &fakeWorker{store: target, addr: netip.MustParseAddrPort("127.0.0.1:17011"), running: map[string]bool{}}}
+		w := &relayProtocolWorker{fakeWorker: &fakeWorker{name: "a", store: target, addr: netip.MustParseAddrPort("127.0.0.1:17011"), running: map[string]bool{}}}
 		require.NoError(t, q.Register("a", w.addr, w))
 		server2 := httptest.NewServer(q.Handler())
 		defer server2.Close()
@@ -465,7 +465,7 @@ func TestOneSlotSetAcceptsAAndRecoversSameSlot(t *testing.T) {
 	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
 		renewRestartRelay(t, store.(sessionstore.RelayLeases), true)
 		p := New(&fakeRelay{}, store)
-		w := &relayProtocolWorker{fakeWorker: &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:17021"), running: map[string]bool{}}}
+		w := &relayProtocolWorker{fakeWorker: &fakeWorker{name: "a", store: store, addr: netip.MustParseAddrPort("127.0.0.1:17021"), running: map[string]bool{}}}
 		require.NoError(t, p.Register("a", w.addr, w))
 		addr := netip.MustParseAddrPort("127.0.0.1:18021")
 		configureRelayFixture(t, p, []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1", Leg: addr, Public: addr}, Relay: &fakeRelay{}}})

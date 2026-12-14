@@ -252,7 +252,7 @@ func newMeasuredBridge(t *testing.T, longScope ...bool) (acceptedEventRig, Bridg
 	}
 	redis, err := sessionstore.NewRedis(context.Background(), storage.RedisConfig{Addr: addr, Prefix: "bridge-measure:" + rand.Text() + ":"}, make([]byte, 32))
 	require.NoError(t, err)
-	lease, err := redis.Claim(context.Background(), s.id, s.worker.localAddr, time.Hour)
+	lease, err := redis.Claim(context.Background(), s.id, s.worker.OwnerID(), time.Hour)
 	require.NoError(t, err)
 	counted := &bridgeMeasuredStore{Store: redis, component: redis}
 	s.worker.cfg.Relay.Owners = counted

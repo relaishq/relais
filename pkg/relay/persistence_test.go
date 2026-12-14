@@ -88,7 +88,7 @@ func TestPersistedRelayMoveUsesCurrentGenerationBothStores(t *testing.T) {
 		record := persistedRoute(t, routes, caller.addr(), func(record sessionstore.Route) bool { return true })
 		lease, err := store.Get(context.Background(), sessionA)
 		require.NoError(t, err)
-		next, err := store.Transfer(context.Background(), lease, b.addr(), time.Minute)
+		next, err := store.Transfer(context.Background(), lease, relayFixtureOwner(b.addr()), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, sys.relay.MoveSession(sessionA, a.addr(), b.addr()))
 		moved := persistedRoute(t, routes, caller.addr(), func(record sessionstore.Route) bool { return record.Generation == next.Epoch })
@@ -119,7 +119,7 @@ func TestPersistedRelayHangupAndNewGenerationInvalidateBothStores(t *testing.T) 
 					require.NoError(t, store.Release(context.Background(), lease))
 					sys.relay.ForgetSession(sessionA)
 				case "new-generation":
-					_, err = store.Transfer(context.Background(), lease, b.addr(), time.Minute)
+					_, err = store.Transfer(context.Background(), lease, relayFixtureOwner(b.addr()), time.Minute)
 					require.NoError(t, err)
 				case "forget":
 					sys.relay.ForgetSession(sessionA)
@@ -226,18 +226,25 @@ func TestRouteWritesAreBoundedAndNeverBlockMedia(t *testing.T) {
 func TestRouteRestoreLimitStartsWithPartialRoutes(t *testing.T) {
 	store := sessionstore.NewMemory()
 	owner := netip.MustParseAddrPort("127.0.0.1:6100")
-	lease, err := store.Claim(context.Background(), sessionA, owner, time.Minute)
+	lease, err := store.Claim(context.Background(), sessionA, relayFixtureOwner(owner), time.Minute)
 	require.NoError(t, err)
 	now := time.Now()
 	for _, port := range []uint16{6101, 6102} {
 		record := sessionstore.Route{Caller: netip.AddrPortFrom(owner.Addr(), port), SessionID: sessionA, Generation: lease.Epoch, ConfirmedAt: now, LastAuthenticated: now, ExpiresAt: now.Add(time.Second)}
 		require.NoError(t, store.PutRoute(context.Background(), record, false))
 	}
-	r, err := New(Config{Owners: store, Routes: store, MaxFlows: 1})
+	// Replay the same truncated store page at enrollment. Independent partial
+	// scans can return different subsets in both memory and Redis.
+	page, err := store.LoadRoutes(t.Context(), 1)
+	require.ErrorIs(t, err, sessionstore.ErrRouteLimit)
+	routes := &partialRouteStore{Routes: store, records: page, err: err}
+	r, err := New(Config{Owners: store, Routes: routes, MaxFlows: 1})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, r.Close()) }()
-	require.EqualValues(t, 1, r.Stats().RoutesRestored)
 	require.EqualValues(t, 1, r.Stats().RoutesRestoreFailed)
+	require.NoError(t, r.RegisterOwner(relayFixtureOwner(owner), owner))
+	require.Eventually(t, func() bool { return r.Stats().RoutesRestored == 1 && r.Stats().RoutesRestoreFailed == 2 }, time.Second, time.Millisecond)
+	require.EqualValues(t, 2, r.Stats().RoutesRestoreFailed)
 }
 
 type countedRouteStore struct {
@@ -438,7 +445,7 @@ func TestRestoreDuplicateAddressNewestWinsBothOrdersBothStores(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, []sessionstore.Route{winner}, loaded)
 				require.EqualValues(t, 1, sys.relay.Stats().RoutesRestored)
-				require.EqualValues(t, 1, sys.relay.Stats().RoutesRestoreSkipped)
+				require.EqualValues(t, 2, sys.relay.Stats().RoutesRestoreSkipped, "one duplicate and one flow deferred at startup")
 			})
 		})
 	}
@@ -475,7 +482,7 @@ func TestRestoreErrorAndDeadlineRetainAlreadyLoadedEvidence(t *testing.T) {
 			sys.cfg.Routes = &partialOwnedRouteStore{Routes: store, record: record, lease: lease, wait: wait}
 			sys.cfg.RouteRestoreTimeout = 10 * time.Millisecond
 			sys.restart(t)
-			require.EqualValues(t, 1, sys.relay.Stats().RoutesRestoreFailed)
+			require.EqualValues(t, 2, sys.relay.Stats().RoutesRestoreFailed, "partial reads at startup and enrollment")
 			require.EqualValues(t, 1, sys.relay.Stats().RoutesRestored)
 			caller.send(t, media, sys.relay.PublicAddr())
 			worker.expect(t, caller.addr(), media)
@@ -604,5 +611,37 @@ func TestNominationSwitchToConfirmedBackupPreservesBothStores(t *testing.T) {
 			caller.send(t, media, sys.relay.PublicAddr())
 			worker.expect(t, caller.addr(), media)
 		}
+	})
+}
+
+func TestOwnerEnrollmentRechecksPersistedCallerAndTenure(t *testing.T) {
+	routeStores(t, func(t *testing.T, store sessionstore.Store, routes sessionstore.Routes) {
+		ownerAddr := netip.MustParseAddrPort("127.0.0.1:6100")
+		owner := relayFixtureOwner(ownerAddr)
+		for port, id := range []string{"removed-caller", "transferred", "survived"} {
+			lease, err := store.Claim(t.Context(), id, owner, time.Minute)
+			require.NoError(t, err)
+			now := time.Now()
+			record := sessionstore.Route{Caller: netip.AddrPortFrom(ownerAddr.Addr(), uint16(6110+port)),
+				SessionID: id, Generation: lease.Epoch, ConfirmedAt: now, LastAuthenticated: now, ExpiresAt: now.Add(time.Minute)}
+			require.NoError(t, routes.PutRoute(t.Context(), record, false))
+		}
+		sys := startTestRelay(t, Config{Owners: store, Routes: routes})
+		other := netip.MustParseAddrPort("127.0.0.1:6101")
+		require.NoError(t, sys.relay.RegisterOwner(relayFixtureOwner(other), other))
+		require.Zero(t, sys.relay.Stats().RoutesRestored)
+
+		require.NoError(t, routes.ForgetRoutes(t.Context(), "removed-caller"))
+		old, err := store.Get(t.Context(), "transferred")
+		require.NoError(t, err)
+		_, err = store.Transfer(t.Context(), old, relayFixtureOwner(other), time.Minute)
+		require.NoError(t, err)
+		require.NoError(t, sys.relay.RegisterOwner(owner, ownerAddr))
+		require.Eventually(t, func() bool { return sys.relay.Stats().RoutesRestored == 1 }, time.Second, time.Millisecond)
+		route, ok := sys.relay.flows.forwardRoute(netip.AddrPortFrom(ownerAddr.Addr(), 6112))
+		require.True(t, ok)
+		require.Equal(t, "survived", route.session)
+		require.NoError(t, sys.relay.RegisterOwner(owner, ownerAddr))
+		require.Eventually(t, func() bool { return sys.relay.Stats().RoutesRestored == 1 }, time.Second, time.Millisecond)
 	})
 }

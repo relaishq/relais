@@ -34,7 +34,7 @@ func TestPendingRelayAuthenticatedMediaSwitch(t *testing.T) {
 					addr := sock.LocalAddr().(*net.UDPAddr).AddrPort()
 					slots = append(slots, RelaySlot{ID: id, Leg: addr, Public: addr})
 				}
-				w, err := New(Config{Relay: &RelayConfig{Owners: store, Addr: slots[0].Leg, PublicAddr: slots[0].Public}})
+				w, err := New(Config{Name: "worker", Relay: &RelayConfig{Owners: store, Addr: slots[0].Leg, PublicAddr: slots[0].Public}})
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, w.Close()) })
 				require.NoError(t, w.ConfigureRelays(ctx, relayEnrollment(slots, 1)))

@@ -2,7 +2,6 @@ package sessionstore
 
 import (
 	"context"
-	"net/netip"
 	"os"
 	"strconv"
 	"testing"
@@ -15,7 +14,7 @@ import (
 func TestLegacyLayoutMarkerCompatibleWithV02Script(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	lease, err := r.Claim(ctx, "legacy-layout", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+	lease, err := r.Claim(ctx, "legacy-layout", fixtureOwner("w23456"), time.Minute)
 	require.NoError(t, err)
 	state := []byte("unchanged legacy ciphertext plaintext")
 	require.NoError(t, r.PutState(ctx, lease, state))

@@ -283,7 +283,7 @@ func TestControlMetricsUncertainExportConcurrentTransferCountsOneMoveError(t *te
 	}
 	// Another controller transfers ownership before uncertain-export recovery
 	// reads the lease. Recovery must release its pending entry without loss.
-	_, err = p.store.Transfer(ctx, lease, b.addr, time.Minute)
+	_, err = p.store.Transfer(ctx, lease, b.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	close(w.gate)
 	select {
@@ -479,7 +479,7 @@ func TestControlMetricsRetainedSourceResumeKeepsLegacyAccounting(t *testing.T) {
 	id, _, err := p.Create(ctx, "offer", "a")
 	require.NoError(t, err)
 	p.relay = &failedRouteRelay{fakeRelay: r, route: a.addr, target: b.addr, failForward: true}
-	p.store = &reverseReplyLostStore{retainedMoveStore: &retainedMoveStore{Store: p.store}, source: a.addr}
+	p.store = &reverseReplyLostStore{retainedMoveStore: &retainedMoveStore{Store: p.store}, source: a.OwnerID()}
 	_, err = p.Move(ctx, id, "b")
 	require.Error(t, err)
 	settleRecovery(t, p, p.workers["a"], id)

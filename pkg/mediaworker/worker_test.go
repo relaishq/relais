@@ -136,7 +136,7 @@ func TestOfferDirection(t *testing.T) {
 func newTestWorker(t *testing.T) *Worker {
 	t.Helper()
 
-	worker, err := New(Config{consentTimeout: testConsentTimeout})
+	worker, err := New(Config{Name: "worker", consentTimeout: testConsentTimeout})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, worker.Close()) })
 

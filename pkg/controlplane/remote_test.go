@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
@@ -42,7 +44,7 @@ func TestRemoteWorkerRelayInputReplayWirePresence(t *testing.T) {
 
 func TestRemoteWorkerWireContract(t *testing.T) {
 	storedAt := time.Unix(1234567, 0).UTC()
-	lease := sessionstore.Lease{SessionID: "call", Worker: netip.MustParseAddrPort("127.0.0.1:9"), Epoch: 7}
+	lease := sessionstore.Lease{SessionID: "call", Worker: testowner.ID("worker-9"), Epoch: 7}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "POST /sessions":
@@ -67,7 +69,7 @@ func TestRemoteWorkerWireContract(t *testing.T) {
 			require.Equal(t, storedAt, req.CheckpointStoredAt)
 			privateapi.Write(w, mediaworker.ResumeReply{ID: "call"})
 		case "GET /status":
-			privateapi.Write(w, mediaworker.WorkerStatus{Address: lease.Worker, Sessions: 1})
+			privateapi.Write(w, mediaworker.WorkerStatus{Address: netip.MustParseAddrPort("127.0.0.1:9"), Sessions: 1})
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -87,7 +89,7 @@ func TestRemoteWorkerWireContract(t *testing.T) {
 	require.Equal(t, "call", id)
 	status, err := remote.Status(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, lease.Worker, status.Address)
+	require.Equal(t, netip.MustParseAddrPort("127.0.0.1:9"), status.Address)
 	require.Equal(t, 1, status.Sessions)
 	require.NoError(t, remote.EndSession(id))
 }
@@ -102,6 +104,9 @@ func TestRemoteRelayWireContract(t *testing.T) {
 			var req relay.WorkerRequest
 			require.True(t, privateapi.Read(w, r, &req))
 			require.Equal(t, to, req.Address)
+			if r.Method == http.MethodPost {
+				require.Equal(t, testowner.ID("target"), req.Owner)
+			}
 		case "/sessions/call/hold", "/sessions/call/move", "/sessions/call/release":
 			var req relay.RouteRequest
 			require.True(t, privateapi.Read(w, r, &req))
@@ -129,7 +134,7 @@ func TestRemoteRelayWireContract(t *testing.T) {
 	defer server.Close()
 	remote := &RemoteRelay{URL: server.URL}
 	ctx := context.Background()
-	require.NoError(t, remote.AddWorker(ctx, to))
+	require.NoError(t, remote.RegisterOwner(ctx, testowner.ID("target"), to))
 	require.NoError(t, remote.HoldSession(ctx, "call", from))
 	require.NoError(t, remote.MoveSession("call", from, to))
 	n, err := remote.ReleaseSession("call", to)
@@ -223,7 +228,7 @@ func TestRemoteErrorsAndTimeouts(t *testing.T) {
 			_, err = r.ReleaseSession("call", netip.AddrPort{})
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.ErrorIs(t, r.Forget(context.Background(), "call"), context.DeadlineExceeded)
-			require.ErrorIs(t, r.AddWorker(context.Background(), netip.AddrPort{}), context.DeadlineExceeded)
+			require.ErrorIs(t, r.RegisterOwner(context.Background(), testowner.ID("worker"), netip.AddrPort{}), context.DeadlineExceeded)
 			require.ErrorIs(t, r.RemoveWorker(context.Background(), netip.AddrPort{}), context.DeadlineExceeded)
 			_, err = r.Status(context.Background())
 			require.ErrorIs(t, err, context.DeadlineExceeded)

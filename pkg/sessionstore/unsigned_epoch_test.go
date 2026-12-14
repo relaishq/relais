@@ -14,7 +14,7 @@ func TestRedisUnsignedEpochFencesAdjacentOwner(t *testing.T) {
 	r := testRedis(t)
 	ctx := t.Context()
 	const epoch = uint64(1<<63 + 1)
-	_, err := r.run(ctx, "claim", "unsigned", "127.0.0.1:1234", strconv.FormatUint(epoch, 10), time.Minute)
+	_, err := r.run(ctx, "claim", "unsigned", fixtureOwner("w1234").String(), strconv.FormatUint(epoch, 10), time.Minute)
 	require.NoError(t, err)
 	current, err := r.Get(ctx, "unsigned")
 	require.NoError(t, err)

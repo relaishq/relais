@@ -13,6 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -161,7 +163,7 @@ type createClaimRecorder struct {
 	claimed sessionstore.Lease
 }
 
-func (s *createClaimRecorder) Claim(ctx context.Context, id string, owner netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *createClaimRecorder) Claim(ctx context.Context, id string, owner sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	lease, err := s.Store.Claim(ctx, id, owner, ttl)
 	s.claimed = lease
 	return lease, err
@@ -184,6 +186,7 @@ func TestKeyedCreateRetainsRelayRefusal(t *testing.T) {
 			store := &createClaimRecorder{Store: sessionstore.NewMemory()}
 			first := netip.MustParseAddrPort("127.0.0.1:1")
 			second := netip.MustParseAddrPort("127.0.0.1:2")
+			tc.cfg.Name = "worker"
 			tc.cfg.Relay = &RelayConfig{Owners: store, Addr: first, PublicAddr: first}
 			w, err := New(tc.cfg)
 			require.NoError(t, err)
@@ -236,7 +239,7 @@ func TestExpiredReceiptCanRecoverExactTenureWithoutAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var w Worker
 		q := CreateLookup{Reservation: NewCreateKey(), Binding: strings.Repeat("a", 64)}
-		lease := sessionstore.Lease{SessionID: "ended", Worker: netip.MustParseAddrPort("127.0.0.1:9"), Epoch: 7}
+		lease := sessionstore.Lease{SessionID: "ended", Worker: testowner.ID("worker-9"), Epoch: 7}
 		w.creates.entries = map[string]*workerCreate{q.Reservation: {lookup: q, done: true, reply: CreateReply{ID: "ended", Lease: lease, Answer: "private answer"}}}
 		time.Sleep(CreateRetryWindow)
 		reply, err := w.LookupCreate(t.Context(), q)

@@ -34,7 +34,7 @@ func TestAgentReplayRestoresReceiveWindowBeforeQueuedAudio(t *testing.T) {
 			}
 			const queued = 121 // 2.4 media seconds; more than the 64-packet SRTP window
 			consumed := make(chan uint64, 128)
-			w, err := New(Config{Agent: AgentConfig{QueueCapacity: 128, Factory: func(string) agent.Agent {
+			w, err := New(Config{Name: "worker", Agent: AgentConfig{QueueCapacity: 128, Factory: func(string) agent.Agent {
 				return &countingAgent{process: func(_ context.Context, in agent.Input) error { consumed <- in.Progress.Index; return nil }}
 			}}})
 			require.NoError(t, err)

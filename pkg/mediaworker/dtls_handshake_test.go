@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"github.com/pion/logging"
@@ -23,13 +25,13 @@ import (
 func TestLostServerFinalFlightCompletesAfterCheckpoint(t *testing.T) {
 	store := sessionstore.NewMemory()
 	snap := dtlsFixture(t)
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	cert, err := selfsign.GenerateSelfSigned()
 	require.NoError(t, err)
 	snap.State.DTLS.CallerFingerprint = certificateFingerprint(cert.Certificate[0])
 	wire := &dtlsWireConn{packets: make(chan []byte, 256)}
-	w := &Worker{conn: wire, localAddr: lease.Worker, cfg: Config{
+	w := &Worker{conn: wire, instance: lease.Worker.Instance, localAddr: netip.MustParseAddrPort("127.0.0.1:10000"), cfg: Config{Name: lease.Worker.Name,
 		LoggerFactory: logging.NewDefaultLoggerFactory(), consentTimeout: time.Hour,
 		Agent: (AgentConfig{}).defaults(), SnapshotLimits: (SnapshotLimits{}).defaults(),
 		Relay: &RelayConfig{Owners: store},

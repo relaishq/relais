@@ -334,7 +334,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 		fs := platform()
 		// Placed creates record their reservation on the claimed tenure.
 		claims := fs["store_contract"]
-		claims.Writes = []int{1, 6}
+		claims.Writes = []int{1, 6, m.StoreContract}
 		fs["store_contract"] = claims
 		// Every process worker and control now writes authenticated registration
 		// requests. A peer predating this contract cannot complete admission.
@@ -382,7 +382,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	m.Roles["signal"]["default"] = Profile{Formats: wakeFormats}
 	m.Roles["signal"]["wake"] = Profile{Formats: wakeFormats}
 
-	// The dial-out profile selects worker_link v3, including asynchronous rebind drain acknowledgement.
+	// The dial-out profile selects worker_link v4 for tokenless admission and late leg binding.
 	// Both modes still exchange the existing private API and media payloads.
 	m.Roles["worker"]["dial-out"] = worker(false, false)
 	m.Roles["control"]["dial-out"] = cp
@@ -413,9 +413,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 			if role == "worker" {
 				writes = append(writes, 6)
 			}
-			if role == "control" || role == "relay" {
-				writes = append(writes, m.StoreContract)
-			}
+			writes = append(writes, m.StoreContract)
 			formats["store_contract"] = Format{Reads: []int{1, 3, 4, 5, 6, 7, m.StoreContract}, Writes: writes, Continues: []int{1, 3, 4, 5, 6, 7, m.StoreContract}}
 		}
 		if role == "worker" || role == "control" {

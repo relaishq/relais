@@ -19,7 +19,7 @@ import (
 	"github.com/relaishq/relais/internal/privateapi"
 )
 
-const ContractVersion = 3
+const ContractVersion = 4
 const ChunkSize = 32 << 10 // JSON base64 plus metadata stays below 64 KiB.
 const MaxFrame = 64 << 10
 const MaxConcurrent = 64

@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net/netip"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/relaishq/relais/pkg/agent"
 	agentv2 "github.com/relaishq/relais/pkg/agent/v2"
@@ -91,7 +92,7 @@ func TestSplitLateCommitRebasesWithoutAcknowledgingDTLS(t *testing.T) {
 	ctx := context.Background()
 	store := &delayedComponentStore{Memory: sessionstore.NewMemory()}
 	snap := dtlsFixture(t)
-	lease, err := store.Claim(ctx, snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(ctx, snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	s.componentMode = true
@@ -143,7 +144,7 @@ func TestSplitLateCommitRebasesWithoutAcknowledgingDTLS(t *testing.T) {
 	// packet this process was permitted to send, including the late landing.
 	s.fenced.Store(true)
 	s.close()
-	lease, err = store.Transfer(ctx, lease, netip.MustParseAddrPort("127.0.0.1:10009"), time.Hour)
+	lease, err = store.Transfer(ctx, lease, testowner.ID("worker-10009"), time.Hour)
 	require.NoError(t, err)
 	raw, _, err := ReadRecoverySnapshot(ctx, store, s.id)
 	require.NoError(t, err)
@@ -318,7 +319,7 @@ func TestSplitSettlementRejectsForeignLeaseAndPublication(t *testing.T) {
 			want := sessionstore.ErrStateSuperseded
 			switch kind {
 			case "lease-owner":
-				published.Lease.Worker = netip.MustParseAddrPort("127.0.0.1:10001")
+				published.Lease.Worker = testowner.ID("successor")
 				want = sessionstore.ErrLeaseLost
 			case "lease-epoch":
 				published.Lease.Epoch++
@@ -349,7 +350,7 @@ func TestSplitAdoptionReadsTransferredPublication(t *testing.T) {
 	require.NoError(t, err)
 	snap, err := decodeSnapshot(data)
 	require.NoError(t, err)
-	lease, err := store.Transfer(ctx, source.lease, netip.MustParseAddrPort("127.0.0.1:10001"), time.Hour)
+	lease, err := store.Transfer(ctx, source.lease, testowner.ID("worker-10001"), time.Hour)
 	require.NoError(t, err)
 	target, _ := dtlsCheckpointSession(t, store, *snap, lease, ResumeOptions{Kind: agent.PlannedMove})
 	require.NoError(t, target.checkpoint.restore(checkpointRestore{snapshot: snap}))

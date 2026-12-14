@@ -29,7 +29,10 @@ func (t *relayTopology) startLinks(ctx context.Context, indices []int, count int
 		seen[i] = true
 		names = append(names, strconv.Itoa(i))
 	}
-	relayAPI := httptest.NewServer(t.relay.PrivateHandler())
+	t.linkHandler.Store(t.relay.PrivateHandler())
+	relayAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.linkHandler.Load().(http.Handler).ServeHTTP(w, r)
+	}))
 	t.linkCredential = workerauth.New()
 	t.plane.ConfigureWorkerRegistration(t.linkCredential, false)
 	t.links = t.plane.ConfigureDialOut(names, &controlplane.RemoteRelay{URL: relayAPI.URL})

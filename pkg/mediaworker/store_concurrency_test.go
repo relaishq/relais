@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/pion/logging"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -16,7 +18,7 @@ import (
 )
 
 type indexRefreshRequest struct {
-	worker        netip.AddrPort
+	worker        sessionstore.OwnerID
 	ttl, timeLeft time.Duration
 }
 
@@ -42,7 +44,7 @@ func (s *blockedFirstRenew) Renew(ctx context.Context, lease sessionstore.Lease,
 	s.renewed <- lease.SessionID
 	return lease, nil
 }
-func (s *blockedFirstRenew) RefreshWorkerIndex(ctx context.Context, worker netip.AddrPort, ttl time.Duration) error {
+func (s *blockedFirstRenew) RefreshWorkerIndex(ctx context.Context, worker sessionstore.OwnerID, ttl time.Duration) error {
 	s.indexCalls.Add(1)
 	deadline, _ := ctx.Deadline()
 	if s.refreshed != nil {
@@ -55,10 +57,10 @@ func (s *blockedFirstRenew) RefreshWorkerIndex(ctx context.Context, worker netip
 }
 func TestSlowRenewDoesNotSerializeOtherSessions(t *testing.T) {
 	store := &blockedFirstRenew{Store: sessionstore.NewMemory(), entered: make(chan struct{}), release: make(chan struct{}), renewed: make(chan string, 100), refreshed: make(chan indexRefreshRequest, 1)}
-	w := &Worker{localAddr: netip.MustParseAddrPort("127.0.0.1:1"), cfg: Config{Relay: &RelayConfig{Owners: store, LeaseTTL: 30 * time.Millisecond}}, stopRenew: make(chan struct{}), sessions: make(map[string]*session), log: logging.NewDefaultLoggerFactory().NewLogger("renew-test")}
+	w := &Worker{instance: "fixture", localAddr: netip.MustParseAddrPort("127.0.0.1:1"), cfg: Config{Name: "worker", Relay: &RelayConfig{Owners: store, LeaseTTL: 30 * time.Millisecond}}, stopRenew: make(chan struct{}), sessions: make(map[string]*session), log: logging.NewDefaultLoggerFactory().NewLogger("renew-test")}
 	for i := range 40 {
 		id := fmt.Sprint(i)
-		w.sessions[id] = &session{id: id, ctx: context.Background(), lease: sessionstore.Lease{SessionID: id, Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:1")}}
+		w.sessions[id] = &session{id: id, ctx: context.Background(), lease: sessionstore.Lease{SessionID: id, Epoch: 1, Worker: w.OwnerID()}}
 	}
 	w.running.Add(1)
 	go w.renewLeases()
@@ -71,7 +73,7 @@ func TestSlowRenewDoesNotSerializeOtherSessions(t *testing.T) {
 	// Index refresh runs once even while the first lease renewal is blocked.
 	select {
 	case request := <-store.refreshed:
-		require.Equal(t, w.localAddr, request.worker)
+		require.Equal(t, w.OwnerID(), request.worker)
 		require.Equal(t, w.cfg.Relay.LeaseTTL, request.ttl)
 		require.Positive(t, request.timeLeft)
 		require.LessOrEqual(t, request.timeLeft, ownershipTimeout)
@@ -126,9 +128,9 @@ func TestSnapshotsConcurrentAcrossSessionsAndOrderedWithinSession(t *testing.T) 
 	r, err := relay.New(relay.Config{PublicAddr: "127.0.0.1:0", WorkerAddr: "127.0.0.1:0", Owners: store})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
-	w, err := New(Config{SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
+	w, err := New(Config{Name: "worker", SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 	require.NoError(t, err)
-	r.AddWorker(w.LocalAddr())
+	require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	first, _ := dialDTLSCaller(t, w)
 	second, _ := dialDTLSCaller(t, w)
@@ -180,7 +182,7 @@ type uncertainClaimStore struct {
 	release chan struct{}
 }
 
-func (s *uncertainClaimStore) Claim(ctx context.Context, id string, worker netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *uncertainClaimStore) Claim(ctx context.Context, id string, worker sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	candidate, err := s.Store.Claim(ctx, id, worker, ttl)
 	if err != nil {
 		return candidate, err
@@ -201,7 +203,7 @@ func TestFailedClaimCandidateIsCleanedUpInBackground(t *testing.T) {
 	for _, successor := range []bool{false, true} {
 		t.Run(fmt.Sprint(successor), func(t *testing.T) {
 			store := &uncertainClaimStore{Store: sessionstore.NewMemory(), entered: make(chan struct{}), release: make(chan struct{})}
-			w := &Worker{cfg: Config{Relay: &RelayConfig{Owners: store, LeaseTTL: time.Minute}}, localAddr: netip.MustParseAddrPort("127.0.0.1:1"), log: logging.NewDefaultLoggerFactory().NewLogger("claim-test")}
+			w := &Worker{instance: "unit-instance", cfg: Config{Name: "worker", Relay: &RelayConfig{Owners: store, LeaseTTL: time.Minute}}, localAddr: netip.MustParseAddrPort("127.0.0.1:1"), log: logging.NewDefaultLoggerFactory().NewLogger("claim-test")}
 			var once sync.Once
 			t.Cleanup(func() { once.Do(func() { close(store.release) }); w.running.Wait() })
 			require.Error(t, w.claim(context.Background(), &session{id: "failed-claim"}))
@@ -213,7 +215,7 @@ func TestFailedClaimCandidateIsCleanedUpInBackground(t *testing.T) {
 			lease, err := store.Get(context.Background(), "failed-claim")
 			require.NoError(t, err)
 			if successor {
-				_, err = store.Transfer(context.Background(), lease, netip.MustParseAddrPort("127.0.0.1:2"), time.Minute)
+				_, err = store.Transfer(context.Background(), lease, testowner.ID("worker-2"), time.Minute)
 				require.NoError(t, err)
 			}
 			once.Do(func() { close(store.release) })

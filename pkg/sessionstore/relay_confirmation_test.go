@@ -2,7 +2,6 @@ package sessionstore
 
 import (
 	"context"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +15,7 @@ func TestRelayConfirmationLifecycle(t *testing.T) {
 		store, ok := s.(RelayConfirmations)
 		require.True(t, ok)
 		ctx := context.Background()
-		lease, err := s.Claim(ctx, "relay-confirmation", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+		lease, err := s.Claim(ctx, "relay-confirmation", fixtureOwner("w17001"), time.Minute)
 		require.NoError(t, err)
 		current := RelayAssignment{Slot: "r1"}
 		require.NoError(t, store.CASRelay(ctx, lease, RelayAssignment{}, current))
@@ -70,7 +69,7 @@ func TestRelayConfirmationLifecycle(t *testing.T) {
 		require.ErrorIs(t, store.CASRelayConfirmation(ctx, lease.SessionID, committed, done, RelayConfirmation{Mode: RelayConfirmDecode, Attempt: &older}, time.Time{}, time.Time{}), ErrRelayTransition)
 
 		// The record survives a worker takeover of the same call.
-		next, err := s.Transfer(ctx, lease, netip.MustParseAddrPort("127.0.0.1:17002"), time.Minute)
+		next, err := s.Transfer(ctx, lease, fixtureOwner("w17002"), time.Minute)
 		require.NoError(t, err)
 		_, got, err = store.RelayConfirmation(ctx, next.SessionID)
 		require.NoError(t, err)
@@ -113,7 +112,7 @@ func TestRelayConfirmationCommitRules(t *testing.T) {
 		s := factory(t)
 		store := s.(RelayConfirmations)
 		ctx := context.Background()
-		lease, err := s.Claim(ctx, "relay-commit-rules", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+		lease, err := s.Claim(ctx, "relay-commit-rules", fixtureOwner("w17001"), time.Minute)
 		require.NoError(t, err)
 		current := RelayAssignment{Slot: "r1"}
 		require.NoError(t, store.CASRelay(ctx, lease, RelayAssignment{}, current))
@@ -174,7 +173,7 @@ func TestRelayEpisodeSingleWinner(t *testing.T) {
 		s := factory(t)
 		store := s.(RelayConfirmations)
 		ctx := context.Background()
-		lease, err := s.Claim(ctx, "relay-episode", netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+		lease, err := s.Claim(ctx, "relay-episode", fixtureOwner("w17001"), time.Minute)
 		require.NoError(t, err)
 		current := RelayAssignment{Slot: "r1"}
 		require.NoError(t, store.CASRelay(ctx, lease, RelayAssignment{}, current))

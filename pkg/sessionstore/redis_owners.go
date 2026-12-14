@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"strings"
 	"time"
 
@@ -47,7 +46,7 @@ func newKeylessRedis(ctx context.Context, cfg storage.RedisConfig, label string)
 	}
 	return leases, nil
 }
-func (r *RedisOwners) Owner(ctx context.Context, id string) (netip.AddrPort, error) {
+func (r *RedisOwners) Owner(ctx context.Context, id string) (OwnerID, error) {
 	return r.leases.Owner(ctx, id)
 }
 

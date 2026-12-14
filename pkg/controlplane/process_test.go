@@ -74,10 +74,10 @@ type gatedListStore struct {
 	sessionstore.Store
 	started chan struct{}
 	release chan struct{}
-	worker  netip.AddrPort
+	worker  sessionstore.OwnerID
 }
 
-func (s *gatedListStore) ListByWorker(ctx context.Context, addr netip.AddrPort) ([]sessionstore.Lease, error) {
+func (s *gatedListStore) ListByWorker(ctx context.Context, addr sessionstore.OwnerID) ([]sessionstore.Lease, error) {
 	if addr == s.worker {
 		s.started <- struct{}{}
 		select {
@@ -92,7 +92,7 @@ func TestSlowListingDoesNotBlockHeartbeatAndRechecksPlacement(t *testing.T) {
 	for _, operation := range []string{"pick", "drain", "replace"} {
 		t.Run(operation, func(t *testing.T) {
 			p, a, b, _ := setup(t)
-			store := &gatedListStore{Store: p.store, started: make(chan struct{}, 1), release: make(chan struct{}), worker: b.addr}
+			store := &gatedListStore{Store: p.store, started: make(chan struct{}, 1), release: make(chan struct{}), worker: b.OwnerID()}
 			p.store = store
 			done := make(chan error, 1)
 			switch operation {
@@ -162,7 +162,7 @@ func TestProcessReplacementAfterDrainRequiresSettledDeadWorker(t *testing.T) {
 	p.mu.Lock()
 	p.workers["a"].observation.recoveryFinished(true)
 	p.mu.Unlock()
-	lease, err := p.store.Claim(context.Background(), "replacement-guard", a.addr, time.Second)
+	lease, err := p.store.Claim(context.Background(), "replacement-guard", a.OwnerID(), time.Second)
 	require.NoError(t, err)
 	require.Error(t, replace(), "old leases prevent replacement")
 	require.NoError(t, p.store.Release(context.Background(), lease))

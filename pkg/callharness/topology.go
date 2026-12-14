@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/relaishq/relais/internal/workerauth"
@@ -42,6 +43,7 @@ type relayTopology struct {
 	linkDone       chan struct{}
 	linkWorkers    sync.WaitGroup
 	linkBlocked    *sync.Map
+	linkHandler    atomic.Value // current relay private handler at the fixed link URL
 	owners         sessionstore.Store
 	loggerFactory  logging.LoggerFactory
 
@@ -106,6 +108,7 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 			dialOut = dialOut || i == index
 		}
 		worker, err := mediaworker.New(mediaworker.Config{
+			Name:                   strconv.Itoa(index),
 			Agent:                  mediaworker.AgentConfig{CallbackTimeout: opts.AgentCallbackTimeout},
 			CheckpointEnvelope:     topology.checkpointEnvelope,
 			ListenAddr:             "127.0.0.1:0",
@@ -132,7 +135,9 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 				return nil, errors.Join(err, ws.close())
 			}
 		} else {
-			r.AddWorker(worker.LocalAddr())
+			if err := r.RegisterOwner(worker.OwnerID(), worker.LocalAddr()); err != nil {
+				return nil, errors.Join(err, ws.close())
+			}
 			if err := topology.plane.Register(strconv.Itoa(index), worker.LocalAddr(), worker); err != nil {
 				return nil, errors.Join(err, ws.close())
 			}
@@ -225,9 +230,6 @@ func (h *Harness) RestartRelay() (time.Duration, error) {
 		Owners:        t.owners,
 		LoggerFactory: t.loggerFactory,
 	}
-	for _, worker := range h.workers.list {
-		cfg.Workers = append(cfg.Workers, worker.LocalAddr())
-	}
 	down := time.Now()
 	if err := old.Close(); err != nil {
 		return 0, fmt.Errorf("callharness: close relay: %w", err)
@@ -235,6 +237,21 @@ func (h *Harness) RestartRelay() (time.Duration, error) {
 	r, err := relay.New(cfg)
 	if err != nil {
 		return 0, fmt.Errorf("callharness: restart relay: %w", err)
+	}
+	for _, worker := range h.workers.list {
+		if !worker.OwnerID().DialOut() {
+			if err := r.RegisterOwner(worker.OwnerID(), worker.LocalAddr()); err != nil {
+				return 0, errors.Join(err, r.Close())
+			}
+		}
+	}
+	if t.links != nil {
+		t.linkHandler.Store(r.PrivateHandler())
+		for _, worker := range h.workers.list {
+			if owner := worker.OwnerID(); owner.DialOut() {
+				t.links.Drop(owner.Name)
+			}
+		}
 	}
 	t.relay = r
 	t.plane.SetRelay(r)
@@ -255,7 +272,7 @@ func (h *Harness) SessionOwner(sessionID string) (int, bool) {
 		return 0, false
 	}
 	for i, worker := range h.workers.list {
-		if worker.LocalAddr() == owner {
+		if worker.OwnerID() == owner {
 			return i, true
 		}
 	}

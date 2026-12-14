@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/operator"
@@ -243,7 +245,7 @@ func TestLoadAdmissionCompletesBothMeasurements(t *testing.T) {
 				o.Status.Calls = append(o.Status.Calls, controlplane.CallStatus{ID: "boundary", Owner: "w2", Epoch: 1})
 				local := o.Local["w2"]
 				local.Sessions = 1
-				local.Inventory = []mediaworker.InstalledSession{{ID: "boundary", Epoch: 1, Owner: g.c.Parameters.Workers["w2"].Media}}
+				local.Inventory = []mediaworker.InstalledSession{{ID: "boundary", Epoch: 1, Owner: testowner.ID("w2")}}
 				o.Local["w2"] = local
 			}
 			return o, err

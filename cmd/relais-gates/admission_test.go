@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/operatorcaller"
 	"github.com/relaishq/relais/internal/operatorevidence"
 	"github.com/relaishq/relais/internal/operatorgates"
@@ -119,10 +121,10 @@ func (a *admissionServer) reply(t *testing.T, q operator.Request) operator.Reply
 			if json.Unmarshal(raw, &params) != nil {
 				t.Fatal("worker parameters invalid")
 			}
-			local := mediaworker.WorkerStatus{Address: a.fixture.Config.Parameters.Workers[params.Worker].Media, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{}}
+			local := mediaworker.WorkerStatus{Instance: testowner.ID(params.Worker).Instance, Address: a.fixture.Config.Parameters.Workers[params.Worker].Media, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{}}
 			if params.Worker == "w1" {
 				for _, id := range a.sessions() {
-					local.Inventory = append(local.Inventory, mediaworker.InstalledSession{ID: id, Epoch: 1, Owner: local.Address})
+					local.Inventory = append(local.Inventory, mediaworker.InstalledSession{ID: id, Epoch: 1, Owner: testowner.ID(params.Worker)})
 				}
 			}
 			if a.active != "" {

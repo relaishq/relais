@@ -1222,7 +1222,7 @@ func observeSoakKey(ctx context.Context, client *redis.Client, prefix, key strin
 		k.Class, k.LimitMS = "session-ended", sessionstore.EndedRetention.Milliseconds()
 	case suffix == "session_epoch":
 		k.Class = "session-counter"
-	case strings.HasPrefix(suffix, "worker:"):
+	case strings.HasPrefix(suffix, "owner:"):
 		k.Class, k.LimitMS = "worker-index", soakIndexLimit.Milliseconds()
 	case suffix == "relay:{relay:ZGVmYXVsdA}":
 		k.Class, k.LimitMS = "relay-lease", relaylease.DefaultTTL.Milliseconds()

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/operator"
@@ -33,7 +35,7 @@ func measureFixture(g *procedure, clock *FakeClock, calls int, reads *[]time.Dur
 		for i := 1; i < calls; i++ {
 			s.Calls = append(s.Calls, controlplane.CallStatus{ID: "extra", Owner: "w2", Epoch: 1})
 		}
-		return MeasurementObservation{Status: &s, Local: map[string]mediaworker.WorkerStatus{"w1": {InventoryKnown: true, Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: "original", Epoch: 1, Owner: g.c.Parameters.Workers["w1"].Media}}}, "w2": {InventoryKnown: true, Inventory: []mediaworker.InstalledSession{}}}}, nil
+		return MeasurementObservation{Status: &s, Local: map[string]mediaworker.WorkerStatus{"w1": {Address: g.c.Parameters.Workers["w1"].Media, Instance: testowner.ID("w1").Instance, InventoryKnown: true, Sessions: 1, Inventory: []mediaworker.InstalledSession{{ID: "original", Epoch: 1, Owner: testowner.ID("w1")}}}, "w2": {Address: g.c.Parameters.Workers["w2"].Media, Instance: testowner.ID("w2").Instance, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{}}}}, nil
 	}
 	return p
 }

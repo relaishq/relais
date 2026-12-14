@@ -33,7 +33,7 @@ func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testin
 			ctx := t.Context()
 			store := sessionstore.NewMemory()
 			first, second := listenTestUDP(t).LocalAddr().(*net.UDPAddr).AddrPort(), listenTestUDP(t).LocalAddr().(*net.UDPAddr).AddrPort()
-			w, err := New(Config{Relay: &RelayConfig{Owners: store, Addr: first, PublicAddr: first}})
+			w, err := New(Config{Name: "worker", Relay: &RelayConfig{Owners: store, Addr: first, PublicAddr: first}})
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, w.Close()) })
 			require.NoError(t, w.ConfigureRelays(ctx, relayEnrollment([]RelaySlot{{ID: "r1", Leg: first, Public: first}, {ID: "r2", Leg: second, Public: second}}, 1)))

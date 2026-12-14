@@ -95,7 +95,7 @@ func TestFinalPreservationRejectsTransferCompletedDuringRead(t *testing.T) {
 	backing.afterRead = func() {
 		// The read already sampled Y's old tenure. Y completes Transfer and
 		// leaves pending before X acquires the final publication lock.
-		_, err := s.p.recovery.transfer(context.Background(), second, s.b.addr)
+		_, err := s.p.recovery.transfer(context.Background(), second, s.b.OwnerID())
 		require.NoError(t, err)
 		s.p.recovery.finishPending(source, second.SessionID)
 	}
@@ -115,7 +115,7 @@ func TestRequestedTransferMarksDeadSourceCycle(t *testing.T) {
 	s.p.recovery.pending[source] = map[string]*moveTransfer{s.id: pending, second.SessionID: {call: s.p.calls[second.SessionID], lease: second, planned: true}}
 	// Planned and rebuild recovery call transfer directly, without the
 	// unrequested takeover loop's Transfer-issued publication.
-	_, err := s.p.recovery.transfer(context.Background(), second, s.b.addr)
+	_, err := s.p.recovery.transfer(context.Background(), second, s.b.OwnerID())
 	require.NoError(t, err)
 	s.p.recovery.finishPending(source, second.SessionID)
 	s.a.inventory = s.a.inventory[:1]

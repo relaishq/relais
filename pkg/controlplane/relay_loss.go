@@ -268,7 +268,7 @@ func (p *Plane) endRelayFailure(c *call, lease sessionstore.Lease, reason string
 		p.mu.Unlock()
 		return true
 	}
-	owner := p.owner(lease.Worker)
+	owner := p.leaseOwnerLocked(lease.Worker)
 	p.mu.Unlock()
 	if c.pendingRelayLoss == "" {
 		c.pendingRelayLoss = reason

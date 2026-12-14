@@ -29,7 +29,7 @@ func TestClusterRoutesIndexesAndScriptReload(t *testing.T) {
 	require.False(t, cluster.Options().RouteByLatency)
 	require.False(t, cluster.Options().RouteRandomly)
 	require.NoError(t, redistestcluster.WaitForStable(ctx, cluster, owners.leases.client.(*redis.ClusterClient)))
-	worker := netip.MustParseAddrPort("127.0.0.1:23456")
+	worker := fixtureOwner("w23456")
 	primaries := map[string]bool{}
 	var leases []Lease
 	var routes []Route
@@ -110,7 +110,7 @@ func TestClusterRoutesIndexesAndScriptReload(t *testing.T) {
 	require.NoError(t, redistestcluster.Failover(ctx, admin, store.keys(leases[0].SessionID)[0]))
 	require.NoError(t, redistestcluster.WaitForStable(ctx, cluster, owners.leases.client.(*redis.ClusterClient)))
 	check()
-	next, err := store.Transfer(ctx, leases[0], netip.MustParseAddrPort("127.0.0.1:23457"), time.Minute)
+	next, err := store.Transfer(ctx, leases[0], fixtureOwner("w23457"), time.Minute)
 	require.NoError(t, err)
 	require.Greater(t, next.Epoch, leases[0].Epoch)
 	require.ErrorIs(t, store.PutState(ctx, leases[0], []byte("stale")), ErrLeaseLost)

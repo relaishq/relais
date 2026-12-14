@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -123,10 +125,10 @@ func TestControlRebuildCrossChecksWorkerInventory(t *testing.T) {
 			ctx := context.Background()
 			store := sessionstore.NewMemory()
 			address := netip.MustParseAddrPort("127.0.0.1:23456")
-			lease, err := store.Claim(ctx, "installed", address, time.Minute)
+			lease, err := store.Claim(ctx, "installed", testowner.ID("a"), time.Minute)
 			require.NoError(t, err)
 			server := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				privateapi.Write(w, mediaworker.WorkerStatus{Address: address, InventoryKnown: true, Truncated: truncated, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: netip.MustParseAddrPort("127.0.0.1:29999"), Epoch: lease.Epoch + 1}}})
+				privateapi.Write(w, mediaworker.WorkerStatus{Address: address, Instance: testowner.ID("a").Instance, InventoryKnown: true, Truncated: truncated, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: testowner.ID("foreign"), Epoch: lease.Epoch + 1}}})
 			}))
 			defer server.Close()
 			p := New(&fakeRelay{}, store)
@@ -142,7 +144,7 @@ func TestControlRebuildCrossChecksWorkerInventory(t *testing.T) {
 			status, err := p.Status(ctx)
 			require.NoError(t, err)
 			require.Len(t, status.Calls, 1)
-			require.Equal(t, lease.Worker, status.Calls[0].Address)
+			require.Equal(t, lease.Worker.Name, status.Calls[0].Owner)
 			require.Equal(t, lease.Epoch, status.Calls[0].Epoch)
 		})
 	}
@@ -152,7 +154,7 @@ func TestControlUncertainCreateRetainsReservationUntilObserved(t *testing.T) {
 	store := sessionstore.NewMemory()
 	address := netip.MustParseAddrPort("127.0.0.1:23456")
 	var unreachable atomic.Bool
-	lease, err := store.Claim(ctx, "created", address, time.Minute)
+	lease, err := store.Claim(ctx, "created", testowner.ID("a"), time.Minute)
 	require.NoError(t, err)
 	var creates atomic.Int64
 	server := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -165,7 +167,7 @@ func TestControlUncertainCreateRetainsReservationUntilObserved(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: address, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: address, Epoch: lease.Epoch}}})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: address, Instance: testowner.ID("a").Instance, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: testowner.ID("a"), Epoch: lease.Epoch}}})
 	}))
 	defer server.Close()
 	p := New(&fakeRelay{}, store)

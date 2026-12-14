@@ -870,7 +870,7 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 				}
 			}
 			for _, installed := range status.Inventory {
-				if installed.Owner != worker.addr {
+				if installed.Owner != p.ownerID(worker) {
 					continue
 				}
 				lease, err := p.store.Get(ctx, installed.ID)
@@ -880,12 +880,12 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 					return err
 				}
 				// The inventory cannot grant authority. Validate each observation below.
-				if installed.Owner == worker.addr {
+				if installed.Owner == p.ownerID(worker) {
 					observations[installed.ID+"/"+fmt.Sprint(installed.Epoch)+"/"+installed.Owner.String()] = installed
 				}
 			}
 		}
-		leases, err := p.store.ListByWorker(ctx, worker.addr)
+		leases, err := p.store.ListByWorker(ctx, p.ownerID(worker))
 		if err != nil {
 			return err
 		}
@@ -1280,13 +1280,13 @@ func (p *Plane) reconcileCreate(ctx context.Context, key string, worker *registr
 	p.restart.mu.Unlock()
 	if !settled {
 		if settler, ok := p.store.(interface {
-			SettleWorkerTransitions(context.Context, netip.AddrPort) error
+			SettleWorkerTransitions(context.Context, sessionstore.OwnerID) error
 		}); ok {
-			if err := settler.SettleWorkerTransitions(ctx, worker.addr); err != nil {
+			if err := settler.SettleWorkerTransitions(ctx, p.ownerID(worker)); err != nil {
 				return err
 			}
 		}
-		leases, err := p.store.ListByWorker(ctx, worker.addr)
+		leases, err := p.store.ListByWorker(ctx, p.ownerID(worker))
 		if err != nil {
 			return err
 		}
@@ -1329,7 +1329,7 @@ func (p *Plane) reconcileCreate(ctx context.Context, key string, worker *registr
 			}
 			installed := map[string]mediaworker.InstalledSession{}
 			for _, entry := range status.Inventory {
-				if entry.Owner == worker.addr {
+				if entry.Owner == p.ownerID(worker) {
 					installed[entry.ID] = entry
 				}
 			}

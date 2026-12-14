@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"fmt"
-	"net/netip"
 	"regexp"
 	"strconv"
 	"sync"
@@ -53,7 +52,7 @@ func TestRedisScriptSlotDeclarations(t *testing.T) {
 		ctx := context.Background()
 		h := &keyDeclarationHook{}
 		r.client.AddHook(redisFaultHook{h})
-		lease, err := r.Claim(ctx, "declared", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "declared", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, r.PutState(ctx, lease, []byte("legacy")))
 		_, err = r.ComponentKeyInventory(ctx)

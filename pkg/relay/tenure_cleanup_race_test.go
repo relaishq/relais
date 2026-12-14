@@ -49,10 +49,10 @@ func TestTenureCleanupRejectsReadRacingRouteGeneration(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
-		next, err := store.Transfer(ctx, old, b.addr(), time.Minute)
+		next, err := store.Transfer(ctx, old, relayFixtureOwner(b.addr()), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, sys.relay.MoveSession(sessionA, a.addr(), b.addr()))
-		next, err = store.Transfer(ctx, next, a.addr(), time.Minute)
+		next, err = store.Transfer(ctx, next, relayFixtureOwner(a.addr()), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, store.PutState(ctx, next, []byte("successor")))
 		// Legacy trusted moves carry epoch zero. Address equality alone cannot
@@ -71,5 +71,21 @@ func TestTenureCleanupRejectsReadRacingRouteGeneration(t *testing.T) {
 		require.NoError(t, sys.relay.ForgetSessionTenure(ctx, old))
 		caller.send(t, media, sys.relay.PublicAddr())
 		a.expect(t, caller.addr(), media)
+	})
+}
+
+func TestTenureCleanupAfterLegRemoval(t *testing.T) {
+	routeStores(t, func(t *testing.T, store sessionstore.Store, _ sessionstore.Routes) {
+		sys := startTestRelay(t, Config{Owners: store})
+		worker := sys.worker(t, sessionA)
+		caller := newTestCaller(t)
+		sys.connect(t, caller, worker, sessionA)
+		lease, err := store.Get(t.Context(), sessionA)
+		require.NoError(t, err)
+		sys.relay.RemoveWorker(worker.addr())
+		require.NoError(t, store.Release(t.Context(), lease))
+		require.NoError(t, sys.relay.ForgetSessionTenure(t.Context(), lease))
+		_, ok := sys.relay.flows.forwardRoute(caller.addr())
+		require.False(t, ok, "released epoch must be removed even after its endpoint was deregistered")
 	})
 }

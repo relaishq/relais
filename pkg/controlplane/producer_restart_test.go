@@ -69,9 +69,9 @@ func TestControlRestartAcrossWorkerExport(t *testing.T) {
 						w.WriteHeader(http.StatusConflict)
 						return
 					}
-					status := mediaworker.WorkerStatus{Instance: "a", Address: a.addr, InventoryKnown: true}
+					status := mediaworker.WorkerStatus{Instance: a.OwnerID().Instance, Address: a.addr, InventoryKnown: true}
 					if a.runs(id) {
-						status.Inventory = []mediaworker.InstalledSession{{ID: id, Owner: a.addr, Epoch: source.Epoch}}
+						status.Inventory = []mediaworker.InstalledSession{{ID: id, Owner: a.OwnerID(), Epoch: source.Epoch}}
 					}
 					privateapi.Write(w, status)
 				}))
@@ -79,7 +79,7 @@ func TestControlRestartAcrossWorkerExport(t *testing.T) {
 				fresh := New(first.relay, store)
 				fresh.ConfigureWorkerRegistration(fixtureCredential, false)
 				events := &moveSequence{}
-				require.NoError(t, fresh.Register("b", b.addr, &sequenceWorker{Worker: &observedResumeWorker{fakeWorker: b}, sequence: events, role: "b"}))
+				require.NoError(t, fresh.Register("b", b.addr, &sequenceWorker{identifiedTestWorker: &observedResumeWorker{fakeWorker: b}, sequence: events, role: "b"}))
 				authorizeLongControl(t, fresh)
 				fresh.SetRelayReady(true)
 				require.NoError(t, fresh.rebuild(ctx, []FixedWorker{{Name: "a", URL: server.URL}}))
@@ -87,7 +87,7 @@ func TestControlRestartAcrossWorkerExport(t *testing.T) {
 				require.NoError(t, err)
 				if exported {
 					require.Equal(t, []string{"b-resume"}, events.events)
-					require.Equal(t, b.addr, current.Worker)
+					require.Equal(t, b.OwnerID(), current.Worker)
 					require.Greater(t, current.Epoch, source.Epoch)
 				} else {
 					require.Empty(t, events.events)

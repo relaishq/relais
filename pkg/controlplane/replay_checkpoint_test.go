@@ -251,7 +251,7 @@ func TestCheckpointReplayRetryCannotShrinkDuplicationWindow(t *testing.T) {
 	p.relay = &checkpointReplayRelay{fakeRelay: baseR}
 	failed := &replayCheckpointFailedTarget{fakeWorker: baseB}
 	p.workers["b"].worker = failed
-	c := &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}
+	c := &fakeWorker{name: "c", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}
 	require.NoError(t, p.Register("c", c.addr, &takeoverWorker{fakeWorker: c}))
 	ctx := context.Background()
 	id, _, err := p.Create(ctx, "offer", "a")

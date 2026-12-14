@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
@@ -27,7 +29,7 @@ func TestDialRefusedCreateIsDefiniteAndReleasesReservation(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	worker := &RemoteWorker{URL: "http://worker.invalid", Client: &http.Client{Transport: transport}}
 	p := New(&fakeRelay{}, store)
-	require.NoError(t, p.Register("a", address, worker))
+	require.NoError(t, p.register("a", address, worker, testowner.ID("a").Instance, true))
 	authorizeTestControl(t, p)
 	_, _, err := p.Create(ctx, "offer", "a")
 	require.ErrorIs(t, err, ErrCreateNotSent)
@@ -39,7 +41,7 @@ func TestDialRefusedCreateIsDefiniteAndReleasesReservation(t *testing.T) {
 	records, err := store.ControlRecords(ctx, p.restart.guard.Load().lease)
 	require.NoError(t, err)
 	require.Empty(t, records, "the definite failure must clear the creation journal")
-	leases, err := store.ListByWorker(ctx, address)
+	leases, err := store.ListByWorker(ctx, p.ownerID(p.workers["a"]))
 	require.NoError(t, err)
 	require.Empty(t, leases)
 }

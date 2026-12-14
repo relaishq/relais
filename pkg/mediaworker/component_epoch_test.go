@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
-	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/pion/dtls/v3"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -23,7 +24,7 @@ func plaintextCheckpointSession(t *testing.T) *session {
 	var wire bytes.Buffer
 	require.NoError(t, gob.NewEncoder(&wire).Encode(serialized))
 	plaintext := wire.Bytes()
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, _ := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	// Preserve an established transport's SRTP contexts while injecting the

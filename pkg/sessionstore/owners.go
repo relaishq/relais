@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/netip"
 	"sync"
 	"time"
 )
@@ -44,10 +43,10 @@ const EndedRetention = 5 * time.Minute
 
 // Lease identifies one tenure of a session's private relay-leg owner.
 type Lease struct {
-	SessionID string         `json:"session_id"`
-	Worker    netip.AddrPort `json:"worker"`
-	Epoch     uint64         `json:"epoch"`
-	ExpiresAt time.Time      `json:"expires_at"`
+	SessionID string    `json:"session_id"`
+	Worker    OwnerID   `json:"worker"`
+	Epoch     uint64    `json:"epoch"`
+	ExpiresAt time.Time `json:"expires_at"`
 	// CreateReservation identifies the placement that claimed this tenure.
 	// Reconciliation reads it from the live lease or its worker index. It grants no ownership.
 	CreateReservation string `json:"-"`
@@ -66,10 +65,10 @@ func CreateReservation(ctx context.Context) string {
 	return key
 }
 
-// Owners is the address-only lookup used on the relay's asynchronous path.
+// Owners is the ownership lookup used on the relay's asynchronous path.
 type Owners interface {
-	// Owner returns the live worker address, or ErrNotFound after expiry.
-	Owner(ctx context.Context, sessionID string) (netip.AddrPort, error)
+	// Owner returns the live worker identity, or ErrNotFound after expiry.
+	Owner(ctx context.Context, sessionID string) (OwnerID, error)
 }
 
 // Store transitions are atomic compare-and-set operations. Expired leases
@@ -103,7 +102,7 @@ type Store interface {
 	// including an expired one, returns ErrLeaseHeld. It never transfers a
 	// recorded lease to a new owner. Expired records are pruned by lookups
 	// and listing; claiming an ID after pruning receives a fresh global epoch.
-	Claim(ctx context.Context, sessionID string, worker netip.AddrPort, ttl time.Duration) (Lease, error)
+	Claim(ctx context.Context, sessionID string, worker OwnerID, ttl time.Duration) (Lease, error)
 
 	// Renew extends expiry only for the current unexpired owner and epoch.
 	// A stale or expired token returns ErrLeaseLost.
@@ -111,7 +110,7 @@ type Store interface {
 
 	// Transfer atomically changes an unexpired lease's owner and increases
 	// its epoch. A stale token returns ErrLeaseLost without changing anything.
-	Transfer(ctx context.Context, from Lease, to netip.AddrPort, ttl time.Duration) (Lease, error)
+	Transfer(ctx context.Context, from Lease, to OwnerID, ttl time.Duration) (Lease, error)
 
 	// Get returns the current unexpired lease, ErrEnded with its released token,
 	// or ErrNotFound. Expired records
@@ -125,14 +124,14 @@ type Store interface {
 
 	// ListByWorker returns only unexpired leases, pruning expired records only
 	// for the listed worker. Redis metadata also expires after retention.
-	ListByWorker(ctx context.Context, worker netip.AddrPort) ([]Lease, error)
+	ListByWorker(ctx context.Context, worker OwnerID) ([]Lease, error)
 }
 
 // WorkerIndexRefresher is optional for stores with expiring worker indexes.
 // The worker calls it once per renewal tick, alongside the lease renewals.
 // Index lifetime must not depend on best-effort per-session repair jobs.
 type WorkerIndexRefresher interface {
-	RefreshWorkerIndex(context.Context, netip.AddrPort, time.Duration) error
+	RefreshWorkerIndex(context.Context, OwnerID, time.Duration) error
 }
 
 // Memory is a single-process store. Use NewMemory, not its zero value.
@@ -183,7 +182,7 @@ func NewMemory() *Memory {
 	return &Memory{componentRecords: make(map[string]componentRecord), componentCrypto: &Redis{keysByID: map[byte][]byte{0: key}}, leases: make(map[string]Lease), ended: make(map[string]terminalLease), states: make(map[string][]byte), checkpoints: make(map[string]Checkpoint), routes: make(map[routeKey]Route), routeNominations: make(map[routeSessionKey]Route), routeSessions: make(map[string]map[routeKey]struct{})}
 }
 
-func valid(id string, worker netip.AddrPort, ttl time.Duration) bool {
+func valid(id string, worker OwnerID, ttl time.Duration) bool {
 	return id != "" && worker.IsValid() && ttl > 0
 }
 
@@ -191,7 +190,7 @@ func same(a, b Lease) bool {
 	return a.SessionID == b.SessionID && a.Worker == b.Worker && a.Epoch == b.Epoch
 }
 
-func (m *Memory) next(id string, worker netip.AddrPort, ttl time.Duration, reservation string) Lease {
+func (m *Memory) next(id string, worker OwnerID, ttl time.Duration, reservation string) Lease {
 	delete(m.ended, id)
 	m.epoch++
 	lease := Lease{SessionID: id, Worker: worker, Epoch: m.epoch, ExpiresAt: time.Now().Add(ttl), CreateReservation: reservation}
@@ -200,12 +199,12 @@ func (m *Memory) next(id string, worker netip.AddrPort, ttl time.Duration, reser
 }
 
 // Claim implements Store.
-func (m *Memory) Claim(ctx context.Context, id string, worker netip.AddrPort, ttl time.Duration) (Lease, error) {
+func (m *Memory) Claim(ctx context.Context, id string, worker OwnerID, ttl time.Duration) (Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return Lease{}, err
 	}
 	if !valid(id, worker, ttl) {
-		return Lease{}, errors.New("sessionstore: claim needs a session ID, address and positive TTL")
+		return Lease{}, errors.New("sessionstore: claim needs a session ID, owner ID and positive TTL")
 	}
 
 	m.mu.Lock()
@@ -245,7 +244,7 @@ func (m *Memory) Renew(ctx context.Context, lease Lease, ttl time.Duration) (Lea
 }
 
 // Transfer implements Store.
-func (m *Memory) Transfer(ctx context.Context, from Lease, to netip.AddrPort, ttl time.Duration) (Lease, error) {
+func (m *Memory) Transfer(ctx context.Context, from Lease, to OwnerID, ttl time.Duration) (Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return Lease{}, err
 	}
@@ -341,7 +340,7 @@ func (m *Memory) Get(ctx context.Context, id string) (Lease, error) {
 }
 
 // Owner implements Store.
-func (m *Memory) Owner(ctx context.Context, id string) (netip.AddrPort, error) {
+func (m *Memory) Owner(ctx context.Context, id string) (OwnerID, error) {
 	lease, err := m.Get(ctx, id)
 	return lease.Worker, err
 }
@@ -371,12 +370,12 @@ func (m *Memory) Release(ctx context.Context, lease Lease) error {
 // Use the same recovery horizon for in-memory and default Redis deployments.
 func (m *Memory) IndexGrace() time.Duration { return DefaultIndexGrace }
 
-func (m *Memory) CreateRecoveryClaims(ctx context.Context, worker netip.AddrPort) ([]Lease, error) {
+func (m *Memory) CreateRecoveryClaims(ctx context.Context, worker OwnerID) ([]Lease, error) {
 	return m.ListByWorker(ctx, worker)
 }
 
 // ListByWorker implements Store.
-func (m *Memory) ListByWorker(ctx context.Context, worker netip.AddrPort) ([]Lease, error) {
+func (m *Memory) ListByWorker(ctx context.Context, worker OwnerID) ([]Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

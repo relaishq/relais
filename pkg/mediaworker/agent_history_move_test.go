@@ -79,7 +79,7 @@ func TestPlannedMoveAndDrainCarryNearLimitHistoryWithInflightWriter(t *testing.T
 				factory := agenthost.Factory(agenthost.Registration{Name: "moving-history/v1", Bounds: agenthost.Bounds(limits), Factory: func(agent.FactoryArgs) agent.Agent {
 					return &movingHistoryAgent{state: agent.State{Version: 1, Bytes: bytes.Repeat([]byte{'w'}, work), History: bytes.Repeat([]byte{'a'}, 8192)}}
 				}})
-				cfg := mediaworker.Config{SplitCheckpoints: true, DisableFrameCache: true, Agent: mediaworker.AgentConfig{Factory: factory, CallbackTimeout: time.Second}, Relay: &mediaworker.RelayConfig{Owners: store, Addr: router.WorkerAddr(), PublicAddr: router.PublicAddr()}}
+				cfg := mediaworker.Config{Name: "0", SplitCheckpoints: true, DisableFrameCache: true, Agent: mediaworker.AgentConfig{Factory: factory, CallbackTimeout: time.Second}, Relay: &mediaworker.RelayConfig{Owners: store, Addr: router.WorkerAddr(), PublicAddr: router.PublicAddr()}}
 				if work == 6000 {
 					// Larger opt-in app state needs an explicitly larger encoded hot cap
 					// and its matching periodic/forced rate on both workers.
@@ -88,6 +88,7 @@ func TestPlannedMoveAndDrainCarryNearLimitHistoryWithInflightWriter(t *testing.T
 				source, err := mediaworker.New(cfg)
 				require.NoError(t, err)
 				defer func() { require.NoError(t, source.Close()) }()
+				cfg.Name = "1"
 				cfg.SplitCheckpoints = false
 				target, err := mediaworker.New(cfg)
 				require.NoError(t, err)
@@ -95,8 +96,8 @@ func TestPlannedMoveAndDrainCarryNearLimitHistoryWithInflightWriter(t *testing.T
 				plane := controlplane.New(router, store)
 				control := httptest.NewServer(plane.ProcessHandler())
 				defer control.Close()
-				router.AddWorker(source.LocalAddr())
-				router.AddWorker(target.LocalAddr())
+				require.NoError(t, router.RegisterOwner(source.OwnerID(), source.LocalAddr()))
+				require.NoError(t, router.RegisterOwner(target.OwnerID(), target.LocalAddr()))
 				require.NoError(t, plane.Register("0", source.LocalAddr(), source))
 				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 				defer cancel()
@@ -151,8 +152,8 @@ func TestPlannedMoveAndDrainCarryNearLimitHistoryWithInflightWriter(t *testing.T
 				}
 				tuple, err := store.ReadComponents(ctx, call.SessionID())
 				require.NoError(t, err)
-				require.Equal(t, target.LocalAddr(), tuple.Lease.Worker)
-				require.Equal(t, target.LocalAddr().String(), tuple.Metadata.Owner)
+				require.Equal(t, target.OwnerID(), tuple.Lease.Worker)
+				require.Equal(t, target.OwnerID().String(), tuple.Metadata.Owner)
 				var working, history []byte
 				require.NoError(t, componentcodec.Unmarshal(tuple.Components.Work, componentcodec.Work, &working))
 				require.NoError(t, componentcodec.Unmarshal(tuple.Components.History, componentcodec.History, &history))

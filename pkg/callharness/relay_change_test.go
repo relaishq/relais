@@ -25,7 +25,7 @@ func TestPlannedRelayChangeLive(t *testing.T) {
 			relays = append(relays, r)
 			bindings = append(bindings, controlplane.RelayBinding{Slot: mediaworker.RelaySlot{ID: id, Leg: r.WorkerAddr(), Public: r.PublicAddr()}, Relay: r})
 		}
-		w, err := mediaworker.New(mediaworker.Config{Relay: &mediaworker.RelayConfig{Owners: store, Addr: relays[0].WorkerAddr(), PublicAddr: relays[0].PublicAddr()}})
+		w, err := mediaworker.New(mediaworker.Config{Name: "0", Relay: &mediaworker.RelayConfig{Owners: store, Addr: relays[0].WorkerAddr(), PublicAddr: relays[0].PublicAddr()}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		p := controlplane.New(relays[0], store)

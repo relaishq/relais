@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -14,7 +13,7 @@ import (
 func TestComponentFinalizerPublishesExactSelectedCharge(t *testing.T) {
 	forComponentStores(t, func(t *testing.T, s Store) {
 		ctx := context.Background()
-		lease, err := s.Claim(ctx, "finalize", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := s.Claim(ctx, "finalize", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		cs := s.(ComponentStore)
 		parts := componentFixture(lease.SessionID)

@@ -3,9 +3,10 @@ package mediaworker
 import (
 	"context"
 	"net"
-	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -83,7 +84,7 @@ func BenchmarkAgentSessionStatusDurableTasks(b *testing.B) {
 	for i := range 8 {
 		snap.State.Agent.V2.Tasks = append(snap.State.Agent.V2.Tasks, taskIntent{ID: agent.TaskID(string(rune('a' + i))), Step: "fetch", Phase: taskStarted, Request: make([]byte, 1024), RequestLength: 1024})
 	}
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(b, err)
 	s, _ := dtlsCheckpointSession(b, store, snap, lease, ResumeOptions{})
 	w := s.worker

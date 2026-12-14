@@ -20,6 +20,7 @@ import (
 	"github.com/relaishq/relais/internal/workerlink"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 // ErrWorkerLinkUnavailable is a retryable command-path failure, never evidence of death.
@@ -47,6 +48,8 @@ type LinkAddress struct {
 }
 
 type linkEntry struct {
+	legRelay       *RemoteRelay // guarded by admission
+	legToken       string
 	drain          *legDrain // guarded by WorkerLinks.jobsMu
 	mu             sync.Mutex
 	admission      chan struct{}
@@ -201,7 +204,8 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 		http.Error(rw, "invalid signed link hello", http.StatusForbidden)
 		return
 	}
-	if hello.Instance == "" || hello.Sequence == 0 || hello.Contract != workerlink.ContractVersion || !hello.Status.InventoryKnown || hello.Status.Truncated {
+	owner := sessionstore.OwnerID{Name: name, Instance: hello.Instance}
+	if !owner.DialOut() || hello.Instance != hello.Status.Instance || hello.Sequence == 0 || hello.Contract != workerlink.ContractVersion || !hello.Status.InventoryKnown || hello.Status.Truncated {
 		http.Error(rw, "invalid link hello", http.StatusConflict)
 		return
 	}
@@ -302,14 +306,19 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	}
 	instanceChanged := entry.activeInstance != "" && entry.activeInstance != hello.Instance
 	entry.mu.Unlock()
-	legInstance := ""
-	if p.producerCoverage != nil {
-		legInstance = hello.Instance
+	target := l.relay
+	if entry.legRelay != nil {
+		target = entry.legRelay
 	}
-	token := randomToken()
-	if err := l.relay.ExpectWorker(req.Context(), token); err != nil {
-		http.Error(rw, "relay unavailable", http.StatusServiceUnavailable)
-		return
+	token := ""
+	if target != nil {
+		candidate := randomToken()
+		if err := target.ExpectWorker(req.Context(), candidate, owner); err == nil {
+			token = candidate
+		} else if old != nil && old.addr.IsValid() {
+			http.Error(rw, "relay unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	rw.Header().Set("Content-Type", "application/octet-stream")
 	rw.WriteHeader(http.StatusOK)
@@ -320,7 +329,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	if err := workerlink.ReadValue(req.Body, "address", &address); err != nil {
 		return
 	}
-	if !address.Address.IsValid() {
+	if address.Address.IsValid() != (token != "") {
 		return
 	}
 	p.mu.Lock()
@@ -329,15 +338,15 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	canReplace = old != nil && old.observation.canReplaceInstance(old.reserved)
 	flapBack := old != nil && old.addr == address.Address && old.rebindTarget.IsValid() && !old.previousAddr.IsValid() && !instanceChanged
 	p.mu.Unlock()
-	if duplicate != nil && duplicate != old || !p.controlAuthority() {
+	if address.Address.IsValid() && duplicate != nil && duplicate != old || !p.controlAuthority() {
 		return
 	}
 	readyAddress := address.Address
-	rebinding := old != nil && old.addr != address.Address && !instanceChanged && !canReplace
+	rebinding := old != nil && old.addr.IsValid() && old.addr != address.Address && !instanceChanged && !canReplace
 	if rebinding {
 		// A fresh token is bound to the new endpoint, but it may carry drain
 		// barriers only until all old-address leases have been moved.
-		if err := l.relay.prepareRebind(req.Context(), old.addr, address.Address, token); err != nil {
+		if err := target.prepareRebind(req.Context(), old.addr, address.Address, token); err != nil {
 			return
 		}
 		p.mu.Lock()
@@ -349,7 +358,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 			if err := p.readdress(req.Context(), name, old, address.Address); err != nil {
 				return
 			}
-			if err := l.relay.enrollInstance(req.Context(), address.Address, token, legInstance); err != nil {
+			if err := target.enrollInstance(req.Context(), address.Address, token, owner); err != nil {
 				return
 			}
 
@@ -362,11 +371,13 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 			readyAddress = old.addr
 		}
 	} else {
-		if old != nil && (old.addr != address.Address || instanceChanged) && !canReplace {
+		if old != nil && (old.addr.IsValid() && old.addr != address.Address || instanceChanged) && !canReplace {
 			return
 		}
-		if err := l.relay.enrollInstance(req.Context(), address.Address, token, legInstance); err != nil {
-			return
+		if token != "" {
+			if err := target.enrollInstance(req.Context(), address.Address, token, owner); err != nil {
+				return
+			}
 		}
 		if flapBack {
 			l.cancelRebind(entry)
@@ -375,12 +386,16 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 			}
 		}
 		if old == nil {
-			if err := p.register(name, address.Address, entry.remote, "", true); err != nil {
+			if err := p.register(name, address.Address, entry.remote, hello.Instance, true); err != nil {
+				return
+			}
+		} else if !old.addr.IsValid() && address.Address.IsValid() && !instanceChanged {
+			if err := p.installFirstLeg(req.Context(), old, address.Address); err != nil {
 				return
 			}
 		} else if old.addr != address.Address || old.worker != entry.remote || instanceChanged {
 			if canReplace {
-				if err := l.cleanupReplacedRebind(req.Context(), old, address.Address); err != nil {
+				if err := l.cleanupReplacedRebind(req.Context(), old, address.Address, target); err != nil {
 					return
 				}
 			}
@@ -401,7 +416,12 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	w.observation.deathCycle = max(w.observation.deathCycle, cycle)
 	w.observation.draining = w.observation.draining || hello.Status.Draining
 	w.operatorDraining = w.operatorDraining || w.observation.idle == nil && hello.Status.Draining
-	w.observation.relayRegistered()
+	if token != "" {
+		w.observation.relayRegistered()
+		entry.legRelay, entry.legToken = target, token
+	} else {
+		w.observation.relayPending = true
+	}
 	p.mu.Unlock()
 	entry.mu.Unlock()
 	p.mu.Lock()
@@ -424,7 +444,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var peer *workerlink.Peer
-	peer = workerlink.New(req.Body, rw, func() { _ = rc.SetWriteDeadline(time.Now()); _ = req.Body.Close() }, l.legHandler(name, entry, &peer, token))
+	peer = workerlink.New(req.Body, rw, func() { _ = rc.SetWriteDeadline(time.Now()); _ = req.Body.Close() }, l.legHandler(name, entry, &peer))
 	entry.mu.Lock()
 	if l.stopping.Load() {
 		entry.mu.Unlock()
@@ -546,7 +566,7 @@ func (t *linkTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err != nil {
 			return nil, errors.Join(workerlink.ErrNotSent, err)
 		}
-		if lease.Worker != w.addr {
+		if lease.Worker != p.ownerID(w) {
 			return nil, errors.Join(workerlink.ErrNotSent, mediaworker.ErrStaleTenure)
 		}
 		req = req.Clone(req.Context())
@@ -559,11 +579,8 @@ func (t *linkTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-func (r *RemoteRelay) ExpectWorker(ctx context.Context, token string) error {
-	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers/expect", relay.WorkerRequest{Token: token}, nil, relay.RemoteErrors)
-}
-func (r *RemoteRelay) AddBoundWorker(ctx context.Context, address netip.AddrPort, token string) error {
-	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers", relay.WorkerRequest{Address: address, Token: token}, nil, relay.RemoteErrors)
+func (r *RemoteRelay) ExpectWorker(ctx context.Context, token string, owner sessionstore.OwnerID) error {
+	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers/expect", relay.WorkerRequest{Owner: owner, Token: token}, nil, relay.RemoteErrors)
 }
 
 // WaitWorkerLink bounds planned source operations before any relay hold.

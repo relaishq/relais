@@ -3,9 +3,10 @@ package mediaworker
 import (
 	"context"
 	"encoding/json"
-	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/relaishq/relais/internal/agenthost"
 	legacy "github.com/relaishq/relais/pkg/agent"
@@ -42,7 +43,7 @@ func restartRig(t *testing.T, store sessionstore.Store) (*session, BridgeOutputS
 	t.Helper()
 	rig, scope := newBridgeRig(t, false)
 	s := rig.s
-	lease, err := store.Claim(context.Background(), s.id, s.worker.LocalAddr(), time.Hour)
+	lease, err := store.Claim(context.Background(), s.id, s.worker.OwnerID(), time.Hour)
 	require.NoError(t, err)
 	s.lease = lease
 	scope.Epoch = lease.Epoch
@@ -150,8 +151,7 @@ func TestBridgeRestartTakeoverWinsUncertainStopAndRestoresStopBoundary(t *testin
 		store.lose = true
 		require.ErrorIs(t, s.worker.CheckpointBridgeStop(context.Background(), old), sessionstore.ErrTransient)
 		require.NotNil(t, s.checkpoint.componentPending)
-		owner := s.worker.LocalAddr()
-		owner = netip.AddrPortFrom(owner.Addr(), owner.Port()+1)
+		owner := testowner.ID("successor")
 		lease, err := base.Transfer(context.Background(), s.lease, owner, time.Hour)
 		require.NoError(t, err)
 		store.unreadable = false

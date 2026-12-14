@@ -10,7 +10,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"strconv"
 	"sync"
@@ -146,7 +145,7 @@ func startAgentHarness(t *testing.T, store sessionstore.Store, settings ...agent
 		if len(config.snapshotLimits) > i {
 			limits = config.snapshotLimits[i]
 		}
-		w, err := mediaworker.New(mediaworker.Config{SnapshotLimits: limits, SnapshotInterval: config.snapshotInterval, Agent: mediaworker.AgentConfig{CallbackTimeout: config.callbackBudget, SaveInterval: config.saveInterval, Factory: func(id string) agent.Agent {
+		w, err := mediaworker.New(mediaworker.Config{Name: strconv.Itoa(i), SnapshotLimits: limits, SnapshotInterval: config.snapshotInterval, Agent: mediaworker.AgentConfig{CallbackTimeout: config.callbackBudget, SaveInterval: config.saveInterval, Factory: func(id string) agent.Agent {
 			if i == 1 && config.targetEcho {
 				return &agent.Echo{}
 			}
@@ -168,7 +167,7 @@ func startAgentHarness(t *testing.T, store sessionstore.Store, settings ...agent
 		require.NoError(t, err)
 		sys.workers = append(sys.workers, w)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
-		r.AddWorker(w.LocalAddr())
+		require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 		var registered controlplane.Worker = w
 		if i == 1 && config.remoteTarget {
 			handler := w.PrivateHandler()
@@ -705,7 +704,7 @@ func TestAgentFailedRestoreRollsBackPlannedCall(t *testing.T) {
 type resumeWriteFailureStore struct {
 	sessionstore.Store
 	mu     sync.Mutex
-	target netip.AddrPort
+	target sessionstore.OwnerID
 	cause  error
 }
 
@@ -736,7 +735,7 @@ func TestAgentResumeCheckpointFailureRollsBack(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, call.SendMedia(ctx, 200*time.Millisecond))
 				flaky.mu.Lock()
-				flaky.target = sys.workers[1].LocalAddr()
+				flaky.target = sys.workers[1].OwnerID()
 				flaky.cause = errors.New("injected target checkpoint failure")
 				flaky.mu.Unlock()
 				result, err := sys.plane.Move(ctx, call.SessionID(), "1")
@@ -746,7 +745,7 @@ func TestAgentResumeCheckpointFailureRollsBack(t *testing.T) {
 				require.Zero(t, sys.workers[1].SessionCount())
 				lease, err := store.Get(ctx, call.SessionID())
 				require.NoError(t, err)
-				require.Equal(t, sys.workers[0].LocalAddr(), lease.Worker)
+				require.Equal(t, sys.workers[0].OwnerID(), lease.Worker)
 				_, err = store.GetState(ctx, call.SessionID())
 				require.NoError(t, err)
 				require.Zero(t, sys.workers[1].AgentStats().SaveFailures)

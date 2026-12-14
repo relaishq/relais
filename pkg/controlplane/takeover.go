@@ -211,7 +211,7 @@ func (p *Plane) recoverWorker(ctx context.Context, w *registration, detected tim
 	if incoming {
 		return false
 	}
-	leases, err := p.store.ListByWorker(ctx, w.addr)
+	leases, err := p.store.ListByWorker(ctx, p.ownerID(w))
 	if err != nil {
 		return false
 	}
@@ -248,7 +248,7 @@ func (p *Plane) recoverWorker(ctx context.Context, w *registration, detected tim
 		p.recovery.finishPreservedIntents(ctx, w)
 		return true
 	}
-	remaining, err := p.store.ListByWorker(ctx, w.addr)
+	remaining, err := p.store.ListByWorker(ctx, p.ownerID(w))
 	unknown = p.unknownCreateReservations(w)
 	p.mu.Lock()
 	noIncoming := w.reserved <= unknown && !p.recovery.hasWorkLocked(w, recoveryAll)
@@ -350,14 +350,21 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 	p.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	leases, err := p.store.ListByWorker(ctx, old.addr)
+	leases, err := p.store.ListByWorker(ctx, p.ownerID(old))
 	if err != nil || len(leases) != 0 {
 		return errors.New("controlplane: replacement still has leases")
 	}
 	if err := p.configureWorkerRelays(ctx, worker); err != nil {
 		return err
 	}
-	if err := p.saveRegistration(ctx, name, addr, worker); err != nil {
+	var instance string
+	if !p.workerUsesLink(name, worker) {
+		instance, err = staticWorkerInstance(name, worker)
+		if err != nil {
+			return err
+		}
+	}
+	if err := p.saveRegistration(ctx, name, addr, worker, instance); err != nil {
 		return err
 	}
 
@@ -387,7 +394,7 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 		observation.deathCycle = old.observation.deathCycle
 		observation.draining = old.operatorDraining
 	}
-	p.workers[name] = &registration{name: name, addr: addr, worker: worker, observation: observation, operatorDraining: idleReplacement && old.operatorDraining}
+	p.workers[name] = &registration{name: name, addr: addr, worker: worker, instance: instance, observation: observation, operatorDraining: idleReplacement && old.operatorDraining}
 	p.mu.Unlock()
 	if w, ok := worker.(interface{ StartHeartbeats(mediaworker.Heartbeats) }); ok {
 		w.StartHeartbeats(p)
@@ -438,7 +445,7 @@ func (p *Plane) resetRecoveredDrain(name string) error {
 	p.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	leases, err := p.store.ListByWorker(ctx, old.addr)
+	leases, err := p.store.ListByWorker(ctx, p.ownerID(old))
 	if err != nil || len(leases) != 0 {
 		return errors.New("controlplane: drain reset still has leases")
 	}

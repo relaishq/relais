@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -264,7 +263,7 @@ type drainClaimStore struct {
 	releaseFailure   atomic.Bool
 }
 
-func (s *drainClaimStore) Claim(ctx context.Context, id string, worker netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *drainClaimStore) Claim(ctx context.Context, id string, worker sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	lease, err := s.Store.Claim(ctx, id, worker, ttl)
 	if err != nil {
 		return lease, err
@@ -292,7 +291,7 @@ func TestV2DrainClaimCleanupFailureDoesNotRetry(t *testing.T) {
 		sys := startAgentHarness(t, gate)
 		t.Cleanup(func() {
 			gate.releaseFailure.Store(false)
-			leases, err := store.ListByWorker(context.Background(), sys.workers[0].LocalAddr())
+			leases, err := store.ListByWorker(context.Background(), sys.workers[0].OwnerID())
 			if err == nil {
 				for _, lease := range leases {
 					_ = store.Release(context.Background(), lease)
@@ -318,7 +317,7 @@ func TestV2DrainClaimCleanupFailureDoesNotRetry(t *testing.T) {
 		status, err := sys.plane.Status(ctx)
 		require.NoError(t, err)
 		require.Empty(t, status.Calls)
-		leases, err := store.ListByWorker(ctx, sys.workers[0].LocalAddr())
+		leases, err := store.ListByWorker(ctx, sys.workers[0].OwnerID())
 		require.NoError(t, err)
 		require.Len(t, leases, 1, "cleanup failure must remain uncertain rather than permission to retry")
 	})
@@ -352,7 +351,7 @@ func TestV2DrainRacedCreateReplacedOnce(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, status.Calls, 1)
 		require.Equal(t, "1", status.Calls[0].Owner)
-		leases, err := store.ListByWorker(ctx, sys.workers[0].LocalAddr())
+		leases, err := store.ListByWorker(ctx, sys.workers[0].OwnerID())
 		require.NoError(t, err)
 		require.Empty(t, leases)
 		_, err = result.call.Hangup(ctx)

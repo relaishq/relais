@@ -325,7 +325,9 @@ func testDemoAHistoryCut(t *testing.T, cut string) {
 		return []string{"-name=" + name, "-control=" + control.URL, "-relay-leg=" + router.WorkerAddr().String(), "-relay-media=" + router.PublicAddr().String(), "-redis=" + redis, "-redis-prefix=" + prefix, "-frame-cache-off", "-agent-split-checkpoints"}
 	}
 	source := startHistoryWorker(t, ctx, args("0", proxy.addr), provider.URL)
-	router.AddWorker(source.addr)
+	sourceStatus, err := source.remote.Status(ctx)
+	require.NoError(t, err)
+	require.NoError(t, router.RegisterOwner(sessionstore.OwnerID{Name: "0", Instance: sourceStatus.Instance}, source.addr))
 	require.NoError(t, plane.Register("0", source.addr, source.remote))
 	runCtx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -399,7 +401,9 @@ func testDemoAHistoryCut(t *testing.T, cut string) {
 	}
 	checkpoint(phase)
 	target := startHistoryWorker(t, ctx, args("1", addr), provider.URL)
-	router.AddWorker(target.addr)
+	targetStatus, err := target.remote.Status(ctx)
+	require.NoError(t, err)
+	require.NoError(t, router.RegisterOwner(sessionstore.OwnerID{Name: "1", Instance: targetStatus.Instance}, target.addr))
 	require.NoError(t, plane.Register("1", target.addr, target.remote))
 	switch cut {
 	case "recording":

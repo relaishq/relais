@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"net/http/httptest"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +43,7 @@ func storeTraffic(t *testing.T, client string) (float64, float64) {
 func TestRedisTrafficIncludesEncryptedCheckpointAndOwnersClient(t *testing.T) {
 	store := testRedis(t)
 	ctx := context.Background()
-	lease, err := store.Claim(ctx, "traffic-checkpoint", netip.MustParseAddrPort("127.0.0.1:10101"), time.Minute)
+	lease, err := store.Claim(ctx, "traffic-checkpoint", fixtureOwner("w10101"), time.Minute)
 	require.NoError(t, err)
 	beforeCommands, beforeBytes := storeTraffic(t, "session")
 	state := []byte(strings.Repeat("synthetic checkpoint ", 100))

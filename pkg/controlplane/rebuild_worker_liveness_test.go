@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -20,7 +22,7 @@ func TestRebuildSlowStatusWorkerKeepsHeartbeats(t *testing.T) {
 			store := sessionstore.NewMemory()
 			source := netip.MustParseAddrPort("127.0.0.1:23521")
 			target := netip.MustParseAddrPort("127.0.0.1:23522")
-			live, err := store.Claim(context.Background(), "slow-live-status", source, time.Minute)
+			live, err := store.Claim(context.Background(), "slow-live-status", testowner.ID("slow"), time.Minute)
 			require.NoError(t, err)
 			var slowReplies atomic.Int32
 			slow := fixtureServer("slow", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -28,11 +30,11 @@ func TestRebuildSlowStatusWorkerKeepsHeartbeats(t *testing.T) {
 					return
 				}
 				slowReplies.Add(1)
-				privateapi.Write(w, mediaworker.WorkerStatus{Address: source, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: live.SessionID, Owner: source, Epoch: live.Epoch}}})
+				privateapi.Write(w, mediaworker.WorkerStatus{Address: source, Instance: testowner.ID("slow").Instance, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: live.SessionID, Owner: testowner.ID("slow"), Epoch: live.Epoch}}})
 			}))
 			defer slow.Close()
 			fast := fixtureServer("fast", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				privateapi.Write(w, mediaworker.WorkerStatus{Address: target, InventoryKnown: true})
+				privateapi.Write(w, mediaworker.WorkerStatus{Address: target, Instance: testowner.ID("fast").Instance, InventoryKnown: true})
 			}))
 			defer fast.Close()
 			p := New(&fakeRelay{}, store)
@@ -43,7 +45,7 @@ func TestRebuildSlowStatusWorkerKeepsHeartbeats(t *testing.T) {
 			lease, err := store.ClaimControl(context.Background(), "predecessor", ControlLeaseTTL)
 			require.NoError(t, err)
 			p.restart.guard.Store(&controlGuard{lease: lease, deadline: time.Now().Add(ControlLeaseTTL)})
-			fixed := []FixedWorker{{Name: "slow", URL: slow.URL, Address: source}, {Name: "fast", URL: fast.URL, Address: target}}
+			fixed := []FixedWorker{{Name: "slow", URL: slow.URL, Address: source, Instance: testowner.ID("slow").Instance}, {Name: "fast", URL: fast.URL, Address: target, Instance: testowner.ID("fast").Instance}}
 			for _, worker := range fixed {
 				require.NoError(t, p.controlRecord(context.Background(), "worker:"+worker.Name, worker))
 			}
@@ -96,7 +98,7 @@ func TestRebuildSlowStatusWorkerKeepsHeartbeats(t *testing.T) {
 			current, err := store.Get(context.Background(), live.SessionID)
 			require.NoError(t, err)
 			require.Equal(t, live.Epoch, current.Epoch, "live calls must retain the original owner tenure")
-			require.Equal(t, source, current.Worker)
+			require.Equal(t, live.Worker, current.Worker)
 			p.mu.Lock()
 			lost := p.lostCount
 			p.mu.Unlock()
@@ -114,7 +116,7 @@ func TestRebuildUnknownWorkerWaitsForHeartbeatBeforePlacement(t *testing.T) {
 	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	authorizeTestControl(t, p)
 	p.SetRelayReady(true)
-	require.NoError(t, p.controlRecord(context.Background(), "worker:a", FixedWorker{Name: "a", URL: slow.URL, Address: source}))
+	require.NoError(t, p.controlRecord(context.Background(), "worker:a", FixedWorker{Name: "a", URL: slow.URL, Address: source, Instance: testowner.ID("a").Instance}))
 	fixed := []FixedWorker{{Name: "a", URL: slow.URL}}
 	require.NoError(t, p.rebuild(context.Background(), fixed))
 	require.NoError(t, p.rebuild(context.Background(), fixed))
@@ -142,7 +144,7 @@ type heartbeatDuringRebuildStore struct {
 	once      atomic.Bool
 }
 
-func (s *heartbeatDuringRebuildStore) ListByWorker(ctx context.Context, addr netip.AddrPort) ([]sessionstore.Lease, error) {
+func (s *heartbeatDuringRebuildStore) ListByWorker(ctx context.Context, addr sessionstore.OwnerID) ([]sessionstore.Lease, error) {
 	if s.once.CompareAndSwap(false, true) {
 		s.heartbeat()
 	}
@@ -163,7 +165,7 @@ func TestRebuildHeartbeatDoesNotRepeatFailedCreateObservation(t *testing.T) {
 	p.restart.guard.Store(&controlGuard{lease: lease, deadline: time.Now().Add(25 * time.Second)})
 	p.restart.healthy.Store(true)
 	p.SetRelayReady(true)
-	require.NoError(t, p.controlRecord(context.Background(), "worker:a", FixedWorker{Name: "a", URL: worker.URL, Address: addr}))
+	require.NoError(t, p.controlRecord(context.Background(), "worker:a", FixedWorker{Name: "a", URL: worker.URL, Address: addr, Instance: testowner.ID("a").Instance}))
 	require.NoError(t, p.controlRecord(context.Background(), "create:interrupted", createIntent{Worker: "a"}))
 	store.heartbeat = func() {
 		_, err := p.remoteHeartbeat(context.Background(), "a", HeartbeatRequest{Address: addr})

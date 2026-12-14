@@ -91,14 +91,14 @@ func TestSplitCheckpointWorkerProcess(t *testing.T) {
 	require.NoError(t, err)
 	public, err := netip.ParseAddrPort(os.Getenv("RELAIS_SPLIT_PROCESS_PUBLIC"))
 	require.NoError(t, err)
-	w, err := New(Config{SplitCheckpoints: os.Getenv("RELAIS_SPLIT_PROCESS_ADMIT") == "1", DisableFrameCache: true, Agent: AgentConfig{CallbackTimeout: time.Second, Factory: agenthost.Factory(agenthost.Registration{Name: "history/v1", Factory: func(agent.FactoryArgs) agent.Agent {
+	name := os.Getenv("RELAIS_SPLIT_PROCESS_NAME")
+	w, err := New(Config{Name: name, SplitCheckpoints: os.Getenv("RELAIS_SPLIT_PROCESS_ADMIT") == "1", DisableFrameCache: true, Agent: AgentConfig{CallbackTimeout: time.Second, Factory: agenthost.Factory(agenthost.Registration{Name: "history/v1", Factory: func(agent.FactoryArgs) agent.Agent {
 		return &splitProcessAgent{value: []byte(os.Getenv("RELAIS_SPLIT_PROCESS_WORKING")), history: []byte(os.Getenv("RELAIS_SPLIT_PROCESS_HISTORY"))}
 	}})}, Relay: &RelayConfig{Owners: store, Addr: leg, PublicAddr: public}})
 	require.NoError(t, err)
 	defer func() { _ = w.Close() }()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	name := os.Getenv("RELAIS_SPLIT_PROCESS_NAME")
 	credential, err := workerauth.Load()
 	require.NoError(t, err)
 	server := http.Server{Handler: credential.StatusHandler(name, w.PrivateHandler()), ReadHeaderTimeout: time.Second}

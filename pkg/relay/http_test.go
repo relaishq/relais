@@ -16,7 +16,8 @@ func TestPrivateMoveRequiresExplicitRepair(t *testing.T) {
 	r, err := New(Config{PublicAddr: "127.0.0.1:0", WorkerAddr: "127.0.0.1:0", Owners: sessionstore.NewMemory()})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, r.Close()) }()
-	r.AddWorker(netip.MustParseAddrPort("127.0.0.1:19000"))
+	addr := netip.MustParseAddrPort("127.0.0.1:19000")
+	require.NoError(t, r.RegisterOwner(relayFixtureOwner(addr), addr))
 	for _, tc := range []struct {
 		body   string
 		status int

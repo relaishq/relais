@@ -85,10 +85,10 @@ func TestMetricsAcrossHTTPMoveAndTakeover(t *testing.T) {
 	plane := controlplane.New(r, store)
 	var workers []*mediaworker.Worker
 	for _, name := range []string{"0", "1"} {
-		worker, err := mediaworker.New(mediaworker.Config{Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
+		worker, err := mediaworker.New(mediaworker.Config{Name: name, Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
 		require.NoError(t, err)
 		defer func() { require.NoError(t, worker.Close()) }()
-		r.AddWorker(worker.LocalAddr())
+		require.NoError(t, r.RegisterOwner(worker.OwnerID(), worker.LocalAddr()))
 		require.NoError(t, plane.Register(name, worker.LocalAddr(), worker))
 		workers = append(workers, worker)
 	}

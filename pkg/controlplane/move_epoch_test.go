@@ -97,7 +97,7 @@ func TestControlMovesCarryStoreLeaseEpoch(t *testing.T) {
 		require.True(t, a.runs(id), "rollback restores the source")
 		lease, err := p.store.Get(ctx, id)
 		require.NoError(t, err)
-		require.Equal(t, a.addr, lease.Worker)
+		require.Equal(t, a.OwnerID(), lease.Worker)
 		require.Equal(t, []epochCall{{"after-export", a.addr, b.addr, lease.Epoch - 1}, {"epoch", b.addr, a.addr, lease.Epoch}}, routes.recorded())
 	})
 	t.Run("uncertain rollback is kept for recovery", func(t *testing.T) {
@@ -113,7 +113,7 @@ func TestControlMovesCarryStoreLeaseEpoch(t *testing.T) {
 		p.relay = routes
 		id, _, err := p.Create(ctx, "offer", "a")
 		require.NoError(t, err)
-		p.store = &reverseReplyLostStore{retainedMoveStore: &retainedMoveStore{Store: p.store}, source: a.addr}
+		p.store = &reverseReplyLostStore{retainedMoveStore: &retainedMoveStore{Store: p.store}, source: a.OwnerID()}
 		_, err = p.Move(ctx, id, "b")
 		require.Error(t, err)
 		source := p.workers["a"]
@@ -122,7 +122,7 @@ func TestControlMovesCarryStoreLeaseEpoch(t *testing.T) {
 		require.True(t, a.runs(id))
 		lease, err := p.store.Get(ctx, id)
 		require.NoError(t, err)
-		require.Equal(t, a.addr, lease.Worker)
+		require.Equal(t, a.OwnerID(), lease.Worker)
 		calls := routes.recorded()
 		require.GreaterOrEqual(t, len(calls), 2)
 		for _, call := range calls {
@@ -173,7 +173,7 @@ func TestControlStaleMoveIsDefiniteRefusal(t *testing.T) {
 		require.Nil(t, pendingRecovery(p, p.workers["a"], id))
 		lease, err := p.store.Get(ctx, id)
 		require.NoError(t, err)
-		require.Equal(t, a.addr, lease.Worker)
+		require.Equal(t, a.OwnerID(), lease.Worker)
 		require.Len(t, routes.recorded(), 1, "the refused route never moved: no reverse route call")
 	})
 	t.Run("rollback route", func(t *testing.T) {

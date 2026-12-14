@@ -32,13 +32,13 @@ func TestSuccessfulMoveAfterHoldTimeout(t *testing.T) {
 				return conn
 			}
 			source, target := listen(), listen()
-			a := &fakeWorker{store: store, addr: source.LocalAddr().(*net.UDPAddr).AddrPort(), running: map[string]bool{}}
-			b := &fakeWorker{store: store, addr: target.LocalAddr().(*net.UDPAddr).AddrPort(), running: map[string]bool{}, resumeStarted: make(chan struct{}), resumeGate: make(chan struct{})}
+			a := &fakeWorker{name: "a", store: store, addr: source.LocalAddr().(*net.UDPAddr).AddrPort(), running: map[string]bool{}}
+			b := &fakeWorker{name: "b", store: store, addr: target.LocalAddr().(*net.UDPAddr).AddrPort(), running: map[string]bool{}, resumeStarted: make(chan struct{}), resumeGate: make(chan struct{})}
 			var release sync.Once
 			t.Cleanup(func() { release.Do(func() { close(b.resumeGate) }) })
 			p := New(r, store)
 			for name, worker := range map[string]*fakeWorker{"a": a, "b": b} {
-				r.AddWorker(worker.addr)
+				require.NoError(t, r.RegisterOwner(worker.OwnerID(), worker.addr))
 				require.NoError(t, p.Register(name, worker.addr, worker))
 			}
 			id, _, err := p.Create(context.Background(), "offer", "a")

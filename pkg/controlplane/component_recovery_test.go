@@ -53,7 +53,7 @@ func TestComponentRecoveryCarriesOneTupleIntoDecision(t *testing.T) {
 	now := time.Now()
 	store := &tupleReadStore{tuple: sessionstore.ComponentTuple{Components: wire.Components, Lease: sessionstore.Lease{SessionID: connection.ID}, Metadata: sessionstore.ComponentMetadata{StateVersion: wire.StateVersion}, Checkpoint: sessionstore.Checkpoint{Now: now, StoredAt: now.Add(-time.Millisecond), Age: time.Millisecond}}}
 	p, a, b, _ := setup(t)
-	lease, err := p.store.Claim(context.Background(), connection.ID, a.addr, time.Minute)
+	lease, err := p.store.Claim(context.Background(), connection.ID, a.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	store.Store = p.store
 	store.tuple.Lease = lease

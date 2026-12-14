@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"net/netip"
 	"strconv"
 	"strings"
 	"testing"
@@ -72,7 +71,7 @@ func TestRedisMetadataDeltaReconstructsExactBytes(t *testing.T) {
 func TestRedisMetadataDeltaRejectsBeforePublication(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	lease, err := r.Claim(ctx, "delta-preflight", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+	lease, err := r.Claim(ctx, "delta-preflight", fixtureOwner("w23456"), time.Minute)
 	require.NoError(t, err)
 	first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 	require.NoError(t, err)
@@ -128,7 +127,7 @@ func TestRedisMetadataDeltaRejectsBeforePublication(t *testing.T) {
 func TestRedisComponentDerivedIntegersRemainExact(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	lease, err := r.Claim(ctx, "derived-integers", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+	lease, err := r.Claim(ctx, "derived-integers", fixtureOwner("w23456"), time.Minute)
 	require.NoError(t, err)
 	lease.Epoch = ^uint64(0)
 	const previous uint64 = 1<<53 + 122

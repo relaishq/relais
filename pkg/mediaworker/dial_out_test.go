@@ -47,7 +47,7 @@ func TestLinkCommandRejectsStaleEpoch(t *testing.T) {
 }
 
 func TestDialOutRefusesSessionBeforeLegBinding(t *testing.T) {
-	w := &Worker{cfg: Config{Relay: &RelayConfig{DialOut: true}}}
+	w := &Worker{instance: "unit-instance", cfg: Config{Name: "worker", Relay: &RelayConfig{DialOut: true}}}
 	if _, _, err := w.CreateSession(context.Background(), "offer"); !errors.Is(err, ErrNotEstablished) {
 		t.Fatalf("unbound create accepted: %v", err)
 	}

@@ -500,12 +500,12 @@ func (g *procedure) measureDefinition(ctx context.Context, gate operator.Gate, p
 					owned = append(owned, call)
 				}
 			}
-			if !ok || !local.InventoryKnown || local.Truncated || local.Sessions != len(owned) || local.Inventory == nil || len(local.Inventory) != len(owned) {
+			if !ok || local.Instance == "" || !local.InventoryKnown || local.Truncated || local.Sessions != len(owned) || local.Inventory == nil || len(local.Inventory) != len(owned) {
 				return fault("missing-independent-admission-inventory")
 			}
 			for _, call := range owned {
 				if !slices.ContainsFunc(local.Inventory, func(i mediaworker.InstalledSession) bool {
-					return i.ID == call.ID && i.Epoch == call.Epoch && i.Owner == c.Parameters.Workers[w].Media
+					return i.ID == call.ID && i.Epoch == call.Epoch && i.Owner.Name == w && i.Owner.Instance == local.Instance
 				}) {
 					return fault("missing-independent-admission-inventory")
 				}

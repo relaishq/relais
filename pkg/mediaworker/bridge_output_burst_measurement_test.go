@@ -70,7 +70,7 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 	redis, err := sessionstore.NewRedis(context.Background(), storage.RedisConfig{Addr: redistestenv.Address(t), Prefix: "bridge-burst:" + rand.Text() + ":"}, make([]byte, 32))
 	require.NoError(t, err)
 	counted := &bridgeMeasuredStore{Store: redis, component: redis}
-	lease, err := redis.Claim(context.Background(), source.id, source.worker.localAddr, time.Hour)
+	lease, err := redis.Claim(context.Background(), source.id, source.worker.OwnerID(), time.Hour)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, redis.Release(context.Background(), lease))
@@ -312,7 +312,7 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 			targetCfg.Agent.BridgeOutput = s.agent.v2.bridge.limits
 			s.mu.Unlock()
 			var targetWire *dtlsWireConn
-			target, targetWire = bridgeResumeWorker(targetCfg, s.worker.localAddr)
+			target, targetWire = bridgeResumeWorker(targetCfg, s.worker.OwnerID())
 			attach(target, targetWire, func() *session { return target.session(source.id) })
 			moveAt := time.Now()
 			producedBefore := produced.Load()

@@ -151,7 +151,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 		}
 	}()
 	p.mu.Lock()
-	source := p.owner(lease.Worker)
+	source := p.leaseOwnerLocked(lease.Worker)
 	if source != nil {
 		source.outgoingMoves++
 		defer func() { p.mu.Lock(); source.outgoingMoves--; p.mu.Unlock() }()
@@ -310,7 +310,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 	res.Result.StateBytes = len(state)
 	// A malformed copy keeps the plain release; resume would reject it anyway.
 	move.exported, _ = mediaworker.SnapshotConsumedInput(state)
-	transferred, err := m.transfer(movediag.Phase(ctx, "transfer"), lease, target.addr)
+	transferred, err := m.transfer(movediag.Phase(ctx, "transfer"), lease, p.ownerID(target))
 	if err != nil {
 		if m.retainUncertainMove(move, err) {
 			return res, err
@@ -379,7 +379,7 @@ func (m *moveRecovery) rollback(move *moveTransfer, result *mediaworker.Handover
 	checkpointOutside := false
 	if transferred {
 		from := lease
-		lease, err = m.transfer(ctx, lease, source.addr)
+		lease, err = m.transfer(ctx, lease, p.ownerID(source))
 		routed := source.addr
 		if rerouted {
 			routed = netip.AddrPort{}
@@ -474,7 +474,7 @@ func (m *moveRecovery) rollback(move *moveTransfer, result *mediaworker.Handover
 
 // transfer adopts an exact candidate after uncertainty. Only settlement can
 // prove a negative; a failed Get must never trigger rollback of a committed move.
-func (m *moveRecovery) transfer(ctx context.Context, from sessionstore.Lease, to netip.AddrPort) (sessionstore.Lease, error) {
+func (m *moveRecovery) transfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID) (sessionstore.Lease, error) {
 	p := m.plane
 	if p.restart != nil {
 		if !p.controlAuthority() {
@@ -503,7 +503,7 @@ func (m *moveRecovery) transfer(ctx context.Context, from sessionstore.Lease, to
 		ctx = sessionstore.WithTransitionIntent(ctx, c.id, c.intent.Token)
 	}
 	p.mu.Lock()
-	source := p.owner(from.Worker)
+	source := p.leaseOwnerLocked(from.Worker)
 	if source != nil {
 		source.transfers++
 		if source.observation.dead {
@@ -571,8 +571,10 @@ func (m *moveRecovery) retainUncertainMove(move *moveTransfer, cause error) bool
 		m.pending[source] = make(map[string]*moveTransfer)
 	}
 	excluded := map[netip.AddrPort]bool{source.addr: true}
-	if transient.Candidate.Worker == source.addr {
-		excluded = map[netip.AddrPort]bool{from.Worker: true}
+	if transient.Candidate.Worker == source.ownerIDLocked() {
+		if previous := p.leaseOwnerLocked(from.Worker); previous != nil {
+			excluded = map[netip.AddrPort]bool{previous.addr: true}
+		}
 	}
 	move.candidate, move.routedLease, move.excluded = transient.Candidate, from, excluded
 	move.attemptLimit, move.planned = maxResumeAttempts, true

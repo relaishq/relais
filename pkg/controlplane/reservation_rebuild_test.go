@@ -9,6 +9,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
@@ -48,10 +50,10 @@ func TestUnmatchedCreateRecovery(t *testing.T) {
 				var claim sessionstore.Lease
 				if scenario == "surviving_claim" || scenario == "candidate" {
 					var err error
-					claim, err = store.Claim(sessionstore.WithCreateReservation(ctx, key), "call", worker.LocalAddr(), time.Minute)
+					claim, err = store.Claim(sessionstore.WithCreateReservation(ctx, key), "call", worker.OwnerID(), time.Minute)
 					require.NoError(t, err)
 					if scenario == "candidate" {
-						require.NoError(t, p.restart.store.PutControlIntent(ctx, sessionstore.ControlIntent{ID: "call", Token: "move", Kind: "move", Lease: sessionstore.Lease{SessionID: claim.SessionID, Worker: netip.MustParseAddrPort("127.0.0.1:2"), Epoch: claim.Epoch + 1}, Candidate: &claim, Started: time.Now()}))
+						require.NoError(t, p.restart.store.PutControlIntent(ctx, sessionstore.ControlIntent{ID: "call", Token: "move", Kind: "move", Lease: sessionstore.Lease{SessionID: claim.SessionID, Worker: testowner.ID("worker-2"), Epoch: claim.Epoch + 1}, Candidate: &claim, Started: time.Now()}))
 						require.NoError(t, store.Release(ctx, claim))
 					}
 				}
@@ -108,7 +110,7 @@ func TestUnclearLiveMemberAtRebuild(t *testing.T) {
 		require.NoError(t, err)
 		old, err := store.Get(ctx, id)
 		require.NoError(t, err)
-		_, err = store.Transfer(ctx, old, b.addr, time.Minute)
+		_, err = store.Transfer(ctx, old, b.OwnerID(), time.Minute)
 		require.NoError(t, err)
 		// A second, independent member can still be rebuilt and retired.
 		other, _, err := p.Create(ctx, "second offer", "b")
@@ -203,8 +205,8 @@ func TestCreateLostBeforeClaimSettlesAfterInstanceRetirement(t *testing.T) {
 		store := sessionstore.NewMemory()
 		ctx := t.Context()
 		addr := netip.MustParseAddrPort("127.0.0.1:9")
-		old := &crashBeforeClaim{fakeWorker: &fakeWorker{addr: addr, store: store}, instance: "old"}
-		replacement := &crashBeforeClaim{fakeWorker: &fakeWorker{addr: addr, store: store}, instance: "new"}
+		old := &crashBeforeClaim{fakeWorker: &fakeWorker{name: "a", addr: addr, store: store}, instance: "old"}
+		replacement := &crashBeforeClaim{fakeWorker: &fakeWorker{name: "a", addr: addr, store: store}, instance: "new"}
 		control := func(worker *crashBeforeClaim) *Plane {
 			p := New(&fakeRelay{}, store)
 			require.NoError(t, p.register("a", addr, worker, worker.instance, true))
@@ -282,7 +284,7 @@ func TestUnrelatedOperationDoesNotPinExpiredReservation(t *testing.T) {
 		worker, _ := newWakeCreateWorker(t, store)
 		p := controlForWakeTest(t, store, worker)
 		key := oldDispatch(t, p, worker.StatusSnapshot().Instance, 10*time.Minute)
-		_, err := store.Claim(sessionstore.WithCreateReservation(ctx, mediaworker.NewCreateKey()), "other", worker.LocalAddr(), time.Minute)
+		_, err := store.Claim(sessionstore.WithCreateReservation(ctx, mediaworker.NewCreateKey()), "other", worker.OwnerID(), time.Minute)
 		require.NoError(t, err)
 		prior, err := store.Get(ctx, "other")
 		require.NoError(t, err)

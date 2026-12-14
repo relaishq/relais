@@ -108,8 +108,7 @@ func testLoopbackProcessCut(t *testing.T, binary, addr, cut string) {
 	}
 	source, target := start("0"), start("1")
 	for i, p := range []*externalWorker{source, target} {
-		r.AddWorker(p.addr)
-		require.NoError(t, plane.Register(strconv.Itoa(i), p.addr, p.remote))
+		registerProcessWorker(t, ctx, plane, r, strconv.Itoa(i), p.addr, p.remote)
 	}
 	runCtx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})

@@ -47,10 +47,10 @@ func checkpointAgentWorkers(t *testing.T, factory agent.Factory) (*agentCheckpoi
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
 	create := func() *Worker {
-		w, err := New(Config{Agent: AgentConfig{Factory: factory}, SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
+		w, err := New(Config{Name: "worker", Agent: AgentConfig{Factory: factory}, SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
-		r.AddWorker(w.LocalAddr())
+		require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 		return w
 	}
 	return store, create(), create()
@@ -76,13 +76,13 @@ func TestAgentCancelledResumeCheckpointPreservesLease(t *testing.T) {
 			require.NoError(t, err)
 			lease, err := store.Get(context.Background(), call.id)
 			require.NoError(t, err)
-			lease, err = store.Transfer(context.Background(), lease, target.LocalAddr(), time.Minute)
+			lease, err = store.Transfer(context.Background(), lease, target.OwnerID(), time.Minute)
 			require.NoError(t, err)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			store.mu.Lock()
 			store.beforePut = func(l sessionstore.Lease) {
-				if l.Worker == target.LocalAddr() {
+				if l.Worker == target.OwnerID() {
 					cancel()
 				}
 			}
@@ -99,7 +99,7 @@ func TestAgentCancelledResumeCheckpointPreservesLease(t *testing.T) {
 			store.mu.Lock()
 			store.beforePut = nil
 			store.mu.Unlock()
-			lease, err = store.Transfer(context.Background(), retained, source.LocalAddr(), time.Minute)
+			lease, err = store.Transfer(context.Background(), retained, source.OwnerID(), time.Minute)
 			require.NoError(t, err)
 			_, err = source.ResumeSession(state, ResumeOptions{Lease: lease})
 			require.NoError(t, err)

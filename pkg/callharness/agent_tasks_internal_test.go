@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -397,7 +396,7 @@ type taskOutageStore struct {
 	blocked      atomic.Bool
 	failed       atomic.Int32
 	acknowledged atomic.Int32
-	source       netip.AddrPort
+	source       sessionstore.OwnerID
 }
 
 func (s *taskOutageStore) PutState(ctx context.Context, lease sessionstore.Lease, data []byte) error {
@@ -444,7 +443,7 @@ func TestV2TasksForcedCheckpointOutage(t *testing.T) {
 				// Suppress coalesced writes while the intent differs from the last
 				// acknowledged state, so every observed failure is a forced retry.
 				sys := startAgentHarness(t, gate, agentHarnessSettings{v2: regs, saveInterval: time.Hour})
-				gate.source = sys.workers[0].LocalAddr()
+				gate.source = sys.workers[0].OwnerID()
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				call, err := sys.h.Dial(ctx, CallOptions{})
@@ -575,7 +574,7 @@ func TestV2TasksLocalResultsDuringOutage(t *testing.T) {
 		specs := []agent.TaskSpec{{Step: "effect", Kind: "test/v1", Class: agent.SideEffecting, Resume: agent.Retry, Timeout: 10 * time.Second}, {Step: "local", Kind: "test/v1", Class: agent.ReadOnly, Request: []byte("recording"), Timeout: 10 * time.Second}}
 		regs, results := taskRegistrations(specs, [2]agent.TaskHandler{handler, handler}, false)
 		sys := startAgentHarness(t, gate, agentHarnessSettings{v2: regs, saveInterval: time.Hour})
-		gate.source = sys.workers[0].LocalAddr()
+		gate.source = sys.workers[0].OwnerID()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		call, err := sys.h.Dial(ctx, CallOptions{})

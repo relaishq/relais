@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -24,7 +23,7 @@ func TestComponentClusterInventoryAndScriptReload(t *testing.T) {
 	leases := map[string]Lease{}
 	for i := 0; len(primaries) < 3 && i < 100; i++ {
 		id := fmt.Sprintf("inventory-%d", i)
-		lease, err := r.Claim(ctx, id, netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, id, fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		tuple, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(id), StateVersion: 1})
 		require.NoError(t, err)
@@ -64,7 +63,7 @@ func TestComponentClusterLegacySlotMigration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cluster := r.client.(*redis.ClusterClient)
-	lease, err := r.Claim(ctx, "migration", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+	lease, err := r.Claim(ctx, "migration", fixtureOwner("w23456"), time.Minute)
 	require.NoError(t, err)
 	first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 	require.NoError(t, err)
@@ -140,7 +139,7 @@ func TestComponentClusterLegacySlotMigration(t *testing.T) {
 func TestComponentInventoryIncludesLegacyRotation(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "legacy-key-inventory", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "legacy-key-inventory", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, r.PutState(ctx, lease, []byte("legacy snapshot")))
 		counts, err := r.ComponentKeyInventory(ctx)

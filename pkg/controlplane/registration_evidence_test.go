@@ -138,7 +138,7 @@ func TestRetirementReportsControlContact(t *testing.T) {
 	p.SetRelayReady(true)
 	p.ConfigureWorkerRegistration(fixtureCredential, true)
 	addr := netip.MustParseAddrPort("127.0.0.1:24573")
-	require.NoError(t, p.Register("dynamic", addr, p.HTTPWorker("dynamic", "http://127.0.0.1:24132", nil)))
+	require.NoError(t, p.RegisterObservedWorker("dynamic", p.HTTPWorker("dynamic", "http://127.0.0.1:24132", nil), mediaworker.WorkerStatus{Address: addr, Instance: "dynamic-instance"}))
 	w := p.workers["dynamic"]
 	heartbeat := time.Now().Add(-4 * time.Minute)
 	w.observation.lastHeartbeat = heartbeat

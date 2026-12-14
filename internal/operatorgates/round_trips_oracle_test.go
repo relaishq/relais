@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/operator"
@@ -91,9 +93,9 @@ func (w *roundTripWorld) data(op string) any {
 	case "worker-status":
 		installed := []mediaworker.InstalledSession{}
 		if !w.noCalls && w.call.Owner == e.Worker {
-			installed = append(installed, mediaworker.InstalledSession{ID: w.call.ID, Epoch: w.call.Epoch, Owner: w.runtime.Config.Parameters.Workers[e.Worker].Media})
+			installed = append(installed, mediaworker.InstalledSession{ID: w.call.ID, Epoch: w.call.Epoch, Owner: testowner.ID(e.Worker)})
 		}
-		return mediaworker.WorkerStatus{InventoryKnown: true, Sessions: len(installed), Inventory: installed}
+		return mediaworker.WorkerStatus{Address: w.runtime.Config.Parameters.Workers[e.Worker].Media, Instance: testowner.ID(e.Worker).Instance, InventoryKnown: true, Sessions: len(installed), Inventory: installed}
 	case "telemetry":
 		return HostTelemetry{}
 	}
@@ -120,7 +122,7 @@ func newRoundTripWorld(t *testing.T, batch bool) (*roundTripWorld, ProcedurePort
 		if req.Action == "inventory" || req.Action == "clock" {
 			return original(req)
 		}
-		if req.Action == "worker-status" {
+		if req.Action == "worker-status" || req.Action == "worker-empty" || req.Action == "store-status" {
 			match := regexp.MustCompile(`p=json.loads\(base64.b64decode\('([^']+)'\)\)`).FindSubmatch(req.Script)
 			if len(match) != 2 {
 				t.Fatal("missing fixed process parameters")
@@ -129,8 +131,16 @@ func newRoundTripWorld(t *testing.T, batch bool) (*roundTripWorld, ProcedurePort
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = json.Unmarshal(raw, &w.extra); err != nil {
+			var params struct {
+				ProcessExtra
+				RedisKeyContract int `json:"redisKeyContract"`
+			}
+			if err = json.Unmarshal(raw, &params); err != nil {
 				t.Fatal(err)
+			}
+			w.extra = params.ProcessExtra
+			if req.Action != "worker-status" && params.RedisKeyContract != 1 {
+				t.Fatalf("%s received Redis layout %d for the pinned release fixture", req.Action, params.RedisKeyContract)
 			}
 		}
 		data := w.data(req.Action)

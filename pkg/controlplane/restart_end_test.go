@@ -29,7 +29,7 @@ func TestRebuildEndsRecordedTenure(t *testing.T) {
 				require.NoError(t, journal.PutControlIntent(ctx, intent))
 				target := old
 				if path == "candidate" {
-					target, err = store.Transfer(sessionstore.WithTransitionIntent(ctx, id, intent.Token), old, b.addr, time.Minute)
+					target, err = store.Transfer(sessionstore.WithTransitionIntent(ctx, id, intent.Token), old, b.OwnerID(), time.Minute)
 					require.NoError(t, err)
 				}
 				if path == "already-released" {
@@ -64,7 +64,7 @@ func TestInterruptedEndWithOptionalFrameDeletion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			p, a, _, base := setup(t)
-			lease, err := p.store.Claim(ctx, "interrupted", a.addr, time.Minute)
+			lease, err := p.store.Claim(ctx, "interrupted", a.OwnerID(), time.Minute)
 			require.NoError(t, err)
 			relay := &terminalTenureRelay{fakeRelay: base}
 			p.SetRelay(relay)
@@ -107,7 +107,7 @@ func TestInterruptedEndPreservesReusedID(t *testing.T) {
 		journal := store.(sessionstore.ControlStore)
 		intent := sessionstore.ControlIntent{ID: id, Lease: old, Kind: "end", Token: "interrupted"}
 		require.NoError(t, journal.PutControlIntent(ctx, intent))
-		candidate, err := store.Transfer(sessionstore.WithTransitionIntent(ctx, id, intent.Token), old, b.addr, time.Minute)
+		candidate, err := store.Transfer(sessionstore.WithTransitionIntent(ctx, id, intent.Token), old, b.OwnerID(), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, store.Release(ctx, candidate))
 		a.next = 0
@@ -180,7 +180,7 @@ func TestReclaimedCallSurvivesEndCleanupAfterRelease(t *testing.T) {
 		ended, err := p.store.Get(ctx, id)
 		require.ErrorIs(t, err, sessionstore.ErrEnded)
 		require.True(t, sameTenure(old, ended))
-		next, err = p.store.Claim(ctx, id, a.addr, time.Minute)
+		next, err = p.store.Claim(ctx, id, a.OwnerID(), time.Minute)
 		require.NoError(t, err)
 		p.adoptCreatedCall(next, "")
 		require.NoError(t, cache.Append(ctx, id, frame))

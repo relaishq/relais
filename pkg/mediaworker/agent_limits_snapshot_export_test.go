@@ -39,10 +39,10 @@ func TestSnapshotClockStepBackKeepsCheckpointing(t *testing.T) {
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, r.Close()) })
 					reg := agenthost.Registration{Name: "clock/v1", Factory: func(agent.FactoryArgs) agent.Agent { return &snapshotBudgetAgent{} }}
-					w, err := New(Config{SplitCheckpoints: split, Agent: AgentConfig{Factory: agenthost.Factory(reg), CallbackTimeout: time.Second}, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
+					w, err := New(Config{Name: "worker", SplitCheckpoints: split, Agent: AgentConfig{Factory: agenthost.Factory(reg), CallbackTimeout: time.Second}, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, w.Close()) })
-					r.AddWorker(w.LocalAddr())
+					require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 					call, client := dialDTLSCaller(t, w)
 					defer client.Close()
 					sess := w.session(call.id)
@@ -88,7 +88,7 @@ func TestSnapshotSettings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			l := SnapshotLimits{}.defaults()
 			tc.change(&l)
-			w, err := New(Config{SnapshotLimits: l, SnapshotInterval: tc.interval, Agent: AgentConfig{Registrations: map[string]legacy.Factory{"unit/v1": agenthost.Factory(agenthost.Registration{})}}})
+			w, err := New(Config{Name: "worker", SnapshotLimits: l, SnapshotInterval: tc.interval, Agent: AgentConfig{Registrations: map[string]legacy.Factory{"unit/v1": agenthost.Factory(agenthost.Registration{})}}})
 			if w != nil {
 				require.NoError(t, w.Close())
 			}
@@ -103,7 +103,7 @@ func TestSnapshotSettings(t *testing.T) {
 
 func TestExportCarriesCurrentQuota(t *testing.T) {
 	reg := agenthost.Registration{Name: "quota/v1", Factory: func(agent.FactoryArgs) agent.Agent { return &snapshotBudgetAgent{} }}
-	w, err := New(Config{Agent: AgentConfig{Factory: agenthost.Factory(reg)}})
+	w, err := New(Config{Name: "worker", Agent: AgentConfig{Factory: agenthost.Factory(reg)}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	call, client := dialDTLSCaller(t, w)
@@ -192,11 +192,11 @@ func TestExportQuotaOnStores(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, r.Close()) })
 		reg := agenthost.Registration{Name: "quota-store/v1", Factory: func(agent.FactoryArgs) agent.Agent { return &snapshotBudgetAgent{} }}
-		cfg := Config{Agent: AgentConfig{Factory: agenthost.Factory(reg)}, SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}}
+		cfg := Config{Name: "worker", Agent: AgentConfig{Factory: agenthost.Factory(reg)}, SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}}
 		source, err := New(cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, source.Close()) })
-		r.AddWorker(source.LocalAddr())
+		require.NoError(t, r.RegisterOwner(source.OwnerID(), source.LocalAddr()))
 		target, err := New(cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, target.Close()) })
@@ -218,7 +218,7 @@ func TestExportQuotaOnStores(t *testing.T) {
 		require.Less(t, before, uint64(source.cfg.SnapshotLimits.BurstBytes*3/4))
 		lease, err := store.Get(context.Background(), call.id)
 		require.NoError(t, err)
-		lease, err = store.Transfer(context.Background(), lease, target.LocalAddr(), time.Minute)
+		lease, err = store.Transfer(context.Background(), lease, target.OwnerID(), time.Minute)
 		require.NoError(t, err)
 		// Redis clock samples have millisecond resolution. Wait for the actual
 		// store sample to reach the exported sample rather than assume this setup
@@ -266,7 +266,7 @@ func TestExportPreservesEmitSpacing(t *testing.T) {
 			return nil
 		},
 	}}
-	w, err := New(Config{Agent: AgentConfig{Factory: agenthost.Factory(reg)}})
+	w, err := New(Config{Name: "worker", Agent: AgentConfig{Factory: agenthost.Factory(reg)}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	call, client := dialDTLSCaller(t, w)

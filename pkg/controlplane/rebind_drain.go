@@ -138,7 +138,7 @@ func (l *WorkerLinks) startRebindDrain(e *linkEntry, w *registration, target net
 
 // A dead worker may be replaced before it acknowledges its new leg. Remove
 // both abandoned endpoints before forgetting the pending cleanup identity.
-func (l *WorkerLinks) cleanupReplacedRebind(ctx context.Context, w *registration, to netip.AddrPort) error {
+func (l *WorkerLinks) cleanupReplacedRebind(ctx context.Context, w *registration, to netip.AddrPort, relay *RemoteRelay) error {
 	p := l.plane
 	p.mu.Lock()
 	previous, from, target := w.previousAddr, w.addr, w.rebindTarget
@@ -146,18 +146,18 @@ func (l *WorkerLinks) cleanupReplacedRebind(ctx context.Context, w *registration
 	if !previous.IsValid() && !target.IsValid() {
 		return nil
 	}
+	leases, err := p.store.ListByWorker(ctx, p.ownerID(w))
+	if err != nil {
+		return err
+	}
+	if len(leases) != 0 {
+		return ErrWorkerLinkUnavailable
+	}
 	for _, address := range []netip.AddrPort{previous, from} {
 		if !address.IsValid() || address == to {
 			continue
 		}
-		leases, err := p.store.ListByWorker(ctx, address)
-		if err != nil {
-			return err
-		}
-		if len(leases) != 0 {
-			return ErrWorkerLinkUnavailable
-		}
-		if err := l.relay.RemoveWorker(ctx, address); err != nil {
+		if err := relay.RemoveWorker(ctx, address); err != nil {
 			return err
 		}
 	}

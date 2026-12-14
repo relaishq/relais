@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/redis/go-redis/v9"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/redisendpoint"
@@ -75,7 +77,7 @@ func TestControlTemplateACLMutationReadiness(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			workerAddress := netip.MustParseAddrPort("127.0.0.1:23456")
 			worker := fixtureServer("worker", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				privateapi.Write(w, mediaworker.WorkerStatus{Address: workerAddress, InventoryKnown: true})
+				privateapi.Write(w, mediaworker.WorkerStatus{Address: workerAddress, Instance: testowner.ID("a").Instance, InventoryKnown: true})
 			}))
 			t.Cleanup(worker.Close)
 			plane := New(&fakeRelay{}, store)

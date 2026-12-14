@@ -64,6 +64,9 @@ func (s *Session) observeHostRequest(ctx context.Context, p Peer, op operator.Op
 }
 
 func (s *Session) FreshInventory(ctx context.Context, p Peer, pins []inventory.Pin, end time.Duration, deployedSHA string, requireRunning bool) (releasecompat.Pool, error) {
+	s.mu.Lock()
+	s.inventoryKeyContract = 0
+	s.mu.Unlock()
 	if err := inventory.ValidatePins(pins, s.scenario); err != nil {
 		return releasecompat.Pool{}, err
 	}
@@ -97,6 +100,16 @@ func (s *Session) FreshInventory(ctx context.Context, p Peer, pins []inventory.P
 	}
 	s.mu.Lock()
 	s.inventoryComponents = components
+	// Store reads use the layout shared by the verified release manifests.
+	// A mixed pool cannot establish one owner representation.
+	for i, row := range pool.Participants {
+		if i == 0 {
+			s.inventoryKeyContract = row.Manifest.KeyContract
+		} else if row.Manifest.KeyContract != s.inventoryKeyContract {
+			s.inventoryKeyContract = 0
+			break
+		}
+	}
 	s.mu.Unlock()
 	return pool, nil
 }

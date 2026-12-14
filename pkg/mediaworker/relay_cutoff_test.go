@@ -27,7 +27,7 @@ func TestWorkerEnrollmentAddsRelaySlotAfterEnrollment(t *testing.T) {
 		addr := listenTestUDP(t).LocalAddr().(*net.UDPAddr).AddrPort()
 		slots = append(slots, RelaySlot{ID: id, Leg: addr, Public: addr})
 	}
-	w, err := New(Config{Relay: &RelayConfig{Owners: store, Addr: slots[0].Leg, PublicAddr: slots[0].Public}})
+	w, err := New(Config{Name: "worker", Relay: &RelayConfig{Owners: store, Addr: slots[0].Leg, PublicAddr: slots[0].Public}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	require.NoError(t, w.ConfigureRelays(t.Context(), relayEnrollment(slots[:1], 1)))
@@ -48,7 +48,7 @@ func TestLostRelaySetCutsOffBothDirections(t *testing.T) {
 			addr := sock.LocalAddr().(*net.UDPAddr).AddrPort()
 			slots = append(slots, RelaySlot{ID: id, Leg: addr, Public: addr})
 		}
-		w, err := New(Config{SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: slots[0].Leg, PublicAddr: slots[0].Public, LeaseRenewInterval: time.Hour}})
+		w, err := New(Config{Name: "worker", SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: slots[0].Leg, PublicAddr: slots[0].Public, LeaseRenewInterval: time.Hour}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		require.NoError(t, w.ConfigureRelays(ctx, relayEnrollment(slots, 1)))

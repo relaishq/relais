@@ -266,11 +266,15 @@ func (p *Plane) Register(name string, addr netip.AddrPort, worker Worker) error 
 			return err
 		}
 	}
-	return p.register(name, addr, worker, "", true)
+	instance, err := staticWorkerInstance(name, worker)
+	if err != nil {
+		return err
+	}
+	return p.register(name, addr, worker, instance, true)
 }
 
 func (p *Plane) register(name string, addr netip.AddrPort, worker Worker, instance string, enroll bool) error {
-	if name == "" || !addr.IsValid() || worker == nil {
+	if name == "" || worker == nil || !addr.IsValid() && !p.workerUsesLink(name, worker) {
 		return errors.New("controlplane: worker needs name, address and interface")
 	}
 	p.relayPlacement.RLock()
@@ -284,7 +288,7 @@ func (p *Plane) register(name string, addr netip.AddrPort, worker Worker, instan
 	}
 
 	for _, w := range p.workers {
-		if w.addr == addr {
+		if addr.IsValid() && w.addr == addr {
 			p.mu.Unlock()
 			return errors.New("controlplane: duplicate worker address")
 		}
@@ -313,7 +317,7 @@ func (p *Plane) register(name string, addr netip.AddrPort, worker Worker, instan
 		return errors.New("controlplane: duplicate worker name")
 	}
 	for _, w := range p.workers {
-		if w.addr == addr {
+		if addr.IsValid() && w.addr == addr {
 			p.mu.Unlock()
 			return errors.New("controlplane: duplicate worker address")
 		}
@@ -659,7 +663,7 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 			}
 			reply, err = dispatchScopedCreate(createCtx, keyed, intent, request)
 			id, answer, placed = reply.ID, reply.Answer, reply.Lease
-			if err == nil && (reply.Answer == "" || reply.ID == "" || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != w.addr || reply.Lease.Epoch == 0) {
+			if err == nil && (reply.Answer == "" || reply.ID == "" || reply.Lease.SessionID != reply.ID || reply.Lease.Worker != p.ownerID(w) || reply.Lease.Epoch == 0) {
 				err = mediaworker.ErrCreatePending
 			}
 		} else if worker, ok := w.worker.(relayChangeWorker); ok && slot != "" {
@@ -695,7 +699,7 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 
 	observed := placed
 	if placed.Epoch == 0 {
-		placed = sessionstore.Lease{SessionID: id, Worker: w.addr}
+		placed = sessionstore.Lease{SessionID: id, Worker: p.ownerID(w)}
 		observed = placed
 		if lease, err := p.store.Get(ctx, id); err == nil {
 			observed = lease
@@ -744,7 +748,7 @@ func (p *Plane) end(ctx context.Context, id string, expected *sessionstore.Lease
 		return sessionstore.ErrLeaseLost
 	}
 	p.mu.Lock()
-	w := p.owner(lease.Worker)
+	w := p.leaseOwnerLocked(lease.Worker)
 	p.mu.Unlock()
 	if w == nil {
 		return ErrUnknownCall
@@ -898,11 +902,15 @@ func (p *Plane) moveRequest(ctx context.Context, id, to string) (MoveResult, err
 		return MoveResult{}, err
 	}
 
-	if err := p.waitWorkerLink(ctx, lease.Worker); err != nil {
+	source, err := p.ownerAddress(lease.Worker)
+	if err != nil {
+		return MoveResult{}, err
+	}
+	if err := p.waitWorkerLink(ctx, source); err != nil {
 		return MoveResult{}, err
 	}
 
-	target, err := p.pickCapacity(ctx, to, map[netip.AddrPort]bool{lease.Worker: true}, false, id)
+	target, err := p.pickCapacity(ctx, to, map[netip.AddrPort]bool{source: true}, false, id)
 	if err != nil {
 		return MoveResult{}, err
 	}
@@ -1014,7 +1022,7 @@ func (p *Plane) drain(ctx context.Context, name string, source *registration) (m
 	}
 
 	p.mu.Unlock()
-	leases, err := p.store.ListByWorker(ctx, w.addr)
+	leases, err := p.store.ListByWorker(ctx, p.ownerID(w))
 	if err != nil {
 		return nil, err
 	}
@@ -1090,7 +1098,7 @@ func (p *Plane) drain(ctx context.Context, name string, source *registration) (m
 				errs[i] = err
 				return
 			}
-			if current.Worker != w.addr || current.Epoch != j.lease.Epoch {
+			if current.Worker != p.ownerID(w) || current.Epoch != j.lease.Epoch {
 				errs[i] = sessionstore.ErrLeaseLost
 				return
 			}
@@ -1220,12 +1228,12 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 			}
 		}
 		c.rememberLease(lease)
-		cs.Address, cs.Epoch = lease.Worker, lease.Epoch
-		for i := range status.Workers {
-			if status.Workers[i].Address == lease.Worker {
-				cs.Owner = status.Workers[i].Name
-			}
+		cs.Owner, cs.Epoch = lease.Worker.Name, lease.Epoch
+		p.mu.Lock()
+		if w := p.leaseOwnerLocked(lease.Worker); w != nil {
+			cs.Address = w.addr
 		}
+		p.mu.Unlock()
 
 		status.Calls = append(status.Calls, cs)
 	}

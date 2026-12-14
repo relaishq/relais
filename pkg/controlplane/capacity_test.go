@@ -148,7 +148,7 @@ type capturedLoadStore struct {
 	captured, release chan struct{}
 }
 
-func (s *capturedLoadStore) ListByWorker(ctx context.Context, addr netip.AddrPort) ([]sessionstore.Lease, error) {
+func (s *capturedLoadStore) ListByWorker(ctx context.Context, addr sessionstore.OwnerID) ([]sessionstore.Lease, error) {
 	leases, err := s.Store.ListByWorker(ctx, addr)
 	if s.once.CompareAndSwap(false, true) {
 		close(s.captured)
@@ -194,7 +194,7 @@ func TestWorkerCapConcurrentCreates(t *testing.T) {
 	_, _, err := p.Create(context.Background(), "offer", "")
 	require.ErrorIs(t, err, ErrAtCapacity)
 	for _, w := range []*fakeWorker{a, b} {
-		leases, err := p.store.ListByWorker(context.Background(), w.addr)
+		leases, err := p.store.ListByWorker(context.Background(), w.OwnerID())
 		require.NoError(t, err)
 		require.Len(t, leases, 3)
 	}
@@ -212,7 +212,7 @@ func TestWorkerCapConcurrentCreatesWithUnrelatedLease(t *testing.T) {
 	defer func() { close(gate.release); require.NoError(t, <-done) }()
 
 	// A lease appearing after admission need not belong to the held create.
-	_, err := p.store.Claim(ctx, "unrelated", a.addr, time.Minute)
+	_, err := p.store.Claim(ctx, "unrelated", a.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	start := make(chan struct{})
 	var admitted atomic.Int64
@@ -248,7 +248,7 @@ func TestWorkerCapPlannedMoveAndDrainStayPut(t *testing.T) {
 	require.Empty(t, moves)
 	require.True(t, a.runs(id))
 	require.False(t, b.runs(id))
-	leases, err := p.store.ListByWorker(ctx, b.addr)
+	leases, err := p.store.ListByWorker(ctx, b.OwnerID())
 	require.NoError(t, err)
 	require.Len(t, leases, 1)
 }
@@ -306,7 +306,7 @@ func TestPoolSampleMissingStaleAndRefreshFailure(t *testing.T) {
 	body := planeMetricsBody(p)
 	require.Contains(t, body, "relais_control_pool_sample_valid 0")
 	require.NotContains(t, body, "\nrelais_control_pool_demand ")
-	_, err := p.store.Claim(context.Background(), "existing", a.addr, time.Minute)
+	_, err := p.store.Claim(context.Background(), "existing", a.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, p.SamplePool(context.Background()))
 	p.mu.Lock()
@@ -369,7 +369,7 @@ func TestWorkerCapKeepsRollbackSlot(t *testing.T) {
 	require.ErrorContains(t, <-done, "rolled back")
 	require.True(t, a.runs(id))
 	require.False(t, b.runs(id))
-	leases, err := p.store.ListByWorker(context.Background(), a.addr)
+	leases, err := p.store.ListByWorker(context.Background(), a.OwnerID())
 	require.NoError(t, err)
 	require.Len(t, leases, 1)
 }
@@ -379,7 +379,7 @@ type unavailableObservationStore struct{ sessionstore.Store }
 func (s unavailableObservationStore) Get(context.Context, string) (sessionstore.Lease, error) {
 	return sessionstore.Lease{}, sessionstore.ErrTransient
 }
-func (s unavailableObservationStore) ListByWorker(context.Context, netip.AddrPort) ([]sessionstore.Lease, error) {
+func (s unavailableObservationStore) ListByWorker(context.Context, sessionstore.OwnerID) ([]sessionstore.Lease, error) {
 	return nil, sessionstore.ErrTransient
 }
 func TestPoolSampleAvailableDuringOwnershipOutage(t *testing.T) {
@@ -448,7 +448,7 @@ func TestWorkerCapRetainedMoveAtBudget(t *testing.T) {
 	p.recovery.recover(ctx, source, *pending, time.Now())
 	require.True(t, b.runs(id), "the retained lease already consumes the destination slot")
 	require.Empty(t, recoveryWork(p, source))
-	leases, err := p.store.ListByWorker(ctx, b.addr)
+	leases, err := p.store.ListByWorker(ctx, b.OwnerID())
 	require.NoError(t, err)
 	require.Len(t, leases, 1)
 }

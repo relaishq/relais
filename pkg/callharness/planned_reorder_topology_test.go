@@ -86,23 +86,6 @@ func (a legAddrs) proxy(addr netip.AddrPort) netip.AddrPort {
 	return addr
 }
 
-// legOwners lets the relay route each session to its owner's proxy.
-type legOwners struct {
-	store sessionstore.Store
-	addrs legAddrs
-}
-
-func (o legOwners) Owner(ctx context.Context, id string) (netip.AddrPort, error) {
-	owner, err := o.store.Owner(ctx, id)
-	return o.addrs.proxy(owner), err
-}
-
-func (o legOwners) Get(ctx context.Context, id string) (sessionstore.Lease, error) {
-	lease, err := o.store.Get(ctx, id)
-	lease.Worker = o.addrs.proxy(lease.Worker)
-	return lease, err
-}
-
 // legRelay translates the plane's real worker addresses to proxies on every
 // call through the relay's real private HTTP API (RemoteRelay).
 type legRelay struct {
@@ -136,7 +119,6 @@ func (r legRelay) ReplaySession(ctx context.Context, id string, to netip.AddrPor
 	return r.remote.ReplaySession(ctx, id, r.addrs.proxy(to))
 }
 func (r legRelay) ForgetSessionTenure(ctx context.Context, lease sessionstore.Lease) error {
-	lease.Worker = r.addrs.proxy(lease.Worker)
 	return r.remote.ForgetSessionTenure(ctx, lease)
 }
 
@@ -176,7 +158,7 @@ func startReorderTopology(t *testing.T, opts reorderOptions) *reorderTopology {
 	// The race detector and the proxies' extra hop can slow a loaded worker's
 	// read loop well past the production marker bounds; this harness must
 	// observe every drain rather than an aborted move.
-	cfg := relay.Config{Owners: legOwners{store: store, addrs: addrs}, HoldTimeout: 5 * time.Second, BarrierTimeout: 3 * time.Second, OutputDrainTimeout: 2 * time.Second}
+	cfg := relay.Config{Owners: store, HoldTimeout: 5 * time.Second, BarrierTimeout: 3 * time.Second, OutputDrainTimeout: 2 * time.Second}
 	if opts.buffer {
 		cfg.Buffer = &relay.BufferConfig{}
 	}
@@ -197,14 +179,14 @@ func startReorderTopology(t *testing.T, opts reorderOptions) *reorderTopology {
 		if i < len(opts.agents) {
 			agentConfig = opts.agents[i]
 		}
-		w, err := mediaworker.New(mediaworker.Config{Agent: agentConfig, DisableFrameCache: true, Relay: &mediaworker.RelayConfig{Addr: leg.addr(), PublicAddr: r.PublicAddr(), Owners: store}})
+		w, err := mediaworker.New(mediaworker.Config{Name: strconv.Itoa(i), Agent: agentConfig, DisableFrameCache: true, Relay: &mediaworker.RelayConfig{Addr: leg.addr(), PublicAddr: r.PublicAddr(), Owners: store}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		leg.relay, leg.worker = r.WorkerAddr(), w.LocalAddr()
 		addrs[w.LocalAddr()] = leg.addr()
 		go leg.run()
 		t.Cleanup(func() { _ = leg.conn.Close(); <-leg.done })
-		r.AddWorker(leg.addr())
+		require.NoError(t, r.RegisterOwner(w.OwnerID(), leg.addr()))
 		private := w.PrivateHandler()
 		if opts.workerHandler != nil {
 			private = opts.workerHandler(i, private)

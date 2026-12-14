@@ -303,6 +303,9 @@ func TestFreshInventoryReadsAllHostsAndChecksDeployment(t *testing.T) {
 	if _, err := session.FreshInventory(context.Background(), peer, pins, time.Minute, "different", true); err == nil {
 		t.Fatal("skip-deployed-release-check: wrong deployment accepted")
 	}
+	if session.inventoryKeyContract != 0 {
+		t.Fatal("failed deployment proof retained the previous lease format")
+	}
 	// A definite inventory failure must not reclassify or re-emit prior probes.
 	rows := []clocks.TrackingRow{}
 	for n := int64(-3); n <= 3; n++ {
@@ -339,6 +342,19 @@ func TestFreshInventoryReadsAllHostsAndChecksDeployment(t *testing.T) {
 		}
 		if e := snapshot(); e.CountsByStatus["falsified"] != 1 || len(e.Records) != 0 || e.LossCounts.OmittedRecords != 0 {
 			t.Fatal("inventory recovery churned probe evidence", e)
+		}
+	}
+
+	// Refresh first one host and then the entire fixture to the owner-ID layout.
+	for _, step := range []struct {
+		slots []string
+		want  int
+	}{{[]string{"w2"}, 0}, {inventory.Slots, 12}} {
+		for _, slot := range step.slots {
+			fixtures[slot] = bytes.ReplaceAll(fixtures[slot], []byte(`"redis_key_contract":1,`), []byte(`"redis_key_contract":12,`))
+		}
+		if _, err := session.FreshInventory(t.Context(), peer, pins, time.Minute, "", true); err != nil || session.inventoryKeyContract != step.want {
+			t.Fatalf("observed Redis key contract %d, want %d: %v", session.inventoryKeyContract, step.want, err)
 		}
 	}
 

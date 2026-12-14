@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
@@ -124,11 +126,11 @@ func TestIdleRequiresCompleteQuietInventory(t *testing.T) {
 		r.stats.Holds = 1
 		blocked()
 		r.stats.Holds = 0
-		claim, err := store.Claim(ctx, "owned", addr, time.Minute)
+		claim, err := store.Claim(ctx, "owned", sessionstore.OwnerID{Name: "w", Instance: "worker"}, time.Minute)
 		require.NoError(t, err)
 		blocked()
 		require.NoError(t, store.Release(ctx, claim))
-		claim, err = store.Claim(ctx, "routed", netip.MustParseAddrPort("127.0.0.1:24573"), time.Minute)
+		claim, err = store.Claim(ctx, "routed", testowner.ID("worker-24573"), time.Minute)
 		require.NoError(t, err)
 		now := time.Now()
 		route := sessionstore.Route{SessionID: claim.SessionID, Generation: claim.Epoch, Caller: addr, ConfirmedAt: now, LastAuthenticated: now, ExpiresAt: now.Add(time.Minute)}

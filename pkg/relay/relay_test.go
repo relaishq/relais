@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/pion/stun/v4"
 	"github.com/stretchr/testify/assert"
@@ -696,10 +699,14 @@ func (s *testSystem) restart(t *testing.T) {
 	cfg := s.cfg
 	cfg.PublicAddr = s.relay.PublicAddr().String()
 	cfg.WorkerAddr = s.relay.WorkerAddr().String()
-	cfg.Workers = s.workers
 	var err error
 	s.relay, err = New(cfg)
 	require.NoError(t, err)
+	for _, addr := range s.workers {
+		require.NoError(t, s.relay.RegisterOwner(relayFixtureOwner(addr), addr))
+	}
+	// This fixture returns when enrolled workers can receive restored packets.
+	require.Eventually(t, func() bool { return len(s.relay.pendingRestoreOwners()) == 0 }, time.Second, time.Millisecond)
 }
 
 // worker starts a registered test worker that owns a session.
@@ -708,7 +715,7 @@ func (s *testSystem) worker(t *testing.T, sessionID string) *testWorker {
 
 	w := &testWorker{conn: listenLoopback(t)}
 	claimTestLease(t, s.cfg.Owners, sessionID, w.addr())
-	s.relay.AddWorker(w.addr())
+	require.NoError(t, s.relay.RegisterOwner(relayFixtureOwner(w.addr()), w.addr()))
 	s.workers = append(s.workers, w.addr())
 
 	return w
@@ -849,7 +856,7 @@ func newGatedOwners() *gatedOwners {
 	return &gatedOwners{Memory: sessionstore.NewMemory(), lookups: make(map[string]int)}
 }
 
-func (g *gatedOwners) Owner(ctx context.Context, sessionID string) (netip.AddrPort, error) {
+func (g *gatedOwners) Owner(ctx context.Context, sessionID string) (sessionstore.OwnerID, error) {
 	lease, err := g.Get(ctx, sessionID)
 	return lease.Worker, err
 }
@@ -973,9 +980,13 @@ func receive(t *testing.T, conn *net.UDPConn, d time.Duration) ([]byte, bool) {
 	return buf[:n], true
 }
 
+func relayFixtureOwner(addr netip.AddrPort) sessionstore.OwnerID {
+	return testowner.ID(fmt.Sprintf("worker-%d", addr.Port()))
+}
+
 func claimTestLease(t *testing.T, owners sessionstore.Owners, id string, addr netip.AddrPort) {
 	t.Helper()
-	_, err := owners.(sessionstore.Store).Claim(context.Background(), id, addr, time.Minute)
+	_, err := owners.(sessionstore.Store).Claim(context.Background(), id, relayFixtureOwner(addr), time.Minute)
 	require.NoError(t, err)
 }
 func transferTestLease(t *testing.T, owners sessionstore.Owners, id string, addr netip.AddrPort) {
@@ -983,7 +994,7 @@ func transferTestLease(t *testing.T, owners sessionstore.Owners, id string, addr
 	store := owners.(sessionstore.Store)
 	lease, err := store.Get(context.Background(), id)
 	require.NoError(t, err)
-	_, err = store.Transfer(context.Background(), lease, addr, time.Minute)
+	_, err = store.Transfer(context.Background(), lease, relayFixtureOwner(addr), time.Minute)
 	require.NoError(t, err)
 }
 

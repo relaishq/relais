@@ -50,15 +50,15 @@ func TestRebindFlapBackPreservesOperatorDrain(t *testing.T) {
 
 type heldDrainStore struct {
 	*sessionstore.Memory
-	address          netip.AddrPort
+	owner            sessionstore.OwnerID
 	enabled          atomic.Bool
 	reads            atomic.Int32
 	once             sync.Once
 	entered, release chan struct{}
 }
 
-func (s *heldDrainStore) ListByWorker(ctx context.Context, addr netip.AddrPort) ([]sessionstore.Lease, error) {
-	if addr == s.address && s.enabled.Load() {
+func (s *heldDrainStore) ListByWorker(ctx context.Context, addr sessionstore.OwnerID) ([]sessionstore.Lease, error) {
+	if addr == s.owner && s.enabled.Load() {
 		s.reads.Add(1)
 		s.once.Do(func() {
 			close(s.entered)
@@ -77,7 +77,7 @@ func TestRebindDrainOutlivesCommandBudget(t *testing.T) {
 	store := &heldDrainStore{Memory: sessionstore.NewMemory(), entered: make(chan struct{}), release: make(chan struct{})}
 	r := newAdmissionRig(t, nil, store)
 	authorizeLongControl(t, r.p)
-	store.address = r.addr
+	store.owner = sessionstore.OwnerID{Name: "a", Instance: "dial-out:A"}
 	stream, err := r.open(t, "A", 1, 0, r.addr)
 	require.NoError(t, err)
 	peer := stream.run(statusHandler())
@@ -111,7 +111,7 @@ func TestRebindDrainOutlivesCommandBudget(t *testing.T) {
 func TestShutdownCancelsDetachedRebind(t *testing.T) {
 	store := &heldDrainStore{Memory: sessionstore.NewMemory(), entered: make(chan struct{}), release: make(chan struct{})}
 	r := newAdmissionRig(t, nil, store)
-	store.address = r.addr
+	store.owner = sessionstore.OwnerID{Name: "a", Instance: "dial-out:A"}
 	stream, err := r.open(t, "A", 1, 0, r.addr)
 	require.NoError(t, err)
 	peer := stream.run(statusHandler())

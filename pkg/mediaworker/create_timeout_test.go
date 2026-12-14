@@ -20,7 +20,7 @@ type pausedCreateClaim struct {
 	resume  chan struct{}
 }
 
-func (s *pausedCreateClaim) Claim(ctx context.Context, id string, owner netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *pausedCreateClaim) Claim(ctx context.Context, id string, owner sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	close(s.entered)
 	<-s.resume
 	if err := ctx.Err(); err != nil {
@@ -32,7 +32,7 @@ func (s *pausedCreateClaim) Claim(ctx context.Context, id string, owner netip.Ad
 func TestLookupAfterCreateRequestTimesOut(t *testing.T) {
 	store := &pausedCreateClaim{Memory: sessionstore.NewMemory(), entered: make(chan struct{}), resume: make(chan struct{})}
 	addr := netip.MustParseAddrPort("127.0.0.1:1")
-	w, err := New(Config{ListenAddr: "127.0.0.1:0", Relay: &RelayConfig{Addr: addr, PublicAddr: addr, Owners: store}})
+	w, err := New(Config{Name: "worker", ListenAddr: "127.0.0.1:0", Relay: &RelayConfig{Addr: addr, PublicAddr: addr, Owners: store}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	handler := w.PrivateHandler()

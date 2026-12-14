@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
@@ -33,7 +35,7 @@ func (r *admissionRelay) Status(context.Context) (relay.RelayStatus, error) {
 	}
 	return relay.RelayStatus{Instance: r.lease.Holder.Owner, Continuity: &relay.ContinuityStatus{Epoch: r.lease.Epoch}, Private: r.slot.Leg, Public: r.slot.Public}, nil
 }
-func (r *admissionRelay) AddWorker(ctx context.Context, _ netip.AddrPort) error {
+func (r *admissionRelay) RegisterOwner(ctx context.Context, _ sessionstore.OwnerID, _ netip.AddrPort) error {
 	if r.entered != nil {
 		close(r.entered)
 		select {
@@ -102,10 +104,10 @@ func (w *admissionWorker) ConfigureRelays(ctx context.Context, req mediaworker.R
 }
 func registerAdmissionWorker(t *testing.T, p *Plane, store *sessionstore.Memory, slot mediaworker.RelaySlot) *admissionWorker {
 	t.Helper()
-	media, err := mediaworker.New(mediaworker.Config{Relay: &mediaworker.RelayConfig{Owners: store, Addr: slot.Leg, PublicAddr: slot.Public}})
+	media, err := mediaworker.New(mediaworker.Config{Name: "w", Relay: &mediaworker.RelayConfig{Owners: store, Addr: slot.Leg, PublicAddr: slot.Public}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, media.Close()) })
-	w := &admissionWorker{media: media, relayProtocolWorker: &relayProtocolWorker{fakeWorker: &fakeWorker{store: store, addr: media.LocalAddr(), running: map[string]bool{}}}}
+	w := &admissionWorker{media: media, relayProtocolWorker: &relayProtocolWorker{fakeWorker: &fakeWorker{name: "w", instance: media.OwnerID().Instance, store: store, addr: media.LocalAddr(), running: map[string]bool{}}}}
 	var worker Worker = w
 	if p.restart != nil {
 		mux := http.NewServeMux()
@@ -214,7 +216,7 @@ func TestHealthCountsRelayPathsForPlaceableWorkers(t *testing.T) {
 	}
 
 	addr := netip.MustParseAddrPort("127.0.0.1:18004")
-	joining := &relayProtocolWorker{fakeWorker: &fakeWorker{addr: addr, store: store}}
+	joining := &relayProtocolWorker{fakeWorker: &fakeWorker{name: "joining", addr: addr, store: store}}
 	require.NoError(t, p.Register("joining", addr, joining))
 	require.Equal(t, Serving, p.health().State, "the second worker has no acknowledged path yet")
 
@@ -369,7 +371,7 @@ func TestRebuildWithPendingCutoffAndUnreachableWorkerBecomesReady(t *testing.T) 
 		if down.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else if r.URL.Path == "/status" {
-			privateapi.Write(w, mediaworker.WorkerStatus{Address: addr, InventoryKnown: true})
+			privateapi.Write(w, mediaworker.WorkerStatus{Address: addr, Instance: testowner.ID("w").Instance, InventoryKnown: true})
 		} else {
 			w.WriteHeader(http.StatusNoContent)
 		}
@@ -514,7 +516,7 @@ func TestRebuildDefersRelayAdmissionUntilCallsRestored(t *testing.T) {
 	configureAdmission(t, p, relays)
 	authorizeTestControl(t, p)
 	addr := netip.MustParseAddrPort("127.0.0.1:23456")
-	lease, err := store.Claim(t.Context(), "restored", addr, time.Minute)
+	lease, err := store.Claim(t.Context(), "restored", testowner.ID("w"), time.Minute)
 	require.NoError(t, err)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -522,7 +524,7 @@ func TestRebuildDefersRelayAdmissionUntilCallsRestored(t *testing.T) {
 		if r.URL.Path == "/status" {
 			close(entered)
 			<-release
-			privateapi.Write(w, mediaworker.WorkerStatus{Address: addr, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: addr, Epoch: lease.Epoch}}})
+			privateapi.Write(w, mediaworker.WorkerStatus{Address: addr, Instance: testowner.ID("w").Instance, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: testowner.ID("w"), Epoch: lease.Epoch}}})
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)

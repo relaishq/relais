@@ -119,7 +119,7 @@ func TestMoveBudgetRetryAlternateAndRollback(t *testing.T) {
 					p.recovery.recover(ctx, source, *pendingRecovery(p, source, id), time.Now())
 					p.store = store
 				}
-				c := &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}
+				c := &fakeWorker{name: "c", store: store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}
 				require.NoError(t, p.Register("c", c.addr, c))
 				require.Eventually(t, func() bool {
 					pending := pendingRecovery(p, source, id)
@@ -132,7 +132,7 @@ func TestMoveBudgetRetryAlternateAndRollback(t *testing.T) {
 				require.True(t, c.runs(id), "a budget refusal must not pin the unavailable target")
 				lease, err := store.Get(ctx, id)
 				require.NoError(t, err)
-				require.Equal(t, c.addr, lease.Worker)
+				require.Equal(t, c.OwnerID(), lease.Worker)
 				require.Contains(t, hold.releases, c.addr)
 				status, err := p.Status(ctx)
 				require.NoError(t, err)
