@@ -1,8 +1,16 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities} = require('./caller.js');
+const {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities, checkOfferStatus} = require('./caller.js');
 const {RestartDecode, DecodeGaps, oldPairResult, inboundTrack, applyChange} = require('./change.js');
+
+test('blocked UDP requires a 422 and reachable scenarios require a 201', () => {
+  checkOfferStatus('udp-blocked', 422);
+  checkOfferStatus('port-change', 201);
+  assert.throws(() => checkOfferStatus('udp-blocked', 201), /expected HTTP 422/);
+  assert.throws(() => checkOfferStatus('udp-blocked', 500), /expected HTTP 422/);
+  assert.throws(() => checkOfferStatus('port-change', 422), /expected HTTP 201/);
+});
 
 test('restart exchange admits lite on R1 and fresh full ICE on the original allocation', async t => {
   const allocation = '192.0.2.11:45678', mids = {audio:'0',video:'1'};
@@ -19,7 +27,10 @@ test('restart exchange admits lite on R1 and fresh full ICE on the original allo
     assert.equal(options.body,'offer');
     return response();
   });
-  const restart = () => applyChange(pc,'/calls/id',mids,new URLSearchParams({allocation}),generation,()=>{});
+  const restart = () => applyChange(pc,'/calls/id',mids,new URLSearchParams({allocation}),generation,(at,posted)=>{
+    assert.ok(Number.isFinite(at));
+    assert.equal(posted,'offer');
+  });
   assert.equal((await restart()).endpoint,'192.0.2.12:45486');
   await assert.rejects(restart(),/did not replace/);
   generation = 2; type = 'relay'; addr = '192.0.2.11 45679'; lite = false;

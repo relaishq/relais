@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ func TestTURNSpikeRestartCandidateOrder(t *testing.T) {
 		require.NoError(t, err)
 		p := &pendingRestart{ice: iceState{LocalUfrag: ufrag, Relay: &RelaySlot{Leg: public, Public: public}}, epoch: 1}
 		s.pendingRestart = p
-		return w.cfg.carrier.answerLocked(s, &p.ice, offer, answer)
+		return w.cfg.carrier.answerLocked(s, &p.ice, carrierCandidates(offer, netip.Addr.IsLoopback), answer)
 	}
 	candidate := func(answer string) ice.Candidate {
 		t.Helper()
@@ -65,7 +66,39 @@ func TestTURNSpikeRestartCandidateOrder(t *testing.T) {
 	require.NotEqual(t, r1.Foundation(), rollback.Foundation())
 }
 
-func pendingCarrierGeneration(t *testing.T) (*d1Generation, *net.UDPConn) {
+// A restart offer can name a policy-eligible IP for which this allocation
+// never obtained a permission. Neither an ordinary check nor an authenticated
+// inbound check may turn that candidate into a permitted peer.
+func TestTURNSpikeRollbackRetainsOnlyGrantedPeerIPs(t *testing.T) {
+	cfg, _ := localCarrierServer(t, nil)
+	w := carrierTestWorker(t)
+	offer := testOffer(testOfferAttrs{audio: []string{"a=candidate:1 1 udp 100 127.0.0.1 31001 typ host"}})
+	id, _, _, err := w.createCarrierSession(t.Context(), offer, cfg, netip.Addr.IsLoopback, carrierLoopback)
+	require.NoError(t, err)
+	s := w.session(id)
+	known := netip.MustParseAddrPort("127.0.0.1:31002")
+	other := netip.MustParseAddrPort("127.0.0.2:31003")
+	s.mu.Lock()
+	creds := s.state.ICE
+	creds.LocalUfrag = id + "+2"
+	s.pendingRestart = &pendingRestart{ice: creds, epoch: 1}
+	s.carrier.answerLocked(s, &creds, []carrierCandidate{{addr: other, priority: 100}}, "")
+	v, _ := s.carrier.generations.Load(creds.LocalUfrag)
+	g := v.(*carrierGeneration)
+	pairs := len(g.pairs)
+	_, allowKnown := (carrierDatagram{g: g, peer: known, check: true}).authorized(time.Now())
+	_, allowOther := (carrierDatagram{g: g, peer: other, check: true}).authorized(time.Now())
+	s.mu.Unlock()
+	require.Zero(t, pairs)
+	require.True(t, allowKnown)
+	require.False(t, allowOther)
+	check := stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(creds.LocalUfrag+":"+creds.RemoteUfrag),
+		ice.AttrControlling(1), ice.PriorityAttr(carrierPeerPriority), stun.NewShortTermIntegrity(creds.LocalPwd), stun.Fingerprint)
+	require.ErrorIs(t, s.answerBindingRequest(check, creds.LocalUfrag, creds.RemoteUfrag, other, s.carrier.leg), errWrongUfrag)
+	require.NoError(t, s.answerBindingRequest(check, creds.LocalUfrag, creds.RemoteUfrag, known, s.carrier.leg))
+}
+
+func pendingCarrierGeneration(t *testing.T) (*carrierGeneration, *net.UDPConn) {
 	t.Helper()
 	leg := listenTestUDP(t)
 	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
@@ -75,16 +108,40 @@ func pendingCarrierGeneration(t *testing.T) (*d1Generation, *net.UDPConn) {
 	id, _, err := w.CreateSession(t.Context(), testOffer(testOfferAttrs{}))
 	require.NoError(t, err)
 	s := w.session(id)
-	c := w.cfg.carrier.(*d1Carrier)
+	c := w.cfg.carrier
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	value, _ := c.generations.Load(id)
-	g := value.(*d1Generation)
+	g := value.(*carrierGeneration)
 	pending := g.creds
 	pending.Relay = &RelaySlot{ID: "turn:cold", Leg: addr, Public: addr}
 	s.pendingRestart = &pendingRestart{ice: pending, epoch: 1, switched: make(chan struct{}), aborted: make(chan struct{})}
 	s.state.ICE.LocalUfrag = "prior-generation"
 	return g, leg
+}
+
+func TestTURNSpikePendingConsentDoesNotResetSessionTimer(t *testing.T) {
+	g, _ := pendingCarrierGeneration(t)
+	s := g.s
+	peer := netip.MustParseAddrPort("127.0.0.1:30113")
+	reply := stun.MustBuild(stun.TransactionID, stun.BindingSuccess,
+		&stun.XORMappedAddress{IP: g.public.Addr().AsSlice(), Port: int(g.public.Port())},
+		stun.NewShortTermIntegrity(g.creds.RemotePwd), stun.Fingerprint)
+	s.mu.Lock()
+	sent := time.Now()
+	pair := g.authenticatedPair(peer)
+	pair.valid, pair.lastOK = true, sent.Add(-time.Second)
+	g.selected = peer
+	g.consents[reply.TransactionID] = carrierConsentRequest{peer: peer, sentAt: sent}
+	g.carrier.transactions.Store(reply.TransactionID, g)
+	s.consent.Stop()
+	s.mu.Unlock()
+
+	g.carrier.response(reply, peer, g.carrier.leg)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.Equal(t, sent, pair.lastOK, "the pending pair accepted the reply")
+	require.False(t, s.consent.Stop(), "the pending reply armed the current generation's timer")
 }
 
 func TestTURNSpikePendingCarrierReceiveRequiresNomination(t *testing.T) {
@@ -99,7 +156,7 @@ func TestTURNSpikePendingCarrierReceiveRequiresNomination(t *testing.T) {
 	check := func(nominate bool) {
 		t.Helper()
 		attrs := []stun.Setter{stun.TransactionID, stun.BindingRequest, stun.NewUsername(g.creds.LocalUfrag + ":" + g.creds.RemoteUfrag),
-			ice.AttrControlling(9), ice.PriorityAttr(d1PeerPriority)}
+			ice.AttrControlling(9), ice.PriorityAttr(carrierPeerPriority)}
 		if nominate {
 			attrs = append(attrs, ice.UseCandidate())
 		}
@@ -136,7 +193,7 @@ func TestTURNSpikeRollbackNominationSendsKeyframeRequest(t *testing.T) {
 	s.state.Video.Anchored, s.state.Video.InboundSSRC = true, 1234
 	s.srtpOut = out
 	pair := g.authenticatedPair(peer)
-	pair.wanted, pair.request = true, request
+	pair.wanted, pair.request, pair.requestSent = true, request, time.Now()
 	pair.next = time.Now().Add(time.Minute) // inject the reply before retransmission
 	c.transactions.Store(request.TransactionID, g)
 	s.mu.Unlock()
@@ -217,7 +274,7 @@ func TestTURNSpikeD1Transactions(t *testing.T) {
 	peer := netip.MustParseAddrPort("127.0.0.1:30100")
 	pwd := answerPwd(t, answer)
 	check := func(role stun.Setter, key string) *stun.Message {
-		return stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(id+":"+testCallerUfrag), ice.PriorityAttr(d1PeerPriority), role, stun.NewShortTermIntegrity(key), stun.Fingerprint)
+		return stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(id+":"+testCallerUfrag), ice.PriorityAttr(carrierPeerPriority), role, stun.NewShortTermIntegrity(key), stun.Fingerprint)
 	}
 	conflict := check(ice.AttrControlled(^uint64(0)), pwd)
 	w.handleSTUNVia(conflict.Raw, peer, addr)
@@ -230,8 +287,8 @@ func TestTURNSpikeD1Transactions(t *testing.T) {
 	require.NoError(t, stun.NewShortTermIntegrity(pwd).Check(m))
 	w.handleSTUNVia(check(ice.AttrControlling(100), "wrong-secret").Raw, peer, addr)
 	s.mu.Lock()
-	gv, _ := w.cfg.carrier.(*d1Carrier).generations.Load(id)
-	g := gv.(*d1Generation)
+	gv, _ := w.cfg.carrier.generations.Load(id)
+	g := gv.(*carrierGeneration)
 	for _, p := range g.pairs {
 		require.NotEqual(t, peer, p.addr)
 	}
@@ -289,7 +346,7 @@ func TestTURNSpikeS0dEarlyNomination(t *testing.T) {
 	require.NoError(t, e)
 	s := w.session(id)
 	peer := netip.MustParseAddrPort("127.0.0.1:30113") // no signaled tuple
-	nom := stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(id+":"+testCallerUfrag), ice.AttrControlling(9), ice.PriorityAttr(d1PeerPriority), ice.UseCandidate(), stun.NewShortTermIntegrity(answerPwd(t, answer)), stun.Fingerprint)
+	nom := stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(id+":"+testCallerUfrag), ice.AttrControlling(9), ice.PriorityAttr(carrierPeerPriority), ice.UseCandidate(), stun.NewShortTermIntegrity(answerPwd(t, answer)), stun.Fingerprint)
 	w.handleSTUNVia(nom.Raw, peer, addr)
 	read := func() *stun.Message {
 		require.NoError(t, leg.SetReadDeadline(time.Now().Add(2*time.Second)))
@@ -331,17 +388,19 @@ func TestTURNSpikeS0dEarlyNomination(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("missing nomination after valid response")
 	}
-	// Schedule two probes now so the delayed first response arrives while
-	// the second transaction is outstanding. Normal pacing is tested live.
+	// Deliver responses to two outstanding probes in reverse send order.
+	// Normal probe pacing is tested on the live carrier.
 	s.mu.Lock()
-	value, _ := w.cfg.carrier.(*d1Carrier).generations.Load(id)
-	g := value.(*d1Generation)
+	value, _ := w.cfg.carrier.generations.Load(id)
+	g := value.(*carrierGeneration)
 	pair := g.authenticatedPair(peer)
 	expires := pair.lastOK.Add(w.cfg.consentTimeout)
 	canSendBefore := g.maySend(peer, expires.Add(-time.Nanosecond))
 	canSendAtExpiry := g.maySend(peer, expires)
-	g.send(pair, time.Now())
-	g.send(pair, time.Now())
+	firstSent := time.Now()
+	g.send(pair, firstSent)
+	secondSent := time.Now()
+	g.send(pair, secondSent)
 	s.mu.Unlock()
 	require.True(t, canSendBefore)
 	require.False(t, canSendAtExpiry)
@@ -352,10 +411,76 @@ func TestTURNSpikeS0dEarlyNomination(t *testing.T) {
 	reply := response(first.TransactionID, testCallerPwd, int(addr.Port()))
 	w.handleSTUNVia(reply.Raw, other, addr)
 	require.Equal(t, oldClock, clock())
-	w.handleSTUNVia(reply.Raw, peer, addr)
+	require.False(t, oldClock.After(start), "connectivity consent must date from the first send of the retransmitted transaction")
+	w.handleSTUNVia(response(second.TransactionID, testCallerPwd, int(addr.Port())).Raw, peer, addr)
 	updated := clock()
-	require.True(t, updated.After(oldClock))
+	require.Equal(t, secondSent, updated)
 	w.handleSTUNVia(reply.Raw, peer, addr)
-	require.Equal(t, updated, clock())
+	require.Equal(t, updated, clock(), "an older outstanding probe cannot rewind consent")
+	w.handleSTUNVia(reply.Raw, peer, addr)
+	require.Equal(t, updated, clock(), "replay cannot extend consent")
 	t.Logf("unsignaled tuple, early nomination deferred across same-ID retransmission %s and five mismatched responses", elapsed)
+}
+
+func TestTURNSpikeQueuedFrameRequiresLiveOutboundConsent(t *testing.T) {
+	leg := listenTestUDP(t)
+	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
+	w, err := New(SpikeD1Config(Config{Name: "worker", Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
+	require.NoError(t, err)
+	defer w.Close()
+	peer := netip.MustParseAddrPort("127.0.0.1:30113")
+	receiver := listenTestUDP(t)
+	transport := &carrierTransport{UDPConn: listenTestUDP(t)}
+	channelData := []byte{0x40, 0, 0, 1, 'm'}
+	indication := stun.MustBuild(stun.TransactionID, stun.NewType(stun.MethodSend, stun.ClassIndication),
+		stun.RawAttribute{Type: stun.AttrData, Value: []byte("media")})
+	xorPeer := stun.XORMappedAddress{IP: peer.Addr().AsSlice(), Port: int(peer.Port())}
+	require.NoError(t, xorPeer.AddToAs(indication, stun.AttrXORPeerAddress))
+	packets := [][]byte{channelData, indication.Raw}
+	for _, cutoff := range []string{"consent expired", "session ended"} {
+		t.Run(cutoff, func(t *testing.T) {
+			id, _, err := w.CreateSession(t.Context(), testOffer(testOfferAttrs{}))
+			require.NoError(t, err)
+			s := w.session(id)
+			s.mu.Lock()
+			value, _ := s.carrier.generations.Load(id)
+			g := value.(*carrierGeneration)
+			p := g.authenticatedPair(peer)
+			p.valid, p.lastOK = true, time.Now()
+			g.selected, s.state.ICE.RemoteAddr = peer, peer
+			wire, err := s.carrier.frameLocked(s, peer, []byte("media"))
+			s.mu.Unlock()
+			require.NoError(t, err)
+			frame, ok := s.carrier.decodeFrame(peer, wire)
+			require.True(t, ok)
+			// Pion has accepted the frame but may wait for permission before
+			// it calls the transport. Exercise that final write for both encodings.
+			transport.current.Store(&frame)
+			for _, packet := range packets {
+				n, err := transport.WriteTo(packet, receiver.LocalAddr())
+				require.NoError(t, err)
+				require.Equal(t, len(packet), n)
+				buf := make([]byte, 128)
+				require.NoError(t, receiver.SetReadDeadline(time.Now().Add(time.Second)))
+				n, err = receiver.Read(buf)
+				require.NoError(t, err)
+				require.Equal(t, packet, buf[:n])
+			}
+			if cutoff == "consent expired" {
+				s.mu.Lock()
+				p.lastOK = time.Now().Add(-defaultConsentTimeout)
+				s.mu.Unlock()
+			} else {
+				require.NoError(t, w.EndSession(id))
+			}
+			for _, packet := range packets {
+				n, err := transport.WriteTo(packet, receiver.LocalAddr())
+				require.ErrorIs(t, err, errStaleCarrierPacket)
+				require.Zero(t, n)
+			}
+			require.NoError(t, receiver.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
+			_, err = receiver.Read(make([]byte, 128))
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		})
+	}
 }

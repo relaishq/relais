@@ -26,7 +26,16 @@ func chromeCall(ctx context.Context, p provider, dir, binary string) error {
 	if err != nil {
 		return errors.New("cannot create browser profile")
 	}
-	defer os.RemoveAll(profile)
+	defer func() {
+		// Chrome's helper processes can still write to the profile for a
+		// moment after the browser exits; retry briefly so no profile is left.
+		for range 50 {
+			if os.RemoveAll(profile) == nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
 	c, err := p.mint(ctx, 120)
 	if err != nil {
 		return err
@@ -103,7 +112,7 @@ func chromeCall(ctx context.Context, p provider, dir, binary string) error {
 		}
 		return nil
 	}
-	if err := phase("launch", 6*time.Second); err != nil {
+	if err := phase("launch", 20*time.Second); err != nil {
 		return err
 	}
 	if err := phase("navigate", 3*time.Second, chromedp.Navigate(page.URL+"/?"+query.Encode())); err != nil {

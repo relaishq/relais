@@ -1,8 +1,7 @@
-//go:build turnspike
-
 package mediaworker
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -18,127 +17,106 @@ import (
 	"github.com/pion/stun/v4"
 )
 
-const turnSpike = true
-
 // The bridge owns the socket. Each ICE generation owns only its checklist and
 // transactions. All mutable pair state is protected by its session's mutex.
 
-type d1Carrier struct {
+type carrierICE struct {
+	bridge       *carrierBridge
 	eligible     func(netip.Addr) bool
 	leg, mapped  netip.AddrPort
-	generations  sync.Map // local ufrag -> *d1Generation
+	generations  sync.Map // local ufrag -> *carrierGeneration
 	packets      sync.Map // random packet token -> generation
-	transactions sync.Map // transaction ID -> *d1Generation
+	transactions sync.Map // transaction ID -> *carrierGeneration
 }
-type d1ConsentRequest struct {
-	peer  netip.AddrPort
-	until time.Time
+type carrierConsentRequest struct {
+	peer   netip.AddrPort
+	sentAt time.Time
 }
-type d1Generation struct {
-	consents map[[12]byte]d1ConsentRequest
+type carrierGeneration struct {
+	consents map[[12]byte]carrierConsentRequest
 	token    [16]byte
-	carrier  *d1Carrier
+	carrier  *carrierICE
 	s        *session
 	creds    iceState
 	public   netip.AddrPort
 	tie      uint64
 	role     ice.Role
-	pairs    []*d1Pair
+	pairs    []*carrierPair
 	selected netip.AddrPort
 }
-type d1Pair struct {
-	addr                     netip.AddrPort
-	priority                 uint32
-	valid, triggered, wanted bool
-	request                  *stun.Message
-	sentRole                 ice.Role
-	retries                  int
-	next, lastOK             time.Time
+type carrierPair struct {
+	addr                      netip.AddrPort
+	priority                  uint32
+	valid, triggered, wanted  bool
+	request                   *stun.Message
+	sentRole                  ice.Role
+	retries                   int
+	requestSent, next, lastOK time.Time
 }
 
-const d1Ta = 50 * time.Millisecond
-const d1PeerPriority = 110<<24 | 65535<<8 | 255
+const carrierCheckInterval = 50 * time.Millisecond
+const carrierPeerPriority = 110<<24 | 65535<<8 | 255
 
 // Chrome pairs a new local socket with retained remote candidates. While R1
 // still answers STUN it can keep checking that host and never check a lower
-// priority rollback relay. Order this spike's three advertised candidates
+// priority rollback relay. Order the three advertised candidates
 // by the path requested: cold carrier, then R1, then the rollback carrier.
 const (
-	d1ColdPriority     = 65535<<8 | 255
-	d1R1Priority       = 1<<24 | d1ColdPriority
-	d1RollbackPriority = 2<<24 | d1ColdPriority
+	coldPriority     = 65535<<8 | 255
+	r1Priority       = 1<<24 | coldPriority
+	rollbackPriority = 2<<24 | coldPriority
 )
 
-// SpikeD1Config enables one bridge per worker for the tagged carrier fixture.
-func SpikeD1Config(cfg Config, mapped netip.AddrPort, eligible func(netip.Addr) bool) Config {
-	cfg.carrier = &d1Carrier{eligible: eligible, leg: cfg.Relay.Addr, mapped: mapped}
-	return cfg
-}
-
-func (c *d1Carrier) answerLocked(s *session, creds *iceState, offer *remoteOffer, answer string) string {
+func (c *carrierICE) answerLocked(s *session, creds *iceState, candidates []carrierCandidate, answer string) string {
 	leg, public := s.currentLeg(), s.worker.MediaAddr()
 	if creds.Relay != nil {
 		leg, public = creds.Relay.Leg, creds.Relay.Public
 	}
 	if leg != c.leg {
 		if s.pendingRestart != nil {
-			candidate := fmt.Sprintf("1 1 udp %d %s %d typ host", d1R1Priority, public.Addr(), public.Port())
+			candidate := fmt.Sprintf("1 1 udp %d %s %d typ host", r1Priority, public.Addr(), public.Port())
 			return strings.Replace(answer, hostCandidate(public), candidate, 1)
 		}
 		return answer
 	}
-	g := &d1Generation{consents: map[[12]byte]d1ConsentRequest{}, carrier: c, s: s, creds: *creds, public: public, role: ice.Controlled, tie: d1Tie()}
-	// Only offer IPs admitted by the fixture TURN permission policy.
-	for _, line := range offer.candidates {
-		cand, e := ice.UnmarshalCandidate(line)
-		if e != nil || !cand.NetworkType().IsUDP() || cand.Component() != 1 || cand.Port() <= 0 || cand.Port() > 65535 {
-			continue
-		}
-		ip, e := netip.ParseAddr(cand.Address())
-		if e == nil && ip.Is4() && c.eligible(ip) && (cand.Type() == ice.CandidateTypeHost || cand.Type() == ice.CandidateTypeRelay || cand.Type() == ice.CandidateTypeServerReflexive) {
-			g.addOffer(netip.AddrPortFrom(ip, uint16(cand.Port())), cand.Priority())
+	g := &carrierGeneration{consents: map[[12]byte]carrierConsentRequest{}, carrier: c, s: s, creds: *creds, public: public, role: ice.Controlled, tie: carrierTiebreaker()}
+	for _, candidate := range candidates {
+		if s.carrierPeers[candidate.addr.Addr()] {
+			g.addOffer(candidate.addr, candidate.priority)
 		}
 	}
 	rand.Read(g.token[:])
 	c.packets.Store(g.token, g)
 	c.generations.Store(creds.LocalUfrag, g)
 	go g.run()
-	priority := d1ColdPriority
+	priority := coldPriority
 	if s.pendingRestart != nil {
-		priority = d1RollbackPriority
+		priority = rollbackPriority
 	}
 	candidate := fmt.Sprintf("2 1 udp %d %s %d typ relay raddr %s rport %d", priority, public.Addr(), public.Port(), c.mapped.Addr(), c.mapped.Port())
 	return strings.Replace(strings.Replace(answer, "a=ice-lite\r\n", "", 1), hostCandidate(public), candidate, 1)
 }
 
-func d1Tie() uint64 {
+func carrierTiebreaker() uint64 {
 	var b [8]byte
 	rand.Read(b[:])
 	return binary.BigEndian.Uint64(b[:])
 }
 
-func (g *d1Generation) addOffer(addr netip.AddrPort, priority uint32) {
-	for _, p := range g.pairs {
-		if p.addr == addr {
-			return
-		}
+func (g *carrierGeneration) addOffer(addr netip.AddrPort, priority uint32) {
+	i := slices.IndexFunc(g.pairs, func(p *carrierPair) bool { return p.addr == addr })
+	if i < 0 {
+		g.pairs = append(g.pairs, &carrierPair{addr: addr, priority: priority})
+	} else {
+		g.pairs[i].priority = max(priority, g.pairs[i].priority)
 	}
-	g.pairs = append(g.pairs, &d1Pair{addr: addr, priority: priority})
-	slices.SortStableFunc(g.pairs, func(a, b *d1Pair) int {
-		if a.priority > b.priority {
-			return -1
-		}
-		if a.priority < b.priority {
-			return 1
-		}
-		return 0
-	})
+	slices.SortStableFunc(g.pairs, func(a, b *carrierPair) int { return cmp.Compare(b.priority, a.priority) })
 	if len(g.pairs) > 4 {
 		g.pairs = g.pairs[:4]
 	}
 }
 
-func (g *d1Generation) authenticatedPair(addr netip.AddrPort) *d1Pair {
+func (g *carrierGeneration) authenticatedPair(addr netip.AddrPort) *carrierPair {
 	for _, p := range g.pairs {
 		if p.addr == addr {
 			return p
@@ -154,14 +132,17 @@ func (g *d1Generation) authenticatedPair(addr netip.AddrPort) *d1Pair {
 		g.clear(g.pairs[i])
 		g.pairs = slices.Delete(g.pairs, i, i+1)
 	}
-	p := &d1Pair{addr: addr}
+	p := &carrierPair{addr: addr}
 	g.pairs = append(g.pairs, p)
 	return p
 }
 
 // Check generation, leg and cutoff even for packets already in flight.
-func (g *d1Generation) live() bool {
+func (g *carrierGeneration) live() bool {
 	s := g.s
+	if s.nomination != nil && !s.state.ICE.RemoteAddr.IsValid() && !time.Now().Before(s.nomination.deadline) {
+		return false
+	}
 	if s.fenced.Load() || s.ctx.Err() != nil {
 		return false
 	}
@@ -172,7 +153,7 @@ func (g *d1Generation) live() bool {
 	return !s.revokedRelayLegs[g.carrier.leg] && s.state.ICE.LocalUfrag == g.creds.LocalUfrag && s.currentLeg() == g.carrier.leg
 }
 
-func (c *d1Carrier) requestLocked(s *session, creds *iceState, msg *stun.Message, from netip.AddrPort) (bool, bool, error) {
+func (c *carrierICE) requestLocked(s *session, creds *iceState, msg *stun.Message, from netip.AddrPort) (bool, bool, error) {
 	value, ok := c.generations.Load(creds.LocalUfrag)
 	if !ok {
 		if creds.Relay == nil || creds.Relay.Leg == c.leg {
@@ -180,8 +161,8 @@ func (c *d1Carrier) requestLocked(s *session, creds *iceState, msg *stun.Message
 		}
 		return true, msg.Contains(stun.AttrUseCandidate), nil
 	}
-	g := value.(*d1Generation)
-	if !g.live() {
+	g := value.(*carrierGeneration)
+	if !g.live() || c.bridge != nil && !s.carrierPeers[from.Addr()] {
 		return false, false, errWrongUfrag
 	}
 	var role ice.AttrControl
@@ -195,7 +176,7 @@ func (c *d1Carrier) requestLocked(s *session, creds *iceState, msg *stun.Message
 	if role.Role == g.role {
 		if g.role == ice.Controlling && g.tie >= role.Tiebreaker || g.role == ice.Controlled && g.tie < role.Tiebreaker {
 			reply := stun.MustBuild(stun.NewTransactionIDSetter(msg.TransactionID), stun.BindingError, stun.CodeRoleConflict, stun.NewShortTermIntegrity(creds.LocalPwd), stun.Fingerprint)
-			_, _ = s.worker.sendVia(reply.Raw, from, c.leg)
+			_, _ = g.sendCheck(reply.Raw, from)
 			return false, false, errors.New("ICE role conflict")
 		}
 		g.flip()
@@ -220,22 +201,22 @@ func (c *d1Carrier) requestLocked(s *session, creds *iceState, msg *stun.Message
 	return selectNow, selectNow, nil
 }
 
-func (g *d1Generation) clear(p *d1Pair) {
+func (g *carrierGeneration) clear(p *carrierPair) {
 	if p.request != nil {
 		g.carrier.transactions.Delete(p.request.TransactionID)
 	}
 	p.request = nil
 	p.retries = 0
 }
-func (g *d1Generation) pruneConsent(now time.Time) {
+func (g *carrierGeneration) pruneConsent(now time.Time) {
 	for id, req := range g.consents {
-		if now.IsZero() || !now.Before(req.until) {
+		if now.IsZero() || !now.Before(req.sentAt.Add(g.s.worker.cfg.consentTimeout)) {
 			delete(g.consents, id)
 			g.carrier.transactions.Delete(id)
 		}
 	}
 }
-func (g *d1Generation) flip() {
+func (g *carrierGeneration) flip() {
 	g.pruneConsent(time.Time{})
 	if g.role == ice.Controlled {
 		g.role = ice.Controlling
@@ -243,7 +224,7 @@ func (g *d1Generation) flip() {
 		g.role = ice.Controlled
 	}
 	g.selected = netip.AddrPort{}
-	g.tie = d1Tie()
+	g.tie = carrierTiebreaker()
 	for _, p := range g.pairs {
 		g.clear(p)
 		p.wanted, p.triggered, p.valid = false, true, false
@@ -251,10 +232,10 @@ func (g *d1Generation) flip() {
 	}
 }
 
-func (g *d1Generation) run() {
+func (g *carrierGeneration) run() {
 	// Start each pacing interval after the previous tick has completed. A
 	// delayed goroutine must not send two checks on adjacent queued ticks.
-	timer := time.NewTimer(d1Ta)
+	timer := time.NewTimer(carrierCheckInterval)
 	defer timer.Stop()
 	defer func() {
 		g.s.mu.Lock()
@@ -282,12 +263,12 @@ func (g *d1Generation) run() {
 				g.s.close()
 				return
 			}
-			timer.Reset(d1Ta)
+			timer.Reset(carrierCheckInterval)
 		}
 	}
 }
 
-func (g *d1Generation) tick(now time.Time) bool {
+func (g *carrierGeneration) tick(now time.Time) bool {
 	for _, p := range g.pairs {
 		if p.addr == g.selected && now.Sub(p.lastOK) >= g.s.worker.cfg.consentTimeout {
 			return true
@@ -323,37 +304,40 @@ func (g *d1Generation) tick(now time.Time) bool {
 	}
 	return false
 }
-func d1ConsentAt(t time.Time) time.Time {
+func nextCarrierConsent(t time.Time) time.Time {
 	return t.Add(4*time.Second + time.Duration(randtime.Int64N(int64(2*time.Second))))
 }
 
-func (g *d1Generation) send(p *d1Pair, now time.Time) {
+func (g *carrierGeneration) send(p *carrierPair, now time.Time) {
 	username := stun.NewUsername(g.creds.RemoteUfrag + ":" + g.creds.LocalUfrag)
 	key := stun.NewShortTermIntegrity(g.creds.RemotePwd)
 	if g.selected == p.addr {
 		g.pruneConsent(now)
 		m := stun.MustBuild(stun.TransactionID, stun.BindingRequest, username, key, stun.Fingerprint)
-		g.consents[m.TransactionID] = d1ConsentRequest{p.addr, now.Add(g.s.worker.cfg.consentTimeout)}
+		g.consents[m.TransactionID] = carrierConsentRequest{p.addr, now}
 		g.carrier.transactions.Store(m.TransactionID, g)
-		_, _ = g.s.worker.sendVia(m.Raw, p.addr, g.carrier.leg)
-		p.next = d1ConsentAt(now)
+		_, _ = g.sendCheck(m.Raw, p.addr)
+		p.next = nextCarrierConsent(now)
 		return
 	}
 	if p.request == nil {
-		attrs := []stun.Setter{stun.TransactionID, stun.BindingRequest, username, ice.PriorityAttr(d1PeerPriority), ice.AttrControl{Role: g.role, Tiebreaker: g.tie}}
+		attrs := []stun.Setter{stun.TransactionID, stun.BindingRequest, username, ice.PriorityAttr(carrierPeerPriority), ice.AttrControl{Role: g.role, Tiebreaker: g.tie}}
 		if g.role == ice.Controlling && p.valid {
 			attrs = append(attrs, ice.UseCandidate())
 		}
 		attrs = append(attrs, key, stun.Fingerprint)
 		p.request = stun.MustBuild(attrs...)
+		// Retries reuse this transaction ID. A response can acknowledge
+		// the first send even when it arrives after a retransmission.
+		p.requestSent = now
 		p.sentRole = g.role
 		g.carrier.transactions.Store(p.request.TransactionID, g)
 	}
-	_, _ = g.s.worker.sendVia(p.request.Raw, p.addr, g.carrier.leg)
+	_, _ = g.sendCheck(p.request.Raw, p.addr)
 	p.next = now.Add((500 * time.Millisecond) << min(p.retries, 4))
 	p.retries++
 }
-func (c *d1Carrier) response(msg *stun.Message, from, leg netip.AddrPort) {
+func (c *carrierICE) response(msg *stun.Message, from, leg netip.AddrPort) {
 	if leg != c.leg || (msg.Type != stun.BindingSuccess && msg.Type != stun.BindingError) {
 		return
 	}
@@ -361,24 +345,29 @@ func (c *d1Carrier) response(msg *stun.Message, from, leg netip.AddrPort) {
 	if !ok {
 		return
 	}
-	g := value.(*d1Generation)
+	g := value.(*carrierGeneration)
 	g.s.mu.Lock()
 	defer g.s.mu.Unlock()
 	if !g.live() || stun.NewShortTermIntegrity(g.creds.RemotePwd).Check(msg) != nil || stun.Fingerprint.Check(msg) != nil {
 		return
 	}
+	now := time.Now()
+	timeout := g.s.worker.cfg.consentTimeout
 	if req, ok := g.consents[msg.TransactionID]; ok {
-		now := time.Now()
 		var mapped stun.XORMappedAddress
-		if req.peer != from || g.selected != from || !now.Before(req.until) || msg.Type != stun.BindingSuccess || mapped.GetFrom(msg) != nil || mapped.String() != g.public.String() {
+		if req.peer != from || g.selected != from || !now.Before(req.sentAt.Add(timeout)) || msg.Type != stun.BindingSuccess || mapped.GetFrom(msg) != nil || mapped.String() != g.public.String() {
 			return
 		}
 		for _, p := range g.pairs {
-			if p.addr == from && now.Before(p.lastOK.Add(g.s.worker.cfg.consentTimeout)) {
+			if p.addr == from && now.Before(p.lastOK.Add(timeout)) {
 				delete(g.consents, msg.TransactionID)
 				c.transactions.Delete(msg.TransactionID)
-				p.lastOK = now
-				g.s.consent.Reset(g.s.worker.cfg.consentTimeout)
+				if req.sentAt.After(p.lastOK) {
+					p.lastOK = req.sentAt
+					if g.s.state.ICE.LocalUfrag == g.creds.LocalUfrag {
+						g.s.consent.Reset(time.Until(p.lastOK.Add(timeout)))
+					}
+				}
 				return
 			}
 		}
@@ -396,21 +385,24 @@ func (c *d1Carrier) response(msg *stun.Message, from, leg netip.AddrPort) {
 			return
 		}
 		var mapped stun.XORMappedAddress
-		if g.selected == from && !time.Now().Before(p.lastOK.Add(g.s.worker.cfg.consentTimeout)) {
+		if g.selected == from && !now.Before(p.lastOK.Add(timeout)) {
 			return
 		}
-		if mapped.GetFrom(msg) != nil || mapped.String() != g.public.String() {
+		if mapped.GetFrom(msg) != nil || mapped.String() != g.public.String() || !now.Before(p.requestSent.Add(timeout)) {
 			return
 		}
 		nominated := p.request.Contains(stun.AttrUseCandidate) || p.wanted
 		g.clear(p)
-		p.valid, p.triggered, p.lastOK = true, false, time.Now()
+		p.valid, p.triggered = true, false
+		if p.requestSent.After(p.lastOK) {
+			p.lastOK = p.requestSent
+		}
 		p.next = time.Time{}
 		if g.selected == p.addr {
 			if g.s.state.ICE.LocalUfrag == g.creds.LocalUfrag {
-				g.s.consent.Reset(g.s.worker.cfg.consentTimeout)
+				g.s.consent.Reset(time.Until(p.lastOK.Add(timeout)))
 			}
-			p.next = d1ConsentAt(p.lastOK)
+			p.next = nextCarrierConsent(p.lastOK)
 			return
 		}
 		if nominated && g.s.worker.mapRelayAddr(from, g.s, c.leg) {
@@ -427,8 +419,8 @@ func (c *d1Carrier) response(msg *stun.Message, from, leg netip.AddrPort) {
 				s.nominatedOnce.Do(func() { close(s.nominated) })
 			}
 			g.selected = from
-			s.consent.Reset(s.worker.cfg.consentTimeout)
-			p.next = d1ConsentAt(p.lastOK)
+			s.consent.Reset(time.Until(p.lastOK.Add(timeout)))
+			p.next = nextCarrierConsent(p.lastOK)
 			// The PLI uses the same outbound consent fence as media.
 			// Publish selection before sending it on the rollback generation.
 			if switched {
@@ -439,4 +431,4 @@ func (c *d1Carrier) response(msg *stun.Message, from, leg netip.AddrPort) {
 	}
 }
 
-func (c *d1Carrier) ownsLeg(leg netip.AddrPort) bool { return c.leg == leg }
+func (c *carrierICE) ownsLeg(leg netip.AddrPort) bool { return c.leg == leg }

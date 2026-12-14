@@ -147,8 +147,8 @@ type Heartbeats interface{ Heartbeat(netip.AddrPort) error }
 
 // Config configures a media worker.
 type Config struct {
-	carrier carrierICE // installed only by the turnspike build
-	Name    string     // configured worker name used in session leases
+	carrier *carrierICE // default carrier for the tagged single-call fixture only
+	Name    string      // configured worker name used in session leases
 	// StoreProfile limits admission to dispatches reserved by managed control.
 	StoreProfile bool
 	// CloseIdleResources joins process-owned store maintenance before acknowledging retirement.
@@ -216,7 +216,8 @@ type Config struct {
 	LoggerFactory logging.LoggerFactory
 
 	// ConnectTimeout bounds ICE nomination plus the DTLS handshake for a new
-	// session. Defaults to 30 seconds.
+	// session. For a carrier it separately bounds the wait for answer commit
+	// and the handshake after nomination. Defaults to 30 seconds.
 	ConnectTimeout time.Duration
 
 	// RouteStickinessWindow keeps a caller address on its session for this
@@ -560,12 +561,29 @@ func (w *Worker) admitSession(ctx context.Context, offerSDP, slotID string, plac
 		return "", "", err
 	}
 
-	sess, err := newSession(w, offer)
+	carrier := w.cfg.carrier
+	var candidates []carrierCandidate
+	if carrier != nil {
+		candidates = carrierCandidates(offer, carrier.eligible)
+		if carrier.bridge != nil {
+			if err := carrier.bridge.permit(ctx, candidates); err != nil {
+				return "", "", err
+			}
+		}
+	}
+	return w.admitOffer(ctx, offerSDP, slotID, placed, offer, carrier, candidates)
+}
+
+func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed func(sessionstore.Lease), offer *remoteOffer, carrier *carrierICE, candidates []carrierCandidate) (sessionID, answerSDP string, err error) {
+	sess, err := newSessionWithCarrier(w, offer, carrier)
 	if err != nil {
 		return "", "", err
 	}
 
 	path := w.initialRelay(slotID)
+	if carrier != nil && carrier != w.cfg.carrier {
+		path = &RelaySlot{ID: "turn:" + sess.id, Leg: carrier.leg, Public: carrier.bridge.public}
+	}
 	if slotID != "" && path == nil {
 		sess.close()
 		return "", "", ErrRelayUnsupported
@@ -651,9 +669,18 @@ func (w *Worker) admitSession(ctx context.Context, offerSDP, slotID string, plac
 		sess.run()
 	}()
 
-	if turnSpike && w.cfg.carrier != nil {
+	if carrier != nil {
 		sess.mu.Lock()
-		answer = w.cfg.carrier.answerLocked(sess, &sess.state.ICE, offer, answer)
+		// CreatePermission succeeded for these IPs before admission. A restart
+		// can omit candidates without removing the allocation's permissions.
+		sess.carrierPeers = make(map[netip.Addr]bool, len(candidates))
+		for _, candidate := range candidates {
+			sess.carrierPeers[candidate.addr.Addr()] = true
+		}
+		answer = carrier.answerLocked(sess, &sess.state.ICE, candidates, answer)
+		if sess.nomination == nil && sess.ctx.Err() == nil {
+			sess.commitTimer = time.AfterFunc(w.cfg.ConnectTimeout, sess.close)
+		}
 		sess.mu.Unlock()
 	}
 	return sess.id, answer, nil
@@ -666,8 +693,7 @@ func (w *Worker) EndSession(sessionID string) error {
 		return ErrUnknownSession
 	}
 	sess.close()
-
-	return nil
+	return sess.closeErr
 }
 
 // Close hangs up every session and closes the worker's socket.
@@ -690,14 +716,21 @@ func (w *Worker) Close() error {
 	w.mu.Unlock()
 
 	// Sessions send close_notify, so the socket stays open until they end.
+	var releaseErr error
 	for _, sess := range sessions {
 		sess.close()
+		if sess.closeErr != nil {
+			releaseErr = errors.Join(releaseErr, sess.closeErr)
+		}
 	}
 	w.running.Wait()
 
 	err := w.conn.Close()
 	<-w.readDone
 
+	if releaseErr != nil {
+		return errors.Join(err, releaseErr)
+	}
 	return err
 }
 

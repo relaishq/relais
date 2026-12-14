@@ -3,6 +3,12 @@
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const capabilities = {'Relais-Relay-Change': 'true', 'Relais-Media-Progress': 'true'};
 
+// The server-side gate separately checks the typed refusal and absence of a session.
+function checkOfferStatus(scenario, status) {
+  const expected = scenario === 'udp-blocked' ? 422 : 201;
+  if (status !== expected) throw Error(`expected HTTP ${expected} for ${scenario}, got ${status}`);
+}
+
 function checkCapabilities(headers) {
   for (const name of Object.keys(capabilities)) {
     if (headers.get(name) !== 'true') throw Error('missing capability echo: ' + name);
@@ -170,11 +176,8 @@ async function coldCall(gate) {
     diagnostic.echoes = Object.fromEntries(Object.keys(capabilities).map(k => [k,response.headers.get(k)]));
     diagnostic.statsCandidates = candidateStats(await pc.getStats());
     gate.samples.push(diagnostic);
-    if (scenario === 'udp-blocked') {
-      if (response.status !== 422 || !(await response.text()).includes('no usable candidate')) throw Error('expected ineligible offer');
-      return;
-    }
-    if (response.status !== 201) throw Error('offer refused: ' + await response.text());
+    checkOfferStatus(scenario, response.status);
+    if (scenario === 'udp-blocked') return;
     checkCapabilities(response.headers);
     const path = response.headers.get('Location');
     const answer = await response.text();
@@ -239,7 +242,7 @@ async function coldCall(gate) {
   }
 }
 
-if (typeof module !== 'undefined') module.exports = {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities};
+if (typeof module !== 'undefined') module.exports = {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities, checkOfferStatus};
 if (typeof window !== 'undefined') {
   window.gate = {samples:[],done:false,error:''};
   coldCall(window.gate).catch(err => {window.gate.error = String(err);}).finally(() => {window.gate.done = true;});

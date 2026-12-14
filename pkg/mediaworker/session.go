@@ -64,6 +64,11 @@ var supportedSRTPProfiles = []dtls.SRTPProtectionProfile{
 // sends or receives is processed under it, so a snapshot taken under mu is
 // atomic with the counters (see export).
 type session struct {
+	closeErr         error // available after closeOnce completes
+	carrier          *carrierICE
+	carrierPeers     map[netip.Addr]bool // permitted on this session's retained TURN allocation
+	nomination       *CarrierNomination
+	commitTimer      *time.Timer // releases a carrier whose prepared answer never reaches signaling
 	pendingRestart   *pendingRestart
 	revokedRelayLegs map[netip.AddrPort]bool
 	relayDelivery    *relayDelivery // C for the live generation; never exported
@@ -149,6 +154,10 @@ type session struct {
 // each accepted m-line. The session answers the caller's ICE checks as soon
 // as the worker registers it.
 func newSession(w *Worker, offer *remoteOffer) (*session, error) {
+	return newSessionWithCarrier(w, offer, nil)
+}
+
+func newSessionWithCarrier(w *Worker, offer *remoteOffer, carrier *carrierICE) (*session, error) {
 	id, err := randomString(sessionIDLength)
 	if err != nil {
 		return nil, err
@@ -178,7 +187,7 @@ func newSession(w *Worker, offer *remoteOffer) (*session, error) {
 			video.InitialSeq = v
 		}
 	}
-	sess := sessionFromState(w, sessionState{
+	sess := sessionFromStateOnCarrier(w, sessionState{
 		Version: sessionStateVersion,
 		ID:      id,
 		ICE: iceState{
@@ -196,7 +205,7 @@ func newSession(w *Worker, offer *remoteOffer) (*session, error) {
 		SRTP:  srtpState{Inbound: make(map[uint32]uint64)},
 		Audio: audio,
 		Video: video,
-	})
+	}, carrier)
 	sess.componentMode = w.cfg.SplitCheckpoints
 	if err := sess.initAgent(false, ResumeOptions{}); err != nil {
 		sess.close()
@@ -209,8 +218,13 @@ func newSession(w *Worker, offer *remoteOffer) (*session, error) {
 // new session's, or one being resumed. The consent timer starts at once, and
 // a shared socket routes the session to this worker.
 func sessionFromState(w *Worker, state sessionState) *session {
+	return sessionFromStateOnCarrier(w, state, nil)
+}
+
+func sessionFromStateOnCarrier(w *Worker, state sessionState, carrier *carrierICE) *session {
 	ctx, cancel := context.WithCancel(context.Background())
 	sess := &session{
+		carrier:    carrier,
 		id:         state.ID,
 		worker:     w,
 		log:        w.cfg.LoggerFactory.NewLogger("session"),
@@ -232,6 +246,9 @@ func sessionFromState(w *Worker, state sessionState) *session {
 	// close takes mu before reading consent, even if the timer fires now.
 	sess.mu.Lock()
 	sess.consent = time.AfterFunc(w.cfg.consentTimeout, sess.consentExpired)
+	if carrier != nil {
+		sess.consent.Stop()
+	}
 	sess.mu.Unlock()
 	w.claimSession(sess.id)
 
@@ -289,6 +306,14 @@ func (s *session) run() {
 // connect waits for the caller's nomination, runs the DTLS handshake and
 // starts SRTP. It returns the DTLS connection whenever it created one.
 func (s *session) connect() (*dtls.Conn, error) {
+	if s.carrier != nil {
+		// Control starts the nomination budget only when it commits the answer.
+		select {
+		case <-s.nominated:
+		case <-s.ctx.Done():
+			return nil, s.ctx.Err()
+		}
+	}
 	connectCtx, cancel := context.WithTimeout(s.ctx, s.worker.cfg.ConnectTimeout)
 	defer cancel()
 
@@ -741,6 +766,9 @@ func (s *session) close() {
 
 		s.mu.Lock()
 		s.consent.Stop()
+		if s.commitTimer != nil {
+			s.commitTimer.Stop()
+		}
 		dtlsConn := s.dtlsConn
 		s.mu.Unlock()
 		if dtlsConn != nil {
@@ -756,6 +784,12 @@ func (s *session) close() {
 			}
 			cancel()
 			s.cacheMu.Unlock()
+		}
+		if s.carrier != nil && s.carrier.bridge != nil {
+			s.closeErr = s.carrier.bridge.close()
+			if s.closeErr != nil {
+				s.log.Warnf("session %s: release carrier: %v", s.id, s.closeErr)
+			}
 		}
 		s.worker.forget(s)
 		s.worker.releaseSession(s.id)

@@ -127,8 +127,9 @@ The existing unshaped LAN cache/PLI lane remains available.
 
 ## Chrome cold call on a TURN carrier
 
-The `chrome-turn-netns` PR job exercises the `turnspike` prototype with the
-runner's installed Chrome. The media path crosses two NATs. The fixture has
+The `chrome-turn-netns` PR job exercises the worker's cold carrier with the
+runner's installed Chrome. The `turnspike` tag enables the fixture and the
+experimental R1 change and rollback paths. The media path crosses two NATs. The fixture has
 five network namespaces and no host-facing link.
 
 ```text
@@ -145,9 +146,9 @@ This isolates the fixed STUN mapping from the previous trial's UDP conntrack
 state. The cold-only cases run with R1 absent. All cases use the memory store.
 
 The home NAT maps Chrome to port 40000 toward STUN and 40001 toward the
-allocation. The fixture HTTP handler creates a TURN permission for the offered IP
-using the worker’s TURN client. The worker authenticates the actual peer tuple. The fixture admits only the home NAT's designated
-TEST-NET address. Tagged tests exercise the original public IPv4 policy separately.
+allocation. The worker creates one TURN permission per eligible offered IP and
+checks distinct peer ports. The fixture admits only the home NAT's designated
+TEST-NET address. Untagged carrier placements require a public IPv4 candidate.
 
 - **Port change and consent.** The page checks both capability echoes, the
   exact selected relay candidate, nomination, non-concealed audio samples and

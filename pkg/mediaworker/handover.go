@@ -574,6 +574,9 @@ func (s *session) export() (data []byte, release func(), exportErr error) {
 	established := s.dtlsConn != nil && s.srtpIn != nil
 	fenced := s.fenced.Load()
 	s.mu.Unlock()
+	if s.carrier != nil && s.carrier != s.worker.cfg.carrier {
+		return nil, release, ErrRelayUnsupported
+	}
 	if fenced {
 		return nil, release, errHandedOver
 	}

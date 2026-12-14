@@ -4,14 +4,11 @@ package nettopology
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/netip"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/pion/stun/v4"
 	"github.com/pion/turn/v5"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
@@ -23,7 +20,6 @@ import (
 type carrierFixture struct {
 	store   *carrierStore
 	worker  *mediaworker.Worker
-	client  *turn.Client
 	server  *turn.Server
 	public  netip.AddrPort
 	wire    *carrierWire
@@ -76,87 +72,20 @@ func startCarrier(t *testing.T, internet string, control, allocation, workerIP, 
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Close() })
-	sock, err := carrierUDP("", workerIP)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sock.Close() })
 	user, pwd, err := turn.GenerateLongTermTURNRESTCredentials(key, "worker", 10*time.Minute)
 	require.NoError(t, err)
-	client, err := turn.NewClient(&turn.ClientConfig{
-		Conn: sock, TURNServerAddr: controlSock.LocalAddr().String(),
-		Username: user, Password: pwd, Realm: "fixture",
-		RequestedAddressFamily: turn.RequestedAddressFamilyIPv4,
-	})
+	cut := &consentCut{peer: actualPeer, worker: map[[12]byte]bool{}, chrome: map[[12]byte]bool{}}
+	store := &carrierStore{Memory: sessionstore.NewMemory()}
+	w, legAddr, mapped, release, err := mediaworker.SpikeCarrierFixture(t.Context(),
+		mediaworker.Config{Name: "cold", Relay: &mediaworker.RelayConfig{Owners: store}},
+		mediaworker.CarrierConfig{Server: udpTuple(controlSock.LocalAddr()), Username: user, Password: pwd},
+		workerIP.Addr(), eligible, cut.observe)
 	require.NoError(t, err)
-	t.Cleanup(client.Close)
-	require.NoError(t, client.Listen())
-	a, err := client.Allocate()
-	require.NoError(t, err)
-	public := udpTuple(a.LocalAddr())
-	var mapped netip.AddrPort
-	require.Eventually(t, func() bool {
-		wire.mu.Lock()
-		defer wire.mu.Unlock()
-		mapped = wire.mapped
-		return mapped.IsValid()
-	}, time.Second, time.Millisecond, "Allocate success must contain XOR-MAPPED-ADDRESS")
+	public := w.MediaAddr()
+	t.Cleanup(func() { _ = w.Close(); _ = release() })
 	if internet != "" {
 		require.Equal(t, "192.0.2.3", mapped.Addr().String(), "worker NAT")
 	}
-	leg, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	require.NoError(t, err)
-	legAddr := udpTuple(leg.LocalAddr())
-	store := &carrierStore{Memory: sessionstore.NewMemory()}
-	w, err := mediaworker.New(mediaworker.SpikeD1Config(mediaworker.Config{Name: "cold", Relay: &mediaworker.RelayConfig{Addr: legAddr, PublicAddr: public, Owners: store}}, mapped, eligible))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = w.Close() })
-	cut := &consentCut{peer: actualPeer, worker: map[[12]byte]bool{}, chrome: map[[12]byte]bool{}}
-	var readers sync.WaitGroup
-	readers.Go(func() {
-		b := make([]byte, 65536)
-		for {
-			n, addr, e := a.ReadFrom(b)
-			if e != nil {
-				return
-			}
-			peer := udpTuple(addr)
-			if cut.observe(b[:n], peer, false) {
-				continue
-			}
-			_, _ = leg.WriteToUDPAddrPort(append(relay.AppendHeader(nil, peer), b[:n]...), w.LocalAddr())
-		}
-	})
-	readers.Go(func() {
-		b := make([]byte, 65536)
-		for {
-			n, src, e := leg.ReadFromUDPAddrPort(b)
-			if e != nil {
-				return
-			}
-			if src != w.LocalAddr() {
-				continue
-			}
-			peer, raw, e := relay.ParseHeader(b[:n])
-			if e != nil {
-				continue
-			}
-			send := func(payload []byte) error {
-				cut.observe(payload, peer, true)
-				_, err := a.WriteTo(payload, net.UDPAddrFromAddrPort(peer))
-				return err
-			}
-			if len(raw) >= 20 && raw[0] <= 1 && stun.IsMessage(raw) {
-				_ = send(raw)
-			} else {
-				_ = w.SpikeBridgeSend(peer, raw, send)
-			}
-		}
-	})
-	release := sync.OnceValue(func() error {
-		err := errors.Join(leg.Close(), a.Close())
-		readers.Wait()
-		return err
-	})
-	t.Cleanup(func() { _ = release() })
 	// Let the real single-slot control handler negotiate and echo capabilities.
 	const slot = "turn:cold"
 	lease, err := store.ClaimRelay(t.Context(), slot, sessionstore.RelayProcess{Owner: slot, PID: 1, Start: "fixture", Host: "local", Namespace: "fixture", Executable: "fixture"}, time.Hour)
@@ -172,7 +101,7 @@ func startCarrier(t *testing.T, internet string, control, allocation, workerIP, 
 	require.NoError(t, registry.Sync(t.Context(), p, cold))
 	t.Logf("TURN allocation=%s worker-mapped=%s local-leg=%s expected-caller=%s", public, mapped, legAddr, actualPeer)
 	return &carrierFixture{
-		worker: w, client: client, server: srv, public: public,
+		worker: w, server: srv, public: public,
 		wire: wire, cut: cut, plane: p, release: release, store: store,
 	}
 }
