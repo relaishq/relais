@@ -19,8 +19,8 @@ import (
 	"github.com/relaishq/relais/internal/privateapi"
 )
 
-// Version 5 carries per-call TURN inventory and credentials.
-const ContractVersion = 5
+// Version 7 carries the function age for carrier admission in the signed hello.
+const ContractVersion = 7
 const ChunkSize = 32 << 10 // JSON base64 plus metadata stays below 64 KiB.
 const MaxFrame = 64 << 10
 const MaxConcurrent = 64

@@ -155,7 +155,7 @@ func (w *Worker) ConfigureRelays(ctx context.Context, req RelaySetRequest) error
 		return err
 	}
 	c, ok := w.conn.(*relayConn)
-	if !ok || w.cfg.Relay.DialOut || w.cfg.SplitCheckpoints {
+	if !ok || w.cfg.SplitCheckpoints {
 		return ErrRelayUnsupported
 	}
 	seen := map[string]bool{}
@@ -180,7 +180,17 @@ func (w *Worker) ConfigureRelays(ctx context.Context, req RelaySetRequest) error
 		w.mu.Unlock()
 		return ErrClosed
 	}
-	if w.relaySlots == nil && len(w.sessions) > 0 {
+	// A per-call carrier already has a named, fenced assignment. Ordinary
+	// sessions created before enrollment have no such assignment.
+	if w.relaySlots == nil {
+		for _, session := range w.sessions {
+			if session.carrier == nil {
+				w.mu.Unlock()
+				return ErrRelayUnsupported
+			}
+		}
+	}
+	if w.cfg.Relay.DialOut && (len(req.Slots) > 1 || len(req.Slots) == 1 && req.Slots[0].Leg != c.relay || w.relaySlots == nil && len(w.sessions) == 0) {
 		w.mu.Unlock()
 		return ErrRelayUnsupported
 	}
@@ -213,6 +223,10 @@ func (w *Worker) ConfigureRelays(ctx context.Context, req RelaySetRequest) error
 			return ErrRelayUnsupported
 		}
 		known[slot.ID], epochs[slot.ID] = slot, epoch
+	}
+	if w.cfg.Relay.DialOut && len(known) > 1 {
+		w.mu.Unlock()
+		return ErrRelayUnsupported
 	}
 	peers := make(map[netip.AddrPort]bool, len(known))
 	for _, slot := range known {
@@ -342,12 +356,6 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	if s == nil {
 		return RestartReply{}, ErrUnknownSession
 	}
-	s.mu.Lock()
-	heldCarrier := s.carrier != nil && s.carrier != w.cfg.carrier && !s.carrier.released
-	s.mu.Unlock()
-	if heldCarrier {
-		return RestartReply{}, ErrRelayUnsupported
-	}
 	owners, ok := w.cfg.Relay.Owners.(sessionstore.RelayAssignments)
 	if !ok {
 		return RestartReply{}, ErrRelayUnsupported
@@ -360,6 +368,14 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	slot, known := w.relaySlots[req.Slot]
 	epoch := w.relayEpochs[req.Slot]
 	w.mu.Unlock()
+	// The retained allocation belongs only to this call. It never enters
+	// the pool of placement targets.
+	retained := s.carrier != nil && req.Slot == "turn:"+id
+	if retained {
+		c := s.carrier
+		slot = RelaySlot{ID: req.Slot, Leg: c.leg, Public: c.allocation.Public}
+		epoch, known = c.allocation.SlotEpoch, true
+	}
 	if !known || a.Pending != req.Slot || req.Generation != a.Generation+1 {
 		return RestartReply{}, sessionstore.ErrRelayConflict
 	}
@@ -384,7 +400,10 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if req.Generation <= s.relayAborted {
+	if s.carrier != nil && !s.carrier.cutoff && req.Generation > maxCarrierGeneration {
+		return RestartReply{}, ErrRelayUnsupported
+	}
+	if req.Generation <= s.relayAborted || retained && s.carrier.cutoff {
 		return RestartReply{}, sessionstore.ErrRelayConflict
 	}
 	if s.fenced.Load() || s.lease.Epoch != lease.Epoch || s.lease.Worker != lease.Worker {
@@ -429,7 +448,7 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	w.running.Add(1)
 	w.mu.Unlock()
 	s.pendingRestart = p
-	if turnSpike && s.carrier != nil {
+	if s.carrier != nil && !s.carrier.cutoff {
 		answer = s.carrier.answerLocked(s, &p.ice, carrierCandidates(offer, s.carrier.eligible), answer)
 		p.answer = answer
 	}

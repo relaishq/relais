@@ -22,7 +22,7 @@ func (r *carrierCleanupRelay) ForgetSessionTenure(_ context.Context, l sessionst
 }
 
 func TestColdCarrierTerminalCleanupResumesIdle(t *testing.T) {
-	for _, cut := range []string{"observed", "restored_journal"} {
+	for _, cut := range []string{"observed", "restored_journal", "pending_R1"} {
 		t.Run(cut, func(t *testing.T) {
 			forCarrierStores(t, func(t *testing.T, s carrierTestStore) {
 				ctx := t.Context()
@@ -45,9 +45,17 @@ func TestColdCarrierTerminalCleanupResumesIdle(t *testing.T) {
 				a := sessionstore.CarrierAllocation{Nonce: "nonce", SlotEpoch: 1, Public: netip.MustParseAddrPort("192.0.2.1:25000"), Private: netip.MustParseAddrPort("127.0.0.1:24000")}
 				l, err := s.ClaimCarrier(ctx, guard, id, sessionstore.OwnerID{Name: "cold", Instance: "dial-out:one"}, time.Minute, a)
 				require.NoError(t, err)
+				if cut == "pending_R1" {
+					rec, at, err := s.Carrier(ctx, id)
+					require.NoError(t, err)
+					pending, next := at, rec
+					pending.Pending = "r1"
+					next.Generation = 1
+					require.NoError(t, s.CASCarrier(ctx, guard, at, pending, rec, next))
+				}
 				require.NoError(t, s.Release(ctx, l))
 				j := p.restart.cleanupJournal
-				if cut == "observed" {
+				if cut != "restored_journal" {
 					p.adoptCreatedCall(l, "turn:"+id)
 				} else {
 					d := observedCleanup{Lease: l, Slots: []string{"turn:" + id}}
@@ -66,8 +74,14 @@ func TestColdCarrierTerminalCleanupResumesIdle(t *testing.T) {
 				require.NoError(t, err)
 				require.Empty(t, rows)
 				require.Empty(t, p.restart.cleanups)
-				for _, b := range p.relaySet {
-					require.Empty(t, b.Relay.(*carrierCleanupRelay).forgotten)
+				for slot, b := range p.relaySet {
+					got := b.Relay.(*carrierCleanupRelay).forgotten
+					if cut == "pending_R1" && slot == "r1" {
+						require.Len(t, got, 1)
+						require.True(t, sameTenure(l, got[0]))
+					} else {
+						require.Empty(t, got)
+					}
 				}
 				require.NoError(t, p.checkIdle(ctx, nil, &quiet))
 				require.False(t, quiet.start.IsZero())

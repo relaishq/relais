@@ -29,6 +29,9 @@ type Config struct {
 	CarrierLauncher     CarrierLauncher
 	CarrierWorker       string // fixed dial-out name when no launcher is configured
 	CarrierReleaseGrace time.Duration
+	CarrierPreSwitch    time.Duration
+	CarrierOuter        time.Duration
+	CarrierMaxLifetime  time.Duration
 	// UsageWindow is the fixed UTC reporting interval in the managed store profile.
 	UsageWindow time.Duration
 	// IdleQuietInterval enables idle proposals and empty worker retirement on a managed store profile.
@@ -54,6 +57,15 @@ type Config struct {
 }
 
 func (c Config) defaults() Config {
+	if c.CarrierPreSwitch <= 0 {
+		c.CarrierPreSwitch = 3 * time.Second
+	}
+	if c.CarrierOuter <= 0 {
+		c.CarrierOuter = 5 * time.Second
+	}
+	if c.CarrierMaxLifetime <= 0 {
+		c.CarrierMaxLifetime = 15 * time.Minute
+	}
 	if c.CarrierReleaseGrace <= 0 {
 		c.CarrierReleaseGrace = 500 * time.Millisecond
 	}

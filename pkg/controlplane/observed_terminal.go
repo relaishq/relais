@@ -88,7 +88,20 @@ func (p *Plane) persistObservedCleanup(ctx context.Context, c *call) error {
 	if d.Previous == nil && len(d.Slots) > 0 && d.Slots[0] != "" {
 		slot, err := p.store.(sessionstore.RelayAssignments).TerminalRelaySlot(ctx, d.Lease)
 		if err == nil {
-			d.Slots = []string{slot}
+			if store, ok := p.store.(sessionstore.CarrierStore); ok && sessionstore.IsCarrierCall(d.Lease.SessionID) {
+				// A pending deployment relay may already have a flow. If a
+				// rollback retired that attempt, keep the original target list.
+				rec, at, readErr := store.Carrier(ctx, d.Lease.SessionID)
+				originalRouteKnown := at.Slot != rec.Slot || at.Pending != "" || at.Generation == 0
+				if readErr == nil && rec.Owner == d.Lease.Worker && rec.Epoch == d.Lease.Epoch && originalRouteKnown {
+					d.Slots = []string{slot}
+					if at.Pending != "" && at.Pending != slot {
+						d.Slots = append(d.Slots, at.Pending)
+					}
+				}
+			} else {
+				d.Slots = []string{slot}
+			}
 			d.omitCarrierRoute()
 		}
 	}

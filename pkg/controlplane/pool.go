@@ -63,7 +63,7 @@ func (p *Plane) readyLocked() bool {
 		return false
 	}
 	for _, w := range p.workers {
-		if w.observation.knowledge().eligible && p.workerRelayReadyLocked(w) {
+		if w.observation.knowledge().eligible && p.hostPlacementLocked(w) && p.workerRelayReadyLocked(w) {
 			return true
 		}
 	}
@@ -91,7 +91,7 @@ func (p *Plane) health() Health {
 	}
 	if len(p.relaySet) > 1 {
 		for _, w := range p.workers {
-			if !w.observation.knowledge().eligible {
+			if !w.observation.knowledge().eligible || !p.hostPlacementLocked(w) {
 				continue
 			}
 			paths := 0

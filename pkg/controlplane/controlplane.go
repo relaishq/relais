@@ -92,6 +92,8 @@ type ReplayRelay interface {
 }
 
 type registration struct {
+	carrierAdmitUntil time.Time // local deadline estimated from authenticated worker age
+
 	carrierCapable   bool
 	legMu            sync.Mutex          // serializes relay enrollment with retirement
 	wakeChallenge    workerWakeChallenge // guarded by instanceMu
@@ -167,11 +169,15 @@ type call struct {
 	cleanupError           string           // last failed attempt, guarded by the plane registry lock
 
 	// hungUp records a completed End; retained retries keep this call.
-	coldAnswerCommitted atomic.Bool
-	carrierReleased     atomic.Bool
-	hungUp              atomic.Bool
-	mu                  sync.Mutex // serializes moves, takeovers, End and terminal reconciliation
-	id                  string
+	coldAnswerCommitted    atomic.Bool
+	carrierRetryGeneration uint64        // guarded by stateMu
+	carrierMoveAfter       time.Time     // guarded by mu
+	carrierMoveDelay       time.Duration // guarded by mu
+	carrierRetryAfter      time.Time     // guarded by stateMu
+	carrierReleased        atomic.Bool
+	hungUp                 atomic.Bool
+	mu                     sync.Mutex // serializes moves, takeovers, End and terminal reconciliation
+	id                     string
 	// controlMu guards the routing holder and operator priority. Operators retain
 	// the ordinary fail-fast rule against other operators, but wait for Control.
 	controlMu      sync.Mutex
@@ -416,7 +422,7 @@ func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded 
 		version := p.loadVersion
 		candidates := make([]*registration, 0, len(p.workers))
 		for _, w := range p.workers {
-			if (name == "" || w.name == name) && w.observation.knowledge().eligible && atRelay(w) && !excluded[w.addr] {
+			if (name == "" || w.name == name) && w.observation.knowledge().eligible && p.hostPlacementLocked(w) && atRelay(w) && !excluded[w.addr] {
 				candidates = append(candidates, w)
 			}
 		}
@@ -441,7 +447,7 @@ func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded 
 		var best *registration
 		load, ready := int(^uint(0)>>1), false
 		for _, w := range candidates {
-			if p.workers[w.name] != w || !w.observation.knowledge().eligible || !atRelay(w) {
+			if p.workers[w.name] != w || !w.observation.knowledge().eligible || !p.hostPlacementLocked(w) || !atRelay(w) {
 				continue
 			}
 			ready = true

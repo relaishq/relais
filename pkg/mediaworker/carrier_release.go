@@ -2,7 +2,9 @@ package mediaworker
 
 import (
 	"context"
+	"errors"
 	"net/netip"
+	"time"
 
 	"github.com/relaishq/relais/internal/iceufrag"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -12,9 +14,11 @@ import (
 // A missing or truncated inventory is never proof of release.
 type CarrierInventory struct {
 	sessionstore.CarrierAllocation
-	Generation      uint64 `json:"generation"`
-	Released        bool   `json:"released,omitempty"`
-	AnswerCommitted bool   `json:"answer_committed,omitempty"`
+	WorkerAge       time.Duration `json:"worker_age_ns,omitempty"`
+	Nominated       bool          `json:"nominated,omitempty"`
+	Generation      uint64        `json:"generation"`
+	Released        bool          `json:"released,omitempty"`
+	AnswerCommitted bool          `json:"answer_committed,omitempty"`
 }
 
 func (s *session) carrierInventoryLocked() *CarrierInventory {
@@ -23,13 +27,20 @@ func (s *session) carrierInventoryLocked() *CarrierInventory {
 		return nil
 	}
 	_, generation, _ := iceufrag.Parse(s.state.ICE.LocalUfrag)
-	return &CarrierInventory{CarrierAllocation: c.allocation, Generation: generation, Released: c.released, AnswerCommitted: s.nomination != nil}
+	nominated := false
+	if value, ok := c.generations.Load(s.state.ICE.LocalUfrag); ok {
+		nominated = value.(*carrierGeneration).maySend(s.state.ICE.RemoteAddr, time.Now())
+	}
+	return &CarrierInventory{CarrierAllocation: c.allocation, Generation: generation, WorkerAge: time.Since(s.worker.cfg.FunctionStartedAt), Nominated: nominated, Released: c.released, AnswerCommitted: s.nomination != nil}
 }
 
 type CarrierCommand struct {
-	Guard  sessionstore.ControlLease  `json:"control"`
-	Record sessionstore.CarrierRecord `json:"record"`
+	OnlyUnchecked bool                       `json:"only_unchecked,omitempty"`
+	Guard         sessionstore.ControlLease  `json:"control"`
+	Record        sessionstore.CarrierRecord `json:"record"`
 }
+
+var ErrCarrierChecked = errors.New("mediaworker: authenticated check received for pending carrier change")
 
 // AbortCarrierRestart serializes the successor's abort with the worker switch.
 // The store comparison fences the original owner, allocation and attempt.
@@ -46,20 +57,32 @@ func (w *Worker) AbortCarrierRestart(ctx context.Context, cmd CarrierCommand) er
 	if !ok {
 		return sessionstore.ErrCarrierUnsupported
 	}
-	_, at, err := store.Carrier(ctx, rec.CallID)
-	if err != nil {
-		return err
-	}
-	if at.Slot != rec.Slot || at.Pending == "" || at.Pending == at.Slot || rec.Generation != at.Generation+1 || rec.Release != sessionstore.CarrierActive {
-		return ErrStaleTenure
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.carrier == nil || s.carrier.allocation != rec.CarrierAllocation || s.lease.Worker != rec.Owner || s.lease.Epoch != rec.Epoch {
 		return ErrStaleTenure
 	}
+	saved, at, err := store.Carrier(ctx, rec.CallID)
+	if err != nil {
+		return err
+	}
+	if saved != rec || rec.Release != sessionstore.CarrierActive {
+		return ErrStaleTenure
+	}
+	switched := at.Pending == "" && at.Slot != rec.Slot && at.Generation == rec.Generation
+	if !switched && (at.Slot != rec.Slot || at.Pending == "" || at.Pending == at.Slot || rec.Generation != at.Generation+1) {
+		return ErrStaleTenure
+	}
 	if err = store.CASCarrier(ctx, cmd.Guard, at, at, rec, rec); err != nil {
 		return err
+	}
+	if switched {
+		return ErrRelaySwitched
+	}
+	if cmd.OnlyUnchecked {
+		if p := s.pendingRestart; p != nil && p.from == at && p.receive.IsValid() {
+			return ErrCarrierChecked
+		}
 	}
 	return s.abortRelayRestartLocked(rec.Generation)
 }

@@ -80,7 +80,7 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	var lastOK time.Time
 	attempt := make(chan coldAttempt, 1)
 	refused := make(chan error, 1)
-	handler := f.plane.Handler()
+	handler := f.handler()
 	if change {
 		noCheck := trialDuration(t, "RELAIS_TURN_NO_CHECK", 3*time.Second)
 		outer := trialDuration(t, "RELAIS_TURN_OUTER", 5*time.Second)
@@ -108,6 +108,15 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 				return
 			}
 			generation, err := f.change(r.Context(), call, scenario, t.Logf)
+			if err == nil && scenario == "drop-return" {
+				// Remove the worker-namespace fault only after proving generation 2.
+				// The named packet counter survives the flush for the shell gate.
+				if output, e := exec.CommandContext(r.Context(), "nft", "flush", "chain", "ip", "trial", "egress").CombinedOutput(); e != nil {
+					err = fmt.Errorf("restore R1 return path: %w: %s", e, output)
+				} else {
+					generation, err = f.retryCarrier(r.Context(), call)
+				}
+			}
 			if err != nil {
 				http.Error(w, err.Error(), 409)
 				return
@@ -296,7 +305,7 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	}
 	require.NoError(t, result.err)
 	if change {
-		f.requireRelease(t)
+		f.requireRelease(t, id)
 		return
 	}
 	trace.requireTransition(t)
@@ -367,6 +376,7 @@ func TestTurnSpikeBrowserProcess(t *testing.T) {
 	require.NoError(t, err)
 	defer log.Close()
 	deadline := time.Now().Add(115 * time.Second)
+	var lastSample json.RawMessage
 	for time.Now().Before(deadline) {
 		var g struct {
 			Done    bool
@@ -380,9 +390,14 @@ func TestTurnSpikeBrowserProcess(t *testing.T) {
 			require.NoError(t, json.Unmarshal(sample, &header))
 			if header.Event != "" {
 				t.Logf("Chrome: %s", sample)
+			} else {
+				lastSample = sample
 			}
 		}
 		if g.Done {
+			if g.Error != "" && lastSample != nil {
+				t.Logf("last Chrome stats: %s", lastSample)
+			}
 			require.Empty(t, g.Error)
 			return
 		}

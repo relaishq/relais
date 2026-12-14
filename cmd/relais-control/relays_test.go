@@ -68,7 +68,7 @@ func TestSingleRelayConfigurationKeepsLegacyBehavior(t *testing.T) {
 		plane := controlplane.New(relays[0].remote, sessionstore.NewMemory())
 		// No network access: even an unavailable single relay keeps the legacy
 		// background bootstrap and does not enable relay-loss observations.
-		require.NoError(t, configureRelaySet(t.Context(), plane, relays))
+		require.NoError(t, configureRelaySet(t.Context(), plane, relays, false))
 		response := httptest.NewRecorder()
 		plane.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 		require.NotContains(t, response.Body.String(), "relais_control_relay_")
@@ -98,7 +98,7 @@ func TestRelayListConfiguresNewWorkersWithDiscoveredAddresses(t *testing.T) {
 	relays, err := parseRelays(entries)
 	require.NoError(t, err)
 	plane := controlplane.New(relays[0].remote, store)
-	require.NoError(t, configureRelaySet(t.Context(), plane, relays))
+	require.NoError(t, configureRelaySet(t.Context(), plane, relays, false))
 	configured := make(chan mediaworker.RelaySetRequest, 3)
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/relays", r.URL.Path)
@@ -132,7 +132,7 @@ func TestRelayListKeepsUnavailableOrMissingAddressesPending(t *testing.T) {
 		}))
 		relays := []relayEndpoint{{id: "r1", remote: &controlplane.RemoteRelay{URL: server.URL}}, {id: "r2", remote: &controlplane.RemoteRelay{URL: server.URL}}}
 		plane := controlplane.New(relays[0].remote, sessionstore.NewMemory())
-		require.NoError(t, configureRelaySet(context.Background(), plane, relays))
+		require.NoError(t, configureRelaySet(context.Background(), plane, relays, false))
 		registry := controlplane.RelayWorkerRegistry{Slot: "r1"}
 		require.Error(t, registry.Sync(t.Context(), plane, relays[0].remote))
 		server.Close()
@@ -155,7 +155,7 @@ func TestRelaySetBootstrapLeavesUnreachableSlotsPending(t *testing.T) {
 	relays, err := parseRelays([]string{"r1=" + healthy.URL, "r2=" + unreachable.URL})
 	require.NoError(t, err)
 	plane := controlplane.New(relays[0].remote, sessionstore.NewMemory())
-	require.NoError(t, configureRelaySet(t.Context(), plane, relays))
+	require.NoError(t, configureRelaySet(t.Context(), plane, relays, false))
 	require.Zero(t, probes.Load(), "discovery belongs to the background registration loop")
 	status, err := plane.Status(t.Context())
 	require.NoError(t, err)

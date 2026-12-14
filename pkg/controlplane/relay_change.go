@@ -144,6 +144,9 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) (changeErr e
 	if err := p.requireMutationReady(); err != nil {
 		return err
 	}
+	if err := p.requireOrdinaryRelay(ctx, id); err != nil {
+		return err
+	}
 	c, err := p.lookup(id)
 	if err != nil {
 		return err
@@ -813,7 +816,7 @@ func (p *Plane) pickRelay(ctx context.Context, exclude, name string) (string, er
 			if name != "" {
 				eligible = w.name == name && w.observation.knowledge().relayEligible
 			}
-			if eligible && p.relayPairLocked(w, id) {
+			if eligible && (exclude != "" || p.hostPlacementLocked(w)) && p.relayPairLocked(w, id) {
 				slots = append(slots, id)
 				break
 			}

@@ -499,6 +499,7 @@ var controlErrors = map[string]controlErrorPolicy{
 	"create_conflict":            {"definite", "create key does not match the request"},
 	"create_expired":             {"definite", "create key expired. The call outcome is unknown and the call may exist. Please stop automatic retries"},
 	"create_failed":              {"definite", "call creation failed"},
+	"carrier_checked":            {"definite", "the pending relay change has already received an authenticated check"},
 	"relay_switched":             {"definite", "relay change has already switched"},
 	"relay_change_rolled_back":   {"definite", "relay change rolled back"},
 	"restart_mismatch":           {"definite", "ICE restart does not match the call"},

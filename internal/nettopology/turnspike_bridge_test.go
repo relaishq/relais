@@ -4,7 +4,10 @@ package nettopology
 
 import (
 	"context"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
 	"time"
@@ -18,14 +21,15 @@ import (
 )
 
 type carrierFixture struct {
-	store   *carrierStore
-	worker  *mediaworker.Worker
-	server  *turn.Server
-	public  netip.AddrPort
-	wire    *carrierWire
-	cut     *consentCut
-	plane   *controlplane.Plane
-	release func() error
+	store  *carrierStore
+	worker *mediaworker.Worker
+	server *turn.Server
+	public netip.AddrPort
+	wire   *carrierWire
+	cut    *consentCut
+	plane  *controlplane.Plane
+
+	signaling http.Handler
 }
 
 func carrierUDP(ns string, addr netip.AddrPort) (net.PacketConn, error) {
@@ -46,6 +50,13 @@ func startCarrier(t *testing.T, internet string, control, allocation, workerIP, 
 		RelayAddressGeneratorStatic: turn.RelayAddressGeneratorStatic{Address: allocation.Addr().String(), RelayAddress: net.IP(allocation.Addr().AsSlice())},
 		open:                        func() (net.PacketConn, error) { return carrierUDP(internet, allocation) },
 		wire:                        wire,
+	}
+	var reserved net.PacketConn
+	if len(late) > 0 {
+		reserved, err = carrierUDP(internet, allocation)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = reserved.Close() })
+		gen.open = func() (net.PacketConn, error) { return reserved, nil }
 	}
 	const key = "isolated-turn-fixture"
 	srv, err := turn.NewServer(turn.ServerConfig{
@@ -76,6 +87,43 @@ func startCarrier(t *testing.T, internet string, control, allocation, workerIP, 
 	require.NoError(t, err)
 	cut := &consentCut{peer: actualPeer, worker: map[[12]byte]bool{}, chrome: map[[12]byte]bool{}}
 	store := &carrierStore{Memory: sessionstore.NewMemory()}
+	if len(late) > 0 {
+		public := udpTuple(reserved.LocalAddr())
+		w, err := mediaworker.New(mediaworker.Config{Name: "cold", ListenAddr: workerIP.String(), Relay: &mediaworker.RelayConfig{Addr: udpTuple(controlSock.LocalAddr()), PublicAddr: public, Owners: store}})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = w.Close() })
+		api := httptest.NewServer(w.PrivateHandler())
+		t.Cleanup(api.Close)
+		p := controlplane.New(late[0].Relay, store)
+		require.NoError(t, p.Register("cold", w.LocalAddr(), &controlplane.RemoteWorker{URL: api.URL, Client: api.Client()}))
+		require.NoError(t, p.ConfigureRelaySet(t.Context(), late))
+		guard, err := p.SpikeCarrierControl(t.Context())
+		require.NoError(t, err)
+		mux := http.NewServeMux()
+		mux.Handle("/", p.Handler())
+		mux.HandleFunc("POST /calls", func(rw http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, 64<<10))
+			if err != nil {
+				http.Error(rw, err.Error(), 400)
+				return
+			}
+			id, answer, lease, err := w.SpikeCreateCarrier(r.Context(), string(raw), mediaworker.CarrierConfig{Server: udpTuple(controlSock.LocalAddr()), Username: user, Password: pwd}, eligible, guard)
+			if err == nil {
+				err = p.SpikeAdoptCarrier(r.Context(), lease)
+			}
+			if err != nil {
+				http.Error(rw, err.Error(), 500)
+				return
+			}
+			rw.Header().Set("Location", "/calls/"+id)
+			rw.Header().Set("Content-Type", "application/sdp")
+			rw.Header().Set("Relais-Relay-Change", "true")
+			rw.Header().Set("Relais-Media-Progress", "true")
+			rw.WriteHeader(201)
+			_, _ = io.WriteString(rw, answer)
+		})
+		return &carrierFixture{worker: w, server: srv, public: public, wire: wire, cut: cut, plane: p, store: store, signaling: mux}
+	}
 	w, legAddr, mapped, release, err := mediaworker.SpikeCarrierFixture(t.Context(),
 		mediaworker.Config{Name: "cold", Relay: &mediaworker.RelayConfig{Owners: store}},
 		mediaworker.CarrierConfig{Server: udpTuple(controlSock.LocalAddr()), Username: user, Password: pwd},
@@ -102,7 +150,7 @@ func startCarrier(t *testing.T, internet string, control, allocation, workerIP, 
 	t.Logf("TURN allocation=%s worker-mapped=%s local-leg=%s expected-caller=%s", public, mapped, legAddr, actualPeer)
 	return &carrierFixture{
 		worker: w, server: srv, public: public,
-		wire: wire, cut: cut, plane: p, release: release, store: store,
+		wire: wire, cut: cut, plane: p, store: store,
 	}
 }
 
@@ -123,3 +171,10 @@ func (coldSlot) ReleaseSession(string, netip.AddrPort) (int, error) {
 	return 0, mediaworker.ErrRelayUnsupported
 }
 func (coldSlot) ForgetSession(string) {}
+
+func (f *carrierFixture) handler() http.Handler {
+	if f.signaling != nil {
+		return f.signaling
+	}
+	return f.plane.Handler()
+}

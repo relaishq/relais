@@ -18,10 +18,12 @@ type CarrierAllocation struct {
 }
 
 const (
-	CarrierActive       = "active"
-	CarrierReleasing    = "releasing"
-	CarrierReleased     = "released"
-	ColdPathUnreachable = "cold_path_unreachable"
+	CarrierActive         = "active"
+	CarrierReleasing      = "releasing"
+	CarrierReleased       = "released"
+	CarrierFunctionLimit  = "cold_carrier_function_limit"
+	CarrierRecoveryFailed = "relay_change_failed"
+	ColdPathUnreachable   = "cold_path_unreachable"
 )
 
 // CarrierRecord is retained with the session's terminal receipt. All deadline
@@ -139,7 +141,10 @@ func validCarrierUpdate(at, next RelayAssignment, from, to CarrierRecord) bool {
 		return false
 	}
 	if to.End != "" {
-		return (to.End == ColdPathUnreachable || to.End == "ended") && at.Slot == from.Slot && to.Release == CarrierReleased
+		if to.End == CarrierRecoveryFailed {
+			return to.Release == CarrierReleased && (at.Pending == from.Slot || at.Slot == from.Slot && at.Generation > 0)
+		}
+		return (to.End == CarrierFunctionLimit || to.End == ColdPathUnreachable || to.End == "ended") && at.Slot == from.Slot && to.Release == CarrierReleased
 	}
 	switch to.Release {
 	case CarrierActive:

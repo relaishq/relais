@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities, checkOfferStatus} = require('./caller.js');
+const {candidateLines, candidateStats, artifactRows, selected, decoded, ColdCarrierWindow, ProgressReporter, checkCapabilities, checkOfferStatus} = require('./caller.js');
 const {RestartDecode, DecodeGaps, oldPairResult, inboundTrack, applyChange} = require('./change.js');
 
 test('blocked UDP requires a 422 and reachable scenarios require a 201', () => {
@@ -14,13 +14,13 @@ test('blocked UDP requires a 422 and reachable scenarios require a 201', () => {
 
 test('restart exchange admits lite on R1 and fresh full ICE on the original allocation', async t => {
   const allocation = '192.0.2.11:45678', mids = {audio:'0',video:'1'};
-  const pc = {currentRemoteDescription:{sdp:'a=ice-ufrag:old\r\na=ice-pwd:old\r\n'}, iceGatheringState:'complete',
+  const pc = {currentRemoteDescription:{sdp:'a=ice-ufrag:old\r\na=ice-pwd:old\r\na=candidate:2 1 udp 100 192.0.2.11 45678 typ relay\r\n'}, iceGatheringState:'complete',
     restartIce(){}, async createOffer(){return {type:'offer',sdp:'offer'};},
     async setLocalDescription(offer){this.localDescription = offer;},
     async setRemoteDescription(answer){this.currentRemoteDescription = answer;}};
-  let generation = 1, addr = '192.0.2.12 45486', type = 'host', lite = true;
+  let generation = 1, priority = 101, addr = '192.0.2.12 45486', type = 'host', lite = true;
   const response = () => new Response('a=ice-ufrag:new'+generation+'\r\na=ice-pwd:fresh'+generation+'\r\n' +
-    (lite ? 'a=ice-lite\r\n' : '') + 'a=candidate:1 1 udp 123 ' + addr + ' typ ' + type + '\r\n',
+    (lite ? 'a=ice-lite\r\n' : '') + 'a=candidate:1 1 udp ' + priority + ' ' + addr + ' typ ' + type + '\r\n',
     {headers:{'Relais-Relay-Generation':String(generation),'Relais-Relay-Confirmation':'decode','Relais-Required-Mids':'["0","1"]'}});
   t.mock.method(globalThis,'fetch',async (url, options) => {
     assert.equal(url, '/calls/id/ice-restart?generation=' + generation);
@@ -33,12 +33,16 @@ test('restart exchange admits lite on R1 and fresh full ICE on the original allo
   });
   assert.equal((await restart()).endpoint,'192.0.2.12:45486');
   await assert.rejects(restart(),/did not replace/);
-  generation = 2; type = 'relay'; addr = '192.0.2.11 45679'; lite = false;
+  generation = 2; priority = 102; type = 'relay'; addr = '192.0.2.11 45679'; lite = false;
   await assert.rejects(restart(),/unexpected restart answer/);
   addr = '192.0.2.11 45678'; lite = true;
   await assert.rejects(restart(),/unexpected restart answer/);
   lite = false;
   assert.equal((await restart()).endpoint,allocation);
+  generation = 3; lite = true; addr = '192.0.2.12 45486'; type = 'host';
+  await assert.rejects(restart(), /candidate priority/);
+  priority = 103;
+  assert.equal((await restart()).endpoint,'192.0.2.12:45486');
 });
 
 test('restart A requires both halves of fresh receive and decode on both MIDs', () => {
@@ -169,6 +173,45 @@ test('selected nominated relay must match actual allocation address and port', (
     const old = row[key]; row[key] = bad;
     assert.equal(selected(rows,addr),undefined);
     row[key] = old;
+  }
+});
+const carrierEndpoint = '192.0.2.11:44024';
+const confirmedPair = {id:'p',type:'candidate-pair',remoteCandidateId:'r',nominated:true,state:'succeeded',responsesReceived:12};
+function carrierStats(pair, port = 44024) {
+  const rows = new Map([['t',{type:'transport',selectedCandidatePairId:pair?.id}],
+    ['r',{type:'remote-candidate',candidateType:'relay',address:'192.0.2.11',port}]]);
+  if (pair) rows.set(pair.id,pair);
+  return rows;
+}
+test('cold carrier decode continues across a pending check on the established pair', () => {
+  const window = new ColdCarrierWindow(carrierEndpoint,0,confirmedPair,0,0);
+  const checking = carrierStats({...confirmedPair,state:'in-progress',requestsSent:13,responsesReceived:12});
+  const answered = carrierStats({...confirmedPair,requestsSent:13,responsesReceived:13});
+  assert.equal(selected(checking,carrierEndpoint),undefined, 'a pending check cannot establish cold A');
+  assert.equal(window.observe(500,checking,1,1),false);
+  assert.equal(window.observe(1000,answered,2,2),false);
+  for (let now = 2500; now < 60000; now += 2500) {
+    assert.equal(window.observe(now,answered,now,now),false);
+  }
+  assert.equal(window.observe(59500,answered,59500,59500),false);
+  const finalCheck = carrierStats({...confirmedPair,state:'in-progress',requestsSent:14,responsesReceived:13});
+  assert.equal(window.observe(60000,finalCheck,60000,60000),false);
+  assert.equal(window.observe(60500,carrierStats({...confirmedPair,responsesReceived:14}),60500,60500),true);
+});
+test('cold carrier window rejects pair loss, stalled checks and stalled decode', () => {
+  const window = () => new ColdCarrierWindow(carrierEndpoint,0,confirmedPair,0,0);
+  for (const report of [carrierStats(),carrierStats({...confirmedPair,id:'other'}),
+    carrierStats({...confirmedPair,nominated:false}),carrierStats(confirmedPair,44025),
+    carrierStats({...confirmedPair,state:'failed'}),carrierStats({...confirmedPair,state:'waiting'})]) {
+    assert.throws(() => window().observe(500,report,1,1));
+  }
+  const checking = carrierStats({...confirmedPair,state:'in-progress'});
+  assert.throws(() => window().observe(2500,checking,5,5),/check did not succeed/);
+  const unanswered = window();
+  unanswered.observe(500,checking,1,1);
+  assert.throws(() => unanswered.observe(1000,carrierStats(confirmedPair),2,2),/fresh response/);
+  for (const [audio, video] of [[5,0],[0,5]]) {
+    assert.throws(() => window().observe(2500,carrierStats(confirmedPair),audio,video),/decode stopped/);
   }
 });
 test('A requires fresh decoded audio and video on the same pair after grace', () => {

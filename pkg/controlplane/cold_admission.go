@@ -18,7 +18,11 @@ type CarrierCredentials interface {
 	Mint(context.Context, sessionstore.WakeReservation) (mediaworker.CarrierConfig, error)
 }
 
-const carrierCredentialLifetime = 30 * time.Minute
+const (
+	carrierCredentialLifetime = 30 * time.Minute
+	carrierFunctionMargin     = time.Minute
+	carrierFirstCallBudget    = 10 * time.Second // ADR 0017 first-call request deadline
+)
 
 // StaticCarrierCredentials uses a locally configured TURN REST shared secret.
 // Only the derived 30-minute credential crosses the worker command link.
@@ -56,6 +60,13 @@ func (w *registration) coldReady() bool {
 	return w.carrierCapable && w.linkInstance != "" && o.linkSeen && !o.linkDown && !o.dead && !o.recovering && !o.draining && !o.livenessUnknown && o.idle == nil && o.rejoinedIdle == nil && !w.retiring
 }
 
+// A configured function worker serves only cold calls, even after its R1
+// pair joins. With a launcher, carrier-capable dial-out names can be reserved.
+func (p *Plane) hostPlacementLocked(w *registration) bool {
+	return p.config.CarrierCredentials == nil || w.name != p.config.CarrierWorker &&
+		(p.config.CarrierLauncher == nil || !w.carrierCapable || !w.ownerIDLocked().DialOut())
+}
+
 func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registration, *mediaworker.CarrierConfig, error) {
 	if !p.carrierEligible(in) {
 		return nil, nil, ErrNoTarget
@@ -88,7 +99,7 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 	}
 	p.mu.Lock()
 	w := p.workers[name]
-	ready := w != nil && w.coldReady() && (!expected.IsValid() || w.linkInstance == expected.Instance)
+	ready := w != nil && w.coldReady() && time.Now().Before(w.carrierAdmitUntil) && (!expected.IsValid() || w.linkInstance == expected.Instance)
 	version := p.loadVersion
 	p.mu.Unlock()
 	if !ready {
@@ -100,7 +111,7 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.workers[name] != w || version != p.loadVersion || !w.coldReady() || !p.mutationReady() || load.leases != 0 || w.reserved != 0 {
+	if p.workers[name] != w || version != p.loadVersion || !w.coldReady() || !time.Now().Before(w.carrierAdmitUntil) || !p.mutationReady() || load.leases != 0 || w.reserved != 0 {
 		return nil, nil, ErrNoTarget
 	}
 	w.reserved++

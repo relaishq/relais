@@ -59,12 +59,20 @@ func (e *flagError) Unwrap() error { return e.error }
 // install signal handlers or call os.Exit. Canceling ctx starts the same bounded
 // drain as SIGTERM in Main. Run returns flag.ErrHelp after printing help.
 func Run(ctx context.Context, args []string, options Options) error {
+	started := time.Now()
 	flags, f := newWorkerFlags(options)
 	name, leg, public, control, httpAddr, agentName := f.name, f.leg, f.public, f.control, f.httpAddr, f.agentName
 	cacheOff, split, version := f.cacheOff, f.split, f.version
 	drainTimeout, taskBudget, moveReserve := f.drainTimeout, f.taskBudget, f.moveReserve
 	if err := flags.Parse(args); err != nil {
 		return &flagError{err}
+	}
+	if *f.functionStartedAt != "" {
+		when, err := time.Parse(time.RFC3339Nano, *f.functionStartedAt)
+		if err != nil || when.After(started) {
+			return fmt.Errorf("-function-started-at must be an RFC3339 invocation start in the past")
+		}
+		started = started.Add(when.Sub(started))
 	}
 	storeConfig, limits := f.storeConfig, f.limits
 	if *f.connect != "inbound" && *f.connect != "dial-out" {
@@ -171,6 +179,7 @@ func Run(ctx context.Context, args []string, options Options) error {
 		frames = client
 	}
 	cfg := f.mediaConfig(agentConfig, frames, &mediaworker.RelayConfig{DialOut: *f.connect == "dial-out", Addr: legAddr, PublicAddr: mediaAddr, Owners: store, StoreOutageBudget: storeConfig.OutageBudget})
+	cfg.FunctionStartedAt = started
 	cfg.Name = *name
 	cfg.StoreProfile = *f.storeProfile
 	cfg.CloseIdleResources = closeResources

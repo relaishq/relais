@@ -62,24 +62,33 @@ type carrierPair struct {
 const carrierCheckInterval = 50 * time.Millisecond
 const carrierPeerPriority = 110<<24 | 65535<<8 | 255
 
-// Chrome pairs a new local socket with retained remote candidates. While R1
-// still answers STUN it can keep checking that host and never check a lower
-// priority rollback relay. Order the three advertised candidates
-// by the path requested: cold carrier, then R1, then the rollback carrier.
-const (
-	coldPriority     = 65535<<8 | 255
-	r1Priority       = 1<<24 | coldPriority
-	rollbackPriority = 2<<24 | coldPriority
-)
+// Chrome keeps remote candidates across restarts. Each requested generation
+// must outrank its predecessor, including R1 retries after a rollback. Keep
+// component 1 in the low byte and the advertised priority within 31 bits.
+const coldPriority = 65535<<8 | 255
+const firstRollbackPriority = 2<<24 | coldPriority
+const maxCarrierGeneration = 2 + (1<<31-1-firstRollbackPriority)>>8
+
+func carrierPriority(generation uint64) uint64 {
+	if generation <= 2 {
+		return generation<<24 | coldPriority // original cold, R1 and rollback priorities
+	}
+	return firstRollbackPriority + (generation-2)<<8
+}
 
 func (c *carrierICE) answerLocked(s *session, creds *iceState, candidates []carrierCandidate, answer string) string {
 	leg, public := s.currentLeg(), s.worker.MediaAddr()
 	if creds.Relay != nil {
 		leg, public = creds.Relay.Leg, creds.Relay.Public
 	}
+	var generation uint64
+	if p := s.pendingRestart; p != nil {
+		generation = p.from.Generation + 1
+	}
+	priority := carrierPriority(generation)
 	if leg != c.leg {
 		if s.pendingRestart != nil {
-			candidate := fmt.Sprintf("1 1 udp %d %s %d typ host", r1Priority, public.Addr(), public.Port())
+			candidate := fmt.Sprintf("1 1 udp %d %s %d typ host", priority, public.Addr(), public.Port())
 			return strings.Replace(answer, hostCandidate(public), candidate, 1)
 		}
 		return answer
@@ -94,10 +103,6 @@ func (c *carrierICE) answerLocked(s *session, creds *iceState, candidates []carr
 	c.packets.Store(g.token, g)
 	c.generations.Store(creds.LocalUfrag, g)
 	go g.run()
-	priority := coldPriority
-	if s.pendingRestart != nil {
-		priority = rollbackPriority
-	}
 	candidate := fmt.Sprintf("2 1 udp %d %s %d typ relay raddr %s rport %d", priority, public.Addr(), public.Port(), c.mapped.Addr(), c.mapped.Port())
 	return strings.Replace(strings.Replace(answer, "a=ice-lite\r\n", "", 1), hostCandidate(public), candidate, 1)
 }

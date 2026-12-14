@@ -75,6 +75,34 @@ with `-cold-carrier-worker`.
   lifetime. Control requests a TTL of at least 30 min and at least that bound
   plus the 1 min create retry window. The worker uses the UDP endpoint on port 3478.
 
+Configure the deployment relay as one named control slot, for example
+`-relay r1=http://relay:7006`. Give the relay matching `-relay-lease r1`
+and `-relay-slot r1` flags. The carrier worker binds its observed route
+before control enrolls the R1 leg. Control's `-cold-carrier-pre-switch`,
+`-cold-carrier-change-limit` and `-cold-carrier-release-grace` default to
+3 s, 5 s and 500 ms. Set `-cold-carrier-max-lifetime` to the function limit.
+Static TURN defaults to 15 min. A function that starts the worker after
+invocation passes the invocation start to the worker with `-function-started-at`
+(RFC 3339). Otherwise the worker measures from startup. At the function
+limit minus 60 s, a call still waiting for R1 ends with the durable reason
+`cold_carrier_function_limit`.
+
+Control reserves the 60 s margin and the 10 s first-call request budget before
+placing a new call. It measures the remaining time from the age reported in the
+authenticated worker hello. A function with less time sends new calls to
+host-wait. Joining R1 makes the function eligible to hand over its existing call.
+Ordinary placement still requires a media-host worker.
+
+At a terminal deadline, control saves the reason and releases the original
+session lease even if the end command fails. With the store reachable, the
+worker fences itself and closes the allocation on its next renewal (default
+1 s interval and a 2 s store-operation timeout). Closing sends a TURN Refresh
+with zero lifetime. If that packet is lost, the provider expires the allocation
+at the end of its last granted lifetime (10 minutes by default on local Pion
+TURN). A store partition delays observation of lease loss until connectivity
+returns or the function exits. The terminal record alone cannot prove when the
+provider deleted the allocation.
+
 A live allocation needs the issued credential to renew its peer permissions.
 Release on call end, abandon or shutdown. TURN Refresh can renew
 the default 600 s allocation lifetime. Credential expiry and the function's

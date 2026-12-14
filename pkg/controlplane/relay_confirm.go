@@ -60,12 +60,13 @@ type relayDeliveryWorker interface {
 
 type relayAttemptOptions struct {
 	turnTrialAttempt
-	from     string
-	kind     string    // planned or recovery
-	outer    time.Time // planned deadline, or the saved episode deadline
-	detected time.Time // episode detection; zero for planned
-	tried    []string
-	episode  string // recovery: the token that must still be open
+	from          string
+	kind          string    // planned or recovery
+	storeDeadline time.Time // exact persisted bound for the carrier assignment
+	outer         time.Time // planned deadline, or the saved episode deadline
+	detected      time.Time // episode detection; zero for planned
+	tried         []string
+	episode       string // recovery: the token that must still be open
 }
 
 // relayFailureDetail names the evidence state for an unconfirmed attempt
@@ -491,10 +492,23 @@ func (p *Plane) beginRelayAttempt(ctx context.Context, c *call, lease sessionsto
 		} else {
 			attempt.Detected, attempt.EpisodeDeadline = opt.detected, opt.outer
 		}
-		if attempt.StoreDeadline, err = p.storeTime(ctx, c.id, attempt.Outer()); err != nil {
-			return nil, err
+		attempt.StoreDeadline = opt.storeDeadline
+		if attempt.StoreDeadline.IsZero() {
+			if attempt.StoreDeadline, err = p.storeTime(ctx, c.id, attempt.Outer()); err != nil {
+				return nil, err
+			}
 		}
-		if ep := rec.Episode; ep.Open() {
+		// The single recovery episode starts with the retained-allocation
+		// rollback. Its 15-second store bound survives controller restart.
+		episode := rec.Episode
+		if pending.Pending == "turn:"+c.id && !opt.storeDeadline.IsZero() && !episode.Open() {
+			seq := uint64(1)
+			if episode != nil {
+				seq = episode.Seq + 1
+			}
+			episode = &sessionstore.RelayEpisode{Seq: seq, Token: randomEpisodeToken(), Outcome: sessionstore.RelayEpisodeOpen, StoreDeadline: opt.storeDeadline}
+		}
+		if ep := episode; ep.Open() {
 			// A new attempt is owned by the open episode from its creation.
 			deadline := attempt.EpisodeDeadline
 			if deadline.IsZero() {
@@ -511,7 +525,7 @@ func (p *Plane) beginRelayAttempt(ctx context.Context, c *call, lease sessionsto
 			}
 		}
 		// Supersession consumes the previous generation.
-		if err = p.casRelayConfirmation(ctx, c.id, a, rec, sessionstore.RelayConfirmation{Mode: mode, Attempt: attempt, Episode: rec.Episode}, time.Time{}); err != nil {
+		if err = p.casRelayConfirmation(ctx, c.id, a, rec, sessionstore.RelayConfirmation{Mode: mode, Attempt: attempt, Episode: episode}, time.Time{}); err != nil {
 			if errors.Is(err, sessionstore.ErrRelayConflict) {
 				continue
 			}

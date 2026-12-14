@@ -52,7 +52,10 @@ func run() error {
 	retirementGrace := flag.Duration("worker-retirement-grace", 0, "time to retain a recovered dynamic worker after last contact (0 uses 2m)")
 	carrierWorker := flag.String("cold-carrier-worker", "", "dial-out worker reserved for cold TURN admission")
 	carrierProvider := flag.String("cold-carrier-provider", "static", "TURN credential provider: static or cloudflare")
-	carrierMaxLifetime := flag.Duration("cold-carrier-max-lifetime", 0, "longest a Cloudflare carrier allocation can stay live; Relais does not enforce it, the operator or platform must (for example the worker function's time limit)")
+	carrierPreSwitch := flag.Duration("cold-carrier-pre-switch", 3*time.Second, "time to wait for an authenticated R1 check")
+	carrierOuter := flag.Duration("cold-carrier-change-limit", 5*time.Second, "outer bound for a TURN-origin R1 attempt")
+	carrierGrace := flag.Duration("cold-carrier-release-grace", 500*time.Millisecond, "grace after R1 commit and decoded confirmation")
+	carrierMaxLifetime := flag.Duration("cold-carrier-max-lifetime", 0, "worker function lifetime (set to the platform limit; static TURN defaults to 15m)")
 	carrierServer := flag.String("cold-carrier-server", "", "IPv4 UDP TURN server using RELAIS_TURN_SHARED_SECRET")
 	workerCallCap := flag.Int("worker-call-cap", 0, "hard calls plus incoming reservations per worker (0 = unlimited)")
 	version := buildinfo.VersionFlag(flag.CommandLine)
@@ -123,14 +126,20 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if provider != nil && (*carrierPreSwitch <= 0 || *carrierOuter < *carrierPreSwitch || *carrierGrace <= 0 || *carrierMaxLifetime != 0 && *carrierMaxLifetime <= time.Minute) {
+		return errors.New("invalid cold carrier deadlines")
+	}
 	if provider != nil && !store.SupportsCarriers() {
 		return sessionstore.ErrCarrierUnsupported
 	}
 	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
-		CarrierCredentials: provider, CarrierWorker: *carrierWorker, UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
+		CarrierPreSwitch: *carrierPreSwitch, CarrierOuter: *carrierOuter, CarrierReleaseGrace: *carrierGrace, CarrierMaxLifetime: *carrierMaxLifetime, CarrierCredentials: provider, CarrierWorker: *carrierWorker, UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
 		IdleQuietInterval: *idleQuiet, WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
 	})
-	if err := configureRelaySet(ctx, plane, relays); err != nil {
+	if provider != nil && (len(relays) != 1 || relays[0].id == "") {
+		return errors.New("cold carrier handover requires one named -relay matching the deployment relay slot")
+	}
+	if err := configureRelaySet(ctx, plane, relays, provider != nil); err != nil {
 		return err
 	}
 	names := make([]string, 0, len(fixed))
@@ -317,8 +326,8 @@ func registerRelayLoop(ctx context.Context, plane *controlplane.Plane, slot stri
 func coldCarrierCredentials(kind, worker, server string, maxLifetime time.Duration) (controlplane.CarrierCredentials, error) {
 	switch kind {
 	case "static":
-		if maxLifetime != 0 {
-			return nil, errors.New("-cold-carrier-max-lifetime applies to the Cloudflare TURN provider")
+		if maxLifetime != 0 && maxLifetime <= time.Minute {
+			return nil, errors.New("cold carrier function lifetime must exceed one minute")
 		}
 		if server == "" && worker == "" {
 			return nil, nil

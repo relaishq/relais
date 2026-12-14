@@ -3,6 +3,7 @@
 package controlplane
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -45,6 +46,43 @@ func (p *Plane) SpikeTurnBounds(noCheck, outer time.Duration, checked func(strin
 	if noCheck <= 0 || outer < noCheck || checked == nil {
 		return errors.New("invalid TURN-origin bounds")
 	}
+	p.config.CarrierPreSwitch, p.config.CarrierOuter = noCheck, outer
 	p.turnTrialBounds = turnTrialBounds{noCheck, outer, checked}
 	return nil
+}
+
+// SpikeCarrierControl starts the fixture with one isolated controller tenure.
+// The caller drives the same reconciliation step as managed discovery.
+func (p *Plane) SpikeCarrierControl(ctx context.Context) (sessionstore.ControlLease, error) {
+	if err := p.EnableRestart(); err != nil {
+		return sessionstore.ControlLease{}, err
+	}
+	fatal := make(chan error, 1)
+	go p.maintainControl(ctx, fatal)
+	select {
+	case err := <-fatal:
+		return sessionstore.ControlLease{}, err
+	case <-ctx.Done():
+		return sessionstore.ControlLease{}, ctx.Err()
+	case <-p.AuthorityChanges():
+	}
+	guard, err := p.controlLease()
+	if err != nil {
+		return guard, err
+	}
+	p.restart.ready.Store(true)
+	p.relayControlEpoch = guard.Epoch
+	return guard, nil
+}
+func (p *Plane) SpikeAdoptCarrier(ctx context.Context, lease sessionstore.Lease) error {
+	c := p.adoptCreatedCall(lease, "turn:"+lease.SessionID)
+	_, err := p.relayMode(ctx, c)
+	return err
+}
+func (p *Plane) SpikeReconcileCarrier(ctx context.Context, id string) error {
+	return p.reconcileCarrier(ctx, id)
+}
+
+func (p *Plane) SpikeMoveReleasedCarrier(ctx context.Context, id string) error {
+	return p.moveReleasedCarrier(ctx, id)
 }

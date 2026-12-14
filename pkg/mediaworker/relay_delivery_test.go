@@ -64,6 +64,15 @@ func TestRequiredMIDsSkipSilentTracks(t *testing.T) {
 	require.Equal(t, []string{"0"}, s.requiredMIDsLocked())
 }
 
+func TestCarrierReleaseRequiresSilentNegotiatedTrack(t *testing.T) {
+	s := &session{carrier: &carrierICE{}}
+	s.state.Audio = trackState{MID: "0", Packets: 3}
+	s.state.Video = trackState{MID: "1"}
+	require.Equal(t, []string{"0", "1"}, s.requiredMIDsLocked())
+	s.carrier.cutoff = true
+	require.Equal(t, []string{"0"}, s.requiredMIDsLocked())
+}
+
 // After a resume the worker has no C state for the live generation. The
 // first query fixes fresh boundaries; a stale report from before the resume
 // never counts, and a later fresh one does.

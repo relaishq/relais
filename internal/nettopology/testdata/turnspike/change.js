@@ -104,12 +104,14 @@ async function applyChange(pc, path, mids, params, generation, onOffer) {
     const after = pattern.exec(answer)?.[1];
     if (!before || !after || before === after) throw Error('restart did not replace ' + attribute);
   }
-  const lite = generation === 1;
+  const lite = generation % 2 === 1;
   const endpoint = lite ? '192.0.2.12:45486' : params.get('allocation');
   const candidates = answer.split(/\r?\n/).filter(line => line.startsWith('a=candidate:'));
   const fields = candidates[0]?.split(/\s+/) ?? [];
   if (answer.includes('a=ice-lite') !== lite || candidates.length !== 1 || fields[7] !== (lite ? 'host' : 'relay') ||
       fields[4] + ':' + fields[5] !== endpoint) throw Error('unexpected restart answer for generation ' + generation);
+  const previous = /^a=candidate:\S+ 1 udp (\d+) /im.exec(pc.currentRemoteDescription.sdp);
+  if (!previous || !(Number(fields[3]) > Number(previous[1]))) throw Error('candidate priority did not rise on restart');
   await pc.setRemoteDescription({type:'answer', sdp:answer});
   return {generation, endpoint, type:fields[7], required, decode:new RestartDecode()};
 }
@@ -130,7 +132,7 @@ async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
   events.addEventListener('relay-change', event => {
     const {generation} = JSON.parse(event.data);
     if (generation <= requested) return;
-    if (generation !== requested + 1 || generation > 2) { error = Error('unexpected restart sequence'); return; }
+    if (generation !== requested + 1 || generation > (scenario === 'drop-return' ? 3 : 2)) { error = Error('unexpected restart sequence'); return; }
     requested = generation;
     const observation = {generation, eventMs:performance.now()-start, oldPair:previousPair, old:0, absent:0, other:0, oldReceiving:0};
     pending.push(observation);
@@ -183,7 +185,7 @@ async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
           committed = await response.text();
         }
         if (trial !== pending.at(-1)) continue;
-        if (committed === requested + ' ' + (requested === 1 ? 'r1' : 'turn:cold')) {
+        if (committed === requested + ' ' + (requested % 2 === 1 ? 'r1' : 'turn:' + path.split('/').pop())) {
           trial.commitMs = performance.now()-start;
         } else if (!pair) trial.absent++;
         else if (pair.id === trial.oldPair) {
@@ -193,7 +195,7 @@ async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
         } else trial.other++;
       }
       if (attempt && trial.commitMs && !attempt.ack) {
-        const retained = attempt.generation === 2 ? [initialPair, pending[0].oldPair, trial.oldPair] : [];
+        const retained = attempt.generation > 1 ? [initialPair, ...pending.map(p => p.oldPair)] : [];
         const target = selected(stats, attempt.endpoint, attempt.type, retained);
         if (attempt.decode.observe(now, target?.id, point)) {
           const reporting = attempt;
@@ -204,7 +206,7 @@ async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
         }
       }
       if (confirmed && confirmed === attempt?.generation && attempt.ack) {
-        if (confirmed === 1) {
+        if (confirmed % 2 === 1) {
           afterRelease ??= new RestartDecode();
           if (!afterRelease.observe(now, selected(stats,attempt.endpoint,attempt.type)?.id, point)) {
             await delay(25);

@@ -34,10 +34,10 @@ func parseRelays(entries []string) ([]relayEndpoint, error) {
 	return result, nil
 }
 
-func configureRelaySet(ctx context.Context, plane *controlplane.Plane, relays []relayEndpoint) error {
+func configureRelaySet(ctx context.Context, plane *controlplane.Plane, relays []relayEndpoint, carrier bool) error {
 	// Preserve legacy placement, capability negotiation and loss detection for
-	// one relay, including the named form. Only several relays enable a set.
-	if len(relays) < 2 {
+	// one relay, including the named form, unless the carrier needs a named R1.
+	if len(relays) < 2 && !carrier {
 		return nil
 	}
 	bindings := make([]controlplane.RelayBinding, 0, len(relays))

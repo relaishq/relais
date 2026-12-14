@@ -120,6 +120,7 @@ func coldCarrierLostReplies(t *testing.T, store carrierTestStore) {
 		p := rig.p
 		p.config.CarrierCredentials = provider
 		p.config.CarrierLauncher = launcher
+		require.NoError(t, p.ConfigureRelaySet(ctx, []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: rig.links.relay}}))
 		authorizeLongControl(t, p)
 		stream, err := rig.openWorkerWithStatus(t, "a", seq, 0, netip.AddrPort{}, worker.StatusSnapshot())
 		require.NoError(t, err)
@@ -193,4 +194,62 @@ func coldCarrierLostReplies(t *testing.T, store carrierTestStore) {
 	require.NoError(t, err)
 	require.Equal(t, answer, got)
 	require.EqualValues(t, 1, gen.count.Load())
+}
+
+// Use a real authenticated command link and local TURN; the allocation socket
+// discards peer packets so discovery can never reach an external candidate.
+func fixedCarrierAdmission(t *testing.T, age time.Duration, wrap func(http.Handler) http.Handler) (*Plane, *mediaworker.Worker, *turn.Server) {
+	t.Helper()
+	store := sessionstore.NewMemory()
+	provider, server, _ := localColdTURN(t)
+	addr := netip.MustParseAddrPort("127.0.0.1:1")
+	worker, err := mediaworker.New(mediaworker.Config{Name: "a", FunctionStartedAt: time.Now().Add(-age), ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = worker.Close() })
+	rig := newAdmissionRig(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }), store)
+	p := rig.p
+	p.config.CarrierCredentials, p.config.CarrierWorker = provider, "a"
+	require.NoError(t, p.ConfigureRelaySet(t.Context(), []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: rig.links.relay}}))
+	authorizeLongControl(t, p)
+	stream, err := rig.openWorkerWithStatus(t, "a", 1, 0, netip.AddrPort{}, worker.StatusSnapshot())
+	require.NoError(t, err)
+	handler := worker.PrivateHandler()
+	if wrap != nil {
+		handler = wrap(handler)
+	}
+	stream.run(worker.LinkHandler(handler))
+	worker.MarkLinkReady()
+	return p, worker, server
+}
+
+func TestCarrierDeadlineLostEndFencesRetainedAllocation(t *testing.T) {
+	ctx := t.Context()
+	var lost atomic.Int32
+	p, worker, server := fixedCarrierAdmission(t, time.Minute, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/sessions/") {
+				lost.Add(1)
+				http.Error(w, "end not delivered", http.StatusServiceUnavailable)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	in := eligibleColdInput(t)
+	key := mediaworker.NewCreateKey()
+	res, err := p.store.(sessionstore.WakeStore).ReserveWake(ctx, in.WakeRequest(key), 10*time.Second)
+	require.NoError(t, err)
+	in.Wake = &res
+	reply, err := p.publicCreate(ctx, key, in)
+	require.NoError(t, err)
+	require.Equal(t, 1, server.AllocationCount())
+	require.Equal(t, 1, worker.SessionCount())
+	p.config.CarrierMaxLifetime = time.Minute // expire the admitted tenure on this pass
+	require.Error(t, p.reconcileCarrier(ctx, reply.ID))
+	require.EqualValues(t, 1, lost.Load())
+	_, err = p.store.Get(ctx, reply.ID)
+	require.ErrorIs(t, err, sessionstore.ErrEnded)
+	// This is shorter than the four-second nomination watchdog. With the
+	// end command dropped, only the lease-loss close can delete this allocation.
+	require.Eventually(t, func() bool { return server.AllocationCount() == 0 && worker.SessionCount() == 0 }, 2*time.Second, 10*time.Millisecond)
 }

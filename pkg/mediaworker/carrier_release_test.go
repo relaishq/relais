@@ -10,8 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// T4 owns the live ICE switch. Install its resulting generation under the
-// worker lock so this test exercises the T3 release handler and TURN socket.
+// Install the chosen generations under the worker lock to isolate the
+// release/rollback race on a real TURN allocation.
 func TestCarrierReleaseRejectsRollbackAndAcknowledgesOnce(t *testing.T) {
 	ctx := t.Context()
 	cfg, server := localCarrierServer(t, nil)
@@ -53,6 +53,7 @@ func TestCarrierReleaseRejectsRollbackAndAcknowledgesOnce(t *testing.T) {
 		return CarrierCommand{Guard: guard, Record: next}
 	}
 	switchTo(r1)
+	require.ErrorIs(t, w.AbortCarrierRestart(ctx, CarrierCommand{Guard: guard, Record: rec}), ErrRelaySwitched)
 	_, _, err = s.export()
 	require.ErrorIs(t, err, ErrRelayUnsupported)
 	stale := intent()
@@ -69,9 +70,20 @@ func TestCarrierReleaseRejectsRollbackAndAcknowledgesOnce(t *testing.T) {
 	ack, err := w.ReleaseCarrier(ctx, current)
 	require.NoError(t, err)
 	require.Equal(t, current.Record, ack)
+	// A restart message can arrive after the last-write cutoff, even if
+	// the store accepted a racing rollback from the releasing record.
 	replay, err := w.ReleaseCarrier(ctx, current)
 	require.NoError(t, err)
 	require.Equal(t, ack, replay)
+	pending := at
+	pending.Pending = rec.Slot
+	rollback := rec
+	rollback.Release = sessionstore.CarrierActive
+	rollback.ReleaseAfter = 0
+	rollback.Generation++
+	require.NoError(t, store.CASCarrier(ctx, guard, at, pending, rec, rollback))
+	_, err = w.RestartRelaySession(ctx, id, RestartRequest{Generation: rollback.Generation, Slot: rec.Slot, Offer: raw})
+	require.ErrorIs(t, err, sessionstore.ErrRelayConflict)
 	_, _, err = s.export()
 	require.ErrorIs(t, err, ErrNotEstablished, "cutoff lifted the carrier export fence; the fixture has no DTLS handshake")
 	require.Eventually(t, func() bool { return server.AllocationCount() == 0 }, time.Second, time.Millisecond)
@@ -132,4 +144,33 @@ func TestCarrierAbortFencesRealWorkerAndRetainsAllocation(t *testing.T) {
 	require.Equal(t, 1, server.AllocationCount())
 	require.NoError(t, store.CASCarrier(ctx, successor, pending, sessionstore.RelayAssignment{Slot: at.Slot, Generation: 1}, attempt, attempt))
 	require.ErrorIs(t, w.AbortCarrierRestart(ctx, cmd), ErrStaleTenure)
+}
+
+func TestCarrierFirstRelayEnrollment(t *testing.T) {
+	for _, carrier := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ordinary", true: "retained_carrier"}[carrier], func(t *testing.T) {
+			ctx := t.Context()
+			w := configuredCarrierTestWorker(t, Config{ListenAddr: "0.0.0.0:0"})
+			w.MarkLinkReady()
+			raw := testOffer(testOfferAttrs{audio: []string{"a=candidate:1 1 udp 100 127.0.0.1 31234 typ host"}})
+			if carrier {
+				cfg, _ := localCarrierServer(t, nil)
+				_, _, _, err := w.createCarrierSession(ctx, raw, cfg, netip.Addr.IsLoopback, carrierLoopback)
+				require.NoError(t, err)
+			} else {
+				_, _, err := w.CreateSession(ctx, raw)
+				require.NoError(t, err)
+			}
+			slot := RelaySlot{ID: "r1", Leg: w.cfg.Relay.Addr, Public: w.cfg.Relay.PublicAddr}
+			req := RelaySetRequest{Slots: []RelaySlot{slot}, Epochs: map[string]uint64{"r1": 1}}
+			err := w.ConfigureRelays(ctx, req)
+			if !carrier {
+				require.ErrorIs(t, err, ErrRelayUnsupported)
+				return
+			}
+			require.NoError(t, err)
+			slot.ID = "r2"
+			require.ErrorIs(t, w.ConfigureRelays(ctx, RelaySetRequest{Slots: []RelaySlot{slot}, Epochs: map[string]uint64{"r2": 1}}), ErrRelayUnsupported)
+		})
+	}
 }
