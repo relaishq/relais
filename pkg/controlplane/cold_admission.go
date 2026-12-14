@@ -42,12 +42,6 @@ func (p StaticCarrierCredentials) Mint(ctx context.Context, _ sessionstore.WakeR
 	return mediaworker.CarrierConfig{Server: p.Server, Username: name, Password: password}, err
 }
 
-// CarrierLauncher returns the one authenticated worker instance reserved for
-// this wake. An uncertain launch retries the same reservation at the launcher.
-type CarrierLauncher interface {
-	EnsureWorker(context.Context, sessionstore.WakeReservation) (sessionstore.OwnerID, error)
-}
-
 func (p *Plane) carrierEligible(in CreateInput) bool {
 	cs, supported := p.store.(sessionstore.CarrierStore)
 	return p.config.CarrierCredentials != nil && supported && cs.SupportsCarriers() && p.restart != nil && p.mutationReady() && in.Wake != nil && in.Wake.Generation != "" && !in.ColdCarrierOff && in.RelayChange && in.MediaProgress && mediaworker.CarrierOfferEligible(in.Offer)
@@ -60,14 +54,16 @@ func (w *registration) coldReady() bool {
 	return w.carrierCapable && w.linkInstance != "" && o.linkSeen && !o.linkDown && !o.dead && !o.recovering && !o.draining && !o.livenessUnknown && o.idle == nil && o.rejoinedIdle == nil && !w.retiring
 }
 
-// A configured function worker serves only cold calls, even after its R1
-// pair joins. With a launcher, carrier-capable dial-out names can be reserved.
-func (p *Plane) hostPlacementLocked(w *registration) bool {
-	if launch, ok := p.config.CarrierLauncher.(*functionLauncher); ok {
-		return !launch.ownsName(w.name)
+// A function remains reserved for its cold call after its R1 pair joins.
+func (p *Plane) carrierWorkerName(name string) bool {
+	if p.launcher != nil {
+		return p.launcher.ownsName(name)
 	}
-	return p.config.CarrierCredentials == nil || w.name != p.config.CarrierWorker &&
-		(p.config.CarrierLauncher == nil || !w.carrierCapable || !w.ownerIDLocked().DialOut())
+	return name == p.config.CarrierWorker
+}
+
+func (p *Plane) hostPlacementLocked(w *registration) bool {
+	return p.config.CarrierCredentials == nil || !p.carrierWorkerName(w.name)
 }
 
 // Preserve the wake while its media host boots or frees a slot.
@@ -84,7 +80,7 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 	// Start both operations against the same wake. Join the mint before returning.
 	minted := make(chan struct{})
 	go func() { defer close(minted); credential, mintErr = p.config.CarrierCredentials.Mint(ctx, *in.Wake) }()
-	if launch := p.config.CarrierLauncher; launch != nil {
+	if launch := p.launcher; launch != nil {
 		var err error
 		expected, err = launch.EnsureWorker(ctx, *in.Wake)
 		if err != nil || !expected.DialOut() || !expected.IsValid() {

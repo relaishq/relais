@@ -155,7 +155,7 @@ func (p *Plane) mayRetireLocked(w *registration) bool {
 }
 
 func (p *Plane) retireDynamicWorkers(ctx context.Context) {
-	if !p.dynamicWorkers && p.config.CarrierLauncher == nil || !p.mutationReady() {
+	if !p.dynamicWorkers && p.launcher == nil || !p.mutationReady() {
 		return
 	}
 	p.mu.Lock()

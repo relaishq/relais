@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -87,4 +88,29 @@ func TestOrdinaryPlacementExcludesJoinedCarrierWorker(t *testing.T) {
 	p.workers["b"].observation.draining = true
 	p.mu.Unlock()
 	require.False(t, p.AdmissionReady(), "the function alone cannot serve ordinary placement")
+}
+
+func TestOrdinaryPlacementWithFunctionLauncher(t *testing.T) {
+	p := New(&fakeRelay{}, sessionstore.NewMemory())
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
+	p.config.CarrierCredentials, p.config.CarrierWorker = StaticCarrierCredentials{}, "function"
+	require.NoError(t, p.ConfigureFunctionLauncher(fakeFunctionInvoker(func(context.Context, FunctionInvocation) error {
+		t.Fatal("ordinary placement invoked a function")
+		return nil
+	})))
+	names := []string{"function-0123456789abcdef0123456789abcdef", "function-host"}
+	for i, name := range names {
+		addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(17001+i))
+		worker := &fakeWorker{name: name, instance: sessionstore.DialOutInstancePrefix + name, addr: addr, store: p.store, running: map[string]bool{}}
+		require.NoError(t, p.register(name, addr, worker, worker.instance, true))
+		p.workers[name].carrierCapable = true
+	}
+	_, _, err := p.Create(t.Context(), "offer", names[0])
+	require.ErrorIs(t, err, ErrNoTarget)
+	id, _, err := p.Create(t.Context(), "offer", "")
+	require.NoError(t, err)
+	lease, err := p.store.Get(t.Context(), id)
+	require.NoError(t, err)
+	require.True(t, lease.Worker.DialOut())
+	require.Equal(t, names[1], lease.Worker.Name)
 }

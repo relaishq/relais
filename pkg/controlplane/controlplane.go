@@ -214,6 +214,7 @@ type Plane struct {
 	fixedWorkers        map[string]bool
 	joinMu              sync.Mutex
 	links               *WorkerLinks
+	launcher            *functionLauncher
 	recovery            *moveRecovery
 	restart             *restartState
 	inventory           keyInventoryCache

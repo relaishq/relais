@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/relaishq/relais/internal/activation"
@@ -184,10 +185,142 @@ func TestFunctionLauncherAmbiguousInvoke(t *testing.T) {
 		require.EqualValues(t, 1, allocations.count.Load())
 		wait, stop := context.WithTimeout(ctx, 250*time.Millisecond)
 		defer stop()
-		_, err = p.config.CarrierLauncher.EnsureWorker(wait, other)
+		_, err = p.launcher.EnsureWorker(wait, other)
 		require.ErrorIs(t, err, ErrNoTarget)
 		require.Len(t, invocations, 3)
 		require.NotEqual(t, rec.Owner.Name, invocations[2].Name)
 		require.EqualValues(t, 1, allocations.count.Load())
 	})
+}
+
+func TestFunctionInvokeSharesAttemptDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := New(nil, sessionstore.NewMemory())
+		p.ConfigureWorkerRegistration(fixtureCredential, false)
+		p.config.CarrierCredentials, p.config.CarrierWorker = StaticCarrierCredentials{}, "function"
+		calls := 0
+		require.NoError(t, p.ConfigureFunctionLauncher(fakeFunctionInvoker(func(ctx context.Context, in FunctionInvocation) error {
+			calls++
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Equal(t, in.StartedAt.Add(carrierFirstCallBudget), deadline)
+			if calls == 1 {
+				time.Sleep(time.Second)
+				return ErrFunctionInvokeUnknown
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		start := time.Now()
+		_, err := p.launcher.EnsureWorker(ctx, sessionstore.WakeReservation{RequestID: "request", Attempt: "attempt", Generation: "wake"})
+		require.ErrorIs(t, err, ErrNoTarget)
+		require.Equal(t, 2, calls)
+		require.Equal(t, carrierFirstCallBudget, time.Since(start))
+		require.NoError(t, ctx.Err())
+	})
+}
+
+func newFunctionRig(t *testing.T, store carrierTestStore, creds StaticCarrierCredentials, invoker FunctionInvoker) *admissionRig {
+	t.Helper()
+	rig := newAdmissionRig(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }), store)
+	p := rig.p
+	p.config.CarrierCredentials, p.config.CarrierWorker = creds, "function"
+	require.NoError(t, p.ConfigureFunctionLauncher(invoker))
+	require.NoError(t, p.ConfigureRelaySet(t.Context(), []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: rig.links.relay}}))
+	authorizeLongControl(t, p)
+	return rig
+}
+
+func TestUnexpectedFunctionCannotRegister(t *testing.T) {
+	forCarrierStores(t, func(t *testing.T, store carrierTestStore) {
+		creds, _, allocations := localColdTURN(t)
+		rig := newFunctionRig(t, store, creds, fakeFunctionInvoker(func(context.Context, FunctionInvocation) error {
+			t.Fatal("unsolicited hello started an invocation")
+			return nil
+		}))
+		name := "function-0123456789abcdef0123456789abcdef"
+		status := mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + "unexpected", InventoryKnown: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
+		_, err := rig.openWorkerWithStatus(t, name, 1, 0, netip.AddrPort{}, status)
+		require.ErrorIs(t, err, errFunctionGone)
+		rig.p.mu.Lock()
+		registered := rig.p.workers[name] != nil
+		rig.p.mu.Unlock()
+		require.False(t, registered)
+		saved, err := rig.p.linkRecord(t.Context(), name)
+		require.NoError(t, err)
+		require.Empty(t, saved.Instance)
+		require.Zero(t, allocations.count.Load())
+	})
+}
+
+type pausedCarrierMint chan struct{}
+
+func (m pausedCarrierMint) Mint(context.Context, sessionstore.WakeReservation) (mediaworker.CarrierConfig, error) {
+	<-m
+	return mediaworker.CarrierConfig{}, nil
+}
+
+type placementIdentityStore struct {
+	*sessionstore.Memory
+	onList func()
+}
+
+func (s *placementIdentityStore) ListByWorker(ctx context.Context, owner sessionstore.OwnerID) ([]sessionstore.Lease, error) {
+	s.onList()
+	return s.Memory.ListByWorker(ctx, owner)
+}
+
+func TestColdPlacementRejectsChangedFunctionInstance(t *testing.T) {
+	for _, change := range []string{"before load", "during load"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := &placementIdentityStore{Memory: sessionstore.NewMemory()}
+				p := New(nil, store)
+				authorizeLongControl(t, p)
+				p.ConfigureWorkerRegistration(fixtureCredential, false)
+				mint := make(pausedCarrierMint)
+				p.config.CarrierCredentials, p.config.CarrierWorker = mint, "function"
+				w := &registration{carrierCapable: true, carrierAdmitUntil: time.Now().Add(time.Minute), linkSequence: 1, linkInstance: sessionstore.DialOutInstancePrefix + "winner"}
+				w.observation.linkSeen = true
+				require.NoError(t, p.ConfigureFunctionLauncher(fakeFunctionInvoker(func(_ context.Context, in FunctionInvocation) error {
+					p.mu.Lock()
+					defer p.mu.Unlock()
+					w.name = in.Name
+					p.workers[in.Name] = w
+					return nil
+				})))
+				replace := func() {
+					p.mu.Lock()
+					defer p.mu.Unlock()
+					w.linkInstance = sessionstore.DialOutInstancePrefix + "replacement"
+				}
+				listed := false
+				store.onList = func() {
+					listed = true
+					replace()
+				}
+				in := eligibleColdInput(t)
+				in.Wake = &sessionstore.WakeReservation{RequestID: "request", Attempt: "attempt", Generation: "wake"}
+				var placed *registration
+				var err error
+				done := make(chan struct{})
+				go func() {
+					placed, _, err = p.coldPlacement(t.Context(), in)
+					close(done)
+				}()
+				synctest.Wait() // the launcher returned the winner; placement awaits credentials
+				if change == "before load" {
+					replace()
+				}
+				close(mint)
+				<-done
+				require.ErrorIs(t, err, ErrNoTarget)
+				require.Nil(t, placed)
+				require.Zero(t, w.reserved)
+				require.Equal(t, change == "during load", listed, "read load only for the expected instance")
+			})
+		})
+	}
 }

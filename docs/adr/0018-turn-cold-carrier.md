@@ -91,14 +91,27 @@ the worker credential and store settings. Control delivers the minted TURN
 credential only when dispatching the admitted create.
 
 Control derives the name suffix from the generation, request ID and attempt.
-An uncertain invoke gets one retry with the same name and lifetime. The first
-signed link binds the process nonce. A second process receives a terminal
+The invoke, its single retry after an uncertain reply, and the wait for a link
+share one 10 s budget from attempt start. The retry keeps the name and lifetime.
+The first signed link binds the process nonce. A second process receives a terminal
 `function_gone` welcome and exits before allocation. A reconnect of the winner
 uses the stored identity. Control and dial-out workers must use worker link v8
 for this profile. Each fresh reservation gets its own name. General
 dynamic worker discovery can stay disabled. A definite launch failure leaves
 the receipt available for host placement. The local TURN allocation tests are
 `TestFunctionLauncherAmbiguousInvoke` and `TestFunctionLauncherFailureWaitsForHost`.
+
+With a function launcher, ordinary placement and handover exclude names formed
+from the configured prefix and the 32-character lowercase hex reservation suffix.
+Other carrier-capable dial-out workers can serve as ordinary hosts once their
+relay routes are ready.
+
+If the host wins and the function registers within the launch budget, the
+function stays idle without a TURN allocation. Its runtime exits at
+`CarrierMaxLifetime`, measured from invocation start. Managed idle-stop can
+retire it earlier only when the whole deployment qualifies as idle. Dynamic
+registration retirement cleans up after worker loss. Stopping a healthy unused
+function as soon as its host wins is follow-up work for [#280](https://github.com/relaishq/relais/issues/280).
 
 Configure the deployment relay as one named control slot, for example
 `-relay r1=http://relay:7006`. Give the relay matching `-relay-lease r1`

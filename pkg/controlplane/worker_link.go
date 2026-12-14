@@ -290,9 +290,8 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 		http.Error(rw, "worker name uses a different command path", http.StatusConflict)
 		return
 	}
-	launch, launching := p.config.CarrierLauncher.(*functionLauncher)
-	function := launching && launch.ownsName(name)
-	if function && (!hello.Status.CarrierCapable || entry.instance != "" && entry.instance != hello.Instance || entry.instance == "" && !launch.expected(name)) {
+	carrier := p.carrierWorkerName(name)
+	if carrier && p.launcher != nil && (!hello.Status.CarrierCapable || entry.instance != "" && entry.instance != hello.Instance || entry.instance == "" && !p.launcher.expected(name)) {
 		entry.mu.Unlock()
 		rw.Header().Set("Content-Type", "application/octet-stream")
 		_ = workerlink.WriteValue(rw, "welcome", LinkWelcome{FunctionGone: true})
@@ -412,7 +411,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 			// The command stream cannot configure a relay until the hello is
 			// acknowledged. The carrier may also precede its deployment relay.
 			p.mu.Lock()
-			cold := len(p.relaySet) == 1 && p.config.CarrierCredentials != nil && hello.Status.CarrierCapable && (function || !launching && (name == p.config.CarrierWorker || p.config.CarrierLauncher != nil))
+			cold := len(p.relaySet) == 1 && p.config.CarrierCredentials != nil && hello.Status.CarrierCapable && carrier
 			p.mu.Unlock()
 			if err := p.register(name, address.Address, entry.remote, hello.Instance, !cold); err != nil {
 				return

@@ -22,7 +22,8 @@ type FunctionInvocation struct {
 }
 
 // FunctionInvoker starts a runtime and returns as soon as startup is accepted.
-// The running worker outlives ctx. An ambiguous reply permits one identical retry.
+// Invoke honors ctx. The running worker outlives ctx. An ambiguous reply permits
+// one identical retry within the original attempt deadline.
 type FunctionInvoker interface {
 	Invoke(context.Context, FunctionInvocation) error
 }
@@ -50,15 +51,14 @@ func (p *Plane) ConfigureFunctionLauncher(invoker FunctionInvoker) error {
 	if invoker == nil || !p.credential.Set() || p.config.CarrierCredentials == nil || !validRegistrationName(p.config.CarrierWorker) || len(prefix)+32 > 64 {
 		return errors.New("function launcher requires a cold carrier provider, a worker credential and a worker prefix of at most 31 characters")
 	}
-	p.config.CarrierLauncher = &functionLauncher{plane: p, invoker: invoker, prefix: prefix, attempts: make(map[string]*functionLaunch)}
+	p.launcher = &functionLauncher{plane: p, invoker: invoker, prefix: prefix, attempts: make(map[string]*functionLaunch)}
 	return nil
 }
 
 // Function names use the dynamic worker lifecycle even in a fixed pool. New
 // links must also match a pending invocation or a previously saved instance.
 func (p *Plane) dynamicWorkerName(name string) bool {
-	launch, ok := p.config.CarrierLauncher.(*functionLauncher)
-	return !p.fixedWorkers[name] && (p.dynamicWorkers || ok && launch.ownsName(name))
+	return !p.fixedWorkers[name] && (p.dynamicWorkers || p.launcher != nil && p.launcher.ownsName(name))
 }
 
 func (l *functionLauncher) name(r sessionstore.WakeReservation) string {
@@ -119,6 +119,8 @@ func (l *functionLauncher) EnsureWorker(ctx context.Context, r sessionstore.Wake
 	if a == nil {
 		return sessionstore.OwnerID{}, ErrNoTarget
 	}
+	ctx, cancel := context.WithDeadline(ctx, a.started.Add(carrierFirstCallBudget))
+	defer cancel()
 	// A surviving worker can reconnect to a fresh control before a repeated invoke.
 	p.mu.Lock()
 	w := p.workers[name]
@@ -140,8 +142,6 @@ func (l *functionLauncher) EnsureWorker(ctx context.Context, r sessionstore.Wake
 	}
 	// Wait for the exact link while the host boots. A newly ready host can
 	// win on the next signal submission. Relay changes need not wake workerChanged.
-	wait, cancel := context.WithDeadline(ctx, a.started.Add(carrierFirstCallBudget))
-	defer cancel()
 	recheckHost := time.NewTicker(250 * time.Millisecond)
 	defer recheckHost.Stop()
 	for {
@@ -159,7 +159,7 @@ func (l *functionLauncher) EnsureWorker(ctx context.Context, r sessionstore.Wake
 		changed := p.workerChanged
 		p.mu.Unlock()
 		select {
-		case <-wait.Done():
+		case <-ctx.Done():
 			return sessionstore.OwnerID{}, ErrNoTarget
 		case <-changed:
 		case <-recheckHost.C:

@@ -102,6 +102,10 @@ func (r *admissionRig) openWorkerWithStatus(t *testing.T, name string, sequence,
 	if err := workerlink.ReadValue(res.resp.Body, "welcome", &welcome); err != nil {
 		return nil, err
 	}
+	if welcome.FunctionGone {
+		cancel()
+		return nil, errFunctionGone
+	}
 	if err := workerlink.WriteValue(writer, "address", LinkAddress{Address: addr}); err != nil {
 		return nil, err
 	}
