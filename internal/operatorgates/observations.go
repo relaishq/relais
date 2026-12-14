@@ -102,9 +102,10 @@ func (s *Session) FreshInventory(ctx context.Context, p Peer, pins []inventory.P
 	s.inventoryComponents = components
 	// Store reads use the layout shared by the verified release manifests.
 	// A mixed pool cannot establish one owner representation.
-	s.inventoryKeyContract = pool.Participants[0].Manifest.KeyContract
-	for _, row := range pool.Participants[1:] {
-		if row.Manifest.KeyContract != s.inventoryKeyContract {
+	for i, row := range pool.Participants {
+		if i == 0 {
+			s.inventoryKeyContract = row.Manifest.KeyContract
+		} else if row.Manifest.KeyContract != s.inventoryKeyContract {
 			s.inventoryKeyContract = 0
 			break
 		}
