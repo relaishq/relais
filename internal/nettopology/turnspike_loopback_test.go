@@ -51,10 +51,7 @@ func TestTurnSpikeLoopbackCarrier(t *testing.T) {
 				}
 			}
 			sdp := strings.Join(lines, "\r\n")
-			peers, e := mediaworker.SpikeOfferPeers(sdp, netip.Addr.IsLoopback)
-			if e == nil {
-				e = f.client.CreatePermission(peers...)
-			}
+			_, e = mediaworker.SpikeOfferPeers(sdp, netip.Addr.IsLoopback)
 			if e != nil {
 				http.Error(w, e.Error(), 422)
 				return
@@ -95,11 +92,14 @@ func TestTurnSpikeNominationExpiry(t *testing.T) {
 	f := startCarrier(t, "", loop, loop, loop, netip.AddrPort{}, netip.Addr.IsLoopback)
 	raw, err := os.ReadFile("../../pkg/callharness/testdata/chrome-offer.sdp")
 	require.NoError(t, err)
-	id, _, err := f.worker.CreateSession(t.Context(), string(raw))
+	offer := strings.Replace(strings.ReplaceAll(string(raw), "\r\n", "\n"), "a=mid:0", "a=mid:0\na=candidate:1 1 udp 100 127.0.0.1 30117 typ host", 1)
+	id, _, err := f.worker.CreateSession(t.Context(), offer)
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
-	require.ErrorIs(t, f.worker.SpikeAwaitNomination(ctx, id, f.release), mediaworker.ErrSpikeNoNomination)
+	result, err := f.worker.CommitCarrierAnswer(id)
+	require.NoError(t, err)
+	var abandon *mediaworker.CarrierAbandon
+	require.ErrorAs(t, result.Wait(t.Context()), &abandon)
+	require.Equal(t, id, abandon.CallID)
 	require.Eventually(t, func() bool { return f.server.AllocationCount() == 0 && f.worker.SessionCount() == 0 }, time.Second, time.Millisecond)
 }
 
@@ -139,7 +139,6 @@ func loopbackChange(t *testing.T, scenario string) {
 	}
 	f := startCarrier(t, "", loop, loop, loop, udpTuple(caller.LocalAddr()), netip.Addr.IsLoopback, late.binding())
 	require.NoError(t, f.plane.SpikeTurnBounds(3*time.Second, 5*time.Second, f.worker.SpikePendingCheck))
-	require.NoError(t, f.client.CreatePermission(caller.LocalAddr()))
 	server := httptest.NewServer(f.plane.Handler())
 	defer server.Close()
 	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: server.URL + "/calls", RelayAddr: f.public, CallerSocket: func() (net.PacketConn, error) { return caller, nil }}})
@@ -204,4 +203,49 @@ func TestTurnSpikeOfferEligibility(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Suppress only successes to worker transactions. Keep sending media and
+// answering caller checks until the peer-side TURN tap observes the cutoff.
+func TestCarrierDirectionalConsentStopsMediaAtTURN(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real 30-second consent deadline")
+	}
+	loop := netip.MustParseAddrPort("127.0.0.1:0")
+	caller, err := carrierUDP("", loop)
+	require.NoError(t, err)
+	defer caller.Close()
+	peer := udpTuple(caller.LocalAddr())
+	f := startCarrier(t, "", loop, loop, loop, peer, netip.Addr.IsLoopback)
+	server := httptest.NewServer(f.plane.Handler())
+	defer server.Close()
+	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{
+		SignalingURL: server.URL + "/calls", RelayAddr: f.public, CallerSocket: func() (net.PacketConn, error) { return caller, nil },
+	}})
+	require.NoError(t, err)
+	defer h.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+	defer cancel()
+	call, err := h.Dial(ctx, callharness.CallOptions{Worker: -1, Video: true, RelayChange: true, MediaProgress: true})
+	require.NoError(t, err)
+	require.NoError(t, call.SendMedia(ctx, time.Second))
+	f.cut.mu.Lock()
+	f.cut.active = true
+	f.cut.mu.Unlock()
+	selected, lastOK := f.worker.SpikeConsent(call.SessionID())
+	require.Equal(t, peer, selected)
+	require.False(t, lastOK.IsZero())
+	_ = call.SendMedia(ctx, 32*time.Second)
+	require.Eventually(t, func() bool { return f.worker.SessionCount() == 0 && f.server.AllocationCount() == 0 }, 3*time.Second, 10*time.Millisecond)
+	f.cut.mu.Lock()
+	drops, answers := f.cut.dropped, f.cut.answered
+	f.cut.mu.Unlock()
+	require.Positive(t, drops)
+	require.Positive(t, answers)
+	f.wire.mu.Lock()
+	lastMedia := f.wire.lastMedia
+	f.wire.mu.Unlock()
+	require.Greater(t, lastMedia.Sub(lastOK), 27*time.Second)
+	require.LessOrEqual(t, lastMedia.Sub(lastOK), 31*time.Second)
+	t.Logf("last media at TURN %v after outbound consent, %d successes dropped, %d caller checks answered", lastMedia.Sub(lastOK), drops, answers)
 }

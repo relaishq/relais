@@ -42,7 +42,7 @@ func TestTURNSpikeRestartCandidateOrder(t *testing.T) {
 		require.NoError(t, err)
 		p := &pendingRestart{ice: iceState{LocalUfrag: ufrag, Relay: &RelaySlot{Leg: public, Public: public}}, epoch: 1}
 		s.pendingRestart = p
-		return w.cfg.carrier.answerLocked(s, &p.ice, offer, answer)
+		return w.cfg.carrier.answerLocked(s, &p.ice, carrierCandidates(offer, netip.Addr.IsLoopback), answer)
 	}
 	candidate := func(answer string) ice.Candidate {
 		t.Helper()
@@ -65,7 +65,7 @@ func TestTURNSpikeRestartCandidateOrder(t *testing.T) {
 	require.NotEqual(t, r1.Foundation(), rollback.Foundation())
 }
 
-func pendingCarrierGeneration(t *testing.T) (*d1Generation, *net.UDPConn) {
+func pendingCarrierGeneration(t *testing.T) (*carrierGeneration, *net.UDPConn) {
 	t.Helper()
 	leg := listenTestUDP(t)
 	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
@@ -75,11 +75,11 @@ func pendingCarrierGeneration(t *testing.T) (*d1Generation, *net.UDPConn) {
 	id, _, err := w.CreateSession(t.Context(), testOffer(testOfferAttrs{}))
 	require.NoError(t, err)
 	s := w.session(id)
-	c := w.cfg.carrier.(*d1Carrier)
+	c := w.cfg.carrier
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	value, _ := c.generations.Load(id)
-	g := value.(*d1Generation)
+	g := value.(*carrierGeneration)
 	pending := g.creds
 	pending.Relay = &RelaySlot{ID: "turn:cold", Leg: addr, Public: addr}
 	s.pendingRestart = &pendingRestart{ice: pending, epoch: 1, switched: make(chan struct{}), aborted: make(chan struct{})}
@@ -99,7 +99,7 @@ func TestTURNSpikePendingCarrierReceiveRequiresNomination(t *testing.T) {
 	check := func(nominate bool) {
 		t.Helper()
 		attrs := []stun.Setter{stun.TransactionID, stun.BindingRequest, stun.NewUsername(g.creds.LocalUfrag + ":" + g.creds.RemoteUfrag),
-			ice.AttrControlling(9), ice.PriorityAttr(d1PeerPriority)}
+			ice.AttrControlling(9), ice.PriorityAttr(carrierPeerPriority)}
 		if nominate {
 			attrs = append(attrs, ice.UseCandidate())
 		}
@@ -217,7 +217,7 @@ func TestTURNSpikeD1Transactions(t *testing.T) {
 	peer := netip.MustParseAddrPort("127.0.0.1:30100")
 	pwd := answerPwd(t, answer)
 	check := func(role stun.Setter, key string) *stun.Message {
-		return stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(id+":"+testCallerUfrag), ice.PriorityAttr(d1PeerPriority), role, stun.NewShortTermIntegrity(key), stun.Fingerprint)
+		return stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(id+":"+testCallerUfrag), ice.PriorityAttr(carrierPeerPriority), role, stun.NewShortTermIntegrity(key), stun.Fingerprint)
 	}
 	conflict := check(ice.AttrControlled(^uint64(0)), pwd)
 	w.handleSTUNVia(conflict.Raw, peer, addr)
@@ -230,8 +230,8 @@ func TestTURNSpikeD1Transactions(t *testing.T) {
 	require.NoError(t, stun.NewShortTermIntegrity(pwd).Check(m))
 	w.handleSTUNVia(check(ice.AttrControlling(100), "wrong-secret").Raw, peer, addr)
 	s.mu.Lock()
-	gv, _ := w.cfg.carrier.(*d1Carrier).generations.Load(id)
-	g := gv.(*d1Generation)
+	gv, _ := w.cfg.carrier.generations.Load(id)
+	g := gv.(*carrierGeneration)
 	for _, p := range g.pairs {
 		require.NotEqual(t, peer, p.addr)
 	}
@@ -289,7 +289,7 @@ func TestTURNSpikeS0dEarlyNomination(t *testing.T) {
 	require.NoError(t, e)
 	s := w.session(id)
 	peer := netip.MustParseAddrPort("127.0.0.1:30113") // no signaled tuple
-	nom := stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(id+":"+testCallerUfrag), ice.AttrControlling(9), ice.PriorityAttr(d1PeerPriority), ice.UseCandidate(), stun.NewShortTermIntegrity(answerPwd(t, answer)), stun.Fingerprint)
+	nom := stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(id+":"+testCallerUfrag), ice.AttrControlling(9), ice.PriorityAttr(carrierPeerPriority), ice.UseCandidate(), stun.NewShortTermIntegrity(answerPwd(t, answer)), stun.Fingerprint)
 	w.handleSTUNVia(nom.Raw, peer, addr)
 	read := func() *stun.Message {
 		require.NoError(t, leg.SetReadDeadline(time.Now().Add(2*time.Second)))
@@ -334,8 +334,8 @@ func TestTURNSpikeS0dEarlyNomination(t *testing.T) {
 	// Schedule two probes now so the delayed first response arrives while
 	// the second transaction is outstanding. Normal pacing is tested live.
 	s.mu.Lock()
-	value, _ := w.cfg.carrier.(*d1Carrier).generations.Load(id)
-	g := value.(*d1Generation)
+	value, _ := w.cfg.carrier.generations.Load(id)
+	g := value.(*carrierGeneration)
 	pair := g.authenticatedPair(peer)
 	expires := pair.lastOK.Add(w.cfg.consentTimeout)
 	canSendBefore := g.maySend(peer, expires.Add(-time.Nanosecond))
@@ -358,4 +358,38 @@ func TestTURNSpikeS0dEarlyNomination(t *testing.T) {
 	w.handleSTUNVia(reply.Raw, peer, addr)
 	require.Equal(t, updated, clock())
 	t.Logf("unsignaled tuple, early nomination deferred across same-ID retransmission %s and five mismatched responses", elapsed)
+}
+
+func TestCarrierQueuedFrameRequiresLiveOutboundConsent(t *testing.T) {
+	leg := listenTestUDP(t)
+	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
+	w, err := New(SpikeD1Config(Config{Name: "worker", Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
+	require.NoError(t, err)
+	defer w.Close()
+	id, _, err := w.CreateSession(t.Context(), testOffer(testOfferAttrs{}))
+	require.NoError(t, err)
+	s := w.session(id)
+	peer := netip.MustParseAddrPort("127.0.0.1:30113")
+	s.mu.Lock()
+	value, _ := w.cfg.carrier.generations.Load(id)
+	g := value.(*carrierGeneration)
+	p := g.authenticatedPair(peer)
+	p.valid, p.lastOK = true, time.Now()
+	g.selected, s.state.ICE.RemoteAddr = peer, peer
+	frame, err := g.carrier.frameLocked(s, peer, []byte("media"))
+	s.mu.Unlock()
+	require.NoError(t, err)
+	sends := 0
+	write := func([]byte) error { sends++; return nil }
+	require.NoError(t, w.SpikeBridgeSend(peer, frame, write))
+	s.mu.Lock()
+	p.lastOK = time.Now().Add(-defaultConsentTimeout)
+	s.mu.Unlock()
+	require.ErrorIs(t, w.SpikeBridgeSend(peer, frame, write), ErrSpikeStalePacket)
+	s.mu.Lock()
+	p.lastOK = time.Now()
+	s.mu.Unlock()
+	require.NoError(t, w.EndSession(id))
+	require.ErrorIs(t, w.SpikeBridgeSend(peer, frame, write), ErrSpikeStalePacket)
+	require.Equal(t, 1, sends)
 }

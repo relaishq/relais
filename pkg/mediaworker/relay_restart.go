@@ -338,6 +338,9 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	if s == nil {
 		return RestartReply{}, ErrUnknownSession
 	}
+	if s.carrier != nil && s.carrier != w.cfg.carrier {
+		return RestartReply{}, ErrRelayUnsupported
+	}
 	owners, ok := w.cfg.Relay.Owners.(sessionstore.RelayAssignments)
 	if !ok {
 		return RestartReply{}, ErrRelayUnsupported
@@ -419,8 +422,8 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	w.running.Add(1)
 	w.mu.Unlock()
 	s.pendingRestart = p
-	if turnSpike && w.cfg.carrier != nil {
-		answer = w.cfg.carrier.answerLocked(s, &p.ice, offer, answer)
+	if turnSpike && s.carrier != nil {
+		answer = s.carrier.answerLocked(s, &p.ice, carrierCandidates(offer, s.carrier.eligible), answer)
 		p.answer = answer
 	}
 	go func() {
@@ -491,7 +494,7 @@ func (s *session) send(pkt []byte, to netip.AddrPort) (int, error) {
 		return 0, ErrRelayUnsupported
 	}
 	wire := pkt
-	if c := s.worker.cfg.carrier; turnSpike && c != nil {
+	if c := s.carrier; c != nil {
 		var err error
 		wire, err = c.frameLocked(s, to, pkt)
 		if err != nil {
@@ -499,7 +502,7 @@ func (s *session) send(pkt []byte, to netip.AddrPort) (int, error) {
 		}
 	}
 	n, err := s.worker.sendVia(wire, to, s.currentLeg())
-	if turnSpike && err == nil {
+	if s.carrier != nil && err == nil {
 		n = len(pkt)
 	}
 	if err == nil && relaytrace.Enabled() {

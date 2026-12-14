@@ -21,6 +21,7 @@ type relayConn struct {
 	relay     netip.AddrPort
 	packetMu  sync.RWMutex // orders packet admission against a relay-set cut-off
 	peersMu   sync.RWMutex
+	carriers  map[netip.AddrPort]*carrierICE // private per-call legs, independent of relay enrollment
 	peers     map[netip.AddrPort]bool
 	lastRelay netip.AddrPort // written/read only by the worker's single packet loop
 
@@ -114,6 +115,9 @@ func (c *relayConn) WriteToUDPAddrPort(p []byte, caller netip.AddrPort) (int, er
 	return c.writeVia(p, caller, c.relay)
 }
 func (c *relayConn) allowedLocked(leg netip.AddrPort) bool {
+	if c.carriers[leg] != nil {
+		return true
+	}
 	if c.peers == nil {
 		return leg == c.relay
 	}

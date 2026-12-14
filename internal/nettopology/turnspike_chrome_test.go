@@ -143,10 +143,6 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 			return
 		}
 		t.Logf("permission peer=%s", peers[0])
-		if e = f.client.CreatePermission(peers...); e != nil {
-			http.Error(w, e.Error(), 500)
-			return
-		}
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		answer := httptest.NewRecorder()
 		handler.ServeHTTP(answer, r)
@@ -158,17 +154,19 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 			w.Header()[k] = v
 		}
 		began := time.Now() // Control committed the answer, ready for signaling.
+		if answer.Code == 201 {
+			result, e := f.worker.CommitCarrierAnswer(call)
+			if e != nil {
+				http.Error(w, e.Error(), 500)
+				return
+			}
+			go func() {
+				err := result.Wait(t.Context())
+				attempt <- coldAttempt{began, time.Since(began), err}
+			}()
+		}
 		w.WriteHeader(answer.Code)
 		_, _ = w.Write(answer.Body.Bytes())
-		if answer.Code != 201 {
-			return
-		}
-		ctx, cancel := context.WithDeadline(t.Context(), began.Add(4*time.Second))
-		go func() {
-			defer cancel()
-			err := f.worker.SpikeAwaitNomination(ctx, call, f.release)
-			attempt <- coldAttempt{began, time.Since(began), err}
-		}()
 	})
 	mux.HandleFunc("POST /observe/calls/{id}/media-progress", func(w http.ResponseWriter, r *http.Request) {
 		var a struct {
@@ -284,7 +282,9 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 		const releaseLimit = 4*time.Second + 500*time.Millisecond
 		releaseAt := deleted.Sub(result.began)
 		t.Logf("TURN server deletion after answer=%v, attempt finished=%v, limit=%v", releaseAt, result.elapsed, releaseLimit)
-		require.ErrorIs(t, result.err, mediaworker.ErrSpikeNoNomination)
+		var abandon *mediaworker.CarrierAbandon
+		require.ErrorAs(t, result.err, &abandon)
+		require.Equal(t, id, abandon.CallID)
 		require.GreaterOrEqual(t, result.elapsed, 4*time.Second)
 		require.Less(t, result.elapsed, releaseLimit, "4s deadline plus scheduling/release margin")
 		require.False(t, bridgePeer.IsValid(), "TURN must deny the other source IP")

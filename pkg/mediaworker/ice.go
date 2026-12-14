@@ -13,16 +13,8 @@ import (
 	"github.com/relaishq/relais/internal/iceufrag"
 )
 
-type carrierICE interface {
-	ownsLeg(netip.AddrPort) bool
-	frameLocked(*session, netip.AddrPort, []byte) ([]byte, error)
-	answerLocked(*session, *iceState, *remoteOffer, string) string
-	requestLocked(*session, *iceState, *stun.Message, netip.AddrPort) (validated, nominate bool, err error)
-	response(*stun.Message, netip.AddrPort, netip.AddrPort)
-}
-
-// The media worker is an ICE-lite agent (RFC 8445 section 2.5): it never
-// sends connectivity checks, it only answers the caller's. Answering a check
+// Ordinary sessions use ICE-lite (RFC 8445 section 2.5). Carrier sessions
+// also send connectivity checks and track outbound consent. Answering a check
 // needs nothing but the session's ICE credentials, so the worker answers
 // them itself with pion/stun instead of running a pion/ice agent. That keeps
 // the ICE state (ufrag, pwd and nominated address) in the session state, and
@@ -60,8 +52,8 @@ func (w *Worker) handleSTUNVia(raw []byte, from, leg netip.AddrPort) {
 		return
 	}
 	if msg.Type != stun.BindingRequest {
-		if turnSpike && w.cfg.carrier != nil {
-			w.cfg.carrier.response(msg, from, leg)
+		if c := w.carrierOnLeg(leg); c != nil {
+			c.response(msg, from, leg)
 		}
 		return
 	}
@@ -104,8 +96,8 @@ func (w *Worker) handleSTUNVia(raw []byte, from, leg netip.AddrPort) {
 // session sends, so a session exported for a handover cannot answer after
 // its snapshot.
 //
-// The caller is the controlling agent (the answer says a=ice-lite), so role
-// attributes are not checked.
+// On a carrier leg the full ICE agent resolves role conflicts and validates
+// the pair before nomination.
 func (s *session) answerBindingRequest(msg *stun.Message, localUfrag, remoteUfrag string, from, leg netip.AddrPort) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -144,9 +136,9 @@ func (s *session) answerBindingRequest(msg *stun.Message, localUfrag, remoteUfra
 	}
 
 	validated, nominate := true, msg.Contains(stun.AttrUseCandidate)
-	if turnSpike && s.worker.cfg.carrier != nil {
+	if s.carrier != nil {
 		var err error
-		validated, nominate, err = s.worker.cfg.carrier.requestLocked(s, creds, msg, from)
+		validated, nominate, err = s.carrier.requestLocked(s, creds, msg, from)
 		if err != nil {
 			return err
 		}
@@ -182,7 +174,7 @@ func (s *session) answerBindingRequest(msg *stun.Message, localUfrag, remoteUfra
 		creds.RemoteAddr = from
 		s.nominatedOnce.Do(func() { close(s.nominated) })
 	}
-	if (!turnSpike || s.worker.cfg.carrier == nil || !s.worker.cfg.carrier.ownsLeg(leg)) && (!pending && from == creds.RemoteAddr || pending && s.state.ICE.LocalUfrag == localUfrag) {
+	if (s.carrier == nil || !s.carrier.ownsLeg(leg)) && (!pending && from == creds.RemoteAddr || pending && s.state.ICE.LocalUfrag == localUfrag) {
 		s.consent.Reset(s.worker.cfg.consentTimeout)
 	}
 
@@ -197,7 +189,7 @@ func (s *session) answerBindingRequest(msg *stun.Message, localUfrag, remoteUfra
 		return err
 	}
 
-	if _, err := s.worker.sendVia(response.Raw, from, leg); err != nil {
+	if _, err := s.sendBinding(creds, response.Raw, from, leg); err != nil {
 		s.log.Debugf("session %s: send binding response: %v", s.id, err)
 	}
 	if switched {
