@@ -280,9 +280,15 @@ func (f *carrier) handler(ctx context.Context, eligible func(netip.Addr) bool, m
 		f.mu.Unlock()
 		f.readers.Go(func() {
 			defer close(f.nominated)
-			budget, cancel := context.WithDeadline(ctx, start.Add(4*time.Second))
-			defer cancel()
-			err := f.worker.SpikeAwaitNomination(budget, id, f.a.Close)
+			// The worker's nomination budget starts at this commit and ends
+			// the session when it expires; the allocation is this check's own.
+			result, err := f.worker.CommitCarrierAnswer(id)
+			if err == nil {
+				err = result.Wait(ctx)
+			}
+			if err != nil {
+				_ = f.a.Close()
+			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if err == nil {
