@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,6 +101,73 @@ func TestTurnSpikeNominationExpiry(t *testing.T) {
 	defer cancel()
 	require.ErrorIs(t, f.worker.SpikeAwaitNomination(ctx, id, f.release), mediaworker.ErrSpikeNoNomination)
 	require.Eventually(t, func() bool { return f.server.AllocationCount() == 0 && f.worker.SessionCount() == 0 }, time.Second, time.Millisecond)
+}
+
+func TestTurnSpikeLateRelay(t *testing.T) {
+	for _, scenario := range []string{"healthy", "drop-checks", "drop-return"} {
+		t.Run(scenario, func(t *testing.T) { loopbackChange(t, scenario) })
+	}
+}
+
+type dropR1Return struct {
+	net.PacketConn
+	late    *lateRelay
+	dropped atomic.Uint64
+}
+
+func (c *dropR1Return) ReadFrom(buf []byte) (int, net.Addr, error) {
+	for {
+		n, from, err := c.PacketConn.ReadFrom(buf)
+		target := c.late.target.Load()
+		if err != nil || n == 0 || buf[0]>>6 != 2 || target == nil || udpTuple(from) != target.PublicAddr() {
+			return n, from, err
+		}
+		c.dropped.Add(1)
+	}
+}
+
+func loopbackChange(t *testing.T, scenario string) {
+	loop := netip.MustParseAddrPort("127.0.0.1:0")
+	caller, err := carrierUDP("", loop)
+	require.NoError(t, err)
+	defer caller.Close()
+	late := newLateRelay(t)
+	var cut *dropR1Return
+	if scenario == "drop-return" {
+		cut = &dropR1Return{PacketConn: caller, late: late}
+		caller = cut
+	}
+	f := startCarrier(t, "", loop, loop, loop, udpTuple(caller.LocalAddr()), netip.Addr.IsLoopback, late.binding())
+	require.NoError(t, f.plane.SpikeTurnBounds(3*time.Second, 5*time.Second, f.worker.SpikePendingCheck))
+	require.NoError(t, f.client.CreatePermission(caller.LocalAddr()))
+	server := httptest.NewServer(f.plane.Handler())
+	defer server.Close()
+	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: server.URL + "/calls", RelayAddr: f.public, CallerSocket: func() (net.PacketConn, error) { return caller, nil }}})
+	require.NoError(t, err)
+	defer h.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	call, err := h.Dial(ctx, callharness.CallOptions{Worker: -1, Video: true, RelayChange: true, MediaProgress: true})
+	require.NoError(t, err)
+	require.NoError(t, call.SendMedia(ctx, time.Second))
+	media, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); _ = call.SendMedia(media, 25*time.Second) }()
+	defer func() { stop(); <-done }()
+	var public netip.AddrPort
+	if scenario == "drop-checks" {
+		sink, err := carrierUDP("", loop)
+		require.NoError(t, err)
+		defer sink.Close()
+		public = udpTuple(sink.LocalAddr())
+	}
+	require.NoError(t, late.start(ctx, f, loop.String(), public))
+	_, err = f.change(ctx, call.SessionID(), scenario, t.Logf)
+	require.NoError(t, err)
+	if cut != nil {
+		require.Positive(t, cut.dropped.Load())
+	}
+	f.requireRelease(t)
 }
 
 func homeIP(ip netip.Addr) bool { return ip == netip.MustParseAddr("192.0.2.2") }

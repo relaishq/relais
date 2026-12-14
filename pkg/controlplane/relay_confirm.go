@@ -59,6 +59,7 @@ type relayDeliveryWorker interface {
 }
 
 type relayAttemptOptions struct {
+	turnTrialAttempt
 	from     string
 	kind     string    // planned or recovery
 	outer    time.Time // planned deadline, or the saved episode deadline
@@ -570,6 +571,9 @@ func (p *Plane) waitRelayChange(ctx context.Context, c *call, pending sessionsto
 	generation := pending.Generation + 1
 	committed := sessionstore.RelayAssignment{Slot: pending.Pending, Generation: generation}
 	commitBy := time.Now().Add(commitBound)
+	if turnSpike {
+		commitBy = opt.firstCheckDeadline(commitBy)
+	}
 	c.stateMu.Lock()
 	c.relayEvent = &RelayEvent{Generation: generation, Deadline: opt.outer.UTC(), RequiredMIDs: slices.Clone(attempt.Required), Confirmation: mode}
 	c.relayRejected = false
@@ -597,7 +601,10 @@ func (p *Plane) waitRelayChange(ctx context.Context, c *call, pending sessionsto
 				return err
 			}
 		} else if !time.Now().Before(commitBy) {
-			return context.DeadlineExceeded
+			if !turnSpike || !opt.waitForNomination(commitBy, opt.outer, c.id, generation) {
+				return context.DeadlineExceeded
+			}
+			commitBy = opt.outer
 		}
 		select {
 		case <-ctx.Done():

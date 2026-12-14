@@ -38,18 +38,19 @@ func (c *turnTap) WriteTo(b []byte, peer net.Addr) (int, error) {
 }
 
 type carrierWire struct {
-	mu           sync.Mutex
-	mapped       netip.AddrPort
-	stunRequests int
-	stunReplies  int
-	stunMapped   netip.AddrPort
-	trace        channelTrace
-	peer         netip.AddrPort // expected translated caller tuple
-	channel      uint16
-	bind         [12]byte
-	peerChecks   int
-	lastMedia    time.Time
-	deleted      time.Time
+	mu               sync.Mutex
+	mapped           netip.AddrPort
+	stunRequests     int
+	stunReplies      int
+	stunMapped       netip.AddrPort
+	trace            channelTrace
+	peer             netip.AddrPort // expected translated caller tuple
+	channel          uint16
+	bind             [12]byte
+	peerChecks       int
+	lastMedia        time.Time
+	deleted          time.Time
+	creates, deletes int
 }
 
 // Count only the translated peer's indications and bound channel. Cross-direction
@@ -136,7 +137,8 @@ func (w *carrierWire) control(b []byte, _ net.Addr, out bool) {
 	}
 }
 func (w *carrierWire) atPeer(b []byte, peer net.Addr, out bool) {
-	if udpTuple(peer) != w.peer {
+	actual := udpTuple(peer)
+	if actual.Addr() != w.peer.Addr() || w.peer.Port() != 0 && actual.Port() != w.peer.Port() {
 		return
 	}
 	w.mu.Lock()

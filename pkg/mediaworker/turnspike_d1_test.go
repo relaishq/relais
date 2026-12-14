@@ -6,16 +6,161 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/rtcp"
+	"github.com/pion/srtp/v3"
 	"github.com/pion/stun/v4"
 	"github.com/relaishq/relais/internal/relaytrace"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTURNSpikeRestartCandidateOrder(t *testing.T) {
+	leg := listenTestUDP(t)
+	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
+	w, err := New(SpikeD1Config(Config{Name: "worker", Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
+	require.NoError(t, err)
+	defer w.Close()
+	raw := testOffer(testOfferAttrs{})
+	id, coldAnswer, err := w.CreateSession(t.Context(), raw)
+	require.NoError(t, err)
+	offer, err := parseOffer(raw)
+	require.NoError(t, err)
+	s := w.session(id)
+	params := s.answerParams()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	answerAt := func(public netip.AddrPort, ufrag string) string {
+		t.Helper()
+		params.candidate, params.iceUfrag = public, ufrag
+		answer, err := buildAnswer(offer, params)
+		require.NoError(t, err)
+		p := &pendingRestart{ice: iceState{LocalUfrag: ufrag, Relay: &RelaySlot{Leg: public, Public: public}}, epoch: 1}
+		s.pendingRestart = p
+		return w.cfg.carrier.answerLocked(s, &p.ice, offer, answer)
+	}
+	candidate := func(answer string) ice.Candidate {
+		t.Helper()
+		_, suffix, found := strings.Cut(answer, "a=candidate:")
+		require.True(t, found)
+		line, _, _ := strings.Cut(suffix, "\r\n")
+		c, err := ice.UnmarshalCandidate(line)
+		require.NoError(t, err)
+		return c
+	}
+	cold := candidate(coldAnswer)
+	r1 := candidate(answerAt(netip.MustParseAddrPort("192.0.2.12:45486"), id+"+1"))
+	rollback := candidate(answerAt(addr, id+"+2"))
+	require.Equal(t, ice.CandidateTypeRelay, rollback.Type())
+	require.Equal(t, cold.Address(), rollback.Address())
+	require.Equal(t, cold.Port(), rollback.Port())
+	require.Greater(t, r1.Priority(), cold.Priority())
+	require.Greater(t, rollback.Priority(), r1.Priority(), "new carrier pair must outrank retained R1 on the same Chrome socket")
+	require.Equal(t, cold.Foundation(), rollback.Foundation())
+	require.NotEqual(t, r1.Foundation(), rollback.Foundation())
+}
+
+func pendingCarrierGeneration(t *testing.T) (*d1Generation, *net.UDPConn) {
+	t.Helper()
+	leg := listenTestUDP(t)
+	addr := leg.LocalAddr().(*net.UDPAddr).AddrPort()
+	w, err := New(SpikeD1Config(Config{Name: "worker", Relay: &RelayConfig{Owners: sessionstore.NewMemory(), Addr: addr, PublicAddr: addr}}, addr, netip.Addr.IsLoopback))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	id, _, err := w.CreateSession(t.Context(), testOffer(testOfferAttrs{}))
+	require.NoError(t, err)
+	s := w.session(id)
+	c := w.cfg.carrier.(*d1Carrier)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, _ := c.generations.Load(id)
+	g := value.(*d1Generation)
+	pending := g.creds
+	pending.Relay = &RelaySlot{ID: "turn:cold", Leg: addr, Public: addr}
+	s.pendingRestart = &pendingRestart{ice: pending, epoch: 1, switched: make(chan struct{}), aborted: make(chan struct{})}
+	s.state.ICE.LocalUfrag = "prior-generation"
+	return g, leg
+}
+
+func TestTURNSpikePendingCarrierReceiveRequiresNomination(t *testing.T) {
+	g, _ := pendingCarrierGeneration(t)
+	s := g.s
+	peer := netip.MustParseAddrPort("127.0.0.1:30113")
+	// Model a successful outbound connectivity check (valid, not nominated).
+	s.mu.Lock()
+	pair := g.authenticatedPair(peer)
+	pair.valid, pair.lastOK = true, time.Now()
+	s.mu.Unlock()
+	check := func(nominate bool) {
+		t.Helper()
+		attrs := []stun.Setter{stun.TransactionID, stun.BindingRequest, stun.NewUsername(g.creds.LocalUfrag + ":" + g.creds.RemoteUfrag),
+			ice.AttrControlling(9), ice.PriorityAttr(d1PeerPriority)}
+		if nominate {
+			attrs = append(attrs, ice.UseCandidate())
+		}
+		msg := stun.MustBuild(append(attrs, stun.NewShortTermIntegrity(g.creds.LocalPwd), stun.Fingerprint)...)
+		require.NoError(t, s.answerBindingRequest(msg, g.creds.LocalUfrag, g.creds.RemoteUfrag, peer, g.carrier.leg))
+	}
+	state := func() (netip.AddrPort, string) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.pendingRestart.receive, s.state.ICE.LocalUfrag
+	}
+	check(false)
+	received, current := state()
+	require.False(t, received.IsValid(), "ordinary check granted pending receive permission")
+	require.NotEqual(t, g.creds.LocalUfrag, current)
+	check(true)
+	received, current = state()
+	require.Equal(t, peer, received)
+	require.Equal(t, g.creds.LocalUfrag, current)
+}
+
+// Chrome can nominate before the carrier's outbound check succeeds. The
+// response that completes that rollback must also deliver the switch PLI.
+func TestTURNSpikeRollbackNominationSendsKeyframeRequest(t *testing.T) {
+	g, leg := pendingCarrierGeneration(t)
+	s, c := g.s, g.carrier
+	peer := netip.MustParseAddrPort("127.0.0.1:30113")
+	addr := c.leg
+	key, salt := make([]byte, 16), make([]byte, 12)
+	out := testContext(t, key, salt, srtp.ProtectionProfileAeadAes128Gcm)
+	receiver := testContext(t, key, salt, srtp.ProtectionProfileAeadAes128Gcm)
+	request := stun.MustBuild(stun.TransactionID, stun.BindingRequest)
+	s.mu.Lock()
+	s.state.Video.Anchored, s.state.Video.InboundSSRC = true, 1234
+	s.srtpOut = out
+	pair := g.authenticatedPair(peer)
+	pair.wanted, pair.request = true, request
+	pair.next = time.Now().Add(time.Minute) // inject the reply before retransmission
+	c.transactions.Store(request.TransactionID, g)
+	s.mu.Unlock()
+	response := stun.MustBuild(stun.NewTransactionIDSetter(request.TransactionID), stun.BindingSuccess,
+		&stun.XORMappedAddress{IP: addr.Addr().AsSlice(), Port: int(addr.Port())},
+		stun.NewShortTermIntegrity(testCallerPwd), stun.Fingerprint)
+	c.response(response, peer, addr)
+
+	require.NoError(t, leg.SetReadDeadline(time.Now().Add(time.Second)))
+	buf := make([]byte, receiveMTU)
+	n, err := leg.Read(buf)
+	require.NoError(t, err, "no switch PLI reached the carrier")
+	to, wire, err := relay.ParseHeader(buf[:n])
+	require.NoError(t, err)
+	require.Equal(t, peer, to)
+	require.NoError(t, s.worker.SpikeBridgeSend(peer, wire, func(payload []byte) error {
+		plain, err := receiver.DecryptRTCP(nil, payload, nil)
+		require.NoError(t, err)
+		var pli rtcp.PictureLossIndication
+		require.NoError(t, pli.Unmarshal(plain))
+		require.EqualValues(t, 1234, pli.MediaSSRC)
+		return nil
+	}))
+}
 
 func TestTURNSpikeD1Transactions(t *testing.T) {
 	leg := listenTestUDP(t)

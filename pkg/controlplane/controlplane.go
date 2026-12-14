@@ -190,6 +190,7 @@ type call struct {
 // Plane owns the registry and call metadata. The store remains authoritative
 // for ownership. New and Register must be called before accepting calls.
 type Plane struct {
+	turnTrialBounds
 	// Non-nil after the startup capability check. Closed when durable
 	// registrations have been checked under the claimed control lease.
 	producerCoverage    chan struct{}
