@@ -23,8 +23,12 @@ import (
 // and task payloads are separate export data, never these components.
 
 func Marshal(kind byte, value any) ([]byte, error) {
+	return marshal([]byte{10, kind}, value)
+}
+
+func marshal(header []byte, value any) ([]byte, error) {
 	var b bytes.Buffer
-	b.Write([]byte{10, kind})
+	b.Write(header)
 	if err := writeComponentValue(&b, reflect.ValueOf(value)); err != nil {
 		return nil, err
 	}
@@ -38,11 +42,15 @@ func Unmarshal(data []byte, kind byte, value any) error {
 	if len(data) < 2 || len(data) > DecodeLimit || data[0] != 10 || data[1] != kind {
 		return fmt.Errorf("%w: component version/kind/length", ErrInvalid)
 	}
+	return unmarshal(data, value)
+}
+
+func unmarshal(data []byte, value any) error {
 	r := bytes.NewReader(data[2:])
 	if err := readComponentValue(r, reflect.ValueOf(value).Elem()); err != nil {
 		return fmt.Errorf("%w: component decode: %v", ErrInvalid, err)
 	}
-	encoded, err := Marshal(kind, reflect.ValueOf(value).Elem().Interface())
+	encoded, err := marshal(data[:2], reflect.ValueOf(value).Elem().Interface())
 	if err != nil {
 		return err
 	}

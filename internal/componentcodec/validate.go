@@ -10,13 +10,16 @@ import (
 // application registration and Pion-specific restore invariants before use.
 func Validate(id string, c Components) error {
 	var setup ConnectionSetup
-	var transport TransportState
+	transport, path, err := UnmarshalTransport(c.Transport)
+	if err != nil {
+		return err
+	}
 	var work, history []byte
 	for _, part := range []struct {
 		kind byte
 		data []byte
 		out  any
-	}{{Setup, c.Setup, &setup}, {Transport, c.Transport, &transport}, {Work, c.Work, &work}, {History, c.History, &history}} {
+	}{{Setup, c.Setup, &setup}, {Work, c.Work, &work}, {History, c.History, &history}} {
 		if err := Unmarshal(part.data, part.kind, part.out); err != nil {
 			return err
 		}
@@ -24,8 +27,11 @@ func Validate(id string, c Components) error {
 	if setup.ID != id || setup.LocalUfrag != id || id == "" {
 		return fmt.Errorf("%w: session identity", ErrInvalid)
 	}
-	if transport.LegacyVersion < 7 || transport.LegacyVersion > 9 {
+	if !path.HostVersionOK(transport.LegacyVersion) {
 		return fmt.Errorf("%w: host version", ErrInvalid)
+	}
+	if err := path.Validate(setup); err != nil {
+		return err
 	}
 	if transport.DTLS.LocalEpoch == 0 || transport.DTLS.SequenceNumber > 1<<48 {
 		return fmt.Errorf("%w: DTLS progress", ErrInvalid)

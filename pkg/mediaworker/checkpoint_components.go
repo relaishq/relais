@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/relaishq/relais/internal/componentcodec"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/sessionstore"
 )
@@ -163,8 +164,8 @@ func (c *sessionCheckpoint) writeComponents(ctx context.Context, lease sessionst
 		charge = written + componentProtocolReserve
 		transport := wire.Components.Transport
 		if pair.V2 != nil {
-			var value transportComponent
-			if err := unmarshalComponent(transport, componentTransport, &value); err != nil {
+			value, path, err := componentcodec.UnmarshalTransport(transport)
+			if err != nil {
 				return nil, err
 			}
 			host := *pair.V2
@@ -179,7 +180,7 @@ func (c *sessionCheckpoint) writeComponents(ctx context.Context, lease sessionst
 			if err != nil {
 				return nil, err
 			}
-			transport, err = marshalComponent(componentTransport, value)
+			transport, err = componentcodec.MarshalTransport(value, path)
 			if err != nil {
 				return nil, err
 			}

@@ -300,6 +300,8 @@ jobs:
       - name: Run short call harness (race detector, memory only)
         if: github.event_name == 'pull_request'
         run: make test-harness-short
+      - name: Run voice-agent carrier moves and rollback (race detector, both stores)
+        run: go test -p 2 -race -tags turnspike ./internal/nettopology -run '^TestVoiceAgentCarrierHandover$' -count=1
       - name: Run Redis uncertainty regression (race detector, Redis required)
         if: github.event_name == 'pull_request'
         run: go test -race -v -count=1 -timeout 5m -run '^TestRelayUncertainTransferSurvives$' ./pkg/callharness/

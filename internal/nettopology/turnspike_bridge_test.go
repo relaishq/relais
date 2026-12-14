@@ -20,8 +20,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type carrierBackend interface {
+	sessionstore.Store
+	sessionstore.CarrierStore
+	sessionstore.RelayConfirmations
+	sessionstore.RelayOwners
+	sessionstore.RelayLeases
+}
+
 type carrierFixture struct {
-	store  *carrierStore
+	store  carrierBackend
 	worker *mediaworker.Worker
 	server *turn.Server
 	public netip.AddrPort
@@ -42,6 +50,11 @@ func carrierUDP(ns string, addr netip.AddrPort) (net.PacketConn, error) {
 // Run in the worker namespace. Only the server sockets are opened in internet.
 // All worker->TURN traffic must therefore traverse the worker's NAT.
 func startCarrier(t *testing.T, internet string, control, allocation, workerIP, actualPeer netip.AddrPort, eligible func(netip.Addr) bool, late ...controlplane.RelayBinding) *carrierFixture {
+	t.Helper()
+	return startCarrierWorker(t, &carrierStore{Memory: sessionstore.NewMemory()}, mediaworker.Config{}, internet, control, allocation, workerIP, actualPeer, eligible, late...)
+}
+
+func startCarrierWorker(t *testing.T, store carrierBackend, cfg mediaworker.Config, internet string, control, allocation, workerIP, actualPeer netip.AddrPort, eligible func(netip.Addr) bool, late ...controlplane.RelayBinding) *carrierFixture {
 	t.Helper()
 	wire := &carrierWire{peer: actualPeer}
 	controlSock, err := carrierUDP(internet, control)
@@ -86,10 +99,11 @@ func startCarrier(t *testing.T, internet string, control, allocation, workerIP, 
 	user, pwd, err := turn.GenerateLongTermTURNRESTCredentials(key, "worker", 10*time.Minute)
 	require.NoError(t, err)
 	cut := &consentCut{peer: actualPeer, worker: map[[12]byte]bool{}, chrome: map[[12]byte]bool{}}
-	store := &carrierStore{Memory: sessionstore.NewMemory()}
 	if len(late) > 0 {
 		public := udpTuple(reserved.LocalAddr())
-		w, err := mediaworker.New(mediaworker.Config{Name: "cold", ListenAddr: workerIP.String(), Relay: &mediaworker.RelayConfig{Addr: udpTuple(controlSock.LocalAddr()), PublicAddr: public, Owners: store}})
+		cfg.Name, cfg.ListenAddr = "cold", workerIP.String()
+		cfg.Relay = &mediaworker.RelayConfig{Addr: udpTuple(controlSock.LocalAddr()), PublicAddr: public, Owners: store}
+		w, err := mediaworker.New(cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = w.Close() })
 		api := httptest.NewServer(w.PrivateHandler())

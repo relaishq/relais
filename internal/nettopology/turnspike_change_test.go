@@ -200,12 +200,13 @@ func (f *carrierFixture) change(ctx context.Context, id, scenario string, logf f
 		}
 	}
 	logf("scenario=%s change elapsed=%v rollback=%v", scenario, time.Since(start), wantRollback)
-	f.store.mu.Lock()
-	commits := slices.Clone(f.store.commits)
-	attempts := slices.Clone(f.store.attempts)
-	r1ABound := f.store.r1ABound
-	rollbackStaged := f.store.rollbackStaged
-	f.store.mu.Unlock()
+	trace := f.store.(*carrierStore)
+	trace.mu.Lock()
+	commits := slices.Clone(trace.commits)
+	attempts := slices.Clone(trace.attempts)
+	r1ABound := trace.r1ABound
+	rollbackStaged := trace.rollbackStaged
+	trace.mu.Unlock()
 	for _, commit := range commits {
 		logf("commit generation=%d slot=%s elapsed=%v", commit.Generation, commit.Slot, commit.at.Sub(start))
 	}
@@ -256,9 +257,10 @@ func (f *carrierFixture) retryCarrier(ctx context.Context, id string) (uint64, e
 	if err != nil {
 		return 0, err
 	}
-	f.store.mu.Lock()
-	healthy := f.store.rollbackA
-	f.store.mu.Unlock()
+	trace := f.store.(*carrierStore)
+	trace.mu.Lock()
+	healthy := trace.rollbackA
+	trace.mu.Unlock()
 	if healthy.IsZero() || !same(true) {
 		return 0, errors.New("retry started before a healthy confirmed rollback")
 	}

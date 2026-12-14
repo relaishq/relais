@@ -148,10 +148,9 @@ type Heartbeats interface{ Heartbeat(netip.AddrPort) error }
 // Config configures a media worker.
 type Config struct {
 	// FunctionStartedAt is the invocation start for a short-lived carrier worker.
-	FunctionStartedAt  time.Time
-	carrierUnsupported bool
-	carrier            *carrierICE // default carrier for the tagged single-call fixture only
-	Name               string      // configured worker name used in session leases
+	FunctionStartedAt time.Time
+	carrier           *carrierICE // default carrier for the tagged single-call fixture only
+	Name              string      // configured worker name used in session leases
 	// StoreProfile limits admission to dispatches reserved by managed control.
 	StoreProfile bool
 	// CloseIdleResources joins process-owned store maintenance before acknowledging retirement.
@@ -347,7 +346,6 @@ func New(cfg Config) (*Worker, error) {
 		return nil, err
 	}
 	cfg.splitLimits = cfg.SnapshotLimits.splitDefaults()
-	cfg.carrierUnsupported = cfg.SplitCheckpoints || cfg.Agent.Factory != nil || len(cfg.Agent.Registrations) > 0
 	cfg.Agent = cfg.Agent.defaults()
 	cfg.SnapshotLimits = cfg.SnapshotLimits.defaults()
 	cfg.CheckpointEnvelope = cfg.CheckpointEnvelope.Defaults()
@@ -597,16 +595,10 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 	}
 	if path != nil {
 		sess.mu.Lock()
-		if sess.componentMode || sess.state.Agent.V2 != nil {
-			err := ErrRelayUnsupported
-			if sess.state.Agent.V2 != nil {
-				err = errAgentRelaySet
-			}
-			sess.mu.Unlock()
-			sess.close()
-			return "", "", err
-		}
 		sess.state.Version = relaySessionStateVersion
+		if sess.state.Agent.V2 != nil {
+			sess.state.Version = agentRelayStateVersion
+		}
 		sess.state.ICE.Relay = path
 		sess.state.RestartIdentity, err = restartIdentity(offerSDP)
 		sess.mu.Unlock()
