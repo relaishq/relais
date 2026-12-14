@@ -388,6 +388,8 @@ type Relay struct {
 	ownerRoutes    map[sessionstore.OwnerID]netip.AddrPort // guarded by registryMu
 	endpointOwners map[netip.AddrPort]enrolledOwner        // guarded by registryMu
 	enrollmentMu   sync.Mutex                              // orders private route commands, never held by packet loops
+	// Revocation invalidates older in-flight installs for every owner on this relay.
+	// The next registry Sync retries with fresh evidence (backoff at most 5s).
 	lastRevocation atomic.Uint64
 	routeRevision  atomic.Uint64 // invalidates pre-delete evidence without tombstones
 	bindings       map[string]legBinding
@@ -810,14 +812,6 @@ func (r *Relay) removeOwner(owner sessionstore.OwnerID, addr netip.AddrPort, rev
 	return nil
 }
 
-func (r *Relay) registered(worker netip.AddrPort) bool {
-	r.registryMu.RLock()
-	defer r.registryMu.RUnlock()
-	_, ok := r.endpointOwners[worker]
-
-	return ok
-}
-
 // Stats returns the relay's counters.
 func (r *Relay) Stats() Stats {
 	flows := r.flows.counts()
@@ -1156,7 +1150,10 @@ func (r *Relay) workerLoop() {
 			}
 			continue
 		}
-		if !r.registered(from) {
+		r.workerForwardMu.Lock()
+		leg := workerLeg{from, r.endpointOwner(from)}
+		if !leg.owner.IsValid() {
+			r.workerForwardMu.Unlock()
 			r.unknownWorker.Add(1)
 
 			continue
@@ -1164,15 +1161,14 @@ func (r *Relay) workerLoop() {
 
 		caller, pkt, err := ParseHeader(buf[:n])
 		if err != nil {
+			r.workerForwardMu.Unlock()
 			r.malformed.Add(1)
 			r.log.Debugf("drop datagram from worker %s: %v", from, err)
 
 			continue
 		}
-		r.workerForwardMu.Lock()
-		leg := workerLeg{from, r.endpointOwner(from)}
 		allowed, promoted := r.flows.answer(caller, leg, pkt, time.Now())
-		if !allowed || !leg.owner.IsValid() {
+		if !allowed {
 			r.workerForwardMu.Unlock()
 			r.workerNoFlow.Add(1)
 

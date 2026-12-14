@@ -20,6 +20,9 @@ type LinkReady struct {
 }
 
 func (r *RemoteRelay) prepareRebind(ctx context.Context, from, to netip.AddrPort, token string, owner sessionstore.OwnerID) error {
+	if r.routeFence == nil {
+		return ErrNotReady
+	}
 	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers/rebind", relay.RebindRequest{Fence: *r.routeFence, Owner: owner, From: from, To: to, Token: token}, nil, relay.RemoteErrors)
 }
 func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Peer) http.Handler {

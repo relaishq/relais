@@ -32,11 +32,11 @@ var ErrCreateNotSent = errors.New("controlplane: create request not sent")
 
 // RemoteRelay implements Relay and exposes registry operations to bootstrap.
 type RemoteRelay struct {
-	owners            map[netip.AddrPort]sessionstore.OwnerID // immutable identities of one handoff
-	routeFence        *relay.RouteFence
-	URL               string
-	Client            *http.Client
-	diagnosticContext context.Context
+	fromOwner, toOwner sessionstore.OwnerID // roles stay distinct at a reused address
+	routeFence         *relay.RouteFence
+	URL                string
+	Client             *http.Client
+	diagnosticContext  context.Context
 }
 
 func remoteClient(client *http.Client) *http.Client {
@@ -102,17 +102,29 @@ func (w *RemoteWorker) Status(ctx context.Context) (mediaworker.WorkerStatus, er
 
 // Capture the source and recipient from the operation's lease and worker
 // registration. Each relay resolves them to its own enrolled UDP endpoints.
-func handoffOwners(r Relay, owners map[netip.AddrPort]sessionstore.OwnerID) Relay {
+func handoffOwners(r Relay, from, to sessionstore.OwnerID) Relay {
 	if remote, ok := r.(*RemoteRelay); ok {
 		pinned := *remote
-		pinned.owners = owners
+		pinned.fromOwner, pinned.toOwner = from, to
 		return &pinned
 	}
 	return r
 }
 
+func (r *RemoteRelay) routeRequest(from, to netip.AddrPort, epoch uint64) relay.RouteRequest {
+	req := relay.RouteRequest{From: from, To: to, Epoch: epoch}
+	if from.IsValid() {
+		req.FromOwner = r.fromOwner
+	}
+	if to.IsValid() {
+		req.ToOwner = r.toOwner
+	}
+	return req
+}
 func (r *RemoteRelay) route(ctx context.Context, id, action string, from, to netip.AddrPort, output any) error {
-	return privateapi.Do(movediag.Copy(ctx, r.diagnosticContext), remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/"+action, relay.RouteRequest{FromOwner: r.owners[from], ToOwner: r.owners[to], From: from, To: to, Repair: action == "move" && !from.IsValid()}, output, relay.RemoteErrors)
+	req := r.routeRequest(from, to, 0)
+	req.Repair = action == "move" && !from.IsValid()
+	return privateapi.Do(movediag.Copy(ctx, r.diagnosticContext), remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/"+action, req, output, relay.RemoteErrors)
 }
 func (r *RemoteRelay) HoldSession(ctx context.Context, id string, from netip.AddrPort) error {
 	return r.route(ctx, id, "hold", from, netip.AddrPort{}, nil)
@@ -121,7 +133,9 @@ func (r *RemoteRelay) MoveSession(id string, from, to netip.AddrPort) error {
 	return r.route(context.Background(), id, "move", from, to, nil)
 }
 func (r *RemoteRelay) MoveSessionAtEpoch(id string, from, to netip.AddrPort, epoch uint64) error {
-	return privateapi.Do(context.Background(), remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/move", relay.RouteRequest{FromOwner: r.owners[from], ToOwner: r.owners[to], From: from, To: to, Repair: !from.IsValid(), Epoch: epoch}, nil, relay.RemoteErrors)
+	req := r.routeRequest(from, to, epoch)
+	req.Repair = !from.IsValid()
+	return privateapi.Do(context.Background(), remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/move", req, nil, relay.RemoteErrors)
 }
 func (r *RemoteRelay) ReleaseSession(id string, to netip.AddrPort) (int, error) {
 	var reply relay.ReleaseReply
@@ -136,7 +150,7 @@ func (r *RemoteRelay) MoveSessionAfterExport(id string, from, to netip.AddrPort,
 		// The ADR 0009 route needs a source to drain; this is a route repair.
 		return r.MoveSessionAtEpoch(id, from, to, epoch)
 	}
-	err := privateapi.Do(movediag.Copy(context.Background(), r.diagnosticContext), remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/move-after-export", relay.RouteRequest{FromOwner: r.owners[from], ToOwner: r.owners[to], From: from, To: to, Epoch: epoch}, nil, relay.RemoteErrors)
+	err := privateapi.Do(movediag.Copy(context.Background(), r.diagnosticContext), remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/move-after-export", r.routeRequest(from, to, epoch), nil, relay.RemoteErrors)
 	if olderRelay(err) {
 		return r.MoveSessionAtEpoch(id, from, to, epoch)
 	}
@@ -154,7 +168,7 @@ func olderRelay(err error) bool {
 // Uncertain and other errors are returned, never retried.
 func (r *RemoteRelay) ReleaseAfterExport(id string, to netip.AddrPort, input map[uint32]relay.ConsumedInput) (relay.ReleaseReply, error) {
 	var reply relay.ReleaseReply
-	err := privateapi.Do(movediag.Copy(context.Background(), r.diagnosticContext), remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/release-after-export", relay.ExportReleaseRequest{ToOwner: r.owners[to], To: to, Input: input}, &reply, relay.RemoteErrors)
+	err := privateapi.Do(movediag.Copy(context.Background(), r.diagnosticContext), remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/release-after-export", relay.ExportReleaseRequest{ToOwner: r.toOwner, To: to, Input: input}, &reply, relay.RemoteErrors)
 	if olderRelay(err) {
 		held, err := r.ReleaseSession(id, to)
 		return relay.ReleaseReply{Packets: held}, err
@@ -164,13 +178,13 @@ func (r *RemoteRelay) ReleaseAfterExport(id string, to netip.AddrPort, input map
 
 func (r *RemoteRelay) BeginReplay(ctx context.Context, id string, from netip.AddrPort, inbound map[uint32]uint64) (relay.ReplayPlan, error) {
 	var reply relay.ReplayPlan
-	err := privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/begin-replay", relay.ReplayRequest{FromOwner: r.owners[from], From: from, Inbound: inbound}, &reply, relay.RemoteErrors)
+	err := privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/begin-replay", relay.ReplayRequest{FromOwner: r.fromOwner, From: from, Inbound: inbound}, &reply, relay.RemoteErrors)
 	return reply, err
 }
 
 func (r *RemoteRelay) ReplaySession(ctx context.Context, id string, to netip.AddrPort) (relay.ReplayResult, error) {
 	var reply relay.ReplayResult
-	err := privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/replay", relay.ReplayRequest{ToOwner: r.owners[to], To: to}, &reply, relay.RemoteErrors)
+	err := privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/sessions/"+url.PathEscape(id)+"/replay", relay.ReplayRequest{ToOwner: r.toOwner, To: to}, &reply, relay.RemoteErrors)
 	return reply, err
 }
 

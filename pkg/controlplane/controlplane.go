@@ -196,6 +196,8 @@ type Plane struct {
 	producerCoverage    chan struct{}
 	relayPlacement      sync.RWMutex // orders create admission against relay drain
 	relaySet            map[string]RelayBinding
+	routeRemovals       map[string]routeRemoval
+	singleRelayInstance string
 	relayControlEpoch   uint64
 	ignoredRelayRecords map[string]bool
 	requestProof        workerauth.Verifier

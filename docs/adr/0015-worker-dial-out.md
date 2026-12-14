@@ -42,7 +42,7 @@ the default until dial-out has the same evidence.
 | Relay leg UDP → worker media UDP | Inbound to worker | Caller packets with the versioned caller-address header; drain barriers (`relayleg`) |
 | Worker → control private HTTP | Outbound | Heartbeats every 100 ms with the worker's media address and rejoin token; mark-draining and drain on SIGTERM |
 | Worker → store | Outbound | Lease renewals, fenced checkpoints, frame cache |
-| Control → relay private HTTP | Not a worker connection | Worker allowlist (`POST /workers`), hold, move, release, replay, forget |
+| Control → relay private HTTP | Not a worker connection | Worker allowlist (`POST /workers/inbound` for inbound, token-bound `POST /workers` for dial-out), hold, move, release, replay, forget |
 | Runner and bot → worker WebSocket (ADR 0014) | Inbound to worker | Bridge registry, bootstrap lookup, bot session; designed, not built |
 
 Identity and fencing today:

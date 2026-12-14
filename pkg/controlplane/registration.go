@@ -225,11 +225,17 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 	p.mu.Unlock()
 	w.legMu.Lock()
 	defer w.legMu.Unlock()
-	if w.addr.IsValid() && p.removeOwnerRoutes(ctx, p.ownerID(w), w.addr, false) != nil {
-		return
+	if w.addr.IsValid() {
+		if err := p.removeOwnerRoutes(ctx, p.ownerID(w), w.addr, false); err != nil {
+			slog.Warn("worker retirement route cleanup failed", "worker", w.name, "error", err)
+			return
+		}
 	}
-	if p.restart != nil && p.restart.store.DeleteWorkerRegistration(ctx, tenure, w.name) != nil {
-		return
+	if p.restart != nil {
+		if err := p.restart.store.DeleteWorkerRegistration(ctx, tenure, w.name); err != nil {
+			slog.Warn("worker retirement record deletion failed", "worker", w.name, "error", err)
+			return
+		}
 	}
 	p.mu.Lock()
 	delete(p.workers, w.name)

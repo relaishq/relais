@@ -22,6 +22,14 @@ func workerRequestStatus(t *testing.T, r *Relay, method, path string, body Worke
 	return response.Code
 }
 
+func (r *Relay) registered(worker netip.AddrPort) bool {
+	r.registryMu.RLock()
+	defer r.registryMu.RUnlock()
+	_, ok := r.endpointOwners[worker]
+
+	return ok
+}
+
 func testRouteRequest(r *Relay, owner sessionstore.OwnerID, addr netip.AddrPort) WorkerRouteRequest {
 	return WorkerRouteRequest{Owner: owner, Address: addr, Fence: RelayStatus{Instance: r.instance, Continuity: r.cfg.Continuity, RouteRevision: r.routeRevision.Load()}.RouteFence(0)}
 }
@@ -29,8 +37,10 @@ func testRouteRequest(r *Relay, owner sessionstore.OwnerID, addr netip.AddrPort)
 func TestOwnerRouteEnrollment(t *testing.T) {
 	for _, rule := range []string{"retry", "duplicate tuple", "duplicate owner", "stale install", "stale delete", "static tokenless"} {
 		t.Run(rule, func(t *testing.T) {
-			r := startTestRelay(t, Config{Continuity: &ContinuityStatus{Epoch: 3}}).relay
-			addr := netip.MustParseAddrPort("192.0.2.8:4567")
+			sys := startTestRelay(t, Config{Continuity: &ContinuityStatus{Epoch: 3}})
+			r := sys.relay
+			worker := &testWorker{conn: listenLoopback(t)}
+			addr := worker.addr()
 			first := testRouteRequest(r, sessionstore.OwnerID{Name: "a", Instance: "one"}, addr)
 			post := func(req WorkerRouteRequest) int {
 				return workerRequestStatus(t, r, http.MethodPost, "/workers/inbound", req)
@@ -41,9 +51,23 @@ func TestOwnerRouteEnrollment(t *testing.T) {
 			other := installed
 			switch rule {
 			case "retry":
+				_, err := sys.cfg.Owners.(sessionstore.Store).Claim(t.Context(), sessionA, first.Owner, time.Minute)
+				require.NoError(t, err)
+				caller := newTestCaller(t)
+				sys.connect(t, caller, worker, sessionA)
+				before, ok := r.flows.forwardRoute(caller.addr())
+				require.True(t, ok)
 				require.Equal(t, 204, post(first))
+				require.Equal(t, installed.Fence.Revision, r.routeRevision.Load())
+				after, ok := r.flows.forwardRoute(caller.addr())
+				require.True(t, ok)
+				require.Equal(t, before, after)
+				caller.send(t, media, r.PublicAddr())
+				worker.expect(t, caller.addr(), media)
 				require.Equal(t, 204, del(installed))
+				deleted := r.routeRevision.Load()
 				require.Equal(t, 204, del(installed))
+				require.Equal(t, deleted, r.routeRevision.Load())
 			case "duplicate tuple":
 				other.Owner.Name = "other"
 				require.Equal(t, 409, post(other))

@@ -86,6 +86,12 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 	if err != nil {
 		return err
 	}
+	p.mu.Lock()
+	p.singleRelayInstance = status.Instance
+	p.mu.Unlock()
+	if err := p.finishRouteRemovals(ctx, "", r, &status); err != nil {
+		return err
+	}
 	var controlEpoch uint64
 	if p.restart != nil {
 		guard, err := p.controlLease()
@@ -272,16 +278,20 @@ func (p *Plane) RegisterInboundRoute(ctx context.Context, remote *RemoteRelay, o
 
 // Caller serializes against enrollment of this registration.
 func (p *Plane) removeOwnerRoutes(ctx context.Context, owner sessionstore.OwnerID, addr netip.AddrPort, required bool) error {
+	if !required && (!owner.IsValid() || !addr.IsValid()) {
+		return nil // A worker still awaiting its first identity or leg cannot have an installed route.
+	}
 	p.mu.Lock()
-	relays := []Relay{p.relay}
+	relays := map[string]RelayBinding{"": {Relay: p.relay, instance: p.singleRelayInstance}}
 	if len(p.relaySet) > 0 {
-		relays = nil
-		for _, binding := range p.relaySet {
-			relays = append(relays, binding.Relay)
+		relays = make(map[string]RelayBinding, len(p.relaySet))
+		for slot, binding := range p.relaySet {
+			relays[slot] = binding
 		}
 	}
 	p.mu.Unlock()
-	for _, leg := range relays {
+	for slot, binding := range relays {
+		leg := binding.Relay
 		remote, ok := leg.(interface {
 			RemoveOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error
 		})
@@ -292,9 +302,24 @@ func (p *Plane) removeOwnerRoutes(ctx context.Context, owner sessionstore.OwnerI
 			continue // Embedded relays without an enrollment API have no private route to revoke.
 		}
 		if r, ok := leg.(*RemoteRelay); ok {
+			if !required {
+				removal := routeRemoval{Slot: slot, RelayInstance: binding.instance, Owner: owner, Address: addr}
+				err := p.queueRouteRemoval(ctx, removal)
+				if err == nil {
+					continue
+				}
+				if !errors.Is(err, sessionstore.ErrControlLimit) {
+					return err
+				}
+				// A full journal can still retire a worker by confirming the
+				// exact delete directly, without consuming another record.
+			}
 			pinned, err := r.pinRoute(ctx, p, nil)
 			if err != nil {
 				return err
+			}
+			if !required && binding.instance != "" && pinned.routeFence.RelayInstance != binding.instance {
+				continue
 			}
 			remote = pinned
 		}

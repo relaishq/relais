@@ -212,6 +212,9 @@ func (p *Plane) syncRelaySlot(ctx context.Context, id string, remote interface {
 	if !status.Public.IsValid() || status.Public.Port() == 0 || !status.Private.IsValid() || status.Private.Port() == 0 {
 		return mediaworker.ErrRelayUnsupported
 	}
+	if err := p.finishRouteRemovals(ctx, id, remote, &status); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	b := p.relaySet[id]
 	if lease.Epoch <= b.cutoff {

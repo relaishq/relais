@@ -138,7 +138,7 @@ func TestRemoteRelayWireContract(t *testing.T) {
 	remote := &RemoteRelay{URL: server.URL}
 	ctx := context.Background()
 	require.NoError(t, remote.RegisterOwner(ctx, testowner.ID("target"), to))
-	move := handoffOwners(remote, map[netip.AddrPort]sessionstore.OwnerID{from: testowner.ID("source"), to: testowner.ID("target")})
+	move := handoffOwners(remote, testowner.ID("source"), testowner.ID("target"))
 	require.NoError(t, move.HoldSession(ctx, "call", from))
 	require.NoError(t, move.MoveSession("call", from, to))
 	n, err := move.ReleaseSession("call", to)
@@ -323,4 +323,24 @@ func TestHTTPResumeExhaustionIsTerminal(t *testing.T) {
 			require.Empty(t, recoveryWork(p, source))
 		})
 	}
+}
+
+func TestHandoffOwnersAtReusedAddress(t *testing.T) {
+	addr := netip.MustParseAddrPort("127.0.0.1:17001")
+	from := sessionstore.OwnerID{Name: "worker", Instance: "old"}
+	to := sessionstore.OwnerID{Name: "worker", Instance: "new"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body relay.RouteRequest
+		require.True(t, privateapi.Read(w, req, &body))
+		require.Equal(t, relay.RouteRequest{From: addr, To: addr, FromOwner: from, ToOwner: to, Epoch: 5}, body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	r := handoffOwners(&RemoteRelay{URL: server.URL}, from, to).(*RemoteRelay)
+	require.NoError(t, r.MoveSessionAtEpoch("call", addr, addr, 5))
+}
+
+func TestRebindRequiresObservedRouteFence(t *testing.T) {
+	addr := netip.MustParseAddrPort("127.0.0.1:17001")
+	require.ErrorIs(t, (&RemoteRelay{}).prepareRebind(t.Context(), addr, addr, "token", testowner.ID("worker")), ErrNotReady)
 }

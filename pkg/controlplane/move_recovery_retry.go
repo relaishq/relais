@@ -20,7 +20,6 @@ import (
 // Its fields are accessed under the call lock; pending membership uses p.mu.
 type moveTransfer struct {
 	exported       map[uint32]relay.ConsumedInput
-	releaseTo      netip.AddrPort
 	released       bool
 	source, target *registration
 	relay          Relay
@@ -252,7 +251,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 					// Rebuild returns this lookup error to its retry loop instead.
 					return
 				}
-				r := handoffOwners(existing.relay, map[netip.AddrPort]sessionstore.OwnerID{endpoint: lease.Worker})
+				r := handoffOwners(existing.relay, sessionstore.OwnerID{}, lease.Worker)
 				_, _ = r.ReleaseSession(c.id, endpoint)
 			}
 			m.finishPending(source, c.id)
@@ -496,11 +495,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 				return
 			}
 		}
-		owners := map[netip.AddrPort]sessionstore.OwnerID{source.addr: p.ownerID(source), target.addr: transferred.Worker}
-		if pending.routed.IsValid() && pending.routedLease.Worker.IsValid() {
-			owners[pending.routed] = pending.routedLease.Worker
-		}
-		r := handoffOwners(pending.relay, owners)
+		r := handoffOwners(pending.relay, p.ownerID(source), transferred.Worker)
 		// A planned hold may already have flushed to this target after its
 		// resume reply was lost. Confirmation must never replay its live input
 		// against the old export checkpoint. A different target can still replay.
@@ -522,13 +517,14 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 		}
 		// Gate and old-leg fencing precede snapshot I/O. Store errors must not
 		// leave the previous owner able to send after its lease was transferred.
+		routeRelay := handoffOwners(pending.relay, pending.routedLease.Worker, transferred.Worker)
 		if pending.planned && pending.snapshot != recoveryCheckpoint {
 			// The retained export succeeded: forward its pre-fence output first.
-			err = moveAfterExport(r, c.id, pending.routed, target.addr, transferred.Epoch)
-		} else if tenureRelay, ok := r.(TenureRelay); ok {
+			err = moveAfterExport(routeRelay, c.id, pending.routed, target.addr, transferred.Epoch)
+		} else if tenureRelay, ok := routeRelay.(TenureRelay); ok {
 			err = tenureRelay.MoveSessionAtEpoch(c.id, pending.routed, target.addr, transferred.Epoch)
 		} else {
-			err = r.MoveSession(c.id, pending.routed, target.addr)
+			err = routeRelay.MoveSession(c.id, pending.routed, target.addr)
 		}
 		if err != nil {
 			pending.routed = netip.AddrPort{}
@@ -1108,7 +1104,7 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 			if err != nil {
 				return err
 			}
-			r = handoffOwners(r, map[netip.AddrPort]sessionstore.OwnerID{endpoint: current.Worker})
+			r = handoffOwners(r, sessionstore.OwnerID{}, current.Worker)
 			if err := moveAtEpoch(r, intent.ID, netip.AddrPort{}, endpoint, current.Epoch); err != nil {
 				return err
 			}

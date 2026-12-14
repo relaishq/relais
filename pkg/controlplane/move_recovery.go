@@ -187,7 +187,8 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 	if err != nil {
 		return res, err
 	}
-	r = handoffOwners(r, map[netip.AddrPort]sessionstore.OwnerID{source.addr: lease.Worker, target.addr: p.ownerID(target)})
+	targetOwner := p.ownerID(target)
+	r = handoffOwners(r, lease.Worker, targetOwner)
 	move := &moveTransfer{call: c, source: source, target: target, relay: r, lease: lease, snapshot: recoveryExact, routed: source.addr, routedLease: lease}
 	start := time.Now()
 	move.plannedStart = &start
@@ -204,7 +205,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 	// Missing acknowledgement aborts before export; the relay replays to A.
 	if err = diagnosticRelay(r, movediag.Phase(ctx, "barrier")).HoldSession(movediag.Phase(ctx, "barrier"), c.id, source.addr); err != nil {
 		if errors.Is(err, privateapi.ErrUncertain) {
-			_, _ = r.ReleaseSession(c.id, source.addr)
+			_, _ = handoffOwners(r, lease.Worker, lease.Worker).ReleaseSession(c.id, source.addr)
 		}
 		return res, err
 	}
@@ -214,7 +215,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 	// export retains the hold until adoption, bounded by the relay backstop.
 	// exported is set only while the releasing owner resumed from the exact,
 	// margin-zero export: the hold then also replays input it never consumed.
-	move.releaseTo = source.addr
+	releaseAddr, releaseOwner := source.addr, lease.Worker
 	move.released = false
 	move.exported = nil
 	defer func() {
@@ -234,7 +235,8 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 		if retained {
 			return
 		}
-		releaseErr := releaseHold(diagnosticRelay(r, movediag.Phase(ctx, "release")), c.id, move.releaseTo, move.exported, &res.Result)
+		releaseRelay := handoffOwners(r, sessionstore.OwnerID{}, releaseOwner)
+		releaseErr := releaseHold(diagnosticRelay(releaseRelay, movediag.Phase(ctx, "release")), c.id, releaseAddr, move.exported, &res.Result)
 		if errors.Is(releaseErr, relay.ErrHoldExpired) {
 			res.Result.HoldExpired = true
 			if err == nil {
@@ -271,7 +273,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 			if outcome != nil {
 				res = *outcome
 				if !res.Lost {
-					move.releaseTo = target.addr
+					releaseAddr, releaseOwner = target.addr, targetOwner
 					err = nil
 				} else {
 					err = errors.New(res.Error)
@@ -311,7 +313,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 	res.Result.StateBytes = len(state)
 	// A malformed copy keeps the plain release; resume would reject it anyway.
 	move.exported, _ = mediaworker.SnapshotConsumedInput(state)
-	transferred, err := m.transfer(movediag.Phase(ctx, "transfer"), lease, p.ownerID(target))
+	transferred, err := m.transfer(movediag.Phase(ctx, "transfer"), lease, targetOwner)
 	if err != nil {
 		if m.retainUncertainMove(move, err) {
 			return res, err
@@ -353,7 +355,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 		return res, err
 	}
 
-	move.releaseTo = target.addr
+	releaseAddr, releaseOwner = target.addr, targetOwner
 	now := time.Now()
 	c.stateMu.Lock()
 	c.lastMove = &now
@@ -380,7 +382,7 @@ func (m *moveRecovery) rollback(move *moveTransfer, result *mediaworker.Handover
 	checkpointOutside := false
 	if transferred {
 		from := lease
-		lease, err = m.transfer(ctx, lease, p.ownerID(source))
+		lease, err = m.transfer(ctx, lease, move.routedLease.Worker)
 		routed := source.addr
 		if rerouted {
 			routed = netip.AddrPort{}
@@ -392,7 +394,8 @@ func (m *moveRecovery) rollback(move *moveTransfer, result *mediaworker.Handover
 	}
 	var routeErr error
 	if err == nil && rerouted {
-		routeErr = moveAtEpoch(r, c.id, target.addr, source.addr, lease.Epoch)
+		reverse := handoffOwners(r, move.lease.Worker, lease.Worker)
+		routeErr = moveAtEpoch(reverse, c.id, target.addr, source.addr, lease.Epoch)
 	}
 	// A failed reverse notification must not prevent A from running again.
 	// B never resumed, and the next authenticated consent check follows A's
