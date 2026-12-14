@@ -31,6 +31,9 @@ type coldSlot struct{ status relay.RelayStatus }
 
 func (s coldSlot) Status(context.Context) (relay.RelayStatus, error) { return s.status, nil }
 func (coldSlot) AddWorker(context.Context, netip.AddrPort) error     { return nil }
+func (coldSlot) RegisterOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error {
+	return nil
+}
 func (coldSlot) HoldSession(context.Context, string, netip.AddrPort) error {
 	return mediaworker.ErrRelayUnsupported
 }
@@ -84,7 +87,7 @@ func startCarrier(ctx context.Context, a *allocation, eligible func(netip.Addr) 
 		}
 	}()
 	public, legAddr := tuple(a.LocalAddr()), tuple(leg.LocalAddr())
-	cfg := mediaworker.Config{Relay: &mediaworker.RelayConfig{Addr: legAddr, PublicAddr: public, Owners: f.store}}
+	cfg := mediaworker.Config{Name: "worker", Relay: &mediaworker.RelayConfig{Addr: legAddr, PublicAddr: public, Owners: f.store}}
 	f.worker, err = mediaworker.New(mediaworker.SpikeD1Config(cfg, *a.control.mapped.Load(), eligible))
 	if err != nil {
 		return nil, errors.New("carrier worker setup failed")
