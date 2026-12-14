@@ -816,7 +816,7 @@ func (p *Plane) pickRelay(ctx context.Context, exclude, name string) (string, er
 			if name != "" {
 				eligible = w.name == name && w.observation.knowledge().relayEligible
 			}
-			if eligible && p.relayPairLocked(w, id) {
+			if eligible && (exclude != "" || p.hostPlacementLocked(w)) && p.relayPairLocked(w, id) {
 				slots = append(slots, id)
 				break
 			}

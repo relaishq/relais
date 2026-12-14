@@ -57,20 +57,27 @@ func (w *Worker) AbortCarrierRestart(ctx context.Context, cmd CarrierCommand) er
 	if !ok {
 		return sessionstore.ErrCarrierUnsupported
 	}
-	_, at, err := store.Carrier(ctx, rec.CallID)
-	if err != nil {
-		return err
-	}
-	if at.Slot != rec.Slot || at.Pending == "" || at.Pending == at.Slot || rec.Generation != at.Generation+1 || rec.Release != sessionstore.CarrierActive {
-		return ErrStaleTenure
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.carrier == nil || s.carrier.allocation != rec.CarrierAllocation || s.lease.Worker != rec.Owner || s.lease.Epoch != rec.Epoch {
 		return ErrStaleTenure
 	}
+	saved, at, err := store.Carrier(ctx, rec.CallID)
+	if err != nil {
+		return err
+	}
+	if saved != rec || rec.Release != sessionstore.CarrierActive {
+		return ErrStaleTenure
+	}
+	switched := at.Pending == "" && at.Slot != rec.Slot && at.Generation == rec.Generation
+	if !switched && (at.Slot != rec.Slot || at.Pending == "" || at.Pending == at.Slot || rec.Generation != at.Generation+1) {
+		return ErrStaleTenure
+	}
 	if err = store.CASCarrier(ctx, cmd.Guard, at, at, rec, rec); err != nil {
 		return err
+	}
+	if switched {
+		return ErrRelaySwitched
 	}
 	if cmd.OnlyUnchecked {
 		if p := s.pendingRestart; p != nil && p.from == at && p.receive.IsValid() {

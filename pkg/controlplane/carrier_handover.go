@@ -182,12 +182,7 @@ func (p *Plane) finishCarrierDeadline(ctx context.Context, lease sessionstore.Le
 
 // Only the periodic driver moves the released call. Reconciliation also runs
 // inside end and recovery paths that already own the call lock.
-func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) error {
-	store := p.store.(sessionstore.CarrierStore)
-	rec, at, err := store.Carrier(ctx, id)
-	if err != nil || rec.End != "" || rec.Release != sessionstore.CarrierReleased {
-		return err
-	}
+func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) {
 	c, err := p.lookup(id)
 	if err != nil {
 		return err
@@ -196,6 +191,21 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) error {
 		return nil
 	}
 	defer c.mu.Unlock()
+	if time.Now().Before(c.carrierMoveAfter) {
+		return nil
+	}
+	store := p.store.(sessionstore.CarrierStore)
+	rec, at, err := store.Carrier(ctx, id)
+	if err != nil || rec.End != "" || rec.Release != sessionstore.CarrierReleased {
+		return err
+	}
+	// Limit relay holds and all subsequent store/worker I/O on failed moves.
+	defer func() {
+		if err != nil {
+			c.carrierMoveDelay = min(max(time.Second, 2*c.carrierMoveDelay), 8*time.Second)
+			c.carrierMoveAfter = time.Now().Add(c.carrierMoveDelay)
+		}
+	}()
 	lease, err := p.store.Get(ctx, id)
 	if err != nil {
 		return err

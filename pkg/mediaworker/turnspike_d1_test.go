@@ -15,6 +15,7 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/srtp/v3"
 	"github.com/pion/stun/v4"
+	"github.com/relaishq/relais/internal/iceufrag"
 	"github.com/relaishq/relais/internal/relaytrace"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -36,12 +37,13 @@ func TestTURNSpikeRestartCandidateOrder(t *testing.T) {
 	params := s.answerParams()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	answerAt := func(public netip.AddrPort, ufrag string) string {
+	answerAt := func(public netip.AddrPort, generation uint64) string {
 		t.Helper()
+		ufrag := iceufrag.Format(id, generation)
 		params.candidate, params.iceUfrag = public, ufrag
 		answer, err := buildAnswer(offer, params)
 		require.NoError(t, err)
-		p := &pendingRestart{ice: iceState{LocalUfrag: ufrag, Relay: &RelaySlot{Leg: public, Public: public}}, epoch: 1}
+		p := &pendingRestart{from: sessionstore.RelayAssignment{Generation: generation - 1}, ice: iceState{LocalUfrag: ufrag, Relay: &RelaySlot{Leg: public, Public: public}}, epoch: 1}
 		s.pendingRestart = p
 		return w.cfg.carrier.answerLocked(s, &p.ice, carrierCandidates(offer, netip.Addr.IsLoopback), answer)
 	}
@@ -55,13 +57,20 @@ func TestTURNSpikeRestartCandidateOrder(t *testing.T) {
 		return c
 	}
 	cold := candidate(coldAnswer)
-	r1 := candidate(answerAt(netip.MustParseAddrPort("192.0.2.12:45486"), id+"+1"))
-	rollback := candidate(answerAt(addr, id+"+2"))
+	r1 := candidate(answerAt(netip.MustParseAddrPort("192.0.2.12:45486"), 1))
+	rollback := candidate(answerAt(addr, 2))
+	// Keep the three C0b priorities qualified in Chrome.
+	require.EqualValues(t, 0x00ffffff, cold.Priority())
+	require.EqualValues(t, 0x01ffffff, r1.Priority())
+	require.EqualValues(t, 0x02ffffff, rollback.Priority())
 	require.Equal(t, ice.CandidateTypeRelay, rollback.Type())
 	require.Equal(t, cold.Address(), rollback.Address())
 	require.Equal(t, cold.Port(), rollback.Port())
 	require.Greater(t, r1.Priority(), cold.Priority())
 	require.Greater(t, rollback.Priority(), r1.Priority(), "new carrier pair must outrank retained R1 on the same Chrome socket")
+	retry := candidate(answerAt(netip.MustParseAddrPort("192.0.2.12:45486"), 3))
+	require.Greater(t, retry.Priority(), rollback.Priority(), "R1 retry must outrank the retained rollback candidate")
+	require.Equal(t, r1.Foundation(), retry.Foundation())
 	require.Equal(t, cold.Foundation(), rollback.Foundation())
 	require.NotEqual(t, r1.Foundation(), rollback.Foundation())
 }

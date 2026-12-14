@@ -253,7 +253,7 @@ func (p *Plane) reconcileCarrier(ctx context.Context, id string) error {
 		if at.Generation > inv.Generation {
 			return p.stageCarrierRollback(ctx, guard, lease, at, rec)
 		}
-		if inv.WorkerAge >= p.config.CarrierMaxLifetime-time.Minute {
+		if inv.WorkerAge >= p.config.CarrierMaxLifetime-carrierFunctionMargin {
 			return p.expireCarrier(ctx, guard, at, rec, sessionstore.CarrierFunctionLimit)
 		}
 		return p.tryCarrierChange(ctx, guard, lease, at, rec, inv, now)

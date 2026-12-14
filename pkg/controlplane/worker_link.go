@@ -198,6 +198,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	rc := http.NewResponseController(rw)
 	_ = rc.SetReadDeadline(time.Now().Add(privateapi.Timeout))
 	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+	observedHello := time.Now()
 	var hello LinkHello
 	digest := sha256.New()
 	if err := workerlink.ReadValue(io.TeeReader(req.Body, digest), "hello", &hello); err != nil || !workerauth.BodyMatches(req, digest.Sum(nil)) {
@@ -425,6 +426,10 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	p.mu.Lock()
 	w := p.workers[name]
 	w.carrierCapable = hello.Status.CarrierCapable
+	w.carrierAdmitUntil = time.Time{}
+	if age := hello.Status.CarrierWorkerAge; w.carrierCapable && age > 0 {
+		w.carrierAdmitUntil = observedHello.Add(p.config.CarrierMaxLifetime - carrierFunctionMargin - carrierFirstCallBudget - age)
+	}
 	w.linkInstance, w.linkSequence = hello.Instance, hello.Sequence
 	w.lastContact = time.Now()
 	w.observation.deathCycle = max(w.observation.deathCycle, cycle)

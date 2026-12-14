@@ -14,13 +14,13 @@ test('blocked UDP requires a 422 and reachable scenarios require a 201', () => {
 
 test('restart exchange admits lite on R1 and fresh full ICE on the original allocation', async t => {
   const allocation = '192.0.2.11:45678', mids = {audio:'0',video:'1'};
-  const pc = {currentRemoteDescription:{sdp:'a=ice-ufrag:old\r\na=ice-pwd:old\r\n'}, iceGatheringState:'complete',
+  const pc = {currentRemoteDescription:{sdp:'a=ice-ufrag:old\r\na=ice-pwd:old\r\na=candidate:2 1 udp 100 192.0.2.11 45678 typ relay\r\n'}, iceGatheringState:'complete',
     restartIce(){}, async createOffer(){return {type:'offer',sdp:'offer'};},
     async setLocalDescription(offer){this.localDescription = offer;},
     async setRemoteDescription(answer){this.currentRemoteDescription = answer;}};
-  let generation = 1, addr = '192.0.2.12 45486', type = 'host', lite = true;
+  let generation = 1, priority = 101, addr = '192.0.2.12 45486', type = 'host', lite = true;
   const response = () => new Response('a=ice-ufrag:new'+generation+'\r\na=ice-pwd:fresh'+generation+'\r\n' +
-    (lite ? 'a=ice-lite\r\n' : '') + 'a=candidate:1 1 udp 123 ' + addr + ' typ ' + type + '\r\n',
+    (lite ? 'a=ice-lite\r\n' : '') + 'a=candidate:1 1 udp ' + priority + ' ' + addr + ' typ ' + type + '\r\n',
     {headers:{'Relais-Relay-Generation':String(generation),'Relais-Relay-Confirmation':'decode','Relais-Required-Mids':'["0","1"]'}});
   t.mock.method(globalThis,'fetch',async (url, options) => {
     assert.equal(url, '/calls/id/ice-restart?generation=' + generation);
@@ -33,12 +33,16 @@ test('restart exchange admits lite on R1 and fresh full ICE on the original allo
   });
   assert.equal((await restart()).endpoint,'192.0.2.12:45486');
   await assert.rejects(restart(),/did not replace/);
-  generation = 2; type = 'relay'; addr = '192.0.2.11 45679'; lite = false;
+  generation = 2; priority = 102; type = 'relay'; addr = '192.0.2.11 45679'; lite = false;
   await assert.rejects(restart(),/unexpected restart answer/);
   addr = '192.0.2.11 45678'; lite = true;
   await assert.rejects(restart(),/unexpected restart answer/);
   lite = false;
   assert.equal((await restart()).endpoint,allocation);
+  generation = 3; lite = true; addr = '192.0.2.12 45486'; type = 'host';
+  await assert.rejects(restart(), /candidate priority/);
+  priority = 103;
+  assert.equal((await restart()).endpoint,'192.0.2.12:45486');
 });
 
 test('restart A requires both halves of fresh receive and decode on both MIDs', () => {

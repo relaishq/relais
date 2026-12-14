@@ -183,11 +183,11 @@ five calls per fault. Each call first decodes audio and video on the cold
 allocation. The fixture then starts a real R1 relay on the worker LAN. The
 edge NAT forwards its public fabric endpoint `192.0.2.12:45486` to R1.
 Its private UDP leg and control API use the worker namespace's loopback.
-The home NAT uses disjoint port ranges for STUN and the allocation so a
+The home NAT uses disjoint port ranges for STUN, the allocation and R1 so a
 fresh browser socket can coexist with a previous generation's UDP mapping.
 
 The worker answers advertise successively higher candidate priorities for the
-cold allocation, R1, and the rollback allocation. Chrome can pair the same
+cold allocation and each requested restart generation, including the R1 retry after rollback. Chrome can pair the same
 new local socket with both the new and retained remote candidates. In the
 post-switch fault, R1 still answers consent on its selected pair. In run
 49079407011 Chrome sent zero checks on the lower-priority rollback pair in
@@ -201,7 +201,9 @@ drop count. Rollback must select the original allocation on a fresh full-ICE
 answer at generation 2. Chrome must select a different pair ID from the
 original carrier pair before it can report decode confirmation. The fixture
 checks the recorded switch commits, the saved decoded MIDs, the live DTLS
-connection and one TURN create/delete per call. The change lanes use the
+connection and one TURN create/delete per call. After confirmed rollback in the
+post-switch fault, the fixture restores the R1 return path and requires a
+generation-3 retry, both decoded MIDs and fresh decode after carrier release. The change lanes use the
 per-call allocation and control reconciler. A healthy R1 commit and decoded
 confirmation start the 500 ms release grace. Chrome stays open to prove
 fresh decode on R1 after cutoff and release. Rollback keeps the allocation

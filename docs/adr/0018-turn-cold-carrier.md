@@ -87,6 +87,22 @@ invocation passes the invocation start to the worker with `-function-started-at`
 limit minus 60 s, a call still waiting for R1 ends with the durable reason
 `cold_carrier_function_limit`.
 
+Control reserves the 60 s margin and the 10 s first-call request budget before
+placing a new call. It measures the remaining time from the age reported in the
+authenticated worker hello. A function with less time sends new calls to
+host-wait. Joining R1 makes the function eligible to hand over its existing call.
+Ordinary placement still requires a media-host worker.
+
+At a terminal deadline, control saves the reason and releases the original
+session lease even if the end command fails. With the store reachable, the
+worker fences itself and closes the allocation on its next renewal (default
+1 s interval and a 2 s store-operation timeout). Closing sends a TURN Refresh
+with zero lifetime. If that packet is lost, the provider expires the allocation
+at the end of its last granted lifetime (10 minutes by default on local Pion
+TURN). A store partition delays observation of lease loss until connectivity
+returns or the function exits. The terminal record alone cannot prove when the
+provider deleted the allocation.
+
 A live allocation needs the issued credential to renew its peer permissions.
 Release on call end, abandon or shutdown. TURN Refresh can renew
 the default 600 s allocation lifetime. Credential expiry and the function's

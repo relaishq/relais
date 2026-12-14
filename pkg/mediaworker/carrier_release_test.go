@@ -53,6 +53,7 @@ func TestCarrierReleaseRejectsRollbackAndAcknowledgesOnce(t *testing.T) {
 		return CarrierCommand{Guard: guard, Record: next}
 	}
 	switchTo(r1)
+	require.ErrorIs(t, w.AbortCarrierRestart(ctx, CarrierCommand{Guard: guard, Record: rec}), ErrRelaySwitched)
 	_, _, err = s.export()
 	require.ErrorIs(t, err, ErrRelayUnsupported)
 	stale := intent()

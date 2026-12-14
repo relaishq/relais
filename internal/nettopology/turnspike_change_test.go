@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,11 +30,12 @@ type carrierCommit struct {
 
 type carrierStore struct {
 	*sessionstore.Memory
-	mu        sync.Mutex
-	commits   []carrierCommit
-	attempts  []sessionstore.CarrierRecord
-	rollbackA time.Time
-	r1ABound  time.Time
+	mu             sync.Mutex
+	commits        []carrierCommit
+	attempts       []sessionstore.CarrierRecord
+	rollbackStaged time.Time
+	rollbackA      time.Time
+	r1ABound       time.Time
 }
 
 func (s *carrierStore) CASCarrier(ctx context.Context, guard sessionstore.ControlLease, at, next sessionstore.RelayAssignment, from, to sessionstore.CarrierRecord) error {
@@ -44,6 +46,9 @@ func (s *carrierStore) CASCarrier(ctx context.Context, guard sessionstore.Contro
 	}
 	if at.Pending == "" && next.Pending != "" {
 		s.attempts = append(s.attempts, to)
+		if next.Pending == to.Slot && to.Generation == 2 {
+			s.rollbackStaged = time.Now()
+		}
 	}
 	return nil
 }
@@ -73,13 +78,22 @@ func (s *carrierStore) CommitRelay(ctx context.Context, lease sessionstore.Lease
 }
 
 type lateRelay struct {
-	api    *controlplane.RemoteRelay
-	target atomic.Pointer[relay.Relay]
+	failHold atomic.Bool
+	holds    atomic.Uint32
+	api      *controlplane.RemoteRelay
+	target   atomic.Pointer[relay.Relay]
 }
 
 func newLateRelay(t *testing.T) *lateRelay {
 	late := &lateRelay{}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/hold") {
+			late.holds.Add(1)
+			if late.failHold.Load() {
+				http.Error(w, "hold unavailable", 503)
+				return
+			}
+		}
 		if target := late.target.Load(); target != nil {
 			target.PrivateHandler().ServeHTTP(w, r)
 			return
@@ -190,12 +204,19 @@ func (f *carrierFixture) change(ctx context.Context, id, scenario string, logf f
 	commits := slices.Clone(f.store.commits)
 	attempts := slices.Clone(f.store.attempts)
 	r1ABound := f.store.r1ABound
+	rollbackStaged := f.store.rollbackStaged
 	f.store.mu.Unlock()
 	for _, commit := range commits {
 		logf("commit generation=%d slot=%s elapsed=%v", commit.Generation, commit.Slot, commit.at.Sub(start))
 	}
 	if len(attempts) == 0 || attempts[0].PreSwitchBy <= 0 || attempts[0].OuterBy < attempts[0].PreSwitchBy {
 		return 0, errors.New("missing persisted TURN-origin bounds")
+	}
+	if scenario == "delayed-answer" || scenario == "drop-return" {
+		outer := time.UnixMilli(attempts[0].OuterBy)
+		if rollbackStaged.IsZero() || rollbackStaged.After(outer.Add(250*time.Millisecond)) {
+			return 0, fmt.Errorf("rollback staged %v after TURN outer deadline, allowed one discovery tick", rollbackStaged.Sub(outer))
+		}
 	}
 	if scenario == "late-nomination" && (len(commits) == 0 || commits[0].at.UnixMilli() < attempts[0].PreSwitchBy || commits[0].at.UnixMilli() > attempts[0].OuterBy) {
 		return 0, errors.New("nomination did not commit between the saved pre-switch and outer bounds")
@@ -226,4 +247,51 @@ func (f *carrierFixture) change(ctx context.Context, id, scenario string, logf f
 	}
 	logf("confirmed generation=%d slot=%s mode=%s decoded=%v sameDTLS=true", generation, slot, rec.Mode, rec.Attempt.Decoded)
 	return generation, nil
+}
+
+// After the caller confirmed rollback on the original allocation, a repaired
+// R1 must win the next generation and keep both MIDs on the same connection.
+func (f *carrierFixture) retryCarrier(ctx context.Context, id string) (uint64, error) {
+	same, err := f.worker.SpikeSameAssociation(id)
+	if err != nil {
+		return 0, err
+	}
+	f.store.mu.Lock()
+	healthy := f.store.rollbackA
+	f.store.mu.Unlock()
+	if healthy.IsZero() || !same(true) {
+		return 0, errors.New("retry started before a healthy confirmed rollback")
+	}
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if err := f.plane.SpikeReconcileCarrier(ctx, id); err != nil {
+			return 0, err
+		}
+		rec, at, err := f.store.Carrier(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		if (at.Pending == "r1" || at.Generation == 3) && time.Since(healthy) < time.Second {
+			return 0, errors.New("retry before carrier backoff")
+		}
+		if rec.End != "" || rec.Generation > 3 {
+			return 0, fmt.Errorf("R1 retry failed: generation=%d end=%s", rec.Generation, rec.End)
+		}
+		if rec.Release == sessionstore.CarrierReleased {
+			a, proof, err := f.store.RelayConfirmation(ctx, id)
+			if err != nil {
+				return 0, err
+			}
+			if a != at || at.Generation != 3 || at.Slot != "r1" || !proof.Confirmed(at) || len(proof.Attempt.Required) != 2 || !slices.Equal(proof.Attempt.Required, proof.Attempt.Decoded) || !same(false) {
+				return 0, errors.New("R1 retry missing commit, both decoded MIDs or original DTLS association")
+			}
+			return at.Generation, nil
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-tick.C:
+		}
+	}
 }

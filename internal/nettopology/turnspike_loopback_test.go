@@ -23,7 +23,6 @@ import (
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
-	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -303,31 +302,9 @@ func loopbackChange(t *testing.T, scenario string) {
 		require.Positive(t, cut.dropped.Load())
 	}
 	if scenario == "drop-return" {
-		f.store.mu.Lock()
-		healthy := f.store.rollbackA
-		f.store.mu.Unlock()
-		require.False(t, healthy.IsZero())
 		cut.restored.Store(true)
-		// A healthy rollback starts a fresh backoff. Keep driving the normal
-		// reconciliation loop until it releases the same allocation on R1.
-		for {
-			require.NoError(t, f.plane.SpikeReconcileCarrier(ctx, call.SessionID()))
-			rec, at, err := f.store.Carrier(ctx, call.SessionID())
-			require.NoError(t, err)
-			if at.Pending == "r1" || at.Generation == 3 {
-				require.GreaterOrEqual(t, time.Since(healthy), time.Second)
-			}
-			if rec.Release == sessionstore.CarrierReleased {
-				require.EqualValues(t, 3, at.Generation)
-				require.Equal(t, "r1", at.Slot)
-				break
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			case <-time.After(25 * time.Millisecond):
-			}
-		}
+		_, err = f.retryCarrier(ctx, call.SessionID())
+		require.NoError(t, err)
 	}
 	if scenario == "healthy" {
 		r := late.target.Load()
@@ -339,7 +316,17 @@ func loopbackChange(t *testing.T, scenario string) {
 		require.NoError(t, f.plane.Register("media-host", host.LocalAddr(), &controlplane.RemoteWorker{URL: api.URL, Client: api.Client()}))
 		registry := controlplane.RelayWorkerRegistry{Slot: "r1"}
 		require.NoError(t, registry.Sync(ctx, f.plane, late.api))
+		late.failHold.Store(true)
+		require.Error(t, f.plane.SpikeMoveReleasedCarrier(ctx, call.SessionID()))
+		holds := late.holds.Load()
+		require.Positive(t, holds)
+		late.failHold.Store(false)
 		require.NoError(t, f.plane.SpikeMoveReleasedCarrier(ctx, call.SessionID()))
+		require.Equal(t, holds, late.holds.Load(), "a discovery tick during backoff must not hold the relay")
+		require.Eventually(t, func() bool {
+			require.NoError(t, f.plane.SpikeMoveReleasedCarrier(ctx, call.SessionID()))
+			return late.holds.Load() > holds
+		}, 3*time.Second, 25*time.Millisecond)
 		lease, err := f.store.Get(ctx, call.SessionID())
 		require.NoError(t, err)
 		require.Equal(t, host.OwnerID(), lease.Worker)

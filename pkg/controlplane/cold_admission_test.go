@@ -60,3 +60,31 @@ func TestColdCarrierPrefersReadyWorker(t *testing.T) {
 	require.Equal(t, 1, w.calls)
 	require.False(t, sessionstore.IsCarrierCall(answer.ID))
 }
+
+func TestColdCarrierAdmissionReservesFirstCallBudget(t *testing.T) {
+	p, _, server := fixedCarrierAdmission(t, 14*time.Minute-5*time.Second, nil)
+	in := eligibleColdInput(t)
+	in.Wake = &sessionstore.WakeReservation{Generation: "wake"}
+	w, _, err := p.coldPlacement(t.Context(), in)
+	require.ErrorIs(t, err, ErrNoTarget, "leave the call waiting for the media host")
+	require.Nil(t, w)
+	require.Zero(t, server.AllocationCount())
+}
+
+func TestOrdinaryPlacementExcludesJoinedCarrierWorker(t *testing.T) {
+	p, _, _, _ := relayFailurePlane(t, sessionstore.NewMemory())
+	p.config.CarrierCredentials = StaticCarrierCredentials{}
+	p.config.CarrierWorker = "a"
+	require.True(t, p.relayPairLocked(p.workers["a"], "r1"))
+	_, _, err := p.Create(t.Context(), "offer", "a")
+	require.ErrorIs(t, err, ErrNoTarget)
+	id, _, err := p.Create(t.Context(), "offer", "")
+	require.NoError(t, err)
+	lease, err := p.store.Get(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, "b", lease.Worker.Name)
+	p.mu.Lock()
+	p.workers["b"].observation.draining = true
+	p.mu.Unlock()
+	require.False(t, p.AdmissionReady(), "the function alone cannot serve ordinary placement")
+}

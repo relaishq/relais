@@ -400,6 +400,9 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.carrier != nil && !s.carrier.cutoff && req.Generation > maxCarrierGeneration {
+		return RestartReply{}, ErrRelayUnsupported
+	}
 	if req.Generation <= s.relayAborted || retained && s.carrier.cutoff {
 		return RestartReply{}, sessionstore.ErrRelayConflict
 	}

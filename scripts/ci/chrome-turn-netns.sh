@@ -125,7 +125,9 @@ case "$RELAIS_TURN_CASE" in
     inside edge ip addr add 192.0.2.12/32 dev wan
     inside chrome ip route add 192.0.2.12/32 via 10.89.1.1
     inside worker ip route add 192.0.2.2/32 via 10.89.2.1
-    inside home iptables -t nat -A POSTROUTING -o wan -p udp -d 192.0.2.12 -j MASQUERADE --to-ports 40002
+    # The R1 retry can use a fresh Chrome socket while the generation-1
+    # tuple still exists in conntrack. Give each socket a translated port.
+    inside home iptables -t nat -A POSTROUTING -o wan -p udp -d 192.0.2.12 -j MASQUERADE --to-ports 40030-40039
     inside edge iptables -t nat -A PREROUTING -i wan -d 192.0.2.12 -p udp --dport 45486 -j DNAT --to-destination 10.89.2.2:45486
     if [[ $RELAIS_TURN_CASE != healthy ]]; then
       inside worker nft add table ip trial

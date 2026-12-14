@@ -99,18 +99,19 @@ type InstalledSession struct {
 }
 
 type WorkerStatus struct {
-	CarrierCapable bool                `json:"carrier_capable,omitempty"`
-	StoreProfile   bool                `json:"store_profile,omitempty"`
-	Instance       string              `json:"instance,omitempty"`
-	Draining       bool                `json:"draining"`
-	Inventory      []InstalledSession  `json:"inventory"`
-	Truncated      bool                `json:"truncated"`
-	InventoryKnown bool                `json:"inventory_known"`
-	Address        netip.AddrPort      `json:"address"`
-	Sessions       int                 `json:"sessions"`
-	Replay         ReplayStats         `json:"replay"`
-	Agents         AgentStats          `json:"agents"`
-	AgentSession   *AgentSessionStatus `json:"agent_session,omitempty"`
+	CarrierWorkerAge time.Duration       `json:"carrier_worker_age_ns,omitempty"`
+	CarrierCapable   bool                `json:"carrier_capable,omitempty"`
+	StoreProfile     bool                `json:"store_profile,omitempty"`
+	Instance         string              `json:"instance,omitempty"`
+	Draining         bool                `json:"draining"`
+	Inventory        []InstalledSession  `json:"inventory"`
+	Truncated        bool                `json:"truncated"`
+	InventoryKnown   bool                `json:"inventory_known"`
+	Address          netip.AddrPort      `json:"address"`
+	Sessions         int                 `json:"sessions"`
+	Replay           ReplayStats         `json:"replay"`
+	Agents           AgentStats          `json:"agents"`
+	AgentSession     *AgentSessionStatus `json:"agent_session,omitempty"`
 }
 
 // PrivateHandler exposes the existing worker operations on trusted loopback.

@@ -31,7 +31,7 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 	// Contract 20 fences TURN carrier admission, recovery and release under key layout 13.
 	require.Equal(t, 20, m.StoreContract)
 	require.Equal(t, 13, m.KeyContract)
-	require.Equal(t, 29, m.HTTPContract)
+	require.Equal(t, 30, m.HTTPContract)
 	for role, profiles := range m.Roles {
 		for name, profile := range profiles {
 			if f, exists := profile.Formats["store_contract"]; exists {

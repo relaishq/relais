@@ -108,6 +108,15 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 				return
 			}
 			generation, err := f.change(r.Context(), call, scenario, t.Logf)
+			if err == nil && scenario == "drop-return" {
+				// Remove the worker-namespace fault only after proving generation 2.
+				// The named packet counter survives the flush for the shell gate.
+				if output, e := exec.CommandContext(r.Context(), "nft", "flush", "chain", "ip", "trial", "egress").CombinedOutput(); e != nil {
+					err = fmt.Errorf("restore R1 return path: %w: %s", e, output)
+				} else {
+					generation, err = f.retryCarrier(r.Context(), call)
+				}
+			}
 			if err != nil {
 				http.Error(w, err.Error(), 409)
 				return

@@ -75,7 +75,7 @@ func openRecoveryAllocation(t *testing.T, provider StaticCarrierCredentials) net
 }
 
 func TestColdCarrierRestartCuts(t *testing.T) {
-	for _, cut := range []string{"turn_active_r1_pending", "r1_committed_without_A", "A_durable_no_intent", "released_ACK_lost", "rollback_after_cutoff", "owner_gone", "allocation_gone", "R1_allocation_gone"} {
+	for _, cut := range []string{"turn_active_r1_pending", "r1_committed_without_A", "r1_A_later_than_outer", "A_durable_no_intent", "released_ACK_lost", "rollback_after_cutoff", "owner_gone", "allocation_gone", "R1_allocation_gone"} {
 		t.Run(cut, func(t *testing.T) {
 			forCarrierStores(t, func(t *testing.T, s carrierTestStore) {
 				ctx := t.Context()
@@ -111,6 +111,9 @@ func TestColdCarrierRestartCuts(t *testing.T) {
 					attempt.Generation = 1
 					attempt.AttemptEpoch = guard.Epoch
 					attempt.OuterBy = time.Now().Add(time.Minute).UnixMilli()
+					if cut == "r1_A_later_than_outer" {
+						attempt.OuterBy = time.Now().UnixMilli()
+					}
 					attempt.PreSwitchBy = attempt.OuterBy - 2000
 					require.NoError(t, s.CASCarrier(ctx, guard, at, pending, rec, attempt))
 					if cut == "turn_active_r1_pending" {
@@ -127,8 +130,11 @@ func TestColdCarrierRestartCuts(t *testing.T) {
 						require.NoError(t, e)
 						proof := base
 						bound := time.Now().Add(300 * time.Millisecond)
+						if cut == "r1_A_later_than_outer" {
+							bound = time.Now().Add(time.Minute)
+						}
 						proof.Attempt = &sessionstore.RelayAttempt{Generation: 1, From: rec.Slot, Slot: "r1", Kind: "planned", Phase: sessionstore.RelayPhaseSwitched, Required: []string{"audio", "video"}, Decoded: []string{"audio"}, StoreBound: bound, StoreDeadline: time.UnixMilli(attempt.OuterBy)}
-						if cut != "r1_committed_without_A" {
+						if cut != "r1_committed_without_A" && cut != "r1_A_later_than_outer" {
 							proof.Attempt.Decoded = append(proof.Attempt.Decoded, "video")
 						}
 						require.NoError(t, s.CASRelayConfirmation(ctx, id, at, base, proof, time.Time{}, time.Time{}))
@@ -162,6 +168,9 @@ func TestColdCarrierRestartCuts(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, alloc, result.CarrierAllocation)
 				switch cut {
+				case "r1_A_later_than_outer":
+					require.EqualValues(t, 2, result.Generation)
+					require.Equal(t, rec.Slot, a.Pending, "first reconcile after the outer deadline stages rollback")
 				case "turn_active_r1_pending", "r1_committed_without_A":
 					require.NoError(t, next.commitColdAnswer(ctx, id))
 					require.Zero(t, w.answerCommits, "matching committed inventory settles the handoff after restart")
@@ -197,7 +206,28 @@ func TestColdCarrierRestartCuts(t *testing.T) {
 					_, saved, err := s.RelayConfirmation(ctx, id)
 					require.NoError(t, err)
 					require.True(t, saved.Confirmed(active))
-					require.NoError(t, next.reconcileCarrier(ctx, id))
+					t.Run("confirmed_rollback_retry", func(t *testing.T) {
+						owner := next.workers[w.name]
+						next.relaySet = map[string]RelayBinding{"r1": {epoch: 1, pairs: map[*registration]relayPairAck{owner: {epoch: 1, instance: owner.instance}}}}
+						now, err := s.Clock(ctx, id)
+						require.NoError(t, err)
+						step := func(elapsed time.Duration, nominated bool, wanted string) {
+							t.Helper()
+							w.inv.Carrier.Nominated = nominated
+							require.NoError(t, next.tryCarrierChange(ctx, next.restart.guard.Load().lease, l, active, result, w.inv.Carrier, now.Add(elapsed)))
+							rec, assignment, err := s.Carrier(ctx, id)
+							require.NoError(t, err)
+							require.Equal(t, wanted, assignment.Pending)
+							if wanted != "" {
+								require.EqualValues(t, 3, rec.Generation)
+								require.EqualValues(t, 3, c.relayEvent.Generation)
+							}
+						}
+						step(0, true, "")
+						step(time.Second-time.Millisecond, true, "")
+						step(time.Second, false, "")
+						step(time.Second, true, "r1")
+					})
 					require.Equal(t, 0, w.physicalReleases)
 					require.Equal(t, 1, server.AllocationCount())
 				case "A_durable_no_intent":
