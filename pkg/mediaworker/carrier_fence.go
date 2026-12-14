@@ -84,7 +84,7 @@ func (d carrierDatagram) authorized(now time.Time) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	if d.check {
-		return time.Time{}, g.live() && g.permitted[d.peer.Addr()]
+		return time.Time{}, g.live() && g.s.carrierPeers[d.peer.Addr()]
 	}
 	deadline := g.sendDeadline(d.peer)
 	return deadline, now.Before(deadline)

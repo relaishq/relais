@@ -33,17 +33,16 @@ type carrierConsentRequest struct {
 	sentAt time.Time
 }
 type carrierGeneration struct {
-	permitted map[netip.Addr]bool
-	consents  map[[12]byte]carrierConsentRequest
-	token     [16]byte
-	carrier   *carrierICE
-	s         *session
-	creds     iceState
-	public    netip.AddrPort
-	tie       uint64
-	role      ice.Role
-	pairs     []*carrierPair
-	selected  netip.AddrPort
+	consents map[[12]byte]carrierConsentRequest
+	token    [16]byte
+	carrier  *carrierICE
+	s        *session
+	creds    iceState
+	public   netip.AddrPort
+	tie      uint64
+	role     ice.Role
+	pairs    []*carrierPair
+	selected netip.AddrPort
 }
 type carrierPair struct {
 	addr                      netip.AddrPort
@@ -80,10 +79,11 @@ func (c *carrierICE) answerLocked(s *session, creds *iceState, candidates []carr
 		}
 		return answer
 	}
-	g := &carrierGeneration{permitted: make(map[netip.Addr]bool), consents: map[[12]byte]carrierConsentRequest{}, carrier: c, s: s, creds: *creds, public: public, role: ice.Controlled, tie: carrierTiebreaker()}
+	g := &carrierGeneration{consents: map[[12]byte]carrierConsentRequest{}, carrier: c, s: s, creds: *creds, public: public, role: ice.Controlled, tie: carrierTiebreaker()}
 	for _, candidate := range candidates {
-		g.permitted[candidate.addr.Addr()] = true
-		g.addOffer(candidate.addr, candidate.priority)
+		if s.carrierPeers[candidate.addr.Addr()] {
+			g.addOffer(candidate.addr, candidate.priority)
+		}
 	}
 	rand.Read(g.token[:])
 	c.packets.Store(g.token, g)
@@ -162,7 +162,7 @@ func (c *carrierICE) requestLocked(s *session, creds *iceState, msg *stun.Messag
 		return true, msg.Contains(stun.AttrUseCandidate), nil
 	}
 	g := value.(*carrierGeneration)
-	if !g.live() || c.bridge != nil && !g.permitted[from.Addr()] {
+	if !g.live() || c.bridge != nil && !s.carrierPeers[from.Addr()] {
 		return false, false, errWrongUfrag
 	}
 	var role ice.AttrControl
@@ -364,7 +364,9 @@ func (c *carrierICE) response(msg *stun.Message, from, leg netip.AddrPort) {
 				c.transactions.Delete(msg.TransactionID)
 				if req.sentAt.After(p.lastOK) {
 					p.lastOK = req.sentAt
-					g.s.consent.Reset(time.Until(p.lastOK.Add(timeout)))
+					if g.s.state.ICE.LocalUfrag == g.creds.LocalUfrag {
+						g.s.consent.Reset(time.Until(p.lastOK.Add(timeout)))
+					}
 				}
 				return
 			}

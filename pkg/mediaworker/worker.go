@@ -671,6 +671,12 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 
 	if carrier != nil {
 		sess.mu.Lock()
+		// CreatePermission succeeded for these IPs before admission. A restart
+		// can omit candidates without removing the allocation's permissions.
+		sess.carrierPeers = make(map[netip.Addr]bool, len(candidates))
+		for _, candidate := range candidates {
+			sess.carrierPeers[candidate.addr.Addr()] = true
+		}
 		answer = carrier.answerLocked(sess, &sess.state.ICE, candidates, answer)
 		if sess.nomination == nil && sess.ctx.Err() == nil {
 			sess.commitTimer = time.AfterFunc(w.cfg.ConnectTimeout, sess.close)

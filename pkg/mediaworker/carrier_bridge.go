@@ -71,8 +71,8 @@ func (w *Worker) createCarrierSession(ctx context.Context, raw string, cfg Carri
 		case <-ctx.Done():
 		}
 	}()
-	// The private worker leg follows the bound socket's address family.
-	// The public TURN allocation always uses IPv4.
+	// A specific IPv6 bind needs IPv6 loopback. Wildcard binds use IPv4
+	// loopback, including [::] on a dual-stack socket. TURN always uses IPv4.
 	if w.localAddr.Addr().Is6() && !w.localAddr.Addr().IsUnspecified() {
 		local = netip.AddrPortFrom(netip.IPv6Loopback(), local.Port())
 	}

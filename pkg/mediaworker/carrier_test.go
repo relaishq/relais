@@ -64,7 +64,7 @@ func configuredCarrierTestWorker(t *testing.T, cfg Config) *Worker {
 	t.Helper()
 	addr := udpAddrPort(listenTestUDP(t).LocalAddr())
 	cfg.Name = "cold"
-	cfg.Relay = &RelayConfig{Addr: addr, PublicAddr: addr, Owners: sessionstore.NewMemory(), DialOut: cfg.ListenAddr == "0.0.0.0:0"}
+	cfg.Relay = &RelayConfig{Addr: addr, PublicAddr: addr, Owners: sessionstore.NewMemory(), DialOut: cfg.ListenAddr == "0.0.0.0:0" || cfg.ListenAddr == "[::]:0"}
 	w, err := New(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = w.Close() })

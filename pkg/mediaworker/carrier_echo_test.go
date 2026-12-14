@@ -20,6 +20,7 @@ func TestCarrierPlacementEchoesAudioAndVideo(t *testing.T) {
 
 func TestCarrierBridgeUsesBoundSocket(t *testing.T) {
 	t.Run("dial-out wildcard with translated port", func(t *testing.T) { carrierEcho(t, "0.0.0.0:0") })
+	t.Run("dial-out IPv6 wildcard with translated port", func(t *testing.T) { carrierEcho(t, "[::]:0") })
 	t.Run("IPv6 worker with IPv4 TURN", func(t *testing.T) { carrierEcho(t, "[::1]:0") })
 	t.Run("specific non-loopback address", func(t *testing.T) {
 		addrs, err := net.InterfaceAddrs()

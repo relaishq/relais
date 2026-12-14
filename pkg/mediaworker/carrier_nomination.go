@@ -43,6 +43,8 @@ func (n *CarrierNomination) Wait(ctx context.Context) error {
 
 // CommitCarrierAnswer starts the nomination budget at handoff to signaling.
 // Repeating a commit for the same live session preserves its original deadline.
+// If the uncommitted answer expires, a late commit returns *CarrierEnded during
+// cleanup and ErrUnknownSession after removal. Control must treat both as ended.
 func (w *Worker) CommitCarrierAnswer(id string) (*CarrierNomination, error) {
 	return w.commitCarrierAnswer(id, carrierNominationBudget)
 }

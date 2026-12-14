@@ -66,6 +66,38 @@ func TestTURNSpikeRestartCandidateOrder(t *testing.T) {
 	require.NotEqual(t, r1.Foundation(), rollback.Foundation())
 }
 
+// A restart offer can name a policy-eligible IP for which this allocation
+// never obtained a permission. Neither an ordinary check nor an authenticated
+// inbound check may turn that candidate into a permitted peer.
+func TestTURNSpikeRollbackRetainsOnlyGrantedPeerIPs(t *testing.T) {
+	cfg, _ := localCarrierServer(t, nil)
+	w := carrierTestWorker(t)
+	offer := testOffer(testOfferAttrs{audio: []string{"a=candidate:1 1 udp 100 127.0.0.1 31001 typ host"}})
+	id, _, _, err := w.createCarrierSession(t.Context(), offer, cfg, netip.Addr.IsLoopback, carrierLoopback)
+	require.NoError(t, err)
+	s := w.session(id)
+	known := netip.MustParseAddrPort("127.0.0.1:31002")
+	other := netip.MustParseAddrPort("127.0.0.2:31003")
+	s.mu.Lock()
+	creds := s.state.ICE
+	creds.LocalUfrag = id + "+2"
+	s.pendingRestart = &pendingRestart{ice: creds, epoch: 1}
+	s.carrier.answerLocked(s, &creds, []carrierCandidate{{addr: other, priority: 100}}, "")
+	v, _ := s.carrier.generations.Load(creds.LocalUfrag)
+	g := v.(*carrierGeneration)
+	pairs := len(g.pairs)
+	_, allowKnown := (carrierDatagram{g: g, peer: known, check: true}).authorized(time.Now())
+	_, allowOther := (carrierDatagram{g: g, peer: other, check: true}).authorized(time.Now())
+	s.mu.Unlock()
+	require.Zero(t, pairs)
+	require.True(t, allowKnown)
+	require.False(t, allowOther)
+	check := stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(creds.LocalUfrag+":"+creds.RemoteUfrag),
+		ice.AttrControlling(1), ice.PriorityAttr(carrierPeerPriority), stun.NewShortTermIntegrity(creds.LocalPwd), stun.Fingerprint)
+	require.ErrorIs(t, s.answerBindingRequest(check, creds.LocalUfrag, creds.RemoteUfrag, other, s.carrier.leg), errWrongUfrag)
+	require.NoError(t, s.answerBindingRequest(check, creds.LocalUfrag, creds.RemoteUfrag, known, s.carrier.leg))
+}
+
 func pendingCarrierGeneration(t *testing.T) (*carrierGeneration, *net.UDPConn) {
 	t.Helper()
 	leg := listenTestUDP(t)
@@ -86,6 +118,30 @@ func pendingCarrierGeneration(t *testing.T) (*carrierGeneration, *net.UDPConn) {
 	s.pendingRestart = &pendingRestart{ice: pending, epoch: 1, switched: make(chan struct{}), aborted: make(chan struct{})}
 	s.state.ICE.LocalUfrag = "prior-generation"
 	return g, leg
+}
+
+func TestTURNSpikePendingConsentDoesNotResetSessionTimer(t *testing.T) {
+	g, _ := pendingCarrierGeneration(t)
+	s := g.s
+	peer := netip.MustParseAddrPort("127.0.0.1:30113")
+	reply := stun.MustBuild(stun.TransactionID, stun.BindingSuccess,
+		&stun.XORMappedAddress{IP: g.public.Addr().AsSlice(), Port: int(g.public.Port())},
+		stun.NewShortTermIntegrity(g.creds.RemotePwd), stun.Fingerprint)
+	s.mu.Lock()
+	sent := time.Now()
+	pair := g.authenticatedPair(peer)
+	pair.valid, pair.lastOK = true, sent.Add(-time.Second)
+	g.selected = peer
+	g.consents[reply.TransactionID] = carrierConsentRequest{peer: peer, sentAt: sent}
+	g.carrier.transactions.Store(reply.TransactionID, g)
+	s.consent.Stop()
+	s.mu.Unlock()
+
+	g.carrier.response(reply, peer, g.carrier.leg)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.Equal(t, sent, pair.lastOK, "the pending pair accepted the reply")
+	require.False(t, s.consent.Stop(), "the pending reply armed the current generation's timer")
 }
 
 func TestTURNSpikePendingCarrierReceiveRequiresNomination(t *testing.T) {

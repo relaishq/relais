@@ -84,12 +84,14 @@ function inboundTrack(rows, kind, mid) {
 async function applyChange(pc, path, mids, params, generation, onOffer) {
   pc.restartIce();
   await pc.setLocalDescription(await pc.createOffer());
-  onOffer();
-  const deadline = performance.now() + 1000;
+  const offeredAt = performance.now();
+  const deadline = offeredAt + 1000;
   while (pc.iceGatheringState !== 'complete' && performance.now() < deadline &&
       !pc.localDescription.sdp.includes(' typ srflx')) await delay(10);
+  const posted = pc.localDescription.sdp;
+  onOffer(offeredAt, posted);
   const response = await fetch(path + '/ice-restart?generation=' + generation,
-    {method:'POST', headers:{'Content-Type':'application/sdp'}, body:pc.localDescription.sdp});
+    {method:'POST', headers:{'Content-Type':'application/sdp'}, body:posted});
   if (!response.ok) throw Error('restart refused ' + response.status + ' ' + await response.text());
   const required = JSON.parse(response.headers.get('Relais-Required-Mids'));
   if (response.headers.get('Relais-Relay-Confirmation') !== 'decode' ||
@@ -134,7 +136,10 @@ async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
     pending.push(observation);
     attempt = undefined;
     applying = applying.then(async () => {
-      const next = await applyChange(pc, path, mids, params, generation, () => { observation.offerMs = performance.now()-start; });
+      const next = await applyChange(pc, path, mids, params, generation, (offeredAt, posted) => {
+        observation.offerMs = offeredAt-start;
+        observation.candidates = candidateLines(posted);
+      });
       observation.appliedMs = performance.now()-start;
       if (requested === generation) attempt = next;
     }).catch(err => { error = err; });

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -165,7 +166,22 @@ func loopbackChange(t *testing.T, scenario string) {
 	}
 	f := startCarrier(t, "", loop, loop, loop, udpTuple(caller.LocalAddr()), netip.Addr.IsLoopback, late.binding())
 	require.NoError(t, f.plane.SpikeTurnBounds(3*time.Second, 5*time.Second, f.worker.SpikePendingCheck))
-	server := httptest.NewServer(f.loopbackSignaling())
+	handler := f.loopbackSignaling()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/ice-restart") && r.URL.Query().Get("generation") == "2" {
+			// Chrome can post a restart without a candidate on the bundled
+			// transport. Rollback must rediscover the caller on the retained allocation.
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			lines := strings.Split(string(raw), "\r\n")
+			lines = slices.DeleteFunc(lines, func(line string) bool { return strings.HasPrefix(line, "a=candidate:") })
+			r.Body = io.NopCloser(strings.NewReader(strings.Join(lines, "\r\n")))
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	defer server.Close()
 	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: server.URL + "/calls", RelayAddr: f.public, CallerSocket: func() (net.PacketConn, error) { return caller, nil }}})
 	require.NoError(t, err)
