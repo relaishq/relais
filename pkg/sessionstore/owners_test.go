@@ -173,3 +173,45 @@ func TestListPrunesExpiredLeases(t *testing.T) {
 		require.Equal(t, []Lease{live}, leases)
 	})
 }
+
+func TestReincarnatedWorkerCannotRenewOrTransferPredecessor(t *testing.T) {
+	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
+		store := factory(t)
+		old := OwnerID{Name: "worker", Instance: "before"}
+		next := OwnerID{Name: "worker", Instance: "after"}
+		lease, err := store.Claim(t.Context(), "call", old, time.Minute)
+		require.NoError(t, err)
+		wrong := lease
+		wrong.Worker = next
+		_, err = store.Renew(t.Context(), wrong, time.Minute)
+		require.ErrorIs(t, err, ErrLeaseLost)
+		_, err = store.Transfer(t.Context(), wrong, old, time.Minute)
+		require.ErrorIs(t, err, ErrLeaseLost)
+		transferred, err := store.Transfer(t.Context(), lease, next, time.Minute)
+		require.NoError(t, err)
+		_, err = store.Renew(t.Context(), transferred, time.Minute)
+		require.NoError(t, err)
+	})
+}
+
+func TestRouteAuthorityFollowsControlLease(t *testing.T) {
+	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
+		store := factory(t).(interface {
+			ControlStore
+			CheckRouteAuthority(context.Context, uint64) error
+		})
+		ctx := t.Context()
+		require.NoError(t, store.CheckRouteAuthority(ctx, 0))
+		first, err := store.ClaimControl(ctx, "first", time.Second)
+		require.NoError(t, err)
+		require.NoError(t, store.CheckRouteAuthority(ctx, first.Epoch))
+		require.ErrorIs(t, store.CheckRouteAuthority(ctx, 0), ErrLeaseLost)
+		require.NoError(t, store.ReleaseControl(ctx, first))
+		require.ErrorIs(t, store.CheckRouteAuthority(ctx, first.Epoch), ErrLeaseLost)
+		require.ErrorIs(t, store.CheckRouteAuthority(ctx, 0), ErrLeaseLost)
+		next, err := store.ClaimControl(ctx, "second", time.Second)
+		require.NoError(t, err)
+		require.NoError(t, store.CheckRouteAuthority(ctx, next.Epoch))
+		require.ErrorIs(t, store.CheckRouteAuthority(ctx, first.Epoch), ErrLeaseLost)
+	})
+}

@@ -364,6 +364,13 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 			return err
 		}
 	}
+	if !p.workerUsesLink(name, worker) {
+		old.legMu.Lock()
+		defer old.legMu.Unlock()
+		if err := p.removeOwnerRoutes(ctx, p.ownerID(old), old.addr, false); err != nil {
+			return err
+		}
+	}
 	if err := p.saveRegistration(ctx, name, addr, worker, instance); err != nil {
 		return err
 	}

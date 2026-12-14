@@ -187,6 +187,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 	if err != nil {
 		return res, err
 	}
+	r = handoffOwners(r, map[netip.AddrPort]sessionstore.OwnerID{source.addr: lease.Worker, target.addr: p.ownerID(target)})
 	move := &moveTransfer{call: c, source: source, target: target, relay: r, lease: lease, snapshot: recoveryExact, routed: source.addr, routedLease: lease}
 	start := time.Now()
 	move.plannedStart = &start

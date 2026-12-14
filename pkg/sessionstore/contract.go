@@ -5,8 +5,8 @@ package sessionstore
 // Bump it for an incompatible change. A script-only optimization may retain it
 // only with a reviewed note that persisted state and wire behaviour are unchanged in testdata/script-contract.json.
 // Contract 17 fences dispatch across participant retirement.
-// Contract 18 stores the worker name and instance as the lease owner.
-const ScriptContractVersion = 18
+// Contract 19 adds a read-only control-epoch check for relay enrollment.
+const ScriptContractVersion = 19
 
 // KeyContractVersion identifies Redis key names, escaping and Cluster hash tags.
 // Change it when the versioned sessionstore/framecache key fixtures change.

@@ -349,3 +349,17 @@ func (m *Memory) Settle(ctx context.Context, candidate Lease) (Lease, bool, erro
 	m.epoch = max(m.epoch, candidate.Epoch)
 	return Lease{}, false, nil
 }
+
+// CheckRouteAuthority checks the store clock on each route mutation. An
+// embedded controller without a lease can operate only on a never-claimed store.
+func (m *Memory) CheckRouteAuthority(ctx context.Context, epoch uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.controlLease.Epoch != epoch || epoch != 0 && !time.Now().Before(m.controlLease.ExpiresAt) {
+		return ErrLeaseLost
+	}
+	return nil
+}

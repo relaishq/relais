@@ -49,8 +49,7 @@
 // Media workers bind only private sockets. They reach callers through the
 // relay: the relay leg (see header.go) carries each packet with the caller's
 // address, so callers only ever see the relay's address. The relay accepts
-// relay-leg datagrams only from registered workers (Config.Workers,
-// AddWorker), and sends a worker's packet only to a caller whose confirmed
+// relay-leg datagrams only from enrolled worker processes, and sends a worker's packet only to a caller whose confirmed
 // route is that worker, or, for the binding success that confirms it, whose
 // candidate is.
 //
@@ -384,13 +383,15 @@ type Relay struct {
 	outputDrains       atomic.Uint64
 	outputDrainExpired atomic.Uint64
 
-	replayPacing map[netip.AddrPort]*replayPacer
-	registryMu   sync.RWMutex
-	ownerRoutes  map[sessionstore.OwnerID]netip.AddrPort // guarded by registryMu
-	legInstances map[netip.AddrPort]string               // guarded by registryMu
-	registry     map[netip.AddrPort]struct{}
-	bindings     map[string]legBinding
-	drainTargets map[netip.AddrPort]netip.AddrPort
+	replayPacing   map[netip.AddrPort]*replayPacer
+	registryMu     sync.RWMutex
+	ownerRoutes    map[sessionstore.OwnerID]netip.AddrPort // guarded by registryMu
+	endpointOwners map[netip.AddrPort]enrolledOwner        // guarded by registryMu
+	enrollmentMu   sync.Mutex                              // orders private route commands, never held by packet loops
+	lastRevocation atomic.Uint64
+	routeRevision  atomic.Uint64 // invalidates pre-delete evidence without tombstones
+	bindings       map[string]legBinding
+	drainTargets   map[netip.AddrPort]netip.AddrPort
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -465,7 +466,6 @@ func New(cfg Config) (*Relay, error) {
 			maxFlows:         cfg.MaxFlows,
 			maxPending:       cfg.MaxPendingFlows,
 		}),
-		registry:     make(map[netip.AddrPort]struct{}),
 		holds:        make(map[string]*sessionHold),
 		replayPacing: make(map[netip.AddrPort]*replayPacer),
 		ctx:          ctx,
@@ -648,10 +648,13 @@ func (r *Relay) invalidateCleanup(id string) {
 // Without such a hold it is MoveSessionAtEpoch. A stale epoch is refused
 // under forwardMu, which every move holds, before the drain touches a hold.
 func (r *Relay) MoveSessionAfterExport(sessionID string, from, to netip.AddrPort, epoch uint64) error {
-	if err := r.drainExportedOutput(sessionID, unmap(from), unmap(to), epoch); err != nil {
+	return r.moveSessionAfterExport(sessionID, r.commandLeg(from, sessionstore.OwnerID{}), r.commandLeg(to, sessionstore.OwnerID{}), epoch)
+}
+func (r *Relay) moveSessionAfterExport(sessionID string, from, to workerLeg, epoch uint64) error {
+	if err := r.drainExportedOutput(sessionID, from.addr, to.addr, epoch); err != nil {
 		return err
 	}
-	return r.MoveSessionAtEpoch(sessionID, from, to, epoch)
+	return r.moveSessionAtEpoch(sessionID, from, to, epoch)
 }
 
 // drainExportedOutput returns ErrStaleMove only; drain failures fall back to
@@ -670,7 +673,7 @@ func (r *Relay) drainExportedOutput(id string, from, to netip.AddrPort, epoch ui
 		return ErrStaleMove
 	}
 	h := r.holds[id]
-	if h == nil || h.replay || !h.acknowledged || !from.IsValid() || h.source != from || from == to || h.drained != nil || !r.registered(from) {
+	if h == nil || h.replay || !h.acknowledged || !from.IsValid() || h.source != from || from == to || h.drained != nil || r.ownerEndpoint(h.sourceOwner) != from {
 		r.forwardMu.Unlock()
 		return nil
 	}
@@ -694,7 +697,7 @@ func (r *Relay) drainExportedOutput(id string, from, to netip.AddrPort, epoch ui
 		case <-resend.C:
 			// A lost marker or acknowledgement is resent with the same nonce.
 			r.forwardMu.Lock()
-			if r.holds[id] == h && h.drained == drained {
+			if r.holds[id] == h && h.drained == drained && r.ownerEndpoint(h.sourceOwner) == from {
 				_, _ = r.workers.WriteToUDPAddrPort(relayleg.Barrier(h.drainNonce, false), r.barrierEndpoint(from))
 			}
 			r.forwardMu.Unlock()
@@ -718,12 +721,15 @@ func (r *Relay) drainExportedOutput(id string, from, to netip.AddrPort, epoch ui
 // and released control planes (v0.3.1 sends zero for planned moves) use it,
 // so the ordering guarantee covers only non-zero epochs.
 func (r *Relay) MoveSessionAtEpoch(sessionID string, from, to netip.AddrPort, epoch uint64) error {
-	from, to = unmap(from), unmap(to)
-	if sessionID == "" || from.IsValid() && !r.registered(from) || !r.registered(to) {
-		return errors.New("relay: move needs a session and registered workers")
-	}
+	return r.moveSessionAtEpoch(sessionID, r.commandLeg(from, sessionstore.OwnerID{}), r.commandLeg(to, sessionstore.OwnerID{}), epoch)
+}
+func (r *Relay) moveSessionAtEpoch(sessionID string, source, target workerLeg, epoch uint64) error {
 	r.forwardMu.Lock()
 	defer r.forwardMu.Unlock()
+	if sessionID == "" || source != (workerLeg{}) && !r.liveLeg(source) || !r.liveLeg(target) {
+		return errors.New("relay: move needs a session and registered workers")
+	}
+	to := target.addr
 	r.routeMu.Lock()
 	defer r.routeMu.Unlock()
 	if r.ctx.Err() != nil {
@@ -740,49 +746,74 @@ func (r *Relay) MoveSessionAtEpoch(sessionID string, from, to netip.AddrPort, ep
 	}
 	r.lookups.mu.Unlock()
 	if s := r.bufferSession(sessionID); s != nil {
-		s.noteReplayTarget(to, epoch)
+		s.noteReplayTarget(target, epoch)
 	}
-	r.flows.moveSession(sessionID, from, to, epoch)
-	r.flows.noteEpoch(sessionID, to, epoch)
+	r.flows.moveSession(sessionID, source, target, epoch)
+	r.flows.noteEpoch(sessionID, target, epoch)
 	for _, caller := range r.flows.sessionCallers(sessionID) {
 		r.persist(caller, true)
 	}
 	if h := r.holds[sessionID]; h != nil {
-		h.worker = to
+		h.worker, h.workerOwner = to, target.owner
 	}
 	return nil
 }
 
-// RemoveWorker stops accepting a media worker's datagrams.
-func (r *Relay) RemoveWorker(worker netip.AddrPort) { r.removeWorkerInstance(worker, "") }
-func (r *Relay) removeWorkerInstance(worker netip.AddrPort, instance string) {
+// RemoveOwner revokes only this process's leg on this in-process relay.
+func (r *Relay) RemoveOwner(ctx context.Context, owner sessionstore.OwnerID, addr netip.AddrPort) error {
+	r.enrollmentMu.Lock()
+	defer r.enrollmentMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return r.removeOwner(owner, unmap(addr), r.routeRevision.Load())
+}
+
+func (r *Relay) removeOwner(owner sessionstore.OwnerID, addr netip.AddrPort, revision uint64) error {
 	r.forwardMu.Lock()
 	defer r.forwardMu.Unlock()
+	r.workerForwardMu.Lock()
+	defer r.workerForwardMu.Unlock()
 	r.registryMu.Lock()
 	defer r.registryMu.Unlock()
-	if instance != "" && r.legInstances[unmap(worker)] != instance {
-		return
+	current, exists := r.endpointOwners[addr]
+	if !owner.IsValid() || !addr.IsValid() {
+		return errStaleRoute
 	}
-	delete(r.replayPacing, unmap(worker))
-	delete(r.legInstances, unmap(worker))
-	delete(r.registry, unmap(worker))
-	for owner, endpoint := range r.ownerRoutes {
-		if endpoint == unmap(worker) {
-			delete(r.ownerRoutes, owner)
+	if !exists {
+		if r.ownerRoutes[owner].IsValid() {
+			return ErrOtherRouteOwner
 		}
+		// A delete can arrive before the install it cancels. Advance the
+		// fence once. An identical retry cannot invalidate newer evidence.
+		if revision < r.lastRevocation.Load() {
+			return nil
+		}
+	} else {
+		if current.id != owner {
+			return ErrOtherRouteOwner
+		}
+		if revision < current.installed {
+			return errStaleRoute
+		}
+		delete(r.replayPacing, addr)
+		delete(r.endpointOwners, addr)
+		delete(r.ownerRoutes, owner)
+		delete(r.drainTargets, addr)
 	}
-	delete(r.drainTargets, unmap(worker))
 	for token, b := range r.bindings {
-		if b.address == unmap(worker) || b.drainFor == unmap(worker) {
+		if b.owner == owner {
 			delete(r.bindings, token)
 		}
 	}
+	r.lastRevocation.Store(r.routeRevision.Add(1))
+	return nil
 }
 
 func (r *Relay) registered(worker netip.AddrPort) bool {
 	r.registryMu.RLock()
 	defer r.registryMu.RUnlock()
-	_, ok := r.registry[worker]
+	_, ok := r.endpointOwners[worker]
 
 	return ok
 }
@@ -804,7 +835,7 @@ func (r *Relay) Stats() Stats {
 	r.forwardMu.Unlock()
 
 	r.registryMu.RLock()
-	workers := len(r.registry)
+	workers := len(r.endpointOwners)
 	r.registryMu.RUnlock()
 	return Stats{
 		BufferedSessions: bufferStats.BufferedSessions, BufferedPackets: bufferStats.BufferedPackets, BufferedBytes: bufferStats.BufferedBytes,
@@ -917,7 +948,7 @@ func (r *Relay) route(pkt []byte, from netip.AddrPort) (netip.AddrPort, bool) {
 				r.stunRouted.Add(1)
 				r.lookups.refresh(sessionID, from)
 
-				return worker, true
+				return worker.addr, true
 			}
 			if !r.lookups.resolve(sessionID, from, pkt, txID) {
 				r.lookupsDropped.Add(1)
@@ -953,6 +984,9 @@ func (r *Relay) forward(datagram []byte, caller, worker netip.AddrPort) {
 			return
 		}
 		session, worker = f.session, f.worker
+		if r.ownerEndpoint(f.owner) != worker {
+			return
+		}
 	}
 	if r.buffer != nil {
 		if confirmed && f.session == session {
@@ -985,7 +1019,10 @@ func (r *Relay) forward(datagram []byte, caller, worker netip.AddrPort) {
 		if isNomination(packet) {
 			r.flows.markNomination(caller, tx)
 		}
-		worker = current
+		if r.ownerEndpoint(current.owner) != current.addr {
+			return
+		}
+		worker = current.addr
 	}
 	r.sendCaller(datagram, caller, worker)
 }
@@ -1007,7 +1044,7 @@ func (r *Relay) sendCaller(datagram []byte, caller, worker netip.AddrPort) bool 
 	return true
 }
 
-func (r *Relay) owner(sessionID string) (netip.AddrPort, uint64, error) {
+func (r *Relay) owner(sessionID string) (workerLeg, uint64, error) {
 	ctx, cancel := context.WithTimeout(r.ctx, r.cfg.OwnerLookupTimeout)
 	defer cancel()
 	if r.cfg.SlotID != "" {
@@ -1033,7 +1070,7 @@ func (r *Relay) owner(sessionID string) (netip.AddrPort, uint64, error) {
 // returns admitted requests for forwarding after routeMu is unlocked, or
 // has an established route follow a new owner
 // (through a candidate the owner must confirm).
-func (r *Relay) resolved(sessionID string, owner netip.AddrPort, err error, waiters []waiter) []waiter {
+func (r *Relay) resolved(sessionID string, owner workerLeg, err error, waiters []waiter) []waiter {
 	var forwards []waiter
 	now := time.Now()
 	switch {
@@ -1042,7 +1079,7 @@ func (r *Relay) resolved(sessionID string, owner netip.AddrPort, err error, wait
 			if w.datagram == nil {
 				if r.flows.reroute(w.caller, owner, sessionID, now) {
 					r.log.Infof("session %s: owner is now worker %s; caller %s moves once it answers",
-						sessionID, owner, w.caller)
+						sessionID, owner.addr, w.caller)
 				}
 
 				continue
@@ -1132,8 +1169,11 @@ func (r *Relay) workerLoop() {
 
 			continue
 		}
-		allowed, promoted := r.flows.answer(caller, from, pkt, time.Now())
-		if !allowed {
+		r.workerForwardMu.Lock()
+		leg := workerLeg{from, r.endpointOwner(from)}
+		allowed, promoted := r.flows.answer(caller, leg, pkt, time.Now())
+		if !allowed || !leg.owner.IsValid() {
+			r.workerForwardMu.Unlock()
 			r.workerNoFlow.Add(1)
 
 			continue
@@ -1144,7 +1184,6 @@ func (r *Relay) workerLoop() {
 		if promoted != "" {
 			r.log.Infof("session %s: caller %s <-> worker %s", promoted, caller, from)
 		}
-		r.workerForwardMu.Lock()
 		if !r.forwardingAllowed() {
 			r.workerForwardMu.Unlock()
 			continue

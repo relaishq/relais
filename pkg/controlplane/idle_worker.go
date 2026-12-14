@@ -149,32 +149,12 @@ func (p *Plane) retireIdleWorker(ctx context.Context, guard sessionstore.Control
 	return nil
 }
 
-// removeInstance is conditional at the relay. Even a delayed removal cannot
+// Removal is conditional at the relay. Even a delayed removal cannot
 // revoke a new process that enrolled the same address.
 func (p *Plane) revokeIdleLegs(ctx context.Context, w *registration, target mediaworker.IdleWorkerTarget) error {
 	w.legMu.Lock()
 	defer w.legMu.Unlock()
-	p.mu.Lock()
-	relays := []Relay{p.relay}
-	if len(p.relaySet) > 0 {
-		relays = nil
-		for _, binding := range p.relaySet {
-			relays = append(relays, binding.Relay)
-		}
-	}
-	p.mu.Unlock()
-	for _, leg := range relays {
-		remote, ok := leg.(interface {
-			removeInstance(context.Context, netip.AddrPort, string) error
-		})
-		if !ok {
-			return errors.New("controlplane: relay cannot revoke an idle worker instance")
-		}
-		if err := remote.removeInstance(ctx, target.Address, target.Instance); err != nil {
-			return err
-		}
-	}
-	return nil
+	return p.removeOwnerRoutes(ctx, sessionstore.OwnerID{Name: w.name, Instance: target.Instance}, target.Address, true)
 }
 
 // The inventory challenge and enrollment must finish under the same generation.

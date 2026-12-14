@@ -223,6 +223,11 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 	lastContact := w.lastControlContact() // same locked observation as the final grace check
 	w.retiring = true
 	p.mu.Unlock()
+	w.legMu.Lock()
+	defer w.legMu.Unlock()
+	if w.addr.IsValid() && p.removeOwnerRoutes(ctx, p.ownerID(w), w.addr, false) != nil {
+		return
+	}
 	if p.restart != nil && p.restart.store.DeleteWorkerRegistration(ctx, tenure, w.name) != nil {
 		return
 	}

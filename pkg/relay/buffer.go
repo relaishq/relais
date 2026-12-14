@@ -99,7 +99,7 @@ type bufferedSession struct {
 	replayedThrough  map[uint32]uint64
 	replayedTarget   netip.AddrPort
 	replayedTenure   uint64
-	routeTarget      netip.AddrPort
+	routeTarget      workerLeg
 	routeTenure      uint64
 	routeEpoch       uint64
 	replayGeneration uint64

@@ -14,7 +14,7 @@ var dialOwner = sessionstore.OwnerID{Name: "alice", Instance: sessionstore.DialO
 
 func TestRelayResolvesLeaseWorkerAsMediaDestination(t *testing.T) {
 	store := sessionstore.NewMemory()
-	r := &Relay{registry: make(map[netip.AddrPort]struct{}), ctx: t.Context(), cfg: Config{Owners: store, OwnerLookupTimeout: time.Second}}
+	r := &Relay{ctx: t.Context(), cfg: Config{Owners: store, OwnerLookupTimeout: time.Second}}
 	addr := netip.MustParseAddrPort("192.0.2.9:17001")
 	owner := sessionstore.OwnerID{Name: "inbound", Instance: "one"}
 	require.NoError(t, r.RegisterOwner(owner, addr))
@@ -22,12 +22,12 @@ func TestRelayResolvesLeaseWorkerAsMediaDestination(t *testing.T) {
 	require.NoError(t, err)
 	endpoint, epoch, err := r.owner(lease.SessionID)
 	require.NoError(t, err)
-	require.Equal(t, addr, endpoint)
+	require.Equal(t, workerLeg{addr, owner}, endpoint)
 	require.Equal(t, lease.Epoch, epoch)
 }
 
 func TestLegBindingNeedsControlConfirmation(t *testing.T) {
-	r := &Relay{registry: make(map[netip.AddrPort]struct{})}
+	r := &Relay{}
 	token := "00112233445566778899aabbccddeeff"
 	a := netip.MustParseAddrPort("192.0.2.1:17001")
 	b := netip.MustParseAddrPort("192.0.2.1:17002")
@@ -73,7 +73,7 @@ func TestLegBindingNeedsControlConfirmation(t *testing.T) {
 	}
 }
 func TestReconnectReplacesLegTokenWithoutLeakingCapacity(t *testing.T) {
-	r := &Relay{registry: make(map[netip.AddrPort]struct{})}
+	r := &Relay{}
 	addr := netip.MustParseAddrPort("192.0.2.1:17001")
 	for _, token := range []string{"00112233445566778899aabbccddeeff", "112233445566778899aabbccddeeff00"} {
 		if err := r.ExpectWorker(token, dialOwner); err != nil {
@@ -105,15 +105,17 @@ func TestRebindAuthorizesBarriersWithoutMovingMedia(t *testing.T) {
 	require.True(t, r.observeLeg(token, next))
 	require.Equal(t, old, r.barrierEndpoint(old), "UDP observations alone cannot change drain routing")
 	require.NoError(t, r.PrepareRebind(old, next, token))
-	require.Equal(t, next, r.barrierEndpoint(old))
+	require.NoError(t, r.AddBoundWorker(old, initial, dialOwner), "retry during drain")
+	require.Equal(t, next, r.barrierEndpoint(old), "retry preserves the pending drain")
+	require.Error(t, r.RegisterOwner(sessionstore.OwnerID{Name: "inbound", Instance: "other"}, next))
 	require.True(t, r.registered(old))
 	require.False(t, r.registered(next), "drain authorization must not permit media")
-	r.RemoveWorker(old)
+	require.NoError(t, r.RemoveOwner(t.Context(), dialOwner, old))
 	require.Equal(t, old, r.barrierEndpoint(old))
 }
 
 func TestRebindFlapBackRestoresBarrierEndpoint(t *testing.T) {
-	r := &Relay{registry: make(map[netip.AddrPort]struct{})}
+	r := &Relay{}
 	old := netip.MustParseAddrPort("192.0.2.1:17001")
 	next := netip.MustParseAddrPort("192.0.2.1:17002")
 	first, second := "00112233445566778899aabbccddeeff", "112233445566778899aabbccddeeff00"
@@ -129,7 +131,7 @@ func TestRebindFlapBackRestoresBarrierEndpoint(t *testing.T) {
 }
 
 func TestFlapBackRevokesTokenBoundAtAbandonedAddress(t *testing.T) {
-	r := &Relay{registry: make(map[netip.AddrPort]struct{})}
+	r := &Relay{}
 	old := netip.MustParseAddrPort("192.0.2.1:17001")
 	next := netip.MustParseAddrPort("192.0.2.1:17002")
 	first, abandoned, fresh := "00112233445566778899aabbccddeeff", "112233445566778899aabbccddeeff00", "2233445566778899aabbccddeeff0011"
@@ -147,3 +149,5 @@ func TestFlapBackRevokesTokenBoundAtAbandonedAddress(t *testing.T) {
 	require.Equal(t, old, r.barrierEndpoint(old))
 	require.False(t, r.registered(next))
 }
+
+func testLeg(addr netip.AddrPort) workerLeg { return workerLeg{addr, relayFixtureOwner(addr)} }

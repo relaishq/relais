@@ -26,7 +26,7 @@ func (p *Plane) RegisterRelayWorkers(ctx context.Context, relay interface {
 	}
 	p.mu.Unlock()
 	for _, w := range workers {
-		if err := p.enrollLeg(ctx, w, relay); err != nil {
+		if err := p.enrollLeg(ctx, w, relay, nil); err != nil {
 			return err
 		}
 	}
@@ -37,9 +37,11 @@ func (p *Plane) RegisterRelayWorkers(ctx context.Context, relay interface {
 // belong to one relay instance; late registrations and rejoins are discovered
 // on every tick. Failed adds are retried without renewing leases or heartbeats.
 type RelayWorkerRegistry struct {
-	Slot       string
-	instance   string
-	registered map[sessionstore.OwnerID]*registration
+	Slot         string
+	instance     string
+	epoch        uint64
+	controlEpoch uint64
+	registered   map[sessionstore.OwnerID]*registration
 }
 
 func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
@@ -84,11 +86,20 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 	if err != nil {
 		return err
 	}
-	if s.registered == nil || status.Instance != s.instance {
-		// Reset admission only after observing a different relay instance.
+	var controlEpoch uint64
+	if p.restart != nil {
+		guard, err := p.controlLease()
+		if err != nil {
+			return err
+		}
+		controlEpoch = guard.Epoch
+	}
+	fence := status.RouteFence(controlEpoch)
+	if s.registered == nil || status.Instance != s.instance || fence.RelayEpoch != s.epoch || controlEpoch != s.controlEpoch {
+		// Reset admission when the observed relay or controller tenure changes.
 		// A failed status poll alone does not revoke established readiness.
 		p.SetRelayReady(false)
-		s.instance = status.Instance
+		s.instance, s.epoch, s.controlEpoch = status.Instance, fence.RelayEpoch, controlEpoch
 		s.registered = make(map[sessionstore.OwnerID]*registration)
 	}
 	p.mu.Lock()
@@ -108,7 +119,7 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 	for _, w := range workers {
 		owner := p.ownerID(w)
 		if s.registered[owner] != w {
-			if err := p.enrollLeg(ctx, w, r); err != nil {
+			if err := p.enrollLeg(ctx, w, r, &status); err != nil {
 				// Start each surviving worker's rejoin on this poll.
 				enrollErr = errors.Join(enrollErr, err)
 				continue
@@ -145,7 +156,21 @@ func (s *RelayWorkerRegistry) Registered() int { return len(s.registered) }
 // the acknowledgement so retirement can revoke the exact instance afterwards.
 func (p *Plane) enrollLeg(ctx context.Context, w *registration, r interface {
 	RegisterOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error
-}) error {
+}, status *relay.RelayStatus) error {
+	if remote, ok := r.(*RemoteRelay); ok {
+		pinned, err := remote.pinRoute(ctx, p, status)
+		if err != nil {
+			return err
+		}
+		r = pinned
+	}
+	if p.workerUsesLink(w.name, w.worker) {
+		remote, ok := r.(*RemoteRelay)
+		if !ok {
+			return ErrNotReady
+		}
+		return p.links.enroll(ctx, w, remote)
+	}
 	w.legMu.Lock()
 	defer w.legMu.Unlock()
 	p.mu.Lock()
@@ -154,13 +179,6 @@ func (p *Plane) enrollLeg(ctx context.Context, w *registration, r interface {
 	p.mu.Unlock()
 	if !current {
 		return ErrNotReady
-	}
-	if p.workerUsesLink(w.name, w.worker) {
-		remote, ok := r.(*RemoteRelay)
-		if !ok {
-			return ErrNotReady
-		}
-		return p.links.enroll(ctx, w, remote)
 	}
 	return r.RegisterOwner(ctx, owner, w.addr)
 }
@@ -174,6 +192,8 @@ func (l *WorkerLinks) enroll(ctx context.Context, w *registration, target *Remot
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	w.legMu.Lock()
+	defer w.legMu.Unlock()
 	e.mu.Lock()
 	peer := e.peer
 	e.mu.Unlock()
@@ -238,5 +258,49 @@ func (p *Plane) installFirstLeg(ctx context.Context, old *registration, to netip
 	p.workers[old.name] = next
 	p.loadVersion++
 	p.observationChangedLocked()
+	return nil
+}
+
+// RegisterInboundRoute registers an observed private worker under this controller's tenure.
+func (p *Plane) RegisterInboundRoute(ctx context.Context, remote *RemoteRelay, owner sessionstore.OwnerID, addr netip.AddrPort) error {
+	pinned, err := remote.pinRoute(ctx, p, nil)
+	if err != nil {
+		return err
+	}
+	return pinned.RegisterOwner(ctx, owner, addr)
+}
+
+// Caller serializes against enrollment of this registration.
+func (p *Plane) removeOwnerRoutes(ctx context.Context, owner sessionstore.OwnerID, addr netip.AddrPort, required bool) error {
+	p.mu.Lock()
+	relays := []Relay{p.relay}
+	if len(p.relaySet) > 0 {
+		relays = nil
+		for _, binding := range p.relaySet {
+			relays = append(relays, binding.Relay)
+		}
+	}
+	p.mu.Unlock()
+	for _, leg := range relays {
+		remote, ok := leg.(interface {
+			RemoveOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error
+		})
+		if !ok {
+			if required {
+				return errors.New("controlplane: relay cannot revoke an idle worker instance")
+			}
+			continue // Embedded relays without an enrollment API have no private route to revoke.
+		}
+		if r, ok := leg.(*RemoteRelay); ok {
+			pinned, err := r.pinRoute(ctx, p, nil)
+			if err != nil {
+				return err
+			}
+			remote = pinned
+		}
+		if err := remote.RemoveOwner(ctx, owner, addr); err != nil && !errors.Is(err, relay.ErrOtherRouteOwner) {
+			return err
+		}
+	}
 	return nil
 }

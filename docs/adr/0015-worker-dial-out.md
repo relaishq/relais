@@ -263,8 +263,8 @@ and the per-worker index. Both modes share one lease format.
 
 For an inbound worker, the owner ID combines its configured name and worker
 instance ID. Control authorizes its route by registering the worker's private
-address under that name and instance ID through the existing static
-`POST /workers` on the private network. This tokenless branch may bind only
+address under that name and instance ID through the fenced private
+`POST /workers/inbound`. This endpoint may bind only
 inbound owners. A dial-out route requires the signed hello and the leg token
 bound to the tuple observed by that relay (§5). Planned moves
 work in both directions once the destination has an authorized route to the

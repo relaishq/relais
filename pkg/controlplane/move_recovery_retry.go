@@ -252,7 +252,8 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 					// Rebuild returns this lookup error to its retry loop instead.
 					return
 				}
-				_, _ = existing.relay.ReleaseSession(c.id, endpoint)
+				r := handoffOwners(existing.relay, map[netip.AddrPort]sessionstore.OwnerID{endpoint: lease.Worker})
+				_, _ = r.ReleaseSession(c.id, endpoint)
 			}
 			m.finishPending(source, c.id)
 		}
@@ -495,7 +496,11 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 				return
 			}
 		}
-		r := pending.relay
+		owners := map[netip.AddrPort]sessionstore.OwnerID{source.addr: p.ownerID(source), target.addr: transferred.Worker}
+		if pending.routed.IsValid() && pending.routedLease.Worker.IsValid() {
+			owners[pending.routed] = pending.routedLease.Worker
+		}
+		r := handoffOwners(pending.relay, owners)
 		// A planned hold may already have flushed to this target after its
 		// resume reply was lost. Confirmation must never replay its live input
 		// against the old export checkpoint. A different target can still replay.
@@ -1103,6 +1108,7 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 			if err != nil {
 				return err
 			}
+			r = handoffOwners(r, map[netip.AddrPort]sessionstore.OwnerID{endpoint: current.Worker})
 			if err := moveAtEpoch(r, intent.ID, netip.AddrPort{}, endpoint, current.Epoch); err != nil {
 				return err
 			}

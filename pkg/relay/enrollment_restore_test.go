@@ -50,13 +50,13 @@ func TestWorkerEnrollmentDoesNotWaitForRouteReads(t *testing.T) {
 	}
 	r := startTestRelay(t, Config{Owners: store, Routes: store}).relay
 	handler := r.PrivateHandler()
-	body, err := json.Marshal(WorkerRequest{Owner: owner, Address: addr})
+	body, err := json.Marshal(testRouteRequest(r, owner, addr))
 	require.NoError(t, err)
 	var elapsed time.Duration
 	for i := range 4 {
 		start := time.Now()
 		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/workers", bytes.NewReader(body)))
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/workers/inbound", bytes.NewReader(body)))
 		elapsed += time.Since(start)
 		require.Equal(t, http.StatusNoContent, response.Code)
 		if i == 0 {

@@ -71,6 +71,12 @@ type Owners interface {
 	Owner(ctx context.Context, sessionID string) (OwnerID, error)
 }
 
+// RouteAuthority verifies a controller's current epoch on the store clock.
+// Epoch zero is valid only before a controller has ever claimed authority.
+type RouteAuthority interface {
+	CheckRouteAuthority(context.Context, uint64) error
+}
+
 // Store transitions are atomic compare-and-set operations. Expired leases
 // cannot renew or transfer. Claim refuses any existing record, including an
 // expired one. Lookups prune their session; listing prunes only the listed
@@ -80,6 +86,7 @@ type Owners interface {
 // on reclaim.
 type Store interface {
 	Owners
+	RouteAuthority
 
 	// Clock reads the clock of the node storing this session ID, never a
 	// worker clock or a randomly selected Cluster node.

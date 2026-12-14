@@ -84,7 +84,7 @@ func TestRelayListConfiguresNewWorkersWithDiscoveredAddresses(t *testing.T) {
 		public := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(24780+i*2))
 		want = append(want, mediaworker.RelaySlot{ID: id, Leg: leg, Public: public})
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/workers" {
+			if r.URL.Path == "/workers/inbound" {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}

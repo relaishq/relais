@@ -56,7 +56,7 @@ func TestRelayPollingLogsTransitionsAndLatchesReadiness(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(relay.RelayStatus{Instance: instance.Load().(string)})
-		case "/workers":
+		case "/workers/inbound":
 			if blockRegistration.Load() {
 				enteredOnce.Do(func() { close(entered) })
 				select {

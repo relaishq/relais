@@ -100,31 +100,34 @@ func TestRemoteRelayWireContract(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		switch r.URL.Path {
-		case "/workers":
-			var req relay.WorkerRequest
+		case "/workers", "/workers/inbound":
+			var req relay.WorkerRouteRequest
 			require.True(t, privateapi.Read(w, r, &req))
 			require.Equal(t, to, req.Address)
-			if r.Method == http.MethodPost {
-				require.Equal(t, testowner.ID("target"), req.Owner)
-			}
+			require.Equal(t, testowner.ID("target"), req.Owner)
+			require.Equal(t, relay.RouteFence{RelayInstance: "relay"}, req.Fence)
 		case "/sessions/call/hold", "/sessions/call/move", "/sessions/call/release":
 			var req relay.RouteRequest
 			require.True(t, privateapi.Read(w, r, &req))
 			switch r.URL.Path {
 			case "/sessions/call/hold":
 				require.Equal(t, from, req.From)
+				require.Equal(t, testowner.ID("source"), req.FromOwner)
 			case "/sessions/call/move":
 				require.Equal(t, from, req.From)
+				require.Equal(t, testowner.ID("source"), req.FromOwner)
 				require.Equal(t, to, req.To)
+				require.Equal(t, testowner.ID("target"), req.ToOwner)
 			case "/sessions/call/release":
 				require.Equal(t, to, req.To)
+				require.Equal(t, testowner.ID("target"), req.ToOwner)
 				privateapi.Write(w, relay.ReleaseReply{Packets: 3})
 				return
 			}
 		case "/sessions/call":
 			require.Equal(t, http.MethodDelete, r.Method)
 		case "/status":
-			privateapi.Write(w, relay.RelayStatus{Public: from, Private: to})
+			privateapi.Write(w, relay.RelayStatus{Instance: "relay", Public: from, Private: to})
 			return
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
@@ -135,18 +138,19 @@ func TestRemoteRelayWireContract(t *testing.T) {
 	remote := &RemoteRelay{URL: server.URL}
 	ctx := context.Background()
 	require.NoError(t, remote.RegisterOwner(ctx, testowner.ID("target"), to))
-	require.NoError(t, remote.HoldSession(ctx, "call", from))
-	require.NoError(t, remote.MoveSession("call", from, to))
-	n, err := remote.ReleaseSession("call", to)
+	move := handoffOwners(remote, map[netip.AddrPort]sessionstore.OwnerID{from: testowner.ID("source"), to: testowner.ID("target")})
+	require.NoError(t, move.HoldSession(ctx, "call", from))
+	require.NoError(t, move.MoveSession("call", from, to))
+	n, err := move.ReleaseSession("call", to)
 	require.NoError(t, err)
 	require.Equal(t, 3, n)
 	remote.ForgetSession("call")
 	require.NoError(t, remote.Forget(ctx, "call"))
-	require.NoError(t, remote.RemoveWorker(ctx, to))
+	require.NoError(t, remote.RemoveOwner(ctx, testowner.ID("target"), to))
 	status, err := remote.Status(ctx)
 	require.NoError(t, err)
 	require.Equal(t, from, status.Public)
-	require.EqualValues(t, 8, requests.Load())
+	require.EqualValues(t, 10, requests.Load())
 }
 
 func TestRemoteErrorsAndTimeouts(t *testing.T) {
@@ -229,7 +233,7 @@ func TestRemoteErrorsAndTimeouts(t *testing.T) {
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.ErrorIs(t, r.Forget(context.Background(), "call"), context.DeadlineExceeded)
 			require.ErrorIs(t, r.RegisterOwner(context.Background(), testowner.ID("worker"), netip.AddrPort{}), context.DeadlineExceeded)
-			require.ErrorIs(t, r.RemoveWorker(context.Background(), netip.AddrPort{}), context.DeadlineExceeded)
+			require.ErrorIs(t, r.RemoveOwner(context.Background(), testowner.ID("worker"), netip.AddrPort{}), context.DeadlineExceeded)
 			_, err = r.Status(context.Background())
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.EqualValues(t, 12, attempts.Load(), "mutations must not retry after a lost response")

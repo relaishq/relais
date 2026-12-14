@@ -22,6 +22,10 @@ local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[
 local c=redis.call('HMGET',KEYS[1],'holder','epoch','expires','usage_width')
 local live=c[1] and c[1]~='' and tonumber(c[3])>now
 local function reply() return {1,c[1],c[2],c[3]} end
+if op=='route_authority' then
+ if (not c[2] and epoch=='0') or (live and c[2]==epoch) then return {1} end
+ return {2}
+end
 if op=='claim' then
  if c[4] and c[4]~=ARGV[5] then return {6} end
  if KEYS[2] and not c[4] and (not live or c[1]==holder) then
@@ -441,4 +445,9 @@ func (r *Redis) SettleWorkerTransitions(ctx context.Context, worker OwnerID) err
 		}
 	}
 	return nil
+}
+
+func (r *Redis) CheckRouteAuthority(ctx context.Context, epoch uint64) error {
+	_, err := r.controlOperation(ctx, "route_authority", ControlLease{Epoch: epoch}, 0)
+	return err
 }

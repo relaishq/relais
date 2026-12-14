@@ -142,7 +142,7 @@ func TestRelayUnregisteredTargetRollsBack(t *testing.T) {
 	sent := make(chan error, 1)
 	go func() { sent <- call.SendMedia(ctx, 3*time.Second) }()
 	time.Sleep(time.Second)
-	h.workers.relay.relay.RemoveWorker(h.workers.list[1].LocalAddr())
+	require.NoError(t, h.workers.relay.relay.RemoveOwner(t.Context(), h.workers.list[1].OwnerID(), h.workers.list[1].LocalAddr()))
 	err = call.Handover(HandoverOptions{To: 1})
 	require.ErrorContains(t, err, "rolled back")
 	status, err := h.Status(ctx)
@@ -183,7 +183,7 @@ func TestRelayPartialDrainRecordsMoves(t *testing.T) {
 		go func() { sent <- call.SendMedia(ctx, 3*time.Second) }()
 	}
 	time.Sleep(time.Second)
-	h.workers.relay.relay.RemoveWorker(h.workers.list[2].LocalAddr())
+	require.NoError(t, h.workers.relay.relay.RemoveOwner(t.Context(), h.workers.list[2].OwnerID(), h.workers.list[2].LocalAddr()))
 	require.ErrorContains(t, h.Drain(0), "rolled back")
 	status, err := h.Status(ctx)
 	require.NoError(t, err)

@@ -16,7 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func (*idleTestRelay) removeInstance(context.Context, netip.AddrPort, string) error { return nil }
+func (*idleTestRelay) RemoveOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error {
+	return nil
+}
 
 func TestIdleWorkerLostReceiptKeepsPlacementFenced(t *testing.T) {
 	forBudgetRetryStores(t, func(t *testing.T, s sessionstore.Store) {
@@ -95,12 +97,12 @@ type idleRevokeRelay struct {
 	instance string
 }
 
-func (r *idleRevokeRelay) removeInstance(_ context.Context, addr netip.AddrPort, instance string) error {
+func (r *idleRevokeRelay) RemoveOwner(_ context.Context, owner sessionstore.OwnerID, addr netip.AddrPort) error {
 	r.attempts++
 	if r.attempts == 1 {
 		return sessionstore.ErrTransient
 	}
-	r.revoked, r.instance = addr, instance
+	r.revoked, r.instance = addr, owner.Instance
 	return nil
 }
 

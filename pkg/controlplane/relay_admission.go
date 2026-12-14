@@ -269,7 +269,7 @@ func (p *Plane) syncRelaySlot(ctx context.Context, id string, remote interface {
 		if joined {
 			continue
 		}
-		if err := p.enrollLeg(ctx, w, remote); err != nil {
+		if err := p.enrollLeg(ctx, w, remote, &status); err != nil {
 			failures = errors.Join(failures, err)
 			continue
 		}

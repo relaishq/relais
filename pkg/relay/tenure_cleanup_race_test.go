@@ -82,7 +82,7 @@ func TestTenureCleanupAfterLegRemoval(t *testing.T) {
 		sys.connect(t, caller, worker, sessionA)
 		lease, err := store.Get(t.Context(), sessionA)
 		require.NoError(t, err)
-		sys.relay.RemoveWorker(worker.addr())
+		require.NoError(t, sys.relay.RemoveOwner(t.Context(), lease.Worker, worker.addr()))
 		require.NoError(t, store.Release(t.Context(), lease))
 		require.NoError(t, sys.relay.ForgetSessionTenure(t.Context(), lease))
 		_, ok := sys.relay.flows.forwardRoute(caller.addr())
