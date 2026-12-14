@@ -20,8 +20,8 @@ test('provider ICE accepts STUN only and gathering ends on completion, first srf
   }
 });
 
-test('a carrier answer requires both echoes and an ordinary answer can have none',()=>{
-  const headers=cold.createHeaders({restartIce(){},getStats(){},getTransceivers(){}});
+test('a carrier answer requires both echoes and an ordinary answer can have none',async()=>{
+  const headers=await cold.createHeaders({restartIce(){},getStats(){return new Map([['T',{type:'transport'}]]);},getTransceivers(){}});
   const answer='a=candidate:1 1 udp 100 192.0.2.10 3478 typ relay\r\n';
   assert.equal(cold.accepted(headers,new Headers(),'a=ice-lite').restart,false);
   for(const present of [[],['Relais-Relay-Change'],['Relais-Media-Progress']]){
@@ -64,4 +64,22 @@ test('restart posts A for every required MID only on the new selected pair and s
   await Promise.resolve();
   observe('fresh',30000,3);
   assert.deepEqual(posts,[{generation:2,decoded_mids:['1','0']}]);
+});
+
+test('a caller without transport stats keeps delivery-only relay changes', async () => {
+  for (const rows of [[], [{type:'local-candidate',id:'local'}], [{type:'transport',id:'T'}]]) {
+    const pc={restartIce(){}, getTransceivers(){}, async getStats(){return new Map(rows.map(row=>[row.id,row]));}};
+    const headers=await cold.createHeaders(pc);
+    assert.equal(headers['Relais-Relay-Change'],'true');
+    assert.equal(headers['Relais-Media-Progress'],rows[0]?.type==='transport'?'true':undefined);
+  }
+});
+
+test('a decode restart answer has exactly one remote candidate', () => {
+  const pc={getTransceivers:()=>[{mid:'v',receiver:{track:{kind:'video'}}}]};
+  const response=new Response('',{headers:{'Relais-Required-Mids':'["v"]','Relais-Relay-Generation':'1','Relais-Relay-Confirmation':'decode'}});
+  const one='a=candidate:1 1 udp 100 192.0.2.11 30000 typ host\r\n';
+  assert.doesNotThrow(()=>cold.progressReporter(pc,response,one,1));
+  for(const extra of [one, 'a=candidate:2 1 tcp 100 192.0.2.12 9 typ host tcptype active\r\n'])
+    assert.throws(()=>cold.progressReporter(pc,response,one+extra,1),/candidate/);
 });

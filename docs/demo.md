@@ -118,11 +118,11 @@ registration is confirmed. HTTP Host values are limited to localhost,
 127.0.0.1 and [::1] in default mode, or the exact selected IP in local-network
 mode. Mutations require a matching HTTP or HTTPS Origin when supplied. Throwaway Redis readiness comes from its own process log.
 
-When the page is served with cold-capable signaling at `/calls`, open it with
-`?stun=stun:stun.example.org:3478`, replacing the example with the provider's
-STUN endpoint. The stock cluster launcher uses warm workers and defaults to host candidates. On a failed carrier
-nomination the page closes the ended call and starts a new call on the deployment
-relay. The [API reference](api_reference.md#cold-call-fallback) describes the event
+The stock cluster demo proxies `/calls` to control and uses warm workers with
+host candidates by default. Only the Linux netns fixture serves the demo page
+with cold-capable signaling at `/calls`. It supplies its local provider STUN
+endpoint in the `stun` query parameter. On failed carrier nomination the page
+closes the ended call and starts a new call on the deployment relay. The [API reference](api_reference.md#cold-call-fallback) describes the event
 and request identity.
 
 ## Chrome continuity script

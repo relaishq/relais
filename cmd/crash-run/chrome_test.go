@@ -193,8 +193,9 @@ func TestChromeRelayChange(t *testing.T) {
 	require.Empty(t, initial.Error)
 	require.Empty(t, initial.Ended)
 	id := strings.TrimPrefix(initial.Path, "/calls/")
-	_, assignment, err := store.RelayOwner(ctx, id)
+	assignment, confirmation, err := store.RelayConfirmation(ctx, id)
 	require.NoError(t, err)
+	require.Equal(t, sessionstore.RelayConfirmDecode, confirmation.Mode, "Chrome must exercise decoded-media confirmation")
 	// A same-run three-second baseline. Each event contributes its largest
 	// observed pause per track, so pooling cannot hide a later stall in a window.
 	t.Log("CHROME_PHASE baseline")

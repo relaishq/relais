@@ -68,18 +68,18 @@ for(const capable of [false,true])test(`Chrome gate samples receiver timestamps 
  let rtp=4800;
  const receiver={track:{kind:'audio'},getSynchronizationSources(){assert.equal(this,receiver);return [{source:999,rtpTimestamp:99},{source:123,rtpTimestamp:rtp}];}};
  class Peer {
-  constructor(){this.iceGatheringState='complete';this.localDescription={sdp:'offer'};}
+  constructor(){this.iceGatheringState='complete';this.connectionState='connected';this.localDescription={sdp:'offer'};}
   close(){this.connectionState='closed';}
   addEventListener(){} removeEventListener(){} getTransceivers(){return [];} addTransceiver(){} getSenders(){return [];}
   async createOffer(){return {};}
   async setLocalDescription(){} async setRemoteDescription(){}
   getReceivers(){return [{track:{kind:'video'},getSynchronizationSources(){throw Error('wrong receiver');}},receiver];}
-  async getStats(){return new Map([['audio',audio],['video',video]]);}
+  async getStats(){return new Map([['audio',audio],['video',video],['T',{type:'transport'}]]);}
  }
  if(capable)Peer.prototype.restartIce=function(){};
  let now=1;
  let createHeaders;
- const timers=[],sandbox={relaisColdCaller:require('./web/cold-caller.js'),location:{search:''},URLSearchParams,RTCPeerConnection:Peer,navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[]})}},fetch:async(path,options)=>{if(path==='/calls')createHeaders=options.headers;return {status:201,text:async()=>'answer',headers:{get:key=>key==='Location'?'/calls/test':capable?'true':null}};},relaisRelayChange:{Controller:class{constructor({end}){this.end=end;}open(){} observe(){}}},performance:{now:()=>now},setTimeout:fn=>timers.push(fn),console:{info(){},error(){}}};
+ const timers=[],sandbox={relaisColdCaller:require('./web/cold-caller.js'),location:{search:''},URLSearchParams,RTCPeerConnection:Peer,navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[]})}},fetch:async(path,options)=>{if(path==='/calls')createHeaders=options.headers;return {status:201,text:async()=>capable && !options?.headers?.['Relais-Cold-Carrier']?'a=candidate:1 1 udp 100 192.0.2.1 32000 typ relay':'answer',headers:{get:key=>key==='Location'?'/calls/test':capable?'true':null}};},relaisRelayChange:{Controller:class{constructor({end}){this.end=end;}open(){} observe(){}}},performance:{now:()=>now},setTimeout:fn=>timers.push(fn),console:{info(){},error(){}}};
  sandbox.window=sandbox;
  vm.runInNewContext(fs.readFileSync(require.resolve('../crash-run/chrome_page.js'),'utf8'),sandbox);
  for(let i=0;i<30 && !sandbox.chromeGate.calls[0].ready;i++)await Promise.resolve();
@@ -92,7 +92,9 @@ for(const capable of [false,true])test(`Chrome gate samples receiver timestamps 
  assert.equal(gate.samples[0].sources.audioRTP,'RTCRtpReceiver.getSynchronizationSources().rtpTimestamp');
  assert.equal(gate.samples[0].sources.audioPackets,'RTCInboundRtpStreamStats.packetsReceived');
  assert.equal(gate.samples[0].sources.videoFrames,'RTCInboundRtpStreamStats.framesDecoded');
+ if(capable){assert.equal(gate.controller.stallEnabled,true);gate.controller.stallEnabled=false;} // Legacy 400.
  rtp=9600;await timers.shift()();
+ if(capable)assert.equal(gate.controller.stallEnabled,false,'sampling a connected carrier must preserve a legacy disable');
  assert.equal(gate.samples[1].audio.rtpTimestamp,9600);
  receiver.getSynchronizationSources=()=>[{source:999,rtpTimestamp:12345}];await timers.shift()();
  assert.equal(gate.samples[2].audio.rtpTimestamp,undefined,'another SSRC cannot supply audio progress');
@@ -199,7 +201,7 @@ function demoStartup({capable=true,ends=[],partialEcho=false,stopOnEnd=false}={}
  const element=()=>({addEventListener(){},value:'pattern',replaceChildren(){},append(){},click(){},textContent:''});
  class Peer {
   constructor(config){this.config=config;this.connectionState='connected';this.iceGatheringState='complete';peers.push(this);}
-  addEventListener(){} removeEventListener(){} getStats(){} getTransceivers(){return [];} addTransceiver(){}
+  addEventListener(){} removeEventListener(){} getStats(){return new Map([['T',{type:'transport'}]]);} getTransceivers(){return [];} addTransceiver(){}
   async createOffer(){return {type:'offer',sdp:'offer-'+peers.length};}
   async setLocalDescription(d){this.localDescription=d;} async setRemoteDescription(d){this.remoteDescription=d;}
   close(){this.connectionState='closed';}

@@ -3,22 +3,26 @@
 const coldCaller = typeof module === 'undefined' ? window.relaisColdCaller : require('../../../../cmd/relais-demo/web/cold-caller.js');
 const {inboundTrack} = coldCaller;
 
-// Only the raw counters are cumulative within one inbound-rtp object.
-// Non-concealed audio is a difference of independently sampled counters.
-function newStream(previous, point, kind) {
-  if (!previous || previous[kind + 'Id'] !== point[kind + 'Id']) return true;
-  const counters = kind === 'audio' ? ['audioTotal','audioConcealed','audioPackets'] : ['video','videoPackets'];
-  return counters.some(key => point[key] < previous[key]);
+function decodePoint(stats, pair, mids) {
+  const rows = [...stats.values()];
+  const audio = inboundTrack(rows,'audio',mids.audio,pair?.transportId);
+  const video = inboundTrack(rows,'video',mids.video,pair?.transportId);
+  return {audio:audio?.totalSamplesReceived - audio?.concealedSamples, video:video?.framesDecoded,
+    audioId:audio?.id, videoId:video?.id, audioTotal:audio?.totalSamplesReceived, audioConcealed:audio?.concealedSamples,
+    audioPackets:audio?.packetsReceived, videoPackets:video?.packetsReceived, rate:stats.get(audio?.codecId)?.clockRate};
+}
+
+function trackPoint(point, kind) {
+  if (kind === 'video') return {id:point.videoId, output:point.video, packets:point.videoPackets,
+    minimum:1, raw:[point.videoPackets,point.video]};
+  return {id:point.audioId, output:point.audio, packets:point.audioPackets, minimum:point.rate / 10,
+    raw:[point.audioPackets, point.audioTotal ?? point.audio, point.audioConcealed ?? 0, point.rate]};
 }
 
 class RestartDecode {
   constructor() { this.window = new coldCaller.DecodeWindow(); }
   observe(now, pair, point) {
-    return this.window.observe(now, pair, [
-      {id:point.audioId, output:point.audio, packets:point.audioPackets, minimum:point.rate / 10,
-        raw:[point.audioPackets, point.audioTotal ?? point.audio, point.audioConcealed ?? 0, point.rate]},
-      {id:point.videoId, output:point.video, packets:point.videoPackets, minimum:1, raw:[point.videoPackets,point.video]},
-    ]);
+    return this.window.observe(now, pair, [trackPoint(point,'audio'), trackPoint(point,'video')]);
   }
 }
 
@@ -33,10 +37,11 @@ class DecodeGaps {
       if (prev) window[kind] = Math.max(window[kind] ?? 0, now - prev.now);
       const value = point[kind];
       if (!Number.isFinite(value)) continue;
-      if (newStream(prev?.point,point,kind)) {
-        this.last[kind] = {point, high:value, now:prev?.now ?? now};
+      const track = trackPoint(point,kind);
+      if (coldCaller.streamChanged(prev?.track,track)) {
+        this.last[kind] = {track, high:value, now:prev?.now ?? now};
       } else {
-        prev.point = point;
+        prev.track = track;
         if (value <= prev.high) continue;
         prev.high = value;
         prev.now = now;
@@ -126,12 +131,8 @@ async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
       const transport = rows.find(row => row.type === 'transport' && row.selectedCandidatePairId);
       const pair = stats.get(transport?.selectedCandidatePairId);
       previousPair = pair?.id;
-      const audio = inboundTrack(rows,'audio',mids.audio);
-      const video = inboundTrack(rows,'video',mids.video);
-      const point = {audio:audio?.totalSamplesReceived - audio?.concealedSamples, video:video?.framesDecoded,
-        audioId:audio?.id, videoId:video?.id, audioTotal:audio?.totalSamplesReceived, audioConcealed:audio?.concealedSamples,
-        audioPackets:audio?.packetsReceived, videoPackets:video?.packetsReceived, rate:stats.get(audio?.codecId)?.clockRate};
-      latest = {now, stats, pair, audio, video, generation:requested, rate:point.rate};
+      const point = decodePoint(stats,pair,mids);
+      latest = {now, stats, pair, audio:stats.get(point.audioId), video:stats.get(point.videoId), generation:requested, rate:point.rate};
       gaps.observe(now, point, began === undefined ? 'baseline' : 'change');
       if (now-lastSnapshot >= 100) {
         gate.samples.push({now, generation:requested, rows:artifactRows(stats,ids)});
@@ -170,7 +171,7 @@ async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
         if (attempt.decode.observe(now, target?.id, point)) {
           const reporting = attempt;
           const report = {generation:reporting.generation, decoded_mids:reporting.required};
-          await new ProgressReporter(reporting.generation,reporting.required).post(path,report);
+          await postProgress(path,report);
           reporting.ack = true;
           trial.ackMs = performance.now()-start;
         }
@@ -218,4 +219,4 @@ async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
   }
 }
 
-if (typeof module !== 'undefined') module.exports = {RestartDecode, DecodeGaps, oldPairResult, inboundTrack, applyChange};
+if (typeof module !== 'undefined') module.exports = {decodePoint, RestartDecode, DecodeGaps, oldPairResult, inboundTrack, applyChange};

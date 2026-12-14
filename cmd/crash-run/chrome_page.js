@@ -57,7 +57,7 @@ chromeGate.addCall=async()=>{
   chromePhase(gate,'gather-ice');
   const {sdp}=await relaisColdCaller.gather(pc,offer);
   chromePhase(gate,'post-call');
-  const headers=relaisColdCaller.createHeaders(pc,hostWait);
+  const headers=await relaisColdCaller.createHeaders(pc,hostWait);
   const response=await fetch('/calls',{method:'POST',headers,body:sdp});
   chromePhase(gate,'read-answer');
   const answer=await response.text();
@@ -99,7 +99,7 @@ chromeGate.addCall=async()=>{
    gate.controller.stallEnabled=!mode.carrier;
    gate.controller.open();
   }
-  const checkedPairs=new Set();let pairProgress;
+  const checkedPairs=new Set();let pairProgress,awaitingCarrier=mode.carrier;
   const sample=async()=>{
    const started=performance.now();
    if(gate.pc!==pc || pc.connectionState==='closed')return;
@@ -109,7 +109,9 @@ chromeGate.addCall=async()=>{
    const statsDone=performance.now();
    gate.phase='stats-observe';
    const all=[...report.values()];
-   if(mode.carrier && pc.connectionState==='connected')gate.controller.stallEnabled=true;
+   if(awaitingCarrier && pc.connectionState==='connected'){
+    awaitingCarrier=false;gate.controller.stallEnabled=true;
+   }
    gate.controller?.observe(all);
    const inbound=kind=>all.find(x=>x.type==='inbound-rtp' && x.kind===kind) || {};
    const audio=inbound('audio');

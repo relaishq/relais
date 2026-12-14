@@ -1,8 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {candidateLines, candidateStats, artifactRows, selected, decoded, ColdCarrierWindow, ProgressReporter, checkCapabilities, checkOfferStatus} = require('./caller.js');
-const {RestartDecode, DecodeGaps, oldPairResult, inboundTrack, applyChange} = require('./change.js');
+const {candidateLines, candidateStats, artifactRows, selected, ColdCarrierWindow, postProgress, checkCapabilities, checkOfferStatus} = require('./caller.js');
+const {decodePoint, RestartDecode, DecodeGaps, oldPairResult, inboundTrack, applyChange} = require('./change.js');
 
 test('blocked UDP requires a 422 and reachable scenarios require a 201', () => {
   checkOfferStatus('udp-blocked', 422);
@@ -214,20 +214,25 @@ test('cold carrier window rejects pair loss, stalled checks and stalled decode',
     assert.throws(() => window().observe(2500,carrierStats(confirmedPair),audio,video),/decode stopped/);
   }
 });
-test('A requires fresh decoded audio and video on the same pair after grace', () => {
-  const track = {type:'inbound-rtp',kind:'audio',mid:'a',totalSamplesReceived:1000,concealedSamples:900};
-  assert.equal(decoded(new Map([['a',track]]),'audio','a'),100);
-  const r = new ProgressReporter(2,['a','v']);
-  assert.equal(r.observe(0,'p',5,1),undefined);
-  assert.equal(r.observe(500,'p',100,20),undefined);
-  assert.equal(r.observe(1000,'p',102,20),undefined);
-  assert.equal(r.observe(1001,'next',102,23),undefined);
-  assert.equal(r.observe(1501,'next',104,24),undefined);
-  assert.equal(r.observe(1900,'next',106,25),undefined);
-  assert.deepEqual(r.observe(2001,'next',107,26),{generation:2,decoded_mids:['a','v']});
+test('cold A uses the selected transport and two intervals of fresh packet and decode progress', () => {
+  const witness = new RestartDecode();
+  const mids = {audio:'a',video:'v'};
+  function observe(now, packets, video) {
+    const rows = [{type:'inbound-rtp',kind:'audio',mid:'a',id:'wrong',transportId:'old',lastPacketReceivedTimestamp:99000},
+      {type:'inbound-rtp',kind:'audio',mid:'a',id:'audio',transportId:'new',totalSamplesReceived:now*48+900,
+        concealedSamples:900,packetsReceived:packets,codecId:'opus'}, {id:'opus',clockRate:48000},
+      {type:'inbound-rtp',kind:'video',mid:'v',id:'video',transportId:'new',framesDecoded:video,packetsReceived:packets}];
+    const point = decodePoint(new Map(rows.map(r=>[r.id,r])),{transportId:'new'},mids);
+    assert.equal(point.audio,now*48);
+    return witness.observe(now,'pair',point);
+  }
+  assert.equal(observe(0,1,1),false);
+  assert.equal(observe(500,2,2),false);
+  assert.equal(observe(1000,2,3),false);
+  assert.equal(observe(1500,3,4),false);
+  assert.equal(observe(2000,4,5),true);
 });
 test('reporter posts the generation and MIDs and requires a 204 acknowledgement', async t => {
-  const reporter = new ProgressReporter(2,['audio','video']);
   const report = {generation:2, decoded_mids:['audio','video']};
   let status = 204;
   t.mock.method(globalThis,'fetch',async (url, opts) => {
@@ -237,9 +242,9 @@ test('reporter posts the generation and MIDs and requires a 204 acknowledgement'
     assert.deepEqual(JSON.parse(opts.body),report);
     return {status};
   });
-  await reporter.post('/calls/id',report);
+  await postProgress('/calls/id',report);
   status = 409;
-  await assert.rejects(reporter.post('/calls/id',report));
+  await assert.rejects(postProgress('/calls/id',report));
 });
 
 test('offer diagnostics keep BUNDLE placement and candidate details without identifying extensions', () => {
@@ -284,7 +289,8 @@ test('uploaded stats retain pair links, consent counts and decoded media across 
   assert.equal(saved.get(pair.remoteCandidateId).priority,50331647);
   assert.equal(saved.get(pair.localCandidateId).address, '<mDNS>');
   assert.equal(saved.get(pair.localCandidateId).relatedAddress, '<IPv4>');
-  assert.equal(decoded(saved, 'audio','0'), 444);
-  assert.equal(decoded(saved, 'video','1'), 23);
+  const point = decodePoint(saved,pair,{audio:'0',video:'1'});
+  assert.equal(point.audio,444);
+  assert.equal(point.video,23);
   assert.deepEqual(artifactRows([...report].reverse(), ids).reverse(), rows);
 });

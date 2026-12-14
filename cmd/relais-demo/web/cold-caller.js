@@ -36,12 +36,16 @@
     }
   }
 
-  function createHeaders(pc, hostWait = false) {
+  async function createHeaders(pc, hostWait = false) {
     const headers = {'Content-Type':'application/sdp'};
     if (typeof pc.restartIce === 'function') {
       headers['Relais-Relay-Change'] = 'true';
-      if (typeof pc.getStats === 'function' && typeof pc.getTransceivers === 'function')
-        headers['Relais-Media-Progress'] = 'true';
+      // After gathering, transport rows can exist before nomination. Without
+      // them we cannot bind decoded MIDs to a selected pair on restart.
+      if (typeof pc.getStats === 'function' && typeof pc.getTransceivers === 'function') {
+        const stats = await pc.getStats();
+        if ([...stats.values()].some(row => row.type === 'transport')) headers['Relais-Media-Progress'] = 'true';
+      }
     }
     // Omit Relais-Request-ID on each new create. Signal mints the bound ID.
     if (hostWait) headers['Relais-Cold-Carrier'] = 'off';
@@ -53,10 +57,12 @@
     const decode = headers.get('Relais-Media-Progress') === 'true';
     const carrier = /^a=candidate:.* typ relay\b/im.test(answer);
     if (carrier && requested['Relais-Cold-Carrier'] === 'off') throw Error('Unexpected carrier answer on host-wait create');
-    if ((carrier && !(restart && decode && requested['Relais-Media-Progress'])) || (decode && !restart) ||
-        (restart && requested['Relais-Media-Progress'] && !decode))
-      throw Error('relay_unsupported: missing capability echo');
-    return {carrier, restart:restart && !!requested['Relais-Relay-Change'], decode:decode && !!requested['Relais-Media-Progress']};
+    const requestedDecode = requested['Relais-Media-Progress'] === 'true';
+    const missingEcho = (decode && !restart) || (restart && requestedDecode && !decode);
+    if (missingEcho) throw Error('relay_unsupported: missing capability echo');
+    const mode = {carrier, restart:restart && requested['Relais-Relay-Change'] === 'true', decode:decode && requestedDecode};
+    if (carrier && !(mode.restart && mode.decode)) throw Error('relay_unsupported: missing capability echo');
+    return mode;
   }
 
   function inboundTrack(rows, kind, mid, transportId) {
@@ -69,6 +75,10 @@
     return newest;
   }
 
+  function streamChanged(previous, current) {
+    return !previous || current.id !== previous.id || current.raw.some((n,i) => n < previous.raw[i]);
+  }
+
   // C0's receive grace followed by two advancing half-second intervals.
   // Reset all MIDs together when the pair, inbound stream or raw counters change.
   class DecodeWindow {
@@ -77,8 +87,7 @@
         this.last = undefined;
         return false;
       }
-      if (!this.last || pair !== this.pair || tracks.some((t,i) => t.id !== this.last[i].id ||
-          t.raw.some((n,j) => n < this.last[i].raw[j]))) {
+      if (!this.last || pair !== this.pair || tracks.some((t,i) => streamChanged(this.last[i], t))) {
         this.pair = pair;
         this.start = now;
         this.base = this.middle = undefined;
@@ -108,7 +117,9 @@
     const generation = Number(response.headers.get('Relais-Relay-Generation'));
     const mids = JSON.parse(response.headers.get('Relais-Required-Mids'));
     const kinds = new Map(pc.getTransceivers().map(t => [t.mid, t.receiver.track.kind]));
-    const target = /^a=candidate:\S+ 1 udp \d+ (\S+) (\d+) typ (\w+)/im.exec(answer);
+    const candidates = answer.match(/^a=candidate:.*$/gim) || [];
+    if (candidates.length !== 1) throw Error('Expected one bundled restart candidate');
+    const target = /^a=candidate:\S+ 1 udp \d+ (\S+) (\d+) typ (\w+)/i.exec(candidates[0]);
     if (!target || !Number.isSafeInteger(generation) || generation <= 0 ||
         (expectedGeneration && generation !== expectedGeneration) ||
         response.headers.get('Relais-Relay-Confirmation') !== 'decode' ||
@@ -134,7 +145,7 @@
     }};
   }
 
-  const api = {configuration, addMedia, gather, createHeaders, accepted, inboundTrack, DecodeWindow, progressReporter};
+  const api = {configuration, addMedia, gather, createHeaders, accepted, inboundTrack, streamChanged, DecodeWindow, progressReporter};
   if (typeof module !== 'undefined') module.exports = api;
   else root.relaisColdCaller = api;
 })(typeof window === 'undefined' ? globalThis : window);

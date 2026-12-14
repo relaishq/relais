@@ -337,7 +337,7 @@
       for(const kind of ['audio','video']) {const track=stream.getTracks().find((t)=>t.kind===kind);if(!track) throw new Error(`missing ${kind} source`);cold.addMedia(s.pc,track,stream);}
       const {sdp}=await cold.gather(s.pc,await s.pc.createOffer());
       if(!active(s)) throw new Error('call ended');
-      const headers=cold.createHeaders(s.pc,!!fallbackLaunch);
+      const headers=await cold.createHeaders(s.pc,!!fallbackLaunch);
       const response=await request('/calls',{method:'POST',headers:{...headers,'X-Relais-Demo-Launch-ID':s.launchId},body:sdp});
       const location=response.headers.get('Location'),body=await response.text();
       if(response.status!==201) throw new Error(`POST /calls ${response.status}: ${body}`);

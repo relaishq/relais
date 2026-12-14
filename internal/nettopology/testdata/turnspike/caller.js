@@ -102,34 +102,11 @@ function selected(report, allocation, type = 'relay', excludedPairIDs = []) {
   if (pair?.state === 'succeeded' && !excludedPairIDs.includes(pair.id)) return pair;
 }
 
-function decoded(report, kind, mid) {
-  const track = [...report.values()].find(r => r.type === 'inbound-rtp' && r.kind === kind && r.mid === mid);
-  if (!track) return undefined;
-  return kind === 'video' ? track.framesDecoded : track.totalSamplesReceived - track.concealedSamples;
-}
-
-// Bind decoded output to the selected pair, receiver MIDs and answer generation.
-// Discard the first 500 ms on the pair, then require fresh progress on both MIDs.
-class ProgressReporter {
-  constructor(generation, mids) { this.generation = generation; this.mids = mids; }
-  observe(now, pair, audio, video) {
-    if (!pair || pair !== this.pair) {
-      this.pair = pair;
-      this.start = now;
-      this.base = undefined;
-    }
-    if (!pair || now - this.start < 500 || !Number.isFinite(audio) || !Number.isFinite(video)) return;
-    if (!this.base) this.base = {now, audio, video};
-    if (now - this.base.now >= 500 && audio > this.base.audio && video > this.base.video)
-      return {generation: this.generation, decoded_mids: this.mids};
-  }
-  async post(path, report) {
-    // Control accepts A for restart generations. Generation zero has no
-    // pending attempt, so the fixture records the cold witness separately.
-    const url = (this.generation === 0 ? '/observe' : '') + path + '/media-progress';
-    const response = await fetch(url, {method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(report)});
-    if (response.status !== 204) throw Error('media-progress status ' + response.status);
-  }
+async function postProgress(path, report) {
+  // Generation zero has no pending restart. The fixture records it separately.
+  const url = (report.generation === 0 ? '/observe' : '') + path + '/media-progress';
+  const response = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(report)});
+  if (response.status !== 204) throw Error('media-progress status ' + response.status);
 }
 
 // After cold A, measure continuous decode on the original selected carrier.
@@ -194,7 +171,7 @@ async function coldCall(gate) {
     const stunErrors = [];
     pc.onicecandidateerror = e => stunErrors.push(e.errorCode);
     const {sdp:posted,gatherMs,srflxSeen} = await cold.gather(pc,offer);
-    const capabilities = cold.createHeaders(pc);
+    const capabilities = await cold.createHeaders(pc);
     const diagnostic = {event:'offer-response', scenario, gatheringState:pc.iceGatheringState, gatherMs, srflxSeen,
       candidates:candidateLines(posted), stunErrorsAtPost:[...stunErrors]};
     const response = await fetch('/calls', {method:'POST', headers:capabilities, body:posted});
@@ -212,7 +189,7 @@ async function coldCall(gate) {
     await pc.setRemoteDescription({type:'answer',sdp:answer});
     const mids = Object.fromEntries(pc.getTransceivers().map(t => [t.receiver.track.kind, t.mid]));
     if (!mids.audio || !mids.video || mids.audio === mids.video) throw Error('missing distinct bundled MIDs');
-    const reporter = new ProgressReporter(0, [mids.audio,mids.video]);
+    const witness = new RestartDecode();
     const allocation = params.get('allocation');
     let coldWindow, cut, cutResponses, callerStillAnswered = false;
     const start = performance.now();
@@ -220,8 +197,8 @@ async function coldCall(gate) {
     while (performance.now() - start < 110000) {
       const stats = await pc.getStats();
       const pair = selected(stats,allocation);
-      const audio = decoded(stats, 'audio', mids.audio);
-      const video = decoded(stats, 'video', mids.video);
+      const point = decodePoint(stats,pair,mids);
+      const {audio,video} = point;
       const now = performance.now();
       gate.samples.push({now, rows:artifactRows(stats, artifactIDs)});
       if (scenario === 'different-ip') {
@@ -236,9 +213,8 @@ async function coldCall(gate) {
           return;
         }
       } else {
-        const progress = reporter.observe(now,pair?.id,audio,video);
-        if (progress && !coldWindow) {
-          await reporter.post(path,progress);
+        if (!coldWindow && witness.observe(now,pair?.id,point)) {
+          await postProgress(path,{generation:0,decoded_mids:[mids.audio,mids.video]});
           coldWindow = new ColdCarrierWindow(allocation,now,pair,audio,video);
           if (change) {
             await changeCall(gate, pc, path, mids, params, pair.id, artifactIDs);
@@ -261,7 +237,7 @@ async function coldCall(gate) {
   }
 }
 
-if (typeof module !== 'undefined') module.exports = {candidateLines, candidateStats, artifactRows, selected, decoded, ColdCarrierWindow, ProgressReporter, checkCapabilities, checkOfferStatus};
+if (typeof module !== 'undefined') module.exports = {candidateLines, candidateStats, artifactRows, selected, ColdCarrierWindow, postProgress, checkCapabilities, checkOfferStatus};
 if (typeof window !== 'undefined') {
   window.gate = {samples:[],done:false,error:''};
   coldCall(window.gate).catch(err => {window.gate.error = String(err);}).finally(() => {window.gate.done = true;});

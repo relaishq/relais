@@ -46,7 +46,8 @@ For a first call on a cold deployment, configure the caller with the provider's
 STUN URL. The worker owns the TURN allocation. Send the gathered SDP when ICE
 gathering completes, 100 ms after the first server-reflexive candidate, or after
 1 s of gathering, whichever comes first. Carrier admission requires a usable
-public IPv4 UDP candidate and both capability echoes on the 201 response.
+public IPv4 UDP candidate and both capability requests. The caller must see
+both echoes on the 201 response.
 An ordinary host answer can have no capability echoes. A carrier answer with
 either echo missing must be deleted. See the [create retry rules](#cold-call-fallback)
 for nomination failure.
