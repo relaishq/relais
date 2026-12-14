@@ -17,6 +17,8 @@ type CarrierCredentials interface {
 	Mint(context.Context, sessionstore.WakeReservation) (mediaworker.CarrierConfig, error)
 }
 
+const carrierCredentialLifetime = 30 * time.Minute
+
 // StaticCarrierCredentials uses a locally configured TURN REST shared secret.
 // Only the derived 30-minute credential crosses the worker command link.
 type StaticCarrierCredentials struct {
@@ -31,7 +33,7 @@ func (p StaticCarrierCredentials) Mint(ctx context.Context, _ sessionstore.WakeR
 	if !p.Server.Addr().Is4() || p.Server.Port() == 0 || len(p.Secret) == 0 {
 		return mediaworker.CarrierConfig{}, errors.New("invalid static TURN configuration")
 	}
-	name, password, err := turn.GenerateLongTermTURNRESTCredentials(string(p.Secret), rand.Text(), 30*time.Minute)
+	name, password, err := turn.GenerateLongTermTURNRESTCredentials(string(p.Secret), rand.Text(), carrierCredentialLifetime)
 	return mediaworker.CarrierConfig{Server: p.Server, Username: name, Password: password}, err
 }
 

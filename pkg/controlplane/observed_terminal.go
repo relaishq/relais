@@ -28,6 +28,12 @@ func (d observedCleanup) key() string {
 	return observedCleanupPrefix + strconv.FormatUint(d.Lease.Epoch, 10) + ":" + d.Lease.SessionID
 }
 
+// The private TURN allocation has no deployment relay route. Keep an empty
+// slot list for carrier-only cleanup so the receipt can still retire frames.
+func (d *observedCleanup) omitCarrierRoute() {
+	d.Slots = slices.DeleteFunc(d.Slots, func(slot string) bool { return slot == "turn:"+d.Lease.SessionID })
+}
+
 func (d *observedCleanup) persist(ctx context.Context, journal sessionstore.CleanupJournal, authority sessionstore.ControlLease) error {
 	data, err := json.Marshal(d)
 	if err != nil {
@@ -83,6 +89,7 @@ func (p *Plane) persistObservedCleanup(ctx context.Context, c *call) error {
 		slot, err := p.store.(sessionstore.RelayAssignments).TerminalRelaySlot(ctx, d.Lease)
 		if err == nil {
 			d.Slots = []string{slot}
+			d.omitCarrierRoute()
 		}
 	}
 	return p.writeObservedCleanup(ctx, c, authority)
@@ -143,6 +150,7 @@ func (p *Plane) restoreObservedCleanups(records map[string]json.RawMessage) erro
 		if key != d.key() || d.Lease.Epoch == 0 || d.Lease.SessionID == "" || !d.Lease.Worker.IsValid() || d.Slots == nil {
 			return fmt.Errorf("controlplane: invalid observed cleanup record %q", key)
 		}
+		d.omitCarrierRoute() // includes debts persisted before carrier slots were omitted
 		p.mu.Lock()
 		if p.restart.cleanups[key] == nil {
 			p.restart.cleanups[key] = &call{id: d.Lease.SessionID, lossLease: d.Lease, terminal: true, cleanupPending: true, cleanupRestored: true, observedCleanup: &d}

@@ -64,11 +64,19 @@ apply. With a single relay, losing that host can still end the call.
 
 Keep the provider minting secret with authorized ingress control/activation.
 Signal and the media host have no access. Keep the account token operator-only.
-The static provider is opt-in on control. Set `-cold-carrier-worker` to a listed
-dial-out worker, `-cold-carrier-server` to its UDP4 TURN service address and
-`RELAIS_TURN_SHARED_SECRET` in the control environment. This configuration
-requires standalone Redis. Use a 30 min, non-renewed worker credential and revoke it at release where
-supported. Release on call end, abandon or shutdown. TURN Refresh can renew
+Both providers require standalone Redis and a listed dial-out worker selected
+with `-cold-carrier-worker`.
+
+- For static TURN, set `-cold-carrier-server` to its UDP4 address and
+  `RELAIS_TURN_SHARED_SECRET` in the control environment. The credential lasts 30 min.
+- For Cloudflare, set `-cold-carrier-provider=cloudflare`, supply
+  `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` in the control environment, and set
+  `-cold-carrier-max-lifetime` to the deployment's enforced upper bound on worker
+  lifetime. Control requests a TTL of at least 30 min and at least that bound
+  plus the 1 min create retry window. The worker uses the UDP endpoint on port 3478.
+
+A live allocation needs the issued credential to renew its peer permissions.
+Release on call end, abandon or shutdown. TURN Refresh can renew
 the default 600 s allocation lifetime. Credential expiry and the function's
 maximum lifetime backstop cleanup. Select a provider whose terms permit the
 workload. Confirm web voice-agent use before choosing a production default.

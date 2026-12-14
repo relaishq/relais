@@ -31,7 +31,7 @@ func (r *Redis) ClaimCarrier(ctx context.Context, guard ControlLease, id string,
 	if guard.Holder == "" || !a.valid() {
 		return Lease{}, ErrRelayTransition
 	}
-	return r.claim(ctx, id, owner, ttl, &carrierClaim{guard, a})
+	return r.claimWithRetry(ctx, id, owner, ttl, &carrierClaim{guard, a})
 }
 
 func encodeCarrier(r CarrierRecord) string {

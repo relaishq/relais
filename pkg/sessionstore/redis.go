@@ -661,10 +661,14 @@ func candidateLease(id, epoch string, worker OwnerID) Lease {
 	return Lease{SessionID: id, Worker: worker, Epoch: n}
 }
 func (r *Redis) Claim(ctx context.Context, id string, worker OwnerID, ttl time.Duration) (Lease, error) {
+	return r.claimWithRetry(ctx, id, worker, ttl, nil)
+}
+
+func (r *Redis) claimWithRetry(ctx context.Context, id string, worker OwnerID, ttl time.Duration, carrier *carrierClaim) (Lease, error) {
 	var lease Lease
 	var err error
 	for range 3 {
-		lease, err = r.claim(ctx, id, worker, ttl, nil)
+		lease, err = r.claim(ctx, id, worker, ttl, carrier)
 		if !errors.Is(err, errEpochOvertaken) {
 			return lease, err
 		}

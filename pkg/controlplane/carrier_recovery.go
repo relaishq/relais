@@ -202,6 +202,11 @@ func (p *Plane) reconcileCarrier(ctx context.Context, id string) error {
 		}
 		return nil
 	}
+	if inv.AnswerCommitted {
+		if c, err := p.lookup(id); err == nil {
+			c.coldAnswerCommitted.Store(true)
+		}
+	}
 	worker, ok := w.worker.(carrierWorker)
 	if !ok {
 		return ErrNotReady

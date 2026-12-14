@@ -51,6 +51,8 @@ func run() error {
 	dynamic := flag.Bool("worker-registration", false, "accept authenticated workers by name without fixed addresses")
 	retirementGrace := flag.Duration("worker-retirement-grace", 0, "time to retain a recovered dynamic worker after last contact (0 uses 2m)")
 	carrierWorker := flag.String("cold-carrier-worker", "", "dial-out worker reserved for cold TURN admission")
+	carrierProvider := flag.String("cold-carrier-provider", "static", "TURN credential provider: static or cloudflare")
+	carrierMaxLifetime := flag.Duration("cold-carrier-max-lifetime", 0, "maximum time a Cloudflare carrier allocation can remain live (deployment worker lifetime bound)")
 	carrierServer := flag.String("cold-carrier-server", "", "IPv4 UDP TURN server using RELAIS_TURN_SHARED_SECRET")
 	workerCallCap := flag.Int("worker-call-cap", 0, "hard calls plus incoming reservations per worker (0 = unlimited)")
 	version := buildinfo.VersionFlag(flag.CommandLine)
@@ -117,17 +119,12 @@ func run() error {
 		return err
 	}
 	defer func() { _ = frames.Close() }()
-	var provider controlplane.CarrierCredentials
-	if *carrierServer != "" || *carrierWorker != "" {
-		if !store.SupportsCarriers() {
-			return sessionstore.ErrCarrierUnsupported
-		}
-		endpoint, err := netip.ParseAddrPort(*carrierServer)
-		secret := os.Getenv("RELAIS_TURN_SHARED_SECRET")
-		if err != nil || !endpoint.Addr().Is4() || endpoint.Port() == 0 || secret == "" || *carrierWorker == "" {
-			return errors.New("cold carrier requires an IPv4 TURN endpoint, a worker name and RELAIS_TURN_SHARED_SECRET")
-		}
-		provider = controlplane.StaticCarrierCredentials{Server: endpoint, Secret: []byte(secret)}
+	provider, err := coldCarrierCredentials(*carrierProvider, *carrierWorker, *carrierServer, *carrierMaxLifetime)
+	if err != nil {
+		return err
+	}
+	if provider != nil && !store.SupportsCarriers() {
+		return sessionstore.ErrCarrierUnsupported
 	}
 	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
 		CarrierCredentials: provider, CarrierWorker: *carrierWorker, UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
@@ -314,5 +311,34 @@ func registerRelayLoop(ctx context.Context, plane *controlplane.Plane, slot stri
 			delay = 100 * time.Millisecond
 		case <-timer.C:
 		}
+	}
+}
+
+func coldCarrierCredentials(kind, worker, server string, maxLifetime time.Duration) (controlplane.CarrierCredentials, error) {
+	switch kind {
+	case "static":
+		if maxLifetime != 0 {
+			return nil, errors.New("-cold-carrier-max-lifetime applies to the Cloudflare TURN provider")
+		}
+		if server == "" && worker == "" {
+			return nil, nil
+		}
+		endpoint, err := netip.ParseAddrPort(server)
+		secret := os.Getenv("RELAIS_TURN_SHARED_SECRET")
+		if err != nil || !endpoint.Addr().Is4() || endpoint.Port() == 0 || secret == "" || worker == "" {
+			return nil, errors.New("cold carrier requires an IPv4 TURN endpoint, a worker name and RELAIS_TURN_SHARED_SECRET")
+		}
+		return controlplane.StaticCarrierCredentials{Server: endpoint, Secret: []byte(secret)}, nil
+	case "cloudflare":
+		if worker == "" || server != "" {
+			return nil, errors.New("cold carrier with Cloudflare TURN requires -cold-carrier-worker and obtains its endpoint from the credential service")
+		}
+		provider, err := controlplane.NewCloudflareCarrierCredentials(os.Getenv("CF_TURN_KEY_ID"), os.Getenv("CF_TURN_API_TOKEN"), maxLifetime)
+		if err != nil {
+			return nil, err
+		}
+		return provider, nil
+	default:
+		return nil, errors.New("unknown cold carrier credential provider")
 	}
 }

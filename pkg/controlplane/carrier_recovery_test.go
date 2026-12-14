@@ -22,6 +22,7 @@ type recoveryCarrierWorker struct {
 	inv              mediaworker.InstalledSession
 	commands         []sessionstore.CarrierRecord
 	loseAck          bool
+	answerCommits    int
 	physicalReleases int
 	allocation       net.PacketConn
 }
@@ -29,7 +30,10 @@ type recoveryCarrierWorker struct {
 func (w *recoveryCarrierWorker) Status(context.Context) (mediaworker.WorkerStatus, error) {
 	return mediaworker.WorkerStatus{Instance: w.OwnerID().Instance, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{w.inv}}, nil
 }
-func (w *recoveryCarrierWorker) CommitColdAnswer(context.Context, string) error { return nil }
+func (w *recoveryCarrierWorker) CommitColdAnswer(context.Context, string) error {
+	w.answerCommits++
+	return nil
+}
 func (w *recoveryCarrierWorker) AbortCarrierRestart(ctx context.Context, cmd mediaworker.CarrierCommand) error {
 	return w.AbortRelayRestart(ctx, cmd.Record.CallID, cmd.Record.Generation)
 }
@@ -153,6 +157,8 @@ func TestColdCarrierRestartCuts(t *testing.T) {
 				require.Equal(t, alloc, result.CarrierAllocation)
 				switch cut {
 				case "turn_active_r1_pending", "r1_committed_without_A":
+					require.NoError(t, next.commitColdAnswer(ctx, id))
+					require.Zero(t, w.answerCommits, "matching committed inventory settles the handoff after restart")
 					if cut == "r1_committed_without_A" {
 						require.Empty(t, a.Pending)
 						require.Empty(t, w.commands, "partial A cannot release")

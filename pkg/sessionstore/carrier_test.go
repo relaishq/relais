@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/relaishq/relais/internal/redistestcluster"
 	"github.com/stretchr/testify/require"
 )
@@ -105,4 +106,12 @@ func TestCarrierClaimAndUpdatesFenceControlAndAllocation(t *testing.T) {
 		require.Equal(t, ended, got)
 		require.Equal(t, current, actual)
 	})
+}
+
+func TestRedisClusterRefusesCarrierClaim(t *testing.T) {
+	r := &Redis{client: &redis.ClusterClient{}}
+	require.False(t, r.SupportsCarriers())
+	_, err := r.ClaimCarrier(t.Context(), ControlLease{}, "call", OwnerID{}, time.Minute, CarrierAllocation{})
+	require.ErrorIs(t, err, ErrCarrierUnsupported)
+	require.ErrorContains(t, err, "Redis Cluster is unsupported")
 }

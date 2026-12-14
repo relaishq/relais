@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -101,7 +102,7 @@ func (h *overtakeHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (cont
 	return ctx, nil
 }
 func TestRedisRetriesOvertakenEpochWithFreshCandidates(t *testing.T) {
-	for _, op := range []string{"claim", "transfer"} {
+	for _, op := range []string{"claim", "carrier", "transfer"} {
 		t.Run(op, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
@@ -116,10 +117,24 @@ func TestRedisRetriesOvertakenEpochWithFreshCandidates(t *testing.T) {
 			}
 			r.maintenance.Wait()
 			h := &overtakeHook{store: r, op: op}
+			var guard ControlLease
+			if op == "carrier" {
+				guard, err = r.ClaimControl(ctx, "control", 30*time.Second)
+				require.NoError(t, err)
+				h.op = "claim"
+			}
 			r.client.AddHook(redisFaultHook{h})
-			if op == "claim" {
+			switch op {
+			case "claim":
 				lease, err = r.Claim(ctx, "retry-claim", a, time.Minute)
-			} else {
+			case "carrier":
+				addr := netip.MustParseAddrPort("127.0.0.1:12345")
+				lease, err = r.ClaimCarrier(ctx, guard, "retry-claim", a, time.Minute, CarrierAllocation{Nonce: "nonce", Public: addr, Private: addr, SlotEpoch: 1})
+				require.NoError(t, err)
+				rec, _, e := r.Carrier(ctx, lease.SessionID)
+				require.NoError(t, e)
+				require.Equal(t, lease.Epoch, rec.Epoch)
+			default:
 				lease, err = r.Transfer(ctx, lease, b, time.Minute)
 			}
 			require.NoError(t, err)

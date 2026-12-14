@@ -64,7 +64,7 @@ type CarrierStore interface {
 	CASCarrier(context.Context, ControlLease, RelayAssignment, RelayAssignment, CarrierRecord, CarrierRecord) error
 }
 
-var ErrCarrierUnsupported = errors.New("sessionstore: carrier requires atomic session and control fencing")
+var ErrCarrierUnsupported = errors.New("sessionstore: TURN carrier requires atomic session and control fencing; Redis Cluster is unsupported")
 
 func initialCarrier(id string, owner OwnerID, epoch uint64, alloc CarrierAllocation) CarrierRecord {
 	return CarrierRecord{CarrierAllocation: alloc, CallID: id, Owner: owner, Epoch: epoch, Slot: "turn:" + id, Release: CarrierActive}
