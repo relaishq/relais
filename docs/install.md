@@ -254,7 +254,7 @@ deploy/local/stop.sh
 
 `BIN=/absolute/path/to/bin deploy/local/start.sh` is the environment equivalent.
 Source-built custom workers can use `-worker-bin PATH -agent NAME` with
-`relais-demo` and `deploy/local/start.sh -single-relay`. Custom Go agents require a single relay.
+`relais-demo` and `deploy/local/start.sh -single-relay`.
 The local script also accepts
 `WORKER_BIN`/`AGENT` and saves the resolved selection for worker restart. The
 [agent guide](build-an-agent.md#hear-it-in-your-browser) gives the keyless example.

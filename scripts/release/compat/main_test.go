@@ -22,7 +22,7 @@ import (
 func copyContractRoot(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	paths := []string{"scripts/release/compatibility-policy.json", "scripts/release/compatibility.json", "pkg/sessionstore/testdata/script-contract.json", fmt.Sprintf("internal/privateapi/testdata/contract-v%d.json", privateapi.ContractVersion), "pkg/mediaworker/state.go", "pkg/mediaworker/relay_restart.go", "pkg/mediaworker/agent_v2.go", "pkg/mediaworker/bridge_output.go", "pkg/mediaworker/component_snapshot.go", "pkg/mediaworker/handover.go", "internal/componentcodec/binary.go", "internal/componentcodec/auth.go", "pkg/sessionstore/components.go", "pkg/agent/agent.go", "pkg/framecache/redis.go", "cmd/relais-load/soak.go", fmt.Sprintf("pkg/sessionstore/testdata/key-contract-v%d.json", sessionstore.KeyContractVersion), fmt.Sprintf("pkg/framecache/testdata/key-contract-v%d.json", sessionstore.KeyContractVersion), fmt.Sprintf("internal/relayleg/testdata/contract-v%d.json", relayleg.ContractVersion)}
+	paths := []string{"scripts/release/compatibility-policy.json", "scripts/release/compatibility.json", "pkg/sessionstore/testdata/script-contract.json", fmt.Sprintf("internal/privateapi/testdata/contract-v%d.json", privateapi.ContractVersion), "pkg/mediaworker/state.go", "pkg/mediaworker/relay_restart.go", "pkg/mediaworker/agent_v2.go", "pkg/mediaworker/bridge_output.go", "pkg/mediaworker/component_snapshot.go", "pkg/mediaworker/handover.go", "internal/componentcodec/binary.go", "internal/componentcodec/relay.go", "internal/componentcodec/auth.go", "pkg/sessionstore/components.go", "pkg/agent/agent.go", "pkg/framecache/redis.go", "cmd/relais-load/soak.go", fmt.Sprintf("pkg/sessionstore/testdata/key-contract-v%d.json", sessionstore.KeyContractVersion), fmt.Sprintf("pkg/framecache/testdata/key-contract-v%d.json", sessionstore.KeyContractVersion), fmt.Sprintf("internal/relayleg/testdata/contract-v%d.json", relayleg.ContractVersion)}
 	scripts, err := filepath.Glob("../../../pkg/sessionstore/redis*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -75,6 +75,8 @@ func TestCheckRejectsFormatMutationWithoutManifestUpdate(t *testing.T) {
 		{"control", "pkg/mediaworker/agent_v2.go", "controlSessionStateVersion = 9", "controlSessionStateVersion = 11"},
 		{"split", "pkg/mediaworker/component_snapshot.go", "Version: 10", "Version: 11"},
 		{"component", "internal/componentcodec/binary.go", "[]byte{10, kind}", "[]byte{11, kind}"},
+		{"relay transport", "internal/componentcodec/relay.go", "const RelayTransportVersion = 12", "const RelayTransportVersion = 13"},
+		{"agent relay snapshot", "pkg/mediaworker/relay_restart.go", "const agentRelayStateVersion = 12", "const agentRelayStateVersion = 13"},
 		{"metadata", "internal/componentcodec/auth.go", "m.Format != 10", "m.Format != 11"},
 		{"encryption", "internal/componentcodec/auth.go", "header := []byte{1, keyID}", "header := []byte{2, keyID}"},
 		{"legacy-encryption", "pkg/sessionstore/redis.go", "header := []byte{1, r.activeKey}", "header := []byte{2, r.activeKey}"},

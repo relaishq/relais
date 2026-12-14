@@ -78,12 +78,6 @@ func TestLocalCustomAgentCall(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			call, err := h.Dial(ctx, callharness.CallOptions{Worker: -1})
-			if profile == "relay-set" {
-				require.ErrorContains(t, err, "400 Bad Request")
-				require.ErrorContains(t, err, `"code":"relay_unsupported"`)
-				require.ErrorContains(t, err, "for example, custom Go agents require a single relay")
-				return
-			}
 			require.NoError(t, err)
 			began := time.Now()
 			require.NoError(t, call.SendMedia(ctx, 500*time.Millisecond))

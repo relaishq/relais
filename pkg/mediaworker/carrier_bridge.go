@@ -39,7 +39,7 @@ func (w *Worker) createCarrierSession(ctx context.Context, raw string, cfg Carri
 
 func (w *Worker) createAuthorizedCarrier(ctx context.Context, raw string, cfg CarrierConfig, eligible func(netip.Addr) bool, local netip.AddrPort, guard sessionstore.ControlLease) (id, answer string, lease sessionstore.Lease, err error) {
 	leg, ok := w.conn.(*relayConn)
-	if !ok || w.cfg.SplitCheckpoints {
+	if !ok {
 		return "", "", lease, ErrRelayUnsupported
 	}
 	if w.cfg.StoreProfile && guard.Holder == "" {

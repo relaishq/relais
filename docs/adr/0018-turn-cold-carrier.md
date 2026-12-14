@@ -30,8 +30,13 @@ apply. With a single relay, losing that host can still end the call.
    Otherwise, carrier admission requires mutation-ready control, a configured
    provider, a link-ready cold worker or launcher, and an eligible offer. The
    ordinary worker/relay readiness check still governs ordinary placement.
-   Agent-v2 and split-checkpoint sessions use host-wait until their relay
-   change is qualified.
+   Agent-v2 sessions keep the same agent during the ICE restart and rollback.
+   The planned move after TURN release transfers the exact agent state, including
+   buffered input. In split checkpoints, the relay path and current ICE
+   credentials live in the mutable transport component (version 12). The
+   immutable setup, working state and conversation history keep their v10
+   component formats. A single-blob agent snapshot with a relay path uses
+   version 12. Workers must support these formats before taking such calls.
 2. The caller configures STUN-only ICE servers. Send the offer 100 ms after
    the first server-reflexive candidate, or at 1 s, whichever comes first.
    To qualify for the carrier, the offer must contain a usable public IPv4 UDP candidate.

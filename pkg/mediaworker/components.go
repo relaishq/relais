@@ -95,10 +95,17 @@ func splitSessionComponents(snap snapshot, history, expectedSetup []byte) (sessi
 	if address.Addr().Is4In6() {
 		address = netip.AddrPortFrom(address.Addr().Unmap(), address.Port())
 	}
-	c.Setup, err = marshalComponent(componentSetup, connectionSetupComponent{
+	fixed := connectionSetupComponent{
 		ID: s.ID, LocalUfrag: s.ICE.LocalUfrag, LocalPwd: s.ICE.LocalPwd, RemoteUfrag: s.ICE.RemoteUfrag, RemotePwd: s.ICE.RemotePwd,
 		Certificate: s.DTLS.Certificate, PrivateKey: s.DTLS.PrivateKey, CallerFingerprintHash: s.DTLS.CallerFingerprintHash, CallerFingerprint: s.DTLS.CallerFingerprint, DTLS: setup,
-	})
+	}
+	var path *componentcodec.RelayPath
+	if relay := s.ICE.Relay; relay != nil {
+		path = &componentcodec.RelayPath{LocalUfrag: fixed.LocalUfrag, LocalPwd: fixed.LocalPwd, RemoteUfrag: fixed.RemoteUfrag, RemotePwd: fixed.RemotePwd,
+			Slot: relay.ID, Leg: relay.Leg.String(), Public: relay.Public.String(), RestartIdentity: s.RestartIdentity}
+		fixed.LocalUfrag, fixed.LocalPwd, fixed.RemoteUfrag, fixed.RemotePwd = s.ID, "", "", ""
+	}
+	c.Setup, err = marshalComponent(componentSetup, fixed)
 	if err != nil {
 		return c, err
 	}
@@ -115,10 +122,10 @@ func splitSessionComponents(snap snapshot, history, expectedSetup []byte) (sessi
 			return c, fmt.Errorf("%w: v10 host metadata exceeds 2048 bytes", errBadState)
 		}
 	}
-	c.Transport, err = marshalComponent(componentTransport, transportComponent{
+	c.Transport, err = componentcodec.MarshalTransport(transportComponent{
 		LegacyVersion: s.Version, RemoteAddr: address.String(), DTLS: progress, Profile: uint16(s.SRTP.Profile), Inbound: s.SRTP.Inbound, Received: s.SRTP.Received,
 		Audio: componentTrack(s.Audio), Video: componentTrack(s.Video), Checkpoint: componentCheckpointState(s.Checkpoint), Progress: componentProgress(s.Agent.Progress), AgentRevision: s.Agent.Revision, Host: host,
-	})
+	}, path)
 	if err != nil {
 		return c, err
 	}
@@ -136,13 +143,16 @@ func splitSessionComponents(snap snapshot, history, expectedSetup []byte) (sessi
 // confirmed planned moves exact; the adapter contains no second sequence rule.
 func assembleSessionComponents(c sessionComponents, stateVersion uint32) (snapshot, []byte, error) {
 	var setup connectionSetupComponent
-	var transport transportComponent
+	transport, path, err := componentcodec.UnmarshalTransport(c.Transport)
+	if err != nil {
+		return snapshot{}, nil, fmt.Errorf("%w: %w", errBadState, err)
+	}
 	var work, history []byte
 	for _, item := range []struct {
 		data  []byte
 		kind  byte
 		value any
-	}{{c.Setup, componentSetup, &setup}, {c.Transport, componentTransport, &transport}, {c.Work, componentWork, &work}, {c.History, componentHistory, &history}} {
+	}{{c.Setup, componentSetup, &setup}, {c.Work, componentWork, &work}, {c.History, componentHistory, &history}} {
 		if err := unmarshalComponent(item.data, item.kind, item.value); err != nil {
 			return snapshot{}, nil, err
 		}
@@ -177,8 +187,16 @@ func assembleSessionComponents(c sessionComponents, stateVersion uint32) (snapsh
 	state.SRTP.Profile = srtp.ProtectionProfile(transport.Profile)
 	state.SRTP.Inbound, state.SRTP.Received = transport.Inbound, transport.Received
 	snap := snapshot{Version: state.Version, State: state, DTLSConnection: dtlsBytes}
-	if transport.LegacyVersion < 7 || transport.LegacyVersion > 9 {
+	if !path.HostVersionOK(transport.LegacyVersion) {
 		return snapshot{}, nil, fmt.Errorf("%w: %w: v10 host version", errBadState, errStateVersion)
+	}
+	if err := path.Validate(setup); err != nil {
+		return snapshot{}, nil, fmt.Errorf("%w: %w", errBadState, err)
+	}
+	if path != nil {
+		snap.State.ICE = iceState{LocalUfrag: path.LocalUfrag, LocalPwd: path.LocalPwd, RemoteUfrag: path.RemoteUfrag, RemotePwd: path.RemotePwd, RemoteAddr: addr,
+			Relay: &RelaySlot{ID: path.Slot, Leg: netip.MustParseAddrPort(path.Leg), Public: netip.MustParseAddrPort(path.Public)}}
+		snap.State.RestartIdentity = path.RestartIdentity
 	}
 	if err := validateSnapshot(&snap); err != nil {
 		return snapshot{}, nil, fmt.Errorf("%w: %w", errBadState, err)

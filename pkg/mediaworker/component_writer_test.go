@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"net/netip"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -194,7 +196,7 @@ func TestSplitPrivateEnvelopeGoldens(t *testing.T) {
 		name    string
 		history []byte
 		control bool
-	}{{"empty", nil, false}, {"history", []byte("bounded fixture conversation"), false}, {"control", []byte("bounded fixture conversation"), true}} {
+	}{{"empty", nil, false}, {"history", []byte("bounded fixture conversation"), false}, {"control", []byte("bounded fixture conversation"), true}, {"relay", []byte("bounded fixture conversation"), true}} {
 		t.Run(test.name, func(t *testing.T) {
 			snap := componentFixture(t)
 			if !test.control {
@@ -203,6 +205,12 @@ func TestSplitPrivateEnvelopeGoldens(t *testing.T) {
 				snap.State.Agent.V2.Controls = nil
 				snap.State.Version = 8
 				snap.Version = 8
+			}
+			if test.name == "relay" {
+				snap.Version, snap.State.Version = agentRelayStateVersion, agentRelayStateVersion
+				snap.State.ICE.LocalUfrag = snap.State.ID + "+3"
+				snap.State.ICE.Relay = &RelaySlot{ID: "r1", Leg: netip.MustParseAddrPort("127.0.0.1:4040"), Public: netip.MustParseAddrPort("192.0.2.1:5050")}
+				snap.State.RestartIdentity = strings.Repeat("b", 64)
 			}
 			snap.split = &componentSnapshotState{history: test.history}
 			data, err := json.Marshal(snap)
