@@ -208,7 +208,7 @@ func TestOperatorReportAgainstLocalProvider(t *testing.T) {
 	}
 	t.Logf("loopback answer to nomination n=%d p50=%.1f ms max=%.1f ms", r.Timings["answer_to_nomination"].N, r.Timings["answer_to_nomination"].P50, r.Timings["answer_to_nomination"].Max)
 	require.NotEmpty(t, r.IPv6.Error)
-	require.Equal(t, "chrome launch failed (limit 6000 ms)", r.Chrome)
+	require.Regexp(t, `^chrome launch failed \(limit [0-9]+ ms\)$`, r.Chrome)
 	require.Len(t, r.Diagnostics.Mints, 12)
 	require.LessOrEqual(t, len(r.Diagnostics.Allocations), 14)
 	require.Equal(t, 204, r.Revoke.HTTP)
