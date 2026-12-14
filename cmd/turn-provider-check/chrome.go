@@ -103,7 +103,7 @@ func chromeCall(ctx context.Context, p provider, dir, binary string) error {
 		}
 		return nil
 	}
-	if err := phase("launch", 6*time.Second); err != nil {
+	if err := phase("launch", 20*time.Second); err != nil {
 		return err
 	}
 	if err := phase("navigate", 3*time.Second, chromedp.Navigate(page.URL+"/?"+query.Encode())); err != nil {

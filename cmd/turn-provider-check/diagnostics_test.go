@@ -210,7 +210,7 @@ func TestBrowserReportsCurrentPhaseOnTimeout(t *testing.T) {
 			chromeJS = fmt.Sprintf("window.probeStep = %d;", i+1)
 			t.Cleanup(func() { chromeJS = original })
 			f := newFixture(t, "udp4", "127.0.0.1:0")
-			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 			defer cancel()
 			err := chromeCall(ctx, f.provider, t.TempDir(), binary)
 			require.Error(t, err)
