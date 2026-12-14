@@ -29,8 +29,8 @@ type carrierICE struct {
 	transactions sync.Map // transaction ID -> *carrierGeneration
 }
 type carrierConsentRequest struct {
-	peer  netip.AddrPort
-	until time.Time
+	peer   netip.AddrPort
+	sentAt time.Time
 }
 type carrierGeneration struct {
 	permitted map[netip.Addr]bool
@@ -46,13 +46,13 @@ type carrierGeneration struct {
 	selected  netip.AddrPort
 }
 type carrierPair struct {
-	addr                     netip.AddrPort
-	priority                 uint32
-	valid, triggered, wanted bool
-	request                  *stun.Message
-	sentRole                 ice.Role
-	retries                  int
-	next, lastOK             time.Time
+	addr                      netip.AddrPort
+	priority                  uint32
+	valid, triggered, wanted  bool
+	request                   *stun.Message
+	sentRole                  ice.Role
+	retries                   int
+	requestSent, next, lastOK time.Time
 }
 
 const carrierCheckInterval = 50 * time.Millisecond
@@ -210,7 +210,7 @@ func (g *carrierGeneration) clear(p *carrierPair) {
 }
 func (g *carrierGeneration) pruneConsent(now time.Time) {
 	for id, req := range g.consents {
-		if now.IsZero() || !now.Before(req.until) {
+		if now.IsZero() || !now.Before(req.sentAt.Add(g.s.worker.cfg.consentTimeout)) {
 			delete(g.consents, id)
 			g.carrier.transactions.Delete(id)
 		}
@@ -314,7 +314,7 @@ func (g *carrierGeneration) send(p *carrierPair, now time.Time) {
 	if g.selected == p.addr {
 		g.pruneConsent(now)
 		m := stun.MustBuild(stun.TransactionID, stun.BindingRequest, username, key, stun.Fingerprint)
-		g.consents[m.TransactionID] = carrierConsentRequest{p.addr, now.Add(g.s.worker.cfg.consentTimeout)}
+		g.consents[m.TransactionID] = carrierConsentRequest{p.addr, now}
 		g.carrier.transactions.Store(m.TransactionID, g)
 		_, _ = g.sendCheck(m.Raw, p.addr)
 		p.next = nextCarrierConsent(now)
@@ -327,6 +327,9 @@ func (g *carrierGeneration) send(p *carrierPair, now time.Time) {
 		}
 		attrs = append(attrs, key, stun.Fingerprint)
 		p.request = stun.MustBuild(attrs...)
+		// Retries reuse this transaction ID. A response can acknowledge
+		// the first send even when it arrives after a retransmission.
+		p.requestSent = now
 		p.sentRole = g.role
 		g.carrier.transactions.Store(p.request.TransactionID, g)
 	}
@@ -348,18 +351,21 @@ func (c *carrierICE) response(msg *stun.Message, from, leg netip.AddrPort) {
 	if !g.live() || stun.NewShortTermIntegrity(g.creds.RemotePwd).Check(msg) != nil || stun.Fingerprint.Check(msg) != nil {
 		return
 	}
+	now := time.Now()
+	timeout := g.s.worker.cfg.consentTimeout
 	if req, ok := g.consents[msg.TransactionID]; ok {
-		now := time.Now()
 		var mapped stun.XORMappedAddress
-		if req.peer != from || g.selected != from || !now.Before(req.until) || msg.Type != stun.BindingSuccess || mapped.GetFrom(msg) != nil || mapped.String() != g.public.String() {
+		if req.peer != from || g.selected != from || !now.Before(req.sentAt.Add(timeout)) || msg.Type != stun.BindingSuccess || mapped.GetFrom(msg) != nil || mapped.String() != g.public.String() {
 			return
 		}
 		for _, p := range g.pairs {
-			if p.addr == from && now.Before(p.lastOK.Add(g.s.worker.cfg.consentTimeout)) {
+			if p.addr == from && now.Before(p.lastOK.Add(timeout)) {
 				delete(g.consents, msg.TransactionID)
 				c.transactions.Delete(msg.TransactionID)
-				p.lastOK = now
-				g.s.consent.Reset(g.s.worker.cfg.consentTimeout)
+				if req.sentAt.After(p.lastOK) {
+					p.lastOK = req.sentAt
+					g.s.consent.Reset(time.Until(p.lastOK.Add(timeout)))
+				}
 				return
 			}
 		}
@@ -377,19 +383,22 @@ func (c *carrierICE) response(msg *stun.Message, from, leg netip.AddrPort) {
 			return
 		}
 		var mapped stun.XORMappedAddress
-		if g.selected == from && !time.Now().Before(p.lastOK.Add(g.s.worker.cfg.consentTimeout)) {
+		if g.selected == from && !now.Before(p.lastOK.Add(timeout)) {
 			return
 		}
-		if mapped.GetFrom(msg) != nil || mapped.String() != g.public.String() {
+		if mapped.GetFrom(msg) != nil || mapped.String() != g.public.String() || !now.Before(p.requestSent.Add(timeout)) {
 			return
 		}
 		nominated := p.request.Contains(stun.AttrUseCandidate) || p.wanted
 		g.clear(p)
-		p.valid, p.triggered, p.lastOK = true, false, time.Now()
+		p.valid, p.triggered = true, false
+		if p.requestSent.After(p.lastOK) {
+			p.lastOK = p.requestSent
+		}
 		p.next = time.Time{}
 		if g.selected == p.addr {
 			if g.s.state.ICE.LocalUfrag == g.creds.LocalUfrag {
-				g.s.consent.Reset(g.s.worker.cfg.consentTimeout)
+				g.s.consent.Reset(time.Until(p.lastOK.Add(timeout)))
 			}
 			p.next = nextCarrierConsent(p.lastOK)
 			return
@@ -408,7 +417,7 @@ func (c *carrierICE) response(msg *stun.Message, from, leg netip.AddrPort) {
 				s.nominatedOnce.Do(func() { close(s.nominated) })
 			}
 			g.selected = from
-			s.consent.Reset(s.worker.cfg.consentTimeout)
+			s.consent.Reset(time.Until(p.lastOK.Add(timeout)))
 			p.next = nextCarrierConsent(p.lastOK)
 			// The PLI uses the same outbound consent fence as media.
 			// Publish selection before sending it on the rollback generation.

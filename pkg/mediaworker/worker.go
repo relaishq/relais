@@ -216,7 +216,8 @@ type Config struct {
 	LoggerFactory logging.LoggerFactory
 
 	// ConnectTimeout bounds ICE nomination plus the DTLS handshake for a new
-	// session. Defaults to 30 seconds.
+	// session. For a carrier it separately bounds the wait for answer commit
+	// and the handshake after nomination. Defaults to 30 seconds.
 	ConnectTimeout time.Duration
 
 	// RouteStickinessWindow keeps a caller address on its session for this
@@ -671,6 +672,9 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 	if carrier != nil {
 		sess.mu.Lock()
 		answer = carrier.answerLocked(sess, &sess.state.ICE, candidates, answer)
+		if sess.nomination == nil && sess.ctx.Err() == nil {
+			sess.commitTimer = time.AfterFunc(w.cfg.ConnectTimeout, sess.close)
+		}
 		sess.mu.Unlock()
 	}
 	return sess.id, answer, nil

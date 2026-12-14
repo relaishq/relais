@@ -16,6 +16,14 @@ type CarrierAbandon struct {
 
 func (*CarrierAbandon) Error() string { return "cold_path_unreachable" }
 
+// CarrierEnded identifies a carrier session closed before nomination, including
+// hang-up and worker shutdown. The waiting observer's context is independent.
+type CarrierEnded struct {
+	CallID string
+}
+
+func (*CarrierEnded) Error() string { return "carrier_session_ended" }
+
 // CarrierNomination records the result of the first answer commit. Multiple
 // observers can wait independently, including after the worker ends the call.
 type CarrierNomination struct {
@@ -52,6 +60,9 @@ func (w *Worker) commitCarrierAnswer(id string, budget time.Duration) (*CarrierN
 	if s.nomination != nil {
 		return s.nomination, nil
 	}
+	if s.ctx.Err() != nil || (s.commitTimer != nil && !s.commitTimer.Stop()) {
+		return nil, &CarrierEnded{CallID: id}
+	}
 	n := &CarrierNomination{deadline: time.Now().Add(budget), done: make(chan struct{})}
 	s.nomination = n
 	go n.await(s)
@@ -75,9 +86,10 @@ func (n *CarrierNomination) await(s *session) {
 		return
 	default:
 	}
-	if err := s.ctx.Err(); err != nil {
-		n.err = err
+	if s.ctx.Err() != nil {
 		s.mu.Unlock()
+		s.close()
+		n.err = errors.Join(&CarrierEnded{CallID: s.id}, s.closeErr)
 		return
 	}
 	s.cancel()

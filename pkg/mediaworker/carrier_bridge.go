@@ -71,6 +71,11 @@ func (w *Worker) createCarrierSession(ctx context.Context, raw string, cfg Carri
 		case <-ctx.Done():
 		}
 	}()
+	// The private worker leg follows the bound socket's address family.
+	// The public TURN allocation always uses IPv4.
+	if w.localAddr.Addr().Is6() && !w.localAddr.Addr().IsUnspecified() {
+		local = netip.AddrPortFrom(netip.IPv6Loopback(), local.Port())
+	}
 	b, err := allocateCarrier(ctx, cfg, netip.IPv4Unspecified(), local)
 	if err != nil {
 		return "", "", lease, err
@@ -247,7 +252,7 @@ func allocateCarrier(ctx context.Context, cfg CarrierConfig, bind netip.Addr, lo
 		return nil, errors.New("mediaworker: TURN Allocate response missing mapped address")
 	}
 	b.public = udpAddrPort(b.allocation.LocalAddr())
-	b.local, err = net.ListenUDP("udp4", net.UDPAddrFromAddrPort(local))
+	b.local, err = net.ListenUDP("udp", net.UDPAddrFromAddrPort(local))
 	return b, err
 }
 
@@ -276,6 +281,12 @@ func (b *carrierBridge) permit(ctx context.Context, candidates []carrierCandidat
 }
 
 func (b *carrierBridge) start(w *Worker, c *carrierICE) {
+	// The bridge and worker share a host. A dial-out worker's relay-observed
+	// address may belong to a NAT. Address its bound socket in both directions.
+	workerAddr := w.localAddr
+	if workerAddr.Addr().IsUnspecified() {
+		workerAddr = netip.AddrPortFrom(c.leg.Addr(), workerAddr.Port())
+	}
 	b.loops.Go(func() {
 		buf := make([]byte, 65536)
 		for {
@@ -284,7 +295,7 @@ func (b *carrierBridge) start(w *Worker, c *carrierICE) {
 				return
 			}
 			peer := udpAddrPort(addr)
-			_, _ = b.local.WriteToUDPAddrPort(append(relay.AppendHeader(nil, peer), buf[:n]...), w.LocalAddr())
+			_, _ = b.local.WriteToUDPAddrPort(append(relay.AppendHeader(nil, peer), buf[:n]...), workerAddr)
 		}
 	})
 	b.loops.Go(func() {
@@ -294,7 +305,7 @@ func (b *carrierBridge) start(w *Worker, c *carrierICE) {
 			if err != nil {
 				return
 			}
-			if src != w.LocalAddr() {
+			if src != workerAddr {
 				continue
 			}
 			peer, raw, err := relay.ParseHeader(buf[:n])

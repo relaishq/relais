@@ -21,6 +21,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Mirror the cold signaling handoff in the Chrome lane. Commit before the
+// caller can receive the answer and start its checks.
+func (f *carrierFixture) loopbackSignaling() http.Handler {
+	handler := f.plane.Handler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/calls" {
+			handler.ServeHTTP(w, r)
+			return
+		}
+		answer := httptest.NewRecorder()
+		handler.ServeHTTP(answer, r)
+		if answer.Code == http.StatusCreated {
+			id := strings.TrimPrefix(answer.Header().Get("Location"), "/calls/")
+			if _, err := f.worker.CommitCarrierAnswer(id); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		for k, values := range answer.Header() {
+			w.Header()[k] = values
+		}
+		w.WriteHeader(answer.Code)
+		_, _ = w.Write(answer.Body.Bytes())
+	})
+}
+
 // The caller really sends from a different port than it advertises. This
 // exercises TURN permissions, peer-reflexive nomination, and the same wire
 // observers on a Mac. Only the namespace lane changes ports in the kernel.
@@ -34,7 +60,7 @@ func TestTurnSpikeLoopbackCarrier(t *testing.T) {
 	defer stale.Close()
 	peer := udpTuple(caller.LocalAddr())
 	f := startCarrier(t, "", loop, loop, loop, peer, netip.Addr.IsLoopback)
-	handler := f.plane.Handler()
+	handler := f.loopbackSignaling()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" && r.URL.Path == "/calls" {
 			b, e := io.ReadAll(r.Body)
@@ -139,7 +165,7 @@ func loopbackChange(t *testing.T, scenario string) {
 	}
 	f := startCarrier(t, "", loop, loop, loop, udpTuple(caller.LocalAddr()), netip.Addr.IsLoopback, late.binding())
 	require.NoError(t, f.plane.SpikeTurnBounds(3*time.Second, 5*time.Second, f.worker.SpikePendingCheck))
-	server := httptest.NewServer(f.plane.Handler())
+	server := httptest.NewServer(f.loopbackSignaling())
 	defer server.Close()
 	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: server.URL + "/calls", RelayAddr: f.public, CallerSocket: func() (net.PacketConn, error) { return caller, nil }}})
 	require.NoError(t, err)
@@ -207,7 +233,7 @@ func TestTurnSpikeOfferEligibility(t *testing.T) {
 
 // Suppress only successes to worker transactions. Keep sending media and
 // answering caller checks until the peer-side TURN tap observes the cutoff.
-func TestCarrierDirectionalConsentStopsMediaAtTURN(t *testing.T) {
+func TestTurnSpikeDirectionalConsentStopsMediaAtTURN(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real 30-second consent deadline")
 	}
@@ -217,7 +243,7 @@ func TestCarrierDirectionalConsentStopsMediaAtTURN(t *testing.T) {
 	defer caller.Close()
 	peer := udpTuple(caller.LocalAddr())
 	f := startCarrier(t, "", loop, loop, loop, peer, netip.Addr.IsLoopback)
-	server := httptest.NewServer(f.plane.Handler())
+	server := httptest.NewServer(f.loopbackSignaling())
 	defer server.Close()
 	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{
 		SignalingURL: server.URL + "/calls", RelayAddr: f.public, CallerSocket: func() (net.PacketConn, error) { return caller, nil },

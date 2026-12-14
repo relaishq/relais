@@ -2,7 +2,9 @@ package mediaworker_test
 
 import (
 	"context"
+	"net"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -13,7 +15,29 @@ import (
 )
 
 func TestCarrierPlacementEchoesAudioAndVideo(t *testing.T) {
-	handler, workerAddr := mediaworker.LoopbackCarrierSignaling(t)
+	carrierEcho(t, "")
+}
+
+func TestCarrierBridgeUsesBoundSocket(t *testing.T) {
+	t.Run("dial-out wildcard with translated port", func(t *testing.T) { carrierEcho(t, "0.0.0.0:0") })
+	t.Run("IPv6 worker with IPv4 TURN", func(t *testing.T) { carrierEcho(t, "[::1]:0") })
+	t.Run("specific non-loopback address", func(t *testing.T) {
+		addrs, err := net.InterfaceAddrs()
+		require.NoError(t, err)
+		for _, addr := range addrs {
+			prefix, err := netip.ParsePrefix(addr.String())
+			if err == nil && prefix.Addr().Is4() && prefix.Addr().IsGlobalUnicast() {
+				carrierEcho(t, netip.AddrPortFrom(prefix.Addr(), 0).String())
+				return
+			}
+		}
+		t.Skip("no local non-loopback IPv4 address")
+	})
+}
+
+func carrierEcho(t *testing.T, bind string) {
+	t.Helper()
+	handler, workerAddr := mediaworker.LoopbackCarrierSignaling(t, bind)
 	signaling := httptest.NewServer(handler)
 	defer signaling.Close()
 	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{

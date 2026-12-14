@@ -4,7 +4,6 @@ package mediaworker
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"time"
@@ -35,8 +34,6 @@ func SpikeD1Config(cfg Config, mapped netip.AddrPort, eligible func(netip.Addr) 
 	cfg.carrier = &carrierICE{eligible: eligible, leg: cfg.Relay.Addr, mapped: mapped}
 	return cfg
 }
-
-var ErrSpikeNoNomination = errors.New("turnspike: cold nomination deadline; wait for host")
 
 func (w *Worker) SpikePendingCheck(id string, generation uint64) bool {
 	s := w.session(id)
@@ -82,26 +79,6 @@ func (w *Worker) SpikeSameAssociation(id string) (func(onCarrier bool) bool, err
 	}, nil
 }
 
-// SpikeAwaitNomination bounds one cold attempt. Release its session and TURN
-// allocation before returning the placement fallback to the coordinator.
-func (w *Worker) SpikeAwaitNomination(ctx context.Context, id string, closeAllocation func() error) error {
-	s := w.session(id)
-	if s == nil {
-		return ErrUnknownSession
-	}
-	select {
-	case <-s.nominated:
-		return nil
-	case <-ctx.Done():
-		select {
-		case <-s.nominated:
-			return nil
-		default:
-		}
-		return errors.Join(ErrSpikeNoNomination, w.EndSession(id), closeAllocation())
-	}
-}
-
 // SpikeConsent returns the worker-selected tuple and its authenticated outbound consent clock.
 func (w *Worker) SpikeConsent(id string) (netip.AddrPort, time.Time) {
 	s := w.session(id)
@@ -135,7 +112,7 @@ func (w *Worker) SpikeBridgeSend(peer netip.AddrPort, wire []byte, send func([]b
 	if _, ok = frame.authorized(time.Now()); !ok {
 		return errStaleCarrierPacket
 	}
-	return send(wire[17:])
+	return send(wire[carrierFrameHeader:])
 }
 
 // SpikeCarrierFixture connects the tagged topology's synthetic routing slot and

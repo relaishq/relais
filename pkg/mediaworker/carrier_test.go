@@ -57,8 +57,15 @@ func localCarrierServer(t *testing.T, sends chan string) (CarrierConfig, *turn.S
 
 func carrierTestWorker(t *testing.T) *Worker {
 	t.Helper()
+	return configuredCarrierTestWorker(t, Config{})
+}
+
+func configuredCarrierTestWorker(t *testing.T, cfg Config) *Worker {
+	t.Helper()
 	addr := udpAddrPort(listenTestUDP(t).LocalAddr())
-	w, err := New(Config{Name: "cold", Relay: &RelayConfig{Addr: addr, PublicAddr: addr, Owners: sessionstore.NewMemory()}})
+	cfg.Name = "cold"
+	cfg.Relay = &RelayConfig{Addr: addr, PublicAddr: addr, Owners: sessionstore.NewMemory(), DialOut: cfg.ListenAddr == "0.0.0.0:0"}
+	w, err := New(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = w.Close() })
 	return w
@@ -209,10 +216,71 @@ func TestCarrierShutdownInterruptsPendingAllocation(t *testing.T) {
 	}
 }
 
+func TestCarrierNominationReportsSessionEnd(t *testing.T) {
+	for _, end := range []string{"hang-up", "worker shutdown"} {
+		t.Run(end, func(t *testing.T) {
+			cfg, srv := localCarrierServer(t, nil)
+			w := carrierTestWorker(t)
+			offer := testOffer(testOfferAttrs{audio: []string{"a=candidate:1 1 udp 100 127.0.0.1 31234 typ host"}})
+			id, _, _, err := w.createCarrierSession(t.Context(), offer, cfg, netip.Addr.IsLoopback, carrierLoopback)
+			require.NoError(t, err)
+			n, err := w.CommitCarrierAnswer(id)
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			require.ErrorIs(t, n.Wait(ctx), context.Canceled)
+			if end == "hang-up" {
+				require.NoError(t, w.EndSession(id))
+			} else {
+				require.NoError(t, w.Close())
+			}
+			var ended *CarrierEnded
+			require.ErrorAs(t, n.Wait(t.Context()), &ended)
+			require.Equal(t, id, ended.CallID)
+			require.Nil(t, w.session(id))
+			require.Eventually(t, func() bool { return srv.AllocationCount() == 0 }, time.Second, time.Millisecond)
+		})
+	}
+}
+
+func TestCarrierUncommittedAnswerReleasesAllocation(t *testing.T) {
+	cfg, srv := localCarrierServer(t, nil)
+	w := configuredCarrierTestWorker(t, Config{ConnectTimeout: 150 * time.Millisecond})
+	offer := testOffer(testOfferAttrs{audio: []string{"a=candidate:1 1 udp 100 127.0.0.1 31234 typ host"}})
+	id, _, _, err := w.createCarrierSession(t.Context(), offer, cfg, netip.Addr.IsLoopback, carrierLoopback)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return w.session(id) == nil && srv.AllocationCount() == 0 }, 2*time.Second, 10*time.Millisecond)
+	_, err = w.CommitCarrierAnswer(id)
+	require.ErrorIs(t, err, ErrUnknownSession)
+}
+
+func TestCarrierCommitReplacesUncommittedDeadline(t *testing.T) {
+	cfg, srv := localCarrierServer(t, nil)
+	w := configuredCarrierTestWorker(t, Config{ConnectTimeout: 200 * time.Millisecond})
+	offer := testOffer(testOfferAttrs{audio: []string{"a=candidate:1 1 udp 100 127.0.0.1 31234 typ host"}})
+	id, _, _, err := w.createCarrierSession(t.Context(), offer, cfg, netip.Addr.IsLoopback, carrierLoopback)
+	require.NoError(t, err)
+	const budget = 500 * time.Millisecond
+	start := time.Now()
+	n, err := w.commitCarrierAnswer(id, budget)
+	require.NoError(t, err)
+	var abandon *CarrierAbandon
+	require.ErrorAs(t, n.Wait(t.Context()), &abandon)
+	require.Equal(t, id, abandon.CallID)
+	require.GreaterOrEqual(t, time.Since(start), budget)
+	require.Eventually(t, func() bool { return srv.AllocationCount() == 0 }, time.Second, time.Millisecond)
+}
+
 // LoopbackCarrierSignaling supplies the external Pion test with a local TURN
 // server and the production per-call entry point. Only its peer policy differs.
-func LoopbackCarrierSignaling(t *testing.T) (http.Handler, netip.AddrPort) {
-	w := carrierTestWorker(t)
+func LoopbackCarrierSignaling(t *testing.T, bind string) (http.Handler, netip.AddrPort) {
+	w := configuredCarrierTestWorker(t, Config{ListenAddr: bind})
+	if w.cfg.Relay.DialOut {
+		// The relay saw a translated port. Keep the fake NAT endpoint on this host.
+		observed := udpAddrPort(listenTestUDP(t).LocalAddr())
+		require.NoError(t, w.AdoptRelayAddress(observed))
+		w.MarkLinkReady()
+	}
 	cfg, server := localCarrierServer(t, nil)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /calls", func(rw http.ResponseWriter, r *http.Request) {

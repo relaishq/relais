@@ -67,6 +67,7 @@ type session struct {
 	closeErr         error // available after closeOnce completes
 	carrier          *carrierICE
 	nomination       *CarrierNomination
+	commitTimer      *time.Timer // releases a carrier whose prepared answer never reaches signaling
 	pendingRestart   *pendingRestart
 	revokedRelayLegs map[netip.AddrPort]bool
 	relayDelivery    *relayDelivery // C for the live generation; never exported
@@ -764,6 +765,9 @@ func (s *session) close() {
 
 		s.mu.Lock()
 		s.consent.Stop()
+		if s.commitTimer != nil {
+			s.commitTimer.Stop()
+		}
 		dtlsConn := s.dtlsConn
 		s.mu.Unlock()
 		if dtlsConn != nil {
