@@ -52,7 +52,7 @@ func run() error {
 	retirementGrace := flag.Duration("worker-retirement-grace", 0, "time to retain a recovered dynamic worker after last contact (0 uses 2m)")
 	carrierWorker := flag.String("cold-carrier-worker", "", "dial-out worker reserved for cold TURN admission")
 	carrierProvider := flag.String("cold-carrier-provider", "static", "TURN credential provider: static or cloudflare")
-	carrierMaxLifetime := flag.Duration("cold-carrier-max-lifetime", 0, "maximum time a Cloudflare carrier allocation can remain live (deployment worker lifetime bound)")
+	carrierMaxLifetime := flag.Duration("cold-carrier-max-lifetime", 0, "longest a Cloudflare carrier allocation can stay live; Relais does not enforce it, the operator or platform must (for example the worker function's time limit)")
 	carrierServer := flag.String("cold-carrier-server", "", "IPv4 UDP TURN server using RELAIS_TURN_SHARED_SECRET")
 	workerCallCap := flag.Int("worker-call-cap", 0, "hard calls plus incoming reservations per worker (0 = unlimited)")
 	version := buildinfo.VersionFlag(flag.CommandLine)

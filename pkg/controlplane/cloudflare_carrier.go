@@ -54,13 +54,18 @@ func (urls *carrierURLs) UnmarshalJSON(b []byte) error {
 	return json.Unmarshal(b, (*[]string)(urls))
 }
 
+const carrierMintTimeout = 5 * time.Second
+
 var carrierMintClient = &http.Client{
-	Timeout:       5 * time.Second,
+	Timeout:       carrierMintTimeout,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
 func (p *CloudflareCarrierCredentials) Mint(ctx context.Context, _ sessionstore.WakeReservation) (mediaworker.CarrierConfig, error) {
 	var empty mediaworker.CarrierConfig
+	// One bound for the request and the TURN host lookup together.
+	ctx, cancel := context.WithTimeout(ctx, carrierMintTimeout)
+	defer cancel()
 	endpoint := p.baseURL + "/v1/turn/keys/" + url.PathEscape(p.keyID) + "/credentials/generate-ice-servers"
 	body := strings.NewReader(`{"ttl":` + strconv.FormatInt(p.ttlSeconds, 10) + "}")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"time"
 
@@ -76,7 +77,13 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 		name = expected.Name
 	}
 	<-minted
-	if mintErr != nil || name == "" || in.Worker != "" && in.Worker != name {
+	if mintErr != nil {
+		// Mint errors are fixed strings without provider details; log them so a
+		// bad provider setup does not silently send every cold call to host-wait.
+		slog.Warn("cold carrier credential mint failed", "error", mintErr)
+		return nil, nil, ErrNoTarget
+	}
+	if name == "" || in.Worker != "" && in.Worker != name {
 		return nil, nil, ErrNoTarget
 	}
 	p.mu.Lock()
