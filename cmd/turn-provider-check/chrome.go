@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/chromedp/chromedp"
@@ -65,11 +66,14 @@ func chromeCall(ctx context.Context, p provider, dir, binary string) error {
 			chromedp.Flag("disable-quic", true),
 			chromedp.Flag("disable-component-update", true),
 			chromedp.Flag("allow-loopback-in-peer-connection", true),
-			// The isolated macOS fixture cannot register Chromium child-process Mach ports.
-			chromedp.Flag("single-process", true),
 			chromedp.Flag("disable-gpu", true),
 			chromedp.Flag("disable-features", "WebRtcHideLocalIpsWithMdns,Translate,MediaRouter"),
 		)
+		if runtime.GOOS == "linux" {
+			// Ubuntu 24.04 runners block the user namespaces Chrome's sandbox
+			// needs. The fixture page is local and trusted.
+			opts = append(opts, chromedp.NoSandbox)
+		}
 	}
 	launchCtx, abort := context.WithCancel(ctx)
 	defer abort()
