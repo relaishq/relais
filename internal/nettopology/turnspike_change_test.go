@@ -29,8 +29,37 @@ type carrierCommit struct {
 
 type carrierStore struct {
 	*sessionstore.Memory
-	mu      sync.Mutex
-	commits []carrierCommit
+	mu        sync.Mutex
+	commits   []carrierCommit
+	attempts  []sessionstore.CarrierRecord
+	rollbackA time.Time
+	r1ABound  time.Time
+}
+
+func (s *carrierStore) CASCarrier(ctx context.Context, guard sessionstore.ControlLease, at, next sessionstore.RelayAssignment, from, to sessionstore.CarrierRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.Memory.CASCarrier(ctx, guard, at, next, from, to); err != nil {
+		return err
+	}
+	if at.Pending == "" && next.Pending != "" {
+		s.attempts = append(s.attempts, to)
+	}
+	return nil
+}
+func (s *carrierStore) CASRelayConfirmation(ctx context.Context, id string, at sessionstore.RelayAssignment, from, to sessionstore.RelayConfirmation, earliest, latest time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.Memory.CASRelayConfirmation(ctx, id, at, from, to, earliest, latest); err != nil {
+		return err
+	}
+	if a := to.Attempt; a != nil && a.Generation == 1 && a.Phase == sessionstore.RelayPhaseSwitched {
+		s.r1ABound = a.StoreBound
+	}
+	if at.Generation == 2 && at.Slot == "turn:"+id && to.Confirmed(at) && s.rollbackA.IsZero() {
+		s.rollbackA = time.Now()
+	}
+	return nil
 }
 
 func (s *carrierStore) CommitRelay(ctx context.Context, lease sessionstore.Lease, from, to sessionstore.RelayAssignment) error {
@@ -71,9 +100,14 @@ func (r *lateRelay) binding() controlplane.RelayBinding {
 	return controlplane.RelayBinding{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: r.api}
 }
 
-func (f *carrierFixture) requireRelease(t *testing.T) {
+func (f *carrierFixture) requireRelease(t *testing.T, id string) {
 	t.Helper()
-	require.NoError(t, f.release())
+	rec, at, err := f.store.Carrier(t.Context(), id)
+	require.NoError(t, err)
+	if rec.Release != sessionstore.CarrierReleased {
+		require.Equal(t, rec.Slot, at.Slot)
+		require.NoError(t, f.worker.EndSession(id))
+	}
 	require.Eventually(t, func() bool {
 		f.wire.mu.Lock()
 		defer f.wire.mu.Unlock()
@@ -113,43 +147,77 @@ func (f *carrierFixture) change(ctx context.Context, id, scenario string, logf f
 		return 0, errors.New("initial generation missing controlled TURN nomination")
 	}
 	start := time.Now()
-	changeErr := f.plane.ChangeRelay(ctx, id, "r1")
-	rolled := errors.Is(changeErr, controlplane.ErrRelayRolledBack)
-	at, rec, err := f.store.RelayConfirmation(ctx, id)
-	aborted := rolled || err == nil && (rec.Aborted() || rec.Attempt != nil && rec.Attempt.Generation > 1)
-	logf("scenario=%s change elapsed=%v healthyFalseAbort=%t rolledBack=%t outcome=%v", scenario, time.Since(start), scenario == "healthy" && aborted, rolled, changeErr)
-	if changeErr != nil && !rolled {
-		return 0, changeErr
-	}
+	wantRollback := scenario != "healthy" && scenario != "late-nomination"
 	slot, generation := "r1", uint64(1)
-	if scenario != "healthy" {
-		slot, generation = "turn:cold", 2
+	if wantRollback {
+		slot, generation = "turn:"+id, 2
 	}
-	if err != nil {
-		return 0, err
+	var rec sessionstore.RelayConfirmation
+	var at sessionstore.RelayAssignment
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if err := f.plane.SpikeReconcileCarrier(ctx, id); err != nil {
+			return 0, err
+		}
+		at, rec, err = f.store.RelayConfirmation(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		r, _, err := f.store.Carrier(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		if r.End != "" {
+			return 0, fmt.Errorf("carrier ended: %s", r.End)
+		}
+		if at.Generation == generation && at.Slot == slot && rec.Confirmed(at) && (wantRollback || r.Release == sessionstore.CarrierReleased) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return 0, fmt.Errorf("carrier generation %d slot %s pending %s attempt %+v: %w", at.Generation, at.Slot, at.Pending, rec.Attempt, ctx.Err())
+		case <-tick.C:
+		}
 	}
+	logf("scenario=%s change elapsed=%v rollback=%v", scenario, time.Since(start), wantRollback)
 	f.store.mu.Lock()
 	commits := slices.Clone(f.store.commits)
+	attempts := slices.Clone(f.store.attempts)
+	r1ABound := f.store.r1ABound
 	f.store.mu.Unlock()
 	for _, commit := range commits {
 		logf("commit generation=%d slot=%s elapsed=%v", commit.Generation, commit.Slot, commit.at.Sub(start))
 	}
+	if len(attempts) == 0 || attempts[0].PreSwitchBy <= 0 || attempts[0].OuterBy < attempts[0].PreSwitchBy {
+		return 0, errors.New("missing persisted TURN-origin bounds")
+	}
+	if scenario == "late-nomination" && (len(commits) == 0 || commits[0].at.UnixMilli() < attempts[0].PreSwitchBy || commits[0].at.UnixMilli() > attempts[0].OuterBy) {
+		return 0, errors.New("nomination did not commit between the saved pre-switch and outer bounds")
+	}
+	if scenario == "delayed-answer" && (r1ABound.IsZero() || r1ABound.UnixMilli() != attempts[0].OuterBy) {
+		return 0, fmt.Errorf("delayed R1 commit saved A bound %v, outer deadline %d", r1ABound, attempts[0].OuterBy)
+	}
+	if scenario == "drop-return" && (r1ABound.IsZero() || r1ABound.UnixMilli() > attempts[0].OuterBy) {
+		return 0, fmt.Errorf("missing or extended R1 A bound %v", r1ABound)
+	}
+	if wantRollback && (len(attempts) != 2 || attempts[1].OuterBy > attempts[0].OuterBy+15000 || rec.Episode == nil || rec.Episode.Outcome != sessionstore.RelayEpisodeCompleted) {
+		return 0, errors.New("rollback did not complete one bounded recovery episode")
+	}
 	if len(commits) == 0 || (commits[0].Slot == "r1" && commits[0].Generation == 1) != (scenario != "drop-checks") {
 		return 0, fmt.Errorf("unexpected R1 commit for %s", scenario)
 	}
-	if rolled != (generation == 2) || at.Slot != slot || at.Generation != generation || !rec.Confirmed(at) || rec.Mode != sessionstore.RelayConfirmDecode || len(rec.Attempt.Required) != 2 || !slices.Equal(rec.Attempt.Decoded, rec.Attempt.Required) {
+	if at.Slot != slot || at.Generation != generation || !rec.Confirmed(at) || rec.Mode != sessionstore.RelayConfirmDecode || len(rec.Attempt.Required) != 2 || !slices.Equal(rec.Attempt.Decoded, rec.Attempt.Required) {
 		return 0, fmt.Errorf("missing durable both-MID A for %s g%d (slot=%s generation=%d)", slot, generation, at.Slot, at.Generation)
 	}
-	if !same(rolled) || f.server.AllocationCount() != 1 {
+	if !same(wantRollback) || wantRollback && f.server.AllocationCount() != 1 {
 		return 0, errors.New("DTLS association or live TURN allocation changed")
 	}
-	if rolled {
+	if wantRollback {
 		peer, consent := f.worker.SpikeConsent(id)
 		if peer.Addr() != f.wire.peer.Addr() || consent.IsZero() {
 			return 0, errors.New("rollback missing selected carrier pair and authenticated consent")
 		}
-	} else if err := f.release(); err != nil {
-		return 0, err
 	}
 	logf("confirmed generation=%d slot=%s mode=%s decoded=%v sameDTLS=true", generation, slot, rec.Mode, rec.Attempt.Decoded)
 	return generation, nil

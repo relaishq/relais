@@ -167,11 +167,13 @@ type call struct {
 	cleanupError           string           // last failed attempt, guarded by the plane registry lock
 
 	// hungUp records a completed End; retained retries keep this call.
-	coldAnswerCommitted atomic.Bool
-	carrierReleased     atomic.Bool
-	hungUp              atomic.Bool
-	mu                  sync.Mutex // serializes moves, takeovers, End and terminal reconciliation
-	id                  string
+	coldAnswerCommitted    atomic.Bool
+	carrierRetryGeneration uint64    // guarded by stateMu
+	carrierRetryAfter      time.Time // guarded by stateMu
+	carrierReleased        atomic.Bool
+	hungUp                 atomic.Bool
+	mu                     sync.Mutex // serializes moves, takeovers, End and terminal reconciliation
+	id                     string
 	// controlMu guards the routing holder and operator priority. Operators retain
 	// the ordinary fail-fast rule against other operators, but wait for Control.
 	controlMu      sync.Mutex

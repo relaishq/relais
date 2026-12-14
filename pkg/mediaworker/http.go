@@ -19,6 +19,7 @@ import (
 var RemoteErrors = map[string]error{
 	"create_absent": ErrCreateAbsent, "create_failed": ErrCreateFailed,
 	"control_admission_required": ErrControlAdmission, "create_conflict": ErrCreateConflict, "create_expired": ErrCreateExpired, "create_pending": ErrCreatePending, "create_capacity": ErrCreateCapacity,
+	"carrier_checked":  ErrCarrierChecked,
 	"relay_switched":   ErrRelaySwitched,
 	"relay_conflict":   sessionstore.ErrRelayConflict,
 	"restart_mismatch": ErrRestartMismatch, "relay_unsupported": ErrRelayUnsupported,

@@ -128,8 +128,8 @@ The existing unshaped LAN cache/PLI lane remains available.
 ## Chrome cold call on a TURN carrier
 
 The `chrome-turn-netns` PR job exercises the worker's cold carrier with the
-runner's installed Chrome. The `turnspike` tag enables the fixture and the
-experimental R1 change and rollback paths. The media path crosses two NATs. The fixture has
+runner's installed Chrome. The `turnspike` tag enables the fixture, which drives
+the production R1 change and rollback paths. The media path crosses two NATs. The fixture has
 five network namespaces and no host-facing link.
 
 ```text
@@ -186,7 +186,7 @@ Its private UDP leg and control API use the worker namespace's loopback.
 The home NAT uses disjoint port ranges for STUN and the allocation so a
 fresh browser socket can coexist with a previous generation's UDP mapping.
 
-The tagged answers advertise successively higher candidate priorities for the
+The worker answers advertise successively higher candidate priorities for the
 cold allocation, R1, and the rollback allocation. Chrome can pair the same
 new local socket with both the new and retained remote candidates. In the
 post-switch fault, R1 still answers consent on its selected pair. In run
@@ -201,15 +201,15 @@ drop count. Rollback must select the original allocation on a fresh full-ICE
 answer at generation 2. Chrome must select a different pair ID from the
 original carrier pair before it can report decode confirmation. The fixture
 checks the recorded switch commits, the saved decoded MIDs, the live DTLS
-connection and one TURN create/delete per call. On healthy confirmation
-the bridge releases TURN immediately, skipping
-ADR 0018's 500 ms release grace. Chrome stays open and proves fresh decode
-on R1 again. Rollback keeps the allocation through confirmation.
+connection and one TURN create/delete per call. The change lanes use the
+per-call allocation and control reconciler. A healthy R1 commit and decoded
+confirmation start the 500 ms release grace. Chrome stays open to prove
+fresh decode on R1 after cutoff and release. Rollback keeps the allocation
+through confirmation.
 
 Set `RELAIS_TURN_NO_CHECK` and `RELAIS_TURN_OUTER` (Go durations, defaults
-`3s` and `5s`) to vary the original attempt policy. The prototype keeps both
-deadlines in memory. Their clock starts in `planTurnTrial`, before control
-writes the attempt to the store and publishes the relay-change event.
+`3s` and `5s`) to vary the original attempt policy. Control stores both deadlines with
+the pending assignment before publishing the relay-change event.
 
 Read `fabric.log` for completed calls, healthy false aborts and their observed
 denominator. Each trial's JSONL ends with a `change-measurement` when the
@@ -229,3 +229,19 @@ server clock from change request. Gap and latency values are measurements.
 This TURN-to-R1 fixture leaves ADR 0016's two-real-relay Chrome planned-gap
 row open. Its run artifacts are `chrome-turn-carrier-changes` and
 `chrome-turn-carrier-rollbacks`.
+
+### Pion carrier-to-R1 packet gaps
+
+On macOS loopback, 20 of 20 Pion calls confirmed R1, released their single
+TURN allocation and continued audio and video after a planned move to a second
+worker. Each call measured a one-second baseline. The change window included
+the gap across the transition and ended after carrier release, before the
+worker move. Pion used decrypted packet progress as its confirmation signal.
+
+| Track | Median of baseline p95 gaps | Median of largest change gaps | Largest gap in all 20 changes |
+| --- | ---: | ---: | ---: |
+| Audio | 21.705 ms | 22.341 ms | 40.826 ms |
+| Video | 35.022 ms | 35.236 ms | 51.651 ms |
+
+To repeat the 20-call race run and print the per-call gaps, run
+`go test -p 2 -race -tags turnspike -count=20 -run '^TestTurnSpikeLateRelay$/healthy' -v ./internal/nettopology`.

@@ -399,7 +399,12 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 			}
 		}
 		if old == nil {
-			if err := p.register(name, address.Address, entry.remote, hello.Instance, true); err != nil {
+			// The command stream cannot configure a relay until the hello is
+			// acknowledged. The carrier may also precede its deployment relay.
+			p.mu.Lock()
+			cold := len(p.relaySet) == 1 && p.config.CarrierCredentials != nil && hello.Status.CarrierCapable && (name == p.config.CarrierWorker || p.config.CarrierLauncher != nil)
+			p.mu.Unlock()
+			if err := p.register(name, address.Address, entry.remote, hello.Instance, !cold); err != nil {
 				return
 			}
 		} else if !old.addr.IsValid() && address.Address.IsValid() && !instanceChanged {

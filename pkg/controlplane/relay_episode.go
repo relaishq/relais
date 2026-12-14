@@ -100,6 +100,9 @@ func (p *Plane) relayRecoveryEpisode(ctx context.Context, c *call, detected time
 // confirmation either already won (nil episode), or fences this proposal at
 // begin. Independent loss and stall triggers pass nil and keep their rules.
 func (p *Plane) relayRecoveryEpisodeFor(ctx context.Context, c *call, detected time.Time, planned *sessionstore.RelayAssignment, snapshot ...map[string]sessionstore.ControlIntent) (*relayEpisode, error) {
+	if err := p.requireOrdinaryRelay(ctx, c.id); err != nil {
+		return nil, err
+	}
 	c.relayEpisodeMu.Lock()
 	defer c.relayEpisodeMu.Unlock()
 	journal := p.store.(sessionstore.ControlStore)

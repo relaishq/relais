@@ -147,6 +147,8 @@ type Heartbeats interface{ Heartbeat(netip.AddrPort) error }
 
 // Config configures a media worker.
 type Config struct {
+	// FunctionStartedAt is the invocation start for a short-lived carrier worker.
+	FunctionStartedAt  time.Time
 	carrierUnsupported bool
 	carrier            *carrierICE // default carrier for the tagged single-call fixture only
 	Name               string      // configured worker name used in session leases
@@ -434,6 +436,9 @@ func start(cfg Config, conn packetConn, localAddr netip.AddrPort) *Worker {
 	instance := rand.Text()
 	if cfg.Relay != nil && cfg.Relay.DialOut {
 		instance = sessionstore.DialOutInstancePrefix + instance
+	}
+	if cfg.FunctionStartedAt.IsZero() {
+		cfg.FunctionStartedAt = time.Now()
 	}
 	worker := &Worker{
 		idleExit:      make(chan struct{}),

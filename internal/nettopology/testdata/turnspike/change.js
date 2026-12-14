@@ -183,7 +183,7 @@ async function changeCall(gate, pc, path, mids, params, initialPair, ids) {
           committed = await response.text();
         }
         if (trial !== pending.at(-1)) continue;
-        if (committed === requested + ' ' + (requested === 1 ? 'r1' : 'turn:cold')) {
+        if (committed === requested + ' ' + (requested === 1 ? 'r1' : 'turn:' + path.split('/').pop())) {
           trial.commitMs = performance.now()-start;
         } else if (!pair) trial.absent++;
         else if (pair.id === trial.oldPair) {

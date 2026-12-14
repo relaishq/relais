@@ -20,7 +20,7 @@ import (
 )
 
 // Version 5 carries per-call TURN inventory and credentials.
-const ContractVersion = 5
+const ContractVersion = 6
 const ChunkSize = 32 << 10 // JSON base64 plus metadata stays below 64 KiB.
 const MaxFrame = 64 << 10
 const MaxConcurrent = 64

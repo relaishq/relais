@@ -5,6 +5,7 @@ package nettopology
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -17,15 +18,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/ice/v4"
+	"github.com/pion/stun/v4"
 	"github.com/relaishq/relais/pkg/callharness"
+	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
 // Mirror the cold signaling handoff in the Chrome lane. Commit before the
 // caller can receive the answer and start its checks.
 func (f *carrierFixture) loopbackSignaling() http.Handler {
-	handler := f.plane.Handler()
+	handler := f.handler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/calls" {
 			handler.ServeHTTP(w, r)
@@ -131,26 +136,36 @@ func TestTurnSpikeNominationExpiry(t *testing.T) {
 }
 
 func TestTurnSpikeLateRelay(t *testing.T) {
-	for _, scenario := range []string{"healthy", "drop-checks", "drop-return"} {
+	for _, scenario := range []string{"healthy", "drop-checks", "drop-return", "delayed-answer", "late-nomination"} {
 		t.Run(scenario, func(t *testing.T) { loopbackChange(t, scenario) })
 	}
 }
 
 type dropR1Return struct {
 	net.PacketConn
-	late    *lateRelay
-	dropped atomic.Uint64
+	late     *lateRelay
+	dropped  atomic.Uint64
+	restored atomic.Bool
 }
 
 func (c *dropR1Return) ReadFrom(buf []byte) (int, net.Addr, error) {
 	for {
 		n, from, err := c.PacketConn.ReadFrom(buf)
 		target := c.late.target.Load()
-		if err != nil || n == 0 || buf[0]>>6 != 2 || target == nil || udpTuple(from) != target.PublicAddr() {
+		if err != nil || c.restored.Load() || n == 0 || buf[0]>>6 != 2 || target == nil || udpTuple(from) != target.PublicAddr() {
 			return n, from, err
 		}
 		c.dropped.Add(1)
 	}
+}
+
+func iceAttribute(raw, key string) string {
+	for line := range strings.SplitSeq(raw, "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "a="+key+":"); ok {
+			return value
+		}
+	}
+	return ""
 }
 
 func loopbackChange(t *testing.T, scenario string) {
@@ -168,6 +183,65 @@ func loopbackChange(t *testing.T, scenario string) {
 	require.NoError(t, f.plane.SpikeTurnBounds(3*time.Second, 5*time.Second, f.worker.SpikePendingCheck))
 	handler := f.loopbackSignaling()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if scenario == "late-nomination" && strings.HasSuffix(r.URL.Path, "/ice-restart") && r.URL.Query().Get("generation") == "1" {
+			raw, e := io.ReadAll(r.Body)
+			if e != nil {
+				http.Error(w, e.Error(), 400)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			answer := httptest.NewRecorder()
+			handler.ServeHTTP(answer, r)
+			if answer.Code == 200 {
+				// Exercise a real non-nominating check with this generation's
+				// credentials and caller socket before Pion nominates R1.
+				sdp := answer.Body.String()
+				check := stun.MustBuild(stun.TransactionID, stun.BindingRequest,
+					stun.NewUsername(iceAttribute(sdp, "ice-ufrag")+":"+iceAttribute(string(raw), "ice-ufrag")),
+					ice.PriorityAttr(100), ice.AttrControl{Role: ice.Controlling, Tiebreaker: 1234},
+					stun.NewShortTermIntegrity(iceAttribute(sdp, "ice-pwd")), stun.Fingerprint)
+				_, e = caller.WriteTo(check.Raw, net.UDPAddrFromAddrPort(late.target.Load().PublicAddr()))
+				if e != nil {
+					http.Error(w, e.Error(), 500)
+					return
+				}
+				time.Sleep(3250 * time.Millisecond)
+			}
+			for k, v := range answer.Header() {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(answer.Code)
+			_, _ = w.Write(answer.Body.Bytes())
+			return
+		}
+		if scenario == "delayed-answer" {
+			if strings.HasSuffix(r.URL.Path, "/media-progress") {
+				raw, e := io.ReadAll(r.Body)
+				if e != nil {
+					http.Error(w, e.Error(), 400)
+					return
+				}
+				var report struct {
+					Generation uint64 `json:"generation"`
+				}
+				if json.Unmarshal(raw, &report) == nil && report.Generation == 1 {
+					http.Error(w, "missing A", 503)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+			}
+			if strings.HasSuffix(r.URL.Path, "/ice-restart") && r.URL.Query().Get("generation") == "1" {
+				answer := httptest.NewRecorder()
+				handler.ServeHTTP(answer, r)
+				time.Sleep(2200 * time.Millisecond)
+				for k, v := range answer.Header() {
+					w.Header()[k] = v
+				}
+				w.WriteHeader(answer.Code)
+				_, _ = w.Write(answer.Body.Bytes())
+				return
+			}
+		}
 		if strings.HasSuffix(r.URL.Path, "/ice-restart") && r.URL.Query().Get("generation") == "2" {
 			// Chrome can post a restart without a candidate on the bundled
 			// transport. Rollback must rediscover the caller on the retained allocation.
@@ -202,13 +276,81 @@ func loopbackChange(t *testing.T, scenario string) {
 		defer sink.Close()
 		public = udpTuple(sink.LocalAddr())
 	}
+	baseline := call.RelaySnapshot()
 	require.NoError(t, late.start(ctx, f, loop.String(), public))
 	_, err = f.change(ctx, call.SessionID(), scenario, t.Logf)
 	require.NoError(t, err)
+	after := call.RelaySnapshot()
+	for _, kind := range []string{"audio", "video"} {
+		before, track := baseline.Track(kind), after.Track(kind)
+		require.Greater(t, len(before.Arrivals), 2)
+		var gaps []time.Duration
+		for i := 1; i < len(before.Arrivals); i++ {
+			gaps = append(gaps, before.Arrivals[i]-before.Arrivals[i-1])
+		}
+		slices.Sort(gaps)
+		p95 := gaps[(len(gaps)*95+99)/100-1]
+		var gap time.Duration
+		for i := 1; i < len(track.Arrivals); i++ {
+			if track.Arrivals[i] > before.LastArrival {
+				gap = max(gap, track.Arrivals[i]-track.Arrivals[i-1])
+			}
+		}
+		require.Positive(t, gap)
+		t.Logf("gap track=%s baseline_p95_ms=%.3f change_max_ms=%.3f", kind, float64(p95)/1e6, float64(gap)/1e6)
+	}
 	if cut != nil {
 		require.Positive(t, cut.dropped.Load())
 	}
-	f.requireRelease(t)
+	if scenario == "drop-return" {
+		f.store.mu.Lock()
+		healthy := f.store.rollbackA
+		f.store.mu.Unlock()
+		require.False(t, healthy.IsZero())
+		cut.restored.Store(true)
+		// A healthy rollback starts a fresh backoff. Keep driving the normal
+		// reconciliation loop until it releases the same allocation on R1.
+		for {
+			require.NoError(t, f.plane.SpikeReconcileCarrier(ctx, call.SessionID()))
+			rec, at, err := f.store.Carrier(ctx, call.SessionID())
+			require.NoError(t, err)
+			if at.Pending == "r1" || at.Generation == 3 {
+				require.GreaterOrEqual(t, time.Since(healthy), time.Second)
+			}
+			if rec.Release == sessionstore.CarrierReleased {
+				require.EqualValues(t, 3, at.Generation)
+				require.Equal(t, "r1", at.Slot)
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+	if scenario == "healthy" {
+		r := late.target.Load()
+		host, err := mediaworker.New(mediaworker.Config{Name: "media-host", Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: f.store}})
+		require.NoError(t, err)
+		defer host.Close()
+		api := httptest.NewServer(host.PrivateHandler())
+		defer api.Close()
+		require.NoError(t, f.plane.Register("media-host", host.LocalAddr(), &controlplane.RemoteWorker{URL: api.URL, Client: api.Client()}))
+		registry := controlplane.RelayWorkerRegistry{Slot: "r1"}
+		require.NoError(t, registry.Sync(ctx, f.plane, late.api))
+		require.NoError(t, f.plane.SpikeMoveReleasedCarrier(ctx, call.SessionID()))
+		lease, err := f.store.Get(ctx, call.SessionID())
+		require.NoError(t, err)
+		require.Equal(t, host.OwnerID(), lease.Worker)
+		require.Greater(t, lease.Epoch, uint64(1))
+		moved := call.RelaySnapshot()
+		require.Eventually(t, func() bool {
+			now := call.RelaySnapshot()
+			return now.Track("audio").Packets > moved.Track("audio").Packets && now.Track("video").Packets > moved.Track("video").Packets
+		}, 2*time.Second, 20*time.Millisecond)
+	}
+	f.requireRelease(t, call.SessionID())
 }
 
 func homeIP(ip netip.Addr) bool { return ip == netip.MustParseAddr("192.0.2.2") }

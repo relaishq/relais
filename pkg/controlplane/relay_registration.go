@@ -259,7 +259,7 @@ func (p *Plane) installFirstLeg(ctx context.Context, old *registration, to netip
 	if p.workers[old.name] != old || p.owner(to) != nil || !old.observation.knowledge().relayEligible {
 		return ErrNotReady
 	}
-	next := &registration{name: old.name, addr: to, worker: old.worker, instance: old.instance, linkInstance: old.linkInstance, linkSequence: old.linkSequence, observation: old.observation, lastContact: old.lastContact, operatorDraining: old.operatorDraining}
+	next := &registration{carrierCapable: old.carrierCapable, name: old.name, addr: to, worker: old.worker, instance: old.instance, linkInstance: old.linkInstance, linkSequence: old.linkSequence, observation: old.observation, lastContact: old.lastContact, operatorDraining: old.operatorDraining}
 	next.observation.relayRegistered()
 	p.workers[old.name] = next
 	p.loadVersion++

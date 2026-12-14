@@ -34,12 +34,12 @@ type relayDelivery struct {
 }
 
 // requiredMIDsLocked returns the negotiated tracks on which the worker is
-// sending media now. A track that never sent is not required: until the
-// worker can inject confirmation media, it cannot promise a silent track.
+// sending media now. A retained carrier requires all negotiated tracks, even
+// if one has not sent yet. Releasing it on partial evidence loses rollback.
 func (s *session) requiredMIDsLocked() []string {
 	var mids []string
 	for _, t := range []*trackState{&s.state.Audio, &s.state.Video} {
-		if t.negotiated() && t.Packets > 0 {
+		if t.negotiated() && (t.Packets > 0 || s.carrier != nil && !s.carrier.cutoff) {
 			mids = append(mids, t.MID)
 		}
 	}

@@ -80,7 +80,7 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	var lastOK time.Time
 	attempt := make(chan coldAttempt, 1)
 	refused := make(chan error, 1)
-	handler := f.plane.Handler()
+	handler := f.handler()
 	if change {
 		noCheck := trialDuration(t, "RELAIS_TURN_NO_CHECK", 3*time.Second)
 		outer := trialDuration(t, "RELAIS_TURN_OUTER", 5*time.Second)
@@ -296,7 +296,7 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	}
 	require.NoError(t, result.err)
 	if change {
-		f.requireRelease(t)
+		f.requireRelease(t, id)
 		return
 	}
 	trace.requireTransition(t)

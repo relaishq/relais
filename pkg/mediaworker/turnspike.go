@@ -9,9 +9,8 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
-
-const turnSpike = true
 
 var ErrSpikeNoPeer = ErrNoCarrierCandidate
 
@@ -57,7 +56,7 @@ func (w *Worker) SpikeSameAssociation(id string) (func(onCarrier bool) bool, err
 	if connection == nil || s.srtpIn == nil {
 		return nil, ErrNotEstablished
 	}
-	carrier := w.cfg.carrier
+	carrier := s.carrier
 	return func(onCarrier bool) bool {
 		if w.session(id) != s {
 			return false
@@ -87,7 +86,7 @@ func (w *Worker) SpikeConsent(id string) (netip.AddrPort, time.Time) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	v, ok := w.cfg.carrier.generations.Load(s.state.ICE.LocalUfrag)
+	v, ok := s.carrier.generations.Load(s.state.ICE.LocalUfrag)
 	if !ok {
 		return netip.AddrPort{}, time.Time{}
 	}
@@ -151,4 +150,10 @@ func (c *spikeObservedAllocation) ReadFrom(buf []byte) (int, net.Addr, error) {
 func (c *spikeObservedAllocation) WriteTo(buf []byte, to net.Addr) (int, error) {
 	c.observe(buf, udpAddrPort(to), true)
 	return c.PacketConn.WriteTo(buf, to)
+}
+
+// SpikeCreateCarrier uses the deployment admission path with the fixture's
+// namespace or loopback addresses as eligible peer candidates.
+func (w *Worker) SpikeCreateCarrier(ctx context.Context, raw string, cfg CarrierConfig, eligible func(netip.Addr) bool, guard sessionstore.ControlLease) (string, string, sessionstore.Lease, error) {
+	return w.createAuthorizedCarrier(ctx, raw, cfg, eligible, carrierLoopback, guard)
 }

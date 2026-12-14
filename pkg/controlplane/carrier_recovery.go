@@ -156,13 +156,18 @@ func (p *Plane) reconcileCarrier(ctx context.Context, id string) error {
 	}
 	lease := sessionstore.Lease{SessionID: id, Worker: rec.Owner, Epoch: rec.Epoch}
 	if rec.Release == sessionstore.CarrierReleased {
-		if rec.End == "" {
-			if c, _ := p.lookup(id); c != nil {
-				c.carrierReleased.Store(true)
-			}
+		if rec.End == sessionstore.CarrierFunctionLimit || rec.End == sessionstore.CarrierRecoveryFailed {
+			return p.finishCarrierDeadline(ctx, lease, rec.End)
 		}
 		if rec.End == sessionstore.ColdPathUnreachable {
 			return p.store.Release(ctx, lease)
+		}
+		if rec.End == "" && at.Pending == rec.Slot {
+			// Cutoff won against a staged rollback. Retire the fenced
+			// generation before a move or a new ordinary relay change.
+			if _, err := p.abortRelayPending(ctx, lease, at); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -211,18 +216,32 @@ func (p *Plane) reconcileCarrier(ctx context.Context, id string) error {
 	if !ok {
 		return ErrNotReady
 	}
+	now, err := p.store.Clock(ctx, id)
+	if err != nil {
+		return err
+	}
 	if at.Pending == rec.Slot {
-		return p.publishCarrierRollback(ctx, lease, at, rec)
+		if now.UnixMilli() >= rec.OuterBy {
+			return p.expireCarrierRollback(ctx, guard, at, rec)
+		}
+		return p.publishCarrierChange(ctx, lease, at, rec)
 	}
 	if at.Slot == rec.Slot {
 		if at.Pending != "" {
-			if rec.AttemptEpoch == guard.Epoch {
+			local := rec.AttemptEpoch == guard.Epoch
+			if local && now.UnixMilli() < rec.PreSwitchBy {
+				return p.publishCarrierChange(ctx, lease, at, rec)
+			}
+			cmd := mediaworker.CarrierCommand{Guard: guard, Record: rec, OnlyUnchecked: local && now.UnixMilli() < rec.OuterBy}
+			err := worker.AbortCarrierRestart(ctx, cmd)
+			if errors.Is(err, mediaworker.ErrCarrierChecked) || errors.Is(err, mediaworker.ErrRelaySwitched) {
+				// The switch and authenticated-check decision share the packet
+				// lock. Re-read the assignment on the next pass.
 				return nil
-			} // this control still owns the live attempt
-			err := worker.AbortCarrierRestart(ctx, mediaworker.CarrierCommand{Guard: guard, Record: rec})
+			}
 			if err != nil {
 				return err
-			} // a switch that beat abort will appear at the next read
+			}
 			retired := sessionstore.RelayAssignment{Slot: at.Slot, Generation: at.Generation + 1}
 			next := rec
 			next.Generation = retired.Generation
@@ -234,7 +253,10 @@ func (p *Plane) reconcileCarrier(ctx context.Context, id string) error {
 		if at.Generation > inv.Generation {
 			return p.stageCarrierRollback(ctx, guard, lease, at, rec)
 		}
-		return nil
+		if inv.WorkerAge >= p.config.CarrierMaxLifetime-time.Minute {
+			return p.expireCarrier(ctx, guard, at, rec, sessionstore.CarrierFunctionLimit)
+		}
+		return p.tryCarrierChange(ctx, guard, lease, at, rec, inv, now)
 	}
 	if at.Pending != "" || inv.Generation != at.Generation {
 		return nil
@@ -247,11 +269,10 @@ func (p *Plane) reconcileCarrier(ctx context.Context, id string) error {
 	if assignment != at || proof.Mode != sessionstore.RelayConfirmDecode {
 		return sessionstore.ErrRelayConflict
 	}
-	now, err := p.store.Clock(ctx, id)
-	if err != nil {
-		return err
-	}
 	if rec.Release != sessionstore.CarrierReleasing {
+		if proof.Switched(at) && proof.Attempt.Phase == sessionstore.RelayPhasePending && !proof.Confirmed(at) {
+			return p.observeCarrierCommit(ctx, lease, at, proof)
+		}
 		ctx = sessionstore.WithCarrierConfirmation(ctx, proof)
 		if !proof.Switched(at) || !proof.Confirmed(at) || !sessionstore.Covers(proof.Attempt.Decoded, proof.Attempt.Required) {
 			bound := time.Time{}
@@ -287,8 +308,7 @@ func (p *Plane) reconcileCarrier(ctx context.Context, id string) error {
 	return p.updateCarrier(ctx, guard, at, at, rec, next)
 }
 
-// Recovery publishes the higher-generation rollback on the retained
-// allocation. T4 implements the worker's live R1 switch and rollback answer.
+// Persist one rollback window on the retained allocation before publishing it.
 func (p *Plane) stageCarrierRollback(ctx context.Context, guard sessionstore.ControlLease, lease sessionstore.Lease, at sessionstore.RelayAssignment, rec sessionstore.CarrierRecord) error {
 	pending := at
 	pending.Pending = rec.Slot
@@ -302,30 +322,38 @@ func (p *Plane) stageCarrierRollback(ctx context.Context, guard sessionstore.Con
 	}
 	next.AttemptEpoch = guard.Epoch
 	next.PreSwitchBy = 0
-	if rec.OuterBy != 0 && time.UnixMilli(rec.OuterBy).Before(now) {
-		now = time.UnixMilli(rec.OuterBy)
+	start := now
+	if rec.OuterBy != 0 && time.UnixMilli(rec.OuterBy).Before(start) {
+		start = time.UnixMilli(rec.OuterBy)
 	}
-	next.OuterBy = now.Add(relayRecoveryLimit).UnixMilli()
+	next.OuterBy = start.Add(relayRecoveryLimit).UnixMilli()
 	if err = p.updateCarrier(ctx, guard, at, pending, rec, next); err != nil {
 		return err
 	}
-	return p.publishCarrierRollback(ctx, lease, pending, next)
+	if now.UnixMilli() >= next.OuterBy {
+		return p.expireCarrierRollback(ctx, guard, pending, next)
+	}
+	return p.publishCarrierChange(ctx, lease, pending, next)
 }
-func (p *Plane) publishCarrierRollback(ctx context.Context, lease sessionstore.Lease, at sessionstore.RelayAssignment, rec sessionstore.CarrierRecord) error {
+func (p *Plane) publishCarrierChange(ctx context.Context, lease sessionstore.Lease, at sessionstore.RelayAssignment, rec sessionstore.CarrierRecord) error {
 	deadline, err := p.convertClock(ctx, lease.SessionID, time.UnixMilli(rec.OuterBy), false)
 	if err != nil {
 		return err
 	}
 	c := p.adoptCreatedCall(lease, at.Slot)
-	attempt, err := p.beginRelayAttempt(ctx, c, lease, at, sessionstore.RelayConfirmDecode, relayAttemptOptions{kind: "planned", from: at.Slot, outer: deadline})
+	attempt, err := p.beginRelayAttempt(ctx, c, lease, at, sessionstore.RelayConfirmDecode, relayAttemptOptions{kind: "planned", from: at.Slot, outer: deadline, storeDeadline: time.UnixMilli(rec.OuterBy)})
 	if err != nil {
 		return err
 	}
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
-	if c.relayEvent == nil || c.relayEvent.Generation != rec.Generation {
-		c.relayEvent = &RelayEvent{Generation: rec.Generation, Slot: rec.Slot, Deadline: deadline.UTC(), RequiredMIDs: attempt.Required, Confirmation: sessionstore.RelayConfirmDecode}
+	if c.relayEvent == nil || c.relayEvent.Generation < rec.Generation {
+		c.relayEvent = &RelayEvent{Generation: rec.Generation, Slot: at.Pending, Deadline: deadline.UTC(), RequiredMIDs: attempt.Required, Confirmation: sessionstore.RelayConfirmDecode}
 		c.relayRejected = false
+		select {
+		case c.relayWake <- struct{}{}:
+		default:
+		}
 	}
 	return nil
 }
@@ -340,8 +368,14 @@ func (p *Plane) reconcileCarriers(ctx context.Context) {
 	}
 	p.mu.Unlock()
 	for _, id := range ids {
-		if err := p.reconcileCarrier(ctx, id); err != nil && !errors.Is(err, sessionstore.ErrNotFound) {
-			p.restartLog("carrier:"+id, "carrier reconciliation pending: %v", err)
+		if err := p.reconcileCarrier(ctx, id); err != nil {
+			if !errors.Is(err, sessionstore.ErrNotFound) {
+				p.restartLog("carrier:"+id, "carrier reconciliation pending: %v", err)
+			}
+			continue
+		}
+		if err := p.moveReleasedCarrier(ctx, id); err != nil && !errors.Is(err, ErrNoTarget) && !errors.Is(err, sessionstore.ErrNotFound) {
+			p.restartLog("carrier:"+id, "carrier move pending: %v", err)
 		}
 	}
 }

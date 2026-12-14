@@ -120,6 +120,7 @@ func coldCarrierLostReplies(t *testing.T, store carrierTestStore) {
 		p := rig.p
 		p.config.CarrierCredentials = provider
 		p.config.CarrierLauncher = launcher
+		require.NoError(t, p.ConfigureRelaySet(ctx, []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: rig.links.relay}}))
 		authorizeLongControl(t, p)
 		stream, err := rig.openWorkerWithStatus(t, "a", seq, 0, netip.AddrPort{}, worker.StatusSnapshot())
 		require.NoError(t, err)

@@ -144,6 +144,9 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) (changeErr e
 	if err := p.requireMutationReady(); err != nil {
 		return err
 	}
+	if err := p.requireOrdinaryRelay(ctx, id); err != nil {
+		return err
+	}
 	c, err := p.lookup(id)
 	if err != nil {
 		return err
