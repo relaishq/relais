@@ -191,7 +191,7 @@ func (l *ownerLookups) lookUp(ctx context.Context, sessionID string) {
 	}
 	l.relay.routeMu.Unlock()
 	for _, w := range forwards {
-		l.relay.forward(w.datagram, w.caller, owner)
+		l.relay.forward(w.datagram, w.caller, owner.addr)
 	}
 
 	l.mu.Lock()

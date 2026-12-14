@@ -313,13 +313,19 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	token := ""
 	if target != nil {
 		candidate := randomToken()
-		if err := target.ExpectWorker(req.Context(), candidate, owner); err == nil {
+		pinned, err := target.pinRoute(req.Context(), p, nil)
+		if err == nil {
+			target = pinned
+			err = target.ExpectWorker(req.Context(), candidate, owner)
+		}
+		if err == nil {
 			token = candidate
 		} else if old != nil && old.addr.IsValid() {
 			http.Error(rw, "relay unavailable", http.StatusServiceUnavailable)
 			return
 		}
 	}
+
 	rw.Header().Set("Content-Type", "application/octet-stream")
 	rw.WriteHeader(http.StatusOK)
 	if err := workerlink.WriteValue(rw, "welcome", LinkWelcome{Token: token, DeathCycle: cycle}); err != nil {
@@ -346,7 +352,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	if rebinding {
 		// A fresh token is bound to the new endpoint, but it may carry drain
 		// barriers only until all old-address leases have been moved.
-		if err := target.prepareRebind(req.Context(), old.addr, address.Address, token); err != nil {
+		if err := target.prepareRebind(req.Context(), old.addr, address.Address, token, owner); err != nil {
 			return
 		}
 		p.mu.Lock()
@@ -375,6 +381,13 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if token != "" {
+			if canReplace && old.addr.IsValid() && p.ownerID(old) != owner {
+				var err error
+				target, err = l.removeReplacedLeg(req.Context(), old, target)
+				if err != nil {
+					return
+				}
+			}
 			if err := target.enrollInstance(req.Context(), address.Address, token, owner); err != nil {
 				return
 			}
@@ -394,11 +407,6 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 				return
 			}
 		} else if old.addr != address.Address || old.worker != entry.remote || instanceChanged {
-			if canReplace {
-				if err := l.cleanupReplacedRebind(req.Context(), old, address.Address, target); err != nil {
-					return
-				}
-			}
 			if !canReplace || p.replaceWorker(name, address.Address, entry.remote) != nil {
 				return
 			}
@@ -580,7 +588,7 @@ func (t *linkTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (r *RemoteRelay) ExpectWorker(ctx context.Context, token string, owner sessionstore.OwnerID) error {
-	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers/expect", relay.WorkerRequest{Owner: owner, Token: token}, nil, relay.RemoteErrors)
+	return r.workerRoute(ctx, http.MethodPost, "/workers/expect", relay.WorkerRouteRequest{Owner: owner, Token: token})
 }
 
 // WaitWorkerLink bounds planned source operations before any relay hold.

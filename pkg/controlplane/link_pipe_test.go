@@ -87,7 +87,7 @@ func newPipeAdmissionRig(t *testing.T, relayHandler http.Handler, store sessions
 	t.Helper()
 	p := New(nil, store)
 	p.ConfigureWorkerRegistration(fixtureCredential, false)
-	remote := &RemoteRelay{URL: "http://relay", Client: &http.Client{Transport: handlerTransport{relayHandler}}}
+	remote := &RemoteRelay{URL: "http://relay", Client: &http.Client{Transport: handlerTransport{admissionRelayStatus(relayHandler)}}}
 	links := p.ConfigureDialOut([]string{"a", "b"}, remote)
 	t.Cleanup(links.Close)
 	return &admissionRig{p: p, links: links, server: &httptest.Server{URL: "http://control"}, client: &http.Client{Transport: handlerTransport{links.Handler(p.ProcessHandler())}}, addr: netip.MustParseAddrPort("127.0.0.1:17001")}

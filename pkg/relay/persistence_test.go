@@ -282,8 +282,8 @@ func TestRenominationReusedTransactionUsesOnlyCurrentEvidence(t *testing.T) {
 		request := bindingRequest(t, sessionA)
 		_, tx, ok := parseBindingRequest(request)
 		require.True(t, ok)
-		require.True(t, table.admit(caller, worker, sessionA, tx, now))
-		allowed, _ := table.answer(caller, worker, bindingSuccess(t, request), now)
+		require.True(t, table.admit(caller, testLeg(worker), sessionA, tx, now))
+		allowed, _ := table.answer(caller, testLeg(worker), bindingSuccess(t, request), now)
 		require.True(t, allowed)
 		reused = request
 	}
@@ -291,7 +291,7 @@ func TestRenominationReusedTransactionUsesOnlyCurrentEvidence(t *testing.T) {
 	_, ok := table.routeSTUN(next, sessionA, tx, now.Add(time.Millisecond))
 	require.True(t, ok)
 	table.markNomination(next, tx)
-	allowed, _ := table.answer(next, worker, bindingSuccess(t, reused), now.Add(2*time.Millisecond))
+	allowed, _ := table.answer(next, testLeg(worker), bindingSuccess(t, reused), now.Add(2*time.Millisecond))
 	require.True(t, allowed)
 	_, ok = table.route(old, now.Add(3*time.Millisecond))
 	require.True(t, ok, "same pair nomination preserves backup paths even with a reused transaction ID")

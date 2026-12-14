@@ -31,7 +31,7 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	ctx := t.Context()
 	s, err := sessionstore.NewRedis(ctx, storage.RedisConfig{Addr: addr, Prefix: prefix}, make([]byte, 32))
 	require.NoError(t, err)
-	defer func() { require.NoError(t, s.Close()) }()
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	guard, err := s.ClaimControl(ctx, "controller", 30*time.Second)
 	require.NoError(t, err)
 	obs, err := s.ObserveIdle(ctx, guard)
@@ -164,7 +164,18 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	require.Equal(t, route.Caller, saved[0].Caller)
 	require.Equal(t, route.Generation, saved[0].Generation)
 	require.True(t, saved[0].ExpiresAt.Equal(route.ExpiresAt))
-	verifyAwakeMedia(t, s, next)
+	_, err = s.MarkWakeDispatched(ctx, guard, wake)
+	require.ErrorIs(t, err, sessionstore.ErrDispatchFenced)
+	require.NoError(t, s.ReleaseControl(ctx, guard))
+	status, err := (&controlplane.RemoteRelay{URL: next.HTTP}).Status(ctx)
+	require.NoError(t, err)
+	// The persisted caller tuple has no fresh worker enrollment on this relay.
+	require.Zero(t, status.Stats.RoutesRestored)
+	require.EqualValues(t, 1, status.Stats.RoutesRestoreSkipped)
+	require.Zero(t, status.Stats.RoutesRestoreFailed)
+	harness := enrolledRuntimeCaller(t, s, next)
+	_, err = harness.Dial(ctx, callharness.CallOptions{Worker: 0})
+	require.ErrorContains(t, err, mediaworker.ErrCreatePending.Error(), "relay retirement still fences new call dispatch (#609)")
 }
 
 // deliverStop writes even a stale request onto the selected socket.
@@ -191,50 +202,17 @@ func requireStopRefusal(t *testing.T, target relayruntime.Member, cmd relayrunti
 	require.Equal(t, relayruntime.Receipt{Refused: want}, reply)
 }
 
-func verifyAwakeMedia(t *testing.T, store sessionstore.Store, ready clusterprocess.Ready) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	defer cancel()
-	remote := &controlplane.RemoteRelay{URL: ready.HTTP}
-	pub := netip.MustParseAddrPort(ready.Media)
-	worker, err := mediaworker.New(mediaworker.Config{Name: "0", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: netip.MustParseAddrPort(ready.Leg), PublicAddr: pub, Owners: store, DialOut: true}})
+func TestRestartedRelayAdmitsFreshDialOutMedia(t *testing.T) {
+	_, addr, prefix := commandStore(t)
+	ctx := t.Context()
+	store, err := sessionstore.NewRedis(ctx, storage.RedisConfig{Addr: addr, Prefix: prefix}, make([]byte, 32))
 	require.NoError(t, err)
-	defer func() { require.NoError(t, worker.Close()) }()
-	plane := controlplane.New(remote, store)
-	status, err := remote.Status(ctx)
-	require.NoError(t, err)
-	require.Zero(t, status.Stats.Workers)
-	// ADR 0018, "Owner ID and relay routes": restart requires fresh route
-	// evidence. A valid caller record alone cannot supply a worker endpoint.
-	require.Zero(t, status.Stats.RoutesRestored)
-	require.EqualValues(t, 1, status.Stats.RoutesRestoreSkipped)
-	require.Zero(t, status.Stats.RoutesRestoreFailed)
-	credential := workerauth.New()
-	plane.ConfigureWorkerRegistration(credential, false)
-	links := plane.ConfigureDialOut([]string{"0"}, remote)
-	signal := httptest.NewUnstartedServer(links.Handler(plane.ProcessHandler()))
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(true)
-	signal.Config.Protocols = protocols
-	signal.Start()
-	defer signal.Close()
-	defer links.Close()
-	link := &controlplane.DialOut{Credential: credential, URL: signal.URL, Name: "0", Worker: worker, Ready: make(chan struct{})}
-	joined := make(chan struct{})
-	go func() { defer close(joined); _ = link.Run(ctx) }()
-	defer func() { cancel(); <-joined }()
-	select {
-	case <-link.Ready:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	status, err = remote.Status(ctx)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, status.Stats.Workers)
-	harness, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: signal.URL + "/calls", RelayAddr: pub}})
-	require.NoError(t, err)
-	defer func() { require.NoError(t, harness.Close()) }()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	first := startCommand(t, addr, prefix)
+	ready := readyCommand(t, first)
+	first.Stop()
+	replacement := startCommand(t, addr, prefix, "-media", ready.Media, "-leg", ready.Leg, "-http", strings.TrimPrefix(ready.HTTP, "http://"))
+	harness := enrolledRuntimeCaller(t, store, readyCommand(t, replacement))
 	call, err := harness.Dial(ctx, callharness.CallOptions{Worker: 0})
 	require.NoError(t, err)
 	require.NoError(t, call.SendMedia(ctx, 500*time.Millisecond))
@@ -244,6 +222,67 @@ func verifyAwakeMedia(t *testing.T, store sessionstore.Store, ready clusterproce
 	require.Zero(t, report.DecryptionFailures.Total())
 	require.Len(t, report.Tracks, 1)
 	require.Positive(t, report.Tracks[0].Packets)
+}
+
+func enrolledRuntimeCaller(t *testing.T, store sessionstore.Store, ready clusterprocess.Ready) *callharness.Harness {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	t.Cleanup(cancel)
+	remote := &controlplane.RemoteRelay{URL: ready.HTTP}
+	pub := netip.MustParseAddrPort(ready.Media)
+	worker, err := mediaworker.New(mediaworker.Config{Name: "0", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: netip.MustParseAddrPort(ready.Leg), PublicAddr: pub, Owners: store, DialOut: true}})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, worker.Close()) })
+	plane := controlplane.New(remote, store)
+	status, err := remote.Status(ctx)
+	require.NoError(t, err)
+	require.Zero(t, status.Stats.Workers)
+	credential := workerauth.New()
+	plane.ConfigureWorkerRegistration(credential, false)
+	links := plane.ConfigureDialOut([]string{"0"}, remote)
+	plane.BeginBootstrap([]string{"0"})
+	require.NoError(t, plane.EnableRestart())
+	managed := make(chan error, 1)
+	go func() {
+		managed <- plane.RunManaged(ctx, []controlplane.FixedWorker{{Name: "0", URL: "dial-out"}})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-managed)
+		release, stop := context.WithTimeout(context.Background(), time.Second)
+		defer stop()
+		require.NoError(t, plane.ReleaseControl(release))
+	})
+	signal := httptest.NewUnstartedServer(links.Handler(plane.ProcessHandler()))
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	signal.Config.Protocols = protocols
+	signal.Start()
+	t.Cleanup(signal.Close)
+	t.Cleanup(links.Close)
+	link := &controlplane.DialOut{Credential: credential, URL: signal.URL, Name: "0", Worker: worker, Ready: make(chan struct{})}
+	joined := make(chan struct{})
+	go func() { defer close(joined); _ = link.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-joined })
+	select {
+	case <-link.Ready:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// A command link can be ready before its leg. Admit the worker through
+	// the same registry and control tenure used by a restarted controller.
+	registry := controlplane.RelayWorkerRegistry{}
+	require.Eventually(t, func() bool {
+		return registry.Sync(ctx, plane, remote) == nil && registry.Registered() == 1 && plane.AdmissionReady()
+	}, 5*time.Second, 20*time.Millisecond)
+	status, err = remote.Status(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, status.Stats.Workers)
+	harness, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: signal.URL + "/calls", RelayAddr: pub}})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, harness.Close()) })
+	return harness
 }
 
 func shortRuntimeDir(t *testing.T) string {

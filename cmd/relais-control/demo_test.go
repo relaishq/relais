@@ -26,7 +26,11 @@ func TestDemoRegistrationIsOptInAndRegistersFreshWorker(t *testing.T) {
 	store := sessionstore.NewMemory()
 	relayAdds := 0
 	relayServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/workers", r.URL.Path)
+		if r.URL.Path == "/status" {
+			privateapi.Write(w, map[string]string{"instance": "relay"})
+			return
+		}
+		require.Equal(t, "/workers/inbound", r.URL.Path)
 		relayAdds++
 		privateapi.Write(w, map[string]bool{"ok": true})
 	}))

@@ -9,6 +9,7 @@ import (
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/workerlink"
 	"github.com/relaishq/relais/pkg/relay"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 // LinkReady keeps heartbeats on the old identity until drain/registration have
@@ -18,8 +19,11 @@ type LinkReady struct {
 	Activate bool           `json:"activate,omitempty"`
 }
 
-func (r *RemoteRelay) prepareRebind(ctx context.Context, from, to netip.AddrPort, token string) error {
-	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers/rebind", relay.RebindRequest{From: from, To: to, Token: token}, nil, relay.RemoteErrors)
+func (r *RemoteRelay) prepareRebind(ctx context.Context, from, to netip.AddrPort, token string, owner sessionstore.OwnerID) error {
+	if r.routeFence == nil {
+		return ErrNotReady
+	}
+	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers/rebind", relay.RebindRequest{Fence: *r.routeFence, Owner: owner, From: from, To: to, Token: token}, nil, relay.RemoteErrors)
 }
 func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Peer) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
@@ -59,9 +63,21 @@ func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Pe
 			http.NotFound(rw, r)
 			return
 		}
+		if !pending && !rebindTarget.IsValid() && body.Address == w.addr {
+			rw.WriteHeader(http.StatusNoContent)
+			return
+		}
+		target, err := e.legRelay.refreshRoute(r.Context(), p)
+		if err != nil {
+			if errors.Is(err, ErrNotReady) {
+				(*peer).Close()
+			}
+			privateapi.Error(rw, ErrWorkerLinkUnavailable, RemoteErrors)
+			return
+		}
 		if r.URL.Path == "/leg-address" {
 			if body.Address != w.addr {
-				if err := e.legRelay.prepareRebind(r.Context(), w.addr, body.Address, e.legToken); err != nil {
+				if err := target.prepareRebind(r.Context(), w.addr, body.Address, e.legToken, p.ownerID(w)); err != nil {
 					privateapi.Error(rw, err, RemoteErrors)
 					return
 				}
@@ -75,7 +91,7 @@ func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Pe
 				}
 			} else if !pending && rebindTarget.IsValid() {
 				l.cancelRebind(e)
-				if err := e.legRelay.enrollInstance(r.Context(), w.addr, e.legToken, p.ownerID(w)); err != nil {
+				if err := target.prepareRebind(r.Context(), w.addr, w.addr, e.legToken, p.ownerID(w)); err != nil {
 					// This admission may have bound its token at the new NAT
 					// address. Reconnect at the original source with a fresh token.
 					(*peer).Close()
@@ -96,10 +112,7 @@ func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Pe
 				privateapi.Error(rw, ErrWorkerCommandNotSent, RemoteErrors)
 				return
 			}
-			if err := e.legRelay.RemoveWorker(r.Context(), previous); err != nil {
-				privateapi.Error(rw, err, RemoteErrors)
-				return
-			}
+			// Installing the drained tuple already revoked the old one atomically.
 			if err := p.saveLinkRecord(r.Context(), name, w.addr, netip.AddrPort{}, nil, 0); err != nil {
 				privateapi.Error(rw, err, RemoteErrors)
 				return

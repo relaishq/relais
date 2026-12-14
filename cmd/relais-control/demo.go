@@ -42,7 +42,7 @@ func demoHandler(plane *controlplane.Plane, relay *controlplane.RemoteRelay) htt
 		worker := plane.HTTPWorker(req.Name, req.URL, nil)
 		status, err := worker.Status(r.Context())
 		if err == nil {
-			err = relay.RegisterOwner(r.Context(), sessionstore.OwnerID{Name: req.Name, Instance: status.Instance}, status.Address)
+			err = plane.RegisterInboundRoute(r.Context(), relay, sessionstore.OwnerID{Name: req.Name, Instance: status.Instance}, status.Address)
 		}
 		if err == nil {
 			err = plane.RegisterObservedWorker(req.Name, worker, status)

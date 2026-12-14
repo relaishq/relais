@@ -114,7 +114,7 @@ both directions between the two modes on an authorized relay route.
 
 | Worker mode | How control authorizes the route at each relay |
 | --- | --- |
-| Inbound | The owner ID uses the configured worker name and its instance ID. Control registers the worker's private address under that name and instance ID through the existing tokenless `POST /workers` on the private network. That registration authorizes the inbound route. The static branch must reject any binding for a dial-out owner. |
+| Inbound | The owner ID uses the configured worker name and its instance ID. Control registers the worker's observed private address through the fenced private `POST /workers/inbound`. This endpoint accepts only inbound owner IDs. The general `POST /workers` requires a bound leg token. |
 | Dial-out | The signed hello authenticates the worker name and instance ID. Control can welcome the worker without a leg token for its reserved carrier call. To install a relay route, the relay also requires the `ExpectWorker` leg token bound to this owner, worker instance ID, current control authority epoch and observed IP/port. That tuple can differ from the worker's local socket address. |
 
 In both modes, require the expected relay instance and epoch. Fence install

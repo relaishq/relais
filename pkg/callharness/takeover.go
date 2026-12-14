@@ -60,13 +60,10 @@ func (h *Harness) RestartWorker(worker int) error {
 		return errors.Join(err, fresh.Close())
 	}
 	if err := t.plane.Replace(strconv.Itoa(worker), fresh.LocalAddr(), fresh); err != nil {
-		t.relay.RemoveWorker(fresh.LocalAddr())
-		_ = fresh.Close()
-		return err
+		return errors.Join(err, t.relay.RemoveOwner(context.Background(), fresh.OwnerID(), fresh.LocalAddr()), fresh.Close())
 	}
-	t.relay.RemoveWorker(old.LocalAddr())
 	h.workers.list[worker] = fresh
-	return nil
+	return t.relay.RemoveOwner(context.Background(), old.OwnerID(), old.LocalAddr())
 }
 
 func (c *Call) collectTakeovers(ctx context.Context) error {

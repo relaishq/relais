@@ -26,7 +26,17 @@ type bindingRelayHandler struct {
 func (h *bindingRelayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	var req relay.WorkerRequest
+	if r.URL.Path == "/workers/rebind" {
+		var req relay.RebindRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.From == req.To && h.bound[req.Token] != req.From {
+			http.Error(w, "needs fresh enrollment", http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	var req relay.WorkerRouteRequest
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 	}

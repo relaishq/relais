@@ -103,11 +103,11 @@ func (p *routeWrites) write(snapshot routeSnapshot) {
 		}
 		return
 	}
-	if r.ownerEndpoint(lease.Worker) != snapshot.worker || snapshot.record.Generation != 0 && snapshot.record.Generation != lease.Epoch {
+	if lease.Worker != snapshot.owner || r.ownerEndpoint(lease.Worker) != snapshot.worker || snapshot.record.Generation != 0 && snapshot.record.Generation != lease.Epoch {
 		return
 	}
 	current, ok := r.flows.forwardRoute(snapshot.record.Caller)
-	if !ok || current.worker != snapshot.worker || current.session != snapshot.record.SessionID {
+	if !ok || current.owner != snapshot.owner || current.worker != snapshot.worker || current.session != snapshot.record.SessionID {
 		return
 	}
 	snapshot.record.Generation = lease.Epoch
@@ -350,7 +350,7 @@ func (r *Relay) restoreEnrolledRoute(route sessionstore.Route, owner sessionstor
 	if len(pending.callers) == 0 {
 		delete(r.restoreTenures, route.SessionID)
 	}
-	if r.flows.restore(route, endpoint, time.Now()) {
+	if r.flows.restore(route, workerLeg{endpoint, owner}, time.Now()) {
 		r.routesRestored.Add(1)
 	}
 }

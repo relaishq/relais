@@ -234,9 +234,15 @@ masterauth {self.passwords['admin']}
             for command in [('GET', 'relais:preview:state:{sess:acl}'),
                             ('HGET', 'relais:preview:frames:{sess:acl}', 'x'), ('CONFIG', 'GET', '*'),
                             ('HSET', 'relais:preview:lease:{sess:acl}', 'worker', 'attacker'),
+                            ('HSET', 'relais:preview:control:{control}', 'epoch', '2'),
+                            ('HGETALL', 'relais:preview:control:{control}'),
+                            ('HMGET', 'relais:preview:control:{control}:creates', 'record:1'),
                             ('SCRIPT', 'LOAD', 'return 1')]:
                 result = admin.command('ACL', 'DRYRUN', 'relay', *command)
                 assert result != 'OK', 'relay escaped role ACL: ' + command[0]
+            # Owner-route mutations read the control tenure on the store clock.
+            assert admin.command('ACL', 'DRYRUN', 'relay', 'EVAL', 'return 1', 1,
+                                 'relais:preview:control:{control}') == 'OK'
             for role in ('worker', 'control'):
                 for command in [('TYPE', 'relais:preview:setup:{sess:acl}'),
                                 ('HEXISTS', 'relais:preview:checkpoint:{sess:acl}', 'm')]:

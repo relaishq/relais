@@ -290,7 +290,7 @@ func actualHTTPWire(t *testing.T) httpWire {
 		}
 		result.Statuses[service] = compact(result.Statuses[service])
 	}
-	for _, codes := range []map[string]error{privateapi.CommonErrors, mediaworker.RemoteErrors, relay.RemoteErrors, controlplane.RemoteErrors} {
+	for _, codes := range []map[string]error{privateapi.CommonErrors, mediaworker.RemoteErrors, relay.RemoteErrors, relay.OwnerRouteErrors, controlplane.RemoteErrors} {
 		for code := range codes {
 			result.Codes = append(result.Codes, code)
 		}
