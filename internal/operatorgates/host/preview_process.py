@@ -126,10 +126,19 @@ def ownership(p):
     seed = RedisRead(p["store"], p["storePort"], password, p["store"])
     clients = []
     counts = {"w1": 0, "w2": 0}
-    names = {owner_component(name): name for name in counts if name in p["workers"]}
     instances = {}
     intents = 0
     try:
+        layout = p.get("redisKeyContract")
+        if layout == 1:
+            # Published rehearsal releases store the exact configured UDP endpoint.
+            names = {endpoint["media"]: name for name, endpoint in p["workers"].items()}
+            if len(names) != len(p["workers"]):
+                raise ValueError("unknown authoritative owner")
+        elif layout == 12:
+            names = {owner_component(name): name for name in p["workers"]}
+        else:
+            raise ValueError("unknown authoritative owner")
         masters = {(r[2][0] or p["store"], r[2][1]) for r in seed.call("CLUSTER", "SLOTS")}
         if len(masters) != 1:
             raise ValueError("not the reviewed one-shard store")
@@ -143,6 +152,11 @@ def ownership(p):
                 if worker is None and expires is None:
                     continue  # Key disappeared during a read, not a failed read.
                 if int(expires) > now:
+                    if layout == 1:
+                        if worker not in names:
+                            raise ValueError("unknown authoritative owner")
+                        counts[names[worker]] += 1
+                        continue
                     encoded_name, _, encoded_instance = (worker or "").partition(".")
                     name = names.get(encoded_name)
                     if not name or not encoded_instance:

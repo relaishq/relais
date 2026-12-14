@@ -7,16 +7,16 @@ import (
 	"testing"
 )
 
-// These rendered script receipts include the store contract 18 owner-ID reader.
+// These rendered script receipts include the layout-specific lease readers.
 func TestRenderedHostScriptReceipts(t *testing.T) {
 	hashes := map[string]string{
-		"status":          "2dda270971f32a1fe8266e7d30194aeae08853f20401336b8029448cce8ae831",
-		"worker-down":     "ddbc600019cfe0beacf5a7bb30ea56c90e637f6d3911747ccd34ca15defbef82",
-		"worker-start":    "b6f78617775edfd1776ce980fb29bf2044d2fe9897272b00aa8dfb8c3de444b6",
-		"relay-stop":      "cf983f5e6a7a2a215bb2903721506d0bb59e855fee727bbd60c57428e1e86ee4",
-		"relay-replenish": "51e020abce7768dba98a3988e74786579aa62473d9517b422c9b65490bd02838",
-		"relay-isolate":   "48b4b34abe90824f73b7cb4d8460d31d717d723f7a7ffb0e507a216ac2d2a4c0",
-		"relay-restore":   "56ba91a4f845ebd4094c78bd1a5f87ed992aa05a37d32d49d8de5a1d486d3ad0",
+		"status":          "ef9f62dcff3d4fb644bdac1aa45df335904dda540ed5bd9e500290638dabd472",
+		"worker-down":     "06d2511dbe36239aec4bfd93f08d8c2e132000a1a792eb1a1a2e1c009a80c1df",
+		"worker-start":    "b9af71a0bf981633c9ab32d6fc39924520e02430537f63ebdf5052c4aaf0fafd",
+		"relay-stop":      "1492481207b602479809916a7286757299643bb89342b7a20fb9a56338461d29",
+		"relay-replenish": "26e12e4581dc2a262d71994e5a61bc6565029349f66056754565b5a41a13940b",
+		"relay-isolate":   "ff677bdaa133a01cf0e4316829dee60457629a7c615bfb5baed1863ec54ccd3f",
+		"relay-restore":   "0e2a5e6f1854ed7724bc726c18fb6024ed676f44fc6000b79ec603dc1a96b5ef",
 	}
 	for op, want := range hashes {
 		stage := &Stage{Version: "0.4.0", Arch: "arm64", ArchiveSHA256: strings.Repeat("a", 64), ManifestSHA256: strings.Repeat("b", 64), Pool: "e30=", Operation: "upgrade"}

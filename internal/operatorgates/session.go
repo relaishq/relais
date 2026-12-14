@@ -81,6 +81,7 @@ type Session struct {
 	clockProbeCursor           json.RawMessage
 	clockProbeHistory          clocks.ProbeHistory
 	inventoryComponents        map[string][]string
+	inventoryKeyContract       int
 	observationFailureSink     func(string, string, error)
 	timing                     timingBudget
 }
