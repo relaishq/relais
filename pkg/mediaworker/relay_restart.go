@@ -419,6 +419,10 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	w.running.Add(1)
 	w.mu.Unlock()
 	s.pendingRestart = p
+	if turnSpike && w.cfg.carrier != nil {
+		answer = w.cfg.carrier.answerLocked(s, &p.ice, offer, answer)
+		p.answer = answer
+	}
 	go func() {
 		defer w.running.Done()
 		select {

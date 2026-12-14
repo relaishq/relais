@@ -142,7 +142,7 @@ namespace. The control handler and worker run together in the worker namespace.
 TURN's control and allocation sockets live on the fixture internet. Each trial
 starts a fresh Chrome profile, a single allocation and a new set of namespaces.
 This isolates the fixed STUN mapping from the previous trial's UDP conntrack
-state. There is no Redis or R1.
+state. The cold-only cases run with R1 absent. All cases use the memory store.
 
 The home NAT maps Chrome to port 40000 toward STUN and 40001 toward the
 allocation. The fixture HTTP handler creates a TURN permission for the offered IP
@@ -167,10 +167,64 @@ TEST-NET address. Tagged tests exercise the original public IPv4 policy separate
   gathered offer, the fixture rejects it before creating a session, and the
   firewall counter must show traffic. A separate SDP test covers mDNS-only offers.
 
-The `chrome-turn-carrier` artifact contains the runner/browser version, wire
+The `chrome-turn-carrier-cold` artifact contains the runner/browser version, wire
 events for the translated tuple, consent and nomination timings, and Chrome
 getStats samples. At admission, the job logs the STUN request and reply counts,
 the mapped address, redacted candidate lines from the submitted SDP, and the
 candidates visible to Chrome getStats after the response. On macOS the tagged
 loopback test exercises the same worker, bridge, TURN wire observers and control
 handler with a Pion caller. Only the Linux job exercises kernel NAT and Chrome.
+
+### Chrome carrier change and rollback
+
+The `changes` lane runs ten healthy calls. The `rollbacks` lane interleaves
+five calls per fault. Each call first decodes audio and video on the cold
+allocation. The fixture then starts a real R1 relay on the worker LAN. The
+edge NAT forwards its public fabric endpoint `192.0.2.12:45486` to R1.
+Its private UDP leg and control API use the worker namespace's loopback.
+The home NAT uses disjoint port ranges for STUN and the allocation so a
+fresh browser socket can coexist with a previous generation's UDP mapping.
+
+The tagged answers advertise successively higher candidate priorities for the
+cold allocation, R1, and the rollback allocation. Chrome can pair the same
+new local socket with both the new and retained remote candidates. In the
+post-switch fault, R1 still answers consent on its selected pair. In run
+49079407011 Chrome sent zero checks on the lower-priority rollback pair in
+all five trials. The JSONL records candidate priorities and per-pair STUN
+request and response counts.
+
+Chrome applies the ICE-lite answer at generation 1. In the pre-switch fault,
+the kernel drops R1's incoming Binding requests. In the post-switch fault,
+it passes STUN and drops outgoing SRTP/SRTCP. Both require a positive kernel
+drop count. Rollback must select the original allocation on a fresh full-ICE
+answer at generation 2. Chrome must select a different pair ID from the
+original carrier pair before it can report decode confirmation. The fixture
+checks the recorded switch commits, the saved decoded MIDs, the live DTLS
+connection and one TURN create/delete per call. On healthy confirmation
+the bridge releases TURN immediately, skipping
+ADR 0018's 500 ms release grace. Chrome stays open and proves fresh decode
+on R1 again. Rollback keeps the allocation through confirmation.
+
+Set `RELAIS_TURN_NO_CHECK` and `RELAIS_TURN_OUTER` (Go durations, defaults
+`3s` and `5s`) to vary the original attempt policy. The prototype keeps both
+deadlines in memory. Their clock starts in `planTurnTrial`, before control
+writes the attempt to the store and publishes the relay-change event.
+
+Read `fabric.log` for completed calls, healthy false aborts and their observed
+denominator. Each trial's JSONL ends with a `change-measurement` when the
+page reaches the change. Its per-track maxima compare intervals between
+observed decoder advances during a two-second baseline and through recovery,
+including the interval across the change. An ongoing stall contributes to the
+maximum through the last sample, even if decoding never resumes. Samples are
+about 25 ms apart.
+They measure decoder progress rather than speaker or display output.
+The browser records the original pair, missing pair and other-pair sample
+counts between applying a local offer and observing a worker commit or
+superseding event. It counts samples with increasing old-pair received bytes.
+An unsampled interval is reported as unobserved. Browser times use the page's
+monotonic clock from baseline start. Worker commit and outcome times use the
+server clock from change request. Gap and latency values are measurements.
+
+This TURN-to-R1 fixture leaves ADR 0016's two-real-relay Chrome planned-gap
+row open. Its run artifacts are `chrome-turn-carrier-changes` and
+`chrome-turn-carrier-rollbacks`.

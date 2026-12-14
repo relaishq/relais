@@ -21,6 +21,7 @@ import (
 )
 
 type carrierFixture struct {
+	store   *carrierStore
 	worker  *mediaworker.Worker
 	client  *turn.Client
 	server  *turn.Server
@@ -40,7 +41,7 @@ func carrierUDP(ns string, addr netip.AddrPort) (net.PacketConn, error) {
 
 // Run in the worker namespace. Only the server sockets are opened in internet.
 // All worker->TURN traffic must therefore traverse the worker's NAT.
-func startCarrier(t *testing.T, internet string, control, allocation, workerIP, actualPeer netip.AddrPort, eligible func(netip.Addr) bool) *carrierFixture {
+func startCarrier(t *testing.T, internet string, control, allocation, workerIP, actualPeer netip.AddrPort, eligible func(netip.Addr) bool, late ...controlplane.RelayBinding) *carrierFixture {
 	t.Helper()
 	wire := &carrierWire{peer: actualPeer}
 	controlSock, err := carrierUDP(internet, control)
@@ -54,10 +55,15 @@ func startCarrier(t *testing.T, internet string, control, allocation, workerIP, 
 	srv, err := turn.NewServer(turn.ServerConfig{
 		Realm:       "fixture",
 		AuthHandler: turn.LongTermTURNRESTAuthHandler(key, nil),
-		EventHandler: turn.EventHandler{OnAllocationDeleted: func(net.Addr, net.Addr, string, string, string) {
+		EventHandler: turn.EventHandler{OnAllocationCreated: func(net.Addr, net.Addr, string, string, string, net.Addr, int) {
+			wire.mu.Lock()
+			defer wire.mu.Unlock()
+			wire.creates++
+		}, OnAllocationDeleted: func(net.Addr, net.Addr, string, string, string) {
 			wire.mu.Lock()
 			defer wire.mu.Unlock()
 			wire.deleted = time.Now()
+			wire.deletes++
 		}},
 		PacketConnConfigs: []turn.PacketConnConfig{{
 			PacketConn:            &turnTap{controlSock, wire.control},
@@ -99,7 +105,7 @@ func startCarrier(t *testing.T, internet string, control, allocation, workerIP, 
 	leg, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	legAddr := udpTuple(leg.LocalAddr())
-	store := sessionstore.NewMemory()
+	store := &carrierStore{Memory: sessionstore.NewMemory()}
 	w, err := mediaworker.New(mediaworker.SpikeD1Config(mediaworker.Config{Relay: &mediaworker.RelayConfig{Addr: legAddr, PublicAddr: public, Owners: store}}, mapped, eligible))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = w.Close() })
@@ -160,13 +166,14 @@ func startCarrier(t *testing.T, internet string, control, allocation, workerIP, 
 	cold := coldSlot{relay.RelayStatus{Instance: slot, Private: legAddr, Public: public, Continuity: &relay.ContinuityStatus{Epoch: lease.Epoch}}}
 	p := controlplane.New(cold, store)
 	require.NoError(t, p.Register("cold", w.LocalAddr(), w))
-	require.NoError(t, p.ConfigureRelaySet(t.Context(), []controlplane.RelayBinding{{Slot: mediaworker.RelaySlot{ID: slot}, Relay: cold}}))
+	bindings := append([]controlplane.RelayBinding{{Slot: mediaworker.RelaySlot{ID: slot}, Relay: cold}}, late...)
+	require.NoError(t, p.ConfigureRelaySet(t.Context(), bindings))
 	registry := controlplane.RelayWorkerRegistry{Slot: slot}
 	require.NoError(t, registry.Sync(t.Context(), p, cold))
 	t.Logf("TURN allocation=%s worker-mapped=%s local-leg=%s expected-caller=%s", public, mapped, legAddr, actualPeer)
 	return &carrierFixture{
 		worker: w, client: client, server: srv, public: public,
-		wire: wire, cut: cut, plane: p, release: release,
+		wire: wire, cut: cut, plane: p, release: release, store: store,
 	}
 }
 

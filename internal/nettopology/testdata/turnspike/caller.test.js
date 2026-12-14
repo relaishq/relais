@@ -2,6 +2,135 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities} = require('./caller.js');
+const {RestartDecode, DecodeGaps, oldPairResult, inboundTrack, applyChange} = require('./change.js');
+
+test('restart exchange admits lite on R1 and fresh full ICE on the original allocation', async t => {
+  const allocation = '192.0.2.11:45678', mids = {audio:'0',video:'1'};
+  const pc = {currentRemoteDescription:{sdp:'a=ice-ufrag:old\r\na=ice-pwd:old\r\n'}, iceGatheringState:'complete',
+    restartIce(){}, async createOffer(){return {type:'offer',sdp:'offer'};},
+    async setLocalDescription(offer){this.localDescription = offer;},
+    async setRemoteDescription(answer){this.currentRemoteDescription = answer;}};
+  let generation = 1, addr = '192.0.2.12 45486', type = 'host', lite = true;
+  const response = () => new Response('a=ice-ufrag:new'+generation+'\r\na=ice-pwd:fresh'+generation+'\r\n' +
+    (lite ? 'a=ice-lite\r\n' : '') + 'a=candidate:1 1 udp 123 ' + addr + ' typ ' + type + '\r\n',
+    {headers:{'Relais-Relay-Generation':String(generation),'Relais-Relay-Confirmation':'decode','Relais-Required-Mids':'["0","1"]'}});
+  t.mock.method(globalThis,'fetch',async (url, options) => {
+    assert.equal(url, '/calls/id/ice-restart?generation=' + generation);
+    assert.equal(options.body,'offer');
+    return response();
+  });
+  const restart = () => applyChange(pc,'/calls/id',mids,new URLSearchParams({allocation}),generation,()=>{});
+  assert.equal((await restart()).endpoint,'192.0.2.12:45486');
+  await assert.rejects(restart(),/did not replace/);
+  generation = 2; type = 'relay'; addr = '192.0.2.11 45679'; lite = false;
+  await assert.rejects(restart(),/unexpected restart answer/);
+  addr = '192.0.2.11 45678'; lite = true;
+  await assert.rejects(restart(),/unexpected restart answer/);
+  lite = false;
+  assert.equal((await restart()).endpoint,allocation);
+});
+
+test('restart A requires both halves of fresh receive and decode on both MIDs', () => {
+  const point = n => ({audio:n*2400, video:n, audioPackets:n, videoPackets:n, rate:48000});
+  const run = (middle, end, pair = 'target') => {
+    const witness = new RestartDecode();
+    witness.observe(0,'target',point(50));
+    witness.observe(501,'target',point(51));
+    witness.observe(1001,'target',middle);
+    return witness.observe(1501,pair,end);
+  };
+  assert.equal(run(point(52),point(53)),true);
+  for (const key of ['audio','video','audioPackets','videoPackets']) {
+    assert.equal(run({...point(52),[key]:point(51)[key]},point(53)),false);
+    assert.equal(run(point(52),{...point(53),[key]:point(52)[key]}),false);
+  }
+  assert.equal(run(point(52),{...point(53),audio:point(51).audio+4799}),false);
+  assert.equal(run(point(52),point(53),'replacement'),false);
+  assert.equal(run(point(52),point(53),null),false);
+});
+
+test('decode gaps include intervals spanning the event and a stalled track', () => {
+  const gaps = new DecodeGaps();
+  gaps.observe(0,{audio:1,video:1},'baseline');
+  gaps.observe(42,{audio:2,video:2},'baseline');
+  gaps.observe(66,{audio:3,video:2},'change');
+  gaps.observe(5042,{audio:4,video:3},'change');
+  assert.deepEqual(gaps.max,{baseline:{audio:42,video:42},change:{audio:4976,video:5000}});
+});
+
+test('old pair results distinguish missed sampling from a dropped pair', () => {
+  const trial = {oldPair:'g0',old:0,absent:0,other:0};
+  assert.equal(oldPairResult(trial),'unobserved');
+  assert.equal(oldPairResult({...trial,absent:1}),'absent');
+  assert.equal(oldPairResult({...trial,old:1}),'retained-in-samples');
+  assert.equal(oldPairResult({...trial,old:1,other:1}),'intermittent');
+});
+
+test('concealment and replacement stats preserve the gap until fresh output', () => {
+  const gaps = new DecodeGaps();
+  const sample = (now, id, total, concealed, packets) => gaps.observe(now,
+    {audioId:id, audioTotal:total, audioConcealed:concealed, audio:total-concealed, audioPackets:packets},
+    now < 100 ? 'baseline' : 'change');
+  sample(0,'original',1000,0,1);
+  sample(50,'original',1500,0,2);
+  sample(100,'original',1500,200,2);
+  sample(150,'original',1700,200,2);
+  sample(200,'replacement',8000,0,10);
+  sample(500,'replacement',8000,0,10);
+  assert.equal(gaps.max.change.audio,450);
+  sample(1000,'replacement',8500,0,11);
+  assert.equal(gaps.max.change.audio,950);
+});
+
+test('an open video stall contributes to the maximum through the last sample', () => {
+  const gaps = new DecodeGaps();
+  gaps.observe(0,{audio:1,video:1},'baseline');
+  gaps.observe(100,{audio:2,video:2},'baseline');
+  for (let now = 200; now <= 2900; now += 100) {
+    gaps.observe(now,{audio:now,video:2},'change');
+  }
+  assert.deepEqual(gaps.max.change,{audio:100,video:2800});
+  gaps.observe(3000,{audio:3000},'change');
+  assert.deepEqual(gaps.max.change,{audio:100,video:2900});
+});
+
+test('a new inbound stats object needs two fresh intervals before A', () => {
+  const witness = new RestartDecode();
+  const observe = (now,audioId,n) => witness.observe(now,'pair',{
+    audioId,videoId:'video',audio:n*4800,video:n,audioPackets:n,videoPackets:n,rate:48000,
+    audioTotal:n*4800,audioConcealed:0});
+  assert.equal(observe(0,'old',1),false);
+  assert.equal(observe(500,'old',2),false);
+  assert.equal(observe(1000,'old',3),false);
+  assert.equal(observe(1500,'new',10),false);
+  assert.equal(observe(2000,'new',11),false);
+  assert.equal(observe(2500,'new',12),false);
+  assert.equal(observe(3000,'new',13),true);
+});
+
+test('select the latest inbound stream for its MID even when a retired row remains', () => {
+  const row = {type:'inbound-rtp', kind:'video', mid:'1', id:'retired', lastPacketReceivedTimestamp:300};
+  const current = {...row, id:'current', lastPacketReceivedTimestamp:500};
+  const other = {...row, mid:'2', lastPacketReceivedTimestamp:800};
+  assert.equal(inboundTrack([row,other,current],'video','1'),current);
+  assert.equal(inboundTrack([current,other,row],'video','1'),current);
+});
+
+test('same-ID raw resets start a new window and a concealment rebound cannot confirm audio', () => {
+  const witness = new RestartDecode();
+  const observe = (now, count, concealed, n) => witness.observe(now,'pair',{
+    audioId:'a',videoId:'v', audioTotal:count,audioConcealed:concealed,audio:count-concealed,
+    video:n,audioPackets:n,videoPackets:n,rate:48000});
+  assert.equal(observe(0,30000,0,10),false);
+  assert.equal(observe(500,32000,10000,11),false);
+  assert.equal(observe(1000,36000,10000,12),false);
+  assert.equal(observe(1500,40000,10000,13),false);
+  assert.equal(observe(2000,50000,10000,14),false);
+  assert.equal(observe(2500,250,0,1),false);
+  assert.equal(observe(3000,1000,0,2),false);
+  assert.equal(observe(3500,4000,0,3),false);
+  assert.equal(observe(4000,7000,0,4),true);
+});
 
 test('both capability echoes are mandatory', () => {
   const headers = new Headers({'Relais-Relay-Change':'true','Relais-Media-Progress':'true'});
@@ -18,6 +147,12 @@ test('selected nominated relay must match actual allocation address and port', (
   const rows = new Map([['t',{type:'transport',selectedCandidatePairId:'p'}],['p',pair],['r',remote]]);
   const addr = '192.0.2.10:33333';
   assert.equal(selected(rows,addr),pair);
+  const rollback = {...pair,id:'g2'};
+  rows.set(rollback.id,rollback);
+  assert.equal(selected(rows,addr,'relay',[pair.id]),undefined);
+  rows.get('t').selectedCandidatePairId = rollback.id;
+  assert.equal(selected(rows,addr,'relay',[pair.id]),rollback);
+  rows.get('t').selectedCandidatePairId = pair.id;
   assert.equal(selected(rows,'192.0.2.10:33332'),undefined);
   for (const [row,key,bad] of [[remote,'candidateType','host'],[pair,'nominated',false],[pair,'state','waiting']]) {
     const old = row[key]; row[key] = bad;
@@ -75,21 +210,24 @@ test('offer diagnostics keep BUNDLE placement and candidate details without iden
 test('uploaded stats retain pair links, consent counts and decoded media across redacted samples', () => {
   const report = [
     {type:'local-candidate',id:'private-local',address:'private.local',relatedAddress:'10.0.0.5',url:'private-url'},
-    {type:'remote-candidate',id:'private-remote',candidateType:'relay',address:'192.0.2.11',port:34567},
+    {type:'remote-candidate',id:'private-remote',candidateType:'relay',priority:50331647,address:'192.0.2.11',port:34567},
     {type:'candidate-pair',id:'private-pair',localCandidateId:'private-local',remoteCandidateId:'private-remote',
       nominated:true,state:'succeeded',responsesReceived:9},
     {type:'transport',id:'private-transport',selectedCandidatePairId:'private-pair',iceLocalUsernameFragment:'private-ufrag'},
     {type:'inbound-rtp',id:'private-audio',kind:'audio',mid:'0',totalSamplesReceived:456,concealedSamples:12},
     {type:'inbound-rtp',id:'private-video',kind:'video',mid:'1',framesDecoded:23},
+    {type:'outbound-rtp',id:'private-sender',kind:'video',mid:'1',pliCount:2,keyFramesEncoded:3},
     {type:'certificate',id:'private-cert',base64Certificate:'private-cert-data'},
   ].map(r => ({...r, usernameFragment:'private-ufrag', futureField:'private-data'}));
   const ids = new Map();
   const rows = artifactRows(report, ids);
   assert.doesNotMatch(JSON.stringify(rows), /private|10\.0\.0\.5/);
-  assert.equal(rows.length, 6);
+  assert.equal(rows.length, 7);
+  assert.equal(rows.find(r => r.type === 'outbound-rtp').keyFramesEncoded,3);
   const saved = new Map(rows.map(r => [r.id,r]));
   const pair = selected(saved, '192.0.2.11:34567');
   assert.equal(pair.responsesReceived, 9);
+  assert.equal(saved.get(pair.remoteCandidateId).priority,50331647);
   assert.equal(saved.get(pair.localCandidateId).address, '<mDNS>');
   assert.equal(saved.get(pair.localCandidateId).relatedAddress, '<IPv4>');
   assert.equal(decoded(saved, 'audio','0'), 444);

@@ -65,6 +65,50 @@ func nonPublicV4(a netip.Addr) bool {
 
 var ErrSpikeNoNomination = errors.New("turnspike: cold nomination deadline; wait for host")
 
+func (w *Worker) SpikePendingCheck(id string, generation uint64) bool {
+	s := w.session(id)
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.pendingRestart
+	return p != nil && p.from.Generation+1 == generation && p.receive.IsValid()
+}
+
+func (w *Worker) SpikeSameAssociation(id string) (func(onCarrier bool) bool, error) {
+	s := w.session(id)
+	if s == nil {
+		return nil, ErrUnknownSession
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	connection := s.dtlsConn
+	if connection == nil || s.srtpIn == nil {
+		return nil, ErrNotEstablished
+	}
+	carrier := w.cfg.carrier.(*d1Carrier)
+	return func(onCarrier bool) bool {
+		if w.session(id) != s {
+			return false
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.dtlsConn != connection || carrier.ownsLeg(s.currentLeg()) != onCarrier {
+			return false
+		}
+		if !onCarrier {
+			return true
+		}
+		value, ok := carrier.generations.Load(s.state.ICE.LocalUfrag)
+		if !ok {
+			return false
+		}
+		generation := value.(*d1Generation)
+		return generation.role == ice.Controlled && generation.selected.IsValid() && generation.selected == s.state.ICE.RemoteAddr
+	}, nil
+}
+
 // SpikeAwaitNomination bounds one cold attempt. Release its session and TURN
 // allocation before returning the placement fallback to the coordinator.
 func (w *Worker) SpikeAwaitNomination(ctx context.Context, id string, closeAllocation func() error) error {

@@ -7,20 +7,46 @@ set -euo pipefail
 binary=$(realpath "${1:?path to tagged test binary}")
 # STUN always uses the same translated UDP tuple. A previous Chrome can
 # leave that tuple in conntrack after it exits. Give each trial its own NAT.
-if (( $# == 1 )); then
+if (( $# == 1 )) || [[ $2 == cold || $2 == changes || $2 == rollbacks ]]; then
   failed=0
-  for scenario in port-change different-ip udp-blocked; do
-    bash "$0" "$binary" "$scenario" || failed=1
+  case ${2:-all} in
+    all) lanes=(cold changes rollbacks) ;;
+    *) lanes=("$2") ;;
+  esac
+  for lane in "${lanes[@]}"; do
+    case $lane in
+      cold) scenarios=(port-change different-ip udp-blocked); trials=1 ;;
+      changes) scenarios=(healthy); trials=10 ;;
+      rollbacks) scenarios=(drop-checks drop-return); trials=5 ;;
+    esac
+    passed=0 observed=0 false_aborts=0
+    mkdir -p "$RELAIS_TURN_ARTIFACTS"
+    for ((trial=1; trial<=trials; trial++)); do
+      for scenario in "${scenarios[@]}"; do
+        log="$RELAIS_TURN_ARTIFACTS/$scenario-$trial.log"
+        if RELAIS_TURN_TRIAL="-$trial" bash "$0" "$binary" "$scenario" |& tee "$log"; then
+          passed=$((passed+1))
+        else
+          failed=1
+        fi
+        if [[ $scenario == healthy ]]; then
+          if grep -q 'healthyFalseAbort=' "$log"; then observed=$((observed+1)); fi
+          if grep -q 'healthyFalseAbort=true' "$log"; then false_aborts=$((false_aborts+1)); fi
+        fi
+      done
+    done
+    echo "$lane completed gates=$passed/$((trials*${#scenarios[@]}))"
+    if [[ $lane == changes ]]; then echo "healthy false aborts=$false_aborts observed=$observed intended=$trials"; fi
   done
   exit "$failed"
 fi
 export RELAIS_TURN_CASE="$2"
 case "$RELAIS_TURN_CASE" in
-  port-change|different-ip|udp-blocked) ;;
+  port-change|different-ip|udp-blocked|healthy|drop-checks|drop-return) ;;
   *) echo "Unknown carrier scenario: $RELAIS_TURN_CASE" >&2; exit 2 ;;
 esac
 export RELAIS_TURN_NS="relais-c0a-$$"
-echo "Carrier scenario: $RELAIS_TURN_CASE ($RELAIS_TURN_NS)"
+echo "Carrier scenario: $RELAIS_TURN_CASE${RELAIS_TURN_TRIAL:-} ($RELAIS_TURN_NS)"
 ns() { echo "$RELAIS_TURN_NS-$1"; }
 inside() { local role=$1; shift; ip netns exec "$(ns "$role")" "$@"; }
 router() { inside "$1" sysctl -qw net.ipv4.ip_forward=1; }
@@ -73,8 +99,13 @@ inside chrome ip route add 192.0.2.11/32 via 10.89.1.1
 router home
 router edge
 inside edge iptables -t nat -A POSTROUTING -o wan -p udp -j MASQUERADE
-inside home iptables -t nat -A POSTROUTING -o wan -p udp -d 192.0.2.10 -j MASQUERADE --to-ports 40000
-inside home iptables -t nat -A POSTROUTING -o wan -p udp -d 192.0.2.11 -j MASQUERADE --to-ports 40001
+stun_ports=40000
+carrier_ports=40001
+case "$RELAIS_TURN_CASE" in
+  healthy|drop-checks|drop-return) stun_ports=40010-40019; carrier_ports=40020-40029 ;;
+esac
+inside home iptables -t nat -A POSTROUTING -o wan -p udp -d 192.0.2.10 -j MASQUERADE --to-ports "$stun_ports"
+inside home iptables -t nat -A POSTROUTING -o wan -p udp -d 192.0.2.11 -j MASQUERADE --to-ports "$carrier_ports"
 
 mkdir -p "$RELAIS_TURN_ARTIFACTS"
 for role in chrome worker; do
@@ -90,12 +121,34 @@ for role in chrome worker; do
   done
 done
 case "$RELAIS_TURN_CASE" in
+  healthy|drop-checks|drop-return)
+    inside edge ip addr add 192.0.2.12/32 dev wan
+    inside chrome ip route add 192.0.2.12/32 via 10.89.1.1
+    inside worker ip route add 192.0.2.2/32 via 10.89.2.1
+    inside home iptables -t nat -A POSTROUTING -o wan -p udp -d 192.0.2.12 -j MASQUERADE --to-ports 40002
+    inside edge iptables -t nat -A PREROUTING -i wan -d 192.0.2.12 -p udp --dport 45486 -j DNAT --to-destination 10.89.2.2:45486
+    if [[ $RELAIS_TURN_CASE != healthy ]]; then
+      inside worker nft add table ip trial
+      inside worker nft add counter ip trial fault
+      if [[ $RELAIS_TURN_CASE == drop-checks ]]; then
+        inside worker nft 'add chain ip trial ingress { type filter hook input priority 0; }'
+        inside worker nft 'add rule ip trial ingress udp dport 45486 @th,64,16 0x0001 counter name fault drop'
+      else
+        inside worker nft 'add chain ip trial egress { type filter hook output priority 0; }'
+        inside worker nft 'add rule ip trial egress udp sport 45486 @th,64,2 2 counter name fault drop'
+      fi
+    fi ;;
   different-ip)
     inside home iptables -t nat -I POSTROUTING 1 -o wan -p udp -d 192.0.2.11 -j SNAT --to-source 192.0.2.4:40001 ;;
   udp-blocked)
     inside home iptables -I FORWARD 1 -i lan -p udp -j DROP ;;
 esac
 inside worker "$binary" -test.v -test.run='^TestTurnSpikeChromeCarrier$' -test.timeout=150s
+if [[ $RELAIS_TURN_CASE == drop-* ]]; then
+  counter=$(inside worker nft list counter ip trial fault)
+  echo "$counter"
+  [[ $counter =~ packets[[:space:]]+[1-9][0-9]* ]] || { echo "No injected fault observed" >&2; exit 1; }
+fi
 if [[ $RELAIS_TURN_CASE == udp-blocked ]]; then
   counters=$(inside home iptables -nvxL FORWARD)
   if ! awk '$3 == "DROP" && $1 > 0 {seen=1} END {exit !seen}' <<<"$counters"; then
