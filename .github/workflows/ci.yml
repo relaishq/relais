@@ -731,6 +731,8 @@ jobs:
         run: |
           node --test internal/nettopology/testdata/turnspike/caller.test.js
           go test -p 2 -race -tags turnspike ./pkg/controlplane ./pkg/mediaworker ./internal/nettopology -run '^Test(TURNSpike|TurnSpike)'
+          node --test cmd/turn-provider-check/chrome.test.cjs
+          RELAIS_TURN_FIXTURE_CHROME="$(command -v google-chrome)" go test -p 2 -race -tags turnspike ./cmd/turn-provider-check
       - name: Build the tagged browser fixture
         run: |
           mkdir -p bin
