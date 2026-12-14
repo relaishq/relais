@@ -175,7 +175,8 @@
               8,
               9,
               10,
-              11
+              11,
+              12
             ],
             "writes": null,
             "continues": [
@@ -297,7 +298,8 @@
               8,
               9,
               10,
-              11
+              11,
+              12
             ],
             "writes": null,
             "continues": [
@@ -336,11 +338,13 @@
         "formats": {
           "component": {
             "reads": [
-              10
+              10,
+              12
             ],
             "writes": null,
             "continues": [
-              10
+              10,
+              12
             ]
           },
           "encryption_header": {
@@ -403,11 +407,14 @@
               8,
               9,
               10,
-              11
+              11,
+              12
             ],
             "writes": null,
             "continues": [
-              11
+              10,
+              11,
+              12
             ]
           },
           "store_contract": {
@@ -841,7 +848,8 @@
               8,
               9,
               10,
-              11
+              11,
+              12
             ],
             "writes": [
               7,
@@ -981,7 +989,8 @@
               8,
               9,
               10,
-              11
+              11,
+              12
             ],
             "writes": [
               7,
@@ -1024,11 +1033,16 @@
         "formats": {
           "component": {
             "reads": [
-              10
+              10,
+              12
             ],
-            "writes": null,
+            "writes": [
+              10,
+              12
+            ],
             "continues": [
-              10
+              10,
+              12
             ]
           },
           "encryption_header": {
@@ -1057,7 +1071,9 @@
             "reads": [
               10
             ],
-            "writes": null,
+            "writes": [
+              10
+            ],
             "continues": [
               10
             ]
@@ -1102,13 +1118,18 @@
               8,
               9,
               10,
-              11
+              11,
+              12
             ],
             "writes": [
-              11
+              10,
+              11,
+              12
             ],
             "continues": [
-              11
+              10,
+              11,
+              12
             ]
           },
           "store_contract": {
@@ -1244,7 +1265,8 @@
               8,
               9,
               10,
-              11
+              11,
+              12
             ],
             "writes": [
               7,

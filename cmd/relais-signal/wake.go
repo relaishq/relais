@@ -204,7 +204,7 @@ func writeColdFailure(w http.ResponseWriter, code string, status int, key string
 	w.WriteHeader(status)
 	message := controlErrors[code].message
 	if code == "relay_unsupported" {
-		message = "unsupported relay configuration for this call (for example, custom Go agents require a single relay)"
+		message = "unsupported relay configuration for this call"
 	}
 	_ = json.NewEncoder(w).Encode(privateapi.Failure{Code: code, Message: message})
 }

@@ -18,11 +18,15 @@ import (
 )
 
 const relaySessionStateVersion = 11
+const agentRelayStateVersion = 12
+
+func relaySnapshotVersion(version int) bool {
+	return version == relaySessionStateVersion || version == agentRelayStateVersion
+}
 
 var ErrRestartMismatch = errors.New("mediaworker: restart_mismatch")
 var ErrRelaySwitched = errors.New("mediaworker: relay already switched")
 var ErrRelayUnsupported = errors.New("mediaworker: relay change unsupported")
-var errAgentRelaySet = fmt.Errorf("%w: custom Go agents require a single relay", ErrRelayUnsupported)
 
 type RelaySlot struct {
 	ID     string         `json:"id"`
@@ -155,7 +159,7 @@ func (w *Worker) ConfigureRelays(ctx context.Context, req RelaySetRequest) error
 		return err
 	}
 	c, ok := w.conn.(*relayConn)
-	if !ok || w.cfg.SplitCheckpoints {
+	if !ok {
 		return ErrRelayUnsupported
 	}
 	seen := map[string]bool{}
@@ -410,10 +414,6 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 		return RestartReply{}, sessionstore.ErrLeaseLost
 	}
 	switch {
-	case s.componentMode:
-		return RestartReply{}, restartMismatch(id, "component_mode", "")
-	case s.state.Agent.V2 != nil:
-		return RestartReply{}, restartMismatch(id, "agent_v2", "")
 	case identity != s.state.RestartIdentity:
 		return RestartReply{}, restartMismatch(id, "identity", req.Offer)
 	case s.state.ICE.Relay == nil:

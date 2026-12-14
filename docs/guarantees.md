@@ -36,7 +36,7 @@ guarantee. **#51 remains open**; **#127 is fixed by [PR #146][move-fix-pr]**;
 
 ## How to read the matrix
 
-**Custom Go agents.** The supported profile uses a single relay. Planned worker
+**Custom Go agents.** On a single relay, planned worker
 moves and drains transfer the agent's move-only state, including accepted
 buffered audio. Worker crash takeover restores checkpointed state and loses
 move-only audio. **Relay-host loss ends calls on that relay.** See the

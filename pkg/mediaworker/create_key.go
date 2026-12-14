@@ -200,7 +200,7 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 	offer := sha256.Sum256([]byte(req.Offer))
 	c := &w.creates
 	var dispatchErr error
-	if req.Carrier != nil && (w.cfg.carrierUnsupported || w.cfg.Relay == nil || !w.cfg.Relay.DialOut || !w.linkReady.Load() || req.Authority.Holder == "") {
+	if req.Carrier != nil && (w.cfg.Relay == nil || !w.cfg.Relay.DialOut || !w.linkReady.Load() || req.Authority.Holder == "") {
 		return CreateReply{}, ErrControlAdmission
 	}
 	if w.cfg.StoreProfile || req.Carrier != nil {
@@ -271,9 +271,7 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 	// The worker has returned and can no longer install a session for this
 	// command. Give stored failures their own wire code, distinct from a
 	// lost HTTP reply or a transport deadline.
-	// Only the agent's pre-claim refusal is safe to retain as relay_unsupported.
-	// Other relay failures may need failed-create accounting for a claim.
-	refused := errors.Is(err, ErrDraining) || errors.Is(err, ErrUnsupportedOffer) || errors.Is(err, errAgentRelaySet)
+	refused := errors.Is(err, ErrDraining) || errors.Is(err, ErrUnsupportedOffer)
 	if err != nil && (errors.Is(err, privateapi.ErrUncertain) || !refused) {
 		err = fmt.Errorf("%w: %v", ErrCreateFailed, err)
 	}

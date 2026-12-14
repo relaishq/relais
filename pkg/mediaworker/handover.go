@@ -204,7 +204,7 @@ type snapshot struct {
 // agent metadata. Calls that never use Control retain their existing wire version.
 func (s snapshot) MarshalJSON() ([]byte, error) {
 	type plain snapshot
-	if s.State.Agent.V2 != nil {
+	if s.State.Agent.V2 != nil && s.State.ICE.Relay == nil {
 		s.Version = v2SessionStateVersion
 		if s.State.Agent.V2.ControlHigh > 0 {
 			s.Version = controlSessionStateVersion
@@ -282,7 +282,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 		w.mu.Lock()
 		known, ok := w.relaySlots[path.ID]
 		w.mu.Unlock()
-		if snap.Version != relaySessionStateVersion || !ok || known != *path {
+		if !relaySnapshotVersion(snap.Version) || !ok || known != *path {
 			return "", ErrRelayUnsupported
 		}
 	}
@@ -628,7 +628,7 @@ func validateSnapshot(snap *snapshot) error {
 	}
 	state := &snap.State
 	validUfrag := state.ID != "" && state.ID == state.ICE.LocalUfrag
-	if snap.Version == relaySessionStateVersion {
+	if relaySnapshotVersion(snap.Version) {
 		id, _, ok := iceufrag.Parse(state.ICE.LocalUfrag)
 		validUfrag = ok && state.ID == id
 	}
@@ -642,7 +642,10 @@ func validateSnapshot(snap *snapshot) error {
 	case len(snap.DTLSConnection) == 0 || state.SRTP.Profile == 0:
 		return fmt.Errorf("%w: no DTLS connection state", errBadState)
 	}
-	if snap.Version == v2SessionStateVersion || snap.Version == controlSessionStateVersion {
+	if snap.Version == agentRelayStateVersion && (state.ICE.Relay == nil || state.RestartIdentity == "") {
+		return fmt.Errorf("%w: missing relay identity", errBadState)
+	}
+	if snap.Version == v2SessionStateVersion || snap.Version == controlSessionStateVersion || snap.Version == agentRelayStateVersion {
 		if state.Agent.V2 == nil || state.Agent.V2.Contract != v2Contract {
 			return fmt.Errorf("%w: missing v2 identity", errBadState)
 		}
@@ -656,7 +659,7 @@ func validateSnapshot(snap *snapshot) error {
 }
 
 func validateSnapshotVersion(version int) error {
-	if version != relaySessionStateVersion && version != controlSessionStateVersion && version != v2SessionStateVersion && version != sessionStateVersion && version != 6 {
+	if version != agentRelayStateVersion && version != relaySessionStateVersion && version != controlSessionStateVersion && version != v2SessionStateVersion && version != sessionStateVersion && version != 6 {
 		return fmt.Errorf("%w %d (want %d)", errStateVersion, version, sessionStateVersion)
 	}
 	return nil
@@ -689,8 +692,6 @@ func decodeSnapshot(data []byte) (*snapshot, error) {
 			return nil, fmt.Errorf("%w: %w", errBadState, err)
 		}
 		state.Agent.legacy = len(legacy.State.Agent) == 0
-	}
-	if version.Version != v2SessionStateVersion && version.Version != controlSessionStateVersion && version.Version != relaySessionStateVersion {
 		state.Version = sessionStateVersion
 		snap.Version = sessionStateVersion
 	}
