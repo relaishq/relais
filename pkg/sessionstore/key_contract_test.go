@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -62,8 +61,8 @@ func TestRedisKeyContractGolden(t *testing.T) {
 		t.Fatal("epoch key was not captured")
 	}
 	entries["epoch_allocator"] = capture.key
-	for _, worker := range []string{"192.0.2.1:1234", "[2001:db8::1]:1234"} {
-		entries["worker/"+worker] = r.indexKey(netip.MustParseAddrPort(worker))
+	for _, owner := range []OwnerID{{"worker", "first"}, {"worker", "second"}, {"a{tag}/雪", "a.b"}} {
+		entries["owner/"+owner.Name+"/"+owner.Instance] = r.indexKey(owner)
 	}
 	checkContractGolden(t, fmt.Sprintf("testdata/key-contract-v%d.json", KeyContractVersion), entries, "RELAIS_UPDATE_KEY_GOLDEN")
 }

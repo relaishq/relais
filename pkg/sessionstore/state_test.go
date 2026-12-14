@@ -2,7 +2,6 @@ package sessionstore
 
 import (
 	"context"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -13,7 +12,7 @@ func TestStateFencingTransferAndDeletion(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		ctx := context.Background()
 		m := factory(t)
-		a, b := netip.MustParseAddrPort("127.0.0.1:1"), netip.MustParseAddrPort("127.0.0.1:2")
+		a, b := fixtureOwner("w1"), fixtureOwner("w2")
 		lease, err := m.Claim(ctx, "snap", a, time.Minute)
 		require.NoError(t, err)
 		data := []byte("original")
@@ -47,7 +46,7 @@ func TestExpiredLeaseCannotSnapshot(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		m := factory(t)
 		ctx := context.Background()
-		lease, err := m.Claim(ctx, "snap", netip.MustParseAddrPort("127.0.0.1:1"), time.Second)
+		lease, err := m.Claim(ctx, "snap", fixtureOwner("w1"), time.Second)
 		require.NoError(t, err)
 		require.NoError(t, m.PutState(ctx, lease, []byte("secret")))
 		time.Sleep(1100 * time.Millisecond)

@@ -157,7 +157,7 @@ type Config struct {
 	// DisableRouteRestore measures the consent-check recovery baseline. Writes
 	// remain enabled so the comparison changes only restart restoration.
 	DisableRouteRestore bool
-	// RouteRestoreTimeout bounds startup store work (default 5 seconds).
+	// RouteRestoreTimeout bounds each startup or enrollment restore scan (default 5 seconds).
 	RouteRestoreTimeout time.Duration
 
 	// PublicAddr is the media UDP bind address. Without AdvertiseAddr, every
@@ -172,11 +172,6 @@ type Config struct {
 	// WorkerAddr is the relay's private UDP address for the relay leg: media
 	// workers send to it and receive from it. Defaults to "127.0.0.1:0".
 	WorkerAddr string
-
-	// Workers are the media workers' relay-leg addresses (their private
-	// socket addresses). The relay accepts relay-leg datagrams only from
-	// registered workers; AddWorker registers more.
-	Workers []netip.AddrPort
 
 	// Owners is the session-owner store the relay routes STUN binding
 	// requests by. Required.
@@ -356,6 +351,9 @@ type Relay struct {
 
 	// routeMu serializes generation validation with route application only.
 	routeMu sync.Mutex
+	// Startup tenures awaiting fresh enrollment. Guarded by routeMu after New.
+	restoreTenures map[string]*restoreTenure
+	restoreWake    chan struct{}
 	// Only in-flight cleanup reads retain generations; no ended-session history.
 	cleanupReads map[string]*cleanupRead
 
@@ -388,7 +386,8 @@ type Relay struct {
 
 	replayPacing map[netip.AddrPort]*replayPacer
 	registryMu   sync.RWMutex
-	legInstances map[netip.AddrPort]string // guarded by registryMu
+	ownerRoutes  map[sessionstore.OwnerID]netip.AddrPort // guarded by registryMu
+	legInstances map[netip.AddrPort]string               // guarded by registryMu
 	registry     map[netip.AddrPort]struct{}
 	bindings     map[string]legBinding
 	drainTargets map[netip.AddrPort]netip.AddrPort
@@ -475,14 +474,16 @@ func New(cfg Config) (*Relay, error) {
 	if r.instance == "" {
 		r.instance = rand.Text()
 	}
-	for _, worker := range cfg.Workers {
-		r.AddWorker(worker)
-	}
 	if cfg.Buffer != nil {
 		r.buffer = newPacketBuffer(*cfg.Buffer)
 		r.buffer.maxSessions = cfg.MaxFlows
 	}
-	r.restoreRoutes()
+	r.restoreRoutes(nil)
+	if len(r.restoreTenures) > 0 {
+		r.restoreWake = make(chan struct{}, 1)
+		r.running.Add(1)
+		go r.restoreEnrolledOwners()
+	}
 	r.lookups = newOwnerLookups(r, cfg)
 	if cfg.Routes != nil {
 		r.persistence = newRouteWrites(r)
@@ -611,26 +612,6 @@ func (r *Relay) SocketBuffers() (public, worker udpbuffer.Result) {
 	return r.publicBuffers, r.workerBuffers
 }
 
-// AddWorker registers a media worker's relay-leg address, so the relay
-// accepts its datagrams.
-func (r *Relay) AddWorker(worker netip.AddrPort) { r.addWorkerInstance(worker, "") }
-func (r *Relay) addWorkerInstance(worker netip.AddrPort, instance string) {
-	r.registryMu.Lock()
-	defer r.registryMu.Unlock()
-	r.enrollLegLocked(unmap(worker), instance)
-}
-func (r *Relay) enrollLegLocked(addr netip.AddrPort, instance string) {
-	r.registry[addr] = struct{}{}
-	if instance != "" {
-		if r.legInstances == nil {
-			r.legInstances = make(map[netip.AddrPort]string)
-		}
-		r.legInstances[addr] = instance
-	} else {
-		delete(r.legInstances, addr)
-	}
-}
-
 // ErrStaleMove is a definite refusal: the move's lease epoch is older than
 // one the relay already applied to the session, so the route is unchanged.
 var ErrStaleMove = errors.New("relay: move epoch is older than an applied move")
@@ -751,6 +732,7 @@ func (r *Relay) MoveSessionAtEpoch(sessionID string, from, to netip.AddrPort, ep
 	if r.flows.staleMove(sessionID, epoch) {
 		return ErrStaleMove
 	}
+	delete(r.restoreTenures, sessionID)
 	r.invalidateCleanup(sessionID)
 	r.lookups.mu.Lock()
 	if lookup := r.lookups.pending[sessionID]; lookup != nil {
@@ -784,6 +766,11 @@ func (r *Relay) removeWorkerInstance(worker netip.AddrPort, instance string) {
 	delete(r.replayPacing, unmap(worker))
 	delete(r.legInstances, unmap(worker))
 	delete(r.registry, unmap(worker))
+	for owner, endpoint := range r.ownerRoutes {
+		if endpoint == unmap(worker) {
+			delete(r.ownerRoutes, owner)
+		}
+	}
 	delete(r.drainTargets, unmap(worker))
 	for token, b := range r.bindings {
 		if b.address == unmap(worker) || b.drainFor == unmap(worker) {
@@ -1028,17 +1015,17 @@ func (r *Relay) owner(sessionID string) (netip.AddrPort, uint64, error) {
 		if err == nil && !assignment.Allows(r.cfg.SlotID) {
 			err = sessionstore.ErrNotFound
 		}
-		return lease.Worker, lease.Epoch, err
+		return r.resolveOwner(lease.Worker, lease.Epoch, err)
 	}
 
 	if owners, ok := r.cfg.Owners.(interface {
 		Get(context.Context, string) (sessionstore.Lease, error)
 	}); ok {
 		lease, err := owners.Get(ctx, sessionID)
-		return lease.Worker, lease.Epoch, err
+		return r.resolveOwner(lease.Worker, lease.Epoch, err)
 	}
 	owner, err := r.cfg.Owners.Owner(ctx, sessionID)
-	return owner, 0, err
+	return r.resolveOwner(owner, 0, err)
 }
 
 // resolved acts on a session's owner lookup for the callers waiting on it:
@@ -1190,6 +1177,9 @@ func (r *Relay) sweepFlows() {
 			return
 		case now := <-ticker.C:
 			r.flows.sweep(now)
+			if r.restoreWake != nil {
+				r.expirePendingRestores(now)
+			}
 			r.forwardMu.Lock()
 			if r.buffer != nil {
 				r.buffer.expire(now)
@@ -1247,6 +1237,7 @@ func (r *Relay) ForgetSession(id string) {
 	}
 	r.routeMu.Lock()
 	defer r.routeMu.Unlock()
+	delete(r.restoreTenures, id)
 	r.invalidateCleanup(id)
 	r.lookups.mu.Lock()
 	if lookup := r.lookups.pending[id]; lookup != nil {
@@ -1313,14 +1304,16 @@ func (r *Relay) ForgetSessionTenure(ctx context.Context, lease sessionstore.Leas
 	if read.generation != generation {
 		return errors.New("relay: tenure cleanup raced with route change")
 	}
+	delete(r.restoreTenures, lease.SessionID)
 	r.invalidateCleanup(lease.SessionID)
 	r.lookups.mu.Lock()
 	if lookup := r.lookups.pending[lease.SessionID]; lookup != nil {
 		lookup.generation++
 	}
 	r.lookups.mu.Unlock()
-	if r.flows.forgetTenure(lease) {
-		if h := r.holds[lease.SessionID]; h != nil && h.worker == lease.Worker {
+	endpoint := r.ownerEndpoint(lease.Worker)
+	if empty, endpoint := r.flows.forgetTenure(lease, endpoint); empty {
+		if h := r.holds[lease.SessionID]; h != nil && h.worker == endpoint {
 			r.discardHold(h)
 		}
 		if r.buffer != nil {

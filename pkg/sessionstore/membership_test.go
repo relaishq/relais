@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"encoding/json"
 	"fmt"
-	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -25,9 +24,9 @@ func TestMembershipAcrossControlTermBoundaries(t *testing.T) {
 				guard, err := journal.ClaimControl(ctx, "original", 10*time.Second)
 				require.NoError(t, err)
 				key := "create:bound"
-				one := Lease{SessionID: "id:with:colons", Worker: netip.MustParseAddrPort("127.0.0.1:10001"), Epoch: 1<<54 + 17}
+				one := Lease{SessionID: "id:with:colons", Worker: fixtureOwner("w10001"), Epoch: 1<<54 + 17}
 				two := one
-				two.Worker = netip.MustParseAddrPort("[::1]:10002")
+				two.Worker = fixtureOwner("w10002")
 				two.Epoch++
 				body := json.RawMessage(`{"worker":"original"}`)
 				target := "cleanup:observed:" + fmt.Sprint(two.Epoch) + ":" + two.SessionID
@@ -86,7 +85,7 @@ func TestLiveMembershipLimitRefusesBothDispatchScripts(t *testing.T) {
 		ctx := t.Context()
 		occupied := make(map[string]string, MaxLiveRecords)
 		for i := range MaxLiveRecords {
-			occupied[fmt.Sprintf("live:%d:active", i+1)] = "127.0.0.1:10001"
+			occupied[fmt.Sprintf("live:%d:active", i+1)] = fixtureOwner("w10001").String()
 		}
 		switch s := store.(type) {
 		case *Memory:
@@ -104,7 +103,7 @@ func TestLiveMembershipLimitRefusesBothDispatchScripts(t *testing.T) {
 		rows, err := j.ControlRecords(ctx, guard)
 		require.NoError(t, err)
 		require.Empty(t, rows)
-		member := Lease{SessionID: "active", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:10001")}
+		member := Lease{SessionID: "active", Epoch: 1, Worker: fixtureOwner("w10001")}
 		require.NoError(t, j.PutCleanupRecord(WithRetiredMembership(ctx, member, nil), guard, "cleanup:observed:1:active", body))
 		require.NoError(t, j.PutControlRecord(WithMembershipReservation(ctx), guard, "create:oneshot", body))
 		require.NoError(t, j.PutControlRecord(ctx, guard, "create:oneshot", nil))
@@ -121,7 +120,7 @@ func TestCreateRecoveryRequiresCompleteWorkerIndex(t *testing.T) {
 	r := testRedis(t, RedisOptions{IndexGrace: 3 * time.Second})
 	require.Equal(t, 3*time.Second, r.IndexGrace())
 	ctx := t.Context()
-	addr := netip.MustParseAddrPort("127.0.0.1:9")
+	addr := fixtureOwner("w9")
 	l, err := r.Claim(WithCreateReservation(ctx, "create:claimed"), "call", addr, time.Minute)
 	require.NoError(t, err)
 	r.maintenance.Wait()

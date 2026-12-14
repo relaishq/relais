@@ -65,9 +65,9 @@ func (r *admissionRig) open(t *testing.T, instance string, sequence, cycle uint6
 	return r.openWorker(t, "a", instance, sequence, cycle, addr)
 }
 func (r *admissionRig) openWorker(t *testing.T, name, instance string, sequence, cycle uint64, addr netip.AddrPort) (*admissionStream, error) {
-	return r.openWorkerWithStatus(t, name, instance, sequence, cycle, addr, mediaworker.WorkerStatus{InventoryKnown: true})
+	return r.openWorkerWithStatus(t, name, sequence, cycle, addr, mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + instance, InventoryKnown: true})
 }
-func (r *admissionRig) openWorkerWithStatus(t *testing.T, name, instance string, sequence, cycle uint64, addr netip.AddrPort, status mediaworker.WorkerStatus) (*admissionStream, error) {
+func (r *admissionRig) openWorkerWithStatus(t *testing.T, name string, sequence, cycle uint64, addr netip.AddrPort, status mediaworker.WorkerStatus) (*admissionStream, error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -75,7 +75,7 @@ func (r *admissionRig) openWorkerWithStatus(t *testing.T, name, instance string,
 	t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, r.server.URL+"/private/workers/"+name+"/link", reader)
 	var frame bytes.Buffer
-	require.NoError(t, workerlink.WriteValue(&frame, "hello", LinkHello{Instance: instance, Sequence: sequence, Contract: workerlink.ContractVersion, DeathCycle: cycle, Status: status}))
+	require.NoError(t, workerlink.WriteValue(&frame, "hello", LinkHello{Instance: status.Instance, Sequence: sequence, Contract: workerlink.ContractVersion, DeathCycle: cycle, Status: status}))
 	r.p.credential.Authorize(req, name, frame.Bytes())
 	type response struct {
 		resp *http.Response
@@ -127,6 +127,20 @@ func (r *admissionRig) declareDead() {
 	o.detect(time.Now().Add(time.Second), time.Millisecond)
 	o.recoveryFinished(true)
 	r.p.mu.Unlock()
+}
+
+func TestDialOutWelcomesWithoutRelayToken(t *testing.T) {
+	r := newPipeAdmissionRig(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "relay offline", http.StatusServiceUnavailable)
+	}), sessionstore.NewMemory())
+	stream, err := r.open(t, "instance", 1, 0, netip.AddrPort{})
+	require.NoError(t, err)
+	require.False(t, stream.ready.Address.IsValid())
+	stream.run(statusHandler())
+	require.Eventually(t, func() bool {
+		status, err := r.p.Status(t.Context())
+		return err == nil && len(status.Workers) == 1 && status.Workers[0].Link.Connected
+	}, time.Second, time.Millisecond)
 }
 
 func TestFailedAdmissionDoesNotConsumeIdentity(t *testing.T) {
@@ -222,7 +236,7 @@ func TestControlOwnerMismatchIsNotSent(t *testing.T) {
 	require.NoError(t, err)
 	var called atomic.Bool
 	stream.run(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called.Store(true) }))
-	lease, err := r.p.store.Claim(context.Background(), "call", netip.MustParseAddrPort("127.0.0.1:17002"), time.Minute)
+	lease, err := r.p.store.Claim(context.Background(), "call", sessionstore.OwnerID{Name: "other", Instance: "instance"}, time.Minute)
 	require.NoError(t, err)
 	_, err = r.links.entries["a"].remote.ExportSession(lease.SessionID)
 	require.ErrorIs(t, err, workerlink.ErrNotSent)

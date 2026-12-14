@@ -99,8 +99,8 @@ func TestMoveReleasesAfterExactExport(t *testing.T) {
 			m := sessionstore.NewMemory()
 			r := &exportRelay{}
 			p := New(r, m)
-			a := &exportingWorker{fakeWorker: &fakeWorker{store: m, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}}
-			b := &exportingWorker{fakeWorker: &fakeWorker{store: m, addr: netip.MustParseAddrPort("127.0.0.1:2"), running: map[string]bool{}}}
+			a := &exportingWorker{fakeWorker: &fakeWorker{name: "a", store: m, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}}
+			b := &exportingWorker{fakeWorker: &fakeWorker{name: "b", store: m, addr: netip.MustParseAddrPort("127.0.0.1:2"), running: map[string]bool{}}}
 			require.NoError(t, p.Register("a", a.addr, a))
 			require.NoError(t, p.Register("b", b.addr, b))
 			ctx := context.Background()
@@ -252,8 +252,8 @@ func TestRetainedPlannedMoveReleasesAfterExport(t *testing.T) {
 	m := sessionstore.NewMemory()
 	r := &exportMoveRelay{}
 	p := New(r, m)
-	a := &exportingWorker{fakeWorker: &fakeWorker{store: m, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}}
-	b := &exportingWorker{fakeWorker: &fakeWorker{store: m, addr: netip.MustParseAddrPort("127.0.0.1:2"), running: map[string]bool{}}}
+	a := &exportingWorker{fakeWorker: &fakeWorker{name: "a", store: m, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}}
+	b := &exportingWorker{fakeWorker: &fakeWorker{name: "b", store: m, addr: netip.MustParseAddrPort("127.0.0.1:2"), running: map[string]bool{}}}
 	require.NoError(t, p.Register("a", a.addr, a))
 	require.NoError(t, p.Register("b", b.addr, b))
 	ctx := context.Background()
@@ -310,10 +310,10 @@ func TestRetainedPlannedMoveRetriesAfterRouteFailure(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	p := New(&RemoteRelay{URL: server.URL}, m)
-	a := &fakeWorker{store: m, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}
-	b := &fakeWorker{store: m, addr: netip.MustParseAddrPort("127.0.0.1:2"), running: map[string]bool{}}
-	r.AddWorker(a.addr)
-	r.AddWorker(b.addr)
+	a := &fakeWorker{name: "a", store: m, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}
+	b := &fakeWorker{name: "b", store: m, addr: netip.MustParseAddrPort("127.0.0.1:2"), running: map[string]bool{}}
+	require.NoError(t, r.RegisterOwner(a.OwnerID(), a.addr))
+	require.NoError(t, r.RegisterOwner(b.OwnerID(), b.addr))
 	require.NoError(t, p.Register("a", a.addr, a))
 	require.NoError(t, p.Register("b", b.addr, b))
 	ctx := context.Background()

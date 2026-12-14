@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/pion/srtp/v3"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -300,7 +302,7 @@ func TestReplayUnanchoredTimestampAndCaps(t *testing.T) {
 type replaySnapshotStore struct {
 	sessionstore.Store
 	mu              sync.Mutex
-	worker          netip.AddrPort
+	worker          sessionstore.OwnerID
 	puts            int
 	failReservation bool
 }
@@ -345,9 +347,9 @@ func testReplayResume(t *testing.T, mode string) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
 	worker := func() *Worker {
-		w, err := New(Config{FrameCache: cache, SnapshotInterval: time.Hour, CacheReadTimeout: 25 * time.Millisecond, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), LeaseTTL: time.Minute}})
+		w, err := New(Config{Name: "worker", FrameCache: cache, SnapshotInterval: time.Hour, CacheReadTimeout: 25 * time.Millisecond, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), LeaseTTL: time.Minute}})
 		require.NoError(t, err)
-		r.AddWorker(w.LocalAddr())
+		require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		return w
 	}
@@ -376,11 +378,11 @@ func testReplayResume(t *testing.T, mode string) {
 	require.NoError(t, err)
 	lease, err := store.Get(context.Background(), call.id)
 	require.NoError(t, err)
-	lease, err = store.Transfer(context.Background(), lease, b.LocalAddr(), time.Minute)
+	lease, err = store.Transfer(context.Background(), lease, b.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, r.MoveSession(call.id, a.LocalAddr(), b.LocalAddr()))
 	store.mu.Lock()
-	store.worker = b.LocalAddr()
+	store.worker = b.OwnerID()
 	store.mu.Unlock()
 	if mode == "async" {
 		b.cfg.ReplayBitrate = 1_000_000
@@ -455,7 +457,7 @@ func testReplayResume(t *testing.T, mode string) {
 	b.session(call.id).checkpoint.request()
 	require.Eventually(t, func() bool { store.mu.Lock(); defer store.mu.Unlock(); return store.puts > 2 }, time.Second, time.Millisecond)
 	require.NoError(t, b.kill())
-	lease, err = store.Transfer(context.Background(), lease, c.LocalAddr(), time.Minute)
+	lease, err = store.Transfer(context.Background(), lease, c.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, r.MoveSession(call.id, b.LocalAddr(), c.LocalAddr()))
 	c.cfg.DisableFrameCache = true
@@ -478,11 +480,11 @@ func TestStaleOwnerClosePreservesSuccessorCache(t *testing.T) {
 	// No media needs to be established to exercise consent/Worker.Close's
 	// shared close path; the token has already transferred without fencing.
 	sess := sessionFromState(w, sessionState{ID: "stale-cache"})
-	lease, err := store.Claim(context.Background(), sess.id, w.LocalAddr(), time.Minute)
+	lease, err := store.Claim(context.Background(), sess.id, w.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	sess.lease = lease
 	w.cfg.Relay = &RelayConfig{Owners: store}
-	successor := netip.MustParseAddrPort("127.0.0.1:12345")
+	successor := testowner.ID("successor")
 	_, err = store.Transfer(context.Background(), lease, successor, time.Minute)
 	require.NoError(t, err)
 	track := framecache.Track{Kind: "video", SSRC: 1}
@@ -923,7 +925,7 @@ func (c *shardedFrameCache) Append(ctx context.Context, id string, f framecache.
 	return nil
 }
 func TestFrameCacheShardsMakeProgressAndPreserveSessionOrder(t *testing.T) {
-	w, err := New(Config{consentTimeout: 10 * time.Second})
+	w, err := New(Config{Name: "worker", consentTimeout: 10 * time.Second})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	cache := &shardedFrameCache{Store: framecache.NewMemory(framecache.Limits{}), entered: make(chan string, cacheConsumers), release: make(chan struct{}), order: make(map[string][]uint32)}
@@ -986,7 +988,7 @@ func (l *cacheWarningLogger) count() int {
 	return l.warnings
 }
 func TestFrameCacheFailureWarningsAreRateLimited(t *testing.T) {
-	w, err := New(Config{consentTimeout: 10 * time.Second})
+	w, err := New(Config{Name: "worker", consentTimeout: 10 * time.Second})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	w.cfg.FrameCache = &immediateCacheFailure{Store: framecache.NewMemory(framecache.Limits{})}

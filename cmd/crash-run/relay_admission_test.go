@@ -32,7 +32,7 @@ func TestCrashRunAdmitsRelaySetBeforeCalls(t *testing.T) {
 		bindings = append(bindings, controlplane.RelayBinding{Slot: mediaworker.RelaySlot{ID: id}, Relay: &controlplane.RemoteRelay{URL: server.URL, Client: server.Client()}})
 	}
 	p := controlplane.New(bindings[0].Relay, store)
-	worker, err := mediaworker.New(mediaworker.Config{Relay: &mediaworker.RelayConfig{Owners: store, Addr: first.WorkerAddr(), PublicAddr: first.PublicAddr()}})
+	worker, err := mediaworker.New(mediaworker.Config{Name: "w", Relay: &mediaworker.RelayConfig{Owners: store, Addr: first.WorkerAddr(), PublicAddr: first.PublicAddr()}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, worker.Close()) })
 	require.NoError(t, p.Register("w", worker.LocalAddr(), worker))

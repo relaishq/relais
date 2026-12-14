@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -65,7 +64,7 @@ func forComponentRedis(t *testing.T, test func(*testing.T, *Redis)) {
 func TestComponentPublicationFailuresAndSettlement(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "fault", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "fault", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 		require.NoError(t, err)
@@ -160,7 +159,7 @@ func snapshotComponentKeys(t *testing.T, r *Redis, id string) map[string]string 
 func TestComponentRotationFailureRetainsPublishedTuple(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "fault", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "fault", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 		require.NoError(t, err)
@@ -221,7 +220,7 @@ func (*componentCommandCounter) AfterProcessPipeline(context.Context, []redis.Cm
 func TestComponentHotCommitUsesReservationAndOneWrite(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "hot-write", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "hot-write", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 		require.NoError(t, err)
@@ -240,7 +239,7 @@ func TestComponentHotCommitUsesReservationAndOneWrite(t *testing.T) {
 func TestComponentInitialPreparationExpiresAndFailsClosed(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "fault", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "fault", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		hook := &componentFaultHook{r: r, mode: "after-bank"}
 		hook.armed.Store(true)

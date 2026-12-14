@@ -27,7 +27,7 @@ func TestEchoFastSnapshotInterval(t *testing.T) {
 		{"legacy", AgentConfig{Factory: func(string) legacy.Agent { return &legacy.Echo{} }}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w, err := New(Config{Agent: tc.config, SnapshotInterval: 50 * time.Millisecond})
+			w, err := New(Config{Name: "worker", Agent: tc.config, SnapshotInterval: 50 * time.Millisecond})
 			require.NoError(t, err)
 			require.NoError(t, w.Close())
 		})
@@ -35,7 +35,7 @@ func TestEchoFastSnapshotInterval(t *testing.T) {
 }
 func TestV2FastSnapshotIntervalRefuses(t *testing.T) {
 	factory := agenthost.Factory(agenthost.Registration{Name: "fast/v1", Factory: func(agent.FactoryArgs) agent.Agent { return &snapshotBudgetAgent{} }})
-	w, err := New(Config{Agent: AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"fast/v1": factory}}, SnapshotInterval: 50 * time.Millisecond})
+	w, err := New(Config{Name: "worker", Agent: AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"fast/v1": factory}}, SnapshotInterval: 50 * time.Millisecond})
 	if w != nil {
 		require.NoError(t, w.Close())
 	}
@@ -101,10 +101,10 @@ func TestExportDoesNotWaitForSnapshot(t *testing.T) {
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, r.Close()) })
 				reg := agenthost.Registration{Name: "blocked/v1", Factory: func(agent.FactoryArgs) agent.Agent { return &snapshotBudgetAgent{} }}
-				w, err := New(Config{Agent: AgentConfig{Factory: agenthost.Factory(reg)}, SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
+				w, err := New(Config{Name: "worker", Agent: AgentConfig{Factory: agenthost.Factory(reg)}, SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, w.Close()) })
-				r.AddWorker(w.LocalAddr())
+				require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 				call, client := dialDTLSCaller(t, w)
 				defer client.Close()
 				s := w.session(call.id)
@@ -166,7 +166,7 @@ func TestExportDoesNotWaitForSnapshot(t *testing.T) {
 
 func TestFactoryOnlyV2ValidatesWhenResolved(t *testing.T) {
 	factory := agenthost.Factory(agenthost.Registration{Name: "fast/v1", Factory: func(agent.FactoryArgs) agent.Agent { return &snapshotBudgetAgent{} }})
-	w, err := New(Config{Agent: AgentConfig{Factory: factory}, SnapshotInterval: 50 * time.Millisecond})
+	w, err := New(Config{Name: "worker", Agent: AgentConfig{Factory: factory}, SnapshotInterval: 50 * time.Millisecond})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	s := sessionFromState(w, sessionState{Version: 7, ID: "factory-only"})

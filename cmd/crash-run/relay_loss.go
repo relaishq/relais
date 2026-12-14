@@ -245,7 +245,7 @@ func relayContinuityTrial(ctx context.Context, manager *clusterprocess.Manager, 
 			// Fix the level explicitly: environment-enabled Pion debug/trace logs
 			// can contain credentials and must not enter uploaded artifacts.
 			factory := &logging.DefaultLoggerFactory{Writer: workerLog, DefaultLogLevel: logging.LogLevelInfo}
-			worker, e := mediaworker.New(mediaworker.Config{LoggerFactory: factory, Relay: &mediaworker.RelayConfig{Owners: store, Addr: bindings[0].Slot.Leg, PublicAddr: bindings[0].Slot.Public}})
+			worker, e := mediaworker.New(mediaworker.Config{Name: fmt.Sprint(i), LoggerFactory: factory, Relay: &mediaworker.RelayConfig{Owners: store, Addr: bindings[0].Slot.Leg, PublicAddr: bindings[0].Slot.Public}})
 			if e != nil {
 				return e
 			}
@@ -609,7 +609,7 @@ func relayContinuityTrial(ctx context.Context, manager *clusterprocess.Manager, 
 		}
 		var failures uint64
 		for _, worker := range workers {
-			if worker.LocalAddr() == lease.Worker {
+			if worker.OwnerID() == lease.Worker {
 				failures, e = worker.SessionDecryptFailures(c.SessionID())
 				if e != nil {
 					return e

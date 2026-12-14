@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"fmt"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -98,7 +97,7 @@ func TestComponentStoreContract(t *testing.T) {
 	forComponentStores(t, func(t *testing.T, s Store) {
 		ctx := context.Background()
 		cs := s.(ComponentStore)
-		worker := netip.MustParseAddrPort("127.0.0.1:23456")
+		worker := fixtureOwner("w23456")
 		lease, err := s.Claim(ctx, "a{component}", worker, time.Minute)
 		require.NoError(t, err)
 		c := componentFixture(lease.SessionID)
@@ -152,7 +151,7 @@ func TestComponentStoreContract(t *testing.T) {
 		require.ErrorIs(t, err, ErrSetupChanged)
 		_, err = cs.CommitComponents(ctx, lease, ComponentCommit{Components: c, StateVersion: 3, Expected: &history.Metadata, WriteBudgetBytes: 1})
 		require.ErrorIs(t, err, ErrComponentCapacity)
-		next, err := s.Transfer(ctx, lease, netip.MustParseAddrPort("127.0.0.1:23457"), 2*time.Minute)
+		next, err := s.Transfer(ctx, lease, fixtureOwner("w23457"), 2*time.Minute)
 		require.NoError(t, err)
 		require.ErrorIs(t, s.PutState(ctx, next, []byte("legacy")), ErrCheckpointLayout)
 		_, err = s.GetState(ctx, lease.SessionID)
@@ -202,7 +201,7 @@ func TestComponentRotationAndDeferredBudget(t *testing.T) {
 		ctx := context.Background()
 		cs := s.(ComponentStore)
 		engine := componentEngine(s)
-		lease, err := s.Claim(ctx, "rotation", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := s.Claim(ctx, "rotation", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		c := componentFixture(lease.SessionID)
 		first, err := cs.CommitComponents(ctx, lease, ComponentCommit{Components: c, StateVersion: 2})
@@ -242,7 +241,7 @@ func TestComponentUnsafePartsFailClosed(t *testing.T) {
 		cs := s.(ComponentStore)
 		for _, kind := range []string{"setup", "work", "history", "transport", "metadata", "generation", "key-id", "version"} {
 			t.Run(kind, func(t *testing.T) {
-				lease, err := s.Claim(ctx, "unsafe-"+kind, netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+				lease, err := s.Claim(ctx, "unsafe-"+kind, fixtureOwner("w23456"), time.Minute)
 				require.NoError(t, err)
 				tuple, err := cs.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 				require.NoError(t, err)
@@ -308,7 +307,7 @@ func TestComponentEmptyHistoryAndSchemaChange(t *testing.T) {
 	forComponentStores(t, func(t *testing.T, s Store) {
 		ctx := context.Background()
 		cs := s.(ComponentStore)
-		lease, err := s.Claim(ctx, "empty-history", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := s.Claim(ctx, "empty-history", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		c := componentFixture(lease.SessionID)
 		c.History, err = codec.Marshal(codec.History, []byte(nil))

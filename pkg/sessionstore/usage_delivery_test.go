@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +20,7 @@ func TestUsageDeliveryOverflowPreservesAuthority(t *testing.T) {
 		f := newUsageFixture(t, s, DefaultUsageWindow)
 		d := s.(UsageDeliveryStore)
 		ctx := t.Context()
-		member := Lease{Worker: netip.MustParseAddrPort("127.0.0.1:9001"), SessionID: "used"}
+		member := Lease{Worker: fixtureOwner("w9001"), SessionID: "used"}
 		for i := 0; i < usageCapacity/2+2; i++ {
 			if i%128 == 0 {
 				var err error
@@ -87,7 +86,7 @@ func TestUsageDeliveryExpiresAcrossIdle(t *testing.T) {
 		s := newStore(t)
 		f := newUsageFixture(t, s, DefaultUsageWindow)
 		ctx := t.Context()
-		member := Lease{SessionID: "aged", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:9001")}
+		member := Lease{SessionID: "aged", Epoch: 1, Worker: fixtureOwner("w9001")}
 		f.admit(t, "create:aged", member)
 		at := time.Now().Add(-8 * 24 * time.Hour).UnixMilli()
 		aged := func(fact UsageFact) UsageFact {
@@ -127,7 +126,7 @@ func TestUsageDeliveryCorruptAcknowledgedFact(t *testing.T) {
 		f := newUsageFixture(t, s, DefaultUsageWindow)
 		ctx := t.Context()
 		d := s.(UsageDeliveryStore)
-		member := Lease{SessionID: "first", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:9001")}
+		member := Lease{SessionID: "first", Epoch: 1, Worker: fixtureOwner("w9001")}
 		f.admit(t, "create:first", member)
 		pages, err := d.PendingUsage(ctx, false)
 		require.NoError(t, err)
@@ -162,7 +161,7 @@ func TestPendingUsageAfterCatchUp(t *testing.T) {
 		s := newStore(t)
 		f := newUsageFixture(t, s, DefaultUsageWindow)
 		d := s.(UsageDeliveryStore)
-		member := Lease{SessionID: "call", Epoch: 1, Worker: netip.MustParseAddrPort("127.0.0.1:9001")}
+		member := Lease{SessionID: "call", Epoch: 1, Worker: fixtureOwner("w9001")}
 		f.admit(t, "create:first", member)
 		pages, err := d.PendingUsage(ctx, false)
 		require.NoError(t, err)

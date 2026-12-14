@@ -1,4 +1,5 @@
 """Fixed public operator steps. No mutation has a retry loop."""
+import base64
 import json
 import os
 import re
@@ -115,13 +116,29 @@ class RedisRead:
         self.sock.close()
 
 
+def owner_component(value):
+    # sessionstore.OwnerID.String uses unpadded URL-base64 for each component.
+    return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
+
+
 def ownership(p):
     password = control_password()
     seed = RedisRead(p["store"], p["storePort"], password, p["store"])
     clients = []
     counts = {"w1": 0, "w2": 0}
+    instances = {}
     intents = 0
     try:
+        layout = p.get("redisKeyContract")
+        if layout == 1:
+            # Published rehearsal releases store the exact configured UDP endpoint.
+            names = {endpoint["media"]: name for name, endpoint in p["workers"].items()}
+            if len(names) != len(p["workers"]):
+                raise ValueError("unknown authoritative owner")
+        elif layout == 12:
+            names = {owner_component(name): name for name in p["workers"]}
+        else:
+            raise ValueError("unknown authoritative owner")
         masters = {(r[2][0] or p["store"], r[2][1]) for r in seed.call("CLUSTER", "SLOTS")}
         if len(masters) != 1:
             raise ValueError("not the reviewed one-shard store")
@@ -135,10 +152,23 @@ def ownership(p):
                 if worker is None and expires is None:
                     continue  # Key disappeared during a read, not a failed read.
                 if int(expires) > now:
-                    matches = [w for w in counts if p["workers"][w]["media"] == worker]
-                    if len(matches) != 1:
+                    if layout == 1:
+                        if worker not in names:
+                            raise ValueError("unknown authoritative owner")
+                        counts[names[worker]] += 1
+                        continue
+                    encoded_name, _, encoded_instance = (worker or "").partition(".")
+                    name = names.get(encoded_name)
+                    if not name or not encoded_instance:
                         raise ValueError("unknown authoritative owner")
-                    counts[matches[0]] += 1
+                    if name not in instances:
+                        instance = http(p["workers"][name]["http"] + "/status").get("instance")
+                        if not isinstance(instance, str) or not instance:
+                            raise ValueError("unknown authoritative owner")
+                        instances[name] = owner_component(instance)
+                    if encoded_instance != instances[name]:
+                        raise ValueError("unknown authoritative owner")
+                    counts[name] += 1
             intents += len(c.scan("relais:preview:control-intent:*"))
         return {"owners": counts, "transfers": intents}
     finally:

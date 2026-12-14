@@ -248,7 +248,7 @@ func TestBridgeLegacyBudgetRefusesV10AdoptionBeforeFactory(t *testing.T) {
 	reg := agenthost.Registration{Name: "bridge-budget/v1", Factory: func(agent.FactoryArgs) agent.Agent {
 		return &historyStateAgent{state: agent.State{Version: 1, History: []byte("history")}}
 	}}
-	cfg := Config{SplitCheckpoints: true, Agent: AgentConfig{Factory: agenthost.Factory(reg)}, SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}}
+	cfg := Config{Name: "worker", SplitCheckpoints: true, Agent: AgentConfig{Factory: agenthost.Factory(reg)}, SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}}
 	source, err := New(cfg)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, source.Close()) }()
@@ -260,7 +260,7 @@ func TestBridgeLegacyBudgetRefusesV10AdoptionBeforeFactory(t *testing.T) {
 	target, err := New(cfg)
 	require.NoError(t, err, "an explicit legacy budget remains valid for legacy sessions")
 	defer func() { require.NoError(t, target.Close()) }()
-	r.AddWorker(source.LocalAddr())
+	require.NoError(t, r.RegisterOwner(source.OwnerID(), source.LocalAddr()))
 	call, client := dialDTLSCaller(t, source)
 	defer client.Close()
 	require.Eventually(t, func() bool { return checkpointKnown(source.session(call.id)) }, 2*time.Second, time.Millisecond)
@@ -268,7 +268,7 @@ func TestBridgeLegacyBudgetRefusesV10AdoptionBeforeFactory(t *testing.T) {
 	require.NoError(t, err)
 	lease, err := store.Get(context.Background(), call.id)
 	require.NoError(t, err)
-	lease, err = store.Transfer(context.Background(), lease, target.LocalAddr(), time.Minute)
+	lease, err = store.Transfer(context.Background(), lease, target.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	before, err := store.ReadComponents(context.Background(), call.id)
 	require.NoError(t, err)
@@ -362,7 +362,7 @@ func TestBridgeRejectsOversizedWorkingDeclarationBeforeFactory(t *testing.T) {
 	reg := agenthost.Registration{Name: "large-declaration/v1", Bounds: agenthost.Bounds{MaxStateBytes: 16384}, Factory: func(agent.FactoryArgs) agent.Agent {
 		return &historyStateAgent{state: agent.State{Version: 1, Bytes: []byte("small actual state"), History: []byte("history")}}
 	}}
-	cfg := Config{SplitCheckpoints: true, Agent: AgentConfig{Factory: agenthost.Factory(reg), CallbackTimeout: time.Second}, SnapshotInterval: time.Hour, SnapshotLimits: SnapshotLimits{MaxBytes: 20000, BytesPerSecond: 250000, BurstBytes: 80000}, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}}
+	cfg := Config{Name: "worker", SplitCheckpoints: true, Agent: AgentConfig{Factory: agenthost.Factory(reg), CallbackTimeout: time.Second}, SnapshotInterval: time.Hour, SnapshotLimits: SnapshotLimits{MaxBytes: 20000, BytesPerSecond: 250000, BurstBytes: 80000}, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}}
 	source, err := New(cfg)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, source.Close()) }()
@@ -374,7 +374,7 @@ func TestBridgeRejectsOversizedWorkingDeclarationBeforeFactory(t *testing.T) {
 	target, err := New(cfg)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, target.Close()) }()
-	r.AddWorker(source.LocalAddr())
+	require.NoError(t, r.RegisterOwner(source.OwnerID(), source.LocalAddr()))
 	call, client := dialDTLSCaller(t, source)
 	defer client.Close()
 	require.Eventually(t, func() bool { return checkpointKnown(source.session(call.id)) }, 2*time.Second, time.Millisecond)
@@ -382,7 +382,7 @@ func TestBridgeRejectsOversizedWorkingDeclarationBeforeFactory(t *testing.T) {
 	require.NoError(t, err)
 	lease, err := store.Get(context.Background(), call.id)
 	require.NoError(t, err)
-	lease, err = store.Transfer(context.Background(), lease, target.LocalAddr(), time.Minute)
+	lease, err = store.Transfer(context.Background(), lease, target.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	before, err := store.ReadComponents(context.Background(), call.id)
 	require.NoError(t, err)

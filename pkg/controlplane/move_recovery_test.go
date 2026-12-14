@@ -91,8 +91,13 @@ func (s *moveSequence) note(event string) {
 	s.events = append(s.events, event)
 }
 
-type sequenceWorker struct {
+type identifiedTestWorker interface {
 	Worker
+	OwnerID() sessionstore.OwnerID
+}
+
+type sequenceWorker struct {
+	identifiedTestWorker
 	sequence *moveSequence
 	role     string
 	exported []byte
@@ -100,13 +105,13 @@ type sequenceWorker struct {
 
 func (w *sequenceWorker) ExportSession(id string) ([]byte, error) {
 	w.sequence.note(w.role + "-export")
-	state, err := w.Worker.ExportSession(id)
+	state, err := w.identifiedTestWorker.ExportSession(id)
 	w.exported = append([]byte(nil), state...)
 	return state, err
 }
 func (w *sequenceWorker) ResumeSession(state []byte, opts mediaworker.ResumeOptions) (string, error) {
 	w.sequence.note(w.role + "-resume")
-	return w.Worker.ResumeSession(state, opts)
+	return w.identifiedTestWorker.ResumeSession(state, opts)
 }
 
 type sequenceRelay struct {
@@ -148,9 +153,9 @@ func TestMoveRecoveryExactExportAndSequence(t *testing.T) {
 			p, a, b, r := setup(t)
 			sequence := &moveSequence{}
 			target := &observedResumeWorker{fakeWorker: b}
-			source := &sequenceWorker{Worker: &exportingWorker{fakeWorker: a}, sequence: sequence, role: "source"}
+			source := &sequenceWorker{identifiedTestWorker: &exportingWorker{fakeWorker: a}, sequence: sequence, role: "source"}
 			p.workers["a"].worker = source
-			p.workers["b"].worker = &sequenceWorker{Worker: target, sequence: sequence, role: "target"}
+			p.workers["b"].worker = &sequenceWorker{identifiedTestWorker: target, sequence: sequence, role: "target"}
 			p.relay = &sequenceRelay{fakeRelay: r, sequence: sequence, recipient: b}
 			id, _, err := p.Create(context.Background(), "offer", "a")
 			require.NoError(t, err)
@@ -186,7 +191,7 @@ func TestMoveRecoveryRebuildConfirmedInstallation(t *testing.T) {
 	require.NoError(t, err)
 	authorizeTestControl(t, p)
 	sequence := &moveSequence{}
-	p.workers["a"].worker = &sequenceWorker{Worker: a, sequence: sequence, role: "source"}
+	p.workers["a"].worker = &sequenceWorker{identifiedTestWorker: a, sequence: sequence, role: "source"}
 	routing := &sequenceRelay{fakeRelay: r, sequence: sequence, recipient: a}
 	p.SetRelay(routing)
 	intent := sessionstore.ControlIntent{ID: id, Token: "interrupted", Kind: "move", Lease: lease, Started: time.Now()}
@@ -268,8 +273,8 @@ func TestMoveRecoveryRebuildInterruptedMoveFencesBeforeResume(t *testing.T) {
 	restarted := New(r, base)
 	sequence := &moveSequence{}
 	recipient := &observedResumeWorker{fakeWorker: a}
-	require.NoError(t, restarted.Register("a", a.addr, &sequenceWorker{Worker: recipient, sequence: sequence, role: "recipient"}))
-	require.NoError(t, restarted.Register("b", b.addr, &sequenceWorker{Worker: b, sequence: sequence, role: "source"}))
+	require.NoError(t, restarted.Register("a", a.addr, &sequenceWorker{identifiedTestWorker: recipient, sequence: sequence, role: "recipient"}))
+	require.NoError(t, restarted.Register("b", b.addr, &sequenceWorker{identifiedTestWorker: b, sequence: sequence, role: "source"}))
 	authorizeTestControl(t, restarted)
 	require.NoError(t, restarted.recovery.rebuild(ctx, intents[0], nil))
 	require.True(t, a.runs(id))
@@ -278,5 +283,5 @@ func TestMoveRecoveryRebuildInterruptedMoveFencesBeforeResume(t *testing.T) {
 	require.Equal(t, []string{"recipient-resume"}, sequence.events, "restart must not export an unconfirmed installation")
 	current, err := base.Get(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, a.addr, current.Worker)
+	require.Equal(t, a.OwnerID(), current.Worker)
 }

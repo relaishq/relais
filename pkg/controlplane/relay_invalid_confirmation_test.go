@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
@@ -81,15 +83,15 @@ func TestRestartDiscardsUndecodableConfirmation(t *testing.T) {
 		ctx := context.Background()
 		store := &invalidConfirmationStore{relayStore: backing.(relayStore), id: "bad", readErr: sessionstore.ErrRelayConfirmationInvalid}
 		addr := netip.MustParseAddrPort("127.0.0.1:17001")
-		bad, err := store.Claim(ctx, "bad", addr, time.Minute)
+		bad, err := store.Claim(ctx, "bad", testowner.ID("a"), time.Minute)
 		require.NoError(t, err)
-		healthy, err := store.Claim(ctx, "healthy", addr, time.Minute)
+		healthy, err := store.Claim(ctx, "healthy", testowner.ID("a"), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, store.CASRelayConfirmation(ctx, healthy.SessionID, sessionstore.RelayAssignment{}, sessionstore.RelayConfirmation{}, sessionstore.RelayConfirmation{Mode: sessionstore.RelayConfirmDecode}, time.Time{}, time.Time{}))
 		intent := sessionstore.ControlIntent{ID: "relay-recovery:bad", Token: randomEpisodeToken(), Kind: relayIntentKind, Started: time.Now(), Lease: bad, Seq: 1}
 		require.NoError(t, store.PutControlIntent(ctx, intent))
 		p := New(&fakeRelay{}, store)
-		require.NoError(t, p.Register("a", addr, &fakeWorker{store: store, addr: addr, running: map[string]bool{}}))
+		require.NoError(t, p.Register("a", addr, &fakeWorker{name: "a", store: store, addr: addr, running: map[string]bool{}}))
 		stopRelayRecoveries(t, p)
 		authorizeTestControl(t, p)
 		p.SetRelayReady(true)
@@ -119,7 +121,7 @@ func TestBeginDiscardsUndecodableConfirmation(t *testing.T) {
 	forBudgetRetryStores(t, func(t *testing.T, backing sessionstore.Store) {
 		ctx := context.Background()
 		store := &invalidConfirmationStore{relayStore: backing.(relayStore), id: "bad", readErr: sessionstore.ErrRelayConfirmationInvalid}
-		lease, err := store.Claim(ctx, store.id, netip.MustParseAddrPort("127.0.0.1:17001"), time.Minute)
+		lease, err := store.Claim(ctx, store.id, testowner.ID("worker-17001"), time.Minute)
 		require.NoError(t, err)
 		p := New(&fakeRelay{}, store)
 		authorizeTestControl(t, p)

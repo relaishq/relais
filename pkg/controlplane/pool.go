@@ -119,7 +119,7 @@ type workerLoad struct {
 }
 
 func (p *Plane) readWorkerLoad(ctx context.Context, w *registration, existingID string) (workerLoad, error) {
-	leases, err := p.store.ListByWorker(ctx, w.addr)
+	leases, err := p.store.ListByWorker(ctx, p.ownerID(w))
 	if err != nil {
 		return workerLoad{}, err
 	}

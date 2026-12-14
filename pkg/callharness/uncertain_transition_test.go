@@ -3,7 +3,6 @@ package callharness_test
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -25,7 +24,7 @@ type uncertainTransitionStore struct {
 	failSettle int
 }
 
-func (s *uncertainTransitionStore) Transfer(ctx context.Context, from sessionstore.Lease, to netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *uncertainTransitionStore) Transfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	lease, err := s.Store.Transfer(ctx, from, to, ttl)
 	if err != nil {
 		return lease, err

@@ -19,7 +19,7 @@ func TestCheckpointClockFencingAndIdentity(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		store := factory(t)
 		ctx := context.Background()
-		a, b := netip.MustParseAddrPort("127.0.0.1:1"), netip.MustParseAddrPort("127.0.0.1:2")
+		a, b := fixtureOwner("w1"), fixtureOwner("w2")
 		lease, err := store.Claim(ctx, "checkpoint", a, time.Minute)
 		require.NoError(t, err)
 		before, err := store.Clock(ctx, lease.SessionID)
@@ -57,7 +57,7 @@ func TestCheckpointDigestHidesPlaintextFingerprint(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
 	data := []byte("predictable snapshot")
-	lease, err := r.Claim(ctx, "hmac", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+	lease, err := r.Claim(ctx, "hmac", fixtureOwner("w1"), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, r.PutState(ctx, lease, data))
 	digest, err := r.client.HGet(ctx, r.keys(lease.SessionID)[0], "state_digest").Result()
@@ -101,7 +101,7 @@ func TestCheckpointClockRegressionIsUnsafe(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		store := factory(t)
 		ctx := context.Background()
-		lease, err := store.Claim(ctx, "clock", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+		lease, err := store.Claim(ctx, "clock", fixtureOwner("w1"), time.Minute)
 		require.NoError(t, err)
 		data := []byte("checkpoint")
 		require.NoError(t, store.PutState(ctx, lease, data))
@@ -124,7 +124,7 @@ func TestCheckpointClockRegressionIsUnsafe(t *testing.T) {
 func TestMemoryCheckpointExpiryForgetsRoutes(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemory()
-	lease, err := store.Claim(ctx, "checkpoint-expiry", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+	lease, err := store.Claim(ctx, "checkpoint-expiry", fixtureOwner("w1"), time.Minute)
 	require.NoError(t, err)
 	data := []byte("checkpoint")
 	require.NoError(t, store.PutState(ctx, lease, data))

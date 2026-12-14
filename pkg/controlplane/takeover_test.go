@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -120,7 +119,7 @@ type flakyListStore struct {
 	fail atomic.Bool
 }
 
-func (s *flakyListStore) ListByWorker(ctx context.Context, workerAddr netip.AddrPort) ([]sessionstore.Lease, error) {
+func (s *flakyListStore) ListByWorker(ctx context.Context, workerAddr sessionstore.OwnerID) ([]sessionstore.Lease, error) {
 	if s.fail.Load() {
 		return nil, errors.New("store temporarily unavailable")
 	}
@@ -150,7 +149,7 @@ func TestTakeoverRecoversMissingCallAndWaitsForIncoming(t *testing.T) {
 	p, a, baseB, _ := setup(t)
 	p.workers["b"].worker = &takeoverWorker{fakeWorker: baseB}
 	ctx := context.Background()
-	lease, err := p.store.Claim(ctx, "orphan", a.addr, time.Minute)
+	lease, err := p.store.Claim(ctx, "orphan", a.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, p.store.PutState(ctx, lease, takeoverSnapshot(t, "orphan", 0)))
 	source := p.workers["a"]

@@ -1300,8 +1300,8 @@
     "GuardFingerprint": "f12096a54e861ffeb934af824669960cb898efb26c6b58f7cdf417ab04645716",
     "File": "internal/operatorgates/measurement.go",
     "Function": "measureDefinition",
-    "Old": "if !ok || !local.InventoryKnown || local.Truncated || local.Sessions != len(owned) || local.Inventory == nil || len(local.Inventory) != len(owned) {",
-    "New": "if false && (!ok || !local.InventoryKnown || local.Truncated || local.Sessions != len(owned) || local.Inventory == nil || len(local.Inventory) != len(owned)) {",
+    "Old": "if !ok || local.Instance == \"\" || !local.InventoryKnown || local.Truncated || local.Sessions != len(owned) || local.Inventory == nil || len(local.Inventory) != len(owned) {",
+    "New": "if false && (!ok || local.Instance == \"\" || !local.InventoryKnown || local.Truncated || local.Sessions != len(owned) || local.Inventory == nil || len(local.Inventory) != len(owned)) {",
     "Test": "TestMeasurementDefinitionOracle/1c42beea532b6b7a.json/0",
     "Marker": "MUTATION:",
     "Package": "./internal/operatorgates",
@@ -1309,8 +1309,8 @@
       {
         "File": "internal/operatorgates/measurement.go",
         "Function": "measureDefinition",
-        "Old": "if !ok || !local.InventoryKnown || local.Truncated || local.Sessions != len(owned) || local.Inventory == nil || len(local.Inventory) != len(owned) {",
-        "New": "if false && (!ok || !local.InventoryKnown || local.Truncated || local.Sessions != len(owned) || local.Inventory == nil || len(local.Inventory) != len(owned)) {"
+        "Old": "if !ok || local.Instance == \"\" || !local.InventoryKnown || local.Truncated || local.Sessions != len(owned) || local.Inventory == nil || len(local.Inventory) != len(owned) {",
+        "New": "if false && (!ok || local.Instance == \"\" || !local.InventoryKnown || local.Truncated || local.Sessions != len(owned) || local.Inventory == nil || len(local.Inventory) != len(owned)) {"
       },
       {
         "File": "internal/operatorgates/measurement.go",

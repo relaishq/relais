@@ -31,7 +31,7 @@ func BenchmarkRedisRouteRestore(b *testing.B) {
 				}
 			}()
 			caller := netip.MustParseAddr("::1")
-			owner := netip.MustParseAddrPort("127.0.0.1:4999")
+			owner := fixtureOwner("w4999")
 			ids := make([]string, count)
 			for i := range count {
 				ids[i] = fmt.Sprintf("session-%d", i)

@@ -31,8 +31,12 @@ type statusWorker struct {
 	address             netip.AddrPort
 }
 
+func (w statusWorker) OwnerID() sessionstore.OwnerID {
+	return sessionstore.OwnerID{Name: "fixture-worker", Instance: "fixture-instance"}
+}
+
 func (w statusWorker) CreateSession(ctx context.Context, _ string) (string, string, error) {
-	_, err := w.store.Claim(ctx, "fixture-call", w.address, time.Minute)
+	_, err := w.store.Claim(ctx, "fixture-call", w.OwnerID(), time.Minute)
 	return "fixture-call", "answer", err
 }
 

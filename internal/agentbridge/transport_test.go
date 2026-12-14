@@ -7,10 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -38,7 +39,7 @@ func TestBridgeTransportSequentialCallsUseLeaseEpoch(t *testing.T) {
 		t.Run(fmt.Sprintf("preclaimed-%t", preclaim), func(t *testing.T) {
 			store := sessionstore.NewMemory()
 			if preclaim {
-				_, err := store.Claim(context.Background(), "dummy", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+				_, err := store.Claim(context.Background(), "dummy", testowner.ID("worker-1"), time.Minute)
 				require.NoError(t, err)
 			}
 			results := make(chan botResult, 2)
@@ -62,11 +63,11 @@ func TestBridgeTransportSequentialCallsUseLeaseEpoch(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { require.NoError(t, r.Close()) }()
 			factory := agenthost.Factory(b.Registration())
-			w, err := mediaworker.New(mediaworker.Config{SplitCheckpoints: true, Agent: mediaworker.AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"bridge": factory}, CallbackTimeout: time.Second}, Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
+			w, err := mediaworker.New(mediaworker.Config{Name: "worker", SplitCheckpoints: true, Agent: mediaworker.AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"bridge": factory}, CallbackTimeout: time.Second}, Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 			require.NoError(t, err)
 			defer func() { require.NoError(t, w.Close()) }()
 			b.SetWorker(w)
-			r.AddWorker(w.LocalAddr())
+			require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 			for call := range 2 {
 				t.Run(fmt.Sprintf("call-%d", call+1), func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)

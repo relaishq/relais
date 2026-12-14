@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"fmt"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -14,7 +13,7 @@ func TestComponentExpiryPruneAndFreshClaim(t *testing.T) {
 	forComponentStores(t, func(t *testing.T, s Store) {
 		ctx := context.Background()
 		cs := s.(ComponentStore)
-		worker := netip.MustParseAddrPort("127.0.0.1:23456")
+		worker := fixtureOwner("w23456")
 		for _, prune := range []string{"get", "state", "checkpoint", "index"} {
 			t.Run(prune, func(t *testing.T) {
 				id := "expire-" + prune
@@ -67,7 +66,7 @@ func TestComponentExpiryPruneAndFreshClaim(t *testing.T) {
 func TestComponentRenewDoesNotRecreateMissingBank(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "missing-bank", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "missing-bank", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 		require.NoError(t, err)
@@ -75,7 +74,7 @@ func TestComponentRenewDoesNotRecreateMissingBank(t *testing.T) {
 		require.NoError(t, r.client.Del(ctx, key).Err())
 		next, err := r.Renew(ctx, lease, 2*time.Minute)
 		require.NoError(t, err)
-		next, err = r.Transfer(ctx, next, netip.MustParseAddrPort("127.0.0.1:23457"), 3*time.Minute)
+		next, err = r.Transfer(ctx, next, fixtureOwner("w23457"), 3*time.Minute)
 		require.NoError(t, err)
 		require.Zero(t, r.client.Exists(ctx, key).Val())
 		_, err = r.ReadComponents(ctx, lease.SessionID)
@@ -95,7 +94,7 @@ func TestComponentFreshClaimRemovesOrphanBanks(t *testing.T) {
 		for _, key := range keys[7:] {
 			require.NoError(t, r.client.Set(ctx, key, "orphan", 0).Err())
 		}
-		lease, err := r.Claim(ctx, id, netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, id, fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		for _, key := range keys[5:] {
 			require.Zero(t, r.client.Exists(ctx, key).Val(), fmt.Sprint(key))

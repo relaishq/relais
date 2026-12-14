@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/pion/rtp"
 	"github.com/pion/srtp/v3"
 	"github.com/relaishq/relais/pkg/relay"
@@ -39,16 +41,16 @@ func TestLeaseLostSnapshotSilentlyDiscardsSession(t *testing.T) {
 	r, err := relay.New(relay.Config{PublicAddr: "127.0.0.1:0", WorkerAddr: "127.0.0.1:0", Owners: store})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
-	w, err := New(Config{SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
+	w, err := New(Config{Name: "worker", SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 	require.NoError(t, err)
-	r.AddWorker(w.LocalAddr())
+	require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	call, client := dialDTLSCaller(t, w)
 	sess := w.session(call.id)
 	require.Eventually(t, func() bool { _, err := store.GetState(context.Background(), call.id); return err == nil }, time.Second, time.Millisecond, "initial snapshot finished before transfer")
 	lease, err := store.Get(context.Background(), call.id)
 	require.NoError(t, err)
-	_, err = store.Transfer(context.Background(), lease, netip.MustParseAddrPort("127.0.0.1:12345"), time.Minute)
+	_, err = store.Transfer(context.Background(), lease, testowner.ID("worker-12345"), time.Minute)
 	require.NoError(t, err)
 	require.ErrorIs(t, sess.checkpoint.persist(sess.ctx, checkpointOptional), sessionstore.ErrLeaseLost)
 	require.Nil(t, w.session(call.id))

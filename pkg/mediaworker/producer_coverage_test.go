@@ -35,11 +35,11 @@ func TestOrdinaryWorkerDirectAdmission(t *testing.T) {
 
 func TestStoreProfileExcludesDirectAdmission(t *testing.T) {
 	ctx := t.Context()
-	_, err := New(Config{StoreProfile: true})
+	_, err := New(Config{Name: "worker", StoreProfile: true})
 	require.ErrorContains(t, err, "requires a relay")
 	store := sessionstore.NewMemory()
 	leg := netip.MustParseAddrPort("127.0.0.1:1")
-	w, err := New(Config{StoreProfile: true, Relay: &RelayConfig{Addr: leg, PublicAddr: leg, Owners: store}})
+	w, err := New(Config{Name: "worker", StoreProfile: true, Relay: &RelayConfig{Addr: leg, PublicAddr: leg, Owners: store}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	offer := testOffer(testOfferAttrs{})

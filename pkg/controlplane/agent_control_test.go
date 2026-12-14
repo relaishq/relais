@@ -139,6 +139,6 @@ func TestControlTakeoverCancelsInFlightRoute(t *testing.T) {
 	require.Error(t, <-sent)
 	current, err := p.store.Get(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, target.addr, current.Worker)
+	require.Equal(t, target.OwnerID(), current.Worker)
 	require.True(t, target.runs(id))
 }

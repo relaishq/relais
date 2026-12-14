@@ -65,7 +65,7 @@ func unitWorkerHandler(worker *fakeWorker) http.Handler {
 			}
 			privateapi.Write(w, mediaworker.ResumeReply{ID: id})
 		case r.URL.Path == "/status":
-			status := mediaworker.WorkerStatus{Address: worker.addr, InventoryKnown: true}
+			status := mediaworker.WorkerStatus{Address: worker.addr, Instance: worker.OwnerID().Instance, InventoryKnown: true}
 			worker.mu.Lock()
 			for id := range worker.running {
 				lease, err := worker.store.Get(r.Context(), id)
@@ -90,8 +90,8 @@ func TestShutdownFinishesMoveBeforeClosingLink(t *testing.T) {
 			r.p.relay = &fakeRelay{}
 			authorizeLongControl(t, r.p)
 			r.p.SetRelayReady(true)
-			source := &fakeWorker{addr: r.addr, store: store, running: make(map[string]bool), exportGate: make(chan struct{}), exported: make(chan struct{}, 1)}
-			target := &fakeWorker{addr: netip.MustParseAddrPort("127.0.0.1:17003"), store: store, running: make(map[string]bool)}
+			source := &fakeWorker{name: "a", instance: "dial-out:A", addr: r.addr, store: store, running: make(map[string]bool), exportGate: make(chan struct{}), exported: make(chan struct{}, 1)}
+			target := &fakeWorker{name: "b", instance: "dial-out:B", addr: netip.MustParseAddrPort("127.0.0.1:17003"), store: store, running: make(map[string]bool)}
 			stream, err := r.open(t, "A", 1, 0, source.addr)
 			require.NoError(t, err)
 			peer := stream.run(unitWorkerHandler(source))
@@ -133,7 +133,7 @@ func TestShutdownFinishesMoveBeforeClosingLink(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, target.runs(id), "shutdown must finish the applied move on its target")
 			require.False(t, source.runs(id), "shutdown must not roll the applied move back")
-			require.Equal(t, target.addr, lease.Worker)
+			require.Equal(t, target.OwnerID(), lease.Worker)
 			intents, err := store.ControlIntents(context.Background())
 			require.NoError(t, err)
 			require.Len(t, intents, 1)

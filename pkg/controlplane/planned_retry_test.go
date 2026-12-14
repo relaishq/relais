@@ -22,7 +22,7 @@ type retainedMoveStore struct {
 	failRead bool
 }
 
-func (s *retainedMoveStore) Transfer(ctx context.Context, from sessionstore.Lease, to netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *retainedMoveStore) Transfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	candidate, err := s.Store.Transfer(ctx, from, to, ttl)
 	if err != nil {
 		return candidate, err
@@ -167,11 +167,11 @@ func TestLostRetainedMoveReleasesRelayHold(t *testing.T) {
 		return conn
 	}
 	connA, connB := listen(), listen()
-	a := &fakeWorker{store: store, addr: connA.LocalAddr().(*net.UDPAddr).AddrPort(), running: map[string]bool{}}
-	b := &fakeWorker{store: store, addr: connB.LocalAddr().(*net.UDPAddr).AddrPort(), running: map[string]bool{}}
+	a := &fakeWorker{name: "a", store: store, addr: connA.LocalAddr().(*net.UDPAddr).AddrPort(), running: map[string]bool{}}
+	b := &fakeWorker{name: "b", store: store, addr: connB.LocalAddr().(*net.UDPAddr).AddrPort(), running: map[string]bool{}}
 	p := New(r, store)
 	for name, w := range map[string]*fakeWorker{"a": a, "b": b} {
-		r.AddWorker(w.addr)
+		require.NoError(t, r.RegisterOwner(w.OwnerID(), w.addr))
 		require.NoError(t, p.Register(name, w.addr, w))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -212,10 +212,10 @@ func TestLostRetainedMoveReleasesRelayHold(t *testing.T) {
 
 type reverseReplyLostStore struct {
 	*retainedMoveStore
-	source netip.AddrPort
+	source sessionstore.OwnerID
 }
 
-func (s *reverseReplyLostStore) Transfer(ctx context.Context, from sessionstore.Lease, to netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *reverseReplyLostStore) Transfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	if to == s.source {
 		return s.retainedMoveStore.Transfer(ctx, from, to, ttl)
 	}
@@ -247,7 +247,7 @@ func TestUncertainRollbackAfterFailedRouteRetriesActualSource(t *testing.T) {
 	require.NoError(t, err)
 	routes := &failedRouteRelay{fakeRelay: r, route: a.addr, target: b.addr, failForward: true}
 	p.relay = routes
-	p.store = &reverseReplyLostStore{retainedMoveStore: &retainedMoveStore{Store: p.store}, source: a.addr}
+	p.store = &reverseReplyLostStore{retainedMoveStore: &retainedMoveStore{Store: p.store}, source: a.OwnerID()}
 	_, err = p.Move(ctx, id, "b")
 	require.Error(t, err)
 	require.False(t, a.runs(id))

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/testowner"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
@@ -105,7 +106,7 @@ func TestTestRegistrationBoundsAndUniqueIdentities(t *testing.T) {
 		workerCalls.Add(1)
 		require.Equal(t, http.MethodGet, r.Method)
 		require.Equal(t, "/status", r.URL.Path)
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: advertised.Load().(netip.AddrPort)})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: advertised.Load().(netip.AddrPort), Instance: testowner.ID(workerName.Load().(string)).Instance})
 	})
 	workerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixtureCredential.StatusHandler(workerName.Load().(string), statusHandler).ServeHTTP(w, r)

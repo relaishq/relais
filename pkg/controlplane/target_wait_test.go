@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -24,7 +23,7 @@ func (w *inventoryWorker) Status(ctx context.Context) (mediaworker.WorkerStatus,
 	if w.statusHook != nil {
 		w.statusHook(ctx)
 	}
-	return mediaworker.WorkerStatus{Address: w.addr, InventoryKnown: true, Truncated: w.truncated,
+	return mediaworker.WorkerStatus{Address: w.addr, Instance: w.OwnerID().Instance, InventoryKnown: true, Truncated: w.truncated,
 		Inventory: append([]mediaworker.InstalledSession(nil), w.inventory...)}, nil
 }
 
@@ -45,7 +44,7 @@ func newStalledPool(t *testing.T) *stalledPool {
 	lease, err := p.store.Get(context.Background(), id)
 	require.NoError(t, err)
 	require.NoError(t, p.store.PutState(context.Background(), lease, takeoverSnapshot(t, id, 0)))
-	s := &stalledPool{p: p, a: &inventoryWorker{fakeWorker: a, inventory: []mediaworker.InstalledSession{{ID: id, Owner: a.addr, Epoch: lease.Epoch}}}, b: &takeoverWorker{fakeWorker: b}, id: id, lease: lease, now: time.Now()}
+	s := &stalledPool{p: p, a: &inventoryWorker{fakeWorker: a, inventory: []mediaworker.InstalledSession{{ID: id, Owner: a.OwnerID(), Epoch: lease.Epoch}}}, b: &takeoverWorker{fakeWorker: b}, id: id, lease: lease, now: time.Now()}
 	p.workers["a"].worker, p.workers["b"].worker = s.a, s.b
 	for _, w := range p.workers {
 		w.observation = newWorkerObservation(s.now.Add(-450*time.Millisecond), false)
@@ -113,12 +112,12 @@ func TestTargetWaitHostStall(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, status.LostCount)
 			if returning == "target" {
-				require.Equal(t, s.b.addr, current.Worker)
+				require.Equal(t, s.b.OwnerID(), current.Worker)
 				require.Greater(t, current.Epoch, s.lease.Epoch)
 				require.True(t, s.b.runs(s.id))
 				require.Len(t, status.Takeovers, 1)
 			} else {
-				require.Equal(t, s.a.addr, current.Worker)
+				require.Equal(t, s.a.OwnerID(), current.Worker)
 				require.Equal(t, s.lease.Epoch, current.Epoch)
 				require.True(t, s.a.runs(s.id))
 				require.Empty(t, status.Takeovers)
@@ -183,7 +182,7 @@ func TestTargetWaitPrefersSourceBeforeFirstSelection(t *testing.T) {
 	lease, err := s.p.store.Get(context.Background(), s.id)
 	require.NoError(t, err)
 	require.Equal(t, s.lease.Epoch, lease.Epoch)
-	require.Equal(t, s.a.addr, lease.Worker)
+	require.Equal(t, s.a.OwnerID(), lease.Worker)
 	require.Empty(t, s.p.recentTakeovers())
 }
 
@@ -204,7 +203,7 @@ type interruptedTransferStore struct {
 	uncertain, interrupted, failGet bool
 }
 
-func (s *interruptedTransferStore) Transfer(ctx context.Context, from sessionstore.Lease, to netip.AddrPort, ttl time.Duration) (sessionstore.Lease, error) {
+func (s *interruptedTransferStore) Transfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID, ttl time.Duration) (sessionstore.Lease, error) {
 	if s.interrupted {
 		return s.Store.Transfer(ctx, from, to, ttl)
 	}
@@ -239,7 +238,7 @@ func TestTargetWaitIssuedTransferNeverAbandons(t *testing.T) {
 			require.NotNil(t, s.p.recovery.recover(context.Background(), s.p.workers["a"], s.lease, s.now))
 			lease, err := s.p.store.Get(context.Background(), s.id)
 			require.NoError(t, err)
-			require.Equal(t, s.b.addr, lease.Worker)
+			require.Equal(t, s.b.OwnerID(), lease.Worker)
 			require.Greater(t, lease.Epoch, s.lease.Epoch)
 			require.False(t, s.p.workers["a"].observation.deathPreserved)
 			require.True(t, s.b.runs(s.id))
@@ -294,7 +293,7 @@ func TestTargetWaitIncompleteInventoryCannotAbandon(t *testing.T) {
 			require.True(t, s.p.recoverWorker(context.Background(), s.p.workers["a"], s.now))
 			current, err := s.p.store.Get(context.Background(), s.id)
 			require.NoError(t, err)
-			require.Equal(t, s.b.addr, current.Worker)
+			require.Equal(t, s.b.OwnerID(), current.Worker)
 			require.True(t, s.b.runs(s.id))
 			require.False(t, s.p.workers["a"].observation.deathPreserved)
 		})

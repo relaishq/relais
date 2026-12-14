@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,8 +36,8 @@ func TestRedisFailedSettlementCarriesCandidate(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
-			a := netip.MustParseAddrPort("127.0.0.1:1")
-			b := netip.MustParseAddrPort("127.0.0.1:2")
+			a := fixtureOwner("w1")
+			b := fixtureOwner("w2")
 			var from Lease
 			var err error
 			if op == "transfer" {
@@ -74,8 +73,8 @@ func TestRedisFailedSettlementCarriesCandidate(t *testing.T) {
 func TestRedisSettlementFencesDelayedTransition(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	a := netip.MustParseAddrPort("127.0.0.1:1")
-	b := netip.MustParseAddrPort("127.0.0.1:2")
+	a := fixtureOwner("w1")
+	b := fixtureOwner("w2")
 	epoch, err := r.allocate(ctx)
 	require.NoError(t, err)
 	candidate := candidateLease("late-claim", epoch, a)
@@ -123,8 +122,8 @@ func TestRedisSettlementFencesDelayedTransition(t *testing.T) {
 func TestRedisMetadataRetentionAndIndexCleanup(t *testing.T) {
 	r := testRedis(t, RedisOptions{Retention: 100 * time.Millisecond})
 	ctx := context.Background()
-	a := netip.MustParseAddrPort("127.0.0.1:1")
-	b := netip.MustParseAddrPort("127.0.0.1:2")
+	a := fixtureOwner("w1")
+	b := fixtureOwner("w2")
 	for i := range 5 {
 		lease, err := r.Claim(ctx, fmt.Sprint(i), a, time.Second)
 		require.NoError(t, err)
@@ -134,7 +133,7 @@ func TestRedisMetadataRetentionAndIndexCleanup(t *testing.T) {
 	}
 	r.maintenance.Wait()
 	// A repair can finish after release; listing prunes that bounded stale entry.
-	for _, worker := range []netip.AddrPort{a, b} {
+	for _, worker := range []OwnerID{a, b} {
 		listed, listErr := r.ListByWorker(ctx, worker)
 		require.NoError(t, listErr)
 		require.Empty(t, listed)
@@ -174,7 +173,7 @@ func TestRedisMetadataRetentionAndIndexCleanup(t *testing.T) {
 func TestRedisIndexDoesNotExpireBeforeLongestLease(t *testing.T) {
 	r := testRedis(t, RedisOptions{Retention: 100 * time.Millisecond})
 	ctx := context.Background()
-	a := netip.MustParseAddrPort("127.0.0.1:1")
+	a := fixtureOwner("w1")
 	_, err := r.Claim(ctx, "long", a, time.Minute)
 	require.NoError(t, err)
 	_, err = r.Claim(ctx, "short", a, 50*time.Millisecond)
@@ -187,8 +186,8 @@ func TestListingPrunesOnlyListedWorker(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		s := factory(t)
 		ctx := context.Background()
-		a := netip.MustParseAddrPort("127.0.0.1:1")
-		b := netip.MustParseAddrPort("127.0.0.1:2")
+		a := fixtureOwner("w1")
+		b := fixtureOwner("w2")
 		_, err := s.Claim(ctx, "expired-other", a, 50*time.Millisecond)
 		require.NoError(t, err)
 		time.Sleep(80 * time.Millisecond)
@@ -213,7 +212,7 @@ func TestRedisRotationAcrossStores(t *testing.T) {
 	next, err := NewRedis(ctx, cfg, newKey, RedisOptions{KeyID: 2, OldKeys: map[byte][]byte{1: oldKey}})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, next.Close()) }()
-	lease, err := old.Claim(ctx, "rotation", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+	lease, err := old.Claim(ctx, "rotation", fixtureOwner("w1"), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, old.PutState(ctx, lease, []byte("old snapshot")))
 	got, err := next.GetState(ctx, lease.SessionID)
@@ -258,7 +257,7 @@ func (h *delayedPutHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (co
 func TestRedisDelayedPutCannotRollBackState(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	lease, err := r.Claim(ctx, "ordered", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+	lease, err := r.Claim(ctx, "ordered", fixtureOwner("w1"), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, r.PutState(ctx, lease, []byte("original")))
 	raw, err := r.client.Get(ctx, r.keys(lease.SessionID)[1]).Bytes()
@@ -295,7 +294,7 @@ func (h *pipelineCountHook) BeforeProcessPipeline(ctx context.Context, cmds []re
 func TestRedisListingPipelinesAndIsolatesBadMembers(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	a := netip.MustParseAddrPort("127.0.0.1:1")
+	a := fixtureOwner("w1")
 	for i := range 10 {
 		_, err := r.Claim(ctx, fmt.Sprint(i), a, time.Minute)
 		require.NoError(t, err)
@@ -339,7 +338,7 @@ func TestRedisErrorClassification(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
-			lease, err := r.Claim(ctx, "classify", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+			lease, err := r.Claim(ctx, "classify", fixtureOwner("w1"), time.Minute)
 			require.NoError(t, err)
 			hook := &errorBeforeHook{op: "renew", errorText: kind, remaining: 1}
 			r.maintenance.Wait()
@@ -406,8 +405,8 @@ func TestRedisPrepublishedIndexSurvivesCancelledRepair(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
-			a := netip.MustParseAddrPort("127.0.0.1:1")
-			b := netip.MustParseAddrPort("127.0.0.1:2")
+			a := fixtureOwner("w1")
+			b := fixtureOwner("w2")
 			var lease Lease
 			var err error
 			if op == "transfer" {
@@ -452,7 +451,7 @@ func (h *transientPipelineHook) BeforeProcessPipeline(ctx context.Context, _ []r
 func TestRedisListingRetriesUntrustedPipeline(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	a := netip.MustParseAddrPort("127.0.0.1:1")
+	a := fixtureOwner("w1")
 	_, err := r.Claim(ctx, "pipeline", a, time.Minute)
 	require.NoError(t, err)
 	hook := &transientPipelineHook{failures: 1}
@@ -482,8 +481,8 @@ func TestRedisTruncatedTransitionReply(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
-			a := netip.MustParseAddrPort("127.0.0.1:1")
-			b := netip.MustParseAddrPort("127.0.0.1:2")
+			a := fixtureOwner("w1")
+			b := fixtureOwner("w2")
 			var lease Lease
 			var err error
 			if op == "transfer" {
@@ -522,8 +521,8 @@ func (h *staleWorkerIndexHook) BeforeProcess(ctx context.Context, cmd redis.Cmde
 func TestRedisStaleIndexCannotPruneAnotherWorkersRecord(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	a := netip.MustParseAddrPort("127.0.0.1:1")
-	b := netip.MustParseAddrPort("127.0.0.1:2")
+	a := fixtureOwner("w1")
+	b := fixtureOwner("w2")
 	old, err := r.Claim(ctx, "stale-worker-index", b, time.Minute)
 	require.NoError(t, err)
 	hook := &staleWorkerIndexHook{key: r.indexKey(b)}
@@ -550,7 +549,7 @@ func TestRedisAuthenticatesHighBitKeyIDBytes(t *testing.T) {
 	// key selection. Both IDs are valid byte values and must remain distinct.
 	r := testRedis(t, RedisOptions{KeyID: 128, OldKeys: map[byte][]byte{129: make([]byte, 32)}})
 	ctx := context.Background()
-	lease, err := r.Claim(ctx, "binary-key-id", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+	lease, err := r.Claim(ctx, "binary-key-id", fixtureOwner("w1"), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, r.PutState(ctx, lease, []byte("snapshot")))
 	blob, err := r.client.Get(ctx, r.keys(lease.SessionID)[1]).Bytes()
@@ -566,7 +565,7 @@ func TestStoreIndexesPreserveSessionIDBytes(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		store := factory(t)
 		ctx := context.Background()
-		worker := netip.MustParseAddrPort("127.0.0.1:1")
+		worker := fixtureOwner("w1")
 		want := make(map[string]Lease)
 		for _, id := range []string{"brace}suffix", "{brace}", "~encoded", "nul\x00id", "nonutf\xff"} {
 			lease, err := store.Claim(ctx, id, worker, time.Minute)

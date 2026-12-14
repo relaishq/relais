@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -45,7 +47,7 @@ func TestNewEpochRebuildWaitsForInFlightEnd(t *testing.T) {
 	defer cancel()
 	store := &observedRebuildIntents{Memory: sessionstore.NewMemory(), read: make(chan struct{})}
 	address := netip.MustParseAddrPort("127.0.0.1:23502")
-	lease, err := store.Claim(ctx, "ending", address, time.Minute)
+	lease, err := store.Claim(ctx, "ending", testowner.ID("a"), time.Minute)
 	require.NoError(t, err)
 	p := New(&fakeRelay{}, store)
 	c := p.rebuildCall(lease)
@@ -72,7 +74,7 @@ func TestNewEpochRebuildWaitsForInFlightEnd(t *testing.T) {
 			}
 		}
 		response := httptest.NewRecorder()
-		privateapi.Write(response, mediaworker.WorkerStatus{Address: address, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: address, Epoch: lease.Epoch}}})
+		privateapi.Write(response, mediaworker.WorkerStatus{Address: address, Instance: testowner.ID("a").Instance, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: lease.SessionID, Owner: testowner.ID("a"), Epoch: lease.Epoch}}})
 		return response.Result(), nil
 	})
 	require.NoError(t, p.Register("a", address, &RemoteWorker{URL: "http://worker.invalid", Client: &http.Client{Transport: transport}}))

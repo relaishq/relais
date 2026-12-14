@@ -49,7 +49,7 @@ func (p *Plane) callRelayPairLocked(c *call, slot string) bool {
 	c.stateMu.Lock()
 	addr := c.lease.Worker
 	c.stateMu.Unlock()
-	return p.relayPairLocked(p.owner(addr), slot)
+	return p.relayPairLocked(p.leaseOwnerLocked(addr), slot)
 }
 func (p *Plane) relayAuthority() bool {
 	if !p.controlAuthority() {
@@ -117,9 +117,9 @@ func (p *Plane) restoreRelayCutoffs(records map[string]json.RawMessage) error {
 // as calls. Drain settlement is checked before clearing the drain mark.
 func (p *Plane) relaySlotEmpty(ctx context.Context, slot string) (bool, error) {
 	p.mu.Lock()
-	workers := make([]netip.AddrPort, 0, len(p.workers))
+	workers := make([]sessionstore.OwnerID, 0, len(p.workers))
 	for _, w := range p.workers {
-		workers = append(workers, w.addr)
+		workers = append(workers, w.ownerIDLocked())
 	}
 	ids := make(map[string]bool, len(p.calls))
 	for id := range p.calls {
@@ -165,7 +165,7 @@ func (p *Plane) relaySlotEmpty(ctx context.Context, slot string) (bool, error) {
 
 func (p *Plane) syncRelaySlot(ctx context.Context, id string, remote interface {
 	Status(context.Context) (relay.RelayStatus, error)
-	AddWorker(context.Context, netip.AddrPort) error
+	RegisterOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error
 }) error {
 	if !p.relayAuthority() {
 		return relayAdmissionWait(ErrNotReady)

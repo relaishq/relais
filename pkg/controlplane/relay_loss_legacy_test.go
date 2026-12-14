@@ -28,7 +28,7 @@ func TestSingleRelayWithoutSetDoesNotDetectRelayLoss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := &legacyRelayLeaseStore{Memory: sessionstore.NewMemory()}
 		p := New(&fakeRelay{}, store)
-		worker := &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:24711"), running: map[string]bool{}}
+		worker := &fakeWorker{name: "w", store: store, addr: netip.MustParseAddrPort("127.0.0.1:24711"), running: map[string]bool{}}
 		require.NoError(t, p.Register("w", worker.addr, worker))
 		id, _, err := p.Create(t.Context(), "offer", "w")
 		require.NoError(t, err)

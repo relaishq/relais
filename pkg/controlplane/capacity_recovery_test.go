@@ -84,7 +84,7 @@ func prepareFullPoolRecovery(t *testing.T, p *Plane, retained bool) (*registrati
 	id, _, err := p.Create(ctx, "offer", "a")
 	require.NoError(t, err)
 	base := p.store
-	c := &fakeWorker{store: base, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}
+	c := &fakeWorker{name: "c", store: base, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}
 	require.NoError(t, p.Register("c", c.addr, c))
 	_, _, err = p.Create(ctx, "offer", "c")
 	require.NoError(t, err)
@@ -116,7 +116,7 @@ type capacityListingStore struct {
 	listings int
 }
 
-func (s *capacityListingStore) ListByWorker(ctx context.Context, addr netip.AddrPort) ([]sessionstore.Lease, error) {
+func (s *capacityListingStore) ListByWorker(ctx context.Context, addr sessionstore.OwnerID) ([]sessionstore.Lease, error) {
 	s.listings++
 	if s.blocked {
 		return nil, ErrAtCapacity

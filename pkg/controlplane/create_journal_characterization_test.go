@@ -36,7 +36,7 @@ func TestCreateJournalsSelectedWorkerBeforePublication(t *testing.T) {
 		var intent createIntent
 		require.NoError(t, json.Unmarshal(data, &intent))
 		require.Equal(t, "a", intent.Worker)
-		leases, err := p.store.ListByWorker(ctx, a.addr)
+		leases, err := p.store.ListByWorker(ctx, a.OwnerID())
 		require.NoError(t, err)
 		require.Len(t, leases, 1)
 		require.Equal(t, key, leases[0].CreateReservation)

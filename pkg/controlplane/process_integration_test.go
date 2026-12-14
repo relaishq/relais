@@ -28,7 +28,7 @@ func TestRemoteCreateCountsOnceBeforeReply(t *testing.T) {
 	require.NoError(t, err)
 	forHTTPRecoveryStores(t, func(t *testing.T, store sessionstore.Store) {
 		addr := netip.MustParseAddrPort("127.0.0.1:1")
-		worker, err := mediaworker.New(mediaworker.Config{ListenAddr: "127.0.0.1:0",
+		worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0",
 			Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, Owners: store}})
 		require.NoError(t, err)
 		defer func() { require.NoError(t, worker.Close()) }()
@@ -36,7 +36,7 @@ func TestRemoteCreateCountsOnceBeforeReply(t *testing.T) {
 		held, release := make(chan struct{}), make(chan struct{})
 		var first atomic.Bool
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if first.CompareAndSwap(false, true) {
+			if r.Method == http.MethodPost && r.URL.Path == "/sessions" && first.CompareAndSwap(false, true) {
 				reply := httptest.NewRecorder()
 				handler.ServeHTTP(reply, r)
 				close(held)
@@ -104,13 +104,13 @@ func TestHTTPTopologyUsesExistingMediaPaths(t *testing.T) {
 				remoteRelay := &controlplane.RemoteRelay{URL: relayServer.URL}
 				plane := controlplane.New(remoteRelay, store)
 				for _, name := range []string{"0", "1"} {
-					worker, err := mediaworker.New(mediaworker.Config{ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
+					worker, err := mediaworker.New(mediaworker.Config{Name: name, ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
 					require.NoError(t, err)
 					defer func() { require.NoError(t, worker.Close()) }()
 					server := httptest.NewServer(movediag.Handler(worker.PrivateHandler()))
 					defer server.Close()
 					privateURLs = append(privateURLs, server.URL)
-					require.NoError(t, remoteRelay.AddWorker(ctx, worker.LocalAddr()))
+					require.NoError(t, remoteRelay.RegisterOwner(ctx, worker.OwnerID(), worker.LocalAddr()))
 					require.NoError(t, plane.Register(name, worker.LocalAddr(), &controlplane.RemoteWorker{URL: server.URL}))
 				}
 				server := httptest.NewServer(movediag.Handler(plane.ProcessHandler()))
@@ -193,7 +193,7 @@ func TestHTTPTopologyUsesExistingMediaPaths(t *testing.T) {
 
 func TestPrivateAPIsRejectBadRequestsAndPreserveErrors(t *testing.T) {
 	store := sessionstore.NewMemory()
-	worker, err := mediaworker.New(mediaworker.Config{ListenAddr: "127.0.0.1:0"})
+	worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0"})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, worker.Close()) }()
 	workerServer := httptest.NewServer(worker.PrivateHandler())
@@ -229,7 +229,7 @@ func TestPrivateAPIsRejectBadRequestsAndPreserveErrors(t *testing.T) {
 	_, err = remoteRelay.ReleaseSession("missing", worker.LocalAddr())
 	require.ErrorIs(t, err, relay.ErrHoldExpired)
 	require.Error(t, remoteRelay.HoldSession(context.Background(), "call", worker.LocalAddr()), "unregistered worker")
-	require.NoError(t, remoteRelay.AddWorker(context.Background(), worker.LocalAddr()))
+	require.NoError(t, remoteRelay.RegisterOwner(context.Background(), worker.OwnerID(), worker.LocalAddr()))
 	// This worker sends barrier ACKs only from its configured relay leg; the
 	// standalone worker ignores this private datagram, exercising HTTP timeout.
 	require.ErrorIs(t, remoteRelay.HoldSession(context.Background(), "call", worker.LocalAddr()), relay.ErrBarrierTimeout)

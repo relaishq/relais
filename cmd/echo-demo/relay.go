@@ -56,6 +56,7 @@ func startRelayed(addr netip.AddrPort, loggerFactory logging.LoggerFactory) (*re
 		return nil, err
 	}
 	worker, err := mediaworker.New(mediaworker.Config{
+		Name:          "echo",
 		ListenAddr:    "127.0.0.1:0",
 		LoggerFactory: loggerFactory,
 		Relay: &mediaworker.RelayConfig{
@@ -67,7 +68,9 @@ func startRelayed(addr netip.AddrPort, loggerFactory logging.LoggerFactory) (*re
 	if err != nil {
 		return nil, errors.Join(err, r.Close())
 	}
-	r.AddWorker(worker.LocalAddr())
+	if err := r.RegisterOwner(worker.OwnerID(), worker.LocalAddr()); err != nil {
+		return nil, errors.Join(err, worker.Close(), r.Close())
+	}
 	log.Printf("echo-demo: relay on udp %s (the host candidate in every answer), relay leg on udp %s",
 		r.PublicAddr(), r.WorkerAddr())
 	log.Printf("echo-demo: media worker behind the relay on private udp %s", worker.LocalAddr())

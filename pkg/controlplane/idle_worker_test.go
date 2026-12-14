@@ -225,7 +225,7 @@ type idleEnrollmentRelay struct {
 	enrolled int
 }
 
-func (r *idleEnrollmentRelay) AddWorker(context.Context, netip.AddrPort) error {
+func (r *idleEnrollmentRelay) RegisterOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error {
 	r.enrolled++
 	return nil
 }
@@ -275,7 +275,7 @@ func TestIdleWorkerWakeRequiresCurrentGeneration(t *testing.T) {
 		require.NotEqual(t, hb.Token, fresh.Token)
 		require.False(t, w.observation.knowledge().eligible)
 		hb.Token = fresh.Token
-		for _, owner := range []netip.AddrPort{retiredAddr, addr} {
+		for _, owner := range []sessionstore.OwnerID{{Name: "w", Instance: "old"}, {Name: "w", Instance: "current"}} {
 			claim, err := store.Claim(ctx, "incoming", owner, time.Minute)
 			require.NoError(t, err)
 			_, err = p.remoteHeartbeat(ctx, "w", hb)

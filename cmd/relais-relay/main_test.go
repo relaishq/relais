@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/pion/stun/v4"
 	"github.com/redis/go-redis/v9"
 	"github.com/relaishq/relais/internal/redistestenv"
@@ -703,9 +705,9 @@ func TestCommandMissingLeaseKeepsForwarding(t *testing.T) {
 	sessions, err := sessionstore.NewRedis(context.Background(), storage.RedisConfig{Addr: addr, Prefix: prefix}, make([]byte, 32))
 	require.NoError(t, err)
 	defer func() { _ = sessions.Close() }()
-	_, err = sessions.Claim(context.Background(), session, worker.LocalAddr().(*net.UDPAddr).AddrPort(), time.Minute)
+	_, err = sessions.Claim(context.Background(), session, testowner.ID("worker"), time.Minute)
 	require.NoError(t, err)
-	require.NoError(t, remote.AddWorker(context.Background(), worker.LocalAddr().(*net.UDPAddr).AddrPort()))
+	require.NoError(t, remote.RegisterOwner(context.Background(), testowner.ID("worker"), worker.LocalAddr().(*net.UDPAddr).AddrPort()))
 	public := netip.MustParseAddrPort(ready.Media)
 	leg := netip.MustParseAddrPort(ready.Leg)
 	bind := stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(session+":caller"))

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -224,7 +223,7 @@ func TestV2AgentPlannedMoveExact(t *testing.T) {
 type freezeStartedStore struct {
 	sessionstore.Store
 	frozen atomic.Bool
-	source netip.AddrPort
+	source sessionstore.OwnerID
 }
 
 func (s *freezeStartedStore) PutState(ctx context.Context, lease sessionstore.Lease, data []byte) error {
@@ -288,7 +287,7 @@ func TestV2AgentStartedRedeliveryUntilCheckpoint(t *testing.T) {
 		frozen := &freezeStartedStore{Store: store}
 		regs, stats := v2Registrations(nil)
 		sys := startAgentHarness(t, frozen, agentHarnessSettings{v2: regs})
-		frozen.source = sys.workers[0].LocalAddr()
+		frozen.source = sys.workers[0].OwnerID()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		call, err := sys.h.Dial(ctx, CallOptions{})

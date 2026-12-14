@@ -21,7 +21,7 @@ type LinkReady struct {
 func (r *RemoteRelay) prepareRebind(ctx context.Context, from, to netip.AddrPort, token string) error {
 	return privateapi.Do(ctx, remoteClient(r.Client), r.URL, http.MethodPost, "/workers/rebind", relay.RebindRequest{From: from, To: to, Token: token}, nil, relay.RemoteErrors)
 }
-func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Peer, token string) http.Handler {
+func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Peer) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || (r.URL.Path != "/leg-address" && r.URL.Path != "/leg-ready") {
 			http.NotFound(rw, r)
@@ -40,7 +40,7 @@ func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Pe
 		e.mu.Lock()
 		current := e.peer == *peer
 		e.mu.Unlock()
-		if !current || l.entry(name) != e || l.stopping.Load() || !l.plane.controlAuthority() {
+		if !current || e.legToken == "" || l.entry(name) != e || l.stopping.Load() || !l.plane.controlAuthority() {
 			privateapi.Error(rw, ErrWorkerLinkUnavailable, RemoteErrors)
 			return
 		}
@@ -61,7 +61,7 @@ func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Pe
 		}
 		if r.URL.Path == "/leg-address" {
 			if body.Address != w.addr {
-				if err := l.relay.prepareRebind(r.Context(), w.addr, body.Address, token); err != nil {
+				if err := e.legRelay.prepareRebind(r.Context(), w.addr, body.Address, e.legToken); err != nil {
 					privateapi.Error(rw, err, RemoteErrors)
 					return
 				}
@@ -75,7 +75,7 @@ func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Pe
 				}
 			} else if !pending && rebindTarget.IsValid() {
 				l.cancelRebind(e)
-				if err := l.relay.AddBoundWorker(r.Context(), w.addr, token); err != nil {
+				if err := e.legRelay.enrollInstance(r.Context(), w.addr, e.legToken, p.ownerID(w)); err != nil {
 					// This admission may have bound its token at the new NAT
 					// address. Reconnect at the original source with a fresh token.
 					(*peer).Close()
@@ -96,7 +96,7 @@ func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Pe
 				privateapi.Error(rw, ErrWorkerCommandNotSent, RemoteErrors)
 				return
 			}
-			if err := l.relay.RemoveWorker(r.Context(), previous); err != nil {
+			if err := e.legRelay.RemoveWorker(r.Context(), previous); err != nil {
 				privateapi.Error(rw, err, RemoteErrors)
 				return
 			}
@@ -122,7 +122,7 @@ func (p *Plane) readdress(ctx context.Context, name string, old *registration, t
 	if !safe {
 		return ErrWorkerLinkUnavailable
 	}
-	leases, err := p.store.ListByWorker(ctx, old.addr)
+	leases, err := p.store.ListByWorker(ctx, p.ownerID(old))
 	if err != nil {
 		return err
 	}
@@ -140,7 +140,7 @@ func (p *Plane) readdress(ctx context.Context, name string, old *registration, t
 	if other := p.owner(to); other != nil && other != old {
 		return errors.New("controlplane: duplicate rebind address")
 	}
-	next := &registration{name: old.name, addr: to, linkInstance: old.linkInstance, linkSequence: old.linkSequence, previousAddr: old.addr, worker: old.worker, observation: old.observation, rebindTarget: old.rebindTarget, operatorDraining: old.operatorDraining}
+	next := &registration{name: old.name, addr: to, instance: old.instance, linkInstance: old.linkInstance, linkSequence: old.linkSequence, previousAddr: old.addr, worker: old.worker, observation: old.observation, rebindTarget: old.rebindTarget, operatorDraining: old.operatorDraining}
 	next.observation.linkDown = true
 	p.workers[name] = next
 	p.loadVersion++

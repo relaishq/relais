@@ -117,7 +117,7 @@ func TestV2BudgetRefusalBeforeLeaseRenew(t *testing.T) {
 				reg := agenthost.Registration{Name: "pre-renew/v1", Factory: func(agent.FactoryArgs) agent.Agent {
 					return &v2UnitAgent{state: agent.State{Version: 1, HasMoveOnly: true, MoveOnlyLength: 1}, payload: []byte("m")}
 				}}
-				source, err := New(Config{Agent: AgentConfig{Factory: agenthost.Factory(reg)}})
+				source, err := New(Config{Name: "worker", Agent: AgentConfig{Factory: agenthost.Factory(reg)}})
 				require.NoError(t, err)
 				defer source.Close()
 				call, client := dialDTLSCaller(t, source)
@@ -132,11 +132,11 @@ func TestV2BudgetRefusalBeforeLeaseRenew(t *testing.T) {
 					}
 				}
 				owners := &renewCounter{Store: store}
-				target, err := New(Config{Agent: AgentConfig{Factory: agenthost.Factory(reg)}, Relay: &RelayConfig{Owners: owners, Addr: netip.MustParseAddrPort("127.0.0.1:12345"), PublicAddr: netip.MustParseAddrPort("127.0.0.1:12346")}})
+				target, err := New(Config{Name: "worker", Agent: AgentConfig{Factory: agenthost.Factory(reg)}, Relay: &RelayConfig{Owners: owners, Addr: netip.MustParseAddrPort("127.0.0.1:12345"), PublicAddr: netip.MustParseAddrPort("127.0.0.1:12346")}})
 				require.NoError(t, err)
 				defer target.Close()
 				// Outlast five refused resumes under -race; the expiry check below still runs.
-				lease, err := store.Claim(context.Background(), call.id, target.LocalAddr(), 2*time.Second)
+				lease, err := store.Claim(context.Background(), call.id, target.OwnerID(), 2*time.Second)
 				require.NoError(t, err)
 				pressure := int64(v2MoveWorkerBytes)
 				if growing {
@@ -163,7 +163,7 @@ func TestV2BudgetRefusalBeforeLeaseRenew(t *testing.T) {
 // deadline for SaveMoveOnly; stock Echo bypasses flush entirely.
 func TestV2LegacyFlushKeepsOneCallbackReserve(t *testing.T) {
 	a := &countingAgent{}
-	w, err := New(Config{Agent: AgentConfig{Factory: func(string) legacy.Agent { return a }}})
+	w, err := New(Config{Name: "worker", Agent: AgentConfig{Factory: func(string) legacy.Agent { return a }}})
 	require.NoError(t, err)
 	defer w.Close()
 	s := sessionFromState(w, sessionState{Version: 7, ID: "legacy-reserve"})

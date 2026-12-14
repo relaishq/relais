@@ -9,12 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/netip"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/pion/dtls/v3"
 	"github.com/relaishq/relais/pkg/agent"
@@ -109,7 +110,7 @@ func TestComponentCrashRestoreNeverRepeatsDTLSSequence(t *testing.T) {
 		t.Run(string(kind), func(t *testing.T) {
 			store := sessionstore.NewMemory()
 			snap := dtlsFixture(t)
-			lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+			lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 			require.NoError(t, err)
 			old, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 			require.NoError(t, old.checkpoint.persist(old.ctx, checkpointOptional))
@@ -133,7 +134,7 @@ func TestComponentCrashRestoreNeverRepeatsDTLSSequence(t *testing.T) {
 			}
 			old.fenced.Store(true)
 			old.close() // exact export fences before adoption
-			lease, err = store.Transfer(context.Background(), lease, netip.MustParseAddrPort("127.0.0.1:10001"), time.Hour)
+			lease, err = store.Transfer(context.Background(), lease, testowner.ID("worker-10001"), time.Hour)
 			require.NoError(t, err)
 			assembled, history, err := assembleSessionComponents(components, saved.State.Agent.State.Version)
 			require.NoError(t, err)

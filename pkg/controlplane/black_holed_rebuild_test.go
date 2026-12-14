@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -45,7 +47,7 @@ func testBlackHoledRebuild(t *testing.T, n int) {
 	address := netip.MustParseAddrPort("127.0.0.1:23495")
 	liveAddress := netip.MustParseAddrPort("127.0.0.1:23496")
 	live := fixtureServer("live", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: liveAddress, InventoryKnown: true})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: liveAddress, Instance: testowner.ID("live").Instance, InventoryKnown: true})
 	}))
 	defer live.Close()
 	fixed := []FixedWorker{{Name: "down", URL: down.URL, Address: address}, {Name: "live", URL: live.URL, Address: liveAddress}}
@@ -53,6 +55,7 @@ func testBlackHoledRebuild(t *testing.T, n int) {
 		fixed = append(fixed, FixedWorker{Name: fmt.Sprintf("down-%d", i), URL: down.URL, Address: netip.AddrPortFrom(address.Addr(), address.Port()+uint16(i+2))})
 	}
 	for _, worker := range fixed {
+		worker.Instance = testowner.ID(worker.Name).Instance
 		require.NoError(t, p.controlRecord(context.Background(), "worker:"+worker.Name, worker))
 		if worker.Name != "live" {
 			require.NoError(t, p.controlRecord(context.Background(), "create:"+worker.Name, createIntent{Worker: worker.Name}))

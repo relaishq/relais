@@ -149,6 +149,11 @@ func workerRestartCycle(ctx context.Context, topology *pairTopology, h *callharn
 	if err != nil {
 		return nil, err
 	}
+	local := &controlplane.RemoteWorker{URL: "http://" + topology.workerHTTP[0]}
+	oldStatus, err := local.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
 	killed := time.Now()
 	if err := worker.SignalGroup(syscall.SIGKILL); err != nil {
 		return nil, err
@@ -179,7 +184,9 @@ func workerRestartCycle(ctx context.Context, topology *pairTopology, h *callharn
 	if ready.HTTP != "http://"+topology.workerHTTP[0] || ready.Media != topology.workerMedia[0] {
 		return nil, errors.New("worker did not restart at its original addresses")
 	}
-	if _, err := topology.waitControl(wait, 8*time.Second, "automatic re-admission", func(s controlplane.Status) bool { return pairWorkerLive(s, "0", killed) }); err != nil {
+	if _, err := topology.waitControl(wait, 8*time.Second, "automatic re-admission", func(s controlplane.Status) bool {
+		return pairWorkerLive(s, "0", killed) && !s.Pool.Stale && s.Pool.Ready == 2
+	}); err != nil {
 		return nil, err
 	}
 	// Ordinary placement must select the empty returning worker. The survivor
@@ -200,6 +207,19 @@ func workerRestartCycle(ctx context.Context, topology *pairTopology, h *callharn
 	}
 	if !placed {
 		return nil, errors.New("new call was not placed on the returning worker")
+	}
+	replacement, err := local.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	installed := false
+	for _, session := range replacement.Inventory {
+		if session.ID == fresh.SessionID() && session.Owner.Name == "0" && session.Owner.Instance == replacement.Instance {
+			installed = true
+		}
+	}
+	if replacement.Instance == oldStatus.Instance || !installed {
+		return nil, errors.New("new call missing from the replacement worker incarnation")
 	}
 	if err := fresh.SendMedia(ctx, after); err != nil {
 		return nil, err

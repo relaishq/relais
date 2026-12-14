@@ -2,7 +2,6 @@ package sessionstore
 
 import (
 	"context"
-	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -10,11 +9,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func fixtureOwner(name string) OwnerID { return OwnerID{Name: name, Instance: "test-instance"} }
+
 func TestStoreLeases(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		ctx := context.Background()
-		a := netip.MustParseAddrPort("127.0.0.1:4001")
-		b := netip.MustParseAddrPort("127.0.0.1:4002")
+		a := fixtureOwner("w4001")
+		b := fixtureOwner("w4002")
 		m := factory(t)
 		_, err := m.Get(ctx, "s")
 		require.ErrorIs(t, err, ErrNotFound)
@@ -60,7 +61,7 @@ func TestStoreLeases(t *testing.T) {
 		require.Greater(t, fourth.Epoch, third.Epoch, "epochs survive release")
 		_, err = m.Claim(ctx, "", a, time.Second)
 		require.Error(t, err)
-		_, err = m.Claim(ctx, "bad", netip.AddrPort{}, time.Second)
+		_, err = m.Claim(ctx, "bad", OwnerID{}, time.Second)
 		require.Error(t, err)
 		_, err = m.Renew(ctx, fourth, 0)
 		require.Error(t, err)
@@ -71,8 +72,8 @@ func TestConcurrentTransfersExactlyOneWins(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		m := factory(t)
 		ctx := context.Background()
-		a := netip.MustParseAddrPort("127.0.0.1:1")
-		b := netip.MustParseAddrPort("127.0.0.1:2")
+		a := fixtureOwner("w1")
+		b := fixtureOwner("w2")
 		lease, err := m.Claim(ctx, "s", a, time.Minute)
 		require.NoError(t, err)
 		var wg sync.WaitGroup
@@ -101,8 +102,8 @@ func TestExpiredLeaseDoesNotTakeOver(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		ctx := context.Background()
 		m := factory(t)
-		a := netip.MustParseAddrPort("127.0.0.1:1")
-		b := netip.MustParseAddrPort("127.0.0.1:2")
+		a := fixtureOwner("w1")
+		b := fixtureOwner("w2")
 		lease, err := m.Claim(ctx, "s", a, 50*time.Millisecond)
 		require.NoError(t, err)
 		time.Sleep(80 * time.Millisecond)
@@ -121,7 +122,7 @@ func TestGlobalEpochAndExpiredLeasePruning(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		m := factory(t)
 		ctx := context.Background()
-		a := netip.MustParseAddrPort("127.0.0.1:1")
+		a := fixtureOwner("w1")
 		first, err := m.Claim(ctx, "first", a, 50*time.Millisecond)
 		require.NoError(t, err)
 		second, err := m.Claim(ctx, "second", a, time.Minute)
@@ -154,8 +155,8 @@ func TestListPrunesExpiredLeases(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		m := factory(t)
 		ctx := context.Background()
-		a := netip.MustParseAddrPort("127.0.0.1:1")
-		b := netip.MustParseAddrPort("127.0.0.1:2")
+		a := fixtureOwner("w1")
+		b := fixtureOwner("w2")
 		_, err := m.Claim(ctx, "expired", a, 50*time.Millisecond)
 		require.NoError(t, err)
 		live, err := m.Claim(ctx, "live", b, time.Minute)

@@ -30,9 +30,10 @@ type RebindRequest struct {
 	Token string         `json:"token"`
 }
 type WorkerRequest struct {
-	Instance string         `json:"instance,omitempty"`
-	Address  netip.AddrPort `json:"address"`
-	Token    string         `json:"token,omitempty"`
+	Owner    sessionstore.OwnerID `json:"owner,omitzero"`
+	Instance string               `json:"instance,omitempty"`
+	Address  netip.AddrPort       `json:"address"`
+	Token    string               `json:"token,omitempty"`
 }
 
 // ReleaseReply reports a hold release. Packets counts held arrivals. A
@@ -124,7 +125,7 @@ func (r *Relay) PrivateHandler() http.Handler {
 		if !privateapi.Read(w, req, &body) {
 			return
 		}
-		if err := r.ExpectWorker(body.Token); err != nil {
+		if err := r.ExpectWorker(body.Token, body.Owner); err != nil {
 			privateapi.Error(w, err, RemoteErrors)
 			return
 		}
@@ -140,12 +141,15 @@ func (r *Relay) PrivateHandler() http.Handler {
 			return
 		}
 		if body.Token != "" {
-			if err := r.addBoundInstance(body.Address, body.Token, body.Instance); err != nil {
+			if err := r.AddBoundWorker(body.Address, body.Token, body.Owner); err != nil {
 				privateapi.Error(w, err, RemoteErrors)
 				return
 			}
 		} else {
-			r.addWorkerInstance(body.Address, body.Instance)
+			if err := r.RegisterOwner(body.Owner, body.Address); err != nil {
+				privateapi.Error(w, err, RemoteErrors)
+				return
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})

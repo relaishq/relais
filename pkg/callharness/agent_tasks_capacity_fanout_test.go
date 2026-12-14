@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -123,7 +122,7 @@ func TestV2TaskCapacityFanOutAndReceipts(t *testing.T) {
 
 type duplicateCapacityStore struct {
 	sessionstore.Store
-	source   netip.AddrPort
+	source   sessionstore.OwnerID
 	injected atomic.Bool
 }
 
@@ -162,14 +161,14 @@ func TestV2TaskCapacityDuplicateCheckpointTakeover(t *testing.T) {
 			return &capacityAgent{mode: "duplicate", starts: starts, wide: wide, resumed: resumed}
 		}
 		sys := startAgentHarness(t, wrapped, agentHarnessSettings{v2: []agenthost.Registration{reg, target}})
-		wrapped.source = sys.workers[0].LocalAddr()
-		require.NoError(t, workerprobe.SetHoldTaskResults(wrapped.source, true))
+		wrapped.source = sys.workers[0].OwnerID()
+		require.NoError(t, workerprobe.SetHoldTaskResults(sys.workers[0].LocalAddr(), true))
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		call, err := sys.h.Dial(ctx, CallOptions{})
 		require.NoError(t, err)
 		require.Eventually(t, func() bool { return wrapped.injected.Load() }, 2*time.Second, time.Millisecond)
-		require.NoError(t, workerprobe.Kill(wrapped.source))
+		require.NoError(t, workerprobe.Kill(sys.workers[0].LocalAddr()))
 		require.Eventually(t, func() bool { return resumed.Load() && sys.workers[1].SessionCount() == 1 }, 3*time.Second, time.Millisecond)
 		require.NoError(t, call.SendMedia(ctx, 100*time.Millisecond))
 		_, err = call.Hangup(ctx)

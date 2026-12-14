@@ -93,7 +93,7 @@ func handoffPlane(t *testing.T, store sessionstore.Store, named bool) (*Plane, [
 	p := New(relays[0], store)
 	for i, name := range []string{"a", "b"} {
 		addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(17001+i))
-		w := &relayProtocolWorker{fakeWorker: &fakeWorker{store: store, addr: addr, running: map[string]bool{}}}
+		w := &relayProtocolWorker{fakeWorker: &fakeWorker{name: name, store: store, addr: addr, running: map[string]bool{}}}
 		require.NoError(t, p.Register(name, addr, w))
 	}
 	if named {

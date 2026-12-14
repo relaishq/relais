@@ -10,6 +10,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+var dialOwner = sessionstore.OwnerID{Name: "alice", Instance: sessionstore.DialOutInstancePrefix + "instance"}
+
+func TestRelayResolvesLeaseWorkerAsMediaDestination(t *testing.T) {
+	store := sessionstore.NewMemory()
+	r := &Relay{registry: make(map[netip.AddrPort]struct{}), ctx: t.Context(), cfg: Config{Owners: store, OwnerLookupTimeout: time.Second}}
+	addr := netip.MustParseAddrPort("192.0.2.9:17001")
+	owner := sessionstore.OwnerID{Name: "inbound", Instance: "one"}
+	require.NoError(t, r.RegisterOwner(owner, addr))
+	lease, err := store.Claim(t.Context(), "call", owner, time.Minute)
+	require.NoError(t, err)
+	endpoint, epoch, err := r.owner(lease.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, addr, endpoint)
+	require.Equal(t, lease.Epoch, epoch)
+}
+
 func TestLegBindingNeedsControlConfirmation(t *testing.T) {
 	r := &Relay{registry: make(map[netip.AddrPort]struct{})}
 	token := "00112233445566778899aabbccddeeff"
@@ -18,10 +34,10 @@ func TestLegBindingNeedsControlConfirmation(t *testing.T) {
 	if r.observeLeg(token, a) {
 		t.Fatal("unexpected token admitted")
 	}
-	if err := r.ExpectWorker(token); err != nil {
+	if err := r.ExpectWorker(token, dialOwner); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.AddBoundWorker(a, token); err == nil {
+	if err := r.AddBoundWorker(a, token, dialOwner); err == nil {
 		t.Fatal("token admitted before observed hello")
 	}
 	if !r.observeLeg(token, a) {
@@ -30,10 +46,13 @@ func TestLegBindingNeedsControlConfirmation(t *testing.T) {
 	if r.registered(a) {
 		t.Fatal("hello admitted media without control")
 	}
-	if err := r.AddBoundWorker(b, token); err == nil {
+	if err := r.AddBoundWorker(b, token, dialOwner); err == nil {
 		t.Fatal("wrong address admitted")
 	}
-	if err := r.AddBoundWorker(a, token); err != nil {
+	wrongOwner := sessionstore.OwnerID{Name: "other", Instance: dialOwner.Instance}
+	require.Error(t, r.AddBoundWorker(a, token, wrongOwner))
+	require.Error(t, r.RegisterOwner(dialOwner, a))
+	if err := r.AddBoundWorker(a, token, dialOwner); err != nil {
 		t.Fatal(err)
 	}
 	if !r.registered(a) {
@@ -42,7 +61,7 @@ func TestLegBindingNeedsControlConfirmation(t *testing.T) {
 	if !r.observeLeg(token, b) {
 		t.Fatal("rebind not reported")
 	}
-	if err := r.AddBoundWorker(b, token); err == nil {
+	if err := r.AddBoundWorker(b, token, dialOwner); err == nil {
 		t.Fatal("token moved the binding")
 	}
 	if r.registered(b) || !r.registered(a) {
@@ -57,11 +76,11 @@ func TestReconnectReplacesLegTokenWithoutLeakingCapacity(t *testing.T) {
 	r := &Relay{registry: make(map[netip.AddrPort]struct{})}
 	addr := netip.MustParseAddrPort("192.0.2.1:17001")
 	for _, token := range []string{"00112233445566778899aabbccddeeff", "112233445566778899aabbccddeeff00"} {
-		if err := r.ExpectWorker(token); err != nil {
+		if err := r.ExpectWorker(token, dialOwner); err != nil {
 			t.Fatal(err)
 		}
 		r.observeLeg(token, addr)
-		if err := r.AddBoundWorker(addr, token); err != nil {
+		if err := r.AddBoundWorker(addr, token, dialOwner); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -77,8 +96,11 @@ func TestRebindAuthorizesBarriersWithoutMovingMedia(t *testing.T) {
 	old := netip.MustParseAddrPort("127.0.0.1:17001")
 	next := netip.MustParseAddrPort("127.0.0.1:17002")
 	token := "00112233445566778899aabbccddeeff"
-	r.AddWorker(old)
-	require.NoError(t, r.ExpectWorker(token))
+	initial := "ffeeccdd445566778899aabbccddeeff"
+	require.NoError(t, r.ExpectWorker(initial, dialOwner))
+	require.True(t, r.observeLeg(initial, old))
+	require.NoError(t, r.AddBoundWorker(old, initial, dialOwner))
+	require.NoError(t, r.ExpectWorker(token, dialOwner))
 	require.Error(t, r.PrepareRebind(old, next, token), "an unobserved endpoint must not get drain authority")
 	require.True(t, r.observeLeg(token, next))
 	require.Equal(t, old, r.barrierEndpoint(old), "UDP observations alone cannot change drain routing")
@@ -95,14 +117,14 @@ func TestRebindFlapBackRestoresBarrierEndpoint(t *testing.T) {
 	old := netip.MustParseAddrPort("192.0.2.1:17001")
 	next := netip.MustParseAddrPort("192.0.2.1:17002")
 	first, second := "00112233445566778899aabbccddeeff", "112233445566778899aabbccddeeff00"
-	require.NoError(t, r.ExpectWorker(first))
+	require.NoError(t, r.ExpectWorker(first, dialOwner))
 	require.True(t, r.observeLeg(first, old))
-	require.NoError(t, r.AddBoundWorker(old, first))
+	require.NoError(t, r.AddBoundWorker(old, first, dialOwner))
 	require.True(t, r.observeLeg(first, next))
 	require.NoError(t, r.PrepareRebind(old, next, first))
-	require.NoError(t, r.ExpectWorker(second))
+	require.NoError(t, r.ExpectWorker(second, dialOwner))
 	require.True(t, r.observeLeg(second, old))
-	require.NoError(t, r.AddBoundWorker(old, second))
+	require.NoError(t, r.AddBoundWorker(old, second, dialOwner))
 	require.Equal(t, old, r.barrierEndpoint(old), "fresh binding at original address must cancel stale drain routing")
 }
 
@@ -111,15 +133,15 @@ func TestFlapBackRevokesTokenBoundAtAbandonedAddress(t *testing.T) {
 	old := netip.MustParseAddrPort("192.0.2.1:17001")
 	next := netip.MustParseAddrPort("192.0.2.1:17002")
 	first, abandoned, fresh := "00112233445566778899aabbccddeeff", "112233445566778899aabbccddeeff00", "2233445566778899aabbccddeeff0011"
-	require.NoError(t, r.ExpectWorker(first))
+	require.NoError(t, r.ExpectWorker(first, dialOwner))
 	require.True(t, r.observeLeg(first, old))
-	require.NoError(t, r.AddBoundWorker(old, first))
-	require.NoError(t, r.ExpectWorker(abandoned))
+	require.NoError(t, r.AddBoundWorker(old, first, dialOwner))
+	require.NoError(t, r.ExpectWorker(abandoned, dialOwner))
 	require.True(t, r.observeLeg(abandoned, next))
 	require.NoError(t, r.PrepareRebind(old, next, abandoned))
-	require.NoError(t, r.ExpectWorker(fresh))
+	require.NoError(t, r.ExpectWorker(fresh, dialOwner))
 	require.True(t, r.observeLeg(fresh, old))
-	require.NoError(t, r.AddBoundWorker(old, fresh))
+	require.NoError(t, r.AddBoundWorker(old, fresh, dialOwner))
 	require.False(t, r.observeLeg(abandoned, next), "cancelled drain token must not retain permanent leg authority")
 	require.True(t, r.observeLeg(fresh, old))
 	require.Equal(t, old, r.barrierEndpoint(old))

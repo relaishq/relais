@@ -3,9 +3,10 @@ package mediaworker
 import (
 	"context"
 	"fmt"
-	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/pion/rtp"
 	"github.com/pion/srtp/v3"
@@ -56,7 +57,7 @@ func newAcceptedEventRig(t *testing.T, bounds agenthost.Bounds, handlers map[str
 	t.Helper()
 	store := sessionstore.NewMemory()
 	snap := dtlsFixture(t)
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	app := &acceptedEventAgent{state: agent.State{Version: 1, Bytes: []byte("accepted")}}

@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"fmt"
-	"net/netip"
 	"os"
 	"strings"
 	"testing"
@@ -42,7 +41,7 @@ func TestClusterIdleClientWritesAfterPrimaryFailover(t *testing.T) {
 	cluster := store.client.(*redis.ClusterClient)
 	require.NoError(t, redistestcluster.WaitForStable(ctx, admin, cluster))
 
-	lease, err := store.Claim(ctx, "idle", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+	lease, err := store.Claim(ctx, "idle", fixtureOwner("w1"), time.Minute)
 	require.NoError(t, err)
 	primary, err := admin.MasterForKey(ctx, store.keys("idle")[0])
 	require.NoError(t, err)

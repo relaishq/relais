@@ -53,7 +53,7 @@ func TestWorkerMetricsDoNotCountIdempotentResumeTwice(t *testing.T) {
 	call, _ := dialDTLSCaller(t, source)
 	state, err := source.ExportSession(call.id)
 	require.NoError(t, err)
-	lease := sessionstore.Lease{SessionID: call.id, Worker: target.LocalAddr(), Epoch: 1}
+	lease := sessionstore.Lease{SessionID: call.id, Worker: target.OwnerID(), Epoch: 1}
 	for range 2 {
 		id, err := target.ResumeSession(state, ResumeOptions{Lease: lease})
 		require.NoError(t, err)

@@ -476,7 +476,7 @@ func (p *Plane) abortRelayPending(ctx context.Context, lease sessionstore.Lease,
 		return current, sessionstore.ErrRelayConflict
 	}
 	p.mu.Lock()
-	owner := p.owner(lease.Worker)
+	owner := p.leaseOwnerLocked(lease.Worker)
 	p.mu.Unlock()
 	if owner == nil {
 		return pending, ErrNoTarget
@@ -632,7 +632,7 @@ func (p *Plane) relayHandlers(mux *http.ServeMux) {
 			return
 		}
 		p.mu.Lock()
-		owner := p.owner(lease.Worker)
+		owner := p.leaseOwnerLocked(lease.Worker)
 		p.mu.Unlock()
 		if owner == nil {
 			writeError(w, ErrNoTarget)
@@ -1016,7 +1016,7 @@ func (p *Plane) drainRelayCall(ctx context.Context, c *call, slot string, sem ch
 			addr := c.lease.Worker
 			c.stateMu.Unlock()
 			p.mu.Lock()
-			owner := p.owner(addr)
+			owner := p.leaseOwnerLocked(addr)
 			name := ""
 			if owner != nil {
 				name = owner.name

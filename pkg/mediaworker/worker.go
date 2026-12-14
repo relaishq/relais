@@ -148,6 +148,7 @@ type Heartbeats interface{ Heartbeat(netip.AddrPort) error }
 // Config configures a media worker.
 type Config struct {
 	carrier carrierICE // installed only by the turnspike build
+	Name    string     // configured worker name used in session leases
 	// StoreProfile limits admission to dispatches reserved by managed control.
 	StoreProfile bool
 	// CloseIdleResources joins process-owned store maintenance before acknowledging retirement.
@@ -293,6 +294,7 @@ type Worker struct {
 	// localAddr is the UDP socket the worker reads: its own or the shared
 	// Socket's. mediaAddr is where callers send: localAddr, or behind a
 	// relay the relay's public address.
+	linkReady        atomic.Bool
 	observed         atomic.Pointer[netip.AddrPort]
 	localAddr        netip.AddrPort
 	mediaAddr        netip.AddrPort
@@ -426,9 +428,13 @@ func start(cfg Config, conn packetConn, localAddr netip.AddrPort) *Worker {
 	if cfg.Relay != nil {
 		mediaAddr = cfg.Relay.PublicAddr
 	}
+	instance := rand.Text()
+	if cfg.Relay != nil && cfg.Relay.DialOut {
+		instance = sessionstore.DialOutInstancePrefix + instance
+	}
 	worker := &Worker{
 		idleExit:      make(chan struct{}),
-		instance:      rand.Text(),
+		instance:      instance,
 		cfg:           cfg,
 		splitLimits:   cfg.splitLimits,
 		log:           cfg.LoggerFactory.NewLogger("mediaworker"),
@@ -495,10 +501,12 @@ func (w *Worker) MediaAddr() netip.AddrPort {
 	return w.mediaAddr
 }
 
-// LocalAddr returns the address of the UDP socket the worker reads: its own
-// or a shared Socket's. Without a relay it is MediaAddr. Behind a relay it
-// is private, and it is the address the worker claims its sessions with in
-// the session-owner store.
+func (w *Worker) OwnerID() sessionstore.OwnerID {
+	return sessionstore.OwnerID{Name: w.cfg.Name, Instance: w.instance}
+}
+
+// LocalAddr returns the observed relay endpoint after binding, or the local
+// socket address before binding.
 func (w *Worker) LocalAddr() netip.AddrPort {
 	if addr := w.observed.Load(); addr != nil {
 		return *addr
@@ -537,7 +545,7 @@ func (w *Worker) createSession(ctx context.Context, offerSDP, slotID string, pla
 }
 
 func (w *Worker) admitSession(ctx context.Context, offerSDP, slotID string, placed func(sessionstore.Lease)) (sessionID, answerSDP string, err error) {
-	if w.cfg.Relay != nil && w.cfg.Relay.DialOut && w.observed.Load() == nil {
+	if w.cfg.Relay != nil && w.cfg.Relay.DialOut && !w.linkReady.Load() {
 		return "", "", ErrNotEstablished
 	}
 
@@ -888,7 +896,7 @@ func (w *Worker) claim(ctx context.Context, sess *session) error {
 	ctx, cancel := context.WithTimeout(ctx, ownershipTimeout)
 	defer cancel()
 
-	lease, err := w.cfg.Relay.Owners.Claim(ctx, sess.id, w.LocalAddr(), w.cfg.Relay.LeaseTTL)
+	lease, err := w.cfg.Relay.Owners.Claim(ctx, sess.id, w.OwnerID(), w.cfg.Relay.LeaseTTL)
 	if err != nil {
 		var transient *sessionstore.TransientError
 		if errors.As(err, &transient) && transient.Candidate != nil {
@@ -969,7 +977,7 @@ func (w *Worker) renewLeases() {
 				renewals.Go(func() {
 					ctx, cancel := context.WithTimeout(context.Background(), ownershipTimeout)
 					defer cancel()
-					if err := refresher.RefreshWorkerIndex(ctx, w.LocalAddr(), w.cfg.Relay.LeaseTTL); err != nil {
+					if err := refresher.RefreshWorkerIndex(ctx, w.OwnerID(), w.cfg.Relay.LeaseTTL); err != nil {
 						w.log.Warnf("refresh worker index: %v", err)
 					}
 				})

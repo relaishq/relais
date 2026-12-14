@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/testowner"
+
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -96,7 +98,7 @@ func TestKeyedOneShotRetainsExactCleanupAfterLostReply(t *testing.T) {
 						if !privateapi.Read(w, r, &req) {
 							return
 						}
-						lease, err := store.Claim(sessionstore.WithCreateReservation(r.Context(), req.Reservation), id, addr, time.Minute)
+						lease, err := store.Claim(sessionstore.WithCreateReservation(r.Context(), req.Reservation), id, worker.OwnerID(), time.Minute)
 						if err != nil {
 							t.Errorf("worker claim: %v", err)
 							w.WriteHeader(http.StatusInternalServerError)
@@ -105,14 +107,14 @@ func TestKeyedOneShotRetainsExactCleanupAfterLostReply(t *testing.T) {
 						privateapi.Write(w, mediaworker.CreateReply{ID: id, Lease: lease, Answer: "answer"})
 						return
 					}
-					leases, err := store.ListByWorker(r.Context(), addr)
+					leases, err := store.ListByWorker(r.Context(), worker.OwnerID())
 					if err != nil {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
 					status := mediaworker.WorkerStatus{Address: addr, Instance: worker.StatusSnapshot().Instance, InventoryKnown: true}
 					for _, lease := range leases {
-						status.Inventory = append(status.Inventory, mediaworker.InstalledSession{ID: lease.SessionID, Owner: addr, Epoch: lease.Epoch})
+						status.Inventory = append(status.Inventory, mediaworker.InstalledSession{ID: lease.SessionID, Owner: worker.OwnerID(), Epoch: lease.Epoch})
 					}
 					privateapi.Write(w, status)
 				}))
@@ -124,7 +126,7 @@ func TestKeyedOneShotRetainsExactCleanupAfterLostReply(t *testing.T) {
 				authorizeTestControl(t, first)
 				_, _, err := first.Create(ctx, in.Offer, "a")
 				require.ErrorIs(t, err, privateapi.ErrUncertain)
-				claims, err := store.ListByWorker(ctx, addr)
+				claims, err := store.ListByWorker(ctx, worker.OwnerID())
 				require.NoError(t, err)
 				require.Len(t, claims, 1)
 				old := claims[0]
@@ -218,7 +220,7 @@ func TestManagedTransferLeavesSuccessorAfterOldRelease(t *testing.T) {
 		c, err := p.lookup(id)
 		require.NoError(t, err)
 		require.NoError(t, p.beginIntent(ctx, c, "move", source))
-		next, err := store.Transfer(sessionstore.WithTransitionIntent(ctx, id, c.intent.Token), source, b.addr, time.Minute)
+		next, err := store.Transfer(sessionstore.WithTransitionIntent(ctx, id, c.intent.Token), source, b.OwnerID(), time.Minute)
 		require.NoError(t, err)
 		require.NoError(t, store.Release(ctx, source))
 		current, err := store.Get(ctx, id)
@@ -246,14 +248,14 @@ func TestRebuildPublishesCommittedTransferMembership(t *testing.T) {
 					require.NoError(t, first.beginIntent(ctx, c, intentKind, old))
 					target, name := b.addr, "b"
 					if kind == "rollback" {
-						old, err = first.recovery.transfer(ctx, old, b.addr)
+						old, err = first.recovery.transfer(ctx, old, b.OwnerID())
 						require.NoError(t, err)
 						target, name = a.addr, "a"
 					}
 					if !published {
 						first.store = unacknowledgedMembership{Store: store, MembershipJournal: store.(sessionstore.MembershipJournal)}
 					}
-					next, transferErr := first.recovery.transfer(ctx, old, target)
+					next, transferErr := first.recovery.transfer(ctx, old, testowner.ID(name))
 					if !published {
 						var uncertain *sessionstore.TransientError
 						require.ErrorAs(t, transferErr, &uncertain)
@@ -269,7 +271,7 @@ func TestRebuildPublishesCommittedTransferMembership(t *testing.T) {
 							http.Error(w, "unexpected effect", 500)
 							return
 						}
-						privateapi.Write(w, mediaworker.WorkerStatus{Instance: name, Address: target, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: id, Epoch: next.Epoch, Owner: target}}})
+						privateapi.Write(w, mediaworker.WorkerStatus{Instance: testowner.ID(name).Instance, Address: target, InventoryKnown: true, Inventory: []mediaworker.InstalledSession{{ID: id, Epoch: next.Epoch, Owner: testowner.ID(name)}}})
 					}))
 					defer server.Close()
 					fresh := New(first.relay, store)
@@ -441,7 +443,7 @@ func TestInterruptedPublicEndWithoutStoredLeasePreservesReclaimedID(t *testing.T
 		ending.Disposition = "ending"
 		require.NoError(t, p.advancePublic(ctx, dispatch, ending, false, ""))
 		require.NoError(t, w.EndSession(w.reply.ID))
-		next, err := store.Claim(ctx, w.reply.ID, w.LocalAddr(), time.Minute)
+		next, err := store.Claim(ctx, w.reply.ID, w.OwnerID(), time.Minute)
 		require.NoError(t, err)
 		_, err = p.finishPublicEnd(ctx, ending)
 		require.ErrorIs(t, err, mediaworker.ErrCreateFailed)

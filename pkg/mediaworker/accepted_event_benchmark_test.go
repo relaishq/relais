@@ -2,9 +2,10 @@ package mediaworker
 
 import (
 	"context"
-	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -15,7 +16,7 @@ import (
 func BenchmarkAcceptedEventAdmission(b *testing.B) {
 	store := sessionstore.NewMemory()
 	snap := componentFixture(b)
-	lease, err := store.Claim(context.Background(), snap.State.ID, netip.MustParseAddrPort("127.0.0.1:10000"), time.Hour)
+	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(b, err)
 	s, _ := dtlsCheckpointSession(b, store, snap, lease, ResumeOptions{})
 	s.componentMode = true

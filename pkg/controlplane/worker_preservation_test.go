@@ -77,7 +77,7 @@ func TestWorkerPreservationForbiddenAfterAnyTransfer(t *testing.T) {
 	for _, lease := range []sessionstore.Lease{s.lease, second} {
 		current, err := s.p.store.Get(context.Background(), lease.SessionID)
 		require.NoError(t, err)
-		require.Equal(t, s.b.addr, current.Worker, "all source calls must follow recovery after the first Transfer")
+		require.Equal(t, s.b.OwnerID(), current.Worker, "all source calls must follow recovery after the first Transfer")
 	}
 	o.recoveryFinished(true)
 	require.True(t, o.canReplace(0), "settled recovery must not leave a preservation quarantine")
@@ -100,7 +100,7 @@ func TestWorkerPreservationRejectsInventorySubset(t *testing.T) {
 	require.False(t, s.p.workers["a"].observation.deathPreserved, "strict-subset inventory must not preserve a worker with two authoritative tenures")
 	current, err := s.p.store.Get(context.Background(), s.id)
 	require.NoError(t, err)
-	require.Equal(t, s.b.addr, current.Worker)
+	require.Equal(t, s.b.OwnerID(), current.Worker)
 }
 
 func TestWorkerPreservationRechecksOwnership(t *testing.T) {
@@ -109,7 +109,7 @@ func TestWorkerPreservationRechecksOwnership(t *testing.T) {
 	s.now = s.now.Add(100 * time.Millisecond)
 	s.sourceReturns(t)
 	s.a.statusHook = func(context.Context) {
-		_, err := s.p.store.Transfer(context.Background(), s.lease, s.b.addr, time.Minute)
+		_, err := s.p.store.Transfer(context.Background(), s.lease, s.b.OwnerID(), time.Minute)
 		require.NoError(t, err)
 	}
 	pending := &moveTransfer{call: s.p.calls[s.id], lease: s.lease, unrequested: true, firstDetection: detected, deathCycle: s.p.workers["a"].observation.deathCycle}

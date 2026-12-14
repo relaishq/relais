@@ -37,6 +37,7 @@ type splitWorkerProcess struct {
 	cmd      *exec.Cmd
 	done     chan error
 	messages chan map[string]json.RawMessage
+	owner    sessionstore.OwnerID
 	addr     netip.AddrPort
 	remote   *controlplane.RemoteWorker
 }
@@ -140,7 +141,10 @@ func testSplitProcessTakeover(t *testing.T, addrs []string, cluster, planned boo
 				require.NoError(t, json.Unmarshal(value["media"], &addr))
 				p.addr = netip.MustParseAddrPort(addr)
 				p.remote = plane.HTTPWorker(name, url, nil)
-				router.AddWorker(p.addr)
+				status, err := p.remote.Status(ctx)
+				require.NoError(t, err)
+				p.owner = sessionstore.OwnerID{Name: name, Instance: status.Instance}
+				require.NoError(t, router.RegisterOwner(p.owner, p.addr))
 				require.NoError(t, plane.Register(name, p.addr, p.remote))
 				return p
 			case <-ctx.Done():
@@ -206,15 +210,15 @@ func testSplitProcessTakeover(t *testing.T, addrs []string, cluster, planned boo
 		require.Equal(t, old.Metadata.References[1], before.Metadata.References[1], "history-only Save retains the working ciphertext")
 		require.NotEqual(t, old.Metadata.References[2], before.Metadata.References[2])
 	}
-	require.Equal(t, source.addr, before.Lease.Worker)
+	require.Equal(t, source.owner, before.Lease.Worker)
 	target := start("1", false, "", "") // no history source; new-call split admission is OFF
 	if planned {
 		for _, to := range []string{"1", "0"} {
 			result, err := plane.Move(ctx, call.SessionID(), to)
 			require.NoError(t, err, "planned move: %+v", result)
-			owner := target.addr
+			owner := target.owner
 			if to == "0" {
-				owner = source.addr
+				owner = source.owner
 			}
 			require.Eventually(t, func() bool {
 				value, err := store.ReadComponents(ctx, call.SessionID())
@@ -232,7 +236,7 @@ func testSplitProcessTakeover(t *testing.T, addrs []string, cluster, planned boo
 		require.Len(t, moves, 1)
 		require.Eventually(t, func() bool {
 			value, e := store.ReadComponents(ctx, call.SessionID())
-			if e != nil || value.Metadata.Owner != target.addr.String() {
+			if e != nil || value.Metadata.Owner != target.owner.String() {
 				return false
 			}
 			require.Equal(t, before.Components.Work, value.Components.Work)
@@ -268,7 +272,7 @@ func testSplitProcessTakeover(t *testing.T, addrs []string, cluster, planned boo
 	var after sessionstore.ComponentTuple
 	require.Eventually(t, func() bool {
 		value, e := store.ReadComponents(ctx, call.SessionID())
-		if e != nil || value.Metadata.Owner != target.addr.String() || value.Metadata.OwnerEpoch <= before.Metadata.OwnerEpoch {
+		if e != nil || value.Metadata.Owner != target.owner.String() || value.Metadata.OwnerEpoch <= before.Metadata.OwnerEpoch {
 			return false
 		}
 		after = value

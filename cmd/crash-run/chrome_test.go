@@ -84,7 +84,7 @@ func TestChromeRelayChange(t *testing.T) {
 	}
 	standby, err := manager.Start(dir, "standby", env, filepath.Join(bin, "relais-relay"), "-standby", "-buffer-off", "-relay-lease", "r1", "-relay-slot", "r1", "-media", first.Media, "-leg", first.Leg, "-http", first.HTTP[len("http://"):])
 	require.NoError(t, err)
-	worker, err := mediaworker.New(mediaworker.Config{Relay: &mediaworker.RelayConfig{Owners: store, Addr: bindings[0].Slot.Leg, PublicAddr: bindings[0].Slot.Public}})
+	worker, err := mediaworker.New(mediaworker.Config{Name: "0", Relay: &mediaworker.RelayConfig{Owners: store, Addr: bindings[0].Slot.Leg, PublicAddr: bindings[0].Slot.Public}})
 	require.NoError(t, err)
 	defer worker.Close()
 	// Keep only the first event of each kind/path per trial. Worker-check is

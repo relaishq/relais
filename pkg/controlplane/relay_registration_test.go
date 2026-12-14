@@ -21,7 +21,7 @@ type registryRecorder struct {
 	err       error
 }
 
-func (r *registryRecorder) AddWorker(_ context.Context, addr netip.AddrPort) error {
+func (r *registryRecorder) RegisterOwner(_ context.Context, _ sessionstore.OwnerID, addr netip.AddrPort) error {
 	r.addresses = append(r.addresses, addr)
 	return r.err
 }
@@ -41,6 +41,15 @@ func TestRelayRestartReRegistersOnlyLiveWorkers(t *testing.T) {
 func (r *registryRecorder) Status(context.Context) (relay.RelayStatus, error) {
 	return relay.RelayStatus{Instance: r.instance}, nil
 }
+func TestRelayRestartAttemptsEveryWorkerOnTheFirstPoll(t *testing.T) {
+	plane, a, b, _ := setup(t)
+	remote := &registryRecorder{instance: "replacement", err: errors.New("worker needs fresh enrollment")}
+	var registry RelayWorkerRegistry
+	require.ErrorIs(t, registry.Sync(t.Context(), plane, remote), remote.err)
+	require.ElementsMatch(t, []netip.AddrPort{a.addr, b.addr}, remote.addresses)
+	require.Zero(t, registry.Registered())
+}
+
 func TestRelayRegistryFindsRejoinsAndLateRegistrationsOnSameInstance(t *testing.T) {
 	plane, a, b, _ := setup(t)
 	plane.mu.Lock()
@@ -66,7 +75,7 @@ func TestRelayRegistryFindsRejoinsAndLateRegistrationsOnSameInstance(t *testing.
 	require.ElementsMatch(t, []netip.AddrPort{a.addr, b.addr}, remote.addresses)
 	require.NoError(t, registry.Sync(ctx, plane, remote))
 	require.Len(t, remote.addresses, 2, "successful adds are not repeated on every tick")
-	c := &fakeWorker{store: plane.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}
+	c := &fakeWorker{name: "late", store: plane.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}
 	require.NoError(t, plane.Register("late", c.addr, c))
 	remote.err = errors.New("add failed")
 	require.Error(t, registry.Sync(ctx, plane, remote))
@@ -83,7 +92,7 @@ func TestDrainedOrLostRelaySlotWaitsForNewInstance(t *testing.T) {
 			plane := New(&fakeRelay{}, store)
 			configureRelayFixture(t, plane, relayTestSlots())
 			slot := plane.relaySet["r1"].Slot
-			worker, err := mediaworker.New(mediaworker.Config{Relay: &mediaworker.RelayConfig{Owners: store, Addr: slot.Leg, PublicAddr: slot.Public}})
+			worker, err := mediaworker.New(mediaworker.Config{Name: "w", Relay: &mediaworker.RelayConfig{Owners: store, Addr: slot.Leg, PublicAddr: slot.Public}})
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, worker.Close()) })
 			require.NoError(t, plane.Register("w", worker.LocalAddr(), worker))

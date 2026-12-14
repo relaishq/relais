@@ -3,7 +3,6 @@ package sessionstore
 import (
 	"context"
 	"encoding/json"
-	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -68,7 +67,7 @@ func TestControlIntentPersistsCandidateBeforeTransfer(t *testing.T) {
 	forComponentStores(t, func(t *testing.T, store Store) {
 		ctx := context.Background()
 		control := store.(ControlStore)
-		a, b := netip.MustParseAddrPort("127.0.0.1:23456"), netip.MustParseAddrPort("127.0.0.1:23457")
+		a, b := fixtureOwner("w23456"), fixtureOwner("w23457")
 		lease, err := store.Claim(ctx, "intent{slot}", a, time.Minute)
 		require.NoError(t, err)
 		intent := ControlIntent{ID: lease.SessionID, Token: "first", Kind: "move", Started: time.Now(), Lease: lease}

@@ -17,6 +17,7 @@ import (
 	"github.com/relaishq/relais/internal/workerlink"
 	"github.com/relaishq/relais/pkg/buildinfo"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/relay"
 )
 
 // DialOut runs the reconnect loop until ctx ends. Heartbeats use a separate
@@ -36,6 +37,9 @@ type DialOut struct {
 func (d *DialOut) Run(ctx context.Context) error {
 	if !d.Credential.Set() {
 		return errors.New("worker credential required")
+	}
+	if d.Worker == nil || d.Worker.OwnerID().Name != d.Name {
+		return errors.New("worker link name differs from lease owner")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -137,9 +141,12 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 		return err
 	}
 	d.cycle.Store(welcome.DeathCycle)
-	address, err := d.Worker.BindRelay(ctx, welcome.Token)
-	if err != nil {
-		return err
+	var address netip.AddrPort
+	if welcome.Token != "" {
+		address, err = d.Worker.BindRelay(ctx, welcome.Token)
+		if err != nil {
+			return err
+		}
 	}
 	if err := workerlink.WriteValue(writer, "address", LinkAddress{Address: address}); err != nil {
 		return err
@@ -148,9 +155,12 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 	if err := workerlink.ReadValue(resp.Body, "ready", &ready); err != nil {
 		return err
 	}
-	if err := d.Worker.AdoptRelayAddress(ready.Address); err != nil {
-		return err
+	if ready.Address.IsValid() {
+		if err := d.Worker.AdoptRelayAddress(ready.Address); err != nil {
+			return err
+		}
 	}
+	d.Worker.MarkLinkReady()
 	timer.Stop()
 	d.connected = true
 	if !d.started {
@@ -164,12 +174,50 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 	if handler == nil {
 		handler = d.Worker.PrivateHandler()
 	}
+	first := make(chan netip.AddrPort, 1)
+	linkHandler := http.NewServeMux()
+	linkHandler.Handle("/", d.Worker.LinkHandler(handler))
+	if !address.IsValid() {
+		var bindMu sync.Mutex
+		var installed bool
+		linkHandler.HandleFunc("POST /leg-bind", func(rw http.ResponseWriter, r *http.Request) {
+			var request relay.WorkerRequest
+			if !privateapi.Read(rw, r, &request) {
+				return
+			}
+			bindMu.Lock()
+			defer bindMu.Unlock()
+			if installed || request.Token == "" || request.Owner != d.Worker.OwnerID() {
+				http.Error(rw, "invalid leg enrollment", http.StatusConflict)
+				return
+			}
+			bound, err := d.Worker.BindRelay(r.Context(), request.Token)
+			if err != nil {
+				privateapi.Error(rw, err, nil)
+				return
+			}
+			installed = true
+			first <- bound
+			privateapi.Write(rw, LinkAddress{Address: bound})
+		})
+	}
 	peer := workerlink.New(resp.Body, writer, func() {
 		cancel()
 		interrupt()
-	}, d.Worker.LinkHandler(handler))
+	}, linkHandler)
 	monitorDone := make(chan struct{})
-	go func() { defer close(monitorDone); d.watchLeg(ctx, peer, address, ready) }()
+	go func() {
+		defer close(monitorDone)
+		if !address.IsValid() {
+			select {
+			case address = <-first:
+				ready.Address = address
+			case <-ctx.Done():
+				return
+			}
+		}
+		d.watchLeg(ctx, peer, address, ready)
+	}()
 	err = peer.Run(ctx)
 	cancel()
 	<-monitorDone

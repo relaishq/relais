@@ -119,8 +119,7 @@ func testExternalRegisteredCall(t *testing.T, binary string) {
 	// restore through its custom registration on both planned move and takeover.
 	target := start("1", "echo", "")
 	for i, p := range []*externalWorker{source, target} {
-		r.AddWorker(p.addr)
-		require.NoError(t, plane.Register(strconv.Itoa(i), p.addr, p.remote))
+		registerProcessWorker(t, ctx, plane, r, strconv.Itoa(i), p.addr, p.remote)
 	}
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -179,11 +178,19 @@ func testExternalRegisteredCall(t *testing.T, binary string) {
 	// A mismatched pool refuses through the real private resume endpoint. Move
 	// rolls back to the compatible source and reports the typed identity error.
 	mismatch := start("2", "echo", "other/v1")
-	r.AddWorker(mismatch.addr)
-	require.NoError(t, plane.Register("2", mismatch.addr, mismatch.remote))
+	registerProcessWorker(t, ctx, plane, r, "2", mismatch.addr, mismatch.remote)
 	result, err := plane.Move(ctx, call.SessionID(), "2")
 	require.ErrorIs(t, err, agent.ErrIncompatibleAgent)
 	require.True(t, result.Result.RolledBack)
 	_, err = call.Hangup(ctx)
 	require.NoError(t, err)
+}
+
+func registerProcessWorker(t *testing.T, ctx context.Context, plane *controlplane.Plane, r *relay.Relay, name string, addr netip.AddrPort, remote *controlplane.RemoteWorker) {
+	t.Helper()
+	status, err := remote.Status(ctx)
+	require.NoError(t, err)
+	require.Equal(t, addr, status.Address)
+	require.NoError(t, r.RegisterOwner(sessionstore.OwnerID{Name: name, Instance: status.Instance}, addr))
+	require.NoError(t, plane.Register(name, addr, remote))
 }

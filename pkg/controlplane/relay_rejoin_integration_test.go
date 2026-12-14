@@ -15,7 +15,12 @@ import (
 )
 
 // Hiding StartHeartbeats models a remote worker that stopped heartbeating.
-type quietWorker struct{ controlplane.Worker }
+type quietWorker struct {
+	controlplane.Worker
+	owner sessionstore.OwnerID
+}
+
+func (w quietWorker) OwnerID() sessionstore.OwnerID { return w.owner }
 
 func TestRelayRestartThenRejoinConnectsNewRealCall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -26,11 +31,11 @@ func TestRelayRestartThenRejoinConnectsNewRealCall(t *testing.T) {
 	defer func() { require.NoError(t, old.Close()) }()
 	public, leg := old.PublicAddr(), old.WorkerAddr()
 	plane := controlplane.NewWithConfig(old, store, controlplane.Config{DeadAfter: 60 * time.Millisecond, CheckInterval: 10 * time.Millisecond})
-	worker, err := mediaworker.New(mediaworker.Config{ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: leg, PublicAddr: public, Owners: store}})
+	worker, err := mediaworker.New(mediaworker.Config{Name: "0", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: leg, PublicAddr: public, Owners: store}})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, worker.Close()) }()
-	old.AddWorker(worker.LocalAddr())
-	require.NoError(t, plane.Register("0", worker.LocalAddr(), quietWorker{worker}))
+	require.NoError(t, old.RegisterOwner(worker.OwnerID(), worker.LocalAddr()))
+	require.NoError(t, plane.Register("0", worker.LocalAddr(), quietWorker{worker, worker.OwnerID()}))
 	runCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- plane.Run(runCtx) }()

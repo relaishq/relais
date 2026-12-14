@@ -22,7 +22,7 @@ func TestWorkerRetiresOnlyForCurrentProposalAndInstance(t *testing.T) {
 	guard, err := store.ClaimControl(ctx, "control", 20*time.Second)
 	require.NoError(t, err)
 	var resourcesClosed atomic.Bool
-	w, err := New(Config{CloseIdleResources: func() error { resourcesClosed.Store(true); return nil }, HeartbeatInterval: 5 * time.Millisecond, StoreProfile: true, Relay: &RelayConfig{Addr: netip.MustParseAddrPort("127.0.0.1:24503"), PublicAddr: netip.MustParseAddrPort("127.0.0.1:24503"), Owners: store}})
+	w, err := New(Config{Name: "worker", CloseIdleResources: func() error { resourcesClosed.Store(true); return nil }, HeartbeatInterval: 5 * time.Millisecond, StoreProfile: true, Relay: &RelayConfig{Addr: netip.MustParseAddrPort("127.0.0.1:24503"), PublicAddr: netip.MustParseAddrPort("127.0.0.1:24503"), Owners: store}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	var beats idleHeartbeats

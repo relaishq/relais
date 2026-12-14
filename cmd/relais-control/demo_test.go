@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/testowner"
 	"github.com/relaishq/relais/internal/workerauth"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
@@ -43,7 +44,7 @@ func TestDemoRegistrationIsOptInAndRegistersFreshWorker(t *testing.T) {
 	_ = resp.Body.Close()
 	workerServer := fixtureServer("fresh", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/status", r.URL.Path)
-		privateapi.Write(w, mediaworker.WorkerStatus{Address: netip.MustParseAddrPort("127.0.0.1:23456")})
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: netip.MustParseAddrPort("127.0.0.1:23456"), Instance: testowner.ID("fresh").Instance})
 	}))
 	defer workerServer.Close()
 	demo := httptest.NewServer(demoHandler(plane, relay))

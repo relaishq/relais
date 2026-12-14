@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,7 +18,7 @@ import (
 func TestComponentTupleReadRejectsLayoutAndFutureOwner(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "tuple-owner", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "tuple-owner", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 		require.NoError(t, err)
@@ -65,7 +64,7 @@ func interruptComponentInitialization(t *testing.T, r *Redis, lease Lease) Compo
 func TestComponentUnpublishedInitializationCanRetry(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "init-retry", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "init-retry", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		c := interruptComponentInitialization(t, r, lease)
 		_, err = r.ReadComponents(ctx, lease.SessionID)
@@ -116,7 +115,7 @@ func (*lateComponentCommit) AfterProcessPipeline(context.Context, []redis.Cmder)
 func TestComponentLateOwnPublicationSettlesSupersededRetry(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "late-own", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "late-own", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 		require.NoError(t, err)
@@ -140,7 +139,7 @@ func TestComponentLateOwnPublicationSettlesSupersededRetry(t *testing.T) {
 func TestComponentEarlierPublicationSettlesAfterTwoUnknownAttempts(t *testing.T) {
 	forComponentRedis(t, func(t *testing.T, r *Redis) {
 		ctx := context.Background()
-		lease, err := r.Claim(ctx, "two-unknown", netip.MustParseAddrPort("127.0.0.1:23456"), time.Minute)
+		lease, err := r.Claim(ctx, "two-unknown", fixtureOwner("w23456"), time.Minute)
 		require.NoError(t, err)
 		first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
 		require.NoError(t, err)

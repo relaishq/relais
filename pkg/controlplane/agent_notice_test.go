@@ -123,7 +123,7 @@ func TestMoveAgentFailureBeforeResumeUncertainty(t *testing.T) {
 			}
 			lease, err = p.store.Get(ctx, id)
 			require.NoError(t, err)
-			require.Equal(t, a.addr, lease.Worker)
+			require.Equal(t, a.OwnerID(), lease.Worker)
 			require.EqualValues(t, 3, lease.Epoch)
 			require.NoError(t, p.End(ctx, id))
 		})
@@ -171,7 +171,7 @@ func TestAgentTakeoverRestoreFailurePreservesCause(t *testing.T) {
 						p.workers["b"].worker = &RemoteWorker{URL: server.URL, Client: server.Client()}
 					}
 					if fallback {
-						c := &takeoverWorker{fakeWorker: &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}}
+						c := &takeoverWorker{fakeWorker: &fakeWorker{name: "c", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}}
 						require.NoError(t, p.Register("c", c.addr, c))
 					}
 					ctx := context.Background()

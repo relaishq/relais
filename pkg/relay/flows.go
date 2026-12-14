@@ -121,13 +121,23 @@ func (t *flowTable) noteEpoch(id string, worker netip.AddrPort, epoch uint64) {
 	}
 }
 
-func (t *flowTable) forgetTenure(lease sessionstore.Lease) bool {
+func (t *flowTable) forgetTenure(lease sessionstore.Lease, endpoint netip.AddrPort) (bool, netip.AddrPort) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, c := range t.sessions[lease.SessionID] {
-		matches := func(f *flow) bool {
-			return f != nil && f.session == lease.SessionID && f.worker == lease.Worker && (f.epoch == 0 || f.epoch == lease.Epoch)
+	// The store allocates a fresh global epoch for every claim and transfer.
+	// It still identifies this tenure after the owner's leg has been removed.
+	matchedEndpoint := endpoint
+	matches := func(f *flow) bool {
+		if f == nil || f.session != lease.SessionID {
+			return false
 		}
+		if !endpoint.IsValid() && f.epoch == lease.Epoch {
+			matchedEndpoint = f.worker
+			return true
+		}
+		return f.worker == endpoint && (f.epoch == 0 || f.epoch == lease.Epoch)
+	}
+	for _, c := range t.sessions[lease.SessionID] {
 		if matches(c.candidate) {
 			t.dropCandidate(c)
 		}
@@ -135,7 +145,7 @@ func (t *flowTable) forgetTenure(lease sessionstore.Lease) bool {
 			t.dropRoute(c)
 		}
 	}
-	return len(t.sessions[lease.SessionID]) == 0
+	return len(t.sessions[lease.SessionID]) == 0, matchedEndpoint
 }
 
 type flowLimits struct {
@@ -722,17 +732,13 @@ func (t *flowTable) restore(record sessionstore.Route, worker netip.AddrPort, no
 	if !now.Before(record.ExpiresAt) || now.Sub(record.LastAuthenticated) >= t.stickinessWindow {
 		return false
 	}
-	c := t.callers[record.Caller]
-	if c != nil && c.route != nil {
-		if !record.LastAuthenticated.After(c.lastAuthenticated) || t.sticky(c, record.SessionID, now) {
-			return false
-		}
-		t.dropRoute(c)
+	if t.callers[record.Caller] != nil {
+		return false
 	}
 	if t.routes.Len()+t.pending.Len() >= t.maxFlows {
 		return false
 	}
-	c = &callerFlows{caller: record.Caller, route: &flow{worker: worker, session: record.SessionID, epoch: record.Generation}, lastSeen: now, lastAuthenticated: record.LastAuthenticated, confirmedAt: record.ConfirmedAt, consentBound: true, consentDeadline: minTime(record.ExpiresAt, record.LastAuthenticated.Add(t.stickinessWindow))}
+	c := &callerFlows{caller: record.Caller, route: &flow{worker: worker, session: record.SessionID, epoch: record.Generation}, lastSeen: now, lastAuthenticated: record.LastAuthenticated, confirmedAt: record.ConfirmedAt, consentBound: true, consentDeadline: minTime(record.ExpiresAt, record.LastAuthenticated.Add(t.stickinessWindow))}
 	t.callers[c.caller] = c
 	c.routeElem = t.routes.PushFront(c)
 	t.index(c, record.SessionID)

@@ -67,6 +67,9 @@ func (p *Plane) observeHTTPInstance(ctx context.Context, name string, address ne
 		return err
 	}
 	p.mu.Lock()
+	if p.bootstrap && len(p.relaySet) == 0 {
+		w.observation.relayPending = true
+	}
 	w.instance = instance
 	p.mu.Unlock()
 	return nil

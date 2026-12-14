@@ -132,7 +132,7 @@ func testIdleWorkerFreshCall(t *testing.T, mode string, store sessionstore.Store
 	_, err = p.EnableStoreProfile(ctx)
 	require.NoError(t, err)
 	launch := func(name string) *mediaworker.Worker {
-		w, err := mediaworker.New(mediaworker.Config{StoreProfile: true, Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store, DialOut: name == "out"}})
+		w, err := mediaworker.New(mediaworker.Config{Name: name, StoreProfile: true, Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store, DialOut: name == "out"}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		if name == "in" {

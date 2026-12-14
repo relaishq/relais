@@ -19,10 +19,13 @@ import (
 
 type refusalProbeWorker struct {
 	Worker
+	owner    sessionstore.OwnerID
 	attempts int
 	state    []byte
 	err      error
 }
+
+func (w *refusalProbeWorker) OwnerID() sessionstore.OwnerID { return w.owner }
 
 func TestTakeoverResumeFailureBudgetClassification(t *testing.T) {
 	for _, tc := range []struct {
@@ -46,10 +49,10 @@ func TestTakeoverResumeFailureBudgetClassification(t *testing.T) {
 			p, _, baseB, _ := setup(t)
 			b := &rejectingAgentWorker{fakeWorker: baseB, err: tc.err}
 			p.workers["b"].worker = b
-			c := &rejectingAgentWorker{fakeWorker: &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}, err: agent.ErrRestore}
+			c := &rejectingAgentWorker{fakeWorker: &fakeWorker{name: "c", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}, err: agent.ErrRestore}
 			require.NoError(t, p.Register("c", c.addr, c))
-			z := &takeoverWorker{fakeWorker: &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:5"), running: map[string]bool{}}}
-			compatible := &refusalProbeWorker{Worker: z}
+			z := &takeoverWorker{fakeWorker: &fakeWorker{name: "z", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:5"), running: map[string]bool{}}}
+			compatible := &refusalProbeWorker{Worker: z, owner: z.OwnerID()}
 			require.NoError(t, p.Register("z", z.addr, compatible))
 			id, _, err := p.Create(ctx, "offer", "a")
 			require.NoError(t, err)
@@ -93,7 +96,7 @@ func TestTakeoverIncompatibleRefusalsEndAtTargetDeadline(t *testing.T) {
 	s.targetReturns(t)
 	b := &rejectingAgentWorker{fakeWorker: s.b.fakeWorker, err: agentv2.ErrIncompatibleAgent}
 	s.p.workers["b"].worker = b
-	c := &rejectingAgentWorker{fakeWorker: &fakeWorker{store: s.p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}, err: agentv2.ErrIncompatibleAgent}
+	c := &rejectingAgentWorker{fakeWorker: &fakeWorker{name: "c", store: s.p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}, err: agentv2.ErrIncompatibleAgent}
 	require.NoError(t, s.p.Register("c", c.addr, c))
 	waits := 0
 	s.p.recovery.targetWait = func(context.Context, <-chan struct{}, time.Duration) error {
@@ -118,10 +121,10 @@ func TestTakeoverConfirmationIncompatibilityKeepsUncertainAttemptCharged(t *test
 	p, _, baseB, _ := setup(t)
 	b := &rejectingAgentWorker{fakeWorker: baseB, err: privateapi.Uncertain(agentv2.ErrIncompatibleAgent)}
 	p.workers["b"].worker = b
-	c := &rejectingAgentWorker{fakeWorker: &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}, err: agent.ErrRestore}
+	c := &rejectingAgentWorker{fakeWorker: &fakeWorker{name: "c", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}, err: agent.ErrRestore}
 	require.NoError(t, p.Register("c", c.addr, c))
-	z := &takeoverWorker{fakeWorker: &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:5"), running: map[string]bool{}}}
-	compatible := &refusalProbeWorker{Worker: z}
+	z := &takeoverWorker{fakeWorker: &fakeWorker{name: "z", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:5"), running: map[string]bool{}}}
+	compatible := &refusalProbeWorker{Worker: z, owner: z.OwnerID()}
 	require.NoError(t, p.Register("z", z.addr, compatible))
 	id, _, err := p.Create(ctx, "offer", "a")
 	require.NoError(t, err)
@@ -149,10 +152,10 @@ func TestPlannedPendingIncompatibilityKeepsResumeAttemptCharged(t *testing.T) {
 	p, _, baseB, _ := setup(t)
 	b := &rejectingAgentWorker{fakeWorker: baseB, err: agentv2.ErrIncompatibleAgent}
 	p.workers["b"].worker = b
-	c := &rejectingAgentWorker{fakeWorker: &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}, err: agent.ErrRestore}
+	c := &rejectingAgentWorker{fakeWorker: &fakeWorker{name: "c", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:3"), running: map[string]bool{}}, err: agent.ErrRestore}
 	require.NoError(t, p.Register("c", c.addr, c))
-	z := &takeoverWorker{fakeWorker: &fakeWorker{store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:5"), running: map[string]bool{}}}
-	compatible := &refusalProbeWorker{Worker: z}
+	z := &takeoverWorker{fakeWorker: &fakeWorker{name: "z", store: p.store, addr: netip.MustParseAddrPort("127.0.0.1:5"), running: map[string]bool{}}}
+	compatible := &refusalProbeWorker{Worker: z, owner: z.OwnerID()}
 	require.NoError(t, p.Register("z", z.addr, compatible))
 	id, _, err := p.Create(ctx, "offer", "a")
 	require.NoError(t, err)
@@ -185,7 +188,7 @@ func TestTakeoverIncompatibleRefusalsPreserveResumeBudget(t *testing.T) {
 			ctx := context.Background()
 			store := sessionstore.NewMemory()
 			p := New(&fakeRelay{}, store)
-			a := &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}
+			a := &fakeWorker{name: "a", store: store, addr: netip.MustParseAddrPort("127.0.0.1:1"), running: map[string]bool{}}
 			require.NoError(t, p.Register("a", a.addr, a))
 			id, _, err := p.Create(ctx, "offer", "a")
 			require.NoError(t, err)
@@ -206,7 +209,7 @@ func TestTakeoverIncompatibleRefusalsPreserveResumeBudget(t *testing.T) {
 
 			var refusing []*refusalProbeWorker
 			for _, name := range []string{"b", "c", "d"} {
-				w, err := mediaworker.New(mediaworker.Config{})
+				w, err := mediaworker.New(mediaworker.Config{Name: name})
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, w.Close()) })
 				var worker Worker = w
@@ -215,12 +218,12 @@ func TestTakeoverIncompatibleRefusalsPreserveResumeBudget(t *testing.T) {
 					t.Cleanup(server.Close)
 					worker = &RemoteWorker{URL: server.URL, Client: server.Client()}
 				}
-				probe := &refusalProbeWorker{Worker: worker}
+				probe := &refusalProbeWorker{Worker: worker, owner: w.OwnerID()}
 				refusing = append(refusing, probe)
 				require.NoError(t, p.Register(name, w.LocalAddr(), probe))
 			}
-			z := &takeoverWorker{fakeWorker: &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:5"), running: map[string]bool{}}}
-			compatible := &refusalProbeWorker{Worker: z}
+			z := &takeoverWorker{fakeWorker: &fakeWorker{name: "z", store: store, addr: netip.MustParseAddrPort("127.0.0.1:5"), running: map[string]bool{}}}
+			compatible := &refusalProbeWorker{Worker: z, owner: z.OwnerID()}
 			require.NoError(t, p.Register("z", z.addr, compatible))
 			expireObservedWorker(t, p.workers["a"])
 			detected := time.Now()

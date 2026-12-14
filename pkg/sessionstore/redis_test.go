@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -28,7 +27,7 @@ func TestConcurrentClaimsExactlyOneWins(t *testing.T) {
 		for i := range 20 {
 			wg.Go(func() {
 				<-start
-				_, err := store.Claim(ctx, "race", netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", i+1)), time.Minute)
+				_, err := store.Claim(ctx, "race", fixtureOwner(fmt.Sprintf("w%d", i+1)), time.Minute)
 				results <- err
 			})
 		}
@@ -50,12 +49,12 @@ func TestExpiredReleaseAllowsReclaim(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		store := factory(t)
 		ctx := context.Background()
-		worker := netip.MustParseAddrPort("127.0.0.1:1")
+		worker := fixtureOwner("w1")
 		lease, err := store.Claim(ctx, "expired-release", worker, 10*time.Millisecond)
 		require.NoError(t, err)
 		time.Sleep(20 * time.Millisecond)
 		wrong := lease
-		wrong.Worker = netip.MustParseAddrPort("127.0.0.1:2")
+		wrong.Worker = fixtureOwner("w2")
 		require.NoError(t, store.Release(ctx, wrong))
 		_, err = store.Claim(ctx, lease.SessionID, worker, time.Minute)
 		require.ErrorIs(t, err, ErrLeaseHeld)
@@ -68,7 +67,7 @@ func TestExpiredReleaseAllowsReclaim(t *testing.T) {
 func TestRedisEncryptionAuthenticationAndSessionBinding(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	worker := netip.MustParseAddrPort("127.0.0.1:1")
+	worker := fixtureOwner("w1")
 	lease, err := r.Claim(ctx, "secret", worker, time.Minute)
 	require.NoError(t, err)
 	// Include raw and snapshot-style base64 representations of DTLS, SRTP keys
@@ -152,7 +151,7 @@ func TestRedisEncryptionAuthenticationAndSessionBinding(t *testing.T) {
 func TestRedisLeaseAndStateTTLAndHangupDeletion(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	a, b := netip.MustParseAddrPort("127.0.0.1:1"), netip.MustParseAddrPort("127.0.0.1:2")
+	a, b := fixtureOwner("w1"), fixtureOwner("w2")
 	lease, err := r.Claim(ctx, "ttl", a, time.Second)
 	require.NoError(t, err)
 	require.NoError(t, r.PutState(ctx, lease, []byte("key material")))
@@ -195,8 +194,8 @@ func TestRedisConfigurationAndEpochPrecision(t *testing.T) {
 	require.NoError(t, envStore.Close())
 	require.Equal(t, 0, r.client.(*redis.Client).Options().MaxRetries, "client cannot replay unknown scripts")
 	require.NoError(t, r.client.Set(ctx, r.prefix+"session_epoch", "9007199254740992", 0).Err())
-	a := netip.MustParseAddrPort("127.0.0.1:1")
-	b := netip.MustParseAddrPort("127.0.0.1:2")
+	a := fixtureOwner("w1")
+	b := fixtureOwner("w2")
 	lease, err := r.Claim(ctx, "big-epoch", a, time.Minute)
 	require.NoError(t, err)
 	require.Equal(t, uint64(9007199254740993), lease.Epoch)
@@ -246,7 +245,7 @@ func TestRedisUnknownClaimAndTransferReconcileWithoutReplay(t *testing.T) {
 			r.maintenance.Wait()
 			r.client.AddHook(redisFaultHook{hook})
 			ctx := context.Background()
-			a, b := netip.MustParseAddrPort("127.0.0.1:1"), netip.MustParseAddrPort("127.0.0.1:2")
+			a, b := fixtureOwner("w1"), fixtureOwner("w2")
 			lease, err := r.Claim(ctx, "uncertain", a, time.Minute)
 			require.NoError(t, err)
 			if op == "transfer" {
@@ -265,7 +264,7 @@ func TestLeaseOperationLatency(t *testing.T) {
 	forStores(t, func(t *testing.T, factory func(*testing.T) Store) {
 		store := factory(t)
 		ctx := context.Background()
-		worker := netip.MustParseAddrPort("127.0.0.1:1")
+		worker := fixtureOwner("w1")
 		samples := map[string][]time.Duration{}
 		for i := range 100 {
 			id := fmt.Sprintf("latency-%d", i)
@@ -278,7 +277,7 @@ func TestLeaseOperationLatency(t *testing.T) {
 			samples["renew"] = append(samples["renew"], time.Since(start))
 			require.NoError(t, err)
 			start = time.Now()
-			lease, err = store.Transfer(ctx, lease, netip.MustParseAddrPort("127.0.0.1:2"), time.Minute)
+			lease, err = store.Transfer(ctx, lease, fixtureOwner("w2"), time.Minute)
 			samples["transfer"] = append(samples["transfer"], time.Since(start))
 			require.NoError(t, err)
 			start = time.Now()
@@ -298,7 +297,7 @@ func TestRedisUnknownMutationReturnsTransientWithoutReplay(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
-			lease, err := r.Claim(ctx, "uncertain", netip.MustParseAddrPort("127.0.0.1:1"), time.Minute)
+			lease, err := r.Claim(ctx, "uncertain", fixtureOwner("w1"), time.Minute)
 			require.NoError(t, err)
 			hook := &lostResponseHook{op: op}
 			r.maintenance.Wait()
@@ -345,8 +344,8 @@ func TestRedisDroppedReplyAndFailedReconcile(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
-			a := netip.MustParseAddrPort("127.0.0.1:1")
-			b := netip.MustParseAddrPort("127.0.0.1:2")
+			a := fixtureOwner("w1")
+			b := fixtureOwner("w2")
 			var lease Lease
 			var err error
 			if op == "transfer" {

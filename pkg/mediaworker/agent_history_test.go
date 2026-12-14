@@ -269,7 +269,7 @@ func TestSplitPlannedMoveCarriesQuotaAndHistory(t *testing.T) {
 	factory := agenthost.Factory(agenthost.Registration{Name: "history-quota/v1", Factory: func(agent.FactoryArgs) agent.Agent {
 		return &historyStateAgent{state: agent.State{Version: 1, Bytes: []byte("work"), History: history}}
 	}})
-	cfg := Config{SplitCheckpoints: true, Agent: AgentConfig{Factory: factory}, SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}}
+	cfg := Config{Name: "worker", SplitCheckpoints: true, Agent: AgentConfig{Factory: factory}, SnapshotInterval: time.Hour, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}}
 	source, err := New(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, source.Close()) })
@@ -277,7 +277,7 @@ func TestSplitPlannedMoveCarriesQuotaAndHistory(t *testing.T) {
 	target, err := New(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, target.Close()) })
-	r.AddWorker(source.LocalAddr())
+	require.NoError(t, r.RegisterOwner(source.OwnerID(), source.LocalAddr()))
 	call, client := dialDTLSCaller(t, source)
 	defer client.Close()
 	s := source.session(call.id)
@@ -296,7 +296,7 @@ func TestSplitPlannedMoveCarriesQuotaAndHistory(t *testing.T) {
 	require.Less(t, exported, uint64(25000))
 	lease, err := store.Get(context.Background(), call.id)
 	require.NoError(t, err)
-	lease, err = store.Transfer(context.Background(), lease, target.LocalAddr(), time.Minute)
+	lease, err = store.Transfer(context.Background(), lease, target.OwnerID(), time.Minute)
 	require.NoError(t, err)
 	_, err = target.ResumeSession(data, ResumeOptions{Lease: lease})
 	require.NoError(t, err)
@@ -309,7 +309,7 @@ func TestSplitPlannedMoveCarriesQuotaAndHistory(t *testing.T) {
 	require.Less(t, remaining, float64(25000), "the bridge cannot mint a fresh 40960-byte burst")
 	tuple, err := store.ReadComponents(context.Background(), call.id)
 	require.NoError(t, err)
-	require.Equal(t, target.LocalAddr().String(), tuple.Metadata.Owner)
+	require.Equal(t, target.OwnerID().String(), tuple.Metadata.Owner)
 }
 
 type historyChurnAgent struct{ historyStateAgent }
@@ -329,10 +329,10 @@ func TestSplitHistoryChurnKeepsTransportCheckpoints(t *testing.T) {
 	factory := agenthost.Factory(agenthost.Registration{Name: "history-churn/v1", Factory: func(agent.FactoryArgs) agent.Agent {
 		return &historyChurnAgent{historyStateAgent{state: agent.State{Version: 1, History: bytes.Repeat([]byte{'a'}, 8192)}}}
 	}})
-	w, err := New(Config{SplitCheckpoints: true, Agent: AgentConfig{Factory: factory, CallbackTimeout: time.Second}, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
+	w, err := New(Config{Name: "worker", SplitCheckpoints: true, Agent: AgentConfig{Factory: factory, CallbackTimeout: time.Second}, Relay: &RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
-	r.AddWorker(w.LocalAddr())
+	require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 	call, client := dialDTLSCaller(t, w)
 	defer client.Close()
 	s := w.session(call.id)

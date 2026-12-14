@@ -6,10 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"flag"
-	"net/netip"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/relaishq/relais/internal/testowner"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/relaishq/relais/internal/redistestenv"
@@ -45,7 +46,7 @@ func TestUsageCommandReadsStoppedDeploymentWithRestrictedACL(t *testing.T) {
 	guard, err := writer.ClaimControl(ctx, "former", 10*time.Second)
 	require.NoError(t, err)
 	require.NoError(t, writer.PutControlRecord(sessionstore.WithMembershipReservation(ctx), guard, "create:first", json.RawMessage(`{}`)))
-	l := sessionstore.Lease{SessionID: "first", Worker: netip.MustParseAddrPort("127.0.0.1:9001"), Epoch: 1}
+	l := sessionstore.Lease{SessionID: "first", Worker: testowner.ID("worker-9001"), Epoch: 1}
 	require.NoError(t, writer.PutControlRecord(sessionstore.WithMembershipAdmission(ctx, l), guard, "create:first", nil))
 	require.NoError(t, writer.ReleaseControl(ctx, guard))
 	require.NoError(t, writer.Close())

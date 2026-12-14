@@ -44,8 +44,8 @@ func TestSameEpochRenewalPreservesInFlightDrain(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	store := &lostControlRenewalReply{Memory: sessionstore.NewMemory()}
-	a := &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:23491"), running: map[string]bool{}, exported: make(chan struct{}, 1), exportGate: make(chan struct{})}
-	b := &fakeWorker{store: store, addr: netip.MustParseAddrPort("127.0.0.1:23492"), running: map[string]bool{}}
+	a := &fakeWorker{name: "a", store: store, addr: netip.MustParseAddrPort("127.0.0.1:23491"), running: map[string]bool{}, exported: make(chan struct{}, 1), exportGate: make(chan struct{})}
+	b := &fakeWorker{name: "b", store: store, addr: netip.MustParseAddrPort("127.0.0.1:23492"), running: map[string]bool{}}
 	var release sync.Once
 	defer release.Do(func() { close(a.exportGate) })
 	id, _, err := a.CreateSession(ctx, "offer")
@@ -60,7 +60,7 @@ func TestSameEpochRenewalPreservesInFlightDrain(t *testing.T) {
 					ids = append(ids, id)
 				}
 				worker.mu.Unlock()
-				status := mediaworker.WorkerStatus{Address: worker.addr, InventoryKnown: true}
+				status := mediaworker.WorkerStatus{Address: worker.addr, Instance: worker.OwnerID().Instance, InventoryKnown: true}
 				for _, id := range ids {
 					lease, err := store.Get(r.Context(), id)
 					if err == nil {
@@ -156,7 +156,7 @@ func TestSameEpochRenewalPreservesInFlightDrain(t *testing.T) {
 	require.False(t, a.runs(id))
 	current, err := store.Get(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, b.addr, current.Worker)
+	require.Equal(t, b.OwnerID(), current.Worker)
 	require.Zero(t, p.lostCount)
 	intents, err := store.Memory.ControlIntents(ctx)
 	require.NoError(t, err)

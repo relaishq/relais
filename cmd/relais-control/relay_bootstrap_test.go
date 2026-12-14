@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/testowner"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
@@ -73,7 +74,7 @@ func TestRelayPollingLogsTransitionsAndLatchesReadiness(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	plane := controlplane.New(nil, sessionstore.NewMemory())
 	plane.BeginBootstrap([]string{"w"})
-	require.NoError(t, plane.Register("w", netip.MustParseAddrPort("127.0.0.1:1"), &controlplane.RemoteWorker{URL: server.URL}))
+	require.NoError(t, plane.RegisterObservedWorker("w", &controlplane.RemoteWorker{URL: server.URL}, mediaworker.WorkerStatus{Address: netip.MustParseAddrPort("127.0.0.1:1"), Instance: testowner.ID("w").Instance}))
 	first, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
