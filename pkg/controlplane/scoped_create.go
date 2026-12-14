@@ -21,7 +21,8 @@ import (
 // its authenticated principal. The two flags describe the request, before
 // signaling negotiates the final capabilities against the placed call.
 type CreateInput struct {
-	public *publicCreateState
+	ColdCarrierOff bool `json:"cold_carrier_off,omitempty"`
+	public         *publicCreateState
 	// Wake is supplied only by trusted activation, after reserving WakeRequest(key).
 	Wake          *sessionstore.WakeReservation `json:"wake"`
 	Caller        string                        `json:"caller"`
@@ -39,7 +40,8 @@ func (in CreateInput) WakeRequest(key string) sessionstore.WakeRequest {
 	data, _ := json.Marshal(struct {
 		Caller, Offer, Worker      [sha256.Size]byte
 		RelayChange, MediaProgress bool
-	}{sha256.Sum256([]byte(in.Caller)), sha256.Sum256([]byte(in.Offer)), sha256.Sum256([]byte(in.Worker)), in.RelayChange, in.MediaProgress})
+		ColdCarrierOff             bool `json:",omitempty"`
+	}{sha256.Sum256([]byte(in.Caller)), sha256.Sum256([]byte(in.Offer)), sha256.Sum256([]byte(in.Worker)), in.RelayChange, in.MediaProgress, in.ColdCarrierOff})
 	return sessionstore.WakeRequest{ID: key, Digest: sha256.Sum256(data)}
 }
 
@@ -385,7 +387,11 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 		}
 		intent.admitted = reply.Lease
 		if err == nil {
-			p.adoptCreatedCall(current, intent.Slot)
+			slot := intent.Slot
+			if intent.Carrier {
+				slot = "turn:" + reply.ID
+			}
+			p.adoptCreatedCall(current, slot)
 		}
 		intent.Disposition = "created"
 		if recoverTenure && reply.Answer == "" {
@@ -613,6 +619,10 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 	if intent.Disposition == "ending" {
 		_, _ = p.finishPublicEnd(ctx, intent)
 		return nil
+	}
+	if intent.Disposition == "answered" && intent.Carrier && !expired {
+		// Recover a crash between publishing the durable answer and arming nomination.
+		_ = p.commitColdAnswer(ctx, intent.Public.ID)
 	}
 	if intent.Disposition != "" {
 		if expired {

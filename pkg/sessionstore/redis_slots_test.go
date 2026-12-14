@@ -14,7 +14,7 @@ import (
 // operation. Keys come from the same builders and slices as the production call.
 // Pipelines batch independent commands and do not require a common slot.
 func TestRedisScriptSlotSafety(t *testing.T) {
-	redistestcluster.AuditScripts(t, "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua", "wakeLua", "relayIdleLua", "usageAckLua")
+	redistestcluster.AuditScripts(t, "carrierUpdateLua", "sessionLua", "indexLua", "indexRefreshLua", "relayLeaseLua", "putRouteLua", "putSlotRouteLua", "relayAssignmentLua", "relayConfirmationLua", "clearInvalidRelayConfirmationLua", "deleteRouteLua", "storeClockLua", "sessionScript.Hash()", "componentCommitLua", "componentReadLua", "controlLeaseLua", "controlIntentLua", "wakeLua", "relayIdleLua", "usageAckLua")
 	r := &Redis{prefix: "slot-test:"}
 	require.NoError(t, r.ConfigureUsage(DefaultUsageWindow))
 	redistestcluster.SameSlot(t, "{control}", r.controlKey(), r.usageKey())

@@ -1,6 +1,9 @@
 {
-  "contract_version": 19,
+  "contract_version": 20,
   "scripts": {
+    "carrierUpdateLua": {
+      "sha": "171e85e4565365ef50ffbf2a64d4a0a5b5108971"
+    },
     "clearInvalidRelayConfirmationLua": {
       "sha": "f657ebaf57aa1827c2200f90e629fb4c1f7a3d03",
       "unchanged_tuples": "New cleanup operation deletes only invalid or absent confirmation fields. Valid persisted tuples and existing wire behaviour are unchanged."
@@ -41,7 +44,7 @@
       "sha": "c1b1ca5a1ac1d42c65879c6f5de5bb0390368b5e"
     },
     "relayAssignmentLua": {
-      "sha": "675e2f2b0e7eab8b7516e3cfc5fc1d355173ff60"
+      "sha": "983ae188973969d038faaf6a875c667e5752d2cf"
     },
     "relayConfirmationLua": {
       "sha": "ebcefb64aa5b2a5fca82bc80359c6225bff93845"
@@ -53,7 +56,7 @@
       "sha": "729fabf7a7b59137a645cda3ec06b0a07b5fc7e2"
     },
     "sessionLua": {
-      "sha": "f9692158e194efe85d0275dd9b4860273924f2ef"
+      "sha": "213ef3e7f63c1edd9a8a7828050ce04dcad6dfc1"
     },
     "storeClockLua": {
       "sha": "104ae65debf45156ded1e8e613705534c8e62c17"

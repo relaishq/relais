@@ -92,6 +92,7 @@ type ReplayRelay interface {
 }
 
 type registration struct {
+	carrierCapable   bool
 	legMu            sync.Mutex          // serializes relay enrollment with retirement
 	wakeChallenge    workerWakeChallenge // guarded by instanceMu
 	retiring         bool                // fenced removal of a recovered dynamic registration
@@ -166,9 +167,11 @@ type call struct {
 	cleanupError           string           // last failed attempt, guarded by the plane registry lock
 
 	// hungUp records a completed End; retained retries keep this call.
-	hungUp atomic.Bool
-	mu     sync.Mutex // serializes moves, takeovers, End and terminal reconciliation
-	id     string
+	coldAnswerCommitted atomic.Bool
+	carrierReleased     atomic.Bool
+	hungUp              atomic.Bool
+	mu                  sync.Mutex // serializes moves, takeovers, End and terminal reconciliation
+	id                  string
 	// controlMu guards the routing holder and operator priority. Operators retain
 	// the ordinary fail-fast rule against other operators, but wait for Control.
 	controlMu      sync.Mutex
@@ -562,13 +565,15 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 	attempts := len(p.workers)
 	ready := p.readyLocked()
 	p.mu.Unlock()
-	if !ready {
-		return mediaworker.CreateReply{}, ErrNoTarget
-	}
+
 	p.relayPlacement.RLock()
 	defer p.relayPlacement.RUnlock()
-	slot, slotErr := p.pickRelay(ctx, "", name)
-	if slotErr != nil {
+	slot := ""
+	slotErr := ErrNoTarget
+	if ready {
+		slot, slotErr = p.pickRelay(ctx, "", name)
+	}
+	if slotErr != nil && !errors.Is(slotErr, ErrNoTarget) {
 		return mediaworker.CreateReply{}, slotErr
 	}
 	excluded := make(map[netip.AddrPort]bool, attempts)
@@ -576,9 +581,24 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 	var id, answer string
 	var createKey string
 	var placed sessionstore.Lease
-	for range attempts {
-		var err error
-		w, err = p.pickCapacityAtRelay(ctx, name, excluded, slot)
+	var carrier *mediaworker.CarrierConfig
+	for range max(1, attempts) {
+		err := slotErr
+		if err == nil {
+			w, err = p.pickCapacityAtRelay(ctx, name, excluded, slot)
+		}
+		if key != "" && p.config.CarrierCredentials != nil && (errors.Is(err, ErrNoTarget) || errors.Is(err, ErrAtCapacity)) {
+			placementErr := err
+			p.relayPlacement.RUnlock() // a launcher may need to register or enroll the worker
+			w, carrier, err = p.coldPlacement(ctx, in)
+			p.relayPlacement.RLock()
+			if errors.Is(err, ErrNoTarget) {
+				err = placementErr
+			}
+			if carrier != nil {
+				slot = ""
+			}
+		}
 		if err != nil {
 			return mediaworker.CreateReply{}, err
 		}
@@ -591,7 +611,8 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		var intent createIntent
 		if scoped {
 			intent = p.scopedIntent(w, in.binding(), slot, key != "")
-			if p.producerCoverage != nil {
+			intent.Carrier = carrier != nil
+			if p.producerCoverage != nil || intent.Carrier {
 				intent.OfferDigest = fmt.Sprintf("%x", sha256.Sum256([]byte(offer)))
 			}
 			intent.Public = in.public
@@ -658,8 +679,8 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		placed = sessionstore.Lease{}
 		if scoped {
 			var reply mediaworker.CreateReply
-			request := mediaworker.CreateRequest{Instance: intent.Instance, Offer: offer, Reservation: createKey, Binding: intent.Binding, RelaySlot: slot, Target: w.addr}
-			if p.producerCoverage != nil {
+			request := mediaworker.CreateRequest{Carrier: carrier, Instance: intent.Instance, Offer: offer, Reservation: createKey, Binding: intent.Binding, RelaySlot: slot, Target: w.addr}
+			if p.producerCoverage != nil || carrier != nil {
 				request.Authority = authority
 			}
 			reply, err = dispatchScopedCreate(createCtx, keyed, intent, request)
@@ -705,6 +726,9 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		if lease, err := p.store.Get(ctx, id); err == nil {
 			observed = lease
 		}
+	}
+	if carrier != nil {
+		slot = "turn:" + id
 	}
 	p.adoptCreatedCall(observed, slot)
 	return mediaworker.CreateReply{ID: id, Answer: answer, Lease: placed}, nil
@@ -825,6 +849,9 @@ func (p *Plane) end(ctx context.Context, id string, expected *sessionstore.Lease
 }
 
 func (p *Plane) finishEndedCall(ctx context.Context, c *call, lease sessionstore.Lease) error {
+	if err := p.finishCarrierHangup(ctx, lease); err != nil {
+		return err
+	}
 	if p.restart != nil && p.restart.cleanupJournal != nil {
 		if err := p.retireMember(ctx, lease, nil); err != nil {
 			return err

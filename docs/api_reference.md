@@ -432,7 +432,15 @@ Signaling checks the ID binding using a separate key derived with the label
 disclose a result or dispatch a worker.
 
 Retry with the same bearer credential, exact SDP bytes, worker selection and
-requested capabilities. A changed binding returns 409 `create_conflict`.
+requested capabilities. The request ID also binds `Relais-Cold-Carrier: off`,
+which asks control to wait for a ready deployment relay. An eligible cold
+call requests both `Relais-Relay-Change: true` and
+`Relais-Media-Progress: true` and offers a public IPv4 UDP candidate.
+If the carrier fails, the call's event stream reports an `ended` event with
+reason `cold_path_unreachable`, including when opened during the store's
+terminal receipt retention window. Start a new host-wait call with a fresh
+request ID and `Relais-Cold-Carrier: off`. A changed binding on an existing
+ID returns 409 `create_conflict`.
 After the one-minute retry window, 409 `create_expired` means the outcome may
 be unknown. Each HTTP attempt has a single ten-second deadline. On `pending`,
 retain the ID and retry with bounded backoff. On an initial `startup_unavailable`,

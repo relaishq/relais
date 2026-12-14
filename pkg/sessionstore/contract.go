@@ -7,10 +7,12 @@ package sessionstore
 // Contract 17 fences dispatch across participant retirement.
 // Contract 18 stores the worker name and instance as the lease owner.
 // Contract 19 adds a read-only control-epoch check for relay enrollment.
-const ScriptContractVersion = 19
+// Contract 20 atomically admits and fences per-call TURN carriers.
+const ScriptContractVersion = 20
 
 // KeyContractVersion identifies Redis key names, escaping and Cluster hash tags.
 // Change it when the versioned sessionstore/framecache key fixtures change.
 // Layout 11 adds the deployment-slot dispatch fence.
 // Layout 12 keys each worker index by its owner ID.
-const KeyContractVersion = 12
+// Layout 13 retains carrier identity in the session terminal receipt.
+const KeyContractVersion = 13

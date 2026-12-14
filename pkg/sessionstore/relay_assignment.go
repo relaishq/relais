@@ -136,6 +136,9 @@ func (m *Memory) casRelay(ctx context.Context, lease Lease, from, to RelayAssign
 	if !ok || !same(current, lease) || !time.Now().Before(current.ExpiresAt) {
 		return ErrLeaseLost
 	}
+	if rec, ok := m.carriers[lease.SessionID]; ok && rec.Release != CarrierReleased && !commit {
+		return ErrRelayConflict
+	}
 	if m.relayAssignments[lease.SessionID] != from {
 		return ErrRelayConflict
 	}

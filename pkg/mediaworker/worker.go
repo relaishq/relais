@@ -147,8 +147,9 @@ type Heartbeats interface{ Heartbeat(netip.AddrPort) error }
 
 // Config configures a media worker.
 type Config struct {
-	carrier *carrierICE // default carrier for the tagged single-call fixture only
-	Name    string      // configured worker name used in session leases
+	carrierUnsupported bool
+	carrier            *carrierICE // default carrier for the tagged single-call fixture only
+	Name               string      // configured worker name used in session leases
 	// StoreProfile limits admission to dispatches reserved by managed control.
 	StoreProfile bool
 	// CloseIdleResources joins process-owned store maintenance before acknowledging retirement.
@@ -344,6 +345,7 @@ func New(cfg Config) (*Worker, error) {
 		return nil, err
 	}
 	cfg.splitLimits = cfg.SnapshotLimits.splitDefaults()
+	cfg.carrierUnsupported = cfg.SplitCheckpoints || cfg.Agent.Factory != nil || len(cfg.Agent.Registrations) > 0
 	cfg.Agent = cfg.Agent.defaults()
 	cfg.SnapshotLimits = cfg.SnapshotLimits.defaults()
 	cfg.CheckpointEnvelope = cfg.CheckpointEnvelope.Defaults()
@@ -621,7 +623,7 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 		return "", "", err
 	}
 
-	if sess.state.ICE.Relay != nil {
+	if sess.state.ICE.Relay != nil && (carrier == nil || carrier.guard.Holder == "") {
 		a, ok := w.cfg.Relay.Owners.(sessionstore.RelayAssignments)
 		if !ok {
 			sess.close()
@@ -929,7 +931,17 @@ func (w *Worker) claim(ctx context.Context, sess *session) error {
 	ctx, cancel := context.WithTimeout(ctx, ownershipTimeout)
 	defer cancel()
 
-	lease, err := w.cfg.Relay.Owners.Claim(ctx, sess.id, w.OwnerID(), w.cfg.Relay.LeaseTTL)
+	var lease sessionstore.Lease
+	var err error
+	if c := sess.carrier; c != nil && c.guard.Holder != "" {
+		store, ok := w.cfg.Relay.Owners.(sessionstore.CarrierStore)
+		if !ok {
+			return sessionstore.ErrCarrierUnsupported
+		}
+		lease, err = store.ClaimCarrier(ctx, c.guard, sess.id, w.OwnerID(), w.cfg.Relay.LeaseTTL, c.allocation)
+	} else {
+		lease, err = w.cfg.Relay.Owners.Claim(ctx, sess.id, w.OwnerID(), w.cfg.Relay.LeaseTTL)
+	}
 	if err != nil {
 		var transient *sessionstore.TransientError
 		if errors.As(err, &transient) && transient.Candidate != nil {

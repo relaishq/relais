@@ -130,6 +130,23 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 	if c.deferredLoss != nil {
 		return m.retryLoss(c)
 	}
+	if store, ok := p.store.(sessionstore.CarrierStore); ok && sessionstore.IsCarrierCall(c.id) {
+		rec, _, err := store.Carrier(ctx, c.id)
+		if err != nil && !errors.Is(err, sessionstore.ErrNotFound) {
+			return nil
+		}
+		if err == nil && rec.Release != sessionstore.CarrierReleased {
+			// A lost command link does not prove loss of a TURN allocation.
+			if rec.Owner == listed.Worker && rec.Epoch == listed.Epoch {
+				_ = p.reconcileCarrier(ctx, c.id)
+			}
+			return nil
+		}
+		if rec.End != "" {
+			p.expiredLocked(ctx, c)
+			return nil
+		}
+	}
 	if err := p.beginIntent(ctx, c, "takeover", listed); err != nil {
 		return nil
 	}

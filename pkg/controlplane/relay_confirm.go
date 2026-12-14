@@ -933,6 +933,12 @@ func (p *Plane) resumeRelayAttempts(ctx context.Context) {
 		return
 	}
 	for _, c := range calls {
+		if cs, ok := p.store.(sessionstore.CarrierStore); ok && sessionstore.IsCarrierCall(c.id) {
+			rec, _, err := cs.Carrier(ctx, c.id)
+			if err != nil && !errors.Is(err, sessionstore.ErrNotFound) || err == nil && (rec.Release != sessionstore.CarrierReleased || rec.End != "") {
+				continue
+			}
+		}
 		c.relayEpisodeMu.Lock()
 		e := c.relayEpisode
 		c.relayEpisodeMu.Unlock()

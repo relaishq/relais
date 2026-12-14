@@ -44,6 +44,11 @@ func (p *Plane) publicCreate(ctx context.Context, key string, in CreateInput) (R
 			if err != nil {
 				return empty, err
 			}
+			if intent.Carrier {
+				if err := p.commitColdAnswer(ctx, intent.Public.ID); err != nil {
+					return empty, mediaworker.ErrCreatePending
+				}
+			}
 			return intent.Public.answer(sdp), nil
 		case "ending":
 			return p.finishPublicEnd(ctx, intent)
@@ -164,6 +169,11 @@ func (p *Plane) finishPublicCreate(ctx context.Context, intent createIntent, rep
 	next.Disposition = "answered"
 	if err := p.advancePublic(sessionstore.WithMembershipAdmission(ctx, reply.Lease), intent, next, true, reply.Answer); err != nil {
 		return empty, err
+	}
+	if intent.Carrier {
+		if err := p.commitColdAnswer(ctx, reply.ID); err != nil {
+			return empty, mediaworker.ErrCreatePending
+		}
 	}
 	return state.answer(reply.Answer), nil
 }

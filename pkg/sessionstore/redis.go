@@ -211,11 +211,18 @@ const sessionLua = `
 local op, owner, epoch, ttl = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4])
 local retention = tonumber(ARGV[5])
 local current = redis.call('HMGET', KEYS[1], 'worker', 'epoch', 'expires')
+local lastComponent=#KEYS
+if op=='claim' and ARGV[7] then
+ lastComponent=lastComponent-1
+ local guard=redis.call('HMGET',KEYS[#KEYS],'holder','epoch','expires')
+ local t=redis.call('TIME')
+ if guard[1]~=ARGV[7] or guard[2]~=ARGV[8] or tonumber(guard[3])<=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000) then return {-2} end
+end
 local function componentsDelete()
- for i=7,#KEYS do redis.call('DEL',KEYS[i]) end
+ for i=7,lastComponent do redis.call('DEL',KEYS[i]) end
 end
 local function componentsExpire(expires)
- for i=7,#KEYS do redis.call('PEXPIREAT',KEYS[i],expires) end
+ for i=7,lastComponent do redis.call('PEXPIREAT',KEYS[i],expires) end
 end
 local function reply() return {1, current[1], current[2], current[3]} end
 local function matches() return current[1] == owner and current[2] == epoch end
@@ -285,7 +292,13 @@ elseif op=='claim' then
  redis.call('DEL',KEYS[2],KEYS[5])
  componentsDelete()
  if ARGV[6] and ARGV[6]~='' then redis.call('HSET',KEYS[1],'create_reservation',ARGV[6]) end
- return write(owner,epoch)
+ local claimed=write(owner,epoch)
+ if ARGV[7] then
+  redis.call('HSET',KEYS[1],'relay',ARGV[10],'relay_gen','0','relay_confirmation','decode','carrier_held','1')
+  redis.call('HSET',KEYS[6],'carrier',ARGV[9],'relay',ARGV[10],'relay_worker',owner,'relay_epoch',epoch,'relay_gen','0')
+  redis.call('PEXPIREAT',KEYS[6],tonumber(current[3])+retention)
+ end
+ return claimed
 elseif op=='get' or op=='state' or op=='checkpoint' then
  if not current[1] then
   redis.call('DEL',KEYS[2],KEYS[3],KEYS[5])
@@ -331,6 +344,7 @@ end
 if not matches() then return {-2} end
 if op=='renew' then return write(owner,epoch)
 elseif op=='transfer' then
+ if redis.call('HEXISTS',KEYS[1],'carrier_held')==1 then return {-6} end
  if not newer(ARGV[7]) then return {-3} end
  retain(ARGV[7])
  redis.call('HDEL',KEYS[1],'create_reservation')
@@ -494,6 +508,9 @@ func (r *Redis) run(ctx context.Context, op, id, owner, epoch string, ttl time.D
 	fn := func() error {
 		var err error
 		keys := r.sessionKeys(id, op)
+		if op == "claim" && len(extras) > 1 {
+			keys = append(keys, r.controlKey())
+		}
 		result, err = sessionScript.Run(ctx, r.client, keys, args...).Slice()
 		return err
 	}
@@ -513,6 +530,8 @@ func (r *Redis) run(ctx context.Context, op, id, owner, epoch string, ttl time.D
 		return nil, ErrLeaseHeld
 	case -2:
 		return nil, ErrLeaseLost
+	case -6:
+		return nil, ErrRelayTransition
 	case -5:
 		return nil, ErrCheckpointLayout
 	case -4:
@@ -642,17 +661,21 @@ func candidateLease(id, epoch string, worker OwnerID) Lease {
 	return Lease{SessionID: id, Worker: worker, Epoch: n}
 }
 func (r *Redis) Claim(ctx context.Context, id string, worker OwnerID, ttl time.Duration) (Lease, error) {
+	return r.claimWithRetry(ctx, id, worker, ttl, nil)
+}
+
+func (r *Redis) claimWithRetry(ctx context.Context, id string, worker OwnerID, ttl time.Duration, carrier *carrierClaim) (Lease, error) {
 	var lease Lease
 	var err error
 	for range 3 {
-		lease, err = r.claim(ctx, id, worker, ttl)
+		lease, err = r.claim(ctx, id, worker, ttl, carrier)
 		if !errors.Is(err, errEpochOvertaken) {
 			return lease, err
 		}
 	}
 	return lease, err
 }
-func (r *Redis) claim(ctx context.Context, id string, worker OwnerID, ttl time.Duration) (Lease, error) {
+func (r *Redis) claim(ctx context.Context, id string, worker OwnerID, ttl time.Duration, carrier *carrierClaim) (Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return Lease{}, err
 	}
@@ -667,7 +690,12 @@ func (r *Redis) claim(ctx context.Context, id string, worker OwnerID, ttl time.D
 	if err := r.indexContext(ctx, candidate, ttl); err != nil {
 		return Lease{}, err
 	}
-	result, err := r.run(ctx, "claim", id, worker.String(), epoch, ttl, CreateReservation(ctx))
+	args := []interface{}{CreateReservation(ctx)}
+	if carrier != nil {
+		rec := initialCarrier(id, worker, candidate.Epoch, carrier.alloc)
+		args = append(args, carrier.guard.Holder, carrier.guard.Epoch, encodeCarrier(rec), rec.Slot)
+	}
+	result, err := r.run(ctx, "claim", id, worker.String(), epoch, ttl, args...)
 	if errors.Is(err, errEpochOvertaken) {
 		r.unindex(candidate)
 		return Lease{}, err

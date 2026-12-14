@@ -492,3 +492,21 @@ func TestColdFallbackHonorsWakeQuota(t *testing.T) {
 	require.Contains(t, out.Body.String(), `"code":"at_capacity"`)
 	require.Zero(t, store.count.Load())
 }
+
+func TestColdCarrierHeaderBindsPublicRequestID(t *testing.T) {
+	offer := []byte(validOffer(t))
+	req := httptest.NewRequest(http.MethodPost, "/calls", nil)
+	req.Header.Set("Content-Type", "application/sdp")
+	req.Header.Set("Relais-Cold-Carrier", "off")
+	key := []byte("binding-key")
+	call, ok := validateColdCreate(httptest.NewRecorder(), req, offer, "caller", "", key)
+	require.True(t, ok)
+	require.True(t, call.input.ColdCarrierOff)
+	_, ok = validateColdCreate(httptest.NewRecorder(), req, offer, "caller", call.id, key)
+	require.True(t, ok)
+	req.Header.Del("Relais-Cold-Carrier")
+	out := httptest.NewRecorder()
+	_, ok = validateColdCreate(out, req, offer, "caller", call.id, key)
+	require.False(t, ok)
+	require.Equal(t, http.StatusConflict, out.Code)
+}

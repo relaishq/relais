@@ -661,6 +661,33 @@ func (p *Plane) relayHandlers(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("POST /calls/{id}/media-progress", p.handleMediaProgress)
 	mux.HandleFunc("GET /calls/{id}/events", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if sessionstore.IsCarrierCall(id) && p.restart != nil {
+			store, ok := p.store.(sessionstore.CarrierStore)
+			if ok {
+				rec, _, err := store.Carrier(r.Context(), id)
+				if err == nil && rec.End == "" {
+					if _, e := p.store.Get(r.Context(), id); errors.Is(e, sessionstore.ErrNotFound) {
+						if e = p.reconcileCarrier(r.Context(), id); e != nil {
+							writeError(w, e)
+							return
+						}
+						rec, _, err = store.Carrier(r.Context(), id)
+					}
+				}
+				if err != nil && !errors.Is(err, sessionstore.ErrNotFound) {
+					writeError(w, err)
+					return
+				}
+				if rec.End != "" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("Cache-Control", "no-store")
+					data, _ := json.Marshal(RelayEvent{Reason: rec.End})
+					_, _ = fmt.Fprintf(w, "event: ended\ndata: %s\n\n", data)
+					return
+				}
+			}
+		}
 		c, err := p.lookup(r.PathValue("id"))
 		if err != nil {
 			writeError(w, err)

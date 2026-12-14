@@ -22,8 +22,10 @@ end
 local slot,gen,pending=v[4] or '',v[5] or '0',v[6] or ''
 if ARGV[1]=='read' then return {1,v[1],v[2],v[3],slot,gen,pending} end
 if v[1]~=ARGV[2] or v[2]~=ARGV[3] then return {-2} end
+if ARGV[1]~='commit' and redis.call('HEXISTS',KEYS[1],'carrier_held')==1 then return {-3} end
 if slot~=ARGV[4] or gen~=ARGV[5] or pending~=ARGV[6] then return {-3} end
 redis.call('HSET',KEYS[1],'relay',ARGV[7],'relay_gen',ARGV[8])
+if redis.call('HEXISTS',KEYS[2],'carrier')==1 then redis.call('HSET',KEYS[2],'relay_gen',ARGV[8],'relay_pending',ARGV[9]) end
 if slot~=ARGV[7] then
  redis.call('HSET',KEYS[2],'relay',ARGV[7],'relay_worker',v[1],'relay_epoch',v[2])
  redis.call('PEXPIREAT',KEYS[2],tonumber(v[3])+tonumber(ARGV[10]))

@@ -1,0 +1,196 @@
+package controlplane
+
+import (
+	"context"
+	"crypto/rand"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/pion/turn/v5"
+	"github.com/relaishq/relais/internal/redistestenv"
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
+	"github.com/relaishq/relais/pkg/storage"
+	"github.com/stretchr/testify/require"
+)
+
+// Accept local TURN operations, but discard peer packets before the socket so
+// an eligible public candidate never sends a probe outside this fixture.
+type coldTestRelay struct {
+	turn.RelayAddressGeneratorStatic
+	count atomic.Int32
+}
+type discardCarrierPeer struct{ net.PacketConn }
+
+func (discardCarrierPeer) WriteTo(b []byte, _ net.Addr) (int, error) { return len(b), nil }
+func (g *coldTestRelay) AllocatePacketConn(c turn.AllocateListenerConfig) (net.PacketConn, net.Addr, error) {
+	conn, addr, err := g.RelayAddressGeneratorStatic.AllocatePacketConn(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	g.count.Add(1)
+	return discardCarrierPeer{conn}, addr, nil
+}
+
+type reservationLauncher struct {
+	owner     sessionstore.OwnerID
+	starts    map[string]sessionstore.OwnerID
+	loseFirst bool
+}
+
+func (f *reservationLauncher) EnsureWorker(_ context.Context, r sessionstore.WakeReservation) (sessionstore.OwnerID, error) {
+	if _, ok := f.starts[r.Attempt]; !ok {
+		f.starts[r.Attempt] = f.owner
+	}
+	if f.loseFirst {
+		f.loseFirst = false
+		return sessionstore.OwnerID{}, context.DeadlineExceeded
+	}
+	return f.starts[r.Attempt], nil
+}
+
+func eligibleColdInput(t *testing.T) CreateInput {
+	t.Helper()
+	data, err := os.ReadFile("../callharness/testdata/chrome-offer.sdp")
+	require.NoError(t, err)
+	offer := strings.Replace(string(data), "a=mid:0", "a=candidate:1 1 udp 100 8.8.8.8 31000 typ srflx\na=mid:0", 1)
+	require.True(t, mediaworker.CarrierOfferEligible(offer))
+	return CreateInput{Caller: "caller", Offer: offer, RelayChange: true, MediaProgress: true}
+}
+
+func localColdTURN(t *testing.T) (StaticCarrierCredentials, *turn.Server, *coldTestRelay) {
+	t.Helper()
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	gen := &coldTestRelay{RelayAddressGeneratorStatic: turn.RelayAddressGeneratorStatic{RelayAddress: net.IPv4(127, 0, 0, 1), Address: "127.0.0.1"}}
+	const secret = "loopback-fixture"
+	server, err := turn.NewServer(turn.ServerConfig{Realm: "fixture", AuthHandler: turn.LongTermTURNRESTAuthHandler(secret, nil), PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: socket, RelayAddressGenerator: gen}}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = server.Close() })
+	provider := StaticCarrierCredentials{Server: socket.LocalAddr().(*net.UDPAddr).AddrPort(), Secret: []byte(secret)}
+	return provider, server, gen
+}
+
+type carrierTestStore interface {
+	sessionstore.Store
+	sessionstore.CarrierStore
+	sessionstore.ControlStore
+	sessionstore.WakeStore
+	sessionstore.RelayConfirmations
+}
+
+func forCarrierStores(t *testing.T, run func(*testing.T, carrierTestStore)) {
+	t.Helper()
+	t.Run("memory", func(t *testing.T) { run(t, sessionstore.NewMemory()) })
+	t.Run("redis", func(t *testing.T) {
+		addr := redistestenv.Address(t)
+		if addr == "" {
+			if os.Getenv("RELAIS_TEST_REDIS_REQUIRE") == "1" {
+				t.Fatal("dedicated Redis required")
+			}
+			t.Skip("no dedicated Redis")
+		}
+		store, err := sessionstore.NewRedis(t.Context(), storage.RedisConfig{Addr: addr, Prefix: "cold-carrier-test:" + rand.Text() + ":"}, make([]byte, 32))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		run(t, store)
+	})
+}
+
+func TestColdCarrierLostRepliesAndLateEvents(t *testing.T) {
+	forCarrierStores(t, coldCarrierLostReplies)
+}
+func coldCarrierLostReplies(t *testing.T, store carrierTestStore) {
+	ctx := t.Context()
+	provider, server, gen := localColdTURN(t)
+	addr := netip.MustParseAddrPort("127.0.0.1:1")
+	worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = worker.Close() })
+	launcher := &reservationLauncher{owner: worker.OwnerID(), starts: map[string]sessionstore.OwnerID{}, loseFirst: true}
+	connect := func(seq uint64, handler http.Handler) *Plane {
+		rig := newAdmissionRig(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }), store)
+		p := rig.p
+		p.config.CarrierCredentials = provider
+		p.config.CarrierLauncher = launcher
+		authorizeLongControl(t, p)
+		stream, err := rig.openWorkerWithStatus(t, "a", seq, 0, netip.AddrPort{}, worker.StatusSnapshot())
+		require.NoError(t, err)
+		stream.run(worker.LinkHandler(handler))
+		worker.MarkLinkReady()
+		require.Eventually(t, func() bool { p.mu.Lock(); defer p.mu.Unlock(); w := p.workers["a"]; return w != nil && w.coldReady() }, time.Second, time.Millisecond)
+		require.False(t, p.AdmissionReady(), "ordinary warm admission still waits for the deployment relay")
+		return p
+	}
+	h := worker.PrivateHandler()
+	// Lose the first successful worker reply after the real TURN allocation.
+	var drop atomic.Bool
+	first := connect(1, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && r.URL.Path == "/sessions" && drop.CompareAndSwap(false, true) {
+			inner := httptest.NewRecorder()
+			h.ServeHTTP(inner, r)
+			if inner.Code == 200 {
+				http.Error(w, "reply lost", http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(inner.Code)
+			_, _ = w.Write(inner.Body.Bytes())
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	in := eligibleColdInput(t)
+	key := mediaworker.NewCreateKey()
+	wake, err := store.ReserveWake(ctx, in.WakeRequest(key), 10*time.Second)
+	require.NoError(t, err)
+	in.Wake = &wake
+	_, err = first.publicCreate(ctx, key, in)
+	require.ErrorIs(t, err, ErrNoTarget)
+	_, err = first.publicCreate(ctx, key, in)
+	require.ErrorIs(t, err, mediaworker.ErrCreatePending)
+	require.EqualValues(t, 1, gen.count.Load())
+	require.Len(t, launcher.starts, 1)
+	inv := worker.StatusSnapshot().Inventory
+	require.Len(t, inv, 1)
+	require.NotNil(t, inv[0].Carrier)
+	require.False(t, inv[0].Carrier.AnswerCommitted)
+	rec, _, err := store.Carrier(ctx, inv[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, inv[0].Carrier.Nonce, rec.Nonce)
+	records, err := store.ControlRecords(ctx, first.restart.guard.Load().lease)
+	require.NoError(t, err)
+	require.NotEmpty(t, records[key])
+	require.NotContains(t, string(records[key]), string(provider.Secret))
+	require.NotContains(t, string(records[key]), "password")
+	first.BeginShutdown()
+	require.NoError(t, store.ReleaseControl(ctx, first.restart.guard.Load().lease))
+	next := connect(2, h)
+	require.NoError(t, next.rebuild(ctx, []FixedWorker{{Name: "a", URL: "dial-out"}}))
+	require.False(t, next.workers["a"].addr.IsValid(), "rebuild cannot enroll the worker status address as a relay route")
+	answer, err := next.publicCreate(ctx, key, in)
+	require.NoError(t, err)
+	require.Equal(t, inv[0].ID, answer.ID)
+	require.True(t, answer.RelayChange && answer.MediaProgress)
+	require.Contains(t, answer.Answer, "typ relay")
+	changed := in
+	changed.ColdCarrierOff = true
+	_, err = next.publicCreate(ctx, key, changed)
+	require.ErrorIs(t, err, mediaworker.ErrCreateConflict)
+	require.Eventually(t, func() bool { return worker.SessionCount() == 0 && server.AllocationCount() == 0 }, 8*time.Second, 20*time.Millisecond)
+	late := httptest.NewRecorder()
+	next.Handler().ServeHTTP(late, httptest.NewRequest("GET", "/calls/"+answer.ID+"/events", nil))
+	require.Equal(t, 200, late.Code)
+	require.Contains(t, late.Body.String(), "event: ended")
+	require.Contains(t, late.Body.String(), sessionstore.ColdPathUnreachable)
+	got, err := next.publicCreate(ctx, key, in)
+	require.NoError(t, err)
+	require.Equal(t, answer, got)
+	require.EqualValues(t, 1, gen.count.Load())
+}

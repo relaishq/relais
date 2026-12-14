@@ -1,0 +1,62 @@
+package controlplane
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestExistingWakeBindingBeforeColdCarrier(t *testing.T) {
+	in := CreateInput{Caller: "caller", Offer: "offer", Worker: "worker", RelayChange: true, MediaProgress: true}
+	require.Equal(t, "42ba7dfc93b91c3df8700225837ce5e49d06efa2322c93775646ecd0444ec093", in.binding())
+}
+
+func TestColdCarrierAdmissionEligibility(t *testing.T) {
+	p := New(&fakeRelay{}, sessionstore.NewMemory())
+	authorizeLongControl(t, p)
+	in := eligibleColdInput(t)
+	in.Wake = &sessionstore.WakeReservation{Generation: "generation"}
+	require.False(t, p.carrierEligible(in))
+	p.config.CarrierCredentials = StaticCarrierCredentials{}
+	require.True(t, p.carrierEligible(in))
+	for name, change := range map[string]func(*CreateInput){
+		"off":                 func(in *CreateInput) { in.ColdCarrierOff = true },
+		"delivery_only":       func(in *CreateInput) { in.MediaProgress = false },
+		"no_restart":          func(in *CreateInput) { in.RelayChange = false },
+		"no_wake":             func(in *CreateInput) { in.Wake = nil },
+		"no_public_candidate": func(in *CreateInput) { in.Offer = strings.ReplaceAll(in.Offer, "8.8.8.8", "127.0.0.1") },
+	} {
+		t.Run(name, func(t *testing.T) { copy := in; change(&copy); require.False(t, p.carrierEligible(copy)) })
+	}
+}
+
+type unexpectedCarrierMint struct{ t *testing.T }
+
+func (f unexpectedCarrierMint) Mint(context.Context, sessionstore.WakeReservation) (mediaworker.CarrierConfig, error) {
+	f.t.Error("warm placement minted TURN credentials")
+	return mediaworker.CarrierConfig{}, context.Canceled
+}
+
+func TestColdCarrierPrefersReadyWorker(t *testing.T) {
+	store := sessionstore.NewMemory()
+	w, _ := newWakeCreateWorker(t, store)
+	p := controlForWakeTest(t, store, w)
+	p.config.CarrierCredentials = unexpectedCarrierMint{t}
+	in := eligibleColdInput(t)
+	key := mediaworker.NewCreateKey()
+	res, err := store.ReserveWake(t.Context(), in.WakeRequest(key), 10*time.Second)
+	require.NoError(t, err)
+	in.Wake = &res
+	_, err = p.publicCreate(t.Context(), key, in)
+	require.ErrorIs(t, err, mediaworker.ErrCreatePending) // fixture drops a successful warm reply
+	answer, err := p.publicCreate(t.Context(), key, in)
+	require.NoError(t, err)
+	require.Equal(t, 1, w.calls)
+	require.False(t, sessionstore.IsCarrierCall(answer.ID))
+}

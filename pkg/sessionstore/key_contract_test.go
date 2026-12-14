@@ -20,6 +20,7 @@ func TestRedisKeyContractGolden(t *testing.T) {
 		entries["session/"+id] = r.keys(id)
 		entries["components/"+id] = r.componentKeys(id)
 		entries["lifecycle/"+id] = r.lifecycleKeys(id)
+		entries["carrier/"+id] = []string{r.keys(id)[5], "carrier"}
 		entries["intent/"+id] = r.intentKey(id)
 		entries["relay/"+id] = r.relayKey(id)
 		for _, op := range []string{"clock", "sequence", "put", "inventory", "get"} {
