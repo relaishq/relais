@@ -142,6 +142,8 @@ func TestChromeRelayChange(t *testing.T) {
 	defer func() { stop(); <-heartbeatDone }()
 	script, err := os.ReadFile("chrome_page.js")
 	require.NoError(t, err)
+	cold, err := os.ReadFile("../relais-demo/web/cold-caller.js")
+	require.NoError(t, err)
 	recovery, err := os.ReadFile("../relais-demo/web/relay-change.js")
 	require.NoError(t, err)
 	mux := http.NewServeMux()
@@ -149,7 +151,7 @@ func TestChromeRelayChange(t *testing.T) {
 	mux.Handle("/calls/", plane.Handler())
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = fmt.Fprintf(w, "<!doctype html><body><script>%s\n//# sourceURL=relais-relay-change.js\n</script><script>%s</script>", recovery, script)
+		_, _ = fmt.Fprintf(w, "<!doctype html><body><script>%s</script><script>%s\n//# sourceURL=relais-relay-change.js\n</script><script>%s</script>", cold, recovery, script)
 	})
 	server := chromeHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/calls" {

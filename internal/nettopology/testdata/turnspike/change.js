@@ -1,5 +1,8 @@
 'use strict';
 
+const coldCaller = typeof module === 'undefined' ? window.relaisColdCaller : require('../../../../cmd/relais-demo/web/cold-caller.js');
+const {inboundTrack} = coldCaller;
+
 // Only the raw counters are cumulative within one inbound-rtp object.
 // Non-concealed audio is a difference of independently sampled counters.
 function newStream(previous, point, kind) {
@@ -9,35 +12,13 @@ function newStream(previous, point, kind) {
 }
 
 class RestartDecode {
+  constructor() { this.window = new coldCaller.DecodeWindow(); }
   observe(now, pair, point) {
-    const valid = ['audio','video','audioPackets','videoPackets','rate'].every(key => Number.isFinite(point[key])) && point.rate > 0;
-    if (!pair || !valid || pair !== this.pair || ['audio','video'].some(kind => newStream(this.last,point,kind))) {
-      this.pair = pair;
-      this.since = now;
-      this.base = this.middle = undefined;
-      this.audioHigh = point.audio;
-    }
-    this.last = valid ? point : undefined;
-    if (!valid || !pair) return false;
-    this.audioHigh = Math.max(this.audioHigh,point.audio);
-    point = {...point, audio:this.audioHigh};
-    if (now - this.since < 500) return false;
-    if (!this.base) {
-      this.base = {...point, now};
-      return false;
-    }
-    const advances = (next, prev) => ['audio', 'video', 'audioPackets', 'videoPackets'].every(key => next[key] > prev[key]);
-    const previous = this.middle ?? this.base;
-    if (now - previous.now < 500) return false;
-    if (!advances(point, previous)) {
-      this.base = {...point, now};
-      this.middle = undefined;
-      return false;
-    }
-    const qualified = !!this.middle && point.audio - this.base.audio >= point.rate / 10;
-    this.base = previous;
-    this.middle = {...point, now};
-    return qualified;
+    return this.window.observe(now, pair, [
+      {id:point.audioId, output:point.audio, packets:point.audioPackets, minimum:point.rate / 10,
+        raw:[point.audioPackets, point.audioTotal ?? point.audio, point.audioConcealed ?? 0, point.rate]},
+      {id:point.videoId, output:point.video, packets:point.videoPackets, minimum:1, raw:[point.videoPackets,point.video]},
+    ]);
   }
 }
 
@@ -68,17 +49,6 @@ function oldPairResult(trial) {
   if (!trial.oldPair || !trial.old && !trial.absent && !trial.other) return 'unobserved';
   if (!trial.old) return 'absent';
   return trial.absent || trial.other ? 'intermittent' : 'retained-in-samples';
-}
-
-// A retired SSRC may still have a stats row for the same MID. Select the
-// stream that most recently received a packet; an ID change resets the witness.
-function inboundTrack(rows, kind, mid) {
-  let newest;
-  for (const row of rows) {
-    if (row.type !== 'inbound-rtp' || row.mid !== mid || row.kind !== kind) continue;
-    if (!newest || (row.lastPacketReceivedTimestamp ?? -Infinity) > (newest.lastPacketReceivedTimestamp ?? -Infinity)) newest = row;
-  }
-  return newest;
 }
 
 async function applyChange(pc, path, mids, params, generation, onOffer) {

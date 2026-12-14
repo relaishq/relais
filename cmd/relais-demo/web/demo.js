@@ -2,6 +2,7 @@
 (() => {
   const M = window.relaisMetrics;
   const A = window.relaisContinuity;
+  const cold = window.relaisColdCaller;
   const el = Object.fromEntries(['start','stop','move','drain','kill','audio','local','remote','summary','gap','moves','transitions','results','error','source','save','check','relay-buffer','relay-addresses','voice','ptt','voice-notice','voice-phase','voice-transcript','voice-reply','voice-timing','intro'].map((id) => [id,document.getElementById(id)]));
   const params = new URLSearchParams(location.search);
   let launchToken = new URLSearchParams(location.hash.slice(1)).get('token') || '';
@@ -289,61 +290,82 @@
     const end=performance.now()+timeout;
     while(active(s) && !predicate()) {
       if(performance.now()>end) throw new Error(message);
-      if(['failed','closed'].includes(s.pc.connectionState)) throw new Error(`connection ${s.pc.connectionState}`);
+      if(s.terminal) throw Error(s.terminal);
+      if(!s.awaitingCarrier && ['failed','closed'].includes(s.pc.connectionState)) throw new Error(`connection ${s.pc.connectionState}`);
       await sleep(50);
     }
     if(!active(s)) throw new Error('call ended');
   }
   function mediaReady(s) { return s.pc.connectionState==='connected' && s.lastVideo!==null && (s.agentMode==='voice-agent/v1' || s.latest?.audio.packetsReceived>0) && !!s.owner; }
-  async function start({source=el.source.value,baselineCount=5,headroomRatio=0.8}={}) {
+  async function start(options={},fallbackLaunch) {
     if(starting) return starting;
     if(call && !call.stopped) { if(!call.armed) throw new Error('call is not ready');return snapshot(call); }
+    starting=(async()=>{
+      try {return await startAttempt(options,fallbackLaunch);}
+      catch(err){
+        if(call?.stopRequested || fallbackLaunch || err.reason!=='cold_path_unreachable')throw err;
+        return startAttempt(options,err.launchId);
+      }
+    })().finally(()=>{starting=null;render();});
+    return starting;
+  }
+  async function startAttempt({source=el.source.value,baselineCount=5,headroomRatio=0.8},fallbackLaunch){
     if(!Number.isInteger(baselineCount) || baselineCount<1)throw new Error('baselineCount must be a positive integer');
     if(!Number.isFinite(headroomRatio) || headroomRatio<=0 || headroomRatio>1)throw new Error('headroomRatio must be greater than zero and at most one');
     if(source==='test')source='pattern';
     if(!['pattern','camera','microphone'].includes(source)) throw new Error('source must be pattern (or test), camera, or microphone');
     el.source.value=source;el['voice-timing'].textContent='';
-    const s={source,baselineCount,headroomRatio,pc:new RTCPeerConnection({bundlePolicy:'max-bundle',rtcpMuxPolicy:'require'}),...stamp(),startedAt:new Date().toISOString(),
+    const s={source,baselineCount,headroomRatio,pc:new RTCPeerConnection(cold.configuration(params.get('stun'))),...stamp(),startedAt:new Date().toISOString(),
       transitions:[],owners:[],sourceFrames:[],frames:[],frameMeta:[],contentFrames:[],counterReadFailures:[],hiddenPeriods:[],longTasks:[],baselines:[],samples:[],events:[],descriptionChanges:[],negotiations:[],restartCalls:[],sampleErrors:[],lastVideo:null,lastAudio:null,lastContent:null,maxCounter:null,armed:false,stopped:false};
     call=s;el.error.textContent='';observePage(s);attach(s);statuses(s);samples(s);
-    starting=(async()=>{
-      try {
-        // Pin the selected agent before media starts or events are armed. Status
-        // polling is diagnostic and must never decide continuity requirements.
-        const initialStatus=await json('/demo/status');resultsEnabled=!!initialStatus.results_enabled;captureAttachToken(initialStatus);s.status=initialStatus;
-        if(typeof initialStatus.selected_agent!=='string' || !initialStatus.selected_agent.trim())throw new Error('selected agent missing or invalid');
-        s.agentMode=initialStatus.selected_agent;selectedIntro(s.agentMode);
-        if(el.voice)el.voice.hidden=s.agentMode!=='voice-agent/v1';
-        if(s.agentMode==='voice-agent/v1' && source!=='microphone')throw new Error('Select Microphone and test pattern for voice-agent.');
-        if(!['on','off'].includes(initialStatus.relayBuffer))throw new Error('relay buffer mode missing or invalid');
-        s.relayBuffer=initialStatus.relayBuffer;
-        if(typeof initialStatus.launchId!=='string' || !initialStatus.launchId)throw new Error('demo launch identity missing or invalid');
-        s.launchId=initialStatus.launchId;
-        const stream=await sourceStream(s);
-        if(!active(s)){stream.getTracks().forEach((t)=>t.stop());throw new Error('call ended');}
-        s.stream=stream;el.local.srcObject=stream;
-        for(const kind of ['audio','video']) {const track=stream.getTracks().find((t)=>t.kind===kind);if(!track) throw new Error(`missing ${kind} source`);s.pc.addTransceiver(track,{direction:'sendrecv',streams:[stream]});}
-        await s.pc.setLocalDescription(await s.pc.createOffer());
-        if(!active(s)) throw new Error('call ended');
-        await waitFor(s,()=>s.pc.iceGatheringState==='complete',10000,'initial ICE gathering did not finish');
-        const relayChangeCapable=typeof RTCPeerConnection.prototype.restartIce==='function';
-        const response=await request('/calls',{method:'POST',headers:{'Content-Type':'application/sdp','X-Relais-Demo-Launch-ID':s.launchId,...(relayChangeCapable?{'Relais-Relay-Change':'true'}:{})},body:s.pc.localDescription.sdp});
-        const location=response.headers.get('Location'),body=await response.text();
-        if(response.status!==201) throw new Error(`POST /calls ${response.status}: ${body}`);
-        if(!location || !/^\/calls\/[^/]+$/.test(location)) throw new Error('invalid call Location');
-        s.resource=location;s.id=decodeURIComponent(location.split('/').at(-1));
-        if(s.agentMode==='voice-agent/v1'){s.ptt=new window.relaisPTT.Controller({request,path:`${s.resource}/agent/control`,notice:(message)=>{s.controlNotice=message;if(active(s))el['voice-notice'].textContent=message;}});voiceStatuses(s);}
-        if(!active(s)){await request(location,{method:'DELETE'});throw new Error('call ended');}
-        await s.pc.setRemoteDescription({type:'answer',sdp:body});
-        if(relayChangeCapable){
-          s.relayChange=new window.relaisRelayChange.Controller({pc:s.pc,path:s.resource,request,end:async reason=>{error(new Error(reason));try{await cleanup(s);}finally{error(new Error(reason));}}});
-          s.relayChange.open();
-        }
-        await waitFor(s,()=>mediaReady(s),15000,'media not ready; test tone may need a page click for Chrome autoplay');
-        descriptions(s);s.armed=true;s.readyAtMs=performance.now();return snapshot(s);
-      }catch(err){error(err);await cleanup(s);throw err;}finally{starting=null;render();}
-    })();
-    return starting;
+    try {
+      // Pin the selected agent before media starts or events are armed. Status
+      // polling is diagnostic and must never decide continuity requirements.
+      const initialStatus=await json('/demo/status');resultsEnabled=!!initialStatus.results_enabled;captureAttachToken(initialStatus);s.status=initialStatus;
+      if(typeof initialStatus.selected_agent!=='string' || !initialStatus.selected_agent.trim())throw new Error('selected agent missing or invalid');
+      s.agentMode=initialStatus.selected_agent;selectedIntro(s.agentMode);
+      if(el.voice)el.voice.hidden=s.agentMode!=='voice-agent/v1';
+      if(s.agentMode==='voice-agent/v1' && source!=='microphone')throw new Error('Select Microphone and test pattern for voice-agent.');
+      if(!['on','off'].includes(initialStatus.relayBuffer))throw new Error('relay buffer mode missing or invalid');
+      s.relayBuffer=initialStatus.relayBuffer;
+      if(typeof initialStatus.launchId!=='string' || !initialStatus.launchId)throw new Error('demo launch identity missing or invalid');
+      s.launchId=initialStatus.launchId;
+      if(fallbackLaunch && s.launchId!==fallbackLaunch)throw Error('demo launch changed before fallback');
+      const stream=await sourceStream(s);
+      if(!active(s)){stream.getTracks().forEach((t)=>t.stop());throw new Error('call ended');}
+      s.stream=stream;el.local.srcObject=stream;
+      for(const kind of ['audio','video']) {const track=stream.getTracks().find((t)=>t.kind===kind);if(!track) throw new Error(`missing ${kind} source`);cold.addMedia(s.pc,track,stream);}
+      const {sdp}=await cold.gather(s.pc,await s.pc.createOffer());
+      if(!active(s)) throw new Error('call ended');
+      const headers=cold.createHeaders(s.pc,!!fallbackLaunch);
+      const response=await request('/calls',{method:'POST',headers:{...headers,'X-Relais-Demo-Launch-ID':s.launchId},body:sdp});
+      const location=response.headers.get('Location'),body=await response.text();
+      if(response.status!==201) throw new Error(`POST /calls ${response.status}: ${body}`);
+      if(!location || !/^\/calls\/[^/]+$/.test(location)) throw new Error('invalid call Location');
+      s.resource=location;s.id=decodeURIComponent(location.split('/').at(-1));
+      if(s.agentMode==='voice-agent/v1'){s.ptt=new window.relaisPTT.Controller({request,path:`${s.resource}/agent/control`,notice:(message)=>{s.controlNotice=message;if(active(s))el['voice-notice'].textContent=message;}});voiceStatuses(s);}
+      if(!active(s)){await request(location,{method:'DELETE'});throw new Error('call ended');}
+      const mode=cold.accepted(headers,response.headers,body);
+      s.awaitingCarrier=mode.carrier;
+      await s.pc.setRemoteDescription({type:'answer',sdp:body});
+      if(mode.restart){
+        s.relayChange=new window.relaisRelayChange.Controller({pc:s.pc,path:s.resource,request,decode:mode.decode,end:async(message,reason)=>{
+          if(!active(s))return;
+          s.terminal=message;s.endReason=reason;
+          if(s.armed){
+            error(new Error(message));await cleanup(s);
+            if(reason==='cold_path_unreachable' && !fallbackLaunch && !s.stopRequested && call===s)
+              await start({source,baselineCount,headroomRatio},s.launchId).catch(error);
+          }
+        }});
+        s.relayChange.stallEnabled=!mode.carrier;
+        s.relayChange.open();
+      }
+      await waitFor(s,()=>mediaReady(s),15000,'media not ready; test tone may need a page click for Chrome autoplay');
+      if(s.terminal)throw Error(s.terminal);
+      if(s.awaitingCarrier)s.relayChange.stallEnabled=true;
+      s.awaitingCarrier=false;descriptions(s);s.armed=true;s.readyAtMs=performance.now();return snapshot(s);
+    }catch(err){error(err);await cleanup(s);if(s.endReason)Object.assign(err,{reason:s.endReason,launchId:s.launchId});throw err;}
   }
   function measurement(s,begin,end,issued=begin,sourceCounterAtIssue=M.UNKNOWN) {
     const before=s.samples.filter((x)=>x.atMs<=begin).at(-1);
@@ -479,10 +501,10 @@
     s.cameraStream?.getTracks().forEach((t)=>t.stop());s.canvasStream?.getTracks().forEach((t)=>t.stop());
     s.stream?.getTracks().forEach((t)=>t.stop());
     if(s.audioContext) await s.audioContext.close();
-    if(s.resource) {try{const response=await request(s.resource,{method:'DELETE'});if(!response.ok) throw new Error(`DELETE ${response.status}`);}catch(err){s.cleanupError=String(err);error(err);}}
+    if(s.resource && s.endReason!=='cold_path_unreachable') {try{const response=await request(s.resource,{method:'DELETE'});if(!response.ok) throw new Error(`DELETE ${response.status}`);}catch(err){s.cleanupError=String(err);error(err);}}
     lastResult=snapshot(s);render();
   }
-  async function stop() {if(call)await cleanup(call);return snapshot(call);}
+  async function stop() {if(call){call.stopRequested=true;await cleanup(call);}return snapshot(call);}
   async function runChecklist() {
     const s=call;if(!s || !s.armed || s.checklist || s.script || s.busy)throw new Error('start a ready call with no other action first');
     s.checklist=true;

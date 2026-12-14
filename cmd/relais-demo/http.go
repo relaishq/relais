@@ -323,6 +323,7 @@ func (d *demo) handler(files http.Handler) http.Handler {
 	mux.Handle("DELETE /calls/{id}", proxy)
 	mux.Handle("GET /calls/{id}/events", proxy)
 	mux.Handle("POST /calls/{id}/ice-restart", proxy)
+	mux.Handle("POST /calls/{id}/media-progress", proxy)
 	mux.Handle("POST /calls/{id}/agent/control", proxy)
 	mux.HandleFunc("GET /demo/voice/{id}", d.voiceStatus)
 	mux.HandleFunc("POST /calls/{id}/move", func(w http.ResponseWriter, r *http.Request) {

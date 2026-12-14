@@ -26,9 +26,10 @@ const chromeFailure=(gate,err,phase=gate.phase)=>{
 };
 chromeGate.addCall=async()=>{
  const gate={index:chromeGate.calls.length,samples:[],timeline:[],ended:'',reconnects:0,ready:false,phase:'create-peer',phases:[],failure:null};chromeGate.calls.push(gate);
- try {
+ async function connect(hostWait){
+  gate.controller=null;
   chromePhase(gate,'create-peer');
-  const pc=new RTCPeerConnection({bundlePolicy:'max-bundle'});gate.pc=pc;
+  const pc=new RTCPeerConnection(relaisColdCaller.configuration(new URLSearchParams(location.search).get('stun')));gate.pc=pc;
   for(const method of ['restartIce','createOffer','setLocalDescription','setRemoteDescription']){
    const original=pc[method];if(typeof original!=='function')continue;
    pc[method]=function(...args){
@@ -49,20 +50,22 @@ chromeGate.addCall=async()=>{
   chromePhase(gate,'get-user-media');
   const media=await navigator.mediaDevices.getUserMedia({audio:true,video:{width:320,height:240,frameRate:30}});
   chromePhase(gate,'add-transceivers');
-  for(const track of media.getTracks())pc.addTransceiver(track,{direction:'sendrecv',streams:[media]});
+  for(const track of media.getTracks())relaisColdCaller.addMedia(pc,track,media);
   chromePhase(gate,'create-offer');
   const offer=await pc.createOffer();
   chromePhase(gate,'set-local-description');
-  await pc.setLocalDescription(offer);
   chromePhase(gate,'gather-ice');
-  while(pc.iceGatheringState!=='complete')await new Promise(r=>setTimeout(r,10));
+  const {sdp}=await relaisColdCaller.gather(pc,offer);
   chromePhase(gate,'post-call');
-  const relayChangeCapable=typeof RTCPeerConnection.prototype.restartIce==='function';
-  const response=await fetch('/calls',{method:'POST',headers:{'Content-Type':'application/sdp',...(relayChangeCapable?{'Relais-Relay-Change':'true'}:{})},body:pc.localDescription.sdp});
+  const headers=relaisColdCaller.createHeaders(pc,hostWait);
+  const response=await fetch('/calls',{method:'POST',headers,body:sdp});
   chromePhase(gate,'read-answer');
   const answer=await response.text();
   if(response.status!==201)throw Error(answer);
   gate.path=response.headers.get('Location');
+  let mode;
+  try {mode=relaisColdCaller.accepted(headers,response.headers,answer);}
+  catch(err){pc.close();for(const track of media.getTracks())track.stop();await fetch(gate.path,{method:'DELETE'});throw err;}
   chromePhase(gate,'set-remote-description');
   await pc.setRemoteDescription({type:'answer',sdp:answer});
   for(const ice of new Set(pc.getSenders().map(sender=>sender.transport?.iceTransport).filter(Boolean))){
@@ -72,30 +75,42 @@ chromeGate.addCall=async()=>{
    });
   }
   chromePhase(gate,'create-relay-controller');
-  if(relayChangeCapable){
-   gate.controller=new relaisRelayChange.Controller({pc,path:gate.path,
+  if(mode.restart){
+   gate.controller=new relaisRelayChange.Controller({pc,path:gate.path,decode:mode.decode,
     events:url=>{
      const stream=new EventSource(url);
      stream.addEventListener('relay-change',event=>chromeTimeline(gate,'relay-change-event',{generation:JSON.parse(event.data).generation}));
      return stream;
     },
     request:async(url,options)=>{
+     if(url.endsWith('/media-progress'))return fetch(url,options);
      chromeTimeline(gate,'restart-post-start');
      const response=await fetch(url,options);
      chromeTimeline(gate,'restart-post-headers',{status:response.status});
-     return {ok:response.ok,status:response.status,text:async()=>{const body=await response.text();chromeTimeline(gate,'restart-answer-read');return body;}};
-    },end:reason=>{gate.ended=reason;pc.close();}});
+     return {ok:response.ok,status:response.status,headers:response.headers,text:async()=>{const body=await response.text();chromeTimeline(gate,'restart-answer-read');return body;}};
+    },end:(message,reason)=>{
+     pc.close();for(const track of media.getTracks())track.stop();
+     if(reason==='cold_path_unreachable' && !hostWait){
+      gate.ready=false;
+      void connect(true).catch(err=>chromeFailure(gate,err));
+     }else gate.ended=message;
+    }});
    chromePhase(gate,'open-relay-controller');
+   gate.controller.stallEnabled=!mode.carrier;
    gate.controller.open();
   }
   const checkedPairs=new Set();let pairProgress;
   const sample=async()=>{
    const started=performance.now();
+   if(gate.pc!==pc || pc.connectionState==='closed')return;
    gate.phase='stats-getStats';
    const report=await pc.getStats();
+   if(gate.pc!==pc)return;
    const statsDone=performance.now();
    gate.phase='stats-observe';
-   const all=[...report.values()];gate.controller?.observe(all);
+   const all=[...report.values()];
+   if(mode.carrier && pc.connectionState==='connected')gate.controller.stallEnabled=true;
+   gate.controller?.observe(all);
    const inbound=kind=>all.find(x=>x.type==='inbound-rtp' && x.kind===kind) || {};
    const audio=inbound('audio');
    const receiver=pc.getReceivers().find(x=>x.track.kind==='audio');
@@ -123,8 +138,9 @@ chromeGate.addCall=async()=>{
    gate.phase='sampling';
    if(!gate.ended)setTimeout(()=>sample().catch(err=>chromeFailure(gate,err)),10);
   };
-  await sample();gate.ready=true;chromePhase(gate,'sampling');
- }catch(err){chromeFailure(gate,err);throw err;}
+  await sample();if(gate.pc===pc){gate.ready=true;chromePhase(gate,'sampling');}
+ }
+ try{await connect(false);}catch(err){chromeFailure(gate,err);throw err;}
 };
 chromeGate.addCall().catch(()=>{});
 //# sourceURL=chrome-relay-caller.js

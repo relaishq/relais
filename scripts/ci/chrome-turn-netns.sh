@@ -4,6 +4,8 @@
 set -euo pipefail
 : "${RELAIS_CHROME:?select the installed Chrome binary}"
 : "${RELAIS_TURN_ARTIFACTS:?select an artifact directory}"
+export RELAIS_DEMO_WEB
+RELAIS_DEMO_WEB=$(realpath "$(dirname "$0")/../../cmd/relais-demo/web")
 binary=$(realpath "${1:?path to tagged test binary}")
 # STUN always uses the same translated UDP tuple. A previous Chrome can
 # leave that tuple in conntrack after it exits. Give each trial its own NAT.
@@ -15,7 +17,7 @@ if (( $# == 1 )) || [[ $2 == cold || $2 == changes || $2 == rollbacks ]]; then
   esac
   for lane in "${lanes[@]}"; do
     case $lane in
-      cold) scenarios=(port-change different-ip udp-blocked); trials=1 ;;
+      cold) scenarios=(port-change different-ip udp-blocked demo-carrier demo-fallback); trials=1 ;;
       changes) scenarios=(healthy); trials=10 ;;
       rollbacks) scenarios=(drop-checks drop-return); trials=5 ;;
     esac
@@ -42,7 +44,7 @@ if (( $# == 1 )) || [[ $2 == cold || $2 == changes || $2 == rollbacks ]]; then
 fi
 export RELAIS_TURN_CASE="$2"
 case "$RELAIS_TURN_CASE" in
-  port-change|different-ip|udp-blocked|healthy|drop-checks|drop-return) ;;
+  port-change|different-ip|udp-blocked|demo-carrier|demo-fallback|healthy|drop-checks|drop-return) ;;
   *) echo "Unknown carrier scenario: $RELAIS_TURN_CASE" >&2; exit 2 ;;
 esac
 export RELAIS_TURN_NS="relais-c0a-$$"
@@ -102,7 +104,7 @@ inside edge iptables -t nat -A POSTROUTING -o wan -p udp -j MASQUERADE
 stun_ports=40000
 carrier_ports=40001
 case "$RELAIS_TURN_CASE" in
-  healthy|drop-checks|drop-return) stun_ports=40010-40019; carrier_ports=40020-40029 ;;
+  healthy|drop-checks|drop-return|demo-carrier|demo-fallback) stun_ports=40010-40019; carrier_ports=40020-40029 ;;
 esac
 inside home iptables -t nat -A POSTROUTING -o wan -p udp -d 192.0.2.10 -j MASQUERADE --to-ports "$stun_ports"
 inside home iptables -t nat -A POSTROUTING -o wan -p udp -d 192.0.2.11 -j MASQUERADE --to-ports "$carrier_ports"
@@ -121,7 +123,7 @@ for role in chrome worker; do
   done
 done
 case "$RELAIS_TURN_CASE" in
-  healthy|drop-checks|drop-return)
+  healthy|drop-checks|drop-return|demo-fallback)
     inside edge ip addr add 192.0.2.12/32 dev wan
     inside chrome ip route add 192.0.2.12/32 via 10.89.1.1
     inside worker ip route add 192.0.2.2/32 via 10.89.2.1
@@ -129,7 +131,7 @@ case "$RELAIS_TURN_CASE" in
     # tuple still exists in conntrack. Give each socket a translated port.
     inside home iptables -t nat -A POSTROUTING -o wan -p udp -d 192.0.2.12 -j MASQUERADE --to-ports 40030-40039
     inside edge iptables -t nat -A PREROUTING -i wan -d 192.0.2.12 -p udp --dport 45486 -j DNAT --to-destination 10.89.2.2:45486
-    if [[ $RELAIS_TURN_CASE != healthy ]]; then
+    if [[ $RELAIS_TURN_CASE == drop-* ]]; then
       inside worker nft add table ip trial
       inside worker nft add counter ip trial fault
       if [[ $RELAIS_TURN_CASE == drop-checks ]]; then
@@ -145,6 +147,9 @@ case "$RELAIS_TURN_CASE" in
   udp-blocked)
     inside home iptables -I FORWARD 1 -i lan -p udp -j DROP ;;
 esac
+if [[ $RELAIS_TURN_CASE == demo-fallback ]]; then
+  inside home iptables -t nat -I POSTROUTING 1 -o wan -p udp -d 192.0.2.11 -j SNAT --to-source 192.0.2.4:40020-40029
+fi
 inside worker "$binary" -test.v -test.run='^TestTurnSpikeChromeCarrier$' -test.timeout=150s
 if [[ $RELAIS_TURN_CASE == drop-* ]]; then
   counter=$(inside worker nft list counter ip trial fault)

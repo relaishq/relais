@@ -1,7 +1,7 @@
 'use strict';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const capabilities = {'Relais-Relay-Change': 'true', 'Relais-Media-Progress': 'true'};
+const cold = typeof module === 'undefined' ? window.relaisColdCaller : require('../../../../cmd/relais-demo/web/cold-caller.js');
 
 // The server-side gate separately checks the typed refusal and absence of a session.
 function checkOfferStatus(scenario, status) {
@@ -10,9 +10,8 @@ function checkOfferStatus(scenario, status) {
 }
 
 function checkCapabilities(headers) {
-  for (const name of Object.keys(capabilities)) {
-    if (headers.get(name) !== 'true') throw Error('missing capability echo: ' + name);
-  }
+  const mode = cold.accepted({'Relais-Relay-Change':'true','Relais-Media-Progress':'true'}, headers, '');
+  if (!mode.decode) throw Error('missing capability echo');
 }
 
 // Keep the fixture's addresses recognizable. Chrome can also expose hostnames,
@@ -176,7 +175,7 @@ async function coldCall(gate) {
   const change = ['healthy','drop-checks','drop-return'].includes(scenario);
   // Balanced offers both media sections on nonzero ports before BUNDLE is
   // negotiated. The worker skips port-zero sections; restart A needs both MIDs.
-  const pc = new RTCPeerConnection({bundlePolicy:change ? 'balanced' : 'max-bundle', iceServers:[{urls:'stun:' + params.get('stun')}]});
+  const pc = new RTCPeerConnection({...cold.configuration('stun:' + params.get('stun')), bundlePolicy:change ? 'balanced' : 'max-bundle'});
   const stream = await navigator.mediaDevices.getUserMedia({audio:true, video:{width:320,height:240,frameRate:24}});
   pc.ontrack = ({track}) => {
     const el = document.createElement(track.kind);
@@ -187,34 +186,20 @@ async function coldCall(gate) {
   };
   try {
     for (const track of stream.getTracks()) {
-      const transceiver = pc.addTransceiver(track, {direction:'sendrecv',streams:[stream]});
-      if (change) {
-        const mime = track.kind === 'audio' ? 'audio/opus' : 'video/vp8';
-        const codecs = RTCRtpReceiver.getCapabilities(track.kind).codecs.filter(codec => codec.mimeType.toLowerCase() === mime);
-        if (!codecs.length) throw Error('missing negotiated codec ' + mime);
-        transceiver.setCodecPreferences(codecs);
-      }
+      if (change) cold.addMedia(pc,track,stream);
+      else pc.addTransceiver(track, {direction:'sendrecv',streams:[stream]});
     }
     if (typeof pc.restartIce !== 'function' || typeof pc.getStats !== 'function') throw Error('missing caller capability');
     const offer = await pc.createOffer();
-    const gatherStart = performance.now();
-    const gatherUntil = gatherStart + 1000;
-    let srflxAt;
     const stunErrors = [];
     pc.onicecandidateerror = e => stunErrors.push(e.errorCode);
-    pc.onicecandidate = e => {
-      if (e.candidate?.type === 'srflx' && srflxAt === undefined) srflxAt = performance.now();
-    };
-    await pc.setLocalDescription(offer);
-    while (pc.iceGatheringState !== 'complete' && performance.now() < Math.min(gatherUntil, (srflxAt ?? Infinity) + 100))
-      await delay(10);
-    const posted = pc.localDescription.sdp;
-    const diagnostic = {event:'offer-response', scenario, gatheringState:pc.iceGatheringState,
-      gatherMs:Math.round(performance.now() - gatherStart), srflxSeen:srflxAt !== undefined,
+    const {sdp:posted,gatherMs,srflxSeen} = await cold.gather(pc,offer);
+    const capabilities = cold.createHeaders(pc);
+    const diagnostic = {event:'offer-response', scenario, gatheringState:pc.iceGatheringState, gatherMs, srflxSeen,
       candidates:candidateLines(posted), stunErrorsAtPost:[...stunErrors]};
-    const response = await fetch('/calls', {method:'POST', headers:{'Content-Type':'application/sdp', ...capabilities}, body:posted});
+    const response = await fetch('/calls', {method:'POST', headers:capabilities, body:posted});
     diagnostic.status = response.status;
-    diagnostic.echoes = Object.fromEntries(Object.keys(capabilities).map(k => [k,response.headers.get(k)]));
+    diagnostic.echoes = Object.fromEntries(Object.keys(capabilities).filter(k => k.startsWith('Relais-')).map(k => [k,response.headers.get(k)]));
     diagnostic.statsCandidates = candidateStats(await pc.getStats());
     gate.samples.push(diagnostic);
     checkOfferStatus(scenario, response.status);

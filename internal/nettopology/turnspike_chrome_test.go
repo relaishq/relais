@@ -48,6 +48,11 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	if scenario == "" {
 		t.Skip("run through scripts/ci/chrome-turn-netns.sh")
 	}
+	require.NotEmpty(t, os.Getenv("RELAIS_DEMO_WEB"), "use the demo assets selected by chrome-turn-netns.sh")
+	if strings.HasPrefix(scenario, "demo-") {
+		runDemoCarrier(t, scenario)
+		return
+	}
 	change := slices.Contains([]string{"healthy", "drop-checks", "drop-return"}, scenario)
 	require.True(t, change || slices.Contains([]string{"port-change", "different-ip", "udp-blocked"}, scenario))
 	prefix := os.Getenv("RELAIS_TURN_NS")
@@ -68,12 +73,13 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprint(w, "<!doctype html><body><script src='/caller.js'></script></body>")
+		fmt.Fprint(w, "<!doctype html><body><script src='/cold-caller.js'></script><script src='/caller.js'></script></body>")
 	})
 	mux.HandleFunc("GET /caller.js", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
 		fmt.Fprint(w, changePage, "\n", carrierPage)
 	})
+	mux.Handle("GET /cold-caller.js", http.FileServer(http.Dir(os.Getenv("RELAIS_DEMO_WEB"))))
 	var stateMu sync.Mutex
 	var id string
 	var progress bool
@@ -227,35 +233,8 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 		w.WriteHeader(204)
 	})
 
-	var page *httptest.Server
-	require.NoError(t, withNamespace(prefix+"-chrome", func() error {
-		page = httptest.NewUnstartedServer(mux)
-		return nil
-	}))
-	page.StartTLS()
-	defer page.Close()
 	query := url.Values{"allocation": {f.public.String()}, "scenario": {scenario}, "stun": {stunAddr.String()}}
-	binary, err := os.Executable()
-	require.NoError(t, err)
-	// The browser driver also runs in the caller namespace, with its own
-	// ephemeral DevTools port and profile. The page's TLS listener lives there.
-	cmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", prefix+"-chrome", binary, "-test.run=^TestTurnSpikeBrowserProcess$", "-test.v", "-test.timeout=135s")
-	// This test binary runs one scenario and launches no other subprocesses.
-	// Adopt orphaned Chrome helpers so their exit can be proven after cmd.Wait.
-	require.NoError(t, unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0))
-	profile, err := os.MkdirTemp("", "relais-turn-chrome-")
-	require.NoError(t, err)
-	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
-	cmd.Env = append(os.Environ(), "RELAIS_TURN_PROFILE="+profile, "RELAIS_TURN_PAGE="+page.URL+"?"+query.Encode())
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err = cmd.Start(); err != nil {
-		t.Fatal(errors.Join(err, os.RemoveAll(profile))) // no browser was started
-	}
-	group := cmd.Process.Pid
-	err = cmd.Wait()
-	exitCtx, stop := context.WithTimeout(context.Background(), 8*time.Second)
-	defer stop()
-	err = errors.Join(err, removeBrowserProfile(exitCtx, group, profile, t.Logf))
+	err := runCarrierPage(t, prefix, mux, query)
 	f.wire.mu.Lock()
 	trace := f.wire.trace
 	peerChecks, lastMedia, deleted := f.wire.peerChecks, f.wire.lastMedia, f.wire.deleted
@@ -324,6 +303,39 @@ func TestTurnSpikeChromeCarrier(t *testing.T) {
 	t.Logf("last TURN RTP %+v after authenticated worker consent, last Chrome check answered at %+v", lastMedia.Sub(clock), lastAnswer.Sub(clock))
 }
 
+func runCarrierPage(t *testing.T, prefix string, mux http.Handler, query url.Values) error {
+	t.Helper()
+	var page *httptest.Server
+	require.NoError(t, withNamespace(prefix+"-chrome", func() error {
+		page = httptest.NewUnstartedServer(mux)
+		return nil
+	}))
+	page.StartTLS()
+	defer page.Close()
+	binary, err := os.Executable()
+	require.NoError(t, err)
+	// The browser driver also runs in the caller namespace, with its own
+	// ephemeral DevTools port and profile. The page's TLS listener lives there.
+	cmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", prefix+"-chrome", binary, "-test.run=^TestTurnSpikeBrowserProcess$", "-test.v", "-test.timeout=135s")
+	// This test binary runs one scenario and launches no other subprocesses.
+	// Adopt orphaned Chrome helpers so their exit can be proven after cmd.Wait.
+	require.NoError(t, unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0))
+	profile, err := os.MkdirTemp("", "relais-turn-chrome-")
+	require.NoError(t, err)
+	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
+	cmd.Env = append(os.Environ(), "RELAIS_TURN_PROFILE="+profile, "RELAIS_TURN_PAGE="+page.URL+"?"+query.Encode())
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err = cmd.Start(); err != nil {
+		t.Fatal(errors.Join(err, os.RemoveAll(profile))) // no browser was started
+	}
+	group := cmd.Process.Pid
+	err = cmd.Wait()
+	exitCtx, stop := context.WithTimeout(context.Background(), 8*time.Second)
+	defer stop()
+	err = errors.Join(err, removeBrowserProfile(exitCtx, group, profile, t.Logf))
+	return err
+}
+
 func trialDuration(t *testing.T, name string, fallback time.Duration) time.Duration {
 	t.Helper()
 	if value := os.Getenv(name); value != "" {
@@ -370,6 +382,9 @@ func TestTurnSpikeBrowserProcess(t *testing.T) {
 		}
 	}()
 	require.NoError(t, chromedp.Run(ctx, chromedp.Navigate(page)))
+	if strings.HasPrefix(os.Getenv("RELAIS_TURN_CASE"), "demo-") {
+		require.NoError(t, chromedp.Run(ctx, chromedp.Evaluate(demoBrowserGate, nil)))
+	}
 	// Stream snapshots as they arrive so failed and interrupted cases retain evidence.
 	dest := filepath.Join(os.Getenv("RELAIS_TURN_ARTIFACTS"), os.Getenv("RELAIS_TURN_CASE")+os.Getenv("RELAIS_TURN_TRIAL")+"-getStats.jsonl")
 	log, err := os.Create(dest)

@@ -69,7 +69,8 @@ for(const capable of [false,true])test(`Chrome gate samples receiver timestamps 
  const receiver={track:{kind:'audio'},getSynchronizationSources(){assert.equal(this,receiver);return [{source:999,rtpTimestamp:99},{source:123,rtpTimestamp:rtp}];}};
  class Peer {
   constructor(){this.iceGatheringState='complete';this.localDescription={sdp:'offer'};}
-  addEventListener(){} addTransceiver(){} getSenders(){return [];}
+  close(){this.connectionState='closed';}
+  addEventListener(){} removeEventListener(){} getTransceivers(){return [];} addTransceiver(){} getSenders(){return [];}
   async createOffer(){return {};}
   async setLocalDescription(){} async setRemoteDescription(){}
   getReceivers(){return [{track:{kind:'video'},getSynchronizationSources(){throw Error('wrong receiver');}},receiver];}
@@ -78,13 +79,14 @@ for(const capable of [false,true])test(`Chrome gate samples receiver timestamps 
  if(capable)Peer.prototype.restartIce=function(){};
  let now=1;
  let createHeaders;
- const timers=[],sandbox={RTCPeerConnection:Peer,navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[]})}},fetch:async(path,options)=>{if(path==='/calls')createHeaders=options.headers;return {status:201,text:async()=>'answer',headers:{get:()=>'/calls/test'}};},relaisRelayChange:{Controller:class{open(){} observe(){}}},performance:{now:()=>now},setTimeout:fn=>timers.push(fn),console:{info(){},error(){}}};
+ const timers=[],sandbox={relaisColdCaller:require('./web/cold-caller.js'),location:{search:''},URLSearchParams,RTCPeerConnection:Peer,navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[]})}},fetch:async(path,options)=>{if(path==='/calls')createHeaders=options.headers;return {status:201,text:async()=>'answer',headers:{get:key=>key==='Location'?'/calls/test':capable?'true':null}};},relaisRelayChange:{Controller:class{constructor({end}){this.end=end;}open(){} observe(){}}},performance:{now:()=>now},setTimeout:fn=>timers.push(fn),console:{info(){},error(){}}};
  sandbox.window=sandbox;
  vm.runInNewContext(fs.readFileSync(require.resolve('../crash-run/chrome_page.js'),'utf8'),sandbox);
  for(let i=0;i<30 && !sandbox.chromeGate.calls[0].ready;i++)await Promise.resolve();
  const gate=sandbox.chromeGate.calls[0];
  assert.equal(gate.ready,true,JSON.stringify(gate.failure));
  assert.equal(createHeaders['Relais-Relay-Change'],capable?'true':undefined);
+ assert.equal(createHeaders['Relais-Media-Progress'],capable?'true':undefined);
  assert.equal(!!gate.controller,capable);
  assert.equal(gate.samples[0].audio.rtpTimestamp,4800);
  assert.equal(gate.samples[0].sources.audioRTP,'RTCRtpReceiver.getSynchronizationSources().rtpTimestamp');
@@ -122,6 +124,20 @@ for(const capable of [false,true])test(`Chrome gate samples receiver timestamps 
  assert.equal(finished.ready,true);
  assert.equal(finished.phase,'sampling');
  assert.ok(finished.phases.some(p=>p.phase==='set-remote-description'));
+ if(capable){
+  sandbox.fetch=originalFetch;
+  const old=gate.pc;
+  gate.controller.end('Call ended: cold_path_unreachable','cold_path_unreachable');
+  for(let i=0;i<40 && !gate.ready;i++)await Promise.resolve();
+  assert.equal(old.connectionState,'closed');
+  assert.notEqual(gate.pc,old);
+  assert.equal(gate.ready,true);
+  assert.equal(createHeaders['Relais-Cold-Carrier'],'off');
+  assert.equal(createHeaders['Relais-Request-ID'],undefined);
+  gate.controller.end('Call ended: cold_path_unreachable','cold_path_unreachable');
+  assert.match(gate.ended,/cold_path_unreachable/);
+ }
+
 });
 
 test('event restart waits through its deadline before another stalled-media offer',async()=>{
@@ -177,27 +193,90 @@ test('an invalid-offer 400 remains a refusal rather than disabling relay changes
  await f.c.check();f.time(3000);await f.c.check();assert.equal(f.posts.length,2);assert.equal(rollbacks,0);
 });
 
-for(const capable of [false,true])test(`real demo startup declares restart capability ${capable} and keeps legacy calls`,async()=>{
- const fs=require('node:fs'),vm=require('node:vm');let headers,controllers=0;
+function demoStartup({capable=true,ends=[],partialEcho=false,stopOnEnd=false}={}){
+ const fs=require('node:fs'),vm=require('node:vm');
+ const creates=[],peers=[],deleted=[],controllers=[];
  const element=()=>({addEventListener(){},value:'pattern',replaceChildren(){},append(){},click(){},textContent:''});
  class Peer {
-  constructor(){this.connectionState='connected';this.iceGatheringState='complete';}
-  addTransceiver(){} async createOffer(){return {type:'offer',sdp:'offer'};}
+  constructor(config){this.config=config;this.connectionState='connected';this.iceGatheringState='complete';peers.push(this);}
+  addEventListener(){} removeEventListener(){} getStats(){} getTransceivers(){return [];} addTransceiver(){}
+  async createOffer(){return {type:'offer',sdp:'offer-'+peers.length};}
   async setLocalDescription(d){this.localDescription=d;} async setRemoteDescription(d){this.remoteDescription=d;}
   close(){this.connectionState='closed';}
  }
  if(capable)Peer.prototype.restartIce=function(){};
- const context={window:{relaisMetrics:require('./web/metrics.js'),relaisContinuity:require('./web/continuity.js'),relaisRelayChange:{Controller:class{constructor(){controllers++;}open(){}}},addEventListener(){}},
-  RTCPeerConnection:Peer,document:{getElementById:element,createElement:element,addEventListener(){}},
-  location:{search:'',hash:''},URLSearchParams,Headers,performance:{now:()=>10000},setInterval(){},clearInterval(){},
+ class PageController {
+  constructor(options){this.options=options;controllers.push(this);}
+  open(){const reason=ends.shift();if(reason)this.options.end('Call ended: '+reason,reason);
+   if(stopOnEnd)void context.window.relaisDemo.stop();
+  }
+  close(){}
+ }
+ const context={window:{relaisColdCaller:require('./web/cold-caller.js'),relaisMetrics:require('./web/metrics.js'),relaisContinuity:require('./web/continuity.js'),relaisRelayChange:{Controller:PageController},addEventListener(){}},
+  RTCPeerConnection:Peer,document:{getElementById:element,createElement:element,addEventListener(){},removeEventListener(){}},
+  location:{search:'?stun=stun:fixture.example:3478',hash:''},URLSearchParams,Headers,performance:{now:()=>10000},setInterval(){},clearInterval(){},clearTimeout(){},
   fetch:async(path,options)=>{
-   if(path==='/calls'){headers=options.headers;return {status:201,headers:{get:()=>'/calls/test'},text:async()=>'answer'};}
+   if(path==='/calls'){
+    creates.push(options);
+    const n=creates.length,response=new Headers({'Location':'/calls/'+n,'Relais-Request-ID':'signed-'+n});
+    if(capable){
+     response.set('Relais-Relay-Change','true');
+     if(!partialEcho)response.set('Relais-Media-Progress','true');
+    }
+    return {status:201,headers:response,text:async()=>'answer'};
+   }
+   if(options.method==='DELETE'){deleted.push(path);return {ok:true};}
    return {ok:true,text:async()=>JSON.stringify({selected_agent:'echo',relayBuffer:'on',launchId:'test'})};
   }};
- const instrument=`observePage=()=>{};attach=()=>{};statuses=()=>{};samples=()=>{};render=()=>{};waitFor=async()=>{};
- sourceStream=async s=>{s.lastVideo=1;s.latest={audio:{packetsReceived:1}};return {getTracks:()=>[{kind:'audio'},{kind:'video'}]};};`;
+ const instrument=`observePage=()=>{};attach=()=>{};statuses=()=>{};samples=()=>{};render=()=>{};
+ sourceStream=async s=>{s.owner='worker';s.lastVideo=1;s.latest={audio:{packetsReceived:1}};
+ const tracks=['audio','video'].map(kind=>({kind,stop(){}}));return {getTracks:()=>tracks};};`;
  vm.runInNewContext(fs.readFileSync(require.resolve('./web/demo.js'),'utf8').replace(/\}\)\(\);\s*$/,instrument+'})();'),context);
- const result=await context.window.relaisDemo.start();
+ return {start:()=>context.window.relaisDemo.start(),creates,peers,deleted,controllers};
+}
+for(const capable of [false,true])test(`real demo startup declares restart capability ${capable} and keeps legacy calls`,async()=>{
+ const f=demoStartup({capable});const result=await f.start();
+ const headers=f.creates[0].headers;
  assert.equal(headers.get('Relais-Relay-Change'),capable?'true':null);
- assert.equal(controllers,capable?1:0);assert.equal(result.state,'connected');
+ assert.equal(headers.get('Relais-Media-Progress'),capable?'true':null);
+ assert.equal(f.controllers.length,capable?1:0);assert.equal(result.state,'connected');
+});
+test('demo retries cold_path_unreachable once with a fresh offer and a new signaling identity',async()=>{
+ const f=demoStartup({ends:['cold_path_unreachable']});
+ assert.equal((await f.start()).id,'2');
+ assert.deepEqual(f.creates.map(r=>r.body),['offer-1','offer-2']);
+ assert.deepEqual(f.creates.map(r=>r.headers.get('Relais-Cold-Carrier')),[null,'off']);
+ assert.deepEqual(f.creates.map(r=>r.headers.get('Relais-Request-ID')),[null,null]);
+ assert.equal(f.peers[0].connectionState,'closed');assert.deepEqual(f.deleted,[]);
+ assert.deepEqual(f.peers[1].config.iceServers,[{urls:'stun:fixture.example:3478'}]);
+});
+test('demo stops on a second cold end, another terminal reason or a partial capability echo',async()=>{
+ for(const [options,message,count,deleted] of [
+  [{ends:['cold_path_unreachable','cold_path_unreachable']},/cold_path_unreachable/,2,[]],
+  [{ends:['relay_change_failed']},/relay_change_failed/,1,['/calls/1']],
+  [{partialEcho:true},/relay_unsupported/,1,['/calls/1']],
+ ]){
+  const f=demoStartup(options);await assert.rejects(f.start(),message);
+  assert.equal(f.creates.length,count);assert.deepEqual(f.deleted,deleted);
+ }
+});
+
+test('a late cold end on an armed demo call still falls back, and Stop cancels a pending fallback',async()=>{
+ const live=demoStartup();await live.start();
+ await live.controllers[0].options.end('Call ended: cold_path_unreachable','cold_path_unreachable');
+ assert.equal(live.creates.length,2);
+ assert.equal(live.creates[1].headers.get('Relais-Cold-Carrier'),'off');
+ const stopped=demoStartup({ends:['cold_path_unreachable'],stopOnEnd:true});
+ await assert.rejects(stopped.start(),/call ended/i);
+ assert.equal(stopped.creates.length,1);
+});
+
+test('a terminal cold_path_unreachable closes its stream once without an ICE restart',async()=>{
+ const f=fixture();f.c.open();
+ const event={data:JSON.stringify({reason:'cold_path_unreachable'})};
+ f.handlers.ended(event);f.handlers.ended(event);
+ await f.c.check();
+ assert.equal(f.ended,'Call ended: cold_path_unreachable');
+ assert.equal(f.stream.closed,true);
+ assert.deepEqual(f.posts,[]);
 });
