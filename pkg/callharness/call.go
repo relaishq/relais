@@ -179,7 +179,11 @@ type Call struct {
 // system and waits until the caller's connection is "connected". It fails
 // with ErrHarnessClosed once the harness is closing. Every error it returns
 // is a *DialError that carries what the caller observed.
-func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err error) {
+func (h *Harness) Dial(ctx context.Context, opts CallOptions) (*Call, error) {
+	return h.dial(ctx, opts, nil)
+}
+
+func (h *Harness) dial(ctx context.Context, opts CallOptions, configureICE func(*webrtc.SettingEngine)) (call *Call, err error) {
 	rec := newRecorder()
 	if opts.AudioTrace != nil {
 		rec.trace = &audioTrace{record: opts.AudioTrace, rec: rec}
@@ -222,7 +226,7 @@ func (h *Harness) Dial(ctx context.Context, opts CallOptions) (call *Call, err e
 	if checks == 0 {
 		checks = callerICEChecks
 	}
-	api, err := newCallerAPI(rec, opts.BrowserLikeOffer, socket, checks)
+	api, err := newCallerAPI(rec, opts.BrowserLikeOffer, socket, checks, configureICE)
 	if err != nil {
 		return nil, errors.Join(err, socket.close())
 	}
@@ -769,7 +773,7 @@ func (c *Call) close() error {
 // own loopback socket (through its UDP mux, which observes consent checks),
 // iceChecks connectivity checks per candidate pair (see callerICEChecks),
 // and a logger factory that counts SRTP decryption failures.
-func newCallerAPI(rec *recorder, browserLike bool, socket *callerSocket, iceChecks uint16) (*webrtc.API, error) {
+func newCallerAPI(rec *recorder, browserLike bool, socket *callerSocket, iceChecks uint16, configureICE func(*webrtc.SettingEngine)) (*webrtc.API, error) {
 	mediaEngine := &webrtc.MediaEngine{}
 	register := registerCallerCodecs
 	if browserLike {
@@ -788,6 +792,9 @@ func newCallerAPI(rec *recorder, browserLike bool, socket *callerSocket, iceChec
 		registry.Add(rec.trace)
 	}
 	settings := webrtc.SettingEngine{LoggerFactory: socket.loggers}
+	if configureICE != nil {
+		configureICE(&settings)
+	}
 	if rec.crypto != nil {
 		// The writer consumes secrets in memory only; it never logs them.
 		settings.SetDTLSKeyLogWriter(rec.crypto)
