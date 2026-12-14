@@ -598,7 +598,9 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 			p.relayPlacement.RUnlock() // a launcher may need to register or enroll the worker
 			w, carrier, err = p.coldPlacement(ctx, in)
 			p.relayPlacement.RLock()
-			if errors.Is(err, ErrNoTarget) {
+			if errors.Is(err, errCarrierHostWait) {
+				err = ErrNoTarget
+			} else if errors.Is(err, ErrNoTarget) {
 				err = placementErr
 			}
 			if carrier != nil {
@@ -971,7 +973,7 @@ func (p *Plane) MarkDraining(name string) error {
 }
 
 func (p *Plane) markDraining(name string) (*registration, error) {
-	if p.dynamicWorkers && !p.fixedWorkers[name] {
+	if p.dynamicWorkerName(name) {
 		p.joinMu.Lock()
 		defer p.joinMu.Unlock()
 	}

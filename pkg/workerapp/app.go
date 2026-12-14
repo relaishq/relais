@@ -74,6 +74,17 @@ func Run(ctx context.Context, args []string, options Options) error {
 		}
 		started = started.Add(when.Sub(started))
 	}
+	if *f.functionLifetime != 0 {
+		if *f.functionLifetime <= 0 || *f.connect != "dial-out" || *split || *agentName != "echo" || len(options.Agents) != 0 {
+			return errors.New("function profile requires a positive lifetime, dial-out and the legacy echo worker")
+		}
+		var endFunction context.CancelFunc
+		ctx, endFunction = context.WithDeadline(ctx, started.Add(*f.functionLifetime))
+		defer endFunction()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
 	storeConfig, limits := f.storeConfig, f.limits
 	if *f.connect != "inbound" && *f.connect != "dial-out" {
 		return fmt.Errorf("-connect must be inbound or dial-out")
@@ -245,7 +256,14 @@ func Run(ctx context.Context, args []string, options Options) error {
 		return err
 	case <-ctx.Done():
 	}
-	drainCtx, stopDrain := context.WithTimeout(context.Background(), *drainTimeout)
+	remainingDrain := *drainTimeout
+	if *f.functionLifetime > 0 {
+		remainingDrain = min(remainingDrain, time.Until(started.Add(*f.functionLifetime)))
+		if remainingDrain <= 0 {
+			return nil
+		}
+	}
+	drainCtx, stopDrain := context.WithTimeout(context.Background(), remainingDrain)
 	quiesceWorker(drainCtx, *control, *name, credential.WorkerClient(&http.Client{}, *name), worker, *taskBudget, *moveReserve)
 	if err := drainWorker(drainCtx, *control, *name, worker.SessionCount); err != nil {
 		log.Printf("worker %s: drain failed; closing remaining sessions: %v", *name, err)

@@ -63,9 +63,15 @@ func (w *registration) coldReady() bool {
 // A configured function worker serves only cold calls, even after its R1
 // pair joins. With a launcher, carrier-capable dial-out names can be reserved.
 func (p *Plane) hostPlacementLocked(w *registration) bool {
+	if launch, ok := p.config.CarrierLauncher.(*functionLauncher); ok {
+		return !launch.ownsName(w.name)
+	}
 	return p.config.CarrierCredentials == nil || w.name != p.config.CarrierWorker &&
 		(p.config.CarrierLauncher == nil || !w.carrierCapable || !w.ownerIDLocked().DialOut())
 }
+
+// Preserve the wake while its media host boots or frees a slot.
+var errCarrierHostWait = errors.New("controlplane: carrier launch unavailable, await host")
 
 func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registration, *mediaworker.CarrierConfig, error) {
 	if !p.carrierEligible(in) {
@@ -83,7 +89,7 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 		expected, err = launch.EnsureWorker(ctx, *in.Wake)
 		if err != nil || !expected.DialOut() || !expected.IsValid() {
 			<-minted
-			return nil, nil, ErrNoTarget
+			return nil, nil, errCarrierHostWait
 		}
 		name = expected.Name
 	}
@@ -111,7 +117,7 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.workers[name] != w || version != p.loadVersion || !w.coldReady() || !time.Now().Before(w.carrierAdmitUntil) || !p.mutationReady() || load.leases != 0 || w.reserved != 0 {
+	if p.workers[name] != w || expected.IsValid() && w.linkInstance != expected.Instance || version != p.loadVersion || !w.coldReady() || !time.Now().Before(w.carrierAdmitUntil) || !p.mutationReady() || load.leases != 0 || w.reserved != 0 {
 		return nil, nil, ErrNoTarget
 	}
 	w.reserved++

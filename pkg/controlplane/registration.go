@@ -148,14 +148,14 @@ func (w *registration) lastControlContact() time.Time {
 }
 
 func (p *Plane) mayRetireLocked(w *registration) bool {
-	return p.workers[w.name] == w && w.observation.idle == nil && !p.fixedWorkers[w.name] && w.observation.canReplace(w.reserved) &&
+	return p.workers[w.name] == w && w.observation.idle == nil && p.dynamicWorkerName(w.name) && w.observation.canReplace(w.reserved) &&
 		w.transfers == 0 && w.outgoingMoves == 0 && w.rollbackSlots == 0 && !w.retryingMoves &&
 		len(w.preservedIntents) == 0 && !p.recovery.hasWorkLocked(w, recoveryAll) &&
 		time.Since(w.lastControlContact()) >= max(p.config.DeadAfter, p.config.RetirementGrace)
 }
 
 func (p *Plane) retireDynamicWorkers(ctx context.Context) {
-	if !p.dynamicWorkers || !p.mutationReady() {
+	if !p.dynamicWorkers && p.config.CarrierLauncher == nil || !p.mutationReady() {
 		return
 	}
 	p.mu.Lock()

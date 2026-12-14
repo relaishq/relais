@@ -51,6 +51,7 @@ func run() error {
 	dynamic := flag.Bool("worker-registration", false, "accept authenticated workers by name without fixed addresses")
 	retirementGrace := flag.Duration("worker-retirement-grace", 0, "time to retain a recovered dynamic worker after last contact (0 uses 2m)")
 	carrierWorker := flag.String("cold-carrier-worker", "", "dial-out worker reserved for cold TURN admission")
+	functionProcess := flag.String("cold-carrier-process", "", "local relais-worker executable to invoke per reservation (-cold-carrier-worker is the name prefix)")
 	carrierProvider := flag.String("cold-carrier-provider", "static", "TURN credential provider: static or cloudflare")
 	carrierPreSwitch := flag.Duration("cold-carrier-pre-switch", 3*time.Second, "time to wait for an authenticated R1 check")
 	carrierOuter := flag.Duration("cold-carrier-change-limit", 5*time.Second, "outer bound for a TURN-origin R1 attempt")
@@ -160,6 +161,15 @@ func run() error {
 	}
 	plane.ConfigureWorkerRegistration(credential, *dynamic)
 	links := plane.ConfigureDialOut(dialOut, r)
+	if *functionProcess != "" {
+		invoke, err := newProcessInvoker(*functionProcess, listener.Addr().String(), storeConfig, *profile)
+		if err != nil {
+			return err
+		}
+		if err := plane.ConfigureFunctionLauncher(invoke); err != nil {
+			return err
+		}
+	}
 	var coverage <-chan struct{}
 	if *profile {
 		coverage, err = plane.EnableStoreProfile(ctx)

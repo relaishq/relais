@@ -127,11 +127,10 @@ knows the observed address `A`. Ordinary placement still requires an
 acknowledged worker/relay pair. The dial-out owner ID combines the signed worker name
 with the worker instance ID defined in §4.
 
-The function launcher will specify how concurrently invoked workers are named
-and authorized under §2's listed-name requirement and §4's refusal of a second
-live instance with the same name. One function can claim the reservation.
-A duplicate from an ambiguous invoke must exit without allocating. See
-[#694](https://github.com/relaishq/relais/issues/694).
+The function launcher lists one name per wake reservation. A signed hello for
+that name must match the pending launch or the stored instance. A duplicate
+invocation receives the terminal `function_gone` welcome before leg enrollment.
+See the [local function profile](0018-turn-cold-carrier.md#caller-and-admission).
 
 In the hello diagram and §3, heartbeats and worker observation use the owner ID
 from registration, including before a relay has observed a tuple. Heartbeats

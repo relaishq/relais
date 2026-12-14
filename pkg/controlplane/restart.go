@@ -284,7 +284,7 @@ func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.Ad
 		}
 		saved.StoreProfile = p.producerCoverage != nil
 		saved.Name, saved.URL, saved.Address = name, "dial-out", addr
-		saved.Dynamic = p.dynamicWorkers && !p.fixedWorkers[name]
+		saved.Dynamic = p.dynamicWorkerName(name)
 		return p.controlRecord(ctx, "worker:"+name, saved)
 	}
 	saved, err := p.linkRecord(ctx, name)
@@ -780,7 +780,7 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 		configured[worker.Name] = true
 	}
 	for name, worker := range saved {
-		if !configured[name] && p.dynamicWorkers && worker.Dynamic {
+		if !configured[name] && p.dynamicWorkerName(name) && worker.Dynamic {
 			if worker.URL == "dial-out" {
 				if p.links == nil {
 					return fmt.Errorf("controlplane: saved worker %s requires dial-out", name)

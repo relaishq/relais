@@ -113,6 +113,11 @@ func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInp
 		in.Wake = wake
 	}
 	if len(data) == 0 {
+		// Only the current store receipt can start a function. BeginWakeCreate
+		// checks it again before the worker may allocate TURN.
+		if p.config.CarrierLauncher != nil && in.Wake != nil && in.Wake.Generation != "" && (wake == nil || *wake != *in.Wake) {
+			return lease, nil, sessionstore.ErrWakeConflict
+		}
 		return lease, nil, nil
 	}
 	var intent createIntent

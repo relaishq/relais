@@ -40,8 +40,9 @@ type LinkHello struct {
 	Status     mediaworker.WorkerStatus `json:"status"`
 }
 type LinkWelcome struct {
-	Token      string `json:"token"`
-	DeathCycle uint64 `json:"death_cycle"`
+	FunctionGone bool   `json:"function_gone,omitempty"`
+	Token        string `json:"token"`
+	DeathCycle   uint64 `json:"death_cycle"`
 }
 type LinkAddress struct {
 	Address netip.AddrPort `json:"address"`
@@ -183,7 +184,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	}
 	name := req.PathValue("name")
 	entry := l.entry(name)
-	if entry == nil && (!l.plane.dynamicWorkers || l.plane.fixedWorkers[name] || !validRegistrationName(name)) {
+	if entry == nil && (!l.plane.dynamicWorkerName(name) || !validRegistrationName(name)) {
 		http.Error(rw, "worker not configured for dial-out", http.StatusForbidden)
 		return
 	}
@@ -279,7 +280,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 		cycle = old.observation.deathCycle
 	}
 	p.mu.Unlock()
-	if old == nil && (!entry.restoring || entry.instance != hello.Instance) && p.dynamicWorkers && !p.fixedWorkers[name] && (hello.Status.Sessions != 0 || len(hello.Status.Inventory) != 0) {
+	if old == nil && (!entry.restoring || entry.instance != hello.Instance) && p.dynamicWorkerName(name) && (hello.Status.Sessions != 0 || len(hello.Status.Inventory) != 0) {
 		entry.mu.Unlock()
 		http.Error(rw, "new worker must join empty", http.StatusConflict)
 		return
@@ -287,6 +288,14 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	if old != nil && old.worker != entry.remote {
 		entry.mu.Unlock()
 		http.Error(rw, "worker name uses a different command path", http.StatusConflict)
+		return
+	}
+	launch, launching := p.config.CarrierLauncher.(*functionLauncher)
+	function := launching && launch.ownsName(name)
+	if function && (!hello.Status.CarrierCapable || entry.instance != "" && entry.instance != hello.Instance || entry.instance == "" && !launch.expected(name)) {
+		entry.mu.Unlock()
+		rw.Header().Set("Content-Type", "application/octet-stream")
+		_ = workerlink.WriteValue(rw, "welcome", LinkWelcome{FunctionGone: true})
 		return
 	}
 	if entry.instance != "" && (entry.instance != hello.Instance && (old == nil || !canReplace) || entry.instance == hello.Instance && hello.Sequence <= entry.sequence) {
@@ -403,7 +412,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 			// The command stream cannot configure a relay until the hello is
 			// acknowledged. The carrier may also precede its deployment relay.
 			p.mu.Lock()
-			cold := len(p.relaySet) == 1 && p.config.CarrierCredentials != nil && hello.Status.CarrierCapable && (name == p.config.CarrierWorker || p.config.CarrierLauncher != nil)
+			cold := len(p.relaySet) == 1 && p.config.CarrierCredentials != nil && hello.Status.CarrierCapable && (function || !launching && (name == p.config.CarrierWorker || p.config.CarrierLauncher != nil))
 			p.mu.Unlock()
 			if err := p.register(name, address.Address, entry.remote, hello.Instance, !cold); err != nil {
 				return
@@ -488,7 +497,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 // against the current entry before touching the registry.
 func (l *WorkerLinks) discardUnregistered(name string, entry *linkEntry) {
 	p := l.plane
-	if !p.dynamicWorkers || p.fixedWorkers[name] {
+	if !p.dynamicWorkerName(name) {
 		return
 	}
 	p.joinMu.Lock()
