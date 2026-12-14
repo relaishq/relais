@@ -54,6 +54,11 @@ func (p *Plane) rebuildEnd(ctx context.Context, intent sessionstore.ControlInten
 		p.rebuildCall(current).rememberLease(current)
 	}
 
+	if ended {
+		if err := p.finishCarrierHangup(ctx, current); err != nil {
+			return err
+		}
+	}
 	if ended && sameTenure(current, intent.Lease) {
 		intent.Candidate = nil
 	}

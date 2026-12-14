@@ -81,6 +81,11 @@ func (p *Plane) reconcileLiveTenures(ctx context.Context, guard sessionstore.Con
 func (p *Plane) reconcileMember(ctx context.Context, guard sessionstore.ControlLease, journal sessionstore.MembershipJournal, member sessionstore.Lease) error {
 	current, err := p.store.Get(ctx, member.SessionID)
 	if errors.Is(err, sessionstore.ErrNotFound) {
+		if sessionstore.IsCarrierCall(member.SessionID) {
+			if e := p.reconcileCarrier(ctx, member.SessionID); e != nil && !errors.Is(e, sessionstore.ErrNotFound) {
+				return e
+			}
+		}
 		return p.retireMember(ctx, member, nil)
 	}
 	if err != nil {

@@ -114,7 +114,8 @@ func TestRedisScriptSlotDeclarations(t *testing.T) {
 	})
 }
 func TestRedisComputedSlotIndexesAreExplicitlyAudited(t *testing.T) {
-	allowed := map[string]bool{"i": true, "6+i*2+bank(m,i)": true, "8+w": true, "10+h": true}
+	// TestCarrierClaimAndUpdatesFenceControlAndAllocation audits the trailing control key on standalone Redis.
+	allowed := map[string]bool{"#KEYS": true, "i": true, "6+i*2+bank(m,i)": true, "8+w": true, "10+h": true}
 	for _, lua := range []string{sessionLua, componentCommitLua, componentReadLua} {
 		for _, m := range regexp.MustCompile(`KEYS\[([^\]]+)\]`).FindAllStringSubmatch(lua, -1) {
 			if _, err := strconv.Atoi(m[1]); err != nil {

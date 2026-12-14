@@ -278,7 +278,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 		cycle = old.observation.deathCycle
 	}
 	p.mu.Unlock()
-	if old == nil && p.dynamicWorkers && !p.fixedWorkers[name] && (hello.Status.Sessions != 0 || len(hello.Status.Inventory) != 0) {
+	if old == nil && (!entry.restoring || entry.instance != hello.Instance) && p.dynamicWorkers && !p.fixedWorkers[name] && (hello.Status.Sessions != 0 || len(hello.Status.Inventory) != 0) {
 		entry.mu.Unlock()
 		http.Error(rw, "new worker must join empty", http.StatusConflict)
 		return
@@ -419,6 +419,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	entry.restoring = false
 	p.mu.Lock()
 	w := p.workers[name]
+	w.carrierCapable = hello.Status.CarrierCapable
 	w.linkInstance, w.linkSequence = hello.Instance, hello.Sequence
 	w.lastContact = time.Now()
 	w.observation.deathCycle = max(w.observation.deathCycle, cycle)

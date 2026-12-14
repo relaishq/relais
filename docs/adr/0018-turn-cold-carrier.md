@@ -64,7 +64,10 @@ apply. With a single relay, losing that host can still end the call.
 
 Keep the provider minting secret with authorized ingress control/activation.
 Signal and the media host have no access. Keep the account token operator-only.
-Use a 30 min, non-renewed worker credential and revoke it at release where
+The static provider is opt-in on control. Set `-cold-carrier-worker` to a listed
+dial-out worker, `-cold-carrier-server` to its UDP4 TURN service address and
+`RELAIS_TURN_SHARED_SECRET` in the control environment. This configuration
+requires standalone Redis. Use a 30 min, non-renewed worker credential and revoke it at release where
 supported. Release on call end, abandon or shutdown. TURN Refresh can renew
 the default 600 s allocation lifetime. Credential expiry and the function's
 maximum lifetime backstop cleanup. Select a provider whose terms permit the

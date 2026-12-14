@@ -46,6 +46,7 @@ var RemoteErrors = map[string]error{
 }
 
 type CreateRequest struct {
+	Carrier     *CarrierConfig            `json:"carrier,omitempty"`
 	Authority   sessionstore.ControlLease `json:"control_authority,omitzero"`
 	Instance    string                    `json:"instance,omitempty"`
 	Target      netip.AddrPort            `json:"target,omitzero"`
@@ -90,12 +91,14 @@ const SessionInventoryLimit = 4096
 // InstalledSession is a local observation, never evidence of store ownership.
 // ExpiresAt is omitted: renewals do not change an installed tenure.
 type InstalledSession struct {
-	ID    string               `json:"id"`
-	Owner sessionstore.OwnerID `json:"owner"`
-	Epoch uint64               `json:"epoch"`
+	Carrier *CarrierInventory    `json:"carrier,omitempty"`
+	ID      string               `json:"id"`
+	Owner   sessionstore.OwnerID `json:"owner"`
+	Epoch   uint64               `json:"epoch"`
 }
 
 type WorkerStatus struct {
+	CarrierCapable bool                `json:"carrier_capable,omitempty"`
 	StoreProfile   bool                `json:"store_profile,omitempty"`
 	Instance       string              `json:"instance,omitempty"`
 	Draining       bool                `json:"draining"`
@@ -113,6 +116,44 @@ type WorkerStatus struct {
 // Session snapshots contain key material: this API must stay private.
 func (w *Worker) PrivateHandler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /sessions/{id}/carrier-answer", func(rw http.ResponseWriter, r *http.Request) {
+		if _, err := w.CommitCarrierAnswer(r.PathValue("id")); err != nil {
+			workerAPIError(rw, err)
+			return
+		}
+		rw.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /sessions/{id}/carrier-abort", func(rw http.ResponseWriter, r *http.Request) {
+		var cmd CarrierCommand
+		if !privateapi.Read(rw, r, &cmd) {
+			return
+		}
+		if cmd.Record.CallID != r.PathValue("id") {
+			workerAPIError(rw, ErrStaleTenure)
+			return
+		}
+		if err := w.AbortCarrierRestart(r.Context(), cmd); err != nil {
+			workerAPIError(rw, err)
+			return
+		}
+		rw.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /sessions/{id}/carrier-release", func(rw http.ResponseWriter, r *http.Request) {
+		var cmd CarrierCommand
+		if !privateapi.Read(rw, r, &cmd) {
+			return
+		}
+		if cmd.Record.CallID != r.PathValue("id") {
+			workerAPIError(rw, ErrStaleTenure)
+			return
+		}
+		ack, err := w.ReleaseCarrier(r.Context(), cmd)
+		if err != nil {
+			workerAPIError(rw, err)
+			return
+		}
+		privateapi.Write(rw, ack)
+	})
 	mux.HandleFunc("POST /idle-retirement", func(rw http.ResponseWriter, r *http.Request) {
 		var cmd IdleWorkerCommand
 		if !privateapi.Read(rw, r, &cmd) {
@@ -372,9 +413,10 @@ func (w *Worker) installedSessions() (bool, []InstalledSession, bool) {
 		s.mu.Lock()
 		lease := s.lease
 		fenced := s.fenced.Load()
+		carrier := s.carrierInventoryLocked()
 		s.mu.Unlock()
 		if !fenced {
-			inventory = append(inventory, InstalledSession{ID: s.id, Owner: lease.Worker, Epoch: lease.Epoch})
+			inventory = append(inventory, InstalledSession{Carrier: carrier, ID: s.id, Owner: lease.Worker, Epoch: lease.Epoch})
 		}
 	}
 	return draining, inventory, truncated

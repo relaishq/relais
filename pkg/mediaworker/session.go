@@ -162,6 +162,9 @@ func newSessionWithCarrier(w *Worker, offer *remoteOffer, carrier *carrierICE) (
 	if err != nil {
 		return nil, err
 	}
+	if carrier != nil && carrier.guard.Holder != "" {
+		id = "turn" + id
+	}
 	pwd, err := randomString(icePwdLength)
 	if err != nil {
 		return nil, err

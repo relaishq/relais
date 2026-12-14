@@ -25,6 +25,10 @@ import (
 // unfenced live source or settles and requires the existing drop/rejoin ACK.
 // Preservation is one decision for the whole worker death cycle (ADR 0013).
 type Config struct {
+	CarrierCredentials  CarrierCredentials
+	CarrierLauncher     CarrierLauncher
+	CarrierWorker       string // fixed dial-out name when no launcher is configured
+	CarrierReleaseGrace time.Duration
 	// UsageWindow is the fixed UTC reporting interval in the managed store profile.
 	UsageWindow time.Duration
 	// IdleQuietInterval enables idle proposals and empty worker retirement on a managed store profile.
@@ -50,6 +54,9 @@ type Config struct {
 }
 
 func (c Config) defaults() Config {
+	if c.CarrierReleaseGrace <= 0 {
+		c.CarrierReleaseGrace = 500 * time.Millisecond
+	}
 	c.CheckpointEnvelope = c.CheckpointEnvelope.Defaults()
 	if c.PoolSampleMaxAge <= 0 {
 		c.PoolSampleMaxAge = 5 * time.Second

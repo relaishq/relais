@@ -382,7 +382,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	m.Roles["signal"]["default"] = Profile{Formats: wakeFormats}
 	m.Roles["signal"]["wake"] = Profile{Formats: wakeFormats}
 
-	// The dial-out profile selects worker_link v4 for tokenless admission and late leg binding.
+	// The dial-out profile selects worker_link v5 for carrier inventory on the authenticated link.
 	// Both modes still exchange the existing private API and media payloads.
 	m.Roles["worker"]["dial-out"] = worker(false, false)
 	m.Roles["control"]["dial-out"] = cp

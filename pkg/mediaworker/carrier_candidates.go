@@ -65,3 +65,10 @@ func publicCarrierIPv4(ip netip.Addr) bool {
 	}
 	return true
 }
+
+// CarrierOfferEligible applies the same bundled transport and public IPv4
+// checks used to install TURN permissions on the worker.
+func CarrierOfferEligible(raw string) bool {
+	offer, err := parseOffer(raw)
+	return err == nil && len(carrierCandidates(offer, publicCarrierIPv4)) > 0
+}

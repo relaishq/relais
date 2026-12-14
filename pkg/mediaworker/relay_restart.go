@@ -71,6 +71,10 @@ func (w *Worker) AbortRelayRestart(ctx context.Context, id string, generation ui
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.abortRelayRestartLocked(generation)
+}
+
+func (s *session) abortRelayRestartLocked(generation uint64) error {
 	if s.fenced.Load() {
 		return sessionstore.ErrLeaseLost
 	}
@@ -338,7 +342,10 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	if s == nil {
 		return RestartReply{}, ErrUnknownSession
 	}
-	if s.carrier != nil && s.carrier != w.cfg.carrier {
+	s.mu.Lock()
+	heldCarrier := s.carrier != nil && s.carrier != w.cfg.carrier && !s.carrier.released
+	s.mu.Unlock()
+	if heldCarrier {
 		return RestartReply{}, ErrRelayUnsupported
 	}
 	owners, ok := w.cfg.Relay.Owners.(sessionstore.RelayAssignments)
@@ -483,6 +490,9 @@ func (s *session) currentLeg() netip.AddrPort {
 	return netip.AddrPort{}
 }
 func (s *session) relayRestartAllowed(p *pendingRestart) bool {
+	if c := s.carrier; c != nil && c.cutoff && p.ice.Relay.Leg == c.leg {
+		return false
+	}
 	s.worker.mu.Lock()
 	cutoff := s.worker.relayCutoffs[p.ice.Relay.ID]
 	s.worker.mu.Unlock()

@@ -160,6 +160,7 @@ type Memory struct {
 	controlRecords     map[string]json.RawMessage
 	controlIntents     map[string]ControlIntent
 	relayLeases        map[string]RelayLease
+	carriers           map[string]CarrierRecord
 	relayAssignments   map[string]RelayAssignment
 	relayConfirmations map[string][3]string // mode, encoded attempt, encoded episode
 	relayCommits       map[string]RelayCommit
@@ -221,11 +222,16 @@ func (m *Memory) Claim(ctx context.Context, id string, worker OwnerID, ttl time.
 		return Lease{}, ErrLeaseHeld
 	}
 
+	return m.claimLocked(ctx, id, worker, ttl), nil
+}
+
+func (m *Memory) claimLocked(ctx context.Context, id string, worker OwnerID, ttl time.Duration) Lease {
+	delete(m.carriers, id)
 	delete(m.componentRecords, id)
 	delete(m.relayAssignments, id)
 	delete(m.relayConfirmations, id)
 	delete(m.relayCommits, id)
-	return m.next(id, worker, ttl, CreateReservation(ctx)), nil
+	return m.next(id, worker, ttl, CreateReservation(ctx))
 }
 
 // Renew implements Store.
@@ -267,6 +273,9 @@ func (m *Memory) Transfer(ctx context.Context, from Lease, to OwnerID, ttl time.
 		return Lease{}, ErrLeaseLost
 	}
 
+	if rec, ok := m.carriers[from.SessionID]; ok && rec.Release != CarrierReleased {
+		return Lease{}, ErrRelayTransition
+	}
 	if intent, ok := ctx.Value(transitionIntentKey{}).(transitionIntent); ok {
 		record, exists := m.controlIntents[from.SessionID]
 		if !exists || record.Token != intent.Token || intent.ID != from.SessionID {
@@ -281,8 +290,9 @@ func (m *Memory) Transfer(ctx context.Context, from Lease, to OwnerID, ttl time.
 
 type terminalLease struct {
 	Lease
-	relaySlot string
-	ended     bool // an explicit release, as opposed to lease expiry
+	assignment RelayAssignment
+	relaySlot  string
+	ended      bool // an explicit release, as opposed to lease expiry
 }
 
 // Keep the last committed slot with its exact tenure for terminal route
@@ -293,6 +303,7 @@ func (m *Memory) retireLease(lease Lease, ended bool) {
 		for id, old := range m.ended {
 			if !now.Before(old.ExpiresAt) {
 				delete(m.ended, id)
+				delete(m.carriers, id)
 			}
 		}
 		m.endedPruneAt = now.Add(time.Minute)
@@ -304,7 +315,7 @@ func (m *Memory) retireLease(lease Lease, ended bool) {
 		}
 		lease.ExpiresAt = lease.ExpiresAt.Add(EndedRetention)
 		if now.Before(lease.ExpiresAt) {
-			m.ended[lease.SessionID] = terminalLease{Lease: lease, relaySlot: slot, ended: ended}
+			m.ended[lease.SessionID] = terminalLease{Lease: lease, assignment: m.relayAssignments[lease.SessionID], relaySlot: slot, ended: ended}
 		}
 	}
 	delete(m.leases, lease.SessionID)
@@ -339,6 +350,7 @@ func (m *Memory) Get(ctx context.Context, id string) (Lease, error) {
 				return Lease{}, ErrNotFound
 			}
 			delete(m.ended, id)
+			delete(m.carriers, id)
 		}
 		return Lease{}, ErrNotFound
 	}

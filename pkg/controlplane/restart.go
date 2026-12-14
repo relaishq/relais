@@ -52,6 +52,7 @@ type FixedWorker struct {
 	Address         netip.AddrPort  `json:"address"`
 }
 type createIntent struct {
+	Carrier     bool                          `json:"carrier,omitempty"`
 	OfferDigest string                        `json:"offer_digest,omitempty"`
 	Public      *publicCreateState            `json:"public,omitempty"`
 	Wake        *sessionstore.WakeReservation `json:"wake,omitempty"`
@@ -591,6 +592,7 @@ func (p *Plane) runManagedWork(ctx context.Context, workers []FixedWorker) error
 						p.restartLog("worker:"+worker.Name, "worker discovery name=%s error=%v", worker.Name, err)
 					}
 				}
+				p.reconcileCarriers(ctx)
 				if err := p.reconcileCreates(ctx); err != nil {
 					p.restartLog("creates", "create reconciliation error=%v", err)
 				}
@@ -667,6 +669,11 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 	fenced := old != nil && old.observation.idle != nil
 	p.mu.Unlock()
 	if fenced {
+		return nil
+	}
+	if fixed.URL == "dial-out" && err == nil && (old != nil && !old.addr.IsValid() || old == nil && (saved == nil || !saved.Address.IsValid())) {
+		// Only a signed leg token can enroll this route. The command link's
+		// status address can be on the other side of NAT.
 		return nil
 	}
 	if old != nil {
@@ -853,13 +860,14 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 		}
 	}
 	p.mu.Unlock()
-	if p.producerCoverage == nil && len(p.relaySet) == 0 && !relayReady {
+	if p.producerCoverage == nil && len(p.relaySet) == 0 && !relayReady && p.config.CarrierCredentials == nil {
 		return fmt.Errorf("controlplane: relay workers not registered: %w", ErrNotReady)
 	}
 	observations := map[string]mediaworker.InstalledSession{}
 	for _, worker := range registrations {
 		status, known := workerStatuses[worker.name]
-		if known && status.Address == worker.addr {
+		owner := p.ownerID(worker)
+		if known && (status.Address == worker.addr || owner.DialOut() && status.Instance == owner.Instance && !worker.addr.IsValid()) {
 			if !status.InventoryKnown || status.Truncated {
 				return fmt.Errorf("controlplane: worker %s inventory unavailable or truncated", worker.name)
 			}
@@ -920,7 +928,7 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 		if err := p.checkRecoveredCoverage(ctx, lease, records, intents); err != nil {
 			return err
 		}
-		if len(p.relaySet) == 0 && !relayReady {
+		if len(p.relaySet) == 0 && !relayReady && p.config.CarrierCredentials == nil {
 			return fmt.Errorf("controlplane: relay workers not registered: %w", ErrNotReady)
 		}
 	}

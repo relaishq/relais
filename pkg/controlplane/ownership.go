@@ -91,6 +91,16 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 	if !errors.Is(err, sessionstore.ErrNotFound) && !errors.Is(err, sessionstore.ErrEnded) {
 		return
 	}
+	if store, ok := p.store.(sessionstore.CarrierStore); ok && sessionstore.IsCarrierCall(c.id) {
+		if err := p.reconcileCarrier(ctx, c.id); err != nil && !errors.Is(err, sessionstore.ErrNotFound) {
+			return
+		}
+		if r, _, e := store.Carrier(ctx, c.id); e == nil && r.End != "" {
+			c.stateMu.Lock()
+			c.relayEndReason = r.End
+			c.stateMu.Unlock()
+		}
+	}
 	member, readErr := p.hasMember(ctx, lost)
 	if readErr != nil {
 		return
@@ -187,6 +197,9 @@ func (p *Plane) terminalRelay(ctx context.Context, lease sessionstore.Lease) (Re
 	}
 	if err != nil {
 		return nil, err
+	}
+	if slot == "turn:"+lease.SessionID {
+		return nil, nil
 	}
 	return p.configuredRelay(slot)
 }

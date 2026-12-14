@@ -145,7 +145,7 @@ func validateColdCreate(w http.ResponseWriter, r *http.Request, offer []byte, ca
 		http.Error(w, "expected application/sdp", http.StatusUnsupportedMediaType)
 		return call, false
 	}
-	call.input = controlplane.CreateInput{Caller: caller, Offer: string(offer), Worker: r.URL.Query().Get("worker"), RelayChange: r.Header.Get("Relais-Relay-Change") == "true", MediaProgress: r.Header.Get("Relais-Media-Progress") == "true"}
+	call.input = controlplane.CreateInput{ColdCarrierOff: r.Header.Get("Relais-Cold-Carrier") == "off", Caller: caller, Offer: string(offer), Worker: r.URL.Query().Get("worker"), RelayChange: r.Header.Get("Relais-Relay-Change") == "true", MediaProgress: r.Header.Get("Relais-Media-Progress") == "true"}
 	call.key, call.retry = retryID, retryID != ""
 	call.provided = call.retry
 	if !call.retry {

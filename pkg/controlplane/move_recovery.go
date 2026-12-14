@@ -133,6 +133,15 @@ func releaseHold(r Relay, id string, to netip.AddrPort, input map[uint32]relay.C
 // Store and transport work use the existing bounds without holding registry locks.
 func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionstore.Lease, target *registration) (res MoveResult, err error) {
 	p := m.plane
+	if store, ok := p.store.(sessionstore.CarrierStore); ok && sessionstore.IsCarrierCall(c.id) {
+		rec, _, e := store.Carrier(ctx, c.id)
+		if e != nil && !errors.Is(e, sessionstore.ErrNotFound) {
+			return res, e
+		}
+		if e == nil && (rec.Release != sessionstore.CarrierReleased || rec.End != "") {
+			return res, mediaworker.ErrRelayUnsupported
+		}
+	}
 	if p.links != nil {
 		if !p.links.startMove() {
 			return res, ErrNotReady

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -49,6 +50,8 @@ func run() error {
 	flag.Var(&registered, "worker", "name=http://worker-address or name=dial-out (repeat for each worker)")
 	dynamic := flag.Bool("worker-registration", false, "accept authenticated workers by name without fixed addresses")
 	retirementGrace := flag.Duration("worker-retirement-grace", 0, "time to retain a recovered dynamic worker after last contact (0 uses 2m)")
+	carrierWorker := flag.String("cold-carrier-worker", "", "dial-out worker reserved for cold TURN admission")
+	carrierServer := flag.String("cold-carrier-server", "", "IPv4 UDP TURN server using RELAIS_TURN_SHARED_SECRET")
 	workerCallCap := flag.Int("worker-call-cap", 0, "hard calls plus incoming reservations per worker (0 = unlimited)")
 	version := buildinfo.VersionFlag(flag.CommandLine)
 	flag.Parse()
@@ -114,8 +117,20 @@ func run() error {
 		return err
 	}
 	defer func() { _ = frames.Close() }()
+	var provider controlplane.CarrierCredentials
+	if *carrierServer != "" || *carrierWorker != "" {
+		if !store.SupportsCarriers() {
+			return sessionstore.ErrCarrierUnsupported
+		}
+		endpoint, err := netip.ParseAddrPort(*carrierServer)
+		secret := os.Getenv("RELAIS_TURN_SHARED_SECRET")
+		if err != nil || !endpoint.Addr().Is4() || endpoint.Port() == 0 || secret == "" || *carrierWorker == "" {
+			return errors.New("cold carrier requires an IPv4 TURN endpoint, a worker name and RELAIS_TURN_SHARED_SECRET")
+		}
+		provider = controlplane.StaticCarrierCredentials{Server: endpoint, Secret: []byte(secret)}
+	}
 	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
-		UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
+		CarrierCredentials: provider, CarrierWorker: *carrierWorker, UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
 		IdleQuietInterval: *idleQuiet, WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
 	})
 	if err := configureRelaySet(ctx, plane, relays); err != nil {

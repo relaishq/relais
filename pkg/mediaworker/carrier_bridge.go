@@ -2,6 +2,7 @@ package mediaworker
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -18,8 +19,9 @@ import (
 
 // CarrierConfig contains the short-lived TURN credential for one placement.
 type CarrierConfig struct {
-	Server             netip.AddrPort
-	Username, Password string
+	Server   netip.AddrPort `json:"server"`
+	Username string         `json:"username"`
+	Password string         `json:"password"`
 }
 
 // CreateCarrierSession places one cold call on a dedicated TURN allocation.
@@ -32,11 +34,15 @@ func (w *Worker) CreateCarrierSession(ctx context.Context, offer string, cfg Car
 var carrierLoopback = netip.MustParseAddrPort("127.0.0.1:0")
 
 func (w *Worker) createCarrierSession(ctx context.Context, raw string, cfg CarrierConfig, eligible func(netip.Addr) bool, local netip.AddrPort) (id, answer string, lease sessionstore.Lease, err error) {
+	return w.createAuthorizedCarrier(ctx, raw, cfg, eligible, local, sessionstore.ControlLease{})
+}
+
+func (w *Worker) createAuthorizedCarrier(ctx context.Context, raw string, cfg CarrierConfig, eligible func(netip.Addr) bool, local netip.AddrPort, guard sessionstore.ControlLease) (id, answer string, lease sessionstore.Lease, err error) {
 	leg, ok := w.conn.(*relayConn)
 	if !ok || w.cfg.SplitCheckpoints {
 		return "", "", lease, ErrRelayUnsupported
 	}
-	if w.cfg.StoreProfile {
+	if w.cfg.StoreProfile && guard.Holder == "" {
 		return "", "", lease, ErrControlAdmission
 	}
 	if w.cfg.Relay.DialOut && !w.linkReady.Load() {
@@ -83,7 +89,7 @@ func (w *Worker) createCarrierSession(ctx context.Context, raw string, cfg Carri
 	if err = b.permit(ctx, candidates); err != nil {
 		return "", "", lease, errors.Join(err, b.close())
 	}
-	c := &carrierICE{eligible: eligible, mapped: b.mapped, leg: udpAddrPort(b.local.LocalAddr()), bridge: b}
+	c := &carrierICE{guard: guard, allocation: sessionstore.CarrierAllocation{Nonce: rand.Text(), Public: b.public, Private: udpAddrPort(b.local.LocalAddr()), SlotEpoch: 1}, eligible: eligible, mapped: b.mapped, leg: udpAddrPort(b.local.LocalAddr()), bridge: b}
 	leg.peersMu.Lock()
 	if leg.carriers == nil {
 		leg.carriers = make(map[netip.AddrPort]*carrierICE)

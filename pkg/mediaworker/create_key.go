@@ -79,6 +79,7 @@ type CreateLookup struct {
 type workerCreate struct {
 	lookup  CreateLookup
 	offer   [sha256.Size]byte
+	carrier bool
 	slot    string
 	expires time.Time
 	done    bool
@@ -169,7 +170,10 @@ type createReservationReader interface {
 // A caller-supplied key alone grants no authority. The deployment record binds
 // the reservation to this installation before any session-slot effect.
 func (w *Worker) checkReservedCreate(ctx context.Context, req CreateRequest, offer [sha256.Size]byte) error {
-	store := w.cfg.Relay.Owners.(createReservationReader)
+	store, supported := w.cfg.Relay.Owners.(createReservationReader)
+	if !supported {
+		return ErrControlAdmission
+	}
 	raw, _, err := store.CreateRecord(ctx, req.Authority, req.Reservation, req.Binding)
 	if err != nil {
 		return err
@@ -177,10 +181,11 @@ func (w *Worker) checkReservedCreate(ctx context.Context, req CreateRequest, off
 	var row struct {
 		OfferDigest                          string `json:"offer_digest"`
 		Address                              netip.AddrPort
+		Carrier                              bool
 		Instance, Binding, Slot, Disposition string
 	}
 	if len(raw) == 0 || json.Unmarshal(raw, &row) != nil || row.Disposition != "" ||
-		row.OfferDigest != hex.EncodeToString(offer[:]) || row.Instance != req.Instance || row.Address != req.Target || row.Binding != req.Binding || row.Slot != req.RelaySlot {
+		row.OfferDigest != hex.EncodeToString(offer[:]) || row.Instance != req.Instance || row.Address != req.Target || row.Binding != req.Binding || row.Slot != req.RelaySlot || row.Carrier != (req.Carrier != nil) {
 		return ErrControlAdmission
 	}
 	ok, err := store.HasPendingCreate(ctx, req.Authority, req.Reservation)
@@ -195,7 +200,10 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 	offer := sha256.Sum256([]byte(req.Offer))
 	c := &w.creates
 	var dispatchErr error
-	if w.cfg.StoreProfile {
+	if req.Carrier != nil && (w.cfg.carrierUnsupported || w.cfg.Relay == nil || !w.cfg.Relay.DialOut || !w.linkReady.Load() || req.Authority.Holder == "") {
+		return CreateReply{}, ErrControlAdmission
+	}
+	if w.cfg.StoreProfile || req.Carrier != nil {
 		if req.Authority.Holder == "" {
 			return CreateReply{}, ErrControlAdmission
 		}
@@ -217,13 +225,13 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 		c.mu.Unlock()
 		return CreateReply{}, ErrCreateExpired
 	}
-	if expiry.After(now.Add(CreateRetryWindow+time.Second)) || req.Instance != w.instance || !req.Target.IsValid() || req.Target != w.LocalAddr() {
+	if expiry.After(now.Add(CreateRetryWindow+time.Second)) || req.Instance != w.instance || (req.Carrier == nil || req.Target.IsValid()) && (!req.Target.IsValid() || req.Target != w.LocalAddr()) {
 		c.mu.Unlock()
 		return CreateReply{}, ErrCreateConflict
 	}
 	if e := c.entries[q.Reservation]; e != nil {
 		defer c.mu.Unlock()
-		if e.offer != offer || e.slot != req.RelaySlot {
+		if e.offer != offer || e.slot != req.RelaySlot || e.carrier != (req.Carrier != nil) {
 			return CreateReply{}, ErrCreateConflict
 		}
 		return e.result(q)
@@ -246,7 +254,7 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 		c.mu.Unlock()
 		return CreateReply{}, ErrCreateCapacity
 	}
-	e := &workerCreate{lookup: q, offer: offer, slot: req.RelaySlot, expires: expiry}
+	e := &workerCreate{lookup: q, offer: offer, slot: req.RelaySlot, carrier: req.Carrier != nil, expires: expiry}
 	c.entries[q.Reservation] = e
 	c.mu.Unlock()
 
@@ -254,7 +262,12 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 	defer cancel()
 	ctx = sessionstore.WithCreateReservation(ctx, req.Reservation)
 	var lease sessionstore.Lease
-	id, answer, err := w.admitSession(ctx, req.Offer, req.RelaySlot, func(l sessionstore.Lease) { lease = l })
+	var id, answer string
+	if req.Carrier != nil {
+		id, answer, lease, err = w.createAuthorizedCarrier(ctx, req.Offer, *req.Carrier, publicCarrierIPv4, carrierLoopback, req.Authority)
+	} else {
+		id, answer, err = w.admitSession(ctx, req.Offer, req.RelaySlot, func(l sessionstore.Lease) { lease = l })
+	}
 	// The worker has returned and can no longer install a session for this
 	// command. Give stored failures their own wire code, distinct from a
 	// lost HTTP reply or a transport deadline.
