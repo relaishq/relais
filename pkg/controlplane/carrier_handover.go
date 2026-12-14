@@ -225,12 +225,7 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) 
 	c.relayEvent = nil
 	c.stateMu.Unlock()
 	target, err := p.pickCapacityMatching(ctx, "", nil, false, id, func(w *registration) bool {
-		// A launcher can reserve multiple function instances. Only an
-		// inbound media-host worker is identifiable as a host in that mode.
-		if p.config.CarrierLauncher != nil && w.ownerIDLocked().DialOut() {
-			return false
-		}
-		return w.ownerIDLocked() != rec.Owner && p.relayPairLocked(w, at.Slot) && w.name != p.config.CarrierWorker
+		return !p.carrierWorkerName(w.name) && w.ownerIDLocked() != rec.Owner && p.relayPairLocked(w, at.Slot)
 	})
 	if err != nil {
 		return err

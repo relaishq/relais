@@ -1,0 +1,82 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/relaishq/relais/internal/processrun"
+	"github.com/relaishq/relais/internal/workerlink"
+	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/workerapp"
+	"github.com/stretchr/testify/require"
+)
+
+// Test binary entry point for the real worker CLI in a child process.
+func TestLocalFunctionChild(t *testing.T) {
+	if os.Getenv("RELAIS_TEST_FUNCTION_CHILD") != "1" {
+		t.Skip("worker subprocess only")
+	}
+	i := slices.Index(os.Args, "--")
+	require.NotEqual(t, -1, i)
+	require.NoError(t, workerapp.Run(t.Context(), os.Args[i+1:], workerapp.Options{}))
+}
+
+func TestLocalFunctionProcessProfile(t *testing.T) {
+	addr := standaloneRestartRedis(t)
+	t.Setenv("RELAIS_WORKER_CREDENTIAL", rand.Text())
+	t.Setenv("RELAIS_SESSIONSTORE_KEY", strings.Repeat("01", 32))
+	t.Setenv("RELAIS_WORKER_MEDIA", "127.0.0.1:0")
+	t.Setenv("RELAIS_RELAY_LEG", "127.0.0.1:1")
+	t.Setenv("RELAIS_RELAY_MEDIA", "127.0.0.1:2")
+	t.Setenv("RELAIS_TURN_SHARED_SECRET", "test-control-only")
+	t.Setenv("CF_TURN_API_TOKEN", "test-control-only")
+
+	hello := make(chan controlplane.LinkHello, 1)
+	control := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg controlplane.LinkHello
+		if err := workerlink.ReadValue(r.Body, "hello", &msg); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := workerlink.WriteValue(w, "welcome", controlplane.LinkWelcome{FunctionGone: true}); err != nil {
+			t.Error(err)
+			return
+		}
+		hello <- msg
+	}))
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	control.Config.Protocols = protocols
+	control.Start()
+	t.Cleanup(control.Close)
+	binary, err := os.Executable()
+	require.NoError(t, err)
+	p, err := newProcessInvoker(binary, control.Listener.Addr().String(), processrun.StoreConfig{Address: addr, Prefix: "function-process-" + rand.Text(), OutageBudget: 30 * time.Second}, true)
+	require.NoError(t, err)
+	for _, env := range p.env {
+		key, _, _ := strings.Cut(env, "=")
+		require.NotContains(t, []string{"RELAIS_TURN_SHARED_SECRET", "CF_TURN_API_TOKEN"}, key)
+	}
+	p.env = append(p.env, "RELAIS_TEST_FUNCTION_CHILD=1")
+	p.args = append([]string{"-test.run=^TestLocalFunctionChild$", "--"}, p.args...)
+	in := controlplane.FunctionInvocation{Name: "function-test", StartedAt: time.Now().Add(-30 * time.Second), Lifetime: time.Minute}
+	ctx, cancel := context.WithCancel(t.Context())
+	require.NoError(t, p.Invoke(ctx, in))
+	cancel() // the accepted invocation outlives the request
+	select {
+	case got := <-hello:
+		require.True(t, got.Status.CarrierCapable && got.Status.StoreProfile)
+		require.GreaterOrEqual(t, got.Status.CarrierWorkerAge, 30*time.Second)
+		require.Equal(t, workerlink.ContractVersion, got.Contract)
+	case <-time.After(8 * time.Second):
+		t.Fatal("local worker did not register")
+	}
+	require.Eventually(t, func() bool { return len(p.slots) == 0 }, 5*time.Second, 10*time.Millisecond, "reap the unneeded function before its deadline")
+}

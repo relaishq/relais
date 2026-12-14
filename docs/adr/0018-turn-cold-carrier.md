@@ -50,10 +50,9 @@ apply. With a single relay, losing that host can still end the call.
    identifier) qualify. This is ADR 0016's A mode. A delivery-only caller uses
    host-wait. The caller can also request host-wait on a cold create with
    `Relais-Cold-Carrier: off`.
-5. Key the function launch to the wake reservation. The function launcher's
-   naming and registration contract is deferred to [#694](https://github.com/relaishq/relais/issues/694).
-   It must address ADR 0015 §2's listed-name check and §4's duplicate-instance
-   rule for concurrent cold calls. Mint the worker's short-lived
+5. Key the function launch to the wake reservation. Control lists the name
+   for one call before invoking the function. Each invocation generates its
+   own process nonce. Mint the worker's short-lived
    credential in parallel and deliver it in memory over the authenticated
    command link. A duplicate function from an uncertain invoke exits without
    allocating. A launch or mint failure uses host-wait. Persist the lease,
@@ -69,8 +68,8 @@ apply. With a single relay, losing that host can still end the call.
 
 Keep the provider minting secret with authorized ingress control/activation.
 Signal and the media host have no access. Keep the account token operator-only.
-Both providers require standalone Redis and a listed dial-out worker selected
-with `-cold-carrier-worker`.
+Both providers require standalone Redis. For a fixed worker, select its listed
+dial-out name with `-cold-carrier-worker`.
 
 - For static TURN, set `-cold-carrier-server` to its UDP4 address and
   `RELAIS_TURN_SHARED_SECRET` in the control environment. The credential lasts 30 min.
@@ -79,6 +78,45 @@ with `-cold-carrier-worker`.
   `-cold-carrier-max-lifetime` to the deployment's enforced upper bound on worker
   lifetime. Control requests a TTL of at least 30 min and at least that bound
   plus the 1 min create retry window. The worker uses the UDP endpoint on port 3478.
+
+For the local function runtime, pass `-cold-carrier-process` the absolute path
+of the built `relais-worker` and set `-cold-carrier-worker` to a name prefix
+(up to 31 characters). Configure the wake generation's service to start the
+media host asynchronously. For example, give the systemd control template a
+`Wants=` dependency on the media-host service and allow both services to start
+together. The activation driver queues the generation with `--no-block`.
+Once control holds its lease it can invoke the function while the host boots.
+
+Set `RELAIS_RELAY_LEG` and `RELAIS_RELAY_MEDIA` to the deployment relay's UDP
+endpoints in the local control environment. Use port zero for the worker's
+local bind so simultaneous functions have distinct sockets. The child runs
+the dial-out echo worker with control's store profile, the invocation's
+`-function-started-at` and the matching `-function-lifetime`. It receives
+the worker credential and store settings. Control delivers the minted TURN
+credential only when dispatching the admitted create.
+
+Control derives the name suffix from the generation, request ID and attempt.
+The invoke, its single retry after an uncertain reply, and the wait for a link
+share one 10 s budget from attempt start. The retry keeps the name and lifetime.
+The first signed link binds the process nonce. A second process receives a terminal
+`function_gone` welcome and exits before allocation. A reconnect of the winner
+uses the stored identity. Control and dial-out workers must use worker link v8
+for this profile. Each fresh reservation gets its own name. General
+dynamic worker discovery can stay disabled. A definite launch failure leaves
+the receipt available for host placement. The local TURN allocation tests are
+`TestFunctionLauncherAmbiguousInvoke` and `TestFunctionLauncherFailureWaitsForHost`.
+
+With a function launcher, ordinary placement and handover exclude names formed
+from the configured prefix and the 32-character lowercase hex reservation suffix.
+Other carrier-capable dial-out workers can serve as ordinary hosts once their
+relay routes are ready.
+
+If the host wins and the function registers within the launch budget, the
+function stays idle without a TURN allocation. Its runtime exits at
+`CarrierMaxLifetime`, measured from invocation start. Managed idle-stop can
+retire it earlier only when the whole deployment qualifies as idle. Dynamic
+registration retirement cleans up after worker loss. Stopping a healthy unused
+function as soon as its host wins is follow-up work for [#280](https://github.com/relaishq/relais/issues/280).
 
 Configure the deployment relay as one named control slot, for example
 `-relay r1=http://relay:7006`. Give the relay matching `-relay-lease r1`

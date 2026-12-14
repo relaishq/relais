@@ -26,8 +26,7 @@ import (
 // Preservation is one decision for the whole worker death cycle (ADR 0013).
 type Config struct {
 	CarrierCredentials  CarrierCredentials
-	CarrierLauncher     CarrierLauncher
-	CarrierWorker       string // fixed dial-out name when no launcher is configured
+	CarrierWorker       string // fixed dial-out name, or the function name prefix with a launcher
 	CarrierReleaseGrace time.Duration
 	CarrierPreSwitch    time.Duration
 	CarrierOuter        time.Duration

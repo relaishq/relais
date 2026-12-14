@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestWorkerConnectionModeDefaultsToInbound(t *testing.T) {
@@ -36,4 +38,12 @@ func TestWorkerConnectionModeRejectsInvalidConfiguration(t *testing.T) {
 		}
 	}
 
+}
+
+func TestFunctionWorkerRejectsExpiredOrUnsupportedProfile(t *testing.T) {
+	args := []string{"-connect=dial-out", "-function-lifetime=1s", "-function-started-at=2000-01-01T00:00:00Z"}
+	require.ErrorIs(t, Run(t.Context(), args, Options{}), context.DeadlineExceeded)
+	for _, flag := range []string{"-connect=inbound", "-agent=demo", "-agent-split-checkpoints"} {
+		require.ErrorContains(t, Run(t.Context(), append(args, flag), Options{}), "function profile")
+	}
 }
