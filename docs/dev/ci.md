@@ -49,7 +49,9 @@ serially to protect the media timing gates. It remains outside the `build` aggre
 The advisory `chrome-turn-netns` job runs on full-path PRs targeting `main`,
 pushes to `main`, nightly runs and manual dispatches. Installed Chrome makes
 a cold call over TURN in isolated Linux namespaces. Three parallel lanes cover
-the cold-only cases, ten healthy changes to R1 and ten rollbacks. Each Chrome
+the cold-only cases, ten healthy changes to R1 and ten rollbacks. The cold
+lane also tests the operator's provider TURN check against a loopback fake
+provider. Each Chrome
 step has an eight-minute limit and each job
 has a 15-minute limit including setup. While the carrier is a
 prototype, this job runs outside the `build` aggregate and does not gate merges.
