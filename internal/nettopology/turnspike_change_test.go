@@ -106,7 +106,12 @@ func (f *carrierFixture) requireRelease(t *testing.T, id string) {
 	require.NoError(t, err)
 	if rec.Release != sessionstore.CarrierReleased {
 		require.Equal(t, rec.Slot, at.Slot)
-		require.NoError(t, f.worker.EndSession(id))
+		// The caller closed the DTLS association after confirming rollback.
+		// Require its owner's hangup receipt before counting the TURN delete.
+		require.Eventually(t, func() bool {
+			ended, err := f.store.Get(t.Context(), id)
+			return errors.Is(err, sessionstore.ErrEnded) && ended.Worker == rec.Owner && ended.Epoch == rec.Epoch
+		}, 2*time.Second, 10*time.Millisecond)
 	}
 	require.Eventually(t, func() bool {
 		f.wire.mu.Lock()

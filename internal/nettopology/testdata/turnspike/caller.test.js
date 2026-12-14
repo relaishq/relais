@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities, checkOfferStatus} = require('./caller.js');
+const {candidateLines, candidateStats, artifactRows, selected, decoded, ColdCarrierWindow, ProgressReporter, checkCapabilities, checkOfferStatus} = require('./caller.js');
 const {RestartDecode, DecodeGaps, oldPairResult, inboundTrack, applyChange} = require('./change.js');
 
 test('blocked UDP requires a 422 and reachable scenarios require a 201', () => {
@@ -169,6 +169,45 @@ test('selected nominated relay must match actual allocation address and port', (
     const old = row[key]; row[key] = bad;
     assert.equal(selected(rows,addr),undefined);
     row[key] = old;
+  }
+});
+const carrierEndpoint = '192.0.2.11:44024';
+const confirmedPair = {id:'p',type:'candidate-pair',remoteCandidateId:'r',nominated:true,state:'succeeded',responsesReceived:12};
+function carrierStats(pair, port = 44024) {
+  const rows = new Map([['t',{type:'transport',selectedCandidatePairId:pair?.id}],
+    ['r',{type:'remote-candidate',candidateType:'relay',address:'192.0.2.11',port}]]);
+  if (pair) rows.set(pair.id,pair);
+  return rows;
+}
+test('cold carrier decode continues across a pending check on the established pair', () => {
+  const window = new ColdCarrierWindow(carrierEndpoint,0,confirmedPair,0,0);
+  const checking = carrierStats({...confirmedPair,state:'in-progress',requestsSent:13,responsesReceived:12});
+  const answered = carrierStats({...confirmedPair,requestsSent:13,responsesReceived:13});
+  assert.equal(selected(checking,carrierEndpoint),undefined, 'a pending check cannot establish cold A');
+  assert.equal(window.observe(500,checking,1,1),false);
+  assert.equal(window.observe(1000,answered,2,2),false);
+  for (let now = 2500; now < 60000; now += 2500) {
+    assert.equal(window.observe(now,answered,now,now),false);
+  }
+  assert.equal(window.observe(59500,answered,59500,59500),false);
+  const finalCheck = carrierStats({...confirmedPair,state:'in-progress',requestsSent:14,responsesReceived:13});
+  assert.equal(window.observe(60000,finalCheck,60000,60000),false);
+  assert.equal(window.observe(60500,carrierStats({...confirmedPair,responsesReceived:14}),60500,60500),true);
+});
+test('cold carrier window rejects pair loss, stalled checks and stalled decode', () => {
+  const window = () => new ColdCarrierWindow(carrierEndpoint,0,confirmedPair,0,0);
+  for (const report of [carrierStats(),carrierStats({...confirmedPair,id:'other'}),
+    carrierStats({...confirmedPair,nominated:false}),carrierStats(confirmedPair,44025),
+    carrierStats({...confirmedPair,state:'failed'}),carrierStats({...confirmedPair,state:'waiting'})]) {
+    assert.throws(() => window().observe(500,report,1,1));
+  }
+  const checking = carrierStats({...confirmedPair,state:'in-progress'});
+  assert.throws(() => window().observe(2500,checking,5,5),/check did not succeed/);
+  const unanswered = window();
+  unanswered.observe(500,checking,1,1);
+  assert.throws(() => unanswered.observe(1000,carrierStats(confirmedPair),2,2),/fresh response/);
+  for (const [audio, video] of [[5,0],[0,5]]) {
+    assert.throws(() => window().observe(2500,carrierStats(confirmedPair),audio,video),/decode stopped/);
   }
 });
 test('A requires fresh decoded audio and video on the same pair after grace', () => {

@@ -367,6 +367,7 @@ func TestTurnSpikeBrowserProcess(t *testing.T) {
 	require.NoError(t, err)
 	defer log.Close()
 	deadline := time.Now().Add(115 * time.Second)
+	var lastSample json.RawMessage
 	for time.Now().Before(deadline) {
 		var g struct {
 			Done    bool
@@ -380,9 +381,14 @@ func TestTurnSpikeBrowserProcess(t *testing.T) {
 			require.NoError(t, json.Unmarshal(sample, &header))
 			if header.Event != "" {
 				t.Logf("Chrome: %s", sample)
+			} else {
+				lastSample = sample
 			}
 		}
 		if g.Done {
+			if g.Error != "" && lastSample != nil {
+				t.Logf("last Chrome stats: %s", lastSample)
+			}
 			require.Empty(t, g.Error)
 			return
 		}

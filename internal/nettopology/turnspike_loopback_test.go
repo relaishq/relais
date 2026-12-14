@@ -350,6 +350,13 @@ func loopbackChange(t *testing.T, scenario string) {
 			return now.Track("audio").Packets > moved.Track("audio").Packets && now.Track("video").Packets > moved.Track("video").Packets
 		}, 2*time.Second, 20*time.Millisecond)
 	}
+	if scenario == "drop-checks" || scenario == "delayed-answer" {
+		// These calls finish on TURN. Mirror Chrome closing its PeerConnection
+		// after rollback, so the worker receives the caller's DTLS close_notify.
+		stop()
+		<-done
+		require.NoError(t, h.Close())
+	}
 	f.requireRelease(t, call.SessionID())
 }
 

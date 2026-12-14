@@ -90,12 +90,17 @@ function artifactRows(report, ids) {
   return rows;
 }
 
-function selected(report, allocation, type = 'relay', excludedPairIDs = []) {
+function selectedNominee(report, allocation, type = 'relay') {
   const transport = [...report.values()].find(row => row.type === 'transport' && row.selectedCandidatePairId);
   const pair = report.get(transport?.selectedCandidatePairId);
   const remote = report.get(pair?.remoteCandidateId);
-  if (pair?.state === 'succeeded' && pair.nominated && !excludedPairIDs.includes(pair.id) && remote?.candidateType === type &&
+  if (pair?.nominated && remote?.candidateType === type &&
       remote.address + ':' + remote.port === allocation) return pair;
+}
+
+function selected(report, allocation, type = 'relay', excludedPairIDs = []) {
+  const pair = selectedNominee(report,allocation,type);
+  if (pair?.state === 'succeeded' && !excludedPairIDs.includes(pair.id)) return pair;
 }
 
 function decoded(report, kind, mid) {
@@ -125,6 +130,42 @@ class ProgressReporter {
     const url = (this.generation === 0 ? '/observe' : '') + path + '/media-progress';
     const response = await fetch(url, {method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(report)});
     if (response.status !== 204) throw Error('media-progress status ' + response.status);
+  }
+}
+
+// After cold A, measure continuous decode on the original selected carrier.
+class ColdCarrierWindow {
+  constructor(allocation, now, pair, audio, video) {
+    this.allocation = allocation;
+    this.start = now;
+    this.pairID = pair.id;
+    this.lastSuccess = now;
+    this.responses = pair.responsesReceived;
+    this.last = {now,audio,video};
+  }
+  observe(now, report, audio, video) {
+    const sampleWindowMs = 2500;
+    const pair = selectedNominee(report,this.allocation);
+    if (pair?.id !== this.pairID) throw Error('lost selected carrier pair');
+    // A stats sample can land between a new check and its response.
+    // Keep watching both decoders and require success within one media window.
+    if (pair.state === 'succeeded') {
+      if (this.checking && !(now - this.lastSuccess < sampleWindowMs && pair.responsesReceived > this.responses)) {
+        throw Error('carrier connectivity check did not receive a fresh response');
+      }
+      this.lastSuccess = now;
+      this.responses = pair.responsesReceived;
+      this.checking = false;
+    } else if (pair.state === 'in-progress' && now - this.lastSuccess < sampleWindowMs) {
+      this.checking = true;
+    } else {
+      throw Error('carrier connectivity check did not succeed');
+    }
+    if (now - this.last.now >= sampleWindowMs) {
+      if (!(audio > this.last.audio && video > this.last.video)) throw Error('decode stopped on carrier');
+      this.last = {now,audio,video};
+    }
+    return pair.state === 'succeeded' && this.last.now - this.start >= 60000;
   }
 }
 
@@ -187,12 +228,13 @@ async function coldCall(gate) {
     const mids = Object.fromEntries(pc.getTransceivers().map(t => [t.receiver.track.kind, t.mid]));
     if (!mids.audio || !mids.video || mids.audio === mids.video) throw Error('missing distinct bundled MIDs');
     const reporter = new ProgressReporter(0, [mids.audio,mids.video]);
-    let first, last, cut, cutResponses, callerStillAnswered = false, ack = false;
+    const allocation = params.get('allocation');
+    let coldWindow, cut, cutResponses, callerStillAnswered = false;
     const start = performance.now();
     const artifactIDs = new Map();
     while (performance.now() - start < 110000) {
       const stats = await pc.getStats();
-      const pair = selected(stats, params.get('allocation'));
+      const pair = selected(stats,allocation);
       const audio = decoded(stats, 'audio', mids.audio);
       const video = decoded(stats, 'video', mids.video);
       const now = performance.now();
@@ -201,7 +243,7 @@ async function coldCall(gate) {
         if (pair || pc.connectionState === 'connected') throw Error('ineligible path nominated');
         if (now - start > 5000) return;
       } else if (cut !== undefined) {
-        if (now - cut >= 15000 && pair?.responsesReceived > cutResponses) callerStillAnswered = true;
+        if (now - cut >= 15000 && pair?.id === coldWindow.pairID && pair.responsesReceived > cutResponses) callerStillAnswered = true;
         if (now - cut >= 34000) {
           if (!callerStillAnswered) throw Error('no Chrome-side check responses after the cut');
           const stopped = await fetch('/stopped');
@@ -210,27 +252,19 @@ async function coldCall(gate) {
         }
       } else {
         const progress = reporter.observe(now,pair?.id,audio,video);
-        if (progress && !ack) {
+        if (progress && !coldWindow) {
           await reporter.post(path,progress);
-          ack = true;
-          first = last = {now,audio,video,pair:pair.id};
+          coldWindow = new ColdCarrierWindow(allocation,now,pair,audio,video);
           if (change) {
             await changeCall(gate, pc, path, mids, params, pair.id, artifactIDs);
             return;
           }
         }
-        if (ack) {
-          if (pair?.id !== first.pair) throw Error('lost selected carrier pair');
-          if (now - last.now >= 2500) {
-            if (!(audio > last.audio && video > last.video)) throw Error('decode stopped on carrier');
-            last = {now,audio,video};
-          }
-          if (last.now - first.now >= 60000) {
-            const r = await fetch('/cut', {method:'POST'});
-            if (r.status !== 204) throw Error('consent cut failed');
-            cut = now;
-            cutResponses = pair.responsesReceived;
-          }
+        if (coldWindow?.observe(now,stats,audio,video)) {
+          const r = await fetch('/cut', {method:'POST'});
+          if (r.status !== 204) throw Error('consent cut failed');
+          cut = now;
+          cutResponses = pair.responsesReceived;
         }
       }
       await delay(500);
@@ -242,7 +276,7 @@ async function coldCall(gate) {
   }
 }
 
-if (typeof module !== 'undefined') module.exports = {candidateLines, candidateStats, artifactRows, selected, decoded, ProgressReporter, checkCapabilities, checkOfferStatus};
+if (typeof module !== 'undefined') module.exports = {candidateLines, candidateStats, artifactRows, selected, decoded, ColdCarrierWindow, ProgressReporter, checkCapabilities, checkOfferStatus};
 if (typeof window !== 'undefined') {
   window.gate = {samples:[],done:false,error:''};
   coldCall(window.gate).catch(err => {window.gate.error = String(err);}).finally(() => {window.gate.done = true;});
