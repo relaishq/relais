@@ -51,6 +51,11 @@ func TestLinkContractGolden(t *testing.T) {
 		}
 		entries[kind] = hex.EncodeToString(b.Bytes())
 	}
+	var gone bytes.Buffer
+	if err := workerlink.WriteValue(&gone, "welcome", controlplane.LinkWelcome{FunctionGone: true}); err != nil {
+		t.Fatal(err)
+	}
+	entries["function_gone"] = hex.EncodeToString(gone.Bytes())
 	data, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		t.Fatal(err)

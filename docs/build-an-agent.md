@@ -84,11 +84,8 @@ Start the example from the repository root with a private state directory.
 PORT_BASE=35600 deploy/local/start.sh -single-relay -bin bin -worker-bin bin/delayed-loopback -agent delayed-loopback/v1 -state /tmp/relais-custom-local -redis-port 19380
 ```
 
-Use the printed signal URL, CA certificate and token for the call. Without
-`-single-relay`, the launcher starts a relay set. Creating a call with a v2
-agent on that set returns HTTP 400 with code `relay_unsupported` and the
-message “unsupported relay configuration for this call (for example, custom Go
-agents require a single relay)”. Stop the topology before changing profiles.
+Use the printed signal URL, CA certificate and token for the call. Omit
+`-single-relay` to run the agent on a relay set. Stop the topology before changing profiles.
 
 ```sh
 deploy/local/stop.sh -state /tmp/relais-custom-local

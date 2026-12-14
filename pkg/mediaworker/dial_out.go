@@ -107,7 +107,7 @@ func (w *Worker) LinkHandler(handler http.Handler) http.Handler {
 
 // StatusSnapshot carries the same complete inventory as the private status API.
 func (w *Worker) StatusSnapshot() WorkerStatus {
-	status := WorkerStatus{CarrierCapable: w.cfg.Relay != nil && w.cfg.Relay.DialOut && !w.cfg.carrierUnsupported, StoreProfile: w.cfg.StoreProfile, Instance: w.instance, Address: w.LocalAddr(), Sessions: w.SessionCount(), Replay: w.ReplayStats(), Agents: w.AgentStats(), InventoryKnown: true}
+	status := WorkerStatus{CarrierCapable: w.cfg.Relay != nil && w.cfg.Relay.DialOut, StoreProfile: w.cfg.StoreProfile, Instance: w.instance, Address: w.LocalAddr(), Sessions: w.SessionCount(), Replay: w.ReplayStats(), Agents: w.AgentStats(), InventoryKnown: true}
 	if status.CarrierCapable {
 		status.CarrierWorkerAge = time.Since(w.cfg.FunctionStartedAt)
 	}

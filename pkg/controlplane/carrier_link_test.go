@@ -39,23 +39,6 @@ func (g *coldTestRelay) AllocatePacketConn(c turn.AllocateListenerConfig) (net.P
 	return discardCarrierPeer{conn}, addr, nil
 }
 
-type reservationLauncher struct {
-	owner     sessionstore.OwnerID
-	starts    map[string]sessionstore.OwnerID
-	loseFirst bool
-}
-
-func (f *reservationLauncher) EnsureWorker(_ context.Context, r sessionstore.WakeReservation) (sessionstore.OwnerID, error) {
-	if _, ok := f.starts[r.Attempt]; !ok {
-		f.starts[r.Attempt] = f.owner
-	}
-	if f.loseFirst {
-		f.loseFirst = false
-		return sessionstore.OwnerID{}, context.DeadlineExceeded
-	}
-	return f.starts[r.Attempt], nil
-}
-
 func eligibleColdInput(t *testing.T) CreateInput {
 	t.Helper()
 	data, err := os.ReadFile("../callharness/testdata/chrome-offer.sdp")
@@ -110,30 +93,50 @@ func TestColdCarrierLostRepliesAndLateEvents(t *testing.T) {
 func coldCarrierLostReplies(t *testing.T, store carrierTestStore) {
 	ctx := t.Context()
 	provider, server, gen := localColdTURN(t)
+	in := eligibleColdInput(t)
+	key := mediaworker.NewCreateKey()
+	wake, err := store.ReserveWake(ctx, in.WakeRequest(key), 10*time.Second)
+	require.NoError(t, err)
+	in.Wake = &wake
+	firstRequest, stop := context.WithCancel(ctx)
+	defer stop()
+	var starts []FunctionInvocation
+	firstRig := newFunctionRig(t, store, provider, fakeFunctionInvoker(func(_ context.Context, in FunctionInvocation) error {
+		starts = append(starts, in)
+		if len(starts) == 1 {
+			return ErrFunctionInvokeUnknown
+		}
+		stop() // the caller stops waiting before either process registers
+		return nil
+	}))
+	first := firstRig.p
+	_, err = first.publicCreate(firstRequest, key, in)
+	require.ErrorIs(t, err, ErrNoTarget)
+	require.Len(t, starts, 2)
+	require.Equal(t, starts[0], starts[1])
+
+	name := starts[0].Name
 	addr := netip.MustParseAddrPort("127.0.0.1:1")
-	worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
+	worker, err := mediaworker.New(mediaworker.Config{Name: name, FunctionStartedAt: starts[0].StartedAt, ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = worker.Close() })
-	launcher := &reservationLauncher{owner: worker.OwnerID(), starts: map[string]sessionstore.OwnerID{}, loseFirst: true}
-	connect := func(seq uint64, handler http.Handler) *Plane {
-		rig := newAdmissionRig(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }), store)
-		p := rig.p
-		p.config.CarrierCredentials = provider
-		p.config.CarrierLauncher = launcher
-		require.NoError(t, p.ConfigureRelaySet(ctx, []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: rig.links.relay}}))
-		authorizeLongControl(t, p)
-		stream, err := rig.openWorkerWithStatus(t, "a", seq, 0, netip.AddrPort{}, worker.StatusSnapshot())
+	connect := func(rig *admissionRig, seq uint64, handler http.Handler) {
+		stream, err := rig.openWorkerWithStatus(t, name, seq, 0, netip.AddrPort{}, worker.StatusSnapshot())
 		require.NoError(t, err)
 		stream.run(worker.LinkHandler(handler))
 		worker.MarkLinkReady()
-		require.Eventually(t, func() bool { p.mu.Lock(); defer p.mu.Unlock(); w := p.workers["a"]; return w != nil && w.coldReady() }, time.Second, time.Millisecond)
-		require.False(t, p.AdmissionReady(), "ordinary warm admission still waits for the deployment relay")
-		return p
+		require.Eventually(t, func() bool {
+			rig.p.mu.Lock()
+			defer rig.p.mu.Unlock()
+			w := rig.p.workers[name]
+			return w != nil && w.coldReady()
+		}, time.Second, time.Millisecond)
+		require.False(t, rig.p.AdmissionReady(), "ordinary warm admission still waits for the deployment relay")
 	}
 	h := worker.PrivateHandler()
 	// Lose the first successful worker reply after the real TURN allocation.
 	var drop atomic.Bool
-	first := connect(1, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	connect(firstRig, 1, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" && r.URL.Path == "/sessions" && drop.CompareAndSwap(false, true) {
 			inner := httptest.NewRecorder()
 			h.ServeHTTP(inner, r)
@@ -147,17 +150,10 @@ func coldCarrierLostReplies(t *testing.T, store carrierTestStore) {
 		}
 		h.ServeHTTP(w, r)
 	}))
-	in := eligibleColdInput(t)
-	key := mediaworker.NewCreateKey()
-	wake, err := store.ReserveWake(ctx, in.WakeRequest(key), 10*time.Second)
-	require.NoError(t, err)
-	in.Wake = &wake
-	_, err = first.publicCreate(ctx, key, in)
-	require.ErrorIs(t, err, ErrNoTarget)
 	_, err = first.publicCreate(ctx, key, in)
 	require.ErrorIs(t, err, mediaworker.ErrCreatePending)
 	require.EqualValues(t, 1, gen.count.Load())
-	require.Len(t, launcher.starts, 1)
+	require.Len(t, starts, 2, "the create retry used the running invocation")
 	inv := worker.StatusSnapshot().Inventory
 	require.Len(t, inv, 1)
 	require.NotNil(t, inv[0].Carrier)
@@ -172,9 +168,19 @@ func coldCarrierLostReplies(t *testing.T, store carrierTestStore) {
 	require.NotContains(t, string(records[key]), "password")
 	first.BeginShutdown()
 	require.NoError(t, store.ReleaseControl(ctx, first.restart.guard.Load().lease))
-	next := connect(2, h)
-	require.NoError(t, next.rebuild(ctx, []FixedWorker{{Name: "a", URL: "dial-out"}}))
-	require.False(t, next.workers["a"].addr.IsValid(), "rebuild cannot enroll the worker status address as a relay route")
+	nextRig := newFunctionRig(t, store, provider, fakeFunctionInvoker(func(context.Context, FunctionInvocation) error {
+		t.Fatal("recovery invoked another function")
+		return nil
+	}))
+	next := nextRig.p
+	// The duplicate arrives first. Only the journal on the new control knows the winner.
+	duplicate := mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + "duplicate", InventoryKnown: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
+	_, err = nextRig.openWorkerWithStatus(t, name, 1, 0, netip.AddrPort{}, duplicate)
+	require.ErrorIs(t, err, errFunctionGone)
+	connect(nextRig, 2, h)
+	require.NoError(t, next.rebuild(ctx, nil))
+	require.Equal(t, rec.Owner, next.ownerID(next.workers[name]))
+	require.False(t, next.workers[name].addr.IsValid(), "rebuild cannot enroll the worker status address as a relay route")
 	answer, err := next.publicCreate(ctx, key, in)
 	require.NoError(t, err)
 	require.Equal(t, inv[0].ID, answer.ID)

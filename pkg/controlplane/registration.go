@@ -155,13 +155,13 @@ func (p *Plane) mayRetireLocked(w *registration) bool {
 }
 
 func (p *Plane) retireDynamicWorkers(ctx context.Context) {
-	if !p.dynamicWorkers || !p.mutationReady() {
+	if !p.dynamicWorkers && p.launcher == nil || !p.mutationReady() {
 		return
 	}
 	p.mu.Lock()
 	var retired []*registration
 	for _, w := range p.workers {
-		if p.mayRetireLocked(w) {
+		if p.dynamicWorkerName(w.name) && p.mayRetireLocked(w) {
 			retired = append(retired, w)
 		}
 	}

@@ -226,6 +226,14 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	if err != nil {
 		return m, err
 	}
+	agentRelayState, err := constant(root, "pkg/mediaworker/relay_restart.go", "agentRelayStateVersion")
+	if err != nil {
+		return m, err
+	}
+	relayTransport, err := constant(root, "internal/componentcodec/relay.go", "RelayTransportVersion")
+	if err != nil {
+		return m, err
+	}
 	v2, err := constant(root, "pkg/mediaworker/agent_v2.go", "v2SessionStateVersion")
 	if err != nil {
 		return m, err
@@ -294,7 +302,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 		}
 		return true
 	})
-	reads = append(reads, split, relayState)
+	reads = append(reads, split, relayState, agentRelayState)
 	slices.Sort(reads)
 	reads = slices.Compact(reads)
 	state := func(writes []int) Format {
@@ -382,7 +390,7 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	m.Roles["signal"]["default"] = Profile{Formats: wakeFormats}
 	m.Roles["signal"]["wake"] = Profile{Formats: wakeFormats}
 
-	// The dial-out profile selects worker_link v7 for carrier admission age and inventory on the authenticated link.
+	// The dial-out profile selects the versioned worker link for authenticated carrier admission.
 	// Both modes still exchange the existing private API and media payloads.
 	m.Roles["worker"]["dial-out"] = worker(false, false)
 	m.Roles["control"]["dial-out"] = cp
@@ -417,7 +425,12 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 			formats["store_contract"] = Format{Reads: []int{1, 3, 4, 5, 6, 7, m.StoreContract}, Writes: writes, Continues: []int{1, 3, 4, 5, 6, 7, m.StoreContract}}
 		}
 		if role == "worker" || role == "control" {
-			formats["snapshot"] = Format{Reads: reads, Writes: []int{relayState}, Continues: []int{relayState}}
+			formats["snapshot"] = Format{Reads: reads, Writes: []int{split, relayState, agentRelayState}, Continues: []int{split, relayState, agentRelayState}}
+			formats["component"] = Format{Reads: []int{component, relayTransport}, Continues: []int{component, relayTransport}}
+			if role == "worker" {
+				formats["component"] = Format{Reads: []int{component, relayTransport}, Writes: []int{component, relayTransport}, Continues: []int{component, relayTransport}}
+				formats["metadata"] = Format{Reads: []int{metadata}, Writes: []int{metadata}, Continues: []int{metadata}}
+			}
 			if role == "control" {
 				f := formats["snapshot"]
 				f.Writes = nil

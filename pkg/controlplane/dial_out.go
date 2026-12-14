@@ -66,7 +66,9 @@ func (d *DialOut) Run(ctx context.Context) error {
 			}
 		}
 		d.connected = false
-		_ = d.connect(ctx, client)
+		if err := d.connect(ctx, client); errors.Is(err, errFunctionGone) {
+			return nil
+		}
 		if d.connected {
 			delay = 0
 		} else if delay == 0 {
@@ -78,6 +80,9 @@ func (d *DialOut) Run(ctx context.Context) error {
 
 	return nil
 }
+
+var errFunctionGone = errors.New("workerlink: function invocation no longer needed")
+
 func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -139,6 +144,14 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 	var welcome LinkWelcome
 	if err := workerlink.ReadValue(resp.Body, "welcome", &welcome); err != nil {
 		return err
+	}
+	if welcome.FunctionGone {
+		if d.started {
+			// A reconnect can still own a live session. Only its lease and the
+			// normal death/rejoin procedure can fence that session.
+			return ErrWorkerLinkUnavailable
+		}
+		return errFunctionGone
 	}
 	d.cycle.Store(welcome.DeathCycle)
 	var address netip.AddrPort

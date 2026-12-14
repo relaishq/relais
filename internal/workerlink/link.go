@@ -19,8 +19,8 @@ import (
 	"github.com/relaishq/relais/internal/privateapi"
 )
 
-// Version 7 carries the function age for carrier admission in the signed hello.
-const ContractVersion = 7
+// Version 8 lets an unneeded function exit before allocating a carrier.
+const ContractVersion = 8
 const ChunkSize = 32 << 10 // JSON base64 plus metadata stays below 64 KiB.
 const MaxFrame = 64 << 10
 const MaxConcurrent = 64

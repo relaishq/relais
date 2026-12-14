@@ -13,7 +13,7 @@ import (
 )
 
 func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testing.T) {
-	for _, reason := range []string{"identity_parse", "offer_parse", "component_mode", "agent_v2", "identity", "missing_relay", "relay_slot", "pending_credentials", "required_mid"} {
+	for _, reason := range []string{"identity_parse", "offer_parse", "identity", "missing_relay", "relay_slot", "pending_credentials", "required_mid"} {
 		t.Run(reason, func(t *testing.T) {
 			var mu sync.Mutex
 			var initial, refused []byte
@@ -48,16 +48,12 @@ func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testin
 			req := RestartRequest{Offer: offer, Generation: 1, Slot: "r2"}
 			s := w.session(id)
 			s.mu.Lock()
-			original, component, pending := s.state, s.componentMode, s.pendingRestart
+			original, pending := s.state, s.pendingRestart
 			switch reason {
 			case "identity_parse":
 				req.Offer = "invalid SDP a=ice-pwd:malformed-secret"
 			case "offer_parse":
 				req.Offer = strings.ReplaceAll(offer, "a=setup:actpass", "a=setup:passive")
-			case "component_mode":
-				s.componentMode = true
-			case "agent_v2":
-				s.state.Agent.V2 = &v2Envelope{}
 			case "identity":
 				req.Offer = strings.ReplaceAll(offer, "a=ssrc:123", "a=ssrc:456")
 			case "missing_relay":
@@ -72,7 +68,7 @@ func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testin
 			s.mu.Unlock()
 			defer func() {
 				s.mu.Lock()
-				s.state, s.componentMode, s.pendingRestart = original, component, pending
+				s.state, s.pendingRestart = original, pending
 				s.mu.Unlock()
 			}()
 			_, err = w.RestartRelaySession(ctx, id, req)
