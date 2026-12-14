@@ -413,7 +413,7 @@ python3 deploy/aws/boot/ready.py --store-policy "$STACK_NAME" "$AWS_REGION"
 
 | Store identity | ACL boundary |
 | --- | --- |
-| `relay` | Selectors separate Lua key declaration, ownership/route reads, relay-tenure/route writes and lifecycle cleanup deletes. Cannot directly write a worker lease, read snapshot/frame ciphertext, allocate epochs or load scripts. No snapshot encryption key. |
+| `relay` | Selectors separate Lua key declaration, ownership/route reads, relay-tenure/route writes and lifecycle cleanup deletes. The route fence uses `HMGET` on `relais:preview:control:{control}`. This grants reads of named fields in that hash. Cannot directly write a worker lease, read snapshot/frame ciphertext, allocate epochs or load scripts. No snapshot encryption key. |
 | `worker` | Explicit session, encrypted snapshot/frame, index, route and fencing commands under `relais:preview:*`, including component `TYPE`/`HEXISTS` and cold-node `SCRIPT LOAD`. No administrative command category. |
 | `control` | Its own password and the same explicit namespace commands. Current control opens the full store; do not claim a read-only identity. |
 

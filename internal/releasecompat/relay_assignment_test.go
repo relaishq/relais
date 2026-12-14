@@ -27,9 +27,10 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 	// Contract 16 records relay retirement under key layout 10.
 	// Contract 17 fences dispatch on retirement stop targets under key layout 11.
 	// Contract 18 keys leases and worker indexes by process identity under key layout 12.
-	require.Equal(t, 18, m.StoreContract)
+	// Contract 19 fences relay routes by control authority; key layout 12 is unchanged.
+	require.Equal(t, 19, m.StoreContract)
 	require.Equal(t, 12, m.KeyContract)
-	require.Equal(t, 26, m.HTTPContract)
+	require.Equal(t, 27, m.HTTPContract)
 	for role, profiles := range m.Roles {
 		for name, profile := range profiles {
 			if f, exists := profile.Formats["store_contract"]; exists {

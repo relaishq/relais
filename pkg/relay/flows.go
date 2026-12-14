@@ -103,18 +103,24 @@ type callerFlows struct {
 }
 
 // flow is where a caller's packets go: a worker, for a session.
+type workerLeg struct {
+	addr  netip.AddrPort
+	owner sessionstore.OwnerID
+}
+
 type flow struct {
+	owner   sessionstore.OwnerID
 	worker  netip.AddrPort
 	session string
 	epoch   uint64 // trusted move/restore generation; zero only for legacy address-only stores
 }
 
-func (t *flowTable) noteEpoch(id string, worker netip.AddrPort, epoch uint64) {
+func (t *flowTable) noteEpoch(id string, leg workerLeg, epoch uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, c := range t.sessions[id] {
 		for _, f := range []*flow{c.route, c.candidate} {
-			if f != nil && f.session == id && f.worker == worker && epoch >= f.epoch {
+			if f != nil && f.session == id && f.worker == leg.addr && f.owner == leg.owner && epoch >= f.epoch {
 				f.epoch = epoch
 			}
 		}
@@ -178,25 +184,25 @@ func newFlowTable(limits flowLimits) *flowTable {
 // store: the candidate's worker when the request is for the candidate's
 // session, or else the route's worker when it is for the route's session.
 // Either records the request, so its worker's answer can be matched.
-func (t *flowTable) routeSTUN(caller netip.AddrPort, session string, txID [stun.TransactionIDSize]byte, now time.Time) (netip.AddrPort, bool) {
+func (t *flowTable) routeSTUN(caller netip.AddrPort, session string, txID [stun.TransactionIDSize]byte, now time.Time) (workerLeg, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	c := t.live(caller, now)
 	switch {
 	case c == nil:
-		return netip.AddrPort{}, false
+		return workerLeg{}, false
 	case c.candidate != nil && c.candidate.session == session:
 		c.candidateChecks.record(txID, now)
 
-		return c.candidate.worker, true
+		return workerLeg{c.candidate.worker, c.candidate.owner}, true
 	case c.route != nil && c.route.session == session:
 		c.routeChecks.record(txID, now)
 		t.touch(c, now)
 
-		return c.route.worker, true
+		return workerLeg{c.route.worker, c.route.owner}, true
 	default:
-		return netip.AddrPort{}, false
+		return workerLeg{}, false
 	}
 }
 
@@ -221,17 +227,17 @@ func (t *flowTable) route(caller netip.AddrPort, now time.Time) (netip.AddrPort,
 // as it is. It reports false when the route is active for another session
 // or the table has no room for a new candidate; the request is then
 // dropped.
-func (t *flowTable) admit(caller, worker netip.AddrPort, session string, txID [stun.TransactionIDSize]byte, now time.Time) bool {
+func (t *flowTable) admit(caller netip.AddrPort, leg workerLeg, session string, txID [stun.TransactionIDSize]byte, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	t.expire(now)
 	c := t.callers[caller]
-	if c != nil && c.route != nil && c.route.worker == worker && c.route.session == session {
+	if c != nil && c.route != nil && c.route.owner == leg.owner && c.route.worker == leg.addr && c.route.session == session {
 		c.routeChecks.record(txID, now)
 		return true
 	}
-	c, ok := t.propose(caller, flow{worker: worker, session: session}, now)
+	c, ok := t.propose(caller, flow{worker: leg.addr, owner: leg.owner, session: session}, now)
 	if ok {
 		c.candidateChecks.record(txID, now)
 	}
@@ -242,7 +248,7 @@ func (t *flowTable) admit(caller, worker netip.AddrPort, session string, txID [s
 // reroute follows a change of a session's owner: when the caller's route
 // or candidate for the session is at another worker, the owner becomes the
 // caller's candidate. The confirmed route stays until the owner answers.
-func (t *flowTable) reroute(caller, owner netip.AddrPort, session string, now time.Time) bool {
+func (t *flowTable) reroute(caller netip.AddrPort, leg workerLeg, session string, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -250,13 +256,13 @@ func (t *flowTable) reroute(caller, owner netip.AddrPort, session string, now ti
 	if c == nil {
 		return false
 	}
-	if c.candidate != nil && c.candidate.session == session && c.candidate.worker != owner {
+	if c.candidate != nil && c.candidate.session == session && (c.candidate.owner != leg.owner || c.candidate.worker != leg.addr) {
 		t.dropCandidate(c)
 	}
-	if c.route == nil || c.route.session != session || c.route.worker == owner {
+	if c.route == nil || c.route.session != session || c.route.owner == leg.owner && c.route.worker == leg.addr {
 		return false
 	}
-	_, ok := t.propose(caller, flow{worker: owner, session: session}, now)
+	_, ok := t.propose(caller, flow{worker: leg.addr, owner: leg.owner, session: session}, now)
 
 	return ok
 }
@@ -275,15 +281,15 @@ func (t *flowTable) staleMove(session string, epoch uint64) bool {
 // undo the trusted move. A moved route keeps its last answered request
 // time, so it stays exactly as active as it was. A non-zero epoch raises
 // the session's applied move epoch.
-func (t *flowTable) moveSession(session string, from, to netip.AddrPort, epoch uint64) {
+func (t *flowTable) moveSession(session string, from, to workerLeg, epoch uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, c := range t.sessions[session] {
 		if c.candidate != nil && c.candidate.session == session {
 			t.dropCandidate(c)
 		}
-		if c.route != nil && c.route.session == session && (!from.IsValid() || c.route.worker == from) {
-			c.route.worker = to
+		if c.route != nil && c.route.session == session && (from == (workerLeg{}) || c.route.worker == from.addr && c.route.owner == from.owner) {
+			c.route.worker, c.route.owner = to.addr, to.owner
 			c.route.epoch = 0 // address-only moves re-read the authoritative generation
 			c.routeChecks = bindingChecks{}
 		}
@@ -300,7 +306,7 @@ func (t *flowTable) moveSession(session string, from, to netip.AddrPort, epoch u
 // is dropped with the packet instead. A worker may otherwise send only to
 // callers it holds the confirmed route of, and its binding success for one
 // of the route's requests renews the route.
-func (t *flowTable) answer(caller, worker netip.AddrPort, pkt []byte, now time.Time) (allowed bool, promoted string) {
+func (t *flowTable) answer(caller netip.AddrPort, leg workerLeg, pkt []byte, now time.Time) (allowed bool, promoted string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -309,7 +315,7 @@ func (t *flowTable) answer(caller, worker netip.AddrPort, pkt []byte, now time.T
 		return false, ""
 	}
 	txID, success := parseBindingSuccess(pkt)
-	if c.candidate != nil && c.candidate.worker == worker && success {
+	if c.candidate != nil && c.candidate.owner == leg.owner && c.candidate.worker == leg.addr && success {
 		if sentAt, nominated, ok := c.candidateChecks.answerEvidence(txID); ok {
 			// The route's session may have answered a check since this
 			// candidate was admitted.
@@ -332,7 +338,7 @@ func (t *flowTable) answer(caller, worker netip.AddrPort, pkt []byte, now time.T
 			return true, c.route.session
 		}
 	}
-	if c.route != nil && c.route.worker == worker {
+	if c.route != nil && c.route.owner == leg.owner && c.route.worker == leg.addr {
 		if success {
 			if sentAt, _, ok := c.routeChecks.answerEvidence(txID); ok {
 				c.consentBound = false
@@ -405,12 +411,12 @@ func (t *flowTable) forwardRoute(caller netip.AddrPort) (flow, bool) {
 }
 
 // sessionWorker supplies the current route on automatic hold release.
-func (t *flowTable) sessionWorker(session string, fallback netip.AddrPort) netip.AddrPort {
+func (t *flowTable) sessionLeg(session string, fallback workerLeg) workerLeg {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, c := range t.sessions[session] {
 		if c.route != nil && c.route.session == session {
-			return c.route.worker
+			return workerLeg{c.route.worker, c.route.owner}
 		}
 	}
 	return fallback
@@ -449,7 +455,7 @@ func (t *flowTable) propose(caller netip.AddrPort, f flow, now time.Time) (*call
 		return nil, false
 	}
 	if c != nil && c.candidate != nil {
-		if c.candidate.worker == f.worker && c.candidate.session == f.session {
+		if c.candidate.owner == f.owner && c.candidate.worker == f.worker && c.candidate.session == f.session {
 			return c, true
 		}
 		t.dropCandidate(c) // frees a slot for the new candidate
@@ -697,6 +703,7 @@ func (t *flowTable) renominate(c *callerFlows, now time.Time) {
 }
 
 type routeSnapshot struct {
+	owner     sessionstore.OwnerID
 	record    sessionstore.Route
 	worker    netip.AddrPort
 	nominated bool
@@ -711,7 +718,7 @@ func (t *flowTable) snapshot(caller netip.AddrPort, force bool, now time.Time) (
 	}
 	c.lastPersistQueued = now
 	c.lastPersistAuthenticated = c.lastAuthenticated
-	snapshot := routeSnapshot{record: sessionstore.Route{Caller: caller, SessionID: c.route.session, Generation: c.route.epoch, ConfirmedAt: c.confirmedAt, LastAuthenticated: c.lastAuthenticated, ExpiresAt: c.consentDeadline}, worker: c.route.worker, nominated: c.nominationPending}
+	snapshot := routeSnapshot{record: sessionstore.Route{Caller: caller, SessionID: c.route.session, Generation: c.route.epoch, ConfirmedAt: c.confirmedAt, LastAuthenticated: c.lastAuthenticated, ExpiresAt: c.consentDeadline}, owner: c.route.owner, worker: c.route.worker, nominated: c.nominationPending}
 	c.nominationPending = false
 	return snapshot, true
 }
@@ -726,7 +733,7 @@ func (t *flowTable) sessionCallers(id string) []netip.AddrPort {
 	}
 	return callers
 }
-func (t *flowTable) restore(record sessionstore.Route, worker netip.AddrPort, now time.Time) bool {
+func (t *flowTable) restore(record sessionstore.Route, leg workerLeg, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !now.Before(record.ExpiresAt) || now.Sub(record.LastAuthenticated) >= t.stickinessWindow {
@@ -738,7 +745,7 @@ func (t *flowTable) restore(record sessionstore.Route, worker netip.AddrPort, no
 	if t.routes.Len()+t.pending.Len() >= t.maxFlows {
 		return false
 	}
-	c := &callerFlows{caller: record.Caller, route: &flow{worker: worker, session: record.SessionID, epoch: record.Generation}, lastSeen: now, lastAuthenticated: record.LastAuthenticated, confirmedAt: record.ConfirmedAt, consentBound: true, consentDeadline: minTime(record.ExpiresAt, record.LastAuthenticated.Add(t.stickinessWindow))}
+	c := &callerFlows{caller: record.Caller, route: &flow{worker: leg.addr, owner: leg.owner, session: record.SessionID, epoch: record.Generation}, lastSeen: now, lastAuthenticated: record.LastAuthenticated, confirmedAt: record.ConfirmedAt, consentBound: true, consentDeadline: minTime(record.ExpiresAt, record.LastAuthenticated.Add(t.stickinessWindow))}
 	t.callers[c.caller] = c
 	c.routeElem = t.routes.PushFront(c)
 	t.index(c, record.SessionID)

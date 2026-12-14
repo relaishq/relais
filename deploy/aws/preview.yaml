@@ -729,6 +729,7 @@ Resources:
         (+hgetall +pttl +hdel +pexpireat ~relais:preview:routes:*) (+hset ~relais:preview:routes:* ~relais:preview:relay:*)
         (+hincrby ~relais:preview:relay:*) (+del ~relais:preview:state:* ~relais:preview:record:* ~relais:preview:routes:*
         ~relais:preview:setup:* ~relais:preview:checkpoint:* ~relais:preview:work:* ~relais:preview:history:*)
+        (+eval +evalsha +hmget ~relais:preview:control:{control})
       AuthenticationMode:
         Type: password
         Passwords:

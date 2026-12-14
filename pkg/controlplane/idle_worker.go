@@ -149,32 +149,12 @@ func (p *Plane) retireIdleWorker(ctx context.Context, guard sessionstore.Control
 	return nil
 }
 
-// removeInstance is conditional at the relay. Even a delayed removal cannot
+// Removal is conditional at the relay. Even a delayed removal cannot
 // revoke a new process that enrolled the same address.
 func (p *Plane) revokeIdleLegs(ctx context.Context, w *registration, target mediaworker.IdleWorkerTarget) error {
 	w.legMu.Lock()
 	defer w.legMu.Unlock()
-	p.mu.Lock()
-	relays := []Relay{p.relay}
-	if len(p.relaySet) > 0 {
-		relays = nil
-		for _, binding := range p.relaySet {
-			relays = append(relays, binding.Relay)
-		}
-	}
-	p.mu.Unlock()
-	for _, leg := range relays {
-		remote, ok := leg.(interface {
-			removeInstance(context.Context, netip.AddrPort, string) error
-		})
-		if !ok {
-			return errors.New("controlplane: relay cannot revoke an idle worker instance")
-		}
-		if err := remote.removeInstance(ctx, target.Address, target.Instance); err != nil {
-			return err
-		}
-	}
-	return nil
+	return p.removeOwnerRoutes(ctx, sessionstore.OwnerID{Name: w.name, Instance: target.Instance}, target.Address, true)
 }
 
 // The inventory challenge and enrollment must finish under the same generation.
@@ -293,7 +273,8 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 	observation.acceptedToken = req.Token
 	observation.heartbeatObserved = true
 	observation.draining = w.operatorDraining
-	next := &registration{rejoinedIdle: &workerRejoin{record: record, gate: obs}, name: w.name, addr: req.Address, instance: req.Instance, linkSequence: sequence, worker: w.worker, observation: observation, operatorDraining: w.operatorDraining}
+	observation.rejoinedIdle = &workerRejoin{record: record, gate: obs}
+	next := &registration{name: w.name, addr: req.Address, instance: req.Instance, linkSequence: sequence, worker: w.worker, observation: observation, operatorDraining: w.operatorDraining}
 	if link {
 		next.instance = w.instance // relay pairing identity
 		next.linkInstance = req.Instance
@@ -308,7 +289,7 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 // challenge and leg enrollment agree. A lost reply is retried on the next sync.
 func (p *Plane) finishWorkerWake(ctx context.Context, w *registration) error {
 	p.mu.Lock()
-	rejoin := w.rejoinedIdle
+	rejoin := w.observation.rejoinedIdle
 	if rejoin == nil || p.workers[w.name] != w || !w.observation.knowledge().relayEligible {
 		p.mu.Unlock()
 		return nil
@@ -334,7 +315,11 @@ func (p *Plane) finishWorkerWake(ctx context.Context, w *registration) error {
 	}
 
 	p.mu.Lock()
-	w.rejoinedIdle = nil
+	if p.workers[w.name] == w && w.observation.rejoinedIdle == rejoin {
+		w.observation.rejoinedIdle = nil
+		p.loadVersion++
+		p.observationChangedLocked()
+	}
 	p.mu.Unlock()
 	return nil
 }

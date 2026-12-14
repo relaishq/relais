@@ -62,7 +62,15 @@ func (p *Plane) observeHTTPInstance(ctx context.Context, name string, address ne
 		p.mu.Unlock()
 		return nil
 	}
+	old := w.ownerIDLocked()
 	p.mu.Unlock()
+	w.legMu.Lock()
+	defer w.legMu.Unlock()
+	if old.IsValid() {
+		if err := p.removeOwnerRoutes(ctx, old, address, false); err != nil {
+			return err
+		}
+	}
 	if err := p.saveRegistration(ctx, name, address, w.worker, instance); err != nil {
 		return err
 	}

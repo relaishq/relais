@@ -103,6 +103,7 @@ func TestHTTPTopologyUsesExistingMediaPaths(t *testing.T) {
 				privateURLs = append(privateURLs, relayServer.URL)
 				remoteRelay := &controlplane.RemoteRelay{URL: relayServer.URL}
 				plane := controlplane.New(remoteRelay, store)
+				owners := map[string]sessionstore.OwnerID{}
 				for _, name := range []string{"0", "1"} {
 					worker, err := mediaworker.New(mediaworker.Config{Name: name, ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}})
 					require.NoError(t, err)
@@ -110,6 +111,7 @@ func TestHTTPTopologyUsesExistingMediaPaths(t *testing.T) {
 					server := httptest.NewServer(movediag.Handler(worker.PrivateHandler()))
 					defer server.Close()
 					privateURLs = append(privateURLs, server.URL)
+					owners[name] = worker.OwnerID()
 					require.NoError(t, remoteRelay.RegisterOwner(ctx, worker.OwnerID(), worker.LocalAddr()))
 					require.NoError(t, plane.Register(name, worker.LocalAddr(), &controlplane.RemoteWorker{URL: server.URL}))
 				}
@@ -182,7 +184,7 @@ func TestHTTPTopologyUsesExistingMediaPaths(t *testing.T) {
 				status, err = plane.Status(ctx)
 				require.NoError(t, err)
 				require.Empty(t, status.Calls)
-				require.NoError(t, remoteRelay.RemoveWorker(ctx, status.Workers[0].Address))
+				require.NoError(t, remoteRelay.RemoveOwner(ctx, owners[status.Workers[0].Name], status.Workers[0].Address))
 				if !diagnostics {
 					require.Equal(t, before, movediag.Default.Snapshot())
 				}

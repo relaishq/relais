@@ -237,7 +237,7 @@ func TestRelayLegOnlyCarriesWorkersToTheirOwnCallers(t *testing.T) {
 		"malformed datagram dropped")
 
 	// A removed worker is an outsider again.
-	sys.relay.RemoveWorker(workerA.addr())
+	require.NoError(t, sys.relay.RemoveOwner(t.Context(), relayFixtureOwner(workerA.addr()), workerA.addr()))
 	workerA.sendTo(t, caller.addr(), dtlsReply, sys.relay.WorkerAddr())
 	caller.expectNothing(t)
 
@@ -647,8 +647,8 @@ func BenchmarkCallerPacket(b *testing.B) {
 	txID := stun.NewTransactionID()
 	success, err := stun.Build(stun.NewTransactionIDSetter(txID), stun.BindingSuccess, stun.Fingerprint)
 	require.NoError(b, err)
-	require.True(b, r.flows.admit(caller, worker, sessionA, txID, time.Now()))
-	allowed, promoted := r.flows.answer(caller, worker, success.Raw, time.Now())
+	require.True(b, r.flows.admit(caller, testLeg(worker), sessionA, txID, time.Now()))
+	allowed, promoted := r.flows.answer(caller, testLeg(worker), success.Raw, time.Now())
 	require.True(b, allowed && promoted == sessionA)
 
 	buf := make([]byte, MaxHeaderLen+1200)

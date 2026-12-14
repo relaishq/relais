@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/relayleg"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 var (
@@ -35,29 +36,30 @@ type heldPacket struct {
 // sessionHold brackets one move with a drain barrier and a bounded queue.
 // Its fields are protected by forwardMu; timeout releases it automatically.
 type sessionHold struct {
-	id               string
-	barrier          uint64
-	source           netip.AddrPort
-	worker           netip.AddrPort
-	ready            chan struct{}
-	acknowledged     bool
-	barrierTimedOut  bool
-	released         chan struct{}
-	timer            *time.Timer
-	queue            []heldPacket
-	bytes            int
-	replay           bool
-	replaying        bool
-	delivered        map[uint32]uint64
-	replayInbound    map[uint32]uint64
-	replayTrimmed    map[uint32]uint64
-	replayComplete   bool
-	replayCheckpoint bool
-	replayResult     ReplayResult
-	queuedHigh       map[uint32]uint64
-	replayGeneration uint64
-	replayTarget     netip.AddrPort
-	replayTenure     uint64
+	sourceOwner, workerOwner sessionstore.OwnerID
+	id                       string
+	barrier                  uint64
+	source                   netip.AddrPort
+	worker                   netip.AddrPort
+	ready                    chan struct{}
+	acknowledged             bool
+	barrierTimedOut          bool
+	released                 chan struct{}
+	timer                    *time.Timer
+	queue                    []heldPacket
+	bytes                    int
+	replay                   bool
+	replaying                bool
+	delivered                map[uint32]uint64
+	replayInbound            map[uint32]uint64
+	replayTrimmed            map[uint32]uint64
+	replayComplete           bool
+	replayCheckpoint         bool
+	replayResult             ReplayResult
+	queuedHigh               map[uint32]uint64
+	replayGeneration         uint64
+	replayTarget             netip.AddrPort
+	replayTenure             uint64
 	// drainNonce and drained track the post-export output drain marker.
 	drainNonce uint64
 	drained    chan struct{}
@@ -73,12 +75,19 @@ type sessionHold struct {
 // move aborts. HoldTimeout starts only after acknowledgement, bounding the
 // later coordination phase. Queue memory and concurrent holds are bounded.
 func (r *Relay) HoldSession(ctx context.Context, id string, from netip.AddrPort) error {
-	from = unmap(from)
-	if id == "" || !r.registered(from) {
+	return r.holdSession(ctx, id, r.commandLeg(from, sessionstore.OwnerID{}))
+}
+func (r *Relay) holdSession(ctx context.Context, id string, source workerLeg) error {
+	from := source.addr
+	r.forwardMu.Lock()
+	if id == "" || !r.liveLeg(source) {
+		r.forwardMu.Unlock()
 		return errors.New("relay: hold needs a session and registered source")
 	}
-
-	r.forwardMu.Lock()
+	if r.flows.sessionLeg(id, source) != source {
+		r.forwardMu.Unlock()
+		return errStaleRoute
+	}
 	if r.ctx.Err() != nil {
 		r.forwardMu.Unlock()
 		return errors.New("relay: closed")
@@ -96,7 +105,7 @@ func (r *Relay) HoldSession(ctx context.Context, id string, from netip.AddrPort)
 		r.forwardMu.Unlock()
 		return err
 	}
-	h := &sessionHold{id: id, barrier: binary.BigEndian.Uint64(nonce[:]), source: from, worker: from, ready: make(chan struct{}), released: make(chan struct{})}
+	h := &sessionHold{sourceOwner: source.owner, workerOwner: source.owner, id: id, barrier: binary.BigEndian.Uint64(nonce[:]), source: from, worker: from, ready: make(chan struct{}), released: make(chan struct{})}
 	r.holds[id] = h
 	h.timer = time.AfterFunc(r.cfg.BarrierTimeout, func() { r.expireBarrier(h) })
 	_, err := r.workers.WriteToUDPAddrPort(relayleg.Barrier(h.barrier, false), r.barrierEndpoint(from))
@@ -113,7 +122,7 @@ func (r *Relay) HoldSession(ctx context.Context, id string, from netip.AddrPort)
 			r.forwardMu.Lock()
 			// Resend the same nonce only in the drain phase. Duplicate ACKs are
 			// harmless; the original deadline is never extended.
-			if r.holds[id] == h && !h.acknowledged {
+			if r.holds[id] == h && !h.acknowledged && r.ownerEndpoint(h.sourceOwner) == from {
 				r.barrierResends.Add(1)
 				_, _ = r.workers.WriteToUDPAddrPort(relayleg.Barrier(h.barrier, false), r.barrierEndpoint(from))
 			}
@@ -145,6 +154,9 @@ func (r *Relay) HoldSession(ctx context.Context, id string, from netip.AddrPort)
 // packet, in order. to is the resumed worker; a zero address uses the current
 // confirmed route. Rollback supplies the source after resuming it.
 func (r *Relay) ReleaseSession(id string, to netip.AddrPort) (int, error) {
+	return r.releaseSession(id, r.commandLeg(to, sessionstore.OwnerID{}))
+}
+func (r *Relay) releaseSession(id string, target workerLeg) (int, error) {
 	r.forwardMu.Lock()
 	defer r.forwardMu.Unlock()
 
@@ -153,7 +165,10 @@ func (r *Relay) ReleaseSession(id string, to netip.AddrPort) (int, error) {
 		return 0, ErrHoldExpired
 	}
 
-	return r.releaseHold(h, to), nil
+	if target != (workerLeg{}) && (!r.liveLeg(target) || h.workerOwner != target.owner) {
+		return 0, errStaleRoute
+	}
+	return r.releaseHold(h, target.addr), nil
 }
 
 // ConsumedInput is one caller SSRC of a final planned export (ADR 0009):
@@ -192,12 +207,15 @@ func (in ConsumedInput) keep(index uint64, held bool) bool {
 // so live input cannot overtake it. Without a caller buffer only the held
 // queue can be sent. A crash replay gate is released as by ReleaseSession.
 func (r *Relay) ReleaseAfterExport(id string, to netip.AddrPort, input map[uint32]ConsumedInput) (ReleaseReply, error) {
+	return r.releaseAfterExport(id, r.commandLeg(to, sessionstore.OwnerID{}), input)
+}
+func (r *Relay) releaseAfterExport(id string, target workerLeg, input map[uint32]ConsumedInput) (ReleaseReply, error) {
 	for _, in := range input {
 		if in.High >= 1<<48 {
 			return ReleaseReply{}, errors.New("relay: inbound SRTP index exceeds 48 bits")
 		}
 	}
-	to = unmap(to)
+	to := target.addr
 	r.forwardMu.Lock()
 	locked := time.Now()
 	defer func() {
@@ -214,6 +232,9 @@ func (r *Relay) ReleaseAfterExport(id string, to netip.AddrPort, input map[uint3
 	h := r.holds[id]
 	if h == nil {
 		return ReleaseReply{}, ErrHoldExpired
+	}
+	if !r.liveLeg(target) || h.workerOwner != target.owner {
+		return ReleaseReply{}, errStaleRoute
 	}
 	if h.replay {
 		return ReleaseReply{Packets: r.releaseHold(h, to)}, nil
@@ -336,6 +357,9 @@ func (r *Relay) acknowledgeBarrier(id uint64, from netip.AddrPort) {
 
 	// Holds are bounded; acknowledgements never allocate lookup state.
 	for _, h := range r.holds {
+		if r.ownerEndpoint(h.sourceOwner) != h.source {
+			continue
+		}
 		if h.drained != nil && h.drainNonce == id && r.barrierEndpoint(h.source) == from {
 			select {
 			case <-h.drained:
@@ -434,7 +458,7 @@ func (r *Relay) releaseHoldWith(h *sessionHold, to netip.AddrPort, list []heldPa
 	close(h.released)
 	worker := to
 	if !worker.IsValid() {
-		worker = r.flows.sessionWorker(h.id, h.worker)
+		worker = r.flows.sessionLeg(h.id, workerLeg{h.worker, h.workerOwner}).addr
 	}
 
 	count := len(h.queue)
@@ -443,7 +467,7 @@ func (r *Relay) releaseHoldWith(h *sessionHold, to netip.AddrPort, list []heldPa
 			r.replayFiltered.Add(1)
 			continue
 		}
-		if r.sendHeld(h.id, packet, worker) {
+		if r.sendHeld(h.id, packet, worker, h.workerOwner) {
 			if h.replay {
 				r.noteReplayDelivery(h, packet, worker)
 			}
@@ -461,15 +485,15 @@ func (r *Relay) releaseHoldWith(h *sessionHold, to netip.AddrPort, list []heldPa
 	return count
 }
 
-func (r *Relay) sendHeld(id string, packet heldPacket, worker netip.AddrPort) bool {
+func (r *Relay) sendHeld(id string, packet heldPacket, worker netip.AddrPort, owner sessionstore.OwnerID) bool {
 	confirmed, ok := r.flows.forwardRoute(packet.caller)
-	if !ok || confirmed.session != id {
+	if !ok || confirmed.session != id || r.ownerEndpoint(owner) != worker || confirmed.owner != owner {
 		return false
 	}
 	payload := packet.datagram[MaxHeaderLen:]
 	if isSTUN(payload) {
 		session, tx, request := parseBindingRequest(payload)
-		if request && !r.flows.admit(packet.caller, worker, session, tx, time.Now()) {
+		if request && !r.flows.admit(packet.caller, workerLeg{worker, owner}, session, tx, time.Now()) {
 			return false
 		}
 		if request && isNomination(payload) {

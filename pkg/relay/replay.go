@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sort"
 	"time"
+
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 var (
@@ -49,10 +51,11 @@ type ReplayResult struct {
 
 // replayReceipt is retained with bounded session metadata, until flow removal.
 type replayReceipt struct {
-	source, target netip.AddrPort
-	tenure         uint64
-	inbound        map[uint32]uint64
-	result         ReplayResult
+	sourceOwner, targetOwner sessionstore.OwnerID
+	source, target           netip.AddrPort
+	tenure                   uint64
+	inbound                  map[uint32]uint64
+	result                   ReplayResult
 }
 
 func (r *Relay) saveReplay(h *sessionHold) {
@@ -62,7 +65,7 @@ func (r *Relay) saveReplay(h *sessionHold) {
 			return
 		}
 		if s := r.buffer.sessions[h.id]; s != nil && s.replayGeneration == h.replayGeneration && (!h.replayTarget.IsValid() || h.replayTarget == h.worker && h.replayTenure == s.routeTenure) {
-			s.receipt = &replayReceipt{source: h.source, target: h.worker, tenure: s.routeTenure, inbound: maps.Clone(h.replayInbound), result: cloneReplayResult(h.replayResult)}
+			s.receipt = &replayReceipt{sourceOwner: h.sourceOwner, targetOwner: h.workerOwner, source: h.source, target: h.worker, tenure: s.routeTenure, inbound: maps.Clone(h.replayInbound), result: cloneReplayResult(h.replayResult)}
 		}
 	}
 }
@@ -73,10 +76,13 @@ func (r *Relay) saveReplay(h *sessionHold) {
 // Nil inbound installs only the gate, before snapshot I/O. Call again with
 // the exact snapshot's non-nil inbound map before resume (empty is valid).
 func (r *Relay) BeginReplay(ctx context.Context, id string, from netip.AddrPort, inbound map[uint32]uint64) (ReplayPlan, error) {
+	return r.beginReplay(ctx, id, r.commandLeg(from, sessionstore.OwnerID{}), inbound)
+}
+func (r *Relay) beginReplay(ctx context.Context, id string, source workerLeg, inbound map[uint32]uint64) (ReplayPlan, error) {
 	if err := ctx.Err(); err != nil {
 		return ReplayPlan{}, err
 	}
-	from = unmap(from)
+	from := source.addr
 	r.forwardMu.Lock()
 	defer r.forwardMu.Unlock()
 	if r.ctx.Err() != nil {
@@ -85,21 +91,25 @@ func (r *Relay) BeginReplay(ctx context.Context, id string, from netip.AddrPort,
 	if r.buffer == nil {
 		return ReplayPlan{}, ErrBufferDisabled
 	}
-	if id == "" || !r.registered(from) {
+	if id == "" || !r.liveLeg(source) {
 		return ReplayPlan{}, errors.New("relay: replay needs a session and registered source")
 	}
-	current := r.flows.sessionWorker(id, from)
+	currentLeg := r.flows.sessionLeg(id, source)
+	if !r.liveLeg(currentLeg) {
+		return ReplayPlan{}, errStaleRoute
+	}
+	current := currentLeg.addr
 	if s := r.buffer.sessions[id]; s != nil {
-		s.noteReplayTarget(current, 0)
+		s.noteReplayTarget(currentLeg, 0)
 	}
 	if s := r.buffer.sessions[id]; s != nil && s.receipt != nil {
 		receipt := s.receipt
-		if r.holds[id] == nil && receipt.source == from && receipt.target == current && receipt.tenure == s.routeTenure && (inbound == nil && receipt.source != receipt.target || inbound != nil && maps.Equal(receipt.inbound, inbound)) {
+		if r.holds[id] == nil && receipt.sourceOwner == source.owner && receipt.targetOwner == currentLeg.owner && receipt.source == from && receipt.target == current && receipt.tenure == s.routeTenure && (inbound == nil && receipt.source != receipt.target || inbound != nil && maps.Equal(receipt.inbound, inbound)) {
 			return ReplayPlan{Packets: receipt.result.Packets, Complete: receipt.result.Complete, Windows: slices.Clone(receipt.result.Windows)}, nil
 		}
 	}
 	if h := r.holds[id]; h != nil {
-		if h.source != from || h.replaying || !h.acknowledged {
+		if r.ownerEndpoint(h.sourceOwner) != from || h.source != from || h.replaying || !h.acknowledged {
 			return ReplayPlan{}, ErrHeld
 		}
 		if !h.replay {
@@ -151,7 +161,7 @@ func (r *Relay) BeginReplay(ctx context.Context, id string, from netip.AddrPort,
 		}
 	}
 	r.buffer.expire(time.Now())
-	h := &sessionHold{id: id, source: from, worker: current, ready: make(chan struct{}), released: make(chan struct{}), acknowledged: true, replay: true, delivered: make(map[uint32]uint64), queuedHigh: make(map[uint32]uint64)}
+	h := &sessionHold{sourceOwner: source.owner, workerOwner: currentLeg.owner, id: id, source: from, worker: current, ready: make(chan struct{}), released: make(chan struct{}), acknowledged: true, replay: true, delivered: make(map[uint32]uint64), queuedHigh: make(map[uint32]uint64)}
 	r.holds[id] = h
 	close(h.ready)
 	h.timer = time.AfterFunc(r.cfg.HoldTimeout, func() { r.expireHold(h) })
@@ -461,14 +471,18 @@ func orderReplay(queue []heldPacket) {
 // empty-queue check, so a live packet can never overtake buffered input.
 // The private HTTP API uses this same method; it carries no media keys.
 func (r *Relay) ReplaySession(ctx context.Context, id string, to netip.AddrPort) (ReplayResult, error) {
-	to = unmap(to)
-	if !r.registered(to) {
+	return r.replaySession(ctx, id, r.commandLeg(to, sessionstore.OwnerID{}))
+}
+func (r *Relay) replaySession(ctx context.Context, id string, target workerLeg) (ReplayResult, error) {
+	to := target.addr
+	r.forwardMu.Lock()
+	if !r.liveLeg(target) {
+		r.forwardMu.Unlock()
 		return ReplayResult{}, errors.New("relay: replay needs a registered target")
 	}
-	r.forwardMu.Lock()
 	h := r.holds[id]
 	if h == nil || !h.replay {
-		if s := r.bufferSession(id); s != nil && s.receipt != nil && s.receipt.target == to && s.receipt.tenure == s.routeTenure && r.flows.sessionWorker(id, to) == to {
+		if s := r.bufferSession(id); s != nil && s.receipt != nil && s.receipt.targetOwner == target.owner && s.receipt.target == to && s.receipt.tenure == s.routeTenure && r.flows.sessionLeg(id, target) == target {
 			result := cloneReplayResult(s.receipt.result)
 			r.forwardMu.Unlock()
 			if result.Expired {
@@ -487,12 +501,12 @@ func (r *Relay) ReplaySession(ctx context.Context, id string, to netip.AddrPort)
 		r.forwardMu.Unlock()
 		return ReplayResult{}, ErrReplayInProgress
 	}
-	if h.worker != to {
+	if r.ownerEndpoint(h.workerOwner) != to || h.worker != to {
 		r.forwardMu.Unlock()
 		return ReplayResult{}, errors.New("relay: replay target is not the moved owner")
 	}
 	if s := r.bufferSession(id); s != nil {
-		s.noteReplayTarget(to, 0)
+		s.noteReplayTarget(target, 0)
 		if h.replayTarget.IsValid() && (h.replayTarget != to || h.replayTenure != s.routeTenure) {
 			r.forwardMu.Unlock()
 			return ReplayResult{}, ErrReplayTargetChanged
@@ -549,7 +563,7 @@ func (r *Relay) ReplaySession(ctx context.Context, id string, to netip.AddrPort)
 			r.forwardMu.Unlock()
 			return finish(ErrHoldExpired)
 		}
-		if h.worker != to || r.bufferSession(id) != nil && r.bufferSession(id).routeTenure != h.replayTenure {
+		if r.ownerEndpoint(h.workerOwner) != to || h.worker != to || r.bufferSession(id) != nil && r.bufferSession(id).routeTenure != h.replayTenure {
 			h.replayComplete = false
 			result, err := finishLocked(ErrReplayTargetChanged)
 			r.forwardMu.Unlock()
@@ -630,7 +644,7 @@ func (r *Relay) drainReplayBatch(h *sessionHold, to netip.AddrPort, pacer *repla
 			r.replayFiltered.Add(1)
 			continue
 		}
-		if r.sendHeld(h.id, p, to) {
+		if r.sendHeld(h.id, p, to, h.workerOwner) {
 			r.noteReplayDelivery(h, p, to)
 			h.replayResult.Packets++
 			if p.media {
@@ -653,7 +667,7 @@ func (r *Relay) noteReplayDelivery(h *sessionHold, p heldPacket, to netip.AddrPo
 	}
 	h.delivered[p.ssrc] = max(h.delivered[p.ssrc], p.index)
 	if s := r.bufferSession(h.id); s != nil {
-		s.noteReplayTarget(to, 0)
+		s.noteReplayTarget(workerLeg{to, h.workerOwner}, 0)
 		if s.replayedTarget != to || s.replayedTenure != s.routeTenure {
 			s.replayedTarget, s.replayedTenure = to, s.routeTenure
 			s.replayedThrough = make(map[uint32]uint64)
@@ -703,7 +717,7 @@ func (r *Relay) markReplayExpired(h *sessionHold) {
 
 // A trusted route change starts a fresh receiver tenure. Idempotent move
 // confirmations keep the same tenure, even after the gate has been released.
-func (s *bufferedSession) noteReplayTarget(target netip.AddrPort, epoch uint64) {
+func (s *bufferedSession) noteReplayTarget(target workerLeg, epoch uint64) {
 	if s.routeTarget != target || epoch != 0 && s.routeEpoch != epoch {
 		s.routeTarget, s.routeEpoch = target, epoch
 		s.routeTenure++

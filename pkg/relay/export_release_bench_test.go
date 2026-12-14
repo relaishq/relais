@@ -3,6 +3,8 @@ package relay
 import (
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // BenchmarkPlannedRelease measures the forwardMu work of one release with a
@@ -35,10 +37,11 @@ func BenchmarkPlannedRelease(b *testing.B) {
 			}
 			sys.relay.forwardMu.Unlock()
 			input := map[uint32]ConsumedInput{42: {High: 1074, Window: ^uint64(0) &^ (1 << 3), Exact: true}, 43: {High: 5044, Window: ^uint64(0), Exact: true}}
+			require.NoError(b, sys.relay.MoveSession(sessionA, a.addr(), target.addr()))
 			b.ResetTimer()
 			for range b.N {
 				sys.relay.forwardMu.Lock()
-				h := &sessionHold{id: sessionA, source: a.addr(), worker: target.addr(), acknowledged: true, ready: make(chan struct{}), released: make(chan struct{}), timer: time.AfterFunc(time.Hour, func() {})}
+				h := &sessionHold{sourceOwner: relayFixtureOwner(a.addr()), workerOwner: relayFixtureOwner(target.addr()), id: sessionA, source: a.addr(), worker: target.addr(), acknowledged: true, ready: make(chan struct{}), released: make(chan struct{}), timer: time.AfterFunc(time.Hour, func() {})}
 				h.queue = append([]heldPacket(nil), held...)
 				sys.relay.holds[sessionA] = h
 				sys.relay.forwardMu.Unlock()

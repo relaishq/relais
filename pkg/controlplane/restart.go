@@ -833,6 +833,10 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	if discoveryErr != nil {
 		return discoveryErr
 	}
+	// First reconstruct the registrations that can still own these routes.
+	if err := p.restoreRouteRemovals(records); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	registrations := make([]*registration, 0, len(p.workers))
 	for _, worker := range p.workers {

@@ -31,7 +31,8 @@ EXPECTED_ACLS = {
         +pexpireat ~relais:preview:routes:*) (+hset ~relais:preview:routes:* ~relais:preview:relay:*)
         (+hincrby ~relais:preview:relay:*) (+del ~relais:preview:state:* ~relais:preview:record:*
         ~relais:preview:routes:* ~relais:preview:setup:* ~relais:preview:checkpoint:*
-        ~relais:preview:work:* ~relais:preview:history:*)""".split(),
+        ~relais:preview:work:* ~relais:preview:history:*)
+        (+eval +evalsha +hmget ~relais:preview:control:{control})""".split(),
     'Worker': """on -@all +ping +cluster|slots +command +eval +evalsha +script|load +time +hmget +hget +hgetall +hset
         +hincrby +hdel +get +set +del +exists +incr +pttl +pexpire +pexpireat +zadd +zrange +zrem +scan
         ~relais:preview:* +type +hexists""".split(),

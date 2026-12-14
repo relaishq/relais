@@ -93,7 +93,6 @@ type ReplayRelay interface {
 
 type registration struct {
 	legMu            sync.Mutex          // serializes relay enrollment with retirement
-	rejoinedIdle     *workerRejoin       // awaiting fresh relay enrollment, guarded by Plane.mu
 	wakeChallenge    workerWakeChallenge // guarded by instanceMu
 	retiring         bool                // fenced removal of a recovered dynamic registration
 	lastContact      time.Time           // authenticated contact during the rejoin handshake
@@ -196,6 +195,8 @@ type Plane struct {
 	producerCoverage    chan struct{}
 	relayPlacement      sync.RWMutex // orders create admission against relay drain
 	relaySet            map[string]RelayBinding
+	routeRemovals       map[string]routeRemoval
+	singleRelayInstance string
 	relayControlEpoch   uint64
 	ignoredRelayRecords map[string]bool
 	requestProof        workerauth.Verifier

@@ -2,7 +2,10 @@ package controlplane
 
 import (
 	"context"
+	"errors"
 	"net/netip"
+
+	"github.com/relaishq/relais/pkg/relay"
 )
 
 func (p *Plane) saveRebindTarget(ctx context.Context, name string, target netip.AddrPort) error {
@@ -136,30 +139,28 @@ func (l *WorkerLinks) startRebindDrain(e *linkEntry, w *registration, target net
 	return nil
 }
 
-// A dead worker may be replaced before it acknowledges its new leg. Remove
-// both abandoned endpoints before forgetting the pending cleanup identity.
-func (l *WorkerLinks) cleanupReplacedRebind(ctx context.Context, w *registration, to netip.AddrPort, relay *RemoteRelay) error {
+// Recovery has settled before a replacement may take the predecessor's tuple.
+// Revoke the exact old owner before confirming the new owner's observed token.
+func (l *WorkerLinks) removeReplacedLeg(ctx context.Context, w *registration, target *RemoteRelay) (*RemoteRelay, error) {
 	p := l.plane
-	p.mu.Lock()
-	previous, from, target := w.previousAddr, w.addr, w.rebindTarget
-	p.mu.Unlock()
-	if !previous.IsValid() && !target.IsValid() {
-		return nil
-	}
-	leases, err := p.store.ListByWorker(ctx, p.ownerID(w))
+	old := p.ownerID(w)
+	leases, err := p.store.ListByWorker(ctx, old)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(leases) != 0 {
-		return ErrWorkerLinkUnavailable
+		return nil, ErrWorkerLinkUnavailable
 	}
-	for _, address := range []netip.AddrPort{previous, from} {
-		if !address.IsValid() || address == to {
+	p.mu.Lock()
+	previous := w.previousAddr
+	p.mu.Unlock()
+	for _, addr := range []netip.AddrPort{previous, w.addr} {
+		if !addr.IsValid() {
 			continue
 		}
-		if err := relay.RemoveWorker(ctx, address); err != nil {
-			return err
+		if err := target.RemoveOwner(ctx, old, addr); err != nil && !errors.Is(err, relay.ErrOtherRouteOwner) {
+			return nil, err
 		}
 	}
-	return nil
+	return target.refreshRoute(ctx, p)
 }

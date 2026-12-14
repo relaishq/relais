@@ -14,6 +14,7 @@ import (
 // store work. Only detect establishes death, and only heartbeat completes rejoin.
 // Replacement constructs fresh knowledge instead of reusing a death cycle.
 type workerObservation struct {
+	rejoinedIdle        *workerRejoin // awaiting durable retirement-fence clearance after enrollment
 	idle                *mediaworker.IdleWorkerRecord
 	linkDown            bool
 	linkSeen            bool
@@ -228,7 +229,7 @@ func (o *workerObservation) resetDrain() { o.draining = false }
 func (o *workerObservation) knowledge() workerKnowledge {
 	k := workerKnowledge{
 		resumeRetry:      !o.dead && !o.draining,
-		eligible:         !o.dead && !o.draining && !o.recovering && !o.relayPending && !o.livenessUnknown && !o.linkDown,
+		eligible:         !o.dead && !o.draining && !o.recovering && !o.relayPending && o.rejoinedIdle == nil && !o.livenessUnknown && !o.linkDown,
 		relayEligible:    !o.dead && !o.recovering,
 		relayRequired:    !o.dead && o.relayPending,
 		replacementReady: o.dead && o.recovered && !o.recovering,
@@ -248,7 +249,7 @@ func (o *workerObservation) knowledge() workerKnowledge {
 		return k
 	}
 	switch {
-	case o.relayPending:
+	case o.relayPending || o.rejoinedIdle != nil:
 		k.poolClass = workerPoolPending
 	case o.dead || o.recovering:
 		k.poolClass = workerPoolUnreachable

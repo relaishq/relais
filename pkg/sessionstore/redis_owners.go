@@ -82,3 +82,7 @@ func (r *RedisOwners) RecordRelayIdleReceipt(ctx context.Context, receipt RelayI
 }
 
 func (r *RedisOwners) Close() error { return r.leases.Close() }
+
+func (r *RedisOwners) CheckRouteAuthority(ctx context.Context, epoch uint64) error {
+	return r.leases.CheckRouteAuthority(ctx, epoch)
+}

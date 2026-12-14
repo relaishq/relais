@@ -17,6 +17,7 @@ import (
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/workerlink"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
@@ -40,7 +41,7 @@ func newAdmissionRig(t *testing.T, relayHandler http.Handler, stores ...sessions
 	if relayHandler == nil {
 		relayHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	}
-	relayServer := httptest.NewServer(relayHandler)
+	relayServer := httptest.NewServer(admissionRelayStatus(relayHandler))
 	t.Cleanup(relayServer.Close)
 	var store sessionstore.Store = sessionstore.NewMemory()
 	if len(stores) > 0 {
@@ -349,4 +350,14 @@ func TestBlackholedLinkDoesNotDeclareWorkerDead(t *testing.T) {
 	}, 3*time.Second, time.Millisecond, "control must publish the reconnected command link")
 	_, err = r.links.entries["a"].remote.Status(context.Background())
 	require.NoError(t, err)
+}
+
+func admissionRelayStatus(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/status" {
+			privateapi.Write(w, relay.RelayStatus{Instance: "relay"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

@@ -120,8 +120,8 @@ func TestTestRegistrationBoundsAndUniqueIdentities(t *testing.T) {
 		}
 		relayCalls.Add(1)
 		require.Equal(t, http.MethodPost, r.Method)
-		require.Equal(t, "/workers", r.URL.Path)
-		var req relay.WorkerRequest
+		require.Equal(t, "/workers/inbound", r.URL.Path)
+		var req relay.WorkerRouteRequest
 		if privateapi.Read(w, r, &req) {
 			relayAddresses <- req.Address
 			privateapi.Write(w, map[string]bool{"ok": true})
