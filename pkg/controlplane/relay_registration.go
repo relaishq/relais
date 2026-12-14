@@ -71,7 +71,7 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 		for worker, ack := range b.pairs {
 			if ack.epoch == b.epoch && ack.instance == worker.instance && p.workers[worker.name] == worker {
 				s.registered[worker.ownerIDLocked()] = worker
-				if worker.rejoinedIdle != nil {
+				if worker.observation.rejoinedIdle != nil {
 					rejoined = append(rejoined, worker)
 				}
 			}
@@ -137,7 +137,7 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 			p.loadVersion++
 			p.observationChangedLocked()
 		}
-		rejoined := w.rejoinedIdle != nil
+		rejoined := w.observation.rejoinedIdle != nil
 		p.mu.Unlock()
 		if rejoined {
 			if err := p.finishWorkerWake(ctx, w); err != nil {

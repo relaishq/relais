@@ -212,10 +212,20 @@ func TestWakeReenrollsReusedAddressAndRejectsRetiredHeartbeat(t *testing.T) {
 			return s.(sessionstore.WakeCreateStore).BeginWakeCreate(ctx, p.restart.guard.Load().lease, probe, "digest", json.RawMessage(`{}`))
 		}
 		require.ErrorIs(t, begin(), sessionstore.ErrDispatchFenced, "fresh inventory and rejoin alone cannot open dispatch")
+		// The relay ACK and the durable retirement-fence clear are separate.
+		// A pool sample between them must still agree with dispatch.
+		p.workers["w"].observation.relayRegistered()
+		require.NoError(t, p.SamplePool(ctx))
+		require.Zero(t, p.PoolSnapshot().Ready)
+		require.False(t, p.AdmissionReady())
+		_, _, err = p.Create(ctx, "offer", "w")
+		require.ErrorIs(t, err, ErrNoTarget)
 		require.NoError(t, registry.Sync(ctx, p, r))
 		require.NoError(t, begin(), "fresh leg enrollment clears the worker fence")
 		require.Equal(t, 2, r.enrolled, "same address still needs a fresh relay acknowledgement")
 		require.True(t, p.workers["w"].observation.knowledge().eligible)
+		require.NoError(t, p.SamplePool(ctx))
+		require.Equal(t, 1, p.PoolSnapshot().Ready)
 		_, err = p.remoteHeartbeat(ctx, "w", HeartbeatRequest{Address: addr, Instance: "old", Token: challenge.Token})
 		require.Error(t, err)
 		require.True(t, p.workers["w"].observation.knowledge().eligible)

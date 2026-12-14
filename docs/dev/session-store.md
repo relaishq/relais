@@ -483,7 +483,10 @@ covers a missing first socket reply. `TestCreateDuringParticipantRetirement`
 exercises stale and unavailable placement in control.
 
 `TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes` exercises two
-standbys, delayed delivery, route recovery, dial-out enrollment and a real call.
+standbys, delayed delivery, skipped route restoration and fresh dial-out enrollment.
+Managed dispatch remains pending behind the relay retirement fence.
+`TestRestartedRelayAdmitsFreshDialOutMedia` verifies a real call after a
+relay restart outside retirement.
 `TestJoinedRelayPersistsReceiptBeforeReply` checks primary readback, lost
 store and socket replies, an omitted member, and lost-release settlement.
 `TestStandbyWinningInFlightClaimCannotSignObserverStop` checks that a winning

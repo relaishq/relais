@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -251,11 +252,14 @@ func TestACLSelectorsStayWhole(t *testing.T) {
 					n++
 				}
 			}
-			if n != 7 {
-				t.Fatal("lost relay selectors")
+			const authority = "(+eval +evalsha +hmget ~relais:preview:control:{control})"
+			if n != 8 || !slices.Contains(u.Rules, authority) {
+				t.Fatalf("want 8 relay selectors including %q, got %v", authority, u.Rules)
 			}
+			return
 		}
 	}
+	t.Fatal("missing relay store user")
 }
 func python(t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()

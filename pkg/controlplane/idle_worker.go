@@ -273,7 +273,8 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 	observation.acceptedToken = req.Token
 	observation.heartbeatObserved = true
 	observation.draining = w.operatorDraining
-	next := &registration{rejoinedIdle: &workerRejoin{record: record, gate: obs}, name: w.name, addr: req.Address, instance: req.Instance, linkSequence: sequence, worker: w.worker, observation: observation, operatorDraining: w.operatorDraining}
+	observation.rejoinedIdle = &workerRejoin{record: record, gate: obs}
+	next := &registration{name: w.name, addr: req.Address, instance: req.Instance, linkSequence: sequence, worker: w.worker, observation: observation, operatorDraining: w.operatorDraining}
 	if link {
 		next.instance = w.instance // relay pairing identity
 		next.linkInstance = req.Instance
@@ -288,7 +289,7 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 // challenge and leg enrollment agree. A lost reply is retried on the next sync.
 func (p *Plane) finishWorkerWake(ctx context.Context, w *registration) error {
 	p.mu.Lock()
-	rejoin := w.rejoinedIdle
+	rejoin := w.observation.rejoinedIdle
 	if rejoin == nil || p.workers[w.name] != w || !w.observation.knowledge().relayEligible {
 		p.mu.Unlock()
 		return nil
@@ -314,7 +315,11 @@ func (p *Plane) finishWorkerWake(ctx context.Context, w *registration) error {
 	}
 
 	p.mu.Lock()
-	w.rejoinedIdle = nil
+	if p.workers[w.name] == w && w.observation.rejoinedIdle == rejoin {
+		w.observation.rejoinedIdle = nil
+		p.loadVersion++
+		p.observationChangedLocked()
+	}
 	p.mu.Unlock()
 	return nil
 }
