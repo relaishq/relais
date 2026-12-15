@@ -1,0 +1,78 @@
+resume source
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=792
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=2580
+ticks source
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=791
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1107
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=791
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1107
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=791
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1107
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=791
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1107
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=791
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1107
+control source
+control receipt checkpointed=false
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=908
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1224
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=908
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1224
+export source
+resume target
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=908
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1224
+ticks target
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=908
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1224
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=908
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1224
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=908
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1224
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=908
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1224
+component kind=1 format=10 length=1334
+component kind=2 format=12 length=908
+component kind=3 format=10 length=23
+component kind=4 format=10 length=25
+commit state_version=1 written=1224
+end target

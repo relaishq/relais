@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/netip"
 	"strings"
@@ -813,7 +814,7 @@ func newTrackState(media *offeredMedia) (trackState, error) {
 	}
 
 	var random [10]byte
-	if _, err := rand.Read(random[:]); err != nil {
+	if _, err := io.ReadFull(randomSource, random[:]); err != nil {
 		return trackState{}, err
 	}
 
@@ -874,13 +875,20 @@ func certificateFingerprint(certDER []byte) string {
 
 const iceChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
+// randomSource feeds session IDs, ICE passwords (first and restart), adoption
+// attempt IDs, and outbound SSRCs with their initial sequence and timestamp
+// numbers. The DTLS certificate and key come from Pion's generator instead.
+// Production always reads crypto/rand. Only baseline fixture tests replace
+// it, to reproduce captured bytes exactly.
+var randomSource io.Reader = rand.Reader
+
 // randomString returns n random ICE characters (RFC 8445 ice-char, without
 // '+' and '/' so the value is also URL-safe).
 func randomString(n int) (string, error) {
 	out := make([]byte, n)
 	limit := big.NewInt(int64(len(iceChars)))
 	for i := range out {
-		v, err := rand.Int(rand.Reader, limit)
+		v, err := rand.Int(randomSource, limit)
 		if err != nil {
 			return "", err
 		}
