@@ -29,10 +29,10 @@ func (a *bridgeHookAgent) Accepted() {
 	a.accepted++
 }
 func (a *bridgeHookAgent) Checkpointed(c agenthost.BridgeCheckpoint) {
-	a.session.checkpoint.snapshotMu.Lock()
-	defer a.session.checkpoint.snapshotMu.Unlock()
+	a.session.unit.checkpoint.snapshotMu.Lock()
+	defer a.session.unit.checkpoint.snapshotMu.Unlock()
 	a.session.mu.Lock()
-	a.durableRevision = a.session.checkpoint.durableAgent.Revision
+	a.durableRevision = a.session.unit.checkpoint.durableAgent.Revision
 	a.session.mu.Unlock()
 	a.acknowledgements = append(a.acknowledgements, c)
 }
@@ -62,10 +62,10 @@ func TestBridgeHooksPublishOnlyAcceptedEventsAndCapturedAcknowledgements(t *test
 	captured := cloneAgentState(s.state.Agent)
 	captured.State.Bytes = []byte("old acknowledged pair")
 	s.state.Agent.State.Bytes = []byte("new unacknowledged pair")
-	s.checkpoint.snapshotMu.Lock()
-	notify := s.checkpoint.ackSnapshot(captured, dtlsSequenceCheckpoint{}, time.Now(), 1, false)
+	s.unit.checkpoint.snapshotMu.Lock()
+	notify := s.unit.checkpoint.ackSnapshot(captured, dtlsSequenceCheckpoint{}, time.Now(), 1, false)
 	require.Empty(t, app.acknowledgements, "publication waits for the serialization lock release")
-	s.checkpoint.snapshotMu.Unlock()
+	s.unit.checkpoint.snapshotMu.Unlock()
 	notify()
 	require.Len(t, app.acknowledgements, 1)
 	require.Equal(t, captured.Revision, app.durableRevision)

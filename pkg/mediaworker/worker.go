@@ -488,7 +488,7 @@ func start(cfg Config, conn packetConn, localAddr netip.AddrPort) *Worker {
 				if s == nil {
 					return false
 				}
-				return s.checkpoint.progress(checkpointProgressRequest{readiness: true}).known
+				return s.unit.checkpoint.progress(checkpointProgressRequest{readiness: true}).known
 			},
 		})
 	}
@@ -667,7 +667,7 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 	w.running.Add(3)
 	w.mu.Unlock()
 	go func() { defer w.running.Done(); sess.agentLoop() }()
-	go func() { defer w.running.Done(); sess.checkpoint.run(sess.ctx) }()
+	go func() { defer w.running.Done(); sess.unit.checkpoint.run(sess.ctx) }()
 
 	go func() {
 		defer w.running.Done()
@@ -1148,7 +1148,7 @@ func (w *Worker) kill() error {
 	}
 	// Synchronize with each writer so no put can slip past socket shutdown.
 	for _, s := range sessions {
-		s.checkpoint.wait()
+		s.unit.checkpoint.wait()
 	}
 	err := w.conn.Close()
 	for _, s := range sessions {

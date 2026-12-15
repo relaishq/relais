@@ -176,7 +176,7 @@ func (s *session) initAgent(restoring bool, opts ResumeOptions, move ...*movePay
 		if err := s.validateAgentState(s.state.Agent.State); err != nil {
 			return s.agentError(err)
 		}
-		_ = s.checkpoint.restore(checkpointRestore{pair: &s.state.Agent})
+		_ = s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent})
 		if err := s.agentCall(func(ctx context.Context) error { return restoreAgent(ctx, h.instance, s.state.Agent.State) }); err != nil {
 			return s.agentError(fmt.Errorf("%w: %w", agent.ErrRestore, err))
 		}
@@ -223,7 +223,7 @@ func restoreAgent(ctx context.Context, a agent.Agent, state agent.State) error {
 }
 
 func (s *session) validateAgentState(state agent.State) error {
-	_, err := s.checkpoint.admit(checkpointAdmission{legacy: &state})
+	_, err := s.unit.checkpoint.admit(checkpointAdmission{legacy: &state})
 	return err
 }
 
@@ -623,7 +623,7 @@ func (s *session) sendAgentAudioLocked(header rtp.Header, payload []byte, state 
 	changed := !agentStateEqual(s.state.Agent, state)
 	s.state.Agent = cloneAgentState(state)
 	if changed {
-		s.checkpoint.request()
+		s.unit.checkpoint.request()
 	}
 	if payload == nil {
 		return nil
@@ -653,7 +653,7 @@ func (s *session) sendAgentAudioLocked(header rtp.Header, payload []byte, state 
 		}
 	}
 	if track.Packets == 1 || oldOutbound>>16 != track.HighestSentIndex>>16 {
-		s.checkpoint.request()
+		s.unit.checkpoint.request()
 	}
 	if _, err := s.send(encrypted, s.state.ICE.RemoteAddr); err != nil {
 		s.log.Debugf("session %s: send agent audio: %v", s.id, err)

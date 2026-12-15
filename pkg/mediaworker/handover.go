@@ -330,7 +330,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 		}
 		sess = sessionFromState(w, snap.State)
 		sess.unit.lease = opts.Lease
-		_ = sess.checkpoint.restore(checkpointRestore{snapshot: snap})
+		_ = sess.unit.checkpoint.restore(checkpointRestore{snapshot: snap})
 		if err := sess.initAgent(true, opts, snap.AgentMoveOnly); err != nil {
 			sess.fenced.Store(true)
 			sess.close()
@@ -359,11 +359,11 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 	}
 	if sess == nil {
 		sess = sessionFromState(w, snap.State)
-		_ = sess.checkpoint.restore(checkpointRestore{snapshot: snap})
+		_ = sess.unit.checkpoint.restore(checkpointRestore{snapshot: snap})
 	}
 	sess.unit.lease = opts.Lease
 	sess.callerSequenceReserve = opts.CallerSequenceReserve
-	_ = sess.checkpoint.restore(checkpointRestore{takeover: &opts})
+	_ = sess.unit.checkpoint.restore(checkpointRestore{takeover: &opts})
 	if sess.agent == nil {
 		if err := sess.initAgent(true, opts, snap.AgentMoveOnly); err != nil {
 			sess.fenced.Store(true)
@@ -372,7 +372,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 			return "", err
 		}
 	}
-	if err := sess.checkpoint.prepareAdoption(parent); err != nil {
+	if err := sess.unit.checkpoint.prepareAdoption(parent); err != nil {
 		sess.fenced.Store(true)
 		sess.close()
 		return "", err
@@ -384,7 +384,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 
 		return "", fmt.Errorf("mediaworker: resume session %s: %w", sess.id, err)
 	}
-	if err := sess.checkpoint.persist(parent, checkpointRequired); err != nil {
+	if err := sess.unit.checkpoint.persist(parent, checkpointRequired); err != nil {
 		if errors.Is(err, errDTLSCheckpointEpoch) {
 			err = ErrNotEstablished
 		}
@@ -416,7 +416,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 		} else {
 			before := sess.state.Video
 			if sess.reserveReplay(frames, opts.SequenceMargin) {
-				if err := sess.checkpoint.persist(parent, checkpointRequired); err != nil {
+				if err := sess.unit.checkpoint.persist(parent, checkpointRequired); err != nil {
 					// No replay ciphertext has been made or sent. Keep PLI recovery when
 					// storage is unavailable, but a lost lease must still abort adoption.
 					sess.state.Video = before
@@ -548,7 +548,7 @@ func (w *Worker) adopt(sess *session, dtlsConn *dtls.Conn, replayPackets [][]byt
 		go func() { defer w.running.Done(); sess.sendReplay(replayPackets) }()
 	}
 	go func() { defer w.running.Done(); sess.agentLoop() }()
-	go func() { defer w.running.Done(); sess.checkpoint.run(sess.ctx) }()
+	go func() { defer w.running.Done(); sess.unit.checkpoint.run(sess.ctx) }()
 
 	go func() {
 		defer w.running.Done()
@@ -615,7 +615,7 @@ func (s *session) export() (data []byte, release func(), exportErr error) {
 		}
 		payload = &movePayload{Bytes: export.payload, Tasks: export.tasks, Audio: export.audio, Bridge: export.bridge}
 	}
-	data, err := s.checkpoint.capture(checkpointExact, payload)
+	data, err := s.unit.checkpoint.capture(checkpointExact, payload)
 	return data, release, err
 }
 

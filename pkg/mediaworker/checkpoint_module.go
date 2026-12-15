@@ -37,23 +37,20 @@ import (
 // after the caller cancels that lifetime. Encoding and store adapters stay behind
 // internal seams; no mutable checkpoint bookkeeping escapes this module.
 type sessionCheckpoint struct {
-	session                 *session
-	snapshotBudgetMu        sync.Mutex
-	snapshotHistoryHold     *historyWriteHold               // guarded by snapshotBudgetMu
-	snapshotBytesBudget     snapshotBucket                  // guarded by snapshotBudgetMu
-	snapshotWriteInFlight   bool                            // guarded by snapshotBudgetMu; one serialized writer
-	controlAck              uint64                          // guarded by mu; checkpointed control prefix, carried by exact export
-	durableAgent            agentState                      // guarded by mu; last acknowledged durable agent pair
-	dtlsAcknowledged        *dtlsSequenceCheckpoint         // guarded by mu; captured next sequence of the last successful PutState
-	dtlsProvisional         *dtlsSequenceCheckpoint         // guarded by mu; first write capture, retained until acknowledgment
-	dtlsCheckpointRequested bool                            // guarded by mu; one guard wakeup per bound value
-	dtlsEpochWarning        sync.Once                       // warn once for an unexpected plaintext checkpoint capture
-	lastCheckpoint          time.Time                       // guarded by mu; local acknowledgment time of last successful write
-	snapshotStored          atomic.Bool                     // internal harness readiness observation, no state bytes exposed
-	componentMetadata       *sessionstore.ComponentMetadata // guarded by snapshotMu
-	componentPending        *componentPending               // guarded by snapshotMu
-	snapshotMu              sync.Mutex                      // serialize encode/store without blocking packet processing
-	snapshotWanted          chan struct{}
+	session               *session
+	snapshotBudgetMu      sync.Mutex
+	snapshotHistoryHold   *historyWriteHold               // guarded by snapshotBudgetMu
+	snapshotBytesBudget   snapshotBucket                  // guarded by snapshotBudgetMu
+	snapshotWriteInFlight bool                            // guarded by snapshotBudgetMu; one serialized writer
+	controlAck            uint64                          // guarded by mu; checkpointed control prefix, carried by exact export
+	durableAgent          agentState                      // guarded by mu; last acknowledged durable agent pair
+	dtls                  memberDTLSBound                 // guarded by mu (epochWarning excepted); the call's one member bound
+	lastCheckpoint        time.Time                       // guarded by mu; local acknowledgment time of last successful write
+	snapshotStored        atomic.Bool                     // internal harness readiness observation, no state bytes exposed
+	componentMetadata     *sessionstore.ComponentMetadata // guarded by snapshotMu
+	componentPending      *componentPending               // guarded by snapshotMu
+	snapshotMu            sync.Mutex                      // serialize encode/store without blocking packet processing
+	snapshotWanted        chan struct{}
 }
 
 func newSessionCheckpoint(s *session) sessionCheckpoint {

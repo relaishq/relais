@@ -57,7 +57,7 @@ func TestBridgeOutputCapWithObserverWork(t *testing.T) {
 			s.mu.Unlock()
 			image, err := s.saveV2MoveOnly(context.Background())
 			require.NoError(t, err)
-			encoded, err := s.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload})
+			encoded, err := s.unit.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload})
 			require.NoError(t, err)
 			require.NoError(t, validateV2Wire(encoded))
 			require.GreaterOrEqual(t, held, 3*int64(len(encoded)))

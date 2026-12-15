@@ -91,7 +91,7 @@ func TestBridgeOutputDrainToFitBeforePause(t *testing.T) {
 		require.True(t, <-done)
 		require.NoError(t, <-request.done)
 		image := <-request.moveOnly
-		data, err := s.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload})
+		data, err := s.unit.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload})
 		require.NoError(t, err)
 		snap, err := decodeSnapshot(data)
 		require.NoError(t, err)

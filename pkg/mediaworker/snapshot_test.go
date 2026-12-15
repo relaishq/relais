@@ -52,7 +52,7 @@ func TestLeaseLostSnapshotSilentlyDiscardsSession(t *testing.T) {
 	require.NoError(t, err)
 	_, err = store.Transfer(context.Background(), lease, testowner.ID("worker-12345"), time.Minute)
 	require.NoError(t, err)
-	require.ErrorIs(t, sess.checkpoint.persist(sess.ctx, checkpointOptional), sessionstore.ErrLeaseLost)
+	require.ErrorIs(t, sess.unit.checkpoint.persist(sess.ctx, checkpointOptional), sessionstore.ErrLeaseLost)
 	require.Nil(t, w.session(call.id))
 	require.NoError(t, client.SetReadDeadline(time.Now().Add(silence)))
 	_, err = client.Read(make([]byte, receiveMTU))

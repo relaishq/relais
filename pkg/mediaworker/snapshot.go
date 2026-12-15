@@ -8,5 +8,5 @@ func (w *Worker) SnapshotSession(id string) ([]byte, error) {
 	if s == nil {
 		return nil, ErrUnknownSession
 	}
-	return s.checkpoint.capture(checkpointLive, nil)
+	return s.unit.checkpoint.capture(checkpointLive, nil)
 }
