@@ -413,7 +413,7 @@ func (w *Worker) installedSessions() (bool, []InstalledSession, bool) {
 	inventory := make([]InstalledSession, 0, len(sessions))
 	for _, s := range sessions {
 		s.mu.Lock()
-		lease := s.lease
+		lease := s.unit.lease
 		fenced := s.fenced.Load()
 		carrier := s.carrierInventoryLocked()
 		s.mu.Unlock()

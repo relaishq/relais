@@ -248,10 +248,10 @@ func (w *Worker) BridgeOutputEpoch(id string) (uint64, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lease.Epoch == 0 {
+	if s.unit.lease.Epoch == 0 {
 		return 0, ErrBridgeOutputScope
 	}
-	return s.lease.Epoch, nil
+	return s.unit.lease.Epoch, nil
 }
 
 // BindBridgeOutput is an internal-owner seam for the future authenticated bridge
@@ -265,7 +265,7 @@ func (w *Worker) BindBridgeOutput(scope BridgeOutputScope) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.agent.v2.bridge
-	if !scope.valid(s.id) || (s.lease.Epoch > 0 && scope.Epoch != s.lease.Epoch) {
+	if !scope.valid(s.id) || (s.unit.lease.Epoch > 0 && scope.Epoch != s.unit.lease.Epoch) {
 		return ErrBridgeOutputScope
 	}
 	if b.state != nil {
@@ -374,7 +374,7 @@ func (s *session) bridgeScopeLocked(scope BridgeOutputScope) error {
 		}
 		return ErrBridgeOutputScope
 	}
-	if s.lease.Epoch > 0 && b.state.Scope.Epoch != s.lease.Epoch {
+	if s.unit.lease.Epoch > 0 && b.state.Scope.Epoch != s.unit.lease.Epoch {
 		return ErrBridgeOutputUncertain
 	}
 	if s.fenced.Load() || s.agent.paused {

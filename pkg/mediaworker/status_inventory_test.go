@@ -17,7 +17,7 @@ func TestWorkerStatusObservesInstalledTenuresAndDrain(t *testing.T) {
 	worker := &Worker{sessions: map[string]*session{}}
 	// The accessor is independent of transport, agent state, and the store.
 	for _, id := range []string{"live", "fenced"} {
-		worker.sessions[id] = &session{id: id, lease: sessionstore.Lease{SessionID: id, Worker: owner, Epoch: 1<<54 + 7}}
+		worker.sessions[id] = &session{id: id, unit: ownedUnit{lease: sessionstore.Lease{SessionID: id, Worker: owner, Epoch: 1<<54 + 7}}}
 	}
 	worker.sessions["fenced"].fenced.Store(true)
 	worker.BeginDrain()

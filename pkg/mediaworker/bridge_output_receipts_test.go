@@ -17,7 +17,7 @@ func TestBridgeOutputReceiptDisposition(t *testing.T) {
 		change       func(*session, *bridgeOutputRequest)
 	}{
 		{"moving", "moving", func(s *session, _ *bridgeOutputRequest) { s.agent.paused = true }},
-		{"unbound", "unbound", func(s *session, _ *bridgeOutputRequest) { s.lease.Epoch = 2 }},
+		{"unbound", "unbound", func(s *session, _ *bridgeOutputRequest) { s.unit.lease.Epoch = 2 }},
 		{"uncertain", "uncertain", func(s *session, _ *bridgeOutputRequest) { s.agent.v2.bridge.provenUnadmitted = false }},
 		{"replaced", "stale_scope", func(_ *session, r *bridgeOutputRequest) { r.scope.Generation++ }},
 		{"other_epoch", "unbound", func(_ *session, r *bridgeOutputRequest) { r.scope.Epoch++ }},

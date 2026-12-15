@@ -274,8 +274,7 @@ func (c *sessionCheckpoint) persistSnapshotBudgetMode(parent context.Context, fo
 	captured, err := s.worker.cfg.Relay.Owners.Clock(ctx, s.id)
 	if err == nil {
 		s.mu.Lock()
-		s.storeClock = captured
-		s.storeClockAt = time.Now()
+		s.unit.observeStoreClock(captured)
 		s.mu.Unlock()
 	}
 	var state []byte
@@ -299,7 +298,7 @@ func (c *sessionCheckpoint) persistSnapshotBudgetMode(parent context.Context, fo
 	s.mu.Lock()
 	capturedChanged := !agentStateEqual(pair, c.durableAgent)
 	capturedTooSoon := c.snapshotStored.Load() && time.Since(c.lastCheckpoint) < s.worker.cfg.Agent.SaveInterval
-	lease := s.lease
+	lease := s.unit.lease
 	s.mu.Unlock()
 	if !force && capturedChanged && capturedTooSoon {
 		s.mu.Lock()

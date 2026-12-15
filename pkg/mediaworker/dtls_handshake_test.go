@@ -37,7 +37,7 @@ func TestLostServerFinalFlightCompletesAfterCheckpoint(t *testing.T) {
 		Relay: &RelayConfig{Owners: store},
 	}}
 	s := sessionFromState(w, snap.State)
-	s.lease = lease
+	s.unit.lease = lease
 	t.Cleanup(func() { s.fenced.Store(true); s.close() })
 	peer := &dtlsClientEndpoint{server: s.dtlsEndpoint, buffer: packetio.NewBuffer()}
 	var dropped atomic.Bool

@@ -45,13 +45,13 @@ func restartRig(t *testing.T, store sessionstore.Store) (*session, BridgeOutputS
 	s := rig.s
 	lease, err := store.Claim(context.Background(), s.id, s.worker.OwnerID(), time.Hour)
 	require.NoError(t, err)
-	s.lease = lease
+	s.unit.lease = lease
 	scope.Epoch = lease.Epoch
 	s.agent.v2.bridge.state.Scope = bridgeOutputIdentity(scope)
 	s.worker.cfg.Relay.Owners = store
 	s.worker.cfg.SplitCheckpoints = true
-	s.storeClock = time.Now()
-	s.storeClockAt = time.Now()
+	s.unit.storeClock = time.Now()
+	s.unit.storeClockAt = time.Now()
 	app := &restartTestAgent{acceptedEventAgent: rig.app, session: s}
 	s.agent.v2.instance = app
 	s.mu.Lock()
@@ -105,9 +105,9 @@ func TestBridgeRestartInvalidatesQueuedInterruptionAcrossExactMove(t *testing.T)
 		dst.state.Agent = cloneAgentState(snap.State.Agent)
 		dst.agent.latest = cloneAgentState(snap.State.Agent)
 		require.NoError(t, dst.restoreBridgeOutput(snap.AgentMoveOnly))
-		dst.lease.Epoch = next.Epoch + 1
+		dst.unit.lease.Epoch = next.Epoch + 1
 		moved := next
-		moved.Epoch = dst.lease.Epoch
+		moved.Epoch = dst.unit.lease.Epoch
 		require.NoError(t, dst.worker.ReattachBridgeOutput(moved, 0))
 		dst.applyBridgePriority(<-s.agent.v2.bridge.priority)
 		require.ErrorIs(t, (<-request.done).err, ErrBridgeOutputScope)
@@ -152,7 +152,7 @@ func TestBridgeRestartTakeoverWinsUncertainStopAndRestoresStopBoundary(t *testin
 		require.ErrorIs(t, s.worker.CheckpointBridgeStop(context.Background(), old), sessionstore.ErrTransient)
 		require.NotNil(t, s.checkpoint.componentPending)
 		owner := testowner.ID("successor")
-		lease, err := base.Transfer(context.Background(), s.lease, owner, time.Hour)
+		lease, err := base.Transfer(context.Background(), s.unit.lease, owner, time.Hour)
 		require.NoError(t, err)
 		store.unreadable = false
 		next := old

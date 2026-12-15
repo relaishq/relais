@@ -90,8 +90,8 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 	source.worker.cfg.SnapshotInterval = 100 * time.Millisecond
 	source.worker.cfg.Relay.Owners = counted
 	source.worker.cfg.Relay.LeaseTTL = time.Hour
-	source.lease = lease
-	source.storeClockAt = time.Time{}
+	source.unit.lease = lease
+	source.unit.storeClockAt = time.Time{}
 	source.state.Agent = agentState{}
 	require.NoError(t, source.initAgent(false, ResumeOptions{}))
 	require.NoError(t, source.worker.BindBridgeOutput(scope))

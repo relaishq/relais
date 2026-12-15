@@ -144,8 +144,8 @@ func TestBridgeOutputBurstMovesAtExactCut(t *testing.T) {
 		source := rig.s
 		source.worker.cfg.Agent.CallbackTimeout = 10 * time.Millisecond
 		target.s.worker.cfg.Agent.CallbackTimeout = 10 * time.Millisecond
-		source.storeClockAt = time.Time{}
-		target.s.storeClockAt = time.Time{}
+		source.unit.storeClockAt = time.Time{}
+		target.s.unit.storeClockAt = time.Time{}
 		rig.app.state.Bytes = make([]byte, source.agent.v2.registration.Bounds.MaxStateBytes)
 		rig.app.state.History = make([]byte, 8192)
 		var traceMu sync.Mutex
@@ -314,7 +314,7 @@ func TestBridgeOutputWorkerDrainKeepsUnmovedSessionsLive(t *testing.T) {
 				lease, err = worker.cfg.Relay.Owners.Claim(context.Background(), s.id, worker.OwnerID(), time.Hour)
 				require.NoError(t, err)
 			}
-			s.lease = lease
+			s.unit.lease = lease
 			scope.Epoch = lease.Epoch
 			worker.sessions[s.id] = s
 			s.agent.v2.bridge = newBridgeOutputHost(worker.cfg.Agent.BridgeOutput)

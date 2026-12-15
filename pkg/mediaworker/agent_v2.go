@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/relaishq/relais/internal/agenthost"
 	legacy "github.com/relaishq/relais/pkg/agent"
@@ -202,7 +201,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		if now.Before(capturedAt) {
 			return sessionstore.ErrUnsafeCheckpointClock
 		}
-		s.storeClock, s.storeClockAt = now, time.Now()
+		s.unit.observeStoreClock(now)
 	}
 	if restoring {
 		if err := s.checkpoint.restore(checkpointRestore{quota: s.state.Agent.V2.Quota}); err != nil {

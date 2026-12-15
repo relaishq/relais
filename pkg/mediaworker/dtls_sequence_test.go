@@ -59,7 +59,7 @@ func dtlsCheckpointSession(t testing.TB, store sessionstore.Store, snap snapshot
 		Relay: &RelayConfig{Owners: store},
 	}}
 	s := sessionFromState(w, snap.State)
-	s.lease = lease
+	s.unit.lease = lease
 	_, err := s.resume(snap.DTLSConnection, opts)
 	require.NoError(t, err)
 	t.Cleanup(func() { s.fenced.Store(true); s.close() })
@@ -159,7 +159,7 @@ func dtlsHandshakenSession(t *testing.T, store sessionstore.Store, lease session
 		Relay: &RelayConfig{Owners: store},
 	}}
 	s := sessionFromState(w, snap.State)
-	s.lease = lease
+	s.unit.lease = lease
 	t.Cleanup(func() { s.fenced.Store(true); s.close() })
 	peer := &dtlsClientEndpoint{server: s.dtlsEndpoint, buffer: packetio.NewBuffer()}
 	wire.forward = peer.buffer.Write

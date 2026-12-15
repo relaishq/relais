@@ -260,5 +260,5 @@ func (c *sessionCheckpoint) currentComponentLease() sessionstore.Lease {
 	s := c.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lease
+	return s.unit.lease
 }

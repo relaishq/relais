@@ -81,8 +81,7 @@ func (w *Worker) agentSessionStatus(id string) (*AgentSessionStatus, error) {
 	}
 	// CapturedAt and storeClock share the store's wall clock. Extrapolate with
 	// local elapsed time and clamp if the store clock stepped backwards.
-	if !progress.observations.CapturedAt.IsZero() && !s.storeClockAt.IsZero() {
-		now := s.storeClock.Add(time.Since(s.storeClockAt))
+	if now, ok := s.unit.storeNow(); ok && !progress.observations.CapturedAt.IsZero() {
 		status.SnapshotAgeMS = float64(max(0, now.Sub(progress.observations.CapturedAt))) / float64(time.Millisecond)
 	}
 	if v2 := pair.V2; v2 != nil {

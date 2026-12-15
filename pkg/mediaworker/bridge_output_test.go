@@ -231,16 +231,16 @@ func TestBridgeOutputStallsCoalesceRangesAndGapClock(t *testing.T) {
 		encoded, err := json.Marshal(s.agent.v2.bridge.state.Exceptions)
 		require.NoError(t, err)
 		require.LessOrEqual(t, len(encoded), s.agent.v2.bridge.limits.ReceiptBytes)
-		s.storeClock = baseAt
-		s.storeClockAt = time.Now()
+		s.unit.storeClock = baseAt
+		s.unit.storeClockAt = time.Now()
 		_, err = s.paceOne()
 		require.NoError(t, err)
 		require.Equal(t, baseTS+5*960, p.nextTS, "four gaps and one packet advance media time")
 		require.Equal(t, baseAt.Add(20*time.Millisecond), p.nextAt, "gaps add no wall schedule delay")
 		// A late wake already advanced the timestamp over the next gap interval.
 		beforeTS := p.nextTS
-		s.storeClock = p.nextAt.Add(300 * time.Millisecond)
-		s.storeClockAt = time.Now()
+		s.unit.storeClock = p.nextAt.Add(300 * time.Millisecond)
+		s.unit.storeClockAt = time.Now()
 		_, err = s.paceOne()
 		require.NoError(t, err)
 		require.Equal(t, beforeTS+14400, p.nextTS, "rebase-covered gaps cannot charge RTP time twice")
@@ -253,8 +253,8 @@ func TestBridgeOutputStallsCoalesceRangesAndGapClock(t *testing.T) {
 		later.digest = sha256.Sum256(later.data)
 		later.duration = 60 * time.Millisecond
 		require.Equal(t, "output_late", s.admitBridgePacket(later).Reason)
-		s.storeClock = p.nextAt.Add(20 * time.Millisecond)
-		s.storeClockAt = time.Now()
+		s.unit.storeClock = p.nextAt.Add(20 * time.Millisecond)
+		s.unit.storeClockAt = time.Now()
 		_, err = s.paceOne()
 		require.NoError(t, err)
 		require.Equal(t, beforeTS+2880, p.nextTS, "a later gap cannot reuse old rebase coverage")
@@ -710,7 +710,7 @@ func TestBridgeOutputOwnerEpochGatesUnboundQueue(t *testing.T) {
 	submitBridge(t, s, scope, 1, 1)
 	s.mu.Lock()
 	before := s.state.Audio.Packets
-	s.lease.Epoch++
+	s.unit.lease.Epoch++
 	s.mu.Unlock()
 	_, err := s.paceOne()
 	require.NoError(t, err)

@@ -627,7 +627,7 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 			w.release(sess)
 			return "", "", ErrRelayUnsupported
 		}
-		if err := a.CASRelay(ctx, sess.lease, sessionstore.RelayAssignment{}, sessionstore.RelayAssignment{Slot: sess.state.ICE.Relay.ID}); err != nil {
+		if err := a.CASRelay(ctx, sess.unit.lease, sessionstore.RelayAssignment{}, sessionstore.RelayAssignment{Slot: sess.state.ICE.Relay.ID}); err != nil {
 			sess.close()
 			w.release(sess)
 			return "", "", err
@@ -656,7 +656,7 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 	}
 	w.sessions[sess.id] = sess
 	if placed != nil {
-		placed(sess.lease)
+		placed(sess.unit.lease)
 	} // before any renewal/close can inspect the registered session
 	w.running.Add(3)
 	w.mu.Unlock()
@@ -965,7 +965,7 @@ func (w *Worker) claim(ctx context.Context, sess *session) error {
 		return fmt.Errorf("mediaworker: claim session %s: %w", sess.id, err)
 	}
 
-	sess.lease = lease
+	sess.unit.lease = lease
 	return nil
 }
 
@@ -980,7 +980,7 @@ func (w *Worker) releaseLease(sess *session) error {
 		return nil
 	}
 	sess.mu.Lock()
-	lease := sess.lease
+	lease := sess.unit.lease
 	sess.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), ownershipTimeout)
 	defer cancel()
@@ -1041,7 +1041,7 @@ func (w *Worker) renewLeases() {
 
 func (w *Worker) renewLease(sess *session) {
 	sess.mu.Lock()
-	lease, fenced := sess.lease, sess.fenced.Load()
+	lease, fenced := sess.unit.lease, sess.fenced.Load()
 	var permitScope BridgeOutputScope
 	if sess.agent != nil && sess.agent.v2 != nil && sess.agent.v2.bridge != nil && sess.agent.v2.bridge.state != nil {
 		permitScope = BridgeOutputScope(sess.agent.v2.bridge.state.Scope)
@@ -1057,7 +1057,7 @@ func (w *Worker) renewLease(sess *session) {
 	cancel()
 	sess.mu.Lock()
 	if err == nil {
-		sess.lease = renewed
+		sess.unit.lease = renewed
 	}
 	sess.cacheBridgeRenewal(permitScope, renewalStart, err == nil)
 

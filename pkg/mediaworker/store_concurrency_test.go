@@ -60,7 +60,7 @@ func TestSlowRenewDoesNotSerializeOtherSessions(t *testing.T) {
 	w := &Worker{instance: "fixture", localAddr: netip.MustParseAddrPort("127.0.0.1:1"), cfg: Config{Name: "worker", Relay: &RelayConfig{Owners: store, LeaseTTL: 30 * time.Millisecond}}, stopRenew: make(chan struct{}), sessions: make(map[string]*session), log: logging.NewDefaultLoggerFactory().NewLogger("renew-test")}
 	for i := range 40 {
 		id := fmt.Sprint(i)
-		w.sessions[id] = &session{id: id, ctx: context.Background(), lease: sessionstore.Lease{SessionID: id, Epoch: 1, Worker: w.OwnerID()}}
+		w.sessions[id] = &session{id: id, ctx: context.Background(), unit: ownedUnit{lease: sessionstore.Lease{SessionID: id, Epoch: 1, Worker: w.OwnerID()}}}
 	}
 	w.running.Add(1)
 	go w.renewLeases()

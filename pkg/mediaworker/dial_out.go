@@ -94,7 +94,7 @@ func (w *Worker) LinkHandler(handler http.Handler) http.Handler {
 				return
 			}
 			s.mu.Lock()
-			valid := err == nil && epoch == s.lease.Epoch && !s.fenced.Load()
+			valid := err == nil && epoch == s.unit.lease.Epoch && !s.fenced.Load()
 			s.mu.Unlock()
 			if !valid {
 				privateapi.Error(rw, ErrStaleTenure, RemoteErrors)

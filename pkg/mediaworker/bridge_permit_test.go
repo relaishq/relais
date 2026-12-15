@@ -31,7 +31,7 @@ func permitRig(t *testing.T, store *permitRenewStore, ttl time.Duration) (*sessi
 	rig, scope := newBridgeRig(t, false)
 	s := rig.s
 	s.worker.log = logging.NewDefaultLoggerFactory().NewLogger("permit-test")
-	s.lease = sessionstore.Lease{SessionID: s.id, Epoch: scope.Epoch}
+	s.unit.lease = sessionstore.Lease{SessionID: s.id, Epoch: scope.Epoch}
 	s.worker.cfg.Relay = &RelayConfig{Owners: store, LeaseTTL: ttl}
 	b := s.agent.v2.bridge
 	b.durable = cloneBridgeState(b.state)
