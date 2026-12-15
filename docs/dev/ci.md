@@ -25,6 +25,13 @@ with the race tests. The smoke retains 20 planned moves,
 baseline echo calls to 5 s; some fault scenarios retain their fixed duration.
 It skips `TestPlannedHandoverKeepsConsent` and the Redis-only uncertainty
 scenarios. The separate PR Redis step restores uncertainty coverage.
+The smoke also runs the video agent gate
+([ADR 0019](../adr/0019-video-input-for-agents.md) slice 1) on memory: a Go
+demo agent at 2 fps through 10 planned moves and 10 kills, with first-frame
+gaps, keyframe source, checksums, duplicates, rate, latency and per-worker
+accounting, and its negative controls (`TestVideoAgentGateControls`). Decoding
+every frame needs a core under the race detector, so it runs without it; the
+main timing job runs it on Redis too.
 Before its race tests, the `unit-tests` job runs the VP8 decoder gate,
 `make test-vp8decode` ([ADR 0019](../adr/0019-video-input-for-agents.md)): it downloads the libvpx `vp80-00-comprehensive`
 vectors, checks them against the SHA-256s in

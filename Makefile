@@ -237,11 +237,11 @@ test-harness: ## Run the call harness (audio+video echo calls, direct and throug
 test-harness-short: ## Run the PR call harness with -race and -short (5 s baseline calls), memory only; requires ffmpeg
 	RELAIS_TEST_REDIS_ADDR= RELAIS_TEST_REDIS_REQUIRE=0 $(GOTEST) -race -short -v -count=1 -timeout 15m ./pkg/callharness/
 
-test-harness-smoke: ## Enforce PR timing thresholds without -race: 20 moves, 20 kills, planned wrap and relay changes, memory only; requires ffmpeg
-	RELAIS_TEST_REDIS_ADDR= RELAIS_TEST_REDIS_REQUIRE=0 $(GOTEST) -v -count=1 -timeout 10m -run '^TestRelay(PlannedHandover|HardKillTakeover|PlannedWrap|RestartTimeline)$$|^TestPlannedRelayChangeLive$$' ./pkg/callharness/
+test-harness-smoke: ## Enforce PR timing thresholds without -race: 20 moves, 20 kills, planned wrap, relay changes and the video agent gate with its controls, memory only; requires ffmpeg
+	RELAIS_TEST_REDIS_ADDR= RELAIS_TEST_REDIS_REQUIRE=0 $(GOTEST) -v -count=1 -timeout 15m -run '^TestRelay(PlannedHandover|HardKillTakeover|PlannedWrap|RestartTimeline)$$|^TestPlannedRelayChangeLive$$|^TestVideoAgentGate(Controls)?$$' ./pkg/callharness/
 
-test-harness-timing: ## Run the relay move, drain and takeover timing tests without the race detector, which enforce issues #6/#7/#8's gap targets, plus relay changes and the 20-call #127 reorder stress (needs ffmpeg on PATH)
-	$(GOTEST) -v -count=1 -timeout 30m -run '^TestAcceptance|^TestRelay(PlannedHandover|DrainTenCalls|HardKillTakeover|StaleSnapshotTakeover|MidKeyframeTakeover|FirstKeyframeTakeover|FrameCacheModes|FrameCacheMidKeyframe|FrameCacheWithoutSource|FrameCacheLargeGroup|PlannedWrap|TakeoverWrap)$$|^TestPlannedDrainReorderedPrivateInput$$|^Test(PlannedRelayChangeLive|RelayDrainLive|RelayRestartTimeline|UnplannedRelayLossEightCalls|CallerStallChangesLiveRelay|WrongRelayLossKeepsLiveCall)$$' ./pkg/callharness/
+test-harness-timing: ## Run the relay move, drain and takeover timing tests without the race detector, which enforce issues #6/#7/#8's gap targets, plus relay changes, the 20-call #127 reorder stress and the video agent gate (ADR 0019) on both stores (needs ffmpeg on PATH)
+	$(GOTEST) -v -count=1 -timeout 30m -run '^TestAcceptance|^TestRelay(PlannedHandover|DrainTenCalls|HardKillTakeover|StaleSnapshotTakeover|MidKeyframeTakeover|FirstKeyframeTakeover|FrameCacheModes|FrameCacheMidKeyframe|FrameCacheWithoutSource|FrameCacheLargeGroup|PlannedWrap|TakeoverWrap)$$|^TestPlannedDrainReorderedPrivateInput$$|^Test(PlannedRelayChangeLive|RelayDrainLive|RelayRestartTimeline|UnplannedRelayLossEightCalls|CallerStallChangesLiveRelay|WrongRelayLossKeepsLiveCall)$$|^TestVideoAgentGate(Controls)?$$' ./pkg/callharness/
 
 test-full: ## Run race units and the full in-process race/timing matrix; requires dedicated Redis and ffmpeg
 	$(MAKE) test-unit

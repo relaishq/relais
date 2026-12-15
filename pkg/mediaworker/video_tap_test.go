@@ -286,8 +286,9 @@ func TestVideoTapContinuity(t *testing.T) {
 		require.Equal(t, map[string]uint64{agent.SkipTooLarge: 4}, s.skipped())
 		s.frame(true, -1) // a natural keyframe that fits
 		k, _ := s.t.next()
+		s.t.keyframeFits() // the decode loop, before it decodes
 		s.t.decoded(s.now, k)
-		require.False(t, s.t.tooLarge, "a decoded keyframe ends the too_large wait")
+		require.False(t, s.t.tooLarge, "a keyframe whose header fits ends the too_large wait")
 		s.now = s.now.Add(time.Second)
 		require.Equal(t, 1, s.frame(false, 0), "a later loss requests keyframes again")
 		require.Equal(t, map[string]uint64{agent.SkipTooLarge: 4, agent.SkipBroken: 1}, s.skipped())
@@ -641,6 +642,39 @@ func TestVideoInputDeliversDecodedFrames(t *testing.T) {
 		traces.mu.Lock()
 		defer traces.mu.Unlock()
 		require.Equal(t, []string{"agent-wait"}, traces.triggers)
+	})
+	t.Run("too large, then a fitting keyframe that fails", func(t *testing.T) {
+		// The caller shrinks, but its first keyframe that fits is cut short
+		// (#720 slice 1.2 review): its header shows 320x240, then decoding
+		// fails. The fitting header ends the too_large wait before decode, so
+		// the decode_error wait asks for a keyframe again and the frames after
+		// it count as waiting, not too_large.
+		big := bytes.Clone(frames[0])
+		big[6], big[7], big[8], big[9] = 4000&0xff, 4000>>8, 3000&0xff, 3000>>8
+		require.False(t, frames[30][0]&1 == 1, "frame 30 is a keyframe")
+		cut := bytes.Clone(frames[30][:20])
+		stream := append(append(append([][]byte{big}, frames[1:30]...), cut), frames[31:45]...)
+		a := &videoRecorder{}
+		traces := &keyframeTraces{}
+		w, s := send(t, videoRegistration(a, 5), traces.record, stream)
+		require.Eventually(t, func() bool {
+			v := w.VideoStats()
+			sum := v.Delivered
+			for _, n := range v.Skipped {
+				sum += n
+			}
+			return v.Frames == 45 && sum == 45
+		}, 5*time.Second, 5*time.Millisecond, "%+v", w.VideoStats())
+		s.close()
+		v := w.VideoStats()
+		require.Empty(t, a.delivered(), "nothing decodable follows the cut keyframe")
+		require.EqualValues(t, 30, v.Skipped[agent.SkipTooLarge], "only the refused keyframe and the 29 frames before the fitting one: %+v", v)
+		require.EqualValues(t, 1, v.Skipped[agent.SkipDecodeError], "%+v", v)
+		require.EqualValues(t, 14, v.Skipped[agent.SkipWaiting], "%+v", v)
+		require.EqualValues(t, 2, v.KeyframeRequestsLoss, "the start request, then one after the decode error: %+v", v)
+		traces.mu.Lock()
+		defer traces.mu.Unlock()
+		require.Equal(t, []string{"agent-wait", "agent-wait"}, traces.triggers)
 	})
 	t.Run("no video registration", func(t *testing.T) {
 		w, s := send(t, agenthost.Factory(agenthost.Registration{Name: "quiet/v1", Factory: func(agent.FactoryArgs) agent.Agent { return quietV2Agent{} }}), nil)

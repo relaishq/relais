@@ -92,7 +92,12 @@ type stunObserver struct {
 	conn                         net.PacketConn
 	sendTiming                   func(string, time.Time, time.Time)
 	audioSchedule, videoSchedule atomic.Pointer[time.Time]
-	rec                          *recorder
+	// videoFrameSent, when set, observes each video frame's marker packet;
+	// videoFrame describes the frame sendVideo is writing.
+	videoFrameSent func(VideoFrameSent)
+	dropVideoFrame func(VideoFrameSent) bool
+	videoFrame     atomic.Pointer[VideoFrameSent]
+	rec            *recorder
 
 	mu         sync.Mutex
 	unanswered map[[stunTransactionSize]byte]struct{}
@@ -121,6 +126,9 @@ type pairChecks struct {
 func (o *stunObserver) WriteTo(p []byte, addr net.Addr) (int, error) {
 	txID, isRequest := stunMessage(p, stunBindingRequest)
 	if !isRequest {
+		if o.droppedVideo(p) {
+			return len(p), nil
+		}
 		n, err := o.conn.WriteTo(p, addr)
 		if o.rec.trace != nil {
 			o.rec.trace.socket(AudioSocketWrite, p, n, err)
