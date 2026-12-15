@@ -40,7 +40,7 @@ func (h *Harness) RestartWorker(worker int) error {
 	defer t.mu.Unlock()
 	old := h.workers.list[worker]
 	cfg := mediaworker.Config{Name: strconv.Itoa(worker), CheckpointEnvelope: t.checkpointEnvelope, LoggerFactory: t.loggerFactory, SnapshotInterval: t.snapshotInterval, SnapshotLimits: harnessSnapshotLimits(t.snapshotInterval),
-		Agent:      mediaworker.AgentConfig{CallbackTimeout: t.agentCallbackTimeout},
+		Agent: t.agentConfig(strconv.Itoa(worker)), PacketTrace: t.packetTrace,
 		FrameCache: t.frames, DisableFrameCache: t.disableFrameCache, DisableResumePLI: t.disableResumePLI,
 		Relay: &mediaworker.RelayConfig{Addr: t.relay.WorkerAddr(), PublicAddr: t.relay.PublicAddr(), Owners: t.owners}}
 	fresh, err := t.newWorker(cfg)

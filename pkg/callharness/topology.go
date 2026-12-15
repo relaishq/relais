@@ -54,6 +54,8 @@ type relayTopology struct {
 	done                 chan struct{}
 	snapshotInterval     time.Duration
 	agentCallbackTimeout time.Duration
+	agent                func(string) mediaworker.AgentConfig
+	packetTrace          func(mediaworker.PacketTrace)
 	checkpointEnvelope   mediaworker.CheckpointEnvelope
 	newWorker            func(mediaworker.Config) (*mediaworker.Worker, error)
 
@@ -90,6 +92,7 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 	topology.plane = controlplane.NewWithConfig(r, topology.owners, planeConfig)
 	topology.snapshotInterval = opts.SnapshotInterval
 	topology.agentCallbackTimeout = opts.AgentCallbackTimeout
+	topology.agent, topology.packetTrace = opts.Agent, opts.PacketTrace
 	ctx, cancel := context.WithCancel(context.Background())
 	topology.cancel, topology.done = cancel, make(chan struct{})
 	go func() { defer close(topology.done); _ = topology.plane.Run(ctx) }()
@@ -109,7 +112,8 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 		}
 		worker, err := mediaworker.New(mediaworker.Config{
 			Name:                   strconv.Itoa(index),
-			Agent:                  mediaworker.AgentConfig{CallbackTimeout: opts.AgentCallbackTimeout},
+			Agent:                  topology.agentConfig(strconv.Itoa(index)),
+			PacketTrace:            opts.PacketTrace,
 			CheckpointEnvelope:     topology.checkpointEnvelope,
 			ListenAddr:             "127.0.0.1:0",
 			FrameCache:             topology.frames,
@@ -146,6 +150,18 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 	ws.signaling = topology.plane.Handler()
 
 	return ws, nil
+}
+
+// agentConfig is a worker's agent configuration (Options.Agent).
+func (t *relayTopology) agentConfig(name string) mediaworker.AgentConfig {
+	cfg := mediaworker.AgentConfig{}
+	if t.agent != nil {
+		cfg = t.agent(name)
+	}
+	if cfg.CallbackTimeout == 0 {
+		cfg.CallbackTimeout = t.agentCallbackTimeout
+	}
+	return cfg
 }
 
 // close stops the relay. The workers close first: their sessions' last

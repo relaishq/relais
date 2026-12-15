@@ -61,7 +61,7 @@ func (s *session) refuseSnapshotEvent(event agent.Event, before agentState) erro
 	}
 	s.compactControlMetadata(next.V2, min(h.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes))
 	next.Revision++
-	if _, err := s.checkpoint.admit(checkpointAdmission{candidate: next, prior: s.agent.latest}); err != nil {
+	if _, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: next, prior: s.agent.latest}); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -69,6 +69,6 @@ func (s *session) refuseSnapshotEvent(event agent.Event, before agentState) erro
 	s.mu.Unlock()
 	s.agent.latest = next
 	s.publishAgent()
-	s.checkpoint.request()
+	s.unit.checkpoint.request()
 	return nil
 }

@@ -111,7 +111,7 @@ func TestExportDoesNotWaitForSnapshot(t *testing.T) {
 				require.Eventually(t, func() bool { return checkpointKnown(s) }, time.Second, time.Millisecond)
 				// Drain and rebase at a fixed clock, removing refill timing from comparison.
 
-				s.checkpoint.wait()
+				s.unit.checkpoint.wait()
 				now := time.Now()
 				balance := float64(w.cfg.SnapshotLimits.BurstBytes)
 				if phase == "clock" {
@@ -121,7 +121,7 @@ func TestExportDoesNotWaitForSnapshot(t *testing.T) {
 				store.block.Store(true)
 				debitBefore := s.worker.metrics.snapshotDebitBytes.Load()
 				writeDone := make(chan error, 1)
-				go func() { writeDone <- s.checkpoint.persist(context.Background(), checkpointRequired) }()
+				go func() { writeDone <- s.unit.checkpoint.persist(context.Background(), checkpointRequired) }()
 				select {
 				case <-store.entered:
 				case <-time.After(time.Second):

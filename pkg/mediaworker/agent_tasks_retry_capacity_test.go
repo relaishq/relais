@@ -51,7 +51,7 @@ func TestTaskCapacityAbandonMove(t *testing.T) {
 	require.NoError(t, eventErr2)
 	s.launchTasks()
 	s.mu.Lock()
-	require.NoError(t, s.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
 	s.mu.Unlock()
 	s.launchTasks()
 	move := &movePayload{Tasks: s.exportTasks()}
@@ -104,7 +104,7 @@ func TestTaskSideEffectRetryAfterUnconsumedFinal(t *testing.T) {
 	require.NoError(t, err)
 	a.effects = agent.Effects{}
 	source.launchTasks()
-	require.NoError(t, source.checkpoint.restore(checkpointRestore{pair: &source.state.Agent}))
+	require.NoError(t, source.unit.checkpoint.restore(checkpointRestore{pair: &source.state.Agent}))
 	source.launchTasks()
 	t.Cleanup(source.stopTaskAttempts)
 	run := <-started
@@ -134,7 +134,7 @@ func TestTaskSideEffectRetryAfterUnconsumedFinal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("args"), move.tasks[0].Request)
 	target.launchTasks()
-	require.NoError(t, target.checkpoint.restore(checkpointRestore{pair: &target.state.Agent}))
+	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{pair: &target.state.Agent}))
 	target.launchTasks()
 	t.Cleanup(target.stopTaskAttempts)
 	retried := <-retryStarted

@@ -107,7 +107,11 @@ func TestBridgeOutputBlockedAdmissionAfterFastSave(t *testing.T) {
 	rig, scope := newBridgeRig(t, false)
 	s := rig.s
 	saved := make(chan struct{}, 1)
-	rig.app.save = func(context.Context) error { s.checkpoint.snapshotBudgetMu.Lock(); saved <- struct{}{}; return nil }
+	rig.app.save = func(context.Context) error {
+		s.unit.checkpoint.snapshotBudgetMu.Lock()
+		saved <- struct{}{}
+		return nil
+	}
 	actor := make(chan error, 1)
 	go func() {
 		_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
@@ -118,7 +122,7 @@ func TestBridgeOutputBlockedAdmissionAfterFastSave(t *testing.T) {
 	// instant directly: no scheduler-speed or callback-deadline assumption.
 	r := s.admitBridgePacket(bridgeRequest(scope, 1, time.Now().Add(-s.agent.v2.bridge.limits.AdmissionTimeout-time.Nanosecond)))
 	require.Equal(t, "output_late", r.Reason)
-	s.checkpoint.snapshotBudgetMu.Unlock()
+	s.unit.checkpoint.snapshotBudgetMu.Unlock()
 	require.NoError(t, <-actor)
 	rig.app.save = nil
 	startBridgeLoop(t, s)
@@ -433,7 +437,7 @@ func TestBridgeOutputExactExportKeepsApplicationLength(t *testing.T) {
 	require.Equal(t, []byte("app"), first.payload)
 	require.Equal(t, 3, s.agent.latest.V2.MoveOnlyLength)
 	payload := &movePayload{Bytes: first.payload, Tasks: first.tasks, Audio: first.audio, Bridge: first.bridge}
-	data, err := s.checkpoint.capture(checkpointExact, payload)
+	data, err := s.unit.checkpoint.capture(checkpointExact, payload)
 	require.NoError(t, err)
 	require.NoError(t, validateV2Wire(data))
 	snap, err := decodeSnapshot(data)

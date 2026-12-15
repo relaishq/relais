@@ -56,7 +56,7 @@ func (c *sessionCheckpoint) captureSnapshotCandidateMode(captured time.Time, can
 	// Arm at the capture boundary, before releasing the packet lock. Waiting
 	// until encoding or PutState would leave an unbounded tail before the
 	// first write can commit. Read-only snapshots and admission do not arm it.
-	if ok && writing && c.dtlsProvisional == nil && c.dtlsAcknowledged == nil {
+	if ok && writing && !c.dtls.armed() {
 		var err error
 		binary, err = dtlsState.MarshalBinary()
 		if err != nil {
@@ -69,7 +69,7 @@ func (c *sessionCheckpoint) captureSnapshotCandidateMode(captured time.Time, can
 			return nil, agentState{}, dtlsSequenceCheckpoint{}, err
 		}
 		next = dtlsSequenceCheckpoint{epoch: serialized.LocalEpoch, next: serialized.SequenceNumber}
-		if err := c.armDTLSBound(next); err != nil {
+		if err := c.dtls.arm(next); err != nil {
 			s.mu.Unlock()
 			return nil, agentState{}, dtlsSequenceCheckpoint{}, err
 		}
@@ -419,7 +419,7 @@ func (c *sessionCheckpoint) warnSnapshot(err error) {
 	s := c.session
 	warn := func() { s.log.Warnf("session %s: snapshot: %v", s.id, err) }
 	if errors.Is(err, errDTLSCheckpointEpoch) {
-		c.dtlsEpochWarning.Do(warn)
+		c.dtls.epochWarning.Do(warn)
 		return
 	}
 	warn()
@@ -443,17 +443,7 @@ func (c *sessionCheckpoint) ackSnapshot(pair agentState, dtlsNext dtlsSequenceCh
 	}
 	c.snapshotStored.Store(true)
 	s.mu.Lock()
-	bound := c.dtlsAcknowledged
-	if bound == nil {
-		bound = c.dtlsProvisional
-	}
-	// Keep the latch on identical acknowledgments: retransmission spam must
-	// not request another write until the acknowledged bound actually moves.
-	if bound == nil || *bound != dtlsNext {
-		c.dtlsCheckpointRequested = false
-	}
-	c.dtlsAcknowledged = &dtlsNext
-	c.dtlsProvisional = nil
+	c.dtls.acknowledge(dtlsNext)
 	s.state.Checkpoint.Successes++
 	s.state.Checkpoint.CapturedAt = captured
 	s.checkpointRates(&s.state.Checkpoint)

@@ -24,7 +24,7 @@ func TestAdmissionUsesStoreClockWithoutMintingTokens(t *testing.T) {
 				s := componentWriterSession(t, store, true)
 				s.worker.splitLimits = SnapshotLimits{}.splitDefaults()
 				s.agent = &agentHost{latest: cloneAgentState(s.state.Agent), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{}, s.snapshotLimits(), true)}}}
-				require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+				require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 				s.mu.Lock()
 				s.unit.storeClock = time.Now().Add(offset) // store clock offset from the worker
 				s.unit.storeClockAt = time.Now()
@@ -36,7 +36,7 @@ func TestAdmissionUsesStoreClockWithoutMintingTokens(t *testing.T) {
 				if history {
 					candidate.History = []byte("changed history")
 				}
-				_, err := s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+				_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
 				t.Logf("admission err=%v", err)
 				after := float64(checkpointQuota(t, s))
 				require.EqualValues(t, 1000, after, "reads and admission cannot rebase a rolled-back clock or publish refill")
@@ -115,7 +115,7 @@ func TestRequiredCheckpointAfterColdWriteUsesRemainingQuota(t *testing.T) {
 	store := &fixedCheckpointClockStore{Memory: sessionstore.NewMemory(), now: time.Now()}
 	s := componentWriterSession(t, store, true)
 	s.worker.splitLimits = SnapshotLimits{}.splitDefaults()
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	tuple, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
 	packed, err := componentMetadata(tuple.Metadata).marshal()
@@ -127,21 +127,21 @@ func TestRequiredCheckpointAfterColdWriteUsesRemainingQuota(t *testing.T) {
 	s.mu.Lock()
 	setComponentTestHistory(s, bytes.Repeat([]byte{'h'}, 8192))
 	s.mu.Unlock()
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	require.EqualValues(t, s.snapshotLimits().MaxBytes+1, storedCheckpointQuota(t, store, s.id))
 	// A required ROC/replay/transport checkpoint can spend those bytes now.
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	require.NoError(t, s.ctx.Err())
 }
 
 func TestHeldCheckpointSkipsAreSeparateFromFailures(t *testing.T) {
 	s := componentWriterSession(t, sessionstore.NewMemory(), true)
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	before := s.state.Checkpoint.Failures
 	forced := s.worker.metrics.forcedFailures.Load()
-	s.checkpoint.rollback(cloneAgentState(s.state.Agent))
+	s.unit.checkpoint.rollback(cloneAgentState(s.state.Agent))
 	restoreCheckpointQuota(t, s, 1000, s.taskNow())
-	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointIntent), errCheckpointSkipped)
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointIntent), errCheckpointSkipped)
 	require.Equal(t, before, s.state.Checkpoint.Failures)
 	require.Equal(t, forced, s.worker.metrics.forcedFailures.Load())
 	samples := map[string]float64{}
@@ -180,7 +180,7 @@ func TestCanceledSaveRestoresHistoryReservation(t *testing.T) {
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	_, startedErr := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "started/history"}, eventLive)
 	require.NoError(t, startedErr)
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	prior := cloneAgentState(s.state.Agent)
 	s.worker.cfg.Agent.CallbackTimeout = time.Second
 	a.contexts = make(chan context.Context, 1)
@@ -227,11 +227,11 @@ func TestCanceledSaveRestoresHistoryReservation(t *testing.T) {
 	s.mu.Lock()
 	s.state.Agent = tentative
 	s.mu.Unlock()
-	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), errCheckpointSkipped, "tentative pair cannot spend the prior pair's maximum rollback reservation")
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), errCheckpointSkipped, "tentative pair cannot spend the prior pair's maximum rollback reservation")
 	s.mu.Lock()
 	s.state.Agent = cloneAgentState(prior)
 	s.mu.Unlock()
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired), "prior pair can spend its restored maximum reservation")
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), "prior pair can spend its restored maximum reservation")
 	raw, _, err := ReadRecoverySnapshot(context.Background(), store, s.id)
 	require.NoError(t, err)
 	saved, err := decodeSnapshot(raw)
@@ -291,7 +291,7 @@ func TestHistoryLengthAdmissionMatchesActualCapture(t *testing.T) {
 		// Unchanged history isolates encoded admission from rate admission.
 		s.agent.latest = cloneAgentState(candidate)
 		captureErr := persistCheckpointCandidate(t, s, candidate)
-		_, admissionErr := s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+		_, admissionErr := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
 		if captureErr != nil {
 			require.ErrorIs(t, admissionErr, agent.ErrCapacity)
 		} else {
@@ -305,7 +305,7 @@ func TestHistoryLengthAdmissionMatchesActualCapture(t *testing.T) {
 	for _, work := range []int{6000, 7000} {
 		candidate.State.Bytes = bytes.Repeat([]byte{'w'}, work)
 		captureErr := persistCheckpointCandidate(t, s, candidate)
-		_, admissionErr := s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+		_, admissionErr := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
 		if captureErr != nil {
 			require.ErrorIs(t, admissionErr, agent.ErrCapacity)
 		} else {
@@ -325,7 +325,7 @@ func TestAdmissionCaptureUsesStoreClockAtSizeBoundary(t *testing.T) {
 	s.agent.latest = cloneAgentState(candidate)
 	// The fixed-width wire format makes the size alone insensitive to the clock
 	// domain. Inspect the actual production Save capture as well as its boundary.
-	_, err := s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
 	require.NoError(t, err)
 	require.NoError(t, persistCheckpointCandidate(t, s, candidate))
 	data, _, err := ReadRecoverySnapshot(context.Background(), store, s.id)
@@ -347,10 +347,10 @@ func TestAdmissionCaptureUsesStoreClockAtSizeBoundary(t *testing.T) {
 		}
 	}
 	candidate.State.Bytes = make([]byte, low)
-	_, err = s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
 	require.NoError(t, err)
 	candidate.State.Bytes = make([]byte, low+1)
-	_, err = s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
 	require.ErrorIs(t, err, agent.ErrCapacity)
 }
 
@@ -398,7 +398,7 @@ func TestBridgeRejectsOversizedWorkingDeclarationBeforeFactory(t *testing.T) {
 
 func TestCheckpointSkipsDistinguishIntervalFromBudget(t *testing.T) {
 	s := componentWriterSession(t, sessionstore.NewMemory(), true)
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	s.worker.cfg.Agent.SaveInterval = time.Hour
 	s.mu.Lock()
 	s.state.Agent.State.Bytes = []byte("coalesced state")
@@ -407,12 +407,12 @@ func TestCheckpointSkipsDistinguishIntervalFromBudget(t *testing.T) {
 	intervalBefore := checkpointWritesFromScrape(t, s.worker, "skipped-interval")
 	budgetBefore := checkpointWritesFromScrape(t, s.worker, "skipped-budget")
 	failures := s.state.Checkpoint.Failures
-	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointOptional), errCheckpointSkipped)
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointOptional), errCheckpointSkipped)
 	require.Equal(t, intervalBefore+1, checkpointWritesFromScrape(t, s.worker, "skipped-interval"))
 	require.Equal(t, budgetBefore, checkpointWritesFromScrape(t, s.worker, "skipped-budget"))
-	s.checkpoint.rollback(cloneAgentState(s.state.Agent))
+	s.unit.checkpoint.rollback(cloneAgentState(s.state.Agent))
 	restoreCheckpointQuota(t, s, 1000, s.taskNow())
-	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointIntent), errCheckpointSkipped)
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointIntent), errCheckpointSkipped)
 	require.Equal(t, failures, s.state.Checkpoint.Failures)
 	require.Equal(t, budgetBefore+1, checkpointWritesFromScrape(t, s.worker, "skipped-budget"))
 	require.Contains(t, metricsBody(s.worker), "relais_worker_agent_checkpoint_budget_skips_total 1\n")
@@ -427,7 +427,7 @@ func TestCheckpointAdmissionUsesStoreClockForHistoryCredit(t *testing.T) {
 		t.Run(offset.String(), func(t *testing.T) {
 			store := &fixedCheckpointClockStore{Memory: sessionstore.NewMemory(), now: time.Now().Add(offset)}
 			s := checkpointModuleSession(t, store)
-			require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+			require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 			prior := cloneAgentState(s.state.Agent)
 			candidate := cloneAgentState(prior)
 			candidate.History = []byte("new history")
@@ -436,7 +436,7 @@ func TestCheckpointAdmissionUsesStoreClockForHistoryCredit(t *testing.T) {
 				anchor = anchor.Add(-time.Second)
 			}
 			restoreCheckpointQuota(t, s, 1000, anchor)
-			_, err := s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: prior})
+			_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: prior})
 			if offset < 0 {
 				require.ErrorIs(t, err, agent.ErrCapacity, "worker time must not mint an hour of history-admission credit")
 			} else {
@@ -459,8 +459,8 @@ func TestCheckpointAdmissionSizeIgnoresStoreClockOffset(t *testing.T) {
 		store.now = workerNow.Add(offset)
 		// Observe each store-clock domain through an acknowledged write. Keep
 		// history unchanged so the separate credit-admission rule is irrelevant.
-		require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
-		size, err := s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: prior})
+		require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
+		size, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: prior})
 		require.NoError(t, err)
 		require.Positive(t, size)
 		sizes = append(sizes, size)
@@ -480,7 +480,7 @@ func TestSplitTransportGrowthRefusesSaveWithoutLosingCall(t *testing.T) {
 	// Transport growth still leaves the prior accepted pair checkpointable, but
 	// a full-size next Save no longer fits the actual encoded hot envelope.
 	s.state.Audio.ID = strings.Repeat("i", 3000)
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	prior := bytes.Clone(s.state.Agent.State.Bytes)
 	a.callback = func(context.Context) {
 		a.state.Bytes = bytes.Clone(prior)
@@ -501,6 +501,6 @@ func TestSplitTransportGrowthRefusesSaveWithoutLosingCall(t *testing.T) {
 	a.callback = func(context.Context) { a.state.Bytes = bytes.Clone(prior) }
 	_, err = (acceptedEvents{s}).submit(agent.Event{ID: "small-save", Kind: agent.AudioInput, Input: &input}, eventLive)
 	require.NoError(t, err)
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	require.NoError(t, s.ctx.Err())
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/agenthost"
+	"github.com/relaishq/relais/internal/workerprobe"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/vp8decode"
 )
@@ -34,6 +35,7 @@ func (s *session) initVideoTap(reg agenthost.Registration, opts ResumeOptions) (
 		return nil, fmt.Errorf("mediaworker: agent video input: %w", err)
 	}
 	s.video = newVideoTap(&s.worker.video, reg.Video.Effective(cfg.MaxRate), slices.Clone(opts.DuplicateWindows))
+	s.video.faults = workerprobe.VideoFaultsFor(s.worker.localAddr)
 	return dec, nil
 }
 
@@ -65,6 +67,11 @@ func (s *session) videoDecodeLoop(dec *vp8decode.Decoder) {
 		case <-s.ctx.Done():
 			t.close(true)
 			return
+		}
+		if f.keyframe && dec.KeyframeFits(f.data) {
+			// A keyframe that fits ends a too_large wait before decode, so a
+			// decode failure of this keyframe asks for another one.
+			t.keyframeFits()
 		}
 		start := time.Now()
 		first := f.first || needKey

@@ -77,7 +77,7 @@ func TestBridgeOutputFullActorEnvelopeAfterCredit(t *testing.T) {
 			require.Len(t, image.payload, s.agent.v2.bridge.limits.AdapterMoveOnlyBytes)
 			require.Len(t, image.tasks[0].Results, 1)
 			require.GreaterOrEqual(t, len(image.tasks[0].Results[0].Chunk.Data), 11<<10, "mailbox must carry a complete maximum-size state candidate plus terminal reserves")
-			data, err := s.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Bytes: image.payload, Audio: image.audio})
+			data, err := s.unit.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Bytes: image.payload, Audio: image.audio})
 			require.NoError(t, err)
 			require.NoError(t, validateV2Wire(data))
 			t.Logf("full envelope packet_bytes=%d packets=%d media=%s owned=%d cost=%d exact_bytes=%d", size, count, time.Duration(count)*20*time.Millisecond, s.moveReserved, cost, len(data))

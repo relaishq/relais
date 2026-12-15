@@ -78,8 +78,18 @@ type CallOptions struct {
 	// bundled connection.
 	Video bool
 	// VideoData optionally supplies a VP8 IVF fixture. Nil uses the embedded
-	// 320x240/30 fps fixture (natural keyframe interval one second).
+	// 320x240/30 fps fixture (natural keyframe interval one second);
+	// LongKeyframeIntervalVideo has a keyframe only at its start.
 	VideoData []byte
+	// VideoFrameSent, if set, observes every video frame the caller writes,
+	// including which keyframes answered a PLI or FIR. It runs on the send
+	// path and must be fast and concurrency-safe.
+	VideoFrameSent func(VideoFrameSent)
+	// DropVideoFrame, if set, chooses video frames whose packets the caller
+	// socket discards after packetization, as a network loss would: the
+	// receiver sees an RTP sequence and PictureID gap. VideoFrameSent does
+	// not report dropped frames.
+	DropVideoFrame func(VideoFrameSent) bool
 
 	// BrowserLikeOffer makes the caller offer what a browser offers rather
 	// than just the codecs it sends: every codec Pion knows (VP8, VP9, H264,
@@ -222,6 +232,7 @@ func (h *Harness) dial(ctx context.Context, opts CallOptions, configureICE func(
 		return nil, err
 	}
 	socket.observer.sendTiming = opts.SendTiming
+	socket.observer.videoFrameSent, socket.observer.dropVideoFrame = opts.VideoFrameSent, opts.DropVideoFrame
 	checks := h.iceChecks
 	if checks == 0 {
 		checks = callerICEChecks
@@ -640,6 +651,14 @@ func (c *Call) sendVideo(ctx context.Context, end time.Time) error {
 		frame, keyframe, err := src.next()
 		if err != nil {
 			return err
+		}
+		if o := c.socket.observer; o.videoFrameSent != nil || o.dropVideoFrame != nil {
+			sent := &VideoFrameSent{Position: src.position, Keyframe: keyframe, Loop: keyframe && src.looped && requestedAt == nil}
+			if requestedAt != nil {
+				sent.KeyframeRequestAt = requestedAt.wall
+			}
+			sent.dropped = o.dropVideoFrame != nil && o.dropVideoFrame(*sent)
+			o.videoFrame.Store(sent)
 		}
 		frame = c.rec.sendingVideo(frame, requestedAt, src.frameDuration) // records the observable PictureID before writing
 		restarts := c.iceRestarts.Load()

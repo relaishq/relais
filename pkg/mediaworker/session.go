@@ -74,7 +74,6 @@ type session struct {
 	relayAborted     uint64         // fences an in-flight offer racing with rollback
 	previousRelay    relayPath
 	previousUntil    time.Time
-	checkpoint       sessionCheckpoint
 
 	moveMu             sync.Mutex
 	moveReserved       int64
@@ -90,7 +89,7 @@ type session struct {
 
 	mu           sync.Mutex
 	state        sessionState
-	unit         ownedUnit // guarded by mu; one call is one unit (ADR 0020 §2)
+	unit         ownedUnit // one call is one unit (ADR 0020 §2); see ownedUnit for its locks
 	dtlsConn     *dtls.Conn
 	srtpIn       *srtp.Context // decrypts caller to worker
 	srtpOut      *srtp.Context // encrypts worker to caller
@@ -238,7 +237,7 @@ func sessionFromStateOnCarrier(w *Worker, state sessionState, carrier *carrierIC
 		ctx:        ctx,
 		cancel:     cancel,
 	}
-	sess.checkpoint = newSessionCheckpoint(sess)
+	sess.unit.checkpoint = newSessionCheckpoint(sess)
 	now := time.Now()
 	sess.audioRate.peak, sess.audioRate.peakAt = state.Checkpoint.RTPPacketRate, now
 	sess.videoRate.peak, sess.videoRate.peakAt = state.Checkpoint.RTPPacketRate, now
@@ -348,7 +347,7 @@ func (s *session) connect() (*dtls.Conn, error) {
 	// The background loop can store the handshake and then accept changed
 	// agent state before this attempt. A skip means a checkpoint is already
 	// durable; the loop will persist the newer pair after the save interval.
-	if err := s.checkpoint.persist(s.ctx, checkpointOptional); err != nil && !errors.Is(err, errCheckpointSkipped) {
+	if err := s.unit.checkpoint.persist(s.ctx, checkpointOptional); err != nil && !errors.Is(err, errCheckpointSkipped) {
 		return dtlsConn, err
 	}
 	if s.agent != nil && s.agent.v2 != nil {
@@ -531,7 +530,7 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 		workerprobe.AfterDecrypt(s.worker.localAddr, s.id, authenticated.SSRC, extendIndex(oldInbound, authenticated.SequenceNumber))
 	}
 	if oldInbound>>16 != s.state.SRTP.Inbound[authenticated.SSRC]>>16 {
-		s.checkpoint.request()
+		s.unit.checkpoint.request()
 	}
 
 	if s.switchRelayLocked(path) {
@@ -619,7 +618,7 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 		}
 	}
 	if track.Packets == 1 || oldOutbound>>16 != track.HighestSentIndex>>16 {
-		s.checkpoint.request()
+		s.unit.checkpoint.request()
 	}
 
 	if _, err := s.send(encrypted, s.state.ICE.RemoteAddr); err != nil {

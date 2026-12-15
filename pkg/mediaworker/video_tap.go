@@ -10,6 +10,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/relaishq/relais/internal/agenthost"
+	"github.com/relaishq/relais/internal/workerprobe"
 	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/vp8decode"
@@ -269,10 +270,12 @@ type videoTap struct {
 	disabled bool
 	// tooLarge holds a wait after a keyframe above MaxPixels. Asking for
 	// another keyframe would bring the same size, so the tap sends no
-	// requests; a later natural keyframe that fits (a browser sends one when
-	// it changes resolution) ends it. Skipped frames count as too_large.
+	// requests; a later natural keyframe whose header fits (a browser sends
+	// one when it changes resolution) ends it before decode, so a failed
+	// decode of that keyframe asks again. Skipped frames count as too_large.
 	tooLarge bool
 	closed   bool
+	faults   workerprobe.VideoFaults // test seam; zero in production
 
 	queue      []tapFrame
 	queueBytes int
@@ -310,7 +313,7 @@ func (t *videoTap) inWindow(ssrc uint32, index uint64) bool {
 func (t *videoTap) push(in *rtp.Packet, index uint64, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.haveSeq && in.SequenceNumber != t.lastSeq+1 {
+	if t.haveSeq && in.SequenceNumber != t.lastSeq+1 && !t.faults.NoContinuity {
 		// A lost or reordered packet. A frame in progress is incomplete.
 		if t.building {
 			t.broken = true
@@ -365,7 +368,7 @@ func (t *videoTap) startLocked(in *rtp.Packet, desc *codecs.VP8Packet, err error
 	if in.Payload[2]&0x80 != 0 {
 		mask = 0x7fff
 	}
-	if t.havePID && mask == t.pidMask && desc.PictureID != (t.lastPID+1)&mask {
+	if t.havePID && mask == t.pidMask && desc.PictureID != (t.lastPID+1)&mask && !t.faults.NoContinuity {
 		t.wait.enter(now, false) // a whole frame is missing
 	}
 	t.havePID, t.pidMask, t.lastPID = true, mask, desc.PictureID
@@ -410,7 +413,7 @@ func (t *videoTap) finishLocked(complete bool, now time.Time) {
 }
 
 func (t *videoTap) requestDueLocked(now time.Time) bool {
-	return !t.disabled && !t.closed && !t.tooLarge && t.wait.due(now)
+	return !t.disabled && !t.closed && !t.tooLarge && !t.faults.NoAgentWait && t.wait.due(now)
 }
 
 // requested records an agent-wait keyframe request that was sent.
@@ -485,9 +488,14 @@ func (t *videoTap) decoded(now time.Time, f tapFrame) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.wait.decoded(now, f.keyframe, f.gen)
-	if f.keyframe {
-		t.tooLarge = false
-	}
+}
+
+// keyframeFits ends a too_large wait: the decoder is about to decode a
+// keyframe whose header fits MaxPixels.
+func (t *videoTap) keyframeFits() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tooLarge = false
 }
 
 // wants reports whether a picture decoded now may enter the mailbox. The

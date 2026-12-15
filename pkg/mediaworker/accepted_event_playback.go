@@ -162,7 +162,7 @@ func (s *session) hostEffectsBudget(before v2Envelope, e agent.Effects, event ag
 	for i, t := range tasks {
 		envelope.Tasks[i] = t.intent
 	}
-	if _, err := s.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope, effects: &e, event: event}}); err != nil {
+	if _, err := s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope, effects: &e, event: event}}); err != nil {
 		return err
 	}
 	if err := s.bridgeActorBudget(tasks, appBytes); err != nil {

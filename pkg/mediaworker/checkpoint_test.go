@@ -121,7 +121,7 @@ func TestCheckpointFailuresPersistAfterRecovery(t *testing.T) {
 	sess := w.session(call.id)
 	// Serialize against the initial write before observing counters.
 
-	sess.checkpoint.wait()
+	sess.unit.checkpoint.wait()
 	ctx := context.Background()
 	data, err := store.GetState(ctx, call.id)
 	require.NoError(t, err)
@@ -131,8 +131,8 @@ func TestCheckpointFailuresPersistAfterRecovery(t *testing.T) {
 	require.NoError(t, err)
 	store.fail.Store(true)
 	failures := checkpointWritesFromScrape(t, w, "failure")
-	require.Error(t, sess.checkpoint.persist(sess.ctx, checkpointOptional))
-	require.Error(t, sess.checkpoint.persist(sess.ctx, checkpointOptional))
+	require.Error(t, sess.unit.checkpoint.persist(sess.ctx, checkpointOptional))
+	require.Error(t, sess.unit.checkpoint.persist(sess.ctx, checkpointOptional))
 	require.Equal(t, failures+2, checkpointWritesFromScrape(t, w, "failure"))
 	unchanged, err := store.Checkpoint(ctx, call.id, data)
 	require.NoError(t, err)
@@ -143,7 +143,7 @@ func TestCheckpointFailuresPersistAfterRecovery(t *testing.T) {
 	require.Greater(t, local.AgeAtCapture, time.Duration(0))
 	store.fail.Store(false)
 	successes := checkpointWritesFromScrape(t, w, "success")
-	require.NoError(t, sess.checkpoint.persist(sess.ctx, checkpointOptional))
+	require.NoError(t, sess.unit.checkpoint.persist(sess.ctx, checkpointOptional))
 	require.Equal(t, successes+1, checkpointWritesFromScrape(t, w, "success"))
 	data, err = store.GetState(ctx, call.id)
 	require.NoError(t, err)

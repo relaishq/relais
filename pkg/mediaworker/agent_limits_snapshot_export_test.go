@@ -206,7 +206,7 @@ func TestExportQuotaOnStores(t *testing.T) {
 		require.Eventually(t, func() bool { return checkpointKnown(s) }, time.Second, time.Millisecond)
 		now := s.taskNow()
 
-		s.checkpoint.wait()
+		s.unit.checkpoint.wait()
 		restoreCheckpointQuota(t, s, float64(cfg.SnapshotLimits.defaults().MaxBytes+17), now)
 		data, err := source.ExportSession(call.id)
 		require.NoError(t, err)

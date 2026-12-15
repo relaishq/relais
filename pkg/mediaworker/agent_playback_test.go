@@ -141,7 +141,7 @@ func TestTimerGenerationResetCancelAndRestore(t *testing.T) {
 	effects := agent.Effects{}
 	rig.app.handle = func(context.Context, agent.Event) (agent.Effects, error) { return effects, nil }
 	capture := func() *v2Envelope {
-		raw, err := rig.s.checkpoint.capture(checkpointLive, nil)
+		raw, err := rig.s.unit.checkpoint.capture(checkpointLive, nil)
 		require.NoError(t, err)
 		saved, err := decodeSnapshot(raw)
 		require.NoError(t, err)
@@ -260,7 +260,7 @@ func TestPlaybackExactAndCrashRestore(t *testing.T) {
 func TestAudioStreamingReleasesPayloadAfterAckAndDrain(t *testing.T) {
 	s, _, r := audioUnitSession(t, 4)
 	installUnitPlayback(t, s, r)
-	require.NoError(t, s.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
 	before := s.moveReserved
 	s.pruneTasks()
 	require.Len(t, s.agent.v2.tasks[0].audio, 1, "live references retain audio")
@@ -282,7 +282,7 @@ func TestAudioMailboxBackpressureUntilPlaybackAckDrain(t *testing.T) {
 	require.EqualValues(t, 1, s.agent.v2.tasks[0].intent.Published)
 	s.agent.v2.playback.queue = nil
 	s.agent.v2.playback.length = 0
-	require.NoError(t, s.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
 	s.pruneTasks()
 	s.acceptEmission(e)
 	require.NoError(t, <-e.reply)
@@ -358,7 +358,7 @@ func TestPlaybackWindowDurationAndBytes(t *testing.T) {
 			delivered, err := rig.s.deliverTaskResult()
 			require.NoError(t, err)
 			require.True(t, delivered)
-			raw, err := rig.s.checkpoint.capture(checkpointLive, nil)
+			raw, err := rig.s.unit.checkpoint.capture(checkpointLive, nil)
 			require.NoError(t, err)
 			saved, err := decodeSnapshot(raw)
 			require.NoError(t, err)
@@ -387,7 +387,7 @@ func TestPlaybackWindowDurationAndBytes(t *testing.T) {
 			delivered, err := rig.s.deliverTaskResult()
 			require.NoError(t, err)
 			require.True(t, delivered)
-			raw, err := rig.s.checkpoint.capture(checkpointLive, nil)
+			raw, err := rig.s.unit.checkpoint.capture(checkpointLive, nil)
 			require.NoError(t, err)
 			saved, err := decodeSnapshot(raw)
 			require.NoError(t, err)

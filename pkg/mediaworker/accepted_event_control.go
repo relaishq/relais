@@ -21,7 +21,7 @@ func (host acceptedEvents) control(m agent.ControlMessage, mode eventMode) (agen
 	s := host.session
 	s.mu.Lock()
 	paused := s.agent.paused || s.fenced.Load() || s.ctx.Err() != nil
-	ack := s.checkpoint.progress(checkpointProgressRequest{}).controlAck
+	ack := s.unit.checkpoint.progress(checkpointProgressRequest{}).controlAck
 	s.mu.Unlock()
 	if paused {
 		return agent.ControlReceipt{}, sessionstore.ErrLeaseLost
@@ -95,7 +95,7 @@ func (s *session) compactControlMetadata(e *v2Envelope, limit int) int {
 		return n
 	}
 	s.mu.Lock()
-	ack := s.checkpoint.progress(checkpointProgressRequest{}).controlAck
+	ack := s.unit.checkpoint.progress(checkpointProgressRequest{}).controlAck
 	s.mu.Unlock()
 	count := 0
 	for count < len(e.Controls) && e.Controls[count].Sequence <= ack {

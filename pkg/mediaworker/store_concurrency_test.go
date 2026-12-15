@@ -144,7 +144,9 @@ func TestSnapshotsConcurrentAcrossSessionsAndOrderedWithinSession(t *testing.T) 
 	release := func() { releaseOnce.Do(func() { close(store.release) }) }
 	t.Cleanup(release)
 	initial := make(chan error, 1)
-	go func() { initial <- w.session(first.id).checkpoint.persist(w.session(first.id).ctx, checkpointOptional) }()
+	go func() {
+		initial <- w.session(first.id).unit.checkpoint.persist(w.session(first.id).ctx, checkpointOptional)
+	}()
 	select {
 	case <-store.entered:
 	case <-time.After(time.Second):
@@ -152,7 +154,7 @@ func TestSnapshotsConcurrentAcrossSessionsAndOrderedWithinSession(t *testing.T) 
 	}
 	concurrent := make(chan error, 1)
 	go func() {
-		concurrent <- w.session(second.id).checkpoint.persist(w.session(second.id).ctx, checkpointOptional)
+		concurrent <- w.session(second.id).unit.checkpoint.persist(w.session(second.id).ctx, checkpointOptional)
 	}()
 	select {
 	case err := <-concurrent:
@@ -161,7 +163,9 @@ func TestSnapshotsConcurrentAcrossSessionsAndOrderedWithinSession(t *testing.T) 
 		t.Fatal("one snapshot blocked a different session")
 	}
 	ordered := make(chan error, 1)
-	go func() { ordered <- w.session(first.id).checkpoint.persist(w.session(first.id).ctx, checkpointOptional) }()
+	go func() {
+		ordered <- w.session(first.id).unit.checkpoint.persist(w.session(first.id).ctx, checkpointOptional)
+	}()
 	select {
 	case <-ordered:
 		t.Fatal("second snapshot bypassed per-session ordering")

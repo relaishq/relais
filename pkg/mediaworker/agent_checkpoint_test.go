@@ -114,7 +114,7 @@ func TestAgentCheckpointSkipAndRequiredWrite(t *testing.T) {
 	require.Eventually(t, func() bool { return checkpointKnown(s) }, time.Second, time.Millisecond)
 	// Synchronize the initial write before changing the published state.
 
-	s.checkpoint.wait()
+	s.unit.checkpoint.wait()
 	s.mu.Lock()
 	s.worker.cfg.Agent.SaveInterval = time.Hour
 	s.state.Agent.State.Bytes = make([]byte, 8)
@@ -122,7 +122,7 @@ func TestAgentCheckpointSkipAndRequiredWrite(t *testing.T) {
 	s.state.Agent.Progress.Consumed = 2
 	attempts := s.state.Checkpoint.Attempts
 	s.mu.Unlock()
-	require.ErrorIs(t, s.checkpoint.persist(s.ctx, checkpointOptional), errCheckpointSkipped)
+	require.ErrorIs(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional), errCheckpointSkipped)
 	s.mu.Lock()
 	require.Equal(t, attempts, s.state.Checkpoint.Attempts)
 	s.mu.Unlock()
@@ -135,14 +135,14 @@ func TestAgentCheckpointSkipAndRequiredWrite(t *testing.T) {
 		s.state.Agent.Progress.Consumed = 3
 	}
 	store.mu.Unlock()
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	data, err := store.GetState(context.Background(), call.id)
 	require.NoError(t, err)
 	saved, err := decodeSnapshot(data)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, binary.BigEndian.Uint64(saved.State.Agent.State.Bytes))
 	require.EqualValues(t, 2, saved.State.Agent.Progress.Consumed)
-	require.ErrorIs(t, s.checkpoint.persist(s.ctx, checkpointOptional), errCheckpointSkipped, "the acknowledged pair is the capture, not the later live pair")
+	require.ErrorIs(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional), errCheckpointSkipped, "the acknowledged pair is the capture, not the later live pair")
 	store.mu.Lock()
 	store.beforePut = nil
 	store.mu.Unlock()
@@ -169,7 +169,7 @@ func TestAgentCheckpointRateLimitUsesCapturedPair(t *testing.T) {
 	s := source.session(call.id)
 	require.Eventually(t, func() bool { return checkpointKnown(s) }, time.Second, time.Millisecond)
 
-	s.checkpoint.wait()
+	s.unit.checkpoint.wait()
 	s.mu.Lock()
 	s.worker.cfg.Agent.SaveInterval = time.Hour
 	before := s.state.Checkpoint
@@ -183,7 +183,7 @@ func TestAgentCheckpointRateLimitUsesCapturedPair(t *testing.T) {
 		s.state.Agent.Progress.Consumed = 2
 	}
 	store.mu.Unlock()
-	require.ErrorIs(t, s.checkpoint.persist(s.ctx, checkpointOptional), errCheckpointSkipped, "a callback accepted during Clock must not bypass the write cap")
+	require.ErrorIs(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional), errCheckpointSkipped, "a callback accepted during Clock must not bypass the write cap")
 	store.mu.Lock()
 	store.beforeClock = nil
 	store.mu.Unlock()
@@ -191,7 +191,7 @@ func TestAgentCheckpointRateLimitUsesCapturedPair(t *testing.T) {
 	after := s.state.Checkpoint
 	s.mu.Unlock()
 	require.Equal(t, before, after, "a skipped captured pair records no attempt, success, or failure")
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	data, err := store.GetState(context.Background(), call.id)
 	require.NoError(t, err)
 	saved, err := decodeSnapshot(data)

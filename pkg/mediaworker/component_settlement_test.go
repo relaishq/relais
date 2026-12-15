@@ -96,7 +96,7 @@ func TestSplitLateCommitRebasesWithoutAcknowledgingDTLS(t *testing.T) {
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	s.componentMode = true
-	require.NoError(t, s.checkpoint.persist(ctx, checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(ctx, checkpointRequired))
 	seen := map[[8]byte]bool{}
 	send := func(n int) {
 		for range n {
@@ -112,18 +112,18 @@ func TestSplitLateCommitRebasesWithoutAcknowledgingDTLS(t *testing.T) {
 	s.mu.Lock()
 	setComponentTestHistory(s, []byte("history P2"))
 	s.mu.Unlock()
-	require.ErrorIs(t, s.checkpoint.persist(ctx, checkpointRequired), sessionstore.ErrTransient)
+	require.ErrorIs(t, s.unit.checkpoint.persist(ctx, checkpointRequired), sessionstore.ErrTransient)
 	require.EqualValues(t, 1, s.state.Checkpoint.Successes)
 	require.Zero(t, s.state.Checkpoint.Failures, "unknown outcome is not yet a failure")
 	store.landOnNext = true
 	s.mu.Lock()
 	setComponentTestHistory(s, []byte("history P3"))
 	s.mu.Unlock()
-	require.ErrorIs(t, s.checkpoint.persist(ctx, checkpointRequired), sessionstore.ErrStateSuperseded)
+	require.ErrorIs(t, s.unit.checkpoint.persist(ctx, checkpointRequired), sessionstore.ErrStateSuperseded)
 	published, err := store.ReadComponents(ctx, s.id)
 	require.NoError(t, err)
 	store.clockFailure = true
-	require.ErrorIs(t, s.checkpoint.persist(ctx, checkpointRequired), errCheckpointClockProbe)
+	require.ErrorIs(t, s.unit.checkpoint.persist(ctx, checkpointRequired), errCheckpointClockProbe)
 	store.clockFailure = false
 	require.EqualValues(t, 1, s.state.Checkpoint.Successes)
 	require.EqualValues(t, 3, s.state.Checkpoint.Failures, "two rejected pending captures and the controlled Clock failure")
@@ -133,7 +133,7 @@ func TestSplitLateCommitRebasesWithoutAcknowledgingDTLS(t *testing.T) {
 	require.Empty(t, wire.packets)
 	require.Positive(t, s.worker.metrics.dtlsSequenceDrops.Load())
 	for range 3 {
-		require.NoError(t, s.checkpoint.persist(ctx, checkpointRequired))
+		require.NoError(t, s.unit.checkpoint.persist(ctx, checkpointRequired))
 	}
 	latest, err := store.ReadComponents(ctx, s.id)
 	require.NoError(t, err)
@@ -151,8 +151,8 @@ func TestSplitLateCommitRebasesWithoutAcknowledgingDTLS(t *testing.T) {
 	restored, err := decodeSnapshot(raw)
 	require.NoError(t, err)
 	target, output := dtlsCheckpointSession(t, store, *restored, lease, ResumeOptions{Kind: agent.Takeover})
-	require.NoError(t, target.checkpoint.restore(checkpointRestore{snapshot: restored}))
-	require.NoError(t, target.checkpoint.persist(ctx, checkpointRequired))
+	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{snapshot: restored}))
+	require.NoError(t, target.unit.checkpoint.persist(ctx, checkpointRequired))
 	for range 64 {
 		_, err := target.dtlsConn.Write([]byte("restored"))
 		require.NoError(t, err)
@@ -169,7 +169,7 @@ func TestSplitUnknownWriteCountsOnceAndDebitsExactly(t *testing.T) {
 	ctx := context.Background()
 	store := &delayedComponentStore{Memory: sessionstore.NewMemory(), fixedNow: time.Now()}
 	s := componentWriterSession(t, store, true)
-	require.NoError(t, s.checkpoint.persist(ctx, checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(ctx, checkpointRequired))
 	first, err := store.ReadComponents(ctx, s.id)
 	require.NoError(t, err)
 	firstSnapshot, _, err := assembleSessionComponents(sessionComponents(first.Components), first.Metadata.StateVersion)
@@ -181,18 +181,18 @@ func TestSplitUnknownWriteCountsOnceAndDebitsExactly(t *testing.T) {
 	setComponentTestHistory(s, []byte("history requiring a bank write"))
 	s.mu.Unlock()
 	debitBefore := s.worker.metrics.snapshotDebitBytes.Load()
-	require.ErrorIs(t, s.checkpoint.persist(ctx, checkpointRequired), sessionstore.ErrTransient)
+	require.ErrorIs(t, s.unit.checkpoint.persist(ctx, checkpointRequired), sessionstore.ErrTransient)
 	require.EqualValues(t, 1, checkpointObservation(s).observations.Successes)
 	require.Zero(t, checkpointObservation(s).observations.Failures)
 	require.Equal(t, debitBefore, s.worker.metrics.snapshotDebitBytes.Load())
 	store.readFailures = 3
 	for range 3 {
-		require.ErrorIs(t, s.checkpoint.persist(ctx, checkpointRequired), sessionstore.ErrTransient)
+		require.ErrorIs(t, s.unit.checkpoint.persist(ctx, checkpointRequired), sessionstore.ErrTransient)
 	}
 	published, err := store.Memory.ReadComponents(ctx, s.id)
 	require.NoError(t, err)
 	store.clockFailure = true
-	require.ErrorIs(t, s.checkpoint.persist(ctx, checkpointRequired), errCheckpointClockProbe)
+	require.ErrorIs(t, s.unit.checkpoint.persist(ctx, checkpointRequired), errCheckpointClockProbe)
 	require.EqualValues(t, 3, checkpointObservation(s).observations.Attempts)
 	require.EqualValues(t, 2, checkpointObservation(s).observations.Successes)
 	savedSnapshot, _, err := assembleSessionComponents(sessionComponents(published.Components), published.Metadata.StateVersion)
@@ -202,13 +202,13 @@ func TestSplitUnknownWriteCountsOnceAndDebitsExactly(t *testing.T) {
 	charge := uint64(store.lastWritten + componentProtocolReserve)
 	require.Equal(t, charge, before-saved)
 	require.Equal(t, charge, s.worker.metrics.snapshotDebitBytes.Load()-debitBefore)
-	require.ErrorIs(t, s.checkpoint.persist(ctx, checkpointRequired), errCheckpointClockProbe)
+	require.ErrorIs(t, s.unit.checkpoint.persist(ctx, checkpointRequired), errCheckpointClockProbe)
 	require.EqualValues(t, 2, checkpointObservation(s).observations.Successes)
 	require.Equal(t, charge, s.worker.metrics.snapshotDebitBytes.Load()-debitBefore, "repeated settlement cannot debit twice")
 	// The next persisted balance observes the real bucket after settlement.
 	// A metric-only check misses an omitted or duplicated bucket debit.
 	store.clockFailure = false
-	require.NoError(t, s.checkpoint.persist(ctx, checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(ctx, checkpointRequired))
 	nextCharge := uint64(store.lastWritten + componentProtocolReserve)
 	require.Equal(t, saved-nextCharge, storedCheckpointQuota(t, store, s.id), "next fixed-clock write must spend exactly one charge from the settled bucket")
 
@@ -241,7 +241,7 @@ func TestSplitSaveAdmissionMatchesFirstCaptureBoundary(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			s := componentWriterSession(t, sessionstore.NewMemory(), false)
 			if phase == "after-first-ack" {
-				require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+				require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 			} else {
 				require.True(t, s.state.Checkpoint.CapturedAt.IsZero())
 			}
@@ -252,7 +252,7 @@ func TestSplitSaveAdmissionMatchesFirstCaptureBoundary(t *testing.T) {
 				candidate.State = agent.State{Version: 1, Bytes: bytes.Repeat([]byte{'a'}, size)}
 				candidate.Revision++
 				state := candidate.State
-				_, err := s.checkpoint.admit(checkpointAdmission{legacy: &state})
+				_, err := s.unit.checkpoint.admit(checkpointAdmission{legacy: &state})
 				return err
 			}
 			low, high := 0, s.worker.cfg.Agent.MaxStateBytes+1
@@ -284,7 +284,7 @@ func TestSplitSaveAdmissionMatchesFirstCaptureBoundary(t *testing.T) {
 			s.state.Agent.State = state
 			s.state.Agent.Revision++
 			s.mu.Unlock()
-			require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired), "the largest admitted Save must checkpoint")
+			require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), "the largest admitted Save must checkpoint")
 			t.Logf("largest admitted/captured v1 state: %d bytes", low)
 		})
 	}
@@ -308,12 +308,12 @@ func TestSplitSettlementRejectsForeignLeaseAndPublication(t *testing.T) {
 			ctx := context.Background()
 			store := &componentTupleOverrideStore{componentReplyStore: &componentReplyStore{Memory: sessionstore.NewMemory()}}
 			s := componentWriterSession(t, store, false)
-			require.NoError(t, s.checkpoint.persist(ctx, checkpointRequired))
+			require.NoError(t, s.unit.checkpoint.persist(ctx, checkpointRequired))
 			first, err := store.ReadComponents(ctx, s.id)
 			require.NoError(t, err)
 			store.unknown.Store(true)
 			setComponentTestHistory(s, []byte("pending newer history"))
-			require.ErrorIs(t, s.checkpoint.persist(ctx, checkpointRequired), sessionstore.ErrTransient)
+			require.ErrorIs(t, s.unit.checkpoint.persist(ctx, checkpointRequired), sessionstore.ErrTransient)
 			published, err := store.ReadComponents(ctx, s.id)
 			require.NoError(t, err)
 			want := sessionstore.ErrStateSuperseded
@@ -332,7 +332,7 @@ func TestSplitSettlementRejectsForeignLeaseAndPublication(t *testing.T) {
 				published.Metadata.OwnerEpoch++
 			}
 			store.tuple = &published // Deliberately inconsistent fake-store tuple.
-			require.ErrorIs(t, s.checkpoint.persist(ctx, checkpointRequired), want)
+			require.ErrorIs(t, s.unit.checkpoint.persist(ctx, checkpointRequired), want)
 			require.EqualValues(t, 1, s.state.Checkpoint.Successes, "foreign evidence cannot acknowledge a pending write")
 			if want == sessionstore.ErrLeaseLost {
 				require.True(t, s.fenced.Load())
@@ -345,19 +345,19 @@ func TestSplitAdoptionReadsTransferredPublication(t *testing.T) {
 	ctx := context.Background()
 	store := &componentReplyStore{Memory: sessionstore.NewMemory()}
 	source := componentWriterSession(t, store, false)
-	require.NoError(t, source.checkpoint.persist(ctx, checkpointRequired))
-	data, err := source.checkpoint.capture(checkpointLive, nil)
+	require.NoError(t, source.unit.checkpoint.persist(ctx, checkpointRequired))
+	data, err := source.unit.checkpoint.capture(checkpointLive, nil)
 	require.NoError(t, err)
 	snap, err := decodeSnapshot(data)
 	require.NoError(t, err)
 	lease, err := store.Transfer(ctx, source.unit.lease, testowner.ID("worker-10001"), time.Hour)
 	require.NoError(t, err)
 	target, _ := dtlsCheckpointSession(t, store, *snap, lease, ResumeOptions{Kind: agent.PlannedMove})
-	require.NoError(t, target.checkpoint.restore(checkpointRestore{snapshot: snap}))
+	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{snapshot: snap}))
 	reads := store.reads.Load()
-	require.NoError(t, target.checkpoint.prepareAdoption(ctx))
+	require.NoError(t, target.unit.checkpoint.prepareAdoption(ctx))
 	require.Equal(t, reads+1, store.reads.Load())
-	require.NoError(t, target.checkpoint.persist(ctx, checkpointRequired))
+	require.NoError(t, target.unit.checkpoint.persist(ctx, checkpointRequired))
 }
 
 func TestSplitRequiredCheckpointBudgetRefusalMatchesLegacy(t *testing.T) {
@@ -365,8 +365,8 @@ func TestSplitRequiredCheckpointBudgetRefusalMatchesLegacy(t *testing.T) {
 		t.Run(map[bool]string{true: "no-budget", false: "store-refusal"}[available == 0], func(t *testing.T) {
 			s := componentWriterSession(t, sessionstore.NewMemory(), true)
 			restoreCheckpointQuota(t, s, available, time.Now().Add(time.Hour))
-			require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), agentv2.ErrCapacity)
-			require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointIntent), errCheckpointSkipped)
+			require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), agentv2.ErrCapacity)
+			require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointIntent), errCheckpointSkipped)
 			require.False(t, s.fenced.Load())
 		})
 	}

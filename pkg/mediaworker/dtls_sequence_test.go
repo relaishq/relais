@@ -91,7 +91,7 @@ func TestCrashRestoreNeverRepeatsDTLSSequence(t *testing.T) {
 	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	old, oldWire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
-	require.NoError(t, old.checkpoint.persist(old.ctx, checkpointOptional))
+	require.NoError(t, old.unit.checkpoint.persist(old.ctx, checkpointOptional))
 	stale, err := store.GetState(context.Background(), old.id)
 	require.NoError(t, err)
 	var saved snapshot
@@ -117,7 +117,7 @@ func TestCrashRestoreNeverRepeatsDTLSSequence(t *testing.T) {
 	lease, err = store.Transfer(context.Background(), lease, testowner.ID("worker-10001"), time.Hour)
 	require.NoError(t, err)
 	restored, wire := dtlsCheckpointSession(t, store, saved, lease, ResumeOptions{Kind: agent.Takeover, SequenceMargin: 8192})
-	require.NoError(t, restored.checkpoint.persist(restored.ctx, checkpointOptional)) // production adoption barrier
+	require.NoError(t, restored.unit.checkpoint.persist(restored.ctx, checkpointOptional)) // production adoption barrier
 	_, err = restored.dtlsConn.Write([]byte("replacement"))
 	require.NoError(t, err)
 	record(wire)
@@ -225,7 +225,7 @@ func TestCrashRestoreAfterLostFirstCheckpointReplyNeverRepeatsDTLSSequence(t *te
 	require.NoError(t, err)
 	old, wire := dtlsHandshakenSession(t, store, lease)
 	result := make(chan error, 1)
-	go func() { result <- old.checkpoint.persist(old.ctx, checkpointOptional) }()
+	go func() { result <- old.unit.checkpoint.persist(old.ctx, checkpointOptional) }()
 	select {
 	case <-store.committed:
 	case <-time.After(2 * time.Second):
@@ -274,7 +274,7 @@ func TestCrashRestoreAfterLostFirstCheckpointReplyNeverRepeatsDTLSSequence(t *te
 	lease, err = base.Transfer(context.Background(), lease, testowner.ID("worker-10001"), time.Hour)
 	require.NoError(t, err)
 	restored, restoredWire := dtlsCheckpointSession(t, base, *saved, lease, ResumeOptions{Kind: agent.Takeover, SequenceMargin: 8192})
-	require.NoError(t, restored.checkpoint.persist(restored.ctx, checkpointOptional))
+	require.NoError(t, restored.unit.checkpoint.persist(restored.ctx, checkpointOptional))
 	require.NoError(t, restored.dtlsConn.Close())
 	pair := dtlsNonceInput(t, dtlsPacket(t, restoredWire))
 	require.False(t, seen[pair], "DTLS epoch/sequence reused after lost FIRST checkpoint reply: %x", pair)
@@ -292,7 +292,7 @@ func TestRepeatedTakeoversNeverRepeatDTLSSequence(t *testing.T) {
 			opts = ResumeOptions{Kind: agent.Takeover, SequenceMargin: 1}
 		}
 		s, wire := dtlsCheckpointSession(t, store, saved, lease, opts)
-		require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
+		require.NoError(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional))
 		data, err := store.GetState(context.Background(), s.id)
 		require.NoError(t, err)
 		require.NoError(t, json.Unmarshal(data, &saved))
@@ -340,7 +340,7 @@ func TestDTLSUnknownCheckpointDoesNotAdvanceBound(t *testing.T) {
 			lease, err := base.Claim(context.Background(), saved.State.ID, testowner.ID("worker-10000"), time.Hour)
 			require.NoError(t, err)
 			s, wire := dtlsCheckpointSession(t, store, saved, lease, ResumeOptions{})
-			require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
+			require.NoError(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional))
 			seen := make(map[[8]byte]bool)
 			for range 3 {
 				_, err := s.dtlsConn.Write([]byte("before-unknown"))
@@ -349,7 +349,7 @@ func TestDTLSUnknownCheckpointDoesNotAdvanceBound(t *testing.T) {
 			}
 			store.commit = committed
 			store.result = &sessionstore.TransientError{Op: "put_state", Err: context.DeadlineExceeded}
-			require.ErrorIs(t, s.checkpoint.persist(s.ctx, checkpointOptional), sessionstore.ErrTransient)
+			require.ErrorIs(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional), sessionstore.ErrTransient)
 			// The current copy captured next=4, but no reply acknowledged it. All
 			// records >=65 must still be refused, even if that copy committed.
 			for range 61 {
@@ -369,7 +369,7 @@ func TestDTLSUnknownCheckpointDoesNotAdvanceBound(t *testing.T) {
 			lease, err = base.Transfer(context.Background(), lease, testowner.ID("worker-10001"), time.Hour)
 			require.NoError(t, err)
 			restored, restoredWire := dtlsCheckpointSession(t, base, saved, lease, ResumeOptions{Kind: agent.Takeover, SequenceMargin: 8192})
-			require.NoError(t, restored.checkpoint.persist(restored.ctx, checkpointOptional))
+			require.NoError(t, restored.unit.checkpoint.persist(restored.ctx, checkpointOptional))
 			require.NoError(t, restored.dtlsConn.Close())
 			pair := dtlsNonceInput(t, dtlsPacket(t, restoredWire))
 			require.False(t, seen[pair], "uncertain checkpoint led to repeated nonce input %x", pair)
@@ -389,12 +389,12 @@ func TestDTLSGuardRequestsCheckpointAndResumesAfterAcknowledgment(t *testing.T) 
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	// An observation alone is not a checkpoint write attempt.
-	_, err = s.checkpoint.capture(checkpointLive, nil)
+	_, err = s.unit.checkpoint.capture(checkpointLive, nil)
 	require.NoError(t, err)
 	s.mu.Lock()
-	require.True(t, s.checkpoint.allowDTLSLocked(dtlsHeaderRecord(22, 1, 1000)), "read-only capture cannot arm a DTLS bound")
+	require.True(t, s.unit.checkpoint.allowDTLSLocked(dtlsHeaderRecord(22, 1, 1000)), "read-only capture cannot arm a DTLS bound")
 	s.mu.Unlock()
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointOptional))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointOptional))
 	events := observeCheckpointRequests(t, s)
 	for range 64 {
 		_, err := s.dtlsConn.Write([]byte("within-reservation"))
@@ -407,7 +407,7 @@ func TestDTLSGuardRequestsCheckpointAndResumesAfterAcknowledgment(t *testing.T) 
 	require.EqualValues(t, 1, s.worker.metrics.dtlsSequenceDrops.Load())
 	require.Contains(t, metricsBody(s.worker), "relais_worker_dtls_sequence_guard_drops_total 1\n")
 	requireCheckpointRequest(t, events, true)
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointOptional))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointOptional))
 	_, err = s.dtlsConn.Write([]byte("acknowledged-new-bound"))
 	require.NoError(t, err)
 	pair := dtlsNonceInput(t, dtlsPacket(t, wire))
@@ -422,7 +422,7 @@ func TestDTLSGuardRequestsOneCheckpointPerBound(t *testing.T) {
 	lease, err := base.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, _ := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointOptional))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointOptional))
 	events := observeCheckpointRequests(t, s)
 	drop := func(want bool) {
 		t.Helper()
@@ -432,15 +432,15 @@ func TestDTLSGuardRequestsOneCheckpointPerBound(t *testing.T) {
 	}
 	drop(true)
 	drop(false) // draining the wakeup must not permit caller-driven writes
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointOptional))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointOptional))
 	drop(false) // an acknowledgment of the same bound does not rearm it
 	store.result = &sessionstore.TransientError{Op: "put_state", Err: context.DeadlineExceeded}
 	_, err = s.dtlsConn.Write([]byte("advance-capture"))
 	require.NoError(t, err)
-	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointOptional), sessionstore.ErrTransient)
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointOptional), sessionstore.ErrTransient)
 	drop(false) // uncertain commits never advance the bound or reset its latch
 	store.result = nil
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointOptional))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointOptional))
 	drop(true) // an acknowledged new bound permits one new request
 	drop(false)
 	require.EqualValues(t, 6, s.worker.metrics.dtlsSequenceDrops.Load())
@@ -454,7 +454,7 @@ func TestDTLSAutomaticCloseAlertUsesSequenceGuard(t *testing.T) {
 			lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 			require.NoError(t, err)
 			s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
-			require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
+			require.NoError(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional))
 			for range tail {
 				_, err := s.dtlsConn.Write([]byte("tail"))
 				require.NoError(t, err)
@@ -478,7 +478,7 @@ func TestDTLSAutomaticHandshakeRetransmissionUsesSequenceGuard(t *testing.T) {
 	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsHandshakenSession(t, store, lease)
-	require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
+	require.NoError(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional))
 	for i := range 65 {
 		s.dtlsEndpoint.deliver(dtlsRetransmitRequest(uint64(1000 + i)))
 	}
@@ -514,7 +514,7 @@ func TestDTLSGuardChecksWholeDatagram(t *testing.T) {
 	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
-	require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
+	require.NoError(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional))
 	plaintext := dtlsHeaderRecord(22, 0, recordlayer.MaxSequenceNumber)
 	_, err = s.dtlsEndpoint.WriteTo(plaintext, nil)
 	require.NoError(t, err)
@@ -610,20 +610,20 @@ func TestDTLSFirstWriteBoundSurvivesRetries(t *testing.T) {
 	lease, err := base.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
-	require.ErrorIs(t, s.checkpoint.persist(s.ctx, checkpointOptional), sessionstore.ErrTransient)
+	require.ErrorIs(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional), sessionstore.ErrTransient)
 	for range 64 {
 		_, err := s.dtlsConn.Write([]byte("provisional-tail"))
 		require.NoError(t, err)
 		dtlsPacket(t, wire)
 	}
 	// A failed retry captures a larger N but must retain the FIRST bound.
-	require.ErrorIs(t, s.checkpoint.persist(s.ctx, checkpointOptional), sessionstore.ErrTransient)
+	require.ErrorIs(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional), sessionstore.ErrTransient)
 	_, err = s.dtlsConn.Write([]byte("past-provisional-bound"))
 	require.NoError(t, err)
 	require.Empty(t, wire.packets)
 	require.EqualValues(t, 1, s.worker.metrics.dtlsSequenceDrops.Load())
 	store.commit, store.result = true, nil
-	require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
+	require.NoError(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional))
 	_, err = s.dtlsConn.Write([]byte("after-first-acknowledgment"))
 	require.NoError(t, err)
 	pair := dtlsNonceInput(t, dtlsPacket(t, wire))
@@ -638,7 +638,7 @@ func TestDTLSAcknowledgmentUsesCapturedSequence(t *testing.T) {
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
 	result := make(chan error, 1)
-	go func() { result <- s.checkpoint.persist(s.ctx, checkpointOptional) }()
+	go func() { result <- s.unit.checkpoint.persist(s.ctx, checkpointOptional) }()
 	select {
 	case <-store.committed:
 	case <-time.After(2 * time.Second):
@@ -669,7 +669,7 @@ func TestPlannedRestoreKeepsExactDTLSSequence(t *testing.T) {
 	lease, err := store.Claim(context.Background(), snap.State.ID, testowner.ID("worker-10000"), time.Hour)
 	require.NoError(t, err)
 	s, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{Kind: agent.PlannedMove})
-	require.NoError(t, s.checkpoint.persist(s.ctx, checkpointOptional))
+	require.NoError(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional))
 	require.NoError(t, s.dtlsConn.Close())
 	pair := dtlsNonceInput(t, dtlsPacket(t, wire))
 	require.EqualValues(t, 1, binary.BigEndian.Uint64(pair[:])&0xffffffffffff)

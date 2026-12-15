@@ -54,7 +54,7 @@ func TestPlaybackPruneCost(t *testing.T) {
 	task.intent.Published = 760
 	s.publishTaskIntents(s.agent.latest.V2)
 	s.publishAgent()
-	require.NoError(t, s.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
 	start := time.Now()
 	for range 10 {
 		s.pruneTasks()

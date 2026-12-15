@@ -117,6 +117,14 @@ func (d *Decoder) DecodeShown(frame []byte) (shown bool, err error) {
 	return p != nil, nil
 }
 
+// KeyframeFits reports whether frame is a keyframe whose header parses and
+// whose size is within MaxPixels. It reads only the header; decoding the
+// frame can still fail.
+func (d *Decoder) KeyframeFits(frame []byte) bool {
+	h, err := vp8.ParseFrameHeader(frame)
+	return err == nil && h.KeyFrame && h.Width*h.Height <= d.maxPixels
+}
+
 // CopyPicture copies the last shown picture into buf, reusing its capacity
 // when it is large enough, and returns the owned copy. It fails when the
 // last decode produced no shown picture.

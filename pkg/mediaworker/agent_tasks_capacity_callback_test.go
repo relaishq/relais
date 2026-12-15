@@ -34,7 +34,7 @@ func TestTaskCapacityPruneUsesReceiveHorizon(t *testing.T) {
 	s.publishTaskIntents(s.agent.latest.V2)
 	s.publishAgent()
 	s.mu.Lock()
-	require.NoError(t, s.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
 	s.state.Agent.Progress.SSRC = 42
 	s.state.Agent.Progress.Index = 10
 	s.state.SRTP.Inbound = map[uint32]uint64{42: 74}
