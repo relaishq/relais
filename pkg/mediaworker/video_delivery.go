@@ -57,7 +57,7 @@ func (s *session) videoDecodeLoop(dec *vp8decode.Decoder) {
 			continue
 		}
 		if needKey && !f.keyframe {
-			t.skip(skipWaiting)
+			t.skipWaiting()
 			continue
 		}
 		select {
@@ -82,7 +82,8 @@ func (s *session) videoDecodeLoop(dec *vp8decode.Decoder) {
 			s.log.Warnf("session %s: agent video input ends: %v", s.id, err)
 			t.decodeFailed(skipDecodePanic, now)
 		case errors.Is(err, vp8decode.ErrTooLarge):
-			s.log.Warnf("session %s: agent video input ends: %v", s.id, err)
+			s.log.Warnf("session %s: agent video input waits for a smaller keyframe: %v", s.id, err)
+			needKey = true
 			t.decodeFailed(skipTooLarge, now)
 		case err != nil:
 			needKey = true

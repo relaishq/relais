@@ -274,6 +274,24 @@ func TestVideoTapContinuity(t *testing.T) {
 			require.True(t, s.t.wait.waiting)
 		}
 	})
+	t.Run("too large wait", func(t *testing.T) {
+		s := newTapStream()
+		s.frame(true, -1) // the start request goes
+		s.t.next()
+		s.t.decodeFailed(skipTooLarge, s.now)
+		for range 3 {
+			s.now = s.now.Add(time.Second)
+			require.Zero(t, s.frame(false, -1), "no keyframe requests while too large")
+		}
+		require.Equal(t, map[string]uint64{agent.SkipTooLarge: 4}, s.skipped())
+		s.frame(true, -1) // a natural keyframe that fits
+		k, _ := s.t.next()
+		s.t.decoded(s.now, k)
+		require.False(t, s.t.tooLarge, "a decoded keyframe ends the too_large wait")
+		s.now = s.now.Add(time.Second)
+		require.Equal(t, 1, s.frame(false, 0), "a later loss requests keyframes again")
+		require.Equal(t, map[string]uint64{agent.SkipTooLarge: 4, agent.SkipBroken: 1}, s.skipped())
+	})
 	t.Run("no copy while waiting", func(t *testing.T) {
 		s := newTapStream()
 		in := &rtp.Packet{Header: rtp.Header{SequenceNumber: 1, Timestamp: 1, SSRC: 7}, Payload: vp8Packet(true, false, false, 0)}
@@ -512,8 +530,12 @@ func TestVideoInputDeliversDecodedFrames(t *testing.T) {
 		require.NoError(t, err)
 		want[uint32(i)*3000] = pic.I420
 	}
-	send := func(t *testing.T, factory legacy.Factory, traces func(PacketTrace), video ...VideoConfig) (*Worker, *session) {
-		w, s, caller := packetSession(t, factory, traces, video...)
+	send := func(t *testing.T, factory legacy.Factory, traces func(PacketTrace), video ...[][]byte) (*Worker, *session) {
+		w, s, caller := packetSession(t, factory, traces)
+		frames := frames[:45]
+		if len(video) > 0 {
+			frames = video[0]
+		}
 		payloader := codecs.VP8Payloader{EnablePictureID: true}
 		seq := uint16(500)
 		start := time.Now()
@@ -591,20 +613,26 @@ func TestVideoInputDeliversDecodedFrames(t *testing.T) {
 		require.EqualValues(t, 1, w.VideoStats().KeyframeRequestsLoss)
 	})
 	t.Run("too large", func(t *testing.T) {
-		// A keyframe above MaxPixels ends video input for the call: no
-		// picture, no more decodes and no agent-wait request after the
-		// one at the start, while echo continues.
+		// The caller's first keyframe claims 4000x3000, above MaxPixels. The
+		// tap waits without asking for keyframes (only the start request
+		// goes) and resumes on the fixture's next natural keyframe, frame 30.
+		big := bytes.Clone(frames[0])
+		require.Equal(t, []byte{0x9d, 0x01, 0x2a}, big[3:6], "VP8 keyframe start code")
+		big[6], big[7], big[8], big[9] = 4000&0xff, 4000>>8, 3000&0xff, 3000>>8
+		stream := append([][]byte{big}, frames[1:45]...)
 		a := &videoRecorder{}
 		traces := &keyframeTraces{}
-		w, s := send(t, videoRegistration(a, 5), traces.record, VideoConfig{MaxPixels: 320*240 - 1})
+		w, s := send(t, videoRegistration(a, 5), traces.record, stream)
+		require.Eventually(t, func() bool { return len(a.delivered()) > 0 }, 5*time.Second, 5*time.Millisecond, "%+v", w.VideoStats())
 		s.close()
-		require.Eventually(t, func() bool { return w.VideoStats().Skipped[agent.SkipDisabled] > 0 && w.VideoStats().Frames == 45 }, 5*time.Second, 5*time.Millisecond)
 		v := w.VideoStats()
-		require.EqualValues(t, 1, v.Skipped[agent.SkipTooLarge], "%+v", v)
-		require.EqualValues(t, 44, v.Skipped[agent.SkipDisabled]+v.Skipped[agent.SkipWaiting], "%+v", v)
-		require.EqualValues(t, 1, v.Decodes)
-		require.Empty(t, a.delivered())
-		require.EqualValues(t, 1, v.KeyframeRequestsLoss, "no agent-wait requests after the refusal")
+		require.EqualValues(t, 30, v.Skipped[agent.SkipTooLarge], "the refused keyframe and the 29 frames after it: %+v", v)
+		require.Zero(t, v.Skipped[agent.SkipWaiting]+v.Skipped[agent.SkipDisabled], "%+v", v)
+		got := a.delivered()
+		require.EqualValues(t, 30*3000, got[0].Timestamp, "delivery resumes on the next keyframe that fits")
+		require.True(t, got[0].FirstAfterWait && got[0].Keyframe)
+		require.Equal(t, image420(got[0]), want[got[0].Timestamp])
+		require.EqualValues(t, 1, v.KeyframeRequestsLoss, "no agent-wait requests while too large")
 		traces.mu.Lock()
 		defer traces.mu.Unlock()
 		require.Equal(t, []string{"agent-wait"}, traces.triggers)

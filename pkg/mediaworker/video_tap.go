@@ -267,6 +267,11 @@ type videoTap struct {
 
 	wait     keyframeWait
 	disabled bool
+	// tooLarge holds a wait after a keyframe above MaxPixels. Asking for
+	// another keyframe would bring the same size, so the tap sends no
+	// requests; a later natural keyframe that fits (a browser sends one when
+	// it changes resolution) ends it. Skipped frames count as too_large.
+	tooLarge bool
 	closed   bool
 
 	queue      []tapFrame
@@ -385,7 +390,7 @@ func (t *videoTap) finishLocked(complete bool, now time.Time) {
 		t.skipLocked(skipBroken)
 		t.wait.enter(now, false)
 	case t.wait.waiting && !f.keyframe:
-		t.skipLocked(skipWaiting)
+		t.skipLocked(t.waitReasonLocked())
 	case len(t.queue) >= videoQueueFrames || len(f.data) > videoQueueBytes-t.queueBytes:
 		t.skipLocked(skipOverload)
 		t.wait.enter(now, true)
@@ -405,7 +410,7 @@ func (t *videoTap) finishLocked(complete bool, now time.Time) {
 }
 
 func (t *videoTap) requestDueLocked(now time.Time) bool {
-	return !t.disabled && !t.closed && t.wait.due(now)
+	return !t.disabled && !t.closed && !t.tooLarge && t.wait.due(now)
 }
 
 // requested records an agent-wait keyframe request that was sent.
@@ -440,15 +445,32 @@ func (t *videoTap) skip(reason videoSkip) {
 	t.skipLocked(reason)
 }
 
+// waitReasonLocked names the reason for a frame discarded while waiting.
+func (t *videoTap) waitReasonLocked() videoSkip {
+	if t.tooLarge {
+		return skipTooLarge
+	}
+	return skipWaiting
+}
+
+// skipWaiting counts a frame the decoder discards while it needs a keyframe.
+func (t *videoTap) skipWaiting() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.skipLocked(t.waitReasonLocked())
+}
+
 // decodeFailed counts a frame the decoder refused and waits for a keyframe.
-// A decoder panic ends video input for the call, and so does a keyframe above
-// MaxPixels: the caller's size cannot shrink without another keyframe, and
-// asking for one would only bring the same refused size (ADR 0019).
+// A decoder panic ends video input for the call. A keyframe above MaxPixels
+// starts a too_large wait without keyframe requests (ADR 0019).
 func (t *videoTap) decodeFailed(reason videoSkip, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.skipLocked(reason)
-	if reason == skipDecodePanic || reason == skipTooLarge {
+	if reason == skipTooLarge {
+		t.tooLarge = true
+	}
+	if reason == skipDecodePanic {
 		t.disabled = true
 		for range t.queue {
 			t.skipLocked(skipDisabled)
@@ -463,6 +485,9 @@ func (t *videoTap) decoded(now time.Time, f tapFrame) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.wait.decoded(now, f.keyframe, f.gen)
+	if f.keyframe {
+		t.tooLarge = false
+	}
 }
 
 // wants reports whether a picture decoded now may enter the mailbox. The

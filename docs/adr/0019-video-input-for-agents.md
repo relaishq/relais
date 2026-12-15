@@ -187,9 +187,11 @@ moves the decode cost to the bot.
 
 There is one limit: an operator **MaxPixels** setting, default 1920×1088
 (about 2.1 MP). It becomes the decoder's `FrameSizeLimit`. A refused keyframe
-delivers nothing, counts `too_large` and ends video input for the call: the
-caller's size cannot change without another keyframe, so the host requests no
-more (later frames count `disabled`). The call and its audio continue.
+delivers nothing and counts `too_large`. The tap then waits for a keyframe
+without sending keyframe requests, since another keyframe would have the same
+size, and counts the frames it skips as `too_large`. A later natural keyframe
+that fits (a browser sends one when it changes resolution) ends the wait and
+delivery resumes. The call and its audio continue.
 Agents cannot raise it.
 
 ## Keyframe rule
@@ -214,8 +216,9 @@ rate envelope.
 
 **Overload limit.** A wait entered because of local overload (queue overflow,
 which is how saturated decode slots show) uses 5 s spacing for its first
-request and every repeat, until a keyframe queued after the wait began decodes. More keyframes would add work, not remove it. If a
-loss break happens during an overload wait, the 5 s spacing still applies.
+request and every repeat, until a keyframe queued after the wait began
+decodes. More keyframes would add work, not remove it. If a loss break happens
+during an overload wait, the 5 s spacing still applies.
 Loss-caused and overload-caused requests are counted separately.
 
 **Live keyframes only.** After a takeover the relay can replay buffered caller
@@ -264,9 +267,8 @@ margin.
   cumulative counts by reason. Two reasons close the books on a tenure:
   `fence` counts frames still in the mailbox, tap queue or decoder when an
   export fence or close stops the session, and `disabled` counts frames that
-  arrive after video input ended for the call (`decode_panic` or a
-  `too_large` keyframe). A session whose registration has no video input has
-  no tap and counts nothing.
+  arrive after a `decode_panic` ended video input for the call. A session
+  whose registration has no video input has no tap and counts nothing.
 - An agent that wants to remember what it saw stores that in its own state,
   inside its own byte limits.
 - Picture bytes never enter a checkpoint, `Request` bytes, pending bytes or
