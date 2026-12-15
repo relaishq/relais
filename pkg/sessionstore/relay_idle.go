@@ -79,8 +79,11 @@ type relayIdleSlot struct {
 	released bool
 }
 
+// Like the Redis hash header, frozen rows belong to one proposal. The first
+// freeze under a later proposal replaces them.
 func (m *Memory) currentRelayIdle(p RelayIdleProposal) bool {
-	return m.idleProposed && m.wakeGeneration == p.Generation && m.idleSequence == p.Sequence
+	return m.idleProposed && m.wakeGeneration == p.Generation && m.idleSequence == p.Sequence &&
+		m.idleRelayHeader.Generation == p.Generation && m.idleRelayHeader.Sequence == p.Sequence
 }
 
 func (m *Memory) FreezeRelayIdle(ctx context.Context, guard ControlLease, r RelayIdleRoster) error {
@@ -107,6 +110,10 @@ func (m *Memory) relayIdleRoster(ctx context.Context, guard ControlLease, r Rela
 	}
 	if !m.holdsControl(guard) {
 		return ErrLeaseLost
+	}
+	if op == "freeze" && m.idleProposed && m.wakeGeneration == r.Generation && m.idleSequence == r.Sequence &&
+		(m.idleRelayHeader.Generation != r.Generation || m.idleRelayHeader.Sequence != r.Sequence) {
+		m.idleRelays, m.idleRelayHeader = nil, RelayIdleProposal{Generation: r.Generation, Sequence: r.Sequence}
 	}
 	if !m.currentRelayIdle(r.RelayIdleProposal) {
 		return ErrWakeConflict
@@ -176,5 +183,125 @@ func (m *Memory) relayIdleMember(ctx context.Context, guard *ControlLease, r Rel
 		}
 		m.retiringRelays[r] = true
 	}
+	return nil
+}
+
+// RelayRetirement is one slot's dispatch fence: the instances that may have
+// received a stop, with their role epochs, and the relaunch evidence for each.
+type RelayRetirement struct {
+	Slot     string
+	Targets  map[string]uint64 // instance -> role epoch; zero for an observer
+	Rejoined map[string]string // stopped instance -> fresh instance at the same runtime socket
+	raw      [2]string         // exact stored fields for the Redis comparison
+}
+
+// Relaunched reports whether a fresh process replaced every target at its runtime socket.
+func (r RelayRetirement) Relaunched() bool {
+	if len(r.Targets) == 0 {
+		return false
+	}
+	for id := range r.Targets {
+		if r.Rejoined[id] == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// RelayRetirementStore lets control reopen dispatch after a slot's stopped
+// members relaunched. The clear compares the exact fence and evidence under
+// the current control lease and generation while no proposal is open.
+type RelayRetirementStore interface {
+	RelayRetirements(context.Context) ([]RelayRetirement, error)
+	ClearRelayRetirement(context.Context, ControlLease, IdleObservation, RelayRetirement) error
+}
+
+// RelayRejoin is the relaunched member's evidence. The caller holds the runtime
+// socket lock, which proves the predecessor process at that socket has exited.
+// Only a recorded stop target gains evidence, and only while no proposal is open.
+type RelayRejoin interface {
+	RecordRelayRejoin(ctx context.Context, slot, generation, predecessor, instance string) error
+}
+
+func (m *Memory) relayTargetsLocked(slot string) map[string]uint64 {
+	var targets map[string]uint64
+	for r := range m.retiringRelays {
+		if r.Slot == slot {
+			if targets == nil {
+				targets = make(map[string]uint64)
+			}
+			targets[r.Instance] = max(targets[r.Instance], r.Epoch)
+		}
+	}
+	return targets
+}
+
+func (m *Memory) RecordRelayRejoin(ctx context.Context, slot, generation, predecessor, instance string) error {
+	if !validRelayIdleID(slot) || !validRelayIdleID(generation) || !validRelayIdleID(predecessor) || !validRelayIdleID(instance) {
+		return ErrWakeConflict
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.wakeGeneration != generation || m.idleProposed {
+		return ErrWakeConflict
+	}
+	if _, target := m.relayTargetsLocked(slot)[predecessor]; !target {
+		return nil
+	}
+	if m.relayRejoins == nil {
+		m.relayRejoins = make(map[string]map[string]string)
+	}
+	if m.relayRejoins[slot] == nil {
+		m.relayRejoins[slot] = make(map[string]string)
+	}
+	m.relayRejoins[slot][predecessor] = instance
+	return nil
+}
+
+func (m *Memory) RelayRetirements(ctx context.Context) ([]RelayRetirement, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	slots := make(map[string]bool)
+	for r := range m.retiringRelays {
+		slots[r.Slot] = true
+	}
+	out := make([]RelayRetirement, 0, len(slots))
+	for slot := range slots {
+		out = append(out, RelayRetirement{Slot: slot, Targets: m.relayTargetsLocked(slot), Rejoined: maps.Clone(m.relayRejoins[slot])})
+	}
+	return out, ctx.Err()
+}
+
+func (m *Memory) ClearRelayRetirement(ctx context.Context, guard ControlLease, obs IdleObservation, r RelayRetirement) error {
+	if obs.Proposed || !r.Relaunched() {
+		return ErrWakeConflict
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !m.holdsControl(guard) {
+		return ErrLeaseLost
+	}
+	if m.wakeGeneration != obs.Generation || m.idleProposed {
+		return ErrWakeConflict
+	}
+	targets := m.relayTargetsLocked(r.Slot)
+	if targets == nil && m.relayRejoins[r.Slot] == nil {
+		return nil // An earlier clear committed and its reply was lost.
+	}
+	if !maps.Equal(targets, r.Targets) || !maps.Equal(m.relayRejoins[r.Slot], r.Rejoined) {
+		return ErrWakeConflict
+	}
+	for receipt := range m.retiringRelays {
+		if receipt.Slot == r.Slot {
+			delete(m.retiringRelays, receipt)
+		}
+	}
+	delete(m.relayRejoins, r.Slot)
 	return nil
 }

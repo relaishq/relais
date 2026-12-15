@@ -76,9 +76,13 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 				}
 			}
 		}
+		instance, epoch := b.instance, b.epoch
 		p.mu.Unlock()
 		for _, w := range rejoined {
 			err = errors.Join(err, p.finishWorkerWake(ctx, w))
+		}
+		if err == nil && known {
+			err = p.finishRelayWake(ctx, instance, epoch)
 		}
 		return err
 	}
@@ -149,7 +153,10 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 		return enrollErr
 	}
 	p.SetRelayReady(true)
-	return nil
+	if status.Continuity == nil {
+		return nil
+	}
+	return p.finishRelayWake(ctx, status.Instance, status.Continuity.Epoch)
 }
 
 // Instance identifies the relay observed by this single polling loop.

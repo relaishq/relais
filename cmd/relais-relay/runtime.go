@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"path/filepath"
 	"sync/atomic"
@@ -15,12 +16,23 @@ import (
 	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
-var errRuntimeStop = errors.New("runtime stopped forwarder")
+var (
+	errRuntimeStop = errors.New("runtime stopped forwarder")
+	errLaunchGate  = errors.New("launch gate closed")
+)
+
+type runtimeStore interface {
+	sessionstore.RelayIdleMember
+	sessionstore.RelayRejoin
+}
+
+// Superseded joined members exit within this interval so the runtime can relaunch them.
+const supersededPoll = 250 * time.Millisecond
 
 // One runtime socket per process. Requests are serialized. The relay's shutdown path
 // publishes joined after its packet sockets and lease work have stopped.
 type runtimeMember struct {
-	store         sessionstore.RelayIdleMember
+	store         runtimeStore
 	parent, run   context.Context
 	cancel        context.CancelCauseFunc
 	id            relayruntime.Identity
@@ -31,28 +43,78 @@ type runtimeMember struct {
 	receiptErr    error // Published by closing joined.
 	listener      net.Listener
 	done          chan struct{}
+	rejoined      chan struct{}
 }
 
-func newRuntimeMember(parent context.Context, path, slot, instance, generation string, store sessionstore.RelayIdleMember) (*runtimeMember, error) {
-	if path == "" && generation == "" {
+// newRuntimeMember takes the socket lock before reading a launch gate. A
+// managed member reads the deployment generation after its predecessor exits.
+func newRuntimeMember(parent context.Context, path, slot, instance, generation string, gate func(context.Context) (string, error), store runtimeStore) (*runtimeMember, error) {
+	if path == "" && generation == "" && gate == nil {
 		return nil, nil
 	}
-	if generation == "" || !filepath.IsAbs(path) {
-		return nil, errors.New("runtime member requires a generation and an absolute socket path")
+	if (generation == "") == (gate == nil) || !filepath.IsAbs(path) {
+		return nil, errors.New("runtime member requires one generation source and an absolute socket path")
 	}
-	l, err := listenRuntimeSocket(path)
+	l, predecessors, err := listenRuntimeSocket(path, instance)
 	if err != nil {
 		return nil, err
+	}
+	if gate != nil {
+		if generation, err = gate(parent); err == nil && generation == "" {
+			err = errLaunchGate
+		}
+		if err != nil {
+			if owners, ok := l.(interface{ withdraw([]string) error }); ok {
+				err = errors.Join(err, owners.withdraw(predecessors))
+			}
+			_ = l.Close()
+			return nil, err
+		}
 	}
 	run, cancel := context.WithCancelCause(parent)
 	m := &runtimeMember{
 		store: store, parent: parent, run: run, cancel: cancel,
 		id:            relayruntime.Identity{Slot: slot, Instance: instance, Generation: generation},
 		stopObserving: make(chan struct{}), joined: make(chan struct{}),
-		listener: l, done: make(chan struct{}),
+		listener: l, done: make(chan struct{}), rejoined: make(chan struct{}),
 	}
 	go m.serve()
+	go m.recordRejoin(predecessors)
 	return m, nil
+}
+
+// recordRejoin attests that a stopped target at this socket was replaced.
+// The store ignores a predecessor that was never a stop target. The lock file
+// keeps every name without a settled record for the next start.
+func (m *runtimeMember) recordRejoin(predecessors []string) {
+	defer close(m.rejoined)
+	var unresolved []string
+	for _, predecessor := range predecessors {
+		for {
+			ctx, cancel := context.WithTimeout(m.run, 2*time.Second)
+			err := m.store.RecordRelayRejoin(ctx, m.id.Slot, m.id.Generation, predecessor, m.id.Instance)
+			cancel()
+			if err == nil {
+				break
+			}
+			if errors.Is(err, sessionstore.ErrWakeConflict) || m.run.Err() != nil {
+				unresolved = append(unresolved, predecessor)
+				break
+			}
+			select {
+			case <-m.run.Done():
+			case <-time.After(supersededPoll):
+			}
+		}
+	}
+	if len(unresolved) == len(predecessors) {
+		return
+	}
+	if owners, ok := m.listener.(interface{ settle([]string) error }); ok {
+		if err := owners.settle(unresolved); err != nil {
+			log.Printf("relay runtime owner record not updated: %v", err)
+		}
+	}
 }
 
 func (m *runtimeMember) serve() {
@@ -144,6 +206,8 @@ func (m *runtimeMember) refusal(cmd relayruntime.Stop) relayruntime.Refusal {
 func (m *runtimeMember) finish(err error) error {
 	defer func() {
 		m.cancel(context.Canceled)
+		// The owner record changes only while this process holds the lock.
+		<-m.rejoined
 		_ = m.listener.Close()
 		<-m.done
 	}()
@@ -158,10 +222,30 @@ func (m *runtimeMember) finish(err error) error {
 		m.receiptErr = m.store.RecordRelayIdleReceipt(ctx, cmd.StoreReceipt())
 		cancel()
 		close(m.joined)
-		// Keep only this local receipt endpoint alive until the runtime retires
-		// the process. A lost reply is recoverable without any store polling.
-		<-m.parent.Done()
+		// Keep only this local receipt endpoint alive for exact retries while the
+		// proposal is current. Once a request withdraws it, exit so the runtime
+		// can relaunch this socket with a fresh instance.
+		m.awaitSuperseded(cmd)
 		return nil
 	}
 	return err
+}
+
+func (m *runtimeMember) awaitSuperseded(cmd relayruntime.Stop) {
+	tick := time.NewTicker(supersededPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-m.parent.Done():
+			return
+		case <-tick.C:
+		}
+		ctx, cancel := context.WithTimeout(m.parent, 2*time.Second)
+		err := m.store.CheckRelayIdleMember(ctx, cmd.StoreReceipt())
+		cancel()
+		if errors.Is(err, sessionstore.ErrWakeConflict) {
+			log.Printf("relay runtime stop superseded; exiting for relaunch")
+			return
+		}
+	}
 }

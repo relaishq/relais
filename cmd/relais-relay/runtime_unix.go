@@ -5,9 +5,12 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -19,7 +22,8 @@ func privateRuntimeDir(info os.FileInfo) bool {
 
 type lockedRuntimeListener struct {
 	net.Listener
-	lock *os.File
+	lock     *os.File
+	instance string
 }
 
 func (l *lockedRuntimeListener) Close() error {
@@ -27,26 +31,80 @@ func (l *lockedRuntimeListener) Close() error {
 	return errors.Join(l.Listener.Close(), l.lock.Close())
 }
 
-func listenRuntimeSocket(path string) (net.Listener, error) {
+// The lock file lists this holder first, then every earlier holder whose
+// relaunch the store has not yet settled. A start that exits early, or fails
+// before its record lands, leaves those names for the next start.
+const (
+	maxRuntimeOwners      = 16
+	maxRelayInstanceBytes = 256 // the store's identifier limit
+)
+
+// settle keeps only the predecessors that still need a record. Call it while
+// holding the lock.
+func (l *lockedRuntimeListener) settle(unresolved []string) error {
+	return l.writeOwners(append([]string{l.instance}, unresolved...))
+}
+
+// withdraw removes this holder before an early exit. It never served, so it
+// must not take a place that a stopped target needs.
+func (l *lockedRuntimeListener) withdraw(prior []string) error {
+	return l.writeOwners(prior)
+}
+
+func (l *lockedRuntimeListener) writeOwners(owners []string) error {
+	data := []byte(strings.Join(owners, "\n"))
+	// Write before truncating: a crash in between leaves extra names, which the
+	// store ignores, never fewer.
+	if _, err := l.lock.WriteAt(data, 0); err != nil {
+		return err
+	}
+	return l.lock.Truncate(int64(len(data)))
+}
+
+// listenRuntimeSocket also returns the earlier holders of this socket that may
+// still need relaunch evidence. Holding the lock proves they have all exited.
+func listenRuntimeSocket(path, instance string) (net.Listener, []string, error) {
 	dir, err := os.Lstat(filepath.Dir(path))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !privateRuntimeDir(dir) {
-		return nil, errors.New("relay runtime socket requires a mode-0700 directory owned by the current user")
+		return nil, nil, errors.New("relay runtime socket requires a mode-0700 directory owned by the current user")
 	}
 	// Leave the lock file in place across restarts so all launches lock the
 	// same inode. The kernel drops the lock if its owner dies.
 	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	listener, err := lockAndListen(path, lock)
-	if err != nil {
-		_ = lock.Close()
+	if err == nil {
+		l := &lockedRuntimeListener{Listener: listener, lock: lock, instance: instance}
+		var prior []string
+		if prior, err = readRuntimeOwners(lock, instance); err == nil {
+			if err = l.settle(prior); err == nil {
+				return l, prior, nil
+			}
+		}
+		_ = listener.Close()
+	}
+	_ = lock.Close()
+	return nil, nil, err
+}
+
+func readRuntimeOwners(lock *os.File, instance string) ([]string, error) {
+	data := make([]byte, maxRuntimeOwners*(maxRelayInstanceBytes+1))
+	n, err := lock.ReadAt(data, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	return &lockedRuntimeListener{listener, lock}, nil
+	var owners []string
+	for _, owner := range strings.Fields(string(data[:n])) {
+		if owner != instance && !slices.Contains(owners, owner) && len(owners) < maxRuntimeOwners-1 {
+			owners = append(owners, owner)
+		}
+	}
+	return owners, nil
 }
 
 func lockAndListen(path string, lock *os.File) (net.Listener, error) {

@@ -430,12 +430,15 @@ in-flight claim cannot attest an observer stop. The forwarder closes its
 listeners and joins packet, lookup and renewal work before recording its epoch.
 A joined process keeps its socket for exact retries. A disconnect or unknown
 store result vetoes the attempt. A retry can confirm the same receipt while
-the proposal is current.
+the proposal is current. A joined process checks its receipt against the gate
+every 250 ms. Once a request withdraws the proposal, it exits with status 0 so
+the runtime can relaunch that socket.
 
 In addition to normal forwarding permissions, a runtime-enabled relay needs
 `EVAL`/`EVALSHA` over the wake and idle-relays hashes, `HMGET` on both,
 and `HGET`/`HSET` on idle-relays. The pre-stop check also uses
-`HGET`/`HSET` on the retirement hash described below. The same-host coordinator also needs
+`HGET`/`HSET` on the retirement hash described below. Relaunch evidence uses
+`HMGET` and `HSET` on the retirement hash. The same-host coordinator also needs
 `HLEN` and `DEL` on idle-relays to enforce capacity and replace stale rows.
 The member operation uses the relay's keyless owners client. It takes the
 instance and role from the local relay.
@@ -495,8 +498,48 @@ exercise inbound and dial-out workers through public signaling, activation,
 control and relay processes with a local systemd test double. After a worker
 exits, a delayed start under the proposal exits too. The next public call
 starts a new process on the retained addresses and verifies returned audio.
-An interrupted relay stop still keeps dispatch fenced until relay relaunch and
-its reopening CAS land in #609.
+`TestPublicCallAfterIdleStandbyRelayStop` and
+`TestPublicCallAfterIdleForwardingRelayStop` stop the worker and then the
+standby, or both relay members, under the proposal. The next public call
+relaunches each stopped member at its retained runtime socket and addresses.
+Control clears the relay fence, and the call returns decrypted audio.
+
+#### Relaunch after an interrupted relay stop
+
+Store script contract 21 adds the field `relay-rejoin:<slot>` to the
+retirement hash. It is a JSON object from a stopped target instance to the
+fresh instance that replaced it at the same runtime socket.
+
+`PATH.lock` lists the current holder first, then every earlier holder whose
+relaunch the store has not settled, up to 16 names. Each runtime-enabled relay
+reads that list after it takes the lock, then puts its own instance first.
+Holding the lock proves every listed process has exited. The new member
+records `previous -> current` for each listed name. The store records it only
+if that name is a target in `relay:<slot>`, the generation matches and no
+proposal is open, and ignores any other name. A transient failure retries
+every 250 ms. A name leaves the list only after the store settles its record.
+A start that exits at the launch gate, or fails before its record lands,
+therefore keeps the stopped target for the next start. A start that exits at
+the gate also removes its own name again. A crash during the
+lock-file write can leave extra names, which the store ignores.
+
+Control clears a slot's fence in its relay poll, after enrolling workers on
+that relay. All of these must hold:
+
+- Every target has relaunch evidence.
+- The slot's relay lease is unexpired and active, and its forwarder is the
+  relay control polled, at the epoch it reported.
+- That epoch is later than every stopped forwarder's epoch.
+
+The clear deletes `relay:<slot>` and `relay-rejoin:<slot>` only if both still
+hold the exact bytes control read. It also checks the control lease and
+generation, and that no proposal is open. A retry after a lost reply finds
+both fields absent and succeeds. Control keeps no local latch.
+
+A target that never accepted its stop, for example after a lost first socket
+write, still runs and never records evidence. Its slot stays fenced until the
+runtime restarts that member, for example with
+`systemctl restart relais-relay@NAME`. The fence keeps new calls pending.
 
 `TestDispatchAfterParticipantsJoinProcesses` interrupts retirement after the
 worker exits and the standby and forwarder have joined. It exercises all three
@@ -506,7 +549,7 @@ exercises stale and unavailable placement in control.
 
 `TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes` exercises two
 standbys, delayed delivery, skipped route restoration and fresh dial-out enrollment.
-Managed dispatch remains pending behind the relay retirement fence.
+Managed dispatch remains pending while one stopped standby has not relaunched.
 `TestRestartedRelayAdmitsFreshDialOutMedia` verifies a real call after a
 relay restart outside retirement.
 `TestJoinedRelayPersistsReceiptBeforeReply` checks primary readback, lost
@@ -635,8 +678,20 @@ with `relais-control activate -socket /run/relais-wake/activate.sock -idle-worke
 Repeat `-idle-worker` for each fixed worker. Leave the worker units disabled at
 boot. Activation starts them on demand.
 
+For a local relay slot, install the [relay unit template](../../deploy/local/relais-relay@.service)
+and pass `-idle-relay NAME` once per slot member. Put the member's
+`RELAIS_RELAY_MEDIA`, `RELAIS_RELAY_LEG`, `RELAIS_RELAY_HTTP`, `RELAIS_HOST_ID`
+and Redis settings in `/etc/relais/relays/NAME.conf`. Every member of the slot
+uses the same fixed addresses. Set `RELAIS_RELAY_ROLE=-standby` for each
+standby. The unit runs `relais-relay -idle-managed` with the runtime socket
+`/run/relais-relay/NAME.sock`. A managed relay takes its socket lock, then
+reads the generation from the wake hash with `HMGET`. A start that finds no
+generation or an open proposal exits with status 0 and binds nothing. Give
+the stop runtime the same socket paths. Activation starts relay units before
+worker units.
+
 While a generation exists and no idle proposal is open, activation starts
-every configured worker unit again about once per second. This undoes a manual
+every configured worker and relay unit again about once per second. This undoes a manual
 `systemctl stop relais-worker@NAME`. To stop a worker for maintenance, first
 remove its `-idle-worker NAME` flag from the activation command and restart
 the activation service. Then stop the worker unit. Restore the flag and

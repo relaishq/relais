@@ -147,8 +147,10 @@ type Memory struct {
 	usage              memoryUsage
 	createAnswers      map[string]publicAnswer // encrypted replies, removed with their journal rows
 	idleRelays         map[string]*relayIdleSlot
+	idleRelayHeader    RelayIdleProposal // generation and sequence of idleRelays; Slot unused
 	retiringWorkers    map[string]bool
 	retiringRelays     map[RelayIdleReceipt]bool
+	relayRejoins       map[string]map[string]string // slot -> stopped instance -> fresh instance
 	idleSequence       uint64
 	idleProposed       bool
 	wakeGeneration     string

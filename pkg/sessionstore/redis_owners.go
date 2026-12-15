@@ -77,6 +77,10 @@ func (r *RedisOwners) CheckRelayIdleMember(ctx context.Context, receipt RelayIdl
 	return r.leases.CheckRelayIdleMember(ctx, receipt)
 }
 
+func (r *RedisOwners) RecordRelayRejoin(ctx context.Context, slot, generation, predecessor, instance string) error {
+	return r.leases.RecordRelayRejoin(ctx, slot, generation, predecessor, instance)
+}
+
 func (r *RedisOwners) RecordRelayIdleReceipt(ctx context.Context, receipt RelayIdleReceipt) error {
 	return r.leases.RecordRelayIdleReceipt(ctx, receipt)
 }

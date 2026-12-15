@@ -29,19 +29,27 @@ type Driver interface {
 // LocalDriver starts the same supervisor unit on every request for a generation.
 // The service manager coalesces active and queued starts even across launcher restarts.
 type LocalDriver struct {
-	workerUnits      []string
+	memberUnits      []string
 	launchGeneration func(context.Context) (string, error)
 }
 
-// Worker unit instances have stable names across deployment generations. systemd
-// coalesces starts with the old process until that unit finishes stopping.
-func NewLocalDriver(names []string, generation func(context.Context) (string, error)) (LocalDriver, error) {
+// Worker and relay unit instances have stable names across deployment generations.
+// systemd coalesces starts with the old process until that unit finishes stopping.
+// A stopped relay member exits once a request withdraws its proposal.
+func NewLocalDriver(workers, relays []string, generation func(context.Context) (string, error)) (LocalDriver, error) {
 	driver := LocalDriver{launchGeneration: generation}
-	for _, name := range names {
-		if !workerUnitName.MatchString(name) {
-			return LocalDriver{}, fmt.Errorf("invalid idle worker unit instance %q", name)
+	for kind, names := range map[string][]string{"worker": workers, "relay": relays} {
+		for _, name := range names {
+			if !workerUnitName.MatchString(name) {
+				return LocalDriver{}, fmt.Errorf("invalid idle %s unit instance %q", kind, name)
+			}
 		}
-		driver.workerUnits = append(driver.workerUnits, "relais-worker@"+name+".service")
+	}
+	for _, name := range relays {
+		driver.memberUnits = append(driver.memberUnits, "relais-relay@"+name+".service")
+	}
+	for _, name := range workers {
+		driver.memberUnits = append(driver.memberUnits, "relais-worker@"+name+".service")
 	}
 	return driver, nil
 }
@@ -49,14 +57,14 @@ func NewLocalDriver(names []string, generation func(context.Context) (string, er
 var workerUnitName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 
 func (d LocalDriver) EnsureRunning(ctx context.Context, generation string) error {
-	if err := startUnits(ctx, "relais-control@"+generation+".service"); err != nil || len(d.workerUnits) == 0 {
+	if err := startUnits(ctx, "relais-control@"+generation+".service"); err != nil || len(d.memberUnits) == 0 {
 		return err
 	}
 	current, err := d.launchGeneration(ctx)
 	if err != nil || current != generation {
 		return err
 	}
-	return startUnits(ctx, d.workerUnits...)
+	return startUnits(ctx, d.memberUnits...)
 }
 
 func startUnits(ctx context.Context, units ...string) error {
