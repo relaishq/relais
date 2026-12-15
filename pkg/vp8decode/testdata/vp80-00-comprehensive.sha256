@@ -1,0 +1,44 @@
+# libvpx VP8 conformance vectors (vp80-00-comprehensive) and their published
+# per-frame MD5 files. They are not committed: the source repository
+# (github.com/webmproject/vp8-test-vectors) carries no license file.
+# `make test-vp8decode` downloads each file from
+#   https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/<name>
+# and TestConformanceVectors checks it against this SHA-256 before use.
+# Each file's SHA-1 matched libvpx test/test-data.sha1 at commit
+# 42d580255a7b842c66f655f035ff3038c0c71d14 when these SHA-256s were recorded.
+e01278ada71e61d4b6f7b7d6ec1ebf8317d12501400b0ceff639e02d3ce7ccb5  vp80-00-comprehensive-001.ivf
+3507e013e1f5b0a2473cb226ef3c9993c583ace34052b356cc1a285e1adf2715  vp80-00-comprehensive-001.ivf.md5
+348b9d4dc50d888997c96001cc936ec15e15e31eddeec6c72d1659671ac24de4  vp80-00-comprehensive-002.ivf
+1cf400a41deafae52e4d0b61face13b4ef52ba54e4ced001679c7873c11a83aa  vp80-00-comprehensive-002.ivf.md5
+d5123023dfa81c94b5c9cda86a183f0dd11e70c09344642ef0e8b7b06df5c80c  vp80-00-comprehensive-003.ivf
+721dd7e64e2981374f01acfcd3afbc84a2f903e6fb2abe8fb4ca69abba81ed93  vp80-00-comprehensive-003.ivf.md5
+0550a581cf2c85e0bf82cdbed7c40ab1db9a7edd8e93ba79b7ec7685c3b94e73  vp80-00-comprehensive-004.ivf
+db86fc248ca442c4a9992f7488d29cedd68611c94a32ee4038b07d7225514841  vp80-00-comprehensive-004.ivf.md5
+698f865dfdd150cbd0c8010e0c483f84ddcf1bd4450c8233ac31c4c7518bbc83  vp80-00-comprehensive-005.ivf
+a971e8ce90105d3081f95732713a8e1a71e5cf3c5935c79a7744ac94a580568b  vp80-00-comprehensive-005.ivf.md5
+46a74dbaa7ad895c11ed7699b1de1a050e55333a3a14d4eebed71f0e99fd6d76  vp80-00-comprehensive-006.ivf
+da95dd6a2bdbe5d407d71a3d1b946331687ce65511cdf11ec53a30e348686ee9  vp80-00-comprehensive-006.ivf.md5
+7c8191908d724f446ddd3d415e4a487fa7c11eb94f69190bf2cab938c8b52ece  vp80-00-comprehensive-007.ivf
+0dc1043d839e6b471c845e04eb5d368ad07d5a344177068dac0235f8b39b5d03  vp80-00-comprehensive-007.ivf.md5
+553fb67d473c8b21c06d144fae05e647190dafa8fb54a790c9cf085bee74bac0  vp80-00-comprehensive-008.ivf
+d61f460064d34f3a82a065fcd07f0632eb774b9375695481319b18a11d1ed3f9  vp80-00-comprehensive-008.ivf.md5
+52d7e373bbecefdfb8e80522e628ea15c3ac3c1dfe18822baa8ed2ac1394589b  vp80-00-comprehensive-009.ivf
+80154a235e4470076930e515f761dacc71fb364d33de00b3c3b3985f3b7f4a03  vp80-00-comprehensive-009.ivf.md5
+df220c09c1553c39b6e6c6eb42d220427065e57cc54ebcd33254f05725f8fc6f  vp80-00-comprehensive-010.ivf
+bdcf2732cba47f502fb7eb8f38f4310fd2fd398d6bbf7c58fb5cd00adabb043e  vp80-00-comprehensive-010.ivf.md5
+8826d37f4fb2332f8c694382ebb1a53c209b903feebead08af5cdcfe1703db53  vp80-00-comprehensive-011.ivf
+fa1612bb005ba21e67c77f5e9b7841f74708df9b7eeb56c21e5d316ab4d9da19  vp80-00-comprehensive-011.ivf.md5
+504d6d942bb665a48750c0bcda4e7b148723422807adb58411845833c1299f81  vp80-00-comprehensive-012.ivf
+d48804fa463bd4954cfd907e71fd13d772ab20c8d364bcc27b67c1914d7a4185  vp80-00-comprehensive-012.ivf.md5
+d721d4b2c91f48a200220f02fd356fcf9777099988fc8c703d8924d2039901f2  vp80-00-comprehensive-013.ivf
+22d8cf5fd3587ee2a9f7e1215ee508cb68b5ca3bb2272707eb38c1cfa4e9ae80  vp80-00-comprehensive-013.ivf.md5
+f2848f9f098c12f1179edb477b16a87fe1b4dbda1df253997300fdc0b0effd9a  vp80-00-comprehensive-014.ivf
+299701200a00cf8247d73733ba181dbd7c0a3fb3e64b8c86ad7aca6d7a4267a4  vp80-00-comprehensive-014.ivf.md5
+bed192ee30432b30f43cf0f8cc9931f42f596413f801d8d91cac22d2e8d8bd0c  vp80-00-comprehensive-015.ivf
+019af021b961d30398dd8b327e6bd471601988cf8df87a87aa7d1a0bdafe7d21  vp80-00-comprehensive-015.ivf.md5
+f1864da217b83dda5d31cf6bce15b0e1ec58138825f461c0d5aa2b66b2c53320  vp80-00-comprehensive-016.ivf
+8e9cef6a30e477fac4e5a4c4e9dbfa9be1d98edaade5e3918a4e566f766f78ce  vp80-00-comprehensive-016.ivf.md5
+1377f7be0851664f227d362b4aa09a05aff7320eda09cac75b4f1e8f573c1b53  vp80-00-comprehensive-017.ivf
+1d4c07ea408f2949f923ee3a23ef1b8c8323cf4d47db9a0b87ee578a153e4ada  vp80-00-comprehensive-017.ivf.md5
+58fc48a7c96113357adb0cdf383e1afed1758c38911e90e56a4e89649b951da4  vp80-00-comprehensive-018.ivf
+537a0a55851de0f9d6f65a7eb8b5b4dd1edd88d876cfb2b6c59c51d0fbdf5587  vp80-00-comprehensive-018.ivf.md5

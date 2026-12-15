@@ -37,6 +37,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# ADR 0019: every Go command builds the pure-Go VP8 decoder. An explicit
+# -tags flag replaces the tags in GOFLAGS, so such a command also lists noasm.
+env:
+  GOFLAGS: -tags=noasm
+
 # Package jobs reserve 10m for the bounded Ubuntu cache/install composite.
 # Valkey reserves another 8m for its cache/build. Test step limits stay fixed.
 jobs:
@@ -236,6 +241,9 @@ jobs:
         timeout-minutes: 10
         with:
           packages: redis-server
+      # ADR 0019 decoder gate: downloads the pinned libvpx vectors.
+      - name: VP8 decoder conformance and fuzz (noasm)
+        run: make test-vp8decode
       - name: Run non-harness tests (race detector, Redis required)
         env:
           JUDGE_FLAGS: ${{ github.event_name == 'pull_request' && '-short' || '' }}
@@ -301,7 +309,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: make test-harness-short
       - name: Run voice-agent carrier moves and rollback (race detector, both stores)
-        run: go test -p 2 -race -tags turnspike ./internal/nettopology -run '^TestVoiceAgentCarrierHandover$' -count=1
+        run: go test -p 2 -race -tags turnspike,noasm ./internal/nettopology -run '^TestVoiceAgentCarrierHandover$' -count=1
       - name: Run Redis uncertainty regression (race detector, Redis required)
         if: github.event_name == 'pull_request'
         run: go test -race -v -count=1 -timeout 5m -run '^TestRelayUncertainTransferSurvives$' ./pkg/callharness/
@@ -608,7 +616,7 @@ jobs:
       - name: Accept bridge output through a 29 second Redis pause
         run: |
           set -o pipefail
-          python3 scripts/dev/with-redis.py go test -race -tags bridge_measurement ./pkg/mediaworker \
+          python3 scripts/dev/with-redis.py go test -race -tags bridge_measurement,noasm ./pkg/mediaworker \
             -run '^TestBridgeOutputStoreStallRetention$' -count=1 -timeout=3m -v | tee bin/bridge-output-store-stall.log
       - name: Upload store-stall evidence
         if: always()
@@ -732,13 +740,13 @@ jobs:
         if: matrix.lane == 'cold'
         run: |
           node --test internal/nettopology/testdata/turnspike/caller.test.js
-          go test -p 2 -race -tags turnspike ./pkg/controlplane ./pkg/mediaworker ./internal/nettopology -run '^Test(TURNSpike|TurnSpike)'
+          go test -p 2 -race -tags turnspike,noasm ./pkg/controlplane ./pkg/mediaworker ./internal/nettopology -run '^Test(TURNSpike|TurnSpike)'
           node --test cmd/turn-provider-check/chrome.test.cjs
-          RELAIS_TURN_FIXTURE_CHROME="$(command -v google-chrome)" go test -p 2 -race -tags turnspike ./cmd/turn-provider-check
+          RELAIS_TURN_FIXTURE_CHROME="$(command -v google-chrome)" go test -p 2 -race -tags turnspike,noasm ./cmd/turn-provider-check
       - name: Build the tagged browser fixture
         run: |
           mkdir -p bin
-          go test -p 2 -c -race -tags turnspike -o bin/turnspike.test ./internal/nettopology
+          go test -p 2 -c -race -tags turnspike,noasm -o bin/turnspike.test ./internal/nettopology
       - name: Run Chrome behind the home NAT
         timeout-minutes: 8
         run: |

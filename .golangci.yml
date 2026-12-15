@@ -1,5 +1,10 @@
 version: "2"
 
+run:
+  # ADR 0019: pkg/vp8decode supports only the pure-Go VP8 decoder.
+  build-tags:
+    - noasm
+
 linters:
   enable:
     - depguard

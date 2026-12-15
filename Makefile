@@ -12,6 +12,11 @@ GOLANGCI_LINT_VERSION := v2.14.0
 GOLANGCI_LINT = GOTOOLCHAIN=$(shell $(GOCMD) env GOVERSION) $(GOCMD) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 BIN_DIR=bin
 
+# ADR 0019: the VP8 decoder (pkg/vp8decode) supports only its pure-Go build.
+# GOFLAGS reaches every go command here and the builds that tests start. An
+# explicit -tags flag replaces it, so such a command must also list noasm.
+export GOFLAGS += -tags=noasm
+
 # Build-time variables
 VERSION ?= $(shell git describe --tags --always --dirty)
 COMMIT ?= $(shell git rev-parse --short HEAD)
@@ -20,7 +25,7 @@ BUILD_TIME ?= $(shell date -u '+%Y-%m-%d_%H:%M:%S')
 # Linker flags (populate pkg/buildinfo)
 LDFLAGS=-ldflags "-X github.com/relaishq/relais/pkg/buildinfo.Version=$(VERSION) -X github.com/relaishq/relais/pkg/buildinfo.Commit=$(COMMIT) -X github.com/relaishq/relais/pkg/buildinfo.Date=$(BUILD_TIME)"
 
-.PHONY: check check-quality check-rules test-external-module test-ci-scripts test-python-agent test-demo-page test-inventories test-affected test-unit-local all build clean test coverage deps lint lint-install vet fmt bench profile test-streams test-stream-groups test-cluster test-unit test-harness test-harness-short test-harness-timing test-harness-smoke test-full demo demo-cluster demo-agent crash-run release-pair release-pair-source help
+.PHONY: check check-quality check-rules test-external-module test-ci-scripts test-python-agent test-demo-page test-inventories test-affected test-unit-local test-vp8decode all build clean test coverage deps lint lint-install vet fmt bench profile test-streams test-stream-groups test-cluster test-unit test-harness test-harness-short test-harness-timing test-harness-smoke test-full demo demo-cluster demo-agent crash-run release-pair release-pair-source help
 
 all: test build
 
@@ -198,6 +203,19 @@ test-affected: ## Race-test packages a change can break (BASE=origin/main)
 	if [ -n "$$rest" ]; then echo "$$rest"; $(MAKE) pinned-modules; $(GOTEST) -race -count=1 -timeout 20m $$rest; fi; \
 	if printf '%s\n' $$pkgs | grep -qx "$$harness"; then $(MAKE) test-harness-short; fi; \
 	if printf '%s\n' $$pkgs | grep -qx "$$judge"; then $(MAKE) test-unit-judge JUDGE_FLAGS=-short; fi
+
+VP8_VECTORS_DIR = $(BIN_DIR)/vp8-vectors
+VP8_VECTORS_URL = https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx
+test-vp8decode: ensure_bin_dir ## VP8 decoder gate (ADR 0019): libvpx vp80-00-comprehensive vectors (downloaded, SHA-256 pinned), upstream fuzz seeds, 30 s wrapper fuzz
+	mkdir -p $(VP8_VECTORS_DIR)
+	@set -e; for name in $$(awk '!/^#/ {print $$2}' pkg/vp8decode/testdata/vp80-00-comprehensive.sha256); do \
+		curl -sSfL --retry 3 -o "$(VP8_VECTORS_DIR)/$$name" "$(VP8_VECTORS_URL)/$$name"; \
+	done
+	RELAIS_VP8_VECTORS="$(CURDIR)/$(VP8_VECTORS_DIR)" $(GOTEST) -count=1 -v -run '^TestConformanceVectors$$' ./pkg/vp8decode
+	# FuzzKernels compares the assembly kernels with Go; under noasm it only checks that its seeds run.
+	$(GOTEST) -count=1 -run '^Fuzz(DecodeFrame|DecodeSequence|Kernels)$$' github.com/gen2brain/vpx/vp8
+	# The default 60 s minimization of each new input would use the whole fuzz time.
+	$(GOTEST) -run '^$$' -fuzz '^FuzzDecoder$$' -fuzztime 30s -fuzzminimizetime 1s ./pkg/vp8decode
 
 .PHONY: test-unit-judge
 test-unit-judge: pinned-modules ## Run evidence judge race tests alone; JUDGE_FLAGS=-short samples exhaustive sweeps for PRs
