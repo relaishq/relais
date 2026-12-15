@@ -64,6 +64,9 @@ func newRuntimeMember(parent context.Context, path, slot, instance, generation s
 			err = errLaunchGate
 		}
 		if err != nil {
+			if owners, ok := l.(interface{ withdraw([]string) error }); ok {
+				err = errors.Join(err, owners.withdraw(predecessors))
+			}
 			_ = l.Close()
 			return nil, err
 		}

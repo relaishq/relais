@@ -519,7 +519,8 @@ if that name is a target in `relay:<slot>`, the generation matches and no
 proposal is open, and ignores any other name. A transient failure retries
 every 250 ms. A name leaves the list only after the store settles its record.
 A start that exits at the launch gate, or fails before its record lands,
-therefore keeps the stopped target for the next start. A crash during the
+therefore keeps the stopped target for the next start. A start that exits at
+the gate also removes its own name again. A crash during the
 lock-file write can leave extra names, which the store ignores.
 
 Control clears a slot's fence in its relay poll, after enrolling workers on

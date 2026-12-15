@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -195,4 +196,21 @@ func runtimeOwners(t *testing.T, path string) []string {
 	data, err := os.ReadFile(path + ".lock")
 	require.NoError(t, err)
 	return strings.Fields(string(data))
+}
+
+// Gated-out starts do not take a place in the owner list, so a long run of
+// them cannot push the stopped target out.
+func TestManagedRuntimeGatedStartsKeepTarget(t *testing.T) {
+	path := filepath.Join(shortRuntimeDir(t), "member")
+	seedRuntimeOwner(t, path, "target")
+	for i := range 20 {
+		read := error(nil)
+		if i%2 == 1 {
+			read = sessionstore.ErrTransient
+		}
+		m, err := newRuntimeMember(t.Context(), path, "slot", fmt.Sprintf("gated-%d", i), "", func(context.Context) (string, error) { return "", read }, sessionstore.NewMemory())
+		require.Nil(t, m)
+		require.Error(t, err)
+	}
+	require.Equal(t, []string{"target"}, runtimeOwners(t, path))
 }

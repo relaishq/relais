@@ -42,7 +42,17 @@ const (
 // settle keeps only the predecessors that still need a record. Call it while
 // holding the lock.
 func (l *lockedRuntimeListener) settle(unresolved []string) error {
-	data := []byte(strings.Join(append([]string{l.instance}, unresolved...), "\n"))
+	return l.writeOwners(append([]string{l.instance}, unresolved...))
+}
+
+// withdraw removes this holder before an early exit. It never served, so it
+// must not take a place that a stopped target needs.
+func (l *lockedRuntimeListener) withdraw(prior []string) error {
+	return l.writeOwners(prior)
+}
+
+func (l *lockedRuntimeListener) writeOwners(owners []string) error {
+	data := []byte(strings.Join(owners, "\n"))
 	// Write before truncating: a crash in between leaves extra names, which the
 	// store ignores, never fewer.
 	if _, err := l.lock.WriteAt(data, 0); err != nil {
