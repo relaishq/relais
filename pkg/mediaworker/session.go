@@ -583,7 +583,7 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 		}
 	}
 	out := rtp.Packet{Header: header, Payload: in.Payload}
-	n, err := out.MarshalTo(s.plainBuf)
+	n, err := marshalRTP(s.plainBuf, &out)
 	if err != nil {
 		s.log.Debugf("session %s: marshal echo packet: %v", s.id, err)
 
@@ -628,6 +628,21 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 	}
 	workerprobe.AfterEcho(s.worker.localAddr, s.ctx, s.id, s.plainBuf[:n])
 	return
+}
+
+// marshalRTP marshals p into a reused buffer. pion/rtp MarshalTo writes only
+// the final padding-length byte, so the rest of the padding would keep the
+// previous packet's bytes; they are zeroed here, as Marshal leaves them (#726).
+func marshalRTP(buf []byte, p *rtp.Packet) (int, error) {
+	n, err := p.MarshalTo(buf)
+	if err != nil {
+		return 0, err
+	}
+	if p.Padding {
+		clear(buf[p.Header.MarshalSize()+len(p.Payload) : n-1])
+	}
+
+	return n, nil
 }
 
 // trackFor returns the outbound track that echoes a payload type, or nil.

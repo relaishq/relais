@@ -1,0 +1,11 @@
+[Unit]
+Description=Relais idle-managed worker %i
+
+[Service]
+Type=exec
+User=relais
+Group=relais
+Environment=RELAIS_WORKER_CONNECT=inbound
+EnvironmentFile=/etc/relais/workers/%i.conf
+ExecStart=/usr/local/bin/relais-worker -name=%i -scale-to-zero-store -idle-managed -connect=${RELAIS_WORKER_CONNECT}
+Restart=on-failure

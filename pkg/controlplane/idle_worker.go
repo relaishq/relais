@@ -115,12 +115,12 @@ func (p *Plane) retireIdleWorker(ctx context.Context, guard sessionstore.Control
 		return errors.Join(errIdleReceipt, err)
 	}
 	attempt, cancel = context.WithTimeout(ctx, p.idleRetryAfter())
-	err = p.revokeIdleLegs(attempt, w, target)
+	err = p.revokeIdleLegs(attempt, w, target, true)
 	cancel()
 	if err != nil {
 		// The worker may already have exited. Retry the conditional revoke
 		// using the receipt we hold, without asking it to quiesce again.
-		if err := p.revokeIdleLegs(ctx, w, target); err != nil {
+		if err := p.revokeIdleLegs(ctx, w, target, true); err != nil {
 			return err
 		}
 	}
@@ -151,10 +151,10 @@ func (p *Plane) retireIdleWorker(ctx context.Context, guard sessionstore.Control
 
 // Removal is conditional at the relay. Even a delayed removal cannot
 // revoke a new process that enrolled the same address.
-func (p *Plane) revokeIdleLegs(ctx context.Context, w *registration, target mediaworker.IdleWorkerTarget) error {
+func (p *Plane) revokeIdleLegs(ctx context.Context, w *registration, target mediaworker.IdleWorkerTarget, requireAck bool) error {
 	w.legMu.Lock()
 	defer w.legMu.Unlock()
-	return p.removeOwnerRoutes(ctx, sessionstore.OwnerID{Name: w.name, Instance: target.Instance}, target.Address, true)
+	return p.removeOwnerRoutes(ctx, sessionstore.OwnerID{Name: w.name, Instance: target.Instance}, target.Address, requireAck)
 }
 
 // The inventory challenge and enrollment must finish under the same generation.
@@ -251,7 +251,9 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 		return HeartbeatReply{}, err
 	}
 	if !record.Confirmed && (!link || req.Instance != record.Target.Instance) {
-		if err := p.revokeIdleLegs(ctx, w, record.Target); err != nil {
+		// A replacement can journal the predecessor's exact route deletion.
+		// The same incarnation must finish its own deletion before reenrolling.
+		if err := p.revokeIdleLegs(ctx, w, record.Target, req.Instance == record.Target.Instance); err != nil {
 			return HeartbeatReply{}, err
 		}
 	}
@@ -290,23 +292,26 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 func (p *Plane) finishWorkerWake(ctx context.Context, w *registration) error {
 	p.mu.Lock()
 	rejoin := w.observation.rejoinedIdle
-	if rejoin == nil || p.workers[w.name] != w || !w.observation.knowledge().relayEligible {
+	if rejoin == nil || p.workers[w.name] != w || !w.observation.knowledge().relayEligible || !p.workerRelayReadyLocked(w) {
 		p.mu.Unlock()
 		return nil
 	}
-	for id := range p.relaySet {
-		if !p.relayPairLocked(w, id) {
-			p.mu.Unlock()
-			return nil
-		}
-	}
+	replacement := w.processInstanceLocked() != rejoin.record.Target.Instance
 	p.mu.Unlock()
 	guard, err := p.controlLease()
 	if err != nil {
 		return err
 	}
 	journal := p.store.(sessionstore.WorkerIdleStore)
-	if err := journal.SwapWorkerIdle(ctx, guard, rejoin.gate, w.name, rejoin.record.Bytes(), nil); err != nil {
+	err = journal.SwapWorkerIdle(ctx, guard, rejoin.gate, w.name, rejoin.record.Bytes(), nil)
+	if errors.Is(err, sessionstore.ErrWakeConflict) && replacement && !rejoin.record.Confirmed {
+		// Both the confirm reply and its readback may have been lost. A fresh
+		// incarnation can consume the confirmed form of this exact target.
+		confirmed := *rejoin.record
+		confirmed.Confirmed = true
+		err = journal.SwapWorkerIdle(ctx, guard, rejoin.gate, w.name, confirmed.Bytes(), nil)
+	}
+	if err != nil {
 		// A lost clear reply (or a reservation that beat the initial fence write)
 		// can leave only the local latch. Confirm absence under this same gate.
 		if check := journal.SwapWorkerIdle(ctx, guard, rejoin.gate, w.name, nil, nil); check != nil {

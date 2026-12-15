@@ -202,6 +202,7 @@ type Plane struct {
 	// Non-nil after the startup capability check. Closed when durable
 	// registrations have been checked under the claimed control lease.
 	producerCoverage    chan struct{}
+	inheritedIdle       atomic.Bool
 	relayPlacement      sync.RWMutex // orders create admission against relay drain
 	relaySet            map[string]RelayBinding
 	routeRemovals       map[string]routeRemoval
@@ -1274,6 +1275,7 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 
 		status.Calls = append(status.Calls, cs)
 	}
+	dispatchOpen := p.dispatchOpen(ctx)
 	p.mu.Lock()
 	// Revalidate every sampled call at the same cut as terminal accounting.
 	// A later lease read can block after an earlier call was assembled, and
@@ -1287,7 +1289,7 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 	}
 	status.Calls = live
 	status.Rebuild = p.rebuildStatusLocked()
-	status.Ready, status.Pool = p.readyLocked(), p.poolLocked(time.Now())
+	status.Ready, status.Pool = dispatchOpen && p.readyLocked(), p.poolLocked(time.Now())
 	status.Takeovers, status.LostCount = p.recentTakeovers(), p.lostCount
 	for name, binding := range p.relaySet {
 		status.Relays = append(status.Relays, RelayStatus{Name: name, Draining: binding.draining, Lost: binding.lost, Pending: binding.pending, Error: binding.admissionError})
