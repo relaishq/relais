@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -27,26 +28,49 @@ func (l *lockedRuntimeListener) Close() error {
 	return errors.Join(l.Listener.Close(), l.lock.Close())
 }
 
-func listenRuntimeSocket(path string) (net.Listener, error) {
+// listenRuntimeSocket also returns the instance that last held this socket.
+// Holding the lock proves that process has exited.
+func listenRuntimeSocket(path, instance string) (net.Listener, string, error) {
 	dir, err := os.Lstat(filepath.Dir(path))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if !privateRuntimeDir(dir) {
-		return nil, errors.New("relay runtime socket requires a mode-0700 directory owned by the current user")
+		return nil, "", errors.New("relay runtime socket requires a mode-0700 directory owned by the current user")
 	}
 	// Leave the lock file in place across restarts so all launches lock the
 	// same inode. The kernel drops the lock if its owner dies.
 	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	listener, err := lockAndListen(path, lock)
-	if err != nil {
-		_ = lock.Close()
-		return nil, err
+	if err == nil {
+		var predecessor string
+		if predecessor, err = swapLockOwner(lock, instance); err == nil {
+			return &lockedRuntimeListener{listener, lock}, predecessor, nil
+		}
+		_ = listener.Close()
 	}
-	return &lockedRuntimeListener{listener, lock}, nil
+	_ = lock.Close()
+	return nil, "", err
+}
+
+// The lock file names its holder. A crash during this write leaves no
+// predecessor, so the next launch records no relaunch evidence.
+func swapLockOwner(lock *os.File, instance string) (string, error) {
+	prior := make([]byte, 512)
+	n, err := lock.ReadAt(prior, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	if err := lock.Truncate(0); err != nil {
+		return "", err
+	}
+	if _, err := lock.WriteAt([]byte(instance), 0); err != nil {
+		return "", err
+	}
+	return string(prior[:n]), nil
 }
 
 func lockAndListen(path string, lock *os.File) (net.Listener, error) {

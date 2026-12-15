@@ -44,6 +44,7 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	bufferSSRCs := flag.Int("buffer-ssrcs", relay.DefaultMaxBufferedSSRCs, "maximum buffered caller SSRCs per session")
 	runtimeSocket := flag.String("runtime-socket", "", "per-member Unix socket in the runtime-owned directory")
 	generation := flag.String("runtime-generation", "", "deployment generation for this runtime member")
+	idleManaged := flag.Bool("idle-managed", false, "runtime member started by local idle activation; reads the generation from the store after taking its socket")
 	standby := flag.Bool("standby", false, "wait without binding any sockets, then fence and take over")
 	hostID := flag.String("host-id", processrun.Env("RELAIS_HOST_ID", ""), "unique host identity; overrides machine ID discovery (required for standby when unavailable)")
 	slotID := flag.String("relay-slot", "", "relay-set slot ID; must equal the relay lease key")
@@ -86,7 +87,23 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	}
 	// finish records the joined stop and serves exact replays using this client.
 	defer func() { _ = store.Close() }()
-	member, err := newRuntimeMember(ctx, *runtimeSocket, *leaseKey, process.Owner, *generation, store)
+	var gate func(context.Context) (string, error)
+	if *idleManaged {
+		// A queued start may reach the service manager after another proposal opened.
+		gate = func(ctx context.Context) (string, error) {
+			ingress, err := storeConfig.OpenWakeIngress(ctx)
+			if err != nil {
+				return "", err
+			}
+			generation, err := ingress.WorkerLaunchGeneration(ctx)
+			return generation, errors.Join(err, ingress.Close())
+		}
+	}
+	member, err := newRuntimeMember(ctx, *runtimeSocket, *leaseKey, process.Owner, *generation, gate, store)
+	if errors.Is(err, errLaunchGate) {
+		log.Printf("relay %s: launch gate closed (no generation or idle proposal open); exiting without binding", *leaseKey)
+		return nil
+	}
 	if err != nil {
 		return err
 	}

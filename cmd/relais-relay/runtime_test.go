@@ -175,7 +175,7 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	require.Zero(t, status.Stats.RoutesRestoreFailed)
 	harness := enrolledRuntimeCaller(t, s, next, false)
 	_, err = harness.Dial(ctx, callharness.CallOptions{Worker: 0})
-	require.ErrorContains(t, err, mediaworker.ErrCreatePending.Error(), "relay retirement still fences new call dispatch (#609)")
+	require.ErrorContains(t, err, mediaworker.ErrCreatePending.Error(), "a stopped member that never relaunched keeps dispatch fenced")
 }
 
 // deliverStop writes even a stale request onto the selected socket.
@@ -301,7 +301,7 @@ func TestRuntimeSocketRestart(t *testing.T) {
 	prior.SetUnlinkOnClose(false)
 	defer prior.Close()
 	start := func(path string) error {
-		m, err := newRuntimeMember(t.Context(), path, "slot", "instance", "gen", sessionstore.NewMemory())
+		m, err := newRuntimeMember(t.Context(), path, "slot", "instance", "gen", nil, sessionstore.NewMemory())
 		if err == nil {
 			t.Cleanup(func() { require.NoError(t, m.finish(nil)) })
 		}
@@ -331,7 +331,7 @@ func TestRuntimeSocketRefusesSymlinkDirectory(t *testing.T) {
 	dir := shortRuntimeDir(t)
 	link := filepath.Join(dir, "other")
 	require.NoError(t, os.Symlink(dir, link))
-	m, err := newRuntimeMember(t.Context(), filepath.Join(link, "member"), "slot", "instance", "gen", sessionstore.NewMemory())
+	m, err := newRuntimeMember(t.Context(), filepath.Join(link, "member"), "slot", "instance", "gen", nil, sessionstore.NewMemory())
 	if m != nil {
 		defer func() { require.NoError(t, m.finish(nil)) }()
 	}

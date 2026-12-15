@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,7 +29,11 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/relaishq/relais/internal/clusterprocess"
 	"github.com/relaishq/relais/internal/redistestenv"
+	"github.com/relaishq/relais/internal/relayruntime"
 	"github.com/relaishq/relais/pkg/callharness"
+	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/sessionstore"
+	"github.com/relaishq/relais/pkg/storage"
 	"github.com/stretchr/testify/require"
 )
 
@@ -95,9 +101,21 @@ func TestPublicCallAfterDialOutWorkerExit(t *testing.T) {
 	testColdFirstCall(t, "retire-dial-out")
 }
 
+// The worker and one relay member stop under the proposal. The next public
+// call relaunches both at their retained addresses before admission reopens.
+func TestPublicCallAfterIdleStandbyRelayStop(t *testing.T) {
+	testColdFirstCall(t, "retire-standby")
+}
+
+// Both relay members stop. A fresh forwarder takes the slot at a later epoch.
+func TestPublicCallAfterIdleForwardingRelayStop(t *testing.T) {
+	testColdFirstCall(t, "retire-forwarder")
+}
+
 func testColdFirstCall(t *testing.T, mode string) {
 	dialOut := mode == "retire-dial-out"
-	export, idle := mode == "usage", mode == "retire-worker" || dialOut
+	relayIdle := mode == "retire-standby" || mode == "retire-forwarder"
+	export, idle := mode == "usage", mode == "retire-worker" || dialOut || relayIdle
 	if testing.Short() {
 		t.Skip("standalone activation and control processes")
 	}
@@ -128,7 +146,32 @@ func testColdFirstCall(t *testing.T, mode string) {
 		require.NoError(t, err)
 		return ready
 	}
-	relay := start("relay", filepath.Join(dir, "relais-relay"), "-http", "127.0.0.1:0", "-media", "127.0.0.1:0", "-leg", "127.0.0.1:0")
+	var relay clusterprocess.Ready
+	units := map[string]*idleUnit{}
+	var relaySockets string
+	if relayIdle {
+		// Activation starts both slot members on demand at fixed addresses.
+		httpAddr, err := clusterprocess.FreeTCP()
+		require.NoError(t, err)
+		relay.HTTP = "http://" + httpAddr
+		relay.Media, err = clusterprocess.FreeUDP()
+		require.NoError(t, err)
+		relay.Leg, err = clusterprocess.FreeUDP()
+		require.NoError(t, err)
+		relaySockets, err = os.MkdirTemp("", "rr-")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, os.RemoveAll(relaySockets)) })
+		for _, name := range []string{"a", "b"} {
+			args := []string{filepath.Join(dir, "relais-relay"), "-idle-managed", "-runtime-socket", filepath.Join(relaySockets, name), "-host-id", "wake-host",
+				"-http", httpAddr, "-media", relay.Media, "-leg", relay.Leg}
+			if name == "b" {
+				args = append(args, "-standby")
+			}
+			units["relais-relay@"+name+".service"] = &idleUnit{args: args}
+		}
+	} else {
+		relay = start("relay", filepath.Join(dir, "relais-relay"), "-http", "127.0.0.1:0", "-media", "127.0.0.1:0", "-leg", "127.0.0.1:0")
+	}
 	control, err := clusterprocess.FreeTCP()
 	require.NoError(t, err)
 	target, err := url.Parse("http://" + control)
@@ -174,38 +217,41 @@ func testColdFirstCall(t *testing.T, mode string) {
 	var starts atomic.Int32
 	var startUnit sync.Once
 	var startErr error
-	var workerMu sync.Mutex
-	var workerChild *clusterprocess.Child
-	var workerStarts int
-	workerAt := func() (*clusterprocess.Child, int) {
-		workerMu.Lock()
-		defer workerMu.Unlock()
-		return workerChild, workerStarts
+	var unitMu sync.Mutex
+	if idle {
+		units["relais-worker@0.service"] = &idleUnit{args: workerArgs}
 	}
+	unitAt := func(name string) (*clusterprocess.Child, int) {
+		unitMu.Lock()
+		defer unitMu.Unlock()
+		return units[name].child, units[name].starts
+	}
+	workerAt := func() (*clusterprocess.Child, int) { return unitAt("relais-worker@0.service") }
 	supervisor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		generation, err := admin.HGet(r.Context(), wakeHash, "generation").Result()
 		if err != nil || generation == "" || r.Method != "POST" {
 			http.Error(w, "unreserved start", http.StatusConflict)
 			return
 		}
-		if idle && r.URL.Path == "/relais-worker@0.service" {
-			workerMu.Lock()
-			defer workerMu.Unlock()
-			if workerChild != nil {
+		if unit := units[strings.TrimPrefix(r.URL.Path, "/")]; unit != nil {
+			// Like systemd, an active unit coalesces the start.
+			unitMu.Lock()
+			defer unitMu.Unlock()
+			if unit.child != nil {
 				select {
-				case <-workerChild.Done():
+				case <-unit.child.Done():
 				default:
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
 			}
-			child, err := manager.Start(dir, fmt.Sprintf("worker-%d", workerStarts), env, workerArgs...)
+			child, err := manager.Start(dir, fmt.Sprintf("%s-%d", r.URL.Path[1:], unit.starts), env, unit.args...)
 			if err != nil {
-				http.Error(w, "worker start failed", http.StatusServiceUnavailable)
+				http.Error(w, "unit start failed", http.StatusServiceUnavailable)
 				return
 			}
-			workerChild = child
-			workerStarts++
+			unit.child = child
+			unit.starts++
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -241,6 +287,9 @@ done
 	activateArgs := []string{filepath.Join(dir, "relais-control"), "activate", "-socket", socket}
 	if idle {
 		activateArgs = append(activateArgs, "-idle-worker=0")
+	}
+	if relayIdle {
+		activateArgs = append(activateArgs, "-idle-relay=a", "-idle-relay=b")
 	}
 	_, err = manager.Start(dir, "activate", []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "RELAIS_REDIS_ADDR=" + addr, "RELAIS_REDIS_PREFIX=" + prefix, "RELAIS_REDIS_USERNAME=" + user, "RELAIS_REDIS_PASSWORD=" + password}, activateArgs...)
 	require.NoError(t, err)
@@ -329,7 +378,16 @@ done
 		case <-time.After(3 * time.Second):
 			t.Fatal("queued start resurrected an idle worker")
 		}
-		wakeCtx, stopWake := context.WithTimeout(ctx, 12*time.Second)
+		var stopped []stoppedRelay
+		if relayIdle {
+			stopped = stopIdleRelays(t, addr, prefix, relaySockets, mode == "retire-forwarder", unitAt)
+			require.True(t, admin.HExists(ctx, retirement, "relay:default").Val())
+		}
+		wakeTimeout := 12 * time.Second
+		if relayIdle {
+			wakeTimeout = 20 * time.Second
+		}
+		wakeCtx, stopWake := context.WithTimeout(ctx, wakeTimeout)
 		defer stopWake()
 		next, err := h.Dial(wakeCtx, callharness.CallOptions{})
 		require.NoError(t, err)
@@ -342,6 +400,23 @@ done
 		require.Equal(t, workerMedia, ready.Media)
 		require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
 		require.Zero(t, admin.HLen(ctx, retirement).Val())
+		for _, member := range stopped {
+			// Each stopped member exited and a fresh instance took its socket.
+			child, count := unitAt(member.unit)
+			require.Equal(t, 2, count, member.unit)
+			require.NotEqual(t, member.child.PID(), child.PID())
+			require.NoError(t, member.child.Err())
+			require.NotEqual(t, member.instance, runtimeInstance(t, member.socket))
+		}
+		if relayIdle {
+			// The slot's forwarder serves the retained addresses.
+			status, err := (&controlplane.RemoteRelay{URL: relay.HTTP}).Status(ctx)
+			require.NoError(t, err)
+			require.Equal(t, relay.Media, status.Public.String())
+			for _, member := range stopped {
+				require.NotEqual(t, member.instance, status.Instance)
+			}
+		}
 		require.NoError(t, next.SendMedia(wakeCtx, 300*time.Millisecond))
 		returned, err := next.Hangup(wakeCtx)
 		require.NoError(t, err)
@@ -358,9 +433,115 @@ done
 		packet, err := net.ListenPacket("udp", workerMedia)
 		require.NoError(t, err)
 		require.NoError(t, packet.Close())
+		if relayIdle {
+			listener, err := net.Listen("tcp", strings.TrimPrefix(relay.HTTP, "http://"))
+			require.NoError(t, err)
+			require.NoError(t, listener.Close())
+			for _, addr := range []string{relay.Media, relay.Leg} {
+				packet, err := net.ListenPacket("udp", addr)
+				require.NoError(t, err)
+				require.NoError(t, packet.Close())
+			}
+			for _, name := range []string{"a", "b"} {
+				_, err := os.Stat(filepath.Join(relaySockets, name))
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+		}
 		_, err = os.Stat(socket)
 		require.ErrorIs(t, err, os.ErrNotExist)
 		return
 	}
 	require.Equal(t, []string{"generation"}, admin.HKeys(ctx, wakeHash).Val(), "control settled the wake")
+}
+
+type idleUnit struct {
+	args   []string
+	child  *clusterprocess.Child
+	starts int
+}
+
+type stoppedRelay struct {
+	unit, socket, instance string
+	child                  *clusterprocess.Child
+}
+
+func runtimeInstance(t *testing.T, socket string) string {
+	t.Helper()
+	var id relayruntime.Identity
+	require.Eventually(t, func() bool {
+		conn, err := net.DialTimeout("unix", socket, time.Second)
+		if err != nil {
+			return false
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		return json.NewDecoder(conn).Decode(&id) == nil
+	}, 10*time.Second, 20*time.Millisecond)
+	return id.Instance
+}
+
+// skipForwarder interrupts the runtime after the standby joined.
+type skipForwarder struct {
+	*sessionstore.Redis
+	forwarder string
+}
+
+var errInterrupted = errors.New("runtime interrupted before the forwarder stop")
+
+func (s skipForwarder) PrepareRelayIdleStop(ctx context.Context, guard sessionstore.ControlLease, r sessionstore.RelayIdleReceipt) error {
+	if r.Instance == s.forwarder {
+		return errInterrupted
+	}
+	return s.Redis.PrepareRelayIdleStop(ctx, guard, r)
+}
+
+// stopIdleRelays plays the same-host runtime under control's open proposal.
+// It returns the members that joined their stop.
+func stopIdleRelays(t *testing.T, addr, prefix, sockets string, forwarder bool, unitAt func(string) (*clusterprocess.Child, int)) []stoppedRelay {
+	t.Helper()
+	ctx := t.Context()
+	db, err := sessionstore.NewRedis(ctx, storage.RedisConfig{Addr: addr, Prefix: prefix}, make([]byte, 32))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	admin := redis.NewClient(&redis.Options{Addr: addr})
+	defer func() { _ = admin.Close() }()
+	control := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
+	epoch, err := strconv.ParseUint(control[1].(string), 10, 64)
+	require.NoError(t, err)
+	guard := sessionstore.ControlLease{Holder: control[0].(string), Epoch: epoch}
+	gate := admin.HMGet(ctx, prefix+"control:{control}:wake", "generation", "sequence", "proposed").Val()
+	require.Equal(t, "1", gate[2], "control keeps the idle proposal open")
+	sequence, err := strconv.ParseUint(gate[1].(string), 10, 64)
+	require.NoError(t, err)
+	lease, err := db.GetRelay(ctx, "default")
+	require.NoError(t, err)
+	plan := relayruntime.Slot{Slot: "default", Generation: gate[0].(string), Sequence: sequence, Control: guard, Forwarder: lease.Forwarder.Owner, Epoch: lease.Epoch}
+	var members []stoppedRelay
+	for _, name := range []string{"a", "b"} {
+		socket := filepath.Join(sockets, name)
+		child, _ := unitAt("relais-relay@" + name + ".service")
+		member := stoppedRelay{unit: "relais-relay@" + name + ".service", socket: socket, instance: runtimeInstance(t, socket), child: child}
+		plan.Members = append(plan.Members, relayruntime.Member{Instance: member.instance, Socket: socket})
+		if forwarder || member.instance != lease.Forwarder.Owner {
+			members = append(members, member)
+		}
+	}
+	require.Len(t, members, map[bool]int{true: 2, false: 1}[forwarder])
+	if forwarder {
+		// Control withdraws the proposal once the forwarder's listener closes,
+		// so release or completion may fail after both members joined.
+		_, _ = relayruntime.StopSlot(ctx, db, plan)
+	} else {
+		_, err = relayruntime.StopSlot(ctx, skipForwarder{db, lease.Forwarder.Owner}, plan)
+		require.ErrorIs(t, err, errInterrupted)
+	}
+	state := admin.HGet(ctx, prefix+"control:{control}:idle-relays", "state:default").Val()
+	var joined struct {
+		Joined map[string]bool `json:"joined"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(state), &joined))
+	for _, member := range members {
+		require.True(t, joined.Joined[member.instance], "%s joined its stop", member.unit)
+	}
+	return members
 }

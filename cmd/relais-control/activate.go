@@ -23,6 +23,8 @@ func runActivation(args []string) error {
 	storeConfig.ConnectionFlags(flags)
 	var names workers
 	flags.Var(&names, "idle-worker", "fixed local relais-worker@NAME.service to start on wake (repeat per worker)")
+	var relays workers
+	flags.Var(&relays, "idle-relay", "local relais-relay@NAME.service slot member to start on wake (repeat per member)")
 	socket := flags.String("socket", "", "Unix socket in a private directory shared with relais-signal")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -40,7 +42,7 @@ func runActivation(args []string) error {
 		return errors.New("activation could not open the wake store; check the Redis address, TLS configuration and wake ACL")
 	}
 	defer func() { _ = store.Close() }()
-	driver, err := activation.NewLocalDriver(names, store.WorkerLaunchGeneration)
+	driver, err := activation.NewLocalDriver(names, relays, store.WorkerLaunchGeneration)
 	if err != nil {
 		return err
 	}

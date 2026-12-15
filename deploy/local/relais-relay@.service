@@ -1,0 +1,14 @@
+[Unit]
+Description=Relais idle-managed relay slot member %i
+
+[Service]
+Type=exec
+User=relais
+Group=relais
+RuntimeDirectory=relais-relay
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment=RELAIS_RELAY_ROLE=
+EnvironmentFile=/etc/relais/relays/%i.conf
+ExecStart=/usr/local/bin/relais-relay -idle-managed -runtime-socket=/run/relais-relay/%i.sock $RELAIS_RELAY_ROLE
+Restart=on-failure

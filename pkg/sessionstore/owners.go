@@ -149,6 +149,7 @@ type Memory struct {
 	idleRelays         map[string]*relayIdleSlot
 	retiringWorkers    map[string]bool
 	retiringRelays     map[RelayIdleReceipt]bool
+	relayRejoins       map[string]map[string]string // slot -> stopped instance -> fresh instance
 	idleSequence       uint64
 	idleProposed       bool
 	wakeGeneration     string
