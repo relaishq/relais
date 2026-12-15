@@ -37,7 +37,7 @@ func TestDrainWaitReadOnlyKindPolicy(t *testing.T) {
 				intent.Phase = taskStarted
 				acknowledged := cloneAgentState(s.agent.latest)
 				acknowledged.V2.Tasks = []taskIntent{intent}
-				require.NoError(t, s.checkpoint.restore(checkpointRestore{pair: &acknowledged}))
+				require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &acknowledged}))
 			}
 			h.tasks = []*localTask{{intent: intent, terminalBytes: taskTerminalBytes(intent)}}
 			s.launchTasks()

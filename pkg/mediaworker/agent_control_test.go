@@ -79,7 +79,7 @@ func TestControlAtomicReceiptAndConflict(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, receipt, same)
 	require.Equal(t, 2, a.handles)
-	require.NoError(t, s.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ptrControlAck(1)}))
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ptrControlAck(1)}))
 	same, err = (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &m}, eventLive)
 	require.NoError(t, err)
 	require.True(t, same.Checkpointed)
@@ -110,7 +110,7 @@ func TestControlLimitsFloorAndCopy(t *testing.T) {
 	for i := uint64(2); i < 20; i++ {
 		m.ID = string(rune('a' + i))
 		m.Sequence = i
-		require.NoError(t, s.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ptrControlAck(i - 1)}))
+		require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ptrControlAck(i - 1)}))
 		_, err = (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &m}, eventLive)
 		require.NoError(t, err)
 	}

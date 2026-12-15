@@ -253,7 +253,7 @@ func (s *session) taskMetadataBudgetMode(basis v2Envelope, intents []taskIntent,
 	s.mu.Unlock()
 	envelope.Tasks = intents
 	envelope.Capacity = refusals
-	_, err := s.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope, taskHeadroom: admission}})
+	_, err := s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope, taskHeadroom: admission}})
 	return err
 }
 func taskMetadataGuard(envelope v2Envelope) v2Envelope {
@@ -347,13 +347,13 @@ func (s *session) taskStateChanged() {
 	}
 	s.agent.latest.Revision++
 	s.publishAgent()
-	s.checkpoint.request()
+	s.unit.checkpoint.request()
 }
 func (s *session) launchTasks() {
 	h := s.agent.v2
 	s.mu.Lock()
 	paused := s.agent.paused || s.worker.paused.Load() || s.fenced.Load() || s.ctx.Err() != nil
-	durable := s.checkpoint.progress(checkpointProgressRequest{tasks: true}).tasks
+	durable := s.unit.checkpoint.progress(checkpointProgressRequest{tasks: true}).tasks
 	s.mu.Unlock()
 	if paused {
 		return
@@ -476,7 +476,7 @@ func (s *session) launchTasks() {
 		t.attempt++
 		t.launched = true
 		if t.intent.Class == agent.SideEffecting {
-			progress := s.checkpoint.progress(checkpointProgressRequest{grant: &t.intent})
+			progress := s.unit.checkpoint.progress(checkpointProgressRequest{grant: &t.intent})
 			witness := &AgentTaskLaunch{ID: t.intent.ID, Step: t.intent.Step, At: time.Now(), StoreAt: s.taskClockLocked(), Deadline: t.intent.Deadline, CheckpointAt: progress.at, Checkpointed: progress.taskGranted}
 			s.sideEffectLaunches++
 			s.lastTaskLaunch = witness
@@ -751,7 +751,7 @@ func (s *session) taskCheckpointPending() bool {
 		if t.Class != agent.SideEffecting || t.Phase != taskStarted || t.Final {
 			continue
 		}
-		if !s.checkpoint.progress(checkpointProgressRequest{grant: &t}).taskGranted {
+		if !s.unit.checkpoint.progress(checkpointProgressRequest{grant: &t}).taskGranted {
 			return true
 		}
 	}
@@ -770,7 +770,7 @@ func (s *session) taskCheckpointLoop() {
 			paused := s.agent.paused
 			s.mu.Unlock()
 			if !paused && !s.worker.paused.Load() {
-				_ = s.checkpoint.persist(s.ctx, checkpointIntent)
+				_ = s.unit.checkpoint.persist(s.ctx, checkpointIntent)
 				if !s.taskCheckpointPending() {
 					break
 				}
@@ -1139,7 +1139,7 @@ func taskResultBytes(r agent.TaskResult) int {
 func (s *session) pruneTasks() {
 	h := s.agent.v2
 	s.mu.Lock()
-	durable := s.checkpoint.progress(checkpointProgressRequest{tasks: true}).tasks
+	durable := s.unit.checkpoint.progress(checkpointProgressRequest{tasks: true}).tasks
 	progress := s.state.Agent.Progress
 	received := maps.Clone(s.state.SRTP.Inbound)
 	liveAudio := make(map[audioKey]struct{}, len(h.playback.queue))

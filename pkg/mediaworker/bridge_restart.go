@@ -29,7 +29,7 @@ func (w *Worker) CheckpointBridgeStop(ctx context.Context, scope BridgeOutputSco
 	if err != nil {
 		return err
 	}
-	if err = s.checkpoint.persistSnapshotBudget(ctx, true, false); err != nil {
+	if err = s.unit.checkpoint.persistSnapshotBudget(ctx, true, false); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -70,7 +70,7 @@ func (w *Worker) RestartBridge(ctx context.Context, old, next BridgeOutputScope,
 }
 
 func (s *session) restartBridge(r bridgeRestartRequest) error {
-	c := &s.checkpoint
+	c := &s.unit.checkpoint
 	c.snapshotMu.Lock()
 	var notifications []func()
 	defer func() {
@@ -106,7 +106,7 @@ func (s *session) restartBridge(r bridgeRestartRequest) error {
 // The actor chooses text from one authoritative tuple on every CAS attempt.
 // It never replaces live transport/media progress with that tuple's counters.
 func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]func()) error {
-	c := &s.checkpoint
+	c := &s.unit.checkpoint
 	s.mu.Lock()
 	b := s.agent.v2.bridge
 	if s.fenced.Load() || s.agent.paused || s.ctx.Err() != nil {

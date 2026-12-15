@@ -48,7 +48,7 @@ func (s *session) bridgeActorMoveCost(owned, requests int64) int64 {
 // covers small-buffer minima and allocator page rounding.
 func (s *session) bridgeEncodingTemporaryBytes() int64 {
 	b := s.agent.v2.bridge
-	budgets := s.checkpoint.componentBudgets()
+	budgets := s.unit.checkpoint.componentBudgets()
 	fragment := max(bridgeBase64Bytes(bridgeSettledEntries*(32+10))+2, bridgeBase64Bytes(int64(b.limits.ObserverRequestBytes))+4,
 		int64(b.limits.ObserverMailboxBytes), bridgeBase64Bytes(int64(b.limits.AdapterMoveOnlyBytes))+2,
 		bridgeBase64Bytes(int64(max(budgets.Hot, budgets.Setup, budgets.History)))+2,
@@ -57,7 +57,7 @@ func (s *session) bridgeEncodingTemporaryBytes() int64 {
 }
 
 func (s *session) bridgeFixedMoveCost() (owned, encoded int64) {
-	budgets := s.checkpoint.componentBudgets()
+	budgets := s.unit.checkpoint.componentBudgets()
 	bounds := s.agent.v2.registration.Bounds
 	// cloneAgentState, componentExportState's history clone, binary components,
 	// DTLS serialization and small host/state/header copies. Component caps include

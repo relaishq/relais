@@ -29,8 +29,8 @@ func (a *restartTestAgent) Restart(_ context.Context, state agent.State, _ agent
 }
 func (a *restartTestAgent) Accepted() {
 	if a.session != nil {
-		if a.session.checkpoint.snapshotMu.TryLock() {
-			a.session.checkpoint.snapshotMu.Unlock()
+		if a.session.unit.checkpoint.snapshotMu.TryLock() {
+			a.session.unit.checkpoint.snapshotMu.Unlock()
 		} else {
 			a.acceptedUnderSnapshotLock = true
 		}
@@ -58,7 +58,7 @@ func restartRig(t *testing.T, store sessionstore.Store) (*session, BridgeOutputS
 	s.projectBridgeLocked(s.state.Agent.V2)
 	s.agent.latest = cloneAgentState(s.state.Agent)
 	s.mu.Unlock()
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	return s, scope, app
 }
 func TestBridgeRestartInvalidatesQueuedInterruptionAcrossExactMove(t *testing.T) {
@@ -96,7 +96,7 @@ func TestBridgeRestartInvalidatesQueuedInterruptionAcrossExactMove(t *testing.T)
 		image, err := s.saveV2MoveOnly(context.Background())
 		require.NoError(t, err)
 		require.Empty(t, image.tasks, "replacement must remove the queued obsolete checkpoint from exact export")
-		data, err := s.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge})
+		data, err := s.unit.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge})
 		require.NoError(t, err)
 		snap, err := decodeSnapshot(data)
 		require.NoError(t, err)
@@ -150,7 +150,7 @@ func TestBridgeRestartTakeoverWinsUncertainStopAndRestoresStopBoundary(t *testin
 		require.NoError(t, err)
 		store.lose = true
 		require.ErrorIs(t, s.worker.CheckpointBridgeStop(context.Background(), old), sessionstore.ErrTransient)
-		require.NotNil(t, s.checkpoint.componentPending)
+		require.NotNil(t, s.unit.checkpoint.componentPending)
 		owner := testowner.ID("successor")
 		lease, err := base.Transfer(context.Background(), s.unit.lease, owner, time.Hour)
 		require.NoError(t, err)
@@ -275,7 +275,7 @@ func testBridgeLateWrite(t *testing.T, hold bool) {
 		app.state.History = []byte("late matching history")
 		_, err = (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "late-capture"}, eventLive)
 		require.NoError(t, err)
-		data, _, _, err := s.checkpoint.captureSnapshotCandidateMode(time.Now(), nil, true)
+		data, _, _, err := s.unit.checkpoint.captureSnapshotCandidateMode(time.Now(), nil, true)
 		require.NoError(t, err)
 		var late componentSnapshot
 		require.NoError(t, json.Unmarshal(data, &late))
@@ -287,13 +287,13 @@ func testBridgeLateWrite(t *testing.T, hold bool) {
 		if hold {
 			require.ErrorIs(t, err, sessionstore.ErrTransient)
 			store.unreadable = false
-			require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), errCheckpointSkipped)
+			require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), errCheckpointSkipped)
 			require.Zero(t, s.worker.BridgePermitRemaining(next))
 			request := <-s.agent.v2.bridge.restarts
 			require.NoError(t, s.restartBridge(request))
 		} else if err != nil {
 			require.ErrorIs(t, err, sessionstore.ErrStateSuperseded)
-			require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+			require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 		}
 		require.False(t, app.acceptedUnderSnapshotLock, "accepted notifications must run after unlocking checkpoint serialization")
 		saved, _, err := ReadRecoverySnapshot(context.Background(), base, s.id)

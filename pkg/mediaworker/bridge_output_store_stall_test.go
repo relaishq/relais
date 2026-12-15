@@ -44,12 +44,12 @@ func TestBridgeOutputStoreStallRetention(t *testing.T) {
 				}
 				if seq == 51 {
 					// Drain the writer's previous capture before taking the durable baseline.
-					s.checkpoint.snapshotMu.Lock()
+					s.unit.checkpoint.snapshotMu.Lock()
 					store.stalling.Store(true)
 					err := client.Do(context.Background(), "CLIENT", "PAUSE", 29000, "ALL").Err()
 					pausedAt = time.Now()
 					baseline, _ = s.worker.BridgeOutputCheckpointed(scope)
-					s.checkpoint.snapshotMu.Unlock()
+					s.unit.checkpoint.snapshotMu.Unlock()
 					require.NoError(t, err)
 					t.Cleanup(func() {
 						// Failed assertions still let the owned server's auto-resume complete

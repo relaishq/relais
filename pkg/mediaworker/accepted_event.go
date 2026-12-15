@@ -223,7 +223,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 			candidate.V2.Controls, candidate.V2.ControlFloor = guarded.Controls, guarded.ControlFloor
 		}
 		candidate.Revision++
-		_, err = s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: before, event: true, sideEffect: slices.ContainsFunc(effects.StartTasks, func(t agent.TaskSpec) bool { return t.Class == agent.SideEffecting })})
+		_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: before, event: true, sideEffect: slices.ContainsFunc(effects.StartTasks, func(t agent.TaskSpec) bool { return t.Class == agent.SideEffecting })})
 		if err != nil {
 			return err
 		}
@@ -242,7 +242,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		if restoreErr := s.agentCall(func(ctx context.Context) error { return h.v2.instance.Restore(ctx, cloneV2State(v2State(before))) }); restoreErr != nil {
 			return fmt.Errorf("%w: %w", legacy.ErrRestore, restoreErr)
 		}
-		s.checkpoint.rollback(before)
+		s.unit.checkpoint.rollback(before)
 		if reserveErr := s.taskBudgetWithRefusals(*before.V2, h.v2.tasks, before.V2.MoveOnlyLength, before.V2.Capacity); reserveErr != nil {
 			if h.v2.bridge == nil {
 				return reserveErr
@@ -324,7 +324,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 	}
 	s.wakePacer()
 	if !agentStateEqual(before, candidate) {
-		s.checkpoint.request()
+		s.unit.checkpoint.request()
 	}
 	return nil
 }

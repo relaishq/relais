@@ -91,7 +91,7 @@ func BenchmarkAgentSessionStatusDurableTasks(b *testing.B) {
 	// Use the legacy envelope with room for all eight durable request payloads.
 	// The status read is identical for legacy and split checkpoint layouts.
 	w.cfg.SnapshotLimits = SnapshotLimits{MaxBytes: 64 << 10, BurstBytes: 256 << 10, BytesPerSecond: 80000}
-	require.NoError(b, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(b, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	w.sessions = map[string]*session{s.id: s}
 	b.ReportAllocs()
 	b.ResetTimer()

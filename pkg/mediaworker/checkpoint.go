@@ -76,7 +76,7 @@ func (w *Worker) SessionCheckpoint(id string) (CheckpointState, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	progress := s.checkpoint.progress(checkpointProgressRequest{})
+	progress := s.unit.checkpoint.progress(checkpointProgressRequest{})
 	info := progress.observations
 	if !progress.at.IsZero() {
 		info.AgeAtCapture = time.Since(progress.at)

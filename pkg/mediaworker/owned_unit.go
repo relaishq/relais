@@ -8,12 +8,14 @@ import (
 
 // ownedUnit is the part of a session that one ownership lease covers
 // (ADR 0020 §2): a call is a unit with one member transport, and a room
-// will be a unit with several. It holds the lease and the store-clock
-// observation. The session's mu guards it.
+// will be a unit with several. It holds the lease, the store-clock
+// observation and the checkpoint module. The session's mu guards the lease
+// and store clock; the checkpoint documents its own locks per field.
 type ownedUnit struct {
 	lease        sessionstore.Lease // never part of the media snapshot
 	storeClock   time.Time          // last successful store-clock observation
 	storeClockAt time.Time          // local time of that observation
+	checkpoint   sessionCheckpoint  // the unit's one fenced checkpoint transaction
 }
 
 // observeStoreClock records a successful store-clock reading.

@@ -134,7 +134,7 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 	require.Eventually(t, func() bool { source.mu.Lock(); defer source.mu.Unlock(); return source.state.Agent.V2.Started }, 5*time.Second, time.Millisecond)
 	require.Equal(t, int64(profile.ObserverRequestBytes), source.moveRequestBytes.Load())
 	auxiliary.Add(1)
-	go func() { defer auxiliary.Done(); source.checkpoint.run(source.ctx) }()
+	go func() { defer auxiliary.Done(); source.unit.checkpoint.run(source.ctx) }()
 	auxiliary.Add(1)
 	go func() {
 		defer auxiliary.Done()
@@ -239,8 +239,8 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 				if cost > result.ExportCostLimit {
 					result.CapViolations++
 				}
-				if !s.checkpoint.lastCheckpoint.IsZero() {
-					result.CheckpointMaxAgeMS = max(result.CheckpointMaxAgeMS, float64(time.Since(s.checkpoint.lastCheckpoint))/float64(time.Millisecond))
+				if !s.unit.checkpoint.lastCheckpoint.IsZero() {
+					result.CheckpointMaxAgeMS = max(result.CheckpointMaxAgeMS, float64(time.Since(s.unit.checkpoint.lastCheckpoint))/float64(time.Millisecond))
 				}
 				q := s.agent.v2.playback
 				result.PacerQueue = max(result.PacerQueue, len(q.bridgeQueue))

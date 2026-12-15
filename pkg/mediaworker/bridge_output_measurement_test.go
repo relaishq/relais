@@ -358,7 +358,7 @@ func newMeasuredBridge(t *testing.T, longScope ...bool) (acceptedEventRig, Bridg
 			case <-s.ctx.Done():
 				return
 			case <-tick.C:
-				if err := s.checkpoint.persist(s.ctx, checkpointOptional); err != nil && !errors.Is(err, errCheckpointSkipped) && !errors.Is(err, context.Canceled) {
+				if err := s.unit.checkpoint.persist(s.ctx, checkpointOptional); err != nil && !errors.Is(err, errCheckpointSkipped) && !errors.Is(err, context.Canceled) {
 					if counted.stalling.Load() {
 						continue
 					}
@@ -543,8 +543,8 @@ func measureBridgePhase(t *testing.T, rig acceptedEventRig, scope BridgeOutputSc
 					debt += q.nextAt.Sub(now)
 				}
 				result.PacerDebtMS = max(result.PacerDebtMS, float64(debt)/float64(time.Millisecond))
-				if !s.checkpoint.lastCheckpoint.IsZero() {
-					result.CheckpointMaxAgeMS = max(result.CheckpointMaxAgeMS, float64(now.Sub(s.checkpoint.lastCheckpoint))/float64(time.Millisecond))
+				if !s.unit.checkpoint.lastCheckpoint.IsZero() {
+					result.CheckpointMaxAgeMS = max(result.CheckpointMaxAgeMS, float64(now.Sub(s.unit.checkpoint.lastCheckpoint))/float64(time.Millisecond))
 				}
 				s.mu.Unlock()
 				observeMu.Unlock()

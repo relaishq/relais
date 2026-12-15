@@ -223,7 +223,7 @@ func TestAcceptedEventPlaybackKeepsConcurrentPacerPrefix(t *testing.T) {
 			require.NoError(t, config.ExtractSessionKeysFromDTLS(&connection, false))
 			receiver := testContext(t, config.Keys.LocalMasterKey, config.Keys.LocalMasterSalt, config.Profile)
 			captureClock := func() playbackState {
-				raw, err := rig.s.checkpoint.capture(checkpointLive, nil)
+				raw, err := rig.s.unit.checkpoint.capture(checkpointLive, nil)
 				require.NoError(t, err)
 				saved, err := decodeSnapshot(raw)
 				require.NoError(t, err)
@@ -317,7 +317,7 @@ func TestAcceptedEventNonAudioOverflowLeavesPublishedPair(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, status.Tasks[0].Cursor)
 			require.Zero(t, status.PlaybackPackets)
-			raw, captureErr := rig.s.checkpoint.capture(checkpointLive, nil)
+			raw, captureErr := rig.s.unit.checkpoint.capture(checkpointLive, nil)
 			require.NoError(t, captureErr)
 			captured, captureErr := decodeSnapshot(raw)
 			require.NoError(t, captureErr)
@@ -453,7 +453,7 @@ func TestAcceptedEventCancellationFencesHandlerAndOldTurn(t *testing.T) {
 	require.NoError(t, err)
 	payload, err := rig.s.saveV2MoveOnly(context.Background())
 	require.NoError(t, err)
-	require.NoError(t, rig.s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, rig.s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	raw, err := rig.store.GetState(context.Background(), rig.s.id)
 	require.NoError(t, err)
 	snap, err := decodeSnapshot(raw)
@@ -589,7 +589,7 @@ func TestAcceptedEventControlCopyRefusalAndReceipt(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, receipt, retry)
 			require.Len(t, rig.app.events, count, "identical retry must not invoke the application")
-			require.NoError(t, rig.s.checkpoint.persist(context.Background(), checkpointRequired))
+			require.NoError(t, rig.s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 			retry, err = (acceptedEvents{rig.s}).submit(agent.Event{Kind: agent.Control, Control: &m}, eventLive)
 			require.NoError(t, err)
 			require.True(t, retry.Checkpointed)
@@ -630,7 +630,7 @@ func TestAcceptedEventReceiptPressureAllowsIndependentInput(t *testing.T) {
 	_, err = (acceptedEvents{rig.s}).submit(event, eventLive)
 	require.ErrorIs(t, err, agent.ErrBackpressure)
 	require.Len(t, rig.app.events, count+1, "unrelated input must not reset the receipt delay")
-	require.NoError(t, rig.s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, rig.s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	_, err = (acceptedEvents{rig.s}).submit(event, eventLive)
 	require.NoError(t, err, "checkpoint acknowledgement releases receipt pressure")
 	require.Len(t, rig.app.events, count+2)
@@ -669,7 +669,7 @@ func TestAcceptedEventStreamingWindowAndBargeIn(t *testing.T) {
 					}
 				emitted:
 				}
-				require.NoError(t, rig.s.checkpoint.persist(context.Background(), checkpointRequired))
+				require.NoError(t, rig.s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 				raw, err := rig.store.GetState(context.Background(), rig.s.id)
 				require.NoError(t, err)
 				saved, err := decodeSnapshot(raw)

@@ -79,7 +79,7 @@ func TestSplitWriterCaptureAndUnknownReplySettlement(t *testing.T) {
 		t.Run(map[bool]string{false: "legacy-agent", true: "v2-agent"}[v2], func(t *testing.T) {
 			store := &componentReplyStore{Memory: sessionstore.NewMemory(), fixedNow: time.Now()}
 			s := componentWriterSession(t, store, v2)
-			require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+			require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 			first, err := store.ReadComponents(context.Background(), s.id)
 			require.NoError(t, err)
 			require.Zero(t, store.puts.Load())
@@ -88,7 +88,7 @@ func TestSplitWriterCaptureAndUnknownReplySettlement(t *testing.T) {
 			setComponentTestHistory(s, []byte("new exact history"))
 			s.mu.Unlock()
 			before := s.worker.metrics.snapshotDebitBytes.Load()
-			require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrTransient)
+			require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrTransient)
 			require.Equal(t, before, s.worker.metrics.snapshotDebitBytes.Load(), "an unknown reply cannot debit")
 			published, err := store.Memory.ReadComponents(context.Background(), s.id)
 			require.NoError(t, err)
@@ -97,7 +97,7 @@ func TestSplitWriterCaptureAndUnknownReplySettlement(t *testing.T) {
 			// Repeating this must leave both the real bucket and acknowledgement alone.
 			store.clockFailure = true
 			for range 2 {
-				require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), errCheckpointClockProbe)
+				require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), errCheckpointClockProbe)
 				require.EqualValues(t, 2, checkpointObservation(s).observations.Successes)
 			}
 			var settledBalance uint64
@@ -106,7 +106,7 @@ func TestSplitWriterCaptureAndUnknownReplySettlement(t *testing.T) {
 			}
 			debit := store.committedBytes.Load()
 			store.clockFailure = false
-			require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+			require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 			if v2 {
 				charge := store.committedBytes.Load() - debit
 				require.Equal(t, settledBalance-charge, storedCheckpointQuota(t, store, s.id), "next fixed-clock write must spend exactly one charge from the settled bucket")
@@ -126,13 +126,13 @@ func TestSplitWriterCaptureAndUnknownReplySettlement(t *testing.T) {
 func TestSplitCaptureAdmissionRefusesEveryChangingEncoding(t *testing.T) {
 	store := sessionstore.NewMemory()
 	s := componentWriterSession(t, store, false)
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	first, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
 	s.mu.Lock()
 	setComponentTestHistory(s, bytes.Repeat([]byte{1}, 8448))
 	s.mu.Unlock()
-	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), agentv2.ErrCapacity)
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), agentv2.ErrCapacity)
 	current, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
 	require.Equal(t, first.Metadata, current.Metadata)
@@ -140,7 +140,7 @@ func TestSplitCaptureAdmissionRefusesEveryChangingEncoding(t *testing.T) {
 	setComponentTestHistory(s, []byte("small"))
 	s.state.Audio.ID = string(bytes.Repeat([]byte{'x'}, 8192))
 	s.mu.Unlock()
-	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), agentv2.ErrCapacity)
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), agentv2.ErrCapacity)
 	current, err = store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
 	require.Equal(t, first.Metadata, current.Metadata)
@@ -148,7 +148,7 @@ func TestSplitCaptureAdmissionRefusesEveryChangingEncoding(t *testing.T) {
 func TestSplitRecoveryEnvelopePreservesHistoryAndFormatWithAdmissionOff(t *testing.T) {
 	store := sessionstore.NewMemory()
 	s := componentWriterSession(t, store, false)
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	tuple, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
 	raw, metadata, err := ReadRecoverySnapshot(context.Background(), store, s.id)
@@ -160,14 +160,14 @@ func TestSplitRecoveryEnvelopePreservesHistoryAndFormatWithAdmissionOff(t *testi
 	require.Equal(t, s.componentHistory, snap.split.history)
 	target, _ := dtlsCheckpointSession(t, store, *snap, s.unit.lease, ResumeOptions{Kind: agent.Takeover})
 	require.False(t, target.worker.cfg.SplitCheckpoints)
-	require.NoError(t, target.checkpoint.restore(checkpointRestore{snapshot: snap}))
-	require.NoError(t, target.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{snapshot: snap}))
+	require.NoError(t, target.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	restored, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
 	require.Equal(t, tuple.Components.Work, restored.Components.Work)
 	require.Equal(t, tuple.Components.History, restored.Components.History)
 	require.Zero(t, target.worker.cfg.Agent.MaxStateBytes-agent.DefaultMaxStateBytes)
-	wire, err := target.checkpoint.capture(checkpointExact, nil)
+	wire, err := target.unit.checkpoint.capture(checkpointExact, nil)
 	require.NoError(t, err)
 	require.True(t, IsComponentSnapshot(wire))
 	decoded, err := decodeSnapshot(wire)
@@ -241,7 +241,7 @@ func TestSplitDTLSGuardUsesCommittedTuple(t *testing.T) {
 	}()
 	s.componentMode = true
 	setComponentTestHistory(s, []byte("history survives the guarded cut"))
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	seen := map[[8]byte]bool{}
 	for range 64 {
 		_, err := s.dtlsConn.Write([]byte("tail"))
@@ -261,8 +261,8 @@ func TestSplitDTLSGuardUsesCommittedTuple(t *testing.T) {
 	snap, err := decodeSnapshot(raw)
 	require.NoError(t, err)
 	target, output := dtlsCheckpointSession(t, store, *snap, lease, ResumeOptions{Kind: agent.Takeover})
-	require.NoError(t, target.checkpoint.restore(checkpointRestore{snapshot: snap}))
-	require.NoError(t, target.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{snapshot: snap}))
+	require.NoError(t, target.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	for range 64 {
 		_, err := target.dtlsConn.Write([]byte("after takeover"))
 		require.NoError(t, err)
@@ -278,8 +278,8 @@ func TestSplitDTLSGuardUsesCommittedTuple(t *testing.T) {
 func TestSplitExactAdoptionBeforeFirstPublication(t *testing.T) {
 	store := sessionstore.NewMemory()
 	s := componentWriterSession(t, store, false)
-	require.NoError(t, s.checkpoint.prepareAdoption(context.Background()))
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.prepareAdoption(context.Background()))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	tuple, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
 	_, history, err := assembleSessionComponents(sessionComponents(tuple.Components), tuple.Metadata.StateVersion)
@@ -290,12 +290,12 @@ func TestSplitExactAdoptionBeforeFirstPublication(t *testing.T) {
 func TestSplitUnknownWriteSettlementFencesOldOwner(t *testing.T) {
 	store := &componentReplyStore{Memory: sessionstore.NewMemory()}
 	s := componentWriterSession(t, store, false)
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	store.unknown.Store(true)
-	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrTransient)
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrTransient)
 	_, err := store.Transfer(context.Background(), s.unit.lease, testowner.ID("worker-10001"), time.Hour)
 	require.NoError(t, err)
-	require.ErrorIs(t, s.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrLeaseLost)
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrLeaseLost)
 	require.True(t, s.fenced.Load())
 	require.ErrorIs(t, s.ctx.Err(), context.Canceled)
 }

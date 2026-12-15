@@ -190,7 +190,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 	if restoring && s.state.Agent.V2.Bridge != nil && h.bridge == nil {
 		return s.v2RestoreError(agent.ErrIncompatibleAgent)
 	}
-	if err := s.checkpoint.restore(checkpointRestore{profile: true}); err != nil {
+	if err := s.unit.checkpoint.restore(checkpointRestore{profile: true}); err != nil {
 		return err
 	}
 
@@ -202,14 +202,14 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 			return err
 		}
 		// Restoration is exclusive here, before callbacks and packet adoption.
-		capturedAt := s.checkpoint.progress(checkpointProgressRequest{}).observations.CapturedAt
+		capturedAt := s.unit.checkpoint.progress(checkpointProgressRequest{}).observations.CapturedAt
 		if now.Before(capturedAt) {
 			return sessionstore.ErrUnsafeCheckpointClock
 		}
 		s.unit.observeStoreClock(now)
 	}
 	if restoring {
-		if err := s.checkpoint.restore(checkpointRestore{quota: s.state.Agent.V2.Quota}); err != nil {
+		if err := s.unit.checkpoint.restore(checkpointRestore{quota: s.state.Agent.V2.Quota}); err != nil {
 			return s.v2RestoreError(err)
 		}
 	}
@@ -232,7 +232,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		if move != nil {
 			ack = &move.ControlAck
 		}
-		if err := s.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ack}); err != nil {
+		if err := s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ack}); err != nil {
 			return s.v2RestoreError(err)
 		}
 		if err := s.agentCall(func(ctx context.Context) error { return h.instance.Restore(ctx, cloneV2State(state)) }); err != nil {

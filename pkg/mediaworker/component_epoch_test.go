@@ -41,16 +41,16 @@ func plaintextCheckpointSession(t *testing.T) *session {
 }
 func TestCheckpointRefusesPlaintextDTLSEpoch(t *testing.T) {
 	s := plaintextCheckpointSession(t)
-	err := s.checkpoint.persist(context.Background(), checkpointRequired)
+	err := s.unit.checkpoint.persist(context.Background(), checkpointRequired)
 	require.ErrorIs(t, err, errDTLSCheckpointEpoch)
 	require.False(t, checkpointKnown(s))
 	s.mu.Lock()
-	require.True(t, s.checkpoint.allowDTLSLocked(dtlsHeaderRecord(22, 1, 1000)), "invalid plaintext capture cannot arm a bound")
+	require.True(t, s.unit.checkpoint.allowDTLSLocked(dtlsHeaderRecord(22, 1, 1000)), "invalid plaintext capture cannot arm a bound")
 	s.mu.Unlock()
 }
 func TestCheckpointEpochRefusalHasDistinctError(t *testing.T) {
 	s := plaintextCheckpointSession(t)
-	err := s.checkpoint.persist(context.Background(), checkpointRequired)
+	err := s.unit.checkpoint.persist(context.Background(), checkpointRequired)
 	require.ErrorIs(t, err, errBadState)
 	require.NotErrorIs(t, err, ErrNotEstablished)
 }
@@ -62,10 +62,10 @@ func TestCheckpointEpochWarningIsLoggedOnce(t *testing.T) {
 	// visible through checkpoint observations, without exposing the writer latch.
 	s.worker.cfg.SnapshotInterval = time.Hour
 	done := make(chan struct{})
-	go func() { defer close(done); s.checkpoint.run(s.ctx) }()
+	go func() { defer close(done); s.unit.checkpoint.run(s.ctx) }()
 	defer func() { s.cancel(); <-done }()
 	for attempt := uint64(1); attempt <= 3; attempt++ {
-		s.checkpoint.request()
+		s.unit.checkpoint.request()
 		require.Eventually(t, func() bool { return checkpointObservation(s).observations.Failures >= attempt }, 2*time.Second, time.Millisecond)
 	}
 	require.Equal(t, 1, logger.count())

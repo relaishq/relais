@@ -39,7 +39,7 @@ func TestBridgeOutputResumeReservesBridgeOnlyScratch(t *testing.T) {
 	// the real exact image, so capture the already accepted cut without pausing.
 	image, err := s.saveV2MoveOnly(s.ctx)
 	require.NoError(t, err)
-	data, err := s.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge})
+	data, err := s.unit.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge})
 	require.NoError(t, err)
 	var seen atomic.Int64
 	cfg := s.worker.cfg

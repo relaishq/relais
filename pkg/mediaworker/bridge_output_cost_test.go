@@ -150,7 +150,7 @@ func TestBridgeOutputCostBoundsEncodedAndFrozenState(t *testing.T) {
 			parts, err := splitSessionComponents(snapshot{State: s.state, DTLSConnection: dtls}, s.state.Agent.History, nil)
 			require.NoError(t, err)
 			copies := bridgeFrozenImageBytes(image) + int64(len(parts.Setup)+len(parts.Transport)+len(parts.Work)+len(parts.History)+len(dtls)+len(s.state.Agent.State.Bytes)+2*len(s.state.Agent.History))
-			data, err := s.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload})
+			data, err := s.unit.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload})
 			require.NoError(t, err, "export at advertised cap")
 			require.NoError(t, validateV2Wire(data))
 			fragment := max(len(parts.Setup), len(parts.Transport), len(parts.Work), len(parts.History))
@@ -254,7 +254,7 @@ func TestBridgeOutputDirectComponentEncodingPreservesBytes(t *testing.T) {
 	require.True(t, ok)
 	dtls, err := conn.MarshalBinary()
 	require.NoError(t, err)
-	value := snapshot{Version: s.state.Version, State: s.state, DTLSConnection: dtls, AgentMoveOnly: &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload}, split: s.checkpoint.componentExportState()}
+	value := snapshot{Version: s.state.Version, State: s.state, DTLSConnection: dtls, AgentMoveOnly: &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload}, split: s.unit.checkpoint.componentExportState()}
 	nested, err := json.Marshal(value)
 	require.NoError(t, err)
 	direct, err := encodeComponentSnapshot(value)

@@ -52,7 +52,7 @@ func TestSDKHistorySaveRestorePair(t *testing.T) {
 	b := &v2UnitAgent{state: agent.State{Version: 1}, callback: func(context.Context) {}}
 	_, target := v2UnitSession(t, b)
 	target.state = decoded.State
-	require.NoError(t, target.checkpoint.restore(checkpointRestore{snapshot: decoded}))
+	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{snapshot: decoded}))
 	require.NoError(t, target.initAgent(true, ResumeOptions{Kind: legacy.Takeover}))
 	require.Equal(t, original.History, b.state.History)
 	require.Equal(t, original.History, target.state.Agent.History)
@@ -175,17 +175,17 @@ func TestSplitPayloadBudgetAndHotReservation(t *testing.T) {
 func TestSplitColdWritesPreserveHotAndDebitMetadata(t *testing.T) {
 	store := sessionstore.NewMemory()
 	s := componentWriterSession(t, store, true)
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	first, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
 	restoreCheckpointQuota(t, s, float64(s.snapshotLimits().MaxBytes+100), time.Now())
-	err = s.checkpoint.persist(context.Background(), checkpointIntent)
+	err = s.unit.checkpoint.persist(context.Background(), checkpointIntent)
 	require.ErrorIs(t, err, errCheckpointSkipped)
 	unchanged, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
 	require.Equal(t, first.Metadata, unchanged.Metadata, "refused barrier publishes nothing")
 	restoreCheckpointQuota(t, s, float64(s.snapshotLimits().BurstBytes), s.taskNow())
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointIntent))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointIntent))
 	second, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
 	require.Equal(t, first.Metadata.References[2], second.Metadata.References[2], "hot writes retain history ciphertext")
@@ -213,7 +213,7 @@ func TestSplitSaveAndCaptureAgreeAtEncodedBoundary(t *testing.T) {
 	for low+1 < high {
 		mid := (low + high) / 2
 		candidate.State.Bytes = make([]byte, mid)
-		_, err := s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+		_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
 		if err != nil {
 			require.ErrorIs(t, err, agent.ErrCapacity)
 			high = mid
@@ -223,12 +223,12 @@ func TestSplitSaveAndCaptureAgreeAtEncodedBoundary(t *testing.T) {
 	}
 	require.Positive(t, low)
 	candidate.State.Bytes = make([]byte, low)
-	_, err := s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
 	require.NoError(t, err)
 	err = persistCheckpointCandidate(t, s, candidate)
 	require.NoError(t, err)
 	candidate.State.Bytes = make([]byte, low+1)
-	_, err = s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
 	require.ErrorIs(t, err, agent.ErrCapacity)
 	err = persistCheckpointCandidate(t, s, candidate)
 	require.ErrorIs(t, err, agent.ErrCapacity)
@@ -239,7 +239,7 @@ func TestSplitSaveAndCaptureAgreeAtEncodedBoundary(t *testing.T) {
 	candidate.State.Bytes = make([]byte, 8192)
 	candidate.History = make([]byte, 12288)
 	require.NoError(t, s.validateV2StateMetadata(v2State(candidate)))
-	_, err = s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
 	require.NoError(t, err)
 	err = persistCheckpointCandidate(t, s, candidate)
 	require.NoError(t, err)
@@ -284,7 +284,7 @@ func TestSplitPlannedMoveCarriesQuotaAndHistory(t *testing.T) {
 	require.Eventually(t, func() bool { return checkpointKnown(s) }, 2*time.Second, time.Millisecond)
 	now := s.taskNow()
 
-	s.checkpoint.wait()
+	s.unit.checkpoint.wait()
 	restoreCheckpointQuota(t, s, 22000, now)
 	data, err := source.ExportSession(call.id)
 	require.NoError(t, err)
@@ -340,7 +340,7 @@ func TestSplitHistoryChurnKeepsTransportCheckpoints(t *testing.T) {
 	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.state.Agent.V2.Started }, 2*time.Second, time.Millisecond)
 	w.paused.Store(true)
 
-	s.checkpoint.wait()
+	s.unit.checkpoint.wait()
 	now := s.taskNow()
 	restoreCheckpointQuota(t, s, float64(s.snapshotLimits().MaxBytes+17), now)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -395,7 +395,7 @@ func TestSplitSideEffectLaunchWaitsForForcedBarrier(t *testing.T) {
 	default:
 		t.Fatal("side-effect intent did not request a forced checkpoint")
 	}
-	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointIntent))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointIntent))
 	require.EqualValues(t, 1, s.worker.metrics.forcedSuccesses.Load())
 	s.launchTasks()
 	require.True(t, h.tasks[0].launched)

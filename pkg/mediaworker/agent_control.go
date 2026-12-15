@@ -255,7 +255,7 @@ func controlReceiptRetryKey(event agent.Event) receiptRetryKey {
 }
 func (s *session) receiptEventThrottled(event agent.Event) bool {
 	s.mu.Lock()
-	ack := s.checkpoint.progress(checkpointProgressRequest{}).controlAck
+	ack := s.unit.checkpoint.progress(checkpointProgressRequest{}).controlAck
 	s.mu.Unlock()
 	now := time.Now()
 	h := s.agent.v2
@@ -265,7 +265,7 @@ func (s *session) receiptEventThrottled(event agent.Event) bool {
 }
 func (s *session) throttleReceiptEvent(event agent.Event) {
 	s.mu.Lock()
-	ack := s.checkpoint.progress(checkpointProgressRequest{}).controlAck
+	ack := s.unit.checkpoint.progress(checkpointProgressRequest{}).controlAck
 	s.mu.Unlock()
 	e, h := s.agent.latest.V2, s.agent.v2
 	if ack >= e.ControlHigh {

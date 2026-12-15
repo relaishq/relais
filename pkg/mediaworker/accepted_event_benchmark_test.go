@@ -25,7 +25,7 @@ func BenchmarkAcceptedEventAdmission(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		if _, err := s.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: prior, event: true}); err != nil {
+		if _, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: prior, event: true}); err != nil {
 			b.Fatal(err)
 		}
 	}
