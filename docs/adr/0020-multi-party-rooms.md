@@ -1,13 +1,14 @@
 # ADR 0020: Multi-party rooms on one worker
 
-Status: **Proposed** 2026-12-14; revised three times on 2026-12-14 after three
-independent design reviews. Part of [#170](https://github.com/relaishq/relais/issues/170).
+Status: **Accepted** 2026-12-14, after three independent design reviews. The owner
+accepted the recommendation for every open question on 2026-12-14 (see
+"Owner decisions" below). Part of [#170](https://github.com/relaishq/relais/issues/170).
 Code baseline: `3dd074f`. No code changes with this ADR.
 
 Related: [#163](https://github.com/relaishq/relais/issues/163) chose WebSocket
 for room application data and Relais for voice; the DataChannel prototype in
 [#162](https://github.com/relaishq/relais/issues/162) stays on hold. Video input
-for agents is ADR 0019 (proposed, #720, on a parallel branch). This ADR leaves
+for agents is ADR 0019 (accepted, #720). This ADR leaves
 room for video tracks in a room. It does not design agent video.
 
 **Terms.** A **room member** (short: **member**) is one caller in a room. This
@@ -145,7 +146,7 @@ One Lua script can therefore commit a room checkpoint, change membership, or
 transfer the room, atomically.
 
 **Size.** A room declares `max_members` at creation. The v1 hard limit is 8
-(owner question 1). The limit bounds the store script, the checkpoint, the
+(owner decision 1). The limit bounds the store script, the checkpoint, the
 forwarding table and the placement weight.
 
 ## 2. Code impact and the worker refactor
@@ -379,7 +380,7 @@ Rules:
   `ClearAudioBefore` and `CancelBefore` act room-wide, so barge-in by any
   member can stop the agent for everyone.
 - **Targeted output** (`Audio.To`) is reserved. v1 refuses a non-nil `To` with
-  a typed error (owner question 2). When it ships, a packet for a subset
+  a typed error (owner decision 2). When it ships, a packet for a subset
   spends sequence numbers only on the receivers that get it.
 - **State budget.** The room has one agent state budget, with the same
   defaults as a call (ADR 0012: 3 KiB working, 8 KiB history). The operator can
@@ -488,7 +489,7 @@ as a call does today.
 model in section 3), where n = current members + 1 of headroom, capped at
 `max_members`. A join that would push the worker past its cap is refused with
 the existing `at_capacity` (503, `Retry-After: 1`); v1 does not move a room to
-make it grow (owner question 7). A growing join reserves its extra weight under
+make it grow (owner decision 7). A growing join reserves its extra weight under
 the same `loadVersion` re-check that placement uses (`controlplane.go`
 `loadVersion`), so a join and a new call, or two joins, cannot both take the
 last capacity. No ready worker at all returns `no_target` (409), as for calls.
@@ -756,7 +757,7 @@ answers them `sendonly`, each with its constant SSRC and msid stream
 (section 3). An offer with another layout is refused with a typed
 `room_layout` error. The SDP stays constant for the member's life, so a move or
 takeover carries no renegotiation state. Third-party WHIP clients can join a
-room only if they send this layout (owner question 5). Video rooms add
+room only if they send this layout (owner decision 5). Video rooms add
 `recvonly` video slots in the same way.
 
 **Public API** (`relais-signal`, same bearer authorization and access checks
@@ -781,7 +782,7 @@ join that arrives during a move or takeover waits up to 2 s, then returns 503
 owner that completes the move.
 
 **Room end.** A placed room ends 30 s after its last member leaves, so a
-dropped member can rejoin (owner question 3). `DELETE /rooms/{room}` ends it at
+dropped member can rejoin (owner decision 3). `DELETE /rooms/{room}` ends it at
 once. v1 has no persistent empty rooms.
 
 ## 10. Scale to zero and the cold carrier
@@ -804,7 +805,7 @@ a first call. There is one place where cold start happens, not two.
 - Rooms never use the TURN cold carrier (ADR 0018). A carrier is per call, and
   a function worker cannot hand a room over as one unit. A cold first join uses
   host-wait. If host-wait is not available, the join returns 503 with
-  `Retry-After` (owner question 4).
+  `Retry-After` (owner decision 4).
 
 ## 11. Limits in v1
 
@@ -857,9 +858,9 @@ average must not hide a failing member.
 
 The existing call gates must still pass unchanged.
 
-## Open questions for the owner
+## Owner decisions
 
-Each has a recommendation; the body assumes the recommendation.
+The owner accepted each recommendation below on 2026-12-14; the body assumes them.
 
 1. **Room size cap in v1.** Recommend 8 members, lowered to the largest size
    that passes slice 3 if 8 does not.
