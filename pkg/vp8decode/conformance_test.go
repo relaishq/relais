@@ -18,8 +18,8 @@ const vectorsEnv = "RELAIS_VP8_VECTORS"
 
 // TestConformanceVectors is the ADR 0019 decoder gate: every libvpx
 // vp80-00-comprehensive vector must decode to its published per-frame MD5s.
-// Each file is checked against the committed SHA-256 manifest first. A
-// corrupted copy of the first vector is the known-bad control.
+// Each file is checked against the committed SHA-256 manifest first. The
+// first vector also runs the known-bad controls.
 func TestConformanceVectors(t *testing.T) {
 	dir := os.Getenv(vectorsEnv)
 	if dir == "" {
@@ -42,11 +42,7 @@ func TestConformanceVectors(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 		if name == "vp80-00-comprehensive-001.ivf" {
-			bad := cloneFrames(frames)
-			bad[0][len(bad[0])/2] ^= 0xff
-			if err := checkPictures(bad, want); err == nil {
-				t.Errorf("%s with one flipped keyframe byte passed the MD5 check", name)
-			}
+			requireKnownBadControls(t, frames, want)
 		}
 	}
 	if vectors != 18 {

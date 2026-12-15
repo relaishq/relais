@@ -26,7 +26,7 @@ baseline echo calls to 5 s; some fault scenarios retain their fixed duration.
 It skips `TestPlannedHandoverKeepsConsent` and the Redis-only uncertainty
 scenarios. The separate PR Redis step restores uncertainty coverage.
 Before its race tests, the `unit-tests` job runs the VP8 decoder gate,
-`make test-vp8decode` (ADR 0019): it downloads the libvpx `vp80-00-comprehensive`
+`make test-vp8decode` ([ADR 0019](../adr/0019-video-input-for-agents.md)): it downloads the libvpx `vp80-00-comprehensive`
 vectors, checks them against the SHA-256s in
 `pkg/vp8decode/testdata/vp80-00-comprehensive.sha256`, compares every decoded
 picture with the published MD5s, runs the upstream fuzz seeds and fuzzes the

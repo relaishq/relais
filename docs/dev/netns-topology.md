@@ -255,4 +255,4 @@ worker move. Pion used decrypted packet progress as its confirmation signal.
 | Video | 35.022 ms | 35.236 ms | 51.651 ms |
 
 To repeat the 20-call race run and print the per-call gaps, run
-`go test -p 2 -race -tags turnspike -count=20 -run '^TestTurnSpikeLateRelay$/healthy' -v ./internal/nettopology`.
+`go test -p 2 -race -tags turnspike,noasm -count=20 -run '^TestTurnSpikeLateRelay$/healthy' -v ./internal/nettopology`.

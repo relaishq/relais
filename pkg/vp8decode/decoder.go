@@ -40,7 +40,6 @@ type Picture struct {
 // frameDecoder is the seam over vp8.Decoder; tests replace it to inject a panic.
 type frameDecoder interface {
 	DecodeFrame(data []byte) (*vp8.Picture, error)
-	Release()
 }
 
 // Decoder decodes the frames of one VP8 track in order. It is not safe for
@@ -61,9 +60,14 @@ func New(maxPixels int) (*Decoder, error) {
 	if maxPixels < 1 {
 		return nil, fmt.Errorf("vp8decode: MaxPixels %d is not positive", maxPixels)
 	}
-	// Threads: 0 would start GOMAXPROCS goroutines whose panics no caller
-	// can recover; one thread decodes on the calling goroutine.
-	return &Decoder{dec: &vp8.Decoder{Threads: 1, FrameSizeLimit: maxPixels}, maxPixels: maxPixels}, nil
+	return &Decoder{dec: newVP8(maxPixels), maxPixels: maxPixels}, nil
+}
+
+// newVP8 returns an empty library decoder. Threads: 0 would start GOMAXPROCS
+// goroutines whose panics no caller can recover; one thread decodes on the
+// calling goroutine.
+func newVP8(maxPixels int) *vp8.Decoder {
+	return &vp8.Decoder{Threads: 1, FrameSizeLimit: maxPixels}
 }
 
 // Decode decodes one complete frame and returns an owned copy of the
@@ -83,9 +87,11 @@ func (d *Decoder) Decode(frame []byte) (pic *Picture, err error) {
 	}()
 	p, err := d.dec.DecodeFrame(frame)
 	if err != nil {
-		// A frame refused at its header leaves the old references in place;
-		// an inter frame must not decode against them after a lost frame.
-		d.dec.Release()
+		// The library keeps its reference pictures after a frame refused at
+		// its header, and a frame that fails mid-decode leaves its buffer
+		// marked in use, so each such error would hold one more picture.
+		// A fresh decoder frees them all and needs a keyframe to continue.
+		d.dec = newVP8(d.maxPixels)
 		// The decoder reports an oversize keyframe as ErrUnsupported; name it.
 		if errors.Is(err, vp8.ErrUnsupported) {
 			if h, herr := vp8.ParseFrameHeader(frame); herr == nil && h.KeyFrame && h.Width*h.Height > d.maxPixels {

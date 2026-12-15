@@ -209,7 +209,7 @@ VP8_VECTORS_URL = https://storage.googleapis.com/downloads.webmproject.org/test_
 test-vp8decode: ensure_bin_dir ## VP8 decoder gate (ADR 0019): libvpx vp80-00-comprehensive vectors (downloaded, SHA-256 pinned), upstream fuzz seeds, 30 s wrapper fuzz
 	mkdir -p $(VP8_VECTORS_DIR)
 	@set -e; for name in $$(awk '!/^#/ {print $$2}' pkg/vp8decode/testdata/vp80-00-comprehensive.sha256); do \
-		curl -sSfL --retry 3 -o "$(VP8_VECTORS_DIR)/$$name" "$(VP8_VECTORS_URL)/$$name"; \
+		curl -sSfL --retry 3 --retry-all-errors -o "$(VP8_VECTORS_DIR)/$$name" "$(VP8_VECTORS_URL)/$$name"; \
 	done
 	RELAIS_VP8_VECTORS="$(CURDIR)/$(VP8_VECTORS_DIR)" $(GOTEST) -count=1 -v -run '^TestConformanceVectors$$' ./pkg/vp8decode
 	# FuzzKernels compares the assembly kernels with Go; under noasm it only checks that its seeds run.

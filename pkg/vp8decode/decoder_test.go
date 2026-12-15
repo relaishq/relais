@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -59,16 +61,67 @@ func TestFixtureMatchesReference(t *testing.T) {
 	}
 }
 
-// TestCorruptedFixtureFailsCheck is the known-bad control: the same check
-// must fail when one byte of the first keyframe is flipped.
-func TestCorruptedFixtureFailsCheck(t *testing.T) {
+// TestFixtureKnownBadControls checks that the shared check fails a wrong
+// expected MD5 at the comparison and a corrupted keyframe at decode.
+func TestFixtureKnownBadControls(t *testing.T) {
 	frames := readIVF(t, callerVideo)
 	want := readFrameMD5(t, "testdata/caller-video.framemd5")
-	frames[0] = bytes.Clone(frames[0])
-	frames[0][len(frames[0])/2] ^= 0xff
-	if err := checkPictures(frames, want); err == nil {
-		t.Fatal("corrupted fixture passed the MD5 check")
+	requireKnownBadControls(t, frames, want)
+}
+
+// requireKnownBadControls runs the two controls for one stream: the last
+// expected MD5 changed (every earlier picture must still match), and one
+// flipped byte in the middle of the first keyframe.
+func requireKnownBadControls(t *testing.T, frames [][]byte, want []wantPicture) {
+	t.Helper()
+	wrong := slices.Clone(want)
+	wrong[len(wrong)-1].sum = strings.Repeat("0", 32)
+	if err := checkPictures(frames, wrong); !errors.Is(err, errMD5Mismatch) {
+		t.Errorf("changed expected MD5: err %v; want an MD5 mismatch", err)
 	}
+	bad := cloneFrames(frames)
+	bad[0][len(bad[0])/2] ^= 0xff
+	if err := checkPictures(bad, want); !errors.Is(err, vp8.ErrInvalid) {
+		t.Errorf("flipped keyframe byte: err %v; want vp8.ErrInvalid", err)
+	}
+}
+
+// TestCorruptKeyframesDoNotHoldBuffers checks that failed decodes do not
+// accumulate pictures. vpx v0.4.1 leaves the buffer of a frame that fails
+// mid-decode marked in use; reusing that decoder held one more 320×240
+// buffer (about 0.18 MB) per corrupt keyframe.
+func TestCorruptKeyframesDoNotHoldBuffers(t *testing.T) {
+	frames := readIVF(t, callerVideo)
+	corrupt := bytes.Clone(frames[0])
+	corrupt[len(corrupt)/2] ^= 0xff
+	d, err := New(320 * 240)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Decode(frames[0]); err != nil {
+		t.Fatal(err)
+	}
+	before := liveHeap()
+	for range 200 {
+		if _, err := d.Decode(corrupt); !errors.Is(err, vp8.ErrInvalid) {
+			t.Fatalf("corrupt keyframe: err %v; want vp8.ErrInvalid", err)
+		}
+	}
+	if pic, err := d.Decode(frames[0]); err != nil || pic == nil {
+		t.Fatalf("keyframe after the errors: picture %t, err %v", pic != nil, err)
+	}
+	// 200 held buffers would add about 36 MB.
+	if grown := int64(liveHeap()) - int64(before); grown > 4<<20 {
+		t.Fatalf("live heap grew %d bytes over 200 failed decodes", grown)
+	}
+	runtime.KeepAlive(d)
+}
+
+func liveHeap() uint64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
 }
 
 func TestMaxPixelsAtLimitAndAbove(t *testing.T) {
@@ -157,8 +210,6 @@ func (p *panicDecoder) DecodeFrame([]byte) (*vp8.Picture, error) {
 	panic("injected decoder fault")
 }
 
-func (p *panicDecoder) Release() {}
-
 func TestDecoderPanicIsRecovered(t *testing.T) {
 	fake := &panicDecoder{}
 	d := &Decoder{dec: fake, maxPixels: DefaultMaxPixels}
@@ -210,6 +261,9 @@ func FuzzDecoder(f *testing.F) {
 	})
 }
 
+// errMD5Mismatch marks a picture whose size or MD5 differs from the reference.
+var errMD5Mismatch = errors.New("picture differs from the reference")
+
 // checkPictures decodes frames with the default limit and compares each
 // shown picture with want. It is the check shared by the fixture, the
 // conformance vectors and their known-bad controls.
@@ -233,7 +287,7 @@ func checkPictures(frames [][]byte, want []wantPicture) error {
 		w := want[shown]
 		sum := md5.Sum(pic.I420)
 		if got := hex.EncodeToString(sum[:]); got != w.sum || pic.Width != w.width || pic.Height != w.height {
-			return fmt.Errorf("picture %d: %dx%d md5 %s, want %dx%d md5 %s", shown, pic.Width, pic.Height, got, w.width, w.height, w.sum)
+			return fmt.Errorf("%w: picture %d: %dx%d md5 %s, want %dx%d md5 %s", errMD5Mismatch, shown, pic.Width, pic.Height, got, w.width, w.height, w.sum)
 		}
 		shown++
 	}

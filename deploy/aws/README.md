@@ -147,7 +147,7 @@ shows the factory and task registration. To build the keyless example from
 that release's source checkout for the default arm64 stack, run
 
 ```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o relais-worker ./examples/delayed-loopback
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags noasm -o relais-worker ./examples/delayed-loopback
 shasum -a 256 relais-worker
 ```
 
@@ -852,7 +852,7 @@ python3.12 -m venv /your/scratch/venv
 /your/scratch/venv/bin/python deploy/aws/tests/policy.py
 /your/scratch/venv/bin/python deploy/aws/tests/sync-files.py
 shellcheck deploy/aws/boot/*.sh deploy/aws/tests/*.sh
-go build -o /your/scratch/bin/ ./cmd/relais-relay ./cmd/relais-worker ./cmd/relais-control ./cmd/relais-signal ./cmd/relais-load
+go build -tags noasm -o /your/scratch/bin/ ./cmd/relais-relay ./cmd/relais-worker ./cmd/relais-control ./cmd/relais-signal ./cmd/relais-load
 /your/scratch/venv/bin/python -u deploy/aws/tests/boot-test.py \
   --bin /your/scratch/bin --work /your/scratch/new-trial-directory
 ```

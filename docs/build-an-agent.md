@@ -40,7 +40,7 @@ SDK with `go get github.com/relaishq/relais@v0.4.1`. Copy
 
 Build and test your worker with the `noasm` build tag, for example
 `CGO_ENABLED=0 go build -tags noasm ./cmd/my-worker` or `GOFLAGS=-tags=noasm`.
-Video input for agents (ADR 0019) decodes VP8 with a pure-Go decoder and
+Video input for agents ([ADR 0019](adr/0019-video-input-for-agents.md)) decodes VP8 with a pure-Go decoder and
 refuses to create a decoder in a build without the tag. The tag changes nothing
 else in today's workers. The repository's Makefile, CI and release archives set
 it.

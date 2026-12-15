@@ -308,7 +308,7 @@ or IPC wait, then query uncertain identities before retrying identical bytes.
 Build-tagged sustained qualification:
 
 ```sh
-python3 scripts/dev/with-redis.py go test -race -tags bridge_measurement \
+python3 scripts/dev/with-redis.py go test -race -tags bridge_measurement,noasm \
   ./pkg/mediaworker -run 'TestBridgeOutputSustainedMeasurement|TestBridgeOutputHostStallFailsLatencyQualification|TestBridgeLatencyQualificationRejectsControls' \
   -count=1 -timeout=4m -v
 ```

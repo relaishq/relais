@@ -7,7 +7,7 @@ operator supplies a private key file outside the checkout with
 them directly. The browser receives only the discovery (STUN) URL.
 
 ```sh
-go run -p 2 -tags turnspike ./cmd/turn-provider-check \
+go run -p 2 -tags turnspike,noasm ./cmd/turn-provider-check \
   -provider-env "$STATE_DIR/cloudflare-turn.env" \
   -out "$STATE_DIR/turn-check-$(date +%Y%m%d-%H%M%S).json"
 ```
@@ -71,6 +71,6 @@ when `CI` is set. Set `RELAIS_TURN_FIXTURE_CHROME` to an installed headless
 Chrome or Chromium executable to include a real browser in the loopback test.
 
 ```sh
-go test -p 2 -race -tags turnspike ./cmd/turn-provider-check
+go test -p 2 -race -tags turnspike,noasm ./cmd/turn-provider-check
 node --test cmd/turn-provider-check/chrome.test.cjs
 ```
