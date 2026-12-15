@@ -113,7 +113,7 @@ func (b *readBursts) end() {
 
 func (w *Worker) metricSamples() []metrics.Sample {
 	a := w.AgentStats()
-	return []metrics.Sample{
+	return append([]metrics.Sample{
 		metrics.Counter("relais_worker_agent_admission_calls_total", "State size/admission validations, including refused candidates.", w.metrics.admissionCalls.Load()),
 		metrics.Counter("relais_worker_agent_admission_wall_nanoseconds_total", "Wall time in state admission, separate from application Save.", w.metrics.admissionWallNS.Load()),
 		metrics.Counter("relais_worker_agent_admission_cpu_nanoseconds_total", "Linux thread CPU in state admission, separate from application Save.", w.metrics.admissionCPUNS.Load()),
@@ -153,5 +153,24 @@ func (w *Worker) metricSamples() []metrics.Sample {
 		metrics.Counter("relais_worker_takeovers_resumed_total", "New session adoptions with a crash sequence margin.", w.metrics.takeovers.Load()),
 		metrics.Counter("relais_worker_handover_resume_errors_total", "Failed zero-margin resume requests; retries are separate attempts.", w.metrics.handoverErrors.Load()),
 		metrics.Counter("relais_worker_takeover_resume_errors_total", "Failed crash-margin resume requests; retries are separate attempts.", w.metrics.takeoverErrors.Load()),
+	}, w.videoMetricSamples()...)
+}
+
+// videoMetricSamples stay zero on a worker whose sessions have no video agent.
+func (w *Worker) videoMetricSamples() []metrics.Sample {
+	v := w.VideoStats()
+	samples := []metrics.Sample{
+		metrics.Counter("relais_worker_agent_video_frames_total", "Video frames finished by agent video taps: delivered plus skipped, once taps close.", v.Frames),
+		metrics.Counter("relais_worker_agent_video_delivered_total", "Decoded pictures accepted by agents as VideoInput.", v.Delivered),
+		metrics.Counter("relais_worker_agent_video_decodes_total", "VP8 frames decoded for agents.", v.Decodes),
+		metrics.Counter("relais_worker_agent_video_decode_nanoseconds_total", "Wall time decoding VP8 frames for agents, inside decode slots.", uint64(v.DecodeTime)),
+		metrics.Counter("relais_worker_agent_video_keyframe_requests_loss_total", "Agent-wait keyframe requests of start, adoption or loss waits.", v.KeyframeRequestsLoss),
+		metrics.Counter("relais_worker_agent_video_keyframe_requests_overload_total", "Agent-wait keyframe requests of overload waits.", v.KeyframeRequestsOverload),
+		metrics.Counter("relais_worker_agent_video_handle_deadlines_total", "VideoInput Handle calls past their 20 ms deadline; each frame is dropped as callback.", v.HandleDeadlines),
+		metrics.Gauge("relais_worker_agent_video_mailbox_oldest_age_milliseconds", "Age of the oldest undelivered picture in a video mailbox.", int(w.videoMailboxMaxAge().Milliseconds())),
 	}
+	for _, reason := range videoSkipReasons {
+		samples = append(samples, metrics.Counter("relais_worker_agent_video_skipped_"+reason+"_total", "Agent video frames not delivered: "+reason+".", v.Skipped[reason]))
+	}
+	return samples
 }

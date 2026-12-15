@@ -53,7 +53,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 	// Future kinds have no delivery route. Do not call
 	// the agent or Save, so an unknown event cannot alter accepted state.
 	switch event.Kind {
-	case agent.Started, agent.AudioInput, agent.Resumed, agent.TaskMessage, agent.TimerFired, agent.PlaybackFinished, agent.Control:
+	case agent.Started, agent.AudioInput, agent.VideoInput, agent.Resumed, agent.TaskMessage, agent.TimerFired, agent.PlaybackFinished, agent.Control:
 	default:
 		return nil
 	}
@@ -102,12 +102,24 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 			message.Data = slices.Clone(message.Data)
 			callbackEvent.Control = &message
 		}
-		effects, err = h.v2.instance.Handle(ctx, callbackEvent)
+		// ADR 0019: Handle alone gets a short deadline for VideoInput, so video
+		// delays audio by at most one short callback. Task preparation, Save
+		// and admission keep the full CallbackTimeout.
+		handleCtx := ctx
+		if event.Kind == agent.VideoInput {
+			var cancel context.CancelFunc
+			handleCtx, cancel = context.WithTimeout(ctx, videoHandleTimeout)
+			defer cancel()
+		}
+		effects, err = h.v2.instance.Handle(handleCtx, callbackEvent)
 		if err != nil {
 			handleFailed.Store(true)
 			return err
 		}
-		if err := ctx.Err(); err != nil {
+		if err := handleCtx.Err(); err != nil {
+			if event.Kind == agent.VideoInput && ctx.Err() == nil {
+				s.worker.video.handleDeadlines.Add(1)
+			}
 			return err
 		}
 		if err := validateV2Effects(event.Kind, effects); err != nil {
@@ -239,6 +251,12 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		}
 		if event.Kind == agent.Control && errors.Is(err, errSnapshotAdmissionCapacity) {
 			return agent.ErrCapacity
+		}
+		// VideoInput follows the AudioInput rule. Video has no consumed-input
+		// progress, so a frame whose state admission refuses is dropped too,
+		// rather than queued as a Capacity refusal; the actor counts both.
+		if !adoption && event.Kind == agent.VideoInput && (errors.Is(err, errSnapshotAdmissionCapacity) || errors.Is(err, context.DeadlineExceeded) && !saving.Load()) {
+			return errVideoDropped
 		}
 		if errors.Is(err, errSnapshotAdmissionCapacity) && !adoption && h.v2.bridge != nil && event.Kind == agent.TaskMessage {
 			if hook, ok := h.v2.instance.(agenthost.BridgeDeferral); ok {

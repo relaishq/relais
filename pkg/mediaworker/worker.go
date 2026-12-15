@@ -291,6 +291,8 @@ type Worker struct {
 	moveBytes    atomic.Int64
 	agents       agentCounters
 	metrics      workerMetrics
+	video        videoCounters
+	videoSlots   chan struct{} // worker-wide decode slots for agent video (ADR 0019)
 	cfg          Config
 	log          logging.LeveledLogger
 	conn         packetConn // its own UDP socket, a port on a shared Socket, or the relay leg (relayConn)
@@ -334,6 +336,9 @@ func New(cfg Config) (*Worker, error) {
 		}
 	}
 	if err := cfg.Agent.BridgeOutput.Validate(); err != nil {
+		return nil, err
+	}
+	if err := validateVideoRegistrations(cfg.Agent); err != nil {
 		return nil, err
 	}
 	// Only declared v2 registrations or split admission impose a cadence rule.
@@ -439,6 +444,7 @@ func start(cfg Config, conn packetConn, localAddr netip.AddrPort) *Worker {
 		cfg.FunctionStartedAt = time.Now()
 	}
 	worker := &Worker{
+		videoSlots:    make(chan struct{}, cfg.Agent.Video.DecodeSlots),
 		idleExit:      make(chan struct{}),
 		instance:      instance,
 		cfg:           cfg,

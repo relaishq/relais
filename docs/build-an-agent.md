@@ -126,6 +126,13 @@ The [example main](../examples/delayed-loopback/main.go) calls
   `delayed-loopback/play/v1` as a local `ReadOnly` handler.
 - Optional `agent.Limits`. Zero fields request host defaults. Declared limits
   remain part of the registration identity; host-resolved values do not.
+- Optional `Video *agent.VideoInputConfig` (experimental,
+  [ADR 0019](adr/0019-video-input-for-agents.md)). The worker decodes the
+  caller's VP8 video and delivers the newest picture as a `VideoInput` event,
+  at most `Rate` per second (default 1, operator ceiling 5). `Handle` has
+  20 ms for a `VideoInput`; do vision work in a task. A worker built without
+  `noasm` refuses this registration at startup. The setting is worker-local and
+  not part of the registration identity.
 
 The public registration in
 [loopback/agent.go](../examples/delayed-loopback/loopback/agent.go) is also used by

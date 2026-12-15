@@ -2,8 +2,9 @@
 // public signatures remain compatible within a minor, with deprecation before
 // removal in a later minor and migration notes for breaking minors. Snapshot
 // compatibility is tested separately. The host delivers
-// Started, AudioInput, TaskMessage, TimerFired, PlaybackFinished and Resumed;
-// Control carries routed client messages.
+// Started, AudioInput, VideoInput (registrations that declare video input),
+// TaskMessage, TimerFired, PlaybackFinished and Resumed; Control carries
+// routed client messages.
 // After a crash before Started is checkpointed, the target delivers Resumed
 // before redelivering Started. An AudioInput Handle deadline outside Save drops
 // that input after quarantine and Restore. TaskMessage Handle errors and deadlines
@@ -151,6 +152,7 @@ type Event struct {
 	Control  *ControlMessage
 	Timer    *TimerNotice
 	Playback *PlaybackNotice
+	Video    *VideoFrame
 }
 
 // Effects are validated atomically. Audio appends individual packet references

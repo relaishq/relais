@@ -22,6 +22,12 @@ type Registration struct {
 	// setting is not persisted; skipped tasks use the existing urgent export.
 	SkipDrainWait []string
 	Limits        agent.Limits
+	// Video, when set, delivers decoded caller video as VideoInput events
+	// (ADR 0019). The worker decodes it, so the binary must be built with the
+	// noasm build tag; otherwise startup fails with vp8decode.ErrAssemblyBuild.
+	// This worker-local setting is not persisted; all workers in a pool must
+	// use the same registration.
+	Video *agent.VideoInputConfig
 }
 
 func registeredAgents(options Options, selected string, limits mediaworker.SnapshotLimits, split ...bool) (mediaworker.AgentConfig, error) {
@@ -31,7 +37,10 @@ func registeredAgents(options Options, selected string, limits mediaworker.Snaps
 			return mediaworker.AgentConfig{}, fmt.Errorf("%w: invalid or duplicate registration %q", agent.ErrIncompatibleAgent, r.Name)
 		}
 		bounds := agenthost.Bounds(r.Limits)
-		f := agenthost.Factory(agenthost.Registration{Name: r.Name, Factory: r.Factory, Tasks: r.Tasks, SkipDrainWait: r.SkipDrainWait, Bounds: bounds})
+		if err := mediaworker.ValidateVideoInput(r.Video); err != nil {
+			return mediaworker.AgentConfig{}, fmt.Errorf("registration %q: %w", r.Name, err)
+		}
+		f := agenthost.Factory(agenthost.Registration{Name: r.Name, Factory: r.Factory, Tasks: r.Tasks, SkipDrainWait: r.SkipDrainWait, Bounds: bounds, Video: r.Video})
 		for kind, handler := range r.Tasks {
 			if kind == "" || !utf8.ValidString(kind) || handler == nil {
 				return mediaworker.AgentConfig{}, fmt.Errorf("%w: invalid task kind %q", agent.ErrIncompatibleAgent, kind)

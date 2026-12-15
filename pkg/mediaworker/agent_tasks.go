@@ -978,6 +978,10 @@ func (s *session) exportTasks() []taskMove {
 }
 func (s *session) v2AgentLoop() {
 	h := s.agent.v2
+	if s.video != nil {
+		s.worker.running.Add(1)
+		go func() { defer s.worker.running.Done(); s.videoDecodeLoop(h.videoDecoder) }()
+	}
 	select {
 	case <-h.ready:
 	case <-s.ctx.Done():
@@ -1046,6 +1050,11 @@ func (s *session) v2AgentEvents() {
 					return
 				}
 			}
+			// Audio first: video waits while any audio input is queued.
+			if err := s.deliverVideo(); err != nil {
+				s.agentFailed(err)
+				return
+			}
 			s.pruneTasks()
 			s.launchTasks()
 			if delivered, err := s.deliverTaskResult(); err != nil {
@@ -1058,6 +1067,10 @@ func (s *session) v2AgentEvents() {
 		input := s.agent.queue
 		if h.pendingInput != nil || !s.agent.latest.V2.Started {
 			input = nil
+		}
+		var video <-chan struct{}
+		if s.video != nil {
+			video = s.video.ready
 		}
 		select {
 		case <-s.ctx.Done():
@@ -1086,6 +1099,7 @@ func (s *session) v2AgentEvents() {
 					return
 				}
 			}
+		case <-video:
 		case <-ticker.C:
 		case <-again:
 		}

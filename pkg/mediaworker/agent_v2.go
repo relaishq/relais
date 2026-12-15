@@ -14,6 +14,7 @@ import (
 	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/sessionstore"
+	"github.com/relaishq/relais/pkg/vp8decode"
 )
 
 const (
@@ -64,6 +65,7 @@ type v2Host struct {
 	wakePlayback   chan struct{}
 	controls       chan controlRequest
 	force          chan struct{}
+	videoDecoder   *vp8decode.Decoder // owned by the session's video decode goroutine
 }
 
 // movePayload exists only in exact exports, including an empty exact export.
@@ -172,6 +174,9 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 
 	h := &v2Host{controls: make(chan controlRequest), registration: reg, ready: make(chan struct{}), emissions: make(chan taskEmission), force: make(chan struct{}, 1), wakePlayback: make(chan struct{}, 1)}
 	s.agent.v2 = h
+	if h.videoDecoder, err = s.initVideoTap(reg, opts); err != nil {
+		return err
+	}
 	if reg.Name == "bridge" {
 		profile := s.worker.cfg.Agent.BridgeOutput
 		profile.AudioBytes = min(profile.AudioBytes, reg.Bounds.MaxAudioBytes)

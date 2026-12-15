@@ -32,10 +32,13 @@ type AgentConfig struct {
 	CallbackTimeout time.Duration // default 100 ms, including state encoding
 	SaveInterval    time.Duration // default 100 ms between durable changed-state writes
 	MaxStateBytes   int           // default 8 KiB
+	// Video holds the operator's limits for agent video input (ADR 0019).
+	Video VideoConfig
 }
 
 func (c AgentConfig) defaults() AgentConfig {
 	c.BridgeOutput = c.BridgeOutput.Defaults()
+	c.Video = c.Video.defaults()
 	if c.Factory == nil {
 		c.Factory = func(string) agent.Agent { return &agent.Echo{} }
 	}

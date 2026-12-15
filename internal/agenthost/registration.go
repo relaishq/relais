@@ -32,6 +32,9 @@ type Registration struct {
 	Bounds        Bounds
 	// Declared retains the app declaration before resolving host defaults.
 	Declared agent.Limits
+	// Video declares decoded video input (ADR 0019). It is worker-local: it is
+	// not part of the persisted registration identity.
+	Video *agent.VideoInputConfig
 }
 
 // Factory carries a registration through the existing legacy configuration
@@ -39,6 +42,10 @@ type Registration struct {
 func Factory(r Registration) legacy.Factory {
 	r.Declared = agent.Limits(r.Bounds)
 	r.Tasks = maps.Clone(r.Tasks)
+	if r.Video != nil {
+		video := *r.Video
+		r.Video = &video
+	}
 	r.SkipDrainWait = slices.Clone(r.SkipDrainWait)
 	r.TaskKinds = slices.Clone(r.TaskKinds)
 	for kind := range r.Tasks {
