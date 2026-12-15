@@ -166,8 +166,12 @@ func Run(ctx context.Context, args []string, options Options) error {
 		}
 		generation, readErr := gate.WorkerLaunchGeneration(ctx)
 		err = errors.Join(readErr, gate.Close())
-		if err != nil || generation == "" {
+		if err != nil {
 			return err
+		}
+		if generation == "" {
+			log.Printf("worker %s: launch gate closed (no generation or idle proposal open); exiting without binding", *name)
+			return nil
 		}
 	}
 	var listener net.Listener

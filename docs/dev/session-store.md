@@ -483,6 +483,8 @@ or relay target fences dispatch. When idle is enabled, those observations read
 `HLEN` on the primary retirement hash. A managed control starting with idle
 disabled checks for prior idle use (`sequence` in the wake hash) during rebuild.
 A deployment that has never used idle keeps local readiness probes.
+The wake hash keeps `sequence` after the first idle use. Such a deployment
+keeps one fence read per readiness probe, even after idle is turned off.
 The create transaction still rechecks the fence. Private HTTP v31 reports
 `retirement_pending` for a queued, undispatched request. Signal with activation
 retries the same key within the original deadline. A create with an unknown
@@ -632,6 +634,14 @@ worker unit. For example, pair control's `-worker blue=http://127.0.0.1:18110`
 with `relais-control activate -socket /run/relais-wake/activate.sock -idle-worker blue`.
 Repeat `-idle-worker` for each fixed worker. Leave the worker units disabled at
 boot. Activation starts them on demand.
+
+While a generation exists and no idle proposal is open, activation starts
+every configured worker unit again about once per second. This undoes a manual
+`systemctl stop relais-worker@NAME`. To stop a worker for maintenance, first
+remove its `-idle-worker NAME` flag from the activation command and restart
+the activation service. Then stop the worker unit. Restore the flag and
+restart activation when the worker returns to service. While activation
+restarts, the wake socket is briefly unavailable to signaling.
 
 The service manager owns each name's launch configuration in
 `/etc/relais/workers/NAME.conf`. Supply the worker's normal Redis endpoint,

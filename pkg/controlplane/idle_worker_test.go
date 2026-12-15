@@ -422,3 +422,48 @@ func TestIdleReplacementJournalsLostRelayCleanup(t *testing.T) {
 	require.Contains(t, rows, removal.key())
 	require.Contains(t, rows, "idle-worker:w", "registration alone cannot clear the deployment fence")
 }
+
+// A control started with idle off still honours a worker stop inherited from a
+// control that used idle. A store without idle history keeps local probes.
+func TestIdleOffControlKeepsInheritedWorkerFence(t *testing.T) {
+	start := func(t *testing.T, s sessionstore.Store, fence func(*Plane)) *Plane {
+		t.Helper()
+		w, _ := newWakeCreateWorker(t, s)
+		p := controlForWakeTest(t, s, w)
+		p.SetRelayReady(true)
+		fence(p)
+		require.NoError(t, p.rebuild(t.Context(), nil))
+		return p
+	}
+	forBudgetRetryStores(t, func(t *testing.T, s sessionstore.Store) {
+		ctx := t.Context()
+		p := start(t, s, func(*Plane) {})
+		require.True(t, p.AdmissionReady())
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		require.True(t, p.admissionReady(canceled), "a deployment without idle history must not read the fence")
+		require.NoError(t, p.ReleaseControl(ctx))
+
+		var obs sessionstore.IdleObservation
+		var record mediaworker.IdleWorkerRecord
+		p = start(t, s, func(next *Plane) {
+			guard := next.restart.guard.Load().lease
+			var err error
+			obs, err = s.(sessionstore.IdleStore).ObserveIdle(ctx, guard)
+			require.NoError(t, err)
+			ok, err := s.(sessionstore.IdleStore).ProposeIdle(ctx, guard, obs, guard.ExpiresAt)
+			require.NoError(t, err)
+			require.True(t, ok)
+			obs.Proposed = true
+			record = mediaworker.IdleWorkerRecord{Target: mediaworker.IdleWorkerTarget{Name: "retired", Instance: "old", Generation: obs.Generation, Sequence: obs.Sequence, Address: netip.MustParseAddrPort("127.0.0.1:24496")}}
+			require.NoError(t, s.(sessionstore.WorkerIdleStore).SwapWorkerIdle(ctx, guard, obs, "retired", nil, record.Bytes()))
+			require.NoError(t, s.(sessionstore.IdleStore).WithdrawIdle(ctx, guard, obs))
+		})
+		require.False(t, p.AdmissionReady(), "an inherited worker stop keeps readiness closed with idle off")
+		guard := p.restart.guard.Load().lease
+		gate, err := s.(sessionstore.IdleStore).ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		require.NoError(t, s.(sessionstore.WorkerIdleStore).SwapWorkerIdle(ctx, guard, gate, "retired", record.Bytes(), nil))
+		require.True(t, p.AdmissionReady(), "only the fence closed readiness")
+	})
+}

@@ -160,7 +160,12 @@ func (m *Memory) DispatchFenced(ctx context.Context) (bool, error) {
 func (r *Redis) HasIdleHistory(ctx context.Context) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
 	defer cancel()
-	fields, err := r.client.HMGet(ctx, r.controlKey()+":wake", "sequence").Result()
+	var fields []any
+	err := r.retryRead(ctx, "idle_history", func() error {
+		var err error
+		fields, err = r.client.HMGet(ctx, r.controlKey()+":wake", "sequence").Result()
+		return err
+	})
 	if err != nil {
 		return false, err
 	}
@@ -170,6 +175,11 @@ func (r *Redis) HasIdleHistory(ctx context.Context) (bool, error) {
 func (r *Redis) DispatchFenced(ctx context.Context) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
 	defer cancel()
-	count, err := r.client.HLen(ctx, r.retirementKey()).Result()
+	var count int64
+	err := r.retryRead(ctx, "dispatch_fence", func() error {
+		var err error
+		count, err = r.client.HLen(ctx, r.retirementKey()).Result()
+		return err
+	})
 	return count != 0, err
 }
