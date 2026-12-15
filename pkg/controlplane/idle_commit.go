@@ -114,16 +114,24 @@ func (p *Plane) idleCommitReadyLocked(relays []RelayBinding) ([]string, bool) {
 
 var errIdleMargin = errors.New("controlplane: clock margin leaves no idle commit authority")
 
-// retireIdle refuses mutations, joins managed work and renews under the
-// retirement lease before the one conditional commit. A decline returns
-// control to ordinary operation; the next idle check retries.
+// retireIdle joins managed work and rechecks the proposal before it takes the
+// retirement lease, so that lease is only taken while no work is open. A
+// decline returns control to ordinary operation; RunManaged backs off.
 func (p *Plane) retireIdle(ctx context.Context, r idleRetirement, stopWork func()) (bool, error) {
+	stopWork() // refuses mutations until RunManaged restarts work
+	guard := p.restart.guard.Load()
+	if guard == nil || !time.Now().Before(guard.deadline) {
+		return false, ErrNotReady
+	}
+	fresh, err := p.store.(sessionstore.IdleStore).ObserveIdle(ctx, guard.lease)
+	if err != nil || !idleProposalCurrent(fresh, r.obs, guard.lease.Epoch) {
+		return false, err
+	}
 	p.restart.retiring.Store(true)
-	p.restart.ready.Store(false)
 	p.rebuildPhase("retiring", nil)
-	stopWork()
 	committed, err := p.commitIdle(ctx, r)
 	if committed {
+		p.restart.committed.Store(true)
 		p.restart.guard.Store(nil)
 		p.rebuildPhase("idle", nil)
 		return true, nil
@@ -131,6 +139,32 @@ func (p *Plane) retireIdle(ctx context.Context, r idleRetirement, stopWork func(
 	p.restart.retiring.Store(false)
 	p.clampRetirementAuthority()
 	return false, err
+}
+
+// idleProposalCurrent reports whether the proposal that requested the commit
+// is still open for this tenure with no work admitted since.
+func idleProposalCurrent(fresh, requested sessionstore.IdleObservation, epoch uint64) bool {
+	return fresh.Proposed && !fresh.Busy && fresh.Generation == requested.Generation && fresh.Sequence == requested.Sequence && fresh.Proposer == epoch
+}
+
+// idleCommitBackoff spaces commit attempts after one that did not commit.
+// Each attempt pauses work and holds the retirement lease.
+func (p *Plane) idleCommitBackoff() time.Duration {
+	return max(p.config.IdleQuietInterval, RetirementLeaseTTL)
+}
+
+// publishGuard stores the guard of an acknowledged renewal. Its authority was
+// chosen when the reply arrived; recheck the retirement state after storing.
+// A retirement that ended meanwhile returns to the ordinary lease, and a
+// commit released the tenure, so a late reply restores no authority.
+func (p *Plane) publishGuard(g *controlGuard) {
+	p.restart.guard.Store(g)
+	switch {
+	case p.restart.committed.Load():
+		p.restart.guard.Store(nil)
+	case !p.restart.retiring.Load():
+		p.clampRetirementAuthority()
+	}
 }
 
 // A delayed one-second renewal can execute after a retirement renewal and
@@ -159,7 +193,8 @@ func (p *Plane) clampRetirementAuthority() {
 }
 
 // commitIdle waits for one renewal acknowledged under the retirement lease.
-// A lost reply is settled by rereading the primary, never by assumption.
+// A lost reply is settled by rereading the primary after the cutoff, never
+// by assumption. Mutations stay refused until the outcome is known.
 func (p *Plane) commitIdle(ctx context.Context, r idleRetirement) (bool, error) {
 	commits, ok := p.store.(sessionstore.IdleCommitStore)
 	if !ok {
@@ -180,7 +215,7 @@ func (p *Plane) commitIdle(ctx context.Context, r idleRetirement) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	if !fresh.Proposed || fresh.Busy || fresh.Generation != r.obs.Generation || fresh.Sequence != r.obs.Sequence || fresh.Proposer != guard.lease.Epoch {
+	if !idleProposalCurrent(fresh, r.obs, guard.lease.Epoch) {
 		return false, nil
 	}
 	// The same tenure may have renewed since the observation was requested.
@@ -197,10 +232,20 @@ func (p *Plane) commitIdle(ctx context.Context, r idleRetirement) (bool, error) 
 	if err == nil {
 		return committed, nil
 	}
-	// Only a commit replaces or removes the desired generation.
-	settled, readErr := commits.IdleCommitted(ctx, fresh.Generation)
-	if readErr != nil {
-		return false, errors.Join(err, readErr)
+	// The script may still run until the cutoff. Wait past it, by the clock
+	// margin, before the reread: only a commit replaces or removes the
+	// desired generation, so the answer is then final.
+	if !restartWait(ctx, time.Until(guard.deadline)) {
+		return false, errors.Join(err, ctx.Err())
 	}
-	return settled, err
+	for {
+		settled, readErr := commits.IdleCommitted(ctx, fresh.Generation)
+		if readErr == nil {
+			return settled, err
+		}
+		p.restartLog("idle-commit-read", "idle commit outcome unknown; retrying: %v", readErr)
+		if !restartWait(ctx, controlRenewInterval) {
+			return false, errors.Join(err, readErr)
+		}
+	}
 }

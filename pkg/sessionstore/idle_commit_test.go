@@ -194,6 +194,22 @@ func TestIdleCommitRequiresEveryCondition(t *testing.T) {
 			swap(f.workerRecord(true), f.workerRecord(false))
 			return func() { swap(f.workerRecord(false), f.workerRecord(true)) }
 		}},
+		{"fenced-unregistered-worker", func(t *testing.T, f *idleCommitFixture) func() {
+			// The stop target outlives its registration; the fence alone
+			// still requires the confirmed stop.
+			swap := func(from, to json.RawMessage) {
+				require.NoError(t, f.s.(WorkerIdleStore).SwapWorkerIdle(t.Context(), f.guard, f.obs, "w", from, to))
+			}
+			swap(f.workerRecord(true), f.workerRecord(false))
+			require.NoError(t, f.s.(ControlStore).PutControlRecord(t.Context(), f.guard, "worker:w", nil))
+			return func() { swap(f.workerRecord(false), f.workerRecord(true)) }
+		}},
+		{"relay-relaunch-evidence", func(t *testing.T, f *idleCommitFixture) func() {
+			// Rejoin evidence means a stopped member runs again. The store
+			// records it only while no proposal is open, so place it directly.
+			setRelayRejoin(t, f.s, true)
+			return func() { setRelayRejoin(t, f.s, false) }
+		}},
 		{"unretired-worker", func(t *testing.T, f *idleCommitFixture) func() {
 			control := f.s.(ControlStore)
 			require.NoError(t, control.PutControlRecord(t.Context(), f.guard, "worker:late", json.RawMessage(`{"name":"late"}`)))
@@ -323,5 +339,26 @@ func setLiveMember(t *testing.T, s Store, id string, present bool) {
 		}
 	default:
 		t.Fatalf("no live membership fixture for %T", s)
+	}
+}
+
+func setRelayRejoin(t *testing.T, s Store, present bool) {
+	t.Helper()
+	switch store := s.(type) {
+	case *Memory:
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.relayRejoins = nil
+		if present {
+			store.relayRejoins = map[string]map[string]string{"default": {"active": "fresh-active"}}
+		}
+	case *Redis:
+		if present {
+			require.NoError(t, store.client.HSet(t.Context(), store.retirementKey(), "relay-rejoin:default", `{"active":"fresh-active"}`).Err())
+		} else {
+			require.NoError(t, store.client.HDel(t.Context(), store.retirementKey(), "relay-rejoin:default").Err())
+		}
+	default:
+		t.Fatalf("no relay rejoin fixture for %T", s)
 	}
 }

@@ -120,7 +120,10 @@ type restartState struct {
 	stopping       atomic.Bool
 	// retiring refuses mutations and renews under RetirementLeaseTTL while
 	// RunManaged attempts the idle commit. It never claims a new tenure.
-	retiring  atomic.Bool
+	retiring atomic.Bool
+	// committed marks this tenure released by its idle commit. A renewal
+	// reply still in flight never restores its guard.
+	committed atomic.Bool
 	retire    chan idleRetirement
 	authority chan struct{}
 	logs      map[string]time.Time
@@ -436,10 +439,7 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 				wasAuthoritative := p.controlAuthority()
 				wasHealthy := p.restart.healthy.Swap(true)
 				p.restart.renewalFailed.Store(false)
-				p.restart.guard.Store(&controlGuard{lease: lease, deadline: deadline, ttl: p.authorityTTL(reply.ttl)})
-				if !p.restart.retiring.Load() {
-					p.clampRetirementAuthority() // retirement may have ended during this reply
-				}
+				p.publishGuard(&controlGuard{lease: lease, deadline: deadline, ttl: p.authorityTTL(reply.ttl)})
 				p.restart.mu.Lock()
 				if p.restart.status.LeaseWait == 0 {
 					p.restart.status.LeaseWait = time.Since(p.restart.status.Started)
@@ -526,6 +526,7 @@ func (p *Plane) RunManaged(ctx context.Context, workers []FixedWorker) error {
 	}
 	defer func() { stop(); stopRenew(); <-renewDone }()
 	var built uint64
+	var retryRetirement time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -539,12 +540,20 @@ func (p *Plane) RunManaged(ctx context.Context, workers []FixedWorker) error {
 			}
 			return fmt.Errorf("controlplane: detector stopped unexpectedly: %v", err)
 		case retirement := <-p.restart.retire:
+			// Each attempt pauses work and takes the longer lease. After one
+			// that did not commit, wait before honoring the next request.
+			if time.Now().Before(retryRetirement) {
+				continue
+			}
 			committed, err := p.retireIdle(ctx, retirement, stop)
 			if committed {
 				return ErrIdleCommitted
 			}
+			retryRetirement = time.Now().Add(p.idleCommitBackoff())
 			if err != nil {
 				p.restartLog("idle-commit", "idle commit not completed; control resumes: %v", err)
+			} else {
+				p.restartLog("idle-commit", "idle commit refused: the proposal or the deployment changed; control resumes")
 			}
 			continue
 		default:

@@ -171,34 +171,44 @@ func TestIdleCommitEndsManagedControl(t *testing.T) {
 	})
 }
 
+// readyIdleRetirement drives one tenure through its proposal and a released
+// relay slot until the idle check requests the commit.
+func readyIdleRetirement(t *testing.T, store sessionstore.Store) (*Plane, idleRetirement, *controlGuard) {
+	t.Helper()
+	ctx := t.Context()
+	r := &flakyIdleRelay{}
+	p := NewWithConfig(r, store, Config{IdleQuietInterval: time.Hour})
+	authorizeLongControl(t, p)
+	_, err := p.EnableStoreProfile(ctx)
+	require.NoError(t, err)
+	p.SetRelayReady(true)
+	long := p.restart.guard.Load()
+	var quiet idleWindow
+	require.NoError(t, p.checkIdle(ctx, nil, &quiet))
+	quiet.start = quiet.start.Add(-p.config.IdleQuietInterval)
+	require.NoError(t, p.checkIdle(ctx, nil, &quiet))
+	obs, err := store.(sessionstore.IdleStore).ObserveIdle(ctx, long.lease)
+	require.NoError(t, err)
+	require.True(t, obs.Proposed)
+	playRelayStop(t, store, long.lease, obs, func() { r.down.Store(true) })
+	require.NoError(t, p.checkIdle(ctx, nil, &quiet))
+	var retirement idleRetirement
+	select {
+	case retirement = <-p.restart.retire:
+	default:
+		t.Fatal("released relay and no workers did not request the commit")
+	}
+	require.Equal(t, []string{"relay"}, retirement.forwarders)
+	return p, retirement, long
+}
+
 // The clock-step margin is withheld from control authority. When it would
 // consume the rest, control declines without sending the commit.
 func TestIdleCommitDeclinesWhenMarginEatsAuthority(t *testing.T) {
 	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
 		ctx := t.Context()
-		r := &flakyIdleRelay{}
-		p := NewWithConfig(r, store, Config{IdleQuietInterval: time.Hour})
-		authorizeLongControl(t, p)
-		_, err := p.EnableStoreProfile(ctx)
-		require.NoError(t, err)
-		p.SetRelayReady(true)
-		long := p.restart.guard.Load()
-		var quiet idleWindow
-		require.NoError(t, p.checkIdle(ctx, nil, &quiet))
-		quiet.start = quiet.start.Add(-p.config.IdleQuietInterval)
-		require.NoError(t, p.checkIdle(ctx, nil, &quiet))
-		obs, err := store.(sessionstore.IdleStore).ObserveIdle(ctx, long.lease)
-		require.NoError(t, err)
-		require.True(t, obs.Proposed)
-		playRelayStop(t, store, long.lease, obs, func() { r.down.Store(true) })
-		require.NoError(t, p.checkIdle(ctx, nil, &quiet))
-		var retirement idleRetirement
-		select {
-		case retirement = <-p.restart.retire:
-		default:
-			t.Fatal("released relay and no workers did not request the commit")
-		}
-		require.Equal(t, []string{"relay"}, retirement.forwarders)
+		p, retirement, long := readyIdleRetirement(t, store)
+		obs := retirement.obs
 		p.restart.retiring.Store(true)
 		require.False(t, p.mutationReady(), "retirement refuses mutations")
 		p.restart.retiring.Store(false)
@@ -230,6 +240,96 @@ func TestIdleCommitDeclinesWhenMarginEatsAuthority(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, committed)
 	})
+}
+
+// A request can wait in the channel while a call arrives. Control rechecks
+// after joining its work and takes no retirement lease for a stale proposal.
+func TestIdleRetirementRechecksBeforeRetirementLease(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		ctx := t.Context()
+		p, retirement, long := readyIdleRetirement(t, store)
+		_, err := store.(sessionstore.WakeStore).ReserveWake(ctx, sessionstore.WakeRequest{ID: "create:late"}, 10*time.Second)
+		require.NoError(t, err)
+		joined := false
+		committed, err := p.retireIdle(ctx, retirement, func() { joined = true })
+		require.NoError(t, err, "a stale request is refused at once")
+		require.False(t, committed)
+		require.True(t, joined, "the recheck follows the join")
+		require.False(t, p.restart.retiring.Load())
+		require.Same(t, long, p.restart.guard.Load(), "no retirement renewal was awaited")
+		require.Equal(t, max(time.Hour, RetirementLeaseTTL), p.idleCommitBackoff())
+	})
+}
+
+// delayedCommit loses the commit reply while the script itself still runs
+// later, as a delayed command on the primary would.
+type delayedCommit struct {
+	*sessionstore.Memory
+	delay time.Duration
+	ran   chan bool
+}
+
+func (s *delayedCommit) CommitIdle(_ context.Context, lease sessionstore.ControlLease, c sessionstore.IdleCommit) (bool, error) {
+	go func() {
+		time.Sleep(s.delay)
+		ok, err := s.Memory.CommitIdle(context.Background(), lease, c)
+		s.ran <- ok && err == nil
+	}()
+	return false, context.DeadlineExceeded
+}
+
+// After a lost reply, a "not committed" reread is final only once the cutoff
+// has passed. Control waits out its local deadline for the attempt first.
+func TestIdleCommitSettlesLostReplyAfterCutoff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		delay   time.Duration
+		applied bool
+	}{
+		{"applied-before-cutoff", 200 * time.Millisecond, true},
+		{"refused-after-cutoff", 1800 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &delayedCommit{Memory: sessionstore.NewMemory(), delay: tc.delay, ran: make(chan bool, 1)}
+			p, retirement, long := readyIdleRetirement(t, store)
+			// 2.5 s of authority less the 1 s margin puts the cutoff 1.5 s out.
+			deadline := time.Now().Add(2500 * time.Millisecond)
+			p.restart.guard.Store(&controlGuard{lease: long.lease, deadline: deadline, ttl: RetirementLeaseTTL})
+			committed, err := p.commitIdle(t.Context(), retirement)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.False(t, time.Now().Before(deadline), "the reread waits out the attempt")
+			require.Equal(t, tc.applied, <-store.ran)
+			require.Equal(t, tc.applied, committed)
+		})
+	}
+}
+
+// A renewal reply's authority is chosen when it arrives. Retirement can end,
+// or the commit can release the tenure, before its guard is stored.
+func TestRenewalReplyAfterRetirementEnds(t *testing.T) {
+	p := New(&flakyIdleRelay{}, sessionstore.NewMemory())
+	require.NoError(t, p.EnableRestart())
+	lease := sessionstore.ControlLease{Holder: "control", Epoch: 1}
+	started := time.Now()
+	retirementGuard := func() *controlGuard {
+		return &controlGuard{lease: lease, deadline: started.Add(RetirementLeaseTTL), ttl: RetirementLeaseTTL}
+	}
+	p.restart.retiring.Store(true)
+	p.publishGuard(retirementGuard())
+	require.Equal(t, RetirementLeaseTTL, p.restart.guard.Load().ttl)
+	// A declined attempt ended retirement while the reply was in flight.
+	p.restart.retiring.Store(false)
+	p.publishGuard(retirementGuard())
+	g := p.restart.guard.Load()
+	require.Equal(t, ControlLeaseTTL, g.ttl)
+	require.Equal(t, started.Add(ControlLeaseTTL), g.deadline)
+	// The commit released the tenure: a late reply restores no authority.
+	p.restart.retiring.Store(true)
+	p.restart.committed.Store(true)
+	p.restart.guard.Store(nil)
+	p.publishGuard(retirementGuard())
+	require.Nil(t, p.restart.guard.Load())
+	require.False(t, p.controlAuthority())
 }
 
 // Control requests the commit only after every worker confirmed its stop and

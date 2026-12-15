@@ -215,9 +215,13 @@ so the margin would consume all of it. Control therefore renews under a
 About 4 s of authority remain for the commit. Ordinary operation keeps the
 1 s lease, so live-call recovery is unchanged. A delayed 1 s renewal can
 still shorten the store lease, but never below the retirement renewal's
-start plus 1 s. During retirement control runs only operations that check
-the lease on the store, and it returns to the 1 s local deadline when the
-attempt ends. Accepted cost: if control dies during retirement, a successor and the
+start plus 1 s. Control takes the retirement lease only after it has joined
+its managed work and reread an open proposal with no admitted work. During
+retirement control refuses mutations. Worker link and relay registration
+handlers, which check only local authority, still run; their store writes
+check the lease. Control returns to the 1 s local deadline when the attempt
+ends, and spaces further attempts. After a commit, a renewal reply still in
+flight restores no authority. Accepted cost: if control dies during retirement, a successor and the
 next call can wait up to the retirement lease once. Rejected: a 250 ms
 margin (managed-store failover steps can be larger) and a longer lease
 everywhere (slower live-call failover).
@@ -227,13 +231,18 @@ the control holder and epoch, that this tenure proposed or adopted the
 proposal, the generation, the unchanged mutation sequence, the cutoff, no
 pending reservation, empty live and pending membership, no unfinished
 cleanup, a confirmed stop for every saved worker registration and every
-worker stop target, and a released slot for every relay control saw
-serving and every relay stop target, with no relaunch evidence. It then
+worker stop target, and released slots for every relay stop target, with
+no relaunch evidence. Relay safety comes from this roster check: every
+member that joined a frozen slot left its receipt before the slot released.
+The forwarder list control sends must name forwarders of released slots,
+and for a named relay control takes it from the slot's own roster. It then
 removes the desired generation, advances the sequence and releases exactly
 the committing tenure. Stop fences and receipts remain, so the next
 generation relaunches the same members at their retained addresses.
 A lost reply is settled by rereading the desired generation from the
-primary: only a commit removes it.
+primary: only a commit removes it. The script can still run until the
+cutoff, so control stays in retirement and rereads only after its local
+deadline for the attempt, which is the cutoff plus the clock margin.
 
 ## 4. Workers, relay and standby during idle and wake
 
