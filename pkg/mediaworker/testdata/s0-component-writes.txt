@@ -1,78 +1,46 @@
-resume source
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=792
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=2580
-ticks source
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=791
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1107
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=791
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1107
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=791
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1107
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=791
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1107
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=791
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1107
-control source
-control receipt checkpointed=false
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=908
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1224
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=908
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1224
-export source
-resume target
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=908
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1224
-ticks target
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=908
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1224
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=908
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1224
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=908
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1224
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=908
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1224
-component kind=1 format=10 length=1334
-component kind=2 format=12 length=908
-component kind=3 format=10 length=23
-component kind=4 format=10 length=25
-commit state_version=1 written=1224
-end target
++0s resume source
++0s claim epoch=1 ok
++0s clock ok
++0s renew epoch=1 ttl=34s ok
++0s clock ok
++0s commit epoch=1 state_version=1 written=2628 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=840 sha256=382329e015a4e39f] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++0s ticks source
++100ms clock ok
++100ms commit epoch=1 state_version=1 written=1155 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=839 sha256=ca4ec30c2e1d0a8e] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++200ms clock ok
++200ms commit epoch=1 state_version=1 written=1155 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=839 sha256=ce776201c9975f38] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++300ms clock ok
++300ms commit epoch=1 state_version=1 written=1155 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=839 sha256=50a9103d0db2d8ad] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++330ms renew epoch=1 ttl=34s ok
++400ms clock ok
++400ms commit epoch=1 state_version=1 written=1155 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=839 sha256=6aa2a55fb59815ac] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++500ms clock ok
++500ms commit epoch=1 state_version=1 written=1155 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=839 sha256=e0df2c7448f4099f] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++500ms control source
++500ms control receipt event=control/e17bdd5e46dda0616409a6fb414c939e9877192375dd486497cc0198fc049b84 checkpointed=false
++600ms clock ok
++600ms commit epoch=1 state_version=1 written=1272 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=956 sha256=384075554f87b305] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++660ms renew epoch=1 ttl=34s ok
++700ms clock ok
++700ms commit epoch=1 state_version=1 written=1272 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=956 sha256=57396980cc8b7774] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++700ms export source
++700ms resume target
++700ms transfer epoch=2 ok
++700ms clock ok
++700ms renew epoch=2 ttl=34s ok
++700ms clock ok
++700ms commit epoch=2 state_version=1 written=1272 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=956 sha256=306a4de684b2cd68] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++700ms ticks target
++800ms clock ok
++800ms commit epoch=2 state_version=1 written=1272 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=956 sha256=9056442f67047c13] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++900ms clock ok
++900ms commit epoch=2 state_version=1 written=1272 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=956 sha256=a065f20fef1ecff8] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++1s clock ok
++1s commit epoch=2 state_version=1 written=1272 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=956 sha256=6bddec55ba36d991] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++1.03s renew epoch=2 ttl=34s ok
++1.1s clock ok
++1.1s commit epoch=2 state_version=1 written=1272 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=956 sha256=c35dfa1db36b80d6] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++1.2s clock ok
++1.2s commit epoch=2 state_version=1 written=1272 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=956 sha256=c575df46d51f73c7] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++1.2s end target
++1.2s release epoch=2 ok
