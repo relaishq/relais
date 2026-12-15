@@ -33,10 +33,11 @@ func TestBlockedTransportKeepsSaveRestoreLocalAndExportLengthStable(t *testing.T
 		require.NoError(t, err)
 		a.Accepted()
 	}
-	require.LessOrEqual(t, len(a.accepted.Records), 32)
+	require.LessOrEqual(t, len(a.accepted.Records), outboxRecords+1)
 	require.LessOrEqual(t, len(a.accepted.encoded), outboxBytes)
-	require.Positive(t, a.accepted.GapID)
-	require.EqualValues(t, 999, a.accepted.Last)
+	gap := a.accepted.Records[len(a.accepted.Records)-1]
+	require.True(t, gap.isGap())
+	require.EqualValues(t, 999, gap.Last)
 	candidate := checkpoint{Sequence: 1, Version: 1, Working: []byte("local"), History: []byte("history")}
 	raw, err := json.Marshal(candidate)
 	require.NoError(t, err)
@@ -55,6 +56,12 @@ func TestBlockedTransportKeepsSaveRestoreLocalAndExportLengthStable(t *testing.T
 	again, err := a.SaveMoveOnly(ctx)
 	require.NoError(t, err)
 	require.Equal(t, frozen, again)
+	// A destination restores the trailing gap record with the move image.
+	destination := newAdapter(t)
+	destination.current = &outboxImage{Revision: a.current.Revision}
+	destination.restoreLength = len(frozen)
+	require.NoError(t, destination.RestoreMoveOnly(ctx, frozen))
+	require.Equal(t, a.current.Records, destination.accepted.Records)
 	// An unaccepted delivery retirement is rolled back without losing queued input.
 	update, err = json.Marshal(adapterUpdate{Delivered: a.current.Revision})
 	require.NoError(t, err)
@@ -110,8 +117,10 @@ func TestRestoreMoveOnlyRejectsInvalidImages(t *testing.T) {
 		{"revision", func(i *outboxImage) { i.Revision++ }},
 		{"order", func(i *outboxImage) { i.Records[0].ID = 2; i.Records[1].ID = 1 }},
 		{"record-id", func(i *outboxImage) { i.Records[1].ID = i.Revision + 1 }},
-		{"gap-id", func(i *outboxImage) { i.GapID = i.Revision + 1 }},
-		{"gap-range", func(i *outboxImage) { i.GapID = i.Revision; i.First = 9; i.Last = 8 }},
+		{"gap-range", func(i *outboxImage) { i.Records[1] = outboxRecord{ID: 2, First: 9, Last: 8} }},
+		{"gap-payload", func(i *outboxImage) {
+			i.Records[1] = outboxRecord{ID: 2, First: 8, Last: 9, Event: agent.Event{Playback: &agent.PlaybackNotice{Turn: 2}}}
+		}},
 		{"event-kind", func(i *outboxImage) { i.Records[0].Event.Kind = "unknown" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

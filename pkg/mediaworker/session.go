@@ -29,7 +29,6 @@ import (
 	"github.com/relaishq/relais/internal/workerprobe"
 	"github.com/relaishq/relais/pkg/agent"
 	"github.com/relaishq/relais/pkg/framecache"
-	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 const (
@@ -83,8 +82,6 @@ type session struct {
 	exportScratch      *moveScratch
 	moveClosed         bool
 	agent              *agentHost
-	storeClock         time.Time // guarded by mu; last successful store-clock observation
-	storeClockAt       time.Time
 	sideEffectLaunches uint64           // guarded by mu; process-local diagnostic, never checkpointed
 	lastTaskLaunch     *AgentTaskLaunch // guarded by mu; bounded last-launch witness
 	id                 string           // state.ID; never changes
@@ -93,7 +90,7 @@ type session struct {
 
 	mu           sync.Mutex
 	state        sessionState
-	lease        sessionstore.Lease // guarded by mu; never part of the media snapshot
+	unit         ownedUnit // guarded by mu; one call is one unit (ADR 0020 §2)
 	dtlsConn     *dtls.Conn
 	srtpIn       *srtp.Context // decrypts caller to worker
 	srtpOut      *srtp.Context // encrypts worker to caller
@@ -590,7 +587,7 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 		}
 	}
 	out := rtp.Packet{Header: header, Payload: in.Payload}
-	n, err := out.MarshalTo(s.plainBuf)
+	n, err := marshalRTP(s.plainBuf, &out)
 	if err != nil {
 		s.log.Debugf("session %s: marshal echo packet: %v", s.id, err)
 
@@ -635,6 +632,21 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 	}
 	workerprobe.AfterEcho(s.worker.localAddr, s.ctx, s.id, s.plainBuf[:n])
 	return
+}
+
+// marshalRTP marshals p into a reused buffer. pion/rtp MarshalTo writes only
+// the final padding-length byte, so the rest of the padding would keep the
+// previous packet's bytes; they are zeroed here, as Marshal leaves them (#726).
+func marshalRTP(buf []byte, p *rtp.Packet) (int, error) {
+	n, err := p.MarshalTo(buf)
+	if err != nil {
+		return 0, err
+	}
+	if p.Padding {
+		clear(buf[p.Header.MarshalSize()+len(p.Payload) : n-1])
+	}
+
+	return n, nil
 }
 
 // trackFor returns the outbound track that echoes a payload type, or nil.

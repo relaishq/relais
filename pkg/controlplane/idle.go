@@ -142,6 +142,11 @@ func (p *Plane) idleLocalClearLocked(fixed []FixedWorker) bool {
 		}
 	}
 	for _, w := range p.workers {
+		// Only fixed names have a retained launch configuration. Let ordinary
+		// dynamic retirement remove an ephemeral worker before proposing idle.
+		if p.dynamicWorkerName(w.name) {
+			return false
+		}
 		// A completed operator drain can leave a healthy, empty worker.
 		o := &w.observation
 		if o.idle == nil && (o.dead || o.recovering || o.livenessUnknown || o.relayPending || o.linkDown) {

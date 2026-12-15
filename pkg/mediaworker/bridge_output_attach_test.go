@@ -13,7 +13,7 @@ func TestBridgeExactMoveReattachesSameBot(t *testing.T) {
 	s := rig.s
 	submitBridge(t, s, scope, 1, 1)
 	s.mu.Lock()
-	s.lease.Epoch = scope.Epoch + 1
+	s.unit.lease.Epoch = scope.Epoch + 1
 	s.mu.Unlock()
 	api, ok := any(s.worker).(interface {
 		ReattachBridgeOutput(BridgeOutputScope, uint64) error
@@ -45,7 +45,7 @@ func TestBridgeEpochTransferPreservesPackedConflictEvidence(t *testing.T) {
 	frozen := s.exportBridgeLocked()
 	before, _ := json.Marshal(frozen)
 	require.NotEmpty(t, s.agent.v2.bridge.settled)
-	s.lease.Epoch = scope.Epoch + 1
+	s.unit.lease.Epoch = scope.Epoch + 1
 	s.mu.Unlock()
 	next := scope
 	next.Epoch++

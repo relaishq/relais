@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"testing"
@@ -321,4 +323,49 @@ func TestRetirementRetryUsesOriginalRequestKey(t *testing.T) {
 			require.Equal(t, 1, worker.calls)
 		})
 	}
+}
+
+func TestReadinessDuringOtherParticipantRetirement(t *testing.T) {
+	ctx := t.Context()
+	s := sessionstore.NewMemory()
+	w, _ := newWakeCreateWorker(t, s)
+	p := controlForWakeTest(t, s, w)
+	p.config.IdleQuietInterval = time.Minute
+	p.SetRelayReady(true)
+	check := func(ready bool) {
+		t.Helper()
+		require.Equal(t, ready, p.AdmissionReady())
+		status, err := p.Status(ctx)
+		require.NoError(t, err)
+		require.Equal(t, ready, status.Ready)
+		h := p.ProcessHandler()
+		rw := httptest.NewRecorder()
+		h.ServeHTTP(rw, httptest.NewRequest(http.MethodHead, "/private/admission", nil))
+		require.Equal(t, ready, rw.Code == http.StatusNoContent)
+		rw = httptest.NewRecorder()
+		h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/private/health", nil))
+		var health Health
+		require.NoError(t, json.Unmarshal(rw.Body.Bytes(), &health))
+		require.Equal(t, ready, health.State == Serving)
+	}
+	check(true)
+	guard := p.restart.guard.Load().lease
+	obs, err := s.ObserveIdle(ctx, guard)
+	require.NoError(t, err)
+	ok, err := s.ProposeIdle(ctx, guard, obs, guard.ExpiresAt)
+	require.NoError(t, err)
+	require.True(t, ok)
+	obs.Proposed = true
+	row := json.RawMessage(`{"confirmed":true}`)
+	require.NoError(t, s.SwapWorkerIdle(ctx, guard, obs, "other-worker", nil, row))
+	check(false)
+	slot := sessionstore.RelayIdleRoster{RelayIdleProposal: sessionstore.RelayIdleProposal{Generation: obs.Generation, Sequence: obs.Sequence, Slot: "stopped"}, Forwarder: "f", Epoch: 1, Members: []string{"f"}}
+	require.NoError(t, s.FreezeRelayIdle(ctx, guard, slot))
+	require.NoError(t, s.PrepareRelayIdleStop(ctx, guard, sessionstore.RelayIdleReceipt{RelayIdleProposal: slot.RelayIdleProposal, Instance: "f", Epoch: 1}))
+	_, err = s.ReserveWake(ctx, sessionstore.WakeRequest{ID: "racing"}, time.Second)
+	require.NoError(t, err)
+	gate, err := s.ObserveIdle(ctx, guard)
+	require.NoError(t, err)
+	require.NoError(t, s.SwapWorkerIdle(ctx, guard, gate, "other-worker", row, nil))
+	check(false)
 }

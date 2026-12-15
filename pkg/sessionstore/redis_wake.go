@@ -420,4 +420,29 @@ func (r *RedisWakeIngress) DesiredGeneration(ctx context.Context) (string, error
 	return reply[0], nil
 }
 
+// WorkerLaunchGeneration samples the primary without reserving or withdrawing idle.
+// A queued service-manager start rechecks this gate after the prior process exits.
+func (r *RedisWakeIngress) WorkerLaunchGeneration(ctx context.Context) (string, error) {
+	store := r.store
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	var fields []any
+	err := store.retryRead(ctx, "worker_launch", func() error {
+		var err error
+		fields, err = store.client.HMGet(ctx, store.controlKey()+":wake", "generation", "proposed").Result()
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	if fields[0] == nil || fields[1] == "1" {
+		return "", nil
+	}
+	gen, ok := fields[0].(string)
+	if !ok || gen == "" || fields[1] != nil && fields[1] != "0" {
+		return "", errors.New("sessionstore: invalid worker launch gate")
+	}
+	return gen, nil
+}
+
 func (r *RedisWakeIngress) Close() error { return r.store.Close() }

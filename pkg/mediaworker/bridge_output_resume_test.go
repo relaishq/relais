@@ -52,7 +52,7 @@ func TestBridgeOutputResumeReservesBridgeOnlyScratch(t *testing.T) {
 		seen.Store(target.moveBytes.Load())
 		return &acceptedEventAgent{}
 	}})
-	id, err := target.ResumeSession(data, ResumeOptions{Lease: s.lease})
+	id, err := target.ResumeSession(data, ResumeOptions{Lease: s.unit.lease})
 	require.NoError(t, err)
 	require.Equal(t, s.id, id)
 	require.Equal(t, int64(bridgeRecordCharge+160), seen.Load(), "bridge-only move must reserve its restore copy before constructing the agent")

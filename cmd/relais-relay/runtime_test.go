@@ -173,7 +173,7 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	require.Zero(t, status.Stats.RoutesRestored)
 	require.EqualValues(t, 1, status.Stats.RoutesRestoreSkipped)
 	require.Zero(t, status.Stats.RoutesRestoreFailed)
-	harness := enrolledRuntimeCaller(t, s, next)
+	harness := enrolledRuntimeCaller(t, s, next, false)
 	_, err = harness.Dial(ctx, callharness.CallOptions{Worker: 0})
 	require.ErrorContains(t, err, mediaworker.ErrCreatePending.Error(), "relay retirement still fences new call dispatch (#609)")
 }
@@ -212,7 +212,7 @@ func TestRestartedRelayAdmitsFreshDialOutMedia(t *testing.T) {
 	ready := readyCommand(t, first)
 	first.Stop()
 	replacement := startCommand(t, addr, prefix, "-media", ready.Media, "-leg", ready.Leg, "-http", strings.TrimPrefix(ready.HTTP, "http://"))
-	harness := enrolledRuntimeCaller(t, store, readyCommand(t, replacement))
+	harness := enrolledRuntimeCaller(t, store, readyCommand(t, replacement), true)
 	call, err := harness.Dial(ctx, callharness.CallOptions{Worker: 0})
 	require.NoError(t, err)
 	require.NoError(t, call.SendMedia(ctx, 500*time.Millisecond))
@@ -224,7 +224,7 @@ func TestRestartedRelayAdmitsFreshDialOutMedia(t *testing.T) {
 	require.Positive(t, report.Tracks[0].Packets)
 }
 
-func enrolledRuntimeCaller(t *testing.T, store sessionstore.Store, ready clusterprocess.Ready) *callharness.Harness {
+func enrolledRuntimeCaller(t *testing.T, store sessionstore.Store, ready clusterprocess.Ready, admissionReady bool) *callharness.Harness {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	t.Cleanup(cancel)
@@ -274,7 +274,7 @@ func enrolledRuntimeCaller(t *testing.T, store sessionstore.Store, ready cluster
 	// the same registry and control tenure used by a restarted controller.
 	registry := controlplane.RelayWorkerRegistry{}
 	require.Eventually(t, func() bool {
-		return registry.Sync(ctx, plane, remote) == nil && registry.Registered() == 1 && plane.AdmissionReady()
+		return registry.Sync(ctx, plane, remote) == nil && registry.Registered() == 1 && plane.RebuildStatus().Phase == "ready" && plane.AdmissionReady() == admissionReady
 	}, 5*time.Second, 20*time.Millisecond)
 	status, err = remote.Status(ctx)
 	require.NoError(t, err)

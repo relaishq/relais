@@ -256,8 +256,8 @@ func newMeasuredBridge(t *testing.T, longScope ...bool) (acceptedEventRig, Bridg
 	require.NoError(t, err)
 	counted := &bridgeMeasuredStore{Store: redis, component: redis}
 	s.worker.cfg.Relay.Owners = counted
-	s.lease = lease
-	s.storeClockAt = time.Time{}
+	s.unit.lease = lease
+	s.unit.storeClockAt = time.Time{}
 	s.worker.cfg.SnapshotInterval = 100 * time.Millisecond
 	s.worker.cfg.Agent.CallbackTimeout = 5 * time.Second
 	// Use the complete bridge working allowance after reserved host metadata,

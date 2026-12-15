@@ -302,3 +302,168 @@ func TestIdleWorkerWakeRequiresCurrentGeneration(t *testing.T) {
 		require.True(t, p.workers["w"].observation.relayPending)
 	})
 }
+
+// A control can lose both the confirm reply and its immediate readback before
+// a reservation withdraws the proposal. It still holds the exact pending record.
+func TestWorkerWakeAfterUnknownConfirm(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, s sessionstore.Store) {
+		ctx := t.Context()
+		p := NewWithConfig(&idleTestRelay{}, s, Config{IdleQuietInterval: time.Minute})
+		authorizeLongControl(t, p)
+		guard := p.restart.guard.Load().lease
+		idle := s.(sessionstore.IdleStore)
+		obs, err := idle.ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		ok, err := idle.ProposeIdle(ctx, guard, obs, guard.ExpiresAt)
+		require.NoError(t, err)
+		require.True(t, ok)
+		obs.Proposed = true
+		pending := mediaworker.IdleWorkerRecord{Target: mediaworker.IdleWorkerTarget{Name: "w", Instance: "retired", Generation: obs.Generation, Sequence: obs.Sequence, Address: netip.MustParseAddrPort("127.0.0.1:24495")}}
+		journal := s.(sessionstore.WorkerIdleStore)
+		confirmed := pending
+		confirmed.Confirmed = true
+		require.NoError(t, journal.SwapWorkerIdle(ctx, guard, obs, "w", nil, pending.Bytes()))
+		require.NoError(t, journal.SwapWorkerIdle(ctx, guard, obs, "w", pending.Bytes(), confirmed.Bytes()))
+		require.NoError(t, idle.WithdrawIdle(ctx, guard, obs))
+		gate, err := idle.ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		w := &registration{name: "w", instance: "successor", observation: workerObservation{rejoinedIdle: &workerRejoin{record: &pending, gate: gate}}}
+		p.workers[w.name] = w
+		w.instance = pending.Target.Instance
+		require.ErrorIs(t, p.finishWorkerWake(ctx, w), sessionstore.ErrWakeConflict, "the retired incarnation cannot consume a confirmed receipt")
+		w.instance = "successor"
+		w.observation.rejoinedIdle.gate.Generation = "superseded"
+		require.ErrorIs(t, p.finishWorkerWake(ctx, w), sessionstore.ErrWakeConflict, "a stale generation cannot clear a confirmed worker target")
+		w.observation.rejoinedIdle.gate = gate
+		changed := pending
+		changed.Target.Sequence++
+		w.observation.rejoinedIdle.record = &changed
+		require.ErrorIs(t, p.finishWorkerWake(ctx, w), sessionstore.ErrWakeConflict, "a different target cannot clear the fence")
+		w.observation.rejoinedIdle.record = &pending
+		require.NoError(t, p.finishWorkerWake(ctx, w))
+		require.Nil(t, w.observation.rejoinedIdle)
+		rows, err := p.restart.store.ControlRecords(ctx, guard)
+		require.NoError(t, err)
+		require.NotContains(t, rows, "idle-worker:w")
+	})
+}
+
+func TestWorkerWakeUsesPlaceableRelay(t *testing.T) {
+	ctx := t.Context()
+	s := sessionstore.NewMemory()
+	p := New(&idleTestRelay{}, s)
+	authorizeLongControl(t, p)
+	guard := p.restart.guard.Load().lease
+	obs, err := s.ObserveIdle(ctx, guard)
+	require.NoError(t, err)
+	ok, err := s.ProposeIdle(ctx, guard, obs, guard.ExpiresAt)
+	require.NoError(t, err)
+	require.True(t, ok)
+	obs.Proposed = true
+	record := &mediaworker.IdleWorkerRecord{Target: mediaworker.IdleWorkerTarget{Name: "w", Instance: "old", Sequence: obs.Sequence, Generation: obs.Generation}}
+	require.NoError(t, s.SwapWorkerIdle(ctx, guard, obs, "w", nil, record.Bytes()))
+	require.NoError(t, s.WithdrawIdle(ctx, guard, obs))
+	gate, err := s.ObserveIdle(ctx, guard)
+	require.NoError(t, err)
+	w := &registration{name: "w", instance: "new", observation: workerObservation{rejoinedIdle: &workerRejoin{record: record, gate: gate}}}
+	p.workers[w.name] = w
+	slot := RelayBinding{epoch: 2, draining: true, pairs: map[*registration]relayPairAck{w: {epoch: 2, instance: "new"}}}
+	p.relaySet = map[string]RelayBinding{"unreachable": {lost: true}, "paired": slot}
+	require.NoError(t, p.finishWorkerWake(ctx, w))
+	require.NotNil(t, w.observation.rejoinedIdle, "a drained pair cannot serve the racing call")
+	slot.draining = false
+	p.relaySet["paired"] = slot
+	require.NoError(t, p.finishWorkerWake(ctx, w))
+	require.Nil(t, w.observation.rejoinedIdle, "one fresh placeable pair is enough")
+}
+
+// When the stop reply is missing, a new incarnation must still remove the
+// predecessor's routes. A lost slot may not block enrollment on a usable one.
+func TestIdleReplacementJournalsLostRelayCleanup(t *testing.T) {
+	ctx := t.Context()
+	s := sessionstore.NewMemory()
+	_, remote, down := outageRelay(t, s, "lost", 1)
+	down.Store(true)
+	p := NewWithConfig(remote, s, Config{IdleQuietInterval: time.Minute})
+	authorizeLongControl(t, p)
+	guard := p.restart.guard.Load().lease
+	gate, err := s.ObserveIdle(ctx, guard)
+	require.NoError(t, err)
+	ok, err := s.ProposeIdle(ctx, guard, gate, guard.ExpiresAt)
+	require.NoError(t, err)
+	require.True(t, ok)
+	gate.Proposed = true
+	addr := netip.MustParseAddrPort("127.0.0.1:24495")
+	record := &mediaworker.IdleWorkerRecord{Target: mediaworker.IdleWorkerTarget{Generation: gate.Generation, Sequence: gate.Sequence, Instance: "old", Name: "w", Address: addr}}
+	require.NoError(t, s.SwapWorkerIdle(ctx, guard, gate, "w", nil, record.Bytes()))
+	require.NoError(t, s.WithdrawIdle(ctx, guard, gate))
+	status := mediaworker.WorkerStatus{Address: addr, Instance: "new", StoreProfile: true, InventoryKnown: true}
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/status" {
+			privateapi.Write(rw, status)
+			return
+		}
+		rw.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	p.relaySet = map[string]RelayBinding{"lost": {Relay: remote, instance: "lost", lost: true}}
+	w := &registration{name: "w", addr: addr, instance: "old", worker: &RemoteWorker{URL: srv.URL}, observation: workerObservation{idle: record}}
+	p.workers[w.name] = w
+	hb := HeartbeatRequest{Instance: "new", Address: addr}
+	challenge, err := p.wakeHeartbeat(ctx, w, hb)
+	require.NoError(t, err)
+	require.NotEmpty(t, challenge.Token)
+	hb.Token = challenge.Token
+	_, err = p.wakeHeartbeat(ctx, w, hb)
+	require.NoError(t, err)
+	rows, err := s.ControlRecords(ctx, guard)
+	require.NoError(t, err)
+	removal := routeRemoval{Slot: "lost", RelayInstance: "lost", Owner: sessionstore.OwnerID{Name: "w", Instance: "old"}, Address: addr}
+	require.Contains(t, rows, removal.key())
+	require.Contains(t, rows, "idle-worker:w", "registration alone cannot clear the deployment fence")
+}
+
+// A control started with idle off still honours a worker stop inherited from a
+// control that used idle. A store without idle history keeps local probes.
+func TestIdleOffControlKeepsInheritedWorkerFence(t *testing.T) {
+	start := func(t *testing.T, s sessionstore.Store, fence func(*Plane)) *Plane {
+		t.Helper()
+		w, _ := newWakeCreateWorker(t, s)
+		p := controlForWakeTest(t, s, w)
+		p.SetRelayReady(true)
+		fence(p)
+		require.NoError(t, p.rebuild(t.Context(), nil))
+		return p
+	}
+	forBudgetRetryStores(t, func(t *testing.T, s sessionstore.Store) {
+		ctx := t.Context()
+		p := start(t, s, func(*Plane) {})
+		require.True(t, p.AdmissionReady())
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		require.True(t, p.admissionReady(canceled), "a deployment without idle history must not read the fence")
+		require.NoError(t, p.ReleaseControl(ctx))
+
+		var obs sessionstore.IdleObservation
+		var record mediaworker.IdleWorkerRecord
+		p = start(t, s, func(next *Plane) {
+			guard := next.restart.guard.Load().lease
+			var err error
+			obs, err = s.(sessionstore.IdleStore).ObserveIdle(ctx, guard)
+			require.NoError(t, err)
+			ok, err := s.(sessionstore.IdleStore).ProposeIdle(ctx, guard, obs, guard.ExpiresAt)
+			require.NoError(t, err)
+			require.True(t, ok)
+			obs.Proposed = true
+			record = mediaworker.IdleWorkerRecord{Target: mediaworker.IdleWorkerTarget{Name: "retired", Instance: "old", Generation: obs.Generation, Sequence: obs.Sequence, Address: netip.MustParseAddrPort("127.0.0.1:24496")}}
+			require.NoError(t, s.(sessionstore.WorkerIdleStore).SwapWorkerIdle(ctx, guard, obs, "retired", nil, record.Bytes()))
+			require.NoError(t, s.(sessionstore.IdleStore).WithdrawIdle(ctx, guard, obs))
+		})
+		require.False(t, p.AdmissionReady(), "an inherited worker stop keeps readiness closed with idle off")
+		guard := p.restart.guard.Load().lease
+		gate, err := s.(sessionstore.IdleStore).ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		require.NoError(t, s.(sessionstore.WorkerIdleStore).SwapWorkerIdle(ctx, guard, gate, "retired", record.Bytes(), nil))
+		require.True(t, p.AdmissionReady(), "only the fence closed readiness")
+	})
+}

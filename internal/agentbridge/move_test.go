@@ -157,11 +157,17 @@ func testConversationMovesLiveCall(t *testing.T, store sessionstore.Store) {
 			}
 		}
 	}
+	// No test depends on a 100 ms callback deadline under -race (#548): on a
+	// loaded host, race builds measured agent callbacks up to 340 ms and output
+	// admission up to 64 ms, so the defaults (100 ms, 50 ms) ended the call or
+	// refused output. The callback budget must stay under 0.75 s: a move drains
+	// bridge output until 2 callback budgets before its 1.5 s deadline.
+	limits := mediaworker.BridgeOutputLimits{AdmissionTimeout: 150 * time.Millisecond}
 	for _, name := range []string{"a", "b"} {
 		b, e := New(Config{URL: "ws://127.0.0.1:9102/bridge", Token: "isolated-test-token"})
 		require.NoError(t, e)
 		f := agenthost.Factory(b.Registration())
-		w, e := mediaworker.New(mediaworker.Config{Name: name, SplitCheckpoints: true, Agent: mediaworker.AgentConfig{Factory: f, Registrations: map[string]legacy.Factory{"bridge": f}}, Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
+		w, e := mediaworker.New(mediaworker.Config{Name: name, SplitCheckpoints: true, Agent: mediaworker.AgentConfig{Factory: f, Registrations: map[string]legacy.Factory{"bridge": f}, CallbackTimeout: 500 * time.Millisecond, BridgeOutput: limits}, Relay: &mediaworker.RelayConfig{Owners: store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 		require.NoError(t, e)
 		defer func() { require.NoError(t, w.Close()) }()
 		workers = append(workers, w)

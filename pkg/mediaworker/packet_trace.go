@@ -42,7 +42,7 @@ func (s *session) tracePacketTrigger(raw []byte, origin, trigger string) {
 	if s.worker.cfg.PacketTrace == nil || len(raw) < 8 {
 		return
 	}
-	packet := PacketTrace{SentAt: time.Now(), Worker: s.worker.LocalAddr(), SessionID: s.id, Epoch: s.lease.Epoch, Origin: origin, Bytes: len(raw), Trigger: trigger}
+	packet := PacketTrace{SentAt: time.Now(), Worker: s.worker.LocalAddr(), SessionID: s.id, Epoch: s.unit.lease.Epoch, Origin: origin, Bytes: len(raw), Trigger: trigger}
 	if isRTCP(raw) {
 		packet.Protocol = "SRTCP"
 		packet.SSRC = binary.BigEndian.Uint32(raw[4:8])

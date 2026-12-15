@@ -61,9 +61,9 @@ func (c *sessionCheckpoint) capture(kind checkpointCaptureKind, payload *movePay
 	exported := s.state
 	if exported.Agent.V2 != nil {
 		exported.Agent = cloneAgentState(s.state.Agent)
-		now := time.Now()
-		if !s.storeClockAt.IsZero() {
-			now = s.storeClock.Add(time.Since(s.storeClockAt))
+		now, ok := s.unit.storeNow()
+		if !ok {
+			now = time.Now()
 		}
 		exported.Agent.V2.Quota = c.captureSnapshotQuotaMode(now, true)
 		payload.ControlAck = c.controlAck

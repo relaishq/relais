@@ -59,7 +59,7 @@ func (w *Worker) AbortCarrierRestart(ctx context.Context, cmd CarrierCommand) er
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.carrier == nil || s.carrier.allocation != rec.CarrierAllocation || s.lease.Worker != rec.Owner || s.lease.Epoch != rec.Epoch {
+	if s.carrier == nil || s.carrier.allocation != rec.CarrierAllocation || s.unit.lease.Worker != rec.Owner || s.unit.lease.Epoch != rec.Epoch {
 		return ErrStaleTenure
 	}
 	saved, at, err := store.Carrier(ctx, rec.CallID)
@@ -120,7 +120,7 @@ func (w *Worker) ReleaseCarrier(ctx context.Context, cmd CarrierCommand) (sessio
 	}
 	s.mu.Lock()
 	inv := s.carrierInventoryLocked()
-	if inv == nil || s.lease.Worker != rec.Owner || s.lease.Epoch != rec.Epoch || inv.CarrierAllocation != rec.CarrierAllocation || inv.Generation != rec.Generation || s.currentLeg() == s.carrier.leg || s.pendingRestart != nil || s.fenced.Load() {
+	if inv == nil || s.unit.lease.Worker != rec.Owner || s.unit.lease.Epoch != rec.Epoch || inv.CarrierAllocation != rec.CarrierAllocation || inv.Generation != rec.Generation || s.currentLeg() == s.carrier.leg || s.pendingRestart != nil || s.fenced.Load() {
 		s.mu.Unlock()
 		return empty, ErrStaleTenure
 	}

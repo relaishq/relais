@@ -636,7 +636,7 @@ func (s *session) sendAgentAudioLocked(header rtp.Header, payload []byte, state 
 	header.Padding = false
 	header.PaddingSize = 0
 	out := rtp.Packet{Header: header, Payload: payload}
-	n, err := out.MarshalTo(s.plainBuf)
+	n, err := marshalRTP(s.plainBuf, &out)
 	if err != nil {
 		return err
 	}

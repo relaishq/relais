@@ -15,7 +15,7 @@ import (
 )
 
 func TestLinkCommandRejectsStaleEpoch(t *testing.T) {
-	s := &session{lease: sessionstore.Lease{Epoch: 4}}
+	s := &session{unit: ownedUnit{lease: sessionstore.Lease{Epoch: 4}}}
 	w := &Worker{sessions: map[string]*session{"call": s}}
 	served := 0
 	handler := w.LinkHandler(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) { served++; rw.WriteHeader(http.StatusNoContent) }))

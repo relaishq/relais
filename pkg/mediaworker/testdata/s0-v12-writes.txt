@@ -1,0 +1,18 @@
++0s claim epoch=1 ok
++0s clock ok
++0s renew epoch=1 ttl=34s ok
++0s clock ok
++0s put-state epoch=1 version=12 length=4096 sha256=ab7516230d1efdf7 ok
++0s ticks
++100ms clock ok
++100ms put-state epoch=1 version=12 length=4105 sha256=422b69c37c46aae9 ok
++200ms clock ok
++200ms put-state epoch=1 version=12 length=4105 sha256=cb4e0e1eb497411a ok
++300ms clock ok
++300ms put-state epoch=1 version=12 length=4105 sha256=92bfd46059b2c13d ok
++330ms renew epoch=1 ttl=34s ok
++400ms clock ok
++400ms put-state epoch=1 version=12 length=4105 sha256=e11e99b047650e84 ok
++500ms clock ok
++500ms put-state epoch=1 version=12 length=4105 sha256=5bcd682720e84ab8 ok
++500ms export

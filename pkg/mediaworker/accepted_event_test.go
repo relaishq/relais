@@ -69,8 +69,8 @@ func newAcceptedEventRig(t *testing.T, bounds agenthost.Bounds, handlers map[str
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	s.worker.sessions = map[string]*session{s.id: s}
 	// A fixed, conservative output clock lets tests advance the pacer explicitly.
-	s.storeClock = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
-	s.storeClockAt = time.Now()
+	s.unit.storeClock = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	s.unit.storeClockAt = time.Now()
 	return acceptedEventRig{s, app, wire, store}
 }
 
@@ -240,8 +240,8 @@ func TestAcceptedEventPlaybackKeepsConcurrentPacerPrefix(t *testing.T) {
 				require.NoError(t, packet.Unmarshal(plain))
 				clocks = append(clocks, captureClock())
 				rig.s.mu.Lock()
-				rig.s.storeClock = rig.s.storeClock.Add(time.Second)
-				rig.s.storeClockAt = time.Now()
+				rig.s.unit.storeClock = rig.s.unit.storeClock.Add(time.Second)
+				rig.s.unit.storeClockAt = time.Now()
 				rig.s.mu.Unlock()
 				return packet
 			}

@@ -173,8 +173,8 @@ func taskDetail(detail string) string {
 func (s *session) taskNow() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.storeClockAt.IsZero() {
-		return s.storeClock.Add(time.Since(s.storeClockAt))
+	if now, ok := s.unit.storeNow(); ok {
+		return now
 	}
 	// Direct, storeless sessions have a single process clock domain.
 	return time.Now()
@@ -545,8 +545,8 @@ func (s *session) launchTasks() {
 	}
 }
 func (s *session) taskClockLocked() time.Time {
-	if !s.storeClockAt.IsZero() {
-		return s.storeClock.Add(time.Since(s.storeClockAt))
+	if now, ok := s.unit.storeNow(); ok {
+		return now
 	}
 	return time.Now()
 }

@@ -108,3 +108,25 @@ printf '%s\n' "$*" >> "$0.calls"
 	const start = "start --no-block --no-ask-password -- relais-control@current.service\n"
 	require.Equal(t, start+start, string(calls))
 }
+
+func TestWorkerUnitStartsOnlyForOpenGeneration(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	logPath := filepath.Join(dir, "systemctl.calls")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\n"), 0700))
+	generation := "older"
+	driver, err := NewLocalDriver([]string{"a", "b"}, func(context.Context) (string, error) { return generation, nil })
+	require.NoError(t, err)
+	const control = "start --no-block --no-ask-password -- relais-control@desired.service\n"
+	for _, gate := range []string{"older", "", "desired"} {
+		generation = gate
+		require.NoError(t, driver.EnsureRunning(t.Context(), "desired"))
+	}
+	got, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	require.Equal(t, control+control+control+"start --no-block --no-ask-password -- relais-worker@a.service relais-worker@b.service\n", string(got))
+	for _, bad := range []string{"", "../../unit", "*", "bad@worker", "--now"} {
+		_, err := NewLocalDriver([]string{bad}, nil)
+		require.Error(t, err)
+	}
+}

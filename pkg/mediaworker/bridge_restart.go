@@ -113,7 +113,7 @@ func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]
 		s.mu.Unlock()
 		return ErrBridgeOutputMoving
 	}
-	if b.state == nil || r.next.Epoch != s.lease.Epoch {
+	if b.state == nil || r.next.Epoch != s.unit.lease.Epoch {
 		s.mu.Unlock()
 		return ErrBridgeOutputScope
 	}
@@ -127,7 +127,7 @@ func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]
 		s.mu.Unlock()
 		return ErrBridgeOutputScope
 	}
-	lease := s.lease
+	lease := s.unit.lease
 	s.mu.Unlock()
 	store := s.worker.cfg.Relay.Owners.(sessionstore.ComponentStore)
 	ctx, cancel := context.WithTimeout(r.ctx, ownershipTimeout)
@@ -198,7 +198,7 @@ func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]
 	}
 	s.mu.Lock()
 	// No actor callback can interleave. Recheck ownership after the local callback.
-	if r.ctx.Err() != nil || s.fenced.Load() || s.agent.paused || r.next.Epoch != s.lease.Epoch {
+	if r.ctx.Err() != nil || s.fenced.Load() || s.agent.paused || r.next.Epoch != s.unit.lease.Epoch {
 		s.mu.Unlock()
 		c.rollback(before)
 		if restoreErr := s.agentCall(func(ctx context.Context) error {

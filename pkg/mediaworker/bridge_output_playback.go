@@ -64,7 +64,7 @@ func (s *session) paceBridgeLocked() (time.Duration, error) {
 	p := &s.agent.v2.playback
 	b := s.agent.v2.bridge
 	defer b.signalChange()
-	if b.state == nil || len(p.bridgeQueue) == 0 || (s.lease.Epoch > 0 && b.state.Scope.Epoch != s.lease.Epoch) {
+	if b.state == nil || len(p.bridgeQueue) == 0 || (s.unit.lease.Epoch > 0 && b.state.Scope.Epoch != s.unit.lease.Epoch) {
 		return time.Hour, nil
 	}
 	base := b.state

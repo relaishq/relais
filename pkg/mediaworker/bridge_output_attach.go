@@ -37,7 +37,7 @@ func (w *Worker) ReattachBridgeOutput(scope BridgeOutputScope, last uint64) erro
 	old := BridgeOutputScope(b.state.Scope)
 	expected := old
 	expected.Epoch = scope.Epoch
-	if !scope.valid(s.id) || scope != expected || scope.Epoch != s.lease.Epoch || scope.Epoch < old.Epoch {
+	if !scope.valid(s.id) || scope != expected || scope.Epoch != s.unit.lease.Epoch || scope.Epoch < old.Epoch {
 		return ErrBridgeOutputScope
 	}
 	if s.fenced.Load() || s.agent.paused {
