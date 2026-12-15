@@ -142,6 +142,8 @@ func TestChromeRelayChange(t *testing.T) {
 	defer func() { stop(); <-heartbeatDone }()
 	script, err := os.ReadFile("chrome_page.js")
 	require.NoError(t, err)
+	cold, err := os.ReadFile("../relais-demo/web/cold-caller.js")
+	require.NoError(t, err)
 	recovery, err := os.ReadFile("../relais-demo/web/relay-change.js")
 	require.NoError(t, err)
 	mux := http.NewServeMux()
@@ -149,7 +151,7 @@ func TestChromeRelayChange(t *testing.T) {
 	mux.Handle("/calls/", plane.Handler())
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = fmt.Fprintf(w, "<!doctype html><body><script>%s\n//# sourceURL=relais-relay-change.js\n</script><script>%s</script>", recovery, script)
+		_, _ = fmt.Fprintf(w, "<!doctype html><body><script>%s</script><script>%s\n//# sourceURL=relais-relay-change.js\n</script><script>%s</script>", cold, recovery, script)
 	})
 	server := chromeHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/calls" {
@@ -191,8 +193,9 @@ func TestChromeRelayChange(t *testing.T) {
 	require.Empty(t, initial.Error)
 	require.Empty(t, initial.Ended)
 	id := strings.TrimPrefix(initial.Path, "/calls/")
-	_, assignment, err := store.RelayOwner(ctx, id)
+	assignment, confirmation, err := store.RelayConfirmation(ctx, id)
 	require.NoError(t, err)
+	require.Equal(t, sessionstore.RelayConfirmDecode, confirmation.Mode, "Chrome must exercise decoded-media confirmation")
 	// A same-run three-second baseline. Each event contributes its largest
 	// observed pause per track, so pooling cannot hide a later stall in a window.
 	t.Log("CHROME_PHASE baseline")

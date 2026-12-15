@@ -34,6 +34,7 @@ const instrument=`
  };
  window.trackStopped=()=>{};
 `;
+vm.runInNewContext(fs.readFileSync(require.resolve('../web/cold-caller.js'),'utf8'),context);
 vm.runInNewContext(fs.readFileSync(require.resolve('../web/relay-change.js'),'utf8'),context);
 const source=fs.readFileSync(require.resolve('../web/demo.js'),'utf8');
 vm.runInNewContext(source.replace(/\}\)\(\);\s*$/,instrument+'})();'),context);

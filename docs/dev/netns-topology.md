@@ -143,7 +143,7 @@ namespace. The control handler and worker run together in the worker namespace.
 TURN's control and allocation sockets live on the fixture internet. Each trial
 starts a fresh Chrome profile, a single allocation and a new set of namespaces.
 This isolates the fixed STUN mapping from the previous trial's UDP conntrack
-state. The cold-only cases run with R1 absent. All cases use the memory store.
+state. The carrier-only cases run with R1 absent. All cases use the memory store.
 
 The home NAT maps Chrome to port 40000 toward STUN and 40001 toward the
 allocation. The worker creates one TURN permission per eligible offered IP and
@@ -167,6 +167,15 @@ TEST-NET address. Untagged carrier placements require a public IPv4 candidate.
 - **Blocked UDP.** The home NAT drops forwarded UDP. Chrome submits its
   gathered offer, the fixture rejects it before creating a session, and the
   firewall counter must show traffic. A separate SDP test covers mDNS-only offers.
+
+The same cold lane also serves the cluster demo page in two cases.
+`demo-carrier` requires fresh non-concealed audio and decoded video through
+the TURN allocation within 5 s of starting the call. In `demo-fallback`, the
+home NAT uses a different source IP for the allocation. The fixture opens the
+event stream after control records the nomination failure. The page must make
+one new host-wait create and decode both media tracks through the host relay.
+The fixture supplies demo status and signaling IDs. Both paths use real
+workers and local media sockets.
 
 The `chrome-turn-carrier-cold` artifact contains the runner/browser version, wire
 events for the translated tuple, consent and nomination timings, and Chrome

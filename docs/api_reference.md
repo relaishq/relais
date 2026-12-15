@@ -42,6 +42,16 @@ ADR 0016's proposed create field `relay_change`, so existing SDP clients keep
 their request format. Updating that ADR wording is a follow-up; the ADR is not
 changed here. A single-relay deployment needs no opt-in or ICE restart.
 
+For a first call on a cold deployment, configure the caller with the provider's
+STUN URL. The worker owns the TURN allocation. Send the gathered SDP when ICE
+gathering completes, 100 ms after the first server-reflexive candidate, or after
+1 s of gathering, whichever comes first. Carrier admission requires a usable
+public IPv4 UDP candidate and both capability requests. The caller must see
+both echoes on the 201 response.
+An ordinary host answer can have no capability echoes. A carrier answer with
+either echo missing must be deleted. See the [create retry rules](#cold-call-fallback)
+for nomination failure.
+
 After creation, an opted-in caller opens `GET /calls/{id}/events` using the same
 bearer authorization as call deletion. It returns `text/event-stream` with
 `relay-change` events whose JSON data contains `generation` and an absolute UTC
@@ -431,16 +441,30 @@ Signaling checks the ID binding using a separate key derived with the label
 `relais create-id v1`. Control checks the stored request binding before it can
 disclose a result or dispatch a worker.
 
-Retry with the same bearer credential, exact SDP bytes, worker selection and
+### Cold call fallback
+
+Retry an uncertain create with the same bearer credential, exact SDP bytes, worker selection and
 requested capabilities. The request ID also binds `Relais-Cold-Carrier: off`,
 which asks control to wait for a ready deployment relay. An eligible cold
 call requests both `Relais-Relay-Change: true` and
 `Relais-Media-Progress: true` and offers a public IPv4 UDP candidate.
-If the carrier fails, the call's event stream reports an `ended` event with
-reason `cold_path_unreachable`, including when opened during the store's
-terminal receipt retention window. Start a new host-wait call with a fresh
-request ID and `Relais-Cold-Carrier: off`. A changed binding on an existing
-ID returns 409 `create_conflict`.
+If the carrier cannot nominate a pair in its 4 s budget, the call ends.
+The event stream delivers the saved terminal reason to late subscribers
+during the terminal receipt retention window.
+
+```text
+event: ended
+data: {"reason":"cold_path_unreachable"}
+```
+
+Close the ended peer connection. For this reason, make one new `POST /calls`
+with a fresh offer and `Relais-Cold-Carrier: off`. Omit `Relais-Request-ID`
+so signaling issues a new ID, or prepare a fresh ID for that exact request.
+Use the new call's Location and answer. A replay with the original ID and
+original parameters returns the original create outcome. Changing the carrier
+header on the original ID returns 409 `create_conflict`. Other terminal reasons
+end the call without this automatic fallback.
+
 After the one-minute retry window, 409 `create_expired` means the outcome may
 be unknown. Each HTTP attempt has a single ten-second deadline. On `pending`,
 retain the ID and retry with bounded backoff. On an initial `startup_unavailable`,
