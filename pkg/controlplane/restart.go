@@ -749,6 +749,17 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	if err != nil {
 		return err
 	}
+	// Disabling new idle proposals does not retire stop intents inherited
+	// from the previous control. Ordinary deployments keep their local probes.
+	if p.config.IdleQuietInterval == 0 {
+		if reader, ok := p.store.(sessionstore.RetirementReadiness); ok {
+			used, err := reader.HasIdleHistory(ctx)
+			if err != nil {
+				return err
+			}
+			p.inheritedIdle.Store(used)
+		}
+	}
 	records, err := p.restart.store.ControlRecords(ctx, lease)
 	if err != nil {
 		return err

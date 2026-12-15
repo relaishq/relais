@@ -137,3 +137,39 @@ func (r *Redis) ProposeIdle(ctx context.Context, guard ControlLease, observed Id
 	}
 	return reply[0] == "1", nil
 }
+
+// RetirementReadiness reads existing gate state without reserving, pruning or
+// initializing a generation. Dispatch still makes its own atomic decision.
+type RetirementReadiness interface {
+	HasIdleHistory(context.Context) (bool, error)
+	DispatchFenced(context.Context) (bool, error)
+}
+
+func (m *Memory) HasIdleHistory(ctx context.Context) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.idleSequence != 0, ctx.Err()
+}
+
+func (m *Memory) DispatchFenced(ctx context.Context) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dispatchFenced(), ctx.Err()
+}
+
+func (r *Redis) HasIdleHistory(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	fields, err := r.client.HMGet(ctx, r.controlKey()+":wake", "sequence").Result()
+	if err != nil {
+		return false, err
+	}
+	return fields[0] != nil, nil
+}
+
+func (r *Redis) DispatchFenced(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	count, err := r.client.HLen(ctx, r.retirementKey()).Result()
+	return count != 0, err
+}

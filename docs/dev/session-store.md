@@ -469,12 +469,32 @@ still read and settle their own outcome. A retry can return `pending` while
 participants are unavailable. Undispatched reservations retain the usual TTL.
 Expiry, withdrawal and control turnover leave the stop evidence intact.
 
-For worker-only retirement, a returning worker completes inventory and rejoin.
-Control clears its exact retirement record and fence together after fresh leg
-enrollment. A successor can repeat the handshake after a lost acknowledgement.
-An interrupted relay stop keeps dispatch fenced. The local participant
-supervisor and the relay reopening decision are pending work in #609.
-The activation driver currently starts the control unit for the generation.
+For worker-only retirement, control clears the exact record and fence together
+under its current lease after the worker rejoins with an empty inventory and a
+fresh usable relay path. One paired, non-draining slot suffices for ordinary
+placement. When a replacement rejoins after a lost stop reply, the existing
+route cleanup journal retains any deferred predecessor deletion. The relay
+poller settles it before enrolling workers on that slot. A fresh incarnation
+can also clear the confirmed form of the same
+target when the previous confirmation reply and readback were both lost.
+
+Control reports admission, status and health as unready while **any** worker
+or relay target fences dispatch. When idle is enabled, those observations read
+`HLEN` on the primary retirement hash. A managed control starting with idle
+disabled checks for prior idle use (`sequence` in the wake hash) during rebuild.
+A deployment that has never used idle keeps local readiness probes.
+The create transaction still rechecks the fence. Private HTTP v31 reports
+`retirement_pending` for a queued, undispatched request. Signal with activation
+retries the same key within the original deadline. A create with an unknown
+worker effect keeps its existing retry response.
+
+`TestPublicCallAfterIdleWorkerExit` and `TestPublicCallAfterDialOutWorkerExit`
+exercise inbound and dial-out workers through public signaling, activation,
+control and relay processes with a local systemd test double. After a worker
+exits, a delayed start under the proposal exits too. The next public call
+starts a new process on the retained addresses and verifies returned audio.
+An interrupted relay stop still keeps dispatch fenced until relay relaunch and
+its reopening CAS land in #609.
 
 `TestDispatchAfterParticipantsJoinProcesses` interrupts retirement after the
 worker exits and the standby and forwarder have joined. It exercises all three
@@ -605,6 +625,35 @@ registrations, and control credentials. Set `Restart=on-failure` for prompt
 crash recovery. Give activation permission to start instances of this template.
 The instance name is the store's desired generation. Use it as the deployment's
 only control unit. The service manager coalesces repeated starts.
+
+For local worker relaunch, install the [worker unit template](../../deploy/local/relais-worker@.service)
+on the activation host. Give activation start permission for each configured
+worker unit. For example, pair control's `-worker blue=http://127.0.0.1:18110`
+with `relais-control activate -socket /run/relais-wake/activate.sock -idle-worker blue`.
+Repeat `-idle-worker` for each fixed worker. Leave the worker units disabled at
+boot. Activation starts them on demand.
+
+The service manager owns each name's launch configuration in
+`/etc/relais/workers/NAME.conf`. Supply the worker's normal Redis endpoint,
+prefix, credentials, snapshot key and registration credential there. Set
+`RELAIS_CONTROL_URL`, `RELAIS_RELAY_LEG`, `RELAIS_RELAY_MEDIA` and a fixed
+`RELAIS_WORKER_MEDIA`. For inbound workers set the matching fixed
+`RELAIS_WORKER_HTTP`. For dial-out workers set `RELAIS_WORKER_CONNECT=dial-out`
+and use `-worker NAME=dial-out` on control. The unit supplies `-name=%i` on
+every start, even after its original process is gone.
+
+The manager runs one service per worker name across generations. Activation
+requests worker starts only for the current generation with no open idle
+proposal. Every `-idle-managed` worker repeats that primary read after its
+predecessor exits and before binding its sockets. The read needs `HMGET` on
+the wake hash. A delayed start during a proposal exits cleanly. If the caller
+beats the old worker's exit, the next supervision pass retries the same unit.
+
+A dynamic registration has no fixed launch configuration. Control waits for
+ordinary dynamic retirement to remove it before proposing deployment idle.
+For a stop target inherited from an older build, supply the recorded worker
+name to the local runtime so a replacement can complete rejoin. Loss of a host
+or passage of time alone cannot authorize deleting its target.
 
 On startup, activation reads the desired generation once. If ingress died
 after reserving a generation, the restarted activation service starts control

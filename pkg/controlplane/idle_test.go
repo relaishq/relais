@@ -301,3 +301,15 @@ func TestRunManagedValidatesIdleInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestIdleWaitsForDynamicWorkerToLeave(t *testing.T) {
+	p := New(&idleTestRelay{}, sessionstore.NewMemory())
+	p.SetRelayReady(true)
+	p.ConfigureWorkerRegistration(fixtureCredential, true)
+	authorizeLongControl(t, p)
+	w := &registration{name: "ephemeral"}
+	p.workers[w.name] = w
+	require.False(t, p.idleLocalClearLocked(nil), "a dynamic name has no fixed relaunch configuration")
+	p.fixedWorkers = map[string]bool{w.name: true}
+	require.True(t, p.idleLocalClearLocked(nil), "fixed registrations can share a pool with dynamic registration enabled")
+}

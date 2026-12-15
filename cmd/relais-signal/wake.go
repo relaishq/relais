@@ -210,17 +210,18 @@ func writeColdFailure(w http.ResponseWriter, code string, status int, key string
 }
 
 var reservedErrors = map[string]error{
-	"control_not_ready": controlplane.ErrNotReady,
-	"create_conflict":   mediaworker.ErrCreateConflict,
-	"create_pending":    mediaworker.ErrCreatePending,
-	"create_capacity":   mediaworker.ErrCreateCapacity,
-	"create_failed":     mediaworker.ErrCreateFailed,
-	"create_absent":     mediaworker.ErrCreateAbsent,
-	"create_expired":    mediaworker.ErrCreateExpired,
-	"at_capacity":       controlplane.ErrAtCapacity,
-	"no_target":         controlplane.ErrNoTarget,
-	"unsupported_offer": mediaworker.ErrUnsupportedOffer,
-	"relay_unsupported": mediaworker.ErrRelayUnsupported,
+	"retirement_pending": sessionstore.ErrDispatchFenced,
+	"control_not_ready":  controlplane.ErrNotReady,
+	"create_conflict":    mediaworker.ErrCreateConflict,
+	"create_pending":     mediaworker.ErrCreatePending,
+	"create_capacity":    mediaworker.ErrCreateCapacity,
+	"create_failed":      mediaworker.ErrCreateFailed,
+	"create_absent":      mediaworker.ErrCreateAbsent,
+	"create_expired":     mediaworker.ErrCreateExpired,
+	"at_capacity":        controlplane.ErrAtCapacity,
+	"no_target":          controlplane.ErrNoTarget,
+	"unsupported_offer":  mediaworker.ErrUnsupportedOffer,
+	"relay_unsupported":  mediaworker.ErrRelayUnsupported,
 }
 
 func (f *wakeFrontend) serve(w http.ResponseWriter, r *http.Request, call *coldCreate, activate bool) {
@@ -352,6 +353,15 @@ func (f *wakeFrontend) submit(w http.ResponseWriter, r *http.Request, call *cold
 		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(answer.Answer))
+		return true
+	}
+	if errors.Is(err, sessionstore.ErrDispatchFenced) {
+		// Control retained this key before any worker dispatch. The same
+		// reservation can wait for its unit to return within this request.
+		if f.launcher != nil {
+			return false
+		}
+		writeColdFailure(w, "pending", http.StatusServiceUnavailable, call.id)
 		return true
 	}
 	if refusedDial(err) || errors.Is(err, controlplane.ErrNotReady) {

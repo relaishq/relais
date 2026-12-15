@@ -141,18 +141,41 @@ func Run(ctx context.Context, args []string, options Options) error {
 	if *name == "" || *control == "" {
 		return &configError{}
 	}
+	httpExplicit := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "http" {
+			httpExplicit = true
+		}
+	})
+	if *f.idleManaged {
+		// A queued start may reach systemd after another retirement. The prior
+		// unit has exited at this point. Recheck before binding either socket.
+		udp, err := netip.ParseAddrPort(*f.listen)
+		if !*f.storeProfile || err != nil || udp.Port() == 0 || udp.Addr().IsUnspecified() {
+			return errors.New("-idle-managed requires -scale-to-zero-store and a retained -media address")
+		}
+		if *f.connect == "inbound" || httpExplicit {
+			addr, err := netip.ParseAddrPort(*httpAddr)
+			if err != nil || addr.Port() == 0 || addr.Addr().IsUnspecified() {
+				return errors.New("-idle-managed worker listener requires a retained -http address")
+			}
+		}
+		gate, err := storeConfig.OpenWakeIngress(ctx)
+		if err != nil {
+			return err
+		}
+		generation, readErr := gate.WorkerLaunchGeneration(ctx)
+		err = errors.Join(readErr, gate.Close())
+		if err != nil || generation == "" {
+			return err
+		}
+	}
 	var listener net.Listener
 	if *f.connect == "inbound" {
 		listener, err = processrun.ListenPrivate(*httpAddr)
 	} else {
 		// Dial-out opens no listener unless an operator explicitly asks for loopback metrics.
-		explicit := false
-		flags.Visit(func(f *flag.Flag) {
-			if f.Name == "http" {
-				explicit = true
-			}
-		})
-		if explicit {
+		if httpExplicit {
 			host, _, splitErr := net.SplitHostPort(*httpAddr)
 			ip := net.ParseIP(host)
 			if splitErr != nil || ip == nil || !ip.IsLoopback() {
