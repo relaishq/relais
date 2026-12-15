@@ -135,7 +135,7 @@ Register built-in `bridge` through `workerapp`. Amend ADR 0010 A/E's deployment/
 
 Two internal hooks publish bounded owned records outside locks:
 
-- After accepted-event publication, enqueue staged input, Control and gaps. Rollback/rejection publishes nothing. Queue overflow counts/reports gaps; no callback/UDP waits.
+- After accepted-event publication, enqueue staged input, Control and gaps. Rollback/rejection publishes nothing. Queue overflow counts/reports gaps; no callback/UDP waits. Input queues again as soon as it fits, even before the gap is acknowledged; only the newest gap grows, so a gap never spans delivered input. Each socket reports every lost input in exactly one `input_gap` range ([#731](https://github.com/relaishq/relais/issues/731)).
 - After `ackSnapshot`, enqueue the exact acknowledged bridge pair and captured output receipts, including settled uncertain commits. Never acknowledge a newer revision for an older write.
 
 Network readers cannot mutate application state. Keep at most two ReadOnly handlers per turn: `bridge.state/v1` carries checkpoints/control; `bridge.audio/v1` observes output lifetime. Neither carries packets or bot interruption. The host accepts `output_begin` and reserves a turn marker before packets, without waiting for the lifetime task to start. That task cannot gate first audio or completion. Host-to-bot Control, gaps and playback notices use the post-accept queue. Remaining task chunks retain `TaskRun.After` and the emission floor.

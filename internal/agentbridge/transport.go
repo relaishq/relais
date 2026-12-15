@@ -220,6 +220,9 @@ func sendJSON(conn *websocket.Conn, value any) error {
 func (b *Bridge) write(ctx context.Context, conn *websocket.Conn, a *adapter, scope mediaworker.BridgeOutputScope, replies <-chan any, creditTicks <-chan time.Time) error {
 	send := func(value any) error { return sendJSON(conn, value) }
 	var lastCredit mediaworker.BridgeOutputCredit
+	// The newest gap record grows under a new revision. Report each lost input
+	// once per socket: skip the part of a gap this writer already sent.
+	var gapReported uint64 // first input index not yet reported lost
 	for {
 		select {
 		case <-ctx.Done():
@@ -256,8 +259,11 @@ func (b *Bridge) write(ctx context.Context, conn *websocket.Conn, a *adapter, sc
 					return err
 				}
 			} else if e.Kind == "" {
-				if err := send(map[string]any{"type": "input_gap", "first_seq": record.First, "last_seq": record.Last}); err != nil {
-					return err
+				if first := max(record.First, gapReported); first <= record.Last {
+					if err := send(map[string]any{"type": "input_gap", "first_seq": first, "last_seq": record.Last}); err != nil {
+						return err
+					}
+					gapReported = record.Last + 1
 				}
 			} else if e.Input != nil {
 				in := e.Input
