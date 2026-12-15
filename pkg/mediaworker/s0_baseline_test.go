@@ -246,6 +246,9 @@ func s0Worker(t *testing.T, store *s0Store, split bool) *Worker {
 
 // s0Random makes crypto/rand deterministic for this test: session IDs, ICE
 // passwords, DTLS certificates, track numbering, store keys and nonces.
+// A goroutine leaked by an earlier test that still reads crypto/rand shifts
+// the stream: if only the new-session or takeover fixtures fail, look for a
+// leaked reader before suspecting a behaviour change.
 func s0Random(t *testing.T) {
 	t.Helper()
 	cryptotest.SetGlobalRandom(t, 0x5300)
