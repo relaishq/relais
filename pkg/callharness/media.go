@@ -103,6 +103,20 @@ func (s *opusSource) next() ([]byte, time.Duration, error) {
 //go:embed testdata/caller-video.ivf
 var callerVideo []byte
 
+// LongKeyframeIntervalVideo is 10 s of VP8 like callerVideo whose only
+// keyframe is its first frame, for gates that need keyframe requests (ADR
+// 0019): within the file, a keyframe comes only when the caller answers a
+// PLI or FIR, or when the file ends and restarts. It was generated with:
+//
+//	ffmpeg -f lavfi -i "testsrc2=size=320x240:rate=30:duration=10" \
+//	  -pix_fmt yuv420p -c:v libvpx -b:v 160k -g 100000 -keyint_min 100000 \
+//	  -auto-alt-ref 0 -lag-in-frames 0 -deadline realtime -cpu-used 8 -error-resilient 1 \
+//	  -map_metadata -1 -fflags +bitexact -flags:v +bitexact \
+//	  testdata/caller-video-long-gop.ivf
+//
+//go:embed testdata/caller-video-long-gop.ivf
+var LongKeyframeIntervalVideo []byte
+
 const vp8ClockRate = 90000
 
 // vp8Source reads VP8 frames from an IVF file in the style of Pion's
@@ -112,6 +126,11 @@ type vp8Source struct {
 	data          []byte
 	reader        *ivfreader.IVFReader
 	frameDuration time.Duration
+	// position is the last returned frame's place in the file; looped
+	// reports that the file ended and restarted before it.
+	position int
+	looped   bool
+	frames   int // frames read since the last rewind
 }
 
 func newVP8Source(data []byte) (*vp8Source, error) {
@@ -136,6 +155,7 @@ func (s *vp8Source) rewind() error {
 		return errors.New("callharness: IVF has no frame rate")
 	}
 	s.reader = reader
+	s.frames = 0
 	s.frameDuration = time.Second * time.Duration(header.TimebaseNumerator) / time.Duration(header.TimebaseDenominator)
 
 	return nil
@@ -143,6 +163,7 @@ func (s *vp8Source) rewind() error {
 
 // next returns the next VP8 frame and whether it is a keyframe.
 func (s *vp8Source) next() (frame []byte, keyframe bool, err error) {
+	s.looped = false
 	for rewinds := 0; rewinds < 2; {
 		frame, _, err := s.reader.ParseNextFrame()
 		if errors.Is(err, io.EOF) {
@@ -150,12 +171,15 @@ func (s *vp8Source) next() (frame []byte, keyframe bool, err error) {
 			if err := s.rewind(); err != nil {
 				return nil, false, err
 			}
+			s.looped = true
 
 			continue
 		}
 		if err != nil {
 			return nil, false, fmt.Errorf("callharness: read IVF frame: %w", err)
 		}
+		s.position = s.frames
+		s.frames++
 		if len(frame) == 0 {
 			continue
 		}

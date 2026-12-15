@@ -146,6 +146,28 @@ func TestMaxPixelsAtLimitAndAbove(t *testing.T) {
 	}
 }
 
+// TestKeyframeFits reads only the header: at the limit, one pixel over, an
+// inter frame and a keyframe cut after its header.
+func TestKeyframeFits(t *testing.T) {
+	frames := readIVF(t, callerVideo)
+	const area = 320 * 240
+	at, err := New(area)
+	if err != nil {
+		t.Fatal(err)
+	}
+	over, err := New(area - 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := frames[0][:20]
+	if !at.KeyframeFits(frames[0]) || over.KeyframeFits(frames[0]) || at.KeyframeFits(frames[1]) || !at.KeyframeFits(cut) {
+		t.Fatalf("fits at limit %t, over %t, inter %t, cut %t", at.KeyframeFits(frames[0]), over.KeyframeFits(frames[0]), at.KeyframeFits(frames[1]), at.KeyframeFits(cut))
+	}
+	if _, err := at.Decode(cut); err == nil {
+		t.Fatal("a keyframe cut after its header decodes")
+	}
+}
+
 // TestErrorRequiresKeyframe checks that after a refused frame the decoder
 // does not decode an inter frame against the references it held before.
 func TestErrorRequiresKeyframe(t *testing.T) {

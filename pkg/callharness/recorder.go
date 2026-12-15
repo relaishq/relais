@@ -332,7 +332,10 @@ func (r *recorder) sent(kind string, keyframe bool) {
 
 // keyframeResponseRequest is nil when there is no accepted request. At=0
 // remains a valid caller-clock request time.
-type keyframeResponseRequest struct{ at time.Duration }
+type keyframeResponseRequest struct {
+	at   time.Duration
+	wall time.Time
+}
 
 // keyframeRequestReceived records a PLI/FIR, unless the call has hung up.
 func (r *recorder) keyframeRequestReceived(kind string) *keyframeResponseRequest {
@@ -347,7 +350,7 @@ func (r *recorder) keyframeRequestReceived(kind string) *keyframeResponseRequest
 	} else {
 		r.sentAudio.KeyframeRequests++
 	}
-	return &keyframeResponseRequest{at: r.since(now)}
+	return &keyframeResponseRequest{at: r.since(now), wall: now}
 }
 
 func (r *recorder) keyframeRequestSent() {

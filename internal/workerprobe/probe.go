@@ -21,6 +21,7 @@ type Capture func(string) (Sender, error)
 
 type registration struct {
 	holdTaskResults       bool
+	videoFaults           VideoFaults
 	initialSequence       *[2]uint16
 	capture               Capture
 	ignoredBarriers       int

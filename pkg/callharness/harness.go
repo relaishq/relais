@@ -86,6 +86,13 @@ type Options struct {
 	// AgentCallbackTimeout sets the local workers' callback deadline.
 	// Zero uses the production default.
 	AgentCallbackTimeout time.Duration
+	// Agent, if set, returns the agent configuration of the relay topology's
+	// worker with the given name, also for a restarted worker. A zero
+	// CallbackTimeout takes AgentCallbackTimeout.
+	Agent func(worker string) mediaworker.AgentConfig
+	// PacketTrace observes the relay topology's workers' sent packets,
+	// including keyframe requests and their triggers.
+	PacketTrace func(mediaworker.PacketTrace)
 
 	// Relay runs every call through a relay with a session-owner store
 	// (Memory by default): answers advertise the relay's public address, and the workers
