@@ -118,7 +118,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		}
 		if err := handleCtx.Err(); err != nil {
 			if event.Kind == agent.VideoInput && ctx.Err() == nil {
-				s.worker.agents.deadlines.Add(1)
+				s.worker.video.handleDeadlines.Add(1)
 			}
 			return err
 		}

@@ -49,9 +49,13 @@ func (quietV2Agent) Restore(context.Context, agent.State) error { return nil }
 
 // packetSession starts a session with one audio and one video track whose
 // caller SRTP context is returned. factory nil uses the default echo agent.
-func packetSession(t *testing.T, factory legacy.Factory, trace func(PacketTrace)) (*Worker, *session, *srtp.Context) {
+func packetSession(t *testing.T, factory legacy.Factory, trace func(PacketTrace), video ...VideoConfig) (*Worker, *session, *srtp.Context) {
 	t.Helper()
-	w, err := New(Config{Agent: AgentConfig{Factory: factory}, PacketTrace: trace})
+	cfg := Config{Agent: AgentConfig{Factory: factory}, PacketTrace: trace}
+	if len(video) > 0 {
+		cfg.Agent.Video = video[0]
+	}
+	w, err := New(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	s := sessionFromState(w, sessionState{ID: "video-unit", ICE: iceState{RemoteAddr: w.LocalAddr()}, SRTP: srtpState{Inbound: make(map[uint32]uint64)},

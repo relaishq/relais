@@ -72,8 +72,9 @@ requests one (see the keyframe rule).
 A completed frame goes into a bounded per-session queue (8 frames or 2 MiB). A
 per-session goroutine decodes it. A worker-wide decode-slot semaphore bounds
 concurrent decodes (default half the CPUs). Because each decoder runs on one
-thread, one slot is one core at most. Queue overflow drops the frame, counts it
-and breaks the chain.
+thread, one slot is one core at most. A decode waits for a free slot; when the
+slots stay busy, the queue fills, so overload shows as queue overflow. Queue
+overflow drops the frame, counts it and breaks the chain.
 
 ### Why decode every frame
 
@@ -186,7 +187,9 @@ moves the decode cost to the bot.
 
 There is one limit: an operator **MaxPixels** setting, default 1920×1088
 (about 2.1 MP). It becomes the decoder's `FrameSizeLimit`. A refused keyframe
-delivers nothing and counts `too_large`; the call and its audio continue.
+delivers nothing, counts `too_large` and ends video input for the call: the
+caller's size cannot change without another keyframe, so the host requests no
+more (later frames count `disabled`). The call and its audio continue.
 Agents cannot raise it.
 
 ## Keyframe rule
@@ -209,9 +212,9 @@ decoding, not after any single keyframe, so a path that breaks right after each
 keyframe stays at the 2 s spacing. All requests stay inside the existing SRTCP
 rate envelope.
 
-**Overload limit.** A wait entered because of local overload (queue overflow or
-no free decode slot) uses 5 s spacing for its first request and every repeat,
-until a keyframe decodes. More keyframes would add work, not remove it. If a
+**Overload limit.** A wait entered because of local overload (queue overflow,
+which is how saturated decode slots show) uses 5 s spacing for its first
+request and every repeat, until a keyframe queued after the wait began decodes. More keyframes would add work, not remove it. If a
 loss break happens during an overload wait, the 5 s spacing still applies.
 Loss-caused and overload-caused requests are counted separately.
 
@@ -261,8 +264,9 @@ margin.
   cumulative counts by reason. Two reasons close the books on a tenure:
   `fence` counts frames still in the mailbox, tap queue or decoder when an
   export fence or close stops the session, and `disabled` counts frames that
-  arrive after video input ended for the call (`decode_panic`, `too_large` on
-  every keyframe, or a registration without video).
+  arrive after video input ended for the call (`decode_panic` or a
+  `too_large` keyframe). A session whose registration has no video input has
+  no tap and counts nothing.
 - An agent that wants to remember what it saw stores that in its own state,
   inside its own byte limits.
 - Picture bytes never enter a checkpoint, `Request` bytes, pending bytes or
@@ -285,8 +289,11 @@ What an agent can miss or see twice:
 | Takeover | As for a planned move. The restored state also lacks whatever the agent learned from frames the source delivered after its last checkpoint; those frames are not redelivered. | Never. Video inside duplicate windows is ignored. Without the relay buffer there is no replay. |
 | Bridge bot re-attach | Frames until the next live keyframe. | Never. |
 
-A `VideoInput` callback that fails or passes its deadline follows the
-`AudioInput` rule in `pkg/agent/v2`: quarantine, Restore, drop that input.
+A `VideoInput` whose `Handle` passes its deadline follows the `AudioInput` rule
+in `pkg/agent/v2`: quarantine, Restore, drop that input (`callback`). As for
+`AudioInput`, a `Handle` error is terminal. A frame whose saved state snapshot
+admission refuses, or that meets task-admission backpressure, is restored and
+dropped as `callback`; video has no input progress to record a refusal against.
 
 ## Go SDK shape
 
@@ -332,7 +339,8 @@ type VideoInputConfig struct {
   audio input is waiting. The video mailbox has one slot; a newer picture
   replaces an undelivered one and counts as skipped (`replaced`). A picture
   that waits longer than `1/Rate` in the mailbox counts as `starved` when it is
-  replaced, and the worker exports the oldest mailbox age as a metric.
+  replaced, and the worker exports the oldest mailbox age as a metric. A frame
+  that the stream marks as not shown has no picture and counts as `rate`.
 - **Deadlines.** Today one `CallbackTimeout` (100 ms default) spans `Handle`,
   task preparation, `Save` and checkpoint admission (`agentCall` in
   `pkg/mediaworker/agent.go`; `acceptedEvents.submit` in
@@ -342,8 +350,13 @@ type VideoInputConfig struct {
   during `Save` is a terminal `ErrSave` today, so a 20 ms limit on `Save` would
   end the agent. A `Handle`-only miss on `VideoInput` follows the `AudioInput`
   quarantine rule: quarantine, Restore, drop that frame (`callback`), call
-  continues. A `Save` miss stays terminal, unchanged. So video delays audio by
-  at most one callback with a 20 ms `Handle`, at most `Rate` times per second.
+  continues. A `Save` miss stays terminal, unchanged. The 20 ms deadline
+  decides whether the frame is dropped; it does not preempt a `Handle` that
+  ignores cancellation. So video delays audio by at most one video callback per
+  delivery: for an agent that honours its deadlines, up to 20 ms of `Handle`
+  plus `Save` and admission, within `CallbackTimeout`; a `Handle` that ignores
+  cancellation delays audio until it returns, as an `AudioInput` callback does
+  today.
 - **Vision work runs in tasks, not in `Handle`.** `Handle` should only decide
   whether a frame is worth looking at and start a ReadOnly task. A helper
   `agent.EncodeJPEG(pic, maxSide, quality)` is for task handlers.

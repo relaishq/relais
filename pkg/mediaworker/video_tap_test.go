@@ -42,8 +42,8 @@ func TestVideoKeyframeWaitBackoff(t *testing.T) {
 	// A keyframe decodes, then the path breaks again 1 s later: no reset.
 	k.keyframeQueued()
 	require.False(t, k.due(at(4*time.Second)), "no requests while not waiting")
-	k.decoded(at(4*time.Second), true)
-	k.decoded(at(5*time.Second), false)
+	k.decoded(at(4*time.Second), true, k.gen)
+	k.decoded(at(5*time.Second), false, k.gen)
 	k.enter(at(5*time.Second), false)
 	require.False(t, k.due(at(5*time.Second)), "a break right after a keyframe keeps the 2 s spacing")
 	require.True(t, k.due(at(5500*time.Millisecond)))
@@ -51,10 +51,10 @@ func TestVideoKeyframeWaitBackoff(t *testing.T) {
 
 	// Five seconds of continuous decoding reset the backoff.
 	k.keyframeQueued()
-	k.decoded(at(6*time.Second), true)
-	k.decoded(at(10*time.Second), false)
+	k.decoded(at(6*time.Second), true, k.gen)
+	k.decoded(at(10*time.Second), false, k.gen)
 	require.NotZero(t, k.step, "4 s of decoding is not enough")
-	k.decoded(at(11*time.Second), false)
+	k.decoded(at(11*time.Second), false, k.gen)
 	require.Zero(t, k.step)
 	k.enter(at(11*time.Second), false)
 	require.True(t, k.due(at(11*time.Second)))
@@ -76,7 +76,12 @@ func TestVideoKeyframeWaitOverloadSpacing(t *testing.T) {
 	require.True(t, k.due(at(10*time.Second)))
 	k.requested(at(10 * time.Second))
 	k.keyframeQueued()
-	k.decoded(at(10100*time.Millisecond), true)
+	queued := k.gen
+	k.enter(at(10050*time.Millisecond), true) // the queue overflows again before K decodes
+	k.decoded(at(10100*time.Millisecond), true, queued)
+	require.True(t, k.overload, "a keyframe queued before the latest overload does not end it")
+	k.keyframeQueued()
+	k.decoded(at(10100*time.Millisecond), true, k.gen)
 	require.False(t, k.overload, "a decoded keyframe ends the overload limit")
 	k.enter(at(13*time.Second), false)
 	require.True(t, k.due(at(13*time.Second)), "after the overload ends, loss backoff applies (2 s since the last request)")
@@ -248,6 +253,42 @@ func TestVideoTapContinuity(t *testing.T) {
 		require.Equal(t, []bool{true}, first)
 		require.Equal(t, map[string]uint64{agent.SkipReplay: 2, agent.SkipWaiting: 1}, s.skipped())
 	})
+	t.Run("replay after decoding", func(t *testing.T) {
+		for _, replay := range []bool{false, true} { // no window is the control
+			var windows []legacy.DuplicateWindow
+			if replay {
+				windows = []legacy.DuplicateWindow{{SSRC: 7, First: 104, Last: 105}} // the third frame
+			}
+			s := newTapStream(windows...)
+			s.frame(true, -1)
+			s.frame(false, -1)
+			s.frame(false, -1)
+			s.frame(false, -1)
+			keys, _ := s.queued()
+			if !replay {
+				require.Equal(t, []bool{true, false, false, false}, keys)
+				continue
+			}
+			require.Equal(t, []bool{true, false}, keys, "a skipped replay frame breaks the decoder chain")
+			require.Equal(t, map[string]uint64{agent.SkipReplay: 1, agent.SkipWaiting: 1}, s.skipped())
+			require.True(t, s.t.wait.waiting)
+		}
+	})
+	t.Run("no copy while waiting", func(t *testing.T) {
+		s := newTapStream()
+		in := &rtp.Packet{Header: rtp.Header{SequenceNumber: 1, Timestamp: 1, SSRC: 7}, Payload: vp8Packet(true, false, false, 0)}
+		s.t.push(in, 1, s.now)
+		require.Empty(t, s.t.frame.data, "an inter frame that will be discarded is not copied")
+	})
+	t.Run("sequence and picture id wrap", func(t *testing.T) {
+		s := newTapStream()
+		s.seq, s.pid = 65534, 0x7ffe
+		for i := range 4 {
+			s.frame(i == 0, -1)
+		}
+		keys, _ := s.queued()
+		require.Len(t, keys, 4, "%v", s.skipped())
+	})
 	t.Run("queue overflow", func(t *testing.T) {
 		s := newTapStream()
 		s.frame(true, -1)
@@ -263,6 +304,41 @@ func TestVideoTapContinuity(t *testing.T) {
 		require.Equal(t, 1, s.frame(false, -1))
 		require.EqualValues(t, 1, s.t.counters.requestsLoad.Load())
 	})
+}
+
+// An overload wait entered after keyframe K was queued, but before K
+// decodes: K's decode must not end the overload limit, or the next packet
+// sends a loss-backoff request at once (review of 85c36c1).
+func TestVideoOverloadOutlivesEarlierKeyframe(t *testing.T) {
+	s := newTapStream()
+	s.frame(true, -1) // K0; the start request is already sent
+	f, _ := s.t.next()
+	s.t.decoded(s.now, f)
+	s.now = s.now.Add(2 * time.Second)
+	s.frame(true, -1) // K1, queued while decoding
+	for range videoQueueFrames {
+		s.frame(false, -1) // the last one overflows
+	}
+	require.True(t, s.t.wait.overload)
+	k1, _ := s.t.next()
+	s.t.decoded(s.now, k1)
+	require.True(t, s.t.wait.overload, "a keyframe queued before the overload wait does not end it")
+	s.now = s.now.Add(10 * time.Millisecond)
+	require.Zero(t, s.frame(false, -1), "the overload wait keeps its 5 s spacing")
+	s.now = s.now.Add(videoOverloadSpacing)
+	require.Equal(t, 1, s.frame(false, -1))
+	require.EqualValues(t, 1, s.t.counters.requestsLoad.Load())
+	require.EqualValues(t, 1, s.t.counters.requestsLoss.Load(), "only the start request is a loss request")
+	// A keyframe queued after the overload began ends it.
+	for {
+		if _, ok := s.t.next(); !ok {
+			break
+		}
+	}
+	s.frame(true, -1)
+	k2, _ := s.t.next()
+	s.t.decoded(s.now, k2)
+	require.False(t, s.t.wait.overload)
 }
 
 func testPicture() *vp8decode.Picture {
@@ -286,7 +362,7 @@ func TestVideoMailboxRate(t *testing.T) {
 			p, skipped := tap.take(now)
 			require.NotNil(t, p)
 			require.Equal(t, i == 0, p.frame.first)
-			tap.settle(true, skipped)
+			tap.settle(true, skipped, skipCallback)
 			dispatched = append(dispatched, now)
 		}
 		require.Len(t, dispatched, 6)
@@ -308,12 +384,12 @@ func TestVideoMailboxRate(t *testing.T) {
 		require.True(t, p.frame.first, "first-after-wait survives replacement")
 		// The second picture waited 667 ms, longer than 1/Rate, before replacement.
 		require.Equal(t, map[string]uint64{agent.SkipReplaced: 1, agent.SkipStarved: 1}, skipped)
-		tap.settle(false, skipped)
+		tap.settle(false, skipped, skipCallback)
 		tap.offer(tapFrame{timestamp: 99}, testPicture(), t0.Add(2*time.Second))
 		_, again := tap.take(t0.Add(2 * time.Second))
 		require.Equal(t, map[string]uint64{agent.SkipReplaced: 1, agent.SkipStarved: 1, agent.SkipCallback: 1}, again,
 			"a dropped delivery keeps the earlier counts for the next one")
-		tap.settle(true, again)
+		tap.settle(true, again, skipCallback)
 		tap.offer(tapFrame{timestamp: 100}, testPicture(), t0.Add(3*time.Second))
 		_, cleared := tap.take(t0.Add(3 * time.Second))
 		require.Empty(t, cleared)
@@ -436,8 +512,8 @@ func TestVideoInputDeliversDecodedFrames(t *testing.T) {
 		require.NoError(t, err)
 		want[uint32(i)*3000] = pic.I420
 	}
-	send := func(t *testing.T, factory legacy.Factory, traces func(PacketTrace)) (*Worker, *session) {
-		w, s, caller := packetSession(t, factory, traces)
+	send := func(t *testing.T, factory legacy.Factory, traces func(PacketTrace), video ...VideoConfig) (*Worker, *session) {
+		w, s, caller := packetSession(t, factory, traces, video...)
 		payloader := codecs.VP8Payloader{EnablePictureID: true}
 		seq := uint16(500)
 		start := time.Now()
@@ -473,7 +549,9 @@ func TestVideoInputDeliversDecodedFrames(t *testing.T) {
 		got := a.delivered()
 		v := w.VideoStats()
 		t.Logf("video stats: %+v", v)
-		require.EqualValues(t, len(got), v.Delivered)
+		// A Handle still running when close stops the session is restored and
+		// counted as fence, not delivered.
+		require.True(t, uint64(len(got)) >= v.Delivered && uint64(len(got)) <= v.Delivered+v.Skipped[agent.SkipFence], "%d handled, %+v", len(got), v)
 		require.EqualValues(t, 45-v.Skipped[agent.SkipOverload]-v.Skipped[agent.SkipWaiting], v.Decodes, "every queued frame decodes, whatever the delivery rate: %+v", v)
 		seen := map[uint32]bool{}
 		var reported uint64
@@ -492,17 +570,44 @@ func TestVideoInputDeliversDecodedFrames(t *testing.T) {
 		}
 		require.LessOrEqual(t, reported+uint64(len(got)), uint64(45))
 		a.mu.Lock()
-		require.True(t, got[0].Keyframe, "the first delivery is the live keyframe")
-		for i := 1; i < len(a.dispatch); i++ {
-			if !got[i].FirstAfterWait { // the first frame after a wait goes at once
-				require.GreaterOrEqual(t, a.dispatch[i].Sub(a.dispatch[i-1]), 199*time.Millisecond, "never above Rate")
+		// The first delivery is the live keyframe, unless a newer picture
+		// replaced it in the mailbox while the actor was busy.
+		require.True(t, got[0].Keyframe || v.Skipped[agent.SkipReplaced]+v.Skipped[agent.SkipStarved] > 0, "%+v", v)
+		// TestVideoMailboxRate checks the exact spacing on a fake clock. Here
+		// Event.At trails the rate clock by scheduling jitter, so count instead:
+		// apart from first-after-wait frames, no more than one per 1/Rate.
+		paced := 0
+		for _, f := range got[1:] {
+			if !f.FirstAfterWait {
+				paced++
 			}
 		}
+		span := a.dispatch[len(a.dispatch)-1].Sub(a.dispatch[0])
+		require.LessOrEqual(t, paced, int(span/(200*time.Millisecond))+1, "never above Rate: %d in %v", paced, span)
 		a.mu.Unlock()
 		traces.mu.Lock()
 		require.Contains(t, traces.triggers, "agent-wait", "the first video packet while waiting requests a keyframe")
 		traces.mu.Unlock()
 		require.EqualValues(t, 1, w.VideoStats().KeyframeRequestsLoss)
+	})
+	t.Run("too large", func(t *testing.T) {
+		// A keyframe above MaxPixels ends video input for the call: no
+		// picture, no more decodes and no agent-wait request after the
+		// one at the start, while echo continues.
+		a := &videoRecorder{}
+		traces := &keyframeTraces{}
+		w, s := send(t, videoRegistration(a, 5), traces.record, VideoConfig{MaxPixels: 320*240 - 1})
+		s.close()
+		require.Eventually(t, func() bool { return w.VideoStats().Skipped[agent.SkipDisabled] > 0 && w.VideoStats().Frames == 45 }, 5*time.Second, 5*time.Millisecond)
+		v := w.VideoStats()
+		require.EqualValues(t, 1, v.Skipped[agent.SkipTooLarge], "%+v", v)
+		require.EqualValues(t, 44, v.Skipped[agent.SkipDisabled]+v.Skipped[agent.SkipWaiting], "%+v", v)
+		require.EqualValues(t, 1, v.Decodes)
+		require.Empty(t, a.delivered())
+		require.EqualValues(t, 1, v.KeyframeRequestsLoss, "no agent-wait requests after the refusal")
+		traces.mu.Lock()
+		defer traces.mu.Unlock()
+		require.Equal(t, []string{"agent-wait"}, traces.triggers)
 	})
 	t.Run("no video registration", func(t *testing.T) {
 		w, s := send(t, agenthost.Factory(agenthost.Registration{Name: "quiet/v1", Factory: func(agent.FactoryArgs) agent.Agent { return quietV2Agent{} }}), nil)
@@ -551,7 +656,8 @@ func TestVideoHandleDeadlineSplit(t *testing.T) {
 		a.mu.Lock()
 		require.Equal(t, []byte("accepted"), a.state.Bytes, "Restore ran")
 		a.mu.Unlock()
-		require.Equal(t, before+1, w.AgentStats().CallbackDeadlines)
+		require.Equal(t, before, w.AgentStats().CallbackDeadlines, "video Handle misses have their own counter")
+		require.EqualValues(t, 1, w.VideoStats().HandleDeadlines)
 		require.NoError(t, s.ctx.Err())
 
 		// Through the actor path the frame counts as callback, and the next
@@ -567,6 +673,15 @@ func TestVideoHandleDeadlineSplit(t *testing.T) {
 		got := a.delivered()
 		require.Equal(t, map[string]uint64{agent.SkipCallback: 1}, got[len(got)-1].Skipped)
 		require.EqualValues(t, 1, w.VideoStats().Delivered)
+	})
+	t.Run("close mid-dispatch counts fence", func(t *testing.T) {
+		w, s, _ := setup(t, time.Millisecond, 0)
+		s.video.offer(tapFrame{ssrc: 1, index: 2, first: true}, testPicture(), time.Now())
+		s.close()
+		require.NoError(t, s.deliverVideo())
+		v := w.VideoStats()
+		require.EqualValues(t, 1, v.Skipped[agent.SkipFence], "%+v", v)
+		require.Zero(t, v.Skipped[agent.SkipCallback])
 	})
 	t.Run("control: audio handle has no 20 ms limit", func(t *testing.T) {
 		_, s, _ := setup(t, 30*time.Millisecond, 0)

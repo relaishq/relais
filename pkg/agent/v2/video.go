@@ -33,7 +33,7 @@ const (
 	SkipBroken      = "broken"       // incomplete, or it broke frame continuity
 	SkipOverload    = "overload"     // the decode queue was full
 	SkipDecodeError = "decode_error" // the decoder refused it
-	SkipTooLarge    = "too_large"    // a keyframe above the operator's MaxPixels
+	SkipTooLarge    = "too_large"    // a keyframe above the operator's MaxPixels; video input ends for the call
 	SkipDecodePanic = "decode_panic" // the decoder panicked; video input ends for the call
 	SkipReplay      = "replay"       // relay replay inside a resume duplicate window
 	SkipCallback    = "callback"     // Handle passed its deadline, or admission refused the state

@@ -82,14 +82,14 @@ func (s *session) videoDecodeLoop(dec *vp8decode.Decoder) {
 			s.log.Warnf("session %s: agent video input ends: %v", s.id, err)
 			t.decodeFailed(skipDecodePanic, now)
 		case errors.Is(err, vp8decode.ErrTooLarge):
-			needKey = true
+			s.log.Warnf("session %s: agent video input ends: %v", s.id, err)
 			t.decodeFailed(skipTooLarge, now)
 		case err != nil:
 			needKey = true
 			t.decodeFailed(skipDecodeError, now)
 		default:
 			needKey = false
-			t.decoded(now, f.keyframe)
+			t.decoded(now, f)
 			if pic == nil {
 				// Not due under the rate rule, or a frame the stream does not
 				// show; neither has a picture to deliver.
@@ -118,7 +118,11 @@ func (s *session) deliverVideo() error {
 		Picture: ycbcr(p.pic), Keyframe: f.keyframe, FirstAfterWait: f.first, ArrivedAt: f.arrived, Skipped: cloneSkipped(skipped)}
 	id := "video/" + strconv.FormatUint(uint64(f.ssrc), 10) + "/" + strconv.FormatUint(f.index, 10)
 	_, err := (acceptedEvents{s}).submit(agent.Event{ID: agent.EventID(id), Kind: agent.VideoInput, Video: frame}, eventLive)
-	t.settle(err == nil, skipped)
+	if err != nil && s.ctx.Err() != nil {
+		t.settle(false, nil, skipFence) // the session stopped mid-dispatch
+		return nil
+	}
+	t.settle(err == nil, skipped, skipCallback)
 	if err == nil || errors.Is(err, errVideoDropped) || errors.Is(err, errTaskAdmissionBackpressure) {
 		return nil
 	}

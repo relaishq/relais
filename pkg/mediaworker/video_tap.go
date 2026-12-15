@@ -115,6 +115,7 @@ const (
 // agent never touch them.
 type videoCounters struct {
 	frames, delivered          atomic.Uint64
+	handleDeadlines            atomic.Uint64
 	skipped                    [len(videoSkipReasons)]atomic.Uint64
 	decodes, decodeNS          atomic.Uint64
 	requestsLoss, requestsLoad atomic.Uint64
@@ -130,13 +131,15 @@ type VideoStats struct {
 	DecodeTime               time.Duration
 	KeyframeRequestsLoss     uint64 // agent-wait requests of a loss or start wait
 	KeyframeRequestsOverload uint64 // agent-wait requests of an overload wait
+	HandleDeadlines          uint64 // VideoInput Handle calls past their 20 ms deadline
 }
 
 func (w *Worker) VideoStats() VideoStats {
 	c := &w.video
 	stats := VideoStats{Frames: c.frames.Load(), Delivered: c.delivered.Load(), Skipped: map[string]uint64{},
 		Decodes: c.decodes.Load(), DecodeTime: time.Duration(c.decodeNS.Load()),
-		KeyframeRequestsLoss: c.requestsLoss.Load(), KeyframeRequestsOverload: c.requestsLoad.Load()}
+		KeyframeRequestsLoss: c.requestsLoss.Load(), KeyframeRequestsOverload: c.requestsLoad.Load(),
+		HandleDeadlines: c.handleDeadlines.Load()}
 	for i, reason := range videoSkipReasons {
 		if n := c.skipped[i].Load(); n > 0 {
 			stats.Skipped[reason] = n
@@ -155,13 +158,21 @@ type keyframeWait struct {
 	last          time.Time // last agent-wait request
 	step          int       // requests since the backoff last reset
 	decodingSince time.Time // start of continuous decoding; zero while waiting
+	gen           uint64    // counts wait entries; a queued frame records it
+	overloadGen   uint64    // gen when the overload wait began
 }
 
 func (k *keyframeWait) enter(now time.Time, overload bool) {
 	k.waiting = true
 	k.decodingSince = time.Time{}
-	if overload && !k.overload {
-		k.overload, k.overloadSince = true, now
+	k.gen++
+	if overload {
+		// A new overload, even during an overload wait, moves the generation:
+		// a keyframe queued before it says nothing about it.
+		if !k.overload {
+			k.overload, k.overloadSince = true, now
+		}
+		k.overloadGen = k.gen
 	}
 }
 
@@ -185,11 +196,13 @@ func (k *keyframeWait) requested(now time.Time) {
 // The decoder re-enters the wait if that keyframe fails.
 func (k *keyframeWait) keyframeQueued() { k.waiting = false }
 
-// decoded records a successful decode. Only 5 s of continuous decoding
-// resets the backoff, so a path that breaks right after each keyframe keeps
-// the longest spacing.
-func (k *keyframeWait) decoded(now time.Time, keyframe bool) {
-	if keyframe {
+// decoded records a successful decode of a frame queued at wait generation
+// gen. Only a keyframe queued after the overload wait began ends it: an
+// earlier keyframe still in the queue says nothing about the overload. Only
+// 5 s of continuous decoding resets the backoff, so a path that breaks right
+// after each keyframe keeps the longest spacing.
+func (k *keyframeWait) decoded(now time.Time, keyframe bool, gen uint64) {
+	if keyframe && gen >= k.overloadGen {
 		k.overload = false
 	}
 	if k.waiting {
@@ -216,7 +229,8 @@ type tapFrame struct {
 	index     uint64 // inbound SRTP index of the last packet
 	timestamp uint32
 	keyframe  bool
-	first     bool // the first keyframe queued after a wait
+	first     bool   // the first keyframe queued after a wait
+	gen       uint64 // keyframe wait generation when queued
 	arrived   time.Time
 }
 
@@ -317,7 +331,8 @@ func (t *videoTap) push(in *rtp.Packet, index uint64, now time.Time) bool {
 		t.replay = true
 	}
 	t.packets++
-	if !t.broken && !t.replay && !t.disabled && !t.closed {
+	// Inter frames that arrive while waiting are discarded; copy nothing.
+	if !t.broken && !t.replay && !t.disabled && !t.closed && (t.frame.keyframe || !t.wait.waiting) {
 		if len(t.frame.data)+len(payload) > videoFrameBytes || t.packets > videoFramePackets {
 			t.broken = true
 			t.frame.data = nil
@@ -363,7 +378,9 @@ func (t *videoTap) finishLocked(complete bool, now time.Time) {
 	case t.disabled:
 		t.skipLocked(skipDisabled)
 	case t.replay:
+		// The decoder never sees replayed frames, so its chain needs a new keyframe.
 		t.skipLocked(skipReplay)
+		t.wait.enter(now, false)
 	case !complete || t.broken:
 		t.skipLocked(skipBroken)
 		t.wait.enter(now, false)
@@ -377,6 +394,7 @@ func (t *videoTap) finishLocked(complete bool, now time.Time) {
 			f.first = true
 			t.wait.keyframeQueued()
 		}
+		f.gen = t.wait.gen
 		t.queue = append(t.queue, f)
 		t.queueBytes += len(f.data)
 		select {
@@ -423,12 +441,14 @@ func (t *videoTap) skip(reason videoSkip) {
 }
 
 // decodeFailed counts a frame the decoder refused and waits for a keyframe.
-// A decoder panic ends video input for the call.
+// A decoder panic ends video input for the call, and so does a keyframe above
+// MaxPixels: the caller's size cannot shrink without another keyframe, and
+// asking for one would only bring the same refused size (ADR 0019).
 func (t *videoTap) decodeFailed(reason videoSkip, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.skipLocked(reason)
-	if reason == skipDecodePanic {
+	if reason == skipDecodePanic || reason == skipTooLarge {
 		t.disabled = true
 		for range t.queue {
 			t.skipLocked(skipDisabled)
@@ -439,10 +459,10 @@ func (t *videoTap) decodeFailed(reason videoSkip, now time.Time) {
 	t.wait.enter(now, false)
 }
 
-func (t *videoTap) decoded(now time.Time, keyframe bool) {
+func (t *videoTap) decoded(now time.Time, f tapFrame) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.wait.decoded(now, keyframe)
+	t.wait.decoded(now, f.keyframe, f.gen)
 }
 
 // wants reports whether a picture decoded now may enter the mailbox. The
@@ -529,13 +549,14 @@ func (t *videoTap) take(now time.Time) (*pendingPicture, map[string]uint64) {
 }
 
 // settle records the outcome of a dispatched picture. A delivery clears the
-// counts it reported; a dropped picture counts as callback and the agent
-// sees the earlier counts again with the next delivery.
-func (t *videoTap) settle(delivered bool, reported map[string]uint64) {
+// counts it reported; a dropped picture counts under reason (callback, or
+// fence when the session stopped mid-dispatch) and the agent sees the
+// earlier counts again with the next delivery.
+func (t *videoTap) settle(delivered bool, reported map[string]uint64, reason videoSkip) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !delivered {
-		t.skipLocked(skipCallback)
+		t.skipLocked(reason)
 		return
 	}
 	t.counters.delivered.Add(1)

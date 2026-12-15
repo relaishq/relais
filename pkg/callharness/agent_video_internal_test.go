@@ -94,7 +94,9 @@ func TestVideoAgentReceivesDecodedFrames(t *testing.T) {
 		regs[i] = agenthost.Registration{Name: "video-test/v1", Factory: func(agent.FactoryArgs) agent.Agent { return videoTestAgent{log} },
 			Video: &agent.VideoInputConfig{Rate: 2}}
 	}
-	sys := startAgentHarness(t, sessionstore.NewMemory(), agentHarnessSettings{v2: regs})
+	// Like the other agent harness tests, allow a slow loaded runner a 2 s
+	// Save budget; VideoInput Handle keeps its own 20 ms deadline.
+	sys := startAgentHarness(t, sessionstore.NewMemory(), agentHarnessSettings{v2: regs, callbackBudget: 2 * time.Second})
 	want := referencePictures(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -114,10 +116,17 @@ func TestVideoAgentReceivesDecodedFrames(t *testing.T) {
 		key := [2]uint32{s.SSRC, s.Timestamp}
 		require.False(t, frames[key], "delivery %d repeats a frame", i)
 		frames[key] = true
-		if i > 0 && !s.FirstAfterWait {
-			require.GreaterOrEqual(t, s.At.Sub(seen[i-1].At), 499*time.Millisecond, "never above Rate")
+	}
+	// Event.At trails the host's rate clock by scheduling jitter, so count:
+	// apart from first-after-wait frames, at most one per 1/Rate.
+	paced := 0
+	for _, s := range seen[1:] {
+		if !s.FirstAfterWait {
+			paced++
 		}
 	}
+	span := seen[len(seen)-1].At.Sub(seen[0].At)
+	require.LessOrEqual(t, paced, int(span/(500*time.Millisecond))+1, "never above Rate: %d in %v", paced, span)
 	require.LessOrEqual(t, len(seen), 4*2+2, "about Rate per second")
 	require.Zero(t, sys.workers[1].VideoStats().Decodes, "the idle worker decodes nothing")
 	_, err = call.Hangup(ctx)

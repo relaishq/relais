@@ -166,6 +166,7 @@ func (w *Worker) videoMetricSamples() []metrics.Sample {
 		metrics.Counter("relais_worker_agent_video_decode_nanoseconds_total", "Wall time decoding VP8 frames for agents, inside decode slots.", uint64(v.DecodeTime)),
 		metrics.Counter("relais_worker_agent_video_keyframe_requests_loss_total", "Agent-wait keyframe requests of start, adoption or loss waits.", v.KeyframeRequestsLoss),
 		metrics.Counter("relais_worker_agent_video_keyframe_requests_overload_total", "Agent-wait keyframe requests of overload waits.", v.KeyframeRequestsOverload),
+		metrics.Counter("relais_worker_agent_video_handle_deadlines_total", "VideoInput Handle calls past their 20 ms deadline; each frame is dropped as callback.", v.HandleDeadlines),
 		metrics.Gauge("relais_worker_agent_video_mailbox_oldest_age_milliseconds", "Age of the oldest undelivered picture in a video mailbox.", int(w.videoMailboxMaxAge().Milliseconds())),
 	}
 	for _, reason := range videoSkipReasons {
