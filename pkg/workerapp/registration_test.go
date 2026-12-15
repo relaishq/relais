@@ -7,6 +7,7 @@ import (
 
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/vp8decode"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,4 +51,22 @@ func TestRegistrationSkipDrainWaitAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRegistrationVideoStartupGuard: a Go registration that decodes video
+// fails startup unless the binary is built with the noasm tag (ADR 0019).
+// CI builds with noasm; run this test without the tag to see the refusal.
+func TestRegistrationVideoStartupGuard(t *testing.T) {
+	reg := Registration{Name: "video/v1", Factory: func(agent.FactoryArgs) agent.Agent { return nil }, Video: &agent.VideoInputConfig{Rate: 2}}
+	cfg, err := registeredAgents(Options{Agents: []Registration{reg}}, reg.Name, mediaworker.SnapshotLimits{})
+	if vp8decode.BuiltWithNoAsm {
+		require.NoError(t, err)
+		require.Len(t, cfg.Registrations, 1)
+	} else {
+		require.ErrorIs(t, err, vp8decode.ErrAssemblyBuild)
+		require.ErrorIs(t, Run(context.Background(), nil, Options{Agents: []Registration{reg}}), vp8decode.ErrAssemblyBuild)
+	}
+	reg.Video.Rate = -1
+	_, err = registeredAgents(Options{Agents: []Registration{reg}}, reg.Name, mediaworker.SnapshotLimits{})
+	require.ErrorIs(t, err, agent.ErrIncompatibleAgent)
 }

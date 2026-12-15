@@ -29,7 +29,8 @@ def run_package(package, env, report, preflight=False):
     reasons = {}
     if preflight:
         required = PREFLIGHT
-        flags = ["-tags=storeprofile", "-run=^" + PREFLIGHT + "$", "-skip=^$"]
+        # An explicit -tags replaces GOFLAGS; keep ADR 0019's noasm decoder build.
+        flags = ["-tags=storeprofile,noasm", "-run=^" + PREFLIGHT + "$", "-skip=^$"]
     elif package == "sessionstore":
         required = DELAYED
         flags = ["-run=.", "-skip=^(" + "|".join(OWNED_SERVERS) + ")$/^standalone$"]

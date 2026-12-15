@@ -136,8 +136,9 @@ type session struct {
 	cancel              context.CancelFunc
 	closeOnce           sync.Once
 	componentMode       bool
-	componentHistory    []byte // guarded by mu; legacy v1 component fixture only
-	needsKeyframe       bool   // resumed video may not yet have a known inbound SSRC
+	componentHistory    []byte    // guarded by mu; legacy v1 component fixture only
+	needsKeyframe       bool      // resumed video may not yet have a known inbound SSRC
+	video               *videoTap // agent video input; nil without a video agent
 	cacheMu             sync.Mutex
 	collector           frameCollector     // guarded by mu
 	replay              []framecache.Frame // loaded and encoded before adoption
@@ -555,6 +556,12 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 	if !ok {
 		return
 	}
+	if track == &s.state.Video && s.video != nil {
+		now := time.Now()
+		if s.video.push(&in, extendIndex(s.state.SRTP.Inbound[in.SSRC], in.SequenceNumber), now) && s.requestKeyframe("agent-wait") {
+			s.video.requested(now)
+		}
+	}
 
 	if track == &s.state.Audio && s.agent != nil {
 		if _, echo := s.agent.instance.(*agent.Echo); !echo {
@@ -704,10 +711,11 @@ func keyframeRequest(packets []rtcp.Packet, ssrc uint32) string {
 // requestKeyframe sends the caller a PLI for the video SSRC the video track
 // echoes. It runs under mu. Until the first video packet arrives the worker
 // does not know that SSRC, and there is no echo that could need a keyframe.
-func (s *session) requestKeyframe(trigger string) {
+// It reports whether the PLI was sent.
+func (s *session) requestKeyframe(trigger string) bool {
 	video := &s.state.Video
 	if s.fenced.Load() || !video.Anchored {
-		return
+		return false
 	}
 
 	pli := rtcp.PictureLossIndication{SenderSSRC: video.SSRC, MediaSSRC: video.InboundSSRC}
@@ -715,18 +723,18 @@ func (s *session) requestKeyframe(trigger string) {
 	if err != nil {
 		s.log.Debugf("session %s: marshal PLI: %v", s.id, err)
 
-		return
+		return false
 	}
 	// At the 2^31-packet SRTCP key lifetime, encryption fails: log and
 	// cease transmitting PLIs rather than wrap/reuse an index under these keys.
 	if s.worker.cfg.Relay != nil && !s.rtcpRate.allow(time.Now(), uint64(video.SRTCPIndex)+1, s.worker.cfg.CheckpointEnvelope.MaxSRTCPPacketRate, checkpointSRTCPBurst) {
-		return
+		return false
 	}
 	encrypted, err := s.srtpOut.EncryptRTCP(s.encryptBuf, plain, nil)
 	if err != nil {
 		s.log.Warnf("session %s: encrypt PLI: %v", s.id, err)
 
-		return
+		return false
 	}
 	s.encryptBuf = encrypted[:cap(encrypted)]
 	if index, ok := s.srtpOut.Index(video.SSRC); ok {
@@ -736,15 +744,16 @@ func (s *session) requestKeyframe(trigger string) {
 	if _, err := s.send(encrypted, s.state.ICE.RemoteAddr); err != nil {
 		s.log.Debugf("session %s: send PLI: %v", s.id, err)
 
-		return
+		return false
 	}
 	s.needsKeyframe = false
 	if relaytrace.Enabled() {
 		relaytrace.Emit("keyframe-request", s.currentLeg().String(), nil)
 	}
-	s.tracePacket(encrypted, "keyframe-request")
+	s.tracePacketTrigger(encrypted, "keyframe-request", trigger)
 	s.log.Debugf("session %s: caller sent %s for video ssrc %d; sent PLI for caller ssrc %d",
 		s.id, trigger, video.SSRC, video.InboundSSRC)
+	return true
 }
 
 func (s *session) consentExpired() {

@@ -30,14 +30,19 @@ type PacketTrace struct {
 	ContextROC       *uint32 `json:",omitempty"`
 	CiphertextSHA256 string
 	Bytes            int
+	// Trigger names what caused a keyframe request: PLI, FIR, agent-wait,
+	// resume-first-video, resume-cache-complete, relay-change and others.
+	Trigger string `json:",omitempty"`
 }
 
 // tracePacket runs under the session lock. All work is behind the opt-in hook.
-func (s *session) tracePacket(raw []byte, origin string) {
+func (s *session) tracePacket(raw []byte, origin string) { s.tracePacketTrigger(raw, origin, "") }
+
+func (s *session) tracePacketTrigger(raw []byte, origin, trigger string) {
 	if s.worker.cfg.PacketTrace == nil || len(raw) < 8 {
 		return
 	}
-	packet := PacketTrace{SentAt: time.Now(), Worker: s.worker.LocalAddr(), SessionID: s.id, Epoch: s.lease.Epoch, Origin: origin, Bytes: len(raw)}
+	packet := PacketTrace{SentAt: time.Now(), Worker: s.worker.LocalAddr(), SessionID: s.id, Epoch: s.lease.Epoch, Origin: origin, Bytes: len(raw), Trigger: trigger}
 	if isRTCP(raw) {
 		packet.Protocol = "SRTCP"
 		packet.SSRC = binary.BigEndian.Uint32(raw[4:8])

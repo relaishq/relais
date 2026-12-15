@@ -484,7 +484,7 @@ func test(tree, cache, name string, packages []string) ([]event, error) {
 	args = append(args, packages...)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = tree
-	cmd.Env = append(allowedEnv(), "GOCACHE="+cache, "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOFLAGS=-mod=readonly -buildvcs=false -trimpath")
+	cmd.Env = append(allowedEnv(), "GOCACHE="+cache, "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOFLAGS=-mod=readonly -buildvcs=false -trimpath -tags=noasm")
 	out, err := cmd.CombinedOutput()
 	events := []event{}
 	scan := bufio.NewScanner(bytes.NewReader(out))

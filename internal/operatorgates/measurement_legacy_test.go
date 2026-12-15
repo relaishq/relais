@@ -42,7 +42,7 @@ func TestMeasurementAccountingLegacyCharacterization(t *testing.T) {
 			env = append(env, entry)
 		}
 	}
-	env = append(env, "GOTOOLCHAIN=local", "GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "GOMAXPROCS=2", "GOFLAGS=-mod=readonly -buildvcs=false -p=1")
+	env = append(env, "GOTOOLCHAIN=local", "GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "GOMAXPROCS=2", "GOFLAGS=-mod=readonly -buildvcs=false -p=1 -tags=noasm")
 	archive := exec.CommandContext(ctx, "git", "archive", "--format=tar", "51759133a89f18ebce7a5333fdda0c20bbaaff7f", "go.mod", "go.sum", "internal", "pkg")
 	archive.Dir = "../.."
 	archive.Env = env

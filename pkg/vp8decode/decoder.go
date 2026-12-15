@@ -48,6 +48,7 @@ type Decoder struct {
 	dec       frameDecoder
 	maxPixels int
 	failed    error
+	last      *vp8.Picture // the last shown picture, valid until the next decode
 }
 
 // New returns a decoder that refuses keyframes with more than maxPixels
@@ -75,14 +76,26 @@ func newVP8(maxPixels int) *vp8.Decoder {
 // stream marks as not shown. Errors wrap [ErrTooLarge], [ErrDecodePanic] or
 // the decoder's own vp8.ErrInvalid and vp8.ErrUnsupported. After any error
 // the decoder refuses inter frames until a keyframe decodes.
-func (d *Decoder) Decode(frame []byte) (pic *Picture, err error) {
+func (d *Decoder) Decode(frame []byte) (*Picture, error) {
+	shown, err := d.DecodeShown(frame)
+	if err != nil || !shown {
+		return nil, err
+	}
+	return d.CopyPicture(nil)
+}
+
+// DecodeShown decodes one complete frame, as [Decoder.Decode] does, without
+// copying the picture. It reports whether the frame produced a shown picture,
+// which [Decoder.CopyPicture] then copies until the next decode.
+func (d *Decoder) DecodeShown(frame []byte) (shown bool, err error) {
+	d.last = nil
 	if d.failed != nil {
-		return nil, d.failed
+		return false, d.failed
 	}
 	defer func() {
 		if r := recover(); r != nil {
 			d.failed = fmt.Errorf("%w: %v", ErrDecodePanic, r)
-			pic, err = nil, d.failed
+			shown, err = false, d.failed
 		}
 	}()
 	p, err := d.dec.DecodeFrame(frame)
@@ -95,23 +108,42 @@ func (d *Decoder) Decode(frame []byte) (pic *Picture, err error) {
 		// The decoder reports an oversize keyframe as ErrUnsupported; name it.
 		if errors.Is(err, vp8.ErrUnsupported) {
 			if h, herr := vp8.ParseFrameHeader(frame); herr == nil && h.KeyFrame && h.Width*h.Height > d.maxPixels {
-				return nil, fmt.Errorf("%w: %dx%d exceeds %d pixels", ErrTooLarge, h.Width, h.Height, d.maxPixels)
+				return false, fmt.Errorf("%w: %dx%d exceeds %d pixels", ErrTooLarge, h.Width, h.Height, d.maxPixels)
 			}
 		}
-		return nil, err
+		return false, err
 	}
-	if p == nil {
-		return nil, nil
+	d.last = p
+	return p != nil, nil
+}
+
+// CopyPicture copies the last shown picture into buf, reusing its capacity
+// when it is large enough, and returns the owned copy. It fails when the
+// last decode produced no shown picture.
+func (d *Decoder) CopyPicture(buf []byte) (pic *Picture, err error) {
+	if d.last == nil {
+		return nil, errors.New("vp8decode: no shown picture to copy")
 	}
-	return copyI420(p), nil
+	defer func() {
+		if r := recover(); r != nil {
+			d.failed = fmt.Errorf("%w: copy: %v", ErrDecodePanic, r)
+			pic, err = nil, d.failed
+		}
+	}()
+	return copyI420(d.last, buf), nil
 }
 
 // copyI420 copies the visible area out of the decoder's padded buffers,
 // which the next DecodeFrame call overwrites.
-func copyI420(p *vp8.Picture) *Picture {
+func copyI420(p *vp8.Picture, buf []byte) *Picture {
 	w, h := p.Width, p.Height
 	cw, ch := (w+1)/2, (h+1)/2
-	out := make([]byte, w*h+2*cw*ch)
+	size := w*h + 2*cw*ch
+	out := buf[:0]
+	if cap(out) < size {
+		out = make([]byte, size)
+	}
+	out = out[:size]
 	n := 0
 	for row := range h {
 		n += copy(out[n:], p.Y[row*p.YStride:row*p.YStride+w])
