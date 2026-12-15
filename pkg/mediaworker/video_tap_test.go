@@ -627,7 +627,12 @@ func TestVideoInputDeliversDecodedFrames(t *testing.T) {
 		s.close()
 		v := w.VideoStats()
 		require.EqualValues(t, 30, v.Skipped[agent.SkipTooLarge], "the refused keyframe and the 29 frames after it: %+v", v)
-		require.Zero(t, v.Skipped[agent.SkipWaiting]+v.Skipped[agent.SkipDisabled], "%+v", v)
+		require.Zero(t, v.Skipped[agent.SkipDisabled], "too_large does not disable video: %+v", v)
+		if v.Skipped[agent.SkipOverload] == 0 {
+			// A loaded runner can overflow the queue after delivery resumes;
+			// that wait is counted as overload and waiting, not too_large.
+			require.Zero(t, v.Skipped[agent.SkipWaiting], "%+v", v)
+		}
 		got := a.delivered()
 		require.EqualValues(t, 30*3000, got[0].Timestamp, "delivery resumes on the next keyframe that fits")
 		require.True(t, got[0].FirstAfterWait && got[0].Keyframe)

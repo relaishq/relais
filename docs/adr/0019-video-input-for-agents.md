@@ -206,7 +206,9 @@ The tap is in one of two states: **waiting** (no decodable reference) or
 
 While waiting, the tap discards frames and counts them as skipped. The first
 video packet seen while waiting triggers a keyframe request through the
-existing `requestKeyframe` path (`agent-wait` trigger).
+existing `requestKeyframe` path (`agent-wait` trigger). The exception is a wait
+that follows a `too_large` keyframe: the tap sends no requests and resumes on
+the next natural keyframe that fits.
 
 **Backoff.** While the tap still waits, it repeats the request after 0.5 s,
 then 1 s, then every 2 s. The backoff resets only after 5 s of continuous
@@ -449,7 +451,7 @@ A demo agent computes a luma checksum of each delivered picture.
 | Measure | Definition | Slice 1 gate |
 | --- | --- | --- |
 | Decodability | Each delivered checksum equals the reference decode of the frame the caller sent with that RTP timestamp. | 0 mismatches. |
-| Accounting | Frames completed by the tap = delivered + skipped, per reason (`rate`, `replaced`, `starved`, `waiting`, `broken`, `overload`, `decode_error`, `too_large`, `replay`, `callback`, `fence`, `disabled`). Each tenure's books close at its fence. | Exact, per call, per tenure and per event window. |
+| Accounting | Frames completed by the tap = delivered + skipped, per reason (`rate`, `replaced`, `starved`, `waiting`, `broken`, `overload`, `decode_error`, `too_large`, `replay`, `callback`, `fence`, `disabled`, with `disabled` caused only by `decode_panic`). Each tenure's books close at its fence. | Exact, per call, per tenure and per event window. |
 | Rate | Delivered frames per 10 s window outside moves, at configured 2 fps. | Within −10% of `Rate`; never above. |
 | Delivery latency | Caller send of the frame's last packet → `Handle` dispatch. | Report p50/p95/max; p95 ≤ 200 ms on the CI runner. |
 | Move gap | Move commit → first delivered frame on the target, and the count of caller frames sent in between. | Reported per move; ≤ 500 ms; the first frame comes from a requested keyframe (see keyframe source). |
