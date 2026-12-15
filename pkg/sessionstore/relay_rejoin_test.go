@@ -100,3 +100,44 @@ func relayRetirement(t *testing.T, s RelayRetirementStore, slot string) RelayRet
 	require.Equal(t, slot, all[0].Slot)
 	return all[0]
 }
+
+// After a clear, the next quiet period can propose again and freeze a roster of
+// the fresh instances. The previous proposal's rows do not block it.
+func TestRelayFreezeAfterClear(t *testing.T) {
+	forComponentStores(t, func(t *testing.T, s Store) {
+		ctx := t.Context()
+		control, idle, relays := s.(ControlStore), s.(IdleStore), s.(RelayIdleStore)
+		fences, rejoin := s.(RelayRetirementStore), s.(RelayRejoin)
+		guard, err := control.ClaimControl(ctx, "control", 30*time.Second)
+		require.NoError(t, err)
+		propose := func() IdleObservation {
+			obs, err := idle.ObserveIdle(ctx, guard)
+			require.NoError(t, err)
+			ok, err := idle.ProposeIdle(ctx, guard, obs, guard.ExpiresAt)
+			require.NoError(t, err)
+			require.True(t, ok)
+			return obs
+		}
+		obs := propose()
+		roster := RelayIdleRoster{RelayIdleProposal: RelayIdleProposal{Slot: "slot", Generation: obs.Generation, Sequence: obs.Sequence},
+			Members: []string{"active"}, Forwarder: "active", Epoch: 7}
+		require.NoError(t, relays.FreezeRelayIdle(ctx, guard, roster))
+		require.NoError(t, relays.PrepareRelayIdleStop(ctx, guard, RelayIdleReceipt{RelayIdleProposal: roster.RelayIdleProposal, Instance: "active", Epoch: 7}))
+		wakes := s.(WakeStore)
+		res, err := wakes.ReserveWake(ctx, WakeRequest{ID: "incoming"}, time.Second)
+		require.NoError(t, err)
+		require.NoError(t, wakes.SettleWake(ctx, guard, res))
+		gate, err := idle.ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		require.NoError(t, rejoin.RecordRelayRejoin(ctx, "slot", gate.Generation, "active", "fresh"))
+		require.NoError(t, fences.ClearRelayRetirement(ctx, guard, gate, relayRetirement(t, fences, "slot")))
+
+		obs = propose()
+		next := RelayIdleRoster{RelayIdleProposal: RelayIdleProposal{Slot: "slot", Generation: obs.Generation, Sequence: obs.Sequence},
+			Members: []string{"fresh"}, Forwarder: "fresh", Epoch: 9}
+		stale := RelayIdleReceipt{RelayIdleProposal: next.RelayIdleProposal, Instance: "active", Epoch: 7}
+		require.ErrorIs(t, relays.PrepareRelayIdleStop(ctx, guard, stale), ErrWakeConflict, "the previous roster is not frozen under this proposal")
+		require.NoError(t, relays.FreezeRelayIdle(ctx, guard, next))
+		require.NoError(t, relays.PrepareRelayIdleStop(ctx, guard, RelayIdleReceipt{RelayIdleProposal: next.RelayIdleProposal, Instance: "fresh", Epoch: 9}))
+	})
+}

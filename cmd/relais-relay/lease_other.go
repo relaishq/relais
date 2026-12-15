@@ -37,6 +37,6 @@ func validatePlatform(standby bool) error {
 	return nil
 }
 
-func listenRuntimeSocket(string, string) (net.Listener, string, error) {
-	return nil, "", processidentity.ErrUnsupported
+func listenRuntimeSocket(string, string) (net.Listener, []string, error) {
+	return nil, nil, processidentity.ErrUnsupported
 }

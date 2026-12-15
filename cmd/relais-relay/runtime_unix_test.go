@@ -5,9 +5,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -97,32 +99,100 @@ func TestRuntimeSocketRefusesSymlinkLock(t *testing.T) {
 	require.ErrorIs(t, err, syscall.ELOOP)
 }
 
-// Each launch reads the instance that last held the socket, then names itself.
+// Each launch reads every holder whose relaunch is not yet attested, then
+// names itself first. Only a settled record drops a predecessor.
 func TestRuntimeSocketNamesPredecessor(t *testing.T) {
 	path := filepath.Join(shortRuntimeDir(t), "member")
-	var previous string
-	for _, instance := range []string{"first-and-longer", "second", ""} {
-		listener, predecessor, err := listenRuntimeSocket(path, instance)
+	listen := func(instance string) (net.Listener, []string) {
+		listener, predecessors, err := listenRuntimeSocket(path, instance)
 		require.NoError(t, err)
-		require.Equal(t, previous, predecessor)
-		require.NoError(t, listener.Close())
-		previous = instance
+		return listener, predecessors
 	}
+	l, got := listen("first-and-longer")
+	require.Empty(t, got)
+	require.NoError(t, l.Close())
+	l, got = listen("second")
+	require.Equal(t, []string{"first-and-longer"}, got)
+	require.NoError(t, l.Close())
+	l, got = listen("third")
+	require.Equal(t, []string{"second", "first-and-longer"}, got)
+	require.NoError(t, l.(*lockedRuntimeListener).settle(nil))
+	require.NoError(t, l.Close())
+	l, got = listen("fourth")
+	require.Equal(t, []string{"third"}, got)
+	require.NoError(t, l.Close())
 }
 
 // A managed start that finds an open proposal or no generation releases its
-// socket without serving it. A gate read error is not a clean exit.
+// socket without serving it. A gate read error is not a clean exit. Neither
+// exit may drop the stopped target that the next start must attest.
 func TestManagedRuntimeMemberChecksLaunchGate(t *testing.T) {
 	path := filepath.Join(shortRuntimeDir(t), "member")
+	seedRuntimeOwner(t, path, "target")
 	for read, want := range map[error]error{nil: errLaunchGate, sessionstore.ErrTransient: sessionstore.ErrTransient} {
-		m, err := newRuntimeMember(t.Context(), path, "slot", "instance", "", func(context.Context) (string, error) { return "", read }, sessionstore.NewMemory())
+		m, err := newRuntimeMember(t.Context(), path, "slot", "gated", "", func(context.Context) (string, error) { return "", read }, sessionstore.NewMemory())
 		require.Nil(t, m)
 		require.ErrorIs(t, err, want)
 		_, err = os.Lstat(path)
 		require.ErrorIs(t, err, os.ErrNotExist)
+		require.Contains(t, runtimeOwners(t, path), "target")
 	}
 	m, err := newRuntimeMember(t.Context(), path, "slot", "instance", "", func(context.Context) (string, error) { return "current", nil }, sessionstore.NewMemory())
 	require.NoError(t, err)
 	require.Equal(t, "current", m.id.Generation)
 	require.NoError(t, m.finish(nil))
+}
+
+type rejoinStore struct {
+	*sessionstore.Memory
+	result   error
+	attempts chan string
+}
+
+func (s rejoinStore) RecordRelayRejoin(_ context.Context, _, _, predecessor, _ string) error {
+	select {
+	case s.attempts <- predecessor:
+	default:
+	}
+	return s.result
+}
+
+// A start that fails after the gate keeps an unattested predecessor. Once the
+// store settles the record, the next start no longer names it.
+func TestRuntimeMemberKeepsUnrecordedPredecessor(t *testing.T) {
+	path := filepath.Join(shortRuntimeDir(t), "member")
+	seedRuntimeOwner(t, path, "target")
+	for _, tc := range []struct {
+		result error
+		kept   bool
+	}{{sessionstore.ErrTransient, true}, {sessionstore.ErrWakeConflict, true}, {nil, false}} {
+		store := rejoinStore{Memory: sessionstore.NewMemory(), result: tc.result, attempts: make(chan string, 1)}
+		m, err := newRuntimeMember(t.Context(), path, "slot", "next", "gen", nil, store)
+		require.NoError(t, err)
+		require.Equal(t, "target", <-store.attempts)
+		startup := errors.New("startup failed after the gate")
+		require.ErrorIs(t, m.finish(startup), startup)
+		owners := runtimeOwners(t, path)
+		if tc.kept {
+			require.Contains(t, owners, "target", tc.result)
+		} else {
+			require.NotContains(t, owners, "target")
+		}
+	}
+}
+
+func seedRuntimeOwner(t *testing.T, path, instance string) {
+	t.Helper()
+	l, _, err := listenRuntimeSocket(path, instance)
+	require.NoError(t, err)
+	require.NoError(t, l.(*lockedRuntimeListener).settle(nil))
+	require.NoError(t, l.Close())
+}
+
+// runtimeOwners reads the names a fresh start would attest, without changing them.
+func runtimeOwners(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path + ".lock")
+	require.NoError(t, err)
+	return strings.Fields(string(data))
 }

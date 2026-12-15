@@ -510,13 +510,17 @@ Store script contract 21 adds the field `relay-rejoin:<slot>` to the
 retirement hash. It is a JSON object from a stopped target instance to the
 fresh instance that replaced it at the same runtime socket.
 
-Each runtime-enabled relay writes its process instance into `PATH.lock` after it
-takes the lock. Before writing, it reads the previous holder's instance.
-Holding the lock proves that process has exited. The new member records
-`previous -> current` only if the previous instance is a target in
-`relay:<slot>`, the generation matches and no proposal is open. It retries a
-failed write every 250 ms. A crash during the lock-file write leaves no
-predecessor, so that socket records no evidence.
+`PATH.lock` lists the current holder first, then every earlier holder whose
+relaunch the store has not settled, up to 16 names. Each runtime-enabled relay
+reads that list after it takes the lock, then puts its own instance first.
+Holding the lock proves every listed process has exited. The new member
+records `previous -> current` for each listed name. The store records it only
+if that name is a target in `relay:<slot>`, the generation matches and no
+proposal is open, and ignores any other name. A transient failure retries
+every 250 ms. A name leaves the list only after the store settles its record.
+A start that exits at the launch gate, or fails before its record lands,
+therefore keeps the stopped target for the next start. A crash during the
+lock-file write can leave extra names, which the store ignores.
 
 Control clears a slot's fence in its relay poll, after enrolling workers on
 that relay. All of these must hold:

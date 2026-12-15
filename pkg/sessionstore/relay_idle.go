@@ -79,8 +79,11 @@ type relayIdleSlot struct {
 	released bool
 }
 
+// Like the Redis hash header, frozen rows belong to one proposal. The first
+// freeze under a later proposal replaces them.
 func (m *Memory) currentRelayIdle(p RelayIdleProposal) bool {
-	return m.idleProposed && m.wakeGeneration == p.Generation && m.idleSequence == p.Sequence
+	return m.idleProposed && m.wakeGeneration == p.Generation && m.idleSequence == p.Sequence &&
+		m.idleRelayHeader.Generation == p.Generation && m.idleRelayHeader.Sequence == p.Sequence
 }
 
 func (m *Memory) FreezeRelayIdle(ctx context.Context, guard ControlLease, r RelayIdleRoster) error {
@@ -107,6 +110,10 @@ func (m *Memory) relayIdleRoster(ctx context.Context, guard ControlLease, r Rela
 	}
 	if !m.holdsControl(guard) {
 		return ErrLeaseLost
+	}
+	if op == "freeze" && m.idleProposed && m.wakeGeneration == r.Generation && m.idleSequence == r.Sequence &&
+		(m.idleRelayHeader.Generation != r.Generation || m.idleRelayHeader.Sequence != r.Sequence) {
+		m.idleRelays, m.idleRelayHeader = nil, RelayIdleProposal{Generation: r.Generation, Sequence: r.Sequence}
 	}
 	if !m.currentRelayIdle(r.RelayIdleProposal) {
 		return ErrWakeConflict

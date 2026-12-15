@@ -20,9 +20,18 @@ func (p *Plane) finishRelayWake(ctx context.Context, instance string, epoch uint
 	if !ok || !hasLeases {
 		return nil
 	}
-	pending, err := fences.RelayRetirements(ctx)
-	if err != nil || len(pending) == 0 {
+	all, err := fences.RelayRetirements(ctx)
+	if err != nil {
 		return err
+	}
+	var pending []sessionstore.RelayRetirement
+	for _, fence := range all {
+		if fence.Relaunched() {
+			pending = append(pending, fence)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
 	}
 	guard, err := p.controlLease()
 	if err != nil {
@@ -35,9 +44,6 @@ func (p *Plane) finishRelayWake(ctx context.Context, instance string, epoch uint
 	}
 	var failures error
 	for _, fence := range pending {
-		if !fence.Relaunched() {
-			continue
-		}
 		l, err := leases.GetRelay(ctx, fence.Slot)
 		if err != nil {
 			if !errors.Is(err, sessionstore.ErrNotFound) {

@@ -55,7 +55,7 @@ func newRuntimeMember(parent context.Context, path, slot, instance, generation s
 	if (generation == "") == (gate == nil) || !filepath.IsAbs(path) {
 		return nil, errors.New("runtime member requires one generation source and an absolute socket path")
 	}
-	l, predecessor, err := listenRuntimeSocket(path, instance)
+	l, predecessors, err := listenRuntimeSocket(path, instance)
 	if err != nil {
 		return nil, err
 	}
@@ -76,28 +76,40 @@ func newRuntimeMember(parent context.Context, path, slot, instance, generation s
 		listener: l, done: make(chan struct{}), rejoined: make(chan struct{}),
 	}
 	go m.serve()
-	go m.recordRejoin(predecessor)
+	go m.recordRejoin(predecessors)
 	return m, nil
 }
 
 // recordRejoin attests that a stopped target at this socket was replaced.
-// The store ignores a predecessor that was never a stop target.
-func (m *runtimeMember) recordRejoin(predecessor string) {
+// The store ignores a predecessor that was never a stop target. The lock file
+// keeps every name without a settled record for the next start.
+func (m *runtimeMember) recordRejoin(predecessors []string) {
 	defer close(m.rejoined)
-	if predecessor == "" || predecessor == m.id.Instance {
+	var unresolved []string
+	for _, predecessor := range predecessors {
+		for {
+			ctx, cancel := context.WithTimeout(m.run, 2*time.Second)
+			err := m.store.RecordRelayRejoin(ctx, m.id.Slot, m.id.Generation, predecessor, m.id.Instance)
+			cancel()
+			if err == nil {
+				break
+			}
+			if errors.Is(err, sessionstore.ErrWakeConflict) || m.run.Err() != nil {
+				unresolved = append(unresolved, predecessor)
+				break
+			}
+			select {
+			case <-m.run.Done():
+			case <-time.After(supersededPoll):
+			}
+		}
+	}
+	if len(unresolved) == len(predecessors) {
 		return
 	}
-	for {
-		ctx, cancel := context.WithTimeout(m.run, 2*time.Second)
-		err := m.store.RecordRelayRejoin(ctx, m.id.Slot, m.id.Generation, predecessor, m.id.Instance)
-		cancel()
-		if err == nil || errors.Is(err, sessionstore.ErrWakeConflict) {
-			return
-		}
-		select {
-		case <-m.run.Done():
-			return
-		case <-time.After(supersededPoll):
+	if owners, ok := m.listener.(interface{ settle([]string) error }); ok {
+		if err := owners.settle(unresolved); err != nil {
+			log.Printf("relay runtime owner record not updated: %v", err)
 		}
 	}
 }
@@ -191,9 +203,10 @@ func (m *runtimeMember) refusal(cmd relayruntime.Stop) relayruntime.Refusal {
 func (m *runtimeMember) finish(err error) error {
 	defer func() {
 		m.cancel(context.Canceled)
+		// The owner record changes only while this process holds the lock.
+		<-m.rejoined
 		_ = m.listener.Close()
 		<-m.done
-		<-m.rejoined
 	}()
 	if errors.Is(err, relaylease.ErrObservationStopped) || err == nil && errors.Is(context.Cause(m.run), errRuntimeStop) {
 		// The actual role has joined. Publish even if the socket already timed out.
