@@ -95,7 +95,7 @@ func TestPlaybackPacerRebasesAndKeepsCounters(t *testing.T) {
 	paceAt := func(at time.Time) time.Duration {
 		var delay time.Duration
 		synctest.Test(t, func(t *testing.T) {
-			s.storeClock, s.storeClockAt = at, time.Now()
+			s.unit.storeClock, s.unit.storeClockAt = at, time.Now()
 			var err error
 			delay, err = s.paceOne()
 			require.NoError(t, err)
@@ -154,7 +154,7 @@ func TestTimerGenerationResetCancelAndRestore(t *testing.T) {
 	now := time.Date(2021, 1, 1, 0, 0, 0, 0, time.UTC)
 	advance := func(at time.Time) {
 		rig.s.mu.Lock()
-		rig.s.storeClock, rig.s.storeClockAt = at, time.Now()
+		rig.s.unit.storeClock, rig.s.unit.storeClockAt = at, time.Now()
 		rig.s.mu.Unlock()
 	}
 	advance(now)
@@ -319,15 +319,15 @@ func TestPlaybackVariablePacketDurations(t *testing.T) {
 	expectedTS := uint32(1)
 	for i, d := range []time.Duration{2500 * time.Microsecond, 60 * time.Millisecond, 120 * time.Millisecond} {
 		if i == 0 {
-			s.storeClock = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+			s.unit.storeClock = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 		} else {
-			s.storeClock = s.agent.v2.playback.nextAt
+			s.unit.storeClock = s.agent.v2.playback.nextAt
 		}
 		// Freeze only paceOne's clock, as in TestPlaybackPacerRebasesAndKeepsCounters:
 		// scheduler stalls under -race cannot change the computed delay.
 		var delay time.Duration
 		synctest.Test(t, func(t *testing.T) {
-			s.storeClockAt = time.Now()
+			s.unit.storeClockAt = time.Now()
 			var err error
 			delay, err = s.paceOne()
 			require.NoError(t, err)

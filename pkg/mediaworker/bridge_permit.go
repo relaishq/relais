@@ -23,7 +23,7 @@ func (w *Worker) BridgePermitRemaining(scope BridgeOutputScope) time.Duration {
 	defer s.mu.Unlock()
 	b := s.agent.v2.bridge
 	if s.ctx.Err() != nil || s.fenced.Load() || s.agent.paused || b.state == nil || b.durable == nil || b.checkpointSeq == 0 ||
-		BridgeOutputScope(b.state.Scope) != scope || BridgeOutputScope(b.durable.Scope) != scope || scope.Epoch != s.lease.Epoch ||
+		BridgeOutputScope(b.state.Scope) != scope || BridgeOutputScope(b.durable.Scope) != scope || scope.Epoch != s.unit.lease.Epoch ||
 		b.permit.scope != scope || (b.state.Stopped || !b.permit.stopped.IsZero()) {
 		return 0
 	}
@@ -66,7 +66,7 @@ func (s *session) cacheBridgeRenewal(scope BridgeOutputScope, start time.Time, s
 		return
 	}
 	b := s.agent.v2.bridge
-	if b.state == nil || scope != (BridgeOutputScope(b.state.Scope)) || scope.Epoch != s.lease.Epoch || (b.state.Stopped || !b.permit.stopped.IsZero()) {
+	if b.state == nil || scope != (BridgeOutputScope(b.state.Scope)) || scope.Epoch != s.unit.lease.Epoch || (b.state.Stopped || !b.permit.stopped.IsZero()) {
 		return
 	}
 	b.permit.scope = scope

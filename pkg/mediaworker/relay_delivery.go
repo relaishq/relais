@@ -107,7 +107,7 @@ func (w *Worker) RelayDelivery(ctx context.Context, id string, generation uint64
 		return RelayDeliveryReport{}, sessionstore.ErrLeaseLost
 	}
 	_, live, _ := iceufrag.Parse(s.state.ICE.LocalUfrag)
-	report := RelayDeliveryReport{Generation: generation, Epoch: s.lease.Epoch}
+	report := RelayDeliveryReport{Generation: generation, Epoch: s.unit.lease.Epoch}
 	if s.state.ICE.Relay != nil {
 		report.Slot = s.state.ICE.Relay.ID
 	}

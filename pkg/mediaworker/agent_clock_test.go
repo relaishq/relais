@@ -15,7 +15,7 @@ func TestAgentEventUsesStoreClockAtDispatch(t *testing.T) {
 	base := time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, clock := range []time.Time{base, base.Add(-time.Hour)} {
 		s.mu.Lock()
-		s.storeClock, s.storeClockAt = clock, time.Now()
+		s.unit.storeClock, s.unit.storeClockAt = clock, time.Now()
 		s.mu.Unlock()
 		_, eventErr0 := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "same-event"}, eventLive)
 		require.NoError(t, eventErr0)
@@ -28,7 +28,7 @@ func TestAgentEventClockFallsBackUntilStoreObservation(t *testing.T) {
 	_, s := v2UnitSession(t, a)
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	s.mu.Lock()
-	s.storeClockAt = time.Time{}
+	s.unit.storeClockAt = time.Time{}
 	s.mu.Unlock()
 	before := time.Now()
 	_, eventErr1 := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "same-event"}, eventLive)
@@ -38,7 +38,7 @@ func TestAgentEventClockFallsBackUntilStoreObservation(t *testing.T) {
 	fallback := a.lastEvent.At
 	store := before.Add(-time.Hour)
 	s.mu.Lock()
-	s.storeClock, s.storeClockAt = store, time.Now()
+	s.unit.storeClock, s.unit.storeClockAt = store, time.Now()
 	s.mu.Unlock()
 	_, eventErr2 := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "same-event"}, eventLive)
 	require.NoError(t, eventErr2)

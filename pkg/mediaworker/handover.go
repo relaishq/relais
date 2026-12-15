@@ -292,8 +292,8 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 	// advanced through renewal; identity is session, worker and epoch only.
 	if existing := w.session(snap.State.ID); existing != nil {
 		existing.mu.Lock()
-		sameLease := opts.Lease.SessionID != "" && existing.lease.SessionID == opts.Lease.SessionID &&
-			existing.lease.Worker == opts.Lease.Worker && existing.lease.Epoch == opts.Lease.Epoch && !existing.fenced.Load()
+		sameLease := opts.Lease.SessionID != "" && existing.unit.lease.SessionID == opts.Lease.SessionID &&
+			existing.unit.lease.Worker == opts.Lease.Worker && existing.unit.lease.Epoch == opts.Lease.Epoch && !existing.fenced.Load()
 		existing.mu.Unlock()
 		if sameLease {
 			return snap.State.ID, nil
@@ -329,7 +329,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 			}
 		}
 		sess = sessionFromState(w, snap.State)
-		sess.lease = opts.Lease
+		sess.unit.lease = opts.Lease
 		_ = sess.checkpoint.restore(checkpointRestore{snapshot: snap})
 		if err := sess.initAgent(true, opts, snap.AgentMoveOnly); err != nil {
 			sess.fenced.Store(true)
@@ -361,7 +361,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 		sess = sessionFromState(w, snap.State)
 		_ = sess.checkpoint.restore(checkpointRestore{snapshot: snap})
 	}
-	sess.lease = opts.Lease
+	sess.unit.lease = opts.Lease
 	sess.callerSequenceReserve = opts.CallerSequenceReserve
 	_ = sess.checkpoint.restore(checkpointRestore{takeover: &opts})
 	if sess.agent == nil {

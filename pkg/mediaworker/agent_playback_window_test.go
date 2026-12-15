@@ -88,11 +88,11 @@ func TestPlaybackOutputClockDoesNotAccumulateWakeDelay(t *testing.T) {
 	s.agent.v2.playback.nextAt = base
 	s.agent.v2.playback.initialized = true
 	for range 80 {
-		s.storeClock = s.agent.v2.playback.nextAt.Add(2 * time.Millisecond)
+		s.unit.storeClock = s.agent.v2.playback.nextAt.Add(2 * time.Millisecond)
 		// Freeze only paceOne's clock, so the injected 2 ms wake delay is the
 		// only lateness and scheduler stalls under -race cannot add more.
 		synctest.Test(t, func(t *testing.T) {
-			s.storeClockAt = time.Now()
+			s.unit.storeClockAt = time.Now()
 			_, err := s.paceOne()
 			require.NoError(t, err)
 		})
@@ -105,8 +105,8 @@ func TestPlaybackRestoreAdvancesRTPByStoreAge(t *testing.T) {
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	base := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	s.agent.latest.V2.Playback = playbackState{Initialized: true, NextAt: base, NextTS: 1234}
-	s.storeClock = base.Add(time.Second)
-	s.storeClockAt = time.Now()
+	s.unit.storeClock = base.Add(time.Second)
+	s.unit.storeClockAt = time.Now()
 	require.NoError(t, s.restorePlayback(nil))
 	require.InDelta(t, float64(49234), float64(s.agent.v2.playback.nextTS), 48)
 }

@@ -482,7 +482,7 @@ func TestStaleOwnerClosePreservesSuccessorCache(t *testing.T) {
 	sess := sessionFromState(w, sessionState{ID: "stale-cache"})
 	lease, err := store.Claim(context.Background(), sess.id, w.OwnerID(), time.Minute)
 	require.NoError(t, err)
-	sess.lease = lease
+	sess.unit.lease = lease
 	w.cfg.Relay = &RelayConfig{Owners: store}
 	successor := testowner.ID("successor")
 	_, err = store.Transfer(context.Background(), lease, successor, time.Minute)

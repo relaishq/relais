@@ -410,7 +410,7 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	if req.Generation <= s.relayAborted || retained && s.carrier.cutoff {
 		return RestartReply{}, sessionstore.ErrRelayConflict
 	}
-	if s.fenced.Load() || s.lease.Epoch != lease.Epoch || s.lease.Worker != lease.Worker {
+	if s.fenced.Load() || s.unit.lease.Epoch != lease.Epoch || s.unit.lease.Worker != lease.Worker {
 		return RestartReply{}, sessionstore.ErrLeaseLost
 	}
 	switch {

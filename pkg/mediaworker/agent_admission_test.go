@@ -26,8 +26,8 @@ func TestAdmissionUsesStoreClockWithoutMintingTokens(t *testing.T) {
 				s.agent = &agentHost{latest: cloneAgentState(s.state.Agent), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{}, s.snapshotLimits(), true)}}}
 				require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
 				s.mu.Lock()
-				s.storeClock = time.Now().Add(offset) // store clock offset from the worker
-				s.storeClockAt = time.Now()
+				s.unit.storeClock = time.Now().Add(offset) // store clock offset from the worker
+				s.unit.storeClockAt = time.Now()
 				s.mu.Unlock()
 				now := s.taskNow()
 				restoreCheckpointQuota(t, s, 1000, now.Add(time.Hour))
@@ -319,7 +319,7 @@ func TestAdmissionCaptureUsesStoreClockAtSizeBoundary(t *testing.T) {
 	store := &fixedCheckpointClockStore{Memory: sessionstore.NewMemory(), now: storeNow}
 	s := componentWriterSession(t, store, true)
 	s.agent = &agentHost{latest: cloneAgentState(s.state.Agent), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{}, s.snapshotLimits(), true)}}}
-	s.storeClock, s.storeClockAt = storeNow, time.Now()
+	s.unit.storeClock, s.unit.storeClockAt = storeNow, time.Now()
 	candidate := cloneAgentState(s.state.Agent)
 	candidate.History = bytes.Repeat([]byte{'h'}, 8192)
 	s.agent.latest = cloneAgentState(candidate)

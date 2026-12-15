@@ -29,7 +29,6 @@ import (
 	"github.com/relaishq/relais/internal/workerprobe"
 	"github.com/relaishq/relais/pkg/agent"
 	"github.com/relaishq/relais/pkg/framecache"
-	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 const (
@@ -83,8 +82,6 @@ type session struct {
 	exportScratch      *moveScratch
 	moveClosed         bool
 	agent              *agentHost
-	storeClock         time.Time // guarded by mu; last successful store-clock observation
-	storeClockAt       time.Time
 	sideEffectLaunches uint64           // guarded by mu; process-local diagnostic, never checkpointed
 	lastTaskLaunch     *AgentTaskLaunch // guarded by mu; bounded last-launch witness
 	id                 string           // state.ID; never changes
@@ -93,7 +90,7 @@ type session struct {
 
 	mu           sync.Mutex
 	state        sessionState
-	lease        sessionstore.Lease // guarded by mu; never part of the media snapshot
+	unit         ownedUnit // guarded by mu; one call is one unit (ADR 0020 §2)
 	dtlsConn     *dtls.Conn
 	srtpIn       *srtp.Context // decrypts caller to worker
 	srtpOut      *srtp.Context // encrypts worker to caller

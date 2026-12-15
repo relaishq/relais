@@ -350,7 +350,7 @@ func TestSplitAdoptionReadsTransferredPublication(t *testing.T) {
 	require.NoError(t, err)
 	snap, err := decodeSnapshot(data)
 	require.NoError(t, err)
-	lease, err := store.Transfer(ctx, source.lease, testowner.ID("worker-10001"), time.Hour)
+	lease, err := store.Transfer(ctx, source.unit.lease, testowner.ID("worker-10001"), time.Hour)
 	require.NoError(t, err)
 	target, _ := dtlsCheckpointSession(t, store, *snap, lease, ResumeOptions{Kind: agent.PlannedMove})
 	require.NoError(t, target.checkpoint.restore(checkpointRestore{snapshot: snap}))

@@ -44,12 +44,12 @@ func restoreCheckpointQuota(t *testing.T, s *session, tokens float64, at time.Ti
 	// This also permits a deliberate backward step without accepting a future
 	// timestamp through the production restore validation.
 	s.mu.Lock()
-	old, oldAt := s.storeClock, s.storeClockAt
-	s.storeClock, s.storeClockAt = at, time.Now()
+	old, oldAt := s.unit.storeClock, s.unit.storeClockAt
+	s.unit.storeClock, s.unit.storeClockAt = at, time.Now()
 	s.mu.Unlock()
 	require.NoError(t, s.checkpoint.restore(checkpointRestore{quota: &snapshotQuota{Version: 1, Balance: quotaBalance(uint64(tokens)), At: at}}))
 	s.mu.Lock()
-	s.storeClock, s.storeClockAt = old, oldAt
+	s.unit.storeClock, s.unit.storeClockAt = old, oldAt
 	s.mu.Unlock()
 }
 func ptrControlAck(n uint64) *uint64 { return &n }
@@ -423,13 +423,13 @@ func TestV2SnapshotQuotaSurvivesRestore(t *testing.T) {
 	require.NoError(t, target.checkpoint.restore(checkpointRestore{quota: snap.State.Agent.V2.Quota}))
 	// Observe in an earlier domain to exclude incidental refill from the exact
 	// restored balance, then advance that same domain to exercise the burst cap.
-	target.storeClock, target.storeClockAt = snap.State.Agent.V2.Quota.At.Add(-time.Second), time.Now()
+	target.unit.storeClock, target.unit.storeClockAt = snap.State.Agent.V2.Quota.At.Add(-time.Second), time.Now()
 	require.EqualValues(t, 17, checkpointQuota(t, target))
 	malformed := *snap.State.Agent.V2.Quota
 	malformed.Version++
 	require.ErrorIs(t, target.checkpoint.restore(checkpointRestore{quota: &malformed}), agent.ErrIncompatibleAgent)
 	require.EqualValues(t, 17, checkpointQuota(t, target), "a malformed restore cannot alter the balance")
-	target.storeClock, target.storeClockAt = snap.State.Agent.V2.Quota.At.Add(time.Second), time.Now()
+	target.unit.storeClock, target.unit.storeClockAt = snap.State.Agent.V2.Quota.At.Add(time.Second), time.Now()
 	require.EqualValues(t, target.snapshotLimits().BurstBytes, checkpointQuota(t, target))
 }
 
@@ -471,7 +471,7 @@ func TestCheckpointReadinessDoesNotWaitForPacketLock(t *testing.T) {
 	require.NoError(t, err)
 	s := sessionFromState(w, snap.State)
 	t.Cleanup(s.close)
-	s.lease = lease
+	s.unit.lease = lease
 	_, err = s.resume(snap.DTLSConnection, ResumeOptions{})
 	require.NoError(t, err)
 	require.NoError(t, s.checkpoint.persist(context.Background(), checkpointRequired))
