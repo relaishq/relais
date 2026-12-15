@@ -33,6 +33,15 @@ func (*controlReadinessError) Unwrap() error { return agentv2.ErrControlNotReady
 
 const ControlLeaseTTL = time.Second
 
+// RetirementLeaseTTL bounds control authority only while a fenced, zero-work
+// idle commit is attempted (ADR 0017, amendment 2026-12-15). With the clock
+// margin, about four seconds remain for the commit. Ordinary operation keeps
+// ControlLeaseTTL, so live-call recovery is unchanged.
+const RetirementLeaseTTL = 5 * time.Second
+
+// DefaultIdleClockMargin covers a store clock step back on failover.
+const DefaultIdleClockMargin = time.Second
+
 const controlRenewInterval = 250 * time.Millisecond
 const controlRequestTimeout = 750 * time.Millisecond
 const rebuildStatusTimeout = 250 * time.Millisecond
@@ -95,7 +104,8 @@ type RebuildStatus struct {
 }
 type controlGuard struct {
 	lease    sessionstore.ControlLease
-	deadline time.Time // local monotonic time; never compare clocks across hosts
+	deadline time.Time     // local monotonic time; never compare clocks across hosts
+	ttl      time.Duration // lease lifetime requested by the acknowledged renewal
 }
 type restartState struct {
 	cleanupJournal sessionstore.CleanupJournal
@@ -108,11 +118,15 @@ type restartState struct {
 	healthy        atomic.Bool
 	renewalFailed  atomic.Bool
 	stopping       atomic.Bool
-	authority      chan struct{}
-	logs           map[string]time.Time
-	busyKeys       map[string]bool
-	creates        map[string]*pendingCreate
-	cleanups       map[string]*call // guarded by the plane registry lock, independent of live calls
+	// retiring refuses mutations and renews under RetirementLeaseTTL while
+	// RunManaged attempts the idle commit. It never claims a new tenure.
+	retiring  atomic.Bool
+	retire    chan idleRetirement
+	authority chan struct{}
+	logs      map[string]time.Time
+	busyKeys  map[string]bool
+	creates   map[string]*pendingCreate
+	cleanups  map[string]*call // guarded by the plane registry lock, independent of live calls
 }
 
 func randomToken() string {
@@ -131,7 +145,7 @@ func (p *Plane) EnableRestart() error {
 		return errors.New("controlplane: restart requires a durable control store")
 	}
 	cleanupJournal, _ := store.(sessionstore.CleanupJournal)
-	p.restart = &restartState{store: store, cleanupJournal: cleanupJournal, cleanups: make(map[string]*call), authority: make(chan struct{}, 1), status: RebuildStatus{Phase: "waiting_lease", Started: time.Now(), Outcomes: []RestartOutcome{}}}
+	p.restart = &restartState{store: store, cleanupJournal: cleanupJournal, cleanups: make(map[string]*call), authority: make(chan struct{}, 1), retire: make(chan idleRetirement, 1), status: RebuildStatus{Phase: "waiting_lease", Started: time.Now(), Outcomes: []RestartOutcome{}}}
 	return nil
 }
 func (p *Plane) controlAuthority() bool {
@@ -142,7 +156,7 @@ func (p *Plane) controlAuthority() bool {
 	return guard != nil && time.Now().Before(guard.deadline)
 }
 func (p *Plane) mutationReady() bool {
-	return p.restart == nil || !p.restart.stopping.Load() && p.restart.ready.Load() && p.controlMutationAuthority() && p.controlAuthority()
+	return p.restart == nil || !p.restart.stopping.Load() && !p.restart.retiring.Load() && p.restart.ready.Load() && p.controlMutationAuthority() && p.controlAuthority()
 }
 
 // A failed renewal does not revoke an acknowledged lease. Refuse new work
@@ -346,6 +360,7 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 		lease      sessionstore.ControlLease
 		err        error
 		started    time.Time
+		ttl        time.Duration
 		generation uint64
 		claiming   bool
 	}
@@ -366,13 +381,18 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			if pending == maxPending || lease.Holder == "" && pending != 0 {
+			// A retiring controller never claims: after a commit its tenure is gone.
+			if pending == maxPending || lease.Holder == "" && (pending != 0 || p.restart.retiring.Load()) {
 				timer.Reset(25 * time.Millisecond)
 				continue
 			}
 			started := time.Now()
 			requestLease, requestGeneration := lease, generation
 			claiming := lease.Holder == ""
+			ttl := ControlLeaseTTL
+			if p.restart.retiring.Load() {
+				ttl = RetirementLeaseTTL
+			}
 			bounded, stop := context.WithTimeout(tenure, controlRequestTimeout)
 			pending++
 			wg.Go(func() {
@@ -380,12 +400,12 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 				var next sessionstore.ControlLease
 				var err error
 				if claiming {
-					next, err = p.restart.store.ClaimControl(bounded, holder, ControlLeaseTTL)
+					next, err = p.restart.store.ClaimControl(bounded, holder, ttl)
 				} else {
-					next, err = p.restart.store.RenewControl(bounded, requestLease, ControlLeaseTTL)
+					next, err = p.restart.store.RenewControl(bounded, requestLease, ttl)
 				}
 				// The channel holds every pending reply, including canceled generations.
-				replies <- result{next, err, started, requestGeneration, claiming}
+				replies <- result{next, err, started, ttl, requestGeneration, claiming}
 			})
 			if !claiming {
 				timer.Reset(controlRenewInterval)
@@ -399,7 +419,7 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 				continue
 			}
 			if reply.err == nil {
-				deadline := reply.started.Add(ControlLeaseTTL)
+				deadline := reply.started.Add(p.authorityTTL(reply.ttl))
 				if !time.Now().Before(deadline) {
 					// A callback may outlive cancellation. Claims have no
 					// periodic timer while pending, so explicitly retry.
@@ -416,7 +436,10 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 				wasAuthoritative := p.controlAuthority()
 				wasHealthy := p.restart.healthy.Swap(true)
 				p.restart.renewalFailed.Store(false)
-				p.restart.guard.Store(&controlGuard{lease: lease, deadline: deadline})
+				p.restart.guard.Store(&controlGuard{lease: lease, deadline: deadline, ttl: p.authorityTTL(reply.ttl)})
+				if !p.restart.retiring.Load() {
+					p.clampRetirementAuthority() // retirement may have ended during this reply
+				}
 				p.restart.mu.Lock()
 				if p.restart.status.LeaseWait == 0 {
 					p.restart.status.LeaseWait = time.Since(p.restart.status.Started)
@@ -480,6 +503,9 @@ func (p *Plane) RunManaged(ctx context.Context, workers []FixedWorker) error {
 	if p.config.IdleQuietInterval < 0 || (p.config.IdleQuietInterval > 0 && p.producerCoverage == nil) {
 		return errors.New("controlplane: IdleQuietInterval must be nonnegative and positive values require EnableStoreProfile")
 	}
+	if margin := p.config.IdleClockMargin; margin != 0 && (margin < DefaultIdleClockMargin || margin >= RetirementLeaseTTL) {
+		return fmt.Errorf("controlplane: IdleClockMargin must be at least %v and below the %v retirement lease", DefaultIdleClockMargin, RetirementLeaseTTL)
+	}
 	lossCtx, stopLoss := context.WithCancel(ctx)
 	lossDone := make(chan struct{})
 	go func() { defer close(lossDone); p.runRelayLoss(lossCtx) }()
@@ -512,6 +538,15 @@ func (p *Plane) RunManaged(ctx context.Context, workers []FixedWorker) error {
 				return nil
 			}
 			return fmt.Errorf("controlplane: detector stopped unexpectedly: %v", err)
+		case retirement := <-p.restart.retire:
+			committed, err := p.retireIdle(ctx, retirement, stop)
+			if committed {
+				return ErrIdleCommitted
+			}
+			if err != nil {
+				p.restartLog("idle-commit", "idle commit not completed; control resumes: %v", err)
+			}
+			continue
 		default:
 		}
 		if p.restart.stopping.Load() {
@@ -533,7 +568,7 @@ func (p *Plane) RunManaged(ctx context.Context, workers []FixedWorker) error {
 			if built != guard.lease.Epoch {
 				stop()
 				if err := p.rebuild(ctx, workers); err != nil {
-					if errors.Is(err, errProducerCoverage) {
+					if errors.Is(err, errProducerCoverage) || errors.Is(err, ErrIdleCommitted) {
 						return err
 					}
 					p.rebuildPhase("rebuilding", err)

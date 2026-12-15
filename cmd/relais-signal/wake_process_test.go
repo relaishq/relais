@@ -108,13 +108,23 @@ func TestPublicCallAfterIdleStandbyRelayStop(t *testing.T) {
 }
 
 // Both relay members stop. A fresh forwarder takes the slot at a later epoch.
+// The runtime is interrupted before it marks the slot released, so control
+// keeps the proposal open without committing.
 func TestPublicCallAfterIdleForwardingRelayStop(t *testing.T) {
 	testColdFirstCall(t, "retire-forwarder")
 }
 
+// Control commits idle after the worker and both relay members stopped: every
+// participant process exits and the desired generation is retired. The next
+// public call starts a new generation that relaunches the same members.
+func TestPublicCallAfterIdleCommit(t *testing.T) {
+	testColdFirstCall(t, "commit")
+}
+
 func testColdFirstCall(t *testing.T, mode string) {
 	dialOut := mode == "retire-dial-out"
-	relayIdle := mode == "retire-standby" || mode == "retire-forwarder"
+	commit := mode == "commit"
+	relayIdle := mode == "retire-standby" || mode == "retire-forwarder" || commit
 	export, idle := mode == "usage", mode == "retire-worker" || dialOut || relayIdle
 	if testing.Short() {
 		t.Skip("standalone activation and control processes")
@@ -215,9 +225,8 @@ func testColdFirstCall(t *testing.T, mode string) {
 	// Stand in for systemd's idempotent start-unit operation on hosts without
 	// a service manager. A launch for an unreserved generation must fail.
 	var starts atomic.Int32
-	var startUnit sync.Once
-	var startErr error
 	var unitMu sync.Mutex
+	controls := map[string]*clusterprocess.Child{}
 	if idle {
 		units["relais-worker@0.service"] = &idleUnit{args: workerArgs}
 	}
@@ -259,14 +268,18 @@ func testColdFirstCall(t *testing.T, mode string) {
 			http.Error(w, "unknown unit", http.StatusConflict)
 			return
 		}
-		startUnit.Do(func() {
+		// Like systemd, one unit per generation coalesces repeated starts.
+		unitMu.Lock()
+		defer unitMu.Unlock()
+		if controls[generation] == nil {
 			starts.Add(1)
 			args := []string{filepath.Join(dir, "relais-control"), "-http", control, "-relay", relay.HTTP, "-worker", "0=" + fixedEndpoint}
-			_, startErr = manager.Start(dir, "control", env, append(args, controlArgs...)...)
-		})
-		if startErr != nil {
-			http.Error(w, "control start failed", http.StatusServiceUnavailable)
-			return
+			child, err := manager.Start(dir, fmt.Sprintf("control-%d", len(controls)), env, append(args, controlArgs...)...)
+			if err != nil {
+				http.Error(w, "control start failed", http.StatusServiceUnavailable)
+				return
+			}
+			controls[generation] = child
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -380,8 +393,36 @@ done
 		}
 		var stopped []stoppedRelay
 		if relayIdle {
-			stopped = stopIdleRelays(t, addr, prefix, relaySockets, mode == "retire-forwarder", unitAt)
+			stopped = stopIdleRelays(t, addr, prefix, relaySockets, mode, unitAt)
 			require.True(t, admin.HExists(ctx, retirement, "relay:default").Val())
+		}
+		if commit {
+			// Control commits and exits cleanly; so does every stopped member.
+			unitMu.Lock()
+			first := controls[generation]
+			unitMu.Unlock()
+			for _, child := range []*clusterprocess.Child{first, stopped[0].child, stopped[1].child} {
+				select {
+				case <-child.Done():
+					require.NoError(t, child.Err())
+				case <-time.After(15 * time.Second):
+					t.Fatal("a participant kept running after the idle commit")
+				}
+			}
+			require.Zero(t, admin.HExists(ctx, wakeHash, "generation").Val(), "the commit retired the generation")
+			lease := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
+			require.Equal(t, "", lease[0], "the commit released the exact tenure")
+			require.NotNil(t, lease[1], "epoch history remains")
+			require.EqualValues(t, 1, starts.Load())
+			// A delayed start for the retired generation binds nothing.
+			stale, err := manager.Start(dir, "delayed-after-commit", env, workerArgs...)
+			require.NoError(t, err)
+			select {
+			case <-stale.Done():
+				require.NoError(t, stale.Err())
+			case <-time.After(3 * time.Second):
+				t.Fatal("a delayed start resurrected a worker after the commit")
+			}
 		}
 		wakeTimeout := 12 * time.Second
 		if relayIdle {
@@ -398,8 +439,13 @@ done
 		require.NoError(t, err)
 		require.Equal(t, workerURL, ready.HTTP)
 		require.Equal(t, workerMedia, ready.Media)
-		require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
-		require.Zero(t, admin.HLen(ctx, retirement).Val())
+		if commit {
+			require.NotEqual(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
+			require.EqualValues(t, 2, starts.Load())
+		} else {
+			require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
+		}
+		require.Eventually(t, func() bool { return admin.HLen(ctx, retirement).Val() == 0 }, 5*time.Second, 20*time.Millisecond)
 		for _, member := range stopped {
 			// Each stopped member exited and a fresh instance took its socket.
 			child, count := unitAt(member.unit)
@@ -480,6 +526,15 @@ func runtimeInstance(t *testing.T, socket string) string {
 	return id.Instance
 }
 
+// skipComplete interrupts the runtime after release, before it marks the slot released.
+type skipComplete struct{ *sessionstore.Redis }
+
+var errNotCompleted = errors.New("runtime interrupted before marking the slot released")
+
+func (skipComplete) CompleteRelayIdle(context.Context, sessionstore.ControlLease, sessionstore.RelayIdleRoster) error {
+	return errNotCompleted
+}
+
 // skipForwarder interrupts the runtime after the standby joined.
 type skipForwarder struct {
 	*sessionstore.Redis
@@ -497,7 +552,8 @@ func (s skipForwarder) PrepareRelayIdleStop(ctx context.Context, guard sessionst
 
 // stopIdleRelays plays the same-host runtime under control's open proposal.
 // It returns the members that joined their stop.
-func stopIdleRelays(t *testing.T, addr, prefix, sockets string, forwarder bool, unitAt func(string) (*clusterprocess.Child, int)) []stoppedRelay {
+func stopIdleRelays(t *testing.T, addr, prefix, sockets, mode string, unitAt func(string) (*clusterprocess.Child, int)) []stoppedRelay {
+	forwarder := mode != "retire-standby"
 	t.Helper()
 	ctx := t.Context()
 	db, err := sessionstore.NewRedis(ctx, storage.RedisConfig{Addr: addr, Prefix: prefix}, make([]byte, 32))
@@ -527,11 +583,15 @@ func stopIdleRelays(t *testing.T, addr, prefix, sockets string, forwarder bool, 
 		}
 	}
 	require.Len(t, members, map[bool]int{true: 2, false: 1}[forwarder])
-	if forwarder {
-		// Control withdraws the proposal once the forwarder's listener closes,
-		// so release or completion may fail after both members joined.
-		_, _ = relayruntime.StopSlot(ctx, db, plan)
-	} else {
+	switch mode {
+	case "commit":
+		receipts, err := relayruntime.StopSlot(ctx, db, plan)
+		require.NoError(t, err)
+		require.Len(t, receipts, 2)
+	case "retire-forwarder":
+		_, err = relayruntime.StopSlot(ctx, skipComplete{db}, plan)
+		require.ErrorIs(t, err, errNotCompleted)
+	default:
 		_, err = relayruntime.StopSlot(ctx, skipForwarder{db, lease.Forwarder.Owner}, plan)
 		require.ErrorIs(t, err, errInterrupted)
 	}

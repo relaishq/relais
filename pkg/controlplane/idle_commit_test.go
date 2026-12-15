@@ -1,0 +1,283 @@
+package controlplane
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/relay"
+	"github.com/relaishq/relais/pkg/sessionstore"
+	"github.com/stretchr/testify/require"
+)
+
+// renewalLog records the lifetime requested by each control renewal.
+type renewalLog struct {
+	*sessionstore.Memory
+	mu   sync.Mutex
+	ttls []time.Duration
+}
+
+func (s *renewalLog) RenewControl(ctx context.Context, lease sessionstore.ControlLease, ttl time.Duration) (sessionstore.ControlLease, error) {
+	s.mu.Lock()
+	s.ttls = append(s.ttls, ttl)
+	s.mu.Unlock()
+	return s.Memory.RenewControl(ctx, lease, ttl)
+}
+
+func (s *renewalLog) renewals() []time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.ttls)
+}
+
+type flakyIdleRelay struct {
+	idleTestRelay
+	down atomic.Bool
+}
+
+func (r *flakyIdleRelay) Status(ctx context.Context) (relay.RelayStatus, error) {
+	if r.down.Load() {
+		return relay.RelayStatus{}, errors.New("relay listener closed")
+	}
+	return r.idleTestRelay.Status(ctx)
+}
+
+// A relay that fails its status read without a frozen stop for this proposal
+// is unknown, not retired. Control withdraws the proposal.
+func TestIdleWithdrawsWhenUnfrozenRelayFails(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		ctx := t.Context()
+		r := &flakyIdleRelay{}
+		p := NewWithConfig(r, store, Config{IdleQuietInterval: time.Hour})
+		authorizeLongControl(t, p)
+		_, err := p.EnableStoreProfile(ctx)
+		require.NoError(t, err)
+		p.SetRelayReady(true)
+		guard := p.restart.guard.Load().lease
+		var quiet idleWindow
+		require.NoError(t, p.checkIdle(ctx, nil, &quiet))
+		quiet.start = quiet.start.Add(-p.config.IdleQuietInterval)
+		require.NoError(t, p.checkIdle(ctx, nil, &quiet))
+		gate := store.(sessionstore.IdleStore)
+		obs, err := gate.ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		require.True(t, obs.Proposed)
+		r.down.Store(true)
+		require.Error(t, p.checkIdle(ctx, nil, &quiet))
+		after, err := gate.ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		require.False(t, after.Proposed)
+		require.Equal(t, obs.Generation, after.Generation)
+	})
+}
+
+// playRelayStop stands in for the same-host runtime: it freezes the slot,
+// stops both members with their receipts and releases the forwarder's tenure.
+func playRelayStop(t *testing.T, store sessionstore.Store, guard sessionstore.ControlLease, obs sessionstore.IdleObservation, stop func()) {
+	t.Helper()
+	ctx := t.Context()
+	roster := sessionstore.RelayIdleRoster{
+		RelayIdleProposal: sessionstore.RelayIdleProposal{Slot: "default", Generation: obs.Generation, Sequence: obs.Sequence},
+		Members:           []string{"standby", "relay"}, Forwarder: "relay", Epoch: 3,
+	}
+	coordinator := store.(sessionstore.RelayIdleStore)
+	require.NoError(t, coordinator.FreezeRelayIdle(ctx, guard, roster))
+	for _, member := range roster.Members {
+		r := sessionstore.RelayIdleReceipt{RelayIdleProposal: roster.RelayIdleProposal, Instance: member}
+		if member == roster.Forwarder {
+			r.Epoch = roster.Epoch
+			stop()
+		}
+		require.NoError(t, coordinator.PrepareRelayIdleStop(ctx, guard, r))
+		require.NoError(t, store.(sessionstore.RelayIdleMember).RecordRelayIdleReceipt(ctx, r))
+	}
+	require.NoError(t, coordinator.CompleteRelayIdle(ctx, guard, roster))
+}
+
+// With production lease values, control renews under the retirement lease
+// only for the commit, which retires the generation and ends RunManaged.
+// A relay that stops inside a frozen slot does not withdraw the proposal.
+func TestIdleCommitEndsManagedControl(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		ctx := t.Context()
+		if m, ok := store.(*sessionstore.Memory); ok {
+			store = &renewalLog{Memory: m}
+		}
+		r := &flakyIdleRelay{}
+		p := NewWithConfig(r, store, Config{IdleQuietInterval: 20 * time.Millisecond})
+		p.SetRelayReady(true)
+		require.NoError(t, p.EnableRestart())
+		_, err := p.EnableStoreProfile(ctx)
+		require.NoError(t, err)
+		run, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- p.RunManaged(run, nil) }()
+		gate := store.(sessionstore.IdleStore)
+		var obs sessionstore.IdleObservation
+		require.Eventually(t, func() bool {
+			guard := p.restart.guard.Load()
+			if guard == nil {
+				return false
+			}
+			obs, err = gate.ObserveIdle(ctx, guard.lease)
+			return err == nil && obs.Proposed
+		}, 10*time.Second, 10*time.Millisecond)
+		guard := p.restart.guard.Load()
+		require.Equal(t, ControlLeaseTTL, guard.ttl, "ordinary operation keeps the one-second lease")
+		require.Equal(t, guard.lease.Epoch, obs.Proposer)
+		playRelayStop(t, store, guard.lease, obs, func() { r.down.Store(true) })
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, ErrIdleCommitted)
+		case <-time.After(10 * time.Second):
+			t.Fatal("control did not commit idle")
+		}
+		if log, ok := store.(*renewalLog); ok {
+			ttls := log.renewals()
+			first := slices.Index(ttls, RetirementLeaseTTL)
+			require.NotEqual(t, -1, first, "the commit followed a renewal under the retirement lease")
+			for _, ttl := range ttls[:first] {
+				require.Equal(t, ControlLeaseTTL, ttl)
+			}
+		}
+		require.Nil(t, p.restart.guard.Load())
+		generation, err := store.(interface {
+			IdleCommitted(context.Context, string) (bool, error)
+		}).IdleCommitted(ctx, obs.Generation)
+		require.NoError(t, err)
+		require.True(t, generation)
+		// The exact tenure was released: a successor claims at once.
+		next, err := p.restart.store.ClaimControl(ctx, "successor", ControlLeaseTTL)
+		require.NoError(t, err)
+		require.Equal(t, guard.lease.Epoch+1, next.Epoch)
+		_, err = gate.ObserveIdle(ctx, next)
+		require.ErrorIs(t, err, sessionstore.ErrIdleCommitted)
+		require.NoError(t, p.restart.store.ReleaseControl(ctx, next))
+
+		// A control restarted for the retired generation stops after its claim.
+		restarted := NewWithConfig(&flakyIdleRelay{}, store, Config{IdleQuietInterval: 20 * time.Millisecond})
+		restarted.SetRelayReady(true)
+		require.NoError(t, restarted.EnableRestart())
+		_, err = restarted.EnableStoreProfile(ctx)
+		require.NoError(t, err)
+		require.ErrorIs(t, restarted.RunManaged(ctx, nil), ErrIdleCommitted)
+		require.NoError(t, restarted.ReleaseControl(ctx))
+	})
+}
+
+// The clock-step margin is withheld from control authority. When it would
+// consume the rest, control declines without sending the commit.
+func TestIdleCommitDeclinesWhenMarginEatsAuthority(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		ctx := t.Context()
+		r := &flakyIdleRelay{}
+		p := NewWithConfig(r, store, Config{IdleQuietInterval: time.Hour})
+		authorizeLongControl(t, p)
+		_, err := p.EnableStoreProfile(ctx)
+		require.NoError(t, err)
+		p.SetRelayReady(true)
+		long := p.restart.guard.Load()
+		var quiet idleWindow
+		require.NoError(t, p.checkIdle(ctx, nil, &quiet))
+		quiet.start = quiet.start.Add(-p.config.IdleQuietInterval)
+		require.NoError(t, p.checkIdle(ctx, nil, &quiet))
+		obs, err := store.(sessionstore.IdleStore).ObserveIdle(ctx, long.lease)
+		require.NoError(t, err)
+		require.True(t, obs.Proposed)
+		playRelayStop(t, store, long.lease, obs, func() { r.down.Store(true) })
+		require.NoError(t, p.checkIdle(ctx, nil, &quiet))
+		var retirement idleRetirement
+		select {
+		case retirement = <-p.restart.retire:
+		default:
+			t.Fatal("released relay and no workers did not request the commit")
+		}
+		require.Equal(t, []string{"relay"}, retirement.forwarders)
+		p.restart.retiring.Store(true)
+		require.False(t, p.mutationReady(), "retirement refuses mutations")
+		p.restart.retiring.Store(false)
+		// An ordinary one-second lease leaves nothing after the one-second margin.
+		p.restart.guard.Store(&controlGuard{lease: long.lease, deadline: time.Now().Add(ControlLeaseTTL), ttl: RetirementLeaseTTL})
+		committed, err := p.commitIdle(ctx, retirement)
+		require.ErrorIs(t, err, errIdleMargin)
+		require.False(t, committed)
+		still, err := store.(sessionstore.IdleStore).ObserveIdle(ctx, long.lease)
+		require.NoError(t, err)
+		require.Equal(t, obs.Generation, still.Generation, "a declined commit leaves the generation")
+		require.True(t, still.Proposed)
+		// A declined retirement returns to the ordinary lease: a delayed
+		// one-second renewal may have shortened the store lease meanwhile.
+		started := time.Now()
+		p.restart.guard.Store(&controlGuard{lease: long.lease, deadline: started.Add(RetirementLeaseTTL), ttl: RetirementLeaseTTL})
+		p.config.IdleClockMargin = RetirementLeaseTTL // eats the whole retirement lease
+		committed, err = p.retireIdle(ctx, retirement, func() {})
+		require.ErrorIs(t, err, errIdleMargin)
+		require.False(t, committed)
+		require.False(t, p.restart.retiring.Load())
+		clamped := p.restart.guard.Load()
+		require.Equal(t, ControlLeaseTTL, clamped.ttl)
+		require.Equal(t, started.Add(ControlLeaseTTL), clamped.deadline)
+		p.config.IdleClockMargin = 0
+		// The retirement lease leaves about four seconds for the commit.
+		p.restart.guard.Store(&controlGuard{lease: long.lease, deadline: time.Now().Add(RetirementLeaseTTL), ttl: RetirementLeaseTTL})
+		committed, err = p.commitIdle(ctx, retirement)
+		require.NoError(t, err)
+		require.True(t, committed)
+	})
+}
+
+// Control requests the commit only after every worker confirmed its stop and
+// every relay released its slot.
+func TestIdleCommitRequiresConfirmedWorker(t *testing.T) {
+	r := &flakyIdleRelay{}
+	p := New(r, sessionstore.NewMemory())
+	relays := []RelayBinding{{Relay: r}}
+	p.idleRelays = idleRelayView{forwarders: map[Relay]string{r: "relay"}, frozen: map[Relay]bool{r: true}, released: map[Relay]bool{r: true}}
+	w := &registration{name: "w"}
+	w.observation.idle = &mediaworker.IdleWorkerRecord{}
+	p.workers[w.name] = w
+	_, ready := p.idleCommitReadyLocked(relays)
+	require.False(t, ready, "an unconfirmed worker stop")
+	w.observation.idle.Confirmed = true
+	forwarders, ready := p.idleCommitReadyLocked(relays)
+	require.True(t, ready)
+	require.Equal(t, []string{"relay"}, forwarders)
+	p.idleRelays.released = nil
+	_, ready = p.idleCommitReadyLocked(relays)
+	require.False(t, ready, "a frozen slot that has not released its tenure")
+}
+
+// A successor that never saw a named relay serving maps it by slot ID, and
+// binds the slot's frozen forwarder into the commit.
+func TestIdleRelayViewMapsNamedSlot(t *testing.T) {
+	store := sessionstore.NewMemory()
+	r := &flakyIdleRelay{}
+	p := NewWithConfig(r, store, Config{IdleQuietInterval: time.Hour})
+	authorizeLongControl(t, p)
+	_, err := p.EnableStoreProfile(t.Context())
+	require.NoError(t, err)
+	guard := p.restart.guard.Load().lease
+	gate := store
+	obs, err := gate.ObserveIdle(t.Context(), guard)
+	require.NoError(t, err)
+	ok, err := gate.ProposeIdle(t.Context(), guard, obs, obs.StoreTime.Add(time.Second))
+	require.NoError(t, err)
+	require.True(t, ok)
+	obs, err = gate.ObserveIdle(t.Context(), guard)
+	require.NoError(t, err)
+	named := []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "default"}, Relay: r}}
+	require.NoError(t, p.refreshIdleRelays(t.Context(), obs, named))
+	require.Empty(t, p.idleRelays.frozen)
+	playRelayStop(t, store, guard, obs, func() {})
+	require.NoError(t, p.refreshIdleRelays(t.Context(), obs, named))
+	require.True(t, p.idleRelays.released[r])
+	forwarders, ready := p.idleCommitReadyLocked(named)
+	require.True(t, ready)
+	require.Equal(t, []string{"relay"}, forwarders)
+}

@@ -9,7 +9,8 @@ package sessionstore
 // Contract 19 adds a read-only control-epoch check for relay enrollment.
 // Contract 20 atomically admits and fences per-call TURN carriers.
 // Contract 21 records relay relaunch evidence and clears a relay retirement fence.
-const ScriptContractVersion = 21
+// Contract 22 records the proposing control epoch and commits idle, retiring the desired generation.
+const ScriptContractVersion = 22
 
 // KeyContractVersion identifies Redis key names, escaping and Cluster hash tags.
 // Change it when the versioned sessionstore/framecache key fixtures change.

@@ -153,6 +153,7 @@ type Memory struct {
 	relayRejoins       map[string]map[string]string // slot -> stopped instance -> fresh instance
 	idleSequence       uint64
 	idleProposed       bool
+	idleProposer       uint64 // control epoch that last proposed or adopted
 	wakeGeneration     string
 	wakes              map[string]wakeEntry
 	controlLease       ControlLease

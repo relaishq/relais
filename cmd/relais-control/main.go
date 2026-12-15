@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"net/netip"
@@ -42,6 +43,7 @@ func run() error {
 	durable := flag.Bool("durable-store", false, "assert that all acknowledged writes have survived since the deployment's usage origin")
 	profile := flag.Bool("scale-to-zero-store", false, "require all producers to use managed membership and exact cleanup")
 	idleQuiet := flag.Duration("idle-quiet-interval", 0, "propose idle and retire empty workers after this quiet interval with -scale-to-zero-store (0 disables)")
+	idleMargin := flag.Duration("idle-clock-margin", controlplane.DefaultIdleClockMargin, "authority withheld from the idle commit for a store clock step back on failover (minimum 1s)")
 	demoRegister := flag.Bool("demo-register", false, "enable loopback demo replacement registration")
 	clockProber := flag.Bool("clock-prober", false, "enable private GET /clock for recorded frontend probes")
 	var testWorkers testWorkerAllowlist
@@ -86,6 +88,9 @@ func run() error {
 	}
 	if *idleQuiet < 0 || (*idleQuiet > 0 && !*profile) {
 		return errors.New("-idle-quiet-interval must be nonnegative and requires -scale-to-zero-store when enabled")
+	}
+	if *idleMargin < controlplane.DefaultIdleClockMargin || *idleMargin >= controlplane.RetirementLeaseTTL {
+		return fmt.Errorf("-idle-clock-margin must be at least %v and below the %v retirement lease", controlplane.DefaultIdleClockMargin, controlplane.RetirementLeaseTTL)
 	}
 	if *workerCallCap < 0 {
 		return errors.New("worker-call-cap must be nonnegative")
@@ -135,7 +140,7 @@ func run() error {
 	}
 	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
 		CarrierPreSwitch: *carrierPreSwitch, CarrierOuter: *carrierOuter, CarrierReleaseGrace: *carrierGrace, CarrierMaxLifetime: *carrierMaxLifetime, CarrierCredentials: provider, CarrierWorker: *carrierWorker, UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
-		IdleQuietInterval: *idleQuiet, WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
+		IdleQuietInterval: *idleQuiet, IdleClockMargin: *idleMargin, WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
 	})
 	if provider != nil && (len(relays) != 1 || relays[0].id == "") {
 		return errors.New("cold carrier handover requires one named -relay matching the deployment relay slot")
@@ -203,7 +208,11 @@ func run() error {
 		select {
 		case <-coverage:
 		case <-done:
-			return <-managedErr
+			if err := <-managedErr; !errors.Is(err, controlplane.ErrIdleCommitted) {
+				return err
+			}
+			log.Print("control stopped: desired generation retired by an idle commit")
+			return nil
 		case <-ctx.Done():
 			return nil
 		}
@@ -282,6 +291,12 @@ awaitReady:
 	handlers.Wait()
 	stopManaged()
 	<-done
+	if errors.Is(err, controlplane.ErrIdleCommitted) {
+		// The commit released this tenure. Exit cleanly so the service
+		// manager does not restart the retired generation.
+		log.Print("control stopped: idle committed")
+		return nil
+	}
 	return err
 }
 func main() {

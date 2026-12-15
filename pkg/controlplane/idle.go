@@ -61,11 +61,6 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 		return blocked(nil)
 	}
 	p.mu.Lock()
-	version := p.loadVersion
-	workers := make(map[string]idleWorker, len(p.workers))
-	for _, w := range p.workers {
-		workers[w.name] = idleWorker{w, w.processInstanceLocked(), w.observation.idle}
-	}
 	relays := make([]RelayBinding, 0, max(1, len(p.relaySet)))
 	for _, b := range p.relaySet {
 		relays = append(relays, b)
@@ -73,10 +68,28 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 	if len(relays) == 0 {
 		relays = append(relays, RelayBinding{Relay: p.relay})
 	}
+	p.mu.Unlock()
+	// A relay in a frozen slot of this proposal is stopping; its status and
+	// lease are covered by its stored receipts instead.
+	if err := p.refreshIdleRelays(ctx, obs, relays); err != nil {
+		return blocked(err)
+	}
+	p.mu.Lock()
+	version := p.loadVersion
+	workers := make(map[string]idleWorker, len(p.workers))
+	for _, w := range p.workers {
+		workers[w.name] = idleWorker{w, w.processInstanceLocked(), w.observation.idle}
+	}
+	running := make([]RelayBinding, 0, len(relays))
+	for _, b := range relays {
+		if !p.idleRelays.frozen[b.Relay] {
+			running = append(running, b)
+		}
+	}
 	clear := p.idleLocalClearLocked(fixed)
 	p.mu.Unlock()
 	if clear {
-		clear, err = p.idleInventoriesClear(ctx, guard.lease, workers, relays)
+		clear, err = p.idleInventoriesClear(ctx, guard.lease, workers, running)
 	}
 	if err != nil || !clear {
 		return blocked(err)
@@ -101,7 +114,30 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 			}
 			failures = errors.Join(failures, err)
 		}
-		return failures
+		if failures != nil {
+			return failures
+		}
+		p.mu.Lock()
+		forwarders, ready := p.idleCommitReadyLocked(relays)
+		p.mu.Unlock()
+		if !ready {
+			return nil
+		}
+		if obs.Proposer != guard.lease.Epoch {
+			// An inherited proposal is advisory. Adopt it only after this
+			// tenure's own complete check; the commit rechecks the evidence.
+			cutoff, err := p.idleCutoff(guard, obs, received)
+			if err != nil {
+				return err
+			}
+			_, err = gate.ProposeIdle(ctx, guard.lease, obs, cutoff)
+			return err
+		}
+		select {
+		case p.restart.retire <- idleRetirement{obs: obs, forwarders: forwarders}:
+		default:
+		}
+		return nil
 	}
 	for _, worker := range workers {
 		if worker.idle != nil {
@@ -115,20 +151,30 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 	if time.Since(quiet.start) < p.config.IdleQuietInterval {
 		return nil
 	}
-	current := p.restart.guard.Load()
-	if !p.mutationReady() || current == nil || current.lease.Holder != guard.lease.Holder || current.lease.Epoch != guard.lease.Epoch || !time.Now().Before(current.deadline) {
-		return ErrNotReady
+	cutoff, err := p.idleCutoff(guard, obs, received)
+	if err != nil {
+		return err
 	}
-	// The primary sampled StoreTime before we received the reply. This
-	// cutoff still fences a delayed command after a same-tenure renewal.
-	cutoff := obs.StoreTime.Add(current.deadline.Sub(received))
 	_, err = gate.ProposeIdle(ctx, guard.lease, obs, cutoff)
 	*quiet = idleWindow{}
 	return err
 }
 
+// idleCutoff bounds a proposal on the primary clock by the same tenure's
+// current local authority.
+func (p *Plane) idleCutoff(guard *controlGuard, obs sessionstore.IdleObservation, received time.Time) (time.Time, error) {
+	current := p.restart.guard.Load()
+	if !p.mutationReady() || current == nil || current.lease.Holder != guard.lease.Holder || current.lease.Epoch != guard.lease.Epoch || !time.Now().Before(current.deadline) {
+		return time.Time{}, ErrNotReady
+	}
+	// The primary sampled StoreTime before we received the reply. This
+	// cutoff still fences a delayed command after a same-tenure renewal.
+	return obs.StoreTime.Add(current.deadline.Sub(received)), nil
+}
+
 func (p *Plane) idleLocalClearLocked(fixed []FixedWorker) bool {
-	if len(p.calls)+len(p.pendingWorkers)+len(p.recovery.pending)+len(p.restart.cleanups) != 0 || len(p.relaySet) == 0 && !p.relayReady {
+	frozen := p.idleRelays.frozen
+	if len(p.calls)+len(p.pendingWorkers)+len(p.recovery.pending)+len(p.restart.cleanups) != 0 || len(p.relaySet) == 0 && !p.relayReady && !frozen[p.relay] {
 		return false
 	}
 	for _, f := range fixed {
@@ -137,7 +183,7 @@ func (p *Plane) idleLocalClearLocked(fixed []FixedWorker) bool {
 		}
 	}
 	for _, b := range p.relaySet {
-		if b.pending || b.lost || b.drainActive || b.instance == "" {
+		if !frozen[b.Relay] && (b.pending || b.lost || b.drainActive || b.instance == "") {
 			return false
 		}
 	}
@@ -197,6 +243,7 @@ func (p *Plane) idleInventoriesClear(ctx context.Context, guard sessionstore.Con
 		if err != nil || s.Instance == "" || s.Stats.Flows != 0 || s.Stats.PendingFlows != 0 || s.Stats.Holds != 0 || s.Stats.BufferedSessions != 0 {
 			return false, err
 		}
+		p.rememberIdleForwarder(b.Relay, s.Instance)
 		if b.Slot.ID != "" {
 			leases, ok := p.store.(sessionstore.RelayLeases)
 			if !ok || s.Instance != b.instance || s.Continuity == nil || s.Continuity.Epoch != b.epoch {

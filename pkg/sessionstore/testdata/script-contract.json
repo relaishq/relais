@@ -1,5 +1,5 @@
 {
-  "contract_version": 21,
+  "contract_version": 22,
   "scripts": {
     "carrierUpdateLua": {
       "sha": "171e85e4565365ef50ffbf2a64d4a0a5b5108971"
@@ -68,7 +68,7 @@
       "sha": "f05e9e5220e6c292c863592f001f2492ba11c57c"
     },
     "wakeLua": {
-      "sha": "55a8f16a6a1276aad80e28d5f2e25c6135d508f6"
+      "sha": "89b543f67565404ae369de10556e81e984387ca9"
     }
   }
 }

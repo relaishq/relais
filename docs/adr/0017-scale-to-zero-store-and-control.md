@@ -2,6 +2,7 @@
 
 Status: **Accepted** 2026-11-02 by the project lead (proposed 2026-10-29; revised 2026-11-02 (owner decision: store outside scale to zero; store seam with two guarantee levels)).
 [ADR 0018](0018-turn-cold-carrier.md) adds an amendment dated 2026-12-12, **accepted** by the project lead on 2026-12-12, to wake readiness and the cold first-call budget.
+An amendment dated 2026-12-15 to §3 records the owner's idle-commit clock margin and retirement lease decisions (2026-12-11 and 2026-12-12).
 
 Part of [#279](https://github.com/relaishq/relais/issues/279) and the
 [#275](https://github.com/relaishq/relais/issues/275) scale-to-zero profile.
@@ -195,6 +196,44 @@ stop and join control work, release its exact tenure and exit. Preserve epoch
 history, ended markers, usage facts and reporting progress. Pending reports do
 not prevent idle exit. After an ingress restart, unknown state requests normal
 reconciliation instead of assuming the deployment is empty.
+
+**Amendment 2026-12-15 (owner decisions 2026-12-11 and 2026-12-12 on
+[#609](https://github.com/relaishq/relais/issues/609)).** The idle commit
+treats a store clock that steps back on failover with a **fixed safety
+margin**. The margin defaults to 1 s; operators can raise it
+(`-idle-clock-margin`), not lower it. Control withholds the margin from its
+local authority and from the commit's primary-clock cutoff. If the margin
+uses up the remaining authority, control declines the commit and retries at
+a later idle check.
+
+Rejected alternative: allow idle stop only on stores with a guaranteed
+monotonic clock across failover. Many managed stores cannot prove that.
+
+The ordinary control lease is 1 s, measured from the renewal request start,
+so the margin would consume all of it. Control therefore renews under a
+**retirement lease of 5 s only during the fenced, zero-work commit attempt**.
+About 4 s of authority remain for the commit. Ordinary operation keeps the
+1 s lease, so live-call recovery is unchanged. A delayed 1 s renewal can
+still shorten the store lease, but never below the retirement renewal's
+start plus 1 s. During retirement control runs only operations that check
+the lease on the store, and it returns to the 1 s local deadline when the
+attempt ends. Accepted cost: if control dies during retirement, a successor and the
+next call can wait up to the retirement lease once. Rejected: a 250 ms
+margin (managed-store failover steps can be larger) and a longer lease
+everywhere (slower live-call failover).
+
+The commit is one conditional operation in the deployment slot. It checks
+the control holder and epoch, that this tenure proposed or adopted the
+proposal, the generation, the unchanged mutation sequence, the cutoff, no
+pending reservation, empty live and pending membership, no unfinished
+cleanup, a confirmed stop for every saved worker registration and every
+worker stop target, and a released slot for every relay control saw
+serving and every relay stop target, with no relaunch evidence. It then
+removes the desired generation, advances the sequence and releases exactly
+the committing tenure. Stop fences and receipts remain, so the next
+generation relaunches the same members at their retained addresses.
+A lost reply is settled by rereading the desired generation from the
+primary: only a commit removes it.
 
 ## 4. Workers, relay and standby during idle and wake
 

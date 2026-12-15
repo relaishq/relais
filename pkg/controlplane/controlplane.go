@@ -201,8 +201,10 @@ type Plane struct {
 	turnTrialBounds
 	// Non-nil after the startup capability check. Closed when durable
 	// registrations have been checked under the claimed control lease.
-	producerCoverage    chan struct{}
-	inheritedIdle       atomic.Bool
+	producerCoverage chan struct{}
+	inheritedIdle    atomic.Bool
+	// idleRelays is the relay evidence for the open proposal (guarded by mu).
+	idleRelays          idleRelayView
 	relayPlacement      sync.RWMutex // orders create admission against relay drain
 	relaySet            map[string]RelayBinding
 	routeRemovals       map[string]routeRemoval

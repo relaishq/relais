@@ -78,7 +78,7 @@ if op=='withdraw_idle' then
  return {'ok'}
 end
 local field = 'request:'..id
-local idle = op == 'observe_idle' or op == 'propose_idle'
+local idle = op == 'observe_idle' or op == 'propose_idle' or op == 'commit_idle'
 if op=='queue_retirement' and redis.call('HLEN',KEYS[3])==0 then return {'ok'} end
 if idle or op == 'reserve' or op == 'queue_retirement' or op == 'list' or op == 'supervise' then
  -- Only request rows consume the pending quota.
@@ -86,23 +86,79 @@ if idle or op == 'reserve' or op == 'queue_retirement' or op == 'list' or op == 
  local pending = {'ok'}
  local count = 0
  for i=1,#rows,2 do
-  if rows[i] ~= 'generation' and rows[i] ~= 'sequence' and rows[i] ~= 'proposed' and live(rows[i],rows[i+1]) then
+  if rows[i] ~= 'generation' and rows[i] ~= 'sequence' and rows[i] ~= 'proposed' and rows[i] ~= 'proposer' and live(rows[i],rows[i+1]) then
    count = count + 1
    if op == 'list' then table.insert(pending,rows[i+1]) end
   end
  end
  if idle then
-  local gate=redis.call('HMGET',KEYS[1],'generation','sequence','proposed')
+  local gate=redis.call('HMGET',KEYS[1],'generation','sequence','proposed','proposer')
   local busy=count>0 or redis.call('HLEN',KEYS[3])>0 or redis.call('HLEN',KEYS[4])>0
   if op=='observe_idle' then
    if not gate[2] then
     gate={gate[1] or ARGV[5],'1','0'}
     redis.call('HSET',KEYS[1],'generation',gate[1],'sequence',gate[2],'proposed',gate[3])
+   elseif not gate[1] then
+    -- A committed stop retired this generation. Only a reservation installs the next.
+    return {'retired'}
    end
-   return {'ok',gate[1],gate[2],gate[3],busy and '1' or '0',tostring(now)}
+   return {'ok',gate[1],gate[2],gate[3],busy and '1' or '0',tostring(now),gate[4] or '0'}
+  end
+  if op=='commit_idle' then
+   -- generation(5), sequence(6), primary-clock cutoff(7), forwarder instances(8)
+   if busy or gate[1]~=ARGV[5] or gate[2]~=ARGV[6] or gate[3]~='1' or gate[4]~=epoch or now>=tonumber(ARGV[7]) then return {'ok','0'} end
+   local function retired(name)
+    local raw=redis.call('HGET',KEYS[2],'record:idle-worker:'..name)
+    if not raw then return false end
+    local r=cjson.decode(raw)
+    return r.confirmed==true and type(r.target)=='table' and r.target.generation==ARGV[5] and string.format('%.0f',r.target.sequence or 0)==ARGV[6]
+   end
+   -- Every saved worker registration has a confirmed stop for this proposal.
+   local records=redis.call('HKEYS',KEYS[2])
+   for _,field in ipairs(records) do
+    local name=string.match(field,'^record:worker:(.+)$')
+    if name and not retired(name) then return {'ok','0'} end
+   end
+   -- Every frozen relay slot of this proposal is released after all receipts joined.
+   local header=redis.call('HMGET',KEYS[6],'generation','sequence')
+   local rows=redis.call('HGETALL',KEYS[6])
+   local released={}
+   for i=1,#rows,2 do
+    local slot=string.match(rows[i],'^roster:(.+)$')
+    if slot then
+     if header[1]~=ARGV[5] or header[2]~=ARGV[6] then return {'ok','0'} end
+     local state=cjson.decode(redis.call('HGET',KEYS[6],'state:'..slot) or '{}')
+     if state.released~=true then return {'ok','0'} end
+     released[slot]=cjson.decode(rows[i+1])
+    end
+   end
+   for _,id in ipairs(cjson.decode(ARGV[8])) do
+    local found=false
+    for _,roster in pairs(released) do
+     if roster[id] and roster[id]~='0' then found=true end
+    end
+    if not found then return {'ok','0'} end
+   end
+   -- Every stop target has its receipt. Relaunch evidence means a member runs again.
+   local fences=redis.call('HGETALL',KEYS[5])
+   for i=1,#fences,2 do
+    local worker=string.match(fences[i],'^worker:(.+)$')
+    local slot=string.match(fences[i],'^relay:(.+)$')
+    if worker then
+     if not retired(worker) then return {'ok','0'} end
+    elseif slot and released[slot] then
+     for id,e in pairs(cjson.decode(fences[i+1])) do
+      if released[slot][id]~=e then return {'ok','0'} end
+     end
+    else return {'ok','0'} end
+   end
+   redis.call('HDEL',KEYS[1],'generation')
+   admit(KEYS[1])
+   redis.call('HSET',KEYS[2],'holder','','expires','0')
+   return {'ok','1'}
   end
   if (gate[3]~='1' and redis.call('HLEN',KEYS[5])>0) or busy or gate[1]~=ARGV[5] or gate[2]~=ARGV[6] or now<tonumber(ARGV[7]) or now>=tonumber(ARGV[8]) then return {'ok','0'} end
-  redis.call('HSET',KEYS[1],'proposed','1')
+  redis.call('HSET',KEYS[1],'proposed','1','proposer',epoch)
   return {'ok','1'}
  end
  if op == 'list' then return pending end
@@ -230,7 +286,7 @@ func (r *Redis) wakeKeys(op, id string) []string {
 		keys = append(keys, key)
 	}
 	switch op {
-	case "observe_idle", "propose_idle":
+	case "observe_idle", "propose_idle", "commit_idle":
 		keys = append(keys, r.liveKey(), r.cleanupRecordsKey())
 	case "begin_create", "finish_create", "public_create", "create_record":
 		keys = append(keys, r.createRecordsKey())
@@ -250,6 +306,8 @@ func (r *Redis) wakeKeys(op, id string) []string {
 	switch op {
 	case "begin_create", "dispatch", "worker_idle", "create_record", "propose_idle", "queue_retirement":
 		keys = append(keys, r.retirementKey())
+	case "commit_idle":
+		keys = append(keys, r.retirementKey(), r.controlKey()+":idle-relays")
 	}
 	return keys
 }
@@ -274,6 +332,8 @@ func (r *Redis) wakeOperation(ctx context.Context, op string, lease ControlLease
 			return nil, ErrDispatchFenced
 		case "lease_lost":
 			return nil, ErrLeaseLost
+		case "retired":
+			return nil, ErrIdleCommitted
 		case "expired":
 			return nil, ErrWakeExpired
 		case "dispatched":

@@ -559,6 +559,45 @@ standby leaves its observer receipt absent.
 `TestIdleRequiresCompleteQuietInventory` and
 `TestIdleProposalSurvivesControllerCrash` cover reconciliation and restart.
 
+#### Committed idle stop
+
+Store script contract 22 adds the wake-hash field `proposer`, the control
+epoch that last proposed or adopted the open proposal, and the
+`commit_idle` operation. Control requests the commit when every worker has a
+confirmed stop and every configured relay is in a released slot of the
+proposal. A relay in a frozen slot is stopping: control skips its status and
+lease checks instead of withdrawing the proposal. An unnamed relay maps to
+the slot whose frozen forwarder is the instance control last saw serving.
+A successor adopts an inherited proposal after its own complete check. A
+tenure with idle disabled never adopts, so it cannot commit an old proposal.
+
+Control then refuses new mutations, joins its managed work and waits for one
+renewal under the 5 s retirement lease. It rereads the gate, withholds the
+clock margin (`-idle-clock-margin`, default and minimum 1 s) from its local
+authority and sends a primary-clock cutoff. The commit checks the evidence
+listed in [ADR 0017 §3](../adr/0017-scale-to-zero-store-and-control.md#3-zero-calls-is-a-proof-not-a-sampled-metric),
+deletes `generation`, advances `sequence` and releases the exact tenure. A
+refusal returns control to ordinary operation with the 1 s lease. After a
+lost reply, control rereads `generation` from the primary.
+
+After a commit, control exits with status 0 and the activation supervisor
+sleeps. Joined relay members find their proposal gone and exit. A delayed
+worker or relay start finds no generation and exits without binding. A
+restarted control finds no generation and exits after its claim. The
+retirement and `idle-relays` hashes, worker stop records, epoch history,
+ended markers and usage facts remain. The next reservation installs a new
+generation. Activation then starts control and the configured members, which
+relaunch at their retained addresses and clear the fences as described above.
+A start for the retired generation cannot record relaunch evidence.
+
+`TestIdleCommitRetiresGenerationAndReleasesTenure`,
+`TestIdleCommitRequiresEveryCondition` and
+`TestIdleCommitRequiresProposingTenure` cover the operation on both stores.
+`TestIdleCommitEndsManagedControl` and
+`TestIdleCommitDeclinesWhenMarginEatsAuthority` use the production lease
+values. `TestPublicCallAfterIdleCommit` stops control, the worker and both
+relay members, then connects the next public call in a new generation.
+
 ### Observed terminal cleanup
 
 Store script contract 10 and Redis key contract 4 add
@@ -740,7 +779,7 @@ share a two-second deadline.
 
 The first reservation installs the generation. It remains through startup,
 live calls and a clean control exit. Only a committed idle decision may retire
-it. Idle commit is not implemented yet. A replacement must acquire the control
+it (see [Committed idle stop](#committed-idle-stop)). A replacement must acquire the control
 lease and finish rebuilding before it opens admission.
 
 For a public `startup_unavailable` response, check the activation service log.
