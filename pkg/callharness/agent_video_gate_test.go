@@ -10,7 +10,6 @@ import (
 	"image"
 	"io"
 	"net/netip"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,6 +120,7 @@ type videoEvent struct {
 	found         bool
 	gap           time.Duration
 	callerSkipped int    // caller frames sent between the event and the first frame
+	steady        int    // pictures in the steady period after the first frame
 	keyframe      string // how the first frame's keyframe came to be
 	trigger       string // the adopting worker's request that it answered
 	failures      []string
@@ -185,24 +185,29 @@ func (g *videoGate) evaluate(id string, e *videoEvent, strict bool) {
 		return
 	}
 	e.keyframe = fmt.Sprintf("answered a request received %v after the event", key.KeyframeRequestAt.Sub(e.at).Round(time.Millisecond))
-	// The keyframe answers every request the adopting worker sent before the
-	// caller sent it: the caller rewinds once for requests that arrive
-	// within one frame. On a takeover the worker's resume request and the
-	// tap's agent-wait request go on the same first video packet.
-	var triggers []string
-	for _, p := range g.kfr {
-		if p.SessionID == id && p.Worker.String() == e.toAddr && !p.SentAt.Before(e.at.Add(-time.Second)) && p.SentAt.Before(key.At) {
-			triggers = append(triggers, p.Trigger)
+	// The caller keeps the latest request it received and rewinds once on
+	// its next frame tick, so the keyframe answers the adopting worker's
+	// latest request sent no later than that receipt.
+	var answered *mediaworker.PacketTrace
+	for i := range g.kfr {
+		p := &g.kfr[i]
+		if p.SessionID == id && p.Worker.String() == e.toAddr && !p.SentAt.Before(e.at.Add(-time.Second)) && !p.SentAt.After(key.KeyframeRequestAt) &&
+			(answered == nil || !p.SentAt.Before(answered.SentAt)) {
+			answered = p
 		}
 	}
-	e.trigger = strings.Join(triggers, ",")
+	if answered == nil {
+		e.failures = append(e.failures, "the first keyframe answers no request from the adopting worker")
+		return
+	}
+	e.trigger = answered.Trigger
 	// With the takeover resume request on, the worker sends it on the first
 	// video packet and the SRTCP rate limit can hold the tap's agent-wait
 	// request that follows; the keyframe then answers the resume request,
 	// which the report names (ADR 0019, keyframe source).
-	recovery := slices.ContainsFunc(triggers, func(t string) bool { return t == "resume" || strings.HasPrefix(t, "resume-") || t == "relay-change" })
-	if !slices.Contains(triggers, "agent-wait") && (strict || !recovery) {
-		e.failures = append(e.failures, fmt.Sprintf("the first keyframe answers no agent-wait request from the adopting worker (triggers %q)", triggers))
+	recovery := e.trigger == "resume" || strings.HasPrefix(e.trigger, "resume-") || e.trigger == "relay-change"
+	if e.trigger != "agent-wait" && (strict || !recovery) {
+		e.failures = append(e.failures, fmt.Sprintf("the first keyframe answers a %q request, not agent-wait", e.trigger))
 	}
 }
 
@@ -352,7 +357,7 @@ type videoGateReport struct {
 
 // finish hangs up and checks the whole call: checksums, duplicates,
 // latency, rate per 10 s window outside event gaps, and exact accounting
-// per worker tenure.
+// per worker object (one call per harness).
 func (r *videoGateRun) finish() videoGateReport {
 	t := r.t
 	time.Sleep(time.Second)
@@ -391,6 +396,27 @@ func (r *videoGateRun) finish() videoGateReport {
 	}
 	r.g.mu.Unlock()
 	rep.latencies = latencies
+
+	// Rate after each event: in the steady period that follows its first
+	// frame, the adopting worker delivers Rate per second, never more. The
+	// floor allows one picture for phase and one late picture on a loaded
+	// runner; a stalled adopter delivers none. This covers every event,
+	// including the tail of a call that no full 10 s window reaches.
+	steadyWant := int(videoGateRate * videoGateSteady.Seconds())
+	for _, e := range r.events {
+		if !e.found {
+			continue
+		}
+		from, to := e.first.DispatchedAt, e.first.DispatchedAt.Add(videoGateSteady)
+		for _, p := range pictures {
+			if p.Worker == strconv.Itoa(e.to) && p.DispatchedAt.After(from) && p.DispatchedAt.Before(to) {
+				e.steady++
+			}
+		}
+		if e.steady < steadyWant-2 || e.steady > steadyWant {
+			e.failures = append(e.failures, fmt.Sprintf("%d pictures in the %v after the first frame, want %d-%d", e.steady, videoGateSteady, steadyWant-2, steadyWant))
+		}
+	}
 
 	// Rate: deliveries per 10 s window, against Rate times the window's time
 	// outside event gaps (event to first frame).
@@ -510,8 +536,8 @@ func (rep *videoGateReport) add(o videoGateReport) {
 func (rep *videoGateReport) log(t *testing.T) {
 	t.Helper()
 	for i, e := range rep.events {
-		t.Logf("event %2d %-8s %d->%d gap %4dms, caller frames skipped %2d, keyframe %s, trigger %q %v", i+1, e.kind, e.from, e.to,
-			e.gap.Milliseconds(), e.callerSkipped, e.keyframe, e.trigger, e.failures)
+		t.Logf("event %2d %-8s %d->%d gap %4dms, caller frames skipped %2d, keyframe %s, trigger %q, %d pictures in the next %v %v", i+1, e.kind, e.from, e.to,
+			e.gap.Milliseconds(), e.callerSkipped, e.keyframe, e.trigger, e.steady, videoGateSteady, e.failures)
 	}
 	for _, line := range rep.rateWindows {
 		t.Logf("rate: %s", line)
@@ -704,10 +730,10 @@ func TestVideoGateKeyframeSourceVerdicts(t *testing.T) {
 	}{
 		{name: "agent-wait answered", key: requested, request: request, kind: "move", after: 60 * time.Millisecond},
 		{name: "resume answered, reported", key: requested, request: mediaworker.PacketTrace{SessionID: "s", Worker: adopter, Trigger: "resume", SentAt: request.SentAt}, kind: "takeover", after: 60 * time.Millisecond},
-		{name: "resume answered, strict", key: requested, request: mediaworker.PacketTrace{SessionID: "s", Worker: adopter, Trigger: "resume", SentAt: request.SentAt}, kind: "takeover", after: 60 * time.Millisecond, strict: true, fail: "no agent-wait"},
+		{name: "resume answered, strict", key: requested, request: mediaworker.PacketTrace{SessionID: "s", Worker: adopter, Trigger: "resume", SentAt: request.SentAt}, kind: "takeover", after: 60 * time.Millisecond, strict: true, fail: `a "resume" request, not agent-wait`},
 		{name: "loop point", key: VideoFrameSent{SSRC: 1, Timestamp: 3000, At: requested.At, Keyframe: true, Loop: true}, request: request, kind: "move", after: 60 * time.Millisecond, fail: "loop-point"},
 		{name: "unrequested", key: VideoFrameSent{SSRC: 1, Timestamp: 3000, At: requested.At, Keyframe: true}, request: request, kind: "move", after: 60 * time.Millisecond, fail: "unrequested"},
-		{name: "another worker's request", key: requested, request: mediaworker.PacketTrace{SessionID: "s", Worker: other, Trigger: "agent-wait", SentAt: request.SentAt}, kind: "move", after: 60 * time.Millisecond, fail: "no agent-wait"},
+		{name: "another worker's request", key: requested, request: mediaworker.PacketTrace{SessionID: "s", Worker: other, Trigger: "agent-wait", SentAt: request.SentAt}, kind: "move", after: 60 * time.Millisecond, fail: "no request from the adopting worker"},
 		{name: "late", key: requested, request: request, kind: "move", after: 600 * time.Millisecond, fail: "gap"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
