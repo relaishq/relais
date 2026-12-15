@@ -12,6 +12,12 @@ import (
 
 const outboxBytes = 11 << 10
 
+// outboxRecords bounds queued events. One trailing gap record may exceed it.
+const outboxRecords = 32
+
+// An outboxRecord with an empty Event.Kind and no notices is an input gap: the
+// inputs First..Last were dropped because the outbox was full. Only the newest
+// record can grow, so a gap never spans an input queued after it.
 type outboxRecord struct {
 	ID      uint64      `json:"id"`
 	Event   agent.Event `json:"event"`
@@ -24,9 +30,6 @@ type outboxImage struct {
 	SessionID string                        `json:"session_id"`
 	Revision  uint64                        `json:"revision"`
 	Records   []outboxRecord                `json:"records,omitempty"`
-	GapID     uint64                        `json:"gap_id,omitempty"`
-	First     uint64                        `json:"first,omitempty"`
-	Last      uint64                        `json:"last,omitempty"`
 	NoticeID  uint64                        `json:"notice_id,omitempty"`
 	Notices   uint64                        `json:"notices,omitempty"`
 	encoded   []byte
@@ -52,11 +55,6 @@ func (a *adapter) stageOutbox(e agent.Event, delivered uint64) error {
 	next.Records = slices.Clone(next.Records)
 	if delivered > 0 {
 		next.Records = slices.DeleteFunc(next.Records, func(r outboxRecord) bool { return r.ID <= delivered })
-		if next.GapID <= delivered {
-			next.GapID = 0
-			next.First = 0
-			next.Last = 0
-		}
 		if next.NoticeID <= delivered {
 			next.NoticeID = 0
 			next.Notices = 0
@@ -79,15 +77,21 @@ func (a *adapter) stageOutbox(e agent.Event, delivered uint64) error {
 		if err != nil {
 			return err
 		}
-		if (e.Input == nil || len(e.Input.Payload) <= 1200) && len(candidate.Records) <= 32 && len(data) <= outboxBytes-512 && (e.Input == nil || next.GapID == 0) {
+		if (e.Input == nil || len(e.Input.Payload) <= 1200) && len(candidate.Records) <= outboxRecords && len(data) <= outboxBytes-512 {
+			// Input queues whenever it fits, also behind an undelivered gap:
+			// delivery acknowledgements trail steady input, so waiting for the
+			// gap's acknowledgement first would keep the bot deaf (#731).
 			next = candidate
 		} else if e.Input != nil {
-			// Re-reporting an overlapping gap is safe: it describes lost input, not an effect to replay.
-			if next.GapID == 0 {
-				next.First = e.Input.Progress.Index
+			last := len(next.Records) - 1
+			if last >= 0 && next.Records[last].isGap() {
+				// The newest gap grows and moves to this revision. The socket
+				// writer reports only the part it has not sent yet.
+				next.Records[last].ID = next.Revision
+				next.Records[last].Last = e.Input.Progress.Index
+			} else {
+				next.Records = append(next.Records, outboxRecord{ID: next.Revision, First: e.Input.Progress.Index, Last: e.Input.Progress.Index})
 			}
-			next.GapID = next.Revision
-			next.Last = e.Input.Progress.Index
 		} else {
 			next.NoticeID = next.Revision
 			next.Notices++
@@ -104,6 +108,8 @@ func (a *adapter) stageOutbox(e agent.Event, delivered uint64) error {
 	a.current = &next
 	return nil
 }
+func (r outboxRecord) isGap() bool { return r.Event.Kind == "" && r.Notices == 0 }
+
 func (a *adapter) nextOutbox(after uint64, scopes ...mediaworker.BridgeOutputScope) (outboxRecord, bool) {
 	a.outboxMu.Lock()
 	image := a.accepted
@@ -117,9 +123,6 @@ func (a *adapter) nextOutbox(after uint64, scopes ...mediaworker.BridgeOutputSco
 			next = r
 			break
 		}
-	}
-	if image.GapID > after && (next.ID == 0 || image.GapID < next.ID) {
-		next = outboxRecord{ID: image.GapID, First: image.First, Last: image.Last}
 	}
 	if image.NoticeID > after && (next.ID == 0 || image.NoticeID < next.ID) {
 		next = outboxRecord{ID: image.NoticeID, Notices: image.Notices}
@@ -137,7 +140,7 @@ func (a *adapter) RestoreMoveOnly(_ context.Context, data []byte) error {
 	if err := json.Unmarshal(data, &image); err != nil {
 		return err
 	}
-	if image.Scope != a.state.Scope || image.SessionID != a.id || image.Revision != a.current.Revision || len(image.Records) > 32 || image.GapID > image.Revision || image.NoticeID > image.Revision || (image.GapID > 0 && image.Last < image.First) {
+	if image.Scope != a.state.Scope || image.SessionID != a.id || image.Revision != a.current.Revision || len(image.Records) > outboxRecords+1 || image.NoticeID > image.Revision {
 		return errProtocol
 	}
 	var last uint64
@@ -147,6 +150,10 @@ func (a *adapter) RestoreMoveOnly(_ context.Context, data []byte) error {
 		}
 		last = r.ID
 		switch r.Event.Kind {
+		case "":
+			if !r.isGap() || r.Last < r.First || r.Event.Input != nil || r.Event.Control != nil || r.Event.Playback != nil {
+				return errProtocol
+			}
 		case agent.AudioInput:
 			if r.Event.Input == nil || len(r.Event.Input.Payload) > 1200 {
 				return errProtocol
