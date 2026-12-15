@@ -48,11 +48,30 @@ func (p *Plane) SetRelayReady(ready bool) {
 	p.relayReady = ready
 }
 
-// AdmissionReady samples local admission readiness without reading the store.
+// AdmissionReady reports whether ordinary placement can dispatch at this observation.
 func (p *Plane) AdmissionReady() bool {
+	return p.admissionReady(context.Background())
+}
+
+func (p *Plane) admissionReady(ctx context.Context) bool {
+	if !p.dispatchOpen(ctx) {
+		return false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.readyLocked()
+}
+
+func (p *Plane) dispatchOpen(ctx context.Context) bool {
+	if p.config.IdleQuietInterval == 0 && !p.inheritedIdle.Load() {
+		return true
+	}
+	reader, ok := p.store.(sessionstore.RetirementReadiness)
+	if !ok {
+		return false
+	}
+	fenced, err := reader.DispatchFenced(ctx)
+	return err == nil && !fenced
 }
 
 func (p *Plane) readyLocked() bool {
@@ -81,9 +100,12 @@ const (
 	ControlUnavailable     = "control_unavailable"
 )
 
-// health observes the same placement gate as admission. It never lists calls,
-// reads the store, refreshes registrations or contacts other processes.
-func (p *Plane) health() Health {
+// Health probes never reserve a wake. A deployment using idle also needs
+// the primary's current dispatch fence before it can report serving.
+func (p *Plane) health(ctx context.Context) Health {
+	if !p.dispatchOpen(ctx) {
+		return Health{State: ControlUnavailable}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.readyLocked() {

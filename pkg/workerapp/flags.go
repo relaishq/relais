@@ -20,7 +20,7 @@ type workerFlags struct {
 	bridgeURL, bridgeToken                                           *string
 	name, listen, leg, public, control, httpAddr, agentName, connect *string
 	cacheOff, cryptoTrace, split, version                            *bool
-	storeProfile                                                     *bool
+	storeProfile, idleManaged                                        *bool
 	clockProber                                                      *bool
 	drainTimeout, taskBudget, moveReserve                            *time.Duration
 }
@@ -31,6 +31,7 @@ func newWorkerFlags(options Options) (*flag.FlagSet, *workerFlags) {
 	f := &workerFlags{}
 	flags := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
 	f.storeConfig.Flags(flags)
+	f.idleManaged = flags.Bool("idle-managed", false, "use a fixed-address worker unit started by local idle activation")
 	f.storeProfile = flags.Bool("scale-to-zero-store", false, "require control-reserved admission for all worker creates")
 	f.functionStartedAt = flags.String("function-started-at", "", "carrier function invocation start (RFC3339); defaults to worker startup")
 	f.functionLifetime = flags.Duration("function-lifetime", 0, "hard lifetime from invocation start for a carrier-capable dial-out function")

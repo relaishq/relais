@@ -4,9 +4,11 @@ package activation
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os/exec"
+	"regexp"
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
@@ -26,10 +28,40 @@ type Driver interface {
 
 // LocalDriver starts the same supervisor unit on every request for a generation.
 // The service manager coalesces active and queued starts even across launcher restarts.
-type LocalDriver struct{}
+type LocalDriver struct {
+	workerUnits      []string
+	launchGeneration func(context.Context) (string, error)
+}
 
-func (LocalDriver) EnsureRunning(ctx context.Context, generation string) error {
-	cmd := exec.CommandContext(ctx, "systemctl", "start", "--no-block", "--no-ask-password", "--", "relais-control@"+generation+".service")
+// Worker unit instances have stable names across deployment generations. systemd
+// coalesces starts with the old process until that unit finishes stopping.
+func NewLocalDriver(names []string, generation func(context.Context) (string, error)) (LocalDriver, error) {
+	driver := LocalDriver{launchGeneration: generation}
+	for _, name := range names {
+		if !workerUnitName.MatchString(name) {
+			return LocalDriver{}, fmt.Errorf("invalid idle worker unit instance %q", name)
+		}
+		driver.workerUnits = append(driver.workerUnits, "relais-worker@"+name+".service")
+	}
+	return driver, nil
+}
+
+var workerUnitName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+func (d LocalDriver) EnsureRunning(ctx context.Context, generation string) error {
+	if err := startUnits(ctx, "relais-control@"+generation+".service"); err != nil || len(d.workerUnits) == 0 {
+		return err
+	}
+	current, err := d.launchGeneration(ctx)
+	if err != nil || current != generation {
+		return err
+	}
+	return startUnits(ctx, d.workerUnits...)
+}
+
+func startUnits(ctx context.Context, units ...string) error {
+	args := append([]string{"start", "--no-block", "--no-ask-password", "--"}, units...)
+	cmd := exec.CommandContext(ctx, "systemctl", args...)
 	// The local system manager needs only the unit name. Keep the activation
 	// process's store credentials out of the child and its diagnostics.
 	cmd.Env = []string{"LC_ALL=C"}

@@ -173,7 +173,7 @@ func TestPendingRelayJoinsWithoutControlRestart(t *testing.T) {
 	p := New(relays[0], store)
 	configureAdmission(t, p, relays)
 	w := registerAdmissionWorker(t, p, store, relays[0].slot)
-	require.Equal(t, ControlUnavailable, p.health().State, "no acknowledged path")
+	require.Equal(t, ControlUnavailable, p.health(t.Context()).State, "no acknowledged path")
 	relays[0].online.Store(false)
 	require.Error(t, syncAdmission(t.Context(), p, relays[0]))
 	require.NoError(t, syncAdmission(t.Context(), p, relays[1]))
@@ -189,7 +189,7 @@ func TestPendingRelayJoinsWithoutControlRestart(t *testing.T) {
 	require.Equal(t, "r2", relayStatusOf(t, p, id).Slot, "relay registration must acknowledge first")
 	close(relays[0].release)
 	awaitAdmission(t, w.entered)
-	require.Equal(t, RelayRedundancyMissing, p.health().State, "worker has acknowledged only one slot")
+	require.Equal(t, RelayRedundancyMissing, p.health(t.Context()).State, "worker has acknowledged only one slot")
 	id = createAdmissionCall(t, p)
 	require.Equal(t, "r2", relayStatusOf(t, p, id).Slot, "worker enrollment must acknowledge too")
 	close(w.release)
@@ -201,7 +201,7 @@ func TestPendingRelayJoinsWithoutControlRestart(t *testing.T) {
 	}
 	id = createAdmissionCall(t, p)
 	require.Equal(t, "r1", relayStatusOf(t, p, id).Slot)
-	require.Equal(t, Serving, p.health().State)
+	require.Equal(t, Serving, p.health(t.Context()).State)
 }
 
 func TestHealthCountsRelayPathsForPlaceableWorkers(t *testing.T) {
@@ -218,22 +218,22 @@ func TestHealthCountsRelayPathsForPlaceableWorkers(t *testing.T) {
 	addr := netip.MustParseAddrPort("127.0.0.1:18004")
 	joining := &relayProtocolWorker{fakeWorker: &fakeWorker{name: "joining", addr: addr, store: store}}
 	require.NoError(t, p.Register("joining", addr, joining))
-	require.Equal(t, Serving, p.health().State, "the second worker has no acknowledged path yet")
+	require.Equal(t, Serving, p.health(t.Context()).State, "the second worker has no acknowledged path yet")
 
 	require.NoError(t, syncAdmission(ctx, p, relays[0]))
-	require.Equal(t, RelayRedundancyMissing, p.health().State, "new placements on the second worker have only one path")
+	require.Equal(t, RelayRedundancyMissing, p.health(t.Context()).State, "new placements on the second worker have only one path")
 
 	p.mu.Lock()
 	p.workers["joining"].observation.observeStatus(mediaworker.WorkerStatus{}, true, true)
 	p.mu.Unlock()
-	require.Equal(t, Serving, p.health().State, "a worker with unknown liveness cannot receive placements")
+	require.Equal(t, Serving, p.health(t.Context()).State, "a worker with unknown liveness cannot receive placements")
 	require.NoError(t, p.Heartbeat(addr))
-	require.Equal(t, RelayRedundancyMissing, p.health().State, "the heartbeat restores eligibility")
+	require.Equal(t, RelayRedundancyMissing, p.health(t.Context()).State, "the heartbeat restores eligibility")
 
 	require.NoError(t, p.MarkDraining("joining"))
-	require.Equal(t, Serving, p.health().State, "the draining worker is excluded")
+	require.Equal(t, Serving, p.health(t.Context()).State, "the draining worker is excluded")
 	require.NoError(t, p.DrainRelay(ctx, relays[1].slot.ID))
-	require.Equal(t, RelayRedundancyMissing, p.health().State, "the draining relay leaves the first worker one path")
+	require.Equal(t, RelayRedundancyMissing, p.health(t.Context()).State, "the draining relay leaves the first worker one path")
 }
 
 func TestEmptyNewRelayInstanceRejoinsAfterCompletedDrain(t *testing.T) {

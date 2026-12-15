@@ -173,7 +173,7 @@ func (p *Plane) waitForRetirement(ctx context.Context, guard sessionstore.Contro
 	if err := p.store.(sessionstore.PublicCreateStore).QueueRetirementWake(ctx, guard, in.WakeRequest(key), prior, ttl); err != nil {
 		return err
 	}
-	return mediaworker.ErrCreatePending
+	return errors.Join(mediaworker.ErrCreatePending, sessionstore.ErrDispatchFenced)
 }
 
 func (p *Plane) observeCreateReceipt(ctx context.Context, key string, intent createIntent) (mediaworker.CreateReply, error) {

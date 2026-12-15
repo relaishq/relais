@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -79,14 +80,24 @@ func replayColdAnswer(base http.RoundTripper) http.RoundTripper {
 // The test service manager starts the real control executable on the local
 // driver's request. All signaling, store and media legs are live.
 func TestColdFirstCallThroughPublicSignal(t *testing.T) {
-	testColdFirstCall(t, false)
+	testColdFirstCall(t, "cold")
 }
 
 func TestColdFirstCallWithBlockedUsageSink(t *testing.T) {
-	testColdFirstCall(t, true)
+	testColdFirstCall(t, "usage")
 }
 
-func testColdFirstCall(t *testing.T, export bool) {
+func TestPublicCallAfterIdleWorkerExit(t *testing.T) {
+	testColdFirstCall(t, "retire-worker")
+}
+
+func TestPublicCallAfterDialOutWorkerExit(t *testing.T) {
+	testColdFirstCall(t, "retire-dial-out")
+}
+
+func testColdFirstCall(t *testing.T, mode string) {
+	dialOut := mode == "retire-dial-out"
+	export, idle := mode == "usage", mode == "retire-worker" || dialOut
 	if testing.Short() {
 		t.Skip("standalone activation and control processes")
 	}
@@ -123,19 +134,36 @@ func testColdFirstCall(t *testing.T, export bool) {
 	target, err := url.Parse("http://" + control)
 	require.NoError(t, err)
 	workerArgs := []string{filepath.Join(dir, "relais-worker"), "-name", "0", "-control", target.String(), "-http", "127.0.0.1:0", "-media", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off"}
-	if export {
+	if export || idle {
 		workerArgs = append(workerArgs, "-scale-to-zero-store")
 	}
-	worker := start("worker", workerArgs...)
-	workerURL := worker.HTTP
+	var workerURL, workerMedia string
+	if idle {
+		httpAddr, err := clusterprocess.FreeTCP()
+		require.NoError(t, err)
+		workerMedia, err = clusterprocess.FreeUDP()
+		require.NoError(t, err)
+		workerURL = "http://" + httpAddr
+		workerArgs = append(workerArgs, "-idle-managed", "-http="+httpAddr, "-media="+workerMedia)
+	} else {
+		workerURL = start("worker", workerArgs...).HTTP
+	}
+	fixedEndpoint := workerURL
+	if dialOut {
+		fixedEndpoint = "dial-out"
+		workerArgs = append(workerArgs, "-connect=dial-out")
+	}
 	var controlArgs []string
 	var checkUsage func(time.Time)
 	admin := redis.NewClient(&redis.Options{Addr: addr})
 	defer func() { _ = admin.Close() }()
 	if export {
 		var sinkURL string
-		workerURL, sinkURL, checkUsage = blockedUsageSink(t, addr, prefix, admin, workerURL)
+		fixedEndpoint, sinkURL, checkUsage = blockedUsageSink(t, addr, prefix, admin, workerURL)
 		controlArgs = []string{"-scale-to-zero-store", "-durable-store", "-usage-sink", sinkURL}
+	}
+	if idle {
+		controlArgs = []string{"-scale-to-zero-store", "-idle-quiet-interval=300ms"}
 	}
 	user, password := "wake-"+rand.Text(), rand.Text()
 	wakeHash := prefix + "control:{control}:wake"
@@ -146,15 +174,48 @@ func testColdFirstCall(t *testing.T, export bool) {
 	var starts atomic.Int32
 	var startUnit sync.Once
 	var startErr error
+	var workerMu sync.Mutex
+	var workerChild *clusterprocess.Child
+	var workerStarts int
+	workerAt := func() (*clusterprocess.Child, int) {
+		workerMu.Lock()
+		defer workerMu.Unlock()
+		return workerChild, workerStarts
+	}
 	supervisor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		generation, err := admin.HGet(r.Context(), wakeHash, "generation").Result()
-		if err != nil || generation == "" || r.Method != "POST" || r.URL.Path != "/relais-control@"+generation+".service" {
+		if err != nil || generation == "" || r.Method != "POST" {
 			http.Error(w, "unreserved start", http.StatusConflict)
+			return
+		}
+		if idle && r.URL.Path == "/relais-worker@0.service" {
+			workerMu.Lock()
+			defer workerMu.Unlock()
+			if workerChild != nil {
+				select {
+				case <-workerChild.Done():
+				default:
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			}
+			child, err := manager.Start(dir, fmt.Sprintf("worker-%d", workerStarts), env, workerArgs...)
+			if err != nil {
+				http.Error(w, "worker start failed", http.StatusServiceUnavailable)
+				return
+			}
+			workerChild = child
+			workerStarts++
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.URL.Path != "/relais-control@"+generation+".service" {
+			http.Error(w, "unknown unit", http.StatusConflict)
 			return
 		}
 		startUnit.Do(func() {
 			starts.Add(1)
-			args := []string{filepath.Join(dir, "relais-control"), "-http", control, "-relay", relay.HTTP, "-worker", "0=" + workerURL}
+			args := []string{filepath.Join(dir, "relais-control"), "-http", control, "-relay", relay.HTTP, "-worker", "0=" + fixedEndpoint}
 			_, startErr = manager.Start(dir, "control", env, append(args, controlArgs...)...)
 		})
 		if startErr != nil {
@@ -167,14 +228,21 @@ func testColdFirstCall(t *testing.T, export bool) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "systemctl"), []byte(`#!/bin/sh
 set -eu
 [ "$1" = start ] && [ "$2" = --no-block ] && [ "$3" = --no-ask-password ] && [ "$4" = -- ]
-exec curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$5"
+shift 4
+for unit do
+  curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$unit"
+done
 `), 0700))
 	// Keep the socket path under the platform sockaddr_un size limit.
 	sockDir, err := os.MkdirTemp("", "rw-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.Remove(sockDir)) })
 	socket := filepath.Join(sockDir, "wake.sock")
-	_, err = manager.Start(dir, "activate", []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "RELAIS_REDIS_ADDR=" + addr, "RELAIS_REDIS_PREFIX=" + prefix, "RELAIS_REDIS_USERNAME=" + user, "RELAIS_REDIS_PASSWORD=" + password}, filepath.Join(dir, "relais-control"), "activate", "-socket", socket)
+	activateArgs := []string{filepath.Join(dir, "relais-control"), "activate", "-socket", socket}
+	if idle {
+		activateArgs = append(activateArgs, "-idle-worker=0")
+	}
+	_, err = manager.Start(dir, "activate", []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "RELAIS_REDIS_ADDR=" + addr, "RELAIS_REDIS_PREFIX=" + prefix, "RELAIS_REDIS_USERNAME=" + user, "RELAIS_REDIS_PASSWORD=" + password}, activateArgs...)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { _, err := os.Stat(socket); return err == nil }, 5*time.Second, 20*time.Millisecond)
 	signalAddr, err := clusterprocess.FreeTCP()
@@ -237,6 +305,62 @@ exec curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$5"
 	require.Zero(t, report.DecryptionFailures.Total())
 	if checkUsage != nil {
 		checkUsage(dialComplete)
+	}
+	if idle {
+		first, count := workerAt()
+		require.Equal(t, 1, count)
+		select {
+		case <-first.Done():
+			require.NoError(t, first.Err())
+		case <-time.After(10 * time.Second):
+			t.Fatal("worker did not exit after the first call")
+		}
+		retirement := prefix + "control:{control}:retirement"
+		require.True(t, admin.HExists(ctx, retirement, "worker:0").Val())
+		generation, err := admin.HGet(ctx, wakeHash, "generation").Result()
+		require.NoError(t, err)
+		// Deliver an already queued start after the old unit has exited. It
+		// must exit without binding either retained address under this proposal.
+		stale, err := manager.Start(dir, "delayed-start", env, workerArgs...)
+		require.NoError(t, err)
+		select {
+		case <-stale.Done():
+			require.NoError(t, stale.Err())
+		case <-time.After(3 * time.Second):
+			t.Fatal("queued start resurrected an idle worker")
+		}
+		wakeCtx, stopWake := context.WithTimeout(ctx, 12*time.Second)
+		defer stopWake()
+		next, err := h.Dial(wakeCtx, callharness.CallOptions{})
+		require.NoError(t, err)
+		second, count := workerAt()
+		require.Equal(t, 2, count)
+		require.NotEqual(t, first.PID(), second.PID())
+		ready, err := second.Ready(ctx)
+		require.NoError(t, err)
+		require.Equal(t, workerURL, ready.HTTP)
+		require.Equal(t, workerMedia, ready.Media)
+		require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
+		require.Zero(t, admin.HLen(ctx, retirement).Val())
+		require.NoError(t, next.SendMedia(wakeCtx, 300*time.Millisecond))
+		returned, err := next.Hangup(wakeCtx)
+		require.NoError(t, err)
+		require.Len(t, returned.Tracks, 1)
+		require.Positive(t, returned.Tracks[0].Packets)
+		require.Zero(t, returned.Tracks[0].UnmatchedPayloads)
+		require.Zero(t, returned.DecryptionFailures.Total())
+
+		manager.Stop(false)
+		<-second.Done()
+		listener, err := net.Listen("tcp", strings.TrimPrefix(workerURL, "http://"))
+		require.NoError(t, err)
+		require.NoError(t, listener.Close())
+		packet, err := net.ListenPacket("udp", workerMedia)
+		require.NoError(t, err)
+		require.NoError(t, packet.Close())
+		_, err = os.Stat(socket)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		return
 	}
 	require.Equal(t, []string{"generation"}, admin.HKeys(ctx, wakeHash).Val(), "control settled the wake")
 }

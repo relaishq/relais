@@ -28,11 +28,8 @@ type ReservedAnswer struct {
 }
 
 func (p *Plane) reservedCalls(mux *http.ServeMux) {
-	mux.HandleFunc("HEAD /private/admission", func(w http.ResponseWriter, _ *http.Request) {
-		p.mu.Lock()
-		ready := p.restart != nil && p.readyLocked()
-		p.mu.Unlock()
-		if !ready {
+	mux.HandleFunc("HEAD /private/admission", func(w http.ResponseWriter, r *http.Request) {
+		if p.restart == nil || !p.admissionReady(r.Context()) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -63,6 +60,11 @@ func (p *Plane) reservedCalls(mux *http.ServeMux) {
 		answer, err := p.publicCreate(ctx, key, in)
 		if err != nil {
 			switch {
+			case errors.Is(err, sessionstore.ErrDispatchFenced):
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				privateapi.Write(w, privateapi.Failure{Code: "retirement_pending", Message: "worker dispatch is waiting for retirement recovery"})
+				return
 			case errors.Is(err, mediaworker.ErrCreatePending):
 				err = mediaworker.ErrCreatePending
 			case errors.Is(err, ErrNotReady):
