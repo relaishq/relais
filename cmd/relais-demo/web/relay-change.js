@@ -1,10 +1,11 @@
 'use strict';
 ((root)=>{
+  const cold = typeof module === 'undefined' ? root.relaisColdCaller : require('./cold-caller.js');
   // One peer connection, one serialized offer exchange. A refused offer can be
   // answered by a later rollback generation without replacing DTLS or tracks.
   class Controller {
-    constructor({pc,path,request,end,events=url=>new EventSource(url),now=()=>performance.now(),sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),tick=setInterval,untick=clearInterval}) {
-      Object.assign(this,{pc,path,end,events,now,sleep});
+    constructor({pc,path,request,end,decode=false,events=url=>new EventSource(url),now=()=>performance.now(),sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),tick=setInterval,untick=clearInterval}) {
+      Object.assign(this,{pc,path,end,decode,events,now,sleep});
       // Native Window functions reject a Controller receiver. Invoke injected
       // functions as plain calls, just as their original global call sites do.
       this.request=(...args)=>request(...args);
@@ -32,12 +33,18 @@
         try {void this.restart(JSON.parse(event.data));}catch {this.fail('Invalid relay change event.');}
       });
       stream.addEventListener('ended',event=>{
-        try {this.fail('Call ended: '+JSON.parse(event.data).reason);}catch {this.fail('Call ended: invalid relay reason.');}
+        if(this.stream!==stream)return;
+        try {const {reason}=JSON.parse(event.data);this.fail('Call ended: '+reason, reason);}catch {this.fail('Call ended: invalid relay reason.');}
       });
     }
     close(){this.closed=true;this.reopenAt=null;this.stream?.close();this.untick(this.timer);this.pc.removeEventListener('iceconnectionstatechange',this.iceListener);this.abort?.abort();}
-    fail(reason){if(this.closed)return;this.close();void this.end(reason);}
+    fail(message,reason){if(this.closed)return;this.close();void this.end(message,reason);}
     observe(stats){
+      const reporter=this.reporter;
+      if(reporter && !this.closed && !reporter.posting && this.now() >= (reporter.retryAt || 0) && this.now()<reporter.deadline){
+        const report=reporter.observe(this.now(),stats,this.previousPairs);
+        if(report)void this.postProgress(reporter,report);
+      }
       for(const stat of stats){
         // remote-inbound reports are RTCP; inbound packets are RTP. Stats
         // timestamps alone can advance even when no packet has arrived.
@@ -46,6 +53,17 @@
         if(count>(this.counters.get(stat.id) || 0))this.lastInbound=this.now();
         this.counters.set(stat.id,count);
       }
+    }
+    async postProgress(reporter,report){
+      reporter.posting=true;
+      try{
+        const response=await this.request(this.path+'/media-progress',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify(report),signal:AbortSignal.any([this.abort.signal,AbortSignal.timeout(Math.max(1,Math.ceil(reporter.deadline-this.now())))])});
+        if(this.reporter!==reporter)return;
+        if(response.status===429 || response.status===503)reporter.retryAt=this.now()+1000;
+        else this.reporter=null; // 204 retains A. A definite refusal ends reporting for this generation.
+      }catch {reporter.retryAt=this.now()+1000;}
+      finally {reporter.posting=false;}
     }
     async check(){
       if(this.closed)return;
@@ -69,13 +87,18 @@
       if(remaining<=0)return;
       const due=this.now()+remaining;
       this.attemptUntil=event.generation?due:this.now()+2000;
+      this.reporter=null;
+      this.abort?.abort();
       this.abort=new AbortController();
+      if(this.decode){
+        const before=await this.pc.getStats();
+        this.previousPairs=new Set([...before.values()].filter(r=>r.type==='candidate-pair').map(r=>r.id));
+      }
       // Local API errors mean this caller cannot restart. HTTP refusals and
       // transport errors can be repaired by control's next generation.
       if(this.pc.signalingState!=='have-local-offer'){
         this.pc.restartIce();
-        await this.pc.setLocalDescription(await this.pc.createOffer());
-        while(!this.closed && this.pc.iceGatheringState!=='complete' && this.now()<due)await this.sleep(20);
+        await cold.gather(this.pc,await this.pc.createOffer(),this.now,this.sleep);
       }
       if(this.closed)return;
       if(this.now()>=due)return;
@@ -98,10 +121,15 @@
         return;
       }
       await this.pc.setRemoteDescription({type:'answer',sdp:body});
+      if(this.decode && !this.closed){
+        this.reporter=cold.progressReporter(this.pc,response,body,event.generation);
+        const deadline=Date.parse(response.headers.get('Relais-Relay-Deadline'));
+        this.reporter.deadline=Number.isFinite(deadline)?Math.min(due,this.now()+deadline-Date.now()):due;
+      }
       if(!event.generation)this.attemptUntil=this.now()+2000;
       // A spontaneous request races the SSE for that same generation.
       const match=/^a=ice-ufrag:[^\r\n+]+\+(\d+)\r?$/m.exec(body);
-      this.generation=Math.max(this.generation,event.generation || 0,Number(match?.[1] || 0));
+      this.generation=Math.max(this.generation,event.generation || this.reporter?.generation || 0,Number(match?.[1] || 0));
     }
   }
   const api={Controller};if(typeof module!=='undefined')module.exports=api;else root.relaisRelayChange=api;

@@ -163,6 +163,12 @@ func TestDemoStatusAndProxyAndActionGuards(t *testing.T) {
 			privateapi.Write(w, controlplane.Status{Calls: []controlplane.CallStatus{{ID: "one", Owner: "a"}, {ID: "two", Owner: "b"}}})
 			return
 		}
+		if r.URL.Path == "/calls/test/media-progress" {
+			require.Equal(t, http.MethodPost, r.Method)
+			require.Equal(t, "application/json", r.Header.Get("Content-Type"))
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.URL.Path == "/calls" {
 			require.Equal(t, "application/sdp", r.Header.Get("Content-Type"))
 			w.Header().Set("Location", "/calls/test")
@@ -204,6 +210,11 @@ func TestDemoStatusAndProxyAndActionGuards(t *testing.T) {
 	require.Equal(t, http.StatusCreated, out.Code)
 	require.Equal(t, "/calls/test", out.Header().Get("Location"))
 	require.Equal(t, "answer", out.Body.String())
+	progress := httptest.NewRequest(http.MethodPost, "http://localhost/calls/test/media-progress", strings.NewReader(`{"generation":2,"decoded_mids":["0","1"]}`))
+	progress.Header.Set("Content-Type", "application/json")
+	out = httptest.NewRecorder()
+	handler.ServeHTTP(out, progress)
+	require.Equal(t, http.StatusNoContent, out.Code)
 }
 func TestDemoDrainRecyclesOnlyDrainedWorker(t *testing.T) {
 	manager := &clusterprocess.Manager{}
