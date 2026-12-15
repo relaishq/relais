@@ -73,6 +73,8 @@ func newVideoGate(t *testing.T) *videoGate {
 	return g
 }
 
+const requestStampSlack = 20 * time.Millisecond
+
 func (g *videoGate) frameSent(f VideoFrameSent) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -187,11 +189,13 @@ func (g *videoGate) evaluate(id string, e *videoEvent, strict bool) {
 	e.keyframe = fmt.Sprintf("answered a request received %v after the event", key.KeyframeRequestAt.Sub(e.at).Round(time.Millisecond))
 	// The caller keeps the latest request it received and rewinds once on
 	// its next frame tick, so the keyframe answers the adopting worker's
-	// latest request sent no later than that receipt.
+	// latest request sent no later than that receipt. The worker stamps
+	// SentAt after the send returns, so a loaded runner can stamp it just
+	// after the caller's receipt; requestStampSlack absorbs that.
 	var answered *mediaworker.PacketTrace
 	for i := range g.kfr {
 		p := &g.kfr[i]
-		if p.SessionID == id && p.Worker.String() == e.toAddr && !p.SentAt.Before(e.at.Add(-time.Second)) && !p.SentAt.After(key.KeyframeRequestAt) &&
+		if p.SessionID == id && p.Worker.String() == e.toAddr && !p.SentAt.Before(e.at.Add(-time.Second)) && !p.SentAt.After(key.KeyframeRequestAt.Add(requestStampSlack)) &&
 			(answered == nil || !p.SentAt.Before(answered.SentAt)) {
 			answered = p
 		}
