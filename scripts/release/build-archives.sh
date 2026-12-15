@@ -24,7 +24,8 @@ for os in linux darwin; do
     stage="$work/$base"
     mkdir -p "$stage"
     for binary in "${binaries[@]}"; do
-      CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "$ldflags" -o "$stage/$binary" "./cmd/$binary"
+      # ADR 0019: workers ship only the pure-Go VP8 decoder.
+      CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -tags noasm -ldflags "$ldflags" -o "$stage/$binary" "./cmd/$binary"
     done
     CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "$ldflags" -o "$stage/relais-compat" ./scripts/release/compat
     go run ./scripts/release/compat generate --version "$version" --commit "$commit" --os "$os" --arch "$arch" --output "$stage/compatibility.json"

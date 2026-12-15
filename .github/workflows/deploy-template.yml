@@ -22,6 +22,11 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# ADR 0019: every Go command builds the pure-Go VP8 decoder. An explicit
+# -tags flag replaces the tags in GOFLAGS, so such a command also lists noasm.
+env:
+  GOFLAGS: -tags=noasm
+
 jobs:
   template:
     runs-on: ubuntu-24.04

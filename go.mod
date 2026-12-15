@@ -6,6 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/chromedp/chromedp v0.14.2
+	github.com/gen2brain/vpx v0.4.1
 	github.com/pion/dtls/v3 v3.1.14
 	github.com/pion/ice/v4 v4.4.2
 	github.com/pion/interceptor v0.1.48

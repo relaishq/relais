@@ -12,7 +12,8 @@ out=$(cd "$1" && pwd)
 stage="$out/$base"
 flags="-s -w -X $module/pkg/buildinfo.Version=$version -X $module/pkg/buildinfo.Commit=$commit -X $module/pkg/buildinfo.Date=rehearsal"
 for binary in relais-relay relais-worker relais-control relais-signal relais-demo relais-load; do
-  CGO_ENABLED=0 go build -trimpath -ldflags "$flags" -o "$stage/$binary" "./cmd/$binary"
+  # ADR 0019: workers ship only the pure-Go VP8 decoder.
+  CGO_ENABLED=0 go build -trimpath -tags noasm -ldflags "$flags" -o "$stage/$binary" "./cmd/$binary"
 done
 CGO_ENABLED=0 go build -trimpath -ldflags "$flags" -o "$stage/relais-compat" ./scripts/release/compat
 go run ./scripts/release/compat generate --version "$version" --commit "$commit" --os linux --arch amd64 --output "$stage/compatibility.json"
