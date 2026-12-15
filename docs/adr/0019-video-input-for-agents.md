@@ -1,6 +1,10 @@
 # ADR 0019: Video input for agents
 
-Status: **Proposed** 2026-12-14 (revision 3, after an independent review and its verification).
+Status: **Accepted** 2026-12-14 (revision 3, after an independent review and its verification).
+The owner accepted every recommendation on 2026-12-14: adopt `gen2brain/vpx` built
+`noasm` with one thread; a 1920×1088 default size cap that operators can raise; keep
+echoing caller video on agent calls in phase 1; agent video output is phase 2 and
+needs separate approval.
 Part of [#720](https://github.com/relaishq/relais/issues/720).
 Amends the video scope cut in [ADR 0006](0006-agent-interface.md) ("Video keeps its
 existing echo and frame-cache path") and the "audio only (no video)" scope limit in
