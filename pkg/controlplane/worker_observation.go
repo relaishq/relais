@@ -227,11 +227,13 @@ func (o *workerObservation) canReplaceInstance(reserved int) bool {
 func (o *workerObservation) resetDrain() { o.draining = false }
 
 func (o *workerObservation) knowledge() workerKnowledge {
+	// Only its own hello can enroll a dial-out worker whose link is down, so
+	// rebuild must not wait for that enrollment.
 	k := workerKnowledge{
 		resumeRetry:      !o.dead && !o.draining,
 		eligible:         !o.dead && !o.draining && !o.recovering && !o.relayPending && o.rejoinedIdle == nil && !o.livenessUnknown && !o.linkDown,
 		relayEligible:    !o.dead && !o.recovering,
-		relayRequired:    !o.dead && o.relayPending,
+		relayRequired:    !o.dead && o.relayPending && !o.linkDown,
 		replacementReady: o.dead && o.recovered && !o.recovering,
 		retryPlanned:     !o.recovering && !o.dead,
 		dead:             o.dead, draining: o.draining, livenessUnknown: o.livenessUnknown,

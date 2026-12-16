@@ -50,6 +50,26 @@ func TestRelayRestartAttemptsEveryWorkerOnTheFirstPoll(t *testing.T) {
 	require.Zero(t, registry.Registered())
 }
 
+// A successor restores a dial-out worker before its link returns. Only that
+// worker's hello can enroll it, and its return may wait for rebuild to recover
+// its calls, so relay readiness must not wait for it (#745).
+func TestRelayReadinessSkipsWorkersWithDownLinks(t *testing.T) {
+	plane, _, b, _ := setup(t)
+	plane.mu.Lock()
+	down := plane.workers["a"]
+	down.observation.linkDown, down.observation.relayPending = true, true
+	required := down.observation.knowledge().relayRequired
+	plane.mu.Unlock()
+	require.False(t, required)
+	remote := &registryRecorder{instance: "successor"}
+	var registry RelayWorkerRegistry
+	require.NoError(t, registry.Sync(t.Context(), plane, remote))
+	require.Equal(t, []netip.AddrPort{b.addr}, remote.addresses)
+	plane.mu.Lock()
+	defer plane.mu.Unlock()
+	require.True(t, plane.relayReady)
+}
+
 func TestRelayRegistryFindsRejoinsAndLateRegistrationsOnSameInstance(t *testing.T) {
 	plane, a, b, _ := setup(t)
 	plane.mu.Lock()
