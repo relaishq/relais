@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,9 @@ import (
 type commitHook struct {
 	before func(args []string) bool
 	reply  func(reply []byte) bool
+	// unknown fails every later reread of the desired generation, so the
+	// commit's outcome stays unknown to control.
+	unknown bool
 }
 
 // commitProxy forwards control's Redis connections. It intercepts only the
@@ -33,9 +37,12 @@ type commitProxy struct {
 	target   string
 	hook     commitHook
 	armed    atomic.Bool
-	mu       sync.Mutex
-	conns    []net.Conn
-	wg       sync.WaitGroup
+	// failRereads answers control's reread of the desired generation with an
+	// error, so a lost commit reply stays unknown while Redis is reachable.
+	failRereads atomic.Bool
+	mu          sync.Mutex
+	conns       []net.Conn
+	wg          sync.WaitGroup
 }
 
 func newCommitProxy(t *testing.T, target string, hook commitHook) *commitProxy {
@@ -77,8 +84,9 @@ func (p *commitProxy) serve(in net.Conn) {
 	p.mu.Lock()
 	p.conns = append(p.conns, in, out)
 	p.mu.Unlock()
-	// One reply filter per forwarded command, in command order.
-	filters := make(chan func([]byte) bool, 256)
+	// One reply filter per forwarded command, in command order. A nil
+	// result loses the reply and cuts the connection.
+	filters := make(chan func([]byte) []byte, 256)
 	p.wg.Go(func() {
 		defer func() { _ = in.Close() }()
 		replies := bufio.NewReader(out)
@@ -87,9 +95,11 @@ func (p *commitProxy) serve(in net.Conn) {
 			if err != nil {
 				return
 			}
-			if filter := <-filters; filter != nil && !filter(reply) {
-				_ = out.Close()
-				return
+			if filter := <-filters; filter != nil {
+				if reply = filter(reply); reply == nil {
+					_ = out.Close()
+					return
+				}
 			}
 			if _, err := in.Write(reply); err != nil {
 				return
@@ -102,12 +112,27 @@ func (p *commitProxy) serve(in net.Conn) {
 		if err != nil {
 			return
 		}
-		var filter func([]byte) bool
-		if args, err := rediswiretest.Command(raw); err == nil && slices.Contains(args, "commit_idle") && p.armed.CompareAndSwap(true, false) {
+		var filter func([]byte) []byte
+		args, err := rediswiretest.Command(raw)
+		switch {
+		case err != nil:
+		case slices.Contains(args, "commit_idle") && p.armed.CompareAndSwap(true, false):
 			if p.hook.before != nil && !p.hook.before(args) {
 				return
 			}
-			filter = p.hook.reply
+			if reply := p.hook.reply; reply != nil {
+				filter = func(r []byte) []byte {
+					if p.hook.unknown {
+						p.failRereads.Store(true)
+					}
+					if !reply(r) {
+						return nil
+					}
+					return r
+				}
+			}
+		case p.failRereads.Load() && len(args) == 3 && strings.EqualFold(args[0], "hmget") && strings.HasSuffix(args[1], ":wake") && args[2] == "generation":
+			filter = func([]byte) []byte { return []byte("-ERR injected reread failure\r\n") }
 		}
 		filters <- filter
 		if _, err := out.Write(raw); err != nil {
@@ -116,13 +141,14 @@ func (p *commitProxy) serve(in net.Conn) {
 	}
 }
 
-// commitArgs returns the generation and sequence the commit compares.
-func commitArgs(args []string) (generation, sequence string) {
+// commitArgs returns the generation and sequence the commit compares, and
+// its primary-clock cutoff in Unix milliseconds.
+func commitArgs(args []string) (generation, sequence, cutoff string) {
 	i := slices.Index(args, "commit_idle")
-	if i < 0 || i+5 >= len(args) {
-		return "", ""
+	if i < 0 || i+6 >= len(args) {
+		return "", "", ""
 	}
-	return args[i+4], args[i+5]
+	return args[i+4], args[i+5], args[i+6]
 }
 
 // commitApplied reports whether a commit_idle reply committed the stop.

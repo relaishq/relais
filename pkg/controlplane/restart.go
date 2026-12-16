@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -125,11 +126,14 @@ type restartState struct {
 	// reply still in flight never restores its guard.
 	committed atomic.Bool
 	retire    chan idleRetirement
-	authority chan struct{}
-	logs      map[string]time.Time
-	busyKeys  map[string]bool
-	creates   map[string]*pendingCreate
-	cleanups  map[string]*call // guarded by the plane registry lock, independent of live calls
+	// generation is the desired generation this process runs, pinned at its
+	// first rebuild. Only RunManaged's rebuild reads or writes it.
+	generation string
+	authority  chan struct{}
+	logs       map[string]time.Time
+	busyKeys   map[string]bool
+	creates    map[string]*pendingCreate
+	cleanups   map[string]*call // guarded by the plane registry lock, independent of live calls
 }
 
 func randomToken() string {
@@ -976,8 +980,18 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	if p.producerCoverage != nil {
 		if p.config.IdleQuietInterval > 0 {
 			// Install or recover the desired generation before opening the listener.
-			if _, err := p.store.(sessionstore.IdleStore).ObserveIdle(ctx, lease); err != nil {
+			obs, err := p.store.(sessionstore.IdleStore).ObserveIdle(ctx, lease)
+			if err != nil {
 				return err
+			}
+			// Run only the generation this control was started for. A
+			// different one was installed by a reservation after an idle
+			// commit retired ours, and has its own control.
+			if p.restart.generation == "" {
+				p.restart.generation = cmp.Or(p.config.Generation, obs.Generation)
+			}
+			if obs.Generation != p.restart.generation {
+				return fmt.Errorf("%w: control runs generation %s, desired is %s", ErrIdleCommitted, p.restart.generation, obs.Generation)
 			}
 		}
 		if err := p.checkRecoveredCoverage(ctx, lease, records, intents); err != nil {

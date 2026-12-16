@@ -39,6 +39,13 @@ type Config struct {
 	// commit, for a store clock that steps back on failover. Zero selects
 	// DefaultIdleClockMargin; operators can only raise it.
 	IdleClockMargin time.Duration
+	// Generation is the desired generation this control was started for:
+	// the activation unit instance. Only an idle commit replaces a desired
+	// generation, so a control that finds another one exits (ErrIdleCommitted)
+	// and leaves it to that generation's own control. When empty, control
+	// pins the first generation it observes, which covers a reclaim by the
+	// same process but not a fresh start after the commit.
+	Generation string
 	// WorkerCallCap limits calls plus incoming reservations; zero is unlimited.
 	WorkerCallCap int
 	// PoolSampleMaxAge marks cached telemetry stale (default five seconds).

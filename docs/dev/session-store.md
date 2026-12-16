@@ -583,10 +583,15 @@ control logs it and waits at least the retirement lease before the next
 attempt. After a lost reply, control stays in retirement until its local
 deadline for the attempt has passed the cutoff, then rereads `generation`
 from the primary. The reread is bounded to four renew intervals (1 s). If the
-outcome is still unknown, control declines and returns to the 1 s lease. This
-is safe: a commit released the tenure, so the next renewal is refused, and the
-rebuild after the reclaim finds the generation retired and exits. A renewal
-reply that arrives after the commit restores no authority.
+outcome is still unknown, control declines and returns to the 1 s lease. If
+the commit did apply, it released the tenure, so the next renewal is refused
+and control claims again. Meanwhile a create may have reserved a new
+generation. The rebuild after the claim therefore compares the desired
+generation with the one this control runs: `-generation` (the unit instance),
+or else the first generation the process observed. Only a commit changes the
+desired generation, so on any difference control releases its claim and exits
+with status 0. The new generation's own control then starts. A renewal reply
+that arrives after the commit restores no authority.
 
 After a commit, control exits with status 0 and the activation supervisor
 sleeps. Joined relay members find their proposal gone and exit. A delayed
@@ -621,11 +626,15 @@ holds or cuts the commit script, so each race is placed without sleeps.
 | Commit reply lost | `TestIdleCommitReplyLost` | Control rereads, exits; next call starts a new generation |
 | Control killed with the commit unsent | `TestControlCrashBeforeIdleCommit` | Restarted control serves after the retirement lease |
 | Control killed after the commit, before its reply | `TestControlCrashAfterIdleCommit` | Generation retired; next call starts a new generation |
+| Commit applied, outcome stays unknown, create reserves a new generation | `TestIdleCommitUnknownOutcomeYieldsToNewGeneration` | Old control reclaims, finds the new generation and exits; the new control serves |
+| Killed after the commit; old unit restarted after a new reservation | `TestRestartedControlRefusesNewGeneration` | Restarted `-generation` control exits with status 0; the new control serves |
 
-Each committed or crashed case checks that exactly one successor tenure
-claimed control. Each commit case then sends a late stop for every retired
-relay member to the successor that owns its runtime socket. The successor
-refuses it with `wrong_identity`, and media still decrypts.
+Each case checks the control epoch: a refused commit keeps the tenure, and
+every other case ends with exactly one serving tenure after the expected
+claims. Each commit case then sends a late stop for every retired relay member
+to the successor that owns its runtime socket. The successor's identity check
+refuses it with `wrong_identity`, and media still decrypts. This is a relay
+identity check, not commit evidence.
 
 ### Observed terminal cleanup
 
@@ -736,8 +745,12 @@ Configure one systemd template, `relais-control@.service`, with the deployment's
 normal control command, fixed private HTTP address, worker and relay
 registrations, and control credentials. Set `Restart=on-failure` for prompt
 crash recovery. Give activation permission to start instances of this template.
-The instance name is the store's desired generation. Use it as the deployment's
-only control unit. The service manager coalesces repeated starts.
+The instance name is the store's desired generation. With
+`-idle-quiet-interval`, pass it to control as `-generation=%i`. A restarted
+instance of a retired generation then exits with status 0 instead of running
+the next generation, whose instance could not bind the shared address. Use
+the template as the deployment's only control unit. The service manager
+coalesces repeated starts.
 
 For local worker relaunch, install the [worker unit template](../../deploy/local/relais-worker@.service)
 on the activation host. Give activation start permission for each configured

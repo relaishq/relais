@@ -155,11 +155,30 @@ func TestControlCrashAfterIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit-crash-after")
 }
 
+// The commit applies, its reply is lost and every reread fails, so control
+// declines with the outcome unknown. A create meanwhile reserves a new
+// generation. The old control must not adopt it after its reclaim: it exits
+// and the new generation's control serves the call.
+func TestIdleCommitUnknownOutcomeYieldsToNewGeneration(t *testing.T) {
+	testColdFirstCall(t, "commit-unknown")
+}
+
+// Control is killed after its commit applied, a create reserves a new
+// generation, and the service manager restarts the old generation's unit
+// (Restart=on-failure). That control exits instead of adopting the new
+// generation, whose own control then serves the call.
+func TestRestartedControlRefusesNewGeneration(t *testing.T) {
+	testColdFirstCall(t, "commit-crash-restart")
+}
+
 func testColdFirstCall(t *testing.T, mode string) {
 	dialOut := mode == "retire-dial-out"
 	// Commit modes stop every participant; the variants race the commit itself.
 	commit := strings.HasPrefix(mode, "commit")
 	committed := commit && mode != "commit-before" && mode != "commit-crash"
+	// In these modes a create reserves the next generation before the old
+	// control has exited.
+	raced := mode == "commit-after" || mode == "commit-unknown" || mode == "commit-crash-restart"
 	relayIdle := mode == "retire-standby" || mode == "retire-forwarder" || commit
 	export, idle := mode == "usage", mode == "retire-worker" || dialOut || relayIdle
 	if testing.Short() {
@@ -173,8 +192,8 @@ func testColdFirstCall(t *testing.T, mode string) {
 		t.Skip("requires dedicated Redis")
 	}
 	limit := 2 * time.Minute
-	if commit {
-		limit = 3 * time.Minute
+	if idle {
+		limit = 4 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), limit)
 	defer cancel()
@@ -265,6 +284,9 @@ func testColdFirstCall(t *testing.T, mode string) {
 	// Stand in for systemd's idempotent start-unit operation on hosts without
 	// a service manager. A launch for an unreserved generation must fail.
 	var starts atomic.Int32
+	// holdControls queues control starts without running them, as systemd
+	// queues a start job; the supervisor's next start request runs it.
+	var holdControls atomic.Bool
 	var unitMu sync.Mutex
 	controls := map[string]*clusterprocess.Child{}
 	launches := 0
@@ -291,8 +313,11 @@ func testColdFirstCall(t *testing.T, mode string) {
 		hook.reply = func(reply []byte) bool { commitReply <- reply; return waitRelease() }
 	case "commit-lost":
 		hook.reply = func(reply []byte) bool { commitReply <- reply; return false }
-	case "commit-crash-after":
+	case "commit-crash-after", "commit-crash-restart":
 		hook.reply = func(reply []byte) bool { commitReply <- reply; waitRelease(); return false }
+	case "commit-unknown":
+		hook.unknown = true
+		hook.reply = func(reply []byte) bool { commitReply <- reply; return false }
 	}
 	if hook.before != nil || hook.reply != nil {
 		if hook.reply == nil {
@@ -310,6 +335,14 @@ func testColdFirstCall(t *testing.T, mode string) {
 		return units[name].child, units[name].starts
 	}
 	workerAt := func() (*clusterprocess.Child, int) { return unitAt("relais-worker@0.service") }
+	// The template passes its instance, the generation, as -generation=%i.
+	controlUnit := func(generation string) []string {
+		args := append([]string{filepath.Join(dir, "relais-control"), "-http", control, "-relay", relay.HTTP, "-worker", "0=" + fixedEndpoint}, controlArgs...)
+		if idle {
+			args = append(args, "-generation="+generation)
+		}
+		return args
+	}
 	supervisor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		generation, err := admin.HGet(r.Context(), wakeHash, "generation").Result()
 		if err != nil || generation == "" || r.Method != "POST" {
@@ -342,6 +375,10 @@ func testColdFirstCall(t *testing.T, mode string) {
 			http.Error(w, "unknown unit", http.StatusConflict)
 			return
 		}
+		if holdControls.Load() {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		// Like systemd, one unit per generation coalesces repeated starts,
 		// and a start request for an exited unit starts it again.
 		unitMu.Lock()
@@ -351,8 +388,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 				starts.Add(1)
 			}
 			launches++
-			args := []string{filepath.Join(dir, "relais-control"), "-http", control, "-relay", relay.HTTP, "-worker", "0=" + fixedEndpoint}
-			child, err := manager.Start(dir, fmt.Sprintf("control-%d", launches), controlEnv, append(args, controlArgs...)...)
+			child, err := manager.Start(dir, fmt.Sprintf("control-%d", launches), controlEnv, controlUnit(generation)...)
 			if err != nil {
 				http.Error(w, "control start failed", http.StatusServiceUnavailable)
 				return
@@ -469,13 +505,15 @@ done
 		case <-time.After(3 * time.Second):
 			t.Fatal("queued start resurrected an idle worker")
 		}
-		wakeTimeout := 12 * time.Second
+		// The budget also covers the stop phase below, with about 2x margin
+		// for loaded CI hosts.
+		wakeTimeout := 30 * time.Second
 		if relayIdle {
-			wakeTimeout = 20 * time.Second
+			wakeTimeout = 45 * time.Second
 		}
 		if commit {
-			// Covers the commit attempt and, after a crash, the retirement lease.
-			wakeTimeout = 40 * time.Second
+			// Also covers the commit attempt and, after a crash, the retirement lease.
+			wakeTimeout = 75 * time.Second
 		}
 		wakeCtx, stopWake := context.WithTimeout(ctx, wakeTimeout)
 		defer stopWake()
@@ -500,11 +538,18 @@ done
 		unitMu.Unlock()
 		switch mode {
 		case "commit-before":
-			commitGeneration, sequence := commitArgs(receive(t, atCommit))
+			commitGeneration, sequence, cutoff := commitArgs(receive(t, atCommit))
 			require.Equal(t, generation, commitGeneration)
 			dialNext()
 			// The create reserves while the commit waits at the proxy.
 			require.Eventually(t, func() bool { return admin.HGet(ctx, wakeHash, "sequence").Val() != sequence }, 10*time.Second, 5*time.Millisecond)
+			// Released before its cutoff, the commit can be refused only by
+			// the admitted work, not by the primary clock.
+			now, err := admin.Time(ctx).Result()
+			require.NoError(t, err)
+			limit, err := strconv.ParseInt(cutoff, 10, 64)
+			require.NoError(t, err)
+			require.Less(t, now.UnixMilli(), limit, "the held commit is released before its cutoff")
 			close(release)
 			require.False(t, commitApplied(receive(t, commitReply)), "the reservation refused the commit")
 		case "commit-crash":
@@ -530,12 +575,43 @@ done
 			require.NoError(t, firstControl.Signal(syscall.SIGKILL))
 			<-firstControl.Done()
 			close(release)
+		case "commit-unknown":
+			require.True(t, commitApplied(receive(t, commitReply)))
+			dialNext()
+			// The create reserves a new generation while the old control
+			// still retires with its reread failing.
+			require.Eventually(t, func() bool {
+				g := admin.HGet(ctx, wakeHash, "generation").Val()
+				return g != "" && g != generation
+			}, 10*time.Second, 5*time.Millisecond)
+		case "commit-crash-restart":
+			require.True(t, commitApplied(receive(t, commitReply)))
+			holdControls.Store(true)
+			require.NoError(t, firstControl.Signal(syscall.SIGKILL))
+			<-firstControl.Done()
+			close(release)
+			dialNext()
+			require.Eventually(t, func() bool {
+				g := admin.HGet(ctx, wakeHash, "generation").Val()
+				return g != "" && g != generation
+			}, 10*time.Second, 5*time.Millisecond)
+			// Restart=on-failure restarts the killed unit for its own generation
+			// before the new generation's unit starts.
+			restarted, err := manager.Start(dir, "control-restarted", controlEnv, controlUnit(generation)...)
+			require.NoError(t, err)
+			select {
+			case <-restarted.Done():
+				require.NoError(t, restarted.Err())
+			case <-time.After(15 * time.Second):
+				t.Fatal("the restarted control adopted the new generation")
+			}
+			holdControls.Store(false)
 		}
 		if committed {
 			// Control commits, or settles its lost reply from the primary, and
 			// exits cleanly; so does every stopped member.
 			participants := []*clusterprocess.Child{stopped[0].child, stopped[1].child}
-			if mode != "commit-crash-after" {
+			if mode != "commit-crash-after" && mode != "commit-crash-restart" {
 				participants = append(participants, firstControl)
 			}
 			for _, child := range participants {
@@ -547,7 +623,7 @@ done
 				}
 			}
 		}
-		if committed && mode != "commit-after" {
+		if committed && !raced {
 			require.Zero(t, admin.HExists(ctx, wakeHash, "generation").Val(), "the commit retired the generation")
 			lease := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
 			require.Equal(t, "", lease[0], "the commit released the exact tenure")
@@ -600,8 +676,13 @@ done
 			// One authoritative controller: a commit or a crash hands control
 			// to exactly one successor tenure; a refused commit keeps it.
 			want := plan.Control.Epoch + 1
-			if mode == "commit-before" {
+			switch mode {
+			case "commit-before":
 				want--
+			case "commit-unknown", "commit-crash-restart":
+				// The old generation's control claims once more, finds the
+				// new generation and releases its claim before exiting.
+				want++
 			}
 			lease := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
 			require.NotEmpty(t, lease[0])

@@ -247,8 +247,10 @@ func (p *Plane) commitIdle(ctx context.Context, r idleRetirement) (bool, error) 
 		return false, errors.Join(err, ctx.Err())
 	}
 	// Bound the reread. A decline is safe while the outcome is unknown: a
-	// commit released this tenure, so the next renewal is refused and the
-	// rebuild after the reclaim finds the generation retired.
+	// commit released this tenure, so the next renewal is refused. The
+	// rebuild after the reclaim then finds the generation retired, or
+	// replaced by a later reservation; either way it differs from the
+	// generation this process runs, so control releases its claim and exits.
 	read, cancel := context.WithTimeout(ctx, idleOutcomeReadLimit)
 	defer cancel()
 	for {

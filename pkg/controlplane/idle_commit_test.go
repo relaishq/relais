@@ -451,3 +451,33 @@ func TestIdleCommitBoundsUnknownOutcome(t *testing.T) {
 	require.Equal(t, ControlLeaseTTL, clamped.ttl)
 	require.Equal(t, deadline.Add(ControlLeaseTTL-RetirementLeaseTTL), clamped.deadline)
 }
+
+// Control runs only the generation it was started for. Another desired
+// generation exists only after an idle commit retired that one, and has its
+// own control: the stale control releases its claim and exits.
+func TestControlRunsOnlyItsGeneration(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		ctx := t.Context()
+		start := func(generation string) *Plane {
+			p := NewWithConfig(&flakyIdleRelay{}, store, Config{IdleQuietInterval: time.Hour, Generation: generation})
+			p.SetRelayReady(true)
+			require.NoError(t, p.EnableRestart())
+			_, err := p.EnableStoreProfile(ctx)
+			require.NoError(t, err)
+			return p
+		}
+		control := store.(sessionstore.ControlStore)
+		lease, err := control.ClaimControl(ctx, "installer", ControlLeaseTTL)
+		require.NoError(t, err)
+		obs, err := store.(sessionstore.IdleStore).ObserveIdle(ctx, lease)
+		require.NoError(t, err)
+		installed := obs.Generation
+		require.NoError(t, control.ReleaseControl(ctx, lease))
+
+		stale := start("retired-generation")
+		err = stale.RunManaged(ctx, nil)
+		require.ErrorIs(t, err, ErrIdleCommitted)
+		require.ErrorContains(t, err, installed)
+		require.NoError(t, stale.ReleaseControl(ctx))
+	})
+}
