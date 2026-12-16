@@ -113,7 +113,7 @@ func (state *sessionState) sequenceResumeAttemptsWithReserve(margin uint16, rese
 	}
 	attempts := 0xffff / int(margin)
 	for _, track := range []*trackState{&state.Audio, &state.Video} {
-		if !track.negotiated() {
+		if !track.negotiated() || track.unopened() {
 			continue
 		}
 		if err := track.checkSequenceMarginWithReserve(margin, reserve); err != nil {
@@ -133,7 +133,7 @@ func (state *sessionState) sequenceResumeAttemptsWithReserve(margin uint16, rese
 
 func (track *trackState) checkSequenceMarginWithReserve(margin uint16, reserve uint32) error {
 	reserve = max(reserve, SequenceGapReserve)
-	if !track.negotiated() || margin == 0 {
+	if !track.negotiated() || margin == 0 || track.unopened() {
 		return nil
 	}
 	if track.Packets == 0 {
@@ -784,8 +784,15 @@ func (s *session) resumeTrack(track *trackState, opts ResumeOptions) error {
 	if track.ReplayFloor > 0 && !s.exactPlannedVideo(track, opts) {
 		track.ReplayFloor = track.HighestSentIndex
 	}
+	if track.unopened() {
+		// No tenure has sent: a first packet needs a durable Opened mark, which
+		// every later snapshot carries. InitialSeq is still unused (#738).
+		track.SRTCPIndex += opts.SRTCPIndexMargin
+		s.srtpOut.SetIndex(track.SSRC, track.SRTCPIndex)
+		return nil
+	}
 	if track.Packets == 0 {
-		// The handshake snapshot may predate the first media packet. Keep
+		// Opened, so the old owner may have sent after this snapshot. Keep
 		// ROC at zero: the receiver may never have seen this track.
 		initial := uint64(track.InitialSeq) + uint64(opts.SequenceMargin)
 		if opts.SequenceMargin > 0 && initial > 0xffff-unsentRunway {

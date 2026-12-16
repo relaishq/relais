@@ -113,6 +113,9 @@ type session struct {
 	rtcpRate             packetMeter // guarded by mu
 
 	callerSequenceReserve uint32 // active recovery reserve, guarded by mu
+	// openingAudio/openingVideo: Opened is set but not yet acknowledged by a
+	// checkpoint write, so the track must not send (#738). Guarded by mu.
+	openingAudio, openingVideo bool
 
 	// Runtime plumbing, rebuilt by a worker that resumes the session.
 	dtlsEndpoint  *dtlsEndpoint
@@ -592,6 +595,9 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 
 	if track == &s.state.Video && (s.replaying || track.ReplayFloor > 0 && extendIndex(track.HighestSentIndex, header.SequenceNumber) <= track.ReplayFloor) {
 		return
+	}
+	if !s.trackSendableLocked(track) {
+		return // dropped until the Opened mark is durable (#738)
 	}
 	if track == &s.state.Video && s.afterReplay {
 		s.continueAfterReplay(&in, &header)

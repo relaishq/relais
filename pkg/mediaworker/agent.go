@@ -629,6 +629,9 @@ func (s *session) sendAgentAudioLocked(header rtp.Header, payload []byte, state 
 		return nil
 	}
 	track := &s.state.Audio
+	if !s.trackSendableLocked(track) {
+		return nil // legacy output is dropped until the Opened mark is durable; the v2 pacer holds instead
+	}
 	header.SequenceNumber = track.InitialSeq
 	if track.Packets > 0 {
 		header.SequenceNumber = uint16(track.HighestSentIndex + 1)

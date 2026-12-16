@@ -71,7 +71,7 @@ func TestHandshakeSnapshotMarginSkipsFirstPacketIndexes(t *testing.T) {
 			_, err := receiver.DecryptRTP(nil, testEncrypt(t, old, ssrc, initial), nil)
 			require.NoError(t, err)
 			sess := &session{srtpOut: out}
-			track := trackState{MID: "video", SSRC: ssrc, InitialSeq: initial}
+			track := trackState{MID: "video", SSRC: ssrc, InitialSeq: initial, Opened: true}
 			require.NoError(t, sess.resumeTrack(&track, ResumeOptions{SequenceMargin: 8192, SRTCPIndexMargin: 128}))
 			_, err = receiver.DecryptRTP(nil, testEncrypt(t, out, ssrc, track.InitialSeq), nil)
 			require.NoError(t, err)
@@ -113,6 +113,7 @@ func TestInitialSequenceLeavesRoomForFreshReceiverTakeover(t *testing.T) {
 		track, err := newTrackState(offer.accepted(mediaVideo))
 		require.NoError(t, err)
 		require.Less(t, track.InitialSeq, uint16(1<<15))
+		track.Opened = true // the old owner sent below, after its durable mark (#738)
 		profile := srtp.ProtectionProfileAeadAes128Gcm
 		keys := testSessionKeys(t, profile)
 		out := testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
@@ -139,7 +140,7 @@ func TestInitialSequenceLeavesRoomForFreshReceiverTakeover(t *testing.T) {
 func TestUnsentTrackTakeoverRejectsSequenceWrap(t *testing.T) {
 	profile := srtp.ProtectionProfileAeadAes128Gcm
 	keys := testSessionKeys(t, profile)
-	track := trackState{MID: "video", SSRC: 123, InitialSeq: 30000}
+	track := trackState{MID: "video", SSRC: 123, InitialSeq: 30000, Opened: true}
 	for range 3 {
 		out := testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
 		sess := &session{srtpOut: out}
@@ -157,7 +158,7 @@ func TestFirstEchoRequestsImmediateSnapshotWithoutRollover(t *testing.T) {
 		ID:    "first-echo",
 		ICE:   iceState{RemoteAddr: w.LocalAddr()},
 		SRTP:  srtpState{Inbound: make(map[uint32]uint64)},
-		Audio: trackState{MID: "0", SSRC: 123, PayloadType: 111, InitialSeq: 1200},
+		Audio: trackState{MID: "0", SSRC: 123, PayloadType: 111, InitialSeq: 1200, Opened: true}, // durably opened (#738)
 	})
 	defer sess.close()
 	profile := srtp.ProtectionProfileAeadAes128Gcm

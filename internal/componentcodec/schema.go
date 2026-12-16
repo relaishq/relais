@@ -76,6 +76,8 @@ type Track struct {
 	// with this track's SSRC as the sender: the keyframe requests (PLI) it
 	// sends the caller on the video track. It stays zero until the first.
 	SRTCPIndex uint32
+	// Opened is the durable send gate (#738); appended to the v10 layout.
+	Opened bool
 }
 
 // Frozen v10 wire layout. Do not evolve with the legacy state type.

@@ -187,3 +187,32 @@ the configurable outage budget plus four seconds (34 s default), keeping the
 one-second renewal and 100 ms snapshot cadence. Retention changes; checkpoint
 safety does not. Live sessions keep current keys/counters. Crash recovery still
 passes the age/margin/cap policy. Actual expiry uses the #99 counted-loss rules.
+
+## Unsent tracks: durable send gate (#738)
+
+Dated amendment (2026-12-16). A snapshot whose track has `Packets == 0` only
+proves that nothing was sent before its counter copy: the owner may send its
+first packet at `InitialSeq` after that copy and crash. Takeover reuses the
+SRTP master key, so it used to add the margin to every unsent track. That
+spent the fixed ROC-zero runway, and a listen-only or video-only agent call
+failed with `ErrSequenceBudgetExhausted` after three to seven takeovers.
+
+Before the first RTP packet on an outbound track, the owner sets the
+snapshot field `Opened` and holds the track until a fenced checkpoint write
+that carries it is acknowledged. A failed or skipped write keeps the track
+held; the next send attempt or tick retries. Checkpoint writes are
+serialized, the mark never clears, and a stale owner's write fails after the
+lease moved, so every later stored snapshot carries it. Takeover therefore
+treats tracks in two ways:
+
+- `Packets == 0` and not `Opened`: no tenure has sent. Resume at `InitialSeq`
+  with no margin; the track does not limit `SequenceResumeAttempts`.
+- `Opened` or `Packets > 0`: the existing margin and budget rules apply
+  unchanged, including the unsent-stream wrap runway.
+
+The cost is one required checkpoint write per track per call, before its first
+packet, about one store round trip. Echo drops packets while held, so a video
+receiver may need its own keyframe request for a cut first picture; the v2
+pacer holds its queue; legacy agent output is dropped. Without a relay there
+is no store and no crash takeover, so a track opens at once. The v10 component
+transport layout gains the one-byte `Opened` field at the end of each track.

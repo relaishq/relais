@@ -403,7 +403,19 @@ func (c *sessionCheckpoint) run(parent context.Context) {
 		if parent.Err() != nil {
 			return
 		}
-		if err := c.persist(parent, checkpointOptional); err != nil && !errors.Is(err, ErrNotEstablished) && !errors.Is(err, errCheckpointSkipped) && parent.Err() == nil {
+		// A held track's Opened mark predates this capture; force the write.
+		s.mu.Lock()
+		audio, video := s.openingAudio, s.openingVideo
+		s.mu.Unlock()
+		mode := checkpointOptional
+		if audio || video {
+			mode = checkpointRequired
+		}
+		err := c.persist(parent, mode)
+		if err == nil && (audio || video) {
+			s.opened(audio, video)
+		}
+		if err != nil && !errors.Is(err, ErrNotEstablished) && !errors.Is(err, errCheckpointSkipped) && parent.Err() == nil {
 			c.warnSnapshot(err)
 			if errors.Is(err, agent.ErrCapacity) {
 				s.agentFailed(err)
