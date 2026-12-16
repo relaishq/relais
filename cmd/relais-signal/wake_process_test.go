@@ -534,7 +534,13 @@ done
 		// The old generation's control is still running when signal sends
 		// it the create, and can accept the connection and exit before
 		// serving it.
-		signalTransport = retryPending(signalTransport)
+		signalTransport = retryPending(signalTransport, nil)
+	}
+	// The startup fault's caller retries its pending create with the same
+	// request ID once the store is back.
+	storeBack := make(chan struct{})
+	if mode == "wake-store-blocked-startup" {
+		signalTransport = retryPending(signalTransport, storeBack)
 	}
 	client := &http.Client{Transport: replayColdAnswer(signalTransport)}
 	publicURL := "https://" + signalAddr
@@ -564,6 +570,8 @@ done
 	require.NoError(t, err)
 	defer func() { require.NoError(t, h.Close()) }()
 	var abandoned []string
+	// retried is the startup fault's first create after its retry connects.
+	var retried *callharness.Call
 	if fault {
 		switch mode {
 		case "wake-store-blocked":
@@ -572,29 +580,52 @@ done
 			failStarts.Store(true)
 		}
 		sent := time.Now()
-		_, err := h.Dial(ctx, callharness.CallOptions{})
-		require.Error(t, err)
-		refusal := refusals.last()
+		dialed := make(chan error, 1)
+		go func() {
+			c, err := h.Dial(ctx, callharness.CallOptions{})
+			retried = c
+			dialed <- err
+		}()
+		var refusal coldRefusal
+		require.Eventually(t, func() bool { refusal = refusals.last(); return refusal.at.After(sent) }, 15*time.Second, 5*time.Millisecond)
+		t.Logf("%s refused after %v", mode, refusal.at.Sub(sent))
 		// A typed, retryable outcome for an undispatched first request,
-		// within the 10 s request budget.
+		// well inside the 10 s request budget.
 		require.Equal(t, http.StatusServiceUnavailable, refusal.status)
-		if mode == "wake-store-blocked-startup" {
-			// Activation reserved and started control, but cannot read the
-			// generation or abandon its reservation: the outcome is uncertain.
-			require.Equal(t, "pending", refusal.code)
-		} else {
+		switch mode {
+		case "wake-store-blocked":
+			// The 3 s store read timeout.
 			require.Equal(t, "startup_unavailable", refusal.code)
+			require.Less(t, refusal.at.Sub(sent), 6*time.Second)
+		case "wake-store-blocked-startup":
+			// Activation reserved and started control, but cannot read the
+			// generation (3 s) or abandon its reservation (3 s): the outcome
+			// is uncertain.
+			require.Equal(t, "pending", refusal.code)
+			require.Less(t, refusal.at.Sub(sent), requestTimeout)
+		case "wake-driver-failed":
+			require.Equal(t, "startup_unavailable", refusal.code)
+			require.Less(t, refusal.at.Sub(sent), 2*time.Second)
 		}
 		require.NotEmpty(t, refusal.id)
-		require.Less(t, refusal.at.Sub(sent), requestTimeout+time.Second)
 		key, _, _ := strings.Cut(refusal.id, "~")
-		abandoned = append(abandoned, key)
+		if mode != "wake-store-blocked-startup" {
+			require.Error(t, receive(t, dialed))
+			abandoned = append(abandoned, key)
+		}
 		if storeProxy != nil {
 			// Keep the store blocked past the request budget, then deliver
 			// the held commands: the reservation commits after its caller
 			// was answered.
 			time.Sleep(time.Until(sent.Add(requestTimeout + time.Second)))
-			storeProxy.release()
+			storeProxy.release(t)
+			if mode == "wake-store-blocked-startup" {
+				// The same request ID, retried as the pending reply asks,
+				// creates the call once.
+				close(storeBack)
+				require.NoError(t, receive(t, dialed))
+				require.True(t, admin.HExists(ctx, prefix+"control:{control}:creates", "record:"+key).Val(), "the retry created under the original request ID")
+			}
 			if mode == "wake-store-blocked" {
 				require.Eventually(t, func() bool { return admin.HExists(ctx, wakeHash, "request:"+key).Val() }, 5*time.Second, 5*time.Millisecond, "the held reservation commits late")
 			}
@@ -609,9 +640,12 @@ done
 	}
 	dialCtx, stop := context.WithTimeout(ctx, 12*time.Second)
 	defer stop()
-	call, err := h.Dial(dialCtx, callharness.CallOptions{})
+	call := retried
+	if call == nil {
+		call, err = h.Dial(dialCtx, callharness.CallOptions{})
+		require.NoError(t, err)
+	}
 	dialComplete := time.Now()
-	require.NoError(t, err)
 	require.EqualValues(t, 1, starts.Load())
 	mediaCtx := ctx
 	if export {
@@ -634,7 +668,7 @@ done
 		// A reservation that committed late keeps the deployment awake only
 		// until it expires undispatched, about 10 s after it commits.
 		exitWait := 10 * time.Second
-		if fault {
+		if storeProxy != nil {
 			exitWait = 25 * time.Second
 		}
 		select {
@@ -654,9 +688,13 @@ done
 		var retired mediaworker.IdleWorkerRecord
 		require.NoError(t, json.Unmarshal([]byte(admin.HGet(ctx, prefix+"control:{control}", "record:idle-worker:0").Val()), &retired))
 		lease := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
-		authority, err := strconv.ParseUint(lease[1].(string), 10, 64)
+		holder, ok := lease[0].(string)
+		require.True(t, ok, "control holder")
+		epoch, ok := lease[1].(string)
+		require.True(t, ok, "control epoch")
+		authority, err := strconv.ParseUint(epoch, 10, 64)
 		require.NoError(t, err)
-		lateWorkerStop := mediaworker.IdleWorkerCommand{Target: retired.Target, Authority: sessionstore.ControlLease{Holder: lease[0].(string), Epoch: authority}}
+		lateWorkerStop := mediaworker.IdleWorkerCommand{Target: retired.Target, Authority: sessionstore.ControlLease{Holder: holder, Epoch: authority}}
 		// Deliver an already queued start after the old unit has exited. It
 		// must exit without binding either retained address under this proposal.
 		stale, err := manager.Start(dir, "delayed-start", env, workerArgs...)

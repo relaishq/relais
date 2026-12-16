@@ -469,7 +469,8 @@ wake-hash permissions. Control checks the dispatch fence in both create journal
 writers and in the stand-alone dispatch mark. A blocked begin writes neither a
 pending membership nor a worker intent. Previously dispatched requests can
 still read and settle their own outcome. A retry can return `pending` while
-participants are unavailable. Undispatched reservations retain the usual TTL.
+participants are unavailable. An undispatched reservation still expires at most
+10 s after it commits: activation caps its lifetime at the 10 s request deadline.
 Expiry, withdrawal and control turnover leave the stop evidence intact.
 
 For worker-only retirement, control clears the exact record and fence together
@@ -653,8 +654,9 @@ identity check, not commit evidence.
 Every idle case with an inbound worker also sends the retired worker's
 `POST /idle-retirement` stop, and then its close, to the relaunched worker at
 the same name and addresses, with the authority control held when it stopped
-the old one. The new process has a new instance, so it refuses both with
-`stale_tenure` and keeps serving the call.
+the old one. The worker compares the target instance with its own before it
+consults any authority or the store. The new process has a new instance, so
+it refuses both with `stale_tenure` and keeps serving the call.
 
 ### Observed terminal cleanup
 
@@ -856,13 +858,15 @@ fails without an exit status, such as the driver's read of the launch
 generation, reports the store error kind.
 
 When a dependency is unavailable during a cold wake, the caller gets a typed,
-retryable 503 within the 10 s request deadline, and no reservation outlives
-its expiry. The process tests in `cmd/relais-signal` cover three cases:
+retryable 503 within the 10 s request deadline. Activation caps a
+reservation's lifetime at that same 10 s deadline, so an undispatched
+reservation, even one that commits late, expires at most 10 s after it
+commits and is then reclaimed. The process tests in `cmd/relais-signal` cover three cases:
 
 | Unavailable dependency | Test | Caller outcome | Afterwards |
 |---|---|---|---|
-| Store blocked for activation past the request deadline | `TestColdCreateWhileStoreBlocked` | `startup_unavailable` after the store read timeout (3 s) | The held reservation commits late, expires undispatched and is reclaimed |
-| Store blocked for activation and control right after the reservation | `TestColdCreateWhileStoreBlocksDuringStartup` | `pending`: activation cannot read the generation or abandon its reservation | Control starts once the store returns |
+| Store blocked for activation past the request deadline | `TestColdCreateWhileStoreBlocked` | `startup_unavailable` when the store call times out, within the 3 s read timeout | The held reservation commits late, expires undispatched within 10 s and is reclaimed |
+| Store blocked for activation and control right after the reservation | `TestColdCreateWhileStoreBlocksDuringStartup` | `pending`: activation cannot read the generation or abandon its reservation | Control starts once the store returns; the caller's retry with the same `Relais-Request-ID` creates the call once |
 | Control unit start fails | `TestColdCreateWhileUnitStartFails` | `startup_unavailable` at once; activation abandons the reservation | Supervision retries the start each second |
 
 In each case the next create connects once the dependency returns. The worker

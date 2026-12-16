@@ -60,9 +60,11 @@ func (p *commitProxy) hold() {
 	p.held = make(chan struct{})
 }
 
-func (p *commitProxy) release() {
+func (p *commitProxy) release(t *testing.T) {
+	t.Helper()
 	p.heldMu.Lock()
 	defer p.heldMu.Unlock()
+	require.NotNil(t, p.held, "release without hold")
 	close(p.held)
 	p.held = nil
 }
@@ -256,8 +258,9 @@ func (c *coldRefusals) last() coldRefusal {
 // as the reply instructs: the identical message with the same request ID,
 // until the request's context ends. An old generation's control can accept a
 // connection and exit before serving it; the signal frontend cannot tell
-// whether that create was sent, so it answers pending.
-func retryPending(base http.RoundTripper) http.RoundTripper {
+// whether that create was sent, so it answers pending. A non-nil resume
+// delays each retry until it is closed, as a caller waits out an outage.
+func retryPending(base http.RoundTripper, resume <-chan struct{}) http.RoundTripper {
 	return signalTransportFunc(func(r *http.Request) (*http.Response, error) {
 		for {
 			resp, err := base.RoundTrip(r)
@@ -274,6 +277,12 @@ func retryPending(base http.RoundTripper) http.RoundTripper {
 			if json.Unmarshal(body, &failure) != nil || failure.Code != "pending" || key == "" {
 				resp.Body = io.NopCloser(bytes.NewReader(body))
 				return resp, nil
+			}
+			if resume != nil {
+				select {
+				case <-r.Context().Done():
+				case <-resume:
+				}
 			}
 			select {
 			case <-r.Context().Done():
