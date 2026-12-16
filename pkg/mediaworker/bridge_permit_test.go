@@ -98,7 +98,7 @@ func TestBridgeStoppedPermitsRefuseExportBeforePause(t *testing.T) {
 	require.NoError(t, err)
 	s.mu.Lock()
 	err = s.reserveV2ExportScratch()
-	paused, fenced, held := s.unit.agent.paused, s.fenced.Load(), s.exportScratch != nil
+	paused, fenced, held := s.unit.agent.paused, s.fenced.Load(), s.unit.exportScratch != nil
 	s.mu.Unlock()
 	require.ErrorIs(t, err, ErrBridgeRevoked)
 	require.False(t, paused)

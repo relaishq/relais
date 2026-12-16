@@ -84,7 +84,7 @@ func TestTaskMailboxBoundAndOwnedPayload(t *testing.T) {
 	require.NoError(t, <-e.reply)
 	payload[0] = 'X'
 	require.Equal(t, "accepted", string(task.results[0].Chunk.Data))
-	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.moveReserved)
+	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.unit.moveReserved)
 	e.sequence = 2
 	e.chunk.Data = []byte("accepted")
 	s.acceptEmission(e)

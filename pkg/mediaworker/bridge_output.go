@@ -696,9 +696,9 @@ func addBridgeRange(ranges []bridgeReceiptRange, r bridgeReceiptRange) []bridgeR
 }
 func (s *session) reserveBridgeMemory(delta int64) error {
 	b := s.unit.agent.v2.bridge
-	s.moveMu.Lock()
-	defer s.moveMu.Unlock()
-	if s.moveClosed {
+	s.unit.moveMu.Lock()
+	defer s.unit.moveMu.Unlock()
+	if s.unit.moveClosed {
 		return context.Canceled
 	}
 	n := b.memory.Load() + delta
@@ -1182,10 +1182,10 @@ func bridgeInterruptionChargeAt(state *bridgeOutputState, playback playbackState
 // moveMu protects the split between current actor work and output retention.
 // The reserve is a floor, so larger accepted actor work stops output first.
 func (s *session) bridgeMemoryLimitLocked() int64 {
-	return int64(min(s.unit.agent.v2.registration.Bounds.MaxMailboxBytes, s.snapshotLimits().MoveBytesPerSession)) - max(int64(s.unit.agent.v2.bridge.limits.ActorReserveBytes), s.moveReserved)
+	return int64(min(s.unit.agent.v2.registration.Bounds.MaxMailboxBytes, s.snapshotLimits().MoveBytesPerSession)) - max(int64(s.unit.agent.v2.bridge.limits.ActorReserveBytes), s.unit.moveReserved)
 }
 func (s *session) bridgeCreditExhaustedLocked() bool {
-	s.moveMu.Lock()
-	defer s.moveMu.Unlock()
+	s.unit.moveMu.Lock()
+	defer s.unit.moveMu.Unlock()
 	return s.unit.agent.v2.bridge.memory.Load()+int64(3*bridgeBinaryBytes+bridgeRecordCharge+64) > s.bridgeMemoryLimitLocked()
 }

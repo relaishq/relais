@@ -47,9 +47,9 @@ func TestBridgeOutputRetainsStoreStallCapacity(t *testing.T) {
 			maximumBridgeObservers(t, rig)
 			growBridgeActorEnvelope(t, rig)
 			s.mu.Lock()
-			total, scratch := s.bridgeMoveCost(s.moveReserved, s.moveRequestBytes.Load())
+			total, scratch := s.bridgeMoveCost(s.unit.moveReserved, s.unit.moveRequestBytes.Load())
 			require.NoError(t, s.reserveV2ExportScratch())
-			require.Equal(t, total, s.moveReserved+b.memory.Load()+scratch)
+			require.Equal(t, total, s.unit.moveReserved+b.memory.Load()+scratch)
 			s.unit.agent.paused = true
 			s.mu.Unlock()
 			image, err := s.saveV2MoveOnly(context.Background())

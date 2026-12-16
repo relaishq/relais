@@ -207,7 +207,7 @@ func TestCrashDiscardedMetadata(t *testing.T) {
 			require.NoError(t, target.initAgent(true, ResumeOptions{Kind: legacy.Takeover}))
 			if kind != "active" {
 				require.Equal(t, agent.OutcomeUnknown, a.lastEvent.Resume.MoveOnly)
-				require.Zero(t, target.moveReserved)
+				require.Zero(t, target.unit.moveReserved)
 			}
 		})
 	}

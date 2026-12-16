@@ -75,11 +75,6 @@ type session struct {
 	previousRelay    relayPath
 	previousUntil    time.Time
 
-	moveMu             sync.Mutex
-	moveReserved       int64
-	moveRequestBytes   atomic.Int64 // request bytes already included twice in moveReserved
-	exportScratch      *moveScratch
-	moveClosed         bool
 	sideEffectLaunches uint64           // guarded by mu; process-local diagnostic, never checkpointed
 	lastTaskLaunch     *AgentTaskLaunch // guarded by mu; bounded last-launch witness
 	id                 string           // state.ID; never changes
