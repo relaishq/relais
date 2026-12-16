@@ -650,6 +650,12 @@ to the successor that owns its runtime socket. The successor's identity check
 refuses it with `wrong_identity`, and media still decrypts. This is a relay
 identity check, not commit evidence.
 
+Every idle case with an inbound worker also sends the retired worker's
+`POST /idle-retirement` stop, and then its close, to the relaunched worker at
+the same name and addresses, with the authority control held when it stopped
+the old one. The new process has a new instance, so it refuses both with
+`stale_tenure` and keeps serving the call.
+
 ### Observed terminal cleanup
 
 Store script contract 10 and Redis key contract 4 add
@@ -845,7 +851,22 @@ lease and finish rebuilding before it opens admission.
 For a public `startup_unavailable` response, check the activation service log.
 Reservation and supervision failures report the store error kind. Direct and
 supervised launch failures report the systemctl exit status and up to 1024
-bytes of escaped stderr when systemctl exits with an error.
+bytes of escaped stderr when systemctl exits with an error. A launch that
+fails without an exit status, such as the driver's read of the launch
+generation, reports the store error kind.
+
+When a dependency is unavailable during a cold wake, the caller gets a typed,
+retryable 503 within the 10 s request deadline, and no reservation outlives
+its expiry. The process tests in `cmd/relais-signal` cover three cases:
+
+| Unavailable dependency | Test | Caller outcome | Afterwards |
+|---|---|---|---|
+| Store blocked for activation past the request deadline | `TestColdCreateWhileStoreBlocked` | `startup_unavailable` after the store read timeout (3 s) | The held reservation commits late, expires undispatched and is reclaimed |
+| Store blocked for activation and control right after the reservation | `TestColdCreateWhileStoreBlocksDuringStartup` | `pending`: activation cannot read the generation or abandon its reservation | Control starts once the store returns |
+| Control unit start fails | `TestColdCreateWhileUnitStartFails` | `startup_unavailable` at once; activation abandons the reservation | Supervision retries the start each second |
+
+In each case the next create connects once the dependency returns. The worker
+then still retires on idle, so the failed request kept nothing awake.
 
 On the signaling process, set `-activation-socket /run/relais-wake/activate.sock`
 and retain the usual `-control` origin. Use the `wake` signal profile for

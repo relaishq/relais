@@ -196,7 +196,8 @@ func logDriverFailure(source string, err error) {
 	if errors.As(err, &exit) {
 		log.Printf("%s driver failed: exit_status=%d stderr=%q", source, exit.ExitCode(), exit.Stderr[:min(len(exit.Stderr), 1024)])
 	} else {
-		log.Printf("%s driver failed without an exit status", source)
+		// The local driver also reads the launch generation from the store.
+		log.Printf("%s driver failed without an exit status: kind=%s", source, storeErrorKind(err))
 	}
 }
 
