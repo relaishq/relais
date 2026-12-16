@@ -179,8 +179,9 @@ func (p *Plane) retireDynamicWorkers(ctx context.Context) {
 // it has no leg address, so ordinary retirement never sees it, and its record
 // blocks the idle commit until it relinks. The record goes only after the
 // ordinary retirement grace without a link, and only while the store holds no
-// lease, intent or unfinished create row for that worker. A later link joins
-// as a new worker, as after ordinary retirement.
+// lease, index entry, intent or unfinished create row for that worker and no
+// launch for it is pending. A later link joins as a new worker, as after
+// ordinary retirement.
 func (p *Plane) retireUnlinkedWorkers(ctx context.Context) {
 	if p.restart == nil || p.links == nil {
 		return
@@ -224,7 +225,7 @@ func (p *Plane) retireUnlinkedWorkers(ctx context.Context) {
 	p.restart.unlinkedSince = make(map[string]time.Time)
 	var due []FixedWorker
 	for name, w := range saved {
-		if p.workers[name] != nil || !w.Dynamic || !p.dynamicWorkerName(name) || w.URL != "dial-out" || w.Instance == "" {
+		if p.workers[name] != nil || !w.Dynamic || !p.dynamicWorkerName(name) || w.URL != "dial-out" || w.Address.IsValid() || w.Instance == "" {
 			continue
 		}
 		first, seen := since[name]
@@ -252,12 +253,18 @@ func (p *Plane) retireUnlinkedWorkers(ctx context.Context) {
 			}
 		}
 	}
+	// The complete index read refuses on an unreadable or recent uncommitted
+	// entry, so a claim still in flight also keeps the record.
+	index, ok := p.store.(sessionstore.MembershipJournal)
+	if !ok {
+		return
+	}
 	for _, w := range due {
-		if busy[w.Name] {
+		if busy[w.Name] || p.launcher != nil && p.launcher.expected(w.Name) {
 			continue
 		}
-		leases, err := p.store.ListByWorker(ctx, sessionstore.OwnerID{Name: w.Name, Instance: w.Instance})
-		if err != nil || len(leases) != 0 {
+		claims, err := index.CreateRecoveryClaims(ctx, sessionstore.OwnerID{Name: w.Name, Instance: w.Instance})
+		if err != nil || len(claims) != 0 {
 			continue
 		}
 		p.retireUnlinked(ctx, tenure, w.Name)

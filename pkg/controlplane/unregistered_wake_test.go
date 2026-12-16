@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -306,4 +307,142 @@ func TestUnregisteredWakeWorkerRelinksAfterKeyExpiry(t *testing.T) {
 	next.mu.Lock()
 	defer next.mu.Unlock()
 	require.Contains(t, next.calls, w.reply.ID, "control adopts the created call")
+}
+
+// Any store evidence that the unlinked worker may still own a call keeps its
+// record: a live lease, or a control intent naming it. Once the evidence is
+// gone, the record retires.
+func TestUnlinkedWorkerRecordKeptWhileStoreNamesWorker(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		ctx := t.Context()
+		t.Run("live-lease", func(t *testing.T) {
+			r := newUnregisteredRig(t, store, "leased")
+			defer func() { require.NoError(t, r.p.ReleaseControl(ctx)) }()
+			r.rebuild(t)
+			lease, err := store.Claim(ctx, "unlinked-live", r.owner, time.Minute)
+			require.NoError(t, err)
+			r.retire(t)
+			require.True(t, r.savedRecord(t), "a live lease keeps the record")
+			require.NoError(t, store.Release(ctx, lease))
+			r.retire(t)
+			require.False(t, r.savedRecord(t))
+		})
+		for _, field := range []string{"lease", "transfer-source", "candidate"} {
+			t.Run("intent-"+field, func(t *testing.T) {
+				r := newUnregisteredRig(t, store, "intent-"+field)
+				defer func() { require.NoError(t, r.p.ReleaseControl(ctx)) }()
+				r.rebuild(t)
+				other := sessionstore.OwnerID{Name: "other", Instance: sessionstore.DialOutInstancePrefix + "other"}
+				named := sessionstore.Lease{SessionID: "intent-" + field, Worker: r.owner, Epoch: 2}
+				op := sessionstore.ControlIntent{ID: named.SessionID, Token: "move", Kind: "move", Started: time.Now(), Lease: sessionstore.Lease{SessionID: named.SessionID, Worker: other, Epoch: 1}}
+				switch field {
+				case "lease":
+					op.Lease = named
+				case "transfer-source":
+					op.Lease.Epoch = 3
+					op.TransferSource = &named
+				case "candidate":
+					op.Candidate = &named
+				}
+				intents := r.p.restart.store
+				require.NoError(t, intents.PutControlIntent(ctx, op))
+				r.retire(t)
+				require.True(t, r.savedRecord(t), "an intent naming the worker keeps the record")
+				require.NoError(t, intents.DeleteControlIntent(ctx, op.ID, op.Token))
+				r.retire(t)
+				require.False(t, r.savedRecord(t))
+			})
+		}
+	})
+}
+
+// unlinkedRace holds the worker's link admission, as an in-flight link or
+// retirement would, so the test can order a link against retirement. Waiting
+// senders on the admission channel proceed in arrival order.
+func unlinkedRace(t *testing.T, r *unregisteredRig, linkFirst bool) error {
+	t.Helper()
+	ctx := t.Context()
+	rig := &admissionRig{p: r.p, links: r.links, server: &httptest.Server{URL: "http://control"}, client: &http.Client{Transport: handlerTransport{r.links.Handler(r.p.ProcessHandler())}}}
+	r.p.retireUnlinkedWorkers(ctx) // record when this tenure first saw the record
+	time.Sleep(5 * time.Millisecond)
+	entry := r.links.ensureEntry(r.name)
+	entry.admission <- struct{}{}
+	linked, retired := make(chan error, 1), make(chan struct{})
+	link := func() {
+		_, err := rig.openWorkerWithStatus(t, r.name, 2, 0, netip.MustParseAddrPort("127.0.0.1:17003"), mediaworker.WorkerStatus{Instance: r.owner.Instance, InventoryKnown: true, StoreProfile: true})
+		linked <- err
+	}
+	retire := func() { r.p.retireUnlinkedWorkers(ctx); close(retired) }
+	first, second := retire, link
+	if linkFirst {
+		first, second = link, retire
+	}
+	go first()
+	time.Sleep(200 * time.Millisecond)
+	go second()
+	time.Sleep(200 * time.Millisecond)
+	<-entry.admission
+	<-retired
+	return <-linked
+}
+
+// A link that holds admission first registers the worker; the waiting
+// retirement then finds it registered and keeps the record.
+func TestUnlinkedRetirementYieldsToConcurrentLink(t *testing.T) {
+	r := newUnregisteredRig(t, sessionstore.NewMemory(), "racer")
+	defer func() { require.NoError(t, r.p.ReleaseControl(t.Context())) }()
+	r.rebuild(t)
+	require.NoError(t, unlinkedRace(t, r, true))
+	require.True(t, r.savedRecord(t))
+	r.p.mu.Lock()
+	defer r.p.mu.Unlock()
+	require.NotNil(t, r.p.workers[r.name])
+}
+
+// A retirement that holds admission first deletes the record and replaces the
+// link entry. The waiting link is refused as a changed registration; the
+// worker's next link joins as a new, empty worker.
+func TestUnlinkedRetirementBeatsConcurrentLink(t *testing.T) {
+	r := newUnregisteredRig(t, sessionstore.NewMemory(), "racer")
+	defer func() { require.NoError(t, r.p.ReleaseControl(t.Context())) }()
+	r.rebuild(t)
+	err := unlinkedRace(t, r, false)
+	require.ErrorContains(t, err, "admission status 409")
+	require.False(t, r.savedRecord(t))
+	rig := &admissionRig{p: r.p, links: r.links, server: &httptest.Server{URL: "http://control"}, client: &http.Client{Transport: handlerTransport{r.links.Handler(r.p.ProcessHandler())}}}
+	_, err = rig.openWorkerWithStatus(t, r.name, 3, 0, netip.MustParseAddrPort("127.0.0.1:17003"), mediaworker.WorkerStatus{Instance: r.owner.Instance, InventoryKnown: true, StoreProfile: true})
+	require.NoError(t, err)
+	r.p.mu.Lock()
+	defer r.p.mu.Unlock()
+	require.NotNil(t, r.p.workers[r.name])
+}
+
+// After its saved record retires, a function worker with no pending launch on
+// this control is told that its function is gone.
+func TestUnlinkedFunctionWorkerIsToldGone(t *testing.T) {
+	forCarrierStores(t, func(t *testing.T, store carrierTestStore) {
+		ctx := t.Context()
+		creds, _, _ := localColdTURN(t)
+		rig := newFunctionRig(t, store, creds, fakeFunctionInvoker(func(context.Context, FunctionInvocation) error {
+			t.Fatal("retirement started an invocation")
+			return nil
+		}))
+		p := rig.p
+		p.config.DeadAfter, p.config.RetirementGrace = time.Millisecond, time.Millisecond
+		name := "function-0123456789abcdef0123456789abcdef"
+		instance := sessionstore.DialOutInstancePrefix + "function"
+		require.NoError(t, p.putControlRecord(ctx, p.restart.guard.Load().lease, "worker:"+name, FixedWorker{Name: name, URL: "dial-out", Instance: instance, Dynamic: true}))
+		p.retireUnlinkedWorkers(ctx)
+		time.Sleep(5 * time.Millisecond)
+		p.retireUnlinkedWorkers(ctx)
+		saved, err := p.linkRecord(ctx, name)
+		require.NoError(t, err)
+		require.Empty(t, saved.Instance, "the record retired")
+		status := mediaworker.WorkerStatus{Instance: instance, InventoryKnown: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
+		_, err = rig.openWorkerWithStatus(t, name, 2, 0, netip.AddrPort{}, status)
+		require.ErrorIs(t, err, errFunctionGone)
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		require.Nil(t, p.workers[name])
+	})
 }

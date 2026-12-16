@@ -166,15 +166,21 @@ receipt, also after key expiry.
 Rebuild registers no dial-out worker without a leg address, so ordinary
 retirement never sees its saved record, and that record blocks the idle commit.
 Control retires such a dynamic record after the ordinary retirement grace with
-no link in this tenure. The store must hold no lease, control intent or
-unfinished create row for that worker. Control holds the worker's link
-admission while it deletes the record. A later link joins as a new, empty
+no link in this tenure. The complete read of the worker's index must find no
+claim and no recent uncommitted entry. No control intent or unfinished create
+row may name the worker, and no launch for it may be pending. Control holds
+the worker's link admission while it deletes the record. A later link joins as a new, empty
 worker, as after ordinary retirement. A function worker without a pending
 launch is told that its function is gone.
 
 `TestUnregisteredWakeCreateSettlesAfterAbsenceWindow` and
 `TestUnlinkedWorkerRecordRetiresAndRelinks` cover the window, the record
 retirement, the idle proof and a later link on both stores.
+`TestUnlinkedWorkerRecordKeptWhileStoreNamesWorker`,
+`TestUnlinkedRetirementYieldsToConcurrentLink`,
+`TestUnlinkedRetirementBeatsConcurrentLink` and
+`TestUnlinkedFunctionWorkerIsToldGone` cover the record checks, both link
+races and a function worker.
 `TestUnregisteredWakeCreateWaitsForYoungIndexEntry` covers a recent uncommitted
 entry on Redis. `TestUnregisteredWakeWorkerRelinksAfterKeyExpiry` covers a
 relink after key expiry on the memory store.
