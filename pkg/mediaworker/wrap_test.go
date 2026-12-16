@@ -42,6 +42,37 @@ func TestUnsentTrackRetainsPreWrapRunway(t *testing.T) {
 	}
 }
 
+// A snapshot with Packets == 0 proves only that nothing was sent before its
+// counter copy (#738). The crashed owner may have started the track after
+// that copy, so a takeover without the margin reuses its SRTP index.
+func TestUnsentSnapshotMayPredateFirstSend(t *testing.T) {
+	for _, profile := range testSRTPProfiles {
+		t.Run(profileName(profile), func(t *testing.T) {
+			keys := testSessionKeys(t, profile)
+			snapshot := trackState{MID: "audio", SSRC: 123, InitialSeq: 1000}
+			oldOwner := testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
+			receiver := testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
+			sentAfterCopy := testEncrypt(t, oldOwner, snapshot.SSRC, snapshot.InitialSeq)
+			_, err := receiver.DecryptRTP(nil, sentAfterCopy, nil)
+			require.NoError(t, err)
+
+			for _, margin := range []uint16{0, 8192} {
+				track := snapshot
+				out := testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
+				require.NoError(t, (&session{srtpOut: out}).resumeTrack(&track, ResumeOptions{SequenceMargin: margin}))
+				first := testEncrypt(t, out, track.SSRC, track.InitialSeq)
+				_, err := receiver.DecryptRTP(nil, first, nil)
+				if margin == 0 {
+					require.Equal(t, sentAfterCopy, first, "same index under the same key repeats the keystream")
+					require.Error(t, err, "the receiver already holds this index")
+				} else {
+					require.NoError(t, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSequenceBudgetReservesFirstResumedPacket(t *testing.T) {
 	for _, profile := range testSRTPProfiles {
 		t.Run(profileName(profile), func(t *testing.T) {
