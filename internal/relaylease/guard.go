@@ -207,6 +207,14 @@ func Acquire(ctx context.Context, cfg Config) (*Guard, error) {
 				l, err = cfg.Store.ClaimRelay(op, cfg.Key, cfg.Process, cfg.TTL)
 			}
 			cancel()
+			// Settling an uncertain claim returns our tenure unchanged, possibly
+			// expired by a store stall; activation refuses an expired tenure.
+			// Renewal revives it only while no successor has claimed.
+			if err == nil && l.Expired {
+				op, cancel = context.WithTimeout(ctx, cfg.Poll)
+				l, err = cfg.Store.RenewRelay(op, l, cfg.TTL)
+				cancel()
+			}
 			if err == nil {
 				break
 			}

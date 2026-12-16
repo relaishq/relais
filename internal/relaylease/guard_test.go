@@ -122,6 +122,81 @@ func TestUnknownHostRestartSettlesUncertainClaim(t *testing.T) {
 	}
 }
 
+// claimReplyLostDuringStall applies the first claim, then stalls past the TTL
+// and loses the reply, as a slow shared-runner Redis did in #741.
+type claimReplyLostDuringStall struct {
+	sessionstore.RelayLeases
+	calls atomic.Int64
+}
+
+func (s *claimReplyLostDuringStall) ClaimRelay(ctx context.Context, k string, p sessionstore.RelayProcess, ttl time.Duration) (sessionstore.RelayLease, error) {
+	claimed, err := s.RelayLeases.ClaimRelay(ctx, k, p, ttl)
+	if err == nil && s.calls.Add(1) == 1 {
+		time.Sleep(2 * ttl)
+		return sessionstore.RelayLease{}, sessionstore.ErrTransient
+	}
+	return claimed, err
+}
+
+func TestFirstClaimReplyLostPastTTLStillActivates(t *testing.T) {
+	s := &claimReplyLostDuringStall{RelayLeases: sessionstore.NewMemory()}
+	cfg := config(s)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	g, err := Acquire(ctx, cfg)
+	require.NoError(t, err)
+	defer g.Close()
+	require.True(t, g.Allowed())
+	require.EqualValues(t, 1, g.Lease().Epoch, "settling the uncertain claim must not advance the epoch")
+	require.EqualValues(t, 1, g.Timing().StoreFailures)
+	current, err := s.GetRelay(ctx, cfg.Key)
+	require.NoError(t, err)
+	require.False(t, current.Expired)
+	require.Equal(t, cfg.Process, current.Forwarder)
+}
+
+// successorBetweenSettleAndRenew lets another relay claim after the settling
+// claim returned our expired tenure and before the renewal.
+type successorBetweenSettleAndRenew struct {
+	sessionstore.RelayLeases
+	calls, renews atomic.Int64
+	successorErr  error
+}
+
+func (s *successorBetweenSettleAndRenew) ClaimRelay(ctx context.Context, k string, p sessionstore.RelayProcess, ttl time.Duration) (sessionstore.RelayLease, error) {
+	claimed, err := s.RelayLeases.ClaimRelay(ctx, k, p, ttl)
+	n := s.calls.Add(1)
+	if err == nil && n == 1 {
+		time.Sleep(2 * ttl)
+		return sessionstore.RelayLease{}, sessionstore.ErrTransient
+	}
+	if err == nil && n == 2 && claimed.Expired {
+		_, s.successorErr = s.RelayLeases.ClaimRelay(context.Background(), k, process("c"), time.Hour)
+	}
+	return claimed, err
+}
+
+func (s *successorBetweenSettleAndRenew) RenewRelay(ctx context.Context, l sessionstore.RelayLease, ttl time.Duration) (sessionstore.RelayLease, error) {
+	s.renews.Add(1)
+	return s.RelayLeases.RenewRelay(ctx, l, ttl)
+}
+
+func TestSuccessorBeatsRenewalOfExpiredFirstClaim(t *testing.T) {
+	s := &successorBetweenSettleAndRenew{RelayLeases: sessionstore.NewMemory()}
+	cfg := config(s)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	g, err := Acquire(ctx, cfg)
+	require.Nil(t, g, "a successor's tenure must not be revived")
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the candidate keeps observing")
+	require.NoError(t, s.successorErr)
+	require.EqualValues(t, 1, s.renews.Load())
+	current, err := s.GetRelay(context.Background(), cfg.Key)
+	require.NoError(t, err)
+	require.Equal(t, process("c"), current.Holder)
+	require.EqualValues(t, 2, current.Epoch)
+}
+
 func TestPlainRestartAfterUnknownClaimBeforeActivation(t *testing.T) {
 	for _, forwarder := range []bool{false, true} {
 		for _, mode := range []string{"plain", "standby", "foreign-host", "foreign-namespace", "unknown-local", "fence-denied"} {
