@@ -144,17 +144,40 @@ is insufficient on its own. Rebuild verifies replacement identity and inventory.
 
 A worker with no registration in this control gives no lookup and no death
 observation. An example is a cold function worker that never relinks after a
-control restart. Its row, and any wake slot it holds, settles by the same rule
-and the same window as a retired instance. The worker refuses the key after
-expiry on its own clock. Before it admits, it reads the dispatch row under the
-dispatching control lease. It indexes a claim before it commits the claim.
-After the window, the complete index read finds a committed claim, refuses
-while a recent uncommitted entry exists, or fences an older entry so that it
-can never commit. A carrier claim also checks the dispatching control lease
-when it commits, so it cannot commit after that tenure ends. A worker that
-relinks inside the window is observed through its original receipt.
+control restart. Its row, and any wake slot it holds, uses the same window and
+index read as a retired instance. A retired or absent instance also gives
+positive evidence: the detector declared it dead, or it reports the receipt
+absent. An unregistered worker gives none, so its settlement rests on time.
+
+That settlement assumes the following. The worker refuses the key once its own
+clock passes expiry. Before it admits, it reads the dispatch row under the
+dispatching control lease. It indexes a claim before it commits the claim. The
+worker's clock lag, plus any pause between its expiry check and its index
+write, plus the lead of the control clock, must stay under the worker lease TTL
+plus the index grace (about 5.5 minutes by default). After the window, the
+complete index read finds a committed claim, refuses while a recent
+uncommitted entry exists, or fences the epoch of an older entry so that its
+claim fails. A non-carrier claim has no lease check when it commits. A carrier
+claim checks the dispatching control lease when it commits, so it fails after
+a control restart. Within one control tenure, that check gives no protection.
+A worker that relinks before settlement is observed through its original
+receipt, also after key expiry.
+
+Rebuild registers no dial-out worker without a leg address, so ordinary
+retirement never sees its saved record, and that record blocks the idle commit.
+Control retires such a dynamic record after the ordinary retirement grace with
+no link in this tenure. The store must hold no lease, control intent or
+unfinished create row for that worker. Control holds the worker's link
+admission while it deletes the record. A later link joins as a new, empty
+worker, as after ordinary retirement. A function worker without a pending
+launch is told that its function is gone.
+
 `TestUnregisteredWakeCreateSettlesAfterAbsenceWindow` and
-`TestUnregisteredWakeWorkerRegistersLate` cover the window on both stores and a late relink.
+`TestUnlinkedWorkerRecordRetiresAndRelinks` cover the window, the record
+retirement, the idle proof and a later link on both stores.
+`TestUnregisteredWakeCreateWaitsForYoungIndexEntry` covers a recent uncommitted
+entry on Redis. `TestUnregisteredWakeWorkerRelinksAfterKeyExpiry` covers a
+relink after key expiry on the memory store.
 
 `RebuildStatus.pending_reservations` counts outstanding create reservations
 known to this controller. `unmatched_reservations` counts those whose last

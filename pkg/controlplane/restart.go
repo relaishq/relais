@@ -129,7 +129,10 @@ type restartState struct {
 	logs      map[string]time.Time
 	busyKeys  map[string]bool
 	creates   map[string]*pendingCreate
-	cleanups  map[string]*call // guarded by the plane registry lock, independent of live calls
+	// unlinkedSince records when this tenure first saw a saved dynamic
+	// worker with no registration. Guarded by mu.
+	unlinkedSince map[string]time.Time
+	cleanups      map[string]*call // guarded by the plane registry lock, independent of live calls
 }
 
 func randomToken() string {

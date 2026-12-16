@@ -646,8 +646,9 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		p.restart.mu.Unlock()
 		// Visible even while no worker can supply evidence. Without a
 		// registration there is no lookup, so only the expired-key absence
-		// proof can settle it, as for a retired instance.
-		if !expired {
+		// window and index read can settle it.
+		index, ok := p.store.(sessionstore.MembershipJournal)
+		if !ok || time.Now().Before(expiry.Add(p.ttl+index.IndexGrace())) {
 			return nil
 		}
 		pending, err := p.pendingMembership(ctx, key)
