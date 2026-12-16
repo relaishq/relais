@@ -91,6 +91,9 @@ Takeover follows this order:
    The candidate then renews it before fencing, because activation refuses an
    expired tenure. As for any renewal, this revives only the same holder and
    epoch while no successor has claimed; a successor makes it keep observing.
+   If control recorded a relay cutoff at that epoch during the stall, the
+   revived relay stays refused (ADR 0016), as a running relay would; it needs
+   a restart to claim a new epoch.
 2. Start renewing the new tenure, including during fencing and route restore.
 3. Fence the old lease holder and the last possible forwarder, deduplicating
    identical targets. Unknown-host predecessors in the plain startup exception
