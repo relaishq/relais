@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/testowner"
+	"github.com/relaishq/relais/internal/udpbuffer"
 
 	"github.com/pion/stun/v4"
 	"github.com/stretchr/testify/assert"
@@ -194,11 +195,17 @@ func answerPwd(t *testing.T, answerSDP string) string {
 	return ""
 }
 
+// listenTestUDP opens a test peer socket with the caller's buffer request.
+// A replay burst of 300 tiny datagrams (#711) overflows Linux's default
+// 208 KiB receive buffer (about 768 bytes charged per datagram) if the test
+// stalls before it reads; the request doubles the room even when the host
+// clamps it at the default rmem_max.
 func listenTestUDP(t *testing.T) *net.UDPConn {
 	t.Helper()
 
 	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
 	require.NoError(t, err)
+	udpbuffer.Apply(conn, udpbuffer.Caller)
 	t.Cleanup(func() { _ = conn.Close() })
 
 	return conn
