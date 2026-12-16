@@ -381,3 +381,103 @@ func TestIdleRelayViewMapsNamedSlot(t *testing.T) {
 	require.True(t, ready)
 	require.Equal(t, []string{"relay"}, forwarders)
 }
+
+// lostReread loses the commit reply without running the script and fails
+// the first rereads of the primary while the store otherwise stays reachable.
+type lostReread struct {
+	*sessionstore.Memory
+	failures atomic.Int32 // rereads still to fail; negative fails all
+	rereads  atomic.Int32
+}
+
+func (s *lostReread) CommitIdle(context.Context, sessionstore.ControlLease, sessionstore.IdleCommit) (bool, error) {
+	return false, context.DeadlineExceeded
+}
+
+func (s *lostReread) IdleCommitted(ctx context.Context, generation string) (bool, error) {
+	s.rereads.Add(1)
+	if s.failures.Load() != 0 {
+		s.failures.Add(-1)
+		return false, sessionstore.ErrTransient
+	}
+	return s.Memory.IdleCommitted(ctx, generation)
+}
+
+// Characterization: a reread that fails a few times and then answers still
+// settles the attempt from the primary.
+func TestIdleCommitRereadRetriesTransientFailure(t *testing.T) {
+	store := &lostReread{Memory: sessionstore.NewMemory()}
+	store.failures.Store(2)
+	p, retirement, long := readyIdleRetirement(t, store)
+	p.restart.guard.Store(&controlGuard{lease: long.lease, deadline: time.Now().Add(1500 * time.Millisecond), ttl: RetirementLeaseTTL})
+	committed, err := p.commitIdle(t.Context(), retirement)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.False(t, committed)
+	require.EqualValues(t, 3, store.rereads.Load())
+}
+
+// After a lost commit reply, a reread that keeps failing while the store is
+// reachable is bounded: control declines after a few renew intervals and
+// returns to the one-second lease, so it never stays retiring indefinitely.
+func TestIdleCommitBoundsUnknownOutcome(t *testing.T) {
+	store := &lostReread{Memory: sessionstore.NewMemory()}
+	store.failures.Store(-1)
+	p, retirement, long := readyIdleRetirement(t, store)
+	started := time.Now()
+	deadline := started.Add(1500 * time.Millisecond)
+	p.restart.guard.Store(&controlGuard{lease: long.lease, deadline: deadline, ttl: RetirementLeaseTTL})
+	type outcome struct {
+		committed bool
+		err       error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		committed, err := p.retireIdle(t.Context(), retirement, func() {})
+		done <- outcome{committed, err}
+	}()
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(time.Until(deadline) + idleOutcomeReadLimit + 2*time.Second):
+		t.Fatal("the reread after a lost commit reply is unbounded")
+	}
+	require.False(t, got.committed)
+	require.ErrorIs(t, got.err, errIdleOutcomeUnknown)
+	require.ErrorIs(t, got.err, context.DeadlineExceeded)
+	require.False(t, time.Now().Before(deadline.Add(idleOutcomeReadLimit)), "the reread outlasts a few renew intervals")
+	require.Greater(t, store.rereads.Load(), int32(1))
+	require.False(t, p.restart.retiring.Load(), "control leaves retirement")
+	clamped := p.restart.guard.Load()
+	require.Equal(t, ControlLeaseTTL, clamped.ttl)
+	require.Equal(t, deadline.Add(ControlLeaseTTL-RetirementLeaseTTL), clamped.deadline)
+}
+
+// Control runs only the generation it was started for. Another desired
+// generation exists only after an idle commit retired that one, and has its
+// own control: the stale control releases its claim and exits.
+func TestControlRunsOnlyItsGeneration(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		ctx := t.Context()
+		start := func(generation string) *Plane {
+			p := NewWithConfig(&flakyIdleRelay{}, store, Config{IdleQuietInterval: time.Hour, Generation: generation})
+			p.SetRelayReady(true)
+			require.NoError(t, p.EnableRestart())
+			_, err := p.EnableStoreProfile(ctx)
+			require.NoError(t, err)
+			return p
+		}
+		control := store.(sessionstore.ControlStore)
+		lease, err := control.ClaimControl(ctx, "installer", ControlLeaseTTL)
+		require.NoError(t, err)
+		obs, err := store.(sessionstore.IdleStore).ObserveIdle(ctx, lease)
+		require.NoError(t, err)
+		installed := obs.Generation
+		require.NoError(t, control.ReleaseControl(ctx, lease))
+
+		stale := start("retired-generation")
+		err = stale.RunManaged(ctx, nil)
+		require.ErrorIs(t, err, ErrIdleCommitted)
+		require.ErrorContains(t, err, installed)
+		require.NoError(t, stale.ReleaseControl(ctx))
+	})
+}

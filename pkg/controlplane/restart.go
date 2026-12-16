@@ -976,8 +976,15 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	if p.producerCoverage != nil {
 		if p.config.IdleQuietInterval > 0 {
 			// Install or recover the desired generation before opening the listener.
-			if _, err := p.store.(sessionstore.IdleStore).ObserveIdle(ctx, lease); err != nil {
+			obs, err := p.store.(sessionstore.IdleStore).ObserveIdle(ctx, lease)
+			if err != nil {
 				return err
+			}
+			// Run only the generation this control was started for. A
+			// different one was installed by a reservation after an idle
+			// commit retired ours, and has its own control.
+			if g := p.config.Generation; g != "" && obs.Generation != g {
+				return fmt.Errorf("%w: control runs generation %s, desired is %s", ErrIdleCommitted, g, obs.Generation)
 			}
 		}
 		if err := p.checkRecoveredCoverage(ctx, lease, records, intents); err != nil {
