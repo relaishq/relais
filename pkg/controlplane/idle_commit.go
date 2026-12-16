@@ -114,6 +114,14 @@ func (p *Plane) idleCommitReadyLocked(relays []RelayBinding) ([]string, bool) {
 
 var errIdleMargin = errors.New("controlplane: clock margin leaves no idle commit authority")
 
+// errIdleOutcomeUnknown declines an attempt whose lost commit reply could not
+// be settled from the primary within idleOutcomeReadLimit.
+var errIdleOutcomeUnknown = errors.New("controlplane: idle commit outcome unknown")
+
+// idleOutcomeReadLimit bounds the reread after a lost commit reply to a few
+// renew intervals past the attempt's local deadline (#609).
+const idleOutcomeReadLimit = 4 * controlRenewInterval
+
 // retireIdle joins managed work and rechecks the proposal before it takes the
 // retirement lease, so that lease is only taken while no work is open. A
 // decline returns control to ordinary operation; RunManaged backs off.
@@ -238,14 +246,19 @@ func (p *Plane) commitIdle(ctx context.Context, r idleRetirement) (bool, error) 
 	if !restartWait(ctx, time.Until(guard.deadline)) {
 		return false, errors.Join(err, ctx.Err())
 	}
+	// Bound the reread. A decline is safe while the outcome is unknown: a
+	// commit released this tenure, so the next renewal is refused and the
+	// rebuild after the reclaim finds the generation retired.
+	read, cancel := context.WithTimeout(ctx, idleOutcomeReadLimit)
+	defer cancel()
 	for {
-		settled, readErr := commits.IdleCommitted(ctx, fresh.Generation)
+		settled, readErr := commits.IdleCommitted(read, fresh.Generation)
 		if readErr == nil {
 			return settled, err
 		}
 		p.restartLog("idle-commit-read", "idle commit outcome unknown; retrying: %v", readErr)
-		if !restartWait(ctx, controlRenewInterval) {
-			return false, errors.Join(err, readErr)
+		if !restartWait(read, controlRenewInterval) {
+			return false, errors.Join(err, readErr, errIdleOutcomeUnknown)
 		}
 	}
 }

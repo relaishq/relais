@@ -582,8 +582,11 @@ refusal returns control to ordinary operation with the 1 s lease, and
 control logs it and waits at least the retirement lease before the next
 attempt. After a lost reply, control stays in retirement until its local
 deadline for the attempt has passed the cutoff, then rereads `generation`
-from the primary. A renewal reply that arrives after the commit restores no
-authority.
+from the primary. The reread is bounded to four renew intervals (1 s). If the
+outcome is still unknown, control declines and returns to the 1 s lease. This
+is safe: a commit released the tenure, so the next renewal is refused, and the
+rebuild after the reclaim finds the generation retired and exits. A renewal
+reply that arrives after the commit restores no authority.
 
 After a commit, control exits with status 0 and the activation supervisor
 sleeps. Joined relay members find their proposal gone and exit. A delayed
@@ -602,6 +605,27 @@ A start for the retired generation cannot record relaunch evidence.
 `TestIdleCommitDeclinesWhenMarginEatsAuthority` use the production lease
 values. `TestPublicCallAfterIdleCommit` stops control, the worker and both
 relay members, then connects the next public call in a new generation.
+`TestIdleCommitBoundsUnknownOutcome` covers the bounded reread.
+
+The process tests in `cmd/relais-signal` race a public create against each
+stop boundary with real processes. A proxy on control's Redis connection
+holds or cuts the commit script, so each race is placed without sleeps.
+
+| Boundary | Test | Outcome |
+|---|---|---|
+| Worker stopped | `TestPublicCallAfterIdleWorkerExit` | Same generation; worker relaunched |
+| Standby relay stopped | `TestPublicCallAfterIdleStandbyRelayStop` | Same generation; standby relaunched |
+| All participants stopped, slot not marked released | `TestPublicCallAfterIdleForwardingRelayStop` | Same generation; both members relaunched |
+| Create reserves while the commit waits | `TestPublicCreateWinsImmediatelyBeforeIdleCommit` | Commit refused; control keeps its tenure |
+| Create reserves before control gets the commit reply | `TestPublicCreateImmediatelyAfterIdleCommit` | New generation and control |
+| Commit reply lost | `TestIdleCommitReplyLost` | Control rereads, exits; next call starts a new generation |
+| Control killed with the commit unsent | `TestControlCrashBeforeIdleCommit` | Restarted control serves after the retirement lease |
+| Control killed after the commit, before its reply | `TestControlCrashAfterIdleCommit` | Generation retired; next call starts a new generation |
+
+Each committed or crashed case checks that exactly one successor tenure
+claimed control. Each commit case then sends a late stop for every retired
+relay member to the successor that owns its runtime socket. The successor
+refuses it with `wrong_identity`, and media still decrypts.
 
 ### Observed terminal cleanup
 
