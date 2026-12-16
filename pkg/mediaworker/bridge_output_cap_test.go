@@ -49,9 +49,9 @@ func TestBridgeOutputCapWithObserverWork(t *testing.T) {
 			require.Positive(t, count)
 			s.mu.Lock()
 			require.NoError(t, s.reserveV2ExportScratch())
-			held := s.exportScratch.bytes.Load()
+			held := s.unit.exportScratch.bytes.Load()
 			cost := s.bridgeExportCostLocked()
-			require.Equal(t, cost, s.moveReserved+s.unit.agent.v2.bridge.memory.Load()+held, "credit and export share one model")
+			require.Equal(t, cost, s.unit.moveReserved+s.unit.agent.v2.bridge.memory.Load()+held, "credit and export share one model")
 			require.LessOrEqual(t, cost, s.bridgeLookaheadBudget())
 			s.unit.agent.paused = true
 			s.mu.Unlock()
@@ -62,7 +62,7 @@ func TestBridgeOutputCapWithObserverWork(t *testing.T) {
 			require.NoError(t, validateV2Wire(encoded))
 			require.GreaterOrEqual(t, held, 3*int64(len(encoded)))
 			require.LessOrEqual(t, cost+int64(s.unit.agent.v2.bridge.limits.ExportHeadroomBytes), int64(1<<20))
-			t.Logf("packet_bytes=%d requests=%d owned_actor=%d packets=%d media=%s cost=%d scratch=%d encoded=%d", size, s.moveRequestBytes.Load(), s.moveReserved, count, time.Duration(count)*20*time.Millisecond, cost, held, len(encoded))
+			t.Logf("packet_bytes=%d requests=%d owned_actor=%d packets=%d media=%s cost=%d scratch=%d encoded=%d", size, s.unit.moveRequestBytes.Load(), s.unit.moveReserved, count, time.Duration(count)*20*time.Millisecond, cost, held, len(encoded))
 		})
 	}
 }

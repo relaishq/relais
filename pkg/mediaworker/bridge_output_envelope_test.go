@@ -80,7 +80,7 @@ func TestBridgeOutputFullActorEnvelopeAfterCredit(t *testing.T) {
 			data, err := s.unit.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Bytes: image.payload, Audio: image.audio})
 			require.NoError(t, err)
 			require.NoError(t, validateV2Wire(data))
-			t.Logf("full envelope packet_bytes=%d packets=%d media=%s owned=%d cost=%d exact_bytes=%d", size, count, time.Duration(count)*20*time.Millisecond, s.moveReserved, cost, len(data))
+			t.Logf("full envelope packet_bytes=%d packets=%d media=%s owned=%d cost=%d exact_bytes=%d", size, count, time.Duration(count)*20*time.Millisecond, s.unit.moveReserved, cost, len(data))
 		})
 	}
 }

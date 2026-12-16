@@ -65,8 +65,8 @@ func TestBridgeOutputExportCapacity(t *testing.T) {
 				ss.mu.Unlock()
 				require.NoError(t, scratchErr)
 			}
-			held := ss.exportScratch.bytes.Load()
-			live := ss.unit.agent.v2.bridge.memory.Load() + ss.moveReserved
+			held := ss.unit.exportScratch.bytes.Load()
+			live := ss.unit.agent.v2.bridge.memory.Load() + ss.unit.moveReserved
 			ss.unit.agent.paused = true
 			ss.mu.Unlock()
 			image, err := ss.saveV2MoveOnly(context.Background())

@@ -1,6 +1,8 @@
 package mediaworker
 
 import (
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -9,9 +11,10 @@ import (
 // ownedUnit is the part of a session that one ownership lease covers
 // (ADR 0020 §2): a call is a unit with one member transport, and a room
 // will be a unit with several. It holds the lease, the store-clock
-// observation, the checkpoint module, the agent host and the agent's saved
-// state. The session's mu guards the lease, store clock and agent state; the
-// checkpoint and the agent host document their own locks per field.
+// observation, the checkpoint module, the agent host, the agent's saved
+// state and the move reservation. The session's mu guards the lease, store
+// clock and agent state; moveMu guards the move reservation; the checkpoint
+// and the agent host document their own locks per field.
 type ownedUnit struct {
 	lease        sessionstore.Lease // never part of the media snapshot
 	storeClock   time.Time          // last successful store-clock observation
@@ -22,6 +25,15 @@ type ownedUnit struct {
 	// encodes it as sessionState.Agent, in the same place; see
 	// session.snapshotState and session.adoptSnapshotState.
 	agentState agentState
+
+	// Move reservation and export scratch: move data the agent has admitted
+	// and the scratch one export holds for it. moveMu guards moveReserved,
+	// exportScratch and moveClosed; see session.reserveMoveBytes.
+	moveMu           sync.Mutex
+	moveReserved     int64
+	moveRequestBytes atomic.Int64 // stored under moveMu; request bytes already included twice in moveReserved
+	exportScratch    *moveScratch
+	moveClosed       bool
 }
 
 // observeStoreClock records a successful store-clock reading.

@@ -59,9 +59,9 @@ func (w *Worker) agentSessionStatus(id string) (*AgentSessionStatus, error) {
 	if s == nil {
 		return nil, ErrUnknownSession
 	}
-	s.moveMu.Lock()
-	pendingBytes := s.moveReserved
-	s.moveMu.Unlock()
+	s.unit.moveMu.Lock()
+	pendingBytes := s.unit.moveReserved
+	s.unit.moveMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pair := s.unit.agentState
