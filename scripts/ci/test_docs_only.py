@@ -267,7 +267,8 @@ class DialOutSubsetStep(GitRepo):
     def test_selected_paths(self):
         for path in ('pkg/controlplane/x.go', 'internal/workerlink/x.go', 'pkg/workerapp/x.go',
                      'cmd/relais-control/x.go', 'cmd/relais-worker/x.go', 'cmd/crash-run/x_test.go',
-                     '.github/workflows/ci.yml'):
+                     'pkg/sessionstore/x.go', 'internal/privateapi/x.go', 'cmd/relais-relay/x.go',
+                     '.github/workflows/ci.yml', 'go.mod'):
             with self.subTest(path=path):
                 self.base = self.git('rev-parse', 'HEAD')
                 (self.root / path).parent.mkdir(parents=True, exist_ok=True)
@@ -282,7 +283,7 @@ class DialOutSubsetStep(GitRepo):
         self.assertEqual(self.step(), 'dial_out_subset=true\n')
 
     def test_other_paths_and_events_skip(self):
-        for path in ('pkg/relay/x.go', 'pkg/controlplanex/x.go', 'docs/dev/ci.md', '.github/workflows/ci.yml.bak'):
+        for path in ('pkg/relay/x.go', 'pkg/controlplanex/x.go', 'docs/dev/ci.md', '.github/workflows/ci.yml.bak', 'go.sum'):
             with self.subTest(path=path):
                 (self.root / path).parent.mkdir(parents=True, exist_ok=True)
                 (self.root / path).write_text(path + '\n')

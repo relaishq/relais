@@ -90,7 +90,7 @@ jobs:
           selected=false
           if [ "$EVENT_NAME" = pull_request ]; then
             changed="$(git diff --name-only --no-renames "$BASE_SHA" HEAD)"
-            if grep -qE '^(pkg/controlplane|internal/workerlink|pkg/workerapp|cmd/relais-control|cmd/relais-worker|cmd/crash-run)/|^\.github/workflows/ci\.yml$' <<< "$changed"; then
+            if grep -qE '^(pkg/controlplane|pkg/sessionstore|internal/workerlink|internal/privateapi|pkg/workerapp|cmd/relais-control|cmd/relais-worker|cmd/relais-relay|cmd/crash-run)/|^(\.github/workflows/ci\.yml|go\.mod)$' <<< "$changed"; then
               selected=true
             fi
           fi

@@ -64,9 +64,10 @@ on `ubuntu-24.04`, with TLS/ACL and process-topology coverage, and runs packages
 serially to protect the media timing gates. It remains outside the `build` aggregate.
 
 The `dial-out-process-pr` job runs a short subset of the dial-out process tests
-on PRs that change `pkg/controlplane/`, `internal/workerlink/`, `pkg/workerapp/`,
-`cmd/relais-control/`, `cmd/relais-worker/`, `cmd/crash-run/` or
-`.github/workflows/ci.yml`. The `changes` job selects it from the local
+on PRs that change `pkg/controlplane/`, `pkg/sessionstore/`,
+`internal/workerlink/`, `internal/privateapi/`, `pkg/workerapp/`,
+`cmd/relais-control/`, `cmd/relais-worker/`, `cmd/relais-relay/`,
+`cmd/crash-run/`, `go.mod` or `.github/workflows/ci.yml`. The `changes` job selects it from the local
 `git diff` against the PR base; `scripts/ci/test_docs_only.py` runs that step
 on a temporary repository. The subset is the two #745 regressions,
 `TestDialOutProcessShutdownDuringDrain` and the dial-out cases of
