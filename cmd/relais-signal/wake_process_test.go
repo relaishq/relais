@@ -434,7 +434,12 @@ done
 	require.True(t, roots.AppendCertsFromPEM(cert))
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: replayColdAnswer(authenticatedTransport{base: transport})}
+	var signalTransport http.RoundTripper = authenticatedTransport{base: transport}
+	if raced {
+		// The old generation's control may reset a create it never served.
+		signalTransport = retryPending(signalTransport)
+	}
+	client := &http.Client{Transport: replayColdAnswer(signalTransport)}
 	publicURL := "https://" + signalAddr
 	// With the real launcher reachable, health cannot reserve a wake or start a unit.
 	health, body := request(t, &http.Client{Transport: transport, Timeout: 5 * time.Second}, "GET", publicURL+"/health", "", "")

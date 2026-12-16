@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"io"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/rediswiretest"
 	"github.com/relaishq/relais/internal/relayruntime"
 	"github.com/stretchr/testify/require"
@@ -172,4 +175,43 @@ func lateStop(t *testing.T, socket string, cmd relayruntime.Stop) relayruntime.R
 	var receipt relayruntime.Receipt
 	require.NoError(t, dec.Decode(&receipt))
 	return receipt
+}
+
+// retryPending retries a create that ended in the retryable pending reply,
+// as the reply instructs: the identical message with the same request ID,
+// until the request's context ends. An old generation's control can accept a
+// connection and exit before serving it; the signal frontend cannot tell
+// whether that create was sent, so it answers pending.
+func retryPending(base http.RoundTripper) http.RoundTripper {
+	return signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+		for {
+			resp, err := base.RoundTrip(r)
+			if err != nil || r.Method != "POST" || r.URL.Path != "/calls" || resp.StatusCode != http.StatusServiceUnavailable {
+				return resp, err
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			var failure privateapi.Failure
+			key := resp.Header.Get(requestIDHeader)
+			if json.Unmarshal(body, &failure) != nil || failure.Code != "pending" || key == "" {
+				resp.Body = io.NopCloser(bytes.NewReader(body))
+				return resp, nil
+			}
+			select {
+			case <-r.Context().Done():
+				resp.Body = io.NopCloser(bytes.NewReader(body))
+				return resp, nil
+			case <-time.After(100 * time.Millisecond):
+			}
+			retry := r.Clone(r.Context())
+			if retry.Body, err = r.GetBody(); err != nil {
+				return nil, err
+			}
+			retry.Header.Set(requestIDHeader, key)
+			r = retry
+		}
+	})
 }
