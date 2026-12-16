@@ -476,7 +476,7 @@ func start(cfg Config, conn packetConn, localAddr netip.AddrPort) *Worker {
 				if !paused {
 					worker.mu.Lock()
 					for _, s := range worker.sessions {
-						if s.agent != nil && s.agent.v2 != nil {
+						if s.unit.agent != nil && s.unit.agent.v2 != nil {
 							s.wakePacer()
 						}
 					}
@@ -602,7 +602,7 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 	if path != nil {
 		sess.mu.Lock()
 		sess.state.Version = relaySessionStateVersion
-		if sess.state.Agent.V2 != nil {
+		if sess.unit.agentState.V2 != nil {
 			sess.state.Version = agentRelayStateVersion
 		}
 		sess.state.ICE.Relay = path
@@ -1049,8 +1049,8 @@ func (w *Worker) renewLease(sess *session) {
 	sess.mu.Lock()
 	lease, fenced := sess.unit.lease, sess.fenced.Load()
 	var permitScope BridgeOutputScope
-	if sess.agent != nil && sess.agent.v2 != nil && sess.agent.v2.bridge != nil && sess.agent.v2.bridge.state != nil {
-		permitScope = BridgeOutputScope(sess.agent.v2.bridge.state.Scope)
+	if sess.unit.agent != nil && sess.unit.agent.v2 != nil && sess.unit.agent.v2.bridge != nil && sess.unit.agent.v2.bridge.state != nil {
+		permitScope = BridgeOutputScope(sess.unit.agent.v2.bridge.state.Scope)
 	}
 	sess.mu.Unlock()
 	if fenced {

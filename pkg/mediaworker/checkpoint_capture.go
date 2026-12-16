@@ -27,9 +27,9 @@ func (c *sessionCheckpoint) capture(kind checkpointCaptureKind, payload *movePay
 		return nil, ErrExportIncompatible
 	}
 	defer func() {
-		if !s.fenced.Load() && s.ctx.Err() == nil && s.agent != nil {
-			s.agent.paused = false
-			if s.agent.v2 != nil {
+		if !s.fenced.Load() && s.ctx.Err() == nil && s.unit.agent != nil {
+			s.unit.agent.paused = false
+			if s.unit.agent.v2 != nil {
 				s.wakePacer()
 			}
 		}
@@ -58,9 +58,9 @@ func (c *sessionCheckpoint) capture(kind checkpointCaptureKind, payload *movePay
 		return nil, fmt.Errorf("mediaworker: export DTLS state: %w", err)
 	}
 	s.checkpointRates(&s.state.Checkpoint)
-	exported := s.state
+	exported := s.snapshotState()
 	if exported.Agent.V2 != nil {
-		exported.Agent = cloneAgentState(s.state.Agent)
+		exported.Agent = cloneAgentState(s.unit.agentState)
 		now, ok := s.unit.storeNow()
 		if !ok {
 			now = time.Now()

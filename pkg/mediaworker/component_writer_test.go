@@ -328,7 +328,7 @@ func TestAdoptionCheckpointEpochRefusalReturnsNotEstablished(t *testing.T) {
 
 func setComponentTestHistory(s *session, history []byte) {
 	s.componentHistory = history
-	if s.state.Agent.V2 != nil {
-		s.state.Agent.History = history
+	if s.unit.agentState.V2 != nil {
+		s.unit.agentState.History = history
 	}
 }

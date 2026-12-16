@@ -162,7 +162,7 @@ func (s *session) compactBridgeSentLocked(sent uint64) {
 	if sent <= bridgeRecentSent {
 		return
 	}
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	seq := sent - bridgeRecentSent
 	record, ok := b.records[seq]
 	if !ok || record.Receipt.Outcome != "sent" || record.Payload != nil || record.Scope != BridgeOutputScope(b.state.Scope) {
@@ -207,7 +207,7 @@ func (s *session) compactBridgeSentLocked(sent uint64) {
 	b.replaceSettledCost(prior, &r)
 }
 func (s *session) pruneBridgeSettledLocked(through uint64) {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	old := b.settledMemory()
 	kept := make([]bridgeSettledRange, 0, len(b.settled))
 	for _, r := range b.settled {

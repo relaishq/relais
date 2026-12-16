@@ -65,7 +65,7 @@ func newAcceptedEventRig(t *testing.T, bounds agenthost.Bounds, handlers map[str
 	s.worker.cfg.Agent = AgentConfig{CallbackTimeout: 5 * time.Second, Factory: agenthost.Factory(agenthost.Registration{
 		Name: "accepted/v1", Factory: func(agent.FactoryArgs) agent.Agent { return app }, Bounds: bounds, Tasks: handlers,
 	})}
-	s.state.Agent = agentState{}
+	s.unit.agentState = agentState{}
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	s.worker.sessions = map[string]*session{s.id: s}
 	// A fixed, conservative output clock lets tests advance the pacer explicitly.
@@ -120,7 +120,7 @@ func startAcceptedSpeech(t *testing.T, bounds agenthost.Bounds, packetGroups ...
 		go func() {
 			done <- runs[i].Emit(context.Background(), 1, agent.Chunk{Audio: &agent.EncodedAudio{Format: "audio/opus", Packets: packets}})
 		}()
-		emission := <-rig.s.agent.v2.emissions
+		emission := <-rig.s.unit.agent.v2.emissions
 		rig.s.acceptEmission(emission)
 		require.NoError(t, <-done)
 	}
@@ -659,7 +659,7 @@ func TestAcceptedEventStreamingWindowAndBargeIn(t *testing.T) {
 						}()
 						for {
 							select {
-							case emission := <-rig.s.agent.v2.emissions:
+							case emission := <-rig.s.unit.agent.v2.emissions:
 								rig.s.acceptEmission(emission)
 							case err := <-done:
 								require.NoError(t, err)
@@ -746,7 +746,7 @@ func TestAcceptedEventParkedResultCannotCrossAttempt(t *testing.T) {
 	rig, runs := startAcceptedSpeech(t, agenthost.Bounds{}, nil)
 	done := make(chan error, 1)
 	go func() { done <- runs[0].Emit(context.Background(), 1, agent.Chunk{Data: []byte("parked")}) }()
-	parked := <-rig.s.agent.v2.emissions
+	parked := <-rig.s.unit.agent.v2.emissions
 	rig.s.stopTaskAttempts() // A move interrupts the attempt, not the task.
 	require.ErrorIs(t, <-done, context.Canceled)
 	rig.s.launchTasks()

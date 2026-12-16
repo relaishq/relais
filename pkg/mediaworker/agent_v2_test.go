@@ -93,7 +93,7 @@ func TestV2LateCallbackQuarantinedBeforeRestore(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.True(t, returned.Load(), "Restore must wait for late Handle")
 	require.Equal(t, []byte("accepted"), a.state.Bytes)
-	require.False(t, s.state.Agent.V2.Started)
+	require.False(t, s.unit.agentState.V2.Started)
 }
 
 // Deliberately lacks the optional move-only interface.
@@ -196,7 +196,7 @@ func TestV2RestoreMoveOnlyOnlyForExactResume(t *testing.T) {
 			target := &v2UnitAgent{}
 			_, next := v2UnitSession(t, target)
 			next.state = s.state
-			next.state.Agent = cloneAgentState(s.state.Agent)
+			next.unit.agentState = cloneAgentState(s.unit.agentState)
 			opts := ResumeOptions{Kind: legacy.PlannedMove}
 			if takeover {
 				opts.Kind = legacy.Takeover
@@ -222,7 +222,7 @@ func TestV2RestoreMismatchRefusesBeforeFactory(t *testing.T) {
 	w, err := New(Config{Agent: AgentConfig{Factory: agenthost.Factory(agenthost.Registration{Name: "different/v1", Factory: func(agent.FactoryArgs) agent.Agent { t.Error("incompatible factory must not run"); return source }})}})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, w.Close()) }()
-	next := sessionFromState(w, s.state)
+	next := sessionFromState(w, s.snapshotState())
 	defer next.close()
 	require.ErrorIs(t, next.initAgent(true, ResumeOptions{}), agent.ErrIncompatibleAgent)
 	require.Zero(t, source.handles)

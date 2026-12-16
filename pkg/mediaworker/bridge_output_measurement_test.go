@@ -124,15 +124,15 @@ func (c *bridgeCreditSamples) read(s *session, scope BridgeOutputScope) (BridgeO
 	c.Polls++
 	if err == nil && (credit.PacketSlots == 0 || credit.PayloadBytes == 0) {
 		s.mu.Lock()
-		b := s.agent.v2.bridge
-		held := b.draining > 0 || s.agent.paused || s.worker.paused.Load() || s.fenced.Load()
+		b := s.unit.agent.v2.bridge
+		held := b.draining > 0 || s.unit.agent.paused || s.worker.paused.Load() || s.fenced.Load()
 		cost := s.bridgeExportCostLocked()
 		if !held && cost < s.bridgeLookaheadBudget() {
 			c.SpuriousZero++
 			c.ZeroCostMax = max(c.ZeroCostMax, cost)
 			if len(c.Diagnostics) < 8 {
 				metadata, encodeErr := bridgeInterruptionCharge(b.state, s.playbackSnapshotLocked())
-				c.Diagnostics = append(c.Diagnostics, fmt.Sprintf("through=%d sent=%d pruned=%d queue=%d cost=%d metadata=%d+%d/%d encode=%v memory_guard=%v audio=%d/%d duration=%s/%s reserved=%d/%d exceptions=%d proven=%v", b.state.Through, b.state.Sent, b.state.Pruned, len(s.agent.v2.playback.bridgeQueue), cost, metadata, bridgeTerminalReserve, bridgeMetadataPartition, encodeErr, s.bridgeCreditExhaustedLocked(), b.audioBytes, b.limits.AudioBytes, b.audioDuration, b.limits.AudioDuration, b.reservedPackets.Load(), b.reservedBytes.Load(), len(b.state.Exceptions), b.provenUnadmitted))
+				c.Diagnostics = append(c.Diagnostics, fmt.Sprintf("through=%d sent=%d pruned=%d queue=%d cost=%d metadata=%d+%d/%d encode=%v memory_guard=%v audio=%d/%d duration=%s/%s reserved=%d/%d exceptions=%d proven=%v", b.state.Through, b.state.Sent, b.state.Pruned, len(s.unit.agent.v2.playback.bridgeQueue), cost, metadata, bridgeTerminalReserve, bridgeMetadataPartition, encodeErr, s.bridgeCreditExhaustedLocked(), b.audioBytes, b.limits.AudioBytes, b.audioDuration, b.limits.AudioDuration, b.reservedPackets.Load(), b.reservedBytes.Load(), len(b.state.Exceptions), b.provenUnadmitted))
 			}
 		}
 		s.mu.Unlock()
@@ -241,7 +241,7 @@ func newMeasuredBridge(t *testing.T, longScope ...bool) (acceptedEventRig, Bridg
 		scope.SessionID = s.id
 		scope.BotInstance = strings.Repeat("b", 64)
 		scope.LineageID = strings.Repeat("l", 64)
-		s.agent.v2.bridge.state = nil
+		s.unit.agent.v2.bridge.state = nil
 		require.NoError(t, s.worker.BindBridgeOutput(scope))
 		_, err := s.worker.BeginBridgeOutput(scope, 1)
 		require.NoError(t, err)
@@ -262,10 +262,10 @@ func newMeasuredBridge(t *testing.T, longScope ...bool) (acceptedEventRig, Bridg
 	s.worker.cfg.Agent.CallbackTimeout = 5 * time.Second
 	// Use the complete bridge working allowance after reserved host metadata,
 	// and a full stable history. Periodic transport changes exercise hot writes.
-	rig.app.state.Bytes = make([]byte, s.agent.v2.registration.Bounds.MaxStateBytes)
+	rig.app.state.Bytes = make([]byte, s.unit.agent.v2.registration.Bounds.MaxStateBytes)
 	rig.app.state.History = make([]byte, 8192)
 	handler := func(ctx context.Context, _ *agent.TaskRun) error { <-ctx.Done(); return ctx.Err() }
-	s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": handler, "bridge.audio/v1": handler}
+	s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": handler, "bridge.audio/v1": handler}
 	// Observer ownership lives in checkpointed application state, so rollback
 	// restores both the turn and the task IDs used by the next rotation.
 	binary.BigEndian.PutUint64(rig.app.state.Bytes[24:32], 1)
@@ -317,15 +317,15 @@ func newMeasuredBridge(t *testing.T, longScope ...bool) (acceptedEventRig, Bridg
 	// Drain the fake wire continuously. Its bounded test channel must not act as
 	// hidden host backpressure or censor the source's production timestamps.
 	sent := &atomic.Uint64{}
-	measuredAgent := &bridgeMeasuredAgent{Agent: s.agent.v2.instance, ready: make(map[uint64]time.Time), turns: make(map[uint64]agent.Turn)}
+	measuredAgent := &bridgeMeasuredAgent{Agent: s.unit.agent.v2.instance, ready: make(map[uint64]time.Time), turns: make(map[uint64]agent.Turn)}
 	s.worker.cfg.PacketTrace = func(p PacketTrace) {
 		if p.Protocol == "SRTP" {
 			sent.Add(1)
-			q := s.agent.v2.playback.bridgeQueue
+			q := s.unit.agent.v2.playback.bridgeQueue
 			if len(q) > 0 {
 				id := binary.BigEndian.Uint64(s.plainBuf[13:21])
 				measuredAgent.wireMu.Lock()
-				measuredAgent.wire = append(measuredAgent.wire, bridgeWireSample{id: id, turn: q[0].Turn, at: p.SentAt, timestamp: p.Timestamp, backlog: len(q) > 1, lateness: max(0, p.SentAt.Sub(s.agent.v2.playback.nextAt))})
+				measuredAgent.wire = append(measuredAgent.wire, bridgeWireSample{id: id, turn: q[0].Turn, at: p.SentAt, timestamp: p.Timestamp, backlog: len(q) > 1, lateness: max(0, p.SentAt.Sub(s.unit.agent.v2.playback.nextAt))})
 				measuredAgent.wireMu.Unlock()
 			}
 		}
@@ -341,8 +341,8 @@ func newMeasuredBridge(t *testing.T, longScope ...bool) (acceptedEventRig, Bridg
 			}
 		}
 	}()
-	s.agent.v2.instance = measuredAgent
-	close(s.agent.v2.ready)
+	s.unit.agent.v2.instance = measuredAgent
+	close(s.unit.agent.v2.ready)
 	actorDone := make(chan struct{})
 	go func() { defer close(actorDone); s.v2AgentLoop() }()
 	// The existing periodic writer and lease renewal remain real Redis I/O.
@@ -366,7 +366,7 @@ func newMeasuredBridge(t *testing.T, longScope ...bool) (acceptedEventRig, Bridg
 					return
 				}
 				s.mu.Lock()
-				through := s.agent.v2.bridge.state.Sent
+				through := s.unit.agent.v2.bridge.state.Sent
 				s.mu.Unlock()
 				// This fixture producer consumes every settled receipt and
 				// never resubmits an ID below this explicit horizon.
@@ -401,27 +401,27 @@ func newMeasuredBridge(t *testing.T, longScope ...bool) (acceptedEventRig, Bridg
 		require.NoError(t, redis.Release(context.Background(), lease))
 		require.NoError(t, redis.Close())
 	})
-	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.state.Agent.V2.Started }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.unit.agentState.V2.Started }, 5*time.Second, time.Millisecond)
 	return rig, scope, counted, sent
 }
 
 func measureBridgePhase(t *testing.T, rig acceptedEventRig, scope BridgeOutputScope, store *bridgeMeasuredStore, sent *atomic.Uint64, p bridgeMeasuredPhase) bridgeMeasuredResult {
 	t.Helper()
 	s := rig.s
-	l := s.agent.v2.bridge.limits
+	l := s.unit.agent.v2.bridge.limits
 	result := bridgeMeasuredResult{SustainedBurst: p.sustainedBurst, ControlledMove: p.controlledMove, Burst: p.burst, Name: p.name, Produced: int(p.duration.Seconds() * float64(p.rate))}
 	s.mu.Lock()
-	baseSeq := s.agent.v2.bridge.state.Through
-	turn := s.agent.v2.bridge.state.LastTurn + 1
-	if baseSeq == 0 && len(s.agent.v2.bridge.state.Turns) == 1 {
-		turn = s.agent.v2.bridge.state.Turns[0].Turn
+	baseSeq := s.unit.agent.v2.bridge.state.Through
+	turn := s.unit.agent.v2.bridge.state.LastTurn + 1
+	if baseSeq == 0 && len(s.unit.agent.v2.bridge.state.Turns) == 1 {
+		turn = s.unit.agent.v2.bridge.state.Turns[0].Turn
 	}
 	s.mu.Unlock()
 	_, err := s.worker.BeginBridgeOutput(scope, turn)
 	require.NoError(t, err)
 	baselineSent, baselineWrites, baselineBytes := sent.Load(), store.writes.Load(), store.bytes.Load()
 	saveCalls, saveWall := s.worker.metrics.saveCalls.Load(), s.worker.metrics.saveWallNS.Load()
-	measured := s.agent.v2.instance.(*bridgeMeasuredAgent)
+	measured := s.unit.agent.v2.instance.(*bridgeMeasuredAgent)
 	measured.mu.Lock()
 	saveIndex := len(measured.saves)
 	refusalStart := measured.refusals.Load()
@@ -529,11 +529,11 @@ func measureBridgePhase(t *testing.T, rig acceptedEventRig, scope BridgeOutputSc
 					}
 				}
 				s.mu.Lock()
-				q := s.agent.v2.playback
+				q := s.unit.agent.v2.playback
 				cost := s.bridgeExportCostLocked()
 				result.ExportCostMax = max(result.ExportCostMax, cost)
 				result.ExportCostLimit = s.bridgeLookaheadBudget()
-				result.MemoryPeak = max(result.MemoryPeak, s.agent.v2.bridge.memory.Load())
+				result.MemoryPeak = max(result.MemoryPeak, s.unit.agent.v2.bridge.memory.Load())
 				if cost > result.ExportCostLimit {
 					result.CapViolations++
 				}
@@ -558,7 +558,7 @@ func measureBridgePhase(t *testing.T, rig acceptedEventRig, scope BridgeOutputSc
 	go func() {
 		defer close(controlDone)
 		s.mu.Lock()
-		sequence := s.state.Agent.V2.ControlHigh
+		sequence := s.unit.agentState.V2.ControlHigh
 		s.mu.Unlock()
 		for message := range controlQueue {
 			sequence++
@@ -686,10 +686,10 @@ func measureBridgePhase(t *testing.T, rig acceptedEventRig, scope BridgeOutputSc
 	require.Equal(t, result.Produced, result.TrackedIDs, "every produced identity has an explicit terminal observation")
 	result.RefusedDurationMS = float64(result.Refused) * float64(bridgePacketDuration) / float64(time.Millisecond)
 	s.mu.Lock()
-	through := s.agent.v2.bridge.state.Through
+	through := s.unit.agent.v2.bridge.state.Through
 	s.mu.Unlock()
 	require.NoError(t, s.worker.EndBridgeOutput(scope, current, through))
-	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.agent.v2.playback.bridgeQueue) == 0 }, 15*time.Second, 5*time.Millisecond, "all admitted output must drain")
+	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.unit.agent.v2.playback.bridgeQueue) == 0 }, 15*time.Second, 5*time.Millisecond, "all admitted output must drain")
 	if p.upstream {
 		time.Sleep(110 * time.Millisecond)
 	}
@@ -697,7 +697,7 @@ func measureBridgePhase(t *testing.T, rig acceptedEventRig, scope BridgeOutputSc
 	<-observerDone
 	result.Sent = int(sent.Load() - baselineSent)
 	result.Closures = 0
-	if s.ctx.Err() != nil || s.agent.failed.Load() {
+	if s.ctx.Err() != nil || s.unit.agent.failed.Load() {
 		result.Closures = 1
 	}
 	result.RawP95MS = float64(bridgeRawP95(latencies)) / float64(time.Millisecond)
@@ -861,7 +861,7 @@ func TestBridgeOutputHostStallFailsLatencyQualification(t *testing.T) {
 			}
 			replies <- stalledReply{r, time.Since(ready)}
 		}()
-		require.Eventually(t, func() bool { return len(s.agent.v2.bridge.ingress) == i }, time.Second, time.Millisecond)
+		require.Eventually(t, func() bool { return len(s.unit.agent.v2.bridge.ingress) == i }, time.Second, time.Millisecond)
 	}
 	// The ingress consumer is held before its commit lock; the actor is free.
 	time.Sleep(160 * time.Millisecond)
@@ -883,7 +883,7 @@ func TestBridgeOutputHostStallFailsLatencyQualification(t *testing.T) {
 	r.RawP95MS = float64(bridgeRawP95(latencies)) / float64(time.Millisecond)
 	r.TrackedIDs = len(seen)
 	r.ActorEvents = actorEvents.Load()
-	if s.agent.failed.Load() || s.ctx.Err() != nil {
+	if s.unit.agent.failed.Load() || s.ctx.Err() != nil {
 		r.Closures++
 	}
 	r.RefusedDurationMS = float64(10*bridgePacketDuration) / float64(time.Millisecond)
@@ -892,7 +892,7 @@ func TestBridgeOutputHostStallFailsLatencyQualification(t *testing.T) {
 	require.False(t, r.Qualified)
 	require.Equal(t, 10, r.Late)
 	require.NoError(t, s.ctx.Err())
-	require.False(t, s.agent.failed.Load())
+	require.False(t, s.unit.agent.failed.Load())
 	require.Greater(t, actorEvents.Load(), uint64(5), "actor must remain live throughout the ingress stall")
 	require.Equal(t, "admitted", submitBridge(t, s, scope, 1, 11).Outcome)
 	encoded, err := json.Marshal(r)

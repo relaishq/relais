@@ -29,14 +29,14 @@ func bridgeBase64Bytes(raw int64) int64 {
 // terminal space); its live/frozen copies each fit that charge. Adapter bytes
 // have one live reservation, one frozen owned copy and one base64 encoding.
 func (s *session) bridgeActorMoveCost(owned, requests int64) int64 {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	r := max(requests, int64(b.limits.ObserverRequestBytes))
 	m, a := int64(b.limits.ObserverMailboxBytes), int64(b.limits.AdapterMoveOnlyBytes)
 	live := max(owned, 2*r+m+a)
 	frozen := r + m + a
 	// Each task request rounds base64 independently. Four bytes per possible
 	// task cover quotes and fragment padding, including retired observer tasks.
-	encoded := bridgeBase64Bytes(r) + int64(4*s.agent.v2.registration.Bounds.MaxActiveTasks) + m + bridgeBase64Bytes(a)
+	encoded := bridgeBase64Bytes(r) + int64(4*s.unit.agent.v2.registration.Bounds.MaxActiveTasks) + m + bridgeBase64Bytes(a)
 	return max(int64(b.limits.ActorReserveBytes), live+frozen+bridgeJSONBuffers(encoded))
 }
 
@@ -47,7 +47,7 @@ func (s *session) bridgeActorMoveCost(owned, requests int64) int64 {
 // marshalers are bounded by the host metadata cap. The 16 KiB fixed margin
 // covers small-buffer minima and allocator page rounding.
 func (s *session) bridgeEncodingTemporaryBytes() int64 {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	budgets := s.unit.checkpoint.componentBudgets()
 	fragment := max(bridgeBase64Bytes(bridgeSettledEntries*(32+10))+2, bridgeBase64Bytes(int64(b.limits.ObserverRequestBytes))+4,
 		int64(b.limits.ObserverMailboxBytes), bridgeBase64Bytes(int64(b.limits.AdapterMoveOnlyBytes))+2,
@@ -58,7 +58,7 @@ func (s *session) bridgeEncodingTemporaryBytes() int64 {
 
 func (s *session) bridgeFixedMoveCost() (owned, encoded int64) {
 	budgets := s.unit.checkpoint.componentBudgets()
-	bounds := s.agent.v2.registration.Bounds
+	bounds := s.unit.agent.v2.registration.Bounds
 	// cloneAgentState, componentExportState's history clone, binary components,
 	// DTLS serialization and small host/state/header copies. Component caps include
 	// framing and crypto overhead, so Total safely bounds the plaintext buffers.
@@ -73,7 +73,7 @@ func (s *session) bridgeFixedMoveCost() (owned, encoded int64) {
 // ActorReserveBytes is a FLOOR on the actor term, not an additional deduction.
 // Immutable bridge payloads have one live owner; frozen records share them.
 func (s *session) bridgeMoveCost(owned, requests int64) (total, scratch int64) {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	fixedOwned, fixedJSON := s.bridgeFixedMoveCost()
 	actor := s.bridgeActorMoveCost(owned, requests)
 	scratch = actor - owned + fixedOwned + b.recordCount.Load()*bridgeFrozenRecordBytes + bridgeJSONBuffers(b.encodingBytes.Load()+fixedJSON)
@@ -87,8 +87,8 @@ func (s *session) bridgeExportCostLocked() int64 {
 	return total
 }
 func (s *session) bridgeLookaheadBudget() int64 {
-	b := s.agent.v2.bridge
-	return int64(min(s.snapshotLimits().MoveBytesPerSession, s.agent.v2.registration.Bounds.MaxMailboxBytes) - b.limits.ExportHeadroomBytes)
+	b := s.unit.agent.v2.bridge
+	return int64(min(s.snapshotLimits().MoveBytesPerSession, s.unit.agent.v2.registration.Bounds.MaxMailboxBytes) - b.limits.ExportHeadroomBytes)
 }
 func bridgePacketExportCost(r bridgePacketRecord) int64 {
 	return bridgeRecordCharge + bridgeFrozenRecordBytes + int64(len(r.Payload)) + bridgeJSONBuffers(int64(bridgeRecordJSONBytes(r)+bridgeRecordQueueJSONBytes(r)+2))
@@ -107,7 +107,7 @@ func bridgeCreditRecordCost(scope BridgeOutputScope, seq uint64) int64 {
 	return bridgePacketExportCost(r) + 3*int64(len(`,"payload":""`)) + 8
 }
 func (s *session) bridgeLookaheadCreditLocked(slots, bytes int) (int, int) {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	pending := int(b.reservedPackets.Load())
 	fixed := bridgeCreditRecordCost(BridgeOutputScope(b.state.Scope), b.state.Through+uint64(b.limits.PendingPackets))
 	available := s.bridgeLookaheadBudget() - s.bridgeExportCostLocked() - int64(pending)*fixed - 5*b.reservedBytes.Load()
@@ -130,7 +130,7 @@ func (b *bridgeOutputHost) signalChange() {
 	}
 }
 func (s *session) holdBridgeCredit() func() {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	s.mu.Lock()
 	b.draining++
 	s.mu.Unlock()
@@ -140,7 +140,7 @@ func (s *session) holdBridgeCredit() func() {
 // The actor may wait here, while ingress, playback and checkpoint settlement
 // keep running. A failed wait has neither paused input nor stopped tasks.
 func (s *session) drainBridgeToFit(deadline time.Time) error {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	timer := time.NewTimer(max(0, time.Until(deadline)))
 	defer timer.Stop()
 	for {

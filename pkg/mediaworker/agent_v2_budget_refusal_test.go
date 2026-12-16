@@ -35,7 +35,7 @@ func TestV2ExportBudgetRefusalRetainsSource(t *testing.T) {
 	require.NotErrorIs(t, err, legacy.ErrSave)
 	require.NotNil(t, w.session(call.id))
 	require.False(t, w.session(call.id).fenced.Load())
-	require.False(t, w.session(call.id).agent.paused)
+	require.False(t, w.session(call.id).unit.agent.paused)
 	require.Zero(t, a.moveSaves, "budget refusal occurs before SaveMoveOnly")
 	releasePressure()
 	_, err = w.ExportSession(call.id)
@@ -50,7 +50,7 @@ func TestV2RestoreBudgetIsNotAgentFailure(t *testing.T) {
 	target := &v2UnitAgent{}
 	w, next := v2UnitSession(t, target)
 	next.state = s.state
-	next.state.Agent = cloneAgentState(s.state.Agent)
+	next.unit.agentState = cloneAgentState(s.unit.agentState)
 	require.True(t, w.reserveMoveBytes(v2MoveWorkerBytes))
 	defer w.moveBytes.Add(-v2MoveWorkerBytes)
 	err := next.initAgent(true, ResumeOptions{Kind: legacy.PlannedMove}, &movePayload{Bytes: []byte("m")})
@@ -66,9 +66,9 @@ func TestV2FlushReservesSaveMoveOnlyDeadline(t *testing.T) {
 	_, s := v2UnitSession(t, a)
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	s.worker.cfg.Agent.CallbackTimeout = time.Second
-	s.agent.queue = make(chan agentInput, 8)
+	s.unit.agent.queue = make(chan agentInput, 8)
 	for range 8 {
-		s.agent.queue <- agentInput{}
+		s.unit.agent.queue <- agentInput{}
 	}
 	// With 1.5 callback budgets left, starting any queued Handle would spend
 	// the full budget that must remain available for SaveMoveOnly. No sleeps

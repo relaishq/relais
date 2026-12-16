@@ -143,15 +143,15 @@ func cloneAgentState(state agentState) agentState {
 func (s *session) initAgent(restoring bool, opts ResumeOptions, move ...*movePayload) error {
 	cfg := s.worker.cfg.Agent
 	factory := cfg.Factory
-	if restoring && s.state.Agent.V2 != nil && cfg.Registrations != nil {
+	if restoring && s.unit.agentState.V2 != nil && cfg.Registrations != nil {
 		var ok bool
-		factory, ok = cfg.Registrations[s.state.Agent.V2.Name]
+		factory, ok = cfg.Registrations[s.unit.agentState.V2.Name]
 		if !ok {
 			return s.agentError(fmt.Errorf("%w: %w", agent.ErrRestore, agentv2.ErrIncompatibleAgent))
 		}
 	}
 	h := &agentHost{instance: factory(s.id), queue: make(chan agentInput, cfg.QueueCapacity), flush: make(chan agentFlush, 1), late: make(chan struct{}, 1)}
-	s.agent = h
+	s.unit.agent = h
 	if adapter, ok := h.instance.(*agenthost.Adapter); ok {
 		var payload *movePayload
 		if len(move) > 0 {
@@ -159,25 +159,25 @@ func (s *session) initAgent(restoring bool, opts ResumeOptions, move ...*movePay
 		}
 		return s.initV2Agent(adapter, restoring, opts, payload)
 	}
-	if restoring && s.state.Agent.V2 != nil {
+	if restoring && s.unit.agentState.V2 != nil {
 		return s.agentError(fmt.Errorf("%w: %w", agent.ErrRestore, agentv2.ErrIncompatibleAgent))
 	}
 	if h.instance == nil {
 		return s.agentError(errors.New("agent: nil factory result"))
 	}
 	if restoring {
-		if s.state.Agent.legacy {
+		if s.unit.agentState.legacy {
 			if _, ok := h.instance.(*agent.Echo); !ok {
 				return s.agentError(agent.ErrVersion)
 			}
-			s.state.Agent.State, _ = h.instance.Save(s.ctx)
-			s.state.Agent.legacy = false
+			s.unit.agentState.State, _ = h.instance.Save(s.ctx)
+			s.unit.agentState.legacy = false
 		}
-		if err := s.validateAgentState(s.state.Agent.State); err != nil {
+		if err := s.validateAgentState(s.unit.agentState.State); err != nil {
 			return s.agentError(err)
 		}
-		_ = s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent})
-		if err := s.agentCall(func(ctx context.Context) error { return restoreAgent(ctx, h.instance, s.state.Agent.State) }); err != nil {
+		_ = s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState})
+		if err := s.agentCall(func(ctx context.Context) error { return restoreAgent(ctx, h.instance, s.unit.agentState.State) }); err != nil {
 			return s.agentError(fmt.Errorf("%w: %w", agent.ErrRestore, err))
 		}
 		kind := opts.Kind
@@ -188,7 +188,7 @@ func (s *session) initAgent(restoring bool, opts ResumeOptions, move ...*movePay
 			}
 		}
 		notice := agent.ResumeNotice{Kind: kind, CheckpointAge: opts.CheckpointAge, SnapshotAge: opts.SnapshotAge,
-			InputMayBeDuplicated: opts.InputMayBeDuplicated, DuplicateWindows: slices.Clone(opts.DuplicateWindows), Progress: s.state.Agent.Progress}
+			InputMayBeDuplicated: opts.InputMayBeDuplicated, DuplicateWindows: slices.Clone(opts.DuplicateWindows), Progress: s.unit.agentState.Progress}
 		if err := s.agentCall(func(ctx context.Context) error { return h.instance.Resume(ctx, notice) }); err != nil {
 			return s.agentError(fmt.Errorf("%w: %w", agent.ErrRestore, err))
 		}
@@ -209,9 +209,9 @@ func (s *session) initAgent(restoring bool, opts ResumeOptions, move ...*movePay
 	}); err != nil {
 		return s.agentError(fmt.Errorf("%w: %w", agent.ErrSave, err))
 	}
-	s.state.Agent.State = state
-	s.state.Agent.Revision++
-	h.latest = cloneAgentState(s.state.Agent)
+	s.unit.agentState.State = state
+	s.unit.agentState.Revision++
+	h.latest = cloneAgentState(s.unit.agentState)
 	return nil
 }
 
@@ -251,14 +251,14 @@ func (s *session) agentCall(fn func(context.Context) error, waitLate ...bool) er
 		if len(waitLate) == 0 || !waitLate[0] {
 			return ctx.Err()
 		}
-		s.agent.overdue.Store(true)
+		s.unit.agent.overdue.Store(true)
 		select {
-		case s.agent.late <- struct{}{}:
+		case s.unit.agent.late <- struct{}{}:
 		default:
 		}
 		select {
 		case <-done:
-			s.agent.overdue.Store(false)
+			s.unit.agent.overdue.Store(false)
 			return ctx.Err()
 		case <-s.ctx.Done():
 			return s.ctx.Err()
@@ -287,7 +287,7 @@ func (s *session) agentError(err error) error {
 }
 
 func (s *session) enqueueAudio(in *rtp.Packet, header rtp.Header) {
-	h := s.agent
+	h := s.unit.agent
 	if h == nil || h.paused || h.overdue.Load() || s.ctx.Err() != nil {
 		s.worker.agents.drops.Add(1)
 		return
@@ -304,17 +304,17 @@ func (s *session) enqueueAudio(in *rtp.Packet, header rtp.Header) {
 func (s *session) publishAgent() {
 	s.mu.Lock()
 	if !s.fenced.Load() && s.ctx.Err() == nil {
-		s.state.Agent = cloneAgentState(s.agent.latest)
-		if s.agent.v2 != nil {
-			s.state.Agent.V2.Playback = s.playbackSnapshotLocked()
-			s.projectBridgeLocked(s.state.Agent.V2)
+		s.unit.agentState = cloneAgentState(s.unit.agent.latest)
+		if s.unit.agent.v2 != nil {
+			s.unit.agentState.V2.Playback = s.playbackSnapshotLocked()
+			s.projectBridgeLocked(s.unit.agentState.V2)
 		}
 	}
 	s.mu.Unlock()
 }
 
 func (s *session) processAudio(in agentInput) error {
-	h := s.agent
+	h := s.unit.agent
 	if h.v2 != nil {
 		return s.processV2Audio(in)
 	}
@@ -386,19 +386,19 @@ func (s *session) processAudio(in agentInput) error {
 }
 
 func (s *session) agentLoop() {
-	if s.agent == nil {
+	if s.unit.agent == nil {
 		return
 	}
-	if s.agent.v2 != nil {
+	if s.unit.agent.v2 != nil {
 		s.v2AgentLoop()
 		return
 	}
-	if _, echo := s.agent.instance.(*agent.Echo); echo {
+	if _, echo := s.unit.agent.instance.(*agent.Echo); echo {
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
-			case request := <-s.agent.flush:
+			case request := <-s.unit.agent.flush:
 				request.done <- nil
 			}
 		}
@@ -406,7 +406,7 @@ func (s *session) agentLoop() {
 	for {
 		// A move request takes priority over starting another queued callback.
 		select {
-		case request := <-s.agent.flush:
+		case request := <-s.unit.agent.flush:
 			if !s.finishAgentFlush(request) {
 				return
 			}
@@ -416,11 +416,11 @@ func (s *session) agentLoop() {
 		select {
 		case <-s.ctx.Done():
 			return
-		case request := <-s.agent.flush:
+		case request := <-s.unit.agent.flush:
 			if !s.finishAgentFlush(request) {
 				return
 			}
-		case in := <-s.agent.queue:
+		case in := <-s.unit.agent.queue:
 			if err := s.processAudio(in); err != nil {
 				s.agentFailed(err)
 				return
@@ -434,7 +434,7 @@ func (s *session) agentLoop() {
 // already consumed. Enqueue is paused; the caller may also discard this queue.
 func (s *session) finishAgentFlush(request agentFlush) bool {
 	if request.moveOnly != nil {
-		if s.agent.v2.bridge != nil {
+		if s.unit.agent.v2.bridge != nil {
 			s.mu.Lock()
 			refusal := s.bridgeExportRefusalLocked()
 			s.mu.Unlock()
@@ -449,7 +449,7 @@ func (s *session) finishAgentFlush(request agentFlush) bool {
 				return true
 			}
 		}
-		if err := s.validateTaskMoves(s.agent.latest.V2.Tasks, &movePayload{Tasks: s.taskMoveViews()}); err != nil {
+		if err := s.validateTaskMoves(s.unit.agent.latest.V2.Tasks, &movePayload{Tasks: s.taskMoveViews()}); err != nil {
 			s.log.Warnf("session %s: export preflight incompatible: %v", s.id, err)
 			request.done <- errors.Join(ErrExportIncompatible, err)
 			return true
@@ -462,7 +462,7 @@ func (s *session) finishAgentFlush(request agentFlush) bool {
 			request.done <- err
 			return true
 		}
-		s.agent.paused = true
+		s.unit.agent.paused = true
 		s.mu.Unlock()
 		s.stopTaskAttempts()
 	}
@@ -474,7 +474,7 @@ func (s *session) finishAgentFlush(request agentFlush) bool {
 drain:
 	for time.Until(request.deadline) >= reserve {
 		select {
-		case in := <-s.agent.queue:
+		case in := <-s.unit.agent.queue:
 			err = s.processAudio(in)
 			if errors.Is(err, errTaskAdmissionBackpressure) {
 				// Export the last accepted pair; the relay replays unconsumed input on
@@ -519,13 +519,13 @@ drain:
 }
 
 func (s *session) dropAgentQueue() {
-	if s.agent.v2 != nil && s.agent.v2.pendingInput != nil {
-		s.agent.v2.pendingInput = nil
+	if s.unit.agent.v2 != nil && s.unit.agent.v2.pendingInput != nil {
+		s.unit.agent.v2.pendingInput = nil
 		s.worker.agents.drops.Add(1)
 	}
 	for {
 		select {
-		case <-s.agent.queue:
+		case <-s.unit.agent.queue:
 			s.worker.agents.drops.Add(1)
 		default:
 			return
@@ -534,7 +534,7 @@ func (s *session) dropAgentQueue() {
 }
 
 func (s *session) agentFailed(err error) {
-	if s.ctx.Err() != nil || s.agent == nil || !s.agent.failed.CompareAndSwap(false, true) {
+	if s.ctx.Err() != nil || s.unit.agent == nil || !s.unit.agent.failed.CompareAndSwap(false, true) {
 		return
 	}
 	s.log.Warnf("session %s: %v", s.id, s.agentError(err))
@@ -548,34 +548,34 @@ func (s *session) agentFailed(err error) {
 }
 
 func (s *session) flushAgent(moveOnly ...chan agentMoveExport) error {
-	if s.agent == nil {
+	if s.unit.agent == nil {
 		return nil
 	}
-	if _, echo := s.agent.instance.(*agent.Echo); echo {
+	if _, echo := s.unit.agent.instance.(*agent.Echo); echo {
 		return nil // Echo has no pending callbacks; fence atomically under mu.
 	}
-	if len(moveOnly) > 0 && s.agent.v2 != nil && s.agent.v2.bridge != nil {
+	if len(moveOnly) > 0 && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil {
 		release := s.holdBridgeCredit()
 		defer release()
 	}
 	if len(moveOnly) == 0 {
 		s.mu.Lock()
-		s.agent.paused = true
+		s.unit.agent.paused = true
 		s.mu.Unlock()
 	}
-	budget := min(time.Duration(cap(s.agent.queue)+2)*s.worker.cfg.Agent.CallbackTimeout, relay.DefaultHoldTimeout/2)
+	budget := min(time.Duration(cap(s.unit.agent.queue)+2)*s.worker.cfg.Agent.CallbackTimeout, relay.DefaultHoldTimeout/2)
 	request := agentFlush{done: make(chan error, 1), deadline: time.Now().Add(budget)}
 	if len(moveOnly) > 0 {
 		request.moveOnly = moveOnly[0]
 	}
 	// A callback already quarantined before the move cannot produce a safe
 	// export. Queue exhaustion alone never makes a healthy agent terminal.
-	if s.agent.overdue.Load() {
+	if s.unit.agent.overdue.Load() {
 		s.agentFailed(context.DeadlineExceeded)
 		return context.DeadlineExceeded
 	}
 	select {
-	case s.agent.flush <- request:
+	case s.unit.agent.flush <- request:
 	case <-s.ctx.Done():
 		return s.ctx.Err()
 	}
@@ -595,8 +595,8 @@ func (s *session) flushAgent(moveOnly ...chan agentMoveExport) error {
 			expired = nil
 			// The one in-flight callback may still meet its own deadline.
 			// Wait for its paired publication, or actual quarantine below.
-		case <-s.agent.late:
-			if s.agent.overdue.Load() {
+		case <-s.unit.agent.late:
+			if s.unit.agent.overdue.Load() {
 				s.agentFailed(context.DeadlineExceeded)
 				return context.DeadlineExceeded
 			}
@@ -620,8 +620,8 @@ func (s *session) sendAgentAudio(header rtp.Header, payload []byte, state agentS
 }
 
 func (s *session) sendAgentAudioLocked(header rtp.Header, payload []byte, state agentState) error {
-	changed := !agentStateEqual(s.state.Agent, state)
-	s.state.Agent = cloneAgentState(state)
+	changed := !agentStateEqual(s.unit.agentState, state)
+	s.unit.agentState = cloneAgentState(state)
 	if changed {
 		s.unit.checkpoint.request()
 	}
@@ -672,7 +672,7 @@ func (w *Worker) SessionAgent(id string) (agent.State, agent.Progress, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state := cloneAgentState(s.state.Agent)
+	state := cloneAgentState(s.unit.agentState)
 	return state.State, state.Progress, nil
 }
 

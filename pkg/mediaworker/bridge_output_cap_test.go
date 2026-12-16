@@ -51,9 +51,9 @@ func TestBridgeOutputCapWithObserverWork(t *testing.T) {
 			require.NoError(t, s.reserveV2ExportScratch())
 			held := s.exportScratch.bytes.Load()
 			cost := s.bridgeExportCostLocked()
-			require.Equal(t, cost, s.moveReserved+s.agent.v2.bridge.memory.Load()+held, "credit and export share one model")
+			require.Equal(t, cost, s.moveReserved+s.unit.agent.v2.bridge.memory.Load()+held, "credit and export share one model")
 			require.LessOrEqual(t, cost, s.bridgeLookaheadBudget())
-			s.agent.paused = true
+			s.unit.agent.paused = true
 			s.mu.Unlock()
 			image, err := s.saveV2MoveOnly(context.Background())
 			require.NoError(t, err)
@@ -61,7 +61,7 @@ func TestBridgeOutputCapWithObserverWork(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, validateV2Wire(encoded))
 			require.GreaterOrEqual(t, held, 3*int64(len(encoded)))
-			require.LessOrEqual(t, cost+int64(s.agent.v2.bridge.limits.ExportHeadroomBytes), int64(1<<20))
+			require.LessOrEqual(t, cost+int64(s.unit.agent.v2.bridge.limits.ExportHeadroomBytes), int64(1<<20))
 			t.Logf("packet_bytes=%d requests=%d owned_actor=%d packets=%d media=%s cost=%d scratch=%d encoded=%d", size, s.moveRequestBytes.Load(), s.moveReserved, count, time.Duration(count)*20*time.Millisecond, cost, held, len(encoded))
 		})
 	}
@@ -79,9 +79,9 @@ func TestBridgeOutputMaximumObserversMoveAtCap(t *testing.T) {
 				require.Positive(t, count)
 				// Park only playback: the production actor can still finish the move.
 				s.mu.Lock()
-				s.agent.v2.playback.initialized = true
-				s.agent.v2.playback.nextTS = s.state.Audio.InitialTS
-				s.agent.v2.playback.nextAt = s.taskClockLocked().Add(time.Hour)
+				s.unit.agent.v2.playback.initialized = true
+				s.unit.agent.v2.playback.nextTS = s.state.Audio.InitialTS
+				s.unit.agent.v2.playback.nextAt = s.taskClockLocked().Add(time.Hour)
 				s.mu.Unlock()
 				startBridgeActor(t, s)
 				synctest.Wait()
@@ -93,7 +93,7 @@ func TestBridgeOutputMaximumObserversMoveAtCap(t *testing.T) {
 				require.Len(t, cut.AgentMoveOnly.Bridge.Queue, count)
 				require.Len(t, cut.AgentMoveOnly.Tasks, 2)
 				require.Equal(t, uint64(count), cut.State.Agent.V2.Bridge.Through)
-				require.False(t, s.agent.failed.Load())
+				require.False(t, s.unit.agent.failed.Load())
 				t.Logf("planned export packet_bytes=%d queued=%d wire_bytes=%d", size, count, len(data))
 			})
 		})
@@ -106,8 +106,8 @@ func TestBridgeOutputActorWorkAfterCreditCut(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			rig, scope := newBridgeRig(t, false)
 			s := rig.s
-			s.agent.v2.bridge.limits.ObserverRequestBytes = 32 << 10
-			s.agent.v2.bridge.limits.ObserverMailboxBytes = 8 << 10
+			s.unit.agent.v2.bridge.limits.ObserverRequestBytes = 32 << 10
+			s.unit.agent.v2.bridge.limits.ObserverMailboxBytes = 8 << 10
 			count := fillBridgeToCap(t, s, scope, size)
 			require.Positive(t, count)
 			maximumBridgeObservers(t, rig) // two 16 KiB requests, after filling without observers

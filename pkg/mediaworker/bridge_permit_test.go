@@ -33,7 +33,7 @@ func permitRig(t *testing.T, store *permitRenewStore, ttl time.Duration) (*sessi
 	s.worker.log = logging.NewDefaultLoggerFactory().NewLogger("permit-test")
 	s.unit.lease = sessionstore.Lease{SessionID: s.id, Epoch: scope.Epoch}
 	s.worker.cfg.Relay = &RelayConfig{Owners: store, LeaseTTL: ttl}
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	b.durable = cloneBridgeState(b.state)
 	b.checkpointSeq = 1
 	return s, scope
@@ -83,9 +83,9 @@ func TestBridgePermitLeaseTTLAndScopeAndDurability(t *testing.T) {
 		wrong := scope
 		wrong.Generation++
 		require.Zero(t, s.worker.BridgePermitRemaining(wrong))
-		s.agent.v2.bridge.durable = nil
+		s.unit.agent.v2.bridge.durable = nil
 		require.Zero(t, s.worker.BridgePermitRemaining(scope), "no provider work before fenced lineage checkpoint")
-		s.agent.v2.bridge.durable = cloneBridgeState(s.agent.v2.bridge.state)
+		s.unit.agent.v2.bridge.durable = cloneBridgeState(s.unit.agent.v2.bridge.state)
 		s.fenced.Store(true)
 		require.Zero(t, s.worker.BridgePermitRemaining(scope))
 	})
@@ -98,7 +98,7 @@ func TestBridgeStoppedPermitsRefuseExportBeforePause(t *testing.T) {
 	require.NoError(t, err)
 	s.mu.Lock()
 	err = s.reserveV2ExportScratch()
-	paused, fenced, held := s.agent.paused, s.fenced.Load(), s.exportScratch != nil
+	paused, fenced, held := s.unit.agent.paused, s.fenced.Load(), s.exportScratch != nil
 	s.mu.Unlock()
 	require.ErrorIs(t, err, ErrBridgeRevoked)
 	require.False(t, paused)
@@ -111,11 +111,11 @@ func TestBridgePausedExportRefusesConcurrentPermitStop(t *testing.T) {
 	rig, scope := newBridgeRig(t, false)
 	s := rig.s
 	s.mu.Lock()
-	s.agent.paused = true
+	s.unit.agent.paused = true
 	s.mu.Unlock()
 	_, err := s.worker.StopBridgePermits(scope)
 	require.ErrorIs(t, err, ErrBridgeOutputMoving)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	require.True(t, s.agent.v2.bridge.permit.stopped.IsZero())
+	require.True(t, s.unit.agent.v2.bridge.permit.stopped.IsZero())
 }

@@ -19,10 +19,10 @@ func TestAdmissionTimingUsesProductionPaths(t *testing.T) {
 	require.Positive(t, legacySession.worker.metrics.admissionWallNS.Load())
 	s := componentWriterSession(t, sessionstore.NewMemory(), true)
 	s.worker.splitLimits = SnapshotLimits{}.splitDefaults()
-	s.agent = &agentHost{latest: cloneAgentState(s.state.Agent), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{}, s.snapshotLimits(), true)}}}
+	s.unit.agent = &agentHost{latest: cloneAgentState(s.unit.agentState), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{}, s.snapshotLimits(), true)}}}
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	before := s.worker.metrics.admissionCalls.Load()
-	_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: cloneAgentState(s.state.Agent), prior: s.agent.latest})
+	_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: cloneAgentState(s.unit.agentState), prior: s.unit.agent.latest})
 	require.NoError(t, err)
 	require.Equal(t, before+1, s.worker.metrics.admissionCalls.Load())
 	require.Positive(t, s.worker.metrics.admissionWallNS.Load())

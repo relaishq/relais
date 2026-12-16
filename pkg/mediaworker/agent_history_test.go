@@ -30,7 +30,7 @@ func TestSDKHistorySaveRestorePair(t *testing.T) {
 	original := agent.State{Version: 1, Bytes: []byte("working"), History: []byte("previous user: 你好\x00\xff; previous reply")}
 	a := &v2UnitAgent{state: cloneV2State(original)}
 	_, source := historyUnitSession(t, a, agent.Limits{})
-	require.Equal(t, original.History, source.state.Agent.History)
+	require.Equal(t, original.History, source.unit.agentState.History)
 	w := source.worker
 	w.mu.Lock()
 	w.sessions[source.id] = source
@@ -40,22 +40,22 @@ func TestSDKHistorySaveRestorePair(t *testing.T) {
 	require.Equal(t, len(original.History), status.HistoryBytes)
 	// App-owned Save buffers cannot mutate the accepted pair.
 	a.state.Bytes[0], a.state.History[0] = 'X', 'X'
-	require.Equal(t, original.Bytes, source.state.Agent.State.Bytes)
-	require.Equal(t, original.History, source.state.Agent.History)
+	require.Equal(t, original.Bytes, source.unit.agentState.State.Bytes)
+	require.Equal(t, original.History, source.unit.agentState.History)
 	snap := componentFixture(t)
-	snap.State.Agent = cloneAgentState(source.state.Agent)
-	snap.split = &componentSnapshotState{history: bytes.Clone(source.state.Agent.History)}
+	snap.State.Agent = cloneAgentState(source.unit.agentState)
+	snap.split = &componentSnapshotState{history: bytes.Clone(source.unit.agentState.History)}
 	data, err := json.Marshal(snap)
 	require.NoError(t, err)
 	decoded, err := decodeSnapshot(data)
 	require.NoError(t, err)
 	b := &v2UnitAgent{state: agent.State{Version: 1}, callback: func(context.Context) {}}
 	_, target := v2UnitSession(t, b)
-	target.state = decoded.State
+	target.adoptSnapshotState(decoded.State)
 	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{snapshot: decoded}))
 	require.NoError(t, target.initAgent(true, ResumeOptions{Kind: legacy.Takeover}))
 	require.Equal(t, original.History, b.state.History)
-	require.Equal(t, original.History, target.state.Agent.History)
+	require.Equal(t, original.History, target.unit.agentState.History)
 	require.Equal(t, legacy.Takeover, b.lastEvent.Resume.Kind)
 	require.True(t, target.componentMode)
 	require.False(t, target.worker.cfg.SplitCheckpoints)
@@ -91,11 +91,11 @@ func TestSDKHistoryDefaultProfiles(t *testing.T) {
 				}
 				require.Equal(t, working, args.MaxStateBytes)
 				require.Equal(t, history, args.MaxHistoryBytes)
-				require.Equal(t, limits, *s.state.Agent.V2.Limits, "declared identity stays unchanged")
+				require.Equal(t, limits, *s.unit.agentState.V2.Limits, "declared identity stays unchanged")
 				if !split {
-					saved := s.state
+					saved := s.snapshotState()
 					saved.Agent = cloneAgentState(saved.Agent)
-					s.state = saved
+					s.adoptSnapshotState(saved)
 					require.NoError(t, s.initAgent(true, ResumeOptions{Kind: legacy.Takeover}))
 					require.Equal(t, working, args.MaxStateBytes)
 					require.Equal(t, history, args.MaxHistoryBytes)
@@ -113,11 +113,11 @@ func TestSDKHistoryLimitRefusesPair(t *testing.T) {
 	input := legacy.Input{Progress: legacy.Progress{SSRC: 42, Index: 7}}
 	_, eventErr0 := (acceptedEvents{s}).submit(agent.Event{ID: "input", Kind: agent.AudioInput, Input: &input}, eventLive)
 	require.NoError(t, eventErr0)
-	require.Equal(t, []byte("prior"), s.state.Agent.History)
-	require.Equal(t, []byte("accepted"), s.state.Agent.State.Bytes)
+	require.Equal(t, []byte("prior"), s.unit.agentState.History)
+	require.Equal(t, []byte("accepted"), s.unit.agentState.State.Bytes)
 	require.Equal(t, []byte("prior"), a.state.History, "Restore rolls back both fields")
-	require.Len(t, s.state.Agent.V2.Capacity, 1)
-	require.Equal(t, agent.Capacity, s.state.Agent.V2.Capacity[0].result().Outcome)
+	require.Len(t, s.unit.agentState.V2.Capacity, 1)
+	require.Equal(t, agent.Capacity, s.unit.agentState.V2.Capacity[0].result().Outcome)
 	require.NoError(t, s.ctx.Err())
 }
 
@@ -131,23 +131,23 @@ func TestSDKHistoryChurnRefusesBeforeAcceptance(t *testing.T) {
 	input := legacy.Input{Progress: legacy.Progress{SSRC: 42, Index: 7}}
 	_, eventErr1 := (acceptedEvents{s}).submit(agent.Event{ID: "input", Kind: agent.AudioInput, Input: &input}, eventLive)
 	require.NoError(t, eventErr1)
-	require.Equal(t, bytes.Repeat([]byte{'a'}, 8192), s.state.Agent.History)
-	require.Len(t, s.state.Agent.V2.Capacity, 1)
+	require.Equal(t, bytes.Repeat([]byte{'a'}, 8192), s.unit.agentState.History)
+	require.Len(t, s.unit.agentState.V2.Capacity, 1)
 	require.NoError(t, s.ctx.Err())
 	// The refusal is delivered in its own transaction, then an ordinary input
 	// continues without changing history or slowing transport cadence.
 	a.callback = nil
 	_, err := s.deliverTaskResult()
 	require.NoError(t, err)
-	require.Empty(t, s.state.Agent.V2.Capacity)
+	require.Empty(t, s.unit.agentState.V2.Capacity)
 	_, eventErr2 := (acceptedEvents{s}).submit(agent.Event{ID: "next-input", Kind: agent.AudioInput, Input: &input}, eventLive)
 	require.NoError(t, eventErr2)
-	require.EqualValues(t, 2, s.state.Agent.Progress.Consumed)
+	require.EqualValues(t, 2, s.unit.agentState.Progress.Consumed)
 	restoreCheckpointQuota(t, s, float64(s.snapshotLimits().BurstBytes), s.taskNow())
 	a.callback = func(context.Context) { a.state.History = bytes.Repeat([]byte{'c'}, 8192) }
 	_, eventErr3 := (acceptedEvents{s}).submit(agent.Event{ID: "refilled-input", Kind: agent.AudioInput, Input: &input}, eventLive)
 	require.NoError(t, eventErr3)
-	require.Equal(t, bytes.Repeat([]byte{'c'}, 8192), s.state.Agent.History)
+	require.Equal(t, bytes.Repeat([]byte{'c'}, 8192), s.unit.agentState.History)
 }
 
 func TestSDKHistoryLegacyRefusesNonempty(t *testing.T) {
@@ -207,13 +207,13 @@ func TestSplitColdWritesPreserveHotAndDebitMetadata(t *testing.T) {
 func TestSplitSaveAndCaptureAgreeAtEncodedBoundary(t *testing.T) {
 	s := componentWriterSession(t, sessionstore.NewMemory(), true)
 	setComponentTestHistory(s, bytes.Repeat([]byte{'h'}, 8192))
-	s.agent = &agentHost{latest: cloneAgentState(s.state.Agent), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{MaxStateBytes: 64 << 10}, s.snapshotLimits(), true)}}}
-	candidate := cloneAgentState(s.state.Agent)
+	s.unit.agent = &agentHost{latest: cloneAgentState(s.unit.agentState), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{MaxStateBytes: 64 << 10}, s.snapshotLimits(), true)}}}
+	candidate := cloneAgentState(s.unit.agentState)
 	low, high := 0, 8193
 	for low+1 < high {
 		mid := (low + high) / 2
 		candidate.State.Bytes = make([]byte, mid)
-		_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+		_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 		if err != nil {
 			require.ErrorIs(t, err, agent.ErrCapacity)
 			high = mid
@@ -223,23 +223,23 @@ func TestSplitSaveAndCaptureAgreeAtEncodedBoundary(t *testing.T) {
 	}
 	require.Positive(t, low)
 	candidate.State.Bytes = make([]byte, low)
-	_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 	require.NoError(t, err)
 	err = persistCheckpointCandidate(t, s, candidate)
 	require.NoError(t, err)
 	candidate.State.Bytes = make([]byte, low+1)
-	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 	require.ErrorIs(t, err, agent.ErrCapacity)
 	err = persistCheckpointCandidate(t, s, candidate)
 	require.ErrorIs(t, err, agent.ErrCapacity)
 	// Larger explicitly configured components require matching actual budgets.
 	s.worker.splitLimits = SnapshotLimits{MaxBytes: 16384, BytesPerSecond: 200000, BurstBytes: 80000}.splitDefaults()
-	s.agent.v2.registration.Bounds.MaxHistoryBytes = 12288
+	s.unit.agent.v2.registration.Bounds.MaxHistoryBytes = 12288
 	restoreCheckpointQuota(t, s, float64(s.snapshotLimits().BurstBytes), s.taskNow())
 	candidate.State.Bytes = make([]byte, 8192)
 	candidate.History = make([]byte, 12288)
 	require.NoError(t, s.validateV2StateMetadata(v2State(candidate)))
-	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 	require.NoError(t, err)
 	err = persistCheckpointCandidate(t, s, candidate)
 	require.NoError(t, err)
@@ -303,7 +303,7 @@ func TestSplitPlannedMoveCarriesQuotaAndHistory(t *testing.T) {
 	resumed := target.session(call.id)
 	require.True(t, resumed.componentMode)
 	resumed.mu.Lock()
-	require.Equal(t, history, resumed.state.Agent.History)
+	require.Equal(t, history, resumed.unit.agentState.History)
 	resumed.mu.Unlock()
 	remaining := float64(checkpointQuota(t, resumed))
 	require.Less(t, remaining, float64(25000), "the bridge cannot mint a fresh 40960-byte burst")
@@ -337,7 +337,7 @@ func TestSplitHistoryChurnKeepsTransportCheckpoints(t *testing.T) {
 	defer client.Close()
 	s := w.session(call.id)
 	require.Eventually(t, func() bool { return checkpointKnown(s) }, 2*time.Second, time.Millisecond)
-	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.state.Agent.V2.Started }, 2*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.unit.agentState.V2.Started }, 2*time.Second, time.Millisecond)
 	w.paused.Store(true)
 
 	s.unit.checkpoint.wait()
@@ -351,8 +351,8 @@ func TestSplitHistoryChurnKeepsTransportCheckpoints(t *testing.T) {
 		_, err := w.AgentControl(ctx, call.id, agent.ControlMessage{ID: fmt.Sprint(i), Sequence: 1, Name: "remember", Data: []byte{'b'}})
 		require.ErrorIs(t, err, agent.ErrCapacity)
 		s.mu.Lock()
-		require.Equal(t, bytes.Repeat([]byte{'a'}, 8192), s.state.Agent.History)
-		require.Zero(t, s.state.Agent.V2.ControlHigh, "refusal cannot consume the sequence")
+		require.Equal(t, bytes.Repeat([]byte{'a'}, 8192), s.unit.agentState.History)
+		require.Zero(t, s.unit.agentState.V2.ControlHigh, "refusal cannot consume the sequence")
 		s.mu.Unlock()
 	}
 	restoreCheckpointQuota(t, s, float64(s.snapshotLimits().BurstBytes), s.taskNow())
@@ -383,7 +383,7 @@ func TestSplitSideEffectLaunchWaitsForForcedBarrier(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}}}, force: make(chan struct{}, 1), emissions: make(chan taskEmission)}
-	s.agent = &agentHost{latest: cloneAgentState(s.state.Agent), v2: h}
+	s.unit.agent = &agentHost{latest: cloneAgentState(s.unit.agentState), v2: h}
 	spec := agent.TaskSpec{Step: "effect", Kind: "effect/v1", Class: agent.SideEffecting, Resume: agent.Retry, Request: []byte("request")}
 	intent := taskIntent{ID: "stable-effect", Step: spec.Step, Kind: spec.Kind, Class: spec.Class, Resume: spec.Resume, Digest: taskDigest(spec), Phase: taskNever, Request: spec.Request, RequestLength: len(spec.Request)}
 	h.tasks = []*localTask{{intent: intent, request: spec.Request, terminalBytes: taskTerminalBytes(intent)}}

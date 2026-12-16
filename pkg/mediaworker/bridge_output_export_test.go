@@ -18,7 +18,7 @@ func TestBridgeOutputExportCapacity(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			rig, scope := newBridgeRig(t, false)
 			s := rig.s
-			rig.app.state.Bytes = make([]byte, s.agent.v2.registration.Bounds.MaxStateBytes)
+			rig.app.state.Bytes = make([]byte, s.unit.agent.v2.registration.Bounds.MaxStateBytes)
 			rig.app.state.History = make([]byte, 8192)
 			_, initialErr := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 			require.NoError(t, initialErr)
@@ -49,7 +49,7 @@ func TestBridgeOutputExportCapacity(t *testing.T) {
 			// history, transport and the scoped digest/receipt ledger.
 			fit, sc := newBridgeRig(t, false)
 			ss := fit.s
-			fit.app.state.Bytes = make([]byte, ss.agent.v2.registration.Bounds.MaxStateBytes)
+			fit.app.state.Bytes = make([]byte, ss.unit.agent.v2.registration.Bounds.MaxStateBytes)
 			fit.app.state.History = make([]byte, 8192)
 			_, err := (acceptedEvents{ss}).submit(agent.Event{Kind: agent.Started}, eventLive)
 			require.NoError(t, err)
@@ -66,15 +66,15 @@ func TestBridgeOutputExportCapacity(t *testing.T) {
 				require.NoError(t, scratchErr)
 			}
 			held := ss.exportScratch.bytes.Load()
-			live := ss.agent.v2.bridge.memory.Load() + ss.moveReserved
-			ss.agent.paused = true
+			live := ss.unit.agent.v2.bridge.memory.Load() + ss.moveReserved
+			ss.unit.agent.paused = true
 			ss.mu.Unlock()
 			image, err := ss.saveV2MoveOnly(context.Background())
 			require.NoError(t, err)
 			encoded, err := ss.unit.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio})
 			require.NoError(t, err)
 			require.NoError(t, validateV2Wire(encoded))
-			require.LessOrEqual(t, live+held+int64(ss.agent.v2.bridge.limits.ExportHeadroomBytes), int64(1<<20))
+			require.LessOrEqual(t, live+held+int64(ss.unit.agent.v2.bridge.limits.ExportHeadroomBytes), int64(1<<20))
 			require.GreaterOrEqual(t, held, 3*int64(len(encoded)), "reserve growing JSON encoder buffer and returned bytes")
 			t.Logf("encoded=%d live=%d scratch=%d total=%d", len(encoded), live, held, live+held)
 		})
@@ -113,13 +113,13 @@ func TestBridgeOutputCheckpointDuringExportPreservesCut(t *testing.T) {
 				paceBridge(t, s)
 				submitBridge(t, s, scope, 1, 2)
 			}
-			through := s.agent.v2.bridge.state.Sent
+			through := s.unit.agent.v2.bridge.state.Sent
 			require.NoError(t, s.worker.AdvanceBridgeReplayHorizon(scope, through))
-			ack := cloneAgentState(s.state.Agent)
+			ack := cloneAgentState(s.unit.agentState)
 			s.publishAgent()
 			s.mu.Lock()
 			err = s.reserveV2ExportScratch()
-			s.agent.paused = true
+			s.unit.agent.paused = true
 			s.mu.Unlock()
 			require.NoError(t, err)
 			image, err := s.saveV2MoveOnly(context.Background())
@@ -133,17 +133,17 @@ func TestBridgeOutputCheckpointDuringExportPreservesCut(t *testing.T) {
 			require.NoError(t, err)
 			target, _ := newBridgeRig(t, false)
 			dst := target.s
-			dst.agent.latest, dst.state.Agent = cloneAgentState(snap.State.Agent), cloneAgentState(snap.State.Agent)
-			dst.agent.v2.bridge = newBridgeOutputHost(BridgeOutputLimits{})
-			dst.agent.v2.playback = playbackRuntime{bridge: dst.agent.v2.bridge}
+			dst.unit.agent.latest, dst.unit.agentState = cloneAgentState(snap.State.Agent), cloneAgentState(snap.State.Agent)
+			dst.unit.agent.v2.bridge = newBridgeOutputHost(BridgeOutputLimits{})
+			dst.unit.agent.v2.playback = playbackRuntime{bridge: dst.unit.agent.v2.bridge}
 			require.NoError(t, dst.restoreBridgeOutput(snap.AgentMoveOnly), "frozen image and actor snapshot must match")
 			// Rollback releases the cut. An unchanged acknowledgement must still
 			// compact the deferred records and empty turn on its next delivery.
 			s.mu.Lock()
-			s.agent.paused = false
+			s.unit.agent.paused = false
 			s.fenced.Store(false)
 			s.bridgeCheckpointedLocked(ack, 7)
-			records, turns := len(s.agent.v2.bridge.records), len(s.agent.v2.bridge.state.Turns)
+			records, turns := len(s.unit.agent.v2.bridge.records), len(s.unit.agent.v2.bridge.state.Turns)
 			s.mu.Unlock()
 			if empty {
 				require.Zero(t, turns)
@@ -162,11 +162,11 @@ func TestBridgeOutputCheckpointWhileFencedDefersCompaction(t *testing.T) {
 	require.NoError(t, s.worker.AdvanceBridgeReplayHorizon(scope, 1))
 	s.mu.Lock()
 	s.fenced.Store(true)
-	s.bridgeCheckpointedLocked(cloneAgentState(s.state.Agent), 1)
-	held := len(s.agent.v2.bridge.records)
+	s.bridgeCheckpointedLocked(cloneAgentState(s.unit.agentState), 1)
+	held := len(s.unit.agent.v2.bridge.records)
 	s.fenced.Store(false)
 	s.mu.Unlock()
 	require.Equal(t, 1, held)
 	require.NoError(t, s.worker.AdvanceBridgeReplayHorizon(scope, 1))
-	require.Empty(t, s.agent.v2.bridge.records)
+	require.Empty(t, s.unit.agent.v2.bridge.records)
 }

@@ -57,7 +57,7 @@ func ptrControlAck(n uint64) *uint64 { return &n }
 func TestCheckpointHostPreflightDoesNotReserveOrPublish(t *testing.T) {
 	store := &fixedCheckpointClockStore{Memory: sessionstore.NewMemory(), now: time.Now()}
 	s := componentWriterSession(t, store, true)
-	s.agent = &agentHost{latest: cloneAgentState(s.state.Agent), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{}, s.snapshotLimits(), true)}}}
+	s.unit.agent = &agentHost{latest: cloneAgentState(s.unit.agentState), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{}, s.snapshotLimits(), true)}}}
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	debit := s.worker.metrics.snapshotDebitBytes.Load()
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
@@ -65,7 +65,7 @@ func TestCheckpointHostPreflightDoesNotReserveOrPublish(t *testing.T) {
 	// A real required hot write can spend exactly this amount. A history hold
 	// would preserve another maximum hot write and refuse it.
 	restoreCheckpointQuota(t, s, float64(hot), store.now.Add(time.Hour))
-	before := cloneAgentState(s.state.Agent)
+	before := cloneAgentState(s.unit.agentState)
 	balance := checkpointQuota(t, s)
 	envelope := *cloneAgentState(before).V2
 	original := *cloneAgentState(before).V2
@@ -80,7 +80,7 @@ func TestCheckpointHostPreflightDoesNotReserveOrPublish(t *testing.T) {
 	_, refused := s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: oversize, effects: &agent.Effects{}}})
 	require.ErrorIs(t, refused, agent.ErrCapacity)
 	require.Equal(t, original, envelope, "preflight cannot publish quota or compaction into the caller's envelope")
-	require.Equal(t, before, s.state.Agent)
+	require.Equal(t, before, s.unit.agentState)
 	require.Equal(t, balance, checkpointQuota(t, s), "preflight cannot debit quota")
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), "preflight cannot install a history reservation")
 	data, _, err := ReadRecoverySnapshot(context.Background(), store, s.id)
@@ -95,7 +95,7 @@ func TestCheckpointHostPreflightDoesNotReserveOrPublish(t *testing.T) {
 func TestCheckpointHostPreflightCompactsOnlyAcknowledgedReceipts(t *testing.T) {
 	_, s := v2UnitSession(t, &v2UnitAgent{state: agent.State{Version: 1}})
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
-	envelope := *cloneAgentState(s.state.Agent).V2
+	envelope := *cloneAgentState(s.unit.agentState).V2
 	_, err := s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope}})
 	require.NoError(t, err)
 	envelope.ControlHigh = 1
@@ -105,32 +105,32 @@ func TestCheckpointHostPreflightCompactsOnlyAcknowledgedReceipts(t *testing.T) {
 	compact.ControlFloor = 1
 	size, err := s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: compact}})
 	require.NoError(t, err)
-	s.agent.v2.registration.Bounds.MaxPendingBytes = size
+	s.unit.agent.v2.registration.Bounds.MaxPendingBytes = size
 	_, err = s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope}})
 	require.ErrorIs(t, err, agent.ErrCapacity, "unacknowledged receipt cannot be compacted")
 	_, err = s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope, effects: &agent.Effects{}}})
 	require.ErrorIs(t, err, errControlReceiptBackpressure, "receipt pressure stays retryable on the effects path")
-	acknowledged := cloneAgentState(s.state.Agent)
+	acknowledged := cloneAgentState(s.unit.agentState)
 	acknowledged.V2.ControlHigh = envelope.ControlHigh
 	acknowledged.V2.Controls = envelope.Controls
 	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &acknowledged}))
 	_, err = s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope}})
 	require.NoError(t, err)
 	require.Len(t, envelope.Controls, 1, "compaction is a local preflight, not publication")
-	require.Zero(t, s.state.Agent.V2.ControlHigh)
+	require.Zero(t, s.unit.agentState.V2.ControlHigh)
 }
 
 func TestCheckpointHostPreflightReservesTaskMetadataHeadroom(t *testing.T) {
 	_, s := v2UnitSession(t, &v2UnitAgent{state: agent.State{Version: 1}})
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
-	envelope := *cloneAgentState(s.state.Agent).V2
+	envelope := *cloneAgentState(s.unit.agentState).V2
 	envelope.Tasks = []taskIntent{{ID: "task", Kind: "read/v1", Class: agent.ReadOnly, Phase: taskNever, RequestLength: 128}}
 	plain, err := s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope}})
 	require.NoError(t, err)
 	guarded, err := s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope, taskHeadroom: true}})
 	require.NoError(t, err)
 	require.Greater(t, guarded, plain)
-	s.agent.v2.registration.Bounds.MaxPendingBytes = plain
+	s.unit.agent.v2.registration.Bounds.MaxPendingBytes = plain
 	_, err = s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope}})
 	require.NoError(t, err)
 	_, err = s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope, taskHeadroom: true}})
@@ -140,13 +140,13 @@ func TestCheckpointHostPreflightReservesTaskMetadataHeadroom(t *testing.T) {
 
 func TestCheckpointHostPreflightClassifiesAudioGrowthAndPermanentOversize(t *testing.T) {
 	s, _, result := audioUnitSession(t, 1)
-	envelope := *cloneAgentState(s.state.Agent).V2
+	envelope := *cloneAgentState(s.unit.agentState).V2
 	baseline, err := s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope}})
 	require.NoError(t, err)
 	effects := agent.Effects{Audio: []agent.Audio{{Turn: result.Turn, Source: agent.AudioRef{TaskID: result.TaskID, Sequence: result.Sequence}}}}
 	envelope.Playback = playbackState{Pending: 1, Length: len(result.Chunk.Audio.Packets[0]), Duration: 20 * time.Millisecond,
 		Window: []audioSpan{{Task: result.TaskID, Sequence: result.Sequence, Turn: result.Turn, Count: 1}}}
-	s.agent.v2.registration.Bounds.MaxPendingBytes = baseline + 1
+	s.unit.agent.v2.registration.Bounds.MaxPendingBytes = baseline + 1
 	_, err = s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope, effects: &effects}})
 	require.ErrorIs(t, err, errTaskAdmissionBackpressure)
 	require.NotErrorIs(t, err, agent.ErrCapacity)
@@ -157,7 +157,7 @@ func TestCheckpointHostPreflightClassifiesAudioGrowthAndPermanentOversize(t *tes
 	_, err = s.unit.checkpoint.admit(checkpointAdmission{host: &checkpointHostPreflight{envelope: envelope, effects: &effects}})
 	require.ErrorIs(t, err, agent.ErrCapacity)
 	require.NotErrorIs(t, err, errTaskAdmissionBackpressure)
-	require.Empty(t, s.state.Agent.V2.Timers)
+	require.Empty(t, s.unit.agentState.V2.Timers)
 }
 
 // Publish the candidate as a caller would, then exercise the real write path.
@@ -166,7 +166,7 @@ func persistCheckpointCandidate(t *testing.T, s *session, candidate agentState) 
 	t.Helper()
 	restoreCheckpointQuota(t, s, float64(s.snapshotLimits().BurstBytes), s.taskNow())
 	s.mu.Lock()
-	s.state.Agent = cloneAgentState(candidate)
+	s.unit.agentState = cloneAgentState(candidate)
 	s.mu.Unlock()
 	return s.unit.checkpoint.persist(context.Background(), checkpointRequired)
 }
@@ -200,7 +200,7 @@ func (s *checkpointGateStore) CommitComponents(ctx context.Context, l sessionsto
 func checkpointModuleSession(t *testing.T, store sessionstore.Store) *session {
 	t.Helper()
 	s := componentWriterSession(t, store, true)
-	s.agent = &agentHost{latest: cloneAgentState(s.state.Agent), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{}, s.snapshotLimits(), true)}}}
+	s.unit.agent = &agentHost{latest: cloneAgentState(s.unit.agentState), v2: &v2Host{registration: agenthost.Registration{Bounds: effectiveAgentBounds(agent.Limits{}, s.snapshotLimits(), true)}}}
 	return s
 }
 
@@ -219,9 +219,9 @@ func TestCheckpointInflightWriteReservesAdmissionAndExactExport(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("writer did not reach store")
 			}
-			candidate := cloneAgentState(s.state.Agent)
+			candidate := cloneAgentState(s.unit.agentState)
 			candidate.History = []byte("changed")
-			_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+			_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 			require.ErrorIs(t, err, agent.ErrCapacity, "an older write can still debit a maximum transaction")
 			if export {
 				data, err := s.unit.checkpoint.capture(checkpointExact, &movePayload{})
@@ -235,7 +235,7 @@ func TestCheckpointInflightWriteReservesAdmissionAndExactExport(t *testing.T) {
 			close(store.release)
 			require.NoError(t, <-done)
 			if !export {
-				_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+				_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 				require.NoError(t, err, "resolved write no longer requires an in-flight reservation")
 			}
 		})
@@ -248,20 +248,20 @@ func TestCheckpointHistoryAdmissionProtectsFutureHotGrowth(t *testing.T) {
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	tuple, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)
-	candidate := cloneAgentState(s.state.Agent)
+	candidate := cloneAgentState(s.unit.agentState)
 	candidate.History = bytes.Repeat([]byte{'h'}, 8192)
 	transaction := s.snapshotLimits().MaxBytes + len(tuple.Components.Setup) + componentCipherOverhead + len(candidate.History) + 6 + componentCipherOverhead
 	required := transaction + s.snapshotLimits().MaxBytes
 	restoreCheckpointQuota(t, s, float64(required-1), store.now.Add(time.Hour))
-	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 	require.ErrorIs(t, err, agent.ErrCapacity, "admission reserves future maximum hot growth, not today's smaller capture")
 	restoreCheckpointQuota(t, s, float64(required), store.now.Add(time.Hour))
-	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 	require.NoError(t, err)
 	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), errCheckpointSkipped, "an older pair cannot spend the promised history transaction")
 	s.mu.Lock()
-	s.state.Agent = cloneAgentState(candidate)
-	s.agent.latest = cloneAgentState(candidate)
+	s.unit.agentState = cloneAgentState(candidate)
+	s.unit.agent.latest = cloneAgentState(candidate)
 	s.mu.Unlock()
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), "matching acknowledgement releases the hold and preserves required transport work")
@@ -276,7 +276,7 @@ func TestCheckpointRollbackRestoresMaximumHistoryReservation(t *testing.T) {
 	store := &fixedCheckpointClockStore{Memory: sessionstore.NewMemory(), now: time.Now()}
 	s := checkpointModuleSession(t, store)
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
-	before := cloneAgentState(s.state.Agent)
+	before := cloneAgentState(s.unit.agentState)
 	candidate := cloneAgentState(before)
 	candidate.History = []byte("tentative history")
 	_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: before})
@@ -285,11 +285,11 @@ func TestCheckpointRollbackRestoresMaximumHistoryReservation(t *testing.T) {
 	maximum := splitComponentBudgets(s.snapshotLimits().MaxBytes, 8192).Total
 	restoreCheckpointQuota(t, s, float64(maximum+s.snapshotLimits().MaxBytes), store.now.Add(time.Hour))
 	s.mu.Lock()
-	s.state.Agent = cloneAgentState(candidate)
+	s.unit.agentState = cloneAgentState(candidate)
 	s.mu.Unlock()
 	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), errCheckpointSkipped, "tentative pair cannot spend the rollback reservation")
 	s.mu.Lock()
-	s.state.Agent = cloneAgentState(before)
+	s.unit.agentState = cloneAgentState(before)
 	s.mu.Unlock()
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	raw, _, err := ReadRecoverySnapshot(context.Background(), store, s.id)
@@ -310,9 +310,9 @@ func TestCheckpointQuotaReadsDoNotRebaseAfterClockRollback(t *testing.T) {
 	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrTransient)
 	require.Equal(t, before, s.worker.metrics.snapshotDebitBytes.Load())
 	first := checkpointQuota(t, s)
-	candidate := cloneAgentState(s.state.Agent)
+	candidate := cloneAgentState(s.unit.agentState)
 	for range 3 {
-		_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+		_, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 		require.NoError(t, err)
 		require.Equal(t, first, checkpointQuota(t, s), "reads cannot refill from a rebased rollback clock")
 	}
@@ -399,16 +399,16 @@ func storedCheckpointQuota(t *testing.T, store sessionstore.Store, id string) ui
 func TestV2SnapshotSizeExactBoundary(t *testing.T) {
 	s := checkpointModuleSession(t, sessionstore.NewMemory())
 	s.componentMode = false
-	s.state.Agent.History = nil
-	s.agent.latest = cloneAgentState(s.state.Agent)
-	candidate := cloneAgentState(s.state.Agent)
+	s.unit.agentState.History = nil
+	s.unit.agent.latest = cloneAgentState(s.unit.agentState)
+	candidate := cloneAgentState(s.unit.agentState)
 	raw, err := s.unit.checkpoint.capture(checkpointLive, nil)
 	require.NoError(t, err)
 	s.worker.cfg.SnapshotLimits.MaxBytes = len(raw) + snapshotEnvelopeBytes
-	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 	require.NoError(t, err, "the actual whole-snapshot encoding fits at the exact cap")
 	s.worker.cfg.SnapshotLimits.MaxBytes--
-	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.agent.latest})
+	_, err = s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: s.unit.agent.latest})
 	require.ErrorIs(t, err, agent.ErrCapacity, "one byte below that encoding is refused")
 }
 
@@ -435,11 +435,11 @@ func TestV2SnapshotQuotaSurvivesRestore(t *testing.T) {
 
 func TestCheckpointScalarProgressDoesNotCopyTasks(t *testing.T) {
 	s := checkpointModuleSession(t, sessionstore.NewMemory())
-	pair := cloneAgentState(s.state.Agent)
+	pair := cloneAgentState(s.unit.agentState)
 	pair.V2.Tasks = []taskIntent{{ID: "task", Digest: "digest", Class: agent.SideEffecting, Phase: taskStarted, Request: make([]byte, 1024)}}
 	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &pair}))
 	s.mu.Lock()
-	s.state.Agent = cloneAgentState(pair)
+	s.unit.agentState = cloneAgentState(pair)
 	allocs := testing.AllocsPerRun(100, func() {
 		p := s.unit.checkpoint.progress(checkpointProgressRequest{})
 		grant := s.unit.checkpoint.progress(checkpointProgressRequest{grant: &pair.V2.Tasks[0]})
@@ -492,7 +492,7 @@ func TestCheckpointReadinessDoesNotWaitForPacketLock(t *testing.T) {
 
 func TestCheckpointTaskProjectionOwnsRequestBytes(t *testing.T) {
 	s := checkpointModuleSession(t, sessionstore.NewMemory())
-	pair := cloneAgentState(s.state.Agent)
+	pair := cloneAgentState(s.unit.agentState)
 	pair.V2.Tasks = []taskIntent{{ID: "task", Request: []byte("request")}}
 	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &pair}))
 	s.mu.Lock()

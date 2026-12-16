@@ -21,7 +21,7 @@ func TestBridgeOutputStoreStallCapacityCorners(t *testing.T) {
 				t.Run(fmt.Sprint(size, "-long", long, "-q", queued), func(t *testing.T) {
 					rig, scope := newBridgeRig(t, false)
 					s := rig.s
-					s.agent.v2.bridge.limits.AdmissionTimeout = time.Hour
+					s.unit.agent.v2.bridge.limits.AdmissionTimeout = time.Hour
 					go func() {
 						for {
 							select {
@@ -34,7 +34,7 @@ func TestBridgeOutputStoreStallCapacityCorners(t *testing.T) {
 					if long {
 						scope.BotInstance = strings.Repeat("x", 64)
 						scope.LineageID = strings.Repeat("y", 64)
-						s.agent.v2.bridge.state = nil
+						s.unit.agent.v2.bridge.state = nil
 						if err := s.worker.BindBridgeOutput(scope); err != nil {
 							t.Fatal(err)
 						}
@@ -42,7 +42,7 @@ func TestBridgeOutputStoreStallCapacityCorners(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					rig.app.state.Bytes = make([]byte, s.agent.v2.registration.Bounds.MaxStateBytes)
+					rig.app.state.Bytes = make([]byte, s.unit.agent.v2.registration.Bounds.MaxStateBytes)
 					rig.app.state.History = make([]byte, 8192)
 					if _, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive); err != nil {
 						t.Fatal(err)
@@ -61,7 +61,7 @@ func TestBridgeOutputStoreStallCapacityCorners(t *testing.T) {
 						}
 					}
 					s.mu.Lock()
-					b := s.agent.v2.bridge
+					b := s.unit.agent.v2.bridge
 					retained := b.state.Through - b.state.Pruned
 					t.Logf("size=%d long=%v queued=%d stopped at seq=%d retained=%d (%.1f s) cost=%d budget=%d ranges=%d", size, long, queued, seq, retained, float64(retained-uint64(queued))*0.02, s.bridgeExportCostLocked(), s.bridgeLookaheadBudget(), len(b.settled))
 					s.mu.Unlock()
@@ -86,19 +86,19 @@ func TestBridgeOutputStoreStallAllScopeTokens(t *testing.T) {
 	scope.SessionID = s.id
 	scope.BotInstance = strings.Repeat("b", 64)
 	scope.LineageID = strings.Repeat("l", 64)
-	s.agent.v2.bridge.state = nil
+	s.unit.agent.v2.bridge.state = nil
 	if err := s.worker.BindBridgeOutput(scope); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.worker.BeginBridgeOutput(scope, 1); err != nil {
 		t.Fatal(err)
 	}
-	rig.app.state.Bytes = make([]byte, s.agent.v2.registration.Bounds.MaxStateBytes)
+	rig.app.state.Bytes = make([]byte, s.unit.agent.v2.registration.Bounds.MaxStateBytes)
 	rig.app.state.History = make([]byte, 8192)
 	if _, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive); err != nil {
 		t.Fatal(err)
 	}
-	s.agent.v2.bridge.limits.AdmissionTimeout = time.Hour
+	s.unit.agent.v2.bridge.limits.AdmissionTimeout = time.Hour
 	const queued = 5
 	var retained uint64
 	for seq := uint64(1); seq < 3000; seq++ {

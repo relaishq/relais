@@ -19,7 +19,7 @@ func TestBridgeOutputCreditPreservesExportReserve(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			rig, scope := newBridgeRig(t, false)
 			s := rig.s
-			rig.app.state.Bytes = make([]byte, s.agent.v2.registration.Bounds.MaxStateBytes)
+			rig.app.state.Bytes = make([]byte, s.unit.agent.v2.registration.Bounds.MaxStateBytes)
 			rig.app.state.History = make([]byte, 8192)
 			_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 			require.NoError(t, err)
@@ -36,7 +36,7 @@ func TestBridgeOutputCreditPreservesExportReserve(t *testing.T) {
 				require.Equal(t, "admitted", s.admitBridgePacket(r).Outcome)
 				count++
 				s.mu.Lock()
-				live := s.agent.v2.bridge.memory.Load() + s.moveReserved
+				live := s.unit.agent.v2.bridge.memory.Load() + s.moveReserved
 				cost := live + s.exportScratchBytes(live)
 				s.mu.Unlock()
 				require.LessOrEqual(t, cost, s.bridgeLookaheadBudget(), "credit must include actor cost and preserve export headroom")
@@ -52,11 +52,11 @@ func seedBridgeOverCut(t *testing.T) (acceptedEventRig, BridgeOutputScope) {
 	rig, scope := newBridgeRig(t, false)
 	s := rig.s
 	s.worker.cfg.Agent.CallbackTimeout = 10 * time.Millisecond
-	rig.app.state.Bytes = make([]byte, s.agent.v2.registration.Bounds.MaxStateBytes)
+	rig.app.state.Bytes = make([]byte, s.unit.agent.v2.registration.Bounds.MaxStateBytes)
 	rig.app.state.History = make([]byte, 8192)
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 	require.NoError(t, err)
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	b.limits.ActorReserveBytes = 4096
 	b.limits.ExportHeadroomBytes = 4096
 	for seq := uint64(1); seq <= 22; seq++ {
@@ -82,7 +82,7 @@ func TestBridgeOutputDrainToFitBeforePause(t *testing.T) {
 		credit, err := s.worker.BridgeOutputCredit(scope)
 		require.NoError(t, err)
 		require.Zero(t, credit.PacketSlots)
-		require.False(t, s.agent.paused, "waiting for playback must not pause the actor input")
+		require.False(t, s.unit.agent.paused, "waiting for playback must not pause the actor input")
 		// Retire the old payloads while the actor waits, with no timer sleeps.
 		for range 22 {
 			paceBridge(t, s)
@@ -96,29 +96,29 @@ func TestBridgeOutputDrainToFitBeforePause(t *testing.T) {
 		snap, err := decodeSnapshot(data)
 		require.NoError(t, err)
 		target, _ := newBridgeRig(t, false)
-		target.s.state.Agent = cloneAgentState(snap.State.Agent)
-		target.s.agent.latest = cloneAgentState(snap.State.Agent)
+		target.s.unit.agentState = cloneAgentState(snap.State.Agent)
+		target.s.unit.agent.latest = cloneAgentState(snap.State.Agent)
 		require.NoError(t, target.s.restoreBridgeOutput(snap.AgentMoveOnly))
-		require.EqualValues(t, len(image.bridge.Queue), len(target.s.agent.v2.playback.bridgeQueue))
+		require.EqualValues(t, len(image.bridge.Queue), len(target.s.unit.agent.v2.playback.bridgeQueue))
 	})
 }
 func TestBridgeOutputDrainDeadlinePreservesSource(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rig, scope := seedBridgeOverCut(t)
 		s := rig.s
-		before := s.agent.v2.bridge.state.Through
+		before := s.unit.agent.v2.bridge.state.Through
 		request := agentFlush{done: make(chan error, 1), deadline: time.Now().Add(time.Second), moveOnly: make(chan agentMoveExport, 1)}
 		done := make(chan bool, 1)
 		go func() { done <- s.finishAgentFlush(request) }()
 		synctest.Wait()
-		require.False(t, s.agent.paused)
+		require.False(t, s.unit.agent.paused)
 		time.Sleep(time.Second)
 		require.True(t, <-done)
 		require.ErrorIs(t, <-request.done, ErrExportNotFlushed)
-		require.False(t, s.agent.paused)
+		require.False(t, s.unit.agent.paused)
 		require.False(t, s.fenced.Load())
 		require.NoError(t, s.ctx.Err())
-		require.Equal(t, before, s.agent.v2.bridge.state.Through)
+		require.Equal(t, before, s.unit.agent.v2.bridge.state.Through)
 		for range 22 {
 			paceBridge(t, s)
 		}
@@ -146,7 +146,7 @@ func TestBridgeOutputBurstMovesAtExactCut(t *testing.T) {
 		target.s.worker.cfg.Agent.CallbackTimeout = 10 * time.Millisecond
 		source.unit.storeClockAt = time.Time{}
 		target.s.unit.storeClockAt = time.Time{}
-		rig.app.state.Bytes = make([]byte, source.agent.v2.registration.Bounds.MaxStateBytes)
+		rig.app.state.Bytes = make([]byte, source.unit.agent.v2.registration.Bounds.MaxStateBytes)
 		rig.app.state.History = make([]byte, 8192)
 		var traceMu sync.Mutex
 		ids := map[uint64]bool{}
@@ -203,8 +203,8 @@ func TestBridgeOutputBurstMovesAtExactCut(t *testing.T) {
 			// The unit store acknowledgement and explicit producer horizon permit
 			// retirement, just as the measurement's real writer does.
 			current.mu.Lock()
-			sent := current.agent.v2.bridge.state.Sent
-			current.bridgeCheckpointedLocked(cloneAgentState(current.state.Agent), seq)
+			sent := current.unit.agent.v2.bridge.state.Sent
+			current.bridgeCheckpointedLocked(cloneAgentState(current.unit.agentState), seq)
 			current.mu.Unlock()
 			require.NoError(t, current.worker.AdvanceBridgeReplayHorizon(scope, sent))
 			if seq == 200 {
@@ -214,9 +214,9 @@ func TestBridgeOutputBurstMovesAtExactCut(t *testing.T) {
 				require.NoError(t, err)
 				require.EqualValues(t, seq, snap.State.Agent.V2.Bridge.Through)
 				dst := target.s
-				dst.state = snap.State
-				dst.agent.latest = cloneAgentState(snap.State.Agent)
-				dst.agent.v2.instance = &acceptedEventAgent{state: v2State(snap.State.Agent)}
+				dst.adoptSnapshotState(snap.State)
+				dst.unit.agent.latest = cloneAgentState(snap.State.Agent)
+				dst.unit.agent.v2.instance = &acceptedEventAgent{state: v2State(snap.State.Agent)}
 				require.NoError(t, dst.restoreBridgeOutput(snap.AgentMoveOnly))
 				require.NoError(t, dst.restorePlayback(snap.AgentMoveOnly))
 				require.True(t, playbackEqual(snap.State.Agent.V2.Playback, dst.playbackSnapshotLocked()))
@@ -239,9 +239,9 @@ func TestBridgeOutputBurstMovesAtExactCut(t *testing.T) {
 		require.Equal(t, 1, moves)
 		t.Logf("burst packets=%d exact_moves=%d duplicate_ids=0 lost_ids=0 max_wire_gap=%s", count, moves, gap)
 		require.LessOrEqual(t, gap, 20*time.Millisecond, "backlogged controlled-clock playback cannot starve during the move")
-		require.Empty(t, current.agent.v2.playback.bridgeQueue)
-		require.False(t, source.agent.failed.Load())
-		require.False(t, current.agent.failed.Load())
+		require.Empty(t, current.unit.agent.v2.playback.bridgeQueue)
+		require.False(t, source.unit.agent.failed.Load())
+		require.False(t, current.unit.agent.failed.Load())
 	})
 }
 
@@ -275,7 +275,7 @@ func TestBridgeOutputCreditBatchFits(t *testing.T) {
 					}()
 					// Queue in sequence without advancing the admission clock.
 					synctest.Wait()
-					require.Len(t, s.agent.v2.bridge.ingress, n)
+					require.Len(t, s.unit.agent.v2.bridge.ingress, n)
 				}
 				startBridgeLoop(t, s)
 				for range count {
@@ -317,17 +317,17 @@ func TestBridgeOutputWorkerDrainKeepsUnmovedSessionsLive(t *testing.T) {
 			s.unit.lease = lease
 			scope.Epoch = lease.Epoch
 			worker.sessions[s.id] = s
-			s.agent.v2.bridge = newBridgeOutputHost(worker.cfg.Agent.BridgeOutput)
-			s.agent.v2.playback.bridge = s.agent.v2.bridge
+			s.unit.agent.v2.bridge = newBridgeOutputHost(worker.cfg.Agent.BridgeOutput)
+			s.unit.agent.v2.playback.bridge = s.unit.agent.v2.bridge
 			require.NoError(t, worker.BindBridgeOutput(scope))
 			_, err = worker.BeginBridgeOutput(scope, 1)
 			require.NoError(t, err)
 			maximumBridgeObservers(t, rig)
 			require.Equal(t, "admitted", s.admitBridgePacket(bridgeRequest(scope, 1, time.Now())).Outcome)
 			s.mu.Lock()
-			s.agent.v2.playback.initialized = true
-			s.agent.v2.playback.nextTS = s.state.Audio.InitialTS
-			s.agent.v2.playback.nextAt = s.taskClockLocked().Add(time.Hour)
+			s.unit.agent.v2.playback.initialized = true
+			s.unit.agent.v2.playback.nextTS = s.state.Audio.InitialTS
+			s.unit.agent.v2.playback.nextAt = s.taskClockLocked().Add(time.Hour)
 			s.mu.Unlock()
 			sessions = append(sessions, s)
 			scopes = append(scopes, scope)
@@ -361,7 +361,7 @@ func TestBridgeOutputWorkerDrainKeepsUnmovedSessionsLive(t *testing.T) {
 			require.NoError(t, err)
 			require.EqualValues(t, i+2, snap.State.Agent.V2.Bridge.Through)
 			require.Len(t, snap.AgentMoveOnly.Bridge.Queue, i+2)
-			require.False(t, s.agent.failed.Load())
+			require.False(t, s.unit.agent.failed.Load())
 		}
 	})
 }

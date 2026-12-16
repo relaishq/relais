@@ -13,7 +13,7 @@ import (
 func TestBridgeOutputPackedReceiptsRejectChangedScope(t *testing.T) {
 	rig, scope := newBridgeRig(t, false)
 	s := rig.s
-	s.agent.v2.bridge.limits.AdmissionTimeout = time.Hour
+	s.unit.agent.v2.bridge.limits.AdmissionTimeout = time.Hour
 	go func() {
 		for {
 			select {
@@ -31,10 +31,10 @@ func TestBridgeOutputPackedReceiptsRejectChangedScope(t *testing.T) {
 		paceBridge(t, s)
 	}
 	s.mu.Lock()
-	v := cloneBridgeState(s.agent.v2.bridge.state)
+	v := cloneBridgeState(s.unit.agent.v2.bridge.state)
 	v.Scope.Generation++
 	v.Scope.LineageID = "replacement"
-	s.agent.v2.bridge.state = v
+	s.unit.agent.v2.bridge.state = v
 	s.mu.Unlock()
 	current := scope
 	current.Generation++
@@ -52,7 +52,7 @@ func TestBridgeOutputPackedScopeCannotConflictWithFreshSequence(t *testing.T) {
 	retainBridgeStream(t, rig.s, scope, 40, 160, rig.wire)
 	s := rig.s
 	s.mu.Lock()
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	v := cloneBridgeState(b.state)
 	v.Scope.Generation++
 	v.Scope.LineageID = "replacement"

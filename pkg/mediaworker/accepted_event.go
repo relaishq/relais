@@ -65,7 +65,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		owned.Data = slices.Clone(owned.Data)
 		event.Control = &owned
 	}
-	h := s.agent
+	h := s.unit.agent
 	if !adoption && len(h.v2.receiptRetries) > 0 && s.receiptEventThrottled(event) {
 		return errControlReceiptBackpressure
 	}
@@ -314,7 +314,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 	h.latest = candidate
 	published := !s.fenced.Load() && s.ctx.Err() == nil
 	if published {
-		s.state.Agent = cloneAgentState(candidate)
+		s.unit.agentState = cloneAgentState(candidate)
 	}
 	s.mu.Unlock()
 	if published && h.v2.bridge != nil {

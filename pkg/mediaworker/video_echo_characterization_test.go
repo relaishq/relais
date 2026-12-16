@@ -71,8 +71,8 @@ func packetSession(t *testing.T, factory legacy.Factory, trace func(PacketTrace)
 	w.running.Add(1)
 	w.mu.Unlock()
 	go func() { defer w.running.Done(); s.agentLoop() }()
-	if s.agent.v2 != nil {
-		close(s.agent.v2.ready) // DTLS would mark the session ready
+	if s.unit.agent.v2 != nil {
+		close(s.unit.agent.v2.ready) // DTLS would mark the session ready
 	}
 	t.Cleanup(s.close)
 	return w, s, caller

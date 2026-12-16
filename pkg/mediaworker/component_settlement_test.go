@@ -224,9 +224,9 @@ func TestSplitSaveAdmissionRejectsOversizeBeforePublication(t *testing.T) {
 				defer func() { s.dtlsConn = connection }()
 			}
 			state := agent.State{Version: 1, Bytes: bytes.Repeat([]byte{'a'}, 7000)}
-			prior := cloneAgentState(s.state.Agent)
+			prior := cloneAgentState(s.unit.agentState)
 			require.ErrorIs(t, s.validateAgentState(state), agent.ErrStateTooLarge)
-			require.Equal(t, prior, s.state.Agent)
+			require.Equal(t, prior, s.unit.agentState)
 			state.Bytes = state.Bytes[:4096]
 			require.NoError(t, s.validateAgentState(state))
 			s.componentMode = false
@@ -248,7 +248,7 @@ func TestSplitSaveAdmissionMatchesFirstCaptureBoundary(t *testing.T) {
 			// Find the real non-zero-time capture boundary without publishing or
 			// arming a DTLS bound. Binary search keeps this a short-mode test.
 			capture := func(size int) error {
-				candidate := cloneAgentState(s.state.Agent)
+				candidate := cloneAgentState(s.unit.agentState)
 				candidate.State = agent.State{Version: 1, Bytes: bytes.Repeat([]byte{'a'}, size)}
 				candidate.Revision++
 				state := candidate.State
@@ -281,8 +281,8 @@ func TestSplitSaveAdmissionMatchesFirstCaptureBoundary(t *testing.T) {
 			s.dtlsConn = connection
 			state.Bytes = state.Bytes[:low]
 			s.mu.Lock()
-			s.state.Agent.State = state
-			s.state.Agent.Revision++
+			s.unit.agentState.State = state
+			s.unit.agentState.Revision++
 			s.mu.Unlock()
 			require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), "the largest admitted Save must checkpoint")
 			t.Logf("largest admitted/captured v1 state: %d bytes", low)

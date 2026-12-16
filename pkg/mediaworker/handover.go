@@ -364,7 +364,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 	sess.unit.lease = opts.Lease
 	sess.callerSequenceReserve = opts.CallerSequenceReserve
 	_ = sess.unit.checkpoint.restore(checkpointRestore{takeover: &opts})
-	if sess.agent == nil {
+	if sess.unit.agent == nil {
 		if err := sess.initAgent(true, opts, snap.AgentMoveOnly); err != nil {
 			sess.fenced.Store(true)
 			sess.close()
@@ -586,7 +586,7 @@ func (s *session) export() (data []byte, release func(), exportErr error) {
 	}
 	var payload *movePayload
 	var move chan agentMoveExport
-	if s.agent != nil && s.agent.v2 != nil {
+	if s.unit.agent != nil && s.unit.agent.v2 != nil {
 		move = make(chan agentMoveExport, 1)
 	}
 	var flushErr error
@@ -597,9 +597,9 @@ func (s *session) export() (data []byte, release func(), exportErr error) {
 	}
 	if flushErr != nil {
 		s.mu.Lock()
-		if !s.fenced.Load() && s.ctx.Err() == nil && s.agent != nil {
-			s.agent.paused = false
-			if s.agent.v2 != nil {
+		if !s.fenced.Load() && s.ctx.Err() == nil && s.unit.agent != nil {
+			s.unit.agent.paused = false
+			if s.unit.agent.v2 != nil {
 				s.wakePacer()
 			}
 		}
@@ -942,7 +942,7 @@ func (s *session) restoreReplayInbound(keys srtp.SessionKeys, opts ResumeOptions
 	floors := s.state.SRTP.Inbound
 	if opts.InputMayBeDuplicated {
 		var err error
-		floors, err = replayInboundIndexes(s.state)
+		floors, err = replayInboundIndexes(s.snapshotState())
 		if err != nil {
 			return err
 		}
@@ -971,8 +971,8 @@ func (s *session) restoreReplayInbound(keys srtp.SessionKeys, opts ResumeOptions
 				continue
 			}
 		}
-		if opts.InputMayBeDuplicated && s.state.Agent.V2 != nil && s.state.Agent.Progress.Consumed > 0 &&
-			ssrc == s.state.Agent.Progress.SSRC && index == s.state.Agent.Progress.Index {
+		if opts.InputMayBeDuplicated && s.unit.agentState.V2 != nil && s.unit.agentState.Progress.Consumed > 0 &&
+			ssrc == s.unit.agentState.Progress.SSRC && index == s.unit.agentState.Progress.Index {
 			// V2 receipts may be pruned once received input passes their cause,
 			// even while an input waits. Never reopen already consumed causes.
 			if err := restoreInboundWindow(s.srtpIn, keys, s.state.SRTP.Profile, ssrc, index, ^uint64(0)); err != nil {

@@ -92,7 +92,7 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 	source.worker.cfg.Relay.LeaseTTL = time.Hour
 	source.unit.lease = lease
 	source.unit.storeClockAt = time.Time{}
-	source.state.Agent = agentState{}
+	source.unit.agentState = agentState{}
 	require.NoError(t, source.initAgent(false, ResumeOptions{}))
 	require.NoError(t, source.worker.BindBridgeOutput(scope))
 	var current atomic.Pointer[session]
@@ -107,12 +107,12 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 				return
 			}
 			s := lookup()
-			q := s.agent.v2.playback.bridgeQueue
+			q := s.unit.agent.v2.playback.bridgeQueue
 			if len(q) == 0 {
 				t.Errorf("SRTP trace without bridge queue")
 				return
 			}
-			sample := bridgeWireSample{id: binary.BigEndian.Uint64(s.plainBuf[13:21]), turn: q[0].Turn, at: p.SentAt, timestamp: p.Timestamp, backlog: len(q) > 1, lateness: max(0, p.SentAt.Sub(s.agent.v2.playback.nextAt))}
+			sample := bridgeWireSample{id: binary.BigEndian.Uint64(s.plainBuf[13:21]), turn: q[0].Turn, at: p.SentAt, timestamp: p.Timestamp, backlog: len(q) > 1, lateness: max(0, p.SentAt.Sub(s.unit.agent.v2.playback.nextAt))}
 			wireMu.Lock()
 			wire = append(wire, sample)
 			wireMu.Unlock()
@@ -131,7 +131,7 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 	}
 	attach(source.worker, rig.wire, func() *session { return source })
 	startBridgeActor(t, source)
-	require.Eventually(t, func() bool { source.mu.Lock(); defer source.mu.Unlock(); return source.state.Agent.V2.Started }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { source.mu.Lock(); defer source.mu.Unlock(); return source.unit.agentState.V2.Started }, 5*time.Second, time.Millisecond)
 	require.Equal(t, int64(profile.ObserverRequestBytes), source.moveRequestBytes.Load())
 	auxiliary.Add(1)
 	go func() { defer auxiliary.Done(); source.unit.checkpoint.run(source.ctx) }()
@@ -147,7 +147,7 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 			case <-ticker.C:
 				s := current.Load()
 				s.mu.Lock()
-				sent := s.agent.v2.bridge.state.Sent
+				sent := s.unit.agent.v2.bridge.state.Sent
 				s.mu.Unlock()
 				e := s.worker.AdvanceBridgeReplayHorizon(scope, sent)
 				if e != nil && !errors.Is(e, ErrBridgeOutputMoving) && s.ctx.Err() == nil {
@@ -235,14 +235,14 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 				s.mu.Lock()
 				cost := s.bridgeExportCostLocked()
 				result.ExportCostMax = max(result.ExportCostMax, cost)
-				result.MemoryPeak = max(result.MemoryPeak, s.agent.v2.bridge.memory.Load())
+				result.MemoryPeak = max(result.MemoryPeak, s.unit.agent.v2.bridge.memory.Load())
 				if cost > result.ExportCostLimit {
 					result.CapViolations++
 				}
 				if !s.unit.checkpoint.lastCheckpoint.IsZero() {
 					result.CheckpointMaxAgeMS = max(result.CheckpointMaxAgeMS, float64(time.Since(s.unit.checkpoint.lastCheckpoint))/float64(time.Millisecond))
 				}
-				q := s.agent.v2.playback
+				q := s.unit.agent.v2.playback
 				result.PacerQueue = max(result.PacerQueue, len(q.bridgeQueue))
 				result.PacerDebtMS = max(result.PacerDebtMS, float64(q.duration+max(0, time.Until(q.nextAt)))/float64(time.Millisecond))
 				s.mu.Unlock()
@@ -300,16 +300,16 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 		}
 		if packet.seq == 165 {
 			s.mu.Lock()
-			before := len(s.agent.v2.playback.bridgeQueue)
+			before := len(s.unit.agent.v2.playback.bridgeQueue)
 			cost := s.bridgeExportCostLocked()
 			// Tighten the test cut, not the operational credit cap. There must be
 			// actual retirement before the planned move can pause.
 			cut := cost - 2400
-			s.agent.v2.bridge.limits.ExportHeadroomBytes = (1 << 20) - int(cut)
-			require.NoError(t, s.agent.v2.bridge.limits.Validate())
+			s.unit.agent.v2.bridge.limits.ExportHeadroomBytes = (1 << 20) - int(cut)
+			require.NoError(t, s.unit.agent.v2.bridge.limits.Validate())
 			result.MoveOverage = cost - s.bridgeLookaheadBudget()
 			targetCfg := s.worker.cfg
-			targetCfg.Agent.BridgeOutput = s.agent.v2.bridge.limits
+			targetCfg.Agent.BridgeOutput = s.unit.agent.v2.bridge.limits
 			s.mu.Unlock()
 			var targetWire *dtlsWireConn
 			target, targetWire = bridgeResumeWorker(targetCfg, s.worker.OwnerID())
@@ -324,18 +324,18 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 			require.NotNil(t, snap.AgentMoveOnly.Bridge)
 			require.EqualValues(t, packet.seq, snap.State.Agent.V2.Bridge.Through)
 			s.mu.Lock()
-			after := len(s.agent.v2.playback.bridgeQueue)
+			after := len(s.unit.agent.v2.playback.bridgeQueue)
 			s.mu.Unlock()
 			require.Less(t, after, before, "drain-to-fit must retire queue entries")
 			id, e := target.ResumeSession(data, ResumeOptions{Lease: lease})
 			require.NoError(t, e)
 			dst := target.session(id)
 			require.NotNil(t, dst)
-			require.NotNil(t, dst.agent.v2.bridge)
+			require.NotNil(t, dst.unit.agent.v2.bridge)
 			require.Equal(t, int64(profile.ObserverRequestBytes), dst.moveRequestBytes.Load(), "production restoreTasks must own both observer requests")
 			dst.mu.Lock()
-			require.EqualValues(t, packet.seq, dst.agent.v2.bridge.state.Through)
-			dst.agent.v2.bridge.limits.ExportHeadroomBytes = profile.ExportHeadroomBytes
+			require.EqualValues(t, packet.seq, dst.unit.agent.v2.bridge.state.Through)
+			dst.unit.agent.v2.bridge.limits.ExportHeadroomBytes = profile.ExportHeadroomBytes
 			dst.mu.Unlock()
 			current.Store(dst)
 			release()
@@ -354,7 +354,7 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 	<-producerDone
 	s := current.Load()
 	require.NoError(t, s.worker.EndBridgeOutput(scope, turn, 400))
-	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.agent.v2.playback.bridgeQueue) == 0 }, 5*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.unit.agent.v2.playback.bridgeQueue) == 0 }, 5*time.Second, 5*time.Millisecond)
 	cancel()
 	<-observerDone
 	result.Canceled = len(canceled)
@@ -364,7 +364,7 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 	result.CheckpointWrites = counted.writes.Load()
 	result.CheckpointBytes = counted.bytes.Load()
 	result.TrackedIDs = len(latencies)
-	if s.ctx.Err() != nil || s.agent.failed.Load() || source.agent.failed.Load() {
+	if s.ctx.Err() != nil || s.unit.agent.failed.Load() || source.unit.agent.failed.Load() {
 		result.Closures++
 	}
 	wireMu.Lock()

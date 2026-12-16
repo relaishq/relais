@@ -511,7 +511,7 @@ func TestS0BaselineNewSession(t *testing.T) {
 		synctest.Wait()
 		s := w.session(id)
 		s.mu.Lock()
-		data, err := json.Marshal(s.state)
+		data, err := json.Marshal(s.snapshotState())
 		s.mu.Unlock()
 		require.NoError(t, err)
 		s0Golden(t, "v12-new-session.json", data)

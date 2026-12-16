@@ -31,7 +31,7 @@ func TestBridgeOutputPackedPartialPruneExactMove(t *testing.T) {
 		}
 	}()
 	const n = 300
-	s.agent.v2.bridge.limits.AdmissionTimeout = time.Hour
+	s.unit.agent.v2.bridge.limits.AdmissionTimeout = time.Hour
 	revisions := map[uint64]uint64{}
 	for seq := uint64(1); seq <= n; seq++ {
 		r := bridgeRequest(scope, seq, time.Now())
@@ -40,15 +40,15 @@ func TestBridgeOutputPackedPartialPruneExactMove(t *testing.T) {
 		require.Equal(t, "admitted", s.admitBridgePacket(r).Outcome)
 		paceBridge(t, s)
 		s.mu.Lock()
-		if rec, ok := s.agent.v2.bridge.records[seq]; ok {
+		if rec, ok := s.unit.agent.v2.bridge.records[seq]; ok {
 			revisions[seq] = rec.Receipt.Revision
 		}
 		s.mu.Unlock()
 	}
 	s.mu.Lock()
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	t.Logf("before prune: records=%d ranges=%d sent=%d", len(b.records), len(b.settled), b.state.Sent)
-	s.bridgeCheckpointedLocked(cloneAgentState(s.state.Agent), 3)
+	s.bridgeCheckpointedLocked(cloneAgentState(s.unit.agentState), 3)
 	s.mu.Unlock()
 	require.NoError(t, s.worker.AdvanceBridgeReplayHorizon(scope, 100))
 	srcStatus := map[uint64]BridgeOutputStatus{}
@@ -59,14 +59,14 @@ func TestBridgeOutputPackedPartialPruneExactMove(t *testing.T) {
 	}
 	s.mu.Lock()
 	t.Logf("after prune: pruned=%d records=%d ranges=%d first=%d", b.state.Pruned, len(b.records), len(b.settled), b.settled[0].First)
-	saved := cloneAgentState(s.state.Agent)
+	saved := cloneAgentState(s.unit.agentState)
 	image := s.exportBridgeLocked()
 	s.mu.Unlock()
 	target, _ := newBridgeRig(t, true)
 	dst := target.s
-	dst.agent.latest = cloneAgentState(saved)
-	dst.state.Agent = cloneAgentState(saved)
-	dst.agent.v2.bridge.state = nil
+	dst.unit.agent.latest = cloneAgentState(saved)
+	dst.unit.agentState = cloneAgentState(saved)
+	dst.unit.agent.v2.bridge.state = nil
 	require.NoError(t, dst.restoreBridgeOutput(&movePayload{Bridge: image}))
 	require.NoError(t, dst.restorePlayback(&movePayload{Bridge: image}))
 	for seq, want := range srcStatus {
@@ -89,7 +89,7 @@ func TestBridgeOutputPackedPartialPruneExactMove(t *testing.T) {
 	r, err := dst.worker.SubmitBridgeOutput(context.Background(), scope, 1, 50, bridgeIdentityPacket(50))
 	require.NoError(t, err)
 	t.Logf("pruned duplicate: outcome=%q status=%q reason=%q consumed=%v", r.Outcome, r.Status, r.Reason, r.Consumed)
-	require.Empty(t, dst.agent.v2.playback.bridgeQueue, "no replay of settled identities")
+	require.Empty(t, dst.unit.agent.v2.playback.bridgeQueue, "no replay of settled identities")
 	// The next fresh identity is admitted.
 	r, err = dst.worker.SubmitBridgeOutput(context.Background(), scope, 1, n+1, bridgeIdentityPacket(n+1))
 	require.NoError(t, err)
@@ -101,7 +101,7 @@ func TestBridgeOutputPackedPartialPruneExactMove(t *testing.T) {
 	data[5] ^= 1
 	bad.Settled[0].Data = data
 	other, _ := newBridgeRig(t, false)
-	other.s.agent.latest = cloneAgentState(saved)
-	other.s.state.Agent = cloneAgentState(saved)
+	other.s.unit.agent.latest = cloneAgentState(saved)
+	other.s.unit.agentState = cloneAgentState(saved)
 	require.Error(t, other.s.restoreBridgeOutput(&movePayload{Bridge: &bad}))
 }

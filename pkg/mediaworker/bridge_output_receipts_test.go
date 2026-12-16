@@ -16,9 +16,9 @@ func TestBridgeOutputReceiptDisposition(t *testing.T) {
 		name, reason string
 		change       func(*session, *bridgeOutputRequest)
 	}{
-		{"moving", "moving", func(s *session, _ *bridgeOutputRequest) { s.agent.paused = true }},
+		{"moving", "moving", func(s *session, _ *bridgeOutputRequest) { s.unit.agent.paused = true }},
 		{"unbound", "unbound", func(s *session, _ *bridgeOutputRequest) { s.unit.lease.Epoch = 2 }},
-		{"uncertain", "uncertain", func(s *session, _ *bridgeOutputRequest) { s.agent.v2.bridge.provenUnadmitted = false }},
+		{"uncertain", "uncertain", func(s *session, _ *bridgeOutputRequest) { s.unit.agent.v2.bridge.provenUnadmitted = false }},
 		{"replaced", "stale_scope", func(_ *session, r *bridgeOutputRequest) { r.scope.Generation++ }},
 		{"other_epoch", "unbound", func(_ *session, r *bridgeOutputRequest) { r.scope.Epoch++ }},
 		{"order", "out_of_order", func(_ *session, r *bridgeOutputRequest) { r.seq = 2 }},
@@ -32,7 +32,7 @@ func TestBridgeOutputReceiptDisposition(t *testing.T) {
 			data, err := json.Marshal(got)
 			require.NoError(t, err)
 			require.Contains(t, string(data), `"consumed":false`)
-			require.Zero(t, rig.s.agent.v2.bridge.state.Through)
+			require.Zero(t, rig.s.unit.agent.v2.bridge.state.Through)
 		})
 	}
 	rig, scope := newBridgeRig(t, false)
@@ -40,7 +40,7 @@ func TestBridgeOutputReceiptDisposition(t *testing.T) {
 	data, err := json.Marshal(late)
 	require.NoError(t, err)
 	require.Contains(t, string(data), `"consumed":true`)
-	rig.s.agent.v2.bridge.limits.AudioBytes = 160
+	rig.s.unit.agent.v2.bridge.limits.AudioBytes = 160
 	require.Equal(t, "admitted", rig.s.admitBridgePacket(bridgeRequest(scope, 2, time.Now())).Outcome)
 	pressure := rig.s.admitBridgePacket(bridgeRequest(scope, 3, time.Now()))
 	data, err = json.Marshal(pressure)
@@ -64,7 +64,7 @@ func TestBridgeOutputInterruptionPreservesFinishedOutcome(t *testing.T) {
 }
 func TestBridgeOutputBeginWhilePacketsPending(t *testing.T) {
 	rig, scope := newBridgeRig(t, false)
-	b := rig.s.agent.v2.bridge
+	b := rig.s.unit.agent.v2.bridge
 	b.reservedPackets.Store(1)
 	defer b.reservedPackets.Store(0)
 	stream, err := rig.s.worker.BeginBridgeOutput(scope, agent.Turn(2))
@@ -81,7 +81,7 @@ func TestBridgeOutputBeginWhilePacketsPending(t *testing.T) {
 func TestBridgeOutputInterruptionWhileActorAndPacketLaneBusy(t *testing.T) {
 	rig, scope := newBridgeRig(t, false)
 	s := rig.s
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer func() {
 		select {
@@ -126,7 +126,7 @@ func TestBridgeOutputInterruptionWhileActorAndPacketLaneBusy(t *testing.T) {
 	}
 	close(release)
 	require.NoError(t, <-actor)
-	require.False(t, s.agent.failed.Load())
+	require.False(t, s.unit.agent.failed.Load())
 }
 
 func TestBridgeOutputPrunedIdentityIsSettled(t *testing.T) {
@@ -136,13 +136,13 @@ func TestBridgeOutputPrunedIdentityIsSettled(t *testing.T) {
 	paceBridge(t, s)
 	require.NoError(t, s.worker.AdvanceBridgeReplayHorizon(scope, 1))
 	s.mu.Lock()
-	s.bridgeCheckpointedLocked(cloneAgentState(s.state.Agent), 1)
+	s.bridgeCheckpointedLocked(cloneAgentState(s.unit.agentState), 1)
 	s.mu.Unlock()
 	receipt := submitBridge(t, s, scope, 1, 1)
 	require.Equal(t, "settled", receipt.Status)
 	require.Empty(t, receipt.Outcome)
 	require.True(t, receipt.Consumed)
-	require.Empty(t, s.agent.v2.playback.bridgeQueue)
+	require.Empty(t, s.unit.agent.v2.playback.bridgeQueue)
 }
 func TestBridgeOutputPartialFinalFramePlayback(t *testing.T) {
 	rig, scope := newBridgeRig(t, true)
@@ -153,13 +153,13 @@ func TestBridgeOutputPartialFinalFramePlayback(t *testing.T) {
 	receipt, err := s.worker.SubmitBridgeOutput(context.Background(), scope, 1, 2, tail)
 	require.NoError(t, err)
 	require.Equal(t, "admitted", receipt.Outcome)
-	require.Equal(t, 30*time.Millisecond, s.agent.v2.playback.duration)
+	require.Equal(t, 30*time.Millisecond, s.unit.agent.v2.playback.duration)
 	require.NoError(t, s.worker.EndBridgeOutput(scope, 1, 2))
 	paceBridge(t, s)
-	timestamp := s.agent.v2.playback.nextTS
+	timestamp := s.unit.agent.v2.playback.nextTS
 	paceBridge(t, s)
-	require.Equal(t, timestamp+480, s.agent.v2.playback.nextTS)
-	require.Zero(t, s.agent.v2.playback.duration)
+	require.Equal(t, timestamp+480, s.unit.agent.v2.playback.nextTS)
+	require.Zero(t, s.unit.agent.v2.playback.duration)
 	require.NoError(t, s.deliverClockEvent())
 	outcome, err := s.worker.BridgePlaybackOutcome(scope, 1)
 	require.NoError(t, err)
@@ -169,7 +169,7 @@ func TestBridgeOutputPartialFinalFramePlayback(t *testing.T) {
 func TestBridgeOutputMemoryRefusalPreservesIdentity(t *testing.T) {
 	rig, scope := newBridgeRig(t, true)
 	s := rig.s
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	b.limits.ActorReserveBytes = (1 << 20) - 512
 	before := b.state.Revision
 	receipt := submitBridge(t, s, scope, 1, 1)
@@ -195,18 +195,18 @@ func TestBridgeOutputClosedTurnConsumesIdentity(t *testing.T) {
 			receipt := s.admitBridgePacket(packet)
 			require.Equal(t, "closed_turn", receipt.Reason)
 			require.True(t, receipt.Consumed)
-			require.EqualValues(t, 1, s.agent.v2.bridge.state.Through)
+			require.EqualValues(t, 1, s.unit.agent.v2.bridge.state.Through)
 			require.Equal(t, receipt, s.admitBridgePacket(packet), "retry returns the settled terminal receipt")
 			_, err := s.worker.BeginBridgeOutput(scope, 2)
 			require.NoError(t, err)
 			next := bridgeRequest(scope, 2, time.Now())
 			next.turn = 2
 			require.Equal(t, "admitted", s.admitBridgePacket(next).Outcome)
-			require.Len(t, s.agent.v2.playback.bridgeQueue, 1, "closed turn cannot add media to a finished turn")
+			require.Len(t, s.unit.agent.v2.playback.bridgeQueue, 1, "closed turn cannot add media to a finished turn")
 			image := s.exportBridgeLocked()
 			target, _ := newBridgeRig(t, false)
-			target.s.state.Agent = cloneAgentState(s.state.Agent)
-			target.s.agent.latest = cloneAgentState(s.state.Agent)
+			target.s.unit.agentState = cloneAgentState(s.unit.agentState)
+			target.s.unit.agent.latest = cloneAgentState(s.unit.agentState)
 			require.NoError(t, target.s.restoreBridgeOutput(&movePayload{Bridge: image}))
 		})
 	}

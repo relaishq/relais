@@ -127,7 +127,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		}
 	}
 	if restoring {
-		e := s.state.Agent.V2
+		e := s.unit.agentState.V2
 		if e == nil || e.Contract != v2Contract || e.Name != reg.Name || !slices.Equal(e.TaskKinds, reg.TaskKinds) || (e.Limits != nil && *e.Limits != reg.Declared) || (e.Limits == nil && e.Bounds != legacyBounds) {
 			return s.agentError(fmt.Errorf("%w: %w", legacy.ErrRestore, agent.ErrIncompatibleAgent))
 		}
@@ -136,7 +136,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		}
 	} else {
 		s.state.Version = v2SessionStateVersion
-		s.state.Agent.V2 = &v2Envelope{Name: reg.Name, Contract: v2Contract, TaskKinds: slices.Clone(reg.TaskKinds), Limits: &reg.Declared}
+		s.unit.agentState.V2 = &v2Envelope{Name: reg.Name, Contract: v2Contract, TaskKinds: slices.Clone(reg.TaskKinds), Limits: &reg.Declared}
 	}
 	metadata, err := json.Marshal(v2Envelope{Name: reg.Name, Contract: v2Contract, TaskKinds: reg.TaskKinds, Limits: &reg.Declared})
 	if err != nil {
@@ -173,7 +173,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 	}
 
 	h := &v2Host{controls: make(chan controlRequest), registration: reg, ready: make(chan struct{}), emissions: make(chan taskEmission), force: make(chan struct{}, 1), wakePlayback: make(chan struct{}, 1)}
-	s.agent.v2 = h
+	s.unit.agent.v2 = h
 	if h.videoDecoder, err = s.initVideoTap(reg, opts); err != nil {
 		return err
 	}
@@ -187,7 +187,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 			return fmt.Errorf("%w: bridge actor envelope leaves no output credit", agent.ErrCapacity)
 		}
 	}
-	if restoring && s.state.Agent.V2.Bridge != nil && h.bridge == nil {
+	if restoring && s.unit.agentState.V2.Bridge != nil && h.bridge == nil {
 		return s.v2RestoreError(agent.ErrIncompatibleAgent)
 	}
 	if err := s.unit.checkpoint.restore(checkpointRestore{profile: true}); err != nil {
@@ -209,7 +209,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		s.unit.observeStoreClock(now)
 	}
 	if restoring {
-		if err := s.unit.checkpoint.restore(checkpointRestore{quota: s.state.Agent.V2.Quota}); err != nil {
+		if err := s.unit.checkpoint.restore(checkpointRestore{quota: s.unit.agentState.V2.Quota}); err != nil {
 			return s.v2RestoreError(err)
 		}
 	}
@@ -219,7 +219,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		return s.agentError(errors.New("agent: nil v2 factory result"))
 	}
 	if restoring {
-		state := v2State(s.state.Agent)
+		state := v2State(s.unit.agentState)
 		if err := s.validateV2StateMetadata(state, move == nil); err != nil {
 			return s.v2RestoreError(err)
 		}
@@ -232,7 +232,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		if move != nil {
 			ack = &move.ControlAck
 		}
-		if err := s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ack}); err != nil {
+		if err := s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState, controlAck: ack}); err != nil {
 			return s.v2RestoreError(err)
 		}
 		if err := s.agentCall(func(ctx context.Context) error { return h.instance.Restore(ctx, cloneV2State(state)) }); err != nil {
@@ -240,14 +240,14 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		}
 		outcome := agent.OK
 		if move == nil {
-			for _, t := range s.state.Agent.V2.Tasks {
+			for _, t := range s.unit.agentState.V2.Tasks {
 				if (t.Class == agent.ReadOnly && t.RequestLength > 0 && (!t.Final || t.Cursor != t.Published)) || t.Published > t.Cursor {
 					outcome = agent.OutcomeUnknown
 					break
 				}
 			}
 		}
-		if move == nil && s.state.Agent.V2.Playback.Pending > 0 {
+		if move == nil && s.unit.agentState.V2.Playback.Pending > 0 {
 			outcome = agent.OutcomeUnknown
 		}
 		if state.HasMoveOnly {
@@ -274,8 +274,8 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 			}
 		}
 		notice := &agent.ResumeNotice{ResumeNotice: legacy.ResumeNotice{Kind: kind, CheckpointAge: opts.CheckpointAge, SnapshotAge: opts.SnapshotAge,
-			InputMayBeDuplicated: opts.InputMayBeDuplicated, DuplicateWindows: slices.Clone(opts.DuplicateWindows), Progress: s.state.Agent.Progress}, MoveOnly: outcome}
-		s.agent.latest = cloneAgentState(s.state.Agent)
+			InputMayBeDuplicated: opts.InputMayBeDuplicated, DuplicateWindows: slices.Clone(opts.DuplicateWindows), Progress: s.unit.agentState.Progress}, MoveOnly: outcome}
+		s.unit.agent.latest = cloneAgentState(s.unit.agentState)
 		if err := s.restoreTasks(move); err != nil {
 			return s.v2RestoreError(err)
 		}
@@ -285,7 +285,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		if err := s.restorePlayback(move); err != nil {
 			return s.v2RestoreError(err)
 		}
-		s.publishTaskIntents(s.agent.latest.V2)
+		s.publishTaskIntents(s.unit.agent.latest.V2)
 		// Resumed is per adoption attempt. It is not a durable task cause.
 		attempt, err := randomString(16)
 		if err != nil {
@@ -312,7 +312,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 			return s.agentError(err)
 		}
 		s.acceptV2State(saved)
-		s.agent.latest = cloneAgentState(s.state.Agent)
+		s.unit.agent.latest = cloneAgentState(s.unit.agentState)
 	}
 	return nil
 }
@@ -336,8 +336,8 @@ func (s *session) validateV2State(state agent.State) error {
 	if err := s.validateV2StateMetadata(state); err != nil {
 		return err
 	}
-	if s.agent.latest.V2 != nil {
-		return s.taskBudget(s.agent.v2.tasks, state.MoveOnlyLength)
+	if s.unit.agent.latest.V2 != nil {
+		return s.taskBudget(s.unit.agent.v2.tasks, state.MoveOnlyLength)
 	}
 	return s.reserveMoveBytes(int64(state.MoveOnlyLength))
 }
@@ -345,23 +345,23 @@ func (s *session) validateV2StateMetadata(state agent.State, lostMoveData ...boo
 	if state.Version == 0 {
 		return agent.ErrVersion
 	}
-	if len(state.Bytes) > s.agent.v2.registration.Bounds.MaxStateBytes {
+	if len(state.Bytes) > s.unit.agent.v2.registration.Bounds.MaxStateBytes {
 		return agent.ErrStateTooLarge
 	}
-	if len(state.History) > s.agent.v2.registration.Bounds.MaxHistoryBytes || (!s.componentMode && len(state.History) != 0) {
+	if len(state.History) > s.unit.agent.v2.registration.Bounds.MaxHistoryBytes || (!s.componentMode && len(state.History) != 0) {
 		return fmt.Errorf("%w: %w", agent.ErrCapacity, agent.ErrHistoryTooLarge)
 	}
 	if state.MoveOnlyLength < 0 || (!state.HasMoveOnly && state.MoveOnlyLength != 0) {
 		return errors.New("agent: invalid move-only metadata")
 	}
-	if (len(lostMoveData) == 0 || !lostMoveData[0]) && (state.MoveOnlyLength > s.agent.v2.registration.Bounds.MaxMailboxBytes || state.MoveOnlyLength > s.snapshotLimits().MoveBytesPerSession) {
+	if (len(lostMoveData) == 0 || !lostMoveData[0]) && (state.MoveOnlyLength > s.unit.agent.v2.registration.Bounds.MaxMailboxBytes || state.MoveOnlyLength > s.snapshotLimits().MoveBytesPerSession) {
 		return fmt.Errorf("%w: move-only data exceeds session budget", agent.ErrCapacity)
 	}
-	if s.agent.v2.bridge != nil && state.MoveOnlyLength > s.agent.v2.bridge.limits.AdapterMoveOnlyBytes {
+	if s.unit.agent.v2.bridge != nil && state.MoveOnlyLength > s.unit.agent.v2.bridge.limits.AdapterMoveOnlyBytes {
 		return fmt.Errorf("%w: %w: bridge move-only adapter bound", legacy.ErrSave, agent.ErrCapacity)
 	}
 	if state.HasMoveOnly {
-		if _, ok := s.agent.v2.instance.(agent.MoveOnlyState); !ok {
+		if _, ok := s.unit.agent.v2.instance.(agent.MoveOnlyState); !ok {
 			return errors.New("agent: HasMoveOnly requires MoveOnlyState")
 		}
 	}
@@ -376,7 +376,7 @@ func (s *session) reserveMoveBytes(n int64, requestBytes ...int64) error {
 	if s.moveClosed {
 		return context.Canceled
 	}
-	if s.agent != nil && s.agent.v2 != nil && s.agent.v2.bridge != nil && n+s.agent.v2.bridge.memory.Load() > int64(s.agent.v2.registration.Bounds.MaxMailboxBytes) {
+	if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil && n+s.unit.agent.v2.bridge.memory.Load() > int64(s.unit.agent.v2.registration.Bounds.MaxMailboxBytes) {
 		return errTaskAdmissionBackpressure
 	}
 	requests := int64(0)
@@ -387,7 +387,7 @@ func (s *session) reserveMoveBytes(n int64, requestBytes ...int64) error {
 	var scratchDelta int64
 	if s.exportScratch != nil {
 		var desired int64
-		if s.agent != nil && s.agent.v2 != nil && s.agent.v2.bridge != nil {
+		if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil {
 			total, scratch := s.bridgeMoveCost(n, requests)
 			desired = scratch
 			if total > s.bridgeLookaheadBudget() {
@@ -437,8 +437,8 @@ func (s *session) releaseMoveBytes() {
 	defer s.moveMu.Unlock()
 	s.moveClosed = true
 	s.worker.moveBytes.Add(-s.moveReserved)
-	if s.agent != nil && s.agent.v2 != nil && s.agent.v2.bridge != nil {
-		s.worker.moveBytes.Add(-s.agent.v2.bridge.memory.Swap(0))
+	if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil {
+		s.worker.moveBytes.Add(-s.unit.agent.v2.bridge.memory.Swap(0))
 	}
 	s.moveReserved = 0
 	s.moveRequestBytes.Store(0)
@@ -448,15 +448,15 @@ func (s *session) releaseMoveBytes() {
 	}
 }
 func (s *session) acceptV2State(saved agent.State) {
-	s.state.Agent.State = legacy.State{Version: saved.Version, Bytes: saved.Bytes}
-	s.state.Agent.History = saved.History
-	s.state.Agent.V2.HasMoveOnly = saved.HasMoveOnly
-	s.state.Agent.V2.MoveOnlyLength = saved.MoveOnlyLength
-	s.state.Agent.Revision++
+	s.unit.agentState.State = legacy.State{Version: saved.Version, Bytes: saved.Bytes}
+	s.unit.agentState.History = saved.History
+	s.unit.agentState.V2.HasMoveOnly = saved.HasMoveOnly
+	s.unit.agentState.V2.MoveOnlyLength = saved.MoveOnlyLength
+	s.unit.agentState.Revision++
 }
 
 func (s *session) processV2Audio(in agentInput) error {
-	in.input.Progress.Consumed = s.agent.latest.Progress.Consumed + 1
+	in.input.Progress.Consumed = s.unit.agent.latest.Progress.Consumed + 1
 	id := "audio/" + strconv.FormatUint(uint64(in.input.Progress.SSRC), 10) + "/" + strconv.FormatUint(in.input.Progress.Index, 10)
 	_, err := (acceptedEvents{s}).submit(agent.Event{ID: agent.EventID(id), Kind: agent.AudioInput, Input: &in.input}, eventLive)
 	return err
@@ -486,15 +486,15 @@ func (s *session) reserveV2ExportScratch() error {
 		return nil
 	}
 	var scratch int64
-	if s.agent.v2.bridge != nil {
+	if s.unit.agent.v2.bridge != nil {
 		total, required := s.bridgeMoveCost(s.moveReserved, s.moveRequestBytes.Load())
 		if total > s.bridgeLookaheadBudget() {
 			return ErrExportNotFlushed
 		}
 		scratch = required
 	} else {
-		n := s.agent.latest.V2.MoveOnlyLength + audioRefsBytes(s.agent.v2.playback.queue)
-		for _, t := range s.agent.v2.tasks {
+		n := s.unit.agent.latest.V2.MoveOnlyLength + audioRefsBytes(s.unit.agent.v2.playback.queue)
+		for _, t := range s.unit.agent.v2.tasks {
 			n += len(t.request) + t.mailboxBytes + len(t.intent.ID) + 64
 		}
 		scratch = s.exportScratchBytes(int64(n))
@@ -524,15 +524,15 @@ func (s *session) claimV2ExportScratch() (func(), error) {
 // accepted Save. The scratch was reserved before queue draining began.
 func (s *session) saveV2MoveOnly(deadline context.Context) (agentMoveExport, error) {
 	s.mu.Lock()
-	audio := slices.Clone(s.agent.v2.playback.queue)
+	audio := slices.Clone(s.unit.agent.v2.playback.queue)
 	s.mu.Unlock()
 	export := agentMoveExport{tasks: s.exportTasks(), audio: audio}
-	if s.agent.v2.bridge != nil {
+	if s.unit.agent.v2.bridge != nil {
 		s.mu.Lock()
 		export.bridge = s.exportBridgeLocked()
 		s.mu.Unlock()
 	}
-	state := v2State(s.agent.latest)
+	state := v2State(s.unit.agent.latest)
 	if !state.HasMoveOnly {
 		return export, nil
 	}
@@ -545,7 +545,7 @@ func (s *session) saveV2MoveOnly(deadline context.Context) (agentMoveExport, err
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		data, err := s.agent.v2.instance.(agent.MoveOnlyState).SaveMoveOnly(ctx)
+		data, err := s.unit.agent.v2.instance.(agent.MoveOnlyState).SaveMoveOnly(ctx)
 		if err != nil {
 			return err
 		}
@@ -601,15 +601,15 @@ func validateV2Wire(data []byte) error {
 // their existing export policy. Fixed checkpoint/history copies are bounded
 // separately from the retained audio/receipt image.
 func (s *session) exportScratchBytes(live int64) int64 {
-	if s.agent == nil || s.agent.v2 == nil || s.agent.v2.bridge == nil {
+	if s.unit.agent == nil || s.unit.agent.v2 == nil || s.unit.agent.v2.bridge == nil {
 		return 8 * live
 	}
-	_, scratch := s.bridgeMoveCost(max(0, live-s.agent.v2.bridge.memory.Load()), s.moveRequestBytes.Load())
+	_, scratch := s.bridgeMoveCost(max(0, live-s.unit.agent.v2.bridge.memory.Load()), s.moveRequestBytes.Load())
 	return scratch
 }
 
 func (s *session) actorMovePressure(err error) error {
-	if s.agent != nil && s.agent.v2 != nil && s.agent.v2.bridge != nil {
+	if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil {
 		return fmt.Errorf("%w: %w", errTaskAdmissionBackpressure, err)
 	}
 	return err

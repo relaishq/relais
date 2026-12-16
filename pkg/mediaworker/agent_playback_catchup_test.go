@@ -27,7 +27,7 @@ func catchUpPlaybackRig(t *testing.T, bridge bool, count int) acceptedEventRig {
 	}
 	r := agent.TaskResult{TaskID: "audio", Sequence: 1, Turn: 1, Outcome: agent.OK, Chunk: agent.Chunk{Audio: &agent.EncodedAudio{Format: "audio/opus", Packets: packets}}}
 	intent := taskIntent{ID: r.TaskID, Turn: 1, Class: agent.ReadOnly, Phase: taskStarted, Published: 1}
-	s.agent.v2.tasks = []*localTask{{intent: intent, results: []agent.TaskResult{r}, mailboxBytes: taskResultBytes(r), terminalBytes: taskTerminalBytes(intent)}}
+	s.unit.agent.v2.tasks = []*localTask{{intent: intent, results: []agent.TaskResult{r}, mailboxBytes: taskResultBytes(r), terminalBytes: taskTerminalBytes(intent)}}
 	require.NoError(t, s.registerAudioLocked(r))
 	installUnitPlayback(t, s, r)
 	return rig
@@ -43,7 +43,7 @@ func TestPlaybackPacerCatchesUpRepeatedLateWakes(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rig := catchUpPlaybackRig(t, bridge, 51)
 				s := rig.s
-				p := &s.agent.v2.playback
+				p := &s.unit.agent.v2.playback
 				base := s.taskNow()
 				_, err := s.paceOne()
 				require.NoError(t, err)
@@ -64,8 +64,8 @@ func TestPlaybackPacerCatchesUpRepeatedLateWakes(t *testing.T) {
 				require.Empty(t, p.bridgeQueue)
 				require.Zero(t, p.duration)
 				if bridge {
-					require.Zero(t, s.agent.v2.bridge.state.RebaseTicks)
-					require.Zero(t, s.agent.v2.bridge.state.RebaseThrough)
+					require.Zero(t, s.unit.agent.v2.bridge.state.RebaseTicks)
+					require.Zero(t, s.unit.agent.v2.bridge.state.RebaseThrough)
 				}
 			})
 		})
@@ -82,7 +82,7 @@ func TestPlaybackPacerBoundsCatchUpAtRebaseThreshold(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rig := catchUpPlaybackRig(t, bridge, 12)
 				s := rig.s
-				p := &s.agent.v2.playback
+				p := &s.unit.agent.v2.playback
 				base := s.taskNow()
 				p.initialized, p.nextAt, p.nextTS = true, base, s.state.Audio.InitialTS
 				s.unit.storeClock, s.unit.storeClockAt = base.Add(200*time.Millisecond), time.Now()
@@ -103,8 +103,8 @@ func TestPlaybackPacerBoundsCatchUpAtRebaseThreshold(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, rig.wire.packets, 11, "the future packet must wait")
 				if bridge {
-					require.Zero(t, s.agent.v2.bridge.state.RebaseTicks)
-					require.Zero(t, s.agent.v2.bridge.state.RebaseThrough)
+					require.Zero(t, s.unit.agent.v2.bridge.state.RebaseTicks)
+					require.Zero(t, s.unit.agent.v2.bridge.state.RebaseThrough)
 				}
 			})
 		})
@@ -121,7 +121,7 @@ func TestPlaybackPacerRebasesOnceAfterLongStall(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rig := catchUpPlaybackRig(t, bridge, 3)
 				s := rig.s
-				p := &s.agent.v2.playback
+				p := &s.unit.agent.v2.playback
 				base := s.taskNow()
 				p.initialized, p.nextAt, p.nextTS = true, base, s.state.Audio.InitialTS
 				s.unit.storeClock, s.unit.storeClockAt = base.Add(220*time.Millisecond), time.Now()
@@ -136,8 +136,8 @@ func TestPlaybackPacerRebasesOnceAfterLongStall(t *testing.T) {
 					require.Equal(t, base.Add(220*time.Millisecond+time.Duration(count)*20*time.Millisecond), p.nextAt)
 					require.Equal(t, s.state.Audio.InitialTS+10560+uint32(count)*960, p.nextTS, "skip exactly 220 ms of RTP time once")
 					if bridge {
-						require.EqualValues(t, 3, s.agent.v2.bridge.state.RebaseThrough)
-						require.EqualValues(t, 10560-count*960, s.agent.v2.bridge.state.RebaseTicks)
+						require.EqualValues(t, 3, s.unit.agent.v2.bridge.state.RebaseThrough)
+						require.EqualValues(t, 10560-count*960, s.unit.agent.v2.bridge.state.RebaseTicks)
 					}
 				}
 				require.Len(t, rig.wire.packets, 2)
@@ -159,7 +159,7 @@ func TestBridgeOutputPacerCatchesUpAcrossGap(t *testing.T) {
 				require.Equal(t, "admitted", s.admitBridgePacket(request).Outcome)
 			}
 		}
-		p := &s.agent.v2.playback
+		p := &s.unit.agent.v2.playback
 		base := s.taskNow()
 		p.initialized, p.nextAt, p.nextTS = true, base, s.state.Audio.InitialTS
 		s.unit.storeClock, s.unit.storeClockAt = base.Add(100*time.Millisecond), time.Now()
@@ -173,8 +173,8 @@ func TestBridgeOutputPacerCatchesUpAcrossGap(t *testing.T) {
 		}
 		require.Len(t, rig.wire.packets, 6)
 		require.Empty(t, p.bridgeQueue)
-		require.Zero(t, s.agent.v2.bridge.state.RebaseTicks)
-		require.Zero(t, s.agent.v2.bridge.state.RebaseThrough)
+		require.Zero(t, s.unit.agent.v2.bridge.state.RebaseTicks)
+		require.Zero(t, s.unit.agent.v2.bridge.state.RebaseThrough)
 	})
 }
 
@@ -189,7 +189,7 @@ func TestAcceptedEventPlaybackRebasesAfterIdle(t *testing.T) {
 				require.True(t, delivered)
 				_, err = s.paceOne()
 				require.NoError(t, err)
-				p := &s.agent.v2.playback
+				p := &s.unit.agent.v2.playback
 				require.Empty(t, p.queue)
 				nextTS := p.nextTS
 				s.unit.storeClock, s.unit.storeClockAt = p.nextAt.Add(idle), time.Now()
@@ -223,7 +223,7 @@ func TestBridgeOutputPlaybackRebasesAfterIdle(t *testing.T) {
 				require.Equal(t, "admitted", s.admitBridgePacket(bridgeRequest(scope, 1, time.Now())).Outcome)
 				_, err := s.paceOne()
 				require.NoError(t, err)
-				p := &s.agent.v2.playback
+				p := &s.unit.agent.v2.playback
 				require.Empty(t, p.bridgeQueue)
 				nextTS := p.nextTS
 				s.unit.storeClock, s.unit.storeClockAt = p.nextAt.Add(idle), time.Now()
@@ -256,18 +256,18 @@ func TestBridgeOutputIdleRebaseReplacesOldGapCoverage(t *testing.T) {
 		_, err := s.paceOne()
 		require.NoError(t, err)
 		require.Equal(t, "admitted", s.admitBridgePacket(bridgeRequest(scope, 2, time.Now())).Outcome)
-		p := &s.agent.v2.playback
+		p := &s.unit.agent.v2.playback
 		s.unit.storeClock, s.unit.storeClockAt = p.nextAt.Add(300*time.Millisecond), time.Now()
 		_, err = s.paceOne()
 		require.NoError(t, err)
 		require.Empty(t, p.bridgeQueue)
-		require.Positive(t, s.agent.v2.bridge.state.RebaseTicks)
+		require.Positive(t, s.unit.agent.v2.bridge.state.RebaseTicks)
 		nextTS := p.nextTS
 		s.unit.storeClock = p.nextAt.Add(100 * time.Millisecond)
 		require.Equal(t, "output_late", s.admitBridgePacket(bridgeRequest(scope, 3, time.Now().Add(-time.Second))).Reason)
 		require.Equal(t, "admitted", s.admitBridgePacket(bridgeRequest(scope, 4, time.Now())).Outcome)
-		require.EqualValues(t, 4800, s.agent.v2.bridge.state.RebaseTicks, "idle starts fresh rebase coverage")
-		require.EqualValues(t, 3, s.agent.v2.bridge.state.RebaseThrough)
+		require.EqualValues(t, 4800, s.unit.agent.v2.bridge.state.RebaseTicks, "idle starts fresh rebase coverage")
+		require.EqualValues(t, 3, s.unit.agent.v2.bridge.state.RebaseThrough)
 		_, err = s.paceOne()
 		require.NoError(t, err)
 		require.Equal(t, nextTS+4800, s.state.Audio.LastTimestamp, "the idle rebase covers the gap once")

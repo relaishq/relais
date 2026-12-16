@@ -23,7 +23,7 @@ func TestDrainWaitReadOnlyKindPolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w, s := v2UnitSession(t, &v2UnitAgent{state: agent.State{Version: 1}})
 			require.NoError(t, s.initAgent(false, ResumeOptions{}))
-			h := s.agent.v2
+			h := s.unit.agent.v2
 			h.registration.Tasks = map[string]agent.TaskHandler{"task/v1": func(ctx context.Context, _ *agent.TaskRun) error {
 				<-ctx.Done()
 				return ctx.Err()
@@ -35,7 +35,7 @@ func TestDrainWaitReadOnlyKindPolicy(t *testing.T) {
 			if tc.class == agent.SideEffecting {
 				// Provide the durable launch grant through the normal host seam.
 				intent.Phase = taskStarted
-				acknowledged := cloneAgentState(s.agent.latest)
+				acknowledged := cloneAgentState(s.unit.agent.latest)
 				acknowledged.V2.Tasks = []taskIntent{intent}
 				require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &acknowledged}))
 			}

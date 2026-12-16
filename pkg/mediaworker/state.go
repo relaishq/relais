@@ -41,10 +41,13 @@ const sessionStateVersion = 7
 //     restoreOutboundIndex and SetIndex).
 type sessionState struct {
 	RestartIdentity string `json:",omitempty"`
-	Agent           agentState
-	Checkpoint      CheckpointState
-	Version         int
-	ID              string // the session ID, which is also the worker's ICE ufrag
+	// Agent is held by the session's owned unit (ownedUnit.agentState) and is
+	// zero in session.state; it is set only in the encoded form (see
+	// session.snapshotState).
+	Agent      agentState
+	Checkpoint CheckpointState
+	Version    int
+	ID         string // the session ID, which is also the worker's ICE ufrag
 
 	ICE  iceState
 	DTLS dtlsState

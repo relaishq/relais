@@ -133,9 +133,9 @@ func TestReplayRejectionIsNotDecryptFailure(t *testing.T) {
 func TestPausedAgentLeavesVideoAndRTCPActive(t *testing.T) {
 	_, s, caller := agentPacketSession(t, &countingAgent{}, time.Second)
 	s.handleRTP(testEncrypt(t, caller, 456, 1))
-	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.state.Agent.Progress.Consumed == 1 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.unit.agentState.Progress.Consumed == 1 }, time.Second, time.Millisecond)
 	s.mu.Lock()
-	s.agent.paused = true
+	s.unit.agent.paused = true
 	s.mu.Unlock()
 	s.handleRTP(testEncrypt(t, caller, 456, 2))
 	raw, err := (&rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: 50, SSRC: 789, Marker: true}, Payload: []byte{0x10, 1}}).Marshal()
@@ -243,14 +243,14 @@ func TestExactPlannedResumeKeepsReplayFloor(t *testing.T) {
 				send(seq)
 				read()
 			}
-			persisted := sess.state
+			persisted := sess.snapshotState()
 			require.Equal(t, bits(1020, 1020, 1005, 1003), persisted.SRTP.Received[456]&bits(1020, 1020, 1019, 1018, 1017, 1016, 1015, 1014, 1013, 1012, 1011, 1010, 1009, 1008, 1007, 1006, 1005, 1004, 1003, 1002, 1001),
 				"only the indexes this owner authenticated above the inherited checkpoint are marked")
 
 			// The planned target restores the exported window, then resumes the track.
 			sess.srtpIn = testContext(t, keys.RemoteMasterKey, keys.RemoteMasterSalt, profile)
 			sess.srtpOut = testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
-			sess.state = persisted
+			sess.adoptSnapshotState(persisted)
 			sess.afterReplay = false
 			sess.restoredWindows = nil
 			switch tc.restore {

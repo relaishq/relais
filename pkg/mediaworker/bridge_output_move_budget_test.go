@@ -25,10 +25,10 @@ func TestBridgeOutputLateFitPreservesSaveBudget(t *testing.T) {
 				return ctx.Err()
 			}
 		}}
-		s.agent.v2.instance = app
+		s.unit.agent.v2.instance = app
 		_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 		require.NoError(t, err)
-		b := s.agent.v2.bridge
+		b := s.unit.agent.v2.bridge
 		b.reservedPackets.Add(1) // one ingress packet still in flight
 		deadline := time.Now().Add(400 * time.Millisecond)
 		cleared := make(chan struct{})
@@ -43,10 +43,10 @@ func TestBridgeOutputLateFitPreservesSaveBudget(t *testing.T) {
 		request := agentFlush{done: make(chan error, 1), deadline: deadline, moveOnly: make(chan agentMoveExport, 1)}
 		s.finishAgentFlush(request)
 		err = <-request.done
-		t.Logf("flush err=%v actorFailed=%v", err, s.agent.failed.Load())
-		require.False(t, s.agent.failed.Load(), "a late fit must refuse before pause, not close the actor")
+		t.Logf("flush err=%v actorFailed=%v", err, s.unit.agent.failed.Load())
+		require.False(t, s.unit.agent.failed.Load(), "a late fit must refuse before pause, not close the actor")
 		require.ErrorIs(t, err, ErrExportNotFlushed)
-		require.False(t, s.agent.paused)
+		require.False(t, s.unit.agent.paused)
 		require.NoError(t, s.ctx.Err())
 		<-cleared
 	})
@@ -59,12 +59,12 @@ func TestBridgeOutputRefusedMoveRestoresCredit(t *testing.T) {
 		s.worker.cfg.Agent.CallbackTimeout = 10 * time.Millisecond
 		startBridgeActor(t, s)
 		synctest.Wait()
-		b := s.agent.v2.bridge
+		b := s.unit.agent.v2.bridge
 		b.reservedPackets.Add(1)
 		_, _, err := s.export()
 		require.ErrorIs(t, err, ErrExportNotFlushed)
 		synctest.Wait()
-		require.False(t, s.agent.paused)
+		require.False(t, s.unit.agent.paused)
 		require.False(t, s.worker.draining, "planned move must not mark worker shutdown")
 		b.reservedPackets.Add(-1)
 		b.signalChange()
@@ -74,6 +74,6 @@ func TestBridgeOutputRefusedMoveRestoresCredit(t *testing.T) {
 		receipt, err := s.worker.SubmitBridgeOutput(context.Background(), scope, 1, 1, bridgePacket(160))
 		require.NoError(t, err)
 		require.Equal(t, "admitted", receipt.Outcome)
-		require.False(t, s.agent.failed.Load())
+		require.False(t, s.unit.agent.failed.Load())
 	})
 }

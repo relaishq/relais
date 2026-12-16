@@ -44,7 +44,7 @@ func TestBridgeEpochTransferPreservesPackedConflictEvidence(t *testing.T) {
 	s.mu.Lock()
 	frozen := s.exportBridgeLocked()
 	before, _ := json.Marshal(frozen)
-	require.NotEmpty(t, s.agent.v2.bridge.settled)
+	require.NotEmpty(t, s.unit.agent.v2.bridge.settled)
 	s.unit.lease.Epoch = scope.Epoch + 1
 	s.mu.Unlock()
 	next := scope
@@ -63,12 +63,12 @@ func TestBridgeEpochTransferPreservesPackedConflictEvidence(t *testing.T) {
 		require.Equal(t, "conflict", receipt.Reason)
 	}
 	s.mu.Lock()
-	saved := cloneAgentState(s.state.Agent)
+	saved := cloneAgentState(s.unit.agentState)
 	image := s.exportBridgeLocked()
 	s.mu.Unlock()
 	dst, _ := newBridgeRig(t, true)
-	dst.s.agent.latest = cloneAgentState(saved)
-	dst.s.state.Agent = cloneAgentState(saved)
-	dst.s.agent.v2.bridge.state = nil
+	dst.s.unit.agent.latest = cloneAgentState(saved)
+	dst.s.unit.agentState = cloneAgentState(saved)
+	dst.s.unit.agent.v2.bridge.state = nil
 	require.NoError(t, dst.s.restoreBridgeOutput(&movePayload{Bridge: image}))
 }

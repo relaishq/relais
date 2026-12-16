@@ -52,7 +52,7 @@ func TestTaskDeadlineAtLaunchAndFifthQueues(t *testing.T) {
 	a := &v2UnitAgent{state: agent.State{Version: 1}}
 	_, s := v2UnitSession(t, a)
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	h.registration.Tasks = map[string]agent.TaskHandler{"wait/v1": func(ctx context.Context, _ *agent.TaskRun) error { <-ctx.Done(); return ctx.Err() }}
 	for i := range 5 {
 		intent := taskIntent{ID: agent.TaskID(string(rune('a' + i))), Kind: "wait/v1", Class: agent.ReadOnly, Phase: taskNever}
@@ -77,14 +77,14 @@ func TestTaskMailboxBoundAndOwnedPayload(t *testing.T) {
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	intent := taskIntent{ID: "id", Class: agent.ReadOnly, Phase: taskStarted}
 	task := &localTask{intent: intent, attempt: 1, launched: true, terminalBytes: taskTerminalBytes(intent)}
-	s.agent.v2.tasks = []*localTask{task}
+	s.unit.agent.v2.tasks = []*localTask{task}
 	payload := []byte("accepted")
 	e := taskEmission{id: "id", attempt: 1, ctx: context.Background(), sequence: 1, chunk: agent.Chunk{Data: payload}, reply: make(chan error, 1)}
 	s.acceptEmission(e)
 	require.NoError(t, <-e.reply)
 	payload[0] = 'X'
 	require.Equal(t, "accepted", string(task.results[0].Chunk.Data))
-	s.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.moveReserved)
+	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.moveReserved)
 	e.sequence = 2
 	e.chunk.Data = []byte("accepted")
 	s.acceptEmission(e)
@@ -101,7 +101,7 @@ func TestTaskHandlerTypedTerminals(t *testing.T) {
 			a := &v2UnitAgent{state: agent.State{Version: 1}}
 			_, s := v2UnitSession(t, a)
 			require.NoError(t, s.initAgent(false, ResumeOptions{}))
-			h := s.agent.v2
+			h := s.unit.agent.v2
 			h.registration.Tasks = map[string]agent.TaskHandler{"result/v1": func(_ context.Context, r *agent.TaskRun) error {
 				switch outcome {
 				case agent.OK:
@@ -139,33 +139,33 @@ func TestTaskReceiptsHaveNoLifetimeCap(t *testing.T) {
 	for i := range 160 {
 		intent := taskIntent{ID: agent.TaskID(string(rune(i + 1))), Class: agent.ReadOnly, Phase: taskTerminal, Published: 1, Cursor: 1, Final: true}
 		task := &localTask{intent: intent}
-		s.agent.v2.tasks = append(s.agent.v2.tasks, task)
-		s.publishTaskIntents(s.agent.latest.V2)
+		s.unit.agent.v2.tasks = append(s.unit.agent.v2.tasks, task)
+		s.publishTaskIntents(s.unit.agent.latest.V2)
 		s.publishAgent()
 		s.mu.Lock()
-		require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
+		require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState}))
 		s.mu.Unlock()
 		s.pruneTasks()
-		require.Empty(t, s.agent.v2.tasks)
+		require.Empty(t, s.unit.agent.v2.tasks)
 	}
 	// Input receipts survive until the actual duplicate window passes the cause.
 	intent := taskIntent{ID: "input", Class: agent.ReadOnly, Phase: taskTerminal, Published: 1, Cursor: 1, Final: true, InputCause: &taskCause{SSRC: 42, Index: 10}}
-	s.agent.v2.tasks = []*localTask{{intent: intent}}
-	s.publishTaskIntents(s.agent.latest.V2)
+	s.unit.agent.v2.tasks = []*localTask{{intent: intent}}
+	s.publishTaskIntents(s.unit.agent.latest.V2)
 	s.publishAgent()
 	s.mu.Lock()
-	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
-	s.state.Agent.Progress.SSRC = 42
-	s.state.Agent.Progress.Index = 10
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState}))
+	s.unit.agentState.Progress.SSRC = 42
+	s.unit.agentState.Progress.Index = 10
 	s.state.SRTP.Inbound = map[uint32]uint64{42: 73}
 	s.mu.Unlock()
 	s.pruneTasks()
-	require.Len(t, s.agent.v2.tasks, 1)
+	require.Len(t, s.unit.agent.v2.tasks, 1)
 	s.mu.Lock()
 	s.state.SRTP.Inbound[42] = 74
 	s.mu.Unlock()
 	s.pruneTasks()
-	require.Empty(t, s.agent.v2.tasks)
+	require.Empty(t, s.unit.agent.v2.tasks)
 }
 
 func TestTaskTakeoverPreservesTerminalAndCancellation(t *testing.T) {
@@ -174,15 +174,15 @@ func TestTaskTakeoverPreservesTerminalAndCancellation(t *testing.T) {
 			a := &v2UnitAgent{state: agent.State{Version: 1}}
 			_, s := v2UnitSession(t, a)
 			require.NoError(t, s.initAgent(false, ResumeOptions{}))
-			s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"test/v1": func(context.Context, *agent.TaskRun) error { t.Error("terminal task relaunched"); return nil }}
+			s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"test/v1": func(context.Context, *agent.TaskRun) error { t.Error("terminal task relaunched"); return nil }}
 			phase := taskTerminal
 			if outcome == agent.Canceled {
 				phase = taskCanceled
 			}
-			s.agent.latest.V2.Tasks = []taskIntent{{ID: "terminal", Kind: "test/v1", Class: agent.ReadOnly, Phase: phase, Published: 1, Final: true, Terminal: outcome, Digest: taskDigest(agent.TaskSpec{Kind: "test/v1", Class: agent.ReadOnly})}}
+			s.unit.agent.latest.V2.Tasks = []taskIntent{{ID: "terminal", Kind: "test/v1", Class: agent.ReadOnly, Phase: phase, Published: 1, Final: true, Terminal: outcome, Digest: taskDigest(agent.TaskSpec{Kind: "test/v1", Class: agent.ReadOnly})}}
 			require.NoError(t, s.restoreTasks(nil))
-			require.Len(t, s.agent.v2.tasks, 1)
-			task := s.agent.v2.tasks[0]
+			require.Len(t, s.unit.agent.v2.tasks, 1)
+			task := s.unit.agent.v2.tasks[0]
 			require.Len(t, task.results, 1)
 			require.Equal(t, outcome, task.results[0].Outcome)
 			s.launchTasks()
@@ -198,10 +198,10 @@ func TestTaskInterruptedExportResumesLocally(t *testing.T) {
 			_, s := v2UnitSession(t, a)
 			require.NoError(t, s.initAgent(false, ResumeOptions{}))
 			launches := make(chan agent.TaskID, 4)
-			s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"wait/v1": func(ctx context.Context, r *agent.TaskRun) error { launches <- r.ID(); <-ctx.Done(); return ctx.Err() }}
+			s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"wait/v1": func(ctx context.Context, r *agent.TaskRun) error { launches <- r.ID(); <-ctx.Done(); return ctx.Err() }}
 			intent := taskIntent{ID: "same", Kind: "wait/v1", Class: agent.ReadOnly, Resume: policy, Phase: taskNever}
 			task := &localTask{intent: intent, terminalBytes: taskTerminalBytes(intent)}
-			s.agent.v2.tasks = []*localTask{task}
+			s.unit.agent.v2.tasks = []*localTask{task}
 			s.launchTasks()
 			select {
 			case <-launches:
@@ -230,10 +230,10 @@ func TestTaskTakeoverRequiresReproduciblePrefix(t *testing.T) {
 	a := &v2UnitAgent{state: agent.State{Version: 1}}
 	_, s := v2UnitSession(t, a)
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
-	s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"test/v1": func(context.Context, *agent.TaskRun) error { return nil }}
+	s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"test/v1": func(context.Context, *agent.TaskRun) error { return nil }}
 	spec := agent.TaskSpec{Step: "prefix", Kind: "test/v1", Class: agent.ReadOnly}
-	s.agent.latest.V2.Tasks = []taskIntent{{ID: "prefix", Step: spec.Step, Kind: spec.Kind, Class: spec.Class, Digest: taskDigest(spec), Phase: taskStarted, Cursor: 1, Published: 1}}
+	s.unit.agent.latest.V2.Tasks = []taskIntent{{ID: "prefix", Step: spec.Step, Kind: spec.Kind, Class: spec.Class, Digest: taskDigest(spec), Phase: taskStarted, Cursor: 1, Published: 1}}
 	require.NoError(t, s.restoreTasks(nil))
-	require.Len(t, s.agent.v2.tasks[0].results, 1, "a task without explicit resumable-prefix policy cannot refill existing references")
-	require.Equal(t, agent.OutcomeUnknown, s.agent.v2.tasks[0].results[0].Outcome)
+	require.Len(t, s.unit.agent.v2.tasks[0].results, 1, "a task without explicit resumable-prefix policy cannot refill existing references")
+	require.Equal(t, agent.OutcomeUnknown, s.unit.agent.v2.tasks[0].results[0].Outcome)
 }

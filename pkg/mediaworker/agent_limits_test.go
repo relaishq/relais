@@ -24,19 +24,19 @@ func TestV2OversizedStateRefusesWithoutEndingCall(t *testing.T) {
 	input := legacy.Input{Progress: legacy.Progress{SSRC: 42, Index: 7}}
 	_, eventErr0 := (acceptedEvents{s}).submit(agent.Event{ID: "audio/42/7", Kind: agent.AudioInput, Input: &input}, eventLive)
 	require.NoError(t, eventErr0)
-	require.Equal(t, "accepted", string(s.state.Agent.State.Bytes))
-	require.EqualValues(t, 1, s.state.Agent.Progress.Consumed)
-	require.Len(t, s.state.Agent.V2.Capacity, 1)
-	require.Equal(t, agent.Capacity, s.state.Agent.V2.Capacity[0].result().Outcome)
+	require.Equal(t, "accepted", string(s.unit.agentState.State.Bytes))
+	require.EqualValues(t, 1, s.unit.agentState.Progress.Consumed)
+	require.Len(t, s.unit.agentState.V2.Capacity, 1)
+	require.Equal(t, agent.Capacity, s.unit.agentState.V2.Capacity[0].result().Outcome)
 	require.NoError(t, s.ctx.Err())
 	a.callback = nil
 	delivered, err := s.deliverTaskResult()
 	require.NoError(t, err)
 	require.False(t, delivered)
-	require.Empty(t, s.state.Agent.V2.Capacity)
+	require.Empty(t, s.unit.agentState.V2.Capacity)
 	_, eventErr1 := (acceptedEvents{s}).submit(agent.Event{ID: "audio/42/8", Kind: agent.AudioInput, Input: &input}, eventLive)
 	require.NoError(t, eventErr1)
-	require.EqualValues(t, 2, s.state.Agent.Progress.Consumed)
+	require.EqualValues(t, 2, s.unit.agentState.Progress.Consumed)
 }
 
 func TestV2EmitFirstImmediateThenCoalescesTerminal(t *testing.T) {
@@ -45,7 +45,7 @@ func TestV2EmitFirstImmediateThenCoalescesTerminal(t *testing.T) {
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	intent := taskIntent{ID: "emit", Class: agent.ReadOnly, Phase: taskStarted}
 	task := &localTask{intent: intent, attempt: 1, launched: true, terminalBytes: taskTerminalBytes(intent)}
-	s.agent.v2.tasks = []*localTask{task}
+	s.unit.agent.v2.tasks = []*localTask{task}
 	emit := func(seq uint64, final bool) error {
 		e := taskEmission{id: "emit", attempt: 1, ctx: context.Background(), sequence: seq, final: final, outcome: agent.OK, chunk: agent.Chunk{Data: []byte("chunk")}, reply: make(chan error, 1)}
 		s.acceptEmission(e)
@@ -177,19 +177,19 @@ func TestV2EmitRestoreDoesNotGrantImmediatePublication(t *testing.T) {
 	_, source := v2UnitSession(t, a)
 	require.NoError(t, source.initAgent(false, ResumeOptions{}))
 	handler := func(context.Context, *agent.TaskRun) error { return nil }
-	source.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"stream/v1": handler}
+	source.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"stream/v1": handler}
 	a.effects = agent.Effects{StartTasks: []agent.TaskSpec{{Step: "stream", Kind: "stream/v1", Class: agent.ReadOnly, Resume: agent.Retry}}}
 	_, eventErr2 := (acceptedEvents{source}).submit(agent.Event{ID: "started", Kind: agent.Started}, eventLive)
 	require.NoError(t, eventErr2)
-	task := source.agent.v2.tasks[0]
+	task := source.unit.agent.v2.tasks[0]
 	task.launched, task.intent.Phase = true, taskStarted
 	first := taskEmission{id: task.intent.ID, ctx: context.Background(), sequence: 1, chunk: agent.Chunk{Data: []byte("one")}, reply: make(chan error, 1)}
 	source.acceptEmission(first)
 	require.NoError(t, <-first.reply)
 	_, target := v2UnitSession(t, &v2UnitAgent{state: agent.State{Version: 1}})
 	require.NoError(t, target.initAgent(false, ResumeOptions{}))
-	target.agent.v2.registration.Tasks = source.agent.v2.registration.Tasks
-	target.agent.latest = cloneAgentState(source.agent.latest)
+	target.unit.agent.v2.registration.Tasks = source.unit.agent.v2.registration.Tasks
+	target.unit.agent.latest = cloneAgentState(source.unit.agent.latest)
 	require.NoError(t, target.restoreTasks(&movePayload{Tasks: source.exportTasks()}))
 	next := taskEmission{id: task.intent.ID, ctx: context.Background(), sequence: 2, chunk: agent.Chunk{Data: []byte("two")}, reply: make(chan error, 1)}
 	target.acceptEmission(next)

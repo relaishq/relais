@@ -74,7 +74,7 @@ func (c *sessionCheckpoint) captureSnapshotCandidateMode(captured time.Time, can
 			return nil, agentState{}, dtlsSequenceCheckpoint{}, err
 		}
 	}
-	state := s.state
+	state := s.snapshotState()
 	if !captured.IsZero() {
 		state.Checkpoint.CapturedAt = captured
 		state.Checkpoint.Successes++ // only durable if this put succeeds
@@ -90,7 +90,7 @@ func (c *sessionCheckpoint) captureSnapshotCandidateMode(captured time.Time, can
 	} else {
 		state.Agent = cloneAgentState(state.Agent)
 	}
-	if s.agent != nil && s.agent.v2 != nil && s.agent.v2.bridge != nil {
+	if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil {
 		s.projectBridgeLocked(state.Agent.V2)
 	}
 	var split *componentSnapshotState
@@ -225,23 +225,23 @@ func (c *sessionCheckpoint) persistSnapshotBudgetMode(parent context.Context, fo
 		}
 	}
 	s.mu.Lock()
-	if notifications == nil && s.agent != nil && s.agent.v2 != nil && s.agent.v2.bridge != nil && s.agent.v2.bridge.restart != nil {
-		request := *s.agent.v2.bridge.restart
+	if notifications == nil && s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil && s.unit.agent.v2.bridge.restart != nil {
+		request := *s.unit.agent.v2.bridge.restart
 		request.ctx = s.ctx
 		request.done = make(chan error, 1)
 		s.mu.Unlock()
 		select {
-		case s.agent.v2.bridge.restarts <- request:
+		case s.unit.agent.v2.bridge.restarts <- request:
 		default:
 		}
 		return errCheckpointSkipped
 	}
-	v2 := s.state.Agent.V2 != nil
+	v2 := s.unit.agentState.V2 != nil
 	if v2 && (s.fenced.Load() || s.ctx.Err() != nil) {
 		s.mu.Unlock()
 		return errHandedOver
 	}
-	changed := !agentStateEqual(s.state.Agent, c.durableAgent)
+	changed := !agentStateEqual(s.unit.agentState, c.durableAgent)
 	tooSoon := c.snapshotStored.Load() && time.Since(c.lastCheckpoint) < s.worker.cfg.Agent.SaveInterval
 	if !force && changed && tooSoon {
 		s.mu.Unlock()
@@ -448,7 +448,7 @@ func (c *sessionCheckpoint) ackSnapshot(pair agentState, dtlsNext dtlsSequenceCh
 	s.state.Checkpoint.CapturedAt = captured
 	s.checkpointRates(&s.state.Checkpoint)
 	c.durableAgent = pair
-	if s.agent != nil && s.agent.v2 != nil {
+	if s.unit.agent != nil && s.unit.agent.v2 != nil {
 		s.bridgeCheckpointedLocked(pair, s.state.Checkpoint.Successes)
 	}
 	if pair.V2 != nil {
@@ -458,8 +458,8 @@ func (c *sessionCheckpoint) ackSnapshot(pair agentState, dtlsNext dtlsSequenceCh
 	sequence := s.state.Checkpoint.Successes
 	s.mu.Unlock()
 	metrics.CheckpointWrites.WithLabelValues("success").Inc()
-	if s.agent != nil && s.agent.v2 != nil && s.agent.v2.bridge != nil && pair.V2 != nil {
-		if hooks, ok := s.agent.v2.instance.(agenthost.BridgeHooks); ok {
+	if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil && pair.V2 != nil {
+		if hooks, ok := s.unit.agent.v2.instance.(agenthost.BridgeHooks); ok {
 			return func() {
 				output, _ := json.Marshal(pair.V2.Bridge)
 				hooks.Checkpointed(agenthost.BridgeCheckpoint{State: cloneV2State(v2State(pair)), Progress: pair.Progress, Sequence: sequence, Output: output})

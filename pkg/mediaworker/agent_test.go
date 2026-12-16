@@ -248,7 +248,7 @@ func TestAgentPlannedFlushDrainsAcceptedQueue(t *testing.T) {
 	s.handleRTP(testEncrypt(t, caller, 456, 3))
 	flushed := make(chan error, 1)
 	go func() { flushed <- s.flushAgent() }()
-	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.agent.paused }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.unit.agent.paused }, time.Second, time.Millisecond)
 	// Audio arriving after the export barrier is never accepted into the
 	// state that the source can no longer transfer. It is not even
 	// authenticated (ADR 0009): the export does not claim it, so the relay
@@ -346,7 +346,7 @@ func TestAgentFailedEarlyExportKeepsAcceptingAudio(t *testing.T) {
 	s := w.session(id)
 	require.NotNil(t, s)
 	s.mu.Lock()
-	paused := s.agent.paused
+	paused := s.unit.agent.paused
 	s.mu.Unlock()
 	require.False(t, paused)
 }
@@ -393,7 +393,7 @@ func (a *suppressedFirstAgent) Process(ctx context.Context, in agent.Input) (age
 func TestAgentEchoDoesNotPauseOrDropAtExport(t *testing.T) {
 	w, s, caller := agentPacketSession(t, &agent.Echo{}, time.Second)
 	require.NoError(t, s.flushAgent())
-	require.False(t, s.agent.paused)
+	require.False(t, s.unit.agent.paused)
 	s.handleRTP(testEncrypt(t, caller, 456, 1))
 	s.mu.Lock()
 	packets := s.state.Audio.Packets

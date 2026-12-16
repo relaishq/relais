@@ -135,23 +135,23 @@ func TestRestoreContentCeilings(t *testing.T) {
 			_, target := v2UnitSession(t, &v2UnitAgent{state: agent.State{Version: 1}})
 			target.worker.cfg.Agent.Factory = source.worker.cfg.Agent.Factory
 			target.state = source.state
-			target.state.Agent = cloneAgentState(source.state.Agent)
+			target.unit.agentState = cloneAgentState(source.unit.agentState)
 			// Keep declaration/identity unchanged. Only the target's local host ceiling differs.
 			switch kind {
 			case "state":
-				target.state.Agent.State.Bytes = make([]byte, 1025)
+				target.unit.agentState.State.Bytes = make([]byte, 1025)
 			case "metadata":
-				target.state.Agent.V2.Timers = []hostTimer{{ID: string(make([]byte, 2200)), Generation: 1, At: time.Now().Add(time.Second)}}
+				target.unit.agentState.V2.Timers = []hostTimer{{ID: string(make([]byte, 2200)), Generation: 1, At: time.Now().Add(time.Second)}}
 			case "mailbox":
 				target.worker.cfg.SnapshotLimits.MoveBytesPerSession = 1
-				target.state.Agent.V2.MoveOnlyLength = 2
-				target.state.Agent.V2.HasMoveOnly = true
+				target.unit.agentState.V2.MoveOnlyLength = 2
+				target.unit.agentState.V2.HasMoveOnly = true
 			case "active":
 				for i := 0; i < 5; i++ {
-					target.state.Agent.V2.Tasks = append(target.state.Agent.V2.Tasks, taskIntent{ID: agent.TaskID(string(rune('a' + i))), Kind: "work/v1", Step: "step", Digest: taskDigest(agent.TaskSpec{Kind: "work/v1", Step: "step", Class: agent.ReadOnly}), Phase: taskStarted, Class: agent.ReadOnly})
+					target.unit.agentState.V2.Tasks = append(target.unit.agentState.V2.Tasks, taskIntent{ID: agent.TaskID(string(rune('a' + i))), Kind: "work/v1", Step: "step", Digest: taskDigest(agent.TaskSpec{Kind: "work/v1", Step: "step", Class: agent.ReadOnly}), Phase: taskStarted, Class: agent.ReadOnly})
 				}
 			case "audio":
-				target.state.Agent.V2.Playback.Length = 2 << 20
+				target.unit.agentState.V2.Playback.Length = 2 << 20
 			}
 			err := target.initAgent(true, ResumeOptions{}, &movePayload{})
 			require.ErrorIs(t, err, agent.ErrCapacity, "content exceeding a local ceiling must refuse with typed capacity")
@@ -162,7 +162,7 @@ func TestRestoreContentCeilings(t *testing.T) {
 func TestMainV8BoundsRemainReadable(t *testing.T) {
 	_, source := v2UnitSession(t, &snapshotBudgetAgent{})
 	require.NoError(t, source.initAgent(false, ResumeOptions{}))
-	data, err := json.Marshal(source.state)
+	data, err := json.Marshal(source.snapshotState())
 	require.NoError(t, err)
 	// Main f6428f2 wrote Bounds and no limits identity. Use that envelope shape.
 	var raw map[string]json.RawMessage
@@ -182,7 +182,9 @@ func TestMainV8BoundsRemainReadable(t *testing.T) {
 	data, err = json.Marshal(raw)
 	require.NoError(t, err)
 	_, target := v2UnitSession(t, &snapshotBudgetAgent{})
-	require.NoError(t, json.Unmarshal(data, &target.state))
+	decoded := target.snapshotState()
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	target.adoptSnapshotState(decoded)
 	require.NoError(t, target.initAgent(true, ResumeOptions{}))
 }
 

@@ -34,19 +34,19 @@ func growBridgeActorEnvelope(t *testing.T, rig acceptedEventRig) {
 	s := rig.s
 	rig.app.handle = nil
 	rig.app.state.HasMoveOnly = true
-	rig.app.state.MoveOnlyLength = s.agent.v2.bridge.limits.AdapterMoveOnlyBytes
-	s.agent.v2.instance = &bridgeEnvelopeAgent{acceptedEventAgent: rig.app}
+	rig.app.state.MoveOnlyLength = s.unit.agent.v2.bridge.limits.AdapterMoveOnlyBytes
+	s.unit.agent.v2.instance = &bridgeEnvelopeAgent{acceptedEventAgent: rig.app}
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.TimerFired, ID: "grow", Timer: &agent.TimerNotice{ID: "grow"}}, eventLive)
 	require.NoError(t, err)
 	mailbox := 0
-	for _, task := range s.agent.v2.tasks {
+	for _, task := range s.unit.agent.v2.tasks {
 		mailbox += task.terminalBytes
 	}
-	task := s.agent.v2.tasks[0]
+	task := s.unit.agent.v2.tasks[0]
 	payload := 0
 	for {
 		r := agent.TaskResult{TaskID: task.intent.ID, Sequence: 1, Turn: task.intent.Turn, Outcome: agent.OK, Chunk: agent.Chunk{Data: make([]byte, payload+1)}}
-		if taskResultBytes(r)+mailbox > s.agent.v2.bridge.limits.ObserverMailboxBytes {
+		if taskResultBytes(r)+mailbox > s.unit.agent.v2.bridge.limits.ObserverMailboxBytes {
 			break
 		}
 		payload++
@@ -54,8 +54,8 @@ func growBridgeActorEnvelope(t *testing.T, rig acceptedEventRig) {
 	reply := make(chan error, 1)
 	s.acceptEmission(taskEmission{id: task.intent.ID, ctx: context.Background(), attempt: task.attempt, sequence: 1, chunk: agent.Chunk{Data: make([]byte, payload)}, reply: reply})
 	require.NoError(t, <-reply)
-	require.LessOrEqual(t, mailbox+task.mailboxBytes, s.agent.v2.bridge.limits.ObserverMailboxBytes)
-	require.InDelta(t, s.agent.v2.bridge.limits.ObserverMailboxBytes, mailbox+task.mailboxBytes, 4)
+	require.LessOrEqual(t, mailbox+task.mailboxBytes, s.unit.agent.v2.bridge.limits.ObserverMailboxBytes)
+	require.InDelta(t, s.unit.agent.v2.bridge.limits.ObserverMailboxBytes, mailbox+task.mailboxBytes, 4)
 }
 
 func TestBridgeOutputFullActorEnvelopeAfterCredit(t *testing.T) {
@@ -70,11 +70,11 @@ func TestBridgeOutputFullActorEnvelopeAfterCredit(t *testing.T) {
 			s.mu.Lock()
 			require.NoError(t, s.reserveV2ExportScratch())
 			cost := s.bridgeExportCostLocked()
-			s.agent.paused = true
+			s.unit.agent.paused = true
 			s.mu.Unlock()
 			image, err := s.saveV2MoveOnly(context.Background())
 			require.NoError(t, err)
-			require.Len(t, image.payload, s.agent.v2.bridge.limits.AdapterMoveOnlyBytes)
+			require.Len(t, image.payload, s.unit.agent.v2.bridge.limits.AdapterMoveOnlyBytes)
 			require.Len(t, image.tasks[0].Results, 1)
 			require.GreaterOrEqual(t, len(image.tasks[0].Results[0].Chunk.Data), 11<<10, "mailbox must carry a complete maximum-size state candidate plus terminal reserves")
 			data, err := s.unit.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Bytes: image.payload, Audio: image.audio})
@@ -89,14 +89,14 @@ func TestBridgeOutputObserverMailboxBound(t *testing.T) {
 	maximumBridgeObservers(t, rig)
 	growBridgeActorEnvelope(t, rig)
 	s := rig.s
-	task := s.agent.v2.tasks[0]
+	task := s.unit.agent.v2.tasks[0]
 	task.lastEmission = time.Time{}
 	before := task.mailboxBytes
 	reply := make(chan error, 1)
 	s.acceptEmission(taskEmission{id: task.intent.ID, ctx: context.Background(), attempt: task.attempt, sequence: 2, chunk: agent.Chunk{Data: make([]byte, 1024)}, reply: reply})
 	require.ErrorIs(t, <-reply, agent.ErrBackpressure)
 	require.Equal(t, before, task.mailboxBytes)
-	require.ErrorIs(t, s.validateV2StateMetadata(agent.State{Version: 1, HasMoveOnly: true, MoveOnlyLength: s.agent.v2.bridge.limits.AdapterMoveOnlyBytes + 1}), agent.ErrCapacity)
+	require.ErrorIs(t, s.validateV2StateMetadata(agent.State{Version: 1, HasMoveOnly: true, MoveOnlyLength: s.unit.agent.v2.bridge.limits.AdapterMoveOnlyBytes + 1}), agent.ErrCapacity)
 	require.NoError(t, s.ctx.Err())
 }
 
@@ -106,7 +106,7 @@ func TestBridgeOutputObserverBoundTradeoff(t *testing.T) {
 			t.Run(fmt.Sprintf("%d-%d", bound, size), func(t *testing.T) {
 				rig, scope := newBridgeRig(t, false)
 				s := rig.s
-				s.agent.v2.bridge.limits.ObserverRequestBytes = bound
+				s.unit.agent.v2.bridge.limits.ObserverRequestBytes = bound
 				count := fillBridgeToCap(t, s, scope, size)
 				maximumBridgeObservers(t, rig)
 				growBridgeActorEnvelope(t, rig)
@@ -119,9 +119,9 @@ func TestBridgeOutputObserverBoundTradeoff(t *testing.T) {
 				// Comparison only: simulate a 2 MiB budget, scaling safety headroom to
 				// 20%, without changing production defaults or the four-second ceiling.
 				s.worker.splitLimits.MoveBytesPerSession = 2 << 20
-				s.agent.v2.registration.Bounds.MaxMailboxBytes = 2 << 20
-				s.agent.v2.bridge.limits.ExportHeadroomBytes = (2 << 20) / 5
-				s.agent.v2.bridge.limits.AudioDuration = time.Minute
+				s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = 2 << 20
+				s.unit.agent.v2.bridge.limits.ExportHeadroomBytes = (2 << 20) / 5
+				s.unit.agent.v2.bridge.limits.AudioDuration = time.Minute
 				extra := 0
 				for seq := uint64(count + 1); seq < 1000; seq++ {
 					credit, err := s.worker.BridgeOutputCredit(scope)
@@ -149,13 +149,13 @@ func TestBridgeOutputCreditAndIngressDuringMove(t *testing.T) {
 		entered, releaseSave := make(chan struct{}), make(chan struct{})
 		rig.app.state.HasMoveOnly = true
 		rig.app.state.MoveOnlyLength = 1
-		s.agent.v2.instance = &bridgeEnvelopeAgent{acceptedEventAgent: rig.app, move: func(context.Context) error { close(entered); <-releaseSave; return nil }}
+		s.unit.agent.v2.instance = &bridgeEnvelopeAgent{acceptedEventAgent: rig.app, move: func(context.Context) error { close(entered); <-releaseSave; return nil }}
 		_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 		require.NoError(t, err)
 		s.mu.Lock()
-		s.agent.v2.playback.initialized = true
-		s.agent.v2.playback.nextTS = s.state.Audio.InitialTS
-		s.agent.v2.playback.nextAt = s.taskClockLocked().Add(time.Hour)
+		s.unit.agent.v2.playback.initialized = true
+		s.unit.agent.v2.playback.nextTS = s.state.Audio.InitialTS
+		s.unit.agent.v2.playback.nextAt = s.taskClockLocked().Add(time.Hour)
 		s.mu.Unlock()
 		startBridgeActor(t, s)
 		synctest.Wait()
@@ -163,7 +163,7 @@ func TestBridgeOutputCreditAndIngressDuringMove(t *testing.T) {
 		require.NoError(t, err)
 		require.Positive(t, credit.PacketSlots)
 		// A credit obtained before the hold can still arrive at ingress during drain.
-		s.agent.v2.bridge.reservedPackets.Add(1)
+		s.unit.agent.v2.bridge.reservedPackets.Add(1)
 		moved := make(chan []byte, 1)
 		go func() {
 			data, release, err := s.export()
@@ -195,8 +195,8 @@ func TestBridgeOutputCreditAndIngressDuringMove(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, "admitted", (<-ingressDone).Outcome)
 		<-creditDone
-		s.agent.v2.bridge.reservedPackets.Add(-1)
-		s.agent.v2.bridge.signalChange()
+		s.unit.agent.v2.bridge.reservedPackets.Add(-1)
+		s.unit.agent.v2.bridge.signalChange()
 		<-entered // export and its SaveMoveOnly are now live concurrently with ingress
 		_, err = s.worker.BridgeOutputCredit(scope)
 		require.ErrorIs(t, err, ErrBridgeOutputMoving)
@@ -210,7 +210,7 @@ func TestBridgeOutputCreditAndIngressDuringMove(t *testing.T) {
 		require.NoError(t, e)
 		require.EqualValues(t, 1, snap.State.Agent.V2.Bridge.Through)
 		require.Len(t, snap.AgentMoveOnly.Bridge.Queue, 1)
-		require.False(t, s.agent.failed.Load())
+		require.False(t, s.unit.agent.failed.Load())
 	})
 }
 
@@ -221,6 +221,6 @@ func TestBridgeOutputActorEnvelopeProfileValidation(t *testing.T) {
 	rig, _ := newBridgeRig(t, false)
 	rig.s.worker.cfg.Agent.BridgeOutput.ObserverRequestBytes = 32 << 10
 	rig.s.worker.cfg.Agent.BridgeOutput.ExportHeadroomBytes = 512 << 10
-	rig.s.state.Agent = agentState{}
+	rig.s.unit.agentState = agentState{}
 	require.ErrorIs(t, rig.s.initAgent(false, ResumeOptions{}), agent.ErrCapacity, "reject a combination leaving no full-size output credit")
 }

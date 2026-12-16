@@ -9,7 +9,7 @@ import (
 )
 
 func (s *session) prepareTaskEffects(before v2Envelope, cause agent.Event, effects agent.Effects, base []*localTask, refusals []taskRefusal, projection ...playbackState) ([]*localTask, []agent.TaskResult, error) {
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	next := slices.Clone(base)
 	var refused []agent.TaskResult
 	steps := map[string]bool{}
@@ -168,7 +168,7 @@ func (s *session) fitTaskRefusals(before v2Envelope, _, tasks []*localTask, prio
 }
 
 func (s *session) acceptTaskEffects(tasks []*localTask, effects agent.Effects, before v2Envelope) []taskIntent {
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	h.tasks = tasks
 	floor := before.CancelFloor
 	if h.bridge != nil {
@@ -198,9 +198,9 @@ func (s *session) acceptTaskEffects(tasks []*localTask, effects agent.Effects, b
 }
 
 func (s *session) cancelTask(t *localTask) {
-	if s.agent.v2.bridge != nil {
+	if s.unit.agent.v2.bridge != nil {
 		s.mu.Lock()
-		delete(s.agent.v2.bridge.attempts, t.intent.ID)
+		delete(s.unit.agent.v2.bridge.attempts, t.intent.ID)
 		s.mu.Unlock()
 	}
 	if t.cancel != nil {
@@ -211,7 +211,7 @@ func (s *session) cancelTask(t *localTask) {
 	t.prepared = false
 	s.mu.Lock()
 	for _, r := range t.results {
-		delete(s.agent.v2.playback.payloads, audioKey{r.TaskID, r.Sequence})
+		delete(s.unit.agent.v2.playback.payloads, audioKey{r.TaskID, r.Sequence})
 	}
 	s.mu.Unlock()
 	t.results = nil

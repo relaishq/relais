@@ -183,7 +183,7 @@ func (s *session) taskNow() time.Time {
 // The bridge reserves this entire envelope before output credit is granted.
 // Include terminal space even when no result is waiting yet.
 func (s *session) bridgeActorBudget(tasks []*localTask, appBytes int) error {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if b == nil {
 		return nil
 	}
@@ -202,11 +202,11 @@ func (s *session) bridgeActorBudget(tasks []*localTask, appBytes int) error {
 }
 
 func (s *session) taskBudget(tasks []*localTask, appBytes int) error {
-	return s.taskBudgetWithRefusals(*s.agent.latest.V2, tasks, appBytes, s.agent.latest.V2.Capacity)
+	return s.taskBudgetWithRefusals(*s.unit.agent.latest.V2, tasks, appBytes, s.unit.agent.latest.V2.Capacity)
 }
 func (s *session) taskBudgetWithRefusals(basis v2Envelope, tasks []*localTask, appBytes int, refusals []taskRefusal, projection ...playbackState) error {
 	s.mu.Lock()
-	queueBytes := audioRefsBytes(s.agent.v2.playback.queue)
+	queueBytes := audioRefsBytes(s.unit.agent.v2.playback.queue)
 	if len(projection) > 0 {
 		queueBytes = projection[0].referenceBytes
 	}
@@ -230,7 +230,7 @@ func (s *session) taskBudgetWithRefusals(basis v2Envelope, tasks []*localTask, a
 	if err := s.taskMetadataBudget(basis, intents, refusals, false, projection...); err != nil {
 		return err
 	}
-	if n > int64(s.agent.v2.registration.Bounds.MaxMailboxBytes) {
+	if n > int64(s.unit.agent.v2.registration.Bounds.MaxMailboxBytes) {
 		return agent.ErrCapacity
 	}
 	return s.reserveMoveBytes(n, requestBytes)
@@ -291,7 +291,7 @@ func (s *session) taskAdmissionBudget(basis v2Envelope, tasks []*localTask, appB
 }
 
 func (s *session) publishTaskIntents(envelope *v2Envelope) {
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	envelope.Tasks = nil
 	if len(h.tasks) > 0 {
 		envelope.Tasks = make([]taskIntent, len(h.tasks))
@@ -315,9 +315,9 @@ func cloneTaskIntents(ts []taskIntent) []taskIntent {
 	return out
 }
 func (s *session) terminalTask(t *localTask, outcome agent.Outcome, detail string) {
-	if s.agent.v2.bridge != nil {
+	if s.unit.agent.v2.bridge != nil {
 		s.mu.Lock()
-		delete(s.agent.v2.bridge.attempts, t.intent.ID)
+		delete(s.unit.agent.v2.bridge.attempts, t.intent.ID)
 		s.mu.Unlock()
 	}
 	detail = taskDetail(detail)
@@ -340,19 +340,19 @@ func (s *session) retireTaskRequest(t *localTask) {
 	}
 }
 func (s *session) taskStateChanged() {
-	before := s.agent.latest.V2.Tasks
-	s.publishTaskIntents(s.agent.latest.V2)
-	if taskIntentsEqual(before, s.agent.latest.V2.Tasks) {
+	before := s.unit.agent.latest.V2.Tasks
+	s.publishTaskIntents(s.unit.agent.latest.V2)
+	if taskIntentsEqual(before, s.unit.agent.latest.V2.Tasks) {
 		return
 	}
-	s.agent.latest.Revision++
+	s.unit.agent.latest.Revision++
 	s.publishAgent()
 	s.unit.checkpoint.request()
 }
 func (s *session) launchTasks() {
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	s.mu.Lock()
-	paused := s.agent.paused || s.worker.paused.Load() || s.fenced.Load() || s.ctx.Err() != nil
+	paused := s.unit.agent.paused || s.worker.paused.Load() || s.fenced.Load() || s.ctx.Err() != nil
 	durable := s.unit.checkpoint.progress(checkpointProgressRequest{tasks: true}).tasks
 	s.mu.Unlock()
 	if paused {
@@ -442,7 +442,7 @@ func (s *session) launchTasks() {
 		// The actor owns cancellation and attempt state. The final fence/route check
 		// is under the same lock used by export and ownership loss.
 		s.mu.Lock()
-		if s.agent.paused || s.fenced.Load() || s.ctx.Err() != nil {
+		if s.unit.agent.paused || s.fenced.Load() || s.ctx.Err() != nil {
 			s.mu.Unlock()
 			s.worker.taskDrain.mu.Unlock()
 			break
@@ -567,7 +567,7 @@ func (s *session) emitTask(attemptCtx context.Context, e taskEmission) error {
 			return attemptCtx.Err()
 		case <-e.ctx.Done():
 			return e.ctx.Err()
-		case s.agent.v2.emissions <- e:
+		case s.unit.agent.v2.emissions <- e:
 		}
 		select {
 		case err := <-e.reply:
@@ -627,7 +627,7 @@ func cloneChunk(c agent.Chunk) agent.Chunk {
 	return c
 }
 func (s *session) acceptEmission(e taskEmission) {
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	var t *localTask
 	for _, candidate := range h.tasks {
 		if candidate.intent.ID == e.id {
@@ -636,12 +636,12 @@ func (s *session) acceptEmission(e taskEmission) {
 		}
 	}
 	s.mu.Lock()
-	paused := s.agent.paused || s.fenced.Load()
+	paused := s.unit.agent.paused || s.fenced.Load()
 	if h.bridge != nil && h.bridge.state != nil && t != nil && t.intent.Turn < h.bridge.state.CancelFloor {
 		paused = true
 	}
 	s.mu.Unlock()
-	if paused || t == nil || t.attempt != e.attempt || t.intent.Final || t.intent.Turn < s.agent.latest.V2.CancelFloor || e.ctx.Err() != nil {
+	if paused || t == nil || t.attempt != e.attempt || t.intent.Final || t.intent.Turn < s.unit.agent.latest.V2.CancelFloor || e.ctx.Err() != nil {
 		e.reply <- context.Canceled
 		return
 	}
@@ -671,7 +671,7 @@ func (s *session) acceptEmission(e taskEmission) {
 		}
 		r := agent.TaskResult{TaskID: e.id, Sequence: e.sequence, Turn: t.intent.Turn, Outcome: agent.OK, Chunk: e.chunk}
 		bytes := taskResultBytes(r)
-		if bytes+t.terminalBytes+2*len(t.request)+s.agent.latest.V2.MoveOnlyLength > h.registration.Bounds.MaxMailboxBytes {
+		if bytes+t.terminalBytes+2*len(t.request)+s.unit.agent.latest.V2.MoveOnlyLength > h.registration.Bounds.MaxMailboxBytes {
 			e.reply <- agent.ErrCapacity
 			return
 		}
@@ -679,7 +679,7 @@ func (s *session) acceptEmission(e taskEmission) {
 		t.intent.Published = e.sequence
 		t.mailboxBytes += bytes
 		t.results = append(t.results, r)
-		err := s.taskBudget(h.tasks, s.agent.latest.V2.MoveOnlyLength)
+		err := s.taskBudget(h.tasks, s.unit.agent.latest.V2.MoveOnlyLength)
 		if err != nil {
 			t.intent = previousIntent
 			t.results = t.results[:len(t.results)-1]
@@ -708,7 +708,7 @@ func (s *session) deliverTaskResult() (bool, error) {
 	if workerprobe.HoldTaskResults(s.worker.localAddr) {
 		return false, nil
 	}
-	for _, t := range s.agent.v2.tasks {
+	for _, t := range s.unit.agent.v2.tasks {
 		if len(t.results) == 0 {
 			continue
 		}
@@ -727,7 +727,7 @@ func (s *session) deliverTaskResult() (bool, error) {
 		// atomically with application state, before publishing the pair.
 		return true, nil
 	}
-	if pending := s.agent.latest.V2.Capacity; len(pending) > 0 {
+	if pending := s.unit.agent.latest.V2.Capacity; len(pending) > 0 {
 		result := pending[0].result()
 		_, err := (acceptedEvents{s}).submit(agent.Event{ID: agent.EventID("task/" + string(result.TaskID) + "/1"), Kind: agent.TaskMessage, Result: &result}, eventLive)
 		if errors.Is(err, errTaskAdmissionBackpressure) {
@@ -744,10 +744,10 @@ func (s *session) deliverTaskResult() (bool, error) {
 func (s *session) taskCheckpointPending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.fenced.Load() || s.ctx.Err() != nil || s.state.Agent.V2 == nil {
+	if s.fenced.Load() || s.ctx.Err() != nil || s.unit.agentState.V2 == nil {
 		return false
 	}
-	for _, t := range s.state.Agent.V2.Tasks {
+	for _, t := range s.unit.agentState.V2.Tasks {
 		if t.Class != agent.SideEffecting || t.Phase != taskStarted || t.Final {
 			continue
 		}
@@ -762,12 +762,12 @@ func (s *session) taskCheckpointLoop() {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-s.agent.v2.force:
+		case <-s.unit.agent.v2.force:
 		}
 		backoff := 100 * time.Millisecond
 		for s.taskCheckpointPending() {
 			s.mu.Lock()
-			paused := s.agent.paused
+			paused := s.unit.agent.paused
 			s.mu.Unlock()
 			if !paused && !s.worker.paused.Load() {
 				_ = s.unit.checkpoint.persist(s.ctx, checkpointIntent)
@@ -797,7 +797,7 @@ func taskIntentsEqual(a, b []taskIntent) bool {
 // It reads owned payloads without copying them or changing actor state.
 func (s *session) validateTaskMoves(intents []taskIntent, move *movePayload) error {
 	seen := map[agent.TaskID]bool{}
-	for _, r := range s.agent.latest.V2.Capacity {
+	for _, r := range s.unit.agent.latest.V2.Capacity {
 		if r.ID == "" {
 			return fmt.Errorf("%w: invalid capacity intent", agent.ErrIncompatibleAgent)
 		}
@@ -807,7 +807,7 @@ func (s *session) validateTaskMoves(intents []taskIntent, move *movePayload) err
 		return fmt.Errorf("%w: unexpected exact task mailbox", agent.ErrIncompatibleAgent)
 	}
 	for _, intent := range intents {
-		if seen[intent.ID] || intent.ID == "" || s.agent.v2.registration.Tasks[intent.Kind] == nil || intent.Cursor > intent.Published ||
+		if seen[intent.ID] || intent.ID == "" || s.unit.agent.v2.registration.Tasks[intent.Kind] == nil || intent.Cursor > intent.Published ||
 			(intent.Class != agent.ReadOnly && intent.Class != agent.SideEffecting) ||
 			(intent.Class == agent.SideEffecting && intent.Resume != agent.Retry && intent.Resume != agent.Abandon) ||
 			(intent.Phase != taskNever && intent.Phase != taskStarted && intent.Phase != taskTerminal && intent.Phase != taskCanceled) ||
@@ -871,12 +871,12 @@ func findTaskMove(move *movePayload, id agent.TaskID) *taskMove {
 	return found
 }
 func (s *session) restoreTasks(move *movePayload) error {
-	h := s.agent.v2
-	s.agent.latest.V2.Capacity = uniqueTaskRefusals(s.agent.latest.V2.Capacity)
-	if err := s.validateTaskMoves(s.agent.latest.V2.Tasks, move); err != nil {
+	h := s.unit.agent.v2
+	s.unit.agent.latest.V2.Capacity = uniqueTaskRefusals(s.unit.agent.latest.V2.Capacity)
+	if err := s.validateTaskMoves(s.unit.agent.latest.V2.Tasks, move); err != nil {
 		return err
 	}
-	for _, intent := range s.agent.latest.V2.Tasks {
+	for _, intent := range s.unit.agent.latest.V2.Tasks {
 		t := &localTask{intent: cloneTaskIntent(intent), request: slices.Clone(intent.Request), terminalBytes: taskTerminalBytes(intent)}
 		// A prior publication cannot grant a fresh immediate chunk at adoption.
 		// One conservative full local interval avoids comparing worker clocks.
@@ -936,23 +936,23 @@ func (s *session) restoreTasks(move *movePayload) error {
 	}
 	appBytes := 0
 	if move != nil {
-		appBytes = s.agent.latest.V2.MoveOnlyLength
+		appBytes = s.unit.agent.latest.V2.MoveOnlyLength
 	}
 	return s.taskBudget(h.tasks, appBytes)
 }
 func (s *session) taskMoveViews() []taskMove {
-	out := make([]taskMove, len(s.agent.v2.tasks))
-	for i, t := range s.agent.v2.tasks {
+	out := make([]taskMove, len(s.unit.agent.v2.tasks))
+	for i, t := range s.unit.agent.v2.tasks {
 		out[i] = taskMove{ID: t.intent.ID, Request: t.request, Results: t.results, Audio: t.audio, NeverLaunched: !t.launched}
 	}
 	return out
 }
 
 func (s *session) stopTaskAttempts() {
-	if s.agent.v2 == nil {
+	if s.unit.agent.v2 == nil {
 		return
 	}
-	for _, t := range s.agent.v2.tasks {
+	for _, t := range s.unit.agent.v2.tasks {
 		t.attempt++
 		if t.launched && !t.intent.Final {
 			t.interrupted = true
@@ -963,7 +963,7 @@ func (s *session) stopTaskAttempts() {
 	}
 }
 func (s *session) exportTasks() []taskMove {
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	out := make([]taskMove, len(h.tasks))
 	for i, t := range h.tasks {
 		out[i] = taskMove{ID: t.intent.ID, Request: slices.Clone(t.request), NeverLaunched: !t.launched, Results: slices.Clone(t.results), Audio: slices.Clone(t.audio)}
@@ -977,7 +977,7 @@ func (s *session) exportTasks() []taskMove {
 	return out
 }
 func (s *session) v2AgentLoop() {
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	if s.video != nil {
 		s.worker.running.Add(1)
 		go func() { defer s.worker.running.Done(); s.videoDecodeLoop(h.videoDecoder) }()
@@ -1001,7 +1001,7 @@ func (s *session) v2AgentLoop() {
 
 // The actor event loop is independent of ingress and playback workers.
 func (s *session) v2AgentEvents() {
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	var restarts <-chan bridgeRestartRequest
 	if h.bridge != nil {
 		restarts = h.bridge.restarts
@@ -1014,7 +1014,7 @@ func (s *session) v2AgentEvents() {
 		var again <-chan struct{}
 		// Export has priority over new work and over mailbox consumption.
 		select {
-		case request := <-s.agent.flush:
+		case request := <-s.unit.agent.flush:
 			if !s.finishAgentFlush(request) {
 				return
 			}
@@ -1022,10 +1022,10 @@ func (s *session) v2AgentEvents() {
 		default:
 		}
 		s.mu.Lock()
-		paused := s.agent.paused
+		paused := s.unit.agent.paused
 		s.mu.Unlock()
 		if !paused {
-			if !s.agent.latest.V2.Started {
+			if !s.unit.agent.latest.V2.Started {
 				if _, err := (acceptedEvents{s}).submit(agent.Event{ID: agent.EventID("started/" + s.id), Kind: agent.Started}, eventLive); err != nil && !errors.Is(err, errTaskAdmissionBackpressure) {
 					s.agentFailed(err)
 					return
@@ -1035,9 +1035,9 @@ func (s *session) v2AgentEvents() {
 				s.agentFailed(err)
 				return
 			}
-			if h.pendingInput == nil && s.agent.latest.V2.Started {
+			if h.pendingInput == nil && s.unit.agent.latest.V2.Started {
 				select {
-				case in := <-s.agent.queue:
+				case in := <-s.unit.agent.queue:
 					h.pendingInput = &in
 				default:
 				}
@@ -1064,8 +1064,8 @@ func (s *session) v2AgentEvents() {
 				again = ready
 			}
 		}
-		input := s.agent.queue
-		if h.pendingInput != nil || !s.agent.latest.V2.Started {
+		input := s.unit.agent.queue
+		if h.pendingInput != nil || !s.unit.agent.latest.V2.Started {
 			input = nil
 		}
 		var video <-chan struct{}
@@ -1075,7 +1075,7 @@ func (s *session) v2AgentEvents() {
 		select {
 		case <-s.ctx.Done():
 			return
-		case request := <-s.agent.flush:
+		case request := <-s.unit.agent.flush:
 			if !s.finishAgentFlush(request) {
 				return
 			}
@@ -1137,10 +1137,10 @@ func taskResultBytes(r agent.TaskResult) int {
 // floor to include it. Reception advances even while application input waits.
 // An older retained export carries its own receipts. No wall-clock TTL is used.
 func (s *session) pruneTasks() {
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	s.mu.Lock()
 	durable := s.unit.checkpoint.progress(checkpointProgressRequest{tasks: true}).tasks
-	progress := s.state.Agent.Progress
+	progress := s.unit.agentState.Progress
 	received := maps.Clone(s.state.SRTP.Inbound)
 	liveAudio := make(map[audioKey]struct{}, len(h.playback.queue))
 	liveTasks := make(map[agent.TaskID]struct{})
@@ -1215,7 +1215,7 @@ func (s *session) pruneTasks() {
 	}
 	if len(next) != len(h.tasks) || payloadChanged {
 		h.tasks = next
-		_ = s.taskBudget(next, s.agent.latest.V2.MoveOnlyLength)
+		_ = s.taskBudget(next, s.unit.agent.latest.V2.MoveOnlyLength)
 		s.taskStateChanged()
 	}
 }

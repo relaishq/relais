@@ -117,9 +117,9 @@ func TestAgentCheckpointSkipAndRequiredWrite(t *testing.T) {
 	s.unit.checkpoint.wait()
 	s.mu.Lock()
 	s.worker.cfg.Agent.SaveInterval = time.Hour
-	s.state.Agent.State.Bytes = make([]byte, 8)
-	binary.BigEndian.PutUint64(s.state.Agent.State.Bytes, 2)
-	s.state.Agent.Progress.Consumed = 2
+	s.unit.agentState.State.Bytes = make([]byte, 8)
+	binary.BigEndian.PutUint64(s.unit.agentState.State.Bytes, 2)
+	s.unit.agentState.Progress.Consumed = 2
 	attempts := s.state.Checkpoint.Attempts
 	s.mu.Unlock()
 	require.ErrorIs(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional), errCheckpointSkipped)
@@ -130,9 +130,9 @@ func TestAgentCheckpointSkipAndRequiredWrite(t *testing.T) {
 	store.beforePut = func(sessionstore.Lease) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.state.Agent.State.Bytes = make([]byte, 8)
-		binary.BigEndian.PutUint64(s.state.Agent.State.Bytes, 3)
-		s.state.Agent.Progress.Consumed = 3
+		s.unit.agentState.State.Bytes = make([]byte, 8)
+		binary.BigEndian.PutUint64(s.unit.agentState.State.Bytes, 3)
+		s.unit.agentState.Progress.Consumed = 3
 	}
 	store.mu.Unlock()
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
@@ -178,9 +178,9 @@ func TestAgentCheckpointRateLimitUsesCapturedPair(t *testing.T) {
 	store.beforeClock = func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.state.Agent.State.Bytes = make([]byte, 8)
-		binary.BigEndian.PutUint64(s.state.Agent.State.Bytes, 2)
-		s.state.Agent.Progress.Consumed = 2
+		s.unit.agentState.State.Bytes = make([]byte, 8)
+		binary.BigEndian.PutUint64(s.unit.agentState.State.Bytes, 2)
+		s.unit.agentState.Progress.Consumed = 2
 	}
 	store.mu.Unlock()
 	require.ErrorIs(t, s.unit.checkpoint.persist(s.ctx, checkpointOptional), errCheckpointSkipped, "a callback accepted during Clock must not bypass the write cap")

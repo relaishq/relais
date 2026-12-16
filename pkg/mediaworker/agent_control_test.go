@@ -25,10 +25,10 @@ func TestControlLegacyRejected(t *testing.T) {
 		w.mu.Lock()
 		w.sessions[s.id] = s
 		w.mu.Unlock()
-		before := cloneAgentState(s.state.Agent)
+		before := cloneAgentState(s.unit.agentState)
 		_, err = w.AgentControl(context.Background(), s.id, agent.ControlMessage{ID: "1", Sequence: 1, Name: "start"})
 		require.ErrorIs(t, err, agent.ErrControlUnsupported)
-		require.Equal(t, before, s.state.Agent)
+		require.Equal(t, before, s.unit.agentState)
 		s.close()
 		require.NoError(t, w.Close())
 	}
@@ -55,7 +55,7 @@ func TestControlWaitsForStarted(t *testing.T) {
 	require.Error(t, err, "Control before Started must be refused")
 	require.True(t, controlRefusal(err), "not-ready must not end the call")
 	require.Zero(t, a.handles)
-	require.Zero(t, s.agent.latest.V2.ControlHigh)
+	require.Zero(t, s.unit.agent.latest.V2.ControlHigh)
 	_, eventErr15 := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 	require.NoError(t, eventErr15)
 	receipt, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &message}, eventLive)
@@ -79,7 +79,7 @@ func TestControlAtomicReceiptAndConflict(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, receipt, same)
 	require.Equal(t, 2, a.handles)
-	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ptrControlAck(1)}))
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState, controlAck: ptrControlAck(1)}))
 	same, err = (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &m}, eventLive)
 	require.NoError(t, err)
 	require.True(t, same.Checkpointed)
@@ -110,17 +110,17 @@ func TestControlLimitsFloorAndCopy(t *testing.T) {
 	for i := uint64(2); i < 20; i++ {
 		m.ID = string(rune('a' + i))
 		m.Sequence = i
-		require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ptrControlAck(i - 1)}))
+		require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState, controlAck: ptrControlAck(i - 1)}))
 		_, err = (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &m}, eventLive)
 		require.NoError(t, err)
 	}
-	require.Greater(t, s.agent.latest.V2.ControlFloor, uint64(0))
-	require.LessOrEqual(t, len(s.agent.latest.V2.Controls), controlWindow+1)
+	require.Greater(t, s.unit.agent.latest.V2.ControlFloor, uint64(0))
+	require.LessOrEqual(t, len(s.unit.agent.latest.V2.Controls), controlWindow+1)
 	m.ID = "late"
 	m.Sequence = 1
 	_, err = (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &m}, eventLive)
 	require.ErrorIs(t, err, agent.ErrControlStale)
-	require.NoError(t, validateControlWindow(s.agent.latest.V2, checkpointObservation(s).controlAck))
+	require.NoError(t, validateControlWindow(s.unit.agent.latest.V2, checkpointObservation(s).controlAck))
 }
 
 func TestControlCapacityDoesNotSucceedOrConsume(t *testing.T) {
@@ -131,7 +131,7 @@ func TestControlCapacityDoesNotSucceedOrConsume(t *testing.T) {
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &agent.ControlMessage{ID: "1", Sequence: 1, Name: "start"}}, eventLive)
 	require.ErrorIs(t, err, agent.ErrControlUnsupported)
 	require.Equal(t, 1, a.handles)
-	require.Zero(t, s.agent.latest.V2.ControlHigh)
+	require.Zero(t, s.unit.agent.latest.V2.ControlHigh)
 }
 
 func TestControlFailedCallbackHasNoReceipt(t *testing.T) {
@@ -141,8 +141,8 @@ func TestControlFailedCallbackHasNoReceipt(t *testing.T) {
 	a.effects = agent.Effects{StartTasks: []agent.TaskSpec{{}}}
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &agent.ControlMessage{ID: "1", Sequence: 1, Name: "start"}}, eventLive)
 	require.Error(t, err)
-	require.Zero(t, s.agent.latest.V2.ControlHigh)
-	require.Empty(t, s.state.Agent.V2.Controls)
+	require.Zero(t, s.unit.agent.latest.V2.ControlHigh)
+	require.Empty(t, s.unit.agentState.V2.Controls)
 }
 
 func TestControlFullReceiptsLeaveTimerAndTaskCapacity(t *testing.T) {
@@ -171,9 +171,9 @@ func TestControlFullReceiptsLeaveTimerAndTaskCapacity(t *testing.T) {
 			}
 			_, eventErr20 := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "timer-task"}, eventLive)
 			require.NoError(t, eventErr20, "full receipts cannot starve non-Control metadata")
-			require.Len(t, s.state.Agent.V2.Timers, 1)
+			require.Len(t, s.unit.agentState.V2.Timers, 1)
 			if withTask {
-				require.Len(t, s.agent.v2.tasks, 1)
+				require.Len(t, s.unit.agent.v2.tasks, 1)
 			}
 			t.Logf("unacknowledged Controls capped at %d", accepted)
 		})
@@ -196,7 +196,7 @@ func TestControlExactRestoreDoesNotInventCheckpoint(t *testing.T) {
 	receipt, err := (acceptedEvents{source}).submit(agent.Event{Kind: agent.Control, Control: &m}, eventLive)
 	require.NoError(t, err)
 	require.False(t, receipt.Checkpointed)
-	wire, err := json.Marshal(source.state)
+	wire, err := json.Marshal(source.snapshotState())
 	require.NoError(t, err)
 	var state sessionState
 	require.NoError(t, json.Unmarshal(wire, &state))
@@ -215,12 +215,12 @@ func TestControlReceiptEncodingIsFixedAndRestorable(t *testing.T) {
 		m := agent.ControlMessage{ID: id, Sequence: 1, Name: "press"}
 		original, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &m}, eventLive)
 		require.NoError(t, err)
-		wire, err := json.Marshal(s.state.Agent.V2.Controls[0])
+		wire, err := json.Marshal(s.unit.agentState.V2.Controls[0])
 		require.NoError(t, err)
 		require.Len(t, wire, 102)
 		require.NotContains(t, string(wire), id)
 		for _, legacyRecord := range []bool{false, true} {
-			encoded, err := json.Marshal(s.state)
+			encoded, err := json.Marshal(s.snapshotState())
 			require.NoError(t, err)
 			var state sessionState
 			require.NoError(t, json.Unmarshal(encoded, &state))

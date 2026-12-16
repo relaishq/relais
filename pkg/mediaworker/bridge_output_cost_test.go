@@ -49,19 +49,19 @@ func growBridgeMailboxFragments(t *testing.T, rig acceptedEventRig) {
 	s := rig.s
 	rig.app.handle = nil
 	rig.app.state.HasMoveOnly = true
-	rig.app.state.MoveOnlyLength = s.agent.v2.bridge.limits.AdapterMoveOnlyBytes
-	s.agent.v2.instance = &bridgeEnvelopeAgent{acceptedEventAgent: rig.app}
+	rig.app.state.MoveOnlyLength = s.unit.agent.v2.bridge.limits.AdapterMoveOnlyBytes
+	s.unit.agent.v2.instance = &bridgeEnvelopeAgent{acceptedEventAgent: rig.app}
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.TimerFired, ID: "grow"}, eventLive)
 	require.NoError(t, err)
 	terminal := 0
-	for _, task := range s.agent.v2.tasks {
+	for _, task := range s.unit.agent.v2.tasks {
 		terminal += task.terminalBytes
 	}
-	task := s.agent.v2.tasks[0]
+	task := s.unit.agent.v2.tasks[0]
 	for seq := uint64(1); ; seq++ {
 		chunk := agent.Chunk{Data: []byte{0, 0, 0}}
 		r := agent.TaskResult{TaskID: task.intent.ID, Sequence: seq, Turn: task.intent.Turn, Outcome: agent.OK, Chunk: chunk}
-		if terminal+task.mailboxBytes+taskResultBytes(r) > s.agent.v2.bridge.limits.ObserverMailboxBytes {
+		if terminal+task.mailboxBytes+taskResultBytes(r) > s.unit.agent.v2.bridge.limits.ObserverMailboxBytes {
 			break
 		}
 		task.lastEmission = time.Time{}
@@ -82,7 +82,7 @@ func TestBridgeOutputCostBoundsEncodedAndFrozenState(t *testing.T) {
 			if trial%4 < 2 {
 				scope.BotInstance = strings.Repeat("x", 64)
 				scope.LineageID = strings.Repeat("y", 64)
-				s.agent.v2.bridge.state = nil // bind a fresh test fixture at maximum token lengths
+				s.unit.agent.v2.bridge.state = nil // bind a fresh test fixture at maximum token lengths
 				require.NoError(t, s.worker.BindBridgeOutput(scope))
 				_, err := s.worker.BeginBridgeOutput(scope, 1)
 				require.NoError(t, err)
@@ -98,7 +98,7 @@ func TestBridgeOutputCostBoundsEncodedAndFrozenState(t *testing.T) {
 			}
 			// Raw byte fields always use base64, even if every byte would need six
 			// bytes of JSON string escaping. Task detail is an actual JSON string.
-			for _, task := range s.agent.v2.tasks {
+			for _, task := range s.unit.agent.v2.tasks {
 				for i := range task.request {
 					task.request[i] = byte(rng.Uint32())
 				}
@@ -120,7 +120,7 @@ func TestBridgeOutputCostBoundsEncodedAndFrozenState(t *testing.T) {
 			// Keep full working/history on every boundary case; randomize lengths on
 			// the remaining trials without changing the future-state allowance.
 			if trial%4 > 1 {
-				rig.app.state.Bytes = make([]byte, rng.IntN(s.agent.v2.registration.Bounds.MaxStateBytes+1))
+				rig.app.state.Bytes = make([]byte, rng.IntN(s.unit.agent.v2.registration.Bounds.MaxStateBytes+1))
 				rig.app.state.History = make([]byte, rng.IntN(8193))
 			}
 			_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.TimerFired}, eventLive)
@@ -136,8 +136,8 @@ func TestBridgeOutputCostBoundsEncodedAndFrozenState(t *testing.T) {
 			total, scratch := s.bridgeMoveCost(s.moveReserved, s.moveRequestBytes.Load())
 			require.NoError(t, s.reserveV2ExportScratch())
 			require.Equal(t, scratch, s.exportScratch.bytes.Load())
-			require.Equal(t, total, s.moveReserved+s.agent.v2.bridge.memory.Load()+s.exportScratch.bytes.Load())
-			s.agent.paused = true
+			require.Equal(t, total, s.moveReserved+s.unit.agent.v2.bridge.memory.Load()+s.exportScratch.bytes.Load())
+			s.unit.agent.paused = true
 			s.mu.Unlock()
 			image, err := s.saveV2MoveOnly(context.Background())
 			require.NoError(t, err)
@@ -147,9 +147,9 @@ func TestBridgeOutputCostBoundsEncodedAndFrozenState(t *testing.T) {
 			require.True(t, ok)
 			dtls, err := conn.MarshalBinary()
 			require.NoError(t, err)
-			parts, err := splitSessionComponents(snapshot{State: s.state, DTLSConnection: dtls}, s.state.Agent.History, nil)
+			parts, err := splitSessionComponents(snapshot{State: s.snapshotState(), DTLSConnection: dtls}, s.unit.agentState.History, nil)
 			require.NoError(t, err)
-			copies := bridgeFrozenImageBytes(image) + int64(len(parts.Setup)+len(parts.Transport)+len(parts.Work)+len(parts.History)+len(dtls)+len(s.state.Agent.State.Bytes)+2*len(s.state.Agent.History))
+			copies := bridgeFrozenImageBytes(image) + int64(len(parts.Setup)+len(parts.Transport)+len(parts.Work)+len(parts.History)+len(dtls)+len(s.unit.agentState.State.Bytes)+2*len(s.unit.agentState.History))
 			data, err := s.unit.checkpoint.capture(checkpointExact, &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload})
 			require.NoError(t, err, "export at advertised cap")
 			require.NoError(t, validateV2Wire(data))
@@ -197,14 +197,14 @@ func TestBridgeOutputActorReserveIsFloor(t *testing.T) {
 	before, err := s.worker.BridgeOutputCredit(scope)
 	require.NoError(t, err)
 	total := s.bridgeExportCostLocked()
-	s.agent.v2.bridge.limits.ActorReserveBytes = 64 << 10
+	s.unit.agent.v2.bridge.limits.ActorReserveBytes = 64 << 10
 	after, err := s.worker.BridgeOutputCredit(scope)
 	require.NoError(t, err)
 	require.Equal(t, before.PacketSlots, after.PacketSlots)
 	require.Equal(t, before.PayloadBytes, after.PayloadBytes)
 	require.Equal(t, total, s.bridgeExportCostLocked(), "a smaller overlapping floor cannot add credit")
 	actor := s.bridgeActorMoveCost(0, 0)
-	s.agent.v2.bridge.limits.ActorReserveBytes = int(actor) + 1024
+	s.unit.agent.v2.bridge.limits.ActorReserveBytes = int(actor) + 1024
 	require.Equal(t, total+1024, s.bridgeExportCostLocked())
 }
 
@@ -254,7 +254,7 @@ func TestBridgeOutputDirectComponentEncodingPreservesBytes(t *testing.T) {
 	require.True(t, ok)
 	dtls, err := conn.MarshalBinary()
 	require.NoError(t, err)
-	value := snapshot{Version: s.state.Version, State: s.state, DTLSConnection: dtls, AgentMoveOnly: &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload}, split: s.unit.checkpoint.componentExportState()}
+	value := snapshot{Version: s.state.Version, State: s.snapshotState(), DTLSConnection: dtls, AgentMoveOnly: &movePayload{Bridge: image.bridge, Tasks: image.tasks, Audio: image.audio, Bytes: image.payload}, split: s.unit.checkpoint.componentExportState()}
 	nested, err := json.Marshal(value)
 	require.NoError(t, err)
 	direct, err := encodeComponentSnapshot(value)
@@ -284,8 +284,8 @@ func TestBridgeOutputHTTPExportUsesBoundedEncoding(t *testing.T) {
 		count := fillBridgeToCap(t, s, scope, 1200)
 		s.worker.cfg.Agent.CallbackTimeout = 10 * time.Millisecond
 		s.mu.Lock()
-		s.agent.v2.playback.initialized = true
-		s.agent.v2.playback.nextAt = s.taskClockLocked().Add(time.Hour)
+		s.unit.agent.v2.playback.initialized = true
+		s.unit.agent.v2.playback.nextAt = s.taskClockLocked().Add(time.Hour)
 		s.mu.Unlock()
 		startBridgeActor(t, s)
 		synctest.Wait()

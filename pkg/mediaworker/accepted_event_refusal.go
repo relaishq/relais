@@ -7,7 +7,7 @@ import (
 )
 
 func (s *session) refuseSnapshotEvent(event agent.Event, before agentState) error {
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	if event.Kind == agent.TaskMessage {
 		// Replace the undelivered result, retaining its stable sequence. One Capacity
 		// response is allowed; a Capacity handler which itself cannot fit fails closed.
@@ -56,18 +56,18 @@ func (s *session) refuseSnapshotEvent(event agent.Event, before agentState) erro
 	default:
 		return errSnapshotAdmissionCapacity
 	}
-	if err := s.taskMetadataBudget(*s.agent.latest.V2, next.V2.Tasks, next.V2.Capacity, false); err != nil {
+	if err := s.taskMetadataBudget(*s.unit.agent.latest.V2, next.V2.Tasks, next.V2.Capacity, false); err != nil {
 		return err
 	}
 	s.compactControlMetadata(next.V2, min(h.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes))
 	next.Revision++
-	if _, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: next, prior: s.agent.latest}); err != nil {
+	if _, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: next, prior: s.unit.agent.latest}); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	h.playback.notify = slices.Clone(next.V2.Playback.Notify)
 	s.mu.Unlock()
-	s.agent.latest = next
+	s.unit.agent.latest = next
 	s.publishAgent()
 	s.unit.checkpoint.request()
 	return nil
