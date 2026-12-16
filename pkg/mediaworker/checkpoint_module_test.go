@@ -450,6 +450,7 @@ func TestExactExportQuotaFitsTargetStoreMillisecond(t *testing.T) {
 	snap, err := decodeSnapshot(data)
 	require.NoError(t, err)
 	quota := snap.State.Agent.V2.Quota
+	require.True(t, quota.At.Equal(quota.At.Truncate(time.Millisecond)), "the export stamp has store-clock resolution")
 
 	target := checkpointModuleSession(t, sessionstore.NewMemory())
 	target.mu.Lock()

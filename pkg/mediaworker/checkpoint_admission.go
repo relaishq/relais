@@ -196,7 +196,7 @@ func (c *sessionCheckpoint) captureSnapshotQuota(now time.Time) *snapshotQuota {
 // might still acknowledge, covering Clock, encoding and PutState under one flag.
 func (c *sessionCheckpoint) captureSnapshotQuotaMode(now time.Time, exporting bool) *snapshotQuota {
 	s := c.session
-	// Store-clock readings have millisecond resolution, but an export stamps
+	// Redis clock readings have millisecond resolution, but an export stamps
 	// an extrapolated reading. Keep the stamp at store resolution so a target's
 	// later reading in the same millisecond is not "behind" it (#760). Refill
 	// uses the same instant, so truncation mints no tokens.
