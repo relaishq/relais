@@ -69,11 +69,11 @@ func TestControlSmallPendingUnsupported(t *testing.T) {
 			}
 			handles := a.handles
 
-			before := cloneAgentState(s.state.Agent)
+			before := cloneAgentState(s.unit.agentState)
 			_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &agent.ControlMessage{ID: "1", Sequence: 1, Name: "stop"}}, eventLive)
 			require.ErrorIs(t, err, agent.ErrControlUnsupported)
 			require.Equal(t, handles, a.handles)
-			require.Equal(t, before, s.state.Agent)
+			require.Equal(t, before, s.unit.agentState)
 		})
 	}
 }
@@ -91,11 +91,11 @@ func TestControlFanOutBackpressureKeepsAcceptedState(t *testing.T) {
 	for i := range 10 {
 		a.effects.StartTasks = append(a.effects.StartTasks, agent.TaskSpec{Step: fmt.Sprint(i), Kind: "wait/v1", Class: agent.ReadOnly})
 	}
-	before := cloneAgentState(s.state.Agent)
+	before := cloneAgentState(s.unit.agentState)
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "fan"}, eventLive)
 	require.ErrorIs(t, err, errTaskAdmissionBackpressure)
-	require.Equal(t, before, s.state.Agent)
-	require.Empty(t, s.agent.v2.tasks)
+	require.Equal(t, before, s.unit.agentState)
+	require.Empty(t, s.unit.agent.v2.tasks)
 }
 
 func TestControlQuarantine(t *testing.T) {
@@ -106,8 +106,8 @@ func TestControlQuarantine(t *testing.T) {
 			require.NoError(t, initControlUnit(s))
 			_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &agent.ControlMessage{ID: "1", Sequence: 1, Name: "x"}}, eventLive)
 			require.Error(t, err)
-			require.Zero(t, s.agent.latest.V2.ControlHigh)
-			require.False(t, s.agent.overdue.Load())
+			require.Zero(t, s.unit.agent.latest.V2.ControlHigh)
+			require.False(t, s.unit.agent.overdue.Load())
 			switch mode {
 			case "handle":
 				require.ErrorIs(t, err, agent.ErrControlRejected)
@@ -135,9 +135,9 @@ func TestControlBudgetMath(t *testing.T) {
 			break
 		}
 		count++
-		raw, err := json.Marshal(s.agent.latest.V2)
+		raw, err := json.Marshal(s.unit.agent.latest.V2)
 		require.NoError(t, err)
-		require.LessOrEqual(t, len(raw), v2MetadataCharge(*s.agent.latest.V2, 2048))
+		require.LessOrEqual(t, len(raw), v2MetadataCharge(*s.unit.agent.latest.V2, 2048))
 	}
 	require.Equal(t, 2, count)
 }
@@ -154,7 +154,7 @@ func TestControlMoveBudgetRemainsTerminal(t *testing.T) {
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &agent.ControlMessage{ID: "1", Sequence: 1, Name: "x"}}, eventLive)
 	require.ErrorIs(t, err, ErrMoveBudget)
 	require.False(t, controlRefusal(err), "existing terminal contract determines the public definite class")
-	require.Zero(t, s.state.Agent.V2.ControlHigh)
+	require.Zero(t, s.unit.agentState.V2.ControlHigh)
 }
 
 // Adapted from TestZZR2FanOutHeadroom. The maximum case holds all receipts
@@ -181,7 +181,7 @@ func TestControlFanOutHeadroom(t *testing.T) {
 				if held == "maximum-counters" {
 					// Counter exhaustion is an encoded adoption input: no live
 					// host can reach it by executing 2^64 submissions in a test.
-					wire, err := json.Marshal(s.state)
+					wire, err := json.Marshal(s.snapshotState())
 					require.NoError(t, err)
 					var state sessionState
 					require.NoError(t, json.Unmarshal(wire, &state))
@@ -197,32 +197,32 @@ func TestControlFanOutHeadroom(t *testing.T) {
 					_, s = v2UnitSessionFromState(t, a, state, v2UnitRegistration(a, agent.Limits{}, map[string]agent.TaskHandler{"wait/v1": func(context.Context, *agent.TaskRun) error { return nil }}), func(c *AgentConfig) { c.CallbackTimeout = 5 * time.Second })
 					require.NoError(t, s.initAgent(true, ResumeOptions{}, &movePayload{ControlAck: math.MaxUint64 - 2}))
 				}
-				raw, _ := json.Marshal(s.agent.latest.V2)
-				t.Logf("held=%d metadata=%d", len(s.agent.latest.V2.Controls), len(raw))
+				raw, _ := json.Marshal(s.unit.agent.latest.V2)
+				t.Logf("held=%d metadata=%d", len(s.unit.agent.latest.V2.Controls), len(raw))
 				for i := range width {
 					a.effects.StartTasks = append(a.effects.StartTasks, agent.TaskSpec{Step: fmt.Sprintf("s%02d", i), Kind: "wait/v1", Class: agent.ReadOnly})
 				}
 				_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "fan"}, eventLive)
 				require.NoError(t, err, "Control must not make a refusal-only callback terminal")
-				require.Equal(t, width, len(s.agent.v2.tasks)+len(s.agent.latest.V2.Capacity))
-				t.Logf("admitted=%d refused=%d", len(s.agent.v2.tasks), len(s.agent.latest.V2.Capacity))
+				require.Equal(t, width, len(s.unit.agent.v2.tasks)+len(s.unit.agent.latest.V2.Capacity))
+				t.Logf("admitted=%d refused=%d", len(s.unit.agent.v2.tasks), len(s.unit.agent.latest.V2.Capacity))
 				if width == 33 && (held == "maximum" || held == "maximum-counters") {
-					wire, err := json.Marshal(s.state)
+					wire, err := json.Marshal(s.snapshotState())
 					require.NoError(t, err)
 					var restored sessionState
 					require.NoError(t, json.Unmarshal(wire, &restored))
 					b := &v2UnitAgent{state: agent.State{Version: 1}}
 					_, target := v2UnitSessionFromState(t, b, restored, v2UnitRegistration(b, agent.Limits{}, map[string]agent.TaskHandler{"wait/v1": func(context.Context, *agent.TaskRun) error { return nil }}), func(c *AgentConfig) { c.CallbackTimeout = 5 * time.Second })
 					require.NoError(t, target.initAgent(true, ResumeOptions{}, &movePayload{ControlAck: checkpointObservation(s).controlAck}))
-					require.Equal(t, s.agent.latest.V2.Capacity, target.agent.latest.V2.Capacity)
-					require.Equal(t, s.agent.latest.V2.Controls, target.agent.latest.V2.Controls)
+					require.Equal(t, s.unit.agent.latest.V2.Capacity, target.unit.agent.latest.V2.Capacity)
+					require.Equal(t, s.unit.agent.latest.V2.Controls, target.unit.agent.latest.V2.Controls)
 				}
 
 				a.effects = agent.Effects{}
 				t.Cleanup(s.stopTaskAttempts)
-				for range s.state.Agent.V2.Tasks {
+				for range s.unit.agentState.V2.Tasks {
 					s.launchTasks()
-					s.acceptEmission(<-s.agent.v2.emissions)
+					s.acceptEmission(<-s.unit.agent.v2.emissions)
 					delivered, err := s.deliverTaskResult()
 					require.NoError(t, err, "terminal publication must fit beside refusals")
 					require.True(t, delivered)
@@ -231,7 +231,7 @@ func TestControlFanOutHeadroom(t *testing.T) {
 					_, err := s.deliverTaskResult()
 					require.NoError(t, err)
 				}
-				require.Empty(t, s.agent.latest.V2.Capacity)
+				require.Empty(t, s.unit.agent.latest.V2.Capacity)
 			})
 		}
 	}

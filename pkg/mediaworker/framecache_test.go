@@ -244,10 +244,10 @@ func TestReplayLatePacketsNeverReuseIndex(t *testing.T) {
 			require.Greater(t, uint64(read()), floor)
 			if planned {
 				// Exactly the state a subsequent margin-zero resume receives.
-				persisted := sess.state
+				persisted := sess.snapshotState()
 				sess.srtpIn = testContext(t, keys.RemoteMasterKey, keys.RemoteMasterSalt, profile)
 				sess.srtpOut = testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
-				sess.state = persisted
+				sess.adoptSnapshotState(persisted)
 				sess.afterReplay = false
 				require.NoError(t, restoreInboundIndex(sess.srtpIn, keys, profile, 456, 1020))
 				require.NoError(t, sess.resumeTrack(&sess.state.Video, ResumeOptions{}))

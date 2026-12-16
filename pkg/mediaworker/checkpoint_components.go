@@ -17,8 +17,8 @@ func (c *sessionCheckpoint) componentBudgets() componentBudgets {
 	s := c.session
 	hot := s.snapshotLimits().MaxBytes
 	history := 8192
-	if s.agent != nil && s.agent.v2 != nil {
-		history = s.agent.v2.registration.Bounds.MaxHistoryBytes
+	if s.unit.agent != nil && s.unit.agent.v2 != nil {
+		history = s.unit.agent.v2.registration.Bounds.MaxHistoryBytes
 	}
 	return splitComponentBudgets(hot, history)
 }
@@ -211,8 +211,8 @@ func (c *sessionCheckpoint) componentExportState() *componentSnapshotState {
 		return nil
 	}
 	history := s.componentHistory
-	if s.state.Agent.V2 != nil {
-		history = s.state.Agent.History
+	if s.unit.agentState.V2 != nil {
+		history = s.unit.agentState.History
 	}
 	return &componentSnapshotState{history: bytes.Clone(history)}
 }

@@ -5,6 +5,23 @@ from check_rules import (bad_name, doc_reader_errors, go_embed_patterns, go_patt
                          source_errors, release_binary_errors)
 
 
+class OwnedUnitAgentState(unittest.TestCase):
+    def test_live_session_agent_state_fails(self):
+        for read in ('s.state.Agent.V2', 'sess.state.Agent', 'w.session(id).state.Agent', 's.state .\n Agent'):
+            with self.subTest(read=read):
+                self.assertTrue(source_errors('pkg/mediaworker/x_test.go', 'package mediaworker\nvar _ = ' + read))
+
+    def test_encoded_and_unit_reads_pass(self):
+        self.assertFalse(source_errors('pkg/mediaworker/x.go', '''package mediaworker
+// s.state.Agent in a comment
+var _ = snap.State.Agent
+var _ = state.Agent
+var _ = s.unit.agentState
+var _ = "s.state.Agent"
+'''))
+        self.assertFalse(source_errors('pkg/other/x.go', 'package other\nvar _ = s.state.Agent'))
+
+
 class BehaviourNames(unittest.TestCase):
     def test_process_names_fail(self):
         for name in ('TestFooRound2', 'foo_fix3_test.go', 'ReviewState',

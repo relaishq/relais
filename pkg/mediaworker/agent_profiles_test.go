@@ -106,7 +106,7 @@ func TestLegacyRestoreMeasuresActualSizeOnlyOnSplitWorkers(t *testing.T) {
 	// handle it, grow past the small cap, roll back with a second Restore and close.
 	sess := source.session(call.id)
 	require.NotNil(t, sess)
-	require.Eventually(t, func() bool { sess.mu.Lock(); defer sess.mu.Unlock(); return sess.state.Agent.V2.Started }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { sess.mu.Lock(); defer sess.mu.Unlock(); return sess.unit.agentState.V2.Started }, 5*time.Second, time.Millisecond)
 	data, err := source.ExportSession(call.id)
 	require.NoError(t, err)
 	snap, err := decodeSnapshot(data)

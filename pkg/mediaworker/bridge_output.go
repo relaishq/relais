@@ -264,7 +264,7 @@ func (w *Worker) BindBridgeOutput(scope BridgeOutputScope) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if !scope.valid(s.id) || (s.unit.lease.Epoch > 0 && scope.Epoch != s.unit.lease.Epoch) {
 		return ErrBridgeOutputScope
 	}
@@ -275,7 +275,7 @@ func (w *Worker) BindBridgeOutput(scope BridgeOutputScope) error {
 		return nil
 	}
 	b.state = &bridgeOutputState{Version: bridgeOutputVersion, Scope: bridgeOutputIdentity(scope), Revision: 1}
-	s.projectBridgeLocked(s.state.Agent.V2)
+	s.projectBridgeLocked(s.unit.agentState.V2)
 	return nil
 }
 func (w *Worker) bridgeSession(id string) (*session, error) {
@@ -285,7 +285,7 @@ func (w *Worker) bridgeSession(id string) (*session, error) {
 	if s == nil {
 		return nil, ErrBridgeOutputScope
 	}
-	if s.agent == nil || s.agent.v2 == nil || s.agent.v2.bridge == nil {
+	if s.unit.agent == nil || s.unit.agent.v2 == nil || s.unit.agent.v2.bridge == nil {
 		return nil, ErrBridgeOutputScope
 	}
 	return s, nil
@@ -301,10 +301,10 @@ func (w *Worker) BeginBridgeOutput(scope BridgeOutputScope, turn agent.Turn) (ui
 	return s.beginBridgeOutput(scope, turn)
 }
 func (s *session) beginBridgeOutput(scope BridgeOutputScope, turn agent.Turn) (uint64, error) {
-	deadline := time.Now().Add(s.agent.v2.bridge.limits.AdmissionTimeout)
+	deadline := time.Now().Add(s.unit.agent.v2.bridge.limits.AdmissionTimeout)
 	for {
 		s.mu.Lock()
-		b := s.agent.v2.bridge
+		b := s.unit.agent.v2.bridge
 		if err := s.bridgeScopeLocked(scope); err != nil {
 			s.mu.Unlock()
 			return 0, err
@@ -357,13 +357,13 @@ func (s *session) beginBridgeOutput(scope BridgeOutputScope, turn agent.Turn) (u
 			return 0, err
 		}
 		b.state = v
-		s.projectBridgeLocked(s.state.Agent.V2)
+		s.projectBridgeLocked(s.unit.agentState.V2)
 		s.mu.Unlock()
 		return stream, nil
 	}
 }
 func (s *session) bridgeScopeLocked(scope BridgeOutputScope) error {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if b.state == nil {
 		return ErrBridgeOutputUnbound
 	}
@@ -377,7 +377,7 @@ func (s *session) bridgeScopeLocked(scope BridgeOutputScope) error {
 	if s.unit.lease.Epoch > 0 && b.state.Scope.Epoch != s.unit.lease.Epoch {
 		return ErrBridgeOutputUncertain
 	}
-	if s.fenced.Load() || s.agent.paused {
+	if s.fenced.Load() || s.unit.agent.paused {
 		return ErrBridgeOutputMoving
 	}
 	if s.ctx.Err() != nil {
@@ -397,7 +397,7 @@ func (w *Worker) SubmitBridgeOutput(ctx context.Context, scope BridgeOutputScope
 	return s.submitBridgeOutput(ctx, scope, turn, seq, opus, ingress)
 }
 func (s *session) submitBridgeOutput(ctx context.Context, scope BridgeOutputScope, turn agent.Turn, seq uint64, opus []byte, ingress time.Time) (BridgeOutputReceipt, error) {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	s.mu.Lock()
 	uncertain := !b.provenUnadmitted
 	s.mu.Unlock()
@@ -448,14 +448,14 @@ func (s *session) submitBridgeOutput(ctx context.Context, scope BridgeOutputScop
 	}
 }
 func (s *session) releaseBridgeIngress(r bridgeOutputRequest) {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	_ = s.reserveBridgeMemory(-int64(2*len(r.data) + 64))
 	b.reservedBytes.Add(-int64(len(r.data)))
 	b.reservedPackets.Add(-1)
 	b.signalChange()
 }
 func (s *session) bridgeOutputLoop() {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	for {
 		// Priority is served before each packet, independent of packet credit.
 		select {
@@ -482,14 +482,14 @@ func (s *session) admitBridgePacket(r bridgeOutputRequest) BridgeOutputReceipt {
 		if !retry {
 			return receipt
 		}
-		if time.Since(r.ingress) >= s.agent.v2.bridge.limits.AdmissionTimeout {
+		if time.Since(r.ingress) >= s.unit.agent.v2.bridge.limits.AdmissionTimeout {
 			receipt, _ = s.admitBridgeAttempt(r, true)
 			return receipt
 		}
 	}
 }
 func (s *session) admitBridgeAttempt(r bridgeOutputRequest, terminal bool) (BridgeOutputReceipt, bool) {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	receipt := BridgeOutputReceipt{BridgeOutputScope: r.scope, Sequence: r.seq, Turn: r.turn, Outcome: "refused"}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -560,7 +560,7 @@ func (s *session) admitBridgeAttempt(r bridgeOutputRequest, terminal bool) (Brid
 	case terminal || time.Since(r.ingress) >= b.limits.AdmissionTimeout:
 		receipt.Outcome = "refused"
 		receipt.Reason = "output_late"
-	case b.audioBytes+len(r.data) > min(b.limits.AudioBytes, s.agent.v2.registration.Bounds.MaxAudioBytes) || b.audioDuration+r.duration > b.limits.AudioDuration:
+	case b.audioBytes+len(r.data) > min(b.limits.AudioBytes, s.unit.agent.v2.registration.Bounds.MaxAudioBytes) || b.audioDuration+r.duration > b.limits.AudioDuration:
 		receipt.Outcome = "refused"
 		receipt.Reason = "backpressure"
 	}
@@ -604,13 +604,13 @@ func (s *session) admitBridgeAttempt(r bridgeOutputRequest, terminal bool) (Brid
 			v.Turns[i].Outcome = "gapped"
 		}
 	}
-	p := &s.agent.v2.playback
+	p := &s.unit.agent.v2.playback
 	clock := *p
 	if receipt.Outcome != "canceled" && duration > 0 {
 		clock.rebaseIdle(s.taskClockLocked(), v)
 	}
 	if !terminal {
-		base, actorBase := b.state, s.state.Agent.V2
+		base, actorBase := b.state, s.unit.agentState.V2
 		projected := clock
 		projected.bridgeQueue = slices.Clone(projected.bridgeQueue)
 		if receipt.Outcome != "canceled" && duration > 0 {
@@ -624,7 +624,7 @@ func (s *session) admitBridgeAttempt(r bridgeOutputRequest, terminal bool) (Brid
 		s.mu.Unlock()
 		charge, err := bridgeInterruptionCharge(v, view)
 		s.mu.Lock()
-		if b.state != base || s.state.Agent.V2 != actorBase {
+		if b.state != base || s.unit.agentState.V2 != actorBase {
 			return receipt, true
 		}
 		if err != nil || charge > bridgeMetadataPartition {
@@ -666,7 +666,7 @@ func (s *session) admitBridgeAttempt(r bridgeOutputRequest, terminal bool) (Brid
 		p.length += len(record.Payload)
 		p.duration += r.duration
 	}
-	s.projectBridgeLocked(s.state.Agent.V2)
+	s.projectBridgeLocked(s.unit.agentState.V2)
 	s.wakePacer()
 	return receipt, false
 }
@@ -695,7 +695,7 @@ func addBridgeRange(ranges []bridgeReceiptRange, r bridgeReceiptRange) []bridgeR
 	return append(out, r)
 }
 func (s *session) reserveBridgeMemory(delta int64) error {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	s.moveMu.Lock()
 	defer s.moveMu.Unlock()
 	if s.moveClosed {
@@ -715,10 +715,10 @@ func (s *session) reserveBridgeMemory(delta int64) error {
 	return nil
 }
 func (s *session) projectBridgeLocked(e *v2Envelope) {
-	if s.agent.v2.bridge == nil || s.agent.v2.bridge.state == nil {
+	if s.unit.agent.v2.bridge == nil || s.unit.agent.v2.bridge.state == nil {
 		return
 	}
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	e.Bridge = cloneBridgeState(b.state)
 	e.CancelFloor = b.state.CancelFloor
 	e.Playback = s.playbackSnapshotLocked()
@@ -734,7 +734,7 @@ func (w *Worker) BridgeOutputStatus(scope BridgeOutputScope, seq uint64) (Bridge
 	if err = s.bridgeScopeLocked(scope); err != nil {
 		return BridgeOutputStatus{}, err
 	}
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	status := BridgeOutputStatus{BridgeOutputScope: scope, Sequence: seq, Revision: b.state.Revision, Status: "unknown"}
 	if r, ok := b.records[seq]; ok {
 		if r.Scope != scope {
@@ -772,7 +772,7 @@ func (w *Worker) BridgeOutputCredit(scope BridgeOutputScope) (BridgeOutputCredit
 		return BridgeOutputCredit{}, err
 	}
 	s.mu.Lock()
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if err = s.bridgeScopeLocked(scope); err != nil {
 		s.mu.Unlock()
 		return BridgeOutputCredit{}, err
@@ -807,7 +807,7 @@ func (w *Worker) bridgeInterrupt(ctx context.Context, scope BridgeOutputScope, r
 	}
 	r := bridgePriorityRequest{scope: scope, requestID: requestID, floor: floor, clear: clear, cancel: cancel, done: make(chan bridgePriorityReply, 1)}
 	select {
-	case s.agent.v2.bridge.priority <- r:
+	case s.unit.agent.v2.bridge.priority <- r:
 	case <-ctx.Done():
 		return BridgeInterruption{}, ctx.Err()
 	case <-s.ctx.Done():
@@ -828,7 +828,7 @@ func (s *session) applyBridgePriority(r bridgePriorityRequest) {
 	receipt := BridgeInterruption{BridgeOutputScope: r.scope, RequestID: r.requestID}
 	if err == nil {
 		receipt.Canceled = s.interruptBridgeLocked(r.floor, r.cancel, r.clear)
-		b := s.agent.v2.bridge
+		b := s.unit.agent.v2.bridge
 		receipt.CancelFloor, receipt.ClearFloor, receipt.Revision = b.state.CancelFloor, b.state.ClearFloor, b.state.Revision
 	}
 	s.mu.Unlock()
@@ -836,7 +836,7 @@ func (s *session) applyBridgePriority(r bridgePriorityRequest) {
 }
 func (s *session) interruptBridgeLocked(floor agent.Turn, cancel, clear bool) []uint64 {
 	var canceled []uint64
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	v := cloneBridgeState(b.state)
 	if cancel {
 		v.CancelFloor = max(v.CancelFloor, floor)
@@ -852,7 +852,7 @@ func (s *session) interruptBridgeLocked(floor agent.Turn, cancel, clear bool) []
 		}
 	}
 	if clear {
-		p := &s.agent.v2.playback
+		p := &s.unit.agent.v2.playback
 		p.bridgeQueue = slices.DeleteFunc(p.bridgeQueue, func(q bridgeQueued) bool {
 			if q.Turn >= floor {
 				return false
@@ -876,7 +876,7 @@ func (s *session) interruptBridgeLocked(floor agent.Turn, cancel, clear bool) []
 	}
 	advanceBridgeSent(b, v)
 	b.state = v
-	s.projectBridgeLocked(s.state.Agent.V2)
+	s.projectBridgeLocked(s.unit.agentState.V2)
 	// Attempt cancellation is a signal, never a callback wait. The actor also
 	// checks the canonical floor before launching/applying a later task.
 	for _, t := range b.attempts {
@@ -897,7 +897,7 @@ func (w *Worker) EndBridgeOutput(scope BridgeOutputScope, turn agent.Turn, last 
 	if err = s.bridgeScopeLocked(scope); err != nil {
 		return err
 	}
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	v := cloneBridgeState(b.state)
 	i := slices.IndexFunc(v.Turns, func(t bridgeTurn) bool { return t.Turn == turn })
 	if i < 0 || last > v.Through {
@@ -907,15 +907,15 @@ func (w *Worker) EndBridgeOutput(scope BridgeOutputScope, turn agent.Turn, last 
 	v.Turns[i].Last = last
 	v.Revision++
 	b.state = v
-	p := &s.agent.v2.playback
+	p := &s.unit.agent.v2.playback
 	if !slices.Contains(p.notify, turn) {
 		p.notify = append(p.notify, turn)
 	}
-	s.projectBridgeLocked(s.state.Agent.V2)
+	s.projectBridgeLocked(s.unit.agentState.V2)
 	return nil
 }
 func (s *session) bridgeTurnBusyLocked(turn agent.Turn) bool {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	for _, t := range b.state.Turns {
 		if t.Turn == turn {
 			return !t.Ended || t.Last > b.state.Through
@@ -924,7 +924,7 @@ func (s *session) bridgeTurnBusyLocked(turn agent.Turn) bool {
 	return true
 }
 func (s *session) bridgeFinishedLocked(turn agent.Turn) {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	v := cloneBridgeState(b.state)
 	for i := range v.Turns {
 		if v.Turns[i].Turn == turn {
@@ -947,7 +947,7 @@ func (w *Worker) BridgePlaybackOutcome(scope BridgeOutputScope, turn agent.Turn)
 	if err = s.bridgeScopeLocked(scope); err != nil {
 		return BridgePlaybackFinished{}, err
 	}
-	for _, v := range s.agent.v2.bridge.state.Turns {
+	for _, v := range s.unit.agent.v2.bridge.state.Turns {
 		if v.Turn == turn && v.Finished {
 			return BridgePlaybackFinished{Turn: turn, Outcome: v.Outcome, GapCount: v.Gaps}, nil
 		}
@@ -962,16 +962,16 @@ func (s *session) pruneBridgeLocked() {
 	// SaveMoveOnly and checkpoint capture must retain the same exact cut.
 	// Acknowledgements still advance durable progress; defer compaction until
 	// the next acknowledgement or replay horizon after rollback releases it.
-	if s.agent.paused || s.fenced.Load() {
+	if s.unit.agent.paused || s.fenced.Load() {
 		return
 	}
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if b == nil || b.state == nil || b.durable == nil || b.durable.Scope != b.state.Scope {
 		return
 	}
 	defer b.signalChange()
 	through := min(b.replayHorizon, b.durable.Sent)
-	if q := s.agent.v2.playback.bridgeQueue; len(q) > 0 {
+	if q := s.unit.agent.v2.playback.bridgeQueue; len(q) > 0 {
 		through = min(through, q[0].Sequence-1)
 	}
 	if through <= b.state.Pruned && !slices.ContainsFunc(b.state.Turns, func(t bridgeTurn) bool { return t.Finished && t.Last <= through }) {
@@ -994,7 +994,7 @@ func (s *session) pruneBridgeLocked() {
 	v.Turns = slices.DeleteFunc(v.Turns, func(t bridgeTurn) bool { return t.Finished && t.Last <= through })
 	v.Revision++
 	b.state = v
-	s.projectBridgeLocked(s.state.Agent.V2)
+	s.projectBridgeLocked(s.unit.agentState.V2)
 }
 func (w *Worker) AdvanceBridgeReplayHorizon(scope BridgeOutputScope, through uint64) error {
 	s, err := w.bridgeSession(scope.SessionID)
@@ -1006,7 +1006,7 @@ func (w *Worker) AdvanceBridgeReplayHorizon(scope BridgeOutputScope, through uin
 	if err = s.bridgeScopeLocked(scope); err != nil {
 		return err
 	}
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if through > b.state.Through {
 		return ErrBridgeOutputOrder
 	}
@@ -1016,7 +1016,7 @@ func (w *Worker) AdvanceBridgeReplayHorizon(scope BridgeOutputScope, through uin
 }
 
 func (s *session) bridgeCheckpointedLocked(pair agentState, seq uint64) {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if b == nil || pair.V2 == nil || pair.V2.Bridge == nil || b.state == nil || pair.V2.Bridge.Scope != b.state.Scope {
 		return
 	}
@@ -1036,7 +1036,7 @@ func (w *Worker) BridgeOutputCheckpointed(scope BridgeOutputScope) ([]byte, erro
 		return nil, err
 	}
 	s.mu.Lock()
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if err = s.bridgeScopeLocked(scope); err != nil {
 		s.mu.Unlock()
 		return nil, err
@@ -1114,7 +1114,7 @@ func (w *Worker) BridgeOutputResume(scope BridgeOutputScope) (BridgeOutputResume
 	if err = s.bridgeScopeLocked(scope); err != nil {
 		return BridgeOutputResume{}, err
 	}
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	state := b.state
 	out := BridgeOutputResume{BridgeOutputScope: scope, SettledThrough: state.Through, SentThrough: state.Sent, PrunedThrough: state.Pruned, Exceptions: slices.Clone(state.Exceptions), NextSequence: state.Through + 1, RequiresReconciliation: !b.provenUnadmitted}
 	if b.durable != nil && b.durable.Scope == state.Scope {
@@ -1182,10 +1182,10 @@ func bridgeInterruptionChargeAt(state *bridgeOutputState, playback playbackState
 // moveMu protects the split between current actor work and output retention.
 // The reserve is a floor, so larger accepted actor work stops output first.
 func (s *session) bridgeMemoryLimitLocked() int64 {
-	return int64(min(s.agent.v2.registration.Bounds.MaxMailboxBytes, s.snapshotLimits().MoveBytesPerSession)) - max(int64(s.agent.v2.bridge.limits.ActorReserveBytes), s.moveReserved)
+	return int64(min(s.unit.agent.v2.registration.Bounds.MaxMailboxBytes, s.snapshotLimits().MoveBytesPerSession)) - max(int64(s.unit.agent.v2.bridge.limits.ActorReserveBytes), s.moveReserved)
 }
 func (s *session) bridgeCreditExhaustedLocked() bool {
 	s.moveMu.Lock()
 	defer s.moveMu.Unlock()
-	return s.agent.v2.bridge.memory.Load()+int64(3*bridgeBinaryBytes+bridgeRecordCharge+64) > s.bridgeMemoryLimitLocked()
+	return s.unit.agent.v2.bridge.memory.Load()+int64(3*bridgeBinaryBytes+bridgeRecordCharge+64) > s.bridgeMemoryLimitLocked()
 }

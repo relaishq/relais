@@ -20,7 +20,7 @@ func BenchmarkAcceptedEventAdmission(b *testing.B) {
 	require.NoError(b, err)
 	s, _ := dtlsCheckpointSession(b, store, snap, lease, ResumeOptions{})
 	s.componentMode = true
-	prior := cloneAgentState(s.state.Agent)
+	prior := cloneAgentState(s.unit.agentState)
 	candidate := cloneAgentState(prior)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -32,8 +32,8 @@ func BenchmarkAcceptedEventAdmission(b *testing.B) {
 }
 
 func BenchmarkPlaybackSnapshotLocked(b *testing.B) {
-	s := &session{agent: &agentHost{v2: &v2Host{}}}
-	p := &s.agent.v2.playback
+	s := &session{unit: ownedUnit{agent: &agentHost{v2: &v2Host{}}}}
+	p := &s.unit.agent.v2.playback
 	p.payloads = make(map[audioKey]playbackPayload)
 	for i := range 200 {
 		key := audioKey{task: "speech", sequence: uint64(i + 1)}

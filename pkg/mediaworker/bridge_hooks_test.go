@@ -24,7 +24,7 @@ type bridgeHookAgent struct {
 func (a *bridgeHookAgent) Accepted() {
 	// A hook is outside the packet lock and sees publication already complete.
 	a.session.mu.Lock()
-	a.publishedRevision = a.session.state.Agent.Revision
+	a.publishedRevision = a.session.unit.agentState.Revision
 	a.session.mu.Unlock()
 	a.accepted++
 }
@@ -41,7 +41,7 @@ func TestBridgeHooksPublishOnlyAcceptedEventsAndCapturedAcknowledgements(t *test
 	rig, _ := newBridgeRig(t, false)
 	s := rig.s
 	app := &bridgeHookAgent{acceptedEventAgent: rig.app, session: s}
-	s.agent.v2.instance = app
+	s.unit.agent.v2.instance = app
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 	require.NoError(t, err)
 	app.accepted = 0
@@ -57,11 +57,11 @@ func TestBridgeHooksPublishOnlyAcceptedEventsAndCapturedAcknowledgements(t *test
 	_, err = (acceptedEvents{s}).submit(agent.Event{Kind: agent.AudioInput, Input: input}, eventLive)
 	require.NoError(t, err)
 	require.Equal(t, 1, app.accepted)
-	require.Equal(t, s.state.Agent.Revision, app.publishedRevision)
+	require.Equal(t, s.unit.agentState.Revision, app.publishedRevision)
 
-	captured := cloneAgentState(s.state.Agent)
+	captured := cloneAgentState(s.unit.agentState)
 	captured.State.Bytes = []byte("old acknowledged pair")
-	s.state.Agent.State.Bytes = []byte("new unacknowledged pair")
+	s.unit.agentState.State.Bytes = []byte("new unacknowledged pair")
 	s.unit.checkpoint.snapshotMu.Lock()
 	notify := s.unit.checkpoint.ackSnapshot(captured, dtlsSequenceCheckpoint{}, time.Now(), 1, false)
 	require.Empty(t, app.acknowledgements, "publication waits for the serialization lock release")
@@ -72,7 +72,7 @@ func TestBridgeHooksPublishOnlyAcceptedEventsAndCapturedAcknowledgements(t *test
 	require.Equal(t, "old acknowledged pair", string(app.acknowledgements[0].State.Bytes))
 	require.NotEmpty(t, app.acknowledgements[0].Output)
 	// The opt-in hook cannot run for other-v2 agents, even if they implement it.
-	s.agent.v2.bridge = nil
+	s.unit.agent.v2.bridge = nil
 	_, err = (acceptedEvents{s}).submit(agent.Event{Kind: agent.AudioInput, Input: input}, eventLive)
 	require.NoError(t, err)
 	require.Equal(t, 1, app.accepted)

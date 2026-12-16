@@ -44,9 +44,9 @@ func TestV2UnflushedRefusalKeepsQueuedInput(t *testing.T) {
 	w, s := v2UnitSession(t, a)
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	s.worker.cfg.Agent.CallbackTimeout = time.Second
-	s.agent.queue = make(chan agentInput, 8)
+	s.unit.agent.queue = make(chan agentInput, 8)
 	for range 8 {
-		s.agent.queue <- agentInput{}
+		s.unit.agent.queue <- agentInput{}
 	}
 	pressure := int64(v2MoveWorkerBytes) - w.moveBytes.Load()
 	require.True(t, w.reserveMoveBytes(pressure))
@@ -55,17 +55,17 @@ func TestV2UnflushedRefusalKeepsQueuedInput(t *testing.T) {
 	request := agentFlush{done: make(chan error, 1), deadline: time.Now().Add(1500 * time.Millisecond), moveOnly: make(chan agentMoveExport, 1)}
 	require.True(t, s.finishAgentFlush(request))
 	require.ErrorIs(t, <-request.done, ErrExportNotFlushed)
-	require.Len(t, s.agent.queue, 8)
+	require.Len(t, s.unit.agent.queue, 8)
 	require.Zero(t, w.AgentStats().InputDrops)
 	require.Zero(t, a.handles)
-	require.False(t, s.agent.paused)
+	require.False(t, s.unit.agent.paused)
 	release()
 	request.deadline = time.Now().Add(10 * time.Second)
 	require.True(t, s.finishAgentFlush(request))
 	require.NoError(t, <-request.done)
-	require.Empty(t, s.agent.queue)
+	require.Empty(t, s.unit.agent.queue)
 	require.Equal(t, 8, a.handles)
-	require.EqualValues(t, 8, s.agent.latest.Progress.Consumed)
+	require.EqualValues(t, 8, s.unit.agent.latest.Progress.Consumed)
 	require.Zero(t, w.AgentStats().InputDrops)
 	s.close()
 	require.Zero(t, w.moveBytes.Load())
@@ -169,18 +169,18 @@ func TestV2LegacyFlushKeepsOneCallbackReserve(t *testing.T) {
 	s := sessionFromState(w, sessionState{Version: 7, ID: "legacy-reserve"})
 	defer s.close()
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
-	require.Nil(t, s.agent.v2)
+	require.Nil(t, s.unit.agent.v2)
 	w.cfg.Agent.CallbackTimeout = time.Second
-	s.agent.queue = make(chan agentInput, 1)
-	s.agent.queue <- agentInput{}
+	s.unit.agent.queue = make(chan agentInput, 1)
+	s.unit.agent.queue <- agentInput{}
 	request := agentFlush{done: make(chan error, 1), deadline: time.Now().Add(1500 * time.Millisecond)}
 	require.True(t, s.finishAgentFlush(request))
 	require.NoError(t, <-request.done)
-	require.EqualValues(t, 1, s.agent.latest.Progress.Consumed)
+	require.EqualValues(t, 1, s.unit.agent.latest.Progress.Consumed)
 	// Echo has no actor queue and returns before pause or budget calculation.
-	s.agent.instance = &legacy.Echo{}
+	s.unit.agent.instance = &legacy.Echo{}
 	require.NoError(t, s.flushAgent())
-	require.False(t, s.agent.paused)
+	require.False(t, s.unit.agent.paused)
 }
 
 func TestV2PostPauseErrorIsNotDefinitive(t *testing.T) {
@@ -188,9 +188,9 @@ func TestV2PostPauseErrorIsNotDefinitive(t *testing.T) {
 	w, s := v2UnitSession(t, a)
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	s.worker.cfg.Agent.CallbackTimeout = time.Second
-	s.agent.queue = make(chan agentInput, 8)
+	s.unit.agent.queue = make(chan agentInput, 8)
 	for range 8 {
-		s.agent.queue <- agentInput{}
+		s.unit.agent.queue <- agentInput{}
 	}
 	request := agentFlush{done: make(chan error, 1), deadline: time.Now().Add(1500 * time.Millisecond), moveOnly: make(chan agentMoveExport, 1)}
 	require.False(t, s.finishAgentFlush(request))
@@ -198,6 +198,6 @@ func TestV2PostPauseErrorIsNotDefinitive(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrExportNotFlushed)
 	require.EqualValues(t, 8, w.AgentStats().InputDrops)
-	require.True(t, s.agent.failed.Load())
+	require.True(t, s.unit.agent.failed.Load())
 	require.Zero(t, w.moveBytes.Load())
 }

@@ -34,7 +34,7 @@ func (w *Worker) CheckpointBridgeStop(ctx context.Context, scope BridgeOutputSco
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if b.state == nil || BridgeOutputScope(b.state.Scope) != scope || b.durable == nil || b.durable.Scope != b.state.Scope || !b.durable.Stopped {
 		return ErrBridgeOutputUncertain
 	}
@@ -53,7 +53,7 @@ func (w *Worker) RestartBridge(ctx context.Context, old, next BridgeOutputScope,
 	}
 	r := bridgeRestartRequest{ctx: ctx, old: old, next: next, runner: runner, done: make(chan error, 1)}
 	select {
-	case s.agent.v2.bridge.restarts <- r:
+	case s.unit.agent.v2.bridge.restarts <- r:
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-s.ctx.Done():
@@ -108,8 +108,8 @@ func (s *session) restartBridge(r bridgeRestartRequest) error {
 func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]func()) error {
 	c := &s.unit.checkpoint
 	s.mu.Lock()
-	b := s.agent.v2.bridge
-	if s.fenced.Load() || s.agent.paused || s.ctx.Err() != nil {
+	b := s.unit.agent.v2.bridge
+	if s.fenced.Load() || s.unit.agent.paused || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return ErrBridgeOutputMoving
 	}
@@ -156,11 +156,11 @@ func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]
 	}
 	c.componentMetadata = &tuple.Metadata
 	durable := cloneV2State(v2State(snap.State.Agent))
-	app, ok := s.agent.v2.instance.(agenthost.BridgeRestarter)
+	app, ok := s.unit.agent.v2.instance.(agenthost.BridgeRestarter)
 	if !ok {
 		return agent.ErrIncompatibleAgent
 	}
-	before := cloneAgentState(s.agent.latest)
+	before := cloneAgentState(s.unit.agent.latest)
 	var saved agent.State
 	err = s.agentCall(func(ctx context.Context) error {
 		var err error
@@ -175,7 +175,7 @@ func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]
 			return err
 		}
 		_ = s.agentCall(func(ctx context.Context) error {
-			return s.agent.v2.instance.Restore(ctx, cloneV2State(v2State(before)))
+			return s.unit.agent.v2.instance.Restore(ctx, cloneV2State(v2State(before)))
 		}, true)
 		return err
 	}
@@ -190,7 +190,7 @@ func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]
 	if _, err = c.admit(checkpointAdmission{candidate: candidate, prior: before}); err != nil {
 		c.rollback(before)
 		if restoreErr := s.agentCall(func(ctx context.Context) error {
-			return s.agent.v2.instance.Restore(ctx, cloneV2State(v2State(before)))
+			return s.unit.agent.v2.instance.Restore(ctx, cloneV2State(v2State(before)))
 		}, true); restoreErr != nil {
 			return restoreErr
 		}
@@ -198,11 +198,11 @@ func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]
 	}
 	s.mu.Lock()
 	// No actor callback can interleave. Recheck ownership after the local callback.
-	if r.ctx.Err() != nil || s.fenced.Load() || s.agent.paused || r.next.Epoch != s.unit.lease.Epoch {
+	if r.ctx.Err() != nil || s.fenced.Load() || s.unit.agent.paused || r.next.Epoch != s.unit.lease.Epoch {
 		s.mu.Unlock()
 		c.rollback(before)
 		if restoreErr := s.agentCall(func(ctx context.Context) error {
-			return s.agent.v2.instance.Restore(ctx, cloneV2State(v2State(before)))
+			return s.unit.agent.v2.instance.Restore(ctx, cloneV2State(v2State(before)))
 		}, true); restoreErr != nil {
 			return restoreErr
 		}
@@ -211,8 +211,8 @@ func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]
 	s.stopTaskAttempts()
 	b.attempts = make(map[agent.TaskID]bridgeAttempt)
 	retained := b.recordMemory.Load() + b.settledMemory()
-	s.agent.v2.tasks = nil
-	s.agent.v2.receiptRetries = nil
+	s.unit.agent.v2.tasks = nil
+	s.unit.agent.v2.receiptRetries = nil
 	for _, record := range b.records {
 		b.replaceRecordEncoding(&record, nil)
 	}
@@ -227,15 +227,15 @@ func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]
 	b.restart = &r
 	b.provenUnadmitted = true
 	b.state = &bridgeOutputState{Version: bridgeOutputVersion, Scope: bridgeOutputIdentity(r.next), Revision: b.state.Revision + 1}
-	p := &s.agent.v2.playback
+	p := &s.unit.agent.v2.playback
 	p.bridgeQueue, p.notify = nil, nil
 	p.length, p.duration = 0, 0
 	candidate.V2.Playback = s.playbackSnapshotLocked()
 	s.projectBridgeLocked(candidate.V2)
-	s.agent.latest = candidate
-	s.state.Agent = cloneAgentState(candidate)
+	s.unit.agent.latest = candidate
+	s.unit.agentState = cloneAgentState(candidate)
 	s.mu.Unlock()
-	*notifications = append(*notifications, s.agent.v2.instance.(agenthost.BridgeHooks).Accepted)
+	*notifications = append(*notifications, s.unit.agent.v2.instance.(agenthost.BridgeHooks).Accepted)
 	s.wakePacer()
 	return nil
 }
@@ -243,7 +243,7 @@ func (s *session) prepareBridgeRestart(r bridgeRestartRequest, notifications *[]
 // The caller holds session.mu. Activation can finish under the same generation;
 // a real stop requires a replacement generation instead.
 func (s *session) bridgeExportRefusalLocked() error {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if b == nil {
 		return nil
 	}

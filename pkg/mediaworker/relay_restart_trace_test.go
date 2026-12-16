@@ -48,7 +48,7 @@ func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testin
 			req := RestartRequest{Offer: offer, Generation: 1, Slot: "r2"}
 			s := w.session(id)
 			s.mu.Lock()
-			original, pending := s.state, s.pendingRestart
+			original, pending := s.snapshotState(), s.pendingRestart
 			switch reason {
 			case "identity_parse":
 				req.Offer = "invalid SDP a=ice-pwd:malformed-secret"
@@ -68,7 +68,8 @@ func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testin
 			s.mu.Unlock()
 			defer func() {
 				s.mu.Lock()
-				s.state, s.pendingRestart = original, pending
+				s.adoptSnapshotState(original)
+				s.pendingRestart = pending
 				s.mu.Unlock()
 			}()
 			_, err = w.RestartRelaySession(ctx, id, req)

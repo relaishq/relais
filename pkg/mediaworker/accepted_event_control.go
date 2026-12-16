@@ -20,7 +20,7 @@ func stageControl(e *v2Envelope, event agent.Event) {
 func (host acceptedEvents) control(m agent.ControlMessage, mode eventMode) (agent.ControlReceipt, error) {
 	s := host.session
 	s.mu.Lock()
-	paused := s.agent.paused || s.fenced.Load() || s.ctx.Err() != nil
+	paused := s.unit.agent.paused || s.fenced.Load() || s.ctx.Err() != nil
 	ack := s.unit.checkpoint.progress(checkpointProgressRequest{}).controlAck
 	s.mu.Unlock()
 	if paused {
@@ -32,7 +32,7 @@ func (host acceptedEvents) control(m agent.ControlMessage, mode eventMode) (agen
 	if !s.controlSupported() {
 		return agent.ControlReceipt{}, agent.ErrControlUnsupported
 	}
-	e := s.agent.latest.V2
+	e := s.unit.agent.latest.V2
 	if !e.Started {
 		return agent.ControlReceipt{}, agent.ErrControlNotReady
 	}
@@ -63,7 +63,7 @@ func (host acceptedEvents) control(m agent.ControlMessage, mode eventMode) (agen
 	event := agent.Event{Kind: agent.Control, ID: agent.EventID("control/" + digest), Control: &m}
 	candidate := next
 	stageControl(&candidate, event)
-	limit := min(s.agent.v2.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes)
+	limit := min(s.unit.agent.v2.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes)
 	// A small declared limit can shorten the sparse window. Only acknowledged
 	// prefixes may be compacted; a full unacknowledged window refuses admission.
 	for v2MetadataCharge(candidate, limit) > limit && len(next.Controls) > 0 && next.Controls[0].Sequence <= ack {

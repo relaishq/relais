@@ -266,7 +266,7 @@ func (c *sessionCheckpoint) validateAgentState(state legacy.State) error {
 	}
 	if s.componentMode {
 		s.mu.Lock()
-		candidate := cloneAgentState(s.state.Agent)
+		candidate := cloneAgentState(s.unit.agentState)
 		s.mu.Unlock()
 		candidate.State = state
 		candidate.Revision++
@@ -282,7 +282,7 @@ func (c *sessionCheckpoint) validateAgentState(state legacy.State) error {
 			// representation. Admit the candidate against the known host/track state
 			// without requiring negotiated setup secrets or arming a DTLS bound.
 			s.mu.Lock()
-			value := snapshot{Version: s.state.Version, State: s.state, split: &componentSnapshotState{history: bytes.Clone(s.componentHistory)}}
+			value := snapshot{Version: s.state.Version, State: s.snapshotState(), split: &componentSnapshotState{history: bytes.Clone(s.componentHistory)}}
 			value.State.Agent = candidate
 			value.State.Checkpoint.CapturedAt = captured
 			value.State.SRTP.Inbound = maps.Clone(s.state.SRTP.Inbound)
@@ -362,15 +362,15 @@ type checkpointHostPreflight struct {
 func (c *sessionCheckpoint) preflightHost(r checkpointHostPreflight) (int, error) {
 	s := c.session
 	envelope := r.envelope
-	if s.agent.v2.bridge != nil {
+	if s.unit.agent.v2.bridge != nil {
 		s.mu.Lock()
 		s.projectBridgeLocked(&envelope)
 		s.mu.Unlock()
 	}
 	envelope.Quota = c.captureSnapshotQuota(s.taskNow())
-	limit := min(s.agent.v2.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes)
+	limit := min(s.unit.agent.v2.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes)
 	metadata := s.compactControlMetadata(&envelope, limit)
-	if s.agent.v2.bridge != nil && envelope.Bridge != nil {
+	if s.unit.agent.v2.bridge != nil && envelope.Bridge != nil {
 		base := envelope
 		base.Bridge = nil
 		base.Playback = playbackState{}

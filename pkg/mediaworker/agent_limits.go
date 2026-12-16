@@ -285,7 +285,7 @@ func ValidateAgentRegistration(name string, kinds []string, bounds agent.Limits,
 // validateRestoredAgentBounds checks the encoded content against this worker,
 // independently of identity. Never truncate an adopted state or payload.
 func (s *session) validateRestoredAgentBounds(b agenthost.Bounds, exact bool) error {
-	a := s.state.Agent
+	a := s.unit.agentState
 	if len(a.History) > b.MaxHistoryBytes || (!s.componentMode && len(a.History) != 0) {
 		return fmt.Errorf("%w: %w", agent.ErrCapacity, agent.ErrHistoryTooLarge)
 	}

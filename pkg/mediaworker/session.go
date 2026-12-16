@@ -80,7 +80,6 @@ type session struct {
 	moveRequestBytes   atomic.Int64 // request bytes already included twice in moveReserved
 	exportScratch      *moveScratch
 	moveClosed         bool
-	agent              *agentHost
 	sideEffectLaunches uint64           // guarded by mu; process-local diagnostic, never checkpointed
 	lastTaskLaunch     *AgentTaskLaunch // guarded by mu; bounded last-launch witness
 	id                 string           // state.ID; never changes
@@ -221,6 +220,24 @@ func sessionFromState(w *Worker, state sessionState) *session {
 	return sessionFromStateOnCarrier(w, state, nil)
 }
 
+// snapshotState is the session state in its encoded form: the transport
+// state with the owned unit's agent state in sessionState.Agent. It shares
+// the agent state's slices; callers that keep it clone as before. The caller
+// holds mu.
+func (s *session) snapshotState() sessionState {
+	state := s.state
+	state.Agent = s.unit.agentState
+	return state
+}
+
+// adoptSnapshotState installs an encoded session state: sessionState.Agent
+// goes to the owned unit and the rest to the session. The session's own
+// state.Agent stays zero. The caller holds mu or owns the session alone.
+func (s *session) adoptSnapshotState(state sessionState) {
+	s.unit.agentState, state.Agent = state.Agent, agentState{}
+	s.state = state
+}
+
 func sessionFromStateOnCarrier(w *Worker, state sessionState, carrier *carrierICE) *session {
 	ctx, cancel := context.WithCancel(context.Background())
 	sess := &session{
@@ -228,7 +245,6 @@ func sessionFromStateOnCarrier(w *Worker, state sessionState, carrier *carrierIC
 		id:         state.ID,
 		worker:     w,
 		log:        w.cfg.LoggerFactory.NewLogger("session"),
-		state:      state,
 		nominated:  make(chan struct{}),
 		rtcpBuf:    make([]byte, receiveMTU),
 		decryptBuf: make([]byte, receiveMTU),
@@ -237,6 +253,7 @@ func sessionFromStateOnCarrier(w *Worker, state sessionState, carrier *carrierIC
 		ctx:        ctx,
 		cancel:     cancel,
 	}
+	sess.adoptSnapshotState(state)
 	sess.unit.checkpoint = newSessionCheckpoint(sess)
 	now := time.Now()
 	sess.audioRate.peak, sess.audioRate.peakAt = state.Checkpoint.RTPPacketRate, now
@@ -350,8 +367,8 @@ func (s *session) connect() (*dtls.Conn, error) {
 	if err := s.unit.checkpoint.persist(s.ctx, checkpointOptional); err != nil && !errors.Is(err, errCheckpointSkipped) {
 		return dtlsConn, err
 	}
-	if s.agent != nil && s.agent.v2 != nil {
-		close(s.agent.v2.ready)
+	if s.unit.agent != nil && s.unit.agent.v2 != nil {
+		close(s.unit.agent.v2.ready)
 	}
 	return dtlsConn, nil
 }
@@ -559,8 +576,8 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 		}
 	}
 
-	if track == &s.state.Audio && s.agent != nil {
-		if _, echo := s.agent.instance.(*agent.Echo); !echo {
+	if track == &s.state.Audio && s.unit.agent != nil {
+		if _, echo := s.unit.agent.instance.(*agent.Echo); !echo {
 			if s.worker.cfg.Relay != nil {
 				s.audioRate.observe(time.Now(), extendIndex(s.state.SRTP.Inbound[in.SSRC], in.SequenceNumber), in.Timestamp, 48000)
 			}
@@ -569,8 +586,8 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 		}
 		// Echo uses the original synchronous media path, with no queue,
 		// payload copy or per-packet context. Progress shares its packet lock.
-		s.state.Agent.Progress = agent.Progress{SSRC: in.SSRC, Index: extendIndex(s.state.SRTP.Inbound[in.SSRC], in.SequenceNumber), Timestamp: in.Timestamp, Consumed: s.state.Agent.Progress.Consumed + 1}
-		s.state.Agent.Revision++
+		s.unit.agentState.Progress = agent.Progress{SSRC: in.SSRC, Index: extendIndex(s.state.SRTP.Inbound[in.SSRC], in.SequenceNumber), Timestamp: in.Timestamp, Consumed: s.unit.agentState.Progress.Consumed + 1}
+		s.unit.agentState.Revision++
 	}
 
 	if track == &s.state.Video && (s.replaying || track.ReplayFloor > 0 && extendIndex(track.HighestSentIndex, header.SequenceNumber) <= track.ReplayFloor) {
@@ -780,8 +797,8 @@ func (s *session) consentExpired() {
 func (s *session) close() {
 	s.closeOnce.Do(func() {
 		s.cancel()
-		if s.agent != nil && s.agent.v2 != nil && s.agent.v2.bridge != nil {
-			if hooks, ok := s.agent.v2.instance.(agenthost.BridgeHooks); ok {
+		if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil {
+			if hooks, ok := s.unit.agent.v2.instance.(agenthost.BridgeHooks); ok {
 				hooks.Closed()
 			}
 		}

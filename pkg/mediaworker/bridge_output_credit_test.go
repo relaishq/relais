@@ -22,7 +22,7 @@ func TestBridgeOutputCreditSurvivesPacerWakes(t *testing.T) {
 	s := rig.s
 	require.Equal(t, "admitted", s.admitBridgePacket(bridgeRequest(scope, 1, time.Now())).Outcome)
 	s.mu.Lock()
-	p := &s.agent.v2.playback
+	p := &s.unit.agent.v2.playback
 	p.initialized = true
 	p.nextAt = s.taskClockLocked().Add(time.Hour)
 	s.mu.Unlock()
@@ -83,7 +83,7 @@ func TestBridgeOutputCreditCriticalSectionCost(t *testing.T) {
 func measureBridgeCreditCallCost(t *testing.T, s *session, scope BridgeOutputScope) {
 	t.Helper()
 	s.mu.Lock()
-	metadata, err := bridgeCreditMetadataCharge(s.agent.v2.bridge.state, s.playbackSnapshotLocked(), s.agent.v2.bridge.limits.PendingPackets)
+	metadata, err := bridgeCreditMetadataCharge(s.unit.agent.v2.bridge.state, s.playbackSnapshotLocked(), s.unit.agent.v2.bridge.limits.PendingPackets)
 	s.mu.Unlock()
 	require.NoError(t, err)
 	var samples []time.Duration
@@ -105,15 +105,15 @@ func TestBridgeOutputPacerWakeKeepsUnchangedCut(t *testing.T) {
 	s := rig.s
 	require.Equal(t, "admitted", s.admitBridgePacket(bridgeRequest(scope, 1, time.Now())).Outcome)
 	s.mu.Lock()
-	p := &s.agent.v2.playback
+	p := &s.unit.agent.v2.playback
 	p.initialized = true
 	p.nextAt = s.taskClockLocked().Add(time.Hour)
-	cut := s.agent.v2.bridge.state
+	cut := s.unit.agent.v2.bridge.state
 	s.mu.Unlock()
 	for range 10 {
 		_, err := s.paceOne()
 		require.NoError(t, err)
-		require.Same(t, cut, s.agent.v2.bridge.state, "an early wake changed no bridge state")
+		require.Same(t, cut, s.unit.agent.v2.bridge.state, "an early wake changed no bridge state")
 	}
 }
 
@@ -128,13 +128,13 @@ func TestBridgeOutputCreditAfterPruneKeepsQueuedHeadroom(t *testing.T) {
 	delete(s.worker.sessions, oldID)
 	s.worker.sessions[s.id] = s
 	scope.SessionID, scope.BotInstance, scope.LineageID = s.id, strings.Repeat("b", 64), strings.Repeat("l", 64)
-	s.agent.v2.bridge.state = nil
+	s.unit.agent.v2.bridge.state = nil
 	require.NoError(t, s.worker.BindBridgeOutput(scope))
 	_, err := s.worker.BeginBridgeOutput(scope, 1)
 	require.NoError(t, err)
 	retainBridgeStream(t, s, scope, 1499, 1200, rig.wire)
 	s.mu.Lock()
-	s.bridgeCheckpointedLocked(cloneAgentState(s.state.Agent), 3)
+	s.bridgeCheckpointedLocked(cloneAgentState(s.unit.agentState), 3)
 	s.mu.Unlock()
 	require.NoError(t, s.worker.AdvanceBridgeReplayHorizon(scope, 1498))
 	for seq := uint64(1500); seq <= 1504; seq++ {
@@ -145,7 +145,7 @@ func TestBridgeOutputCreditAfterPruneKeepsQueuedHeadroom(t *testing.T) {
 	}
 	// A genuine late wake leaves active RTP rebase coverage in metadata.
 	s.mu.Lock()
-	s.agent.v2.playback.nextAt = s.taskClockLocked().Add(-300 * time.Millisecond)
+	s.unit.agent.v2.playback.nextAt = s.taskClockLocked().Add(-300 * time.Millisecond)
 	s.mu.Unlock()
 	_, err = s.paceOne()
 	require.NoError(t, err)
@@ -155,9 +155,9 @@ func TestBridgeOutputCreditAfterPruneKeepsQueuedHeadroom(t *testing.T) {
 	r.digest = sha256.Sum256(r.data)
 	require.Equal(t, "admitted", s.admitBridgePacket(r).Outcome)
 	s.mu.Lock()
-	require.Positive(t, s.agent.v2.bridge.state.RebaseTicks)
-	s.agent.v2.playback.nextAt = time.Date(2026, 10, 25, 0, 0, 0, 123456789, time.FixedZone("offset", -7*60*60))
-	s.agent.v2.playback.nextTS = ^uint32(0)
+	require.Positive(t, s.unit.agent.v2.bridge.state.RebaseTicks)
+	s.unit.agent.v2.playback.nextAt = time.Date(2026, 10, 25, 0, 0, 0, 123456789, time.FixedZone("offset", -7*60*60))
+	s.unit.agent.v2.playback.nextTS = ^uint32(0)
 	cost := s.bridgeExportCostLocked()
 	s.mu.Unlock()
 	credit, err := s.worker.BridgeOutputCredit(scope)
@@ -181,8 +181,8 @@ func TestBridgeOutputCreditAfterPruneKeepsQueuedHeadroom(t *testing.T) {
 			require.NoError(t, err)
 		}
 		s.mu.Lock()
-		charge, err := bridgeMetadataCharge(s.agent.v2.bridge.state, s.playbackSnapshotLocked())
-		queued := len(s.agent.v2.playback.bridgeQueue)
+		charge, err := bridgeMetadataCharge(s.unit.agent.v2.bridge.state, s.playbackSnapshotLocked())
+		queued := len(s.unit.agent.v2.playback.bridgeQueue)
 		s.mu.Unlock()
 		require.NoError(t, err)
 		require.LessOrEqual(t, charge+bridgeTerminalReserve, bridgeMetadataPartition)
@@ -202,10 +202,10 @@ func TestBridgeOutputPacerPublishesGapProgress(t *testing.T) {
 	r := bridgeRequest(scope, 1, time.Now())
 	r.invalid = true
 	require.Equal(t, "refused", s.admitBridgePacket(r).Outcome)
-	cut := s.agent.v2.bridge.state
+	cut := s.unit.agent.v2.bridge.state
 	_, err := s.paceOne()
 	require.NoError(t, err)
-	require.NotSame(t, cut, s.agent.v2.bridge.state)
-	require.Greater(t, s.agent.v2.bridge.state.Revision, cut.Revision)
-	require.Empty(t, s.agent.v2.playback.bridgeQueue)
+	require.NotSame(t, cut, s.unit.agent.v2.bridge.state)
+	require.Greater(t, s.unit.agent.v2.bridge.state.Revision, cut.Revision)
+	require.Empty(t, s.unit.agent.v2.playback.bridgeQueue)
 }

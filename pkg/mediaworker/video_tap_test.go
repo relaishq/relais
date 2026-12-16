@@ -722,7 +722,7 @@ func TestVideoHandleDeadlineSplit(t *testing.T) {
 		_, s, a := setup(t, time.Millisecond, 50*time.Millisecond)
 		_, err := (acceptedEvents{s}).submit(video, eventLive)
 		require.NoError(t, err)
-		require.Equal(t, []byte("accepted\x01"), s.agent.latest.State.Bytes)
+		require.Equal(t, []byte("accepted\x01"), s.unit.agent.latest.State.Bytes)
 		require.Len(t, a.delivered(), 1)
 	})
 	t.Run("slow handle quarantined, call continues", func(t *testing.T) {
@@ -730,7 +730,7 @@ func TestVideoHandleDeadlineSplit(t *testing.T) {
 		before := w.AgentStats().CallbackDeadlines
 		_, err := (acceptedEvents{s}).submit(video, eventLive)
 		require.ErrorIs(t, err, errVideoDropped)
-		require.Equal(t, []byte("accepted"), s.agent.latest.State.Bytes, "state restored")
+		require.Equal(t, []byte("accepted"), s.unit.agent.latest.State.Bytes, "state restored")
 		a.mu.Lock()
 		require.Equal(t, []byte("accepted"), a.state.Bytes, "Restore ran")
 		a.mu.Unlock()

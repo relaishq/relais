@@ -33,9 +33,9 @@ func audioUnitSession(t *testing.T, count int) (*session, *v2UnitAgent, agent.Ta
 	} // RFC Opus silence, 20 ms
 	r := agent.TaskResult{TaskID: "audio", Sequence: 1, Turn: 1, Outcome: agent.OK, Chunk: agent.Chunk{Audio: &agent.EncodedAudio{Format: "audio/opus", Packets: packets}}}
 	intent := taskIntent{ID: r.TaskID, Turn: 1, Class: agent.ReadOnly, Phase: taskStarted, Published: 1}
-	s.agent.v2.tasks = []*localTask{{intent: intent, results: []agent.TaskResult{r}, mailboxBytes: taskResultBytes(r), terminalBytes: taskTerminalBytes(intent)}}
+	s.unit.agent.v2.tasks = []*localTask{{intent: intent, results: []agent.TaskResult{r}, mailboxBytes: taskResultBytes(r), terminalBytes: taskTerminalBytes(intent)}}
 	require.NoError(t, s.registerAudioLocked(r))
-	s.publishTaskIntents(s.agent.latest.V2)
+	s.publishTaskIntents(s.unit.agent.latest.V2)
 	s.publishAgent()
 	return s, a, r
 }
@@ -43,7 +43,7 @@ func audioUnitSession(t *testing.T, count int) (*session, *v2UnitAgent, agent.Ta
 // Pacer, prune and restore fixture only; it never submits an event.
 func installUnitPlayback(t *testing.T, s *session, r agent.TaskResult) {
 	t.Helper()
-	p := &s.agent.v2.playback
+	p := &s.unit.agent.v2.playback
 	for i, packet := range r.Chunk.Audio.Packets {
 		d, err := opusDuration(packet)
 		require.NoError(t, err)
@@ -53,15 +53,15 @@ func installUnitPlayback(t *testing.T, s *session, r agent.TaskResult) {
 		p.duration += d
 		p.referenceBytes += len(r.TaskID) + 32
 	}
-	task := s.agent.v2.tasks[0]
+	task := s.unit.agent.v2.tasks[0]
 	task.results = nil
 	task.audio = []agent.TaskResult{r}
 	task.intent.Cursor = r.Sequence
 	task.mailboxBytes -= taskAudioRefBytes(r)
-	s.agent.latest.V2.Playback = p.snapshot()
-	s.publishTaskIntents(s.agent.latest.V2)
+	s.unit.agent.latest.V2.Playback = p.snapshot()
+	s.publishTaskIntents(s.unit.agent.latest.V2)
 	s.publishAgent()
-	require.NoError(t, s.taskBudget(s.agent.v2.tasks, 0))
+	require.NoError(t, s.taskBudget(s.unit.agent.v2.tasks, 0))
 }
 func TestOpusPacketDurationAndFraming(t *testing.T) {
 	for _, tc := range []struct {
@@ -127,7 +127,7 @@ func TestPlaybackPacerRebasesAndKeepsCounters(t *testing.T) {
 	require.Zero(t, third.SequenceNumber)
 	require.EqualValues(t, 65536, s.state.Audio.HighestSentIndex)
 	// Empty playback allocates no further SRTP indexes.
-	s.agent.v2.playback.queue = nil
+	s.unit.agent.v2.playback.queue = nil
 	require.Equal(t, time.Hour, paceAt(now.Add(2*time.Second)))
 	require.EqualValues(t, 3, s.state.Audio.Packets)
 	var rates CheckpointState
@@ -227,31 +227,31 @@ func TestPlaybackExactAndCrashRestore(t *testing.T) {
 		t.Run(fmt.Sprint(exact), func(t *testing.T) {
 			s, _, r := audioUnitSession(t, 40)
 			installUnitPlayback(t, s, r)
-			s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"tts": func(context.Context, *agent.TaskRun) error { return nil }}
-			task := s.agent.v2.tasks[0]
+			s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"tts": func(context.Context, *agent.TaskRun) error { return nil }}
+			task := s.unit.agent.v2.tasks[0]
 			task.intent.Kind = "tts"
 			task.intent.Final = true
 			task.intent.Phase = taskTerminal
 			task.intent.Terminal = agent.OK
-			s.publishTaskIntents(s.agent.latest.V2)
+			s.publishTaskIntents(s.unit.agent.latest.V2)
 			s.publishAgent()
 			b := &v2UnitAgent{state: agent.State{Version: 1}}
 			_, target := v2UnitSession(t, b)
 			require.NoError(t, target.initAgent(false, ResumeOptions{}))
-			target.agent.latest = cloneAgentState(s.state.Agent)
-			target.agent.v2.registration = s.agent.v2.registration
+			target.unit.agent.latest = cloneAgentState(s.unit.agentState)
+			target.unit.agent.v2.registration = s.unit.agent.v2.registration
 			var move *movePayload
 			if exact {
-				move = &movePayload{Tasks: s.exportTasks(), Audio: slices.Clone(s.agent.v2.playback.queue)}
+				move = &movePayload{Tasks: s.exportTasks(), Audio: slices.Clone(s.unit.agent.v2.playback.queue)}
 			}
 			require.NoError(t, target.restoreTasks(move))
 			require.NoError(t, target.restorePlayback(move))
 			if exact {
-				require.Equal(t, s.agent.v2.playback.queue, target.agent.v2.playback.queue)
-				require.Len(t, target.agent.v2.tasks[0].audio, 1)
+				require.Equal(t, s.unit.agent.v2.playback.queue, target.unit.agent.v2.playback.queue)
+				require.Len(t, target.unit.agent.v2.tasks[0].audio, 1)
 			} else {
-				require.Empty(t, target.agent.v2.playback.queue)
-				require.Empty(t, target.agent.v2.playback.payloads)
+				require.Empty(t, target.unit.agent.v2.playback.queue)
+				require.Empty(t, target.unit.agent.v2.playback.payloads)
 			}
 		})
 	}
@@ -260,33 +260,33 @@ func TestPlaybackExactAndCrashRestore(t *testing.T) {
 func TestAudioStreamingReleasesPayloadAfterAckAndDrain(t *testing.T) {
 	s, _, r := audioUnitSession(t, 4)
 	installUnitPlayback(t, s, r)
-	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState}))
 	before := s.moveReserved
 	s.pruneTasks()
-	require.Len(t, s.agent.v2.tasks[0].audio, 1, "live references retain audio")
-	s.agent.v2.playback.queue = nil
-	s.agent.v2.playback.length = 0
+	require.Len(t, s.unit.agent.v2.tasks[0].audio, 1, "live references retain audio")
+	s.unit.agent.v2.playback.queue = nil
+	s.unit.agent.v2.playback.length = 0
 	s.pruneTasks()
-	require.Empty(t, s.agent.v2.tasks[0].audio, "an unfinished producer must regain space")
-	require.Empty(t, s.agent.v2.playback.payloads)
+	require.Empty(t, s.unit.agent.v2.tasks[0].audio, "an unfinished producer must regain space")
+	require.Empty(t, s.unit.agent.v2.playback.payloads)
 	require.Less(t, s.moveReserved, before)
-	require.False(t, s.agent.v2.tasks[0].intent.Final)
+	require.False(t, s.unit.agent.v2.tasks[0].intent.Final)
 }
 func TestAudioMailboxBackpressureUntilPlaybackAckDrain(t *testing.T) {
 	s, _, r := audioUnitSession(t, 4)
 	installUnitPlayback(t, s, r)
-	s.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.moveReserved)
+	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.moveReserved)
 	e := taskEmission{id: r.TaskID, attempt: 0, ctx: context.Background(), sequence: 2, chunk: r.Chunk, reply: make(chan error, 1)}
 	s.acceptEmission(e)
 	require.ErrorIs(t, <-e.reply, agent.ErrBackpressure)
-	require.EqualValues(t, 1, s.agent.v2.tasks[0].intent.Published)
-	s.agent.v2.playback.queue = nil
-	s.agent.v2.playback.length = 0
-	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
+	require.EqualValues(t, 1, s.unit.agent.v2.tasks[0].intent.Published)
+	s.unit.agent.v2.playback.queue = nil
+	s.unit.agent.v2.playback.length = 0
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState}))
 	s.pruneTasks()
 	s.acceptEmission(e)
 	require.NoError(t, <-e.reply)
-	require.EqualValues(t, 2, s.agent.v2.tasks[0].intent.Published)
+	require.EqualValues(t, 2, s.unit.agent.v2.tasks[0].intent.Published)
 }
 func TestPlaybackEncryptionFailureKeepsCursor(t *testing.T) {
 	s, _, r := audioUnitSession(t, 2)
@@ -297,18 +297,18 @@ func TestPlaybackEncryptionFailureKeepsCursor(t *testing.T) {
 	s.plainBuf = make([]byte, 1) // force the production marshal failure boundary
 	_, err := s.paceOne()
 	require.Error(t, err)
-	require.Len(t, s.agent.v2.playback.queue, 2)
+	require.Len(t, s.unit.agent.v2.playback.queue, 2)
 	require.Zero(t, s.state.Audio.Packets)
-	require.True(t, s.agent.v2.playback.nextAt.IsZero())
+	require.True(t, s.unit.agent.v2.playback.nextAt.IsZero())
 }
 
 func TestPlaybackVariablePacketDurations(t *testing.T) {
 	s, _, r := audioUnitSession(t, 3)
 	r.Chunk.Audio.Packets = [][]byte{{0x80}, {0x18}, {0x1b, 2}} // 2.5, 60 and 120 ms
-	s.agent.v2.playback.payloads = nil
+	s.unit.agent.v2.playback.payloads = nil
 	require.NoError(t, s.registerAudioLocked(r))
-	s.agent.v2.tasks[0].results[0] = r
-	s.agent.v2.tasks[0].mailboxBytes = taskResultBytes(r)
+	s.unit.agent.v2.tasks[0].results[0] = r
+	s.unit.agent.v2.tasks[0].mailboxBytes = taskResultBytes(r)
 	installUnitPlayback(t, s, r)
 	profile := srtp.ProtectionProfileAeadAes128Gcm
 	keys := testSessionKeys(t, profile)
@@ -321,7 +321,7 @@ func TestPlaybackVariablePacketDurations(t *testing.T) {
 		if i == 0 {
 			s.unit.storeClock = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 		} else {
-			s.unit.storeClock = s.agent.v2.playback.nextAt
+			s.unit.storeClock = s.unit.agent.v2.playback.nextAt
 		}
 		// Freeze only paceOne's clock, as in TestPlaybackPacerRebasesAndKeepsCounters:
 		// scheduler stalls under -race cannot change the computed delay.
@@ -335,7 +335,7 @@ func TestPlaybackVariablePacketDurations(t *testing.T) {
 		require.Equal(t, d, delay)
 		require.Equal(t, expectedTS, s.state.Audio.LastTimestamp)
 		expectedTS += uint32(int64(d) * 48000 / int64(time.Second))
-		require.Equal(t, expectedTS, s.agent.v2.playback.nextTS)
+		require.Equal(t, expectedTS, s.unit.agent.v2.playback.nextTS)
 	}
 }
 
@@ -431,7 +431,7 @@ func TestAudioResultKeepsUnfinishedReadOnlyRequest(t *testing.T) {
 	go func() {
 		done <- run.Emit(context.Background(), 1, agent.Chunk{Audio: &agent.EncodedAudio{Format: "audio/opus", Packets: packets}})
 	}()
-	rig.s.acceptEmission(<-rig.s.agent.v2.emissions)
+	rig.s.acceptEmission(<-rig.s.unit.agent.v2.emissions)
 	require.NoError(t, <-done)
 	delivered, err := rig.s.deliverTaskResult()
 	require.NoError(t, err)

@@ -33,7 +33,7 @@ const timerIDMaxBytes = 128
 // Called only by the actor. Each due generation is its own bounded transaction.
 func (s *session) deliverClockEvent() error {
 	now := s.taskNow()
-	for _, timer := range s.agent.latest.V2.Timers {
+	for _, timer := range s.unit.agent.latest.V2.Timers {
 		if !timer.At.IsZero() && !now.Before(timer.At) {
 			id := clockEventID("timer", timer.ID, timer.Generation)
 			_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.TimerFired, ID: id, Timer: &agent.TimerNotice{ID: timer.ID, Generation: timer.Generation}}, eventLive)
@@ -41,23 +41,23 @@ func (s *session) deliverClockEvent() error {
 		}
 	}
 	s.mu.Lock()
-	notify := slices.Clone(s.agent.v2.playback.notify)
-	queue := s.agent.v2.playback.queue
+	notify := slices.Clone(s.unit.agent.v2.playback.notify)
+	queue := s.unit.agent.v2.playback.queue
 	var finished *agent.Turn
 	for _, turn := range notify {
 		busy := slices.ContainsFunc(queue, func(a agent.Audio) bool { return a.Turn == turn })
-		if s.agent.v2.bridge != nil && s.agent.v2.bridge.state != nil {
-			busy = s.bridgeTurnBusyLocked(turn) || slices.ContainsFunc(s.agent.v2.playback.bridgeQueue, func(q bridgeQueued) bool { return q.Turn == turn })
+		if s.unit.agent.v2.bridge != nil && s.unit.agent.v2.bridge.state != nil {
+			busy = s.bridgeTurnBusyLocked(turn) || slices.ContainsFunc(s.unit.agent.v2.playback.bridgeQueue, func(q bridgeQueued) bool { return q.Turn == turn })
 		}
-		for _, task := range s.agent.v2.tasks {
-			if s.agent.v2.bridge != nil && (task.intent.Kind == "bridge.state/v1" || task.intent.Kind == "bridge.audio/v1") {
+		for _, task := range s.unit.agent.v2.tasks {
+			if s.unit.agent.v2.bridge != nil && (task.intent.Kind == "bridge.state/v1" || task.intent.Kind == "bridge.audio/v1") {
 				continue
 			}
 			if task.intent.Turn == turn && (!task.intent.Final || len(task.results) > 0) {
 				busy = true
 			}
 		}
-		for _, refusal := range s.agent.latest.V2.Capacity {
+		for _, refusal := range s.unit.agent.latest.V2.Capacity {
 			if refusal.Turn == turn {
 				busy = true
 			}
@@ -173,11 +173,11 @@ func (p playbackRuntime) snapshot() playbackState {
 	}
 	return state
 }
-func (s *session) playbackSnapshotLocked() playbackState { return s.agent.v2.playback.snapshot() }
+func (s *session) playbackSnapshotLocked() playbackState { return s.unit.agent.v2.playback.snapshot() }
 
 func (s *session) wakePacer() {
 	select {
-	case s.agent.v2.wakePlayback <- struct{}{}:
+	case s.unit.agent.v2.wakePlayback <- struct{}{}:
 	default:
 	}
 }
@@ -190,7 +190,7 @@ func (s *session) registerAudioLocked(r agent.TaskResult) error {
 	if err != nil {
 		return err
 	}
-	p := &s.agent.v2.playback
+	p := &s.unit.agent.v2.playback
 	if p.payloads == nil {
 		p.payloads = make(map[audioKey]playbackPayload)
 	}
@@ -202,11 +202,11 @@ func (s *session) registerAudioLocked(r agent.TaskResult) error {
 	return nil
 }
 func (s *session) restorePlayback(move *movePayload) error {
-	p := &s.agent.v2.playback
-	saved := s.agent.latest.V2.Playback
+	p := &s.unit.agent.v2.playback
+	saved := s.unit.agent.latest.V2.Playback
 	p.nextAt, p.nextTS, p.initialized = saved.NextAt, saved.NextTS, saved.Initialized
 	p.notify = slices.Clone(saved.Notify)
-	for _, t := range s.agent.v2.tasks {
+	for _, t := range s.unit.agent.v2.tasks {
 		for _, rs := range [][]agent.TaskResult{t.audio, t.results} {
 			for _, r := range rs {
 				if err := s.registerAudioLocked(r); err != nil {
@@ -217,7 +217,7 @@ func (s *session) restorePlayback(move *movePayload) error {
 	}
 	// Payloads retained for deduplication count too, even after playout. A
 	// different worker's local ceiling must never silently discard accepted audio.
-	bounds := s.agent.v2.registration.Bounds
+	bounds := s.unit.agent.v2.registration.Bounds
 	retainedBytes := 0
 	var retainedDuration time.Duration
 	for _, payload := range p.payloads {
@@ -252,8 +252,8 @@ func (s *session) restorePlayback(move *movePayload) error {
 		p.duration = 0
 		p.referenceBytes = 0
 		for _, ref := range p.queue {
-			task := slices.IndexFunc(s.agent.v2.tasks, func(t *localTask) bool { return t.intent.ID == ref.Source.TaskID })
-			if task < 0 || s.agent.v2.tasks[task].intent.Turn != ref.Turn || ref.Source.Sequence > s.agent.v2.tasks[task].intent.Cursor {
+			task := slices.IndexFunc(s.unit.agent.v2.tasks, func(t *localTask) bool { return t.intent.ID == ref.Source.TaskID })
+			if task < 0 || s.unit.agent.v2.tasks[task].intent.Turn != ref.Turn || ref.Source.Sequence > s.unit.agent.v2.tasks[task].intent.Cursor {
 				return fmt.Errorf("%w: invalid exact audio reference", agent.ErrIncompatibleAgent)
 			}
 			if data, d, ok := p.packet(ref); !ok {
@@ -327,7 +327,7 @@ func (s *session) playbackLoop() {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-s.agent.v2.wakePlayback:
+		case <-s.unit.agent.v2.wakePlayback:
 		case <-timer.C:
 		}
 		if !timer.Stop() {
@@ -341,11 +341,11 @@ func (s *session) playbackLoop() {
 func (s *session) paceOne() (time.Duration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := &s.agent.v2.playback
-	if s.agent.paused || s.worker.paused.Load() || s.fenced.Load() || s.ctx.Err() != nil || s.srtpOut == nil || (len(p.queue) == 0 && len(p.bridgeQueue) == 0) {
+	p := &s.unit.agent.v2.playback
+	if s.unit.agent.paused || s.worker.paused.Load() || s.fenced.Load() || s.ctx.Err() != nil || s.srtpOut == nil || (len(p.queue) == 0 && len(p.bridgeQueue) == 0) {
 		return time.Hour, nil
 	}
-	if s.agent.v2.bridge != nil {
+	if s.unit.agent.v2.bridge != nil {
 		return s.paceBridgeLocked()
 	}
 	now := s.taskClockLocked()
@@ -368,7 +368,7 @@ func (s *session) paceOne() (time.Duration, error) {
 			p.rebase(now)
 		}
 		header := rtp.Header{Version: 2, PayloadType: s.state.Audio.PayloadType, SSRC: s.state.Audio.SSRC, Timestamp: p.nextTS}
-		if err := s.sendAgentAudioLocked(header, payload, s.state.Agent); err != nil {
+		if err := s.sendAgentAudioLocked(header, payload, s.unit.agentState); err != nil {
 			p.nextAt, p.nextTS, p.initialized = clockAt, clockTS, clockInitialized
 			return 0, fmt.Errorf("paced audio encryption: %w", err)
 		}
@@ -379,7 +379,7 @@ func (s *session) paceOne() (time.Duration, error) {
 		p.referenceBytes -= len(ref.Source.TaskID) + 32
 		p.queue[0] = agent.Audio{}
 		p.queue = p.queue[1:]
-		s.state.Agent.V2.Playback = p.snapshot()
+		s.unit.agentState.V2.Playback = p.snapshot()
 	}
 	return max(0, p.nextAt.Sub(s.taskClockLocked())), nil
 }
@@ -418,7 +418,7 @@ func (s *session) admitTaskAudio(audio *agent.EncodedAudio) error {
 	if err != nil {
 		return err
 	}
-	bounds := s.agent.v2.registration.Bounds
+	bounds := s.unit.agent.v2.registration.Bounds
 	bytes := 0
 	var duration time.Duration
 	for i, packet := range audio.Packets {
@@ -429,7 +429,7 @@ func (s *session) admitTaskAudio(audio *agent.EncodedAudio) error {
 		return agent.ErrCapacity
 	}
 	s.mu.Lock()
-	for _, payload := range s.agent.v2.playback.payloads {
+	for _, payload := range s.unit.agent.v2.playback.payloads {
 		for i, packet := range payload.audio.Packets {
 			bytes += len(packet)
 			duration += payload.durations[i]

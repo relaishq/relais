@@ -104,7 +104,7 @@ func controlMetadataBytes(records int) int {
 // or disabling small-limit agents that never need Control. Reserve no bytes:
 // this checks whether even one empty message can ever fit at maximum counters.
 func (s *session) controlSupported() bool {
-	r := s.agent.v2.registration
+	r := s.unit.agent.v2.registration
 	limit := min(r.Bounds.MaxPendingBytes, v2HostMetadataBytes)
 	one := controlMetadataBytes(1)
 	if controlMetadataBudget(limit) < one {
@@ -154,7 +154,7 @@ func (w *Worker) AgentControl(ctx context.Context, id string, message agent.Cont
 	if s == nil {
 		return agent.ControlReceipt{}, ErrUnknownSession
 	}
-	if s.agent == nil || s.agent.v2 == nil {
+	if s.unit.agent == nil || s.unit.agent.v2 == nil {
 		return agent.ControlReceipt{}, agent.ErrControlUnsupported
 	}
 	if !s.controlSupported() {
@@ -165,7 +165,7 @@ func (w *Worker) AgentControl(ctx context.Context, id string, message agent.Cont
 	ctx, cancel := context.WithTimeout(ctx, privateapi.Timeout)
 	defer cancel()
 	select {
-	case s.agent.v2.controls <- request:
+	case s.unit.agent.v2.controls <- request:
 	case <-ctx.Done():
 		return agent.ControlReceipt{}, ctx.Err()
 	case <-s.ctx.Done():
@@ -258,7 +258,7 @@ func (s *session) receiptEventThrottled(event agent.Event) bool {
 	ack := s.unit.checkpoint.progress(checkpointProgressRequest{}).controlAck
 	s.mu.Unlock()
 	now := time.Now()
-	h := s.agent.v2
+	h := s.unit.agent.v2
 	h.receiptRetries = slices.DeleteFunc(h.receiptRetries, func(r receiptRetry) bool { return r.ack != ack || !now.Before(r.after) })
 	key := controlReceiptRetryKey(event)
 	return slices.ContainsFunc(h.receiptRetries, func(r receiptRetry) bool { return r.key == key })
@@ -267,7 +267,7 @@ func (s *session) throttleReceiptEvent(event agent.Event) {
 	s.mu.Lock()
 	ack := s.unit.checkpoint.progress(checkpointProgressRequest{}).controlAck
 	s.mu.Unlock()
-	e, h := s.agent.latest.V2, s.agent.v2
+	e, h := s.unit.agent.latest.V2, s.unit.agent.v2
 	if ack >= e.ControlHigh {
 		return
 	}

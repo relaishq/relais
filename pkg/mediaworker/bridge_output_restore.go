@@ -13,11 +13,11 @@ import (
 // Freeze is local and non-destructive. Bytes are immutable after admission;
 // this image owns its copies and remains valid after later receipt retirement.
 func (s *session) exportBridgeLocked() *bridgeOutputMove {
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if b == nil || b.state == nil {
 		return nil
 	}
-	out := &bridgeOutputMove{CreditRevision: b.creditRevision.Load(), Uncertain: !b.provenUnadmitted, Version: bridgeOutputMoveVersion, Settled: slices.Clone(b.settled), State: cloneBridgeState(b.state), Records: make([]bridgePacketRecord, 0, len(b.records)), Queue: slices.Clone(s.agent.v2.playback.bridgeQueue), ReplayHorizon: b.replayHorizon, Durable: cloneBridgeState(b.durable), CheckpointSequence: b.checkpointSeq}
+	out := &bridgeOutputMove{CreditRevision: b.creditRevision.Load(), Uncertain: !b.provenUnadmitted, Version: bridgeOutputMoveVersion, Settled: slices.Clone(b.settled), State: cloneBridgeState(b.state), Records: make([]bridgePacketRecord, 0, len(b.records)), Queue: slices.Clone(s.unit.agent.v2.playback.bridgeQueue), ReplayHorizon: b.replayHorizon, Durable: cloneBridgeState(b.durable), CheckpointSequence: b.checkpointSeq}
 	for _, r := range b.records {
 		// Payload bytes are immutable. The frozen image owns a reference;
 		// live retirement removes only its own reference.
@@ -35,8 +35,8 @@ func (s *session) exportBridgeLocked() *bridgeOutputMove {
 	return out
 }
 func (s *session) restoreBridgeOutput(move *movePayload) error {
-	b := s.agent.v2.bridge
-	saved := s.agent.latest.V2.Bridge
+	b := s.unit.agent.v2.bridge
+	saved := s.unit.agent.latest.V2.Bridge
 	if b == nil {
 		if saved != nil || (move != nil && move.Bridge != nil) {
 			return agent.ErrIncompatibleAgent
@@ -103,7 +103,7 @@ func (s *session) restoreBridgeOutput(move *movePayload) error {
 	if saved.Through-saved.Pruned != uint64(len(image.Records))+settledCount {
 		return fmt.Errorf("%w: incomplete exact bridge ledger", agent.ErrIncompatibleAgent)
 	}
-	if int64(len(image.Records))*bridgeRecordCharge > int64(s.agent.v2.registration.Bounds.MaxMailboxBytes) {
+	if int64(len(image.Records))*bridgeRecordCharge > int64(s.unit.agent.v2.registration.Bounds.MaxMailboxBytes) {
 		return agent.ErrCapacity
 	}
 	if image.Durable != nil && (image.Durable.Scope != saved.Scope || image.Durable.Revision > saved.Revision || image.Durable.Through > saved.Through) {
@@ -179,7 +179,7 @@ func (s *session) restoreBridgeOutput(move *movePayload) error {
 			return fmt.Errorf("%w: orphan exact bridge payload", agent.ErrIncompatibleAgent)
 		}
 	}
-	if audioBytes > b.limits.AudioBytes || audioBytes > s.agent.v2.registration.Bounds.MaxAudioBytes || duration > b.limits.AudioDuration {
+	if audioBytes > b.limits.AudioBytes || audioBytes > s.unit.agent.v2.registration.Bounds.MaxAudioBytes || duration > b.limits.AudioDuration {
 		return agent.ErrCapacity
 	}
 	settled := slices.Clone(image.Settled)
@@ -200,7 +200,7 @@ func (s *session) restoreBridgeOutput(move *movePayload) error {
 	b.audioBytes = audioBytes
 	b.audioDuration = duration
 	b.replayHorizon = image.ReplayHorizon
-	p := &s.agent.v2.playback
+	p := &s.unit.agent.v2.playback
 	p.bridgeQueue = slices.Clone(image.Queue)
 	p.length = audioBytes
 	p.duration = duration

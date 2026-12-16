@@ -70,7 +70,7 @@ func TestV2TaskShutdownFencesInFlightCallback(t *testing.T) {
 			task := <-started
 			done := make(chan error, 1)
 			go func() { done <- task.run.Emit(context.Background(), 1, agent.Chunk{}) }()
-			s.acceptEmission(<-s.agent.v2.emissions)
+			s.acceptEmission(<-s.unit.agent.v2.emissions)
 			require.NoError(t, <-done)
 
 			a.entered, a.saving, a.release, a.returned = make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -83,8 +83,8 @@ func TestV2TaskShutdownFencesInFlightCallback(t *testing.T) {
 				}
 			})
 			taskCtx := task.ctx
-			before := cloneAgentState(s.state.Agent)
-			close(s.agent.v2.ready)
+			before := cloneAgentState(s.unit.agentState)
+			close(s.unit.agent.v2.ready)
 			loopDone := make(chan struct{})
 			w.running.Add(1)
 			go func() {
@@ -114,14 +114,14 @@ func TestV2TaskShutdownFencesInFlightCallback(t *testing.T) {
 				}
 			}
 			require.ErrorIs(t, taskCtx.Err(), context.Canceled)
-			require.Equal(t, before, s.state.Agent, "shutdown must not publish an in-flight callback")
+			require.Equal(t, before, s.unit.agentState, "shutdown must not publish an in-flight callback")
 			close(a.release)
 			select {
 			case <-a.returned:
 			case <-time.After(time.Second):
 				t.Fatal("released callback did not return")
 			}
-			require.Equal(t, before, s.state.Agent, "late callback results remain fenced")
+			require.Equal(t, before, s.unit.agentState, "late callback results remain fenced")
 		})
 	}
 }

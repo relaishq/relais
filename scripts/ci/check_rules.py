@@ -112,6 +112,13 @@ def source_errors(path, source):
             if (not path.startswith(HELPER_PACKAGE) and path not in REDIS_LITERAL_ALLOWLIST
                     and go_string(token) in REDIS_VARS):
                 errors.append(f'{path}:{line}: Redis test endpoint literal; use internal/redistestenv')
+        # The agent state lives in the owned unit (ADR 0020 section 2); a
+        # live session's state.Agent is always zero. Encoded values are read
+        # as snap.State.Agent or a local state.Agent, never as x.state.Agent.
+        if path.startswith('pkg/mediaworker/'):
+            for i in range(1, len(tokens) - 2):
+                if [token for token, _ in tokens[i - 1:i + 3]] == ['.', 'state', '.', 'Agent']:
+                    errors.append(f'{path}:{tokens[i][1]}: session state.Agent is always zero; use unit.agentState or snapshotState()')
     if path.startswith('.github/workflows/') and path.endswith(('.yml', '.yaml')):
         errors.extend(workflow_errors(path, source))
     return errors
@@ -424,7 +431,7 @@ def main():
     if errors:
         print('\n'.join(errors), file=sys.stderr)
         return 1
-    print('Repository rules passed (behaviour names, Redis endpoints, workflow ports, runner labels, doc paths, docs-only readers, lint version, release binaries).')
+    print('Repository rules passed (behaviour names, Redis endpoints, owned-unit agent state, workflow ports, runner labels, doc paths, docs-only readers, lint version, release binaries).')
     return 0
 
 

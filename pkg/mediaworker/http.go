@@ -270,7 +270,7 @@ func (w *Worker) PrivateHandler() http.Handler {
 	})
 	mux.HandleFunc("POST /sessions/{id}/export", func(rw http.ResponseWriter, r *http.Request) {
 		source := w.session(r.PathValue("id"))
-		bridge := source != nil && source.agent != nil && source.agent.v2 != nil && source.agent.v2.bridge != nil
+		bridge := source != nil && source.unit.agent != nil && source.unit.agent.v2 != nil && source.unit.agent.v2.bridge != nil
 		state, release, err := w.exportSession(r.PathValue("id"))
 		defer release()
 		if err != nil {

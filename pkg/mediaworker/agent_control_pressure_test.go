@@ -65,18 +65,18 @@ func TestControlAcknowledgedReceiptsReleaseEmission(t *testing.T) {
 	for i := uint64(1); i <= 2; i++ {
 		_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &agent.ControlMessage{ID: fmt.Sprint(i), Sequence: i, Name: "x"}}, eventLive)
 		require.NoError(t, err)
-		require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ptrControlAck(i)}))
+		require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState, controlAck: ptrControlAck(i)}))
 	}
-	s.agent.v2.registration.Bounds.MaxPendingBytes = 550
+	s.unit.agent.v2.registration.Bounds.MaxPendingBytes = 550
 	intent := taskIntent{ID: "emit", Class: agent.ReadOnly, Phase: taskStarted}
 	task := &localTask{intent: intent, attempt: 1, launched: true, terminalBytes: taskTerminalBytes(intent)}
-	s.agent.v2.tasks = []*localTask{task}
+	s.unit.agent.v2.tasks = []*localTask{task}
 	e := taskEmission{id: "emit", attempt: 1, ctx: context.Background(), sequence: 1, chunk: agent.Chunk{Data: []byte("chunk")}, reply: make(chan error, 1)}
 	s.acceptEmission(e)
 	require.NoError(t, <-e.reply)
-	require.Empty(t, s.agent.latest.V2.Controls)
-	require.EqualValues(t, 2, s.agent.latest.V2.ControlFloor)
-	require.Equal(t, s.agent.latest.V2.Controls, s.state.Agent.V2.Controls)
+	require.Empty(t, s.unit.agent.latest.V2.Controls)
+	require.EqualValues(t, 2, s.unit.agent.latest.V2.ControlFloor)
+	require.Equal(t, s.unit.agent.latest.V2.Controls, s.unit.agentState.V2.Controls)
 	require.Len(t, task.results, 1)
 }
 
@@ -114,7 +114,7 @@ func TestControlAcknowledgedReceiptsReleaseAdmission(t *testing.T) {
 				for i := 1; i <= held; i++ {
 					_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &agent.ControlMessage{ID: fmt.Sprint(i), Sequence: uint64(i), Name: "x"}}, eventLive)
 					require.NoError(t, err)
-					require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ptrControlAck(uint64(i))}))
+					require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState, controlAck: ptrControlAck(uint64(i))}))
 				}
 				for i := 0; i < width; i++ {
 					a.effects.StartTasks = append(a.effects.StartTasks, agent.TaskSpec{Step: fmt.Sprintf("s%02d", i), Kind: "wait/v1", Class: agent.ReadOnly})
@@ -123,11 +123,11 @@ func TestControlAcknowledgedReceiptsReleaseAdmission(t *testing.T) {
 				_, eventErr2 := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "fan"}, eventLive)
 				require.NoError(t, eventErr2)
 				require.Equal(t, before+1, a.handles, "no recursive Handle retry")
-				require.Equal(t, width, len(s.agent.v2.tasks)+len(s.agent.latest.V2.Capacity))
+				require.Equal(t, width, len(s.unit.agent.v2.tasks)+len(s.unit.agent.latest.V2.Capacity))
 				if held > 0 {
-					require.Empty(t, s.agent.latest.V2.Controls)
-					require.EqualValues(t, held, s.agent.latest.V2.ControlFloor)
-					require.EqualValues(t, held, s.agent.latest.V2.ControlHigh)
+					require.Empty(t, s.unit.agent.latest.V2.Controls)
+					require.EqualValues(t, held, s.unit.agent.latest.V2.ControlFloor)
+					require.EqualValues(t, held, s.unit.agent.latest.V2.ControlHigh)
 					_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &agent.ControlMessage{ID: "1", Sequence: 1, Name: "x"}}, eventLive)
 					require.ErrorIs(t, err, agent.ErrControlStale)
 				}
@@ -159,7 +159,7 @@ func TestControlUnacknowledgedAdmissionRetryCadence(t *testing.T) {
 	}
 	// This fixture has no ICE keepalive; keep consent alive during the long probe.
 	s.consent.Reset(duration + time.Minute)
-	before := cloneAgentState(s.state.Agent)
+	before := cloneAgentState(s.unit.agentState)
 	handles, restores := a.handles, a.restores
 	start := time.Now()
 	for time.Since(start) < duration {
@@ -170,8 +170,8 @@ func TestControlUnacknowledgedAdmissionRetryCadence(t *testing.T) {
 	attempts := a.handles - handles
 	t.Logf("stall=%s Handle=%d Restore=%d", time.Since(start), attempts, a.restores-restores)
 	require.LessOrEqual(t, attempts, int(duration/(250*time.Millisecond))+1)
-	require.Equal(t, before, s.state.Agent)
-	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ptrControlAck(2)}))
+	require.Equal(t, before, s.unit.agentState)
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState, controlAck: ptrControlAck(2)}))
 	_, eventErr6 := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "fan"}, eventLive)
 	require.NoError(t, eventErr6, "acknowledgement bypasses retry delay")
 }
@@ -185,10 +185,10 @@ func TestControlAcknowledgedReceiptsReleaseEffects(t *testing.T) {
 			for i := uint64(1); i <= 2; i++ {
 				_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Control, Control: &agent.ControlMessage{ID: fmt.Sprint(i), Sequence: i, Name: "x"}}, eventLive)
 				require.NoError(t, err)
-				require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent, controlAck: ptrControlAck(i)}))
+				require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState, controlAck: ptrControlAck(i)}))
 			}
 			// The small ceiling was declared before any event was accepted.
-			floor := s.state.Agent.V2.ControlFloor
+			floor := s.unit.agentState.V2.ControlFloor
 			timerID := strings.Repeat("t", 128)
 			if kind == agent.Control {
 				timerID = "timer"
@@ -205,8 +205,8 @@ func TestControlAcknowledgedReceiptsReleaseEffects(t *testing.T) {
 				_, eventErr9 := (acceptedEvents{s}).submit(event, eventLive)
 				require.NoError(t, eventErr9)
 			}
-			require.Len(t, s.agent.latest.V2.Timers, 1)
-			require.Greater(t, s.state.Agent.V2.ControlFloor, floor, "effects must release more acknowledged receipt metadata")
+			require.Len(t, s.unit.agent.latest.V2.Timers, 1)
+			require.Greater(t, s.unit.agentState.V2.ControlFloor, floor, "effects must release more acknowledged receipt metadata")
 		})
 	}
 }

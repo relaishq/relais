@@ -11,10 +11,10 @@ func (w *Worker) BridgeOutputBinding(id string) (BridgeOutputScope, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.agent.v2.bridge.state == nil {
+	if s.unit.agent.v2.bridge.state == nil {
 		return BridgeOutputScope{}, ErrBridgeOutputUnbound
 	}
-	return BridgeOutputScope(s.agent.v2.bridge.state.Scope), nil
+	return BridgeOutputScope(s.unit.agent.v2.bridge.state.Scope), nil
 }
 
 // ReattachBridgeOutput transfers an exact ledger to this owner epoch. It never
@@ -27,7 +27,7 @@ func (w *Worker) ReattachBridgeOutput(scope BridgeOutputScope, last uint64) erro
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -40,7 +40,7 @@ func (w *Worker) ReattachBridgeOutput(scope BridgeOutputScope, last uint64) erro
 	if !scope.valid(s.id) || scope != expected || scope.Epoch != s.unit.lease.Epoch || scope.Epoch < old.Epoch {
 		return ErrBridgeOutputScope
 	}
-	if s.fenced.Load() || s.agent.paused {
+	if s.fenced.Load() || s.unit.agent.paused {
 		return ErrBridgeOutputMoving
 	}
 	if b.state.Stopped {
@@ -82,6 +82,6 @@ func (w *Worker) ReattachBridgeOutput(scope BridgeOutputScope, last uint64) erro
 	b.state = v
 	b.durable = nil
 	b.checkpointSeq = 0
-	s.projectBridgeLocked(s.state.Agent.V2)
+	s.projectBridgeLocked(s.unit.agentState.V2)
 	return nil
 }

@@ -72,7 +72,7 @@ func TestBridgeOutputStoreStallRetention(t *testing.T) {
 				}
 				creditWait = max(creditWait, time.Since(waited))
 				s.mu.Lock()
-				diagnostic := fmt.Sprintf("seq=%d cost=%d records=%d queue=%d sent=%d pruned=%d", seq, s.bridgeExportCostLocked(), len(s.agent.v2.bridge.records), len(s.agent.v2.playback.bridgeQueue), s.agent.v2.bridge.state.Sent, s.agent.v2.bridge.state.Pruned)
+				diagnostic := fmt.Sprintf("seq=%d cost=%d records=%d queue=%d sent=%d pruned=%d", seq, s.bridgeExportCostLocked(), len(s.unit.agent.v2.bridge.records), len(s.unit.agent.v2.playback.bridgeQueue), s.unit.agent.v2.bridge.state.Sent, s.unit.agent.v2.bridge.state.Pruned)
 				s.mu.Unlock()
 				require.Positive(t, credit.PacketSlots, "retention must not silence output: %s", diagnostic)
 				require.GreaterOrEqual(t, credit.PayloadBytes, size, "%s", diagnostic)
@@ -81,16 +81,16 @@ func TestBridgeOutputStoreStallRetention(t *testing.T) {
 				require.Equal(t, "admitted", receipt.Outcome, "packet=%d receipt=%+v", seq, receipt)
 				require.True(t, receipt.Consumed)
 				s.mu.Lock()
-				b := s.agent.v2.bridge
+				b := s.unit.agent.v2.bridge
 				cost, memory := s.bridgeExportCostLocked(), b.memory.Load()
 				peakCost, peakMemory = max(peakCost, cost), max(peakMemory, memory)
 				peakRetained = max(peakRetained, b.state.Through-b.state.Pruned)
-				peakQueue = max(peakQueue, len(s.agent.v2.playback.bridgeQueue))
+				peakQueue = max(peakQueue, len(s.unit.agent.v2.playback.bridgeQueue))
 				limit := s.bridgeLookaheadBudget()
 				s.mu.Unlock()
 				require.LessOrEqual(t, cost, limit)
-				require.LessOrEqual(t, memory, int64(s.agent.v2.registration.Bounds.MaxMailboxBytes))
-				require.False(t, s.agent.failed.Load())
+				require.LessOrEqual(t, memory, int64(s.unit.agent.v2.registration.Bounds.MaxMailboxBytes))
+				require.False(t, s.unit.agent.failed.Load())
 				require.NoError(t, s.ctx.Err())
 				if !pausedAt.IsZero() && time.Since(pausedAt) < 29*time.Second {
 					current, _ := s.worker.BridgeOutputCheckpointed(scope)
@@ -105,11 +105,11 @@ func TestBridgeOutputStoreStallRetention(t *testing.T) {
 			require.Eventually(t, func() bool {
 				s.mu.Lock()
 				defer s.mu.Unlock()
-				b := s.agent.v2.bridge
+				b := s.unit.agent.v2.bridge
 				return b.durable != nil && b.durable.Sent == packets && b.state.Pruned == packets && len(b.records) == 0 && len(b.settled) == 0
 			}, 10*time.Second, 10*time.Millisecond)
 			store.stalling.Store(false)
-			measured := s.agent.v2.instance.(*bridgeMeasuredAgent)
+			measured := s.unit.agent.v2.instance.(*bridgeMeasuredAgent)
 			measured.wireMu.Lock()
 			seen := map[uint64]bool{}
 			var last time.Time
@@ -139,7 +139,7 @@ func TestBridgeOutputStoreStallRetention(t *testing.T) {
 			require.Zero(t, credits.SpuriousZero, "no zero credit below budget without a hold")
 			require.LessOrEqual(t, gapBeyondDebt, bridgeGapBeyondDebtLimit, "no backlogged starvation beyond pacer debt")
 			s.mu.Lock()
-			steadyMemory := s.agent.v2.bridge.memory.Load()
+			steadyMemory := s.unit.agent.v2.bridge.memory.Load()
 			s.mu.Unlock()
 			require.Zero(t, steadyMemory)
 			require.GreaterOrEqual(t, peakQueue, 5)

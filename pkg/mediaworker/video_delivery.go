@@ -113,7 +113,7 @@ func (s *session) videoDecodeLoop(dec *vp8decode.Decoder) {
 // deliverVideo dispatches the mailbox picture as a VideoInput when no audio
 // input is waiting. The actor calls it; it is a no-op without a video tap.
 func (s *session) deliverVideo() error {
-	t, h := s.video, s.agent
+	t, h := s.video, s.unit.agent
 	if t == nil || h.v2.pendingInput != nil || len(h.queue) > 0 || !h.latest.V2.Started {
 		return nil
 	}

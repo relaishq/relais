@@ -57,12 +57,12 @@ func TestBridgeOutputResumeReservesBridgeOnlyScratch(t *testing.T) {
 	require.Equal(t, s.id, id)
 	require.Equal(t, int64(bridgeRecordCharge+160), seen.Load(), "bridge-only move must reserve its restore copy before constructing the agent")
 	dst := target.session(id)
-	require.NotNil(t, dst.agent.v2.bridge)
-	require.Equal(t, int64(bridgeRecordCharge+160), dst.agent.v2.bridge.recordMemory.Load())
+	require.NotNil(t, dst.unit.agent.v2.bridge)
+	require.Equal(t, int64(bridgeRecordCharge+160), dst.unit.agent.v2.bridge.recordMemory.Load())
 	dst.mu.Lock()
-	require.Len(t, dst.agent.v2.playback.bridgeQueue, 1)
+	require.Len(t, dst.unit.agent.v2.playback.bridgeQueue, 1)
 	dst.mu.Unlock()
 	// The adopted agent loop owns the task list. Stop it before reading.
 	stopBridgeResumeWorker(target, s.id)
-	require.Empty(t, dst.agent.v2.tasks)
+	require.Empty(t, dst.unit.agent.v2.tasks)
 }

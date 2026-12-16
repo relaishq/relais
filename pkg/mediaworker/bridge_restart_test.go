@@ -47,16 +47,16 @@ func restartRig(t *testing.T, store sessionstore.Store) (*session, BridgeOutputS
 	require.NoError(t, err)
 	s.unit.lease = lease
 	scope.Epoch = lease.Epoch
-	s.agent.v2.bridge.state.Scope = bridgeOutputIdentity(scope)
+	s.unit.agent.v2.bridge.state.Scope = bridgeOutputIdentity(scope)
 	s.worker.cfg.Relay.Owners = store
 	s.worker.cfg.SplitCheckpoints = true
 	s.unit.storeClock = time.Now()
 	s.unit.storeClockAt = time.Now()
 	app := &restartTestAgent{acceptedEventAgent: rig.app, session: s}
-	s.agent.v2.instance = app
+	s.unit.agent.v2.instance = app
 	s.mu.Lock()
-	s.projectBridgeLocked(s.state.Agent.V2)
-	s.agent.latest = cloneAgentState(s.state.Agent)
+	s.projectBridgeLocked(s.unit.agentState.V2)
+	s.unit.agent.latest = cloneAgentState(s.unit.agentState)
 	s.mu.Unlock()
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	return s, scope, app
@@ -65,7 +65,7 @@ func TestBridgeRestartInvalidatesQueuedInterruptionAcrossExactMove(t *testing.T)
 	forV2Stores(t, func(t *testing.T, store sessionstore.Store) {
 		s, old, app := restartRig(t, store)
 		// A state observer has an old checkpoint queued in its real host mailbox.
-		s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": func(context.Context, *agent.TaskRun) error { return nil }}
+		s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": func(context.Context, *agent.TaskRun) error { return nil }}
 		app.handle = func(_ context.Context, e agent.Event) (agent.Effects, error) {
 			if e.Kind == agent.Started {
 				return agent.Effects{StartTasks: []agent.TaskSpec{{Step: "state", Kind: "bridge.state/v1", Class: agent.ReadOnly, Resume: agent.Abandon}}}, nil
@@ -74,7 +74,7 @@ func TestBridgeRestartInvalidatesQueuedInterruptionAcrossExactMove(t *testing.T)
 		}
 		_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "state-before-replacement"}, eventLive)
 		require.NoError(t, err)
-		task := s.agent.v2.tasks[0]
+		task := s.unit.agent.v2.tasks[0]
 		emission := taskEmission{id: task.intent.ID, attempt: task.attempt, ctx: s.ctx, sequence: 1, chunk: agent.Chunk{Data: []byte("obsolete checkpoint")}, reply: make(chan error, 1)}
 		s.acceptEmission(emission)
 		require.NoError(t, <-emission.reply)
@@ -82,7 +82,7 @@ func TestBridgeRestartInvalidatesQueuedInterruptionAcrossExactMove(t *testing.T)
 		// The packet and interruption also belong to the old generation.
 		require.Equal(t, "admitted", s.admitBridgePacket(bridgeRequest(old, 1, time.Now())).Outcome)
 		request := bridgePriorityRequest{scope: old, requestID: "queued-before-replacement", floor: 99, cancel: true, clear: true, done: make(chan bridgePriorityReply, 1)}
-		s.agent.v2.bridge.priority <- request
+		s.unit.agent.v2.bridge.priority <- request
 		_, err = s.worker.StopBridgePermits(old)
 		require.NoError(t, err)
 		require.NoError(t, s.worker.CheckpointBridgeStop(context.Background(), old))
@@ -91,8 +91,8 @@ func TestBridgeRestartInvalidatesQueuedInterruptionAcrossExactMove(t *testing.T)
 		next.LineageID = "successor"
 		require.NoError(t, s.restartBridge(bridgeRestartRequest{ctx: context.Background(), old: old, next: next, runner: "runner"}))
 		require.Equal(t, []byte("accepted"), app.restored.Bytes)
-		require.Empty(t, s.agent.v2.bridge.permit.stopped)
-		require.Equal(t, int64(0), s.agent.v2.bridge.memory.Load())
+		require.Empty(t, s.unit.agent.v2.bridge.permit.stopped)
+		require.Equal(t, int64(0), s.unit.agent.v2.bridge.memory.Load())
 		image, err := s.saveV2MoveOnly(context.Background())
 		require.NoError(t, err)
 		require.Empty(t, image.tasks, "replacement must remove the queued obsolete checkpoint from exact export")
@@ -102,19 +102,19 @@ func TestBridgeRestartInvalidatesQueuedInterruptionAcrossExactMove(t *testing.T)
 		require.NoError(t, err)
 		dstRig, _ := newBridgeRig(t, false)
 		dst := dstRig.s
-		dst.state.Agent = cloneAgentState(snap.State.Agent)
-		dst.agent.latest = cloneAgentState(snap.State.Agent)
+		dst.unit.agentState = cloneAgentState(snap.State.Agent)
+		dst.unit.agent.latest = cloneAgentState(snap.State.Agent)
 		require.NoError(t, dst.restoreBridgeOutput(snap.AgentMoveOnly))
 		dst.unit.lease.Epoch = next.Epoch + 1
 		moved := next
 		moved.Epoch = dst.unit.lease.Epoch
 		require.NoError(t, dst.worker.ReattachBridgeOutput(moved, 0))
-		dst.applyBridgePriority(<-s.agent.v2.bridge.priority)
+		dst.applyBridgePriority(<-s.unit.agent.v2.bridge.priority)
 		require.ErrorIs(t, (<-request.done).err, ErrBridgeOutputScope)
-		require.Zero(t, dst.agent.v2.bridge.state.CancelFloor)
-		require.Zero(t, dst.agent.v2.bridge.state.ClearFloor)
-		require.Empty(t, dst.agent.v2.playback.bridgeQueue, "old audio cannot return through exact export")
-		require.EqualValues(t, 0, dst.agent.v2.bridge.state.Through, "successor starts a fresh packet identity space")
+		require.Zero(t, dst.unit.agent.v2.bridge.state.CancelFloor)
+		require.Zero(t, dst.unit.agent.v2.bridge.state.ClearFloor)
+		require.Empty(t, dst.unit.agent.v2.playback.bridgeQueue, "old audio cannot return through exact export")
+		require.EqualValues(t, 0, dst.unit.agent.v2.bridge.state.Through, "successor starts a fresh packet identity space")
 	})
 }
 
@@ -160,7 +160,7 @@ func TestBridgeRestartTakeoverWinsUncertainStopAndRestoresStopBoundary(t *testin
 		next.Generation++
 		next.LineageID = "successor"
 		require.ErrorIs(t, s.restartBridge(bridgeRestartRequest{ctx: context.Background(), old: old, next: next, runner: "runner"}), sessionstore.ErrLeaseLost)
-		require.Equal(t, old, BridgeOutputScope(s.agent.v2.bridge.state.Scope))
+		require.Equal(t, old, BridgeOutputScope(s.unit.agent.v2.bridge.state.Scope))
 		data, _, err := ReadRecoverySnapshot(context.Background(), base, s.id)
 		require.NoError(t, err)
 		cfg := s.worker.cfg
@@ -175,7 +175,7 @@ func TestBridgeRestartTakeoverWinsUncertainStopAndRestoresStopBoundary(t *testin
 		_, err = target.ResumeSession(data, ResumeOptions{Lease: lease, Kind: legacy.Takeover})
 		require.NoError(t, err)
 		restored := target.session(s.id)
-		require.True(t, restored.agent.v2.bridge.state.Stopped)
+		require.True(t, restored.unit.agent.v2.bridge.state.Stopped)
 		reconnect := old
 		reconnect.Epoch = lease.Epoch
 		require.ErrorIs(t, target.ReattachBridgeOutput(reconnect, 0), ErrBridgeRevoked)
@@ -200,7 +200,7 @@ func TestBridgeRestartTakeoverWinsUncertainStopAndRestoresStopBoundary(t *testin
 func TestBridgeHistoryPressureDefersObserverInsteadOfTerminating(t *testing.T) {
 	forV2Stores(t, func(t *testing.T, store sessionstore.Store) {
 		s, _, app := restartRig(t, store)
-		s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": func(context.Context, *agent.TaskRun) error { return nil }}
+		s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": func(context.Context, *agent.TaskRun) error { return nil }}
 		app.handle = func(_ context.Context, e agent.Event) (agent.Effects, error) {
 			if e.Kind == agent.Started {
 				return agent.Effects{StartTasks: []agent.TaskSpec{{Step: "state", Kind: "bridge.state/v1", Class: agent.ReadOnly, Resume: agent.Abandon}}}, nil
@@ -212,7 +212,7 @@ func TestBridgeHistoryPressureDefersObserverInsteadOfTerminating(t *testing.T) {
 		}
 		_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "started"}, eventLive)
 		require.NoError(t, err)
-		task := s.agent.v2.tasks[0]
+		task := s.unit.agent.v2.tasks[0]
 		emission := taskEmission{id: task.intent.ID, attempt: task.attempt, ctx: s.ctx, sequence: 1, chunk: agent.Chunk{Data: []byte("candidate")}, reply: make(chan error, 1)}
 		s.acceptEmission(emission)
 		require.NoError(t, <-emission.reply)
@@ -222,12 +222,12 @@ func TestBridgeHistoryPressureDefersObserverInsteadOfTerminating(t *testing.T) {
 		require.False(t, delivered)
 		require.False(t, task.intent.Final, "history pressure must retain the state observer")
 		require.Len(t, task.results, 1)
-		require.Empty(t, s.state.Agent.History, "unadmitted history is not the accepted pair")
+		require.Empty(t, s.unit.agentState.History, "unadmitted history is not the accepted pair")
 		restoreCheckpointQuota(t, s, float64(s.snapshotLimits().BurstBytes), s.taskNow())
 		delivered, err = s.deliverTaskResult()
 		require.NoError(t, err)
 		require.True(t, delivered)
-		require.Len(t, s.state.Agent.History, 8192)
+		require.Len(t, s.unit.agentState.History, 8192)
 	})
 }
 
@@ -289,7 +289,7 @@ func testBridgeLateWrite(t *testing.T, hold bool) {
 			store.unreadable = false
 			require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), errCheckpointSkipped)
 			require.Zero(t, s.worker.BridgePermitRemaining(next))
-			request := <-s.agent.v2.bridge.restarts
+			request := <-s.unit.agent.v2.bridge.restarts
 			require.NoError(t, s.restartBridge(request))
 		} else if err != nil {
 			require.ErrorIs(t, err, sessionstore.ErrStateSuperseded)
@@ -311,7 +311,7 @@ func TestBridgeActivationExportRefusalRemainsRetryable(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			rig, _ := newBridgeRig(t, false)
 			s := rig.s
-			b := s.agent.v2.bridge
+			b := s.unit.agent.v2.bridge
 			b.restart = &bridgeRestartRequest{}
 			b.permit.stopped = time.Now()
 			var err error
@@ -357,7 +357,7 @@ func TestBridgeRestartRollbackWaitsForLateCallback(t *testing.T) {
 	require.NoError(t, s.worker.CheckpointBridgeStop(context.Background(), old))
 	s.worker.cfg.Agent.CallbackTimeout = 500 * time.Millisecond
 	late := &lateRestartAgent{restartTestAgent: app, expired: make(chan struct{}), release: make(chan struct{}), returned: make(chan struct{}), restored: make(chan bool, 1)}
-	s.agent.v2.instance = late
+	s.unit.agent.v2.instance = late
 	next := old
 	next.Generation++
 	next.LineageID = "successor"
@@ -370,7 +370,7 @@ func TestBridgeRestartRollbackWaitsForLateCallback(t *testing.T) {
 	select {
 	case result := <-late.restored:
 		early = &result
-	case <-s.agent.late:
+	case <-s.unit.agent.late:
 	}
 	close(late.release)
 	require.ErrorIs(t, <-done, context.DeadlineExceeded)

@@ -43,7 +43,7 @@ func TestTaskCapacityAbandonMove(t *testing.T) {
 	a := &v2UnitAgent{state: agent.State{Version: 1}}
 	_, s := v2UnitSession(t, a)
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
-	s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"test/v1": func(ctx context.Context, _ *agent.TaskRun) error { <-ctx.Done(); return ctx.Err() }}
+	s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"test/v1": func(ctx context.Context, _ *agent.TaskRun) error { <-ctx.Done(); return ctx.Err() }}
 	for i := range 12 {
 		a.effects.StartTasks = append(a.effects.StartTasks, agent.TaskSpec{Step: fmt.Sprint(i), Kind: "test/v1", Class: agent.SideEffecting, Resume: agent.Abandon, Request: []byte("args")})
 	}
@@ -51,15 +51,15 @@ func TestTaskCapacityAbandonMove(t *testing.T) {
 	require.NoError(t, eventErr2)
 	s.launchTasks()
 	s.mu.Lock()
-	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.state.Agent}))
+	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState}))
 	s.mu.Unlock()
 	s.launchTasks()
 	move := &movePayload{Tasks: s.exportTasks()}
-	sourceErr := s.validateTaskMoves(s.agent.latest.V2.Tasks, move)
+	sourceErr := s.validateTaskMoves(s.unit.agent.latest.V2.Tasks, move)
 	_, target := v2UnitSession(t, &v2UnitAgent{state: agent.State{Version: 1}})
 	require.NoError(t, target.initAgent(false, ResumeOptions{}))
-	target.agent.v2.registration.Tasks = s.agent.v2.registration.Tasks
-	target.agent.latest = cloneAgentState(s.agent.latest)
+	target.unit.agent.v2.registration.Tasks = s.unit.agent.v2.registration.Tasks
+	target.unit.agent.latest = cloneAgentState(s.unit.agent.latest)
 	if sourceErr == nil {
 		require.NoError(t, target.restoreTasks(move), "source accepted an export the target cannot restore")
 	}
@@ -104,20 +104,20 @@ func TestTaskSideEffectRetryAfterUnconsumedFinal(t *testing.T) {
 	require.NoError(t, err)
 	a.effects = agent.Effects{}
 	source.launchTasks()
-	require.NoError(t, source.unit.checkpoint.restore(checkpointRestore{pair: &source.state.Agent}))
+	require.NoError(t, source.unit.checkpoint.restore(checkpointRestore{pair: &source.unit.agentState}))
 	source.launchTasks()
 	t.Cleanup(source.stopTaskAttempts)
 	run := <-started
 	done := make(chan error, 1)
 	go func() { done <- run.Emit(context.Background(), 1, agent.Chunk{Data: []byte("receipt")}) }()
-	source.acceptEmission(<-source.agent.v2.emissions)
+	source.acceptEmission(<-source.unit.agent.v2.emissions)
 	require.NoError(t, <-done)
 	close(finish)
-	for !source.state.Agent.V2.Tasks[0].Final {
-		source.acceptEmission(<-source.agent.v2.emissions)
+	for !source.unit.agentState.V2.Tasks[0].Final {
+		source.acceptEmission(<-source.unit.agent.v2.emissions)
 	}
-	require.Equal(t, []byte("args"), source.state.Agent.V2.Tasks[0].Request, "unconsumed terminal intent must retain retry arguments")
-	raw, err := json.Marshal(source.state)
+	require.Equal(t, []byte("args"), source.unit.agentState.V2.Tasks[0].Request, "unconsumed terminal intent must retain retry arguments")
+	raw, err := json.Marshal(source.snapshotState())
 	require.NoError(t, err)
 	var state sessionState
 	require.NoError(t, json.Unmarshal(raw, &state))
@@ -126,7 +126,7 @@ func TestTaskSideEffectRetryAfterUnconsumedFinal(t *testing.T) {
 	retryHandlers := map[string]agent.TaskHandler{"pay/v1": func(_ context.Context, run *agent.TaskRun) error { retryStarted <- run; return nil }}
 	_, target := v2UnitSessionFromState(t, b, state, v2UnitRegistration(b, agent.Limits{}, retryHandlers))
 	require.NoError(t, target.initAgent(true, ResumeOptions{}))
-	restored := target.state.Agent.V2.Tasks[0]
+	restored := target.unit.agentState.V2.Tasks[0]
 	require.Equal(t, taskNever, restored.Phase)
 	require.False(t, restored.Final)
 	require.Equal(t, run.ID(), restored.ID)
@@ -134,21 +134,21 @@ func TestTaskSideEffectRetryAfterUnconsumedFinal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("args"), move.tasks[0].Request)
 	target.launchTasks()
-	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{pair: &target.state.Agent}))
+	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{pair: &target.unit.agentState}))
 	target.launchTasks()
 	t.Cleanup(target.stopTaskAttempts)
 	retried := <-retryStarted
 	require.Equal(t, run.ID(), retried.ID())
 	require.Equal(t, []byte("args"), retried.Spec().Request)
-	for !target.state.Agent.V2.Tasks[0].Final {
-		target.acceptEmission(<-target.agent.v2.emissions)
+	for !target.unit.agentState.V2.Tasks[0].Final {
+		target.acceptEmission(<-target.unit.agent.v2.emissions)
 	}
-	require.Equal(t, []byte("args"), target.state.Agent.V2.Tasks[0].Request)
+	require.Equal(t, []byte("args"), target.unit.agentState.V2.Tasks[0].Request)
 	delivered, err := target.deliverTaskResult()
 	require.NoError(t, err)
 	require.True(t, delivered)
 	move, err = target.saveV2MoveOnly(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, move.tasks[0].Request)
-	require.Empty(t, target.state.Agent.V2.Tasks[0].Request)
+	require.Empty(t, target.unit.agentState.V2.Tasks[0].Request)
 }

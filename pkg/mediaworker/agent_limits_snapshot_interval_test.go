@@ -184,7 +184,7 @@ func TestCrashDiscardedMetadata(t *testing.T) {
 			s.worker.cfg.Agent.Factory = f
 			require.NoError(t, s.initAgent(false, ResumeOptions{}))
 			saved := s.state
-			saved.Agent = cloneAgentState(s.state.Agent)
+			saved.Agent = cloneAgentState(s.unit.agentState)
 			switch kind {
 			case "move-only":
 				saved.Agent.V2.HasMoveOnly = true
@@ -202,7 +202,7 @@ func TestCrashDiscardedMetadata(t *testing.T) {
 			_, target := v2UnitSession(t, a)
 			target.worker.cfg.Agent.Factory = f
 			target.worker.cfg.SnapshotLimits.MoveBytesPerSession = 128 << 10
-			target.state = saved
+			target.adoptSnapshotState(saved)
 			a.callback = func(context.Context) { a.state.HasMoveOnly = false; a.state.MoveOnlyLength = 0 }
 			require.NoError(t, target.initAgent(true, ResumeOptions{Kind: legacy.Takeover}))
 			if kind != "active" {

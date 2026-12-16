@@ -18,7 +18,7 @@ func newBridgeRig(t *testing.T, start bool) (acceptedEventRig, BridgeOutputScope
 	t.Helper()
 	rig := newAcceptedEventRig(t, agenthost.Bounds{}, nil)
 	s := rig.s
-	s.state.Agent = agentState{}
+	s.unit.agentState = agentState{}
 	s.componentMode = true
 	s.worker.cfg.Agent.BridgeOutput = BridgeOutputLimits{}.Defaults()
 	s.worker.cfg.Agent.CallbackTimeout = time.Hour
@@ -50,7 +50,7 @@ func submitBridge(t *testing.T, s *session, scope BridgeOutputScope, turn agent.
 func paceBridge(t *testing.T, s *session) {
 	t.Helper()
 	s.mu.Lock()
-	s.agent.v2.playback.nextAt = s.taskClockLocked()
+	s.unit.agent.v2.playback.nextAt = s.taskClockLocked()
 	s.mu.Unlock()
 	_, err := s.paceOne()
 	require.NoError(t, err)
@@ -69,14 +69,14 @@ func TestBridgeOutputLatePacketContinuesTurn(t *testing.T) {
 		next := s.admitBridgePacket(bridgeRequest(scope, 2, time.Now()))
 		require.Equal(t, "admitted", next.Outcome)
 		require.NoError(t, s.ctx.Err())
-		require.False(t, s.agent.failed.Load())
+		require.False(t, s.unit.agent.failed.Load())
 		require.NoError(t, s.worker.EndBridgeOutput(scope, 1, 2))
 		paceBridge(t, s)
 		require.NoError(t, s.deliverClockEvent())
 		outcome, err := s.worker.BridgePlaybackOutcome(scope, 1)
 		require.NoError(t, err)
 		require.Equal(t, BridgePlaybackFinished{Turn: 1, Outcome: "gapped", GapCount: 1}, outcome)
-		require.EqualValues(t, 2, s.agent.v2.bridge.state.Through)
+		require.EqualValues(t, 2, s.unit.agent.v2.bridge.state.Through)
 	})
 }
 func TestBridgeOutputAdmissionIndependentOfParkedActor(t *testing.T) {
@@ -100,8 +100,8 @@ func TestBridgeOutputAdmissionIndependentOfParkedActor(t *testing.T) {
 	close(release)
 	require.NoError(t, <-actor)
 	require.NoError(t, s.ctx.Err())
-	require.False(t, s.agent.failed.Load())
-	require.EqualValues(t, 1, s.state.Agent.V2.Bridge.Through, "actor publication must preserve the host commit")
+	require.False(t, s.unit.agent.failed.Load())
+	require.EqualValues(t, 1, s.unit.agentState.V2.Bridge.Through, "actor publication must preserve the host commit")
 }
 func TestBridgeOutputBlockedAdmissionAfterFastSave(t *testing.T) {
 	rig, scope := newBridgeRig(t, false)
@@ -120,21 +120,21 @@ func TestBridgeOutputBlockedAdmissionAfterFastSave(t *testing.T) {
 	<-saved
 	// The request waited in host ingress after Save. Supply its expired ingress
 	// instant directly: no scheduler-speed or callback-deadline assumption.
-	r := s.admitBridgePacket(bridgeRequest(scope, 1, time.Now().Add(-s.agent.v2.bridge.limits.AdmissionTimeout-time.Nanosecond)))
+	r := s.admitBridgePacket(bridgeRequest(scope, 1, time.Now().Add(-s.unit.agent.v2.bridge.limits.AdmissionTimeout-time.Nanosecond)))
 	require.Equal(t, "output_late", r.Reason)
 	s.unit.checkpoint.snapshotBudgetMu.Unlock()
 	require.NoError(t, <-actor)
 	rig.app.save = nil
 	startBridgeLoop(t, s)
 	require.Equal(t, "admitted", submitBridge(t, s, scope, 1, 2).Outcome)
-	require.False(t, s.agent.failed.Load())
+	require.False(t, s.unit.agent.failed.Load())
 	require.NoError(t, s.ctx.Err())
 }
 func TestBridgeOutputCreditBoundsAndPriority(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rig, scope := newBridgeRig(t, false)
 		s := rig.s
-		b := s.agent.v2.bridge
+		b := s.unit.agent.v2.bridge
 		replies := make(chan BridgeOutputReceipt, b.limits.PendingPackets)
 		for i := 1; i <= b.limits.PendingPackets; i++ {
 			seq := uint64(i)
@@ -193,7 +193,7 @@ func TestBridgeOutputDuplicateConflictLostReceiptAndRetirement(t *testing.T) {
 	status, err = s.worker.BridgeOutputStatus(scope, 1)
 	require.NoError(t, err)
 	require.Equal(t, "sent", status.Receipt.Outcome)
-	b := s.agent.v2.bridge
+	b := s.unit.agent.v2.bridge
 	require.Nil(t, b.records[1].Payload)
 	require.Equal(t, sha256.Sum256(bridgePacket(160)), b.records[1].Digest)
 	require.Zero(t, b.audioBytes)
@@ -204,14 +204,14 @@ func TestBridgeOutputDuplicateConflictLostReceiptAndRetirement(t *testing.T) {
 	require.NoError(t, s.worker.AdvanceBridgeReplayHorizon(scope, 1))
 	require.Contains(t, b.records, uint64(1), "horizon alone cannot prune")
 	s.mu.Lock()
-	s.bridgeCheckpointedLocked(cloneAgentState(s.state.Agent), 7)
+	s.bridgeCheckpointedLocked(cloneAgentState(s.unit.agentState), 7)
 	s.pruneBridgeLocked()
 	s.mu.Unlock()
 	require.Empty(t, b.records)
 	require.Zero(t, b.memory.Load())
 	settled := submitBridge(t, s, scope, 1, 1)
 	require.Equal(t, "settled", settled.Reason)
-	require.Empty(t, s.agent.v2.playback.bridgeQueue)
+	require.Empty(t, s.unit.agent.v2.playback.bridgeQueue)
 	checkpointed, err := s.worker.BridgeOutputCheckpointed(scope)
 	require.NoError(t, err)
 	require.Contains(t, string(checkpointed), `"checkpoint_seq":7`)
@@ -220,7 +220,7 @@ func TestBridgeOutputStallsCoalesceRangesAndGapClock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rig, scope := newBridgeRig(t, false)
 		s := rig.s
-		p := &s.agent.v2.playback
+		p := &s.unit.agent.v2.playback
 		require.Equal(t, "admitted", s.admitBridgePacket(bridgeRequest(scope, 1, time.Now())).Outcome)
 		paceBridge(t, s)
 		baseTS, baseAt := p.nextTS, p.nextAt
@@ -231,10 +231,10 @@ func TestBridgeOutputStallsCoalesceRangesAndGapClock(t *testing.T) {
 		for seq := uint64(7); seq <= 10; seq++ {
 			require.Equal(t, "output_late", s.admitBridgePacket(bridgeRequest(scope, seq, time.Now().Add(-time.Second))).Reason)
 		}
-		require.Len(t, s.agent.v2.bridge.state.Exceptions, 2)
-		encoded, err := json.Marshal(s.agent.v2.bridge.state.Exceptions)
+		require.Len(t, s.unit.agent.v2.bridge.state.Exceptions, 2)
+		encoded, err := json.Marshal(s.unit.agent.v2.bridge.state.Exceptions)
 		require.NoError(t, err)
-		require.LessOrEqual(t, len(encoded), s.agent.v2.bridge.limits.ReceiptBytes)
+		require.LessOrEqual(t, len(encoded), s.unit.agent.v2.bridge.limits.ReceiptBytes)
 		s.unit.storeClock = baseAt
 		s.unit.storeClockAt = time.Now()
 		_, err = s.paceOne()
@@ -273,7 +273,7 @@ func TestBridgeOutputExactRestore(t *testing.T) {
 	require.Equal(t, "admitted", submitBridge(t, s, scope, 1, 2).Outcome)
 	s.admitBridgePacket(bridgeRequest(scope, 3, time.Now().Add(-time.Second)))
 	s.mu.Lock()
-	saved := cloneAgentState(s.state.Agent)
+	saved := cloneAgentState(s.unit.agentState)
 	image := s.exportBridgeLocked()
 	s.mu.Unlock()
 	data, err := json.Marshal(image)
@@ -282,16 +282,16 @@ func TestBridgeOutputExactRestore(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &exact))
 	target, _ := newBridgeRig(t, false)
 	dst := target.s
-	dst.agent.latest = cloneAgentState(saved)
-	dst.state.Agent = cloneAgentState(saved)
-	dst.agent.v2.bridge = newBridgeOutputHost(BridgeOutputLimits{})
-	dst.agent.v2.playback = playbackRuntime{bridge: dst.agent.v2.bridge}
+	dst.unit.agent.latest = cloneAgentState(saved)
+	dst.unit.agentState = cloneAgentState(saved)
+	dst.unit.agent.v2.bridge = newBridgeOutputHost(BridgeOutputLimits{})
+	dst.unit.agent.v2.playback = playbackRuntime{bridge: dst.unit.agent.v2.bridge}
 	require.NoError(t, dst.restoreBridgeOutput(&movePayload{Bridge: &exact}))
 	require.NoError(t, dst.restorePlayback(&movePayload{Bridge: &exact}))
-	require.True(t, bridgeStateEqual(saved.V2.Bridge, dst.agent.v2.bridge.state))
+	require.True(t, bridgeStateEqual(saved.V2.Bridge, dst.unit.agent.v2.bridge.state))
 	require.Equal(t, image.Records, dst.exportBridgeLocked().Records)
-	require.Equal(t, image.Queue, dst.agent.v2.playback.bridgeQueue)
-	require.Nil(t, dst.agent.v2.bridge.records[1].Payload, "sent payload stays retired across an exact move")
+	require.Equal(t, image.Queue, dst.unit.agent.v2.playback.bridgeQueue)
+	require.Nil(t, dst.unit.agent.v2.bridge.records[1].Payload, "sent payload stays retired across an exact move")
 	for _, mutation := range []string{"missing", "missing-receipt", "digest", "turn", "reference", "version"} {
 		t.Run(mutation, func(t *testing.T) {
 			var bad bridgeOutputMove
@@ -310,19 +310,19 @@ func TestBridgeOutputExactRestore(t *testing.T) {
 			case "version":
 				bad.Version++
 			}
-			dst.agent.v2.bridge = newBridgeOutputHost(BridgeOutputLimits{})
-			dst.agent.v2.playback.bridge = dst.agent.v2.bridge
+			dst.unit.agent.v2.bridge = newBridgeOutputHost(BridgeOutputLimits{})
+			dst.unit.agent.v2.playback.bridge = dst.unit.agent.v2.bridge
 			require.Error(t, dst.restoreBridgeOutput(&movePayload{Bridge: &bad}))
 		})
 	}
 	// Crash restore reports uncertainty and never reconstructs payloads.
-	dst.agent.v2.bridge = newBridgeOutputHost(BridgeOutputLimits{})
-	dst.agent.v2.playback = playbackRuntime{bridge: dst.agent.v2.bridge}
+	dst.unit.agent.v2.bridge = newBridgeOutputHost(BridgeOutputLimits{})
+	dst.unit.agent.v2.playback = playbackRuntime{bridge: dst.unit.agent.v2.bridge}
 	require.NoError(t, dst.restoreBridgeOutput(nil))
 	require.NoError(t, dst.restorePlayback(nil))
-	require.Empty(t, dst.agent.v2.bridge.records)
-	require.Empty(t, dst.agent.v2.playback.bridgeQueue)
-	require.Equal(t, "unknown", dst.agent.v2.bridge.state.Turns[0].Outcome)
+	require.Empty(t, dst.unit.agent.v2.bridge.records)
+	require.Empty(t, dst.unit.agent.v2.playback.bridgeQueue)
+	require.Equal(t, "unknown", dst.unit.agent.v2.bridge.state.Turns[0].Outcome)
 }
 func TestBridgeOutputScopeAndProfile(t *testing.T) {
 	rig, scope := newBridgeRig(t, true)
@@ -331,17 +331,17 @@ func TestBridgeOutputScopeAndProfile(t *testing.T) {
 	stale.Generation++
 	r := submitBridge(t, s, stale, 1, 1)
 	require.Equal(t, "stale_scope", r.Reason)
-	require.Zero(t, s.agent.v2.bridge.state.Through)
+	require.Zero(t, s.unit.agent.v2.bridge.state.Through)
 	for _, l := range []BridgeOutputLimits{{PendingPackets: -1}, {PendingPackets: 33}, {PendingPayloadBytes: 38401}, {ReceiptRanges: 9}, {ReceiptBytes: 513}, {AdmissionTimeout: -1}, {AudioBytes: 2 << 20}} {
 		require.Error(t, l.Validate(), fmt.Sprint(l))
 	}
 	require.NoError(t, (BridgeOutputLimits{}).Validate())
 	plain := newAcceptedEventRig(t, agenthost.Bounds{}, nil)
 	require.ErrorIs(t, plain.s.worker.BindBridgeOutput(BridgeOutputScope{SessionID: plain.s.id, BotInstance: "bot", Epoch: 1, Generation: 1, LineageID: "lineage"}), ErrBridgeOutputScope)
-	before := cloneAgentState(plain.s.state.Agent)
+	before := cloneAgentState(plain.s.unit.agentState)
 	_, err := (acceptedEvents{plain.s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 	require.NoError(t, err)
-	require.Nil(t, plain.s.state.Agent.V2.Bridge)
+	require.Nil(t, plain.s.unit.agentState.V2.Bridge)
 	require.Nil(t, before.V2.Bridge)
 }
 func TestBridgeOutputInterruptionSurvivesActorCommitAndRollback(t *testing.T) {
@@ -380,9 +380,9 @@ func TestBridgeOutputInterruptionSurvivesActorCommitAndRollback(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			require.EqualValues(t, 2, s.state.Agent.V2.CancelFloor)
-			require.Empty(t, s.agent.v2.playback.bridgeQueue)
-			require.EqualValues(t, 2, s.agent.v2.bridge.state.ClearFloor)
+			require.EqualValues(t, 2, s.unit.agentState.V2.CancelFloor)
+			require.Empty(t, s.unit.agent.v2.playback.bridgeQueue)
+			require.EqualValues(t, 2, s.unit.agent.v2.bridge.state.ClearFloor)
 		})
 	}
 }
@@ -391,7 +391,7 @@ func TestBridgeOutputObserversDoNotGateIdleCompletion(t *testing.T) {
 	rig, scope := newBridgeRig(t, true)
 	s := rig.s
 	handler := func(ctx context.Context, _ *agent.TaskRun) error { <-ctx.Done(); return ctx.Err() }
-	s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": handler, "bridge.audio/v1": handler}
+	s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": handler, "bridge.audio/v1": handler}
 	rig.app.handle = func(_ context.Context, e agent.Event) (agent.Effects, error) {
 		if e.Kind == agent.Started {
 			return agent.Effects{StartTasks: []agent.TaskSpec{{Step: "s", Kind: "bridge.state/v1", Turn: 1, Class: agent.ReadOnly}, {Step: "a", Kind: "bridge.audio/v1", Turn: 1, Class: agent.ReadOnly}}}, nil
@@ -400,8 +400,8 @@ func TestBridgeOutputObserversDoNotGateIdleCompletion(t *testing.T) {
 	}
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "start"}, eventLive)
 	require.NoError(t, err)
-	require.Len(t, s.agent.v2.tasks, 2)
-	require.Empty(t, s.agent.latest.V2.Capacity)
+	require.Len(t, s.unit.agent.v2.tasks, 2)
+	require.Empty(t, s.unit.agent.latest.V2.Capacity)
 	s.launchTasks()
 	defer s.stopTaskAttempts()
 	submitBridge(t, s, scope, 1, 1)
@@ -411,8 +411,8 @@ func TestBridgeOutputObserversDoNotGateIdleCompletion(t *testing.T) {
 	outcome, err := s.worker.BridgePlaybackOutcome(scope, 1)
 	require.NoError(t, err)
 	require.Equal(t, "complete", outcome.Outcome)
-	require.Len(t, s.agent.v2.tasks, 2)
-	metadata, err := json.Marshal(s.state.Agent.V2)
+	require.Len(t, s.unit.agent.v2.tasks, 2)
+	metadata, err := json.Marshal(s.unit.agentState.V2)
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(metadata), v2HostMetadataBytes)
 }
@@ -420,14 +420,14 @@ func TestBridgeOutputExactExportKeepsApplicationLength(t *testing.T) {
 	rig, scope := newBridgeRig(t, true)
 	s := rig.s
 	app := &v2UnitAgent{state: agent.State{Version: 1, HasMoveOnly: true, MoveOnlyLength: 3}, payload: []byte("app")}
-	s.agent.v2.instance = app
+	s.unit.agent.v2.instance = app
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 	require.NoError(t, err)
 	submitBridge(t, s, scope, 1, 1)
 	s.publishAgent()
 	s.mu.Lock()
 	require.NoError(t, s.reserveV2ExportScratch())
-	s.agent.paused = true
+	s.unit.agent.paused = true
 	s.mu.Unlock()
 	first, err := s.saveV2MoveOnly(context.Background())
 	require.NoError(t, err)
@@ -435,7 +435,7 @@ func TestBridgeOutputExactExportKeepsApplicationLength(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, first.bridge, second.bridge)
 	require.Equal(t, []byte("app"), first.payload)
-	require.Equal(t, 3, s.agent.latest.V2.MoveOnlyLength)
+	require.Equal(t, 3, s.unit.agent.latest.V2.MoveOnlyLength)
 	payload := &movePayload{Bytes: first.payload, Tasks: first.tasks, Audio: first.audio, Bridge: first.bridge}
 	data, err := s.unit.checkpoint.capture(checkpointExact, payload)
 	require.NoError(t, err)
@@ -450,15 +450,15 @@ func TestBridgeOutputPacerRejectsStaleScope(t *testing.T) {
 	s := rig.s
 	submitBridge(t, s, scope, 1, 1)
 	s.mu.Lock()
-	v := cloneBridgeState(s.agent.v2.bridge.state)
+	v := cloneBridgeState(s.unit.agent.v2.bridge.state)
 	v.Scope.Generation++
 	v.Scope.LineageID = "replacement"
 	v.Revision++
-	s.agent.v2.bridge.state = v
+	s.unit.agent.v2.bridge.state = v
 	s.mu.Unlock()
 	paceBridge(t, s)
-	require.Empty(t, s.agent.v2.playback.bridgeQueue)
-	require.Equal(t, "canceled", s.agent.v2.bridge.records[1].Receipt.Outcome)
+	require.Empty(t, s.unit.agent.v2.playback.bridgeQueue)
+	require.Equal(t, "canceled", s.unit.agent.v2.bridge.records[1].Receipt.Outcome)
 	require.NoError(t, s.ctx.Err())
 }
 func TestBridgeOutputActorPreservesQueuedAccounting(t *testing.T) {
@@ -466,12 +466,12 @@ func TestBridgeOutputActorPreservesQueuedAccounting(t *testing.T) {
 	s := rig.s
 	submitBridge(t, s, scope, 1, 1)
 	submitBridge(t, s, scope, 1, 2)
-	before := s.agent.v2.playback.snapshot()
+	before := s.unit.agent.v2.playback.snapshot()
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 	require.NoError(t, err)
-	require.Equal(t, 320, s.agent.v2.playback.length)
-	require.Equal(t, 40*time.Millisecond, s.agent.v2.playback.duration)
-	require.True(t, playbackEqual(before, s.state.Agent.V2.Playback))
+	require.Equal(t, 320, s.unit.agent.v2.playback.length)
+	require.Equal(t, 40*time.Millisecond, s.unit.agent.v2.playback.duration)
+	require.True(t, playbackEqual(before, s.unit.agentState.V2.Playback))
 }
 func TestBridgeOutputEncodedRangeBudget(t *testing.T) {
 	ranges := []bridgeReceiptRange{{First: 1, Last: 9, Turn: 1, Outcome: "refused", Reason: "output_late"}, {First: ^uint64(0) - 2, Last: ^uint64(0) - 1, Turn: ^agent.Turn(0), Outcome: "refused", Reason: "backpressure"}}
@@ -482,7 +482,7 @@ func TestBridgeOutputEncodedRangeBudget(t *testing.T) {
 func TestBridgeOutputStaleObserverEffectsDoNotCloseActor(t *testing.T) {
 	rig, scope := newBridgeRig(t, true)
 	s := rig.s
-	s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": func(context.Context, *agent.TaskRun) error { return nil }}
+	s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": func(context.Context, *agent.TaskRun) error { return nil }}
 	_, err := s.worker.InterruptBridgeOutput(context.Background(), scope, "stop", 2, true)
 	require.NoError(t, err)
 	rig.app.handle = func(context.Context, agent.Event) (agent.Effects, error) {
@@ -490,18 +490,18 @@ func TestBridgeOutputStaleObserverEffectsDoNotCloseActor(t *testing.T) {
 	}
 	_, err = (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive)
 	require.NoError(t, err)
-	require.Empty(t, s.agent.v2.tasks)
+	require.Empty(t, s.unit.agent.v2.tasks)
 	require.NoError(t, s.ctx.Err())
 }
 func TestBridgeOutputCrashStatusCannotAuthorizeResend(t *testing.T) {
 	rig, scope := newBridgeRig(t, true)
 	s := rig.s
 	submitBridge(t, s, scope, 1, 1)
-	saved := cloneAgentState(s.state.Agent)
+	saved := cloneAgentState(s.unit.agentState)
 	target, _ := newBridgeRig(t, false)
 	dst := target.s
-	dst.state.Agent = cloneAgentState(saved)
-	dst.agent.latest = cloneAgentState(saved)
+	dst.unit.agentState = cloneAgentState(saved)
+	dst.unit.agent.latest = cloneAgentState(saved)
 	require.NoError(t, dst.restoreBridgeOutput(nil))
 	status, err := dst.worker.BridgeOutputStatus(scope, 2)
 	require.NoError(t, err)
@@ -529,7 +529,7 @@ func TestBridgeOutputInvalidAudioHasTerminalIdentity(t *testing.T) {
 	require.Equal(t, first, again)
 	require.Equal(t, "conflict", submitBridge(t, s, scope, 1, 1).Reason)
 	require.Equal(t, "admitted", submitBridge(t, s, scope, 1, 2).Outcome)
-	require.Len(t, s.agent.v2.playback.bridgeQueue, 1)
+	require.Len(t, s.unit.agent.v2.playback.bridgeQueue, 1)
 	require.NoError(t, s.ctx.Err())
 }
 func TestBridgeOutputClearAudioKeepsCancelFloor(t *testing.T) {
@@ -541,8 +541,8 @@ func TestBridgeOutputClearAudioKeepsCancelFloor(t *testing.T) {
 	require.Zero(t, receipt.CancelFloor)
 	require.EqualValues(t, 2, receipt.ClearFloor)
 	require.Equal(t, []uint64{1}, receipt.Canceled)
-	require.Empty(t, s.agent.v2.playback.bridgeQueue)
-	require.Zero(t, s.state.Agent.V2.CancelFloor)
+	require.Empty(t, s.unit.agent.v2.playback.bridgeQueue)
+	require.Zero(t, s.unit.agentState.V2.CancelFloor)
 }
 func TestBridgeOutputLostReplyReconcilesBeforeRetry(t *testing.T) {
 	rig, scope := newBridgeRig(t, false)
@@ -550,7 +550,7 @@ func TestBridgeOutputLostReplyReconcilesBeforeRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	reply := make(chan error, 1)
 	go func() { _, err := s.worker.SubmitBridgeOutput(ctx, scope, 1, 1, bridgePacket(160)); reply <- err }()
-	request := <-s.agent.v2.bridge.ingress
+	request := <-s.unit.agent.v2.bridge.ingress
 	cancel()
 	require.ErrorIs(t, <-reply, context.Canceled)
 	receipt := s.admitBridgePacket(request)
@@ -562,28 +562,28 @@ func TestBridgeOutputLostReplyReconcilesBeforeRetry(t *testing.T) {
 	require.Equal(t, receipt, *status.Receipt)
 	startBridgeLoop(t, s)
 	require.Equal(t, receipt, submitBridge(t, s, scope, 1, 1))
-	require.Len(t, s.agent.v2.playback.bridgeQueue, 1, "uncertain reply cannot cause replay")
+	require.Len(t, s.unit.agent.v2.playback.bridgeQueue, 1, "uncertain reply cannot cause replay")
 }
 func TestBridgeOutputObserverPressureBackpressuresWithoutRefusal(t *testing.T) {
 	rig, scope := newBridgeRig(t, true)
 	s := rig.s
 	handler := func(context.Context, *agent.TaskRun) error { return nil }
-	s.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": handler, "bridge.audio/v1": handler}
+	s.unit.agent.v2.registration.Tasks = map[string]agent.TaskHandler{"bridge.state/v1": handler, "bridge.audio/v1": handler}
 	specs := []agent.TaskSpec{{Step: "s", Kind: "bridge.state/v1", Turn: 1, Class: agent.ReadOnly}, {Step: "a", Kind: "bridge.audio/v1", Turn: 1, Class: agent.ReadOnly}}
 	rig.app.handle = func(context.Context, agent.Event) (agent.Effects, error) {
 		return agent.Effects{StartTasks: specs}, nil
 	}
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "initial"}, eventLive)
 	require.NoError(t, err)
-	mailbox := s.agent.v2.registration.Bounds.MaxMailboxBytes
-	s.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.moveReserved)
-	next, refused, err := s.prepareTaskEffects(*s.agent.latest.V2, agent.Event{Kind: agent.TimerFired, ID: "successor"}, agent.Effects{StartTasks: specs}, s.agent.v2.tasks, nil)
-	s.agent.v2.registration.Bounds.MaxMailboxBytes = mailbox
+	mailbox := s.unit.agent.v2.registration.Bounds.MaxMailboxBytes
+	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.moveReserved)
+	next, refused, err := s.prepareTaskEffects(*s.unit.agent.latest.V2, agent.Event{Kind: agent.TimerFired, ID: "successor"}, agent.Effects{StartTasks: specs}, s.unit.agent.v2.tasks, nil)
+	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = mailbox
 	require.ErrorIs(t, err, errTaskAdmissionBackpressure)
 	require.Empty(t, next)
 	require.Empty(t, refused)
-	require.Empty(t, s.agent.latest.V2.Capacity)
-	require.Len(t, s.agent.v2.tasks, 2)
+	require.Empty(t, s.unit.agent.latest.V2.Capacity)
+	require.Len(t, s.unit.agent.v2.tasks, 2)
 	require.Equal(t, "admitted", submitBridge(t, s, scope, 1, 1).Outcome)
 }
 func TestBridgeOutputReservesInterruptionMetadata(t *testing.T) {
@@ -602,9 +602,9 @@ func TestBridgeOutputReservesInterruptionMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ^agent.Turn(0), receipt.CancelFloor)
 	s.mu.Lock()
-	state := cloneBridgeState(s.agent.v2.bridge.state)
+	state := cloneBridgeState(s.unit.agent.v2.bridge.state)
 	playback := s.playbackSnapshotLocked()
-	envelope := cloneAgentState(s.state.Agent)
+	envelope := cloneAgentState(s.unit.agentState)
 	s.mu.Unlock()
 	charge, err := bridgeMetadataCharge(state, playback)
 	require.NoError(t, err)
@@ -617,7 +617,7 @@ func TestBridgeOutputReservesInterruptionMetadata(t *testing.T) {
 func TestBridgeOutputIngressBudgetIsNotReset(t *testing.T) {
 	rig, scope := newBridgeRig(t, true)
 	s := rig.s
-	ingress := time.Now().Add(-s.agent.v2.bridge.limits.AdmissionTimeout - time.Nanosecond)
+	ingress := time.Now().Add(-s.unit.agent.v2.bridge.limits.AdmissionTimeout - time.Nanosecond)
 	receipt, err := s.submitBridgeOutput(context.Background(), scope, 1, 1, bridgePacket(160), ingress)
 	require.NoError(t, err)
 	require.Equal(t, "output_late", receipt.Reason)
@@ -643,12 +643,12 @@ func TestBridgeOutputRepliesAreScopedAndCreditsMove(t *testing.T) {
 	require.Contains(t, string(encoded), `"lineage_id":"lineage"`)
 	s.mu.Lock()
 	image := s.exportBridgeLocked()
-	saved := cloneAgentState(s.state.Agent)
+	saved := cloneAgentState(s.unit.agentState)
 	s.mu.Unlock()
 	target, _ := newBridgeRig(t, false)
 	dst := target.s
-	dst.state.Agent = cloneAgentState(saved)
-	dst.agent.latest = cloneAgentState(saved)
+	dst.unit.agentState = cloneAgentState(saved)
+	dst.unit.agent.latest = cloneAgentState(saved)
 	require.NoError(t, dst.restoreBridgeOutput(&movePayload{Bridge: image}))
 	moved, err := dst.worker.BridgeOutputCredit(scope)
 	require.NoError(t, err)
@@ -660,11 +660,11 @@ func TestBridgeOutputOldScopeCannotSupplyReceipts(t *testing.T) {
 	submitBridge(t, s, scope, 1, 1)
 	paceBridge(t, s)
 	s.mu.Lock()
-	s.bridgeCheckpointedLocked(cloneAgentState(s.state.Agent), 7)
-	state := cloneBridgeState(s.agent.v2.bridge.state)
+	s.bridgeCheckpointedLocked(cloneAgentState(s.unit.agentState), 7)
+	state := cloneBridgeState(s.unit.agent.v2.bridge.state)
 	state.Scope.Generation++
 	state.Scope.LineageID = "new"
-	s.agent.v2.bridge.state = state
+	s.unit.agent.v2.bridge.state = state
 	s.mu.Unlock()
 	current := scope
 	current.Generation++
@@ -697,7 +697,7 @@ func TestBridgeOutputExportScratchSharesSessionBudget(t *testing.T) {
 	require.Less(t, next, uint64(1000))
 	s.mu.Lock()
 	err := s.reserveV2ExportScratch()
-	paused := s.agent.paused
+	paused := s.unit.agent.paused
 	release, _ := s.claimV2ExportScratch()
 	s.mu.Unlock()
 	require.NoError(t, err)
@@ -719,8 +719,8 @@ func TestBridgeOutputOwnerEpochGatesUnboundQueue(t *testing.T) {
 	_, err := s.paceOne()
 	require.NoError(t, err)
 	require.Equal(t, before, s.state.Audio.Packets)
-	require.Len(t, s.agent.v2.playback.bridgeQueue, 1)
-	require.Equal(t, "admitted", s.agent.v2.bridge.records[1].Receipt.Outcome)
+	require.Len(t, s.unit.agent.v2.playback.bridgeQueue, 1)
+	require.Equal(t, "admitted", s.unit.agent.v2.bridge.records[1].Receipt.Outcome)
 	_, err = s.worker.BridgeOutputCredit(scope)
 	require.ErrorIs(t, err, ErrBridgeOutputUncertain)
 	require.NoError(t, s.ctx.Err())
@@ -732,11 +732,11 @@ func TestBridgeOutputEmptyTurnHasNoUnknownPacketRange(t *testing.T) {
 	_, err := s.worker.BeginBridgeOutput(scope, 2)
 	require.NoError(t, err)
 	submitBridge(t, s, scope, 2, 1)
-	saved := cloneAgentState(s.state.Agent)
+	saved := cloneAgentState(s.unit.agentState)
 	target, _ := newBridgeRig(t, false)
 	dst := target.s
-	dst.state.Agent = cloneAgentState(saved)
-	dst.agent.latest = cloneAgentState(saved)
+	dst.unit.agentState = cloneAgentState(saved)
+	dst.unit.agent.latest = cloneAgentState(saved)
 	require.NoError(t, dst.restoreBridgeOutput(nil))
 	resume, err := dst.worker.BridgeOutputResume(scope)
 	require.NoError(t, err)
@@ -747,14 +747,14 @@ func TestBridgeOutputCrashKeepsOpenTurn(t *testing.T) {
 	rig, scope := newBridgeRig(t, true)
 	s := rig.s
 	submitBridge(t, s, scope, 1, 1)
-	saved := cloneAgentState(s.state.Agent)
+	saved := cloneAgentState(s.unit.agentState)
 	target, _ := newBridgeRig(t, false)
 	dst := target.s
-	dst.state.Agent = cloneAgentState(saved)
-	dst.agent.latest = cloneAgentState(saved)
+	dst.unit.agentState = cloneAgentState(saved)
+	dst.unit.agent.latest = cloneAgentState(saved)
 	require.NoError(t, dst.restoreBridgeOutput(nil))
-	require.False(t, dst.agent.v2.bridge.state.Turns[0].Ended, "a crash is not audio_end from the continuing bot")
-	require.Equal(t, "unknown", dst.agent.v2.bridge.state.Turns[0].Outcome)
+	require.False(t, dst.unit.agent.v2.bridge.state.Turns[0].Ended, "a crash is not audio_end from the continuing bot")
+	require.Equal(t, "unknown", dst.unit.agent.v2.bridge.state.Turns[0].Outcome)
 	resume, err := dst.worker.BridgeOutputResume(scope)
 	require.NoError(t, err)
 	require.True(t, resume.RequiresReconciliation)

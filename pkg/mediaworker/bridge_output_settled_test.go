@@ -16,7 +16,7 @@ import (
 func retainBridgeStream(t *testing.T, s *session, scope BridgeOutputScope, packets, size int, wire *dtlsWireConn) {
 	t.Helper()
 	// This loop measures capacity, not the real-time admission deadline.
-	s.agent.v2.bridge.limits.AdmissionTimeout = time.Hour
+	s.unit.agent.v2.bridge.limits.AdmissionTimeout = time.Hour
 	for seq := 1; seq <= packets; seq++ {
 		request := bridgeRequest(scope, uint64(seq), time.Now())
 		request.data = bridgePacket(size)
@@ -35,14 +35,14 @@ func TestBridgeOutputRetainsStoreStallCapacity(t *testing.T) {
 			rig, scope := newBridgeRig(t, false)
 			s := rig.s
 			retainBridgeStream(t, s, scope, 1500, size, rig.wire)
-			b := s.agent.v2.bridge
+			b := s.unit.agent.v2.bridge
 			require.Len(t, b.settled, 6)
 			require.Len(t, b.records, bridgeRecentSent)
 			require.LessOrEqual(t, s.bridgeExportCostLocked(), s.bridgeLookaheadBudget())
 			checkpoint, err := s.worker.BridgeOutputCheckpointed(scope)
 			require.Error(t, err)
 			require.Empty(t, checkpoint)
-			require.False(t, s.agent.failed.Load())
+			require.False(t, s.unit.agent.failed.Load())
 			require.NoError(t, s.ctx.Err())
 			maximumBridgeObservers(t, rig)
 			growBridgeActorEnvelope(t, rig)
@@ -50,7 +50,7 @@ func TestBridgeOutputRetainsStoreStallCapacity(t *testing.T) {
 			total, scratch := s.bridgeMoveCost(s.moveReserved, s.moveRequestBytes.Load())
 			require.NoError(t, s.reserveV2ExportScratch())
 			require.Equal(t, total, s.moveReserved+b.memory.Load()+scratch)
-			s.agent.paused = true
+			s.unit.agent.paused = true
 			s.mu.Unlock()
 			image, err := s.saveV2MoveOnly(context.Background())
 			require.NoError(t, err)
@@ -69,21 +69,21 @@ func TestBridgeOutputPackedReceiptsPreserveExactCut(t *testing.T) {
 	s := rig.s
 	retainBridgeStream(t, s, scope, 1500, 160, rig.wire)
 	image := s.exportBridgeLocked()
-	saved := cloneAgentState(s.state.Agent)
+	saved := cloneAgentState(s.unit.agentState)
 	wire, err := json.Marshal(image)
 	require.NoError(t, err)
 	target, _ := newBridgeRig(t, false)
 	dst := target.s
 	restore := func(image *bridgeOutputMove) error {
-		dst.agent.v2.bridge = newBridgeOutputHost(BridgeOutputLimits{})
-		dst.agent.v2.playback.bridge = dst.agent.v2.bridge
-		dst.agent.latest = cloneAgentState(saved)
-		dst.state.Agent = cloneAgentState(saved)
+		dst.unit.agent.v2.bridge = newBridgeOutputHost(BridgeOutputLimits{})
+		dst.unit.agent.v2.playback.bridge = dst.unit.agent.v2.bridge
+		dst.unit.agent.latest = cloneAgentState(saved)
+		dst.unit.agentState = cloneAgentState(saved)
 		return dst.restoreBridgeOutput(&movePayload{Bridge: image})
 	}
 	require.NoError(t, restore(image))
 	require.Equal(t, image.Settled, dst.exportBridgeLocked().Settled)
-	require.Equal(t, dst.agent.v2.bridge.memory.Load(), dst.agent.v2.bridge.recordMemory.Load()+dst.agent.v2.bridge.settledMemory())
+	require.Equal(t, dst.unit.agent.v2.bridge.memory.Load(), dst.unit.agent.v2.bridge.recordMemory.Load()+dst.unit.agent.v2.bridge.settledMemory())
 	for _, seq := range []uint64{1, 800, 1468, 1500} {
 		before, err := s.worker.BridgeOutputStatus(scope, seq)
 		require.NoError(t, err)
@@ -98,7 +98,7 @@ func TestBridgeOutputPackedReceiptsPreserveExactCut(t *testing.T) {
 		request.digest = sha256.Sum256(request.data)
 		require.Equal(t, "conflict", dst.admitBridgePacket(request).Reason)
 	}
-	require.Empty(t, dst.agent.v2.playback.bridgeQueue, "sent identities cannot replay")
+	require.Empty(t, dst.unit.agent.v2.playback.bridgeQueue, "sent identities cannot replay")
 	status, err := dst.worker.BridgeOutputStatus(scope, 1501)
 	require.NoError(t, err)
 	require.Equal(t, "unadmitted", status.Status)
@@ -138,16 +138,16 @@ func TestBridgeOutputPackedReceiptsPreserveExactCut(t *testing.T) {
 	require.Equal(t, frozen, image.Settled[0].Data)
 	require.NoError(t, s.worker.AdvanceBridgeReplayHorizon(scope, 700))
 	s.mu.Lock()
-	s.bridgeCheckpointedLocked(cloneAgentState(s.state.Agent), 1)
+	s.bridgeCheckpointedLocked(cloneAgentState(s.unit.agentState), 1)
 	s.mu.Unlock()
-	require.EqualValues(t, 701, s.agent.v2.bridge.settled[0].First)
-	_, err = validateBridgeSettled(s.exportBridgeLocked(), s.agent.v2.bridge.state)
+	require.EqualValues(t, 701, s.unit.agent.v2.bridge.settled[0].First)
+	_, err = validateBridgeSettled(s.exportBridgeLocked(), s.unit.agent.v2.bridge.state)
 	require.NoError(t, err)
 	require.Equal(t, frozen, image.Settled[0].Data)
 	require.NoError(t, s.worker.AdvanceBridgeReplayHorizon(scope, 1501))
-	require.Empty(t, s.agent.v2.bridge.settled)
-	require.Empty(t, s.agent.v2.bridge.records)
-	require.Zero(t, s.agent.v2.bridge.memory.Load())
+	require.Empty(t, s.unit.agent.v2.bridge.settled)
+	require.Empty(t, s.unit.agent.v2.bridge.records)
+	require.Zero(t, s.unit.agent.v2.bridge.memory.Load())
 }
 
 func TestBridgeOutputReadsUnpackedExactV1(t *testing.T) {
@@ -159,8 +159,8 @@ func TestBridgeOutputReadsUnpackedExactV1(t *testing.T) {
 	image := rig.s.exportBridgeLocked()
 	image.Version = 1
 	target, _ := newBridgeRig(t, false)
-	target.s.agent.latest = cloneAgentState(rig.s.state.Agent)
-	target.s.state.Agent = cloneAgentState(rig.s.state.Agent)
+	target.s.unit.agent.latest = cloneAgentState(rig.s.unit.agentState)
+	target.s.unit.agentState = cloneAgentState(rig.s.unit.agentState)
 	require.NoError(t, target.s.restoreBridgeOutput(&movePayload{Bridge: image}))
 	require.NoError(t, target.s.restorePlayback(&movePayload{Bridge: image}))
 }
@@ -176,7 +176,7 @@ func bridgePackedBytes(ranges []bridgeSettledRange) int {
 func TestBridgeOutputPackedEncodingBound(t *testing.T) {
 	rig, scope := newBridgeRig(t, false)
 	retainBridgeStream(t, rig.s, scope, 1500, 1200, rig.wire)
-	for _, r := range rig.s.agent.v2.bridge.settled {
+	for _, r := range rig.s.unit.agent.v2.bridge.settled {
 		encoded, err := json.Marshal(r)
 		require.NoError(t, err)
 		require.Equal(t, bridgeSettledMemory(r)+bridgeSettledFrozenHeaderCharge+3*int64(len(encoded)+2), bridgeSettledCost(r))
@@ -184,7 +184,7 @@ func TestBridgeOutputPackedEncodingBound(t *testing.T) {
 		require.GreaterOrEqual(t, rig.s.bridgeEncodingTemporaryBytes(), 2*(bridgeBase64Bytes(int64(len(r.Data)))+2))
 	}
 	// Tightened observer bounds must still reserve the packed base64 fragment.
-	b := rig.s.agent.v2.bridge
+	b := rig.s.unit.agent.v2.bridge
 	b.limits.ObserverRequestBytes = 1
 	b.limits.ObserverMailboxBytes = 1
 	b.limits.AdapterMoveOnlyBytes = 1

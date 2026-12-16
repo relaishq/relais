@@ -61,8 +61,8 @@ func (p playbackRuntime) bridgeSnapshotWith(extra *bridgePacketRecord) playbackS
 // Called by the existing pacer with session.mu held. The same send fence is
 // used by interruption and the eventual generation replacement transaction.
 func (s *session) paceBridgeLocked() (time.Duration, error) {
-	p := &s.agent.v2.playback
-	b := s.agent.v2.bridge
+	p := &s.unit.agent.v2.playback
+	b := s.unit.agent.v2.bridge
 	defer b.signalChange()
 	if b.state == nil || len(p.bridgeQueue) == 0 || (s.unit.lease.Epoch > 0 && b.state.Scope.Epoch != s.unit.lease.Epoch) {
 		return time.Hour, nil
@@ -122,7 +122,7 @@ func (s *session) paceBridgeLocked() (time.Duration, error) {
 				b.state = v
 			}
 			if b.state != base || playbackChanged {
-				s.projectBridgeLocked(s.state.Agent.V2)
+				s.projectBridgeLocked(s.unit.agentState.V2)
 			}
 			return p.nextAt.Sub(now), nil
 		}
@@ -132,7 +132,7 @@ func (s *session) paceBridgeLocked() (time.Duration, error) {
 			return 0, fmt.Errorf("%w: bridge send outcome", agent.ErrIncompatibleAgent)
 		}
 		header := rtp.Header{Version: 2, PayloadType: s.state.Audio.PayloadType, SSRC: s.state.Audio.SSRC, Timestamp: p.nextTS}
-		if err := s.sendAgentAudioLocked(header, r.Payload, s.state.Agent); err != nil {
+		if err := s.sendAgentAudioLocked(header, r.Payload, s.unit.agentState); err != nil {
 			return 0, err
 		}
 		p.nextAt = p.nextAt.Add(r.Duration)
@@ -146,7 +146,7 @@ func (s *session) paceBridgeLocked() (time.Duration, error) {
 		s.retireBridgePacketLocked(q.Sequence, "sent", v)
 		v.Revision++
 		b.state = v
-		s.projectBridgeLocked(s.state.Agent.V2)
+		s.projectBridgeLocked(s.unit.agentState.V2)
 		sent++
 		if sent == playbackCatchUpPackets || now.Before(p.nextAt) || len(p.bridgeQueue) == 0 {
 			return max(0, p.nextAt.Sub(s.taskClockLocked())), nil
@@ -156,12 +156,12 @@ func (s *session) paceBridgeLocked() (time.Duration, error) {
 		v.Revision++
 		b.state = v
 	}
-	s.projectBridgeLocked(s.state.Agent.V2)
+	s.projectBridgeLocked(s.unit.agentState.V2)
 	return time.Hour, nil
 }
 func (s *session) retireBridgePacketLocked(seq uint64, outcome string, v *bridgeOutputState) {
-	b := s.agent.v2.bridge
-	p := &s.agent.v2.playback
+	b := s.unit.agent.v2.bridge
+	p := &s.unit.agent.v2.playback
 	r := b.records[seq]
 	old := r
 	r.Receipt.Outcome = outcome

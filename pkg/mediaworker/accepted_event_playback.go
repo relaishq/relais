@@ -74,8 +74,8 @@ func filterAudioEffects(e agent.Effects, floor agent.Turn) agent.Effects {
 func (s *session) validateAudioEffects(e agent.Effects, event agent.Event, tasks []*localTask) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := &s.agent.v2.playback
-	if s.agent.v2.bridge != nil && len(e.Audio) > 0 {
+	p := &s.unit.agent.v2.playback
+	if s.unit.agent.v2.bridge != nil && len(e.Audio) > 0 {
 		return fmt.Errorf("%w: bridge audio requires host ingress", agent.ErrIncompatibleAgent)
 	}
 	for _, ref := range e.Audio {
@@ -94,8 +94,8 @@ func (s *session) validateAudioEffects(e agent.Effects, event agent.Event, tasks
 }
 
 func (s *session) projectedPlaybackLocked(e agent.Effects, event agent.Event) playbackRuntime {
-	p := s.agent.v2.playback
-	if s.agent.v2.bridge != nil {
+	p := s.unit.agent.v2.playback
+	if s.unit.agent.v2.bridge != nil {
 		p.notify = slices.Clone(p.notify)
 		if event.Kind == agent.PlaybackFinished {
 			p.notify = slices.DeleteFunc(p.notify, func(t agent.Turn) bool { return t == event.Playback.Turn })
@@ -107,7 +107,7 @@ func (s *session) projectedPlaybackLocked(e agent.Effects, event agent.Event) pl
 	}
 	if e.ClearAudioBefore != nil {
 		p.queue = make([]agent.Audio, 0, len(p.queue))
-		for _, ref := range s.agent.v2.playback.queue {
+		for _, ref := range s.unit.agent.v2.playback.queue {
 			if ref.Turn >= *e.ClearAudioBefore {
 				p.queue = append(p.queue, ref)
 			}
@@ -177,7 +177,7 @@ func (s *session) hostEffectsBudget(before v2Envelope, e agent.Effects, event ag
 			n += int64(t.terminalBytes)
 		}
 	}
-	if n > int64(s.agent.v2.registration.Bounds.MaxMailboxBytes) {
+	if n > int64(s.unit.agent.v2.registration.Bounds.MaxMailboxBytes) {
 		if len(e.Audio) > 0 {
 			return errTaskAdmissionBackpressure
 		}
