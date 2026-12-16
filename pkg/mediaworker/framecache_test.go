@@ -440,11 +440,11 @@ func testReplayResume(t *testing.T, mode string) {
 	require.Greater(t, snap.State.Video.HighestSentIndex, floor)
 	// Observe actual burst ciphertext through the relay, before killing.
 	var h rtp.Header
-	for range 300 {
+	for i := range 300 {
 		require.NoError(t, sink.SetReadDeadline(time.Now().Add(time.Second)))
 		buf := make([]byte, 2048)
 		n, _, err := sink.ReadFromUDP(buf)
-		require.NoError(t, err)
+		require.NoError(t, err, "burst datagram %d of 300", i)
 		if isRTCP(buf[:n]) {
 			n, _, err = sink.ReadFromUDP(buf)
 			require.NoError(t, err)
