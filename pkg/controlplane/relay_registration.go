@@ -120,7 +120,10 @@ func (s *RelayWorkerRegistry) Sync(ctx context.Context, p *Plane, r interface {
 	}
 	workers := make([]*registration, 0, len(p.workers))
 	for _, w := range p.workers {
-		if w.observation.knowledge().relayEligible {
+		// Only a connected link can enroll a dial-out worker, and its hello
+		// does so itself. A down link must not hold readiness: rebuild may
+		// need it to recover that worker's calls before the worker can return.
+		if w.observation.knowledge().relayEligible && !w.observation.linkDown {
 			workers = append(workers, w)
 		}
 	}
