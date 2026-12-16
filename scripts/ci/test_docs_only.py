@@ -185,9 +185,9 @@ class WorkflowJobs(unittest.TestCase):
                 self.assertRegex(body, '(?m)^' + re.escape(gate) + r'(?: && \(.+\))? \}\}$')
 
 
-def classify_step():
-    """The bash body of the changes job's classify step in ci.yml."""
-    step = WORKFLOW.read_text().split('        id: classify\n', 1)[1].split('        run: |\n', 1)[1]
+def classify_step(step_id='classify'):
+    """The bash body of a changes job step in ci.yml, by its id."""
+    step = WORKFLOW.read_text().split(f'        id: {step_id}\n', 1)[1].split('        run: |\n', 1)[1]
     lines = []
     for line in step.splitlines():
         if line.strip() and not line.startswith(' ' * 10):
@@ -250,6 +250,46 @@ class WorkflowStep(GitRepo):
         self.add_classifier()
         (self.root / 'docs/a.md').write_text('a2\n')
         self.assertEqual(self.step('push'), 'docs_only=false\n')
+
+
+class DialOutSubsetStep(GitRepo):
+    """A PR that touches control, the worker link or the process tests selects the subset."""
+
+    def step(self, event='pull_request'):
+        self.commit()
+        output = self.root / '.git/output'
+        output.write_text('')
+        env = dict(os.environ, EVENT_NAME=event, BASE_SHA=self.base, GITHUB_OUTPUT=str(output))
+        subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', classify_step('dial-out')], cwd=self.root, env=env,
+                       check=True, capture_output=True)
+        return output.read_text()
+
+    def test_selected_paths(self):
+        for path in ('pkg/controlplane/x.go', 'internal/workerlink/x.go', 'pkg/workerapp/x.go',
+                     'cmd/relais-control/x.go', 'cmd/relais-worker/x.go', 'cmd/crash-run/x_test.go',
+                     '.github/workflows/ci.yml'):
+            with self.subTest(path=path):
+                self.base = self.git('rev-parse', 'HEAD')
+                (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / path).write_text(path + '\n')
+                self.assertEqual(self.step(), 'dial_out_subset=true\n')
+
+    def test_deleted_path_is_selected(self):
+        (self.root / 'pkg/controlplane').mkdir(parents=True)
+        (self.root / 'pkg/controlplane/x.go').write_text('x\n')
+        self.base = self.commit()
+        (self.root / 'pkg/controlplane/x.go').unlink()
+        self.assertEqual(self.step(), 'dial_out_subset=true\n')
+
+    def test_other_paths_and_events_skip(self):
+        for path in ('pkg/relay/x.go', 'pkg/controlplanex/x.go', 'docs/dev/ci.md', '.github/workflows/ci.yml.bak'):
+            with self.subTest(path=path):
+                (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / path).write_text(path + '\n')
+                self.assertEqual(self.step(), 'dial_out_subset=false\n')
+        (self.root / 'pkg/controlplane').mkdir(parents=True)
+        (self.root / 'pkg/controlplane/x.go').write_text('x\n')
+        self.assertEqual(self.step('push'), 'dial_out_subset=false\n')
 
 
 if __name__ == '__main__':

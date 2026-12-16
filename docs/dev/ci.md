@@ -63,6 +63,20 @@ The Redis Cluster job also runs on full-path PRs. It uses disposable local Redis
 on `ubuntu-24.04`, with TLS/ACL and process-topology coverage, and runs packages
 serially to protect the media timing gates. It remains outside the `build` aggregate.
 
+The `dial-out-process-pr` job runs a short subset of the dial-out process tests
+on PRs that change `pkg/controlplane/`, `internal/workerlink/`, `pkg/workerapp/`,
+`cmd/relais-control/`, `cmd/relais-worker/`, `cmd/crash-run/` or
+`.github/workflows/ci.yml`. The `changes` job selects it from the local
+`git diff` against the PR base; `scripts/ci/test_docs_only.py` runs that step
+on a temporary repository. The subset is the two #745 regressions,
+`TestDialOutProcessShutdownDuringDrain` and the dial-out cases of
+`TestProcessImmediateMoveAfterUncertainExport`, plus
+`TestDialOutProcessMoveRestartAndSIGKILL`: 20 dial-out moves, a control
+restart and a worker SIGKILL takeover. The tests take about 35 s under the race
+detector on a developer machine, and the step has a 10-minute limit. When the
+job is selected, `build` requires it to succeed; otherwise it skips. The full
+`dial-out-process` job runs on main, nightly and manual runs.
+
 The advisory `chrome-turn-netns` job runs on full-path PRs targeting `main`,
 pushes to `main`, nightly runs and manual dispatches. Installed Chrome makes
 a cold call over TURN in isolated Linux namespaces. Three parallel lanes cover
