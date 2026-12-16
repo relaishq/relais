@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/rediswiretest"
 	"github.com/relaishq/relais/internal/relayruntime"
@@ -214,4 +216,39 @@ func retryPending(base http.RoundTripper) http.RoundTripper {
 			r = retry
 		}
 	})
+}
+
+// requireNoStrandedSession checks the store after every caller hung up. No
+// session lease, live or pending membership or unfinished cleanup remains.
+// Each of the calls that connected left one create record and one ended
+// session, so no call was published twice or without a caller. A request in
+// abandoned, whose create died with signal, never published a call.
+func requireNoStrandedSession(t *testing.T, ctx context.Context, admin *redis.Client, prefix string, calls int, abandoned ...string) {
+	t.Helper()
+	control := prefix + "control:{control}"
+	count := func(pattern string) int {
+		keys, err := admin.Keys(ctx, prefix+pattern).Result()
+		require.NoError(t, err)
+		return len(keys)
+	}
+	require.Eventually(t, func() bool {
+		return count("lease:*") == 0 && admin.HLen(ctx, control+":live").Val() == 0 && admin.HLen(ctx, control+":cleanups").Val() == 0
+	}, 10*time.Second, 20*time.Millisecond, "a session, membership or cleanup outlived every caller")
+	ended, err := admin.Keys(ctx, prefix+"ended:*").Result()
+	require.NoError(t, err)
+	sessions := 0
+	for _, key := range ended {
+		if admin.HExists(ctx, key, "worker").Val() {
+			sessions++
+		}
+	}
+	require.Equal(t, calls, sessions, "ended sessions")
+	require.Equal(t, calls, count("epoch:*"), "sessions ever created")
+	records, err := admin.HKeys(ctx, control+":creates").Result()
+	require.NoError(t, err)
+	require.Len(t, records, calls, "create records")
+	for _, request := range abandoned {
+		require.NotContains(t, records, "record:"+request, "the abandoned create published a call")
+		require.Zero(t, admin.Exists(ctx, control+":answer:"+request).Val())
+	}
 }

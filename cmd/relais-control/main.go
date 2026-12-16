@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -112,11 +113,22 @@ func run() error {
 	}
 	ctx, cancel := processrun.Context()
 	defer cancel()
-	listener, err := processrun.ListenPrivate(*httpAddr)
-	if err != nil {
+	var listener net.Listener
+	listen := func() (err error) {
+		listener, err = processrun.ListenPrivate(*httpAddr)
 		return err
 	}
-	defer func() { _ = listener.Close() }()
+	defer func() {
+		if listener != nil {
+			_ = listener.Close()
+		}
+	}()
+	// A -generation control binds only after the store check below.
+	if *generation == "" {
+		if err := listen(); err != nil {
+			return err
+		}
+	}
 	credential, err := controlplane.LoadWorkerCredential()
 	if err != nil {
 		return err
@@ -126,6 +138,24 @@ func run() error {
 		return err
 	}
 	defer func() { _ = store.Close() }()
+	if *generation != "" {
+		// A unit restarted for a generation that an idle commit retired, or
+		// that a later reservation replaced, exits before it binds. A create
+		// sent to the address meanwhile is refused, so the signal frontend
+		// keeps waiting for the current generation's control instead of
+		// answering pending after a reset. The rebuild rechecks under the lease.
+		retired, err := store.IdleCommitted(ctx, *generation)
+		if err != nil {
+			return err
+		}
+		if retired {
+			log.Print("control stopped: desired generation retired by an idle commit")
+			return nil
+		}
+		if err := listen(); err != nil {
+			return err
+		}
+	}
 	r := relays[0].remote
 	frames, err := storeConfig.OpenFrames(ctx)
 	if err != nil {
