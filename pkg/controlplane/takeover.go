@@ -35,6 +35,10 @@ type Config struct {
 	UsageWindow time.Duration
 	// IdleQuietInterval enables idle proposals and empty worker retirement on a managed store profile.
 	IdleQuietInterval time.Duration
+	// IdleClockMargin is subtracted from control authority before the idle
+	// commit, for a store clock that steps back on failover. Zero selects
+	// DefaultIdleClockMargin; operators can only raise it.
+	IdleClockMargin time.Duration
 	// WorkerCallCap limits calls plus incoming reservations; zero is unlimited.
 	WorkerCallCap int
 	// PoolSampleMaxAge marks cached telemetry stale (default five seconds).

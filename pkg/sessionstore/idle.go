@@ -16,9 +16,16 @@ type IdleObservation struct {
 	Generation string
 	Sequence   uint64
 	Proposed   bool
-	Busy       bool
-	StoreTime  time.Time
+	// Proposer is the control epoch that last proposed or adopted this
+	// proposal. Only that tenure can commit it.
+	Proposer  uint64
+	Busy      bool
+	StoreTime time.Time
 }
+
+// ErrIdleCommitted reports that a committed idle stop retired the desired
+// generation. Control exits; the next reservation starts a new generation.
+var ErrIdleCommitted = errors.New("sessionstore: idle stop committed; no desired generation")
 
 // IdleStore controls proposed retirement in the same deployment slot as admission.
 type IdleStore interface {
@@ -26,19 +33,29 @@ type IdleStore interface {
 	WithdrawIdle(context.Context, ControlLease, IdleObservation) error
 	// ProposeIdle compares generation and sequence, rechecks deployment work,
 	// and refuses execution outside the supplied interval on the primary clock.
+	// On an open proposal it records the calling tenure as the proposer.
 	ProposeIdle(context.Context, ControlLease, IdleObservation, time.Time) (bool, error)
 }
 
-func (m *Memory) observeIdleLocked(now time.Time) IdleObservation {
+// The first observation installs the gate. After a committed stop the gate
+// keeps its sequence but has no generation until the next reservation.
+func (m *Memory) observeIdleLocked(now time.Time) (IdleObservation, error) {
 	if m.wakeGeneration == "" {
+		if m.idleSequence != 0 {
+			return IdleObservation{}, ErrIdleCommitted
+		}
 		m.wakeGeneration = rand.Text()
 	}
 	if m.idleSequence == 0 {
 		m.idleSequence = 1
 	}
 	m.pruneWakes(now)
-	return IdleObservation{Generation: m.wakeGeneration, Sequence: m.idleSequence, Proposed: m.idleProposed,
+	obs := IdleObservation{Generation: m.wakeGeneration, Sequence: m.idleSequence, Proposed: m.idleProposed,
 		Busy: len(m.wakes)+len(m.liveMembers)+len(m.cleanupRecords) != 0, StoreTime: now}
+	if obs.Proposed {
+		obs.Proposer = m.idleProposer
+	}
+	return obs, nil
 }
 
 func (m *Memory) ObserveIdle(ctx context.Context, guard ControlLease) (IdleObservation, error) {
@@ -50,7 +67,7 @@ func (m *Memory) ObserveIdle(ctx context.Context, guard ControlLease) (IdleObser
 	if !m.holdsControl(guard) {
 		return IdleObservation{}, ErrLeaseLost
 	}
-	return m.observeIdleLocked(time.Now()), nil
+	return m.observeIdleLocked(time.Now())
 }
 
 func (m *Memory) ProposeIdle(ctx context.Context, guard ControlLease, observed IdleObservation, cutoff time.Time) (bool, error) {
@@ -62,12 +79,15 @@ func (m *Memory) ProposeIdle(ctx context.Context, guard ControlLease, observed I
 	if !m.holdsControl(guard) {
 		return false, ErrLeaseLost
 	}
-	current := m.observeIdleLocked(time.Now())
+	current, err := m.observeIdleLocked(time.Now())
+	if errors.Is(err, ErrIdleCommitted) {
+		return false, nil
+	}
 	if (!current.Proposed && m.dispatchFenced()) || current.Busy || current.Generation != observed.Generation || current.Sequence != observed.Sequence ||
 		current.StoreTime.Before(observed.StoreTime) || !current.StoreTime.Before(cutoff) {
 		return false, nil
 	}
-	m.idleProposed = true
+	m.idleProposed, m.idleProposer = true, guard.Epoch
 	return true, nil
 }
 
@@ -110,7 +130,7 @@ func (r *Redis) ObserveIdle(ctx context.Context, guard ControlLease) (IdleObserv
 	if err != nil {
 		return IdleObservation{}, err
 	}
-	if len(values) != 5 || values[0] == "" || (values[2] != "0" && values[2] != "1") || (values[3] != "0" && values[3] != "1") {
+	if len(values) != 6 || values[0] == "" || (values[2] != "0" && values[2] != "1") || (values[3] != "0" && values[3] != "1") {
 		return IdleObservation{}, errors.New("sessionstore: invalid idle observation")
 	}
 	seq, err := strconv.ParseUint(values[1], 10, 64)
@@ -121,7 +141,13 @@ func (r *Redis) ObserveIdle(ctx context.Context, guard ControlLease) (IdleObserv
 	if err != nil {
 		return IdleObservation{}, err
 	}
-	return IdleObservation{Generation: values[0], Sequence: seq, Proposed: values[2] == "1", Busy: values[3] == "1", StoreTime: time.UnixMilli(ms)}, nil
+	obs := IdleObservation{Generation: values[0], Sequence: seq, Proposed: values[2] == "1", Busy: values[3] == "1", StoreTime: time.UnixMilli(ms)}
+	if obs.Proposed {
+		if obs.Proposer, err = strconv.ParseUint(values[5], 10, 64); err != nil {
+			return IdleObservation{}, err
+		}
+	}
+	return obs, nil
 }
 
 func (r *Redis) ProposeIdle(ctx context.Context, guard ControlLease, observed IdleObservation, cutoff time.Time) (bool, error) {

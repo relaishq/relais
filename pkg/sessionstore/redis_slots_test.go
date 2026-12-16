@@ -34,6 +34,12 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 	require.True(t, found, "audit must include the worker retirement CAS")
 	idleAdmission, _, found := strings.Cut(wakeLua, "if op == 'public_answer' then")
 	require.True(t, found, "idle proposal branch must precede the public answer branch")
+	// Only the commit reads the relay retirement hash; a proposal never reaches it.
+	beforeCommit, commitBranch, found := strings.Cut(idleAdmission, "if op=='commit_idle' then")
+	require.True(t, found, "audit must include the idle commit")
+	_, afterCommit, found := strings.Cut(commitBranch, "return {'ok','1'}\n  end")
+	require.True(t, found, "idle commit branch must end before the proposal")
+	idleProposal := beforeCommit + afterCommit
 	_, memberIdle, found := strings.Cut(relayIdleLua, "local gate=")
 	require.True(t, found, "member operations skip the control lease check")
 	for _, id := range []string{"call", "{untrusted}", "~encoded", "", "a}b{c"} {
@@ -56,7 +62,8 @@ func TestRedisScriptSlotSafety(t *testing.T) {
 			{"prepare relay stop", relayIdleLua, r.relayIdleKeys("prepare")},
 			{"relay member check", memberIdle, r.relayIdleKeys("check")},
 			{"relay member receipt", memberIdle, r.relayIdleKeys("record")},
-			{"idle proposal", idleAdmission, r.wakeKeys("propose_idle", id)},
+			{"idle proposal", idleProposal, r.wakeKeys("propose_idle", id)},
+			{"idle commit", idleAdmission, r.wakeKeys("commit_idle", id)},
 			{"control session intent", controlIntentLua, []string{r.intentKey(id)}},
 			{"worker-index fenced EVALSHA check", sessionLua, keys},
 			{"route-restore owner read", sessionLua, keys},
