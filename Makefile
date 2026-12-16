@@ -233,9 +233,8 @@ test-harness: ## Run the call harness (audio+video echo calls, direct and throug
 
 # Disable Redis explicitly, including deeply nested uncertainty subtests,
 # even if the invoking shell has Redis configured and required.
-# The suite ran at 99% of the former 10-minute timeout before v2 coverage,
-# and at 872-900 s of the former 15-minute timeout on 12-15/12-16 PR runs
-# (sequential test time, no single slow test); keep ~2x headroom.
+# PR runs took 872-900 s of the former 15-minute timeout (sequential tests,
+# no single slow test); keep ~2x headroom.
 test-harness-short: ## Run the PR call harness with -race and -short (5 s baseline calls), memory only; requires ffmpeg
 	RELAIS_TEST_REDIS_ADDR= RELAIS_TEST_REDIS_REQUIRE=0 $(GOTEST) -race -short -v -count=1 -timeout 30m ./pkg/callharness/
 
