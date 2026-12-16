@@ -299,6 +299,9 @@ func (t *videoTap) skipLocked(reason videoSkip) {
 }
 
 func (t *videoTap) inWindow(ssrc uint32, index uint64) bool {
+	if t.faults.NoDuplicateWindows {
+		return false
+	}
 	for _, w := range t.windows {
 		if w.SSRC == ssrc && index >= w.First && index <= w.Last {
 			return true

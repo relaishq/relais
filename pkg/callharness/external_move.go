@@ -18,11 +18,17 @@ import (
 // readiness within the original two-second API budget. Started or uncertain
 // outcomes are never replayed.
 func (c *Call) MoveExternal(ctx context.Context, to int) error {
+	_, err := c.moveExternal(ctx, to)
+	return err
+}
+
+// moveExternal is MoveExternal that also returns the control plane's result.
+func (c *Call) moveExternal(ctx context.Context, to int) (controlplane.MoveResult, error) {
 	if c.rec.distributed != nil {
-		return errors.New("callharness: distributed moves require an armed identity and durable server receipt")
+		return controlplane.MoveResult{}, errors.New("callharness: distributed moves require an armed identity and durable server receipt")
 	}
 	if c.harness.external == nil || to < 0 {
-		return errors.New("callharness: external move needs an external topology and worker ID")
+		return controlplane.MoveResult{}, errors.New("callharness: external move needs an external topology and worker ID")
 	}
 	c.harness.statusPollMu.RLock()
 	defer c.harness.statusPollMu.RUnlock()
@@ -65,7 +71,7 @@ func (c *Call) MoveExternal(ctx context.Context, to int) error {
 		recordErr = errors.New(result.Error)
 	}
 	c.rec.move(moveRecord{from: from, to: to, start: result.Start, end: result.End, result: result.Result, lost: result.Lost, lossCause: result.LossCause, err: recordErr})
-	return err
+	return result, err
 }
 
 // RecordExternalMove records a completed operator move (for example a drain).

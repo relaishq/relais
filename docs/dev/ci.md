@@ -83,6 +83,19 @@ with `-worker-restart -runs=3 -after=1s`. Each cycle requires takeover before
 restart, automatic HTTP re-admission at the same address, ordinary new-call
 placement, and clean audio on both calls. This short drill does not replace
 the existing 60-second consent trials.
+The same job runs `make test-video-process`, the video agent gate
+([ADR 0019](../adr/0019-video-input-for-agents.md) slice 1) on separate
+`relais-relay`, `relais-control` and three worker processes on an owned
+throwaway Redis. The workers are the test binary running the Go demo agent;
+they write each delivered picture and keyframe request to their output, so
+the records survive a real SIGKILL. Five calls take 10 planned moves and
+10 SIGKILL takeovers with the in-process gates. Accounting is exact for each
+worker process that is still alive at hangup; a SIGKILL takes the killed
+process's counters, so the in-process gate covers those. The job also runs the
+duplicate-window negative control: with suppression off, the target
+re-delivers the source's last keyframe, and the duplicate gate fails. The
+control of the control runs with suppression on. The run takes about two
+minutes, so it runs on main, nightly and manual runs, not on PRs.
 The `store-stall` job adds five trials per case on nightly/manual dispatch,
 with failure logs and a 25-minute limit: live workers survive 5 s, 15 s and 29 s
 pauses with a waiting standby; 1.5 s crash resumes with scaled margins; 5 s crash

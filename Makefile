@@ -25,7 +25,7 @@ BUILD_TIME ?= $(shell date -u '+%Y-%m-%d_%H:%M:%S')
 # Linker flags (populate pkg/buildinfo)
 LDFLAGS=-ldflags "-X github.com/relaishq/relais/pkg/buildinfo.Version=$(VERSION) -X github.com/relaishq/relais/pkg/buildinfo.Commit=$(COMMIT) -X github.com/relaishq/relais/pkg/buildinfo.Date=$(BUILD_TIME)"
 
-.PHONY: check check-quality check-rules test-external-module test-ci-scripts test-python-agent test-demo-page test-inventories test-affected test-unit-local test-vp8decode all build clean test coverage deps lint lint-install vet fmt bench profile test-streams test-stream-groups test-cluster test-unit test-harness test-harness-short test-harness-timing test-harness-smoke test-full demo demo-cluster demo-agent crash-run release-pair release-pair-source help
+.PHONY: check check-quality check-rules test-external-module test-ci-scripts test-python-agent test-demo-page test-inventories test-affected test-unit-local test-vp8decode all build clean test coverage deps lint lint-install vet fmt bench profile test-streams test-stream-groups test-cluster test-unit test-harness test-harness-short test-harness-timing test-harness-smoke test-video-process test-full demo demo-cluster demo-agent crash-run release-pair release-pair-source help
 
 all: test build
 
@@ -242,6 +242,9 @@ test-harness-smoke: ## Enforce PR timing thresholds without -race: 20 moves, 20 
 
 test-harness-timing: ## Run the relay move, drain and takeover timing tests without the race detector, which enforce issues #6/#7/#8's gap targets, plus relay changes, the 20-call #127 reorder stress and the video agent gate (ADR 0019) on both stores (needs ffmpeg on PATH)
 	$(GOTEST) -v -count=1 -timeout 45m -run '^TestAcceptance|^TestRelay(PlannedHandover|DrainTenCalls|HardKillTakeover|StaleSnapshotTakeover|MidKeyframeTakeover|FirstKeyframeTakeover|FrameCacheModes|FrameCacheMidKeyframe|FrameCacheWithoutSource|FrameCacheLargeGroup|PlannedWrap|TakeoverWrap)$$|^TestPlannedDrainReorderedPrivateInput$$|^Test(PlannedRelayChangeLive|RelayDrainLive|RelayRestartTimeline|UnplannedRelayLossEightCalls|CallerStallChangesLiveRelay|WrongRelayLossKeepsLiveCall)$$|^TestVideo(AgentGate|AgentGateControls|GateKeyframeSourceVerdicts)$$' ./pkg/callharness/
+
+test-video-process: ## Run the video agent gate (ADR 0019) on separate relay, control and worker processes with real SIGKILLs, and its duplicate-window negative control; needs RELAIS_TEST_REDIS_REQUIRE=1 and a dedicated Redis (RELAIS_TEST_REDIS_ADDR, or redis-server to start one)
+	$(GOTEST) -v -count=1 -timeout 10m -run '^TestVideoAgentProcess(Gate|DuplicateControl)$$' ./pkg/callharness/
 
 test-full: ## Run race units and the full in-process race/timing matrix; requires dedicated Redis and ffmpeg
 	$(MAKE) test-unit

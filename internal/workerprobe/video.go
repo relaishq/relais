@@ -10,6 +10,9 @@ import (
 type VideoFaults struct {
 	NoAgentWait  bool // never send agent-wait keyframe requests
 	NoContinuity bool // ignore RTP sequence and PictureID gaps between frames
+	// NoDuplicateWindows delivers video inside the resume notice's duplicate
+	// windows, which the tap otherwise ignores.
+	NoDuplicateWindows bool
 }
 
 // SetVideoFaults sets a registered worker's video faults. It is an opt-in
