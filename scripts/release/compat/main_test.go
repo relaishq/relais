@@ -218,7 +218,7 @@ func TestCompatibilityEvolutionIsRequiredCIGate(t *testing.T) {
 	}
 	source := string(data)
 	check := func(source string) bool {
-		required := []string{"needs: [changes, quality, unit-tests, gate-mutation, timing-smoke, call-harness, compatibility]", `test "$COMPATIBILITY_RESULT" = success`, "COMPATIBILITY_RESULT: ${{ needs.compatibility.result }}", "CONTRACT_BASE: ${{ github.event.pull_request.base.sha }}", "git rev-parse HEAD^", `go run ./scripts/release/compat check --base "$base"`}
+		required := []string{"needs: [changes, quality, unit-tests, gate-mutation, timing-smoke, call-harness, compatibility, dial-out-process-pr]", `test "$COMPATIBILITY_RESULT" = success`, "COMPATIBILITY_RESULT: ${{ needs.compatibility.result }}", "CONTRACT_BASE: ${{ github.event.pull_request.base.sha }}", "git rev-parse HEAD^", `go run ./scripts/release/compat check --base "$base"`}
 		for _, s := range required {
 			if !strings.Contains(source, s) {
 				return false
@@ -230,7 +230,7 @@ func TestCompatibilityEvolutionIsRequiredCIGate(t *testing.T) {
 	if !check(source) {
 		t.Fatal("contract evolution is not an unfiltered required CI gate")
 	}
-	for _, from := range []string{", compatibility]", `test "$COMPATIBILITY_RESULT" = success`, `check --base "$base"`} {
+	for _, from := range []string{", compatibility,", `test "$COMPATIBILITY_RESULT" = success`, `check --base "$base"`} {
 		if check(strings.Replace(source, from, "", 1)) {
 			t.Fatalf("known-bad CI bypass was accepted: %s", from)
 		}
