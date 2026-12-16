@@ -587,8 +587,8 @@ outcome is still unknown, control declines and returns to the 1 s lease. If
 the commit did apply, it released the tenure, so the next renewal is refused
 and control claims again. Meanwhile a create may have reserved a new
 generation. The rebuild after the claim therefore compares the desired
-generation with the one this control runs: `-generation` (the unit instance),
-or else the first generation the process observed. Only a commit changes the
+generation with the one this control runs: `-generation`, the unit instance,
+which control requires with `-idle-quiet-interval`. Only a commit changes the
 desired generation, so on any difference control releases its claim and exits
 with status 0. The new generation's own control then starts. A renewal reply
 that arrives after the commit restores no authority.
@@ -746,10 +746,14 @@ normal control command, fixed private HTTP address, worker and relay
 registrations, and control credentials. Set `Restart=on-failure` for prompt
 crash recovery. Give activation permission to start instances of this template.
 The instance name is the store's desired generation. With
-`-idle-quiet-interval`, pass it to control as `-generation=%i`. A restarted
-instance of a retired generation then exits with status 0 instead of running
-the next generation, whose instance could not bind the shared address. Use
-the template as the deployment's only control unit. The service manager
+`-idle-quiet-interval`, pass it to control as `-generation=%i`; control refuses
+to start with one flag and not the other. A restarted instance of a retired
+generation then exits with status 0 instead of running the next generation.
+Set `StartLimitIntervalSec=0` in `[Unit]`. A new generation's instance fails to
+bind the shared address until the old process exits, which can take several
+restarts. With systemd's default start limit (5 starts in 10 s), the unit
+would enter the failed state and delay the next call by about 10 s. Use the
+template as the deployment's only control unit. The service manager
 coalesces repeated starts.
 
 For local worker relaunch, install the [worker unit template](../../deploy/local/relais-worker@.service)

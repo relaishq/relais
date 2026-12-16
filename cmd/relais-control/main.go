@@ -43,7 +43,7 @@ func run() error {
 	durable := flag.Bool("durable-store", false, "assert that all acknowledged writes have survived since the deployment's usage origin")
 	profile := flag.Bool("scale-to-zero-store", false, "require all producers to use managed membership and exact cleanup")
 	idleQuiet := flag.Duration("idle-quiet-interval", 0, "propose idle and retire empty workers after this quiet interval with -scale-to-zero-store (0 disables)")
-	generation := flag.String("generation", "", "desired generation this control runs, with -idle-quiet-interval; set to the activation unit instance (%i)")
+	generation := flag.String("generation", "", "desired generation this control runs; required with -idle-quiet-interval; set to the activation unit instance (%i)")
 	idleMargin := flag.Duration("idle-clock-margin", controlplane.DefaultIdleClockMargin, "authority withheld from the idle commit for a store clock step back on failover (minimum 1s)")
 	demoRegister := flag.Bool("demo-register", false, "enable loopback demo replacement registration")
 	clockProber := flag.Bool("clock-prober", false, "enable private GET /clock for recorded frontend probes")
@@ -90,8 +90,8 @@ func run() error {
 	if *idleQuiet < 0 || (*idleQuiet > 0 && !*profile) {
 		return errors.New("-idle-quiet-interval must be nonnegative and requires -scale-to-zero-store when enabled")
 	}
-	if *generation != "" && *idleQuiet == 0 {
-		return errors.New("-generation requires -idle-quiet-interval")
+	if (*generation != "") != (*idleQuiet > 0) {
+		return errors.New("-idle-quiet-interval and -generation (the activation unit instance, %i) must be set together")
 	}
 	if *idleMargin < controlplane.DefaultIdleClockMargin || *idleMargin >= controlplane.RetirementLeaseTTL {
 		return fmt.Errorf("-idle-clock-margin must be at least %v and below the %v retirement lease", controlplane.DefaultIdleClockMargin, controlplane.RetirementLeaseTTL)

@@ -1,7 +1,6 @@
 package controlplane
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -126,14 +125,11 @@ type restartState struct {
 	// reply still in flight never restores its guard.
 	committed atomic.Bool
 	retire    chan idleRetirement
-	// generation is the desired generation this process runs, pinned at its
-	// first rebuild. Only RunManaged's rebuild reads or writes it.
-	generation string
-	authority  chan struct{}
-	logs       map[string]time.Time
-	busyKeys   map[string]bool
-	creates    map[string]*pendingCreate
-	cleanups   map[string]*call // guarded by the plane registry lock, independent of live calls
+	authority chan struct{}
+	logs      map[string]time.Time
+	busyKeys  map[string]bool
+	creates   map[string]*pendingCreate
+	cleanups  map[string]*call // guarded by the plane registry lock, independent of live calls
 }
 
 func randomToken() string {
@@ -987,11 +983,8 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 			// Run only the generation this control was started for. A
 			// different one was installed by a reservation after an idle
 			// commit retired ours, and has its own control.
-			if p.restart.generation == "" {
-				p.restart.generation = cmp.Or(p.config.Generation, obs.Generation)
-			}
-			if obs.Generation != p.restart.generation {
-				return fmt.Errorf("%w: control runs generation %s, desired is %s", ErrIdleCommitted, p.restart.generation, obs.Generation)
+			if g := p.config.Generation; g != "" && obs.Generation != g {
+				return fmt.Errorf("%w: control runs generation %s, desired is %s", ErrIdleCommitted, g, obs.Generation)
 			}
 		}
 		if err := p.checkRecoveredCoverage(ctx, lease, records, intents); err != nil {
