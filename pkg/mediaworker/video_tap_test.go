@@ -253,6 +253,17 @@ func TestVideoTapContinuity(t *testing.T) {
 		require.Equal(t, []bool{true}, first)
 		require.Equal(t, map[string]uint64{agent.SkipReplay: 2, agent.SkipWaiting: 1}, s.skipped())
 	})
+	t.Run("duplicate window fault", func(t *testing.T) {
+		// The negative-control seam: the replayed keyframe reaches the decoder.
+		s := newTapStream(legacy.DuplicateWindow{SSRC: 7, First: 100, Last: 103})
+		s.t.faults.NoDuplicateWindows = true
+		s.frame(true, -1)
+		s.frame(false, -1)
+		keys, first := s.queued()
+		require.Equal(t, []bool{true, false}, keys)
+		require.Equal(t, []bool{true, false}, first)
+		require.Empty(t, s.skipped())
+	})
 	t.Run("replay after decoding", func(t *testing.T) {
 		for _, replay := range []bool{false, true} { // no window is the control
 			var windows []legacy.DuplicateWindow

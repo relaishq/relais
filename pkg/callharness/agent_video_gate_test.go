@@ -359,9 +359,8 @@ type videoGateReport struct {
 	accountingFailures    []string
 }
 
-// finish hangs up and checks the whole call: checksums, duplicates,
-// latency, rate per 10 s window outside event gaps, and exact accounting
-// per worker object (one call per harness).
+// finish hangs up and checks the whole call (videoGate.report), once each
+// worker object's taps have closed (one call per harness).
 func (r *videoGateRun) finish() videoGateReport {
 	t := r.t
 	time.Sleep(time.Second)
@@ -375,30 +374,68 @@ func (r *videoGateRun) finish() videoGateReport {
 	if r.dead >= 0 {
 		r.restartDead(-1)
 	}
-	rep := videoGateReport{events: r.events}
-	pictures := r.g.log.Pictures(r.id)
+	var workers []videoWorkerStats
+	for w, life := range r.lifetimes {
+		var stats mediaworker.VideoStats
+		require.Eventually(t, func() bool {
+			stats = w.VideoStats()
+			return closedStats(stats)
+		}, 5*time.Second, 10*time.Millisecond)
+		workers = append(workers, videoWorkerStats{life: life, addr: w.LocalAddr().String(), stats: stats, known: true})
+	}
+	rep := r.g.report(r.id, r.events, end, workers)
+	r.closed = true
+	require.NoError(t, r.h.Close())
+	return rep
+}
+
+// videoWorkerStats are one worker object's video counters for one call.
+// known is false when a SIGKILL took the process and its counters.
+type videoWorkerStats struct {
+	life  *workerLifetime
+	addr  string
+	stats mediaworker.VideoStats
+	known bool
+}
+
+// closedStats reports whether every frame the taps took is finished:
+// delivered or skipped by reason.
+func closedStats(s mediaworker.VideoStats) bool {
+	sum := s.Delivered
+	for _, n := range s.Skipped {
+		sum += n
+	}
+	return s.Frames == sum
+}
+
+// report checks a whole call: checksums, duplicates, latency, rate per 10 s
+// window outside event gaps and after each event, and exact accounting per
+// worker object.
+func (g *videoGate) report(id string, events []*videoEvent, end time.Time, workers []videoWorkerStats) videoGateReport {
+	rep := videoGateReport{events: events}
+	pictures := g.log.Pictures(id)
 	rep.pictures = len(pictures)
 	seen := map[[2]uint32]bool{}
 	var latencies []time.Duration
-	r.g.mu.Lock()
+	g.mu.Lock()
 	for _, p := range pictures {
 		key := [2]uint32{p.SSRC, p.Timestamp}
 		if seen[key] {
 			rep.duplicates++
 		}
 		seen[key] = true
-		sent, ok := r.g.sent[key]
+		sent, ok := g.sent[key]
 		switch {
 		case !ok:
 			rep.unmatched++
-		case r.g.ref[sent.Position] != p.Luma:
+		case g.ref[sent.Position] != p.Luma:
 			rep.mismatches++
 		}
 		if ok {
 			latencies = append(latencies, p.DispatchedAt.Sub(sent.At))
 		}
 	}
-	r.g.mu.Unlock()
+	g.mu.Unlock()
 	rep.latencies = latencies
 
 	// Rate after each event: in the steady period that follows its first
@@ -407,7 +444,7 @@ func (r *videoGateRun) finish() videoGateReport {
 	// runner; a stalled adopter delivers none. This covers every event,
 	// including the tail of a call that no full 10 s window reaches.
 	steadyWant := int(videoGateRate * videoGateSteady.Seconds())
-	for _, e := range r.events {
+	for _, e := range events {
 		if !e.found {
 			continue
 		}
@@ -425,12 +462,16 @@ func (r *videoGateRun) finish() videoGateReport {
 	// Rate: deliveries per 10 s window, against Rate times the window's time
 	// outside event gaps (event to first frame).
 	var gaps [][2]time.Time
-	for _, e := range r.events {
+	for _, e := range events {
 		if e.found {
 			gaps = append(gaps, [2]time.Time{e.at, e.first.DispatchedAt})
 		} else {
 			gaps = append(gaps, [2]time.Time{e.at, e.at.Add(videoGateWait)})
 		}
+	}
+	if len(pictures) == 0 {
+		rep.rateFailures = append(rep.rateFailures, "no pictures")
+		return rep
 	}
 	firstPicture := pictures[0].DispatchedAt
 	for from := firstPicture; from.Add(videoGateRateSpan).Before(end); from = from.Add(videoGateRateSpan) {
@@ -461,42 +502,41 @@ func (r *videoGateRun) finish() videoGateReport {
 	// Accounting per worker object: once its tap closed, every frame it
 	// finished was delivered or skipped by reason, and its agents handled
 	// exactly the delivered pictures (plus a Handle that a kill fenced).
-	for w, life := range r.lifetimes {
-		name := life.name
-		var stats mediaworker.VideoStats
-		closed := func() bool {
-			stats = w.VideoStats()
-			sum := stats.Delivered
-			for _, n := range stats.Skipped {
-				sum += n
-			}
-			return stats.Frames == sum
-		}
-		require.Eventually(t, closed, 5*time.Second, 10*time.Millisecond)
-		if stats.Frames == 0 {
-			continue
-		}
+	for _, w := range workers {
+		life := w.life
 		var handled, reported uint64
 		for _, p := range pictures {
-			if p.Worker == name && life.contains(p.DispatchedAt) {
+			if p.Worker == life.name && life.contains(p.DispatchedAt) {
 				handled++
 				for _, n := range p.Skipped {
 					reported += n
 				}
 			}
 		}
+		if !w.known {
+			rep.accounting = append(rep.accounting, fmt.Sprintf("worker %s %s: counters lost with the SIGKILL; agent handled %d, reported skipped %d", life.name, w.addr, handled, reported))
+			continue
+		}
+		stats := w.stats
+		if stats.Frames == 0 {
+			if handled > 0 {
+				// The agent handled pictures this worker never counted: the
+				// counters were not read (for example a renamed metric), so
+				// the books cannot close.
+				rep.accountingFailures = append(rep.accountingFailures, fmt.Sprintf("worker %s %s: agent handled %d pictures but the worker counted no frames", life.name, w.addr, handled))
+			}
+			continue
+		}
 		var skipped uint64
 		for _, n := range stats.Skipped {
 			skipped += n
 		}
-		line := fmt.Sprintf("worker %s %s: frames %d = delivered %d + skipped %d %v; agent handled %d, reported skipped %d", name, w.LocalAddr(), stats.Frames, stats.Delivered, skipped, stats.Skipped, handled, reported)
+		line := fmt.Sprintf("worker %s %s: frames %d = delivered %d + skipped %d %v; agent handled %d, reported skipped %d", life.name, w.addr, stats.Frames, stats.Delivered, skipped, stats.Skipped, handled, reported)
 		rep.accounting = append(rep.accounting, line)
 		if handled < stats.Delivered || handled > stats.Delivered+stats.Skipped[agent.SkipFence] || reported > skipped || stats.Skipped[agent.SkipDisabled] > 0 {
 			rep.accountingFailures = append(rep.accountingFailures, line)
 		}
 	}
-	r.closed = true
-	require.NoError(t, r.h.Close())
 	return rep
 }
 
@@ -582,18 +622,24 @@ func TestVideoAgentGate(t *testing.T) {
 			rep.add(call)
 		}
 		rep.log(t)
-		p50, p95, top := percentile(latencies, 50), percentile(latencies, 95), percentile(latencies, 100)
-		t.Logf("delivery latency (caller send of last packet to Handle dispatch): p50 %v p95 %v max %v over %d pictures", p50, p95, top, len(latencies))
-		require.Len(t, rep.events, 20)
-		for _, e := range rep.events {
-			require.Empty(t, e.failures, "%s %d->%d", e.kind, e.from, e.to)
-		}
-		require.Zero(t, rep.duplicates)
-		require.Zero(t, rep.mismatches+rep.unmatched)
-		require.Empty(t, rep.rateFailures)
-		require.Empty(t, rep.accountingFailures)
-		require.LessOrEqual(t, p95, videoGateLatency, "delivery latency p95")
+		requireVideoGate(t, rep, latencies, 20)
 	})
+}
+
+// requireVideoGate reports delivery latency and fails on any gate.
+func requireVideoGate(t *testing.T, rep videoGateReport, latencies []time.Duration, events int) {
+	t.Helper()
+	p50, p95, top := percentile(latencies, 50), percentile(latencies, 95), percentile(latencies, 100)
+	t.Logf("delivery latency (caller send of last packet to Handle dispatch): p50 %v p95 %v max %v over %d pictures", p50, p95, top, len(latencies))
+	require.Len(t, rep.events, events)
+	for _, e := range rep.events {
+		require.Empty(t, e.failures, "%s %d->%d", e.kind, e.from, e.to)
+	}
+	require.Zero(t, rep.duplicates)
+	require.Zero(t, rep.mismatches+rep.unmatched)
+	require.Empty(t, rep.rateFailures)
+	require.Empty(t, rep.accountingFailures)
+	require.LessOrEqual(t, p95, videoGateLatency, "delivery latency p95")
 }
 
 // loopAfter waits for the caller's next loop-point keyframe after at.

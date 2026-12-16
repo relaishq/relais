@@ -60,6 +60,11 @@ func LumaI420(i420 []byte, width, height int) uint64 {
 // Log keeps the pictures demo agents handled, by session, in a bounded
 // memory diagnostic. Its methods are safe for concurrent use.
 type Log struct {
+	// Sink, when set, also receives each recorded picture, for a diagnostic
+	// that must outlive the worker process: a gate in another process reads
+	// it and survives a SIGKILL of this one. It must return promptly.
+	Sink func(session string, p Picture)
+
 	mu       sync.Mutex
 	sessions map[string][]Picture
 	order    []string
@@ -72,7 +77,15 @@ func (l *Log) Factory(worker string) agent.Factory {
 	}
 }
 
-func (l *Log) add(session string, p Picture) {
+// Add records a picture handled for a session, then passes it to Sink.
+func (l *Log) Add(session string, p Picture) {
+	l.record(session, p)
+	if l.Sink != nil {
+		l.Sink(session, p)
+	}
+}
+
+func (l *Log) record(session string, p Picture) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.sessions == nil {
@@ -112,7 +125,7 @@ func (a *demoAgent) Handle(_ context.Context, e agent.Event) (agent.Effects, err
 	}
 	v := e.Video
 	a.handled++
-	a.log.add(a.session, Picture{Worker: a.worker, SSRC: v.Track.SSRC, Timestamp: v.Timestamp, Index: v.Index,
+	a.log.Add(a.session, Picture{Worker: a.worker, SSRC: v.Track.SSRC, Timestamp: v.Timestamp, Index: v.Index,
 		Width: v.Picture.Rect.Dx(), Height: v.Picture.Rect.Dy(), Luma: Luma(v.Picture), Keyframe: v.Keyframe,
 		FirstAfterWait: v.FirstAfterWait, ArrivedAt: v.ArrivedAt, DispatchedAt: e.At, Skipped: maps.Clone(v.Skipped)})
 	return agent.Effects{}, nil
