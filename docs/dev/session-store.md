@@ -142,6 +142,20 @@ releases membership and wake capacity with the typed outcome `not_admitted`.
 Expired replay rows can then be pruned. A different process answering pending
 is insufficient on its own. Rebuild verifies replacement identity and inventory.
 
+A worker with no registration in this control gives no lookup and no death
+observation. An example is a cold function worker that never relinks after a
+control restart. Its row, and any wake slot it holds, settles by the same rule
+and the same window as a retired instance. The worker refuses the key after
+expiry on its own clock. Before it admits, it reads the dispatch row under the
+dispatching control lease. It indexes a claim before it commits the claim.
+After the window, the complete index read finds a committed claim, refuses
+while a recent uncommitted entry exists, or fences an older entry so that it
+can never commit. A carrier claim also checks the dispatching control lease
+when it commits, so it cannot commit after that tenure ends. A worker that
+relinks inside the window is observed through its original receipt.
+`TestUnregisteredWakeCreateSettlesAfterAbsenceWindow` and
+`TestUnregisteredWakeWorkerRegistersLate` cover the window on both stores and a late relink.
+
 `RebuildStatus.pending_reservations` counts outstanding create reservations
 known to this controller. `unmatched_reservations` counts those whose last
 worker-index observation found no matching claim. `settled_reservations`
