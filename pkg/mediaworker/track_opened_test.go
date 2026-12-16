@@ -3,6 +3,7 @@ package mediaworker
 import (
 	"context"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/pion/srtp/v3"
 	"github.com/relaishq/relais/internal/testowner"
 	"github.com/relaishq/relais/pkg/agent"
+	"github.com/relaishq/relais/pkg/framecache"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
@@ -282,4 +284,57 @@ func TestPacerHoldsUntilTrackOpened(t *testing.T) {
 	require.EqualValues(t, 1, s.state.Audio.Packets)
 	s.mu.Unlock()
 	require.Len(t, rig.wire.packets, 1)
+}
+
+// The review scenario: the old owner's mark write stored an anchored, opened,
+// never-counted echo video track, then it echoed and crashed. The takeover
+// replays the cached group at the moved InitialSeq. Live echo must continue
+// above the replay range, not map below it and fall under ReplayFloor.
+func TestAnchoredOpenedVideoReplayThenLiveEcho(t *testing.T) {
+	w := newTestWorker(t)
+	w.cfg.DisableResumePLI = true
+	receiver := listenTestUDP(t)
+	profile := srtp.ProtectionProfileAeadAes128Gcm
+	keys := testSessionKeys(t, profile)
+	// Anchored on caller sequence 990 at InitialSeq 1000; nothing counted as sent.
+	state := sessionState{ID: "anchored-replay", ICE: iceState{RemoteAddr: receiver.LocalAddr().(*net.UDPAddr).AddrPort()}, SRTP: srtpState{Inbound: map[uint32]uint64{456: 1000}},
+		Video: trackState{MID: "1", ID: "video", SSRC: 123, PayloadType: 96, InitialSeq: 1000, Anchored: true, InboundSSRC: 456, SeqOffset: 10, Opened: true}}
+	sess := sessionFromState(w, state)
+	defer sess.close()
+	sess.srtpIn = testContext(t, keys.RemoteMasterKey, keys.RemoteMasterSalt, profile)
+	sess.srtpOut = testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
+	require.NoError(t, restoreInboundIndex(sess.srtpIn, keys, profile, 456, 1000))
+	require.NoError(t, sess.resumeTrack(&sess.state.Video, ResumeOptions{SequenceMargin: 8192}))
+	var frames []framecache.Frame
+	for i := range 10 {
+		frames = append(frames, framecache.Frame{Timestamp: uint32(3000 + i*3000), EchoTimestamp: 9000, SourceSSRC: 456, Arrival: time.Now(), Keyframe: i == 0,
+			Packets: []framecache.Packet{{SequenceNumber: uint16(991 + i), Marker: true, Payload: []byte{0x10, 0}}}})
+	}
+	require.True(t, sess.reserveReplay(frames, 8192))
+	burst, err := sess.encodeReplay()
+	require.NoError(t, err)
+	sess.sendReplay(burst)
+	callerRx := testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
+	read := func() uint16 {
+		require.NoError(t, receiver.SetReadDeadline(time.Now().Add(time.Second)))
+		buf := make([]byte, 2048)
+		n, _, err := receiver.ReadFromUDP(buf)
+		require.NoError(t, err, "live echo after replay must be sent")
+		var h rtp.Header
+		_, err = callerRx.DecryptRTP(nil, buf[:n], &h)
+		require.NoError(t, err)
+		return h.SequenceNumber
+	}
+	for i := range 10 {
+		require.EqualValues(t, 1000+8192+i, read(), "replay starts at the moved InitialSeq")
+	}
+	reserved := sess.state.Video.HighestSentIndex
+
+	callerTx := testContext(t, keys.RemoteMasterKey, keys.RemoteMasterSalt, profile)
+	raw, err := (&rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 96, SSRC: 456, SequenceNumber: 1001, Timestamp: 1001 * 3000, Marker: true}, Payload: []byte{0x10, 1}}).Marshal()
+	require.NoError(t, err)
+	encrypted, err := callerTx.EncryptRTP(nil, raw, nil)
+	require.NoError(t, err)
+	sess.handleRTP(encrypted)
+	require.Greater(t, uint64(read()), reserved, "first live echo sits above the replay reservation")
 }
