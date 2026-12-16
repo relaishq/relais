@@ -173,7 +173,7 @@ func TestRestartedControlRefusesNewGeneration(t *testing.T) {
 }
 
 // A public create reserves while control's commit waits at the proxy, and
-// relais-signal is killed before the create reaches control. The commit is
+// relais-signal is killed with the create in flight. The commit is
 // refused and control keeps its tenure. After signal restarts, the next
 // create connects in the same generation; the abandoned one never publishes
 // a call.

@@ -633,7 +633,7 @@ holds or cuts the commit script, so each race is placed without sleeps.
 | Control killed after the commit, before its reply | `TestControlCrashAfterIdleCommit` | Generation retired; next call starts a new generation |
 | Commit applied, outcome stays unknown, create reserves a new generation | `TestIdleCommitUnknownOutcomeYieldsToNewGeneration` | Old control reclaims, finds the new generation and exits; the new control serves |
 | Killed after the commit; old unit restarted after a new reservation | `TestRestartedControlRefusesNewGeneration` | Restarted `-generation` control exits with status 0 before it binds or claims; the new control serves without a `pending` retry |
-| Create reserves while the commit waits; signal killed before the create reaches control | `TestSignalCrashBeforeIdleCommit` | Commit refused; after signal restarts the next create connects in the same generation |
+| Create reserves while the commit waits; signal killed with the create in flight | `TestSignalCrashBeforeIdleCommit` | Commit refused; after signal restarts the next create connects in the same generation |
 | Commit applied; create reserves a new generation; signal killed before it reaches the new control | `TestSignalCrashAfterIdleCommit` | After signal restarts the next create connects in the new generation |
 
 Each case checks the control epoch: a refused commit keeps the tenure, and

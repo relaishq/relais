@@ -34,7 +34,8 @@ func TestRetiredGenerationControlNeverListens(t *testing.T) {
 	admin := redis.NewClient(&redis.Options{Addr: addr})
 	defer func() { _ = admin.Close() }()
 	require.NoError(t, admin.HSet(ctx, prefix+"control:{control}:wake", "generation", "current").Err())
-	// Hold control's first store reply, so it is still starting when probed.
+	// Hold control's first store reply (likely the connection handshake, before
+	// the generation read), so it is still starting when probed.
 	first, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	proxy := observeStoreReplies(t, addr, func([]string, []byte) bool {
