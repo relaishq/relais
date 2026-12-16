@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pion/rtp"
+	"github.com/pion/srtp/v3"
 	"github.com/relaishq/relais/internal/testowner"
 	"github.com/relaishq/relais/pkg/agent"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -94,7 +95,10 @@ func openedTrackCrashBeforeFirstSend(t *testing.T, store sessionstore.Store) {
 	owner, _ := openingSession(t, store, lease)
 	started := time.Now()
 	require.False(t, sendableAudio(owner), "the first packet waits for the durable mark")
-	require.Eventually(t, func() bool { return sendableAudio(owner) }, 2*time.Second, time.Millisecond)
+	for !sendableAudio(owner) {
+		require.Less(t, time.Since(started), 2*time.Second)
+		time.Sleep(20 * time.Microsecond)
+	}
 	t.Logf("TRACK_OPEN_HOLD store=%T hold=%s", store, time.Since(started))
 	stored := storedTracks(t, store, snap.State.ID)
 	require.True(t, stored.Audio.Opened)
@@ -153,4 +157,129 @@ func TestTrackOpenedWriteFailureSendsNothing(t *testing.T) {
 	require.EqualValues(t, owner.state.Audio.InitialSeq, owner.state.Audio.HighestSentIndex)
 	owner.mu.Unlock()
 	require.Len(t, wire.packets, 1)
+}
+
+func callerPacket(t *testing.T, caller *srtp.Context, payloadType uint8, seq uint16) []byte {
+	t.Helper()
+	raw, err := (&rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: payloadType, SequenceNumber: seq, SSRC: 456 + uint32(payloadType)}, Payload: []byte{1, 2, 3}}).Marshal()
+	require.NoError(t, err)
+	encrypted, err := caller.EncryptRTP(nil, raw, nil)
+	require.NoError(t, err)
+	return encrypted
+}
+
+// echoContexts returns the caller's sending context and a receiver for the
+// worker's echoes, both keyed from the session's DTLS state.
+func echoContexts(t *testing.T, s *session) (caller, receiver *srtp.Context) {
+	t.Helper()
+	s.mu.Lock()
+	connection, ok := s.dtlsConn.ConnectionState()
+	config := srtp.Config{Profile: s.state.SRTP.Profile}
+	s.mu.Unlock()
+	require.True(t, ok)
+	require.NoError(t, config.ExtractSessionKeysFromDTLS(&connection, false))
+	return testContext(t, config.Keys.RemoteMasterKey, config.Keys.RemoteMasterSalt, config.Profile),
+		testContext(t, config.Keys.LocalMasterKey, config.Keys.LocalMasterSalt, config.Profile)
+}
+
+func echoSequence(t *testing.T, receiver *srtp.Context, wire *dtlsWireConn) uint16 {
+	t.Helper()
+	plain, err := receiver.DecryptRTP(nil, dtlsPacket(t, wire), nil)
+	require.NoError(t, err)
+	var p rtp.Packet
+	require.NoError(t, p.Unmarshal(plain))
+	return p.SequenceNumber
+}
+
+func trackSendable(s *session, track *trackState) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.trackSendableLocked(track)
+}
+
+// Echo anchors its rewrite offsets on the held first packet, so the mark write
+// stores Anchored && Opened && Packets == 0. The old owner then echoes and
+// crashes before a checkpoint records Packets > 0. The takeover margin must
+// move the echo mapping too, not only InitialSeq.
+func TestEchoHoldThenTakeoverMovesAnchoredMapping(t *testing.T) {
+	ctx := context.Background()
+	store := sessionstore.NewMemory()
+	snap := dtlsFixture(t)
+	lease, err := store.Claim(ctx, snap.State.ID, testowner.ID("worker-0"), time.Hour)
+	require.NoError(t, err)
+	owner, wire := openingSession(t, store, lease)
+	caller, receiver := echoContexts(t, owner)
+	initial := snap.State.Audio.InitialSeq
+
+	owner.handleRTP(callerPacket(t, caller, 111, 100))
+	require.Empty(t, wire.packets, "held: the first echo waits for the durable mark")
+	require.Eventually(t, func() bool { return trackSendable(owner, &owner.state.Audio) }, 2*time.Second, time.Millisecond)
+	marked, err := store.GetState(ctx, snap.State.ID)
+	require.NoError(t, err)
+	owner.handleRTP(callerPacket(t, caller, 111, 101))
+	require.Equal(t, initial+1, echoSequence(t, receiver, wire), "release keeps the anchored source mapping")
+
+	lease, err = store.Transfer(ctx, lease, testowner.ID("worker-1"), time.Hour)
+	require.NoError(t, err)
+	saved, err := decodeSnapshot(marked)
+	require.NoError(t, err)
+	require.True(t, saved.State.Audio.Anchored && saved.State.Audio.Opened)
+	require.Zero(t, saved.State.Audio.Packets)
+	restored, restoredWire := dtlsCheckpointSession(t, store, *saved, lease, ResumeOptions{Kind: agent.Takeover, SequenceMargin: 8192})
+	restored.handleRTP(callerPacket(t, caller, 111, 102))
+	require.Equal(t, initial+2+8192, echoSequence(t, receiver, restoredWire), "the echo must not reuse the old owner's indexes")
+}
+
+// The gate sends no keyframe request at release: a cut first picture recovers
+// through the receiver's own request, keeping keyframe-request counts as before.
+func TestHeldVideoReleaseSendsNoKeyframeRequest(t *testing.T) {
+	ctx := context.Background()
+	store := sessionstore.NewMemory()
+	snap := dtlsFixture(t)
+	lease, err := store.Claim(ctx, snap.State.ID, testowner.ID("worker-0"), time.Hour)
+	require.NoError(t, err)
+	owner, wire := openingSession(t, store, lease)
+	caller, receiver := echoContexts(t, owner)
+	owner.handleRTP(callerPacket(t, caller, 96, 7000))
+	require.Empty(t, wire.packets)
+	require.Eventually(t, func() bool { return trackSendable(owner, &owner.state.Video) }, 2*time.Second, time.Millisecond)
+	owner.handleRTP(callerPacket(t, caller, 96, 7001))
+	require.Equal(t, snap.State.Video.InitialSeq+1, echoSequence(t, receiver, wire))
+	require.Empty(t, wire.packets, "no PLI follows the first released video packet")
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	require.Zero(t, owner.state.Video.SRTCPIndex)
+}
+
+// The v2 pacer holds queued output, and the acknowledged mark wakes it.
+func TestPacerHoldsUntilTrackOpened(t *testing.T) {
+	rig := catchUpPlaybackRig(t, false, 2)
+	s := rig.s
+	s.mu.Lock()
+	s.state.Audio.Opened = false
+	s.mu.Unlock()
+	require.NoError(t, s.unit.checkpoint.persist(s.ctx, checkpointRequired))
+	select {
+	case <-s.unit.agent.v2.wakePlayback:
+	default:
+	}
+	delay, err := s.paceOne()
+	require.NoError(t, err)
+	require.Equal(t, time.Hour, delay)
+	require.Zero(t, s.state.Audio.Packets)
+	require.Empty(t, rig.wire.packets)
+	done := make(chan struct{})
+	go func() { defer close(done); s.unit.checkpoint.run(s.ctx) }()
+	t.Cleanup(func() { s.cancel(); <-done })
+	select {
+	case <-s.unit.agent.v2.wakePlayback:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the acknowledged mark did not wake the pacer")
+	}
+	_, err = s.paceOne()
+	require.NoError(t, err)
+	s.mu.Lock()
+	require.EqualValues(t, 1, s.state.Audio.Packets)
+	s.mu.Unlock()
+	require.Len(t, rig.wire.packets, 1)
 }

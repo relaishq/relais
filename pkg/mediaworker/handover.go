@@ -800,6 +800,10 @@ func (s *session) resumeTrack(track *trackState, opts ResumeOptions) error {
 		}
 		track.AdvanceSinceSend += uint32(opts.SequenceMargin)
 		track.InitialSeq += opts.SequenceMargin
+		if track.Anchored {
+			// Echo anchors on the packet the gate held, before its first send.
+			track.SeqOffset += opts.SequenceMargin
+		}
 		if opts.SequenceMargin > 0 {
 			if err := restoreOutboundIndex(s.srtpOut, track.SSRC, initial-1); err != nil {
 				return err

@@ -210,9 +210,25 @@ treats tracks in two ways:
 - `Opened` or `Packets > 0`: the existing margin and budget rules apply
   unchanged, including the unsent-stream wrap runway.
 
+Echo anchors its rewrite offsets on the first held packet, so a marked
+snapshot can be anchored with `Packets == 0`. Takeover then moves `SeqOffset`
+by the margin together with `InitialSeq`, as it does for a sent track.
+
 The cost is one required checkpoint write per track per call, before its first
-packet, about one store round trip. Echo drops packets while held, so a video
-receiver may need its own keyframe request for a cut first picture; the v2
-pacer holds its queue; legacy agent output is dropped. Without a relay there
-is no store and no crash takeover, so a track opens at once. The v10 component
-transport layout gains the one-byte `Opened` field at the end of each track.
+packet. The hold is that whole write: store clock plus sequence and put
+(legacy) or store clock plus commit (v10), plus any wait for a write already
+in flight, so two to three or more store round trips. Measured on a local Redis
+(legacy layout, loaded host): 0.34 to 0.60 ms. A remote Redis with a few
+milliseconds of RTT makes it roughly 10 to 30 ms. While held, echo drops
+packets. The worker does not request a keyframe at release: a cut first
+picture, only at call start, recovers through the receiver's own keyframe
+request, about one RTT plus an encode. The v2 pacer holds its queue and wakes on release; legacy
+agent output is dropped. A not-yet-sent track therefore stays silent for a
+whole store outage: echo and legacy agent output are dropped, and the v2 pacer
+holds, so its queue applies backpressure. Without a session store there is no
+crash takeover, so a track opens at once. The v10 component transport layout
+gains the one-byte `Opened` field at the end of each track.
+
+Snapshots written before #738 have no `Opened` field, so they read as unmarked;
+they are not safe to take over without the margin. Nobody runs Relais yet, so
+there is no upgrade path for them.
