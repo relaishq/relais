@@ -45,9 +45,37 @@ type commitProxy struct {
 	// failRereads answers control's reread of the desired generation with an
 	// error, so a lost commit reply stays unknown while Redis is reachable.
 	failRereads atomic.Bool
-	mu          sync.Mutex
-	conns       []net.Conn
-	wg          sync.WaitGroup
+	// held, while open, keeps every command in the proxy unanswered, as a
+	// blocked store would. Closing it delivers them in order.
+	heldMu sync.Mutex
+	held   chan struct{}
+	mu     sync.Mutex
+	conns  []net.Conn
+	wg     sync.WaitGroup
+}
+
+func (p *commitProxy) hold() {
+	p.heldMu.Lock()
+	defer p.heldMu.Unlock()
+	p.held = make(chan struct{})
+}
+
+func (p *commitProxy) release(t *testing.T) {
+	t.Helper()
+	p.heldMu.Lock()
+	defer p.heldMu.Unlock()
+	require.NotNil(t, p.held, "release without hold")
+	close(p.held)
+	p.held = nil
+}
+
+func (p *commitProxy) wait() {
+	p.heldMu.Lock()
+	held := p.held
+	p.heldMu.Unlock()
+	if held != nil {
+		<-held
+	}
 }
 
 func newCommitProxy(t *testing.T, target string, hook commitHook) *commitProxy {
@@ -72,6 +100,12 @@ func newCommitProxy(t *testing.T, target string, hook commitHook) *commitProxy {
 			_ = c.Close()
 		}
 		p.mu.Unlock()
+		p.heldMu.Lock()
+		if p.held != nil {
+			close(p.held)
+			p.held = nil
+		}
+		p.heldMu.Unlock()
 		p.wg.Wait()
 	})
 	return p
@@ -140,6 +174,7 @@ func (p *commitProxy) serve(in net.Conn) {
 			filter = func([]byte) []byte { return []byte("-ERR injected reread failure\r\n") }
 		}
 		filters <- filter
+		p.wait()
 		if _, err := out.Write(raw); err != nil {
 			return
 		}
@@ -179,12 +214,53 @@ func lateStop(t *testing.T, socket string, cmd relayruntime.Stop) relayruntime.R
 	return receipt
 }
 
+// coldRefusal is a public create's non-201 reply.
+type coldRefusal struct {
+	status   int
+	code, id string
+	at       time.Time
+}
+
+// coldRefusals records the last refused public create.
+type coldRefusals struct {
+	mu      sync.Mutex
+	refusal coldRefusal
+}
+
+func (c *coldRefusals) observe(base http.RoundTripper) http.RoundTripper {
+	return signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err != nil || r.Method != "POST" || r.URL.Path != "/calls" || resp.StatusCode == http.StatusCreated {
+			return resp, err
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		var failure privateapi.Failure
+		_ = json.Unmarshal(body, &failure)
+		c.mu.Lock()
+		c.refusal = coldRefusal{status: resp.StatusCode, code: failure.Code, id: resp.Header.Get(requestIDHeader), at: time.Now()}
+		c.mu.Unlock()
+		return resp, nil
+	})
+}
+
+func (c *coldRefusals) last() coldRefusal {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.refusal
+}
+
 // retryPending retries a create that ended in the retryable pending reply,
 // as the reply instructs: the identical message with the same request ID,
 // until the request's context ends. An old generation's control can accept a
 // connection and exit before serving it; the signal frontend cannot tell
-// whether that create was sent, so it answers pending.
-func retryPending(base http.RoundTripper) http.RoundTripper {
+// whether that create was sent, so it answers pending. A non-nil resume
+// delays each retry until it is closed, as a caller waits out an outage.
+func retryPending(base http.RoundTripper, resume <-chan struct{}) http.RoundTripper {
 	return signalTransportFunc(func(r *http.Request) (*http.Response, error) {
 		for {
 			resp, err := base.RoundTrip(r)
@@ -201,6 +277,12 @@ func retryPending(base http.RoundTripper) http.RoundTripper {
 			if json.Unmarshal(body, &failure) != nil || failure.Code != "pending" || key == "" {
 				resp.Body = io.NopCloser(bytes.NewReader(body))
 				return resp, nil
+			}
+			if resume != nil {
+				select {
+				case <-r.Context().Done():
+				case <-resume:
+				}
 			}
 			select {
 			case <-r.Context().Done():

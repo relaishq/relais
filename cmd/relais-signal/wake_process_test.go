@@ -29,10 +29,13 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"github.com/relaishq/relais/internal/clusterprocess"
+	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/redistestenv"
 	"github.com/relaishq/relais/internal/relayruntime"
+	"github.com/relaishq/relais/internal/workerauth"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/relaishq/relais/pkg/storage"
 	"github.com/stretchr/testify/require"
@@ -189,8 +192,35 @@ func TestSignalCrashAfterIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit-signal-crash-after")
 }
 
+// The store is blocked on activation's connection when the first public
+// create arrives, for longer than the 10 s request budget. The caller gets a
+// typed startup_unavailable within the budget. The held reservation commits
+// late, expires undispatched and is reclaimed, so it keeps nothing awake:
+// the next create connects and the worker still retires after it.
+func TestColdCreateWhileStoreBlocked(t *testing.T) {
+	testColdFirstCall(t, "wake-store-blocked")
+}
+
+// The service manager fails to start control for the first public create.
+// The caller gets a typed startup_unavailable at once, activation abandons
+// its reservation, and the next create connects once starts succeed again.
+func TestColdCreateWhileUnitStartFails(t *testing.T) {
+	testColdFirstCall(t, "wake-driver-failed")
+}
+
+// The store blocks for control and activation just after a cold wake has
+// reserved and activation has asked to start control. Activation cannot
+// confirm or abandon its reservation, so the caller gets a typed, retryable
+// pending within the budget. Once the store returns, control starts, the
+// next create connects and the stale reservation keeps nothing awake.
+func TestColdCreateWhileStoreBlocksDuringStartup(t *testing.T) {
+	testColdFirstCall(t, "wake-store-blocked-startup")
+}
+
 func testColdFirstCall(t *testing.T, mode string) {
 	dialOut := mode == "retire-dial-out"
+	// Fault modes make a dependency unavailable for the first public create.
+	fault := strings.HasPrefix(mode, "wake-")
 	// Commit modes stop every participant; the variants race the commit itself.
 	commit := strings.HasPrefix(mode, "commit")
 	refused := mode == "commit-before" || mode == "commit-signal-crash-before"
@@ -199,7 +229,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	// control has exited.
 	raced := mode == "commit-after" || mode == "commit-unknown" || mode == "commit-crash-restart" || mode == "commit-signal-crash-after"
 	relayIdle := mode == "retire-standby" || mode == "retire-forwarder" || commit
-	export, idle := mode == "usage", mode == "retire-worker" || dialOut || relayIdle
+	export, idle := mode == "usage", mode == "retire-worker" || dialOut || relayIdle || fault
 	if testing.Short() {
 		t.Skip("standalone activation and control processes")
 	}
@@ -226,7 +256,11 @@ func testColdFirstCall(t *testing.T, mode string) {
 	manager := &clusterprocess.Manager{}
 	defer manager.Stop(false)
 	prefix := "public-wake:" + rand.Text() + ":"
-	env := append(os.Environ(), "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix, "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
+	// The test also signs worker commands as control does.
+	t.Setenv("RELAIS_WORKER_CREDENTIAL", rand.Text())
+	credential, err := workerauth.Load()
+	require.NoError(t, err)
+	env := append(os.Environ(), "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix, "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
 	start := func(name string, args ...string) clusterprocess.Ready {
 		proc, err := manager.Start(dir, name, env, args...)
 		require.NoError(t, err)
@@ -306,6 +340,8 @@ func testColdFirstCall(t *testing.T, mode string) {
 	// holdControls queues control starts without running them, as systemd
 	// queues a start job; the supervisor's next start request runs it.
 	var holdControls atomic.Bool
+	// failStarts fails every control unit start, as a broken unit would.
+	var failStarts atomic.Bool
 	var unitMu sync.Mutex
 	controls := map[string]*clusterprocess.Child{}
 	launches := 0
@@ -348,6 +384,20 @@ func testColdFirstCall(t *testing.T, mode string) {
 		}
 		proxy := newCommitProxy(t, addr, hook)
 		controlEnv = append(slices.Clone(env), "RELAIS_REDIS_ADDR="+proxy.Addr())
+	}
+	// storeProxy stands for the store in the store fault modes. Before a
+	// cold wake reserves, only activation uses the store; once it has
+	// reserved, control does too.
+	activationStore := addr
+	var storeProxy *commitProxy
+	var blockAtStart atomic.Bool
+	if mode == "wake-store-blocked" || mode == "wake-store-blocked-startup" {
+		storeProxy = newCommitProxy(t, addr, commitHook{})
+		activationStore = storeProxy.Addr()
+	}
+	if mode == "wake-store-blocked-startup" {
+		controlEnv = append(slices.Clone(env), "RELAIS_REDIS_ADDR="+storeProxy.Addr())
+		blockAtStart.Store(true)
 	}
 	if idle {
 		units["relais-worker@0.service"] = &idleUnit{args: workerArgs}
@@ -398,6 +448,10 @@ func testColdFirstCall(t *testing.T, mode string) {
 			http.Error(w, "unknown unit", http.StatusConflict)
 			return
 		}
+		if failStarts.Load() {
+			http.Error(w, "unit start failed", http.StatusServiceUnavailable)
+			return
+		}
 		if holdControls.Load() {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -413,6 +467,10 @@ func testColdFirstCall(t *testing.T, mode string) {
 			launches++
 			if proxied == "" {
 				proxied = generation
+			}
+			if blockAtStart.CompareAndSwap(true, false) {
+				// The store blocks once the reservation has committed.
+				storeProxy.hold()
 			}
 			unitEnv := env
 			if generation == proxied {
@@ -448,7 +506,7 @@ done
 	if relayIdle {
 		activateArgs = append(activateArgs, "-idle-relay=a", "-idle-relay=b")
 	}
-	_, err = manager.Start(dir, "activate", []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "RELAIS_REDIS_ADDR=" + addr, "RELAIS_REDIS_PREFIX=" + prefix, "RELAIS_REDIS_USERNAME=" + user, "RELAIS_REDIS_PASSWORD=" + password}, activateArgs...)
+	_, err = manager.Start(dir, "activate", []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "RELAIS_REDIS_ADDR=" + activationStore, "RELAIS_REDIS_PREFIX=" + prefix, "RELAIS_REDIS_USERNAME=" + user, "RELAIS_REDIS_PASSWORD=" + password}, activateArgs...)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { _, err := os.Stat(socket); return err == nil }, 5*time.Second, 20*time.Millisecond)
 	signalAddr, err := clusterprocess.FreeTCP()
@@ -470,11 +528,19 @@ done
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}
 	defer transport.CloseIdleConnections()
 	var signalTransport http.RoundTripper = authenticatedTransport{base: transport}
+	var refusals coldRefusals
+	signalTransport = refusals.observe(signalTransport)
 	if mode == "commit-after" || mode == "commit-unknown" {
 		// The old generation's control is still running when signal sends
 		// it the create, and can accept the connection and exit before
 		// serving it.
-		signalTransport = retryPending(signalTransport)
+		signalTransport = retryPending(signalTransport, nil)
+	}
+	// The startup fault's caller retries its pending create with the same
+	// request ID once the store is back.
+	storeBack := make(chan struct{})
+	if mode == "wake-store-blocked-startup" {
+		signalTransport = retryPending(signalTransport, storeBack)
 	}
 	client := &http.Client{Transport: replayColdAnswer(signalTransport)}
 	publicURL := "https://" + signalAddr
@@ -503,11 +569,83 @@ done
 	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: publicURL + "/calls", HTTPClient: client, RelayAddr: netip.MustParseAddrPort(relay.Media)}})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, h.Close()) }()
+	var abandoned []string
+	// retried is the startup fault's first create after its retry connects.
+	var retried *callharness.Call
+	if fault {
+		switch mode {
+		case "wake-store-blocked":
+			storeProxy.hold()
+		case "wake-driver-failed":
+			failStarts.Store(true)
+		}
+		sent := time.Now()
+		dialed := make(chan error, 1)
+		go func() {
+			c, err := h.Dial(ctx, callharness.CallOptions{})
+			retried = c
+			dialed <- err
+		}()
+		var refusal coldRefusal
+		require.Eventually(t, func() bool { refusal = refusals.last(); return refusal.at.After(sent) }, 15*time.Second, 5*time.Millisecond)
+		t.Logf("%s refused after %v", mode, refusal.at.Sub(sent))
+		// A typed, retryable outcome for an undispatched first request,
+		// well inside the 10 s request budget.
+		require.Equal(t, http.StatusServiceUnavailable, refusal.status)
+		switch mode {
+		case "wake-store-blocked":
+			// The 3 s store read timeout.
+			require.Equal(t, "startup_unavailable", refusal.code)
+			require.Less(t, refusal.at.Sub(sent), 6*time.Second)
+		case "wake-store-blocked-startup":
+			// Activation reserved and started control, but cannot read the
+			// generation (3 s) or abandon its reservation (3 s): the outcome
+			// is uncertain.
+			require.Equal(t, "pending", refusal.code)
+			require.Less(t, refusal.at.Sub(sent), requestTimeout)
+		case "wake-driver-failed":
+			require.Equal(t, "startup_unavailable", refusal.code)
+			require.Less(t, refusal.at.Sub(sent), 2*time.Second)
+		}
+		require.NotEmpty(t, refusal.id)
+		key, _, _ := strings.Cut(refusal.id, "~")
+		if mode != "wake-store-blocked-startup" {
+			require.Error(t, receive(t, dialed))
+			abandoned = append(abandoned, key)
+		}
+		if storeProxy != nil {
+			// Keep the store blocked past the request budget, then deliver
+			// the held commands: the reservation commits after its caller
+			// was answered.
+			time.Sleep(time.Until(sent.Add(requestTimeout + time.Second)))
+			storeProxy.release(t)
+			if mode == "wake-store-blocked-startup" {
+				// The same request ID, retried as the pending reply asks,
+				// creates the call once.
+				close(storeBack)
+				require.NoError(t, receive(t, dialed))
+				require.True(t, admin.HExists(ctx, prefix+"control:{control}:creates", "record:"+key).Val(), "the retry created under the original request ID")
+			}
+			if mode == "wake-store-blocked" {
+				require.Eventually(t, func() bool { return admin.HExists(ctx, wakeHash, "request:"+key).Val() }, 5*time.Second, 5*time.Millisecond, "the held reservation commits late")
+			}
+		} else {
+			// Activation abandoned its reservation; supervision keeps
+			// retrying the reserved generation until a start succeeds.
+			require.False(t, admin.HExists(ctx, wakeHash, "request:"+key).Val())
+			require.NotEmpty(t, admin.HGet(ctx, wakeHash, "generation").Val())
+			require.Zero(t, starts.Load())
+			failStarts.Store(false)
+		}
+	}
 	dialCtx, stop := context.WithTimeout(ctx, 12*time.Second)
 	defer stop()
-	call, err := h.Dial(dialCtx, callharness.CallOptions{})
+	call := retried
+	if call == nil {
+		call, err = h.Dial(dialCtx, callharness.CallOptions{})
+		require.NoError(t, err)
+	}
 	dialComplete := time.Now()
-	require.NoError(t, err)
 	require.EqualValues(t, 1, starts.Load())
 	mediaCtx := ctx
 	if export {
@@ -527,16 +665,36 @@ done
 	if idle {
 		first, count := workerAt()
 		require.Equal(t, 1, count)
+		// A reservation that committed late keeps the deployment awake only
+		// until it expires undispatched, about 10 s after it commits.
+		exitWait := 10 * time.Second
+		if storeProxy != nil {
+			exitWait = 25 * time.Second
+		}
 		select {
 		case <-first.Done():
 			require.NoError(t, first.Err())
-		case <-time.After(10 * time.Second):
+		case <-time.After(exitWait):
 			t.Fatal("worker did not exit after the first call")
+		}
+		for _, key := range abandoned {
+			require.False(t, admin.HExists(ctx, wakeHash, "request:"+key).Val(), "the failed create's reservation was reclaimed")
 		}
 		retirement := prefix + "control:{control}:retirement"
 		require.True(t, admin.HExists(ctx, retirement, "worker:0").Val())
 		generation, err := admin.HGet(ctx, wakeHash, "generation").Result()
 		require.NoError(t, err)
+		// The stop control sent this worker, with control's authority then.
+		var retired mediaworker.IdleWorkerRecord
+		require.NoError(t, json.Unmarshal([]byte(admin.HGet(ctx, prefix+"control:{control}", "record:idle-worker:0").Val()), &retired))
+		lease := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
+		holder, ok := lease[0].(string)
+		require.True(t, ok, "control holder")
+		epoch, ok := lease[1].(string)
+		require.True(t, ok, "control epoch")
+		authority, err := strconv.ParseUint(epoch, 10, 64)
+		require.NoError(t, err)
+		lateWorkerStop := mediaworker.IdleWorkerCommand{Target: retired.Target, Authority: sessionstore.ControlLease{Holder: holder, Epoch: authority}}
 		// Deliver an already queued start after the old unit has exited. It
 		// must exit without binding either retained address under this proposal.
 		stale, err := manager.Start(dir, "delayed-start", env, workerArgs...)
@@ -599,7 +757,6 @@ done
 			require.Error(t, receive(t, failed), "the in-flight create ends with signal")
 			return request
 		}
-		var abandoned []string
 		switch mode {
 		case "commit-before":
 			commitGeneration, sequence, cutoff := commitArgs(receive(t, atCommit))
@@ -784,6 +941,20 @@ done
 			for _, member := range stopped {
 				require.NotEqual(t, member.instance, status.Instance)
 			}
+		}
+		if !dialOut {
+			// The stop for the retired worker, and its close, arrive late at
+			// the relaunched process on the same name and addresses. Both are
+			// refused, and that process keeps serving the call.
+			workerClient := credential.WorkerClient(&http.Client{}, "0")
+			for _, closing := range []bool{false, true} {
+				cmd := lateWorkerStop
+				cmd.Close = closing
+				var got mediaworker.IdleWorkerTarget
+				err := privateapi.Do(ctx, workerClient, workerURL, http.MethodPost, "/idle-retirement", cmd, &got, mediaworker.RemoteErrors)
+				require.ErrorIs(t, err, mediaworker.ErrStaleTenure, "close=%v", closing)
+			}
+			require.False(t, exited(second), "a late stop stopped the relaunched worker")
 		}
 		require.NoError(t, next.SendMedia(wakeCtx, 300*time.Millisecond))
 		returned, err := next.Hangup(wakeCtx)
