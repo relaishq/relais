@@ -165,20 +165,39 @@ func TestIdleCommitUnknownOutcomeYieldsToNewGeneration(t *testing.T) {
 
 // Control is killed after its commit applied, a create reserves a new
 // generation, and the service manager restarts the old generation's unit
-// (Restart=on-failure). That control exits instead of adopting the new
-// generation, whose own control then serves the call.
+// (Restart=on-failure). That control exits before it binds its listener or
+// claims, so the create is refused rather than reset and needs no retry.
+// The new generation's own control then serves the call.
 func TestRestartedControlRefusesNewGeneration(t *testing.T) {
 	testColdFirstCall(t, "commit-crash-restart")
+}
+
+// A public create reserves while control's commit waits at the proxy, and
+// relais-signal is killed before the create reaches control. The commit is
+// refused and control keeps its tenure. After signal restarts, the next
+// create connects in the same generation; the abandoned one never publishes
+// a call.
+func TestSignalCrashBeforeIdleCommit(t *testing.T) {
+	testColdFirstCall(t, "commit-signal-crash-before")
+}
+
+// The commit applies, a public create reserves a new generation before
+// control receives the reply, and relais-signal is killed before the create
+// reaches the new control. After signal restarts, the next create connects
+// in the new generation; the abandoned one never publishes a call.
+func TestSignalCrashAfterIdleCommit(t *testing.T) {
+	testColdFirstCall(t, "commit-signal-crash-after")
 }
 
 func testColdFirstCall(t *testing.T, mode string) {
 	dialOut := mode == "retire-dial-out"
 	// Commit modes stop every participant; the variants race the commit itself.
 	commit := strings.HasPrefix(mode, "commit")
-	committed := commit && mode != "commit-before" && mode != "commit-crash"
+	refused := mode == "commit-before" || mode == "commit-signal-crash-before"
+	committed := commit && !refused && mode != "commit-crash"
 	// In these modes a create reserves the next generation before the old
 	// control has exited.
-	raced := mode == "commit-after" || mode == "commit-unknown" || mode == "commit-crash-restart"
+	raced := mode == "commit-after" || mode == "commit-unknown" || mode == "commit-crash-restart" || mode == "commit-signal-crash-after"
 	relayIdle := mode == "retire-standby" || mode == "retire-forwarder" || commit
 	export, idle := mode == "usage", mode == "retire-worker" || dialOut || relayIdle
 	if testing.Short() {
@@ -290,7 +309,11 @@ func testColdFirstCall(t *testing.T, mode string) {
 	var unitMu sync.Mutex
 	controls := map[string]*clusterprocess.Child{}
 	launches := 0
+	// controlEnv reaches Redis through the commit proxy. Only the first
+	// generation's control uses it, so an injected reread failure never
+	// reaches a later generation's startup check.
 	controlEnv := env
+	proxied := ""
 	// Hooks at control's first idle commit. Each signals the test, which
 	// places the racing create or crash and then releases the hook.
 	atCommit, commitReply := make(chan []string, 1), make(chan []byte, 1)
@@ -305,11 +328,11 @@ func testColdFirstCall(t *testing.T, mode string) {
 	}
 	var hook commitHook
 	switch mode {
-	case "commit-before":
+	case "commit-before", "commit-signal-crash-before":
 		hook.before = func(args []string) bool { atCommit <- args; return waitRelease() }
 	case "commit-crash":
 		hook.before = func(args []string) bool { atCommit <- args; waitRelease(); return false }
-	case "commit-after":
+	case "commit-after", "commit-signal-crash-after":
 		hook.reply = func(reply []byte) bool { commitReply <- reply; return waitRelease() }
 	case "commit-lost":
 		hook.reply = func(reply []byte) bool { commitReply <- reply; return false }
@@ -388,7 +411,14 @@ func testColdFirstCall(t *testing.T, mode string) {
 				starts.Add(1)
 			}
 			launches++
-			child, err := manager.Start(dir, fmt.Sprintf("control-%d", launches), controlEnv, controlUnit(generation)...)
+			if proxied == "" {
+				proxied = generation
+			}
+			unitEnv := env
+			if generation == proxied {
+				unitEnv = controlEnv
+			}
+			child, err := manager.Start(dir, fmt.Sprintf("control-%d", launches), unitEnv, controlUnit(generation)...)
 			if err != nil {
 				http.Error(w, "control start failed", http.StatusServiceUnavailable)
 				return
@@ -423,20 +453,27 @@ done
 	require.Eventually(t, func() bool { _, err := os.Stat(socket); return err == nil }, 5*time.Second, 20*time.Millisecond)
 	signalAddr, err := clusterprocess.FreeTCP()
 	require.NoError(t, err)
-	certPath := filepath.Join(dir, "signal.pem")
-	signal, err := manager.Start(dir, "signal", []string{"RELAIS_SIGNAL_TOKEN=" + testToken}, filepath.Join(dir, "relais-signal"),
-		"-listen", signalAddr, "-control", target.String(), "-activation-socket", socket, "-advertise-ips", "127.0.0.1", "-cert-out", certPath)
-	require.NoError(t, err)
-	require.NoError(t, signal.WaitLog(ctx, "certificate_sha256="))
-	cert, err := os.ReadFile(certPath)
-	require.NoError(t, err)
 	roots := x509.NewCertPool()
-	require.True(t, roots.AppendCertsFromPEM(cert))
+	// Each run generates a certificate; the caller trusts every run's.
+	startSignal := func(name string) *clusterprocess.Child {
+		certPath := filepath.Join(dir, name+".pem")
+		signal, err := manager.Start(dir, name, []string{"RELAIS_SIGNAL_TOKEN=" + testToken}, filepath.Join(dir, "relais-signal"),
+			"-listen", signalAddr, "-control", target.String(), "-activation-socket", socket, "-advertise-ips", "127.0.0.1", "-cert-out", certPath)
+		require.NoError(t, err)
+		require.NoError(t, signal.WaitLog(ctx, "certificate_sha256="))
+		cert, err := os.ReadFile(certPath)
+		require.NoError(t, err)
+		require.True(t, roots.AppendCertsFromPEM(cert))
+		return signal
+	}
+	signal := startSignal("signal")
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}
 	defer transport.CloseIdleConnections()
 	var signalTransport http.RoundTripper = authenticatedTransport{base: transport}
-	if raced {
-		// The old generation's control may reset a create it never served.
+	if mode == "commit-after" || mode == "commit-unknown" {
+		// The old generation's control is still running when signal sends
+		// it the create, and can accept the connection and exit before
+		// serving it.
 		signalTransport = retryPending(signalTransport)
 	}
 	client := &http.Client{Transport: replayColdAnswer(signalTransport)}
@@ -541,6 +578,28 @@ done
 		unitMu.Lock()
 		firstControl := controls[generation]
 		unitMu.Unlock()
+		// crashSignal sends a create, waits until it has reserved (ready
+		// reports the store state), kills signal with the create in flight
+		// and returns the create's request ID.
+		crashSignal := func(ready func() bool) string {
+			before := admin.HKeys(ctx, wakeHash).Val()
+			failed := make(chan error, 1)
+			go func() { _, err := h.Dial(wakeCtx, callharness.CallOptions{}); failed <- err }()
+			var request string
+			require.Eventually(t, func() bool {
+				for _, field := range admin.HKeys(ctx, wakeHash).Val() {
+					if strings.HasPrefix(field, "request:") && !slices.Contains(before, field) {
+						request = strings.TrimPrefix(field, "request:")
+					}
+				}
+				return request != "" && ready()
+			}, 10*time.Second, 5*time.Millisecond)
+			require.NoError(t, signal.Signal(syscall.SIGKILL))
+			<-signal.Done()
+			require.Error(t, receive(t, failed), "the in-flight create ends with signal")
+			return request
+		}
+		var abandoned []string
 		switch mode {
 		case "commit-before":
 			commitGeneration, sequence, cutoff := commitArgs(receive(t, atCommit))
@@ -557,6 +616,20 @@ done
 			require.Less(t, now.UnixMilli(), limit, "the held commit is released before its cutoff")
 			close(release)
 			require.False(t, commitApplied(receive(t, commitReply)), "the reservation refused the commit")
+		case "commit-signal-crash-before":
+			_, sequence, _ := commitArgs(receive(t, atCommit))
+			abandoned = append(abandoned, crashSignal(func() bool { return admin.HGet(ctx, wakeHash, "sequence").Val() != sequence }))
+			close(release)
+			require.False(t, commitApplied(receive(t, commitReply)), "the reservation refused the commit")
+			startSignal("signal-restarted")
+		case "commit-signal-crash-after":
+			require.True(t, commitApplied(receive(t, commitReply)))
+			abandoned = append(abandoned, crashSignal(func() bool {
+				g := admin.HGet(ctx, wakeHash, "generation").Val()
+				return g != "" && g != generation
+			}))
+			close(release)
+			startSignal("signal-restarted")
 		case "commit-crash":
 			receive(t, atCommit)
 			require.NoError(t, firstControl.Signal(syscall.SIGKILL))
@@ -681,12 +754,13 @@ done
 			// One authoritative controller: a commit or a crash hands control
 			// to exactly one successor tenure; a refused commit keeps it.
 			want := plan.Control.Epoch + 1
-			switch mode {
-			case "commit-before":
+			switch {
+			case refused:
 				want--
-			case "commit-unknown", "commit-crash-restart":
+			case mode == "commit-unknown":
 				// The old generation's control claims once more, finds the
-				// new generation and releases its claim before exiting.
+				// new generation and releases its claim before exiting. A
+				// restarted unit exits before it claims.
 				want++
 			}
 			lease := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
@@ -718,6 +792,7 @@ done
 		require.Positive(t, returned.Tracks[0].Packets)
 		require.Zero(t, returned.Tracks[0].UnmatchedPayloads)
 		require.Zero(t, returned.DecryptionFailures.Total())
+		requireNoStrandedSession(t, ctx, admin, prefix, 2, abandoned...)
 
 		manager.Stop(false)
 		<-second.Done()

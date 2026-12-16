@@ -590,13 +590,18 @@ generation. The rebuild after the claim therefore compares the desired
 generation with the one this control runs: `-generation`, the unit instance,
 which control requires with `-idle-quiet-interval`. Only a commit changes the
 desired generation, so on any difference control releases its claim and exits
-with status 0. The new generation's own control then starts. A renewal reply
+with status 0. The new generation's own control then starts. A `-generation`
+control also reads the desired generation once before it binds its HTTP
+listener, and exits with status 0 if it differs. A create sent to that address
+is then refused, not accepted and reset, so the signal frontend keeps waiting
+for the current control instead of answering `pending`.
+`TestRetiredGenerationControlNeverListens` covers this check. A renewal reply
 that arrives after the commit restores no authority.
 
 After a commit, control exits with status 0 and the activation supervisor
 sleeps. Joined relay members find their proposal gone and exit. A delayed
-worker or relay start finds no generation and exits without binding. A
-restarted control finds no generation and exits after its claim. The
+worker or relay start finds no generation and exits without binding. So
+does a restarted control, before it claims. The
 retirement and `idle-relays` hashes, worker stop records, epoch history,
 ended markers and usage facts remain. The next reservation installs a new
 generation. Activation then starts control and the configured members, which
@@ -627,11 +632,20 @@ holds or cuts the commit script, so each race is placed without sleeps.
 | Control killed with the commit unsent | `TestControlCrashBeforeIdleCommit` | Restarted control serves after the retirement lease |
 | Control killed after the commit, before its reply | `TestControlCrashAfterIdleCommit` | Generation retired; next call starts a new generation |
 | Commit applied, outcome stays unknown, create reserves a new generation | `TestIdleCommitUnknownOutcomeYieldsToNewGeneration` | Old control reclaims, finds the new generation and exits; the new control serves |
-| Killed after the commit; old unit restarted after a new reservation | `TestRestartedControlRefusesNewGeneration` | Restarted `-generation` control exits with status 0; the new control serves |
+| Killed after the commit; old unit restarted after a new reservation | `TestRestartedControlRefusesNewGeneration` | Restarted `-generation` control exits with status 0 before it binds or claims; the new control serves without a `pending` retry |
+| Create reserves while the commit waits; signal killed before the create reaches control | `TestSignalCrashBeforeIdleCommit` | Commit refused; after signal restarts the next create connects in the same generation |
+| Commit applied; create reserves a new generation; signal killed before it reaches the new control | `TestSignalCrashAfterIdleCommit` | After signal restarts the next create connects in the new generation |
 
 Each case checks the control epoch: a refused commit keeps the tenure, and
 every other case ends with exactly one serving tenure after the expected
-claims. Each commit case then sends a late stop for every retired relay member
+claims. After the last caller hangs up, every idle case also checks that no
+session lease, membership or unfinished cleanup remains, that each connected
+call left exactly one create record and one ended session, and that a create
+abandoned by a signal crash published no call. Only
+`TestPublicCreateImmediatelyAfterIdleCommit` and
+`TestIdleCommitUnknownOutcomeYieldsToNewGeneration` retry a `pending` reply:
+there the old control is still running when it receives the create and can
+exit before serving it. Each commit case then sends a late stop for every retired relay member
 to the successor that owns its runtime socket. The successor's identity check
 refuses it with `wrong_identity`, and media still decrypts. This is a relay
 identity check, not commit evidence.
