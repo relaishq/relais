@@ -399,14 +399,17 @@ func (c *sessionCheckpoint) run(parent context.Context) {
 		if s.worker.paused.Load() {
 			continue
 		}
-		workerprobe.BeforeSnapshot(s.worker.localAddr, parent, s.id)
-		if parent.Err() != nil {
-			return
-		}
 		// A held track's Opened mark predates this capture; force the write.
+		// Test gates hold only other copies: a track cannot send without it.
 		s.mu.Lock()
 		audio, video := s.openingAudio, s.openingVideo
 		s.mu.Unlock()
+		if !audio && !video {
+			workerprobe.BeforeSnapshot(s.worker.localAddr, parent, s.id)
+		}
+		if parent.Err() != nil {
+			return
+		}
 		mode := checkpointOptional
 		if audio || video {
 			mode = checkpointRequired

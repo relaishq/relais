@@ -219,13 +219,16 @@ packet. The hold is that whole write: store clock plus sequence and put
 (legacy) or store clock plus commit (v10), plus any wait for a write already
 in flight, so two to three or more store round trips. Measured on a local Redis
 (legacy layout, loaded host): 0.34 to 0.60 ms. A remote Redis with a few
-milliseconds of RTT makes it roughly 10 to 30 ms. While held, echo drops
-packets. The worker does not request a keyframe at release: a cut first
-picture, only at call start, recovers through the receiver's own keyframe
-request, about one RTT plus an encode. The v2 pacer holds its queue and wakes on release; legacy
-agent output is dropped. A not-yet-sent track therefore stays silent for a
-whole store outage: echo and legacy agent output are dropped, and the v2 pacer
-holds, so its queue applies backpressure. Without a session store there is no
+milliseconds of RTT makes it roughly 10 to 30 ms. While held, echo and legacy
+agent output are queued, at most 256 packets per session, and released in
+arrival order before any later packet, so the caller sees the first packets
+late but complete. The v2 pacer holds its queue and wakes on release. The
+worker does not request a keyframe at release: a picture cut by queue overflow
+recovers through the receiver's own keyframe request, about one RTT plus an
+encode. A not-yet-sent track stays silent for a whole store outage; packets
+past the queue bound are dropped, and the v2 queue applies backpressure.
+Checkpoint test gates (`workerprobe.SetBeforeSnapshot`) let mark writes pass,
+since a held track cannot send without one. Without a session store there is no
 crash takeover, so a track opens at once. The v10 component transport layout
 gains the one-byte `Opened` field at the end of each track.
 

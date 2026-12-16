@@ -213,9 +213,9 @@ func testTakeoverAtGate(t *testing.T, store sessionstore.Store, midKeyframe, fir
 		require.NoError(t, h.WaitForSnapshot(ctx, 0, call.SessionID()))
 		before, statusErr := h.Status(ctx)
 		require.NoError(t, statusErr)
-		// Hold background copies after the initial handshake snapshot. The first
-		// echoed packet now triggers an immediate copy, but must not replace the
-		// deliberately unanchored state this scenario needs to exercise.
+		// Hold background copies after the initial handshake snapshot. Only the
+		// track-opened mark writes pass (#738): the first video echo waits for a
+		// durable, anchored mark, so the store is never older than the first send.
 		require.NoError(t, workerprobe.SetBeforeSnapshot(before.Workers[0].Address, func(gate context.Context, _ string) { <-gate.Done() }))
 		pendingPLI = make(chan bool, 1)
 		require.NoError(t, workerprobe.SetAfterResume(before.Workers[1].Address, func(id string, pending bool) {
@@ -240,7 +240,7 @@ func testTakeoverAtGate(t *testing.T, store sessionstore.Store, midKeyframe, fir
 	if firstKeyframe {
 		select {
 		case pending := <-pendingPLI:
-			require.True(t, pending, "resume must defer PLI until learning video SSRC")
+			require.False(t, pending, "the video mark stores the source SSRC, so resume requests a keyframe at once")
 		case <-ctx.Done():
 			t.Fatal("pending PLI observation missing")
 		}

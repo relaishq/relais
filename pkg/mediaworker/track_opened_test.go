@@ -1,9 +1,11 @@
 package mediaworker
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,7 +124,8 @@ func openedTrackCrashBeforeFirstSend(t *testing.T, store sessionstore.Store) {
 }
 
 // A failed mark write keeps the track held: no RTP leaves unmarked, and the
-// stored snapshot (still unmarked) truthfully says nothing was sent.
+// stored snapshot (still unmarked) truthfully says nothing was sent. Release
+// sends the held packets in order, from InitialSeq.
 func TestTrackOpenedWriteFailureSendsNothing(t *testing.T) {
 	ctx := context.Background()
 	store := &checkpointFailStore{Store: sessionstore.NewMemory()}
@@ -153,12 +156,15 @@ func TestTrackOpenedWriteFailureSendsNothing(t *testing.T) {
 	store.fail.Store(false)
 	require.Eventually(t, func() bool { return sendableAudio(owner) }, 2*time.Second, time.Millisecond)
 	require.True(t, storedTracks(t, store, snap.State.ID).Audio.Opened)
+	owner.mu.Lock()
+	require.EqualValues(t, 4, owner.state.Audio.Packets, "the four held packets are sent at release")
+	require.EqualValues(t, owner.state.Audio.InitialSeq+3, owner.state.Audio.HighestSentIndex)
+	owner.mu.Unlock()
+	require.Len(t, wire.packets, 4)
 	sendAudio(t, owner)
 	owner.mu.Lock()
-	require.EqualValues(t, 1, owner.state.Audio.Packets)
-	require.EqualValues(t, owner.state.Audio.InitialSeq, owner.state.Audio.HighestSentIndex)
+	require.EqualValues(t, owner.state.Audio.InitialSeq+4, owner.state.Audio.HighestSentIndex)
 	owner.mu.Unlock()
-	require.Len(t, wire.packets, 1)
 }
 
 func callerPacket(t *testing.T, caller *srtp.Context, payloadType uint8, seq uint16) []byte {
@@ -193,19 +199,13 @@ func echoSequence(t *testing.T, receiver *srtp.Context, wire *dtlsWireConn) uint
 	return p.SequenceNumber
 }
 
-func trackSendable(s *session, track *trackState) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.trackSendableLocked(track)
-}
-
 // Echo anchors its rewrite offsets on the held first packet, so the mark write
 // stores Anchored && Opened && Packets == 0. The old owner then echoes and
 // crashes before a checkpoint records Packets > 0. The takeover margin must
 // move the echo mapping too, not only InitialSeq.
 func TestEchoHoldThenTakeoverMovesAnchoredMapping(t *testing.T) {
 	ctx := context.Background()
-	store := sessionstore.NewMemory()
+	store := &recordingStore{Store: sessionstore.NewMemory()}
 	snap := dtlsFixture(t)
 	lease, err := store.Claim(ctx, snap.State.ID, testowner.ID("worker-0"), time.Hour)
 	require.NoError(t, err)
@@ -215,11 +215,10 @@ func TestEchoHoldThenTakeoverMovesAnchoredMapping(t *testing.T) {
 
 	owner.handleRTP(callerPacket(t, caller, 111, 100))
 	require.Empty(t, wire.packets, "held: the first echo waits for the durable mark")
-	require.Eventually(t, func() bool { return trackSendable(owner, &owner.state.Audio) }, 2*time.Second, time.Millisecond)
-	marked, err := store.GetState(ctx, snap.State.ID)
-	require.NoError(t, err)
+	require.Equal(t, initial, echoSequence(t, receiver, wire), "release sends the held echo at InitialSeq")
 	owner.handleRTP(callerPacket(t, caller, 111, 101))
 	require.Equal(t, initial+1, echoSequence(t, receiver, wire), "release keeps the anchored source mapping")
+	marked := store.markWrite(t)
 
 	lease, err = store.Transfer(ctx, lease, testowner.ID("worker-1"), time.Hour)
 	require.NoError(t, err)
@@ -244,7 +243,7 @@ func TestHeldVideoReleaseSendsNoKeyframeRequest(t *testing.T) {
 	caller, receiver := echoContexts(t, owner)
 	owner.handleRTP(callerPacket(t, caller, 96, 7000))
 	require.Empty(t, wire.packets)
-	require.Eventually(t, func() bool { return trackSendable(owner, &owner.state.Video) }, 2*time.Second, time.Millisecond)
+	require.Equal(t, snap.State.Video.InitialSeq, echoSequence(t, receiver, wire), "the held packet is sent at release")
 	owner.handleRTP(callerPacket(t, caller, 96, 7001))
 	require.Equal(t, snap.State.Video.InitialSeq+1, echoSequence(t, receiver, wire))
 	require.Empty(t, wire.packets, "no PLI follows the first released video packet")
@@ -337,4 +336,38 @@ func TestAnchoredOpenedVideoReplayThenLiveEcho(t *testing.T) {
 	require.NoError(t, err)
 	sess.handleRTP(encrypted)
 	require.Greater(t, uint64(read()), reserved, "first live echo sits above the replay reservation")
+}
+
+// recordingStore keeps every acknowledged put, so a test can pick the exact
+// mark write even when a later checkpoint follows at once.
+type recordingStore struct {
+	sessionstore.Store
+	mu   sync.Mutex
+	puts [][]byte
+}
+
+func (s *recordingStore) PutState(ctx context.Context, lease sessionstore.Lease, data []byte) error {
+	err := s.Store.PutState(ctx, lease, data)
+	if err == nil {
+		s.mu.Lock()
+		s.puts = append(s.puts, bytes.Clone(data))
+		s.mu.Unlock()
+	}
+	return err
+}
+
+// markWrite returns the first stored snapshot with an opened, unsent audio track.
+func (s *recordingStore) markWrite(t *testing.T) []byte {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, data := range s.puts {
+		snap, err := decodeSnapshot(data)
+		require.NoError(t, err)
+		if snap.State.Audio.Opened && snap.State.Audio.Packets == 0 {
+			return data
+		}
+	}
+	t.Fatal("no mark write stored")
+	return nil
 }

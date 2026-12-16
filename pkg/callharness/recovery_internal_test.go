@@ -29,6 +29,21 @@ func TestRecoveryExcludesReplayFromSourceMargin(t *testing.T) {
 	}
 }
 
+// The old worker's last packet can arrive just after the kill instant (#738
+// releases a held first frame in one burst); it still anchors the source gap.
+func TestRecoverySourceMarginCountsPacketInFlightAtKill(t *testing.T) {
+	r := &recorder{frameInterval: time.Second / 30, sentVideoFrames: map[uint16]sentVideoFrame{0: {at: time.Millisecond}, 1: {at: 20 * time.Millisecond}}}
+	r.tracks = []*trackRecord{{kind: kindVideo,
+		arrivals: []time.Duration{11 * time.Millisecond, 21 * time.Millisecond, 23 * time.Millisecond},
+		headers:  []rtpMark{{seq: 110, pictureID: 0, havePictureID: true}, {seq: 8302, pictureID: 0, havePictureID: true}, {seq: 8304, pictureID: 1, havePictureID: true}},
+		video:    &videoRecord{},
+	}}
+	recovery := r.videoRecovery(10*time.Millisecond, time.Second)
+	require.Equal(t, 21*time.Millisecond, recovery.MediaResumedAt)
+	require.Equal(t, 1, recovery.ReplayPackets)
+	require.Equal(t, 8192, recovery.SourceVideoSkippedSequenceNumbers)
+}
+
 func TestRecoveryCommonStartSeparatesLive(t *testing.T) {
 	r := &recorder{frameInterval: time.Second / 30, keyframeInterval: time.Second, sentVideoFrames: map[uint16]sentVideoFrame{0: {at: time.Millisecond}, 1: {at: 24 * time.Millisecond, pli: true}}}
 	r.tracks = []*trackRecord{{kind: kindVideo, arrivals: []time.Duration{2 * time.Millisecond, 21 * time.Millisecond, 25 * time.Millisecond}, headers: []rtpMark{{seq: 110, pictureID: 0, havePictureID: true}, {seq: 8293, pictureID: 0, havePictureID: true}, {seq: 8400, pictureID: 1, havePictureID: true}}, video: &videoRecord{frames: []frameMark{

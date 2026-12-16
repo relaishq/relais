@@ -114,9 +114,12 @@ func (r *recorder) videoRecovery(start, limit time.Duration) VideoRecovery {
 		if track.video == nil {
 			continue
 		}
+		// The old worker's last packet may arrive after the kill instant, as
+		// when it released a held first frame in one burst (#738); nothing
+		// else arrives before media resumes.
 		before := -1
 		for i, at := range track.arrivals {
-			if at <= start {
+			if at < result.MediaResumedAt {
 				before = i
 			} else {
 				break

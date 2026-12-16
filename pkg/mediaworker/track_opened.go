@@ -37,8 +37,26 @@ func (s *session) trackSendableLocked(track *trackState) bool {
 	return false
 }
 
+// maxHeldSends bounds packets held per session while marks are written. The
+// hold is normally one checkpoint write; a store outage drops the excess.
+const maxHeldSends = 256
+
+// heldSend is one echo or legacy agent packet waiting for its track's mark.
+type heldSend struct {
+	track *trackState
+	send  func()
+}
+
+// holdLocked queues a send until opened releases its track. Callers hold mu.
+func (s *session) holdLocked(track *trackState, send func()) {
+	if len(s.held) < maxHeldSends {
+		s.held = append(s.held, heldSend{track, send})
+	}
+}
+
 // opened releases held tracks after an acknowledged checkpoint write that was
-// captured after their Opened mark was set.
+// captured after their Opened mark was set, sending their held packets in
+// arrival order before any later packet.
 func (s *session) opened(audio, video bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -54,4 +72,14 @@ func (s *session) opened(audio, video bool) {
 	if video {
 		s.openingVideo = false
 	}
+	kept := s.held[:0]
+	for _, h := range s.held {
+		if h.track == &s.state.Video && s.openingVideo || h.track == &s.state.Audio && s.openingAudio {
+			kept = append(kept, h)
+			continue
+		}
+		h.send()
+	}
+	clear(s.held[len(kept):])
+	s.held = kept
 }

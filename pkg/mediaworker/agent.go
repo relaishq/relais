@@ -630,7 +630,10 @@ func (s *session) sendAgentAudioLocked(header rtp.Header, payload []byte, state 
 	}
 	track := &s.state.Audio
 	if !s.trackSendableLocked(track) {
-		return nil // legacy output is dropped until the Opened mark is durable; the v2 pacer holds instead
+		// Legacy output waits for the Opened mark (#738); the v2 pacer holds its queue.
+		payload = slices.Clone(payload)
+		s.holdLocked(track, func() { _ = s.sendAgentAudioLocked(header, payload, s.unit.agentState) })
+		return nil
 	}
 	header.SequenceNumber = track.InitialSeq
 	if track.Packets > 0 {
