@@ -519,6 +519,12 @@ func (g *videoGate) report(id string, events []*videoEvent, end time.Time, worke
 		}
 		stats := w.stats
 		if stats.Frames == 0 {
+			if handled > 0 {
+				// The agent handled pictures this worker never counted: the
+				// counters were not read (for example a renamed metric), so
+				// the books cannot close.
+				rep.accountingFailures = append(rep.accountingFailures, fmt.Sprintf("worker %s %s: agent handled %d pictures but the worker counted no frames", life.name, w.addr, handled))
+			}
 			continue
 		}
 		var skipped uint64
