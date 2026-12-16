@@ -462,7 +462,7 @@ func (s *session) processV2Audio(in agentInput) error {
 	return err
 }
 
-// Scratch stays session-owned until export claims it. Close also handles a
+// Scratch stays unit-owned until export claims it. Close also handles a
 // successful actor reply abandoned by a cancelled flush caller.
 type moveScratch struct {
 	release func()

@@ -31,7 +31,7 @@ type ownedUnit struct {
 	// exportScratch and moveClosed; see session.reserveMoveBytes.
 	moveMu           sync.Mutex
 	moveReserved     int64
-	moveRequestBytes atomic.Int64 // request bytes already included twice in moveReserved
+	moveRequestBytes atomic.Int64 // stored under moveMu; request bytes already included twice in moveReserved
 	exportScratch    *moveScratch
 	moveClosed       bool
 }
