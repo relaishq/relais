@@ -122,6 +122,39 @@ func TestUnknownHostRestartSettlesUncertainClaim(t *testing.T) {
 	}
 }
 
+// claimReplyLostDuringStall applies the first claim, then stalls past the TTL
+// and loses the reply, as a slow shared-runner Redis did in #741.
+type claimReplyLostDuringStall struct {
+	sessionstore.RelayLeases
+	calls atomic.Int64
+}
+
+func (s *claimReplyLostDuringStall) ClaimRelay(ctx context.Context, k string, p sessionstore.RelayProcess, ttl time.Duration) (sessionstore.RelayLease, error) {
+	claimed, err := s.RelayLeases.ClaimRelay(ctx, k, p, ttl)
+	if err == nil && s.calls.Add(1) == 1 {
+		time.Sleep(2 * ttl)
+		return sessionstore.RelayLease{}, sessionstore.ErrTransient
+	}
+	return claimed, err
+}
+
+func TestFirstClaimReplyLostPastTTLStillActivates(t *testing.T) {
+	s := &claimReplyLostDuringStall{RelayLeases: sessionstore.NewMemory()}
+	cfg := config(s)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	g, err := Acquire(ctx, cfg)
+	require.NoError(t, err)
+	defer g.Close()
+	require.True(t, g.Allowed())
+	require.EqualValues(t, 1, g.Lease().Epoch, "settling the uncertain claim must not advance the epoch")
+	require.EqualValues(t, 1, g.Timing().StoreFailures)
+	current, err := s.GetRelay(ctx, cfg.Key)
+	require.NoError(t, err)
+	require.False(t, current.Expired)
+	require.Equal(t, cfg.Process, current.Forwarder)
+}
+
 func TestPlainRestartAfterUnknownClaimBeforeActivation(t *testing.T) {
 	for _, forwarder := range []bool{false, true} {
 		for _, mode := range []string{"plain", "standby", "foreign-host", "foreign-namespace", "unknown-local", "fence-denied"} {

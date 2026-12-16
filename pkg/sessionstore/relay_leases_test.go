@@ -293,6 +293,29 @@ func TestRelayLeaseExpiredActivationAndTransfer(t *testing.T) {
 	})
 }
 
+// A claimant whose claim reply was lost settles it after expiry: the store
+// reports the unchanged tenure as expired, and only renewal makes it usable.
+func TestRelaySettledExpiredClaimReportsExpiryAndRenews(t *testing.T) {
+	forStores(t, func(t *testing.T, newStore func(*testing.T) Store) {
+		s := newStore(t).(RelayLeases)
+		ctx := context.Background()
+		a, err := s.ClaimRelay(ctx, "one", relayProcess("a"), 10*time.Millisecond)
+		require.NoError(t, err)
+		time.Sleep(20 * time.Millisecond)
+		settled, err := s.ClaimRelay(ctx, "one", a.Holder, 10*time.Millisecond)
+		require.NoError(t, err)
+		require.Equal(t, a.Epoch, settled.Epoch)
+		require.True(t, settled.Expired)
+		_, err = s.ActivateRelay(ctx, settled)
+		require.ErrorIs(t, err, ErrLeaseLost)
+		renewed, err := s.RenewRelay(ctx, settled, time.Second)
+		require.NoError(t, err)
+		require.False(t, renewed.Expired)
+		_, err = s.ActivateRelay(ctx, renewed)
+		require.NoError(t, err)
+	})
+}
+
 func TestRelayRenewRecreatesMissingLease(t *testing.T) {
 	forStores(t, func(t *testing.T, newStore func(*testing.T) Store) {
 		store := newStore(t)

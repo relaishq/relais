@@ -87,6 +87,10 @@ Takeover follows this order:
    a new holder also waits for reachable staleness. An uncertain operation is
    never permission to signal or bind. Repeating a claim for the identical
    process identity settles it idempotently if that tenure still exists.
+   A store stall can let the settled tenure expire before the reply arrives.
+   The candidate then renews it before fencing, because activation refuses an
+   expired tenure. As for any renewal, this revives only the same holder and
+   epoch while no successor has claimed; a successor makes it keep observing.
 2. Start renewing the new tenure, including during fencing and route restore.
 3. Fence the old lease holder and the last possible forwarder, deduplicating
    identical targets. Unknown-host predecessors in the plain startup exception

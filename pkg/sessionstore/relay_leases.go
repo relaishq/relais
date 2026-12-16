@@ -148,6 +148,7 @@ func (m *Memory) changeRelay(ctx context.Context, op string, expected RelayLease
 		}
 		if op == "claim_unknown" {
 			if l.Holder == p {
+				l.Expired = !now.Before(l.ExpiresAt)
 				return l, nil
 			}
 			if now.Before(l.ExpiresAt) {
@@ -156,6 +157,7 @@ func (m *Memory) changeRelay(ctx context.Context, op string, expected RelayLease
 		}
 	} else if op == "claim" {
 		if ok && l.Holder == p {
+			l.Expired = !now.Before(l.ExpiresAt) // Settle reports store-clock expiry, as Redis does.
 			return l, nil
 		}
 		if ok && now.Before(l.ExpiresAt) {
