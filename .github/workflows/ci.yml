@@ -55,6 +55,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      dial_out_subset: ${{ steps.dial-out.outputs.dial_out_subset }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -77,6 +78,23 @@ jobs:
             echo 'full path: no PR base classifier and fallback list' >&2
             echo docs_only=false | tee -a "$GITHUB_OUTPUT"
           fi
+      # A PR that touches control, the worker link or the process tests runs
+      # the short dial-out process subset; other events run the full job.
+      - name: Select the PR dial-out process subset
+        id: dial-out
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          selected=false
+          if [ "$EVENT_NAME" = pull_request ]; then
+            changed="$(git diff --name-only --no-renames "$BASE_SHA" HEAD)"
+            if grep -qE '^(pkg/controlplane|pkg/sessionstore|internal/workerlink|internal/privateapi|pkg/workerapp|cmd/relais-control|cmd/relais-worker|cmd/relais-relay|cmd/crash-run)/|^(\.github/workflows/ci\.yml|go\.mod)$' <<< "$changed"; then
+              selected=true
+            fi
+          fi
+          echo "dial_out_subset=$selected" | tee -a "$GITHUB_OUTPUT"
 
   quality:
     runs-on: ubuntu-24.04
@@ -156,7 +174,7 @@ jobs:
   # always() turns a failed dependency into a failed check, rather than a skip.
   # A docs-only PR may skip the heavy checks; quality and compatibility always count.
   build:
-    needs: [changes, quality, unit-tests, gate-mutation, timing-smoke, call-harness, compatibility]
+    needs: [changes, quality, unit-tests, gate-mutation, timing-smoke, call-harness, compatibility, dial-out-process-pr]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
@@ -170,11 +188,16 @@ jobs:
           MUTATION_RESULT: ${{ needs.gate-mutation.result }}
           SMOKE_RESULT: ${{ needs.timing-smoke.result }}
           HARNESS_RESULT: ${{ needs.call-harness.result }}
+          DIAL_OUT_SUBSET: ${{ needs.changes.outputs.dial_out_subset }}
+          DIAL_OUT_RESULT: ${{ needs.dial-out-process-pr.result }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           test "$CHANGES_RESULT" = success
           test "$COMPATIBILITY_RESULT" = success
           test "$QUALITY_RESULT" = success
+          if [ "$DIAL_OUT_SUBSET" = true ]; then
+            test "$DIAL_OUT_RESULT" = success
+          fi
           if [ "$DOCS_ONLY" = true ]; then
             for result in "$UNIT_RESULT" "$MUTATION_RESULT" "$SMOKE_RESULT" "$HARNESS_RESULT"; do
               case "$result" in
@@ -441,6 +464,42 @@ jobs:
             bin/dial-out-matrix-*
             bin/dial-out-process-*
             bin/dial-out-activation-*
+
+  # PR subset of dial-out-process: the two #745 regressions plus one dial-out
+  # move and takeover. Selected by changes.outputs.dial_out_subset.
+  dial-out-process-pr:
+    timeout-minutes: 25
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.dial_out_subset == 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+      - name: Install Redis and ffmpeg
+        uses: ./.github/actions/ubuntu-packages
+        timeout-minutes: 10
+        with:
+          packages: redis-server ffmpeg
+      - name: Build process binaries
+        run: make build
+      - name: Verify the dial-out process subset (race detector)
+        timeout-minutes: 10
+        run: >-
+          python3 scripts/dev/with-redis.py env RELAIS_TEST_DIAL_OUT_PROCESS=1
+          RELAIS_HARNESS_REQUIRE_FFMPEG=1 go test -race -v -count=1 -timeout 8m
+          -run '^(TestDialOutProcessShutdownDuringDrain|TestProcessImmediateMoveAfterUncertainExport|TestDialOutProcessMoveRestartAndSIGKILL)$'
+          -skip '^TestProcessImmediateMoveAfterUncertainExport$/^inbound=true$' ./cmd/crash-run/
+      - name: Upload dial-out process failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dial-out-process-pr-logs
+          path: |
+            bin/dial-out-matrix-*
+            bin/dial-out-process-*
 
   # Restart, standby and loss lanes run twenty 60 s trials; drain runs ten.
   # The driver and relay children use the same ordinary user; fencing reads
