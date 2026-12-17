@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -117,20 +118,46 @@ type PrivateRoute struct {
 	Observed  string        `json:"observed"`
 }
 
+// privateRoute is one connected DC route that the harness may tune. An empty
+// namespace means the driver (root) namespace.
+type privateRoute struct {
+	role, namespace, iface string
+	src                    netip.Addr
+}
+
+// privateRouteTargets lists the owned DC role routes plus the driver route on
+// the harness-owned management veth. Lossy-dc's uncertainty proxy runs in the
+// driver namespace, so control's export/resume calls also cross that route.
+func (p Plan) privateRouteTargets() []privateRoute {
+	var targets []privateRoute
+	for _, link := range p.Links {
+		if link.Bridge == p.DCBridge {
+			targets = append(targets, privateRoute{link.Role, p.Roles[link.Role].Namespace, link.PeerLink, p.Roles[link.Role].Private})
+		}
+	}
+	return append(targets, privateRoute{"driver", "", p.ManagementHost, p.Host})
+}
+
+func ipCommand(namespace string, args ...string) Command {
+	if namespace == "" {
+		return append(Command{"ip"}, args...)
+	}
+	return append(Command{"ip", "-n", namespace}, args...)
+}
+
 func (p Plan) PrivateRouteCommands() []Command {
 	var commands []Command
-	for _, link := range p.Links {
-		if link.Bridge != p.DCBridge {
-			continue
-		}
-		commands = append(commands, Command{"ip", "-n", p.Roles[link.Role].Namespace, "route", "change", p.Datacentre.String(), "dev", link.PeerLink, "src", p.Roles[link.Role].Private.String(), "rto_min", "5ms", "quickack", "1"})
+	for _, r := range p.privateRouteTargets() {
+		commands = append(commands, ipCommand(r.namespace, "route", "change", p.Datacentre.String(), "dev", r.iface, "src", r.src.String(), "rto_min", "5ms", "quickack", "1"))
 	}
 	return commands
 }
 
 // TunePrivateRoutes applies the recommended private TCP recovery policy to
-// existing connected DC routes inside owned namespaces. Crash-run enables it
-// by default. No host/caller route or sysctl changes; teardown removes it.
+// existing connected DC routes inside owned namespaces and to the driver's DC
+// route on the owned management veth (the lossy-dc fault proxy's path, #765).
+// Crash-run enables it by default. Other host routes, caller routes and
+// sysctls stay unchanged; deleting the namespaces and veths removes it.
 func (t *Topology) TunePrivateRoutes(ctx context.Context) ([]PrivateRoute, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -156,19 +183,15 @@ func (t *Topology) ObservePrivateRoutes(ctx context.Context) ([]PrivateRoute, er
 
 func (t *Topology) privateRoutes(ctx context.Context, tuned bool) ([]PrivateRoute, error) {
 	var settings []PrivateRoute
-	for _, link := range t.Plan.Links {
-		if link.Bridge != t.Plan.DCBridge {
-			continue
-		}
-		ns := t.Plan.Roles[link.Role].Namespace
-		observed, err := t.runner(ctx, Command{"ip", "-n", ns, "route", "show", t.Plan.Datacentre.String()})
+	for _, r := range t.Plan.privateRouteTargets() {
+		observed, err := t.runner(ctx, ipCommand(r.namespace, "route", "show", t.Plan.Datacentre.String(), "dev", r.iface))
 		if err != nil {
 			return nil, err
 		}
-		route := PrivateRoute{Role: link.Role, Namespace: ns, Interface: link.PeerLink, Prefix: t.Plan.Datacentre.String(), Observed: strings.TrimSpace(observed)}
+		route := PrivateRoute{Role: r.role, Namespace: r.namespace, Interface: r.iface, Prefix: t.Plan.Datacentre.String(), Observed: strings.TrimSpace(observed)}
 		if tuned {
 			if !strings.Contains(observed, "rto_min lock 5ms") || !strings.Contains(observed, "quickack 1") {
-				return nil, fmt.Errorf("private route tuning not observed in %s: %s", ns, observed)
+				return nil, fmt.Errorf("private route tuning not observed for %s: %s", r.role, observed)
 			}
 			route.RtoMin, route.QuickACK = 5*time.Millisecond, true
 		}
