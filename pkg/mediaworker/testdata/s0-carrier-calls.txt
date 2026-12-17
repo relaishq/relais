@@ -1,0 +1,17 @@
+create unguarded
+claim <call1 len=16 turn=false> epoch=1 ok
+cas-relay <call1 len=16 turn=false> epoch=1 from={Slot: Generation:0 Pending:} to={Slot:turn:<call1 len=16 turn=false> Generation:0 Pending:} ok
+inventory <call1 len=16 turn=false> none
+export <call1 len=16 turn=false> err=mediaworker: relay change unsupported
+create guarded
+claim-carrier <call2 len=20 turn=true> guard=control/1 epoch=2 nonce_len=26 slot_epoch=1 ok
+lease <call2 len=20 turn=true> epoch=2
+record {"Allocation":{"NonceLen":26,"Public":"127.0.0.1","Private":"127.0.0.1","Ports":true,"SlotEpoch":1},"CallID":"\u003ccall2 len=20 turn=true\u003e","OwnerMatches":true,"Epoch":2,"Slot":"turn:<call2 len=20 turn=true>","Generation":0,"AttemptEpoch":0,"Release":"active","ReleaseAfter":false,"End":""} at={Slot:turn:<call2 len=20 turn=true> Generation:0 Pending:}
+inventory <call2 len=20 turn=true> allocation_matches=true generation=0 nominated=false released=false committed=false
+export <call2 len=20 turn=true> err=mediaworker: relay change unsupported
+inventory <call2 len=20 turn=true> allocation_matches=true generation=1 nominated=false released=false committed=false
+release
+cas-carrier guard=control/1 at={Slot:r1 Generation:1 Pending:} next={Slot:r1 Generation:1 Pending:} to={"Allocation":{"NonceLen":26,"Public":"127.0.0.1","Private":"127.0.0.1","Ports":true,"SlotEpoch":1},"CallID":"\u003ccall2 len=20 turn=true\u003e","OwnerMatches":true,"Epoch":2,"Slot":"turn:<call2 len=20 turn=true>","Generation":1,"AttemptEpoch":0,"Release":"releasing","ReleaseAfter":true,"End":""} ok
+release ack_matches=true
+inventory <call2 len=20 turn=true> allocation_matches=true generation=1 nominated=false released=true committed=false
+export <call2 len=20 turn=true> err=mediaworker: session not established
