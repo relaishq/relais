@@ -20,6 +20,7 @@ import (
 
 func TestBootRetriesOnlyBaseImageRateLimits(t *testing.T) {
 	throttled := CommandResult{Code: code(1), Stderr: []byte("#2 ERROR: unexpected status from HEAD request to https://registry-1.docker.io/v2/library/base/manifests/tag: 429 Too Many Requests")}
+	ecrThrottled := CommandResult{Code: code(1), Stderr: []byte("#2 ERROR: unexpected status from HEAD request to https://public.ecr.aws/v2/amazonlinux/amazonlinux/manifests/tag: 429 Too Many Requests")}
 	packageLimit := CommandResult{Code: code(1), Stderr: []byte("#2 [internal] load metadata for docker.io/library/base:tag\n#2 DONE\n#4 ERROR: package mirror: 429 Too Many Requests")}
 	for _, tc := range []struct {
 		name     string
@@ -28,6 +29,7 @@ func TestBootRetriesOnlyBaseImageRateLimits(t *testing.T) {
 		want     string
 	}{
 		{"recovered", []CommandResult{throttled, {Code: code(0)}}, time.Minute, ""},
+		{"recovered from ECR Public", []CommandResult{ecrThrottled, {Code: code(0)}}, time.Minute, ""},
 		{"package mirror", []CommandResult{packageLimit}, time.Minute, "container-step-failed:image"},
 		{"different second failure", []CommandResult{throttled, packageLimit}, time.Minute, "container-step-failed:image"},
 		{"unconfirmed", []CommandResult{{Err: errors.New("lost exit status"), Stderr: throttled.Stderr}}, time.Minute, "container-step-failed:image"},

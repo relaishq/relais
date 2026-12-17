@@ -371,9 +371,9 @@ func (s *session) validateV2StateMetadata(state agent.State, lostMoveData ...boo
 // Reservation tracks admitted move data without reading it during Save. Close
 // and callback acceptance synchronize so a late callback cannot leak a reserve.
 func (s *session) reserveMoveBytes(n int64, requestBytes ...int64) error {
-	s.moveMu.Lock()
-	defer s.moveMu.Unlock()
-	if s.moveClosed {
+	s.unit.moveMu.Lock()
+	defer s.unit.moveMu.Unlock()
+	if s.unit.moveClosed {
 		return context.Canceled
 	}
 	if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil && n+s.unit.agent.v2.bridge.memory.Load() > int64(s.unit.agent.v2.registration.Bounds.MaxMailboxBytes) {
@@ -383,9 +383,9 @@ func (s *session) reserveMoveBytes(n int64, requestBytes ...int64) error {
 	if len(requestBytes) > 0 {
 		requests = requestBytes[0]
 	}
-	delta := n - s.moveReserved
+	delta := n - s.unit.moveReserved
 	var scratchDelta int64
-	if s.exportScratch != nil {
+	if s.unit.exportScratch != nil {
 		var desired int64
 		if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil {
 			total, scratch := s.bridgeMoveCost(n, requests)
@@ -397,7 +397,7 @@ func (s *session) reserveMoveBytes(n int64, requestBytes ...int64) error {
 			desired = s.exportScratchBytes(n)
 		}
 
-		scratchDelta = max(0, desired-s.exportScratch.bytes.Load())
+		scratchDelta = max(0, desired-s.unit.exportScratch.bytes.Load())
 	}
 	if scratchDelta > 0 {
 		if !s.worker.reserveMoveBytes(scratchDelta) {
@@ -412,10 +412,10 @@ func (s *session) reserveMoveBytes(n int64, requestBytes ...int64) error {
 		s.worker.moveBytes.Add(delta)
 	}
 	if scratchDelta > 0 {
-		s.exportScratch.bytes.Add(scratchDelta)
+		s.unit.exportScratch.bytes.Add(scratchDelta)
 	}
-	s.moveReserved = n
-	s.moveRequestBytes.Store(requests)
+	s.unit.moveReserved = n
+	s.unit.moveRequestBytes.Store(requests)
 	return nil
 }
 func (w *Worker) reserveMoveBytes(n int64) bool {
@@ -433,18 +433,18 @@ func (w *Worker) reserveMoveBytesWithin(n, limit int64) bool {
 	}
 }
 func (s *session) releaseMoveBytes() {
-	s.moveMu.Lock()
-	defer s.moveMu.Unlock()
-	s.moveClosed = true
-	s.worker.moveBytes.Add(-s.moveReserved)
+	s.unit.moveMu.Lock()
+	defer s.unit.moveMu.Unlock()
+	s.unit.moveClosed = true
+	s.worker.moveBytes.Add(-s.unit.moveReserved)
 	if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil {
 		s.worker.moveBytes.Add(-s.unit.agent.v2.bridge.memory.Swap(0))
 	}
-	s.moveReserved = 0
-	s.moveRequestBytes.Store(0)
-	if s.exportScratch != nil {
-		s.exportScratch.release()
-		s.exportScratch = nil
+	s.unit.moveReserved = 0
+	s.unit.moveRequestBytes.Store(0)
+	if s.unit.exportScratch != nil {
+		s.unit.exportScratch.release()
+		s.unit.exportScratch = nil
 	}
 }
 func (s *session) acceptV2State(saved agent.State) {
@@ -462,7 +462,7 @@ func (s *session) processV2Audio(in agentInput) error {
 	return err
 }
 
-// Scratch stays session-owned until export claims it. Close also handles a
+// Scratch stays unit-owned until export claims it. Close also handles a
 // successful actor reply abandoned by a cancelled flush caller.
 type moveScratch struct {
 	release func()
@@ -477,17 +477,17 @@ func (s *session) reserveV2ExportScratch() error {
 	if err := s.bridgeExportRefusalLocked(); err != nil {
 		return err
 	}
-	s.moveMu.Lock()
-	defer s.moveMu.Unlock()
-	if s.moveClosed {
+	s.unit.moveMu.Lock()
+	defer s.unit.moveMu.Unlock()
+	if s.unit.moveClosed {
 		return context.Canceled
 	}
-	if s.exportScratch != nil {
+	if s.unit.exportScratch != nil {
 		return nil
 	}
 	var scratch int64
 	if s.unit.agent.v2.bridge != nil {
-		total, required := s.bridgeMoveCost(s.moveReserved, s.moveRequestBytes.Load())
+		total, required := s.bridgeMoveCost(s.unit.moveReserved, s.unit.moveRequestBytes.Load())
 		if total > s.bridgeLookaheadBudget() {
 			return ErrExportNotFlushed
 		}
@@ -506,17 +506,17 @@ func (s *session) reserveV2ExportScratch() error {
 	hold := &moveScratch{}
 	hold.bytes.Store(scratch)
 	hold.release = sync.OnceFunc(func() { s.worker.moveBytes.Add(-hold.bytes.Swap(0)) })
-	s.exportScratch = hold
+	s.unit.exportScratch = hold
 	return nil
 }
 func (s *session) claimV2ExportScratch() (func(), error) {
-	s.moveMu.Lock()
-	defer s.moveMu.Unlock()
-	if s.moveClosed || s.exportScratch == nil {
+	s.unit.moveMu.Lock()
+	defer s.unit.moveMu.Unlock()
+	if s.unit.moveClosed || s.unit.exportScratch == nil {
 		return func() {}, context.Canceled
 	}
-	release := s.exportScratch.release
-	s.exportScratch = nil
+	release := s.unit.exportScratch.release
+	s.unit.exportScratch = nil
 	return release, nil
 }
 
@@ -604,7 +604,7 @@ func (s *session) exportScratchBytes(live int64) int64 {
 	if s.unit.agent == nil || s.unit.agent.v2 == nil || s.unit.agent.v2.bridge == nil {
 		return 8 * live
 	}
-	_, scratch := s.bridgeMoveCost(max(0, live-s.unit.agent.v2.bridge.memory.Load()), s.moveRequestBytes.Load())
+	_, scratch := s.bridgeMoveCost(max(0, live-s.unit.agent.v2.bridge.memory.Load()), s.unit.moveRequestBytes.Load())
 	return scratch
 }
 

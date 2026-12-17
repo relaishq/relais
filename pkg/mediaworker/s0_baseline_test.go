@@ -32,9 +32,9 @@ import (
 // for an intended format change:
 // RELAIS_UPDATE_S0_FIXTURES=1 go test ./pkg/mediaworker -run '^TestS0Baseline'
 //
-// Not covered yet: carrier record writes with a held carrier, and the
-// pendingRestart export refusal. The S0.5 PR adds those fixtures before it
-// splits the carrier guard from carrier ICE.
+// Carrier record writes with a held carrier and the pendingRestart export
+// refusal are pinned in s0_carrier_baseline_test.go, recorded before S0.5
+// split the carrier guard from carrier ICE.
 //
 // cryptotest.SetGlobalRandom makes crypto/rand deterministic for the whole
 // process, so no test in this package may call t.Parallel before these run.

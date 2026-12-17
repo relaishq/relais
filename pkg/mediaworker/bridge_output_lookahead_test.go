@@ -36,7 +36,7 @@ func TestBridgeOutputCreditPreservesExportReserve(t *testing.T) {
 				require.Equal(t, "admitted", s.admitBridgePacket(r).Outcome)
 				count++
 				s.mu.Lock()
-				live := s.unit.agent.v2.bridge.memory.Load() + s.moveReserved
+				live := s.unit.agent.v2.bridge.memory.Load() + s.unit.moveReserved
 				cost := live + s.exportScratchBytes(live)
 				s.mu.Unlock()
 				require.LessOrEqual(t, cost, s.bridgeLookaheadBudget(), "credit must include actor cost and preserve export headroom")

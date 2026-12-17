@@ -252,17 +252,25 @@ class WorkflowStep(GitRepo):
         self.assertEqual(self.step('push'), 'docs_only=false\n')
 
 
-class DialOutSubsetStep(GitRepo):
-    """A PR that touches control, the worker link or the process tests selects the subset."""
+class SubsetStep(GitRepo):
+    """Run one path-selection step of the changes job on a temporary repository."""
+
+    step_id = None
 
     def step(self, event='pull_request'):
         self.commit()
         output = self.root / '.git/output'
         output.write_text('')
         env = dict(os.environ, EVENT_NAME=event, BASE_SHA=self.base, GITHUB_OUTPUT=str(output))
-        subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', classify_step('dial-out')], cwd=self.root, env=env,
+        subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', classify_step(self.step_id)], cwd=self.root, env=env,
                        check=True, capture_output=True)
         return output.read_text()
+
+
+class DialOutSubsetStep(SubsetStep):
+    """A PR that touches control, the worker link or the process tests selects the subset."""
+
+    step_id = 'dial-out'
 
     def test_selected_paths(self):
         for path in ('pkg/controlplane/x.go', 'internal/workerlink/x.go', 'pkg/workerapp/x.go',
@@ -291,6 +299,41 @@ class DialOutSubsetStep(GitRepo):
         (self.root / 'pkg/controlplane').mkdir(parents=True)
         (self.root / 'pkg/controlplane/x.go').write_text('x\n')
         self.assertEqual(self.step('push'), 'dial_out_subset=false\n')
+
+
+class StoreStallSubsetStep(SubsetStep):
+    """A PR that touches the worker, store, codec, driver or custom agent selects the store-stall case."""
+
+    step_id = 'store-stall'
+
+    def test_selected_paths(self):
+        for path in ('pkg/mediaworker/x.go', 'pkg/sessionstore/x.go', 'internal/componentcodec/x.go',
+                     'pkg/agent/x.go', 'pkg/workerapp/x.go', 'pkg/controlplane/x.go', 'internal/agentbridge/x.go',
+                     'internal/agenthost/x.go', 'internal/processrun/x.go', 'go.mod', 'go.sum',
+                     'cmd/crash-run/x_test.go', 'examples/delayed-loopback/main.go', '.github/workflows/ci.yml'):
+            with self.subTest(path=path):
+                self.base = self.git('rev-parse', 'HEAD')
+                (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / path).write_text(path + '\n')
+                self.assertEqual(self.step(), 'store_stall_subset=true\n')
+
+    def test_deleted_path_is_selected(self):
+        (self.root / 'pkg/mediaworker').mkdir(parents=True)
+        (self.root / 'pkg/mediaworker/x.go').write_text('x\n')
+        self.base = self.commit()
+        (self.root / 'pkg/mediaworker/x.go').unlink()
+        self.assertEqual(self.step(), 'store_stall_subset=true\n')
+
+    def test_other_paths_and_events_skip(self):
+        for path in ('pkg/relay/x.go', 'pkg/mediaworkerx/x.go', 'pkg/agentx/x.go', 'examples/delayed-loopbackx/x.go',
+                     'docs/dev/ci.md', '.github/workflows/ci.yml.bak', 'examples/go.mod'):
+            with self.subTest(path=path):
+                (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / path).write_text(path + '\n')
+                self.assertEqual(self.step(), 'store_stall_subset=false\n')
+        (self.root / 'pkg/mediaworker').mkdir(parents=True)
+        (self.root / 'pkg/mediaworker/x.go').write_text('x\n')
+        self.assertEqual(self.step('push'), 'store_stall_subset=false\n')
 
 
 if __name__ == '__main__':

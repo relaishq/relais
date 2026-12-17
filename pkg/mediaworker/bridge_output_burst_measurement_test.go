@@ -132,7 +132,7 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 	attach(source.worker, rig.wire, func() *session { return source })
 	startBridgeActor(t, source)
 	require.Eventually(t, func() bool { source.mu.Lock(); defer source.mu.Unlock(); return source.unit.agentState.V2.Started }, 5*time.Second, time.Millisecond)
-	require.Equal(t, int64(profile.ObserverRequestBytes), source.moveRequestBytes.Load())
+	require.Equal(t, int64(profile.ObserverRequestBytes), source.unit.moveRequestBytes.Load())
 	auxiliary.Add(1)
 	go func() { defer auxiliary.Done(); source.unit.checkpoint.run(source.ctx) }()
 	auxiliary.Add(1)
@@ -332,7 +332,7 @@ func measureBridgeBurst(t *testing.T, controlled bool) bridgeMeasuredResult {
 			dst := target.session(id)
 			require.NotNil(t, dst)
 			require.NotNil(t, dst.unit.agent.v2.bridge)
-			require.Equal(t, int64(profile.ObserverRequestBytes), dst.moveRequestBytes.Load(), "production restoreTasks must own both observer requests")
+			require.Equal(t, int64(profile.ObserverRequestBytes), dst.unit.moveRequestBytes.Load(), "production restoreTasks must own both observer requests")
 			dst.mu.Lock()
 			require.EqualValues(t, packet.seq, dst.unit.agent.v2.bridge.state.Through)
 			dst.unit.agent.v2.bridge.limits.ExportHeadroomBytes = profile.ExportHeadroomBytes

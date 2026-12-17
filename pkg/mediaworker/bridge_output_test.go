@@ -576,7 +576,7 @@ func TestBridgeOutputObserverPressureBackpressuresWithoutRefusal(t *testing.T) {
 	_, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started, ID: "initial"}, eventLive)
 	require.NoError(t, err)
 	mailbox := s.unit.agent.v2.registration.Bounds.MaxMailboxBytes
-	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.moveReserved)
+	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.unit.moveReserved)
 	next, refused, err := s.prepareTaskEffects(*s.unit.agent.latest.V2, agent.Event{Kind: agent.TimerFired, ID: "successor"}, agent.Effects{StartTasks: specs}, s.unit.agent.v2.tasks, nil)
 	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = mailbox
 	require.ErrorIs(t, err, errTaskAdmissionBackpressure)

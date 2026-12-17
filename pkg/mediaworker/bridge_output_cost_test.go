@@ -133,10 +133,10 @@ func TestBridgeOutputCostBoundsEncodedAndFrozenState(t *testing.T) {
 				}
 			}
 			s.mu.Lock()
-			total, scratch := s.bridgeMoveCost(s.moveReserved, s.moveRequestBytes.Load())
+			total, scratch := s.bridgeMoveCost(s.unit.moveReserved, s.unit.moveRequestBytes.Load())
 			require.NoError(t, s.reserveV2ExportScratch())
-			require.Equal(t, scratch, s.exportScratch.bytes.Load())
-			require.Equal(t, total, s.moveReserved+s.unit.agent.v2.bridge.memory.Load()+s.exportScratch.bytes.Load())
+			require.Equal(t, scratch, s.unit.exportScratch.bytes.Load())
+			require.Equal(t, total, s.unit.moveReserved+s.unit.agent.v2.bridge.memory.Load()+s.unit.exportScratch.bytes.Load())
 			s.unit.agent.paused = true
 			s.mu.Unlock()
 			image, err := s.saveV2MoveOnly(context.Background())

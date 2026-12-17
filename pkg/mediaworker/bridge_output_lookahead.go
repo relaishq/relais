@@ -81,9 +81,9 @@ func (s *session) bridgeMoveCost(owned, requests int64) (total, scratch int64) {
 	return owned + b.recordMemory.Load() + b.settledMemory() + scratch, scratch
 }
 func (s *session) bridgeExportCostLocked() int64 {
-	s.moveMu.Lock()
-	defer s.moveMu.Unlock()
-	total, _ := s.bridgeMoveCost(s.moveReserved, s.moveRequestBytes.Load())
+	s.unit.moveMu.Lock()
+	defer s.unit.moveMu.Unlock()
+	total, _ := s.bridgeMoveCost(s.unit.moveReserved, s.unit.moveRequestBytes.Load())
 	return total
 }
 func (s *session) bridgeLookaheadBudget() int64 {

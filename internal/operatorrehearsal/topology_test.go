@@ -113,7 +113,7 @@ func TestBootPlanUsesTLSActualTemplateAndServiceAffinity(t *testing.T) {
 		}
 		if c.Label == "store" {
 			storeSeen = true
-			for _, s := range []string{"--port 0", "--tls-port 16379", "--cluster-enabled yes", "--tls-cluster yes", "--tmpfs /data:rw", "valkey/valkey:9.0.6"} {
+			for _, s := range []string{"--port 0", "--tls-port 16379", "--cluster-enabled yes", "--tls-cluster yes", "--tmpfs /data:rw", "public.ecr.aws/valkey/valkey:9.0.6"} {
 				if !strings.Contains(joined, s) {
 					t.Fatal("store lacks " + s)
 				}

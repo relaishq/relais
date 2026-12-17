@@ -261,7 +261,7 @@ func TestAudioStreamingReleasesPayloadAfterAckAndDrain(t *testing.T) {
 	s, _, r := audioUnitSession(t, 4)
 	installUnitPlayback(t, s, r)
 	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState}))
-	before := s.moveReserved
+	before := s.unit.moveReserved
 	s.pruneTasks()
 	require.Len(t, s.unit.agent.v2.tasks[0].audio, 1, "live references retain audio")
 	s.unit.agent.v2.playback.queue = nil
@@ -269,13 +269,13 @@ func TestAudioStreamingReleasesPayloadAfterAckAndDrain(t *testing.T) {
 	s.pruneTasks()
 	require.Empty(t, s.unit.agent.v2.tasks[0].audio, "an unfinished producer must regain space")
 	require.Empty(t, s.unit.agent.v2.playback.payloads)
-	require.Less(t, s.moveReserved, before)
+	require.Less(t, s.unit.moveReserved, before)
 	require.False(t, s.unit.agent.v2.tasks[0].intent.Final)
 }
 func TestAudioMailboxBackpressureUntilPlaybackAckDrain(t *testing.T) {
 	s, _, r := audioUnitSession(t, 4)
 	installUnitPlayback(t, s, r)
-	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.moveReserved)
+	s.unit.agent.v2.registration.Bounds.MaxMailboxBytes = int(s.unit.moveReserved)
 	e := taskEmission{id: r.TaskID, attempt: 0, ctx: context.Background(), sequence: 2, chunk: r.Chunk, reply: make(chan error, 1)}
 	s.acceptEmission(e)
 	require.ErrorIs(t, <-e.reply, agent.ErrBackpressure)

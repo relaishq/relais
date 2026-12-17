@@ -307,10 +307,13 @@ Hosted results and posting the first results to #31 belong to the orchestrator.
 
 ## Private TCP recovery and diagnostics (#87)
 
-Private DC routes use `rto_min 5ms quickack 1` by default. Disable with
-`-private-route-tuning=false` for an untuned baseline. Every profile report
-records `private_route_tuning`; enabled reports include observed route metrics.
-Host, caller and fabric routes remain unchanged.
+Private DC routes use `rto_min 5ms quickack 1` by default. This includes the
+driver's DC route on the owned management veth, which the lossy-DC fault proxy
+uses ([#765](https://github.com/relaishq/relais/issues/765)). Disable with
+`-private-route-tuning=false` for an untuned baseline; it changes no route.
+Every profile report records `private_route_tuning`; enabled reports include
+observed route metrics, with the driver route as role `driver`. Other host
+routes, caller and fabric routes remain unchanged.
 
 | Lossy DC move run (20 trials) | Tuning | Verdict | Caller audio gap | Audio / video gap, 19th of 20 |
 | --- | --- | --- | --- | --- |

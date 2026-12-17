@@ -302,10 +302,7 @@ func (p *Plane) idleInventoriesClear(ctx context.Context, guard sessionstore.Con
 			if err := json.Unmarshal(row, &intent); err != nil {
 				return false, err
 			}
-			switch intent.Disposition {
-			case "answered", "ended", "expired", createNotAdmitted, "conflict", "failed", "recovered", "not_sent", "draining", "unsupported", "relay_unsupported", "capacity", "created":
-				// A completed receipt can outlive the call.
-			default:
+			if !createRowFinished(intent.Disposition) {
 				return false, nil
 			}
 		case "drain", "relay-cutoff", "relay-joined":
@@ -315,4 +312,14 @@ func (p *Plane) idleInventoriesClear(ctx context.Context, guard sessionstore.Con
 		}
 	}
 	return true, nil
+}
+
+// createRowFinished reports a create journal row with a final outcome. A
+// completed receipt can outlive the call.
+func createRowFinished(disposition string) bool {
+	switch disposition {
+	case "answered", "ended", "expired", createNotAdmitted, "conflict", "failed", "recovered", "not_sent", "draining", "unsupported", "relay_unsupported", "capacity", "created":
+		return true
+	}
+	return false
 }

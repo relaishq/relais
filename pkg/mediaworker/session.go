@@ -30,6 +30,7 @@ import (
 	"github.com/relaishq/relais/internal/workerprobe"
 	"github.com/relaishq/relais/pkg/agent"
 	"github.com/relaishq/relais/pkg/framecache"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 const (
@@ -76,16 +77,9 @@ type session struct {
 	previousRelay    relayPath
 	previousUntil    time.Time
 
-	moveMu             sync.Mutex
-	moveReserved       int64
-	moveRequestBytes   atomic.Int64 // request bytes already included twice in moveReserved
-	exportScratch      *moveScratch
-	moveClosed         bool
-	sideEffectLaunches uint64           // guarded by mu; process-local diagnostic, never checkpointed
-	lastTaskLaunch     *AgentTaskLaunch // guarded by mu; bounded last-launch witness
-	id                 string           // state.ID; never changes
-	worker             *Worker
-	log                logging.LeveledLogger
+	id     string // state.ID; never changes
+	worker *Worker
+	log    logging.LeveledLogger
 
 	mu           sync.Mutex
 	state        sessionState
@@ -157,15 +151,17 @@ type session struct {
 // each accepted m-line. The session answers the caller's ICE checks as soon
 // as the worker registers it.
 func newSession(w *Worker, offer *remoteOffer) (*session, error) {
-	return newSessionWithCarrier(w, offer, nil)
+	return newSessionWithCarrier(w, offer, nil, sessionstore.ControlLease{})
 }
 
-func newSessionWithCarrier(w *Worker, offer *remoteOffer, carrier *carrierICE) (*session, error) {
+// newSessionWithCarrier creates a session on carrier, if any. guard is the
+// control lease that admitted a held carrier; it is empty otherwise.
+func newSessionWithCarrier(w *Worker, offer *remoteOffer, carrier *carrierICE, guard sessionstore.ControlLease) (*session, error) {
 	id, err := randomString(sessionIDLength)
 	if err != nil {
 		return nil, err
 	}
-	if carrier != nil && carrier.guard.Holder != "" {
+	if carrier != nil && guard.Holder != "" {
 		id = "turn" + id
 	}
 	pwd, err := randomString(icePwdLength)
@@ -211,7 +207,7 @@ func newSessionWithCarrier(w *Worker, offer *remoteOffer, carrier *carrierICE) (
 		SRTP:  srtpState{Inbound: make(map[uint32]uint64)},
 		Audio: audio,
 		Video: video,
-	}, carrier)
+	}, carrier, guard)
 	sess.componentMode = w.cfg.SplitCheckpoints
 	if err := sess.initAgent(false, ResumeOptions{}); err != nil {
 		sess.close()
@@ -224,7 +220,7 @@ func newSessionWithCarrier(w *Worker, offer *remoteOffer, carrier *carrierICE) (
 // new session's, or one being resumed. The consent timer starts at once, and
 // a shared socket routes the session to this worker.
 func sessionFromState(w *Worker, state sessionState) *session {
-	return sessionFromStateOnCarrier(w, state, nil)
+	return sessionFromStateOnCarrier(w, state, nil, sessionstore.ControlLease{})
 }
 
 // snapshotState is the session state in its encoded form: the transport
@@ -245,7 +241,7 @@ func (s *session) adoptSnapshotState(state sessionState) {
 	s.state = state
 }
 
-func sessionFromStateOnCarrier(w *Worker, state sessionState, carrier *carrierICE) *session {
+func sessionFromStateOnCarrier(w *Worker, state sessionState, carrier *carrierICE, guard sessionstore.ControlLease) *session {
 	ctx, cancel := context.WithCancel(context.Background())
 	sess := &session{
 		carrier:    carrier,
@@ -261,6 +257,7 @@ func sessionFromStateOnCarrier(w *Worker, state sessionState, carrier *carrierIC
 		cancel:     cancel,
 	}
 	sess.adoptSnapshotState(state)
+	sess.unit.carrierGuard = guard
 	sess.unit.checkpoint = newSessionCheckpoint(sess)
 	now := time.Now()
 	sess.audioRate.peak, sess.audioRate.peakAt = state.Checkpoint.RTPPacketRate, now

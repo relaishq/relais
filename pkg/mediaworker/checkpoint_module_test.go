@@ -433,6 +433,36 @@ func TestV2SnapshotQuotaSurvivesRestore(t *testing.T) {
 	require.EqualValues(t, target.snapshotLimits().BurstBytes, checkpointQuota(t, target))
 }
 
+// A planned move stamps the exported quota from the source's extrapolated
+// store clock, while the target reads the store clock at millisecond
+// resolution (Redis TIME, truncated). A target that reads after the export,
+// within the same store millisecond, gets the stamp's millisecond. That
+// reading must not look older than the stamp (#760). A store clock that is
+// really behind the stamp still refuses the restore.
+func TestExactExportQuotaFitsTargetStoreMillisecond(t *testing.T) {
+	base := time.Date(2026, 12, 16, 16, 56, 5, 0, time.UTC) // a millisecond store reading
+	source := checkpointModuleSession(t, sessionstore.NewMemory())
+	source.mu.Lock()
+	source.unit.storeClock, source.unit.storeClockAt = base, time.Now() // extrapolates with sub-millisecond elapsed time
+	source.mu.Unlock()
+	data, err := source.unit.checkpoint.capture(checkpointExact, &movePayload{})
+	require.NoError(t, err)
+	snap, err := decodeSnapshot(data)
+	require.NoError(t, err)
+	quota := snap.State.Agent.V2.Quota
+	require.True(t, quota.At.Equal(quota.At.Truncate(time.Millisecond)), "the export stamp has store-clock resolution")
+
+	target := checkpointModuleSession(t, sessionstore.NewMemory())
+	target.mu.Lock()
+	target.unit.storeClock, target.unit.storeClockAt = quota.At.Add(-time.Second), time.Now()
+	target.mu.Unlock()
+	require.ErrorIs(t, target.unit.checkpoint.restore(checkpointRestore{quota: quota}), sessionstore.ErrUnsafeCheckpointClock, "a store clock behind the export still refuses")
+	target.mu.Lock()
+	target.unit.storeClock, target.unit.storeClockAt = quota.At.Truncate(time.Millisecond), time.Now()
+	target.mu.Unlock()
+	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{quota: quota}), "a later reading in the stamp's store millisecond restores")
+}
+
 func TestCheckpointScalarProgressDoesNotCopyTasks(t *testing.T) {
 	s := checkpointModuleSession(t, sessionstore.NewMemory())
 	pair := cloneAgentState(s.unit.agentState)
