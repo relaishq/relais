@@ -76,7 +76,7 @@ if name == 'timeout':
                 resource = 'WorkerPool'
                 settings = resources[resource]['Metadata']['RelaisFiles']
                 node = json.loads(settings['/etc/relais/node.json']['content'])
-                node.update(version='0.4.2', sha256='a' * 64)
+                node.update(version='0.5.0', sha256='a' * 64)
                 files['/opt/relais/boot/download.sh']['content'] = (ROOT / 'boot/download.sh').read_text()
                 for name in ('ready.py', 'worker_smoke.py'):
                     files['/opt/relais/boot/' + name] = {'content': command.read_text(), 'mode': '000755'}
@@ -142,7 +142,7 @@ shutil.copyfile(Path(os.environ['TMPDIR']) / 'worker-artifact', args[args.index(
             # itself, before invoking any utilities or contacting the host.
             digest = 'a' * 64
             result = subprocess.run([shutil.which('bash'), str(ROOT / 'boot/download.sh'),
-                                     '0.4.2', 'arm64', digest, work, 'worker',
+                                     '0.5.0', 'arm64', digest, work, 'worker',
                                      'http://artifacts.example.org/worker', digest],
                                     env={'PATH': work}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)

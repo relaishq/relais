@@ -10,8 +10,8 @@ Parameters:
     - resilience
   ReleaseVersion:
     Type: String
-    AllowedPattern: 0\.4\.([2-9]|[1-9][0-9]+)|0\.([5-9]|[1-9][0-9]+)\.[0-9]+|[1-9][0-9]*\.[0-9]+\.[0-9]+
-    Description: Requires a release with authenticated worker registration and the signal /health endpoint.
+    AllowedPattern: 0\.([5-9]|[1-9][0-9]+)\.[0-9]+|[1-9][0-9]*\.[0-9]+\.[0-9]+
+    Description: Requires release 0.5.0 or newer, with authenticated worker registration and the signal /health endpoint.
   ArchiveSHA256:
     Type: String
     AllowedPattern: '[a-f0-9]{64}'

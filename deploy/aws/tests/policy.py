@@ -165,9 +165,9 @@ def check(template):
     assert not re.search(r'(?i)(password|token|secret_access_key)\s*[:=]\s*["\']?[A-Za-z0-9+/]{24,}', encoded)
     assert not re.search(r'RELAIS_(?:SESSIONSTORE_KEY|REDIS_PASSWORD|WORKER_CREDENTIAL)\s*=', encoded), 'literal credential assignment'
     pattern = template['Parameters']['ReleaseVersion']['AllowedPattern']
-    for version in ('0.4.0', '0.4.1', '0.3.5', '0.2.1', '0.4.0-rc.1', 'v0.4.0'):
+    for version in ('0.4.0', '0.4.1', '0.4.2', '0.4.5', '0.4.10', '0.3.5', '0.2.1', '0.5.0-rc.1', 'v0.5.0'):
         assert not re.fullmatch(pattern, version), 'unsupported template release: ' + version
-    for version in ('0.4.2', '0.4.9', '0.5.0', '0.10.0', '1.0.0', '10.0.0'):
+    for version in ('0.5.0', '0.5.12', '0.9.0', '0.10.0', '1.0.0', '10.0.0'):
         assert re.fullmatch(pattern, version), 'supported template release refused: ' + version
     resources = template['Resources']
     assert resources['WorkerRecoveryTemplate']['Properties']['LaunchTemplateData']['MaintenanceOptions'] == {'AutoRecovery': 'default'}, 'worker recovery must be enabled'
