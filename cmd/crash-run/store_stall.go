@@ -252,14 +252,33 @@ func judgeStoreStall(report *callharness.Report, status controlplane.Status, e *
 	check(len(report.Moves) == 1 && len(status.Takeovers) == 1, "expected exactly one takeover")
 	check(len(report.Tracks) == 2, "missing caller audio/video")
 	for _, track := range report.Tracks {
-		pastEnvelope := false
+		pastEnvelope, started := false, false
+		var first time.Time
 		for _, at := range track.Arrivals {
 			arrival := report.StartedAt.Add(at)
 			if arrival.After(stalledAt.Add(550*time.Millisecond)) && arrival.Before(killed) {
 				pastEnvelope = true
 			}
+			started = started || arrival.Before(stalledAt)
+			if first.IsZero() || arrival.Before(first) {
+				first = arrival
+			}
 		}
-		check(pastEnvelope, "no "+track.Kind+" media flowing past envelope while Redis stopped")
+		// A custom agent's first audio produced inside the stall waits for its
+		// durable mark, at most the hold bound (ADR 0002, #764). When the kill
+		// comes first, the packet may never leave the old worker; takeover
+		// then resumes it, which the post-takeover check below requires.
+		produced := time.Time{}
+		if e.Agent != nil && track.Kind == "audio" && !started {
+			produced = e.firstAgentAudio()
+		}
+		deadline := produced.Add(mediaworker.CheckpointEnvelope{}.OpenHoldBound() + storeStallStartSlack)
+		switch {
+		case produced.IsZero():
+			check(pastEnvelope, "no "+track.Kind+" media flowing past envelope while Redis stopped")
+		case deadline.Before(killed):
+			check(!first.IsZero() && !first.After(deadline), track.Kind+" first media later than the hold bound")
+		}
 		if t.Lost {
 			check(!report.StartedAt.Add(track.LastArrival).After(t.End.Add(50*time.Millisecond)), "media resumed after definitive loss")
 		} else {

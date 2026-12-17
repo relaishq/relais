@@ -384,3 +384,43 @@ func TestJudgeLiveStoreStallLateFirstTrack(t *testing.T) {
 		})
 	}
 }
+
+// #764: in a stale takeover, a custom agent's first audio produced inside the
+// stall may stay held until the kill; takeover must then deliver it. A track
+// already flowing before the stall keeps the flowing rule.
+func TestJudgeStoreStallCustomLateFirstAudio(t *testing.T) {
+	agent := func(stalled, produced time.Time) *storeStallAgentEvidence {
+		a := &storeStallAgentEvidence{Name: "delayed-loopback/v1", Before: &mediaworker.AgentSessionStatus{}, BeforeAt: stalled}
+		for at := stalled.Add(100 * time.Millisecond); at.Before(stalled.Add(1500 * time.Millisecond)); at = at.Add(100 * time.Millisecond) {
+			d := mediaworker.AgentSessionStatus{}
+			if !at.Before(produced) {
+				d.PlaybackPackets = 5
+			}
+			a.During = append(a.During, d)
+			a.DuringAt = append(a.DuringAt, at)
+		}
+		return a
+	}
+	t.Run("held through the kill, delivered after takeover", func(t *testing.T) {
+		r, s, e, stalled, killed, until := stallFixture(false)
+		e.Agent = agent(stalled, stalled.Add(800*time.Millisecond))
+		r.Tracks[0].Arrivals = []time.Duration{e.Takeover.End.Sub(r.StartedAt) + time.Second}
+		require.Empty(t, judgeStoreStall(r, s, e, r.RemoteAddr, stalled, killed, until))
+		r.Tracks[0].LastArrival = e.Takeover.End.Sub(r.StartedAt) - time.Millisecond
+		require.Contains(t, judgeStoreStall(r, s, e, r.RemoteAddr, stalled, killed, until), "no custom audio after stale takeover")
+	})
+	t.Run("bound ends before the kill", func(t *testing.T) {
+		r, s, e, stalled, _, until := stallFixture(false)
+		e.Agent = agent(stalled, stalled.Add(800*time.Millisecond))
+		killed := stalled.Add(800*time.Millisecond + mediaworker.CheckpointEnvelope{}.OpenHoldBound() + time.Second)
+		late := stalled.Add(800*time.Millisecond + mediaworker.CheckpointEnvelope{}.OpenHoldBound() + storeStallStartSlack + 100*time.Millisecond)
+		r.Tracks[0].Arrivals = []time.Duration{late.Sub(r.StartedAt)}
+		require.Contains(t, judgeStoreStall(r, s, e, r.RemoteAddr, stalled, killed, until), "audio first media later than the hold bound")
+	})
+	t.Run("already flowing stops", func(t *testing.T) {
+		r, s, e, stalled, killed, until := stallFixture(false)
+		e.Agent = agent(stalled, stalled.Add(800*time.Millisecond))
+		r.Tracks[0].Arrivals = []time.Duration{stalled.Sub(r.StartedAt) - 100*time.Millisecond, e.Takeover.End.Sub(r.StartedAt) + time.Second}
+		require.Contains(t, judgeStoreStall(r, s, e, r.RemoteAddr, stalled, killed, until), "no audio media flowing past envelope while Redis stopped")
+	})
+}

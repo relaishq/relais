@@ -118,7 +118,8 @@ through the pause. The delayed-loopback agent's first reply falls in the
 pause: its audio must reach the caller within ADR 0002's hold bound (about
 4.35 s) plus 250 ms of when agent diagnostics first show it queued, or after
 the pause when the bound outlasts it. A 1.5 s crash resumes with scaled
-margins; a 5 s crash counts checkpoint-unsafe loss; a 35 s live pause counts
+margins; there a first reply still held at the kill must reach the caller
+after takeover; a 5 s crash counts checkpoint-unsafe loss; a 35 s live pause counts
 `ownership_expired` loss.
 All require zero decryption failures. The default store outage budget is 30 s;
 configure matching `-store-outage-budget` on worker and control
