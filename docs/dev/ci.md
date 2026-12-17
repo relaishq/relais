@@ -263,10 +263,12 @@ be empty. Calibration must be unstarted: failed with only
 window. This signature covers clock selection failure before any gate or caller
 work starts.
 
-`registry-rate-limit-flake` covers a base image metadata request that returns
-HTTP 429. Boot waits 30 seconds and retries the image build once. If the registry
-rate-limits both attempts, the four-gate report records `boot-failed` and
-`registry-rate-limited`. The rerun rule requires confirmed cleanup and an
+`registry-rate-limit-flake` covers a base image metadata request or the store
+image pull that returns HTTP 429. Boot waits 30 seconds and retries the image
+build or the pull once. The pull is a separate `docker pull` step, so a failed
+pull prints its redacted output; it retries any confirmed pull failure once. If
+the registry rate-limits the last attempt, the four-gate report records
+`boot-failed` and `registry-rate-limited`. The rerun rule requires confirmed cleanup and an
 unstarted calibration, with no latch, uncertainty, or evidence of later work.
 The failure list must contain only those two errors and the expected failures
 for the skipped calibration, gates, pooled media, and relay host loss check.
