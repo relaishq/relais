@@ -119,7 +119,7 @@ type PartnerStep struct {
 	ControlMS int64  `json:"controlMs,omitempty"`
 	// ControlTakeovers counts control's takeover entries for this call
 	// when the crash step saw the new owner.
-	ControlTakeovers int    `json:"controlTakeovers,omitempty"`
+	ControlTakeovers int    `json:"controlTakeovers"`
 	FirstReturnMS    int64  `json:"firstReturnMs,omitempty"`
 	AnsweringAgent   string `json:"answeringAgent,omitempty"`
 	ReturnedPackets  int    `json:"returnedPackets"`
