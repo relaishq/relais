@@ -26,9 +26,10 @@ func (p *Plane) settleUnmatchedCreate(ctx context.Context, key string, intent cr
 	if !ok || time.Now().Before(expiry.Add(p.ttl+index.IndexGrace())) {
 		return nil
 	}
-	if !retired && !absent {
+	if w != nil && !retired && !absent {
 		// The lookup sent to a restarted process reports pending for its
 		// predecessor. Only a complete observation of a different instance counts.
+		// A nil w has no registration in this control, so nothing to observe.
 		instance := p.createWorkerInstance(w)
 		if instance == "" || instance == intent.Instance {
 			return nil

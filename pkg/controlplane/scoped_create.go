@@ -644,7 +644,18 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 			p.restart.creates[key] = &pendingCreate{intent: intent}
 		}
 		p.restart.mu.Unlock()
-		return nil // visible even while no worker can supply evidence
+		// Visible even while no worker can supply evidence. Without a
+		// registration there is no lookup, so only the expired-key absence
+		// window and index read can settle it.
+		index, ok := p.store.(sessionstore.MembershipJournal)
+		if !ok || time.Now().Before(expiry.Add(p.ttl+index.IndexGrace())) {
+			return nil
+		}
+		pending, err := p.pendingMembership(ctx, key)
+		if err != nil || !pending {
+			return err
+		}
+		return p.settleUnmatchedCreate(ctx, key, intent, nil, expiry, false, false, proof)
 	}
 	if local == nil || local.worker == nil {
 		p.mu.Lock()

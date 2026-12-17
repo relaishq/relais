@@ -3,11 +3,13 @@ package controlplane
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/netip"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
@@ -169,6 +171,134 @@ func (p *Plane) retireDynamicWorkers(ctx context.Context) {
 	for _, w := range retired {
 		p.retireWorker(ctx, w)
 	}
+	p.retireUnlinkedWorkers(ctx)
+}
+
+// retireUnlinkedWorkers removes the saved record of a dynamic dial-out worker
+// that never relinked to this tenure. Rebuild registers no such worker when
+// it has no leg address, so ordinary retirement never sees it, and its record
+// blocks the idle commit until it relinks. The record goes only after the
+// ordinary retirement grace without a link, and only while the store holds no
+// lease, index entry, intent or unfinished create row for that worker and no
+// launch for it is pending. A later link joins as a new worker, as after
+// ordinary retirement.
+func (p *Plane) retireUnlinkedWorkers(ctx context.Context) {
+	if p.restart == nil || p.links == nil {
+		return
+	}
+	tenure, err := p.controlLease()
+	if err != nil {
+		return
+	}
+	records, err := p.restart.store.ControlRecords(ctx, tenure)
+	if err != nil {
+		return
+	}
+	saved := map[string]FixedWorker{}
+	busy := map[string]bool{}
+	for key, row := range records {
+		kind, name, _ := strings.Cut(key, ":")
+		switch kind {
+		case "worker":
+			var w FixedWorker
+			if json.Unmarshal(row, &w) == nil && w.Name == name {
+				saved[name] = w
+			}
+		case "create":
+			var intent createIntent
+			if json.Unmarshal(row, &intent) != nil {
+				return
+			}
+			if !createRowFinished(intent.Disposition) {
+				busy[intent.Worker] = true
+			}
+		}
+	}
+	now := time.Now()
+	grace := max(p.config.DeadAfter, p.config.RetirementGrace)
+	p.mu.Lock()
+	p.restart.mu.Lock()
+	for _, local := range p.restart.creates {
+		busy[local.intent.Worker] = true
+	}
+	since := p.restart.unlinkedSince
+	p.restart.unlinkedSince = make(map[string]time.Time)
+	var due []FixedWorker
+	for name, w := range saved {
+		if p.workers[name] != nil || !w.Dynamic || !p.dynamicWorkerName(name) || w.URL != "dial-out" || w.Address.IsValid() || w.Instance == "" {
+			continue
+		}
+		first, seen := since[name]
+		if !seen {
+			first = now
+		}
+		p.restart.unlinkedSince[name] = first
+		if !busy[name] && now.Sub(first) >= grace && w.PreviousAddress == nil && w.RebindTarget == nil {
+			due = append(due, w)
+		}
+	}
+	p.restart.mu.Unlock()
+	p.mu.Unlock()
+	if len(due) == 0 {
+		return
+	}
+	intents, err := p.restart.store.ControlIntents(ctx)
+	if err != nil {
+		return
+	}
+	for _, op := range intents {
+		for _, ref := range []*sessionstore.Lease{&op.Lease, op.TransferSource, op.Candidate} {
+			if ref != nil {
+				busy[ref.Worker.Name] = true
+			}
+		}
+	}
+	// The complete index read refuses on an unreadable or recent uncommitted
+	// entry, so a claim still in flight also keeps the record.
+	index, ok := p.store.(sessionstore.MembershipJournal)
+	if !ok {
+		return
+	}
+	for _, w := range due {
+		if busy[w.Name] || p.launcher != nil && p.launcher.expected(w.Name) {
+			continue
+		}
+		claims, err := index.CreateRecoveryClaims(ctx, sessionstore.OwnerID{Name: w.Name, Instance: w.Instance})
+		if err != nil || len(claims) != 0 {
+			continue
+		}
+		p.retireUnlinked(ctx, tenure, w.Name)
+	}
+}
+
+// Hold the link admission, as retireWorker does, so a concurrent link either
+// registers first and keeps the record, or finds its entry replaced and
+// retries as a new worker.
+func (p *Plane) retireUnlinked(ctx context.Context, tenure sessionstore.ControlLease, name string) {
+	entry := p.links.ensureEntry(name)
+	select {
+	case entry.admission <- struct{}{}:
+		defer func() { <-entry.admission }()
+	case <-ctx.Done():
+		return
+	}
+	p.joinMu.Lock()
+	defer p.joinMu.Unlock()
+	p.mu.Lock()
+	registered := p.workers[name] != nil
+	p.mu.Unlock()
+	if registered || p.links.entry(name) != entry {
+		return
+	}
+	if err := p.restart.store.DeleteWorkerRegistration(ctx, tenure, name); err != nil {
+		slog.Warn("unlinked worker record deletion failed", "worker", name, "error", err)
+		return
+	}
+	p.links.removeEntry(name, entry)
+	p.restart.mu.Lock()
+	delete(p.restart.unlinkedSince, name)
+	p.restart.mu.Unlock()
+	slog.Info("registration-retired", "registration", name, "reason", "never relinked")
 }
 
 func (p *Plane) retireWorker(ctx context.Context, w *registration) {
