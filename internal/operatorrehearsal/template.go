@@ -34,6 +34,11 @@ const (
 	SignalIP      = "10.42.1.40"
 	SignalingURL  = "https://" + SignalIP
 	localRegion   = "rehearsal-local-0"
+	// ArtifactURL is the only custom worker URL the local topology serves.
+	ArtifactName = "artifacts.rehearsal.test"
+	ArtifactIP   = "10.42.11.70"
+	ArtifactURL  = "https://" + ArtifactName + "/relais-worker"
+	storeImage   = "public.ecr.aws/valkey/valkey:9.0.6"
 )
 
 var Slots = []string{"relay", "w1", "w2", "shared"}
@@ -47,6 +52,9 @@ type Config struct {
 	RelayTwo               bool
 	WorkerLoss             bool
 	StorePort              int
+	// WorkerArtifactURL, WorkerArtifactSHA256 and WorkerAgent set the template
+	// parameters of the same names. Empty keeps each template default.
+	WorkerArtifactURL, WorkerArtifactSHA256, WorkerAgent string
 }
 type File struct {
 	Content string `json:"content"`
@@ -138,12 +146,23 @@ func load(root fs.FS, c Config, pinnedComparison bool) (*Topology, error) {
 	}
 	r := obj(doc["Resources"])
 	parameters := obj(doc["Parameters"])
-	for name, value := range map[string]string{"ReleaseVersion": c.Version, "ArchiveSHA256": c.ArchiveSHA256} {
+	pins := map[string]string{"ReleaseVersion": c.Version, "ArchiveSHA256": c.ArchiveSHA256}
+	worker := map[string]string{"WorkerArtifactURL": c.WorkerArtifactURL, "WorkerArtifactSHA256": c.WorkerArtifactSHA256, "WorkerAgent": c.WorkerAgent}
+	for name, value := range worker {
+		if value != "" {
+			pins[name] = value
+		}
+	}
+	for name, value := range pins {
 		pattern := str(obj(parameters[name])["AllowedPattern"])
 		re, e := regexp.Compile("^(?:" + pattern + ")$")
 		if e != nil || pattern == "" || !re.MatchString(value) && (name != "ReleaseVersion" || !pinnedComparison) {
 			return nil, errors.New("invalid-release-pin")
 		}
+	}
+	// The template's own rule: the artifact URL and digest are supplied together.
+	if (c.WorkerArtifactURL == "") != (c.WorkerArtifactSHA256 == "") {
+		return nil, errors.New("invalid-worker-artifact-pair")
 	}
 	common, err := json.Marshal(obj(r["BootFiles"])["Metadata"])
 	if err != nil {
@@ -165,9 +184,11 @@ func load(root fs.FS, c Config, pinnedComparison bool) (*Topology, error) {
 		return nil, errors.New("unsupported-template-subnet")
 	}
 	params := map[string]any{"Profile": "lean", "EnableSessionManager": "true", "WorkerCallCap": "2", "Architecture": c.Architecture, "ReleaseVersion": c.Version, "ArchiveSHA256": c.ArchiveSHA256, "AWS::Region": localRegion, "AWS::StackName": c.Name}
-	for _, name := range []string{"WorkerArtifactURL", "WorkerArtifactSHA256", "WorkerAgent"} {
-		if value, exists := obj(parameters[name])["Default"]; exists {
+	for name, value := range worker {
+		if value != "" {
 			params[name] = value
+		} else if fallback, exists := obj(parameters[name])["Default"]; exists {
+			params[name] = fallback
 		}
 	}
 	for name, raw := range r {
@@ -194,7 +215,7 @@ func load(root fs.FS, c Config, pinnedComparison bool) (*Topology, error) {
 	params["RelayAddress"] = ip("RelayHost")
 	params["RelayTwoAddress"] = ip("RelayTwoHost")
 	e := evaluator{params: params, conditions: obj(doc["Conditions"]), port: c.StorePort}
-	seen := map[string]bool{StoreIP: true, TimeIP: true, SignalIP: true}
+	seen := map[string]bool{StoreIP: true, TimeIP: true, SignalIP: true, ArtifactIP: true}
 	for _, slot := range t.Slots() {
 		name := resources[slot]
 		if slot == "relay-two" {

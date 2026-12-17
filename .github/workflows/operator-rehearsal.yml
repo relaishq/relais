@@ -52,6 +52,10 @@ on:
         description: Run one non-qualifying Part W job with one dropped echo
         type: boolean
         default: false
+      partner_agent:
+        description: Install a partner-built Go agent through the template and call it (#665)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -93,6 +97,52 @@ jobs:
           RELAIS_REHEARSAL_SHA256=$(sha256sum "$RELAIS_REHEARSAL_ARCHIVE")
           export RELAIS_REHEARSAL_SHA256="${RELAIS_REHEARSAL_SHA256%% *}"
           go test -v -count=1 -timeout 12m -run '^TestContainerTemplateBoot$' ./internal/operatorrehearsal
+  partner-agent:
+    if: github.event_name == 'workflow_dispatch' && inputs.partner_agent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build the native release-candidate archive
+        timeout-minutes: 5
+        run: bash scripts/ci/build-rehearsal-archive.sh "$RUNNER_TEMP/partner"
+      - name: Build the partner agent as a separate module on the public SDK
+        timeout-minutes: 5
+        run: bash scripts/ci/build-partner-agent.sh "$RUNNER_TEMP/partner/agent"
+      - name: Install the agent through the template and prove the caller experience
+        timeout-minutes: 22
+        env:
+          RELAIS_REHEARSAL_CONTAINERS: '1'
+          RELAIS_REHEARSAL_VERSION: '0.5.0'
+          RELAIS_REHEARSAL_ARCH: x86_64
+          RELAIS_PARTNER_AGENT: delayed-loopback/v1
+          RELAIS_PARTNER_BUILD: examples/delayed-loopback as module example.com/partner-agent, public SDK of the tested commit, CGO_ENABLED=0 noasm
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RELAIS_REHEARSAL_ARCHIVE="$RUNNER_TEMP/partner/relais_0.5.0_linux_amd64.tar.gz"
+          RELAIS_REHEARSAL_SHA256=$(sha256sum "$RELAIS_REHEARSAL_ARCHIVE")
+          export RELAIS_REHEARSAL_SHA256="${RELAIS_REHEARSAL_SHA256%% *}"
+          export RELAIS_PARTNER_ARTIFACT="$RUNNER_TEMP/partner/agent/relais-worker"
+          RELAIS_PARTNER_ARTIFACT_SHA256=$(sha256sum "$RELAIS_PARTNER_ARTIFACT")
+          export RELAIS_PARTNER_ARTIFACT_SHA256="${RELAIS_PARTNER_ARTIFACT_SHA256%% *}"
+          mkdir -p runtime/partner-report
+          export RELAIS_PARTNER_EVIDENCE="$PWD/runtime/partner-report/evidence.json"
+          go test -v -count=1 -timeout 20m -run '^TestContainerPartnerAgent$' ./internal/operatorrehearsal
+      - name: Upload the partner evidence record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: operator-partner-${{ github.run_id }}-${{ github.run_attempt }}
+          path: runtime/partner-report/evidence.json
+          if-no-files-found: warn
+          retention-days: 14
+
   rehearsal:
     runs-on: ubuntu-24.04
     timeout-minutes: 180

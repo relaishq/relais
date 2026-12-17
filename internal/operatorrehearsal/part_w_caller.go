@@ -70,8 +70,11 @@ func (a signalAuth) RoundTrip(req *http.Request) (*http.Response, error) {
 	return a.transport.RoundTrip(r)
 }
 
-func newWorkerCaller(g *simulatedGroup) (*workerCaller, error) {
-	ca, err := os.ReadFile(filepath.Join(g.d.Work, "tls/signal/ca.crt"))
+// publicCaller starts the real caller against the public signaling front and
+// relay address, as a client outside the deployment would see them. Status
+// reads the private control view; the caller binds the bridge gateway.
+func (d *Deployment) publicCaller(status func(context.Context) (controlplane.Status, error)) (*callharness.Harness, error) {
+	ca, err := os.ReadFile(filepath.Join(d.Work, "tls/signal/ca.crt"))
 	if err != nil {
 		return nil, err
 	}
@@ -79,15 +82,22 @@ func newWorkerCaller(g *simulatedGroup) (*workerCaller, error) {
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, errors.New("invalid-caller-ca")
 	}
-	client := &http.Client{Timeout: 10 * time.Second, Transport: signalAuth{g.d.Topology.Secrets["SignalToken"], &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}}
-	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{
-		SignalingURL: SignalingURL + "/calls", RelayAddr: netip.MustParseAddrPort(g.d.Topology.Hosts["relay"].IP + ":24780"),
-		HTTPClient: client, Status: g.status, FinalStatus: g.status,
+	client := &http.Client{Timeout: 10 * time.Second, Transport: signalAuth{d.Topology.Secrets["SignalToken"], &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}}
+	return callharness.Start(callharness.Options{External: &callharness.ExternalTopology{
+		SignalingURL: SignalingURL + "/calls", RelayAddr: netip.MustParseAddrPort(d.Topology.Hosts["relay"].IP + ":24780"),
+		HTTPClient: client, Status: status, FinalStatus: status,
 		CallerLoggerFactory: &logging.DefaultLoggerFactory{Writer: io.Discard, DefaultLogLevel: logging.LogLevelDisabled},
 		CallerSocket: func() (net.PacketConn, error) {
 			return net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("10.42.0.1")})
 		},
 	}})
+}
+
+func newWorkerCaller(g *simulatedGroup) (*workerCaller, error) {
+	h, err := g.d.publicCaller(g.status)
+	if err != nil {
+		return nil, err
+	}
 	p := &workerCaller{group: g, harness: h}
 	if g.d.trace != nil {
 		p.trace = g.d.trace

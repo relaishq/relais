@@ -2152,6 +2152,62 @@ basis. Five-host execution has not yet shown a need to extend these limits;
 CI must confirm them. Local macOS checks are NOT-RUN for container execution
 and do not establish deployed management-agent or production-network behavior.
 
+## Partner agent lane
+
+The `partner-agent` job in `operator-rehearsal.yml` is the free rehearsal for
+partner acceptance ([#665](https://github.com/relaishq/relais/issues/665)). It
+runs only on a manual dispatch with `partner_agent=true`:
+
+```sh
+gh workflow run operator-rehearsal.yml --ref <branch> -f partner_agent=true
+```
+
+A dispatch also starts the other dispatch-enabled jobs of this workflow.
+
+The job uses the same tested commit for every input:
+
+1. `scripts/ci/build-rehearsal-archive.sh` builds the 0.5.0 release-candidate
+   archive, as in the `template-boot` job.
+2. `scripts/ci/build-partner-agent.sh` copies `examples/delayed-loopback` into a
+   separate module, `example.com/partner-agent`. That module imports only the
+   public SDK of the checkout, as a partner's own agent does. It builds one
+   Linux worker executable with `CGO_ENABLED=0` and `noasm`.
+3. `TestContainerPartnerAgent` boots the head template with
+   `WorkerArtifactURL`, `WorkerArtifactSHA256` and
+   `WorkerAgent=delayed-loopback/v1`. The template therefore selects one relay
+   host. A local container serves the executable over HTTPS at
+   `https://artifacts.rehearsal.test/relais-worker`, with a certificate from the
+   rehearsal CA that the hosts trust. Worker boot downloads the executable,
+   checks its digest and runs the template's smoke call on each worker.
+
+Then one caller connects through the public signaling front and the relay
+address. It sends audio for the whole call and runs these steps in order:
+
+| Step | Action | Pass |
+| --- | --- | --- |
+| `answer` | Place the call | The owning worker reports `delayed-loopback/v1` for this session. The first returned audio arrives at least 2.3 s after sending starts. Every returned payload matches a sent payload. |
+| `move` | Planned move to the other worker through private control | Control reports the new owner. |
+| `worker-crash` | `SIGKILL` of the owning worker unit | Control reports a takeover to the other worker. |
+| `drain` | Drain the owner after the killed worker restarts | Control reports the call on the restarted worker. |
+
+After each step, at least five audio packets must return within 10 s. These
+bounds come from `TestLocalCustomAgentCall`; the lane adds no new threshold.
+At hangup, the caller report must show one offer/answer exchange, a connection
+that stayed connected, no renegotiation or ICE restart, zero decryption
+failures (also after each resume), no unmatched payload, and the move, the
+drain and the takeover without error. The echo audio gap and freshness gates do not apply
+to a custom agent. A relay host loss ends calls in this profile; the lane does
+not test it.
+
+The job uploads `operator-partner-<run>-<attempt>` with `evidence.json`. It
+records the tested commit, template and boot-file digests, release version and
+the digest of each archive member, the agent name, URL, digest and build, the
+store shape (Valkey 9.0, cluster mode, TLS required, ACL user names), the relay
+count, worker names, each step's result and the caller counts. It contains no
+secret. A failed step stops the sequence; `cause` names the step and its reason.
+This local run is not a deployed AWS proof: the store is a single local Valkey
+node and the signaling front is a local TLS proxy.
+
 ## Part R: relay host loss
 
 Part R is an explicit scenario: `relayTwo: true`, with `gates` equal to
