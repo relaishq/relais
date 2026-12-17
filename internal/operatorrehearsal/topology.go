@@ -218,7 +218,7 @@ func (d *Deployment) Boot(ctx context.Context) error {
 		return errors.New("network-creation-unconfirmed")
 	}
 	d.networkID = id
-	store := d.runArgs("store", StoreIP, "valkey/valkey:9.0.6", false)
+	store := d.runArgs("store", StoreIP, "public.ecr.aws/valkey/valkey:9.0.6", false)
 	store = insertBeforeImage(store, []string{"--tmpfs", "/data:rw", "-v", filepath.Join(d.Work, "tls/store") + ":/tls:ro"})
 	store = append(store, "valkey-server", "--port", "0", "--tls-port", fmt.Sprint(d.Topology.Config.StorePort), "--tls-cert-file", "/tls/server.crt", "--tls-key-file", "/tls/server.key", "--tls-ca-cert-file", "/tls/ca.crt", "--tls-auth-clients", "no", "--tls-cluster", "yes", "--cluster-enabled", "yes", "--cluster-announce-hostname", StoreNode, "--cluster-preferred-endpoint-type", "hostname", "--cluster-require-full-coverage", "yes", "--save", "", "--appendonly", "no")
 	if err = d.startContainer(ctx, "store", "store", store); err != nil {
