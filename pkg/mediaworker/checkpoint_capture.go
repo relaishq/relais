@@ -32,7 +32,7 @@ func (c *sessionCheckpoint) capture(kind checkpointCaptureKind, payload *movePay
 		}
 	}()
 
-	// A custom agent refuses a pending restart before its flush pauses it.
+	// Custom and v2 agents refuse a pending restart before their flush pauses them.
 	// This check covers Echo and a restart that began during the flush; the
 	// deferred unpause keeps the agent serving (#770).
 	if s.pendingRestart != nil {
