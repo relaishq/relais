@@ -222,6 +222,7 @@ func (r *recorder) move(record moveRecord) {
 				return
 			}
 		}
+		// A compacted entry keeps its first start; counting stays right.
 		for _, existing := range r.savedMoves {
 			if existing.status.same(record.status) {
 				return

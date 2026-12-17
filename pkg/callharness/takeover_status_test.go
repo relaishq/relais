@@ -62,6 +62,14 @@ func TestStatusTakeoverReadBeforeKillRecordedStaysOneEvent(t *testing.T) {
 			require.Equal(t, "takeover", c.rec.moves[0].kind)
 			require.Equal(t, kill, c.rec.moves[0].start, "timing starts at the kill once it is known")
 			require.Equal(t, 900*time.Millisecond, c.rec.moves[0].detection)
+
+			// A second, distinct takeover of the same call stays a second entry.
+			second := events[0]
+			second.From, second.To = "0", "1"
+			second.DetectedAt, second.Start, second.End = detected.Add(20*time.Second), detected.Add(20*time.Second), kill.Add(21*time.Second)
+			events = append(events, second)
+			require.NoError(t, c.collectStatusTakeovers(context.Background(), read))
+			require.Len(t, c.rec.moves, 2, "a different control event is a different entry")
 		})
 	}
 }

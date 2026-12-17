@@ -151,8 +151,10 @@ type PartnerMove struct {
 	Kind    string `json:"kind"`
 	StartMS int64  `json:"startMs"`
 	EndMS   int64  `json:"endMs"`
-	Lost    bool   `json:"lost,omitempty"`
-	Error   string `json:"error,omitempty"`
+	// Failed and LossCause carry no error text: errors can name private
+	// addresses, and this record is public.
+	Failed    bool   `json:"failed,omitempty"`
+	LossCause string `json:"lossCause,omitempty"`
 }
 
 // NewPartnerEvidence records what is installed before anything boots. The
@@ -294,7 +296,7 @@ func partnerTransport(r *callharness.Report) *PartnerTransport {
 	}
 	t.Moves = []PartnerMove{}
 	for _, m := range r.Moves {
-		t.Moves = append(t.Moves, PartnerMove{Kind: m.Kind, StartMS: m.Start.Milliseconds(), EndMS: m.End.Milliseconds(), Lost: m.Lost, Error: m.Error})
+		t.Moves = append(t.Moves, PartnerMove{Kind: m.Kind, StartMS: m.Start.Milliseconds(), EndMS: m.End.Milliseconds(), Failed: m.Error != "" || m.Lost, LossCause: m.LossCause})
 		if m.Kind == "takeover" {
 			t.Takeovers++
 		} else {

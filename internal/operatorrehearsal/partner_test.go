@@ -442,10 +442,10 @@ func TestPartnerWorkflowDispatchesBoundedLane(t *testing.T) {
 func TestPartnerTransportListsMoves(t *testing.T) {
 	r := &callharness.Report{Moves: []callharness.MoveReport{
 		{Kind: "move", Start: 1200 * time.Millisecond, End: 1230 * time.Millisecond},
-		{Kind: "takeover", Start: 5 * time.Second, End: 6277 * time.Millisecond, Lost: true, Error: "x"},
+		{Kind: "takeover", Start: 5 * time.Second, End: 6277 * time.Millisecond, Lost: true, LossCause: "expired", Error: "dial tcp 10.0.0.1:24701"},
 	}}
 	got := partnerTransport(r)
-	want := []PartnerMove{{Kind: "move", StartMS: 1200, EndMS: 1230}, {Kind: "takeover", StartMS: 5000, EndMS: 6277, Lost: true, Error: "x"}}
+	want := []PartnerMove{{Kind: "move", StartMS: 1200, EndMS: 1230}, {Kind: "takeover", StartMS: 5000, EndMS: 6277, Failed: true, LossCause: "expired"}}
 	if !reflect.DeepEqual(got.Moves, want) || got.PlannedMoves != 1 || got.Takeovers != 1 || got.FailedMoves != 1 {
 		t.Fatalf("transport %+v", got)
 	}
