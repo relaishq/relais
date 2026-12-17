@@ -259,6 +259,8 @@ func TestPartnerVerdictUsesExistingCustomAgentRules(t *testing.T) {
 		{"unmatched", func(e *PartnerEvidence) { e.Transport.UnmatchedPayloads = 1 }, nil, "unmatched-audio"},
 		{"no-takeover", func(e *PartnerEvidence) { e.Transport.Takeovers = 0 }, nil, "moves-unaccounted"},
 		{"one-move", func(e *PartnerEvidence) { e.Transport.PlannedMoves = 1 }, nil, "moves-unaccounted"},
+		{"extra-move", func(e *PartnerEvidence) { e.Transport.PlannedMoves = 3 }, nil, "moves-unaccounted"},
+		{"extra-takeover", func(e *PartnerEvidence) { e.Transport.Takeovers = 2 }, nil, "moves-unaccounted"},
 		{"failed-move", func(e *PartnerEvidence) { e.Transport.FailedMoves = 1 }, nil, "moves-unaccounted"},
 		{"cleanup", func(e *PartnerEvidence) { e.Cleanup = false }, nil, "cleanup-unconfirmed"},
 	} {

@@ -68,7 +68,10 @@ type PartnerTemplate struct {
 	BootFilesSHA256 string `json:"bootFilesSha256"`
 }
 type PartnerRelease struct {
-	Version       string            `json:"version"`
+	Version string `json:"version"`
+	// Source says where the archive came from: built from the tested commit
+	// for the candidate, not a published release download.
+	Source        string            `json:"source"`
 	Architecture  string            `json:"architecture"`
 	ArchiveSHA256 string            `json:"archiveSha256"`
 	Binaries      map[string]string `json:"binaries"`
@@ -146,7 +149,7 @@ func NewPartnerEvidence(t *Topology, archive, commit, build string) (PartnerEvid
 	}
 	e := PartnerEvidence{SchemaVersion: 1, Commit: commit, Steps: []PartnerStep{},
 		Template: PartnerTemplate{Path: "deploy/aws/preview.yaml", SHA256: t.TemplateSHA256, BootFilesSHA256: hash(boot)},
-		Release:  PartnerRelease{Version: c.Version, Architecture: c.Architecture, ArchiveSHA256: c.ArchiveSHA256, Binaries: binaries},
+		Release:  PartnerRelease{Version: c.Version, Source: "archive built from the tested commit", Architecture: c.Architecture, ArchiveSHA256: c.ArchiveSHA256, Binaries: binaries},
 		Agent:    PartnerAgent{Name: c.WorkerAgent, URL: c.WorkerArtifactURL, SHA256: strings.ToLower(c.WorkerArtifactSHA256), Build: build},
 		Store:    PartnerStore{Engine: "valkey", EngineVersion: t.EngineVersion, LocalImage: storeImage, ClusterMode: "enabled", TransitEncryption: "required"},
 		Topology: PartnerTopology{Profile: "lean"},
@@ -225,7 +228,7 @@ func (e *PartnerEvidence) Evaluate(runErr error) {
 		e.Cause = "decryption-failures"
 	case t.UnmatchedPayloads != 0:
 		e.Cause = "unmatched-audio"
-	case t.PlannedMoves < 2 || t.Takeovers < 1 || t.FailedMoves != 0:
+	case t.PlannedMoves != 2 || t.Takeovers != 1 || t.FailedMoves != 0:
 		e.Cause = "moves-unaccounted"
 	case !e.Cleanup:
 		e.Cause = "cleanup-unconfirmed"
