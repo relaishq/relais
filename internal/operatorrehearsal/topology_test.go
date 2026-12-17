@@ -314,7 +314,7 @@ func TestCertificatesBindLocalTLSNames(t *testing.T) {
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(ca)
-	for _, row := range []struct{ file, name string }{{"store", StoreEndpoint}, {"store", StoreNode}, {"signal", SignalName}, {"signal", SignalIP}} {
+	for _, row := range []struct{ file, name string }{{"store", StoreEndpoint}, {"store", StoreNode}, {"signal", SignalName}, {"signal", SignalIP}, {"artifacts", ArtifactName}} {
 		b, x := os.ReadFile(filepath.Join(dir, row.file, "server.crt"))
 		if x != nil {
 			t.Fatal(x)

@@ -26,6 +26,7 @@ func Shims() []Shim {
 		{"shared-root-mount", "Make only the container root mount shared for systemd credential delivery."},
 		{"store-endpoint", "TLS-only single-node cluster with the template ACLs on a dedicated port; no durability or failover claim."},
 		{"signaling-front", "Local TLS proxy to the template signal unit; no load-balancer or firewall claim."},
+		{"artifact-host", "Partner lane only: local TLS file server for the custom worker at ArtifactURL; no public-host claim."},
 		{"relay-address", "Relay public address equals its container address; no address translation."},
 		{"cpu-layout", "Two allowed CPUs for caller and decoder; remaining CPUs for services and driver."},
 		{"no-instance-metadata", "Instance metadata is absent; there is no metadata emulator."},

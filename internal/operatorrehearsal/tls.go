@@ -37,13 +37,19 @@ func certificates(dir string) ([]byte, error) {
 		return nil, err
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	for i, names := range [][]string{{StoreEndpoint, StoreNode}, {SignalName}} {
+	// The artifact server stands in for a partner's public HTTPS host; hosts
+	// trust this CA through the same anchor as the store.
+	for i, server := range []struct {
+		name  string
+		names []string
+	}{{"store", []string{StoreEndpoint, StoreNode}}, {"signal", []string{SignalName}}, {"artifacts", []string{ArtifactName}}} {
+		names, name := server.names, server.name
 		key, x := rsa.GenerateKey(rand.Reader, 2048)
 		if x != nil {
 			return nil, x
 		}
 		cert := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 2)), Subject: pkix.Name{CommonName: names[0]}, DNSNames: names, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment}
-		if i == 1 {
+		if name == "signal" {
 			cert.IPAddresses = []net.IP{net.ParseIP(SignalIP)}
 		}
 		b, x := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, caKey)
@@ -52,10 +58,6 @@ func certificates(dir string) ([]byte, error) {
 		}
 		public := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b})
 		private := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
-		name := "store"
-		if i == 1 {
-			name = "signal"
-		}
 		if x = writeFiles(filepath.Join(dir, name), map[string][]byte{"ca.crt": caPEM, "server.crt": public, "server.key": private, "server.pem": append(public, private...)}); x != nil {
 			return nil, x
 		}

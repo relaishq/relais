@@ -25,13 +25,16 @@ type Deployment struct {
 	Runner        Runner
 	Diagnostics   io.Writer
 	Work, Archive string
-	Layout        CPULayout
-	owner         string
-	networkID     string
-	containerIDs  map[string]string
-	trace         *workerTrace
-	aclNegative   bool
-	diagnosticMu  sync.Mutex
+	// WorkerArtifact is the local custom worker executable served at
+	// ArtifactURL when the topology sets the template's worker artifact.
+	WorkerArtifact string
+	Layout         CPULayout
+	owner          string
+	networkID      string
+	containerIDs   map[string]string
+	trace          *workerTrace
+	aclNegative    bool
+	diagnosticMu   sync.Mutex
 }
 
 func NewDeployment(t *Topology, work, archive string, layout CPULayout, runner Runner, diagnostics io.Writer) (*Deployment, error) {
@@ -193,6 +196,9 @@ func (d *Deployment) Boot(ctx context.Context) error {
 	if err != nil || hex.EncodeToString(h.Sum(nil)) != d.Topology.Config.ArchiveSHA256 {
 		return errors.New("archive-digest-mismatch")
 	}
+	if err = d.checkWorkerArtifact(); err != nil {
+		return err
+	}
 	// Refuse an existing workspace instead of overwriting secret bundles.
 	if err = os.Mkdir(d.Work, 0700); err != nil {
 		return err
@@ -218,7 +224,7 @@ func (d *Deployment) Boot(ctx context.Context) error {
 		return errors.New("network-creation-unconfirmed")
 	}
 	d.networkID = id
-	store := d.runArgs("store", StoreIP, "public.ecr.aws/valkey/valkey:9.0.6", false)
+	store := d.runArgs("store", StoreIP, storeImage, false)
 	store = insertBeforeImage(store, []string{"--tmpfs", "/data:rw", "-v", filepath.Join(d.Work, "tls/store") + ":/tls:ro"})
 	store = append(store, "valkey-server", "--port", "0", "--tls-port", fmt.Sprint(d.Topology.Config.StorePort), "--tls-cert-file", "/tls/server.crt", "--tls-key-file", "/tls/server.key", "--tls-ca-cert-file", "/tls/ca.crt", "--tls-auth-clients", "no", "--tls-cluster", "yes", "--cluster-enabled", "yes", "--cluster-announce-hostname", StoreNode, "--cluster-preferred-endpoint-type", "hostname", "--cluster-require-full-coverage", "yes", "--save", "", "--appendonly", "no")
 	if err = d.startContainer(ctx, "store", "store", store); err != nil {
@@ -271,6 +277,11 @@ func (d *Deployment) Boot(ctx context.Context) error {
 	if err = d.wait(timeReady, "time-ready", timeTracking, func(s string) bool { return strings.Contains(s, "Normal") }); err != nil {
 		return err
 	}
+	if d.WorkerArtifact != "" {
+		if err = d.serveWorkerArtifact(ctx, image); err != nil {
+			return err
+		}
+	}
 	// Hosts first acquire their sandbox and clocks, then boot together so the
 	// template readiness checks can see their peers. No readiness bypass exists.
 	for _, slot := range d.Topology.Slots() {
@@ -322,7 +333,11 @@ func (d *Deployment) createHost(ctx context.Context, topology *Topology, slot, i
 			return x
 		}
 	}
-	args := insertBeforeImage(d.runArgs(slot, host.IP, image, slot != "shared"), []string{"--hostname", slot, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock", "-e", "container=docker", "--add-host", StoreEndpoint + ":" + StoreIP, "--add-host", StoreNode + ":" + StoreIP, "-v", dir + ":/rehearsal:ro", "-v", d.Archive + ":/release.tar.gz:ro"})
+	options := []string{"--hostname", slot, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock", "-e", "container=docker", "--add-host", StoreEndpoint + ":" + StoreIP, "--add-host", StoreNode + ":" + StoreIP, "-v", dir + ":/rehearsal:ro", "-v", d.Archive + ":/release.tar.gz:ro"}
+	if d.WorkerArtifact != "" {
+		options = append(options, "--add-host", ArtifactName+":"+ArtifactIP)
+	}
+	args := insertBeforeImage(d.runArgs(slot, host.IP, image, slot != "shared"), options)
 	if x = d.startContainer(ctx, slot, "host-"+slot, args); x != nil {
 		return x
 	}
@@ -350,6 +365,51 @@ func (d *Deployment) createHost(ctx context.Context, topology *Topology, slot, i
 		return x
 	}
 	return nil
+}
+
+// checkWorkerArtifact binds the served file to the template parameters before
+// any command: only ArtifactURL is served, with exactly the pinned digest.
+func (d *Deployment) checkWorkerArtifact() error {
+	c := d.Topology.Config
+	if d.WorkerArtifact == "" && c.WorkerArtifactURL == "" {
+		return nil
+	}
+	if c.WorkerArtifactURL != ArtifactURL || !filepath.IsAbs(d.WorkerArtifact) || strings.ContainsAny(d.WorkerArtifact, ":\n\r,") {
+		return errors.New("invalid-worker-artifact")
+	}
+	digest, err := fileHash(d.WorkerArtifact)
+	if err != nil {
+		return err
+	}
+	if digest != strings.ToLower(c.WorkerArtifactSHA256) {
+		return errors.New("worker-artifact-digest-mismatch")
+	}
+	return nil
+}
+
+// artifactServer serves one read-only file over TLS on 443, as a partner's
+// public HTTPS host would. The host image already contains Python.
+const artifactServer = `import functools, http.server, ssl
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain('/tls/server.crt', '/tls/server.key')
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory='/srv/artifact')
+server = http.server.ThreadingHTTPServer(('0.0.0.0', 443), handler)
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+`
+
+func (d *Deployment) serveWorkerArtifact(ctx context.Context, image string) error {
+	args := insertBeforeImage(d.runArgs("artifacts", ArtifactIP, image, false), []string{"-v", filepath.Join(d.Work, "tls/artifacts") + ":/tls:ro", "-v", d.WorkerArtifact + ":/srv/artifact/relais-worker:ro", "--entrypoint", "python3"})
+	if err := d.startContainer(ctx, "artifacts", "artifacts", append(args, "-c", artifactServer)); err != nil {
+		return err
+	}
+	probe, err := d.execArgs("artifacts", nil, "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 443), 1).close()")
+	if err != nil {
+		return err
+	}
+	ready, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	return d.wait(ready, "artifacts-ready", probe, func(string) bool { return true })
 }
 
 func (d *Deployment) userData(ctx context.Context, slot string) error {
