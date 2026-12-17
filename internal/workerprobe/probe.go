@@ -191,7 +191,8 @@ func Pause(addr netip.AddrPort, paused bool) error {
 // SetBeforeSnapshot installs a cancellable gate just before a background copy.
 // A gate can reliably kill at the end of a snapshot interval, without putting
 // test hooks on the exported production worker API. A track-opened mark write
-// (#738) skips the gate, since the track cannot send until it is durable.
+// (#738) skips the gate, and a mark request cancels the context of a gate
+// already waiting, since the track cannot send until the mark is durable.
 func SetBeforeSnapshot(addr netip.AddrPort, hook func(context.Context, string)) error {
 	registry.Lock()
 	defer registry.Unlock()

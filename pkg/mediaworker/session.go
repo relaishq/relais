@@ -117,7 +117,8 @@ type session struct {
 	// openingAudio/openingVideo: Opened is set but not yet acknowledged by a
 	// checkpoint write, so the track must not send (#738). Guarded by mu.
 	openingAudio, openingVideo bool
-	held                       []heldSend // guarded by mu; sends waiting for their track's mark
+	held                       []heldSend         // guarded by mu; sends waiting for their track's mark
+	markGate                   context.CancelFunc // guarded by mu; ends a blocked test snapshot gate
 
 	// Runtime plumbing, rebuilt by a worker that resumes the session.
 	dtlsEndpoint  *dtlsEndpoint

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/srtp/v3"
 	"github.com/relaishq/relais/internal/testowner"
+	"github.com/relaishq/relais/internal/workerprobe"
 	"github.com/relaishq/relais/pkg/agent"
 	"github.com/relaishq/relais/pkg/framecache"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -50,7 +52,17 @@ func TestUnopenedTracksSurviveRepeatedTakeovers(t *testing.T) {
 // writer, after the production post-adoption checkpoint.
 func openingSession(t *testing.T, store sessionstore.Store, lease sessionstore.Lease) (*session, *dtlsWireConn) {
 	t.Helper()
+	return openingSessionAt(t, store, lease, netip.AddrPort{})
+}
+
+// openingSessionAt registers the worker address with workerprobe when valid.
+func openingSessionAt(t *testing.T, store sessionstore.Store, lease sessionstore.Lease, addr netip.AddrPort) (*session, *dtlsWireConn) {
+	t.Helper()
 	s, wire := dtlsCheckpointSession(t, store, dtlsFixture(t), lease, ResumeOptions{})
+	if addr.IsValid() {
+		s.worker.localAddr = addr
+		workerprobe.Register(addr, nil)
+	}
 	require.NoError(t, s.unit.checkpoint.persist(s.ctx, checkpointRequired))
 	s.worker.cfg.SnapshotInterval = time.Hour
 	done := make(chan struct{})
@@ -165,6 +177,63 @@ func TestTrackOpenedWriteFailureSendsNothing(t *testing.T) {
 	owner.mu.Lock()
 	require.EqualValues(t, owner.state.Audio.InitialSeq+4, owner.state.Audio.HighestSentIndex)
 	owner.mu.Unlock()
+}
+
+// A test snapshot gate that waits for the session's whole life must not hold
+// a later track's mark: audio opens first, the next copy blocks in the gate,
+// and video's first packet must still be sent.
+func TestBlockedSnapshotGateReleasesLaterTrackMark(t *testing.T) {
+	t.Cleanup(workerprobe.Enable())
+	ctx := context.Background()
+	store := sessionstore.NewMemory()
+	snap := dtlsFixture(t)
+	lease, err := store.Claim(ctx, snap.State.ID, testowner.ID("worker-0"), time.Hour)
+	require.NoError(t, err)
+	addr := netip.MustParseAddrPort("127.0.0.3:7380")
+	owner, wire := openingSessionAt(t, store, lease, addr)
+	gated := make(chan struct{}, 16)
+	require.NoError(t, workerprobe.SetBeforeSnapshot(addr, func(gate context.Context, _ string) {
+		gated <- struct{}{}
+		<-gate.Done()
+	}))
+	waitGate := func() {
+		t.Helper()
+		select {
+		case <-gated:
+		case <-time.After(2 * time.Second):
+			t.Fatal("no copy reached the snapshot gate")
+		}
+	}
+	caller, receiver := echoContexts(t, owner)
+
+	owner.handleRTP(callerPacket(t, caller, 111, 100))
+	require.Equal(t, snap.State.Audio.InitialSeq, echoSequence(t, receiver, wire), "audio's mark write passes the gate")
+	waitGate() // audio's first-packet copy now waits for the session's end
+	owner.handleRTP(callerPacket(t, caller, 96, 7000))
+	require.Equal(t, snap.State.Video.InitialSeq, echoSequence(t, receiver, wire), "video's mark ends the blocked gate")
+	waitGate()
+	require.True(t, storedTracks(t, store, snap.State.ID).Video.Opened)
+}
+
+// A held queue that overflows during a store outage drops the excess and
+// counts it; the queued packets stay held.
+func TestHeldQueueOverflowCountsDrops(t *testing.T) {
+	ctx := context.Background()
+	store := &checkpointFailStore{Store: sessionstore.NewMemory()}
+	snap := dtlsFixture(t)
+	lease, err := store.Claim(ctx, snap.State.ID, testowner.ID("worker-0"), time.Hour)
+	require.NoError(t, err)
+	owner, wire := openingSession(t, store, lease)
+	store.fail.Store(true)
+	caller, _ := echoContexts(t, owner)
+	for i := range maxHeldSends + 3 {
+		owner.handleRTP(callerPacket(t, caller, 111, uint16(100+i)))
+	}
+	require.EqualValues(t, 3, owner.worker.metrics.heldSendDrops.Load())
+	owner.mu.Lock()
+	require.Len(t, owner.held, maxHeldSends)
+	owner.mu.Unlock()
+	require.Empty(t, wire.packets)
 }
 
 func callerPacket(t *testing.T, caller *srtp.Context, payloadType uint8, seq uint16) []byte {

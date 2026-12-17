@@ -226,9 +226,13 @@ late but complete. The v2 pacer holds its queue and wakes on release. The
 worker does not request a keyframe at release: a picture cut by queue overflow
 recovers through the receiver's own keyframe request, about one RTT plus an
 encode. A not-yet-sent track stays silent for a whole store outage; packets
-past the queue bound are dropped, and the v2 queue applies backpressure.
+past the queue bound are dropped, counted in
+`relais_worker_held_send_drops_total` and warned about at most every 10 s per
+worker, and the v2 queue applies backpressure. A planned move during the hold
+drops the source's queued packets; the target sends only later arrivals.
 Checkpoint test gates (`workerprobe.SetBeforeSnapshot`) let mark writes pass,
-since a held track cannot send without one. Without a session store there is no
+and a mark request ends a gate that is already waiting, since a held track
+cannot send without its mark. Without a session store there is no
 crash takeover, so a track opens at once. The v10 component transport layout
 gains the one-byte `Opened` field at the end of each track.
 

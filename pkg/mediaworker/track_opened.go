@@ -1,5 +1,7 @@
 package mediaworker
 
+import "time"
+
 // The send gate (#738). A crash takeover reuses the SRTP master key, so it
 // must not reuse an index a crashed owner may have sent after its last
 // checkpoint. For an unsent track that used to mean a margin on every
@@ -34,12 +36,18 @@ func (s *session) trackSendableLocked(track *trackState) bool {
 	}
 	track.Opened, *opening = true, true
 	s.unit.checkpoint.request()
+	if s.markGate != nil {
+		s.markGate() // a blocked test gate must not hold the mark write
+	}
 	return false
 }
 
 // maxHeldSends bounds packets held per session while marks are written. The
 // hold is normally one checkpoint write; a store outage drops the excess.
 const maxHeldSends = 256
+
+// heldDropWarnEvery limits held-queue overflow warnings per worker.
+const heldDropWarnEvery = 10 * time.Second
 
 // heldSend is one echo or legacy agent packet waiting for its track's mark.
 type heldSend struct {
@@ -51,6 +59,13 @@ type heldSend struct {
 func (s *session) holdLocked(track *trackState, send func()) {
 	if len(s.held) < maxHeldSends {
 		s.held = append(s.held, heldSend{track, send})
+		return
+	}
+	drops := s.worker.metrics.heldSendDrops.Add(1)
+	now := time.Now().UnixNano()
+	last := s.worker.heldDropWarnedAt.Load()
+	if now-last >= int64(heldDropWarnEvery) && s.worker.heldDropWarnedAt.CompareAndSwap(last, now) {
+		s.log.Warnf("session %s: %d packets wait for a track-opened checkpoint; dropping the excess (worker drops=%d)", s.id, maxHeldSends, drops)
 	}
 }
 

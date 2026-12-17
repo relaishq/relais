@@ -320,6 +320,7 @@ type Worker struct {
 	cacheQueueMu              sync.Mutex
 	cacheQueues               [cacheConsumers]chan cacheAppend
 	cacheLastWarning          time.Time
+	heldDropWarnedAt          atomic.Int64 // unix ns of the last held-queue overflow warning
 	cacheQueueClosed          bool
 	cachePending, cacheBytes  int
 	cacheDropped, cacheErrors uint64

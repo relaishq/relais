@@ -399,17 +399,16 @@ func (c *sessionCheckpoint) run(parent context.Context) {
 		if s.worker.paused.Load() {
 			continue
 		}
-		// A held track's Opened mark predates this capture; force the write.
-		// Test gates hold only other copies: a track cannot send without it.
-		s.mu.Lock()
-		audio, video := s.openingAudio, s.openingVideo
-		s.mu.Unlock()
-		if !audio && !video {
-			workerprobe.BeforeSnapshot(s.worker.localAddr, parent, s.id)
+		if workerprobe.Enabled() {
+			c.beforeSnapshot(parent)
 		}
 		if parent.Err() != nil {
 			return
 		}
+		// A held track's Opened mark predates this capture; force the write.
+		s.mu.Lock()
+		audio, video := s.openingAudio, s.openingVideo
+		s.mu.Unlock()
 		mode := checkpointOptional
 		if audio || video {
 			mode = checkpointRequired
@@ -430,6 +429,28 @@ func (c *sessionCheckpoint) run(parent context.Context) {
 
 // warnSnapshot is called outside the packet lock. Repeated invalid captures
 // remain refused, with one visible warning rather than a 100 ms log flood.
+// beforeSnapshot runs the test snapshot gate for a copy that is not a
+// track-opened mark write. A mark request ends the gate's wait, since the
+// held track cannot send until its mark is durable (#738).
+func (c *sessionCheckpoint) beforeSnapshot(parent context.Context) {
+	s := c.session
+	gate, cancel := context.WithCancel(parent)
+	defer cancel()
+	s.mu.Lock()
+	opening := s.openingAudio || s.openingVideo
+	if !opening {
+		s.markGate = cancel
+	}
+	s.mu.Unlock()
+	if opening {
+		return
+	}
+	workerprobe.BeforeSnapshot(s.worker.localAddr, gate, s.id)
+	s.mu.Lock()
+	s.markGate = nil
+	s.mu.Unlock()
+}
+
 func (c *sessionCheckpoint) warnSnapshot(err error) {
 	s := c.session
 	warn := func() { s.log.Warnf("session %s: snapshot: %v", s.id, err) }

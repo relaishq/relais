@@ -22,6 +22,7 @@ type workerMetrics struct {
 	replayRejections                                                     atomic.Uint64
 	dtlsSequenceDrops                                                    atomic.Uint64
 	earlyPacketDrops                                                     atomic.Uint64
+	heldSendDrops                                                        atomic.Uint64
 	bytesIn, bytesOut                                                    atomic.Uint64
 	handovers, takeovers                                                 atomic.Uint64
 	handoverErrors, takeoverErrors                                       atomic.Uint64
@@ -149,6 +150,7 @@ func (w *Worker) metricSamples() []metrics.Sample {
 		metrics.Counter("relais_worker_replay_rejections_total", "Caller SRTP and SRTCP packets rejected by the replay window as duplicate or too old.", w.metrics.replayRejections.Load()),
 		metrics.Counter("relais_worker_dtls_sequence_guard_drops_total", "Outgoing DTLS datagrams dropped by the checkpoint sequence guard.", w.metrics.dtlsSequenceDrops.Load()),
 		metrics.Counter("relais_worker_early_packet_drops_total", "Oldest caller SRTP and SRTCP packets dropped when the pre-key queue is full.", w.metrics.earlyPacketDrops.Load()),
+		metrics.Counter("relais_worker_held_send_drops_total", "First outbound packets dropped when the queue waiting for a track-opened checkpoint is full.", w.metrics.heldSendDrops.Load()),
 		metrics.Counter("relais_worker_handovers_resumed_total", "New session adoptions with zero crash sequence margin, including zero-margin rollback.", w.metrics.handovers.Load()),
 		metrics.Counter("relais_worker_takeovers_resumed_total", "New session adoptions with a crash sequence margin.", w.metrics.takeovers.Load()),
 		metrics.Counter("relais_worker_handover_resume_errors_total", "Failed zero-margin resume requests; retries are separate attempts.", w.metrics.handoverErrors.Load()),
