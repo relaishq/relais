@@ -469,21 +469,38 @@ func judgeLiveStoreStall(report *callharness.Report, e *storeStallEvidence, stal
 		}
 		// A track's first packet waits for a durable mark, at most the hold
 		// bound when the store is paused (ADR 0002, #764).
+		// The hold timer does not depend on the store, so the first packet
+		// must meet the deadline even when the deadline falls after resume.
 		deadline := produced.Add(mediaworker.CheckpointEnvelope{}.OpenHoldBound() + storeStallStartSlack)
-		if deadline.Before(resumedAt) {
-			if first.IsZero() || first.After(deadline) {
-				failures = append(failures, track.Kind+" first media later than the hold bound during stall")
+		if first.IsZero() || first.After(deadline) {
+			failures = append(failures, track.Kind+" first media later than the hold bound")
+			continue
+		}
+		if !deadline.Before(resumedAt) {
+			if !after {
+				failures = append(failures, "no "+track.Kind+" media after a stall that outlasted its hold bound")
 			}
-		} else if !after {
-			failures = append(failures, "no "+track.Kind+" media after a stall that outlasted its hold bound")
+			continue
+		}
+		// Once started inside the stall, the track must keep flowing until resume.
+		kept := false
+		for _, at := range track.Arrivals {
+			if t := report.StartedAt.Add(at); t.After(deadline) && t.Before(resumedAt) {
+				kept = true
+				break
+			}
+		}
+		if !kept {
+			failures = append(failures, "no "+track.Kind+" media between its hold bound and resume")
 		}
 	}
 	return failures
 }
 
 // storeStallStartSlack covers pacing and caller delivery after the hold
-// bound. firstAgentAudio dates production by a status reply, so up to one
-// 100 ms sample late, which only makes the deadline later.
+// bound. firstAgentAudio dates production by a status reply, which can be one
+// 100 ms sample plus a slow reply (up to the 500 ms status timeout) late; that
+// only makes the deadline later.
 const storeStallStartSlack = 250 * time.Millisecond
 
 func runStoreStallTrials(ctx context.Context, manager *clusterprocess.Manager, redis *clusterprocess.Child, bin, dir, key, addr, variant string, duration time.Duration, runs int, after time.Duration, verbose bool) error {

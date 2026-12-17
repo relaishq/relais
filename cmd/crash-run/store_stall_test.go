@@ -334,13 +334,16 @@ func TestJudgeLiveStoreStallLateFirstTrack(t *testing.T) {
 		first    time.Duration // audio's first caller arrival after the stall starts
 		produced time.Duration // first agent sample with queued audio; <0 means none
 		failure  string
+		silentAt time.Duration // late-start audio stops at this offset after the stall starts until resume; 0 means never
 	}{
-		{"already flowing stops", 5 * time.Second, -100 * time.Millisecond, -1, "no audio media past envelope during stall"},
-		{"late start within bound", 6 * time.Second, 800*time.Millisecond + hold, 800 * time.Millisecond, ""},
-		{"late start beyond bound", 6 * time.Second, 800*time.Millisecond + hold + 400*time.Millisecond, 800 * time.Millisecond, "audio first media later than the hold bound during stall"},
-		{"bound outlasts stall, flows after", 5 * time.Second, 5*time.Second + 10*time.Millisecond, 800 * time.Millisecond, ""},
-		{"bound outlasts stall, never flows", 5 * time.Second, -1, 800 * time.Millisecond, "no audio media after a stall that outlasted its hold bound"},
-		{"no agent evidence keeps the flowing rule", 5 * time.Second, 800*time.Millisecond + hold, -1, "no audio media past envelope during stall"},
+		{"already flowing stops", 5 * time.Second, -100 * time.Millisecond, -1, "no audio media past envelope during stall", 0},
+		{"late start within bound", 6 * time.Second, 800*time.Millisecond + hold, 800 * time.Millisecond, "", 0},
+		{"late start beyond bound", 6 * time.Second, 800*time.Millisecond + hold + 400*time.Millisecond, 800 * time.Millisecond, "audio first media later than the hold bound", 0},
+		{"bound outlasts stall, flows after", 5 * time.Second, 5*time.Second + 10*time.Millisecond, 800 * time.Millisecond, "", 0},
+		{"bound outlasts stall, never flows", 5 * time.Second, -1, 800 * time.Millisecond, "audio first media later than the hold bound", 0},
+		{"bound outlasts stall, first after bound", 5 * time.Second, 800*time.Millisecond + hold + 400*time.Millisecond, 800 * time.Millisecond, "audio first media later than the hold bound", 0},
+		{"late start then silent until resume", 15 * time.Second, 800*time.Millisecond + hold, 800 * time.Millisecond, "no audio media between its hold bound and resume", 800*time.Millisecond + hold + 100*time.Millisecond},
+		{"no agent evidence keeps the flowing rule", 5 * time.Second, 800*time.Millisecond + hold, -1, "no audio media past envelope during stall", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			start := time.Unix(100, 0)
@@ -355,7 +358,10 @@ func TestJudgeLiveStoreStallLateFirstTrack(t *testing.T) {
 				// Flowing before the stall, silent from the stall to resume.
 				audio = []time.Duration{time.Second, stalled.Add(tc.first).Sub(start), resumed.Add(time.Second).Sub(start)}
 			} else if tc.first >= 0 {
-				for at := stalled.Add(tc.first).Sub(start); at < 12*time.Second; at += 20 * time.Millisecond {
+				for at := stalled.Add(tc.first).Sub(start); at < resumed.Add(2*time.Second).Sub(start); at += 20 * time.Millisecond {
+					if tc.silentAt > 0 && at >= stalled.Add(tc.silentAt).Sub(start) && at < resumed.Sub(start) {
+						continue
+					}
 					audio = append(audio, at)
 				}
 			}
