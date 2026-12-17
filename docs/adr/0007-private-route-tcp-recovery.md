@@ -4,6 +4,9 @@ Relais deployments should set `rto_min 5ms quickack 1` on Linux routes between
 relay, control plane, workers and store in low-latency private datacentre
 networks. Keep public and caller routes unchanged. This is deployment policy;
 the netns harness applies it by default and supports an untuned A/B baseline.
+The harness also tunes its driver's DC route on the owned management veth,
+because the lossy-DC fault proxy carries control's export and resume calls
+there; see [#765](https://github.com/relaishq/relais/issues/765).
 
 ## Evidence and mechanism
 

@@ -706,7 +706,7 @@ func run() (err error) {
 	relayStandby := flag.Bool("relay-standby", false, "fenced standby takeover after SIGKILL and SIGSTOP, ten runs each")
 	topologyOption := flag.String("topology", "loopback", "loopback or netns (Linux/root only)")
 	profile := flag.String("profile", "lan", "lan, region, far-caller or lossy-dc (shaping requires netns)")
-	privateRouteTuning := flag.Bool("private-route-tuning", true, "rto_min 5ms and quickack on owned namespace DC routes; false measures the untuned baseline")
+	privateRouteTuning := flag.Bool("private-route-tuning", true, "rto_min 5ms and quickack on owned namespace DC routes and the driver DC route; false measures the untuned baseline")
 	scenario := flag.String("scenario", "", "profile acceptance: move or takeover; requires netns, enables buffer")
 	relayRestart := flag.Bool("relay-restart", false, "SIGKILL and restart the relay mid-call; workers and caller stay alive")
 	restoreOff := flag.Bool("route-restore-off", false, "disable route restore in relay-restart baseline trials")

@@ -32,14 +32,20 @@ network configuration; these shell commands alone do not survive reboot or
 route replacement. Verify every affected node after deployment and monitor
 latency and retransmission counters. Do not use a machine-wide TCP sysctl.
 
-Crash-run applies the same metrics only to owned DC namespace routes, by
-default. `-private-route-tuning=false` measures the baseline. It verifies the
-observed metrics and records `private_route_tuning` in every profile report.
+Crash-run applies the same metrics only to owned DC namespace routes and to
+the driver's DC route on the harness-owned management veth, by default.
+`-private-route-tuning=false` measures the baseline. It verifies the observed
+metrics and records `private_route_tuning` in every profile report.
 Every netns run also prints its state and observed routes as
 `PRIVATE_ROUTE_SETTINGS`, and writes `private-route-settings.json`. The file
 is retained in CI even for the unshaped LAN crash job. Untuned runs read back
 the existing routes without changing them; absent explicit metrics remain
 unspecified.
-Host, caller and fabric routes stay unchanged; namespace teardown removes the
-settings. The driver-owned HTTP fault proxy still uses the host's original
-TCP policy, so this harness does not promise to eliminate every loss spike.
+The lossy-DC uncertainty proxy runs in the driver namespace, so control's
+export and resume calls cross that driver route; untuned, one lost or tail
+segment there added about 200ms
+([#765](https://github.com/relaishq/relais/issues/765)). The driver route is
+read back and recorded as role `driver`. Other host routes, caller and fabric
+routes stay unchanged. Teardown deletes the namespaces and the management veth,
+and the kernel removes every route on a deleted device, so no host state
+remains. Tuning does not promise to eliminate every loss spike.

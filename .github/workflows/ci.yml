@@ -16,7 +16,7 @@ on:
         options: [all, lossy-dc-move]
         default: all
       private_route_tuning:
-        description: Tune private DC namespace routes with rto_min 5ms and quickack
+        description: Tune private DC routes (namespaces and the driver route) with rto_min 5ms and quickack
         type: boolean
         default: true
       srtp_diagnostics:
