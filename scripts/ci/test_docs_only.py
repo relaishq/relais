@@ -308,6 +308,8 @@ class StoreStallSubsetStep(SubsetStep):
 
     def test_selected_paths(self):
         for path in ('pkg/mediaworker/x.go', 'pkg/sessionstore/x.go', 'internal/componentcodec/x.go',
+                     'pkg/agent/x.go', 'pkg/workerapp/x.go', 'pkg/controlplane/x.go', 'internal/agentbridge/x.go',
+                     'internal/agenthost/x.go', 'internal/processrun/x.go', 'go.mod', 'go.sum',
                      'cmd/crash-run/x_test.go', 'examples/delayed-loopback/main.go', '.github/workflows/ci.yml'):
             with self.subTest(path=path):
                 self.base = self.git('rev-parse', 'HEAD')
@@ -323,8 +325,8 @@ class StoreStallSubsetStep(SubsetStep):
         self.assertEqual(self.step(), 'store_stall_subset=true\n')
 
     def test_other_paths_and_events_skip(self):
-        for path in ('pkg/relay/x.go', 'pkg/mediaworkerx/x.go', 'examples/delayed-loopbackx/x.go', 'docs/dev/ci.md',
-                     '.github/workflows/ci.yml.bak', 'go.mod'):
+        for path in ('pkg/relay/x.go', 'pkg/mediaworkerx/x.go', 'pkg/agentx/x.go', 'examples/delayed-loopbackx/x.go',
+                     'docs/dev/ci.md', '.github/workflows/ci.yml.bak', 'examples/go.mod'):
             with self.subTest(path=path):
                 (self.root / path).parent.mkdir(parents=True, exist_ok=True)
                 (self.root / path).write_text(path + '\n')

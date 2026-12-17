@@ -93,8 +93,10 @@ job is selected, `build` requires it to succeed; otherwise it skips. The full
 `dial-out-process` job runs on main, nightly and manual runs.
 
 The `store-stall-pr` job runs one store-stall case on PRs that change
-`pkg/mediaworker/`, `pkg/sessionstore/`, `internal/componentcodec/`,
-`cmd/crash-run/`, `examples/delayed-loopback/` or
+`pkg/mediaworker/`, `pkg/sessionstore/`, `pkg/agent/`, `pkg/workerapp/`,
+`pkg/controlplane/`, `internal/componentcodec/`, `internal/agentbridge/`,
+`internal/agenthost/`, `internal/processrun/`, `cmd/crash-run/`,
+`examples/delayed-loopback/`, `go.mod`, `go.sum` or
 `.github/workflows/ci.yml`: the custom `delayed-loopback/v1` worker survives a
 15 s live Redis pause ([ADR 0008](../adr/0008-store-outage-budget.md)). This
 case caught the #764 regression. The `changes` job selects it in the same way

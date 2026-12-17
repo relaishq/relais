@@ -109,7 +109,7 @@ jobs:
           selected=false
           if [ "$EVENT_NAME" = pull_request ]; then
             changed="$(git diff --name-only --no-renames "$BASE_SHA" HEAD)"
-            if grep -qE '^(pkg/mediaworker|pkg/sessionstore|internal/componentcodec|cmd/crash-run|examples/delayed-loopback)/|^\.github/workflows/ci\.yml$' <<< "$changed"; then
+            if grep -qE '^(pkg/mediaworker|pkg/sessionstore|pkg/agent|pkg/workerapp|pkg/controlplane|internal/componentcodec|internal/agentbridge|internal/agenthost|internal/processrun|cmd/crash-run|examples/delayed-loopback)/|^(go\.mod|go\.sum)$|^\.github/workflows/ci\.yml$' <<< "$changed"; then
               selected=true
             fi
           fi
