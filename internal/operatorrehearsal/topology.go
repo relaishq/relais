@@ -142,26 +142,28 @@ func (d *Deployment) wait(ctx context.Context, label string, args []string, read
 
 const registryRateLimited = "registry-rate-limited"
 
-// registryThrottled reports a registry 429 from docker build or docker pull.
-func registryThrottled(result CommandResult) bool {
+// registryThrottled reports a registry 429 from docker build (pull false) or
+// docker pull (pull true).
+func registryThrottled(result CommandResult, pull bool) bool {
 	if result.Err != nil || result.Code == nil || *result.Code != 1 || result.Truncated {
 		return false
 	}
 	// BuildKit writes plain progress to stderr. A later package install can
-	// also receive a 429, so require the registry operation on the same line.
-	// toomanyrequests is the registry API's own error code (Docker Hub, ECR Public).
+	// also receive a 429, so a build needs the registry operation on the same
+	// line. Every line of a pull is about the registry. toomanyrequests is the
+	// registry API's own error code (Docker Hub, ECR Public).
 	for line := range strings.SplitSeq(string(result.Stderr), "\n") {
-		if strings.Contains(line, "toomanyrequests") {
-			return true
-		}
-		if strings.Contains(line, "429 Too Many Requests") &&
-			(strings.Contains(line, "failed to resolve source metadata for ") ||
-				((strings.Contains(line, "https://registry-1.docker.io/v2/") || strings.Contains(line, "https://public.ecr.aws/v2/")) && strings.Contains(line, "/manifests/"))) {
+		registry := strings.Contains(line, "failed to resolve source metadata for ") ||
+			strings.Contains(line, "unexpected status code: toomanyrequests") ||
+			((strings.Contains(line, "https://registry-1.docker.io/v2/") || strings.Contains(line, "https://public.ecr.aws/v2/")) && strings.Contains(line, "/manifests/"))
+		if (strings.Contains(line, "toomanyrequests") || strings.Contains(line, "429 Too Many Requests")) && (pull || registry) {
 			return true
 		}
 	}
 	return false
 }
+func buildThrottled(result CommandResult) bool { return registryThrottled(result, false) }
+func pullThrottled(result CommandResult) bool  { return registryThrottled(result, true) }
 
 func (d *Deployment) buildImage(ctx context.Context, image string, dockerfile []byte) error {
 	args := []string{"docker", "build", "--progress=plain"}
@@ -169,13 +171,13 @@ func (d *Deployment) buildImage(ctx context.Context, image string, dockerfile []
 		args = append(args, "--label", d.workerImageLabel())
 	}
 	args = append(args, "-t", image, "-")
-	return d.registryStep(ctx, "image", args, dockerfile, registryThrottled)
+	return d.registryStep(ctx, "image", args, dockerfile, buildThrottled, buildThrottled)
 }
 
 // registryStep runs a docker step that contacts a registry. It retries once,
-// after 30 s, when transient accepts the failed result. A registry 429 on the
-// last attempt fails as registry-rate-limited.
-func (d *Deployment) registryStep(ctx context.Context, label string, args []string, input []byte, transient func(CommandResult) bool) error {
+// after 30 s, when transient accepts the failed result. A last attempt that
+// throttled accepts fails as registry-rate-limited.
+func (d *Deployment) registryStep(ctx context.Context, label string, args []string, input []byte, transient, throttled func(CommandResult) bool) error {
 	var result CommandResult
 	var err error
 	for attempt := range 2 {
@@ -188,7 +190,7 @@ func (d *Deployment) registryStep(ctx context.Context, label string, args []stri
 			return err
 		}
 	}
-	if registryThrottled(result) {
+	if throttled(result) {
 		return errors.New(registryRateLimited)
 	}
 	return err
@@ -248,7 +250,7 @@ func (d *Deployment) Boot(ctx context.Context) error {
 	d.networkID = id
 	// Pull separately: docker run reports a failed pull as exit 125, whose
 	// output stays suppressed. A failed pull prints its redacted output.
-	if err = d.registryStep(ctx, "store-pull", []string{"docker", "pull", storeImage}, nil, pullFailed); err != nil {
+	if err = d.registryStep(ctx, "store-pull", []string{"docker", "pull", storeImage}, nil, pullFailed, pullThrottled); err != nil {
 		return err
 	}
 	store := d.runArgs("store", StoreIP, storeImage, false)

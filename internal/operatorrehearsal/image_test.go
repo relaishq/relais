@@ -23,6 +23,7 @@ func TestBootRetriesOnlyBaseImageRateLimits(t *testing.T) {
 	ecrThrottled := CommandResult{Code: code(1), Stderr: []byte("#2 ERROR: unexpected status from HEAD request to https://public.ecr.aws/v2/amazonlinux/amazonlinux/manifests/tag: 429 Too Many Requests")}
 	hubThrottled := CommandResult{Code: code(1), Stderr: []byte("#2 ERROR: failed to copy: httpReadSeeker: failed open: unexpected status code: toomanyrequests: You have reached your pull rate limit")}
 	packageLimit := CommandResult{Code: code(1), Stderr: []byte("#2 [internal] load metadata for docker.io/library/base:tag\n#2 DONE\n#4 ERROR: package mirror: 429 Too Many Requests")}
+	packageCode := CommandResult{Code: code(1), Stderr: []byte("#4 12.3 ERROR: package mirror replied toomanyrequests")}
 	for _, tc := range []struct {
 		name     string
 		results  []CommandResult
@@ -33,6 +34,7 @@ func TestBootRetriesOnlyBaseImageRateLimits(t *testing.T) {
 		{"recovered from ECR Public", []CommandResult{ecrThrottled, {Code: code(0)}}, time.Minute, ""},
 		{"recovered from registry error code", []CommandResult{hubThrottled, {Code: code(0)}}, time.Minute, ""},
 		{"package mirror", []CommandResult{packageLimit}, time.Minute, "container-step-failed:image"},
+		{"package mirror error code", []CommandResult{packageCode}, time.Minute, "container-step-failed:image"},
 		{"different second failure", []CommandResult{throttled, packageLimit}, time.Minute, "container-step-failed:image"},
 		{"unconfirmed", []CommandResult{{Err: errors.New("lost exit status"), Stderr: throttled.Stderr}}, time.Minute, "container-step-failed:image"},
 		{"truncated", []CommandResult{{Code: code(1), Truncated: true, Stderr: throttled.Stderr}}, time.Minute, "container-step-failed:image"},
