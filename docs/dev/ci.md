@@ -113,7 +113,8 @@ control of the control runs with suppression on. The run takes about two
 minutes, so it runs on main, nightly and manual runs, not on PRs.
 The `store-stall` job adds five trials per case on nightly/manual dispatch,
 with failure logs and a 25-minute limit: live workers survive 5 s, 15 s and 29 s
-pauses with a waiting standby; 1.5 s crash resumes with scaled margins; 5 s crash
+pauses with a waiting standby (a delayed-loopback agent's first reply falls in
+the pause and starts within ADR 0002's hold bound); 1.5 s crash resumes with scaled margins; 5 s crash
 counts checkpoint-unsafe loss; 35 s live pause counts `ownership_expired` loss.
 All require zero decryption failures. The default store outage budget is 30 s;
 configure matching `-store-outage-budget` on worker and control

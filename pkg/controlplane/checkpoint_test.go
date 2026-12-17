@@ -42,7 +42,7 @@ func (w *observedResumeWorker) ResumeSession(state []byte, opts mediaworker.Resu
 	w.mu.Unlock()
 	return opts.Lease.SessionID, nil
 }
-func checkpointRecovery(t *testing.T, age time.Duration) (*Plane, *observedResumeWorker, sessionstore.Lease) {
+func checkpointRecovery(t *testing.T, age time.Duration, edits ...func(t *testing.T, state map[string]json.RawMessage)) (*Plane, *observedResumeWorker, sessionstore.Lease) {
 	t.Helper()
 	p, _, b, _ := setup(t)
 	ctx := context.Background()
@@ -59,6 +59,9 @@ func checkpointRecovery(t *testing.T, age time.Duration) (*Plane, *observedResum
 	require.NoError(t, json.Unmarshal(wire["State"], &body))
 	body["Checkpoint"], err = json.Marshal(mediaworker.CheckpointState{CapturedAt: now.Add(-age), Attempts: 4, Successes: 3, Failures: 1})
 	require.NoError(t, err)
+	for _, edit := range edits {
+		edit(t, body)
+	}
 	wire["State"], err = json.Marshal(body)
 	require.NoError(t, err)
 	state, err = json.Marshal(wire)
@@ -98,6 +101,40 @@ func TestCheckpointDecisionUsesStoreClockAndCopyAge(t *testing.T) {
 		})
 	}
 }
+
+// #764: an owner whose Opened mark cannot become durable (a store outage)
+// sends after openHoldBound, which is past MaxResumableAge. Every snapshot
+// without the mark was captured before that, so a takeover of one is a
+// definitive loss, never a margin-free resume of the unsent track. Just below
+// the age the same snapshot still resumes: the session-wide age bound is what
+// refuses it, since the unsent track skips the per-track budget check.
+func TestUnmarkedSnapshotPastResumableAgeIsRefused(t *testing.T) {
+	unsentAudio := func(t *testing.T, state map[string]json.RawMessage) {
+		var audio map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(state["Audio"], &audio))
+		audio["Packets"] = json.RawMessage("0")
+		delete(audio, "Opened")
+		var err error
+		state["Audio"], err = json.Marshal(audio)
+		require.NoError(t, err)
+	}
+	bound := mediaworker.CheckpointEnvelope{}.MaxResumableAge()
+	for _, age := range []time.Duration{bound - 200*time.Millisecond, bound + time.Millisecond} {
+		p, target, lease := checkpointRecovery(t, age, unsentAudio)
+		outcome := p.recovery.recover(context.Background(), p.workers["a"], lease, time.Now())
+		require.NotNil(t, outcome)
+		if age < bound {
+			require.False(t, outcome.Lost, "age %s", age)
+			require.NotEmpty(t, target.state)
+			continue
+		}
+		require.True(t, outcome.Lost, "age %s", age)
+		require.Equal(t, "checkpoint_unsafe", outcome.LossCause)
+		require.Equal(t, "definitive-loss", outcome.CheckpointPolicy)
+		require.Empty(t, target.state, "the unmarked snapshot is never resumed")
+	}
+}
+
 func TestEnvelopeFlagDoesNotRelabelUnrelatedLoss(t *testing.T) {
 	for _, cause := range []error{sessionstore.ErrNotFound, ErrNoTarget, mediaworker.ErrSequenceBudgetExhausted, mediaworker.ErrDTLSSequenceExhausted} {
 		t.Run(cause.Error(), func(t *testing.T) {

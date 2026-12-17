@@ -131,3 +131,10 @@ The contract assumes preserved acknowledged Redis decisions, stable store clock,
 matching budgets, continued caller consent/media and live worker/relay/control.
 It excludes lost store data, control or relay restart during the outage, cross-host
 relay failover, unbounded host scheduling delay, and crash resume beyond ADR 0002.
+
+Dated amendment (2026-12-16, #738/#764). The first RTP packet of an outbound
+track waits for a durable checkpoint mark (ADR 0002, "Unsent tracks"), so
+Redis is on that one packet's path. A track that has never sent and whose
+first packet falls in an outage starts up to ADR 0002's resumable snapshot
+age late (about 3.66 s at default rates), then flows for the rest of the
+outage. Tracks that have already sent are unaffected.

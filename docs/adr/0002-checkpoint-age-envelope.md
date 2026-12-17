@@ -200,7 +200,8 @@ failed with `ErrSequenceBudgetExhausted` after three to seven takeovers.
 Before the first RTP packet on an outbound track, the owner sets the
 snapshot field `Opened` and holds the track until a fenced checkpoint write
 that carries it is acknowledged. A failed or skipped write keeps the track
-held; the next send attempt or tick retries. Checkpoint writes are
+held; the next send attempt or tick retries, up to the hold bound below.
+Checkpoint writes are
 serialized, the mark never clears, and a stale owner's write fails after the
 lease moved, so every later stored snapshot carries it. Takeover therefore
 treats tracks in two ways:
@@ -225,8 +226,8 @@ arrival order before any later packet, so the caller sees the first packets
 late but complete. The v2 pacer holds its queue and wakes on release. The
 worker does not request a keyframe at release: a picture cut by queue overflow
 recovers through the receiver's own keyframe request, about one RTT plus an
-encode. A not-yet-sent track stays silent for a whole store outage; packets
-past the queue bound are dropped, counted in
+encode. During a store outage, packets past the queue bound are dropped,
+counted in
 `relais_worker_held_send_drops_total` and warned about at most every 10 s per
 worker, and the v2 queue applies backpressure. A planned move during the hold
 drops the source's queued packets; the target sends only later arrivals.
@@ -235,6 +236,29 @@ and a mark request ends a gate that is already waiting, since a held track
 cannot send without its mark. Without a session store there is no
 crash takeover, so a track opens at once. The v10 component transport layout
 gains the one-byte `Opened` field at the end of each track.
+
+Hold bound (2026-12-16, #764). A store outage cannot acknowledge the mark,
+and holding for the whole outage silenced a track whose first packet fell in
+it, against the ADR 0008 live-outage promise. The owner therefore sends after
+`MaxResumableAge` plus 1% without the mark. `MaxResumableAge` is the snapshot
+age beyond which `CheckpointMargins` needs an RTP margin above its cap and
+refuses the takeover (`(22,702 - 65) / 6,250` s, about 3.62 s, at default
+rates; a recorded rate above the configured bound or a larger base margin
+only lowers it). Takeover is unchanged. Proof: every snapshot without the
+mark was copied after its store-clock sample and before the owner set
+`Opened`; the owner sends only after the bound on its monotonic clock from
+that moment; takeover measures snapshot age from that sample on the store
+clock, plus reply latency. So any takeover that could follow an unmarked
+send sees an age past `MaxResumableAge` and is a `checkpoint_unsafe`
+definitive loss, never a margin-free resume. The two clocks differ only in
+rate; NTP slews at most 500 ppm, and 1% covers ten times the combined error.
+A backward store clock step is outside this ADR's assumptions for every
+margin. The next successful checkpoint carries `Opened` and `Packets > 0`.
+Worker and control must keep matching envelope settings, as above. The cost:
+a track whose first packet falls in an outage starts up to about 3.66 s late
+at default rates (the queue and v2 backpressure rules above still apply),
+and a crash in that window loses the call, as any crash with an older
+checkpoint already does.
 
 Snapshots written before #738 have no `Opened` field, so they read as unmarked;
 they are not safe to take over without the margin. Nobody runs Relais yet, so

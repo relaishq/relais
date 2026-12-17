@@ -13,12 +13,17 @@ import "time"
 // stored snapshot carries it. A stale owner cannot write it after the lease
 // moved. A takeover snapshot without the mark therefore proves that no tenure
 // has sent on the track, and resumeTrack keeps InitialSeq with no margin.
+//
+// A store outage cannot acknowledge the mark. After openHoldBound the owner
+// sends anyway: every unmarked snapshot was captured before Opened was set,
+// so by then it is older than CheckpointEnvelope.MaxResumableAge and takeover
+// refuses it (ADR 0002, #764).
 
 // trackSendableLocked reports whether track may send an RTP packet now. On an
 // unopened track it sets Opened and asks the checkpoint writer for a required
-// write; the track stays held until opened acknowledges it. Without a session
-// store there is no crash takeover, so the track opens at once.
-// Callers hold mu.
+// write; the track stays held until opened acknowledges it or openHoldBound
+// passes. Without a session store there is no crash takeover, so the track
+// opens at once. Callers hold mu.
 func (s *session) trackSendableLocked(track *trackState) bool {
 	if track.Packets > 0 {
 		return true
@@ -34,12 +39,46 @@ func (s *session) trackSendableLocked(track *trackState) bool {
 		track.Opened = true
 		return true
 	}
+	if !*opening {
+		audio := track == &s.state.Audio
+		bound := openHoldBound(s.worker.cfg.CheckpointEnvelope)
+		s.openTimers = append(s.openTimers, time.AfterFunc(bound, func() { s.openAfterBound(audio, bound) }))
+	}
 	track.Opened, *opening = true, true
 	s.unit.checkpoint.request()
 	if s.markGate != nil {
 		s.markGate() // a blocked test gate must not hold the mark write
 	}
 	return false
+}
+
+// openHoldBound is how long a track waits for its Opened mark before it
+// sends without it. Takeover measures snapshot age on the store clock from a
+// sample read before the counter copy; the owner measures this hold on its
+// monotonic clock from the moment it set Opened, after any unmarked copy. Only
+// the two clock rates differ: NTP slews a clock by at most 500 ppm, so 1%
+// covers ten times the worst combined error. A backward store clock step is
+// already outside ADR 0002's assumptions for every takeover margin.
+func openHoldBound(envelope CheckpointEnvelope) time.Duration {
+	age := envelope.MaxResumableAge()
+	return age + age/100
+}
+
+// openAfterBound sends a track whose mark is still not durable after bound.
+// Takeover refuses any snapshot that lacks the mark from now on, and the next
+// successful checkpoint carries Opened and the sent packets.
+func (s *session) openAfterBound(audio bool, bound time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if audio && !s.openingAudio || !audio && !s.openingVideo {
+		return
+	}
+	kind := "video"
+	if audio {
+		kind = "audio"
+	}
+	s.log.Warnf("session %s: %s track's opened mark not durable after %s; sending without it (older snapshots are past the takeover age bound)", s.id, kind, bound)
+	s.releaseLocked(audio, !audio)
 }
 
 // maxHeldSends bounds packets held per session while marks are written. The
@@ -70,11 +109,16 @@ func (s *session) holdLocked(track *trackState, send func()) {
 }
 
 // opened releases held tracks after an acknowledged checkpoint write that was
-// captured after their Opened mark was set, sending their held packets in
-// arrival order before any later packet.
+// captured after their Opened mark was set.
 func (s *session) opened(audio, video bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.releaseLocked(audio, video)
+}
+
+// releaseLocked sends the released tracks' held packets in arrival order,
+// before any later packet. Callers hold mu.
+func (s *session) releaseLocked(audio, video bool) {
 	if s.fenced.Load() || s.ctx.Err() != nil {
 		return
 	}

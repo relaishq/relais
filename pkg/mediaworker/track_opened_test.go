@@ -440,3 +440,77 @@ func (s *recordingStore) markWrite(t *testing.T) []byte {
 	t.Fatal("no mark write stored")
 	return nil
 }
+
+// #764: a store outage starts at a track's first packet, so its mark cannot be
+// acknowledged. The track is held only until openHoldBound, not for the whole
+// outage: then the held packets leave in order from InitialSeq. The stored
+// snapshot is still unmarked, but it is older than MaxResumableAge, so
+// takeover refuses it. The next successful checkpoint carries the mark.
+func TestStoreOutageReleasesHeldTrackAtAgeBound(t *testing.T) {
+	ctx := context.Background()
+	store := &checkpointFailStore{Store: sessionstore.NewMemory()}
+	snap := dtlsFixture(t)
+	lease, err := store.Claim(ctx, snap.State.ID, testowner.ID("worker-0"), time.Hour)
+	require.NoError(t, err)
+	owner, wire := dtlsCheckpointSession(t, store, snap, lease, ResumeOptions{})
+	// A 15,000/s rate bound leaves a short resumable age, so the test is quick.
+	owner.worker.cfg.CheckpointEnvelope = CheckpointEnvelope{MaxRTPPacketRate: 15000}.Defaults()
+	owner.worker.cfg.SnapshotInterval = time.Hour
+	require.NoError(t, owner.unit.checkpoint.persist(owner.ctx, checkpointRequired))
+	done := make(chan struct{})
+	go func() { defer close(done); owner.unit.checkpoint.run(owner.ctx) }()
+	t.Cleanup(func() { owner.fenced.Store(true); owner.close(); <-done })
+	bound := openHoldBound(owner.worker.cfg.CheckpointEnvelope)
+	require.Greater(t, bound, owner.worker.cfg.CheckpointEnvelope.MaxResumableAge())
+	require.Less(t, bound, time.Second)
+
+	store.fail.Store(true) // the outage starts before the first packet
+	caller, receiver := echoContexts(t, owner)
+	started := time.Now()
+	for seq := range uint16(3) {
+		owner.handleRTP(callerPacket(t, caller, 111, 100+seq))
+	}
+	require.Empty(t, wire.packets, "held while the mark may still become durable")
+	initial := snap.State.Audio.InitialSeq
+	for i := range uint16(3) {
+		require.Equal(t, initial+i, echoSequence(t, receiver, wire), "released in arrival order")
+	}
+	require.GreaterOrEqual(t, time.Since(started), bound)
+	owner.handleRTP(callerPacket(t, caller, 111, 103))
+	require.Equal(t, initial+3, echoSequence(t, receiver, wire), "later packets follow the released ones")
+	owner.mu.Lock()
+	require.Empty(t, owner.held)
+	owner.mu.Unlock()
+	require.False(t, storedTracks(t, store, snap.State.ID).Audio.Opened, "the outage kept the mark out of the store")
+
+	store.fail.Store(false)
+	require.NoError(t, owner.unit.checkpoint.persist(owner.ctx, checkpointRequired))
+	stored := storedTracks(t, store, snap.State.ID)
+	require.True(t, stored.Audio.Opened)
+	require.EqualValues(t, 4, stored.Audio.Packets)
+	require.Zero(t, owner.worker.metrics.heldSendDrops.Load())
+}
+
+// The hold bound is past the age at which takeover refuses a snapshot, for
+// every rate the snapshot may record and any base margin, so an unmarked
+// snapshot can never be resumed after its track sent without the mark.
+func TestOpenHoldBoundExceedsResumableAge(t *testing.T) {
+	for _, envelope := range []CheckpointEnvelope{{}, {MaxRTPPacketRate: 1000}, {MaxRTPPacketRate: 10000}, {SafetyFactor: 2}, {RTPBacklogAllowance: 500}} {
+		e := envelope.Defaults()
+		age := e.MaxResumableAge()
+		require.Greater(t, age, time.Millisecond, "%+v", e)
+		_, _, _, err := e.CheckpointMargins(age-time.Millisecond, CheckpointState{}, 8192, 128)
+		require.NoError(t, err, "the bound is tight at the configured rate: %+v", e)
+		bound := openHoldBound(envelope)
+		require.Greater(t, bound, age)
+		for _, rate := range []float64{0, e.MaxRTPPacketRate, 2 * e.MaxRTPPacketRate} {
+			for _, base := range []uint16{0, 8192} {
+				for _, at := range []time.Duration{age + time.Nanosecond, bound} {
+					_, _, _, err := e.CheckpointMargins(at, CheckpointState{RTPPacketRate: rate}, base, 128)
+					require.ErrorIs(t, err, ErrSequenceBudgetExhausted, "%+v rate=%g base=%d age=%s", e, rate, base, at)
+				}
+			}
+		}
+	}
+	require.Equal(t, 3621920*time.Microsecond, CheckpointEnvelope{}.MaxResumableAge(), "(22702-65)/6250 s at default rates")
+}

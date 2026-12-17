@@ -119,6 +119,7 @@ type session struct {
 	openingAudio, openingVideo bool
 	held                       []heldSend         // guarded by mu; sends waiting for their track's mark
 	markGate                   context.CancelFunc // guarded by mu; ends a blocked test snapshot gate
+	openTimers                 []*time.Timer      // guarded by mu; release held tracks at openHoldBound
 
 	// Runtime plumbing, rebuilt by a worker that resumes the session.
 	dtlsEndpoint  *dtlsEndpoint
@@ -825,6 +826,9 @@ func (s *session) close() {
 		s.consent.Stop()
 		if s.commitTimer != nil {
 			s.commitTimer.Stop()
+		}
+		for _, timer := range s.openTimers {
+			timer.Stop()
 		}
 		dtlsConn := s.dtlsConn
 		s.mu.Unlock()
