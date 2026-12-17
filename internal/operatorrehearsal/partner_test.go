@@ -304,7 +304,11 @@ func TestContainerPartnerAgent(t *testing.T) {
 	if archive, err = filepath.Abs(archive); err != nil {
 		t.Fatal(err)
 	}
-	evidence, err := NewPartnerEvidence(topology, archive, os.Getenv("RELAIS_PARTNER_RELEASE_SOURCE"), strings.TrimSpace(string(commit)), os.Getenv("RELAIS_PARTNER_BUILD"))
+	build := os.Getenv("RELAIS_PARTNER_BUILD")
+	if sdk := os.Getenv("RELAIS_PARTNER_SDK_COMMIT"); sdk != "" {
+		build += ", SDK commit " + sdk
+	}
+	evidence, err := NewPartnerEvidence(topology, archive, os.Getenv("RELAIS_PARTNER_RELEASE_SOURCE"), strings.TrimSpace(string(commit)), build)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -146,6 +146,7 @@ jobs:
           mkdir -p "$sdk"
           git archive v0.5.0 | tar -x -C "$sdk"
           git rev-parse 'v0.5.0^{commit}' | tee "$RUNNER_TEMP/partner/sdk-commit"
+          echo "RELAIS_PARTNER_SDK_COMMIT=$(cat "$RUNNER_TEMP/partner/sdk-commit")" >> "$GITHUB_ENV"
           bash scripts/ci/build-partner-agent.sh "$RUNNER_TEMP/partner/agent" "$sdk"
       - name: Install the agent through the template and prove the caller experience
         timeout-minutes: 22

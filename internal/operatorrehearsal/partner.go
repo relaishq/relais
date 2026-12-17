@@ -591,8 +591,6 @@ func (p *partnerCall) crash(ctx context.Context) PartnerStep {
 		return s
 	}
 	at := time.Now()
-	p.killed = at
-	p.call.RecordProcessKill(s.From, at)
 	if err = p.t.KillWorker(ctx, c.Address.Addr()); err != nil {
 		s.Cause = "kill-failed"
 		if errors.Is(err, ErrCrashTargetUnknown) {
@@ -600,6 +598,9 @@ func (p *partnerCall) crash(ctx context.Context) PartnerStep {
 		}
 		return s
 	}
+	// Record the kill only once it happened; at still brackets it from before.
+	p.killed = at
+	p.call.RecordProcessKill(s.From, at)
 	status, _, err = p.owned(ctx, func(_ controlplane.Status, now controlplane.CallStatus) bool {
 		return now.Owner == s.To && now.TakeoverCount > c.TakeoverCount
 	})
