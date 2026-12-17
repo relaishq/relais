@@ -224,9 +224,13 @@ func (p *Plane) ChangeRelay(ctx context.Context, id, target string) (changeErr e
 			changeErr = &relayPlannedFailure{changeErr}
 		}
 	}()
-	planned := relayAttemptOptions{kind: "planned", from: from.Slot, outer: time.Now().Add(relayPlannedLimit), tried: []string{target}}
+	preSwitch, outer := relayPlannedLimit, relayPlannedLimit
+	if turnSpike && strings.HasPrefix(from.Slot, "turn:") && mode == sessionstore.RelayConfirmDecode {
+		preSwitch, outer = 3*time.Second, 5*time.Second
+	}
+	planned := relayAttemptOptions{carrierCheckGrace: preSwitch < outer, kind: "planned", from: from.Slot, outer: time.Now().Add(outer), tried: []string{target}}
 	firstOuter := planned.outer // never extended by a fresh rollback window
-	err = p.waitRelayChange(ctx, c, pending, relayPlannedLimit, planned)
+	err = p.waitRelayChange(ctx, c, pending, preSwitch, planned)
 	cleanup := from.Slot
 	if err != nil {
 		if recoveryBase.Err() != nil {

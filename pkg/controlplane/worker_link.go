@@ -306,8 +306,16 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	if p.producerCoverage != nil {
 		legInstance = hello.Instance
 	}
+	// The tagged spike preclaims only the signed, fixed loopback media tuple.
+	// The later relay must independently see precisely that tuple.
+	cold := turnSpike && l.relay == nil && hello.Status.Address.Addr().IsLoopback() && hello.Status.Address.Port() != 0
 	token := randomToken()
-	if err := l.relay.ExpectWorker(req.Context(), token); err != nil {
+	if cold {
+		token = "turnspike-loopback-preclaim"
+	} else if turnSpike && l.relay == nil {
+		http.Error(rw, "relay unavailable", http.StatusServiceUnavailable)
+		return
+	} else if err := l.relay.ExpectWorker(req.Context(), token); err != nil {
 		http.Error(rw, "relay unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -320,7 +328,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	if err := workerlink.ReadValue(req.Body, "address", &address); err != nil {
 		return
 	}
-	if !address.Address.IsValid() {
+	if !address.Address.IsValid() || cold && address.Address != hello.Status.Address {
 		return
 	}
 	p.mu.Lock()
@@ -334,6 +342,9 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	}
 	readyAddress := address.Address
 	rebinding := old != nil && old.addr != address.Address && !instanceChanged && !canReplace
+	if cold && old != nil && (old.addr != address.Address || instanceChanged) {
+		return
+	}
 	if rebinding {
 		// A fresh token is bound to the new endpoint, but it may carry drain
 		// barriers only until all old-address leases have been moved.
@@ -365,8 +376,10 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 		if old != nil && (old.addr != address.Address || instanceChanged) && !canReplace {
 			return
 		}
-		if err := l.relay.enrollInstance(req.Context(), address.Address, token, legInstance); err != nil {
-			return
+		if !cold {
+			if err := l.relay.enrollInstance(req.Context(), address.Address, token, legInstance); err != nil {
+				return
+			}
 		}
 		if flapBack {
 			l.cancelRebind(entry)

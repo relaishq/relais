@@ -137,9 +137,13 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 		return err
 	}
 	d.cycle.Store(welcome.DeathCycle)
-	address, err := d.Worker.BindRelay(ctx, welcome.Token)
-	if err != nil {
-		return err
+	cold := turnSpike && welcome.Token == "turnspike-loopback-preclaim" && status.Address.Addr().IsLoopback()
+	address := status.Address
+	if !cold {
+		address, err = d.Worker.BindRelay(ctx, welcome.Token)
+		if err != nil {
+			return err
+		}
 	}
 	if err := workerlink.WriteValue(writer, "address", LinkAddress{Address: address}); err != nil {
 		return err
@@ -169,7 +173,12 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 		interrupt()
 	}, d.Worker.LinkHandler(handler))
 	monitorDone := make(chan struct{})
-	go func() { defer close(monitorDone); d.watchLeg(ctx, peer, address, ready) }()
+	go func() {
+		defer close(monitorDone)
+		if !cold {
+			d.watchLeg(ctx, peer, address, ready)
+		}
+	}()
 	err = peer.Run(ctx)
 	cancel()
 	<-monitorDone

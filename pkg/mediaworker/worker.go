@@ -147,6 +147,7 @@ type Heartbeats interface{ Heartbeat(netip.AddrPort) error }
 
 // Config configures a media worker.
 type Config struct {
+	carrier carrierICE // installed only by the turnspike build
 	// StoreProfile limits admission to dispatches reserved by managed control.
 	StoreProfile bool
 	// CloseIdleResources joins process-owned store maintenance before acknowledging retirement.
@@ -642,6 +643,11 @@ func (w *Worker) admitSession(ctx context.Context, offerSDP, slotID string, plac
 		sess.run()
 	}()
 
+	if w.cfg.carrier != nil {
+		sess.mu.Lock()
+		answer = w.cfg.carrier.answerLocked(sess, &sess.state.ICE, offer, answer)
+		sess.mu.Unlock()
+	}
 	return sess.id, answer, nil
 }
 

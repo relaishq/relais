@@ -13,6 +13,15 @@ import (
 	"github.com/relaishq/relais/internal/iceufrag"
 )
 
+type carrierICE interface {
+	releasedLeg(netip.AddrPort) bool
+	ownsLeg(netip.AddrPort) bool
+	frameLocked(*session, netip.AddrPort, []byte) ([]byte, error)
+	answerLocked(*session, *iceState, *remoteOffer, string) string
+	requestLocked(*session, *iceState, *stun.Message, netip.AddrPort) (validated, nominate bool, err error)
+	response(*stun.Message, netip.AddrPort, netip.AddrPort)
+}
+
 // The media worker is an ICE-lite agent (RFC 8445 section 2.5): it never
 // sends connectivity checks, it only answers the caller's. Answering a check
 // needs nothing but the session's ICE credentials, so the worker answers
@@ -48,7 +57,13 @@ func hostCandidate(addr netip.AddrPort) string {
 // because the worker's ufrag is the session ID.
 func (w *Worker) handleSTUNVia(raw []byte, from, leg netip.AddrPort) {
 	msg := &stun.Message{Raw: append([]byte(nil), raw...)}
-	if err := msg.Decode(); err != nil || msg.Type != stun.BindingRequest {
+	if err := msg.Decode(); err != nil {
+		return
+	}
+	if msg.Type != stun.BindingRequest {
+		if w.cfg.carrier != nil {
+			w.cfg.carrier.response(msg, from, leg)
+		}
 		return
 	}
 
@@ -129,13 +144,22 @@ func (s *session) answerBindingRequest(msg *stun.Message, localUfrag, remoteUfra
 		return err
 	}
 
+	validated, nominate := true, msg.Contains(stun.AttrUseCandidate)
+	if s.worker.cfg.carrier != nil {
+		var err error
+		validated, nominate, err = s.worker.cfg.carrier.requestLocked(s, creds, msg, from)
+		if err != nil {
+			return err
+		}
+	}
+
 	// The caller proved it knows the session's ICE password from this
 	// address, so its DTLS and SRTP from here belong to the session, unless
 	// the address is still another session's.
 	if !s.worker.mapRelayAddr(from, s, leg) {
 		return errActiveFlow
 	}
-	if pending {
+	if pending && validated {
 		p.receive = from
 	}
 
@@ -145,12 +169,12 @@ func (s *session) answerBindingRequest(msg *stun.Message, localUfrag, remoteUfra
 	if msg.Contains(stun.AttrUseCandidate) && relaytrace.Enabled() {
 		relaytrace.Emit("use-candidate", leg.String(), nil)
 	}
-	switched := pending && msg.Contains(stun.AttrUseCandidate) && s.switchRelayLocked(relayPath{leg, from})
+	switched := pending && nominate && s.switchRelayLocked(relayPath{leg, from})
 	if switched {
 		creds = &s.state.ICE
 	}
 
-	if !pending && msg.Contains(stun.AttrUseCandidate) && creds.RemoteAddr != from {
+	if !pending && nominate && creds.RemoteAddr != from {
 		if creds.RemoteAddr.IsValid() {
 			s.log.Debugf("session %s: caller re-nominated %s (was %s)", s.id, from, creds.RemoteAddr)
 		} else {
@@ -159,7 +183,7 @@ func (s *session) answerBindingRequest(msg *stun.Message, localUfrag, remoteUfra
 		creds.RemoteAddr = from
 		s.nominatedOnce.Do(func() { close(s.nominated) })
 	}
-	if !pending && from == creds.RemoteAddr || pending && s.state.ICE.LocalUfrag == localUfrag {
+	if (s.worker.cfg.carrier == nil || !s.worker.cfg.carrier.ownsLeg(leg)) && (!pending && from == creds.RemoteAddr || pending && s.state.ICE.LocalUfrag == localUfrag) {
 		s.consent.Reset(s.worker.cfg.consentTimeout)
 	}
 

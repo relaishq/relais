@@ -374,6 +374,9 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if w.cfg.carrier != nil && w.cfg.carrier.releasedLeg(slot.Leg) {
+		return RestartReply{}, ErrRelayUnsupported
+	}
 	if req.Generation <= s.relayAborted {
 		return RestartReply{}, sessionstore.ErrRelayConflict
 	}
@@ -419,6 +422,10 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	w.running.Add(1)
 	w.mu.Unlock()
 	s.pendingRestart = p
+	if w.cfg.carrier != nil {
+		answer = w.cfg.carrier.answerLocked(s, &p.ice, offer, answer)
+		p.answer = answer
+	}
 	go func() {
 		defer w.running.Done()
 		select {
@@ -486,7 +493,18 @@ func (s *session) send(pkt []byte, to netip.AddrPort) (int, error) {
 	if s.revokedRelayLegs[s.currentLeg()] {
 		return 0, ErrRelayUnsupported
 	}
-	n, err := s.worker.sendVia(pkt, to, s.currentLeg())
+	wire := pkt
+	if c := s.worker.cfg.carrier; c != nil {
+		var err error
+		wire, err = c.frameLocked(s, to, pkt)
+		if err != nil {
+			return 0, err
+		}
+	}
+	n, err := s.worker.sendVia(wire, to, s.currentLeg())
+	if err == nil {
+		n = len(pkt)
+	}
 	if err == nil && relaytrace.Enabled() {
 		relaytrace.Emit("worker-output", s.currentLeg().String(), pkt)
 	}

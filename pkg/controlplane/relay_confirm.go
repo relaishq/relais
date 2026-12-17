@@ -59,12 +59,13 @@ type relayDeliveryWorker interface {
 }
 
 type relayAttemptOptions struct {
-	from     string
-	kind     string    // planned or recovery
-	outer    time.Time // planned deadline, or the saved episode deadline
-	detected time.Time // episode detection; zero for planned
-	tried    []string
-	episode  string // recovery: the token that must still be open
+	carrierCheckGrace bool
+	from              string
+	kind              string    // planned or recovery
+	outer             time.Time // planned deadline, or the saved episode deadline
+	detected          time.Time // episode detection; zero for planned
+	tried             []string
+	episode           string // recovery: the token that must still be open
 }
 
 // relayFailureDetail names the evidence state for an unconfirmed attempt
@@ -570,6 +571,11 @@ func (p *Plane) waitRelayChange(ctx context.Context, c *call, pending sessionsto
 	generation := pending.Generation + 1
 	committed := sessionstore.RelayAssignment{Slot: pending.Pending, Generation: generation}
 	commitBy := time.Now().Add(commitBound)
+	if turnSpike && p.carrierProbe != nil {
+		if err := p.carrierProbe.beforeEvent(ctx, c.id, attempt, commitBy); err != nil {
+			return err
+		}
+	}
 	c.stateMu.Lock()
 	c.relayEvent = &RelayEvent{Generation: generation, Deadline: opt.outer.UTC(), RequiredMIDs: slices.Clone(attempt.Required), Confirmation: mode}
 	c.relayRejected = false
@@ -589,6 +595,9 @@ func (p *Plane) waitRelayChange(ctx context.Context, c *call, pending sessionsto
 			return mediaworker.ErrRestartMismatch
 		}
 		a, rec, e := store.RelayConfirmation(ctx, c.id)
+		if turnSpike && e == nil && p.carrierProbe != nil {
+			p.carrierProbe.observe(a, rec)
+		}
 		if e == nil && rec.Episode != nil && rec.Episode.Outcome == sessionstore.RelayEpisodeEnded {
 			return errRelayEpisodeEnded
 		}
@@ -597,7 +606,11 @@ func (p *Plane) waitRelayChange(ctx context.Context, c *call, pending sessionsto
 				return err
 			}
 		} else if !time.Now().Before(commitBy) {
-			return context.DeadlineExceeded
+			if turnSpike && opt.carrierCheckGrace && commitBy.Before(opt.outer) && p.spikePendingCheck(c.id, lease.Worker, generation) {
+				commitBy = opt.outer
+			} else {
+				return context.DeadlineExceeded
+			}
 		}
 		select {
 		case <-ctx.Done():
