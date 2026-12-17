@@ -239,26 +239,33 @@ gains the one-byte `Opened` field at the end of each track.
 
 Hold bound (2026-12-16, #764). A store outage cannot acknowledge the mark,
 and holding for the whole outage silenced a track whose first packet fell in
-it, against the ADR 0008 live-outage promise. The owner therefore sends after
-`MaxResumableAge` plus 1% without the mark. `MaxResumableAge` is the snapshot
-age beyond which `CheckpointMargins` needs an RTP margin above its cap and
-refuses the takeover (`(22,702 - 65) / 6,250` s, about 3.62 s, at default
-rates; a recorded rate above the configured bound or a larger base margin
-only lowers it). Takeover is unchanged. Proof: every snapshot without the
-mark was copied after its store-clock sample and before the owner set
-`Opened`; the owner sends only after the bound on its monotonic clock from
-that moment; takeover measures snapshot age from that sample on the store
-clock, plus reply latency. So any takeover that could follow an unmarked
-send sees an age past `MaxResumableAge` and is a `checkpoint_unsafe`
-definitive loss, never a margin-free resume. The two clocks differ only in
-rate; NTP slews at most 500 ppm, and 1% covers ten times the combined error.
-A backward store clock step is outside this ADR's assumptions for every
-margin. The next successful checkpoint carries `Opened` and `Packets > 0`.
-Worker and control must keep matching envelope settings, as above. The cost:
-a track whose first packet falls in an outage starts up to about 3.66 s late
-at default rates (the queue and v2 backpressure rules above still apply),
-and a crash in that window loses the call, as any crash with an older
-checkpoint already does.
+it, against the ADR 0008 live-outage promise. The owner therefore sends
+without the mark after `OpenHoldBound`, which is `MaxResumableAge` plus 20%.
+`MaxResumableAge` is the snapshot age beyond which `CheckpointMargins` needs
+an RTP margin above its cap and refuses the takeover (`(22,702 - 65) / 6,250`
+s, about 3.62 s, at default rates; a recorded rate above the configured bound
+or a larger base margin only lowers it), so the hold is about 4.35 s.
+Takeover is unchanged. Proof: every snapshot without the mark was copied
+after its store-clock sample and before the owner set `Opened`; the owner
+sends only after the bound on its monotonic clock from that moment; takeover
+measures snapshot age from that sample on the store clock, plus reply
+latency. So any takeover that could follow an unmarked send sees an age past
+`MaxResumableAge` and is a `checkpoint_unsafe` definitive loss, never a
+margin-free resume. The two clocks differ only in rate, and both can be
+slewed: chrony's default `maxslewrate` is 83,333 ppm, and it also moves
+`CLOCK_MONOTONIC`, which Go timers use. With the worker clock 8.33% fast and
+the store clock 8.33% slow, the store sees `(1 - s) / (1 + s)` of the hold,
+so the hold must be 1.182 times the age (about 17% by the linear sum of the
+two sides, 18.2% exactly); 20% covers it. A backward store clock step is
+outside this ADR's assumptions for every margin. That includes a Redis
+failover to a replica whose clock is behind: it changes which host's clock
+is "now" by an offset, not a rate, and ADR 0008 already assumes a stable
+store clock. The next successful checkpoint carries `Opened` and
+`Packets > 0`. Worker and control must keep matching envelope settings, as
+above. The cost: a track whose first packet falls in an outage starts up to
+about 4.35 s late at default rates (the queue and v2 backpressure rules above
+still apply), and a crash in that window loses the call, as any crash with an
+older checkpoint already does.
 
 Snapshots written before #738 have no `Opened` field, so they read as unmarked;
 they are not safe to take over without the margin. Nobody runs Relais yet, so

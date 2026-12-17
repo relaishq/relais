@@ -16,8 +16,12 @@ type storeStallAgentEvidence struct {
 	Name   string                           `json:"name"`
 	Before *mediaworker.AgentSessionStatus  `json:"before"`
 	During []mediaworker.AgentSessionStatus `json:"during"`
-	After  *mediaworker.AgentSessionStatus  `json:"after,omitempty"`
-	Errors []string                         `json:"errors,omitempty"`
+	// BeforeAt and DuringAt are when each status reply arrived, so they are
+	// no earlier than the state it reports.
+	BeforeAt time.Time                       `json:"before_at"`
+	DuringAt []time.Time                     `json:"during_at"`
+	After    *mediaworker.AgentSessionStatus `json:"after,omitempty"`
+	Errors   []string                        `json:"errors,omitempty"`
 }
 
 func (s *storeStallOptions) observeAgent(ctx context.Context, endpoint string) *mediaworker.AgentSessionStatus {
@@ -49,6 +53,26 @@ func (s *storeStallOptions) observeAgent(ctx context.Context, endpoint string) *
 	}
 	return status.AgentSession
 }
+
+// firstAgentAudio is when agent diagnostics first showed audio queued for the
+// caller, or zero without agent evidence. It is the reply time of the first
+// such sample, so the audio was produced no later than this.
+func (e *storeStallEvidence) firstAgentAudio() time.Time {
+	a := e.Agent
+	if a == nil {
+		return time.Time{}
+	}
+	if a.Before != nil && a.Before.PlaybackPackets > 0 {
+		return a.BeforeAt
+	}
+	for i, d := range a.During {
+		if d.PlaybackPackets > 0 && i < len(a.DuringAt) {
+			return a.DuringAt[i]
+		}
+	}
+	return time.Time{}
+}
+
 func judgeStoreStallAgent(e *storeStallEvidence) []string {
 	a := e.Agent
 	if a == nil {

@@ -103,7 +103,7 @@ func TestCheckpointDecisionUsesStoreClockAndCopyAge(t *testing.T) {
 }
 
 // #764: an owner whose Opened mark cannot become durable (a store outage)
-// sends after openHoldBound, which is past MaxResumableAge. Every snapshot
+// sends after OpenHoldBound, which is past MaxResumableAge. Every snapshot
 // without the mark was captured before that, so a takeover of one is a
 // definitive loss, never a margin-free resume of the unsent track. Just below
 // the age the same snapshot still resumes: the session-wide age bound is what

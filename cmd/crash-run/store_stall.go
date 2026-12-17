@@ -446,19 +446,45 @@ func judgeLiveStoreStall(report *callharness.Report, e *storeStallEvidence, stal
 		failures = append(failures, "missing media or process observations")
 	}
 	for _, track := range report.Tracks {
-		flowing := false
+		flowing, started, after := false, false, false
+		var first time.Time
 		for _, at := range track.Arrivals {
 			t := report.StartedAt.Add(at)
 			if t.After(stalledAt.Add(550*time.Millisecond)) && t.Before(resumedAt) {
 				flowing = true
 			}
+			started = started || t.Before(stalledAt)
+			after = after || !t.Before(resumedAt)
+			if first.IsZero() || t.Before(first) {
+				first = t
+			}
 		}
-		if !flowing {
-			failures = append(failures, "no "+track.Kind+" media past envelope during stall")
+		produced := e.firstAgentAudio()
+		if started || track.Kind != "audio" || produced.IsZero() {
+			// A track already flowing must keep flowing without the store.
+			if !flowing {
+				failures = append(failures, "no "+track.Kind+" media past envelope during stall")
+			}
+			continue
+		}
+		// A track's first packet waits for a durable mark, at most the hold
+		// bound when the store is paused (ADR 0002, #764).
+		deadline := produced.Add(mediaworker.CheckpointEnvelope{}.OpenHoldBound() + storeStallStartSlack)
+		if deadline.Before(resumedAt) {
+			if first.IsZero() || first.After(deadline) {
+				failures = append(failures, track.Kind+" first media later than the hold bound during stall")
+			}
+		} else if !after {
+			failures = append(failures, "no "+track.Kind+" media after a stall that outlasted its hold bound")
 		}
 	}
 	return failures
 }
+
+// storeStallStartSlack covers pacing and caller delivery after the hold
+// bound. firstAgentAudio dates production by a status reply, so up to one
+// 100 ms sample late, which only makes the deadline later.
+const storeStallStartSlack = 250 * time.Millisecond
 
 func runStoreStallTrials(ctx context.Context, manager *clusterprocess.Manager, redis *clusterprocess.Child, bin, dir, key, addr, variant string, duration time.Duration, runs int, after time.Duration, verbose bool) error {
 	if duration == 0 {

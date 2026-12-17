@@ -321,3 +321,60 @@ func TestCustomStaleTakeoverAllowsIntentionalAudioSilence(t *testing.T) {
 	report.Tracks[0].LastArrival = e.Takeover.End.Sub(report.StartedAt) - time.Millisecond
 	require.Contains(t, judgeStoreStall(report, status, e, report.RemoteAddr, stalled, killed, until), "no custom audio after stale takeover")
 }
+
+// #764: a track already flowing must keep flowing through a live stall. A
+// track whose first audio the agent produces during the stall waits for its
+// durable mark, at most the hold bound, so it must start by then, or after
+// the stall when the bound outlasts it.
+func TestJudgeLiveStoreStallLateFirstTrack(t *testing.T) {
+	hold := mediaworker.CheckpointEnvelope{}.OpenHoldBound()
+	for _, tc := range []struct {
+		name     string
+		stall    time.Duration
+		first    time.Duration // audio's first caller arrival after the stall starts
+		produced time.Duration // first agent sample with queued audio; <0 means none
+		failure  string
+	}{
+		{"already flowing stops", 5 * time.Second, -100 * time.Millisecond, -1, "no audio media past envelope during stall"},
+		{"late start within bound", 6 * time.Second, 800*time.Millisecond + hold, 800 * time.Millisecond, ""},
+		{"late start beyond bound", 6 * time.Second, 800*time.Millisecond + hold + 400*time.Millisecond, 800 * time.Millisecond, "audio first media later than the hold bound during stall"},
+		{"bound outlasts stall, flows after", 5 * time.Second, 5*time.Second + 10*time.Millisecond, 800 * time.Millisecond, ""},
+		{"bound outlasts stall, never flows", 5 * time.Second, -1, 800 * time.Millisecond, "no audio media after a stall that outlasted its hold bound"},
+		{"no agent evidence keeps the flowing rule", 5 * time.Second, 800*time.Millisecond + hold, -1, "no audio media past envelope during stall"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Unix(100, 0)
+			stalled := start.Add(2 * time.Second)
+			resumed := stalled.Add(tc.stall)
+			video := []time.Duration{time.Second}
+			for at := time.Second; at < 10*time.Second; at += 20 * time.Millisecond {
+				video = append(video, at)
+			}
+			var audio []time.Duration
+			if tc.first == -100*time.Millisecond {
+				// Flowing before the stall, silent from the stall to resume.
+				audio = []time.Duration{time.Second, stalled.Add(tc.first).Sub(start), resumed.Add(time.Second).Sub(start)}
+			} else if tc.first >= 0 {
+				for at := stalled.Add(tc.first).Sub(start); at < 12*time.Second; at += 20 * time.Millisecond {
+					audio = append(audio, at)
+				}
+			}
+			report := &callharness.Report{StartedAt: start, OfferAnswerExchanges: 1, Tracks: []callharness.TrackReport{{Kind: "audio", Arrivals: audio}, {Kind: "video", Arrivals: video}}}
+			e := &storeStallEvidence{Observations: []storeStallObservation{{}}, Agent: &storeStallAgentEvidence{Before: &mediaworker.AgentSessionStatus{}, BeforeAt: stalled.Add(-time.Millisecond)}}
+			for at := 100 * time.Millisecond; at < tc.stall; at += 100 * time.Millisecond {
+				d := mediaworker.AgentSessionStatus{}
+				if tc.produced >= 0 && at >= tc.produced {
+					d.PlaybackPackets = 5
+				}
+				e.Agent.During = append(e.Agent.During, d)
+				e.Agent.DuringAt = append(e.Agent.DuringAt, stalled.Add(at))
+			}
+			failures := judgeLiveStoreStall(report, e, stalled, resumed)
+			if tc.failure == "" {
+				require.Empty(t, failures)
+			} else {
+				require.Equal(t, []string{tc.failure}, failures)
+			}
+		})
+	}
+}

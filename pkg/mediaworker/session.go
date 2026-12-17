@@ -119,7 +119,7 @@ type session struct {
 	openingAudio, openingVideo bool
 	held                       []heldSend         // guarded by mu; sends waiting for their track's mark
 	markGate                   context.CancelFunc // guarded by mu; ends a blocked test snapshot gate
-	openTimers                 []*time.Timer      // guarded by mu; release held tracks at openHoldBound
+	openTimers                 []*time.Timer      // guarded by mu; release held tracks at OpenHoldBound
 
 	// Runtime plumbing, rebuilt by a worker that resumes the session.
 	dtlsEndpoint  *dtlsEndpoint

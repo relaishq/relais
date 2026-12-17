@@ -14,14 +14,14 @@ import "time"
 // moved. A takeover snapshot without the mark therefore proves that no tenure
 // has sent on the track, and resumeTrack keeps InitialSeq with no margin.
 //
-// A store outage cannot acknowledge the mark. After openHoldBound the owner
+// A store outage cannot acknowledge the mark. After OpenHoldBound the owner
 // sends anyway: every unmarked snapshot was captured before Opened was set,
 // so by then it is older than CheckpointEnvelope.MaxResumableAge and takeover
 // refuses it (ADR 0002, #764).
 
 // trackSendableLocked reports whether track may send an RTP packet now. On an
 // unopened track it sets Opened and asks the checkpoint writer for a required
-// write; the track stays held until opened acknowledges it or openHoldBound
+// write; the track stays held until opened acknowledges it or OpenHoldBound
 // passes. Without a session store there is no crash takeover, so the track
 // opens at once. Callers hold mu.
 func (s *session) trackSendableLocked(track *trackState) bool {
@@ -41,7 +41,7 @@ func (s *session) trackSendableLocked(track *trackState) bool {
 	}
 	if !*opening {
 		audio := track == &s.state.Audio
-		bound := openHoldBound(s.worker.cfg.CheckpointEnvelope)
+		bound := s.worker.cfg.CheckpointEnvelope.OpenHoldBound()
 		s.openTimers = append(s.openTimers, time.AfterFunc(bound, func() { s.openAfterBound(audio, bound) }))
 	}
 	track.Opened, *opening = true, true
@@ -52,16 +52,20 @@ func (s *session) trackSendableLocked(track *trackState) bool {
 	return false
 }
 
-// openHoldBound is how long a track waits for its Opened mark before it
-// sends without it. Takeover measures snapshot age on the store clock from a
-// sample read before the counter copy; the owner measures this hold on its
-// monotonic clock from the moment it set Opened, after any unmarked copy. Only
-// the two clock rates differ: NTP slews a clock by at most 500 ppm, so 1%
-// covers ten times the worst combined error. A backward store clock step is
-// already outside ADR 0002's assumptions for every takeover margin.
-func openHoldBound(envelope CheckpointEnvelope) time.Duration {
-	age := envelope.MaxResumableAge()
-	return age + age/100
+// OpenHoldBound is how long a track waits for its Opened mark before it
+// sends without it: MaxResumableAge plus 20%. Takeover measures snapshot age
+// on the store clock from a sample read before the counter copy; the owner
+// measures this hold on its monotonic clock from the moment it set Opened,
+// after any unmarked copy. Only the two clock rates differ, and both can be
+// slewed: chrony's default maxslewrate is 83,333 ppm, which also moves
+// CLOCK_MONOTONIC. A worker clock 8.33% fast and a store clock 8.33% slow
+// need (1+s)/(1-s) = 1.182 times the age, so 20% covers the worst default
+// slew on both hosts. A backward store clock step (such as a Redis failover
+// to a host with an earlier clock) is outside ADR 0002's stable-store-clock
+// assumption for every takeover margin.
+func (e CheckpointEnvelope) OpenHoldBound() time.Duration {
+	age := e.MaxResumableAge()
+	return age + age/5
 }
 
 // openAfterBound sends a track whose mark is still not durable after bound.

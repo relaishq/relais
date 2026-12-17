@@ -442,7 +442,7 @@ func (s *recordingStore) markWrite(t *testing.T) []byte {
 }
 
 // #764: a store outage starts at a track's first packet, so its mark cannot be
-// acknowledged. The track is held only until openHoldBound, not for the whole
+// acknowledged. The track is held only until OpenHoldBound, not for the whole
 // outage: then the held packets leave in order from InitialSeq. The stored
 // snapshot is still unmarked, but it is older than MaxResumableAge, so
 // takeover refuses it. The next successful checkpoint carries the mark.
@@ -460,7 +460,7 @@ func TestStoreOutageReleasesHeldTrackAtAgeBound(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); owner.unit.checkpoint.run(owner.ctx) }()
 	t.Cleanup(func() { owner.fenced.Store(true); owner.close(); <-done })
-	bound := openHoldBound(owner.worker.cfg.CheckpointEnvelope)
+	bound := owner.worker.cfg.CheckpointEnvelope.OpenHoldBound()
 	require.Greater(t, bound, owner.worker.cfg.CheckpointEnvelope.MaxResumableAge())
 	require.Less(t, bound, time.Second)
 
@@ -501,8 +501,12 @@ func TestOpenHoldBoundExceedsResumableAge(t *testing.T) {
 		require.Greater(t, age, time.Millisecond, "%+v", e)
 		_, _, _, err := e.CheckpointMargins(age-time.Millisecond, CheckpointState{}, 8192, 128)
 		require.NoError(t, err, "the bound is tight at the configured rate: %+v", e)
-		bound := openHoldBound(envelope)
-		require.Greater(t, bound, age)
+		bound := envelope.OpenHoldBound()
+		// chrony's default maxslewrate (83,333 ppm) on both hosts: the worker
+		// clock runs fast and the store clock slow during the hold.
+		const slew = 83333e-6
+		storeElapsed := time.Duration(float64(bound) / (1 + slew) * (1 - slew))
+		require.Greater(t, storeElapsed, age, "%+v", e)
 		for _, rate := range []float64{0, e.MaxRTPPacketRate, 2 * e.MaxRTPPacketRate} {
 			for _, base := range []uint16{0, 8192} {
 				for _, at := range []time.Duration{age + time.Nanosecond, bound} {
@@ -513,4 +517,5 @@ func TestOpenHoldBoundExceedsResumableAge(t *testing.T) {
 		}
 	}
 	require.Equal(t, 3621920*time.Microsecond, CheckpointEnvelope{}.MaxResumableAge(), "(22702-65)/6250 s at default rates")
+	require.Equal(t, 4346304*time.Microsecond, CheckpointEnvelope{}.OpenHoldBound(), "1.2 times the age")
 }
