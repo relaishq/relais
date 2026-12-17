@@ -427,8 +427,6 @@ func (c *sessionCheckpoint) run(parent context.Context) {
 	}
 }
 
-// warnSnapshot is called outside the packet lock. Repeated invalid captures
-// remain refused, with one visible warning rather than a 100 ms log flood.
 // beforeSnapshot runs the test snapshot gate for a copy that is not a
 // track-opened mark write. A mark request ends the gate's wait, since the
 // held track cannot send until its mark is durable (#738).
@@ -451,6 +449,8 @@ func (c *sessionCheckpoint) beforeSnapshot(parent context.Context) {
 	s.mu.Unlock()
 }
 
+// warnSnapshot is called outside the packet lock. Repeated invalid captures
+// remain refused, with one visible warning rather than a 100 ms log flood.
 func (c *sessionCheckpoint) warnSnapshot(err error) {
 	s := c.session
 	warn := func() { s.log.Warnf("session %s: snapshot: %v", s.id, err) }
