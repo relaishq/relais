@@ -80,7 +80,9 @@ crash evidence still collects the full caller report and fails.
 age remains. Zero age fields on live trials do not claim checkpoint recovery.
 
 CI runs five trials per case: live at 5 s, 15 s and 29 s, moderate crash, long
-crash and 35 s expiry. Nightly/manual only, 25-minute limit, failure artifacts.
+crash and 35 s expiry. Main pushes, nightly and manual runs, 45-minute limit,
+failure artifacts. PRs that change the worker, store, codec, driver or custom
+agent run one case, the custom agent's 15 s live stall (`store-stall-pr`).
 Local `-after=3s` observes at least five seconds after recovery; CI uses ten
 seconds. These short runs do not claim the separate 60 s consent acceptance.
 Default `-after=60s` retains that longer observation.

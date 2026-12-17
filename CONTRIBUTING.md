@@ -85,15 +85,17 @@ PR CI runs lint, build, vet, the Node demo-page tests, race units with Redis,
 the short memory harness, the Redis uncertainty race case, and the memory timing
 smoke. The smoke keeps the full planned-move and hard-kill counts and consent
 checks. Jobs run in parallel; the `build` job aggregates their results. Making
-it required in GitHub settings is a separate admin decision. The target wall
+it required in GitHub settings is a separate admin decision. While the latest
+completed `main` push run has failed, `build` fails on every PR except one
+labelled `main-fix` ([red-main gate](docs/dev/ci.md#red-main-gate)). The target wall
 time is about ten minutes, not a measured promise. Superseded PR runs cancel;
 full-matrix runs do not cancel under that policy.
 
 Pushes to `main`, nightly runs at 08:00 UTC, and manual workflow dispatch add
 the full race harness, timing gates on both stores, benchmarks, and real-process
 crash trials. The optional Redis Cluster gate remains separate. Use
-**Actions → CI → Run workflow** for manual runs. Nightly/manual store-stall
-checks and their thresholds are described in [CI jobs](docs/dev/ci.md) and
+**Actions → CI → Run workflow** for manual runs. Main, nightly and manual
+store-stall checks and their thresholds are described in [CI jobs](docs/dev/ci.md) and
 [store outage guarantees](docs/guarantees.md#store-outages).
 
 Workflows select versioned GitHub-hosted runner labels, such as `ubuntu-24.04`;
