@@ -56,6 +56,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
       dial_out_subset: ${{ steps.dial-out.outputs.dial_out_subset }}
+      store_stall_subset: ${{ steps.store-stall.outputs.store_stall_subset }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -95,6 +96,24 @@ jobs:
             fi
           fi
           echo "dial_out_subset=$selected" | tee -a "$GITHUB_OUTPUT"
+      # A PR that touches the worker, the session store, the component codec,
+      # the process driver or the custom test agent runs one custom-agent store
+      # stall; other events run the full store-stall job.
+      - name: Select the PR store-stall subset
+        id: store-stall
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          selected=false
+          if [ "$EVENT_NAME" = pull_request ]; then
+            changed="$(git diff --name-only --no-renames "$BASE_SHA" HEAD)"
+            if grep -qE '^(pkg/mediaworker|pkg/sessionstore|internal/componentcodec|cmd/crash-run|examples/delayed-loopback)/|^\.github/workflows/ci\.yml$' <<< "$changed"; then
+              selected=true
+            fi
+          fi
+          echo "store_stall_subset=$selected" | tee -a "$GITHUB_OUTPUT"
 
   quality:
     runs-on: ubuntu-24.04
@@ -173,10 +192,15 @@ jobs:
   # Making it required in GitHub settings is a separate admin decision.
   # always() turns a failed dependency into a failed check, rather than a skip.
   # A docs-only PR may skip the heavy checks; quality and compatibility always count.
+  # On a PR, build also fails while main's latest completed push CI run is red.
   build:
-    needs: [changes, quality, unit-tests, gate-mutation, timing-smoke, call-harness, compatibility, dial-out-process-pr]
+    needs: [changes, quality, unit-tests, gate-mutation, timing-smoke, call-harness, compatibility, dial-out-process-pr, store-stall-pr]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
+    # Read main's CI runs and this PR's labels; build checks out no code.
+    permissions:
+      actions: read
+      pull-requests: read
     steps:
       - name: Require all essential checks
         env:
@@ -190,6 +214,8 @@ jobs:
           HARNESS_RESULT: ${{ needs.call-harness.result }}
           DIAL_OUT_SUBSET: ${{ needs.changes.outputs.dial_out_subset }}
           DIAL_OUT_RESULT: ${{ needs.dial-out-process-pr.result }}
+          STORE_STALL_SUBSET: ${{ needs.changes.outputs.store_stall_subset }}
+          STORE_STALL_RESULT: ${{ needs.store-stall-pr.result }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           test "$CHANGES_RESULT" = success
@@ -197,6 +223,9 @@ jobs:
           test "$QUALITY_RESULT" = success
           if [ "$DIAL_OUT_SUBSET" = true ]; then
             test "$DIAL_OUT_RESULT" = success
+          fi
+          if [ "$STORE_STALL_SUBSET" = true ]; then
+            test "$STORE_STALL_RESULT" = success
           fi
           if [ "$DOCS_ONLY" = true ]; then
             for result in "$UNIT_RESULT" "$MUTATION_RESULT" "$SMOKE_RESULT" "$HARNESS_RESULT"; do
@@ -213,6 +242,43 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ]; then
             test "$SMOKE_RESULT" = success
           fi
+      # Red-main gate: a PR cannot pass while the latest completed push run of
+      # this workflow on main concluded failure, unless it carries the main-fix
+      # label. Labels are read live, so after adding the label, rerun this job.
+      # A lookup error fails the gate; it never passes silently.
+      - name: Require main CI not red
+        id: main-ci
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if ! run="$(gh run list --workflow ci.yml --branch main --event push --status completed --limit 1 \
+            --json conclusion,url --jq '.[0] // empty | [.conclusion, .url] | @tsv')"; then
+            echo '::error::Cannot read main CI state; failing closed. Rerun this job.'
+            exit 1
+          fi
+          if [ -z "$run" ]; then
+            echo '::error::No completed push CI run on main; failing closed.'
+            exit 1
+          fi
+          IFS=$'\t' read -r conclusion url <<< "$run"
+          echo "Latest completed main push CI: $conclusion $url"
+          if [ "$conclusion" != failure ]; then
+            exit 0
+          fi
+          if ! labels="$(gh pr view "$PR_NUMBER" --json labels --jq '.labels[].name')"; then
+            echo '::error::Main CI is red and this PR'"'"'s labels cannot be read; failing closed.'
+            exit 1
+          fi
+          if grep -qxF main-fix <<< "$labels"; then
+            echo 'Main CI is red; this PR has the main-fix label, so it may merge.'
+            exit 0
+          fi
+          echo "::error::Main CI is red ($url). PRs wait until main is green. For a PR that fixes main, add the main-fix label and rerun this job."
+          exit 1
 
   benchmark:
     needs: changes
@@ -503,6 +569,39 @@ jobs:
             bin/dial-out-matrix-*
             bin/dial-out-process-*
 
+  # PR subset of store-stall: one custom-agent live-worker stall at 15 s
+  # (ADR 0008, the #764 regression). Selected by changes.outputs.store_stall_subset.
+  store-stall-pr:
+    timeout-minutes: 25
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.store_stall_subset == 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+      - name: Install Redis and ffmpeg
+        uses: ./.github/actions/ubuntu-packages
+        timeout-minutes: 10
+        with:
+          packages: redis-server ffmpeg
+      - name: Build process driver
+        run: make build
+      # Only driver-owned Redis is paused.
+      - name: Accept a custom-worker live stall at 15 s
+        timeout-minutes: 10
+        run: >-
+          ./bin/crash-run -worker-bin="$PWD/bin/delayed-loopback" -agent=delayed-loopback/v1
+          -store-stall=live -store-stall-duration=15s -runs=1 -after=10s
+      - name: Upload store-stall failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: store-stall-pr-logs
+          path: bin/crash-run-*
+
   # Restart, standby and loss lanes run twenty 60 s trials; drain runs ten.
   # The driver and relay children use the same ordinary user; fencing reads
   # /proc.
@@ -637,9 +736,10 @@ jobs:
   store-stall:
     # Legacy 30 trials plus six custom process cuts and v2 semantic assertions.
     # The added ledger cut takes about 25s; it fits the existing 35m limit.
+    # Runs on main pushes too, so a store-outage regression turns main red.
     timeout-minutes: 45
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6

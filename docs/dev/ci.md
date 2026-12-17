@@ -46,6 +46,20 @@ The `build` job aggregates these results. Making that gate required in GitHub
 settings is a separate admin decision. Superseded PR runs are cancelled;
 main pushes and nightly runs are not cancelled by this policy.
 
+### Red-main gate
+
+On a PR, `build` also fails while main is red: the latest completed push run of
+this workflow on `main` concluded `failure`. Any failed job in that run counts,
+including jobs outside the `build` aggregate. A rerun that passes makes main
+green again, because the gate reads each run's latest attempt. A PR that fixes
+main carries the `main-fix` label; with it, the gate passes while main is red.
+The step reads the labels when it runs, so after adding the label, rerun the
+`build` job. A failed lookup of the runs or labels fails the gate. The gate
+reads state when the PR's `build` job runs; it does not recheck an older green
+PR check when main turns red later. The job's token has only `actions: read`
+and `pull-requests: read`. `scripts/ci/test_main_ci_gate.py` runs the step
+against a stand-in `gh`.
+
 A PR that only edits or adds regular Markdown files under `docs/` or at the
 repository root takes a docs-only path: the `changes` job classifies the
 local `git diff` against the PR base, and the heavy jobs skip. The classifier
@@ -77,6 +91,17 @@ restart and a worker SIGKILL takeover. The tests take about 35 s under the race
 detector on a developer machine, and the step has a 10-minute limit. When the
 job is selected, `build` requires it to succeed; otherwise it skips. The full
 `dial-out-process` job runs on main, nightly and manual runs.
+
+The `store-stall-pr` job runs one store-stall case on PRs that change
+`pkg/mediaworker/`, `pkg/sessionstore/`, `internal/componentcodec/`,
+`cmd/crash-run/`, `examples/delayed-loopback/` or
+`.github/workflows/ci.yml`: the custom `delayed-loopback/v1` worker survives a
+15 s live Redis pause ([ADR 0008](../adr/0008-store-outage-budget.md)). This
+case caught the #764 regression. The `changes` job selects it in the same way
+as the dial-out subset, and `scripts/ci/test_docs_only.py` tests that step.
+The step has a 10-minute limit. When the job is selected, `build` requires it
+to succeed; otherwise it skips. The full `store-stall` job runs on main,
+nightly and manual runs.
 
 The advisory `chrome-turn-netns` job runs on full-path PRs targeting `main`,
 pushes to `main`, nightly runs and manual dispatches. Installed Chrome makes
@@ -111,8 +136,8 @@ duplicate-window negative control: with suppression off, the target
 re-delivers the source's last keyframe, and the duplicate gate fails. The
 control of the control runs with suppression on. The run takes about two
 minutes, so it runs on main, nightly and manual runs, not on PRs.
-The `store-stall` job adds five trials per case on nightly/manual dispatch,
-with failure logs and a 25-minute limit: live workers survive 5 s, 15 s and 29 s
+The `store-stall` job adds five trials per case on main pushes, nightly runs and
+manual dispatch, with failure logs and a 45-minute limit: live workers survive 5 s, 15 s and 29 s
 pauses with a waiting standby; 1.5 s crash resumes with scaled margins; 5 s crash
 counts checkpoint-unsafe loss; 35 s live pause counts `ownership_expired` loss.
 All require zero decryption failures. The default store outage budget is 30 s;
