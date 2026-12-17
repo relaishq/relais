@@ -333,7 +333,8 @@ func TestAdmissionCaptureUsesStoreClockAtSizeBoundary(t *testing.T) {
 	snap, err := decodeSnapshot(data)
 	require.NoError(t, err)
 	require.WithinDuration(t, storeNow, snap.State.Checkpoint.CapturedAt, time.Second)
-	require.Equal(t, snap.State.Checkpoint.CapturedAt, snap.State.Agent.V2.Quota.At)
+	// The quota stamp is kept at store (millisecond) resolution (#760).
+	require.Equal(t, snap.State.Checkpoint.CapturedAt.Truncate(time.Millisecond), snap.State.Agent.V2.Quota.At)
 	low, high := 0, 8193
 	for low+1 < high {
 		mid := (low + high) / 2
