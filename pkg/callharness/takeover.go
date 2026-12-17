@@ -120,9 +120,22 @@ func (c *Call) collectStatusTakeovers(ctx context.Context, read func(context.Con
 		if !res.DetectedAt.IsZero() {
 			detection = res.DetectedAt.Sub(start)
 		}
-		c.rec.move(moveRecord{kind: "takeover", lost: res.Lost, lossCause: res.LossCause, detection: detection, from: from, to: to, start: start, end: res.End, result: res.Result, err: moveErr})
+		status := &statusEvent{id: res.ID, from: res.From, detectedAt: res.DetectedAt, end: res.End}
+		c.rec.move(moveRecord{status: status, kind: "takeover", lost: res.Lost, lossCause: res.LossCause, detection: detection, from: from, to: to, start: start, end: res.End, result: res.Result, err: moveErr})
 	}
 	return nil
+}
+
+// statusEvent identifies one control /status takeover across repeated reads.
+// The caller's start for it is derived from kill times that may be recorded
+// between reads (#780), so the start is not part of the identity.
+type statusEvent struct {
+	id, from        string
+	detectedAt, end time.Time
+}
+
+func (e *statusEvent) same(o *statusEvent) bool {
+	return e != nil && o != nil && e.id == o.id && e.from == o.from && e.detectedAt.Equal(o.detectedAt) && e.end.Equal(o.end)
 }
 
 // KillBeforeSnapshot gates the next periodic copy and kills without flushing,
