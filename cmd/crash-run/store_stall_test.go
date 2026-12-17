@@ -416,6 +416,9 @@ func TestJudgeStoreStallCustomLateFirstAudio(t *testing.T) {
 		late := stalled.Add(800*time.Millisecond + mediaworker.CheckpointEnvelope{}.OpenHoldBound() + storeStallStartSlack + 100*time.Millisecond)
 		r.Tracks[0].Arrivals = []time.Duration{late.Sub(r.StartedAt)}
 		require.Contains(t, judgeStoreStall(r, s, e, r.RemoteAddr, stalled, killed, until), "audio first media later than the hold bound")
+		onTime := stalled.Add(800*time.Millisecond + mediaworker.CheckpointEnvelope{}.OpenHoldBound())
+		r.Tracks[0].Arrivals = []time.Duration{onTime.Sub(r.StartedAt)}
+		require.NotContains(t, judgeStoreStall(r, s, e, r.RemoteAddr, stalled, killed, until), "audio first media later than the hold bound")
 	})
 	t.Run("already flowing stops", func(t *testing.T) {
 		r, s, e, stalled, killed, until := stallFixture(false)

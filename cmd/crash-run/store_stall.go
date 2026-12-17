@@ -267,7 +267,10 @@ func judgeStoreStall(report *callharness.Report, status controlplane.Status, e *
 		// A custom agent's first audio produced inside the stall waits for its
 		// durable mark, at most the hold bound (ADR 0002, #764). When the kill
 		// comes first, the packet may never leave the old worker; takeover
-		// then resumes it, which the post-takeover check below requires.
+		// then resumes it, which the post-takeover check below requires. A lost
+		// call (long variant) only requires silence after the loss, so such a
+		// track has no positive media check there; CI runs the agent only in
+		// the resuming variants.
 		produced := time.Time{}
 		if e.Agent != nil && track.Kind == "audio" && !started {
 			produced = e.firstAgentAudio()
