@@ -448,8 +448,10 @@ func TestRelayDrainUnconfirmedRollbackEndsWithinEpisodeBound(t *testing.T) {
 		defer cancel()
 		result, err := p.drainRelay(ctx, "r1")
 		require.Error(t, err)
-		require.Equal(t, "relay_change_failed", endReason(c))
+		// The drain returns once the store records the ended episode; the
+		// watcher publishes the end reason after that write (#774).
 		require.InDelta(t, (relayPlannedLimit + relayRecoveryLimit).Seconds(), (<-published).Sub(start).Seconds(), 0.1)
+		require.Equal(t, "relay_change_failed", endReason(c))
 		require.Zero(t, result.NotMovable, "an ended call is not a live not-movable call")
 		require.Empty(t, result.Moves[0].To)
 	})
@@ -680,6 +682,7 @@ func TestRelayDrainRecoveryCommitNeedsConfirmation(t *testing.T) {
 				w.noDelivery.Store(true)
 				c, err := p.lookup(ids[0])
 				require.NoError(t, err)
+				events := watchEvents(t, c)
 				require.NoError(t, p.startRelayRecovery(context.Background(), c, false))
 				require.Equal(t, "r2", (<-w.committed).Slot)
 				synctest.Wait()
@@ -715,6 +718,9 @@ func TestRelayDrainRecoveryCommitNeedsConfirmation(t *testing.T) {
 					require.Empty(t, result.Moves[0].To)
 					require.NotEmpty(t, result.Moves[0].Error)
 					require.False(t, result.Moves[0].NotMovable)
+					// The drain returns once the store records the ended episode; the
+					// watcher publishes the end reason after that write (#774).
+					awaitEvent(t, events, "published")
 					require.Equal(t, "relay_change_failed", endReason(c))
 				}
 				require.EqualValues(t, 2, w.attempts.Load(), "recovery must not be followed by another media move")
