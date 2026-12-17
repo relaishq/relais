@@ -11,6 +11,10 @@ sample applies only to its stated workload and topology. Independent machines,
 real cameras and sustained load cannot be inferred from namespace or loopback
 tests.
 
+2026-12-16: v0.5.0 is the current release candidate. No row below records a
+v0.5.0 result yet; partner acceptance ([#665][partner-acceptance]) will add its
+own evidence row.
+
 The full 50-call, one-hour soak **passes** ([#85 result][soak-pass]):
 `outcome=pass`, `acceptance=true`, 119/119 chaos events pass, and no audio unit
 or video frame was lost. [#41][soak-ticket] and [#85][full-soak] are closed.
@@ -1165,6 +1169,7 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
   orchestrator.
 
 [spec]: https://github.com/relaishq/relais/issues/31
+[partner-acceptance]: https://github.com/relaishq/relais/issues/665
 [ticket]: https://github.com/relaishq/relais/issues/49
 [main-run]: https://github.com/relaishq/relais/actions/runs/38197061923
 [network-result]: https://github.com/relaishq/relais/issues/37#issuecomment-6117260128

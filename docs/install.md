@@ -11,7 +11,7 @@ Choose `linux` or `darwin` (macOS), and `amd64` (Intel/AMD) or `arm64` (Apple
 silicon/ARM). For example, on an Apple silicon Mac:
 
 ```bash
-VERSION=0.4.1
+VERSION=0.5.0
 OS=darwin
 ARCH=arm64
 ARCHIVE="relais_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -231,9 +231,9 @@ v0.3.0, v0.3.3 with v0.3.2, and v0.3.5 with v0.3.4. v0.3.2 and v0.3.4 support
 only themselves. Read `scripts/release/compatibility-policy.json` in each
 archive's source tag, and let `relais-compat preflight` decide.
 
-v0.4.0 and v0.4.1 each support only themselves. Neither joins a live pool
-with another release, and neither can roll back to another release. Start a new
-pool or stack with v0.4.1.
+Every release from v0.4.0 through v0.5.0 supports only itself. None joins a
+live pool with another release, and none can roll back to another release.
+Start a new pool or stack with v0.5.0.
 
 Stop this local topology before replacing its programs. Keep the state directory
 to reuse its secrets, then start with the new archive's `start.sh -state DIR`.

@@ -17,7 +17,7 @@ import (
 )
 
 func fixtureConfig() Config {
-	return Config{Name: "relais-fixture", Version: "0.4.2", Architecture: "x86_64", ArchiveSHA256: strings.Repeat("9", 64)}
+	return Config{Name: "relais-fixture", Version: "0.5.0", Architecture: "x86_64", ArchiveSHA256: strings.Repeat("9", 64)}
 }
 func fixtureTopology(t *testing.T) *Topology {
 	t.Helper()
@@ -462,6 +462,16 @@ func TestHeadTemplateRefusesArchivesWithoutWorkerRegistration(t *testing.T) {
 		if _, err := Load(os.DirFS("../.."), cfg); err == nil {
 			t.Fatal("unsupported archive accepted", version)
 		}
+	}
+}
+
+// The head template's ALB health check and boot readback need signal /health,
+// which v0.5.0 is the first release to ship.
+func TestHeadTemplateRefusesReleasesWithoutSignalHealth(t *testing.T) {
+	cfg := fixtureConfig()
+	cfg.Version = "0.4.5"
+	if _, err := Load(os.DirFS("../.."), cfg); err == nil {
+		t.Fatal("release without signal /health accepted")
 	}
 }
 

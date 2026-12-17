@@ -58,7 +58,7 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | Parameter | Selection |
 | --- | --- |
 | `Profile` | `lean` or `resilience`; default `lean` |
-| `ReleaseVersion` | Required stable version with signal `/health` and authenticated registration, newer than `0.4.1`, without `v`; **no default** |
+| `ReleaseVersion` | Required stable version with signal `/health` and authenticated registration, `0.5.0` or newer, without `v`; **no default** |
 | `ArchiveSHA256` | Required lowercase SHA-256 of that release's Linux archive for the selected architecture |
 | `WorkerArtifactURL` | Optional public HTTPS URL for a raw Linux worker executable. An empty value selects the release worker. |
 | `WorkerArtifactSHA256` | Supply the executable's 64-digit hexadecimal SHA-256 together with its URL. Leave both empty for the release worker. |
@@ -87,7 +87,7 @@ Obtain the archive digest independently from the chosen release's reviewed
 checksum manifest. Boot downloads
 `https://github.com/relaishq/relais/releases/download/vVERSION/relais_VERSION_linux_ARCH.tar.gz`,
 checks its exact SHA-256, rejects unsafe archive members and starts nothing on
-a mismatch. This template requires a release newer than **v0.4.1** that includes
+a mismatch. This template requires release **v0.5.0** or newer, which includes
 authenticated worker registration and the signal health endpoint. Older releases need the template from their own tag.
 No release is selected by this template.
 
