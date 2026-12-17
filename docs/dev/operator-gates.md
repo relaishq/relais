@@ -2164,7 +2164,7 @@ gh workflow run operator-rehearsal.yml --ref <branch> -f partner_agent=true
 
 A dispatch also starts the other dispatch-enabled jobs of this workflow.
 
-The job uses the same tested commit for every input:
+By default the job uses the same tested commit for every input:
 
 1. `scripts/ci/build-rehearsal-archive.sh` builds the 0.5.0 release-candidate
    archive, as in the `template-boot` job.
@@ -2206,7 +2206,53 @@ store shape (Valkey 9.0, cluster mode, TLS required, ACL user names), the relay
 count, worker names, each step's result and the caller counts. It contains no
 secret. A failed step stops the sequence; `cause` names the step and its reason.
 This local run is not a deployed AWS proof: the store is a single local Valkey
-node and the signaling front is a local TLS proxy.
+node (`store.source` is `local single-node container`) and the signaling front
+is a local TLS proxy.
+
+### Published-release mode
+
+A deployed partner run installs the published release and an agent built on
+that release's SDK. The free rehearsal for it must use the same bytes, so the
+job has a second mode:
+
+```sh
+gh workflow run operator-rehearsal.yml --ref <branch> \
+  -f partner_agent=true -f partner_published=true
+```
+
+In this mode the job changes only its two inputs:
+
+1. It downloads `relais_0.5.0_linux_amd64.tar.gz` and `checksums.txt` from
+   the public v0.5.0 release without a token. The archive's line in
+   `checksums.txt` must exist once and match, or the job fails.
+2. It extracts the `v0.5.0` tag's tree with `git archive` and runs
+   `scripts/ci/build-partner-agent.sh OUT SDK` on it. The separate module
+   therefore imports the v0.5.0 SDK, and the example sources are those of the
+   tag.
+
+The template, the boot and the caller steps are those of the tested commit,
+as in the default mode. The evidence records `release.source` as `published`
+(the default mode records `archive built from the tested commit`) and
+`agent.build` names the v0.5.0 SDK.
+
+Both modes upload `operator-partner-agent-<run>-<attempt>` with the
+`agent/relais-worker` executable, `agent/relais-worker.sha256` and, in
+published mode, `sdk-commit`. The workflow never creates a tag or release.
+A deployed run installs the agent from a public HTTPS URL that serves exactly
+these bytes; the owner publishes them from this artifact.
+
+Only a passing published-mode run qualifies a deployed (paid) partner run: its
+`release.archiveSha256` is the published archive's digest and its agent digest
+is the digest the deployed run pins. A default-mode pass proves the tested
+commit only.
+
+The caller procedure and `Evaluate` depend only on the `PartnerTarget`
+interface in `internal/operatorrehearsal/partner.go`: the control address, a
+private HTTP client, the public caller and a worker kill. The local container
+topology implements it here; a deployed driver implements it for its own
+deployment and builds this package at the pinned commit, so both run the same
+steps and the same verdict. `TestPartnerProcedureRunsOnAnyTarget` runs the
+procedure on an in-memory target.
 
 ## Part R: relay host loss
 

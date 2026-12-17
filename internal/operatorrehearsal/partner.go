@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -44,6 +45,17 @@ const (
 // PartnerSteps are the caller procedures, in the order they run.
 var PartnerSteps = []string{"answer", "move", "worker-crash", "drain"}
 
+// Release sources. Only ReleasePublished, the downloaded release archive
+// checked against its checksums.txt, qualifies a deployed run.
+const (
+	ReleasePublished   = "published"
+	ReleaseBuiltCommit = "archive built from the tested commit"
+)
+
+// StoreLocal is the free lane's store: one local Valkey container standing in
+// for the deployed store. A remote driver records its own store source.
+const StoreLocal = "local single-node container"
+
 // PartnerEvidence is the lane's single evidence record. It holds digests,
 // local worker names and counts; never a secret, token or account detail.
 type PartnerEvidence struct {
@@ -69,8 +81,8 @@ type PartnerTemplate struct {
 }
 type PartnerRelease struct {
 	Version string `json:"version"`
-	// Source says where the archive came from: built from the tested commit
-	// for the candidate, not a published release download.
+	// Source says where the archive came from: ReleasePublished or
+	// ReleaseBuiltCommit.
 	Source        string            `json:"source"`
 	Architecture  string            `json:"architecture"`
 	ArchiveSHA256 string            `json:"archiveSha256"`
@@ -83,9 +95,11 @@ type PartnerAgent struct {
 	Build  string `json:"build"`
 }
 type PartnerStore struct {
+	// Source says what served the store, such as StoreLocal.
+	Source            string   `json:"source"`
 	Engine            string   `json:"engine"`
 	EngineVersion     string   `json:"engineVersion"`
-	LocalImage        string   `json:"localImage"`
+	LocalImage        string   `json:"localImage,omitempty"`
 	ClusterMode       string   `json:"clusterMode"`
 	TransitEncryption string   `json:"transitEncryption"`
 	Users             []string `json:"aclUsers"`
@@ -126,11 +140,15 @@ type PartnerTransport struct {
 	FailedMoves                   int  `json:"failedMoves"`
 }
 
-// NewPartnerEvidence records what is installed before anything boots.
-func NewPartnerEvidence(t *Topology, archive, commit, build string) (PartnerEvidence, error) {
+// NewPartnerEvidence records what is installed before anything boots. The
+// store fields describe the local lane; a remote driver replaces them.
+func NewPartnerEvidence(t *Topology, archive, source, commit, build string) (PartnerEvidence, error) {
 	c := t.Config
 	if c.WorkerArtifactURL == "" || c.WorkerAgent == "" || c.RelayTwo {
 		return PartnerEvidence{}, errors.New("partner-needs-custom-worker")
+	}
+	if source != ReleasePublished && source != ReleaseBuiltCommit {
+		return PartnerEvidence{}, errors.New("unknown-release-source")
 	}
 	digest, err := fileHash(archive)
 	if err != nil {
@@ -149,9 +167,9 @@ func NewPartnerEvidence(t *Topology, archive, commit, build string) (PartnerEvid
 	}
 	e := PartnerEvidence{SchemaVersion: 1, Commit: commit, Steps: []PartnerStep{},
 		Template: PartnerTemplate{Path: "deploy/aws/preview.yaml", SHA256: t.TemplateSHA256, BootFilesSHA256: hash(boot)},
-		Release:  PartnerRelease{Version: c.Version, Source: "archive built from the tested commit", Architecture: c.Architecture, ArchiveSHA256: c.ArchiveSHA256, Binaries: binaries},
+		Release:  PartnerRelease{Version: c.Version, Source: source, Architecture: c.Architecture, ArchiveSHA256: c.ArchiveSHA256, Binaries: binaries},
 		Agent:    PartnerAgent{Name: c.WorkerAgent, URL: c.WorkerArtifactURL, SHA256: strings.ToLower(c.WorkerArtifactSHA256), Build: build},
-		Store:    PartnerStore{Engine: "valkey", EngineVersion: t.EngineVersion, LocalImage: storeImage, ClusterMode: "enabled", TransitEncryption: "required"},
+		Store:    PartnerStore{Source: StoreLocal, Engine: "valkey", EngineVersion: t.EngineVersion, LocalImage: storeImage, ClusterMode: "enabled", TransitEncryption: "required"},
 		Topology: PartnerTopology{Profile: "lean"},
 	}
 	for _, u := range t.Users {
@@ -273,29 +291,117 @@ func partnerTransport(r *callharness.Report) *PartnerTransport {
 	return t
 }
 
+// PartnerTarget is a booted partner deployment: the local container topology
+// here, or a remote deployment whose driver builds this package at the pinned
+// commit. Both run the same steps and the same Evaluate.
+type PartnerTarget interface {
+	// Agent is the WorkerAgent the template installed.
+	Agent() string
+	// Control is the private control base URL. Private reaches it and each
+	// worker's status port (24701).
+	Control() string
+	Private() *http.Client
+	// Dial places one call through the public signaling front and relay
+	// address. status is the private control view the caller reports from.
+	Dial(ctx context.Context, status func(context.Context) (controlplane.Status, error)) (PartnerCall, error)
+	// KillWorker sends SIGKILL to the worker unit listening at addr, or
+	// returns ErrCrashTargetUnknown when no worker host has that address.
+	KillWorker(ctx context.Context, addr netip.Addr) error
+}
+
+// ErrCrashTargetUnknown is KillWorker's error for an address it cannot map.
+var ErrCrashTargetUnknown = errors.New("crash-target-unknown")
+
+// PartnerCall is the caller's side of one call; DialPartnerCall wraps the
+// real caller harness.
+type PartnerCall interface {
+	SessionID() string
+	SendMedia(ctx context.Context, d time.Duration) error
+	RelaySnapshot() *callharness.Report
+	RecordExternalMove(controlplane.MoveResult)
+	RecordProcessKill(worker string, at time.Time)
+	HangupWhileSending(ctx context.Context, stopSending func()) (*callharness.Report, error)
+	// Close closes the caller harness.
+	Close() error
+}
+
+type harnessCall struct {
+	*callharness.Call
+	h *callharness.Harness
+}
+
+func (c harnessCall) RecordProcessKill(worker string, at time.Time) {
+	c.h.RecordProcessKill(worker, at)
+}
+func (c harnessCall) Close() error { return c.h.Close() }
+
+// DialPartnerCall places one call on an external-topology caller harness.
+// It owns h: a failed dial closes it.
+func DialPartnerCall(ctx context.Context, h *callharness.Harness) (PartnerCall, error) {
+	call, err := h.Dial(ctx, callharness.CallOptions{Worker: -1})
+	if err != nil {
+		return nil, errors.Join(err, h.Close())
+	}
+	return harnessCall{call, h}, nil
+}
+
+// localPartner is the container topology as a PartnerTarget.
+type localPartner struct {
+	d       *Deployment
+	private *http.Client
+}
+
+func (l localPartner) Agent() string         { return l.d.Topology.Config.WorkerAgent }
+func (l localPartner) Control() string       { return "http://" + l.d.Topology.Hosts["shared"].IP + ":24710" }
+func (l localPartner) Private() *http.Client { return l.private }
+
+func (l localPartner) Dial(ctx context.Context, status func(context.Context) (controlplane.Status, error)) (PartnerCall, error) {
+	h, err := l.d.publicCaller(status)
+	if err != nil {
+		return nil, err
+	}
+	return DialPartnerCall(ctx, h)
+}
+
+func (l localPartner) KillWorker(ctx context.Context, addr netip.Addr) error {
+	slot := ""
+	for _, w := range []string{"w1", "w2"} {
+		if l.d.Topology.Hosts[w].IP == addr.String() {
+			slot = w
+		}
+	}
+	args, err := l.d.execArgs(slot, nil, "systemctl", "kill", "--signal=SIGKILL", "relais-worker.service")
+	if err != nil {
+		return ErrCrashTargetUnknown
+	}
+	_, err = l.d.command(ctx, "partner-kill-"+slot, args, nil)
+	return err
+}
+
 // partnerCall drives one public call through the four procedures.
 type partnerCall struct {
-	d       *Deployment
+	t       PartnerTarget
 	agent   string
 	control string
 	private *http.Client
-	h       *callharness.Harness
-	call    *callharness.Call
+	call    PartnerCall
 	began   time.Time
 	killed  time.Time
 }
 
-// RehearsePartner runs the caller procedures on a booted partner deployment.
+// RehearsePartner runs the caller procedures on the booted local deployment.
+func (d *Deployment) RehearsePartner(ctx context.Context) ([]PartnerStep, *PartnerTransport, error) {
+	return RunPartner(ctx, localPartner{d, &http.Client{Timeout: 10 * time.Second}})
+}
+
+// RunPartner runs the caller procedures against a booted partner target.
 // A failed step ends the sequence; the caller still hangs up for its report.
-func (d *Deployment) RehearsePartner(ctx context.Context) (steps []PartnerStep, transport *PartnerTransport, err error) {
-	p := &partnerCall{d: d, agent: d.Topology.Config.WorkerAgent, control: "http://" + d.Topology.Hosts["shared"].IP + ":24710", private: &http.Client{Timeout: 10 * time.Second}}
-	if p.h, err = d.publicCaller(p.status); err != nil {
+func RunPartner(ctx context.Context, t PartnerTarget) (steps []PartnerStep, transport *PartnerTransport, err error) {
+	p := &partnerCall{t: t, agent: t.Agent(), control: t.Control(), private: t.Private()}
+	if p.call, err = t.Dial(ctx, p.status); err != nil {
 		return nil, nil, err
 	}
-	defer func() { err = errors.Join(err, p.h.Close()) }()
-	if p.call, err = p.h.Dial(ctx, callharness.CallOptions{Worker: -1}); err != nil {
-		return nil, nil, err
-	}
+	defer func() { err = errors.Join(err, p.call.Close()) }()
 	media, stop := context.WithTimeout(context.WithoutCancel(ctx), partnerMediaLimit)
 	sent := make(chan error, 1)
 	p.began = time.Now()
@@ -480,22 +586,18 @@ func (p *partnerCall) crash(ctx context.Context) PartnerStep {
 		return s
 	}
 	s.From, s.To = c.Owner, target(status, c.Owner)
-	slot := ""
-	for _, w := range []string{"w1", "w2"} {
-		if p.d.Topology.Hosts[w].IP == c.Address.Addr().String() {
-			slot = w
-		}
-	}
-	args, err := p.d.execArgs(slot, nil, "systemctl", "kill", "--signal=SIGKILL", "relais-worker.service")
-	if err != nil || s.To == "" {
-		s.Cause = "crash-target-unknown"
+	if s.To == "" {
+		s.Cause = ErrCrashTargetUnknown.Error()
 		return s
 	}
 	at := time.Now()
 	p.killed = at
-	p.h.RecordProcessKill(s.From, at)
-	if _, err = p.d.command(ctx, "partner-kill-"+slot, args, nil); err != nil {
+	p.call.RecordProcessKill(s.From, at)
+	if err = p.t.KillWorker(ctx, c.Address.Addr()); err != nil {
 		s.Cause = "kill-failed"
+		if errors.Is(err, ErrCrashTargetUnknown) {
+			s.Cause = err.Error()
+		}
 		return s
 	}
 	status, _, err = p.owned(ctx, func(_ controlplane.Status, now controlplane.CallStatus) bool {

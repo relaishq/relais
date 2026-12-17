@@ -203,11 +203,11 @@ func TestPartnerEvidenceRecordsInstalledIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := NewPartnerEvidence(topology, archive, strings.Repeat("c", 40), "external-module")
+	e, err := NewPartnerEvidence(topology, archive, ReleasePublished, strings.Repeat("c", 40), "external-module")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.Release.Binaries["relais-relay"] != hash([]byte("relay")) || len(e.Release.Binaries) != 2 || e.Agent.SHA256 != strings.Repeat("a", 64) ||
+	if e.Release.Source != ReleasePublished || e.Store.Source != StoreLocal || e.Release.Binaries["relais-relay"] != hash([]byte("relay")) || len(e.Release.Binaries) != 2 || e.Agent.SHA256 != strings.Repeat("a", 64) ||
 		e.Agent.Name != partnerAgentName || e.Topology.Relays != 1 || e.Template.SHA256 != topology.TemplateSHA256 || len(e.Store.Users) != 3 || e.Store.EngineVersion != "9.0" {
 		t.Fatalf("incomplete evidence %+v", e)
 	}
@@ -220,8 +220,11 @@ func TestPartnerEvidenceRecordsInstalledIdentity(t *testing.T) {
 		t.Fatal("secret written to evidence", err)
 	}
 	stock := fixtureTopology(t)
-	if _, err = NewPartnerEvidence(stock, archive, "", ""); err == nil {
+	if _, err = NewPartnerEvidence(stock, archive, ReleaseBuiltCommit, "", ""); err == nil {
 		t.Fatal("release echo worker accepted as a partner run")
+	}
+	if _, err = NewPartnerEvidence(topology, archive, "", "", ""); err == nil || err.Error() != "unknown-release-source" {
+		t.Fatal("evidence without a release source", err)
 	}
 }
 
@@ -301,7 +304,7 @@ func TestContainerPartnerAgent(t *testing.T) {
 	if archive, err = filepath.Abs(archive); err != nil {
 		t.Fatal(err)
 	}
-	evidence, err := NewPartnerEvidence(topology, archive, strings.TrimSpace(string(commit)), os.Getenv("RELAIS_PARTNER_BUILD"))
+	evidence, err := NewPartnerEvidence(topology, archive, os.Getenv("RELAIS_PARTNER_RELEASE_SOURCE"), strings.TrimSpace(string(commit)), os.Getenv("RELAIS_PARTNER_BUILD"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,8 +352,11 @@ func TestContainerPartnerAgent(t *testing.T) {
 	t.Logf("partner steps %s", raw)
 }
 
-// The partner lane runs only on an explicit dispatch, builds both inputs from
-// the tested checkout, cannot skip silently and always uploads its record.
+// The partner lane runs only on an explicit dispatch. It builds both inputs
+// from the tested checkout, or in published mode downloads the v0.5.0 archive,
+// checks it against checksums.txt and builds the agent on the v0.5.0 SDK. It
+// cannot skip silently, never writes a release and always uploads its record
+// and the agent bytes.
 func TestPartnerWorkflowDispatchesBoundedLane(t *testing.T) {
 	raw, err := os.ReadFile("../../.github/workflows/operator-rehearsal.yml")
 	if err != nil {
@@ -378,34 +384,49 @@ func TestPartnerWorkflowDispatchesBoundedLane(t *testing.T) {
 	if err = yaml.Unmarshal(raw, &w); err != nil {
 		t.Fatal(err)
 	}
-	input := w.On.Dispatch.Inputs["partner_agent"]
-	if input.Type != "boolean" || input.Default != false {
-		t.Fatal("partner_agent must be an opt-in boolean input", input)
+	for _, name := range []string{"partner_agent", "partner_published"} {
+		if input := w.On.Dispatch.Inputs[name]; input.Type != "boolean" || input.Default != false {
+			t.Fatal(name+" must be an opt-in boolean input", input)
+		}
 	}
 	job, ok := w.Jobs["partner-agent"]
 	if !ok || job.If != "github.event_name == 'workflow_dispatch' && inputs.partner_agent" || job.RunsOn != "ubuntu-24.04" || job.TimeoutMinutes != 35 {
 		t.Fatal("partner lane must be a bounded dispatch-only hosted job")
 	}
-	archive, agent, proof, upload := false, false, false, false
+	const built, published = "${{ !inputs.partner_published }}", "${{ inputs.partner_published }}"
+	archive, agent, release, sdk, proof, upload, bytes := false, false, false, false, false, false, false
 	for _, s := range job.Steps {
-		if strings.Contains(s.Run, "secrets.") || strings.Contains(s.Run, "github.token") || s.ContinueOnError {
-			t.Fatal("partner lane uses a token or fails open", s.Name)
+		for _, text := range []string{s.Run, fmt.Sprint(s.Env)} {
+			for _, banned := range []string{"secrets.", "github.token", "gh release", "git tag", "git push"} {
+				if strings.Contains(text, banned) || s.ContinueOnError {
+					t.Fatal("partner lane uses a token, writes a release or fails open", s.Name)
+				}
+			}
 		}
 		switch {
 		case strings.Contains(s.Run, `scripts/ci/build-rehearsal-archive.sh "$RUNNER_TEMP/partner"`):
-			archive = s.TimeoutMinutes == 5
-		case strings.Contains(s.Run, `scripts/ci/build-partner-agent.sh "$RUNNER_TEMP/partner/agent"`):
-			agent = archive && s.TimeoutMinutes == 5
+			archive = s.If == built && s.TimeoutMinutes == 5
+		case s.Run == `bash scripts/ci/build-partner-agent.sh "$RUNNER_TEMP/partner/agent"`:
+			agent = archive && s.If == built && s.TimeoutMinutes == 5
+		case strings.Contains(s.Run, "releases/download/v0.5.0"):
+			release = s.If == published && s.TimeoutMinutes == 5 && strings.Contains(s.Run, "$base/checksums.txt") &&
+				strings.Contains(s.Run, `$2 == "relais_0.5.0_linux_amd64.tar.gz"`) && strings.Contains(s.Run, "sha256sum --strict --check archive.sha256")
+		case strings.Contains(s.Run, `scripts/ci/build-partner-agent.sh "$RUNNER_TEMP/partner/agent" "$sdk"`):
+			sdk = release && s.If == published && s.TimeoutMinutes == 5 && strings.Contains(s.Run, "git archive v0.5.0 |")
 		case strings.Contains(s.Run, "-run '^TestContainerPartnerAgent$'"):
-			proof = agent && s.TimeoutMinutes == 22 && strings.Contains(s.Run, "-timeout 20m") && s.Env["RELAIS_REHEARSAL_CONTAINERS"] == "1" &&
+			proof = agent && sdk && s.TimeoutMinutes == 22 && strings.Contains(s.Run, "-timeout 20m") && s.Env["RELAIS_REHEARSAL_CONTAINERS"] == "1" &&
 				s.Env["RELAIS_REHEARSAL_VERSION"] == "0.5.0" && s.Env["RELAIS_PARTNER_AGENT"] == partnerAgentName &&
+				s.Env["RELAIS_PARTNER_RELEASE_SOURCE"] == "${{ inputs.partner_published && '"+ReleasePublished+"' || '"+ReleaseBuiltCommit+"' }}" &&
 				strings.Contains(s.Run, "RELAIS_PARTNER_ARTIFACT_SHA256=$(sha256sum") && strings.Contains(s.Run, "RELAIS_REHEARSAL_SHA256=$(sha256sum") &&
 				strings.Contains(s.Run, `RELAIS_PARTNER_EVIDENCE="$PWD/runtime/partner-report/evidence.json"`)
+		case strings.HasPrefix(s.Uses, "actions/upload-artifact@") && s.With["path"] == "runtime/partner-report/evidence.json":
+			upload = proof && s.If == "always()"
 		case strings.HasPrefix(s.Uses, "actions/upload-artifact@"):
-			upload = proof && s.If == "always()" && s.With["path"] == "runtime/partner-report/evidence.json"
+			path, _ := s.With["path"].(string)
+			bytes = upload && s.If == "always()" && strings.Contains(path, "/partner/agent/relais-worker\n") && strings.Contains(path, "/partner/agent/relais-worker.sha256\n")
 		}
 	}
-	if !archive || !agent || !proof || !upload {
-		t.Fatal("partner lane steps", archive, agent, proof, upload)
+	if !archive || !agent || !release || !sdk || !proof || !upload || !bytes {
+		t.Fatal("partner lane steps", archive, agent, release, sdk, proof, upload, bytes)
 	}
 }
