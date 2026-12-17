@@ -1,4 +1,4 @@
-FROM amazonlinux:2023.12.20260930.0
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023.12.20260930.0
 # Keep AL2023's curl-minimal provider for the template downloader.
 RUN dnf install -y systemd python3 iproute procps-ng shadow-utils ethtool chrony socat findutils util-linux tar && dnf clean all
 # Relay user-data must install nftables, as on a stock host. Refuse a hidden provider.

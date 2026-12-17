@@ -148,7 +148,7 @@ func baseImageRateLimited(result CommandResult) bool {
 	for line := range strings.SplitSeq(string(result.Stderr), "\n") {
 		if strings.Contains(line, "429 Too Many Requests") &&
 			(strings.Contains(line, "failed to resolve source metadata for ") ||
-				(strings.Contains(line, "https://registry-1.docker.io/v2/") && strings.Contains(line, "/manifests/"))) {
+				((strings.Contains(line, "https://registry-1.docker.io/v2/") || strings.Contains(line, "https://public.ecr.aws/v2/")) && strings.Contains(line, "/manifests/"))) {
 			return true
 		}
 	}

@@ -1062,8 +1062,8 @@ Redis. Tests that start their own standalone Redis require
 is not permission to launch a local server. With either switch they strictly
 require `redis-server` and a generated `en_US.UTF-8` locale. Without either
 switch they skip before checking tools or locales. The PR call-harness job
-supplies `redis:7` and checks service health. Its short step clears the Redis
-address and disables required mode; a separate race step runs `TestRelayUncertainTransferSurvives`
+supplies `redis:7` from ECR Public and checks service health. Its short step
+clears the Redis address and disables required mode; a separate race step runs `TestRelayUncertainTransferSurvives`
 with Redis required. Full-matrix race and timing steps require Redis for all
 Redis harness scenarios.
 
