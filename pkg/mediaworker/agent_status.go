@@ -68,9 +68,9 @@ func (w *Worker) agentSessionStatus(id string) (*AgentSessionStatus, error) {
 	progress := s.unit.checkpoint.progress(checkpointProgressRequest{})
 	status := &AgentSessionStatus{PendingBytes: pendingBytes, ID: id, State: legacy.State{Version: pair.State.Version, Bytes: append([]byte(nil), pair.State.Bytes...)}, Progress: pair.Progress, CheckpointKnown: progress.known}
 	status.HistoryBytes = len(pair.History)
-	status.SideEffectLaunches = s.sideEffectLaunches
-	if s.lastTaskLaunch != nil {
-		copy := *s.lastTaskLaunch
+	status.SideEffectLaunches = s.unit.sideEffectLaunches
+	if s.unit.lastTaskLaunch != nil {
+		copy := *s.unit.lastTaskLaunch
 		status.LastTaskLaunch = &copy
 	}
 	if json.Valid(pair.State.Bytes) {

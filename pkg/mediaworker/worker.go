@@ -582,11 +582,11 @@ func (w *Worker) admitSession(ctx context.Context, offerSDP, slotID string, plac
 			}
 		}
 	}
-	return w.admitOffer(ctx, offerSDP, slotID, placed, offer, carrier, candidates)
+	return w.admitOffer(ctx, offerSDP, slotID, placed, offer, carrier, sessionstore.ControlLease{}, candidates)
 }
 
-func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed func(sessionstore.Lease), offer *remoteOffer, carrier *carrierICE, candidates []carrierCandidate) (sessionID, answerSDP string, err error) {
-	sess, err := newSessionWithCarrier(w, offer, carrier)
+func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed func(sessionstore.Lease), offer *remoteOffer, carrier *carrierICE, guard sessionstore.ControlLease, candidates []carrierCandidate) (sessionID, answerSDP string, err error) {
+	sess, err := newSessionWithCarrier(w, offer, carrier, guard)
 	if err != nil {
 		return "", "", err
 	}
@@ -626,7 +626,7 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 		return "", "", err
 	}
 
-	if sess.state.ICE.Relay != nil && (carrier == nil || carrier.guard.Holder == "") {
+	if sess.state.ICE.Relay != nil && (carrier == nil || sess.unit.carrierGuard.Holder == "") {
 		a, ok := w.cfg.Relay.Owners.(sessionstore.RelayAssignments)
 		if !ok {
 			sess.close()
@@ -936,12 +936,12 @@ func (w *Worker) claim(ctx context.Context, sess *session) error {
 
 	var lease sessionstore.Lease
 	var err error
-	if c := sess.carrier; c != nil && c.guard.Holder != "" {
+	if c := sess.carrier; c != nil && sess.unit.carrierGuard.Holder != "" {
 		store, ok := w.cfg.Relay.Owners.(sessionstore.CarrierStore)
 		if !ok {
 			return sessionstore.ErrCarrierUnsupported
 		}
-		lease, err = store.ClaimCarrier(ctx, c.guard, sess.id, w.OwnerID(), w.cfg.Relay.LeaseTTL, c.allocation)
+		lease, err = store.ClaimCarrier(ctx, sess.unit.carrierGuard, sess.id, w.OwnerID(), w.cfg.Relay.LeaseTTL, c.allocation)
 	} else {
 		lease, err = w.cfg.Relay.Owners.Claim(ctx, sess.id, w.OwnerID(), w.cfg.Relay.LeaseTTL)
 	}

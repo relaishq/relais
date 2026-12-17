@@ -89,7 +89,7 @@ func (w *Worker) createAuthorizedCarrier(ctx context.Context, raw string, cfg Ca
 	if err = b.permit(ctx, candidates); err != nil {
 		return "", "", lease, errors.Join(err, b.close())
 	}
-	c := &carrierICE{guard: guard, allocation: sessionstore.CarrierAllocation{Nonce: rand.Text(), Public: b.public, Private: udpAddrPort(b.local.LocalAddr()), SlotEpoch: 1}, eligible: eligible, mapped: b.mapped, leg: udpAddrPort(b.local.LocalAddr()), bridge: b}
+	c := &carrierICE{allocation: sessionstore.CarrierAllocation{Nonce: rand.Text(), Public: b.public, Private: udpAddrPort(b.local.LocalAddr()), SlotEpoch: 1}, eligible: eligible, mapped: b.mapped, leg: udpAddrPort(b.local.LocalAddr()), bridge: b}
 	leg.peersMu.Lock()
 	if leg.carriers == nil {
 		leg.carriers = make(map[netip.AddrPort]*carrierICE)
@@ -102,7 +102,7 @@ func (w *Worker) createAuthorizedCarrier(ctx context.Context, raw string, cfg Ca
 		leg.peersMu.Unlock()
 	}
 	b.start(w, c)
-	id, answer, err = w.admitOffer(ctx, raw, "", func(l sessionstore.Lease) { lease = l }, offer, c, candidates)
+	id, answer, err = w.admitOffer(ctx, raw, "", func(l sessionstore.Lease) { lease = l }, offer, c, guard, candidates)
 	if err != nil {
 		err = errors.Join(err, b.close())
 	}

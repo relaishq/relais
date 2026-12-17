@@ -23,7 +23,7 @@ type CarrierInventory struct {
 
 func (s *session) carrierInventoryLocked() *CarrierInventory {
 	c := s.carrier
-	if c == nil || c.guard.Holder == "" {
+	if c == nil || s.unit.carrierGuard.Holder == "" {
 		return nil
 	}
 	_, generation, _ := iceufrag.Parse(s.state.ICE.LocalUfrag)

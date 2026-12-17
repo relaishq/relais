@@ -405,8 +405,8 @@ func TestSplitSideEffectLaunchWaitsForForcedBarrier(t *testing.T) {
 		t.Fatal("checkpointed effect did not launch")
 	}
 	s.mu.Lock()
-	require.NotNil(t, s.lastTaskLaunch)
-	require.True(t, s.lastTaskLaunch.Checkpointed)
+	require.NotNil(t, s.unit.lastTaskLaunch)
+	require.True(t, s.unit.lastTaskLaunch.Checkpointed)
 	s.mu.Unlock()
 	s.stopTaskAttempts()
 }

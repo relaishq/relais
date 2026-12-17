@@ -12,15 +12,22 @@ import (
 // (ADR 0020 §2): a call is a unit with one member transport, and a room
 // will be a unit with several. It holds the lease, the store-clock
 // observation, the checkpoint module, the agent host, the agent's saved
-// state and the move reservation. The session's mu guards the lease, store
-// clock and agent state; moveMu guards the move reservation; the checkpoint
-// and the agent host document their own locks per field.
+// state, the move reservation, the carrier guard and the task-launch
+// diagnostics. The session's mu guards the lease, store clock, agent state
+// and diagnostics; moveMu guards the move reservation; the carrier guard
+// never changes; the checkpoint and the agent host document their own locks
+// per field.
 type ownedUnit struct {
-	lease        sessionstore.Lease // never part of the media snapshot
-	storeClock   time.Time          // last successful store-clock observation
-	storeClockAt time.Time          // local time of that observation
-	checkpoint   sessionCheckpoint  // the unit's one fenced checkpoint transaction
-	agent        *agentHost         // nil until initAgent
+	lease sessionstore.Lease // never part of the media snapshot
+	// carrierGuard is the control lease that admitted a held TURN carrier,
+	// or empty. It is set when the session is built and never changes, so
+	// it is read without mu. The carrier's ICE state and allocation stay
+	// with the member transport (session.carrier).
+	carrierGuard sessionstore.ControlLease
+	storeClock   time.Time         // last successful store-clock observation
+	storeClockAt time.Time         // local time of that observation
+	checkpoint   sessionCheckpoint // the unit's one fenced checkpoint transaction
+	agent        *agentHost        // nil until initAgent
 	// agentState is the agent's saved state and progress. The snapshot still
 	// encodes it as sessionState.Agent, in the same place; see
 	// session.snapshotState and session.adoptSnapshotState.
@@ -34,6 +41,9 @@ type ownedUnit struct {
 	moveRequestBytes atomic.Int64 // stored under moveMu; request bytes already included twice in moveReserved
 	exportScratch    *moveScratch
 	moveClosed       bool
+
+	sideEffectLaunches uint64           // guarded by mu; process-local diagnostic, never checkpointed
+	lastTaskLaunch     *AgentTaskLaunch // guarded by mu; bounded last-launch witness
 }
 
 // observeStoreClock records a successful store-clock reading.
