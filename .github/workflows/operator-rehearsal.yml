@@ -56,6 +56,10 @@ on:
         description: Install a partner-built Go agent through the template and call it (#665)
         type: boolean
         default: false
+      partner_published:
+        description: Partner lane on the published v0.5.0 archive and v0.5.0 SDK (the only mode that qualifies a paid run)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -109,11 +113,41 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Build the native release-candidate archive
+        if: ${{ !inputs.partner_published }}
         timeout-minutes: 5
         run: bash scripts/ci/build-rehearsal-archive.sh "$RUNNER_TEMP/partner"
       - name: Build the partner agent as a separate module on the public SDK
+        if: ${{ !inputs.partner_published }}
         timeout-minutes: 5
         run: bash scripts/ci/build-partner-agent.sh "$RUNNER_TEMP/partner/agent"
+      # Published mode: anonymous public downloads only; no token, no release write.
+      - name: Download the published v0.5.0 archive and check it against checksums.txt
+        if: ${{ inputs.partner_published }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/partner"
+          cd "$RUNNER_TEMP/partner"
+          base=https://github.com/relaishq/relais/releases/download/v0.5.0
+          curl -fsSL --retry 3 -o checksums.txt "$base/checksums.txt"
+          curl -fsSL --retry 3 -o relais_0.5.0_linux_amd64.tar.gz "$base/relais_0.5.0_linux_amd64.tar.gz"
+          awk '$2 == "relais_0.5.0_linux_amd64.tar.gz"' checksums.txt > archive.sha256
+          test "$(wc -l < archive.sha256)" -eq 1
+          sha256sum --strict --check archive.sha256
+      - name: Build the partner agent as a separate module on the v0.5.0 SDK
+        if: ${{ inputs.partner_published }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth 1 origin +refs/tags/v0.5.0:refs/tags/v0.5.0
+          sdk="$RUNNER_TEMP/partner/sdk"
+          mkdir -p "$sdk"
+          git archive v0.5.0 | tar -x -C "$sdk"
+          git rev-parse 'v0.5.0^{commit}' | tee "$RUNNER_TEMP/partner/sdk-commit"
+          echo "RELAIS_PARTNER_SDK_COMMIT=$(cat "$RUNNER_TEMP/partner/sdk-commit")" >> "$GITHUB_ENV"
+          bash scripts/ci/build-partner-agent.sh "$RUNNER_TEMP/partner/agent" "$sdk"
       - name: Install the agent through the template and prove the caller experience
         timeout-minutes: 22
         env:
@@ -121,7 +155,8 @@ jobs:
           RELAIS_REHEARSAL_VERSION: '0.5.0'
           RELAIS_REHEARSAL_ARCH: x86_64
           RELAIS_PARTNER_AGENT: delayed-loopback/v1
-          RELAIS_PARTNER_BUILD: examples/delayed-loopback as module example.com/partner-agent, public SDK of the tested commit, CGO_ENABLED=0 noasm
+          RELAIS_PARTNER_RELEASE_SOURCE: ${{ inputs.partner_published && 'published' || 'archive built from the tested commit' }}
+          RELAIS_PARTNER_BUILD: examples/delayed-loopback as module example.com/partner-agent, public SDK of ${{ inputs.partner_published && 'v0.5.0' || 'the tested commit' }}, CGO_ENABLED=0 noasm
         shell: bash
         run: |
           set -euo pipefail
@@ -140,6 +175,18 @@ jobs:
         with:
           name: operator-partner-${{ github.run_id }}-${{ github.run_attempt }}
           path: runtime/partner-report/evidence.json
+          if-no-files-found: warn
+          retention-days: 14
+      # The exact bytes this run installed; the owner publishes the fixture from it.
+      - name: Upload the partner agent executable and its digest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: operator-partner-agent-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/partner/agent/relais-worker
+            ${{ runner.temp }}/partner/agent/relais-worker.sha256
+            ${{ runner.temp }}/partner/sdk-commit
           if-no-files-found: warn
           retention-days: 14
 
