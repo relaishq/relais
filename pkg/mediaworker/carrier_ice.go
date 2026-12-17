@@ -22,7 +22,6 @@ import (
 // transactions. All mutable pair state is protected by its session's mutex.
 
 type carrierICE struct {
-	guard        sessionstore.ControlLease
 	allocation   sessionstore.CarrierAllocation
 	cutoff       bool // protected by session.mu; irreversible before bridge close
 	released     bool // protected by session.mu

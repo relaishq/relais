@@ -478,8 +478,8 @@ func (s *session) launchTasks() {
 		if t.intent.Class == agent.SideEffecting {
 			progress := s.unit.checkpoint.progress(checkpointProgressRequest{grant: &t.intent})
 			witness := &AgentTaskLaunch{ID: t.intent.ID, Step: t.intent.Step, At: time.Now(), StoreAt: s.taskClockLocked(), Deadline: t.intent.Deadline, CheckpointAt: progress.at, Checkpointed: progress.taskGranted}
-			s.sideEffectLaunches++
-			s.lastTaskLaunch = witness
+			s.unit.sideEffectLaunches++
+			s.unit.lastTaskLaunch = witness
 		}
 		t.prepared = false
 		t.intent.Phase = taskStarted
