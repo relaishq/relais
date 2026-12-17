@@ -142,13 +142,18 @@ func (d *Deployment) wait(ctx context.Context, label string, args []string, read
 
 const registryRateLimited = "registry-rate-limited"
 
-func baseImageRateLimited(result CommandResult) bool {
+// registryThrottled reports a registry 429 from docker build or docker pull.
+func registryThrottled(result CommandResult) bool {
 	if result.Err != nil || result.Code == nil || *result.Code != 1 || result.Truncated {
 		return false
 	}
 	// BuildKit writes plain progress to stderr. A later package install can
 	// also receive a 429, so require the registry operation on the same line.
+	// toomanyrequests is the registry API's own error code (Docker Hub, ECR Public).
 	for line := range strings.SplitSeq(string(result.Stderr), "\n") {
+		if strings.Contains(line, "toomanyrequests") {
+			return true
+		}
 		if strings.Contains(line, "429 Too Many Requests") &&
 			(strings.Contains(line, "failed to resolve source metadata for ") ||
 				((strings.Contains(line, "https://registry-1.docker.io/v2/") || strings.Contains(line, "https://public.ecr.aws/v2/")) && strings.Contains(line, "/manifests/"))) {
@@ -164,18 +169,35 @@ func (d *Deployment) buildImage(ctx context.Context, image string, dockerfile []
 		args = append(args, "--label", d.workerImageLabel())
 	}
 	args = append(args, "-t", image, "-")
+	return d.registryStep(ctx, "image", args, dockerfile, registryThrottled)
+}
+
+// registryStep runs a docker step that contacts a registry. It retries once,
+// after 30 s, when transient accepts the failed result. A registry 429 on the
+// last attempt fails as registry-rate-limited.
+func (d *Deployment) registryStep(ctx context.Context, label string, args []string, input []byte, transient func(CommandResult) bool) error {
+	var result CommandResult
+	var err error
 	for attempt := range 2 {
 		if attempt > 0 {
-			if err := pause(ctx, 30*time.Second); err != nil {
+			if err = pause(ctx, 30*time.Second); err != nil {
 				return err
 			}
 		}
-		result, err := d.command(ctx, "image", args, dockerfile)
-		if !baseImageRateLimited(result) {
+		if result, err = d.command(ctx, label, args, input); err == nil || !transient(result) {
 			return err
 		}
 	}
-	return errors.New(registryRateLimited)
+	if registryThrottled(result) {
+		return errors.New(registryRateLimited)
+	}
+	return err
+}
+
+// pullFailed accepts every confirmed docker pull failure as transient: the
+// pinned image exists, and the pull changes nothing that a retry must undo.
+func pullFailed(result CommandResult) bool {
+	return result.Err == nil && result.Code != nil && !result.Truncated
 }
 
 // Boot consumes a pre-fetched digest-bound archive. All downloads/builds finish
@@ -224,6 +246,11 @@ func (d *Deployment) Boot(ctx context.Context) error {
 		return errors.New("network-creation-unconfirmed")
 	}
 	d.networkID = id
+	// Pull separately: docker run reports a failed pull as exit 125, whose
+	// output stays suppressed. A failed pull prints its redacted output.
+	if err = d.registryStep(ctx, "store-pull", []string{"docker", "pull", storeImage}, nil, pullFailed); err != nil {
+		return err
+	}
 	store := d.runArgs("store", StoreIP, storeImage, false)
 	store = insertBeforeImage(store, []string{"--tmpfs", "/data:rw", "-v", filepath.Join(d.Work, "tls/store") + ":/tls:ro"})
 	store = append(store, "valkey-server", "--port", "0", "--tls-port", fmt.Sprint(d.Topology.Config.StorePort), "--tls-cert-file", "/tls/server.crt", "--tls-key-file", "/tls/server.key", "--tls-ca-cert-file", "/tls/ca.crt", "--tls-auth-clients", "no", "--tls-cluster", "yes", "--cluster-enabled", "yes", "--cluster-announce-hostname", StoreNode, "--cluster-preferred-endpoint-type", "hostname", "--cluster-require-full-coverage", "yes", "--save", "", "--appendonly", "no")
