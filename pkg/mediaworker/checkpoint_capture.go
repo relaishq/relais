@@ -23,9 +23,6 @@ func (c *sessionCheckpoint) capture(kind checkpointCaptureKind, payload *movePay
 	s := c.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.pendingRestart != nil {
-		return nil, ErrExportIncompatible
-	}
 	defer func() {
 		if !s.fenced.Load() && s.ctx.Err() == nil && s.unit.agent != nil {
 			s.unit.agent.paused = false
@@ -34,6 +31,13 @@ func (c *sessionCheckpoint) capture(kind checkpointCaptureKind, payload *movePay
 			}
 		}
 	}()
+
+	// Custom and v2 agents refuse a pending restart before their flush pauses them.
+	// This check covers Echo and a restart that began during the flush; the
+	// deferred unpause keeps the agent serving (#770).
+	if s.pendingRestart != nil {
+		return nil, ErrExportIncompatible
+	}
 
 	if s.fenced.Load() {
 		return nil, errHandedOver

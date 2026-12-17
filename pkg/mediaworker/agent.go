@@ -462,6 +462,15 @@ func (s *session) finishAgentFlush(request agentFlush) bool {
 			request.done <- err
 			return true
 		}
+		// A pending relay restart refuses after the budget admission, as it did
+		// at capture, but before the pause (#770). Return the unused scratch.
+		if s.pendingRestart != nil {
+			release, _ := s.claimV2ExportScratch()
+			release()
+			s.mu.Unlock()
+			request.done <- ErrExportIncompatible
+			return true
+		}
 		s.unit.agent.paused = true
 		s.mu.Unlock()
 		s.stopTaskAttempts()
@@ -560,6 +569,12 @@ func (s *session) flushAgent(moveOnly ...chan agentMoveExport) error {
 	}
 	if len(moveOnly) == 0 {
 		s.mu.Lock()
+		// A pending relay restart is a definitive refusal: it must precede the
+		// pause (#770). A quarantined callback keeps its terminal path below.
+		if s.pendingRestart != nil && !s.unit.agent.overdue.Load() {
+			s.mu.Unlock()
+			return ErrExportIncompatible
+		}
 		s.unit.agent.paused = true
 		s.mu.Unlock()
 	}

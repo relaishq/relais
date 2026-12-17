@@ -5,4 +5,4 @@
 +0s put-state epoch=1 version=12 length=4096 sha256=ab7516230d1efdf7 ok
 +0s export pending
 +0s export err=mediaworker: export mailbox incompatible
-+0s live=true agent_paused=true
++0s live=true agent_paused=false
