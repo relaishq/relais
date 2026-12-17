@@ -188,7 +188,8 @@ func testRelayHardKillTakeover(t *testing.T, store sessionstore.Store) {
 // This tests stale-state continuity and caller-observable recovery. Because
 // echoed sequence numbers follow the caller, it does not independently prove
 // the crypto margin prevents index reuse. FirstKeyframeTakeover guards that
-// margin when the snapshot predates the first packets and exercises pending PLI.
+// margin when the stored snapshot is the first video echo's mark write (#738);
+// TakeoverBeforeFirstVideo exercises the deferred PLI.
 func TestRelayStaleSnapshotTakeover(t *testing.T) {
 	forSessionStores(t, func(t *testing.T, store sessionstore.Store) { testTakeoverAtGate(t, store, false, false) })
 }
@@ -199,6 +200,43 @@ func TestRelayMidKeyframeTakeover(t *testing.T) {
 
 func TestRelayFirstKeyframeTakeover(t *testing.T) {
 	forSessionStores(t, func(t *testing.T, store sessionstore.Store) { testTakeoverAtGate(t, store, true, true) })
+}
+
+// A takeover before the caller's first video leaves the snapshot without a
+// video anchor. The new owner defers its keyframe request until the first
+// routed video packet ("resume-first-video").
+func TestRelayTakeoverBeforeFirstVideo(t *testing.T) {
+	forSessionStores(t, func(t *testing.T, store sessionstore.Store) {
+		h := startHarness(t, callharness.Options{Relay: true, SessionStore: store, Workers: 2})
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		t.Cleanup(cancel)
+		call, err := h.Dial(ctx, callharness.CallOptions{Video: true})
+		require.NoError(t, err)
+		require.NoError(t, h.WaitForSnapshot(ctx, 0, call.SessionID()))
+		before, err := h.Status(ctx)
+		require.NoError(t, err)
+		pendingPLI := make(chan bool, 1)
+		require.NoError(t, workerprobe.SetAfterResume(before.Workers[1].Address, func(id string, pending bool) {
+			if id == call.SessionID() {
+				pendingPLI <- pending
+			}
+		}))
+		require.NoError(t, h.Kill(0))
+		status := waitTakeovers(t, ctx, h, 1, time.Now())
+		require.Equal(t, "1", status.Calls[0].Owner)
+		select {
+		case pending := <-pendingPLI:
+			require.True(t, pending, "resume must defer PLI until learning video SSRC")
+		case <-ctx.Done():
+			t.Fatal("pending PLI observation missing")
+		}
+		require.NoError(t, call.SendMedia(ctx, 2*time.Second))
+		report, err := call.Hangup(ctx)
+		require.NoError(t, err)
+		assert.Zero(t, report.KeyframeRequestsSent, "the caller asked for no keyframe")
+		assert.Positive(t, report.SentVideo.KeyframeRequests, "the first routed video packet requests a keyframe")
+		assertVideoDecodes(t, report)
+	})
 }
 
 func testTakeoverAtGate(t *testing.T, store sessionstore.Store, midKeyframe, firstKeyframe bool) {
@@ -213,9 +251,9 @@ func testTakeoverAtGate(t *testing.T, store sessionstore.Store, midKeyframe, fir
 		require.NoError(t, h.WaitForSnapshot(ctx, 0, call.SessionID()))
 		before, statusErr := h.Status(ctx)
 		require.NoError(t, statusErr)
-		// Hold background copies after the initial handshake snapshot. The first
-		// echoed packet now triggers an immediate copy, but must not replace the
-		// deliberately unanchored state this scenario needs to exercise.
+		// Hold background copies after the initial handshake snapshot. Only the
+		// track-opened mark writes pass (#738): the first video echo waits for a
+		// durable, anchored mark, so the store is never older than the first send.
 		require.NoError(t, workerprobe.SetBeforeSnapshot(before.Workers[0].Address, func(gate context.Context, _ string) { <-gate.Done() }))
 		pendingPLI = make(chan bool, 1)
 		require.NoError(t, workerprobe.SetAfterResume(before.Workers[1].Address, func(id string, pending bool) {
@@ -240,7 +278,7 @@ func testTakeoverAtGate(t *testing.T, store sessionstore.Store, midKeyframe, fir
 	if firstKeyframe {
 		select {
 		case pending := <-pendingPLI:
-			require.True(t, pending, "resume must defer PLI until learning video SSRC")
+			require.False(t, pending, "the video mark stores the source SSRC, so resume requests a keyframe at once")
 		case <-ctx.Done():
 			t.Fatal("pending PLI observation missing")
 		}

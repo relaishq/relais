@@ -146,11 +146,21 @@ type trackState struct {
 	// with this track's SSRC as the sender: the keyframe requests (PLI) it
 	// sends the caller on the video track. It stays zero until the first.
 	SRTCPIndex uint32
+	// Opened is the durable send gate (#738). The owner sets it, and a fenced
+	// checkpoint stores it, before the track's first RTP packet. An unsent
+	// track without it has never sent in any tenure, so takeover resumes it at
+	// InitialSeq without a margin. It never clears.
+	Opened bool `json:",omitempty"`
 }
 
 // negotiated reports whether the answer includes the track.
 func (t *trackState) negotiated() bool {
 	return t.MID != ""
+}
+
+// unopened reports a track that no tenure has opened for sending (#738).
+func (t *trackState) unopened() bool {
+	return t.Packets == 0 && !t.Opened
 }
 
 // rewrite returns the outbound header for an inbound packet. It reports false

@@ -187,3 +187,86 @@ the configurable outage budget plus four seconds (34 s default), keeping the
 one-second renewal and 100 ms snapshot cadence. Retention changes; checkpoint
 safety does not. Live sessions keep current keys/counters. Crash recovery still
 passes the age/margin/cap policy. Actual expiry uses the #99 counted-loss rules.
+
+## Unsent tracks: durable send gate (#738)
+
+Dated amendment (2026-12-16). A snapshot whose track has `Packets == 0` only
+proves that nothing was sent before its counter copy: the owner may send its
+first packet at `InitialSeq` after that copy and crash. Takeover reuses the
+SRTP master key, so it used to add the margin to every unsent track. That
+spent the fixed ROC-zero runway, and a listen-only or video-only agent call
+failed with `ErrSequenceBudgetExhausted` after three to seven takeovers.
+
+Before the first RTP packet on an outbound track, the owner sets the
+snapshot field `Opened` and holds the track until a fenced checkpoint write
+that carries it is acknowledged. A failed or skipped write keeps the track
+held; the next send attempt or tick retries, up to the hold bound below.
+Checkpoint writes are
+serialized, the mark never clears, and a stale owner's write fails after the
+lease moved, so every later stored snapshot carries it. Takeover therefore
+treats tracks in two ways:
+
+- `Packets == 0` and not `Opened`: no tenure has sent. Resume at `InitialSeq`
+  with no margin; the track does not limit `SequenceResumeAttempts`.
+- `Opened` or `Packets > 0`: the existing margin and budget rules apply
+  unchanged, including the unsent-stream wrap runway.
+
+Echo anchors its rewrite offsets on the first held packet, so a marked
+snapshot can be anchored with `Packets == 0`. Takeover then moves `SeqOffset`
+by the margin together with `InitialSeq`, as it does for a sent track.
+
+The cost is one required checkpoint write per track per call, before its first
+packet. The hold is that whole write: store clock plus sequence and put
+(legacy) or store clock plus commit (v10), plus any wait for a write already
+in flight, so two to three or more store round trips. Measured on a local Redis
+(legacy layout, loaded host): 0.34 to 0.60 ms. A remote Redis with a few
+milliseconds of RTT makes it roughly 10 to 30 ms. While held, echo and legacy
+agent output are queued, at most 256 packets per session, and released in
+arrival order before any later packet, so the caller sees the first packets
+late but complete. The v2 pacer holds its queue and wakes on release. The
+worker does not request a keyframe at release: a picture cut by queue overflow
+recovers through the receiver's own keyframe request, about one RTT plus an
+encode. During a store outage, packets past the queue bound are dropped,
+counted in
+`relais_worker_held_send_drops_total` and warned about at most every 10 s per
+worker, and the v2 queue applies backpressure. A planned move during the hold
+drops the source's queued packets; the target sends only later arrivals.
+Checkpoint test gates (`workerprobe.SetBeforeSnapshot`) let mark writes pass,
+and a mark request ends a gate that is already waiting, since a held track
+cannot send without its mark. Without a session store there is no
+crash takeover, so a track opens at once. The v10 component transport layout
+gains the one-byte `Opened` field at the end of each track.
+
+Hold bound (2026-12-16, #764). A store outage cannot acknowledge the mark,
+and holding for the whole outage silenced a track whose first packet fell in
+it, against the ADR 0008 live-outage promise. The owner therefore sends
+without the mark after `OpenHoldBound`, which is `MaxResumableAge` plus 20%.
+`MaxResumableAge` is the snapshot age beyond which `CheckpointMargins` needs
+an RTP margin above its cap and refuses the takeover (`(22,702 - 65) / 6,250`
+s, about 3.62 s, at default rates; a recorded rate above the configured bound
+or a larger base margin only lowers it), so the hold is about 4.35 s.
+Takeover is unchanged. Proof: every snapshot without the mark was copied
+after its store-clock sample and before the owner set `Opened`; the owner
+sends only after the bound on its monotonic clock from that moment; takeover
+measures snapshot age from that sample on the store clock, plus reply
+latency. So any takeover that could follow an unmarked send sees an age past
+`MaxResumableAge` and is a `checkpoint_unsafe` definitive loss, never a
+margin-free resume. The two clocks differ only in rate, and both can be
+slewed: chrony's default `maxslewrate` is 83,333 ppm, and it also moves
+`CLOCK_MONOTONIC`, which Go timers use. With the worker clock 8.33% fast and
+the store clock 8.33% slow, the store sees `(1 - s) / (1 + s)` of the hold,
+so the hold must be 1.182 times the age (about 17% by the linear sum of the
+two sides, 18.2% exactly); 20% covers it. A backward store clock step is
+outside this ADR's assumptions for every margin. That includes a Redis
+failover to a replica whose clock is behind: it changes which host's clock
+is "now" by an offset, not a rate, and ADR 0008 already assumes a stable
+store clock. The next successful checkpoint carries `Opened` and
+`Packets > 0`. Worker and control must keep matching envelope settings, as
+above. The cost: a track whose first packet falls in an outage starts up to
+about 4.35 s late at default rates (the queue and v2 backpressure rules above
+still apply), and a crash in that window loses the call, as any crash with an
+older checkpoint already does.
+
+Snapshots written before #738 have no `Opened` field, so they read as unmarked;
+they are not safe to take over without the margin. Nobody runs Relais yet, so
+there is no upgrade path for them.

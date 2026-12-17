@@ -114,9 +114,14 @@ func (r *recorder) videoRecovery(start, limit time.Duration) VideoRecovery {
 		if track.video == nil {
 			continue
 		}
+		// The old worker's last packet may arrive after the kill instant, as
+		// when it released a held first frame in one burst (#738). Before a
+		// sequence-jump resume nothing else arrives. On the contentResume
+		// fallback a new-owner packet can precede MediaResumedAt; that only
+		// shrinks the measured gap, so it can give a false FAIL, never a PASS.
 		before := -1
 		for i, at := range track.arrivals {
-			if at <= start {
+			if at < result.MediaResumedAt {
 				before = i
 			} else {
 				break

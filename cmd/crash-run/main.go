@@ -381,6 +381,7 @@ func trial(ctx context.Context, manager *clusterprocess.Manager, bin, dir string
 		defer stall.close()
 		if stall.Agent != nil {
 			stall.Agent.Before = stall.observeAgent(ctx, stall.WorkerURL)
+			stall.Agent.BeforeAt = time.Now()
 		}
 		if err := stall.Redis.Signal(syscall.SIGSTOP); err != nil {
 			return result{}, err
@@ -433,6 +434,7 @@ func trial(ctx context.Context, manager *clusterprocess.Manager, bin, dir string
 							}
 						} else if observed := stall.observeAgent(ctx, stall.WorkerURL); observed != nil {
 							stall.Agent.During = append(stall.Agent.During, *observed)
+							stall.Agent.DuringAt = append(stall.Agent.DuringAt, time.Now())
 						}
 					}
 				}

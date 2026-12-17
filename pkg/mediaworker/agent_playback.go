@@ -345,6 +345,9 @@ func (s *session) paceOne() (time.Duration, error) {
 	if s.unit.agent.paused || s.worker.paused.Load() || s.fenced.Load() || s.ctx.Err() != nil || s.srtpOut == nil || (len(p.queue) == 0 && len(p.bridgeQueue) == 0) {
 		return time.Hour, nil
 	}
+	if !s.trackSendableLocked(&s.state.Audio) {
+		return time.Hour, nil // hold; opened wakes the pacer (#738)
+	}
 	if s.unit.agent.v2.bridge != nil {
 		return s.paceBridgeLocked()
 	}

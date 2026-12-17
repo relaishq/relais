@@ -399,11 +399,25 @@ func (c *sessionCheckpoint) run(parent context.Context) {
 		if s.worker.paused.Load() {
 			continue
 		}
-		workerprobe.BeforeSnapshot(s.worker.localAddr, parent, s.id)
+		if workerprobe.Enabled() {
+			c.beforeSnapshot(parent)
+		}
 		if parent.Err() != nil {
 			return
 		}
-		if err := c.persist(parent, checkpointOptional); err != nil && !errors.Is(err, ErrNotEstablished) && !errors.Is(err, errCheckpointSkipped) && parent.Err() == nil {
+		// A held track's Opened mark predates this capture; force the write.
+		s.mu.Lock()
+		audio, video := s.openingAudio, s.openingVideo
+		s.mu.Unlock()
+		mode := checkpointOptional
+		if audio || video {
+			mode = checkpointRequired
+		}
+		err := c.persist(parent, mode)
+		if err == nil && (audio || video) {
+			s.opened(audio, video)
+		}
+		if err != nil && !errors.Is(err, ErrNotEstablished) && !errors.Is(err, errCheckpointSkipped) && parent.Err() == nil {
 			c.warnSnapshot(err)
 			if errors.Is(err, agent.ErrCapacity) {
 				s.agentFailed(err)
@@ -411,6 +425,28 @@ func (c *sessionCheckpoint) run(parent context.Context) {
 			}
 		}
 	}
+}
+
+// beforeSnapshot runs the test snapshot gate for a copy that is not a
+// track-opened mark write. A mark request ends the gate's wait, since the
+// held track cannot send until its mark is durable (#738).
+func (c *sessionCheckpoint) beforeSnapshot(parent context.Context) {
+	s := c.session
+	gate, cancel := context.WithCancel(parent)
+	defer cancel()
+	s.mu.Lock()
+	opening := s.openingAudio || s.openingVideo
+	if !opening {
+		s.markGate = cancel
+	}
+	s.mu.Unlock()
+	if opening {
+		return
+	}
+	workerprobe.BeforeSnapshot(s.worker.localAddr, gate, s.id)
+	s.mu.Lock()
+	s.markGate = nil
+	s.mu.Unlock()
 }
 
 // warnSnapshot is called outside the packet lock. Repeated invalid captures

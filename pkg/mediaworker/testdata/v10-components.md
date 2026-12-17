@@ -66,13 +66,13 @@ also cover counter growth. With the fixture's negotiated track identifiers:
 
 | Item | Encoded bytes | Proposed cap |
 | --- | ---: | ---: |
-| Transport and host, encrypted | 2490 | 3676 with full work/reserve |
+| Transport and host, encrypted | 2492 | 3676 with full work/reserve |
 | Working, encrypted (3072 raw) | 3108 | included in hot |
-| Hot, including metadata/framing | 5982 | 7168 |
+| Hot, including metadata/framing | 5984 | 7168 |
 | Setup, encrypted real ECDSA fixture | 1435 | 4096 |
 | History, encrypted (8192 raw) | 8228 | 8448 |
 | Reference reserve | 384 | 384 |
-| Whole transaction | 15645 | 20480 |
+| Whole transaction | 15647 | 20480 |
 
 **These are not universal legacy-state maxima.** Negotiated text, authenticated
 SSRC counts and peer certificate chains have no corresponding finite aggregate
@@ -90,5 +90,5 @@ measured profile; unconditional fit for arbitrary legacy state is not claimed.
 State/Timings/Window types and calling json.Marshal, exactly as Save does. No core
 package imports examples. Its 7087 bytes split into **2871 working + 4205 history**
 (11 bytes of the enclosing history field are removed). The measured Demo hot
-encoding is 5781 bytes with the same max-width transport/host profile. This is a
+encoding is 5783 bytes with the same max-width transport/host profile. This is a
 codec size proof, not the later SDK schema change or live-provider crash proof.

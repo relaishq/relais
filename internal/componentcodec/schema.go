@@ -42,7 +42,8 @@ type TransportState struct {
 	Host              []byte
 }
 
-// Frozen v10 wire layout. Do not evolve with the legacy state type.
+// Frozen v10 wire layout. Do not evolve with the legacy state type. #738
+// appended Opened; the codec is exact, so a mixed-version read fails closed.
 type Track struct {
 	ID          string // msid track ID advertised in the answer
 	MID         string // the answered m-line; empty when the track is not negotiated
@@ -76,6 +77,8 @@ type Track struct {
 	// with this track's SSRC as the sender: the keyframe requests (PLI) it
 	// sends the caller on the video track. It stays zero until the first.
 	SRTCPIndex uint32
+	// Opened is the durable send gate (#738), appended to the frozen layout.
+	Opened bool
 }
 
 // Frozen v10 wire layout. Do not evolve with the legacy state type.

@@ -109,6 +109,8 @@ func newBurstFixture(tb testing.TB, relayed bool, callers int) *burstFixture {
 		require.NoError(tb, err)
 		s.mu.Lock()
 		s.consent.Stop() // a benchmark can outlast the consent timeout
+		// No lease, so no checkpoint can open the tracks (#738).
+		s.state.Audio.Opened, s.state.Video.Opened = true, true
 		s.state.ICE.RemoteAddr = caller.addr
 		if !relayed {
 			s.state.ICE.RemoteAddr = addrOf(f.sink)

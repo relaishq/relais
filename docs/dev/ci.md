@@ -139,9 +139,15 @@ re-delivers the source's last keyframe, and the duplicate gate fails. The
 control of the control runs with suppression on. The run takes about two
 minutes, so it runs on main, nightly and manual runs, not on PRs.
 The `store-stall` job adds five trials per case on main pushes, nightly runs and
-manual dispatch, with failure logs and a 45-minute limit: live workers survive 5 s, 15 s and 29 s
-pauses with a waiting standby; 1.5 s crash resumes with scaled margins; 5 s crash
-counts checkpoint-unsafe loss; 35 s live pause counts `ownership_expired` loss.
+manual dispatch, with failure logs and a 45-minute limit: live workers survive
+5 s, 15 s and 29 s pauses with a waiting standby. A track already flowing must
+keep flowing through the pause. The delayed-loopback agent's first reply falls
+in the pause: its audio must reach the caller within ADR 0002's hold bound
+(about 4.35 s) plus 250 ms of when agent diagnostics first show it queued, or
+after the pause when the bound outlasts it. A 1.5 s crash resumes with scaled
+margins; there a first reply still held at the kill must reach the caller
+after takeover; a 5 s crash counts checkpoint-unsafe loss; a 35 s live pause
+counts `ownership_expired` loss.
 All require zero decryption failures. The default store outage budget is 30 s;
 configure matching `-store-outage-budget` on worker and control
 ([ADR 0008](../adr/0008-store-outage-budget.md)).

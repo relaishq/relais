@@ -66,6 +66,7 @@ func newAcceptedEventRig(t *testing.T, bounds agenthost.Bounds, handlers map[str
 		Name: "accepted/v1", Factory: func(agent.FactoryArgs) agent.Agent { return app }, Bounds: bounds, Tasks: handlers,
 	})}
 	s.unit.agentState = agentState{}
+	s.state.Audio.Opened = true // a durable send gate (#738); track_opened_test.go covers opening
 	require.NoError(t, s.initAgent(false, ResumeOptions{}))
 	s.worker.sessions = map[string]*session{s.id: s}
 	// A fixed, conservative output clock lets tests advance the pacer explicitly.

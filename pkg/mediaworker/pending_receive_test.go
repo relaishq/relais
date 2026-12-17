@@ -97,6 +97,7 @@ func TestPendingRelayAuthenticatedMediaSwitch(t *testing.T) {
 				s.mu.Lock()
 				s.srtpIn, s.srtpOut = in, out
 				s.state.SRTP.Profile = profile
+				s.state.Audio.Opened = true // no DTLS here, so no checkpoint can open it (#738)
 				s.mu.Unlock()
 				echo := func(index int) {
 					plain, e := receiver.DecryptRTP(nil, read(index), nil)

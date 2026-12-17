@@ -197,14 +197,32 @@ func (e CheckpointEnvelope) CheckpointMargins(age time.Duration, info Checkpoint
 	required := math.Ceil(age.Seconds()*rate*e.SafetyFactor) + float64(e.RTPBacklogAllowance) + 1
 	rtcpRequired := math.Ceil(age.Seconds()*rtcpRate*e.SafetyFactor) + checkpointSRTCPBurst + 1
 	outside := age > e.MaxAge || info.RTPPacketRate > e.MaxRTPPacketRate || info.SRTCPPacketRate > e.MaxSRTCPPacketRate || required > float64(base) || rtcpRequired > float64(rtcpBase)
-	// The caller can keep sending during the complete two-second outage.
-	// At rates above 5000/s, its half-space reserve must grow as well.
-	reserve := max(float64(SequenceGapReserve), math.Ceil(2*rate)+float64(e.RTPBacklogAllowance))
-	cap := (1 << 15) - reserve - 2
-	if max(required, float64(base)) > cap || rtcpRequired > 1<<31-1 {
+	if max(required, float64(base)) > e.rtpMarginCap(rate) || rtcpRequired > 1<<31-1 {
 		return 0, 0, true, ErrSequenceBudgetExhausted
 	}
 	return max(base, uint16(required)), max(rtcpBase, uint32(rtcpRequired)), outside, nil
+}
+
+// rtpMarginCap is the largest RTP margin a takeover may add at source rate
+// rate, in an envelope with defaults applied.
+func (e CheckpointEnvelope) rtpMarginCap(rate float64) float64 {
+	// The caller can keep sending during the complete two-second outage.
+	// At rates above 5000/s, its half-space reserve must grow as well.
+	reserve := max(float64(SequenceGapReserve), math.Ceil(2*rate)+float64(e.RTPBacklogAllowance))
+	return (1 << 15) - reserve - 2
+}
+
+// MaxResumableAge is the largest snapshot age CheckpointMargins can accept.
+// An older snapshot needs an RTP margin above rtpMarginCap, so takeover
+// refuses it with ErrSequenceBudgetExhausted. A recorded rate above the
+// configured bound or a larger base margin only lowers this age.
+func (e CheckpointEnvelope) MaxResumableAge() time.Duration {
+	e = e.Defaults()
+	room := e.rtpMarginCap(e.MaxRTPPacketRate) - float64(e.RTPBacklogAllowance) - 1
+	if room <= 0 {
+		return 0
+	}
+	return time.Duration(math.Ceil(room / (e.MaxRTPPacketRate * e.SafetyFactor) * float64(time.Second)))
 }
 
 // CallerSequenceReserve is the bounded source advance over the phase-1

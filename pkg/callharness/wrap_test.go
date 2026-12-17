@@ -75,7 +75,8 @@ func testRelayTakeoverWrap(t *testing.T, store sessionstore.Store) {
 				ctx, h, call, capture := startWrapCall(t, direction, store)
 				old := h.workers.list[0]
 				require.NoError(t, h.WaitForSnapshot(ctx, 0, call.SessionID()))
-				// Gate all periodic/first-packet/ROC wakeups. A single explicit copy
+				// Gate all periodic/first-packet/ROC wakeups; only track-opened mark
+				// writes pass (#738). A single explicit copy
 				// below is the deterministic pre-wrap state used after the hard kill.
 				snapshotGate := make(chan struct{})
 				var snapshotOnce sync.Once

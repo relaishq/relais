@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -107,6 +108,12 @@ type session struct {
 	rtcpRate             packetMeter // guarded by mu
 
 	callerSequenceReserve uint32 // active recovery reserve, guarded by mu
+	// openingAudio/openingVideo: Opened is set but not yet acknowledged by a
+	// checkpoint write, so the track must not send (#738). Guarded by mu.
+	openingAudio, openingVideo bool
+	held                       []heldSend         // guarded by mu; sends waiting for their track's mark
+	markGate                   context.CancelFunc // guarded by mu; ends a blocked test snapshot gate
+	openTimers                 []*time.Timer      // guarded by mu; release held tracks at OpenHoldBound
 
 	// Runtime plumbing, rebuilt by a worker that resumes the session.
 	dtlsEndpoint  *dtlsEndpoint
@@ -599,13 +606,6 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 			complete.EchoTimestamp = header.Timestamp
 		}
 	}
-	out := rtp.Packet{Header: header, Payload: in.Payload}
-	n, err := marshalRTP(s.plainBuf, &out)
-	if err != nil {
-		s.log.Debugf("session %s: marshal echo packet: %v", s.id, err)
-
-		return
-	}
 	if s.worker.cfg.Relay != nil {
 		meter := &s.audioRate
 		if track == &s.state.Video {
@@ -616,6 +616,25 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 			clockRate = 90000
 		}
 		meter.observe(time.Now(), s.state.SRTP.Inbound[in.SSRC], in.Timestamp, clockRate)
+	}
+	if !s.trackSendableLocked(track) {
+		// Held until the Opened mark is durable (#738), then sent in order.
+		payload := slices.Clone(in.Payload)
+		s.holdLocked(track, func() { s.echoLocked(track, header, payload) })
+		return
+	}
+	s.echoLocked(track, header, in.Payload)
+	return
+}
+
+// echoLocked encrypts and sends one rewritten echo packet. Callers hold mu.
+func (s *session) echoLocked(track *trackState, header rtp.Header, payload []byte) {
+	out := rtp.Packet{Header: header, Payload: payload}
+	n, err := marshalRTP(s.plainBuf, &out)
+	if err != nil {
+		s.log.Debugf("session %s: marshal echo packet: %v", s.id, err)
+
+		return
 	}
 	encrypted, err := s.srtpOut.EncryptRTP(s.encryptBuf, s.plainBuf[:n], nil)
 	if err != nil {
@@ -644,7 +663,6 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 		s.requestKeyframe("resume-first-video")
 	}
 	workerprobe.AfterEcho(s.worker.localAddr, s.ctx, s.id, s.plainBuf[:n])
-	return
 }
 
 // marshalRTP marshals p into a reused buffer. pion/rtp MarshalTo writes only
@@ -805,6 +823,9 @@ func (s *session) close() {
 		s.consent.Stop()
 		if s.commitTimer != nil {
 			s.commitTimer.Stop()
+		}
+		for _, timer := range s.openTimers {
+			timer.Stop()
 		}
 		dtlsConn := s.dtlsConn
 		s.mu.Unlock()

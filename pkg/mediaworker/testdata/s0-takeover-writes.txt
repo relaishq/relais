@@ -3,25 +3,25 @@
 +0s clock ok
 +0s renew epoch=1 ttl=34s ok
 +0s clock ok
-+0s commit epoch=1 state_version=1 written=2628 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=840 sha256=382329e015a4e39f] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++0s commit epoch=1 state_version=1 written=2630 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=842 sha256=1d747df3cbc0c7a1] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
 +0s ticks source
 +100ms clock ok
-+100ms commit epoch=1 state_version=1 written=1155 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=839 sha256=ca4ec30c2e1d0a8e] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++100ms commit epoch=1 state_version=1 written=1157 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=841 sha256=bd4ad68c6d309488] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
 +200ms clock ok
-+200ms commit epoch=1 state_version=1 written=1155 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=839 sha256=ce776201c9975f38] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++200ms commit epoch=1 state_version=1 written=1157 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=841 sha256=f0791f4d7dbc59df] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
 +300ms clock ok
-+300ms commit epoch=1 state_version=1 written=1155 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=839 sha256=50a9103d0db2d8ad] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++300ms commit epoch=1 state_version=1 written=1157 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=841 sha256=c94df2836de2d03d] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
 +300ms kill source
 +550ms transfer epoch=2 ok
 +550ms takeover target age=250ms
 +550ms clock ok
 +550ms renew epoch=2 ttl=34s ok
 +550ms clock ok
-+550ms commit epoch=2 state_version=1 written=1167 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=851 sha256=e389a78ef2fbb0cd] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++550ms commit epoch=2 state_version=1 written=1169 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=853 sha256=090beb9d2193d395] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
 +550ms ticks target
 +650ms clock ok
-+650ms commit epoch=2 state_version=1 written=1167 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=851 sha256=e9a2c1fa37d28585] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++650ms commit epoch=2 state_version=1 written=1169 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=853 sha256=946051859e593cb5] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
 +750ms clock ok
-+750ms commit epoch=2 state_version=1 written=1167 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=851 sha256=cdd365d0318cffc7] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++750ms commit epoch=2 state_version=1 written=1169 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=853 sha256=5840790260d47c50] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
 +850ms clock ok
-+850ms commit epoch=2 state_version=1 written=1167 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=851 sha256=d475089a71e57093] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
++850ms commit epoch=2 state_version=1 written=1169 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=853 sha256=fa6061cc796c92a8] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok

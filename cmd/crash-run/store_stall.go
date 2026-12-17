@@ -252,14 +252,36 @@ func judgeStoreStall(report *callharness.Report, status controlplane.Status, e *
 	check(len(report.Moves) == 1 && len(status.Takeovers) == 1, "expected exactly one takeover")
 	check(len(report.Tracks) == 2, "missing caller audio/video")
 	for _, track := range report.Tracks {
-		pastEnvelope := false
+		pastEnvelope, started := false, false
+		var first time.Time
 		for _, at := range track.Arrivals {
 			arrival := report.StartedAt.Add(at)
 			if arrival.After(stalledAt.Add(550*time.Millisecond)) && arrival.Before(killed) {
 				pastEnvelope = true
 			}
+			started = started || arrival.Before(stalledAt)
+			if first.IsZero() || arrival.Before(first) {
+				first = arrival
+			}
 		}
-		check(pastEnvelope, "no "+track.Kind+" media flowing past envelope while Redis stopped")
+		// A custom agent's first audio produced inside the stall waits for its
+		// durable mark, at most the hold bound (ADR 0002, #764). When the kill
+		// comes first, the packet may never leave the old worker; takeover
+		// then resumes it, which the post-takeover check below requires. A lost
+		// call (long variant) only requires silence after the loss, so such a
+		// track has no positive media check there; CI runs the agent only in
+		// the resuming variants.
+		produced := time.Time{}
+		if e.Agent != nil && track.Kind == "audio" && !started {
+			produced = e.firstAgentAudio()
+		}
+		deadline := produced.Add(mediaworker.CheckpointEnvelope{}.OpenHoldBound() + storeStallStartSlack)
+		switch {
+		case produced.IsZero():
+			check(pastEnvelope, "no "+track.Kind+" media flowing past envelope while Redis stopped")
+		case deadline.Before(killed):
+			check(!first.IsZero() && !first.After(deadline), track.Kind+" first media later than the hold bound")
+		}
 		if t.Lost {
 			check(!report.StartedAt.Add(track.LastArrival).After(t.End.Add(50*time.Millisecond)), "media resumed after definitive loss")
 		} else {
@@ -446,19 +468,62 @@ func judgeLiveStoreStall(report *callharness.Report, e *storeStallEvidence, stal
 		failures = append(failures, "missing media or process observations")
 	}
 	for _, track := range report.Tracks {
-		flowing := false
+		flowing, started, after := false, false, false
+		var first time.Time
 		for _, at := range track.Arrivals {
 			t := report.StartedAt.Add(at)
 			if t.After(stalledAt.Add(550*time.Millisecond)) && t.Before(resumedAt) {
 				flowing = true
 			}
+			started = started || t.Before(stalledAt)
+			after = after || !t.Before(resumedAt)
+			if first.IsZero() || t.Before(first) {
+				first = t
+			}
 		}
-		if !flowing {
-			failures = append(failures, "no "+track.Kind+" media past envelope during stall")
+		produced := e.firstAgentAudio()
+		if started || track.Kind != "audio" || produced.IsZero() {
+			// A track already flowing must keep flowing without the store.
+			if !flowing {
+				failures = append(failures, "no "+track.Kind+" media past envelope during stall")
+			}
+			continue
+		}
+		// A track's first packet waits for a durable mark, at most the hold
+		// bound when the store is paused (ADR 0002, #764).
+		// The hold timer does not depend on the store, so the first packet
+		// must meet the deadline even when the deadline falls after resume.
+		deadline := produced.Add(mediaworker.CheckpointEnvelope{}.OpenHoldBound() + storeStallStartSlack)
+		if first.IsZero() || first.After(deadline) {
+			failures = append(failures, track.Kind+" first media later than the hold bound")
+			continue
+		}
+		if !deadline.Before(resumedAt) {
+			if !after {
+				failures = append(failures, "no "+track.Kind+" media after a stall that outlasted its hold bound")
+			}
+			continue
+		}
+		// Once started inside the stall, the track must keep flowing until resume.
+		kept := false
+		for _, at := range track.Arrivals {
+			if t := report.StartedAt.Add(at); t.After(deadline) && t.Before(resumedAt) {
+				kept = true
+				break
+			}
+		}
+		if !kept {
+			failures = append(failures, "no "+track.Kind+" media between its hold bound and resume")
 		}
 	}
 	return failures
 }
+
+// storeStallStartSlack covers pacing and caller delivery after the hold
+// bound. firstAgentAudio dates production by a status reply, which can be one
+// 100 ms sample plus a slow reply (up to the 500 ms status timeout) late; that
+// only makes the deadline later.
+const storeStallStartSlack = 250 * time.Millisecond
 
 func runStoreStallTrials(ctx context.Context, manager *clusterprocess.Manager, redis *clusterprocess.Child, bin, dir, key, addr, variant string, duration time.Duration, runs int, after time.Duration, verbose bool) error {
 	if duration == 0 {

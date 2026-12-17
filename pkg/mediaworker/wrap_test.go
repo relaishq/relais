@@ -13,7 +13,7 @@ func TestUnsentTrackRetainsPreWrapRunway(t *testing.T) {
 	for _, profile := range testSRTPProfiles {
 		t.Run(profileName(profile), func(t *testing.T) {
 			keys := testSessionKeys(t, profile)
-			track := trackState{MID: "video", SSRC: 123, InitialSeq: 30000}
+			track := trackState{MID: "video", SSRC: 123, InitialSeq: 30000, Opened: true}
 			state := sessionState{Video: track}
 			attempts, err := state.sequenceResumeAttempts(8192)
 			require.NoError(t, err)
@@ -44,12 +44,14 @@ func TestUnsentTrackRetainsPreWrapRunway(t *testing.T) {
 
 // A snapshot with Packets == 0 proves only that nothing was sent before its
 // counter copy (#738). The crashed owner may have started the track after
-// that copy, so a takeover without the margin reuses its SRTP index.
+// that copy, so a takeover without the margin reuses its SRTP index. The send
+// gate makes that first send wait for a durable Opened mark, so such a
+// snapshot is marked and keeps the margin; an unmarked one proves no send.
 func TestUnsentSnapshotMayPredateFirstSend(t *testing.T) {
 	for _, profile := range testSRTPProfiles {
 		t.Run(profileName(profile), func(t *testing.T) {
 			keys := testSessionKeys(t, profile)
-			snapshot := trackState{MID: "audio", SSRC: 123, InitialSeq: 1000}
+			snapshot := trackState{MID: "audio", SSRC: 123, InitialSeq: 1000, Opened: true}
 			oldOwner := testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
 			receiver := testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
 			sentAfterCopy := testEncrypt(t, oldOwner, snapshot.SSRC, snapshot.InitialSeq)
@@ -168,7 +170,7 @@ func TestUnsentTrackLostStartDecryptsAfterWrap(t *testing.T) {
 							require.NoError(t, err)
 						}
 					}
-					track := trackState{MID: "video", SSRC: 123, InitialSeq: initial}
+					track := trackState{MID: "video", SSRC: 123, InitialSeq: initial, Opened: true}
 					var out *srtp.Context
 					for range 3 {
 						out = testContext(t, keys.LocalMasterKey, keys.LocalMasterSalt, profile)
