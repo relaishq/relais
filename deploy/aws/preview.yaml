@@ -1950,10 +1950,10 @@ Resources:
             identifiers, keys or text. It fails open: every failure is one log line and
             exit status 0, and nothing here waits on or changes control.
 
-            Call setup counts are deltas against a baseline in STATE_DIRECTORY. The
-            baseline moves only after CloudWatch accepts a publication, so a failed or
-            timed-out publication is counted again later: a duplicate is the safe error,
-            a lost failure is not. A dry run never writes the baseline.
+            Call setup counts are deltas against a baseline in STATE_DIRECTORY. The new
+            baseline is written before publishing, and the old one is put back when the
+            publication fails or times out, so those counts are sent again later. A dry
+            run never writes the baseline.
             """
             import http.client
             import ipaddress
@@ -2048,19 +2048,23 @@ Resources:
                 """Return the samples of FAMILIES, or None if any of them is malformed."""
                 values = {}
                 for line in text.splitlines():
+                    line = line.strip()
                     name = NAME.match(line)
                     if line.startswith('#') or name is None or name.group(0) not in FAMILIES:
                         continue
                     match = SAMPLE.fullmatch(line)
-                    if match is None or match.group(1) in values:
+                    if match is None:
+                        return None
+                    key = match.group(1).removesuffix('{}')  # `name{}` is the same sample as `name`
+                    if key in values:
                         return None
                     try:
                         value = float(match.group(2))
                     except ValueError:
                         return None
-                    if match.group(1) in DOMAINS and not DOMAINS[match.group(1)](value):
+                    if key in DOMAINS and not DOMAINS[key](value):
                         return None
-                    values[match.group(1)] = value
+                    values[key] = value
                 return values
 
 
@@ -2098,27 +2102,34 @@ Resources:
                 return data
 
 
-            def save_baseline(path, current, now):
+            def save_baseline(path, baseline):
+                """Replace the baseline atomically, or remove it for None; True on success."""
                 try:
+                    if baseline is None:
+                        path.unlink(missing_ok=True)
+                        return True
                     partial = path.with_suffix('.tmp')
-                    partial.write_text(json.dumps({**current, 'at': now}))
+                    partial.write_text(json.dumps(baseline))
                     os.replace(partial, path)
+                    return True
                 except OSError:
                     log('counter state not saved')
+                    return False
 
 
             def setup_counts(current, previous, now):
                 """Return the setup counts to publish now, both or neither."""
                 if current is None:
                     return {}
-                if (previous is not None and previous['start'] == current['start'] and 0 <= now - previous['at'] <= MAX_GAP
-                        and all(current[m] >= previous[m] for m in COUNTERS)):
-                    return {m: current[m] - previous[m] for m in COUNTERS}
-                # Control started recently: everything it counted is recent. This also
-                # covers a restart, which resets both counters together.
+                if previous is not None and previous['start'] == current['start']:
+                    if 0 <= now - previous['at'] <= MAX_GAP and all(current[m] >= previous[m] for m in COUNTERS):
+                        return {m: current[m] - previous[m] for m in COUNTERS}
+                    return {}  # a long gap or a clock step: start a new baseline
+                # No baseline for this process, which started recently: everything it
+                # counted is recent. This also covers a restart, which resets both counters.
                 if 0 <= now - current['start'] <= MAX_GAP:
                     return {m: current[m] for m in COUNTERS}
-                return {}  # a long gap: start a new baseline without publishing old counts
+                return {}
 
 
             def sample(state, metrics, relay_pair):
@@ -2204,14 +2215,21 @@ Resources:
                 values = sample(state, metrics, bool(environ.get('RELAY_TWO_PRIVATE')))
                 now = time.time()
                 current = scrape_counters(metrics)
-                if path is not None:
-                    values.update(setup_counts(current, load_baseline(path), now))
+                previous = load_baseline(path) if path is not None else None
+                counts = setup_counts(current, previous, now) if path is not None else {}
+                # Write the new baseline before publishing. If that write fails, skip the
+                # counts: a stale baseline after a delivered publication would send them
+                # twice, and a skipped delta is the smaller error for this alarm.
+                if not dry_run and current is not None and path is not None:
+                    if not save_baseline(path, {**current, 'at': now}):
+                        counts = {}
+                values.update(counts)
                 data = metric_data(stack, values)
                 if dry_run:
                     print(json.dumps({'Namespace': NAMESPACE, 'MetricData': data}, sort_keys=True))
                     return
-                if publish(region, data) and current is not None and path is not None:
-                    save_baseline(path, current, now)
+                if not publish(region, data) and counts:
+                    save_baseline(path, previous)  # undelivered: count these again next run
 
 
             def main(argv, environ):

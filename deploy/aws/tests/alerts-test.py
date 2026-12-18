@@ -171,8 +171,12 @@ class ProbeTest(unittest.TestCase):
             self.assert_numbers_only(json.dumps(argv))
         self.assertEqual(self.published(calls[0]), HEALTHY, 'no baseline yet and an old start: no counts')
         self.assertEqual(self.published(calls[1]), {**HEALTHY, 'CallSetupFailures': 3, 'CallSetupSuccesses': 2})
-        self.assertEqual(set(self.baseline()), {'start', 'at', 'CallSetupFailures', 'CallSetupSuccesses'})
-        self.assert_numbers_only((self.state / 'counters.json').read_text())
+        # The baseline holds four numbers and nothing else.
+        baseline = self.baseline()
+        self.assertEqual(set(baseline), {'start', 'at', 'CallSetupFailures', 'CallSetupSuccesses'})
+        self.assertEqual(baseline['start'], OLD_START)
+        self.assertIsInstance(baseline['at'], float)
+        self.assertEqual((baseline['CallSetupFailures'], baseline['CallSetupSuccesses']), (5, 9))
 
     def test_single_relay_deployment_publishes_no_redundancy(self):
         self.probe(RELAY_TWO_PRIVATE='')
@@ -231,6 +235,21 @@ class ProbeTest(unittest.TestCase):
                 last = self.last()
                 self.assertEqual((last['CallSetupFailures'], last['CallSetupSuccesses']), after)
 
+    def test_failed_state_write_never_sends_counts_twice(self):
+        self.probe()
+        self.control.metrics = metrics_text(failed=5).encode()
+        self.state.chmod(0o500)
+        try:
+            result = self.probe()
+        finally:
+            self.state.chmod(0o700)
+        self.assertEqual(result.stderr, 'relais-alerts: counter state not saved\n')
+        self.assertFalse({'CallSetupFailures', 'CallSetupSuccesses'} & set(self.last()), 'skipped, not sent unrecorded')
+        self.probe()
+        self.assertEqual(self.last()['CallSetupFailures'], 3)
+        self.probe()
+        self.assertEqual(self.last()['CallSetupFailures'], 0, 'each failure is sent once')
+
     def test_long_gap_starts_a_new_baseline(self):
         self.probe()
         stale = {**self.baseline(), 'at': time.time() - 600}
@@ -279,7 +298,6 @@ class ProbeTest(unittest.TestCase):
         result = self.probe(FAKE_AWS_EXIT='255')
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, 'relais-alerts: publish failed: exit status 255\n')
-        self.assertFalse((self.state / 'counters.json').exists())
 
     def test_missing_aws_cli_fails_open(self):
         result = self.probe(PATH=str(self.dir / 'empty'))
@@ -349,7 +367,9 @@ class SampleTest(unittest.TestCase):
                'not a flag': metrics_text().replace(lease, 'relais_control_store_lease_healthy 0.5\n'),
                'not a number': metrics_text().replace(lease, 'relais_control_store_lease_healthy NaN\n'),
                'infinite': metrics_text(failed='+Inf'),
-               'no start': metrics_text(start=0)}
+               'no start': metrics_text(start=0),
+               'empty labels duplicate': metrics_text().replace(lease, 'relais_control_store_lease_healthy{} 0\n' + lease),
+               'indented duplicate': metrics_text().replace(lease, lease + '  relais_control_store_lease_healthy 0\n')}
         for name, text in bad.items():
             with self.subTest(name):
                 self.assertIsNone(alerts.parse_metrics(text))
@@ -376,6 +396,9 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(alerts.setup_counts(current(4, 3, start=now - 5), {**base, 'CallSetupSuccesses': 2}, now), both(4, 3))
         self.assertEqual(alerts.setup_counts(current(9, 12), {**base, 'at': now - 600}, now), {}, 'long gap')
         self.assertEqual(alerts.setup_counts(current(9, 12), {**base, 'at': now + 60}, now), {}, 'clock stepped back')
+        young = {'start': 1000, 'at': 1090, 'CallSetupFailures': 2, 'CallSetupSuccesses': 0}
+        self.assertEqual(alerts.setup_counts(current(2, 0, start=1000), young, 1080), {},
+                         'clock stepped back on a young process: no fallback to its totals')
         self.assertEqual(alerts.setup_counts(current(2, 12), base, now), {}, 'a decrease without a restart')
         self.assertEqual(alerts.setup_counts(current(1, 2, start=now - 30), None, now), both(1, 2), 'first run after start')
         self.assertEqual(alerts.setup_counts(current(1, 2), None, now), {})

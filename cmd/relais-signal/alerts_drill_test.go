@@ -20,6 +20,7 @@ import (
 
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/mediaworker"
 )
 
 // probeBound is how long each class's number may take to move in the probe's
@@ -141,7 +142,7 @@ func runAlertProbe(t *testing.T, ctx context.Context, controlURL, state string) 
 		MetricData []struct {
 			MetricName string
 			Dimensions []map[string]string
-			Value      float64
+			Value      *float64 // nil when the probe left Value out
 			Unit       string
 		}
 	}
@@ -151,7 +152,8 @@ func runAlertProbe(t *testing.T, ctx context.Context, controlURL, state string) 
 	for _, m := range payload.MetricData {
 		require.Equal(t, []map[string]string{{"Name": "Stack", "Value": "relais-drill"}}, m.Dimensions)
 		require.Equal(t, "Count", m.Unit)
-		out[m.MetricName] = m.Value
+		require.NotNil(t, m.Value, "%s has no value", m.MetricName)
+		out[m.MetricName] = *m.Value
 	}
 	require.True(t, out.is("ProbeHeartbeat", 1))
 	return out
@@ -218,8 +220,24 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	})
 	require.Len(t, baseline, 7, "every class number is known: %v", baseline)
 
-	// Relay redundancy missing: one of the two relay slots stops taking calls.
+	// Repeated call setup failures: refusals stored as each call's outcome.
+	// Signal rejects an offer no worker supports before control sees it, so
+	// these go to control's reserved-call API, the hop signal itself uses. A
+	// same-ID retry replays the stored refusal and is not counted again.
 	fault := time.Now()
+	for range 3 {
+		call := controlplane.ReservedCall{Key: mediaworker.NewCreateKey(), Input: controlplane.CreateInput{Caller: "drill", Offer: "v=0\r\n"}, Deadline: time.Now().Add(10 * time.Second)}
+		for range 2 {
+			err := privateapi.Do(ctx, http.DefaultClient, s.controlURL, http.MethodPost, "/private/reserved-calls", call, nil, controlplane.RemoteErrors)
+			require.ErrorIs(t, err, mediaworker.ErrUnsupportedOffer)
+		}
+	}
+	awaitProbe(t, ctx, s.controlURL, state, "call setup failures", fault, func(o probeOutput) bool {
+		return o.is("CallSetupFailures", 3) && o.is("CallSetupSuccesses", 0)
+	})
+
+	// Relay redundancy missing: one of the two relay slots stops taking calls.
+	fault = time.Now()
 	require.NoError(t, privateapi.Do(ctx, http.DefaultClient, s.controlURL, "POST", "/relays/second/drain", nil, nil, controlplane.RemoteErrors))
 	awaitProbe(t, ctx, s.controlURL, state, "relay redundancy missing", fault, func(o probeOutput) bool {
 		return o.is("RelayRedundancy", 0) && o.is("ControlServing", 1)
@@ -235,20 +253,17 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 		return o.is("PlaceableWorkers", 0) && o.is("ControlServing", 0)
 	})
 
-	// Repeated call setup failures: three valid offers through the public,
-	// authenticated signal path, with no worker to take them.
+	// Retryable refusals are not setup failures: three valid offers through
+	// the public signal path find no worker, and the count stays at 3.
 	offer, err := os.ReadFile("../../pkg/callharness/testdata/chrome-offer.sdp")
 	require.NoError(t, err)
 	caller := &http.Client{Transport: authenticatedTransport{base: s.transport}, Timeout: 10 * time.Second}
-	fault = time.Now()
 	for range 3 {
 		resp, body := request(t, caller, http.MethodPost, s.signalURL+"/calls", string(offer), "")
 		require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "a refused call setup: %s", body)
 		require.Contains(t, body, "startup_unavailable")
 	}
-	awaitProbe(t, ctx, s.controlURL, state, "call setup failures", fault, func(o probeOutput) bool {
-		return o.is("CallSetupFailures", 3) && o.is("CallSetupSuccesses", 0)
-	})
+	require.True(t, runAlertProbe(t, ctx, s.controlURL, state).is("CallSetupFailures", 3))
 
 	// Store requirement not met: the store stops answering control.
 	fault = time.Now()

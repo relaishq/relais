@@ -1,12 +1,14 @@
 package controlplane
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/relaishq/relais/internal/failurereport"
+	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/metrics"
 )
 
@@ -14,15 +16,39 @@ type planeMetrics struct {
 	calls, callErrors, moves, moveErrors           atomic.Uint64
 	takeovers, takeoverErrors, drains, drainErrors atomic.Uint64
 	detections, uncertainMoveResumes               atomic.Uint64
-	// setupAnswered and setupFailed count public call setups once, at the
-	// result the caller gets; calls and callErrors count internal creates.
+	// setupAnswered and setupFailed count public call setups once, at their
+	// terminal outcome; calls and callErrors count internal creates.
 	setupAnswered, setupFailed atomic.Uint64
-	started                    time.Time // identifies this control process to scrapers
+	setupMu                    sync.Mutex
+	setupKeys                  map[string]time.Time // counted request keys, kept while a replay can arrive
+	started                    time.Time            // identifies this control process to scrapers
 }
 
-// countSetup records one public call setup at its final result: an answer,
-// or a failure that ends the attempt. A pending result is not final.
-func (p *Plane) countSetup(answered bool) {
+// countSetup records one public call setup at its terminal outcome: a
+// delivered answer, or a refusal stored as the call's outcome. Retryable
+// refusals and pending results are not outcomes. A replay of a counted key
+// (same request ID) is not counted again; key "" is never a replay.
+func (p *Plane) countSetup(key string, answered bool) {
+	if key != "" {
+		m := &p.metrics
+		now := time.Now()
+		m.setupMu.Lock()
+		if _, counted := m.setupKeys[key]; counted {
+			m.setupMu.Unlock()
+			return
+		}
+		for k, until := range m.setupKeys {
+			if now.After(until) {
+				delete(m.setupKeys, k)
+			}
+		}
+		if m.setupKeys == nil {
+			m.setupKeys = make(map[string]time.Time)
+		}
+		// A key is not accepted after its own expiry, at most this far ahead.
+		m.setupKeys[key] = now.Add(mediaworker.CreateRetryWindow + time.Second)
+		m.setupMu.Unlock()
+	}
 	if answered {
 		p.metrics.setupAnswered.Add(1)
 	} else {

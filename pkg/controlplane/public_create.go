@@ -24,7 +24,17 @@ func (s publicCreateState) answer(sdp string) ReservedAnswer {
 	return ReservedAnswer{ID: s.ID, Answer: sdp, RelayChange: s.Mode == sessionstore.RelayConfirmDelivery || s.Mode == sessionstore.RelayConfirmDecode, MediaProgress: s.Mode == sessionstore.RelayConfirmDecode}
 }
 
+// publicCreate counts an answer when the caller really gets one: after any
+// carrier handoff commits, on first execution or on the replay completing it.
 func (p *Plane) publicCreate(ctx context.Context, key string, in CreateInput) (ReservedAnswer, error) {
+	answer, err := p.runPublicCreate(ctx, key, in)
+	if err == nil {
+		p.countSetup(key, true)
+	}
+	return answer, err
+}
+
+func (p *Plane) runPublicCreate(ctx context.Context, key string, in CreateInput) (ReservedAnswer, error) {
 	var empty ReservedAnswer
 	in.public = &publicCreateState{RelayChange: in.RelayChange, MediaProgress: in.MediaProgress}
 	if err := p.lockCreateRequest(key, in); err != nil {
@@ -53,21 +63,22 @@ func (p *Plane) publicCreate(ctx context.Context, key string, in CreateInput) (R
 		case "ending":
 			return p.finishPublicEnd(ctx, intent)
 		case "ended":
+			p.countSetup(key, false)
 			return empty, RemoteErrors[intent.Public.Failure]
 		}
 		reply, err := p.observeCreateReceipt(ctx, key, intent)
 		if err != nil {
 			if intent.Disposition != "" {
+				if createDisposition(err) == intent.Disposition {
+					p.countSetup(key, false) // the stored worker refusal
+				}
 				return empty, err
 			}
 			return empty, p.publicWorkerError(ctx, lease, key, err)
 		}
 		return p.finishPublicCreate(ctx, intent, reply)
 	}
-	// Without a launcher's receipt, signal has no worker to wait for: a
-	// no-target result is the caller's final answer.
-	warm := in.Wake == nil
-	if warm {
+	if in.Wake == nil {
 		// A key without a cold receipt begins directly in the create journal.
 		in.Wake = &sessionstore.WakeReservation{RequestID: key}
 	}
@@ -82,13 +93,7 @@ func (p *Plane) publicCreate(ctx context.Context, key string, in CreateInput) (R
 				return empty, mediaworker.ErrCreatePending
 			}
 		}
-		err = p.publicWorkerError(ctx, lease, key, err)
-		// Refused before dispatch: signal answers at_capacity, or
-		// startup_unavailable when no launcher can add a worker.
-		if errors.Is(err, ErrAtCapacity) || warm && errors.Is(err, ErrNoTarget) {
-			p.countSetup(false)
-		}
-		return empty, err
+		return empty, p.publicWorkerError(ctx, lease, key, err)
 	}
 	data, _, err := store.CreateRecord(ctx, lease, key, "")
 	if err != nil {
@@ -113,8 +118,7 @@ func (p *Plane) publicWorkerError(ctx context.Context, lease sessionstore.Contro
 	if err != nil || json.Unmarshal(data, &intent) != nil || intent.Disposition != disposition {
 		return mediaworker.ErrCreatePending
 	}
-	// Retained now: a retry with this key replays the refusal uncounted.
-	p.countSetup(false)
+	p.countSetup(key, false) // stored as the call's outcome
 	return cause
 }
 
@@ -181,8 +185,6 @@ func (p *Plane) finishPublicCreate(ctx context.Context, intent createIntent, rep
 	if err := p.advancePublic(sessionstore.WithMembershipAdmission(ctx, reply.Lease), intent, next, true, reply.Answer); err != nil {
 		return empty, err
 	}
-	// The durable decision, once: a retry replays the answer uncounted.
-	p.countSetup(true)
 	if intent.Carrier {
 		if err := p.commitColdAnswer(ctx, reply.ID); err != nil {
 			return empty, mediaworker.ErrCreatePending
@@ -229,8 +231,9 @@ func (p *Plane) finishPublicEnd(ctx context.Context, intent createIntent) (Reser
 	if err := p.advancePublic(ctx, intent, next, true, ""); err != nil {
 		return empty, err
 	}
-	// The durable decision, once: a retry replays the failure uncounted.
-	p.countSetup(false)
+	if intent.Wake != nil {
+		p.countSetup(intent.Wake.RequestID, false)
+	}
 	return empty, RemoteErrors[intent.Public.Failure]
 }
 

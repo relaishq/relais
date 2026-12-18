@@ -312,12 +312,15 @@ failure reporting. Before control's first lease reply, and without a lease
 store, the metric is omitted: read its absence as unknown, never as healthy.
 
 `relais_control_call_setups_total{outcome="answered|failed"}` counts public
-call setups (warm `POST /calls` and reserved signal creates) once each, at the
-result the caller gets: `answered`, or `failed` when control refuses the call
-or ends it before an answer. A pending result is not counted, and a retry with
-the same request key replays the recorded result without counting it again. A
-reserved create without a launcher that finds no worker counts as `failed`; one
-with a launcher waits for a started worker and is not counted while it waits.
+call setups (warm `POST /calls` and reserved signal creates) once each, at a
+terminal outcome. `answered` counts when the caller really gets the answer,
+after any cold carrier handoff commits. `failed` counts only a refusal stored as
+the call's outcome, such as `create_failed`, `relay_unsupported` or a stored
+worker refusal, or a warm call that control ends before answering. Retryable
+refusals are not setup failures: `startup_unavailable`, no target and capacity
+refusals ask the caller to retry with the same ID, and the placeable-worker and
+control health signals cover them. Pending results are not counted, and a
+replay of the same request ID is not counted again.
 `relais_control_calls_total` and `relais_control_call_errors_total` count
 internal creates instead; a create that the public path then ends is a created
 call there. `relais_control_start_time_seconds` is the Unix time the control

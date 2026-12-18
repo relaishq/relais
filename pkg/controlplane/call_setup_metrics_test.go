@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,29 +76,56 @@ func TestSetupCountersCountRetainedWorkerRefusal(t *testing.T) {
 	require.Equal(t, uint64(1), p.metrics.setupFailed.Load())
 }
 
-// A warm reserved create (no launcher receipt) with no worker is final for
-// the caller; a cold one waits for a launched worker and is not yet counted.
-func TestSetupCountersCountWarmNoTargetOnly(t *testing.T) {
+// Retryable refusals are not setup outcomes: the API tells callers to retry
+// them with the same ID, and other alarms cover the missing worker.
+func TestSetupCountersSkipRetryableRefusals(t *testing.T) {
 	store := sessionstore.NewMemory()
 	w, in := newWakeCreateWorker(t, store)
 	p := controlForWakeTest(t, store, w)
 	in.Worker = "no-such-worker"
-	_, err := p.publicCreate(t.Context(), mediaworker.NewCreateKey(), in)
-	require.ErrorIs(t, err, ErrNoTarget)
-	require.Equal(t, uint64(1), p.metrics.setupFailed.Load())
 	key := mediaworker.NewCreateKey()
-	res, err := store.ReserveWake(t.Context(), in.WakeRequest(key), 10*time.Second)
+	for range 3 {
+		_, err := p.publicCreate(t.Context(), key, in)
+		require.ErrorIs(t, err, ErrNoTarget)
+	}
+	require.Zero(t, p.metrics.setupFailed.Load()+p.metrics.setupAnswered.Load())
+}
+
+// A carrier answer counts only once its handoff commits: not while pending,
+// then once on the replay that completes it.
+func TestSetupCountersWaitForCarrierHandoff(t *testing.T) {
+	var refuse atomic.Bool
+	refuse.Store(true)
+	p, _, _ := fixedCarrierAdmission(t, time.Minute, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/carrier-answer") && refuse.Load() {
+				http.Error(w, "handoff not delivered", http.StatusServiceUnavailable)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	in := eligibleColdInput(t)
+	key := mediaworker.NewCreateKey()
+	res, err := p.store.(sessionstore.WakeStore).ReserveWake(t.Context(), in.WakeRequest(key), 10*time.Second)
 	require.NoError(t, err)
 	in.Wake = &res
 	_, err = p.publicCreate(t.Context(), key, in)
-	require.ErrorIs(t, err, ErrNoTarget)
-	require.Equal(t, uint64(1), p.metrics.setupFailed.Load(), "the cold create still waits")
+	require.ErrorIs(t, err, mediaworker.ErrCreatePending)
+	require.Zero(t, p.metrics.setupAnswered.Load()+p.metrics.setupFailed.Load())
+	refuse.Store(false)
+	for range 2 {
+		_, err = p.publicCreate(t.Context(), key, in)
+		require.NoError(t, err)
+	}
+	require.Equal(t, uint64(1), p.metrics.setupAnswered.Load())
+	require.Zero(t, p.metrics.setupFailed.Load())
 }
 
 // Characterized before the fix: on the warm HTTP path, a call that the worker
 // created but whose requested relay capability is refused was counted as
-// created. The setup counters see the refusal, and the answer, at the HTTP
-// result.
+// created. The setup counters count that ended call as failed, the answer as
+// answered, and a retryable refusal not at all.
 func TestSetupCountersCountWarmResults(t *testing.T) {
 	p, a, _, _ := relayFailurePlane(t, sessionstore.NewMemory())
 	p.workers["a"].worker = &oldRelayWorker{fakeWorker: a.fakeWorker, inner: a}
@@ -111,7 +139,7 @@ func TestSetupCountersCountWarmResults(t *testing.T) {
 	require.Equal(t, http.StatusCreated, postOffer(t, server.URL+"/calls?worker=a", false))
 	require.Equal(t, uint64(1), p.metrics.setupAnswered.Load())
 	require.Equal(t, http.StatusConflict, postOffer(t, server.URL+"/calls?worker=missing", false), "an unknown worker is refused before create")
-	require.Equal(t, uint64(2), p.metrics.setupFailed.Load())
+	require.Equal(t, uint64(1), p.metrics.setupFailed.Load())
 }
 
 func postOffer(t *testing.T, url string, relayChange bool) int {
@@ -131,9 +159,9 @@ func postOffer(t *testing.T, url string, relayChange bool) int {
 
 func TestSetupCountersAndStartTimeAreScraped(t *testing.T) {
 	p, _, _, _ := setup(t)
-	p.countSetup(true)
-	p.countSetup(false)
-	p.countSetup(false)
+	p.countSetup("", true)
+	p.countSetup("", false)
+	p.countSetup("", false)
 	body := planeMetricsBody(p)
 	require.Contains(t, body, "relais_control_call_setups_total{outcome=\"answered\"} 1\n")
 	require.Contains(t, body, "relais_control_call_setups_total{outcome=\"failed\"} 2\n")
