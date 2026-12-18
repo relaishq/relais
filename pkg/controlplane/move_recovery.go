@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/internal/movediag"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/agent"
@@ -155,6 +156,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 		}
 		if err != nil {
 			p.metrics.moveErrors.Add(1)
+			p.config.Failures.Report(failurereport.MoveFailed)
 		} else if moved {
 			p.metrics.moves.Add(1)
 		}
@@ -271,7 +273,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 				m.pending[source] = make(map[string]*moveTransfer)
 			}
 			m.pending[source][c.id] = &moveTransfer{call: c, relay: r, lease: lease, routed: source.addr, routedLease: lease,
-				excluded: map[netip.AddrPort]bool{source.addr: true}, attemptLimit: maxResumeAttempts, held: true, outageStarted: res.Start}
+				excluded: map[netip.AddrPort]bool{source.addr: true}, attemptLimit: maxResumeAttempts, held: true, moveInitiated: true, outageStarted: res.Start}
 			p.mu.Unlock()
 			recovery, cancel := context.WithTimeout(context.Background(), takeoverBudget)
 			defer cancel()

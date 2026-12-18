@@ -38,12 +38,16 @@ func (s *interruptedControlRenewal) RenewControl(ctx context.Context, lease sess
 }
 func managedLeasePlane(t *testing.T, store sessionstore.Store) (*Plane, chan error, context.CancelFunc) {
 	t.Helper()
+	return managedLeasePlaneConfig(t, store, Config{})
+}
+func managedLeasePlaneConfig(t *testing.T, store sessionstore.Store, config Config) (*Plane, chan error, context.CancelFunc) {
+	t.Helper()
 	addr := netip.MustParseAddrPort("127.0.0.1:23463")
 	worker := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		privateapi.Write(w, mediaworker.WorkerStatus{Address: addr, Instance: testowner.ID("a").Instance, InventoryKnown: true})
 	}))
 	t.Cleanup(worker.Close)
-	p := New(&fakeRelay{}, store)
+	p := NewWithConfig(&fakeRelay{}, store, config)
 	p.ConfigureWorkerRegistration(fixtureCredential, false)
 	require.NoError(t, p.EnableRestart())
 	p.SetRelayReady(true)

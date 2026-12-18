@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/internal/movediag"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/workerauth"
@@ -563,8 +564,10 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 			p.mu.Lock()
 			if errors.Is(createErr, ErrAtCapacity) {
 				p.refusals["at_capacity"]++
+				p.config.Failures.Report(failurereport.CallRefusedAtCapacity)
 			} else if errors.Is(createErr, ErrNoTarget) {
 				p.refusals["no_target"]++
+				p.config.Failures.Report(failurereport.CallRefusedNoTarget)
 			}
 			p.mu.Unlock()
 		} else {
@@ -1027,6 +1030,7 @@ func (p *Plane) drain(ctx context.Context, name string, source *registration) (m
 	defer func() {
 		if drainErr != nil {
 			p.metrics.drainErrors.Add(1)
+			p.config.Failures.Report(failurereport.DrainFailed)
 		} else {
 			p.metrics.drains.Add(1)
 		}

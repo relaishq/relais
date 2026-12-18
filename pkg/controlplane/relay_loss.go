@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/internal/relaylease"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -99,6 +100,7 @@ func (p *Plane) loseRelay(ctx context.Context, slot string, observed uint64) err
 	if binding.lostAt.IsZero() {
 		binding.lostAt = time.Now() // the decision; retries keep it
 		p.relayMetrics.losses.WithLabelValues(slot).Inc()
+		p.config.Failures.Report(failurereport.RelayLost)
 	}
 	if binding.lossUnaffected == nil {
 		binding.lossUnaffected = make(map[string]bool)
@@ -291,8 +293,7 @@ func (p *Plane) endRelayFailure(c *call, lease sessionstore.Lease, reason string
 	}
 	p.mu.Lock()
 	c.terminal = true
-	p.lostCount++
-	p.lossesByCause[c.pendingRelayLoss]++
+	p.countLossLocked(c.pendingRelayLoss)
 	p.mu.Unlock()
 	c.pendingRelayLoss = ""
 	return true

@@ -176,8 +176,7 @@ func (p *Plane) recordExpiredLossLocked(c *call, lost sessionstore.Lease) {
 	res := MoveResult{Kind: "takeover", ID: c.id, From: from, Start: now, End: now,
 		Lost: true, LossCause: "ownership_expired", Error: "controlplane: ownership expired",
 		Result: mediaworker.HandoverResult{SessionID: c.id}}
-	p.lostCount++
-	p.lossesByCause[res.LossCause]++
+	p.countLossLocked(res.LossCause)
 	p.recordTakeover(res)
 }
 

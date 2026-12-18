@@ -6,6 +6,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/pkg/metrics"
 )
 
@@ -13,6 +14,13 @@ type planeMetrics struct {
 	calls, callErrors, moves, moveErrors           atomic.Uint64
 	takeovers, takeoverErrors, drains, drainErrors atomic.Uint64
 	detections, uncertainMoveResumes               atomic.Uint64
+}
+
+// countLossLocked records one definitive call loss by its terminal cause.
+func (p *Plane) countLossLocked(cause string) {
+	p.lostCount++
+	p.lossesByCause[cause]++
+	p.config.Failures.Report(failurereport.CallLost(cause))
 }
 
 func (p *Plane) metricSamples() []metrics.Sample {

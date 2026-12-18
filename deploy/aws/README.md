@@ -437,6 +437,22 @@ writes uses selectors and requires no binary change. See
 [AWS RBAC and selectors](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Clusters.RBAC.html)
 (read 2026-10-20).
 
+## Failure reporting
+
+Failure reporting is **on by default**. Control on the control host writes one
+`failure-report` line to its journal for each failure class it detects. A line
+holds only versions, a failure class and timings: never media, transcripts,
+agent state, IP addresses, names, keys or error text. The template sets no
+report endpoint, so **nothing leaves the stack** and nothing goes to the Relais
+project. [Failure reporting](../../docs/install.md#failure-reporting) lists every
+field and class.
+
+To stop reporting without a restart, create `/etc/relais-failure-report-off`
+on the control host; reports stop within one second. Delete it to resume. This needs a shell on the host, for
+example a Session Manager session with `EnableSessionManager=true`. The
+template has no parameter for this setting yet, and a replaced control host
+starts with reporting on again.
+
 ## Operation, restart and deletion limits
 
 Both profiles have two always-on relay hosts with separate stable public
