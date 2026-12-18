@@ -458,6 +458,10 @@ driver strips the key from the relay environment. Run each with `-h` for flags:
   unavailable. A failed relay status poll after successful registration does not
   revoke established readiness; a changed relay instance gates admission until
   its allowlist is restored.
+  Failure reporting is on by default and writes to control's own log.
+  `-failure-report` (`log`, `off` or an HTTPS endpoint) and
+  `-failure-report-off-file` control it; see
+  [Failure reporting](install.md#failure-reporting).
 
 ### Control restart
 

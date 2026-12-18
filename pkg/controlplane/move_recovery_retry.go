@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/agent"
 	agentv2 "github.com/relaishq/relais/pkg/agent/v2"
@@ -928,8 +929,10 @@ func (m *moveRecovery) complete(source *registration, c *call, lease sessionstor
 	case "takeover":
 		if lost || cause != nil {
 			p.metrics.takeoverErrors.Add(1)
+			p.config.Failures.ReportTimed(failurereport.TakeoverFailed, res.Result.Duration)
 		} else {
 			p.metrics.takeovers.Add(1)
+			p.config.Failures.ReportTimed(failurereport.TakeoverCompleted, res.Result.Duration)
 		}
 	case "move":
 		if lost || cause != nil {
@@ -937,14 +940,14 @@ func (m *moveRecovery) complete(source *registration, c *call, lease sessionstor
 			// Only retained recovery completes a separate attempt here.
 			if pending != nil {
 				p.metrics.moveErrors.Add(1)
+				p.config.Failures.Report(failurereport.MoveFailed)
 			}
 		} else if !res.Result.RolledBack {
 			p.metrics.moves.Add(1)
 		}
 	}
 	if lost {
-		p.lostCount++
-		p.lossesByCause[res.LossCause]++
+		p.countLossLocked(res.LossCause)
 	}
 	p.mu.Unlock()
 	// Publish terminal accounting before a slow or failed cleanup attempt.

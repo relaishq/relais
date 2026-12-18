@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/pkg/framecache"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -55,6 +56,8 @@ type Config struct {
 	LeaseTTL time.Duration
 	// CheckpointEnvelope must match the workers' source-rate contract.
 	CheckpointEnvelope mediaworker.CheckpointEnvelope
+	// Failures receives failure classes and timings; nil reports nothing.
+	Failures *failurereport.Reporter
 	// FrameCache is shared with the workers, for hangup/lost-call cleanup.
 	FrameCache          framecache.Store
 	DeadAfter           time.Duration // 400 ms without a heartbeat
@@ -187,6 +190,7 @@ func (p *Plane) Run(ctx context.Context) error {
 				if detection.recover {
 					if detection.newDeath {
 						p.metrics.detections.Add(1)
+						p.config.Failures.Report(failurereport.WorkerDeclaredDead)
 						w.observation.deathTransferIssued = w.transfers > 0
 						p.observationChangedLocked()
 					}

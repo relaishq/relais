@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/internal/processrun"
 	"github.com/relaishq/relais/pkg/buildinfo"
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -63,6 +64,8 @@ func run() error {
 	carrierMaxLifetime := flag.Duration("cold-carrier-max-lifetime", 0, "worker function lifetime (set to the platform limit; static TURN defaults to 15m)")
 	carrierServer := flag.String("cold-carrier-server", "", "IPv4 UDP TURN server using RELAIS_TURN_SHARED_SECRET")
 	workerCallCap := flag.Int("worker-call-cap", 0, "hard calls plus incoming reservations per worker (0 = unlimited)")
+	failureReport := flag.String("failure-report", processrun.Env("RELAIS_FAILURE_REPORT", "log"), "failure reports (versions, failure class, timing): log, off, or an HTTPS endpoint")
+	failureReportOff := flag.String("failure-report-off-file", processrun.Env("RELAIS_FAILURE_REPORT_OFF_FILE", failurereport.DefaultOffFile), "failure reporting pauses while this file exists, without a restart")
 	version := buildinfo.VersionFlag(flag.CommandLine)
 	flag.Parse()
 	if *version {
@@ -103,6 +106,10 @@ func run() error {
 	if *retirementGrace < 0 {
 		return errors.New("worker-retirement-grace must be nonnegative")
 	}
+	failures, err := newFailureReporter(*failureReport, *failureReportOff)
+	if err != nil {
+		return err
+	}
 	fixed, err := parseWorkers(registered)
 	if err != nil {
 		return err
@@ -113,6 +120,11 @@ func run() error {
 	}
 	ctx, cancel := processrun.Context()
 	defer cancel()
+	if failures != nil {
+		reported := make(chan struct{})
+		go func() { defer close(reported); failures.Run(ctx) }()
+		defer func() { cancel(); <-reported }()
+	}
 	var listener net.Listener
 	listen := func() (err error) {
 		listener, err = processrun.ListenPrivate(*httpAddr)
@@ -175,6 +187,7 @@ func run() error {
 	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
 		CarrierPreSwitch: *carrierPreSwitch, CarrierOuter: *carrierOuter, CarrierReleaseGrace: *carrierGrace, CarrierMaxLifetime: *carrierMaxLifetime, CarrierCredentials: provider, CarrierWorker: *carrierWorker, UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
 		IdleQuietInterval: *idleQuiet, IdleClockMargin: *idleMargin, Generation: *generation, WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
+		Failures: failures,
 	})
 	if provider != nil && (len(relays) != 1 || relays[0].id == "") {
 		return errors.New("cold carrier handover requires one named -relay matching the deployment relay slot")

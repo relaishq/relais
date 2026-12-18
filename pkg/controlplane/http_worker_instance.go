@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/netip"
 	"time"
+
+	"github.com/relaishq/relais/internal/failurereport"
 )
 
 // observeHTTPInstance retains the predecessor's identity until its leases have
@@ -88,6 +90,7 @@ func (p *Plane) workerInstanceDiedLocked(w *registration) {
 	w.observation.recoveryFinished(false)
 	w.observation.deathTransferIssued = w.transfers > 0
 	p.metrics.detections.Add(1)
+	p.config.Failures.Report(failurereport.WorkerDeclaredDead)
 	p.loadVersion++
 	p.observationChangedLocked()
 }

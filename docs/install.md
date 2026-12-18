@@ -5,6 +5,11 @@ You do not need Go. You need Redis to run the browser demo or local topology.
 Download the [latest release](https://github.com/relaishq/relais/releases/latest);
 set `VERSION` to its tag number without the leading `v`.
 
+**Failure reporting is on by default.** When `relais-control` detects a failure,
+it writes one report line to its own log: versions, a failure class and timings,
+nothing else. Nothing leaves your hosts unless you set a report endpoint. See
+[Failure reporting](#failure-reporting) for every field and how to turn it off.
+
 ## Download
 
 Choose `linux` or `darwin` (macOS), and `amd64` (Intel/AMD) or `arm64` (Apple
@@ -189,6 +194,98 @@ workers while control is available, and verifies shutdown. Logs and secrets
 remain for inspection and later restarts. After a verified stop, the PID file
 is saved as `.relais-local/pids.stopped`. If a startup fails, see
 `.relais-local/logs/`; the script stops the processes it recorded.
+
+## Failure reporting
+
+Failure reporting is **on by default**. Only `relais-control` reports. Each
+time control detects a failure class from the table below, it makes one report.
+A report holds only versions, a failure class and timings. It never holds media,
+transcripts, agent state, IP addresses, host, worker or relay names, call
+identifiers, keys or error text.
+
+By default a report stays on the control host. Control writes it to its own log
+as one line: `failure-report` followed by the JSON report. Your alerts can read
+that line. **Nothing is sent to the Relais project.** The project has no
+collector yet. Sending to the project starts only when the project publishes a
+collector address and you set that address with `-failure-report`. At startup,
+control logs whether reporting is on and which file turns it off.
+
+| Setting | Effect |
+| --- | --- |
+| `-failure-report log` (default), or `RELAIS_FAILURE_REPORT=log` | One log line per report, on the control host |
+| `-failure-report https://host/path` | Control sends each report as a JSON `POST` to that endpoint. The URL must not contain credentials, a query or a fragment. Plain HTTP is accepted only on loopback. |
+| `-failure-report off` | No reports. This needs a control restart. |
+| The file `/etc/relais-failure-report-off` exists | Reports stop at once, without a restart. Delete the file to resume. |
+
+To stop reporting on a running control host:
+
+```bash
+sudo touch /etc/relais-failure-report-off
+```
+
+Control checks this file before each report. Set another path with
+`-failure-report-off-file` or `RELAIS_FAILURE_REPORT_OFF_FILE`. If control
+cannot check the file (for example, permission denied), it also stops
+reporting. For the local topology, start with
+`RELAIS_FAILURE_REPORT=off ./start.sh`.
+
+Reporting never waits and never slows a call. Control queues at most 64
+reports, and one background sender delivers them. When the queue is full,
+control drops the new report and counts it in the `dropped` field of the next
+delivered report. An endpoint gets 5 seconds for each report. Control does not
+retry a failed or slow send. It logs the failure without the endpoint URL.
+Reports still queued when control stops are dropped.
+
+### Report fields
+
+These are all the fields. A test fails if the report and this table differ.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `schema` | integer | Report format version, now `1` |
+| `version` | string | Control release version; empty in an unversioned build |
+| `commit` | string | Control source commit; empty in an unversioned build |
+| `class` | string | One failure class from the table below |
+| `at` | time | When control made the report, in UTC whole seconds (RFC 3339) |
+| `duration_ms` | integer | The class's timing in milliseconds; absent for a class without a timing |
+| `dropped` | integer | Reports dropped because the queue was full, since the previous delivered report |
+
+For example:
+
+```
+failure-report {"schema":1,"version":"0.6.0","commit":"1a2b3c4","class":"takeover_completed","at":"2026-12-18T09:30:00Z","duration_ms":412,"dropped":0}
+```
+
+### Failure classes
+
+Each class is a fixed name. Most classes match one increment of the
+control metric in the last column.
+
+| Class | When control reports it | Timing | Metric |
+| --- | --- | --- | --- |
+| `worker_declared_dead` | A live worker missed heartbeats or restarted, and control declared it dead | none | `relais_control_detection_events_total` |
+| `takeover_completed` | A crashed worker's call resumed on another worker | takeover duration | `relais_control_takeovers_total` |
+| `takeover_failed` | A crash takeover ended without resuming the call | takeover duration | `relais_control_takeover_errors_total` |
+| `move_failed` | A planned move, including a drain move, failed | none | `relais_control_move_errors_total` |
+| `drain_failed` | A worker drain request failed or partly failed | none | `relais_control_drain_errors_total` |
+| `call_refused_at_capacity` | A new call was refused because every worker was at its call cap | none | `relais_control_refusals_total{reason="at_capacity"}` |
+| `call_refused_no_target` | A new call was refused because no worker could take it | none | `relais_control_refusals_total{reason="no_target"}` |
+| `call_lost_ownership_expired` | A call was lost: its ownership lease expired before recovery | none | `relais_control_losses_total{cause="ownership_expired"}` |
+| `call_lost_checkpoint_unsafe` | A call was lost: its checkpoint was too old to resume safely | none | `relais_control_losses_total{cause="checkpoint_unsafe"}` |
+| `call_lost_checkpoint_missing` | A call was lost: it had no checkpoint to resume from | none | `relais_control_losses_total{cause="checkpoint_missing"}` |
+| `call_lost_recovery_failed` | A call was lost: recovery failed for another reason | none | `relais_control_losses_total{cause="recovery_failed"}` |
+| `call_lost_move_budget_exhausted` | A call was lost: its move retries used their whole time budget | none | none |
+| `call_lost_relay_lost` | A call was lost with its relay | none | none |
+| `call_lost_relay_change_failed` | A call was lost: the change to another relay did not complete | none | none |
+| `call_lost_other` | A call was lost for a cause without its own class | none | none |
+| `relay_lost` | Control decided a relay slot is lost | none | `relais_control_relay_loss_decisions_total` |
+| `control_lease_lost` | Control lost its control lease to another control and must rebuild | none | none |
+| `control_store_unavailable` | A control lease request to the store failed or timed out; once per outage | none | none |
+| `control_store_recovered` | The store acknowledged control's lease again after `control_store_unavailable` | outage duration | none |
+
+Workers and relays do not report. Their own failures (for example agent
+callback failures or relay buffer drops) stay in their metrics and logs.
+Control reports what it sees of them: a dead worker, a lost relay or a lost call.
 
 ## Checking the build
 

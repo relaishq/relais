@@ -32,15 +32,21 @@ func validateUsageSink(sink string, profile bool) error {
 	if !profile {
 		return errors.New("-usage-sink requires -scale-to-zero-store")
 	}
-	u, err := url.Parse(sink)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(sink, "#") {
-		return errors.New("-usage-sink requires an HTTP(S) URL without credentials, query or fragment")
+	return validateEndpoint("-usage-sink", sink)
+}
+
+// validateEndpoint accepts HTTPS, or HTTP on loopback, without credentials,
+// query or fragment, so the URL itself carries no secret.
+func validateEndpoint(name, endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(endpoint, "#") {
+		return fmt.Errorf("%s requires an HTTP(S) URL without credentials, query or fragment", name)
 	}
 	if u.Scheme == "http" {
 		host := u.Hostname()
 		ip, _ := netip.ParseAddr(host)
 		if !strings.EqualFold(host, "localhost") && !ip.IsLoopback() {
-			return errors.New("-usage-sink requires HTTPS outside loopback")
+			return fmt.Errorf("%s requires HTTPS outside loopback", name)
 		}
 	}
 	return nil

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/internal/privateapi"
 	agentv2 "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/mediaworker"
@@ -379,7 +380,7 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 	defer timer.Stop()
 	holder := randomToken()
 	var lease sessionstore.ControlLease
-	var lastSuccess time.Time
+	var lastSuccess, storeDown time.Time
 	var generation uint64
 	pending := 0
 	for {
@@ -439,6 +440,10 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 				}
 				lastSuccess = reply.started
 				lease = reply.lease
+				if !storeDown.IsZero() {
+					p.config.Failures.ReportTimed(failurereport.ControlStoreRecovered, time.Since(storeDown))
+					storeDown = time.Time{}
+				}
 				wasAuthoritative := p.controlAuthority()
 				wasHealthy := p.restart.healthy.Swap(true)
 				p.restart.renewalFailed.Store(false)
@@ -469,11 +474,17 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 				lastSuccess = time.Time{}
 				tenure.cancel()
 				tenure = newControlRequestTenure(ctx)
+				p.config.Failures.Report(failurereport.ControlLeaseLost)
 				p.rebuildPhase("lease_lost", reply.err)
 				timer.Reset(0)
 			case errors.Is(reply.err, sessionstore.ErrLeaseHeld), errors.Is(reply.err, sessionstore.ErrTransient), errors.Is(reply.err, context.DeadlineExceeded), errors.Is(reply.err, context.Canceled):
 				if !reply.started.Before(lastSuccess) {
 					p.restart.renewalFailed.Store(true)
+				}
+				// A held lease is another control's tenure, not an outage.
+				if storeDown.IsZero() && (errors.Is(reply.err, sessionstore.ErrTransient) || errors.Is(reply.err, context.DeadlineExceeded)) {
+					storeDown = reply.started
+					p.config.Failures.Report(failurereport.ControlStoreUnavailable)
 				}
 				if reply.claiming {
 					p.rebuildPhase("waiting_lease", reply.err)
