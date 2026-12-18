@@ -453,6 +453,27 @@ example a Session Manager session with `EnableSessionManager=true`. The
 template has no parameter for this setting yet, and a replaced control host
 starts with reporting on again.
 
+## Support bundle
+
+Each host writes its own [support bundle](../../docs/install.md#support-bundle):
+one text file with secrets and keys removed. It keeps addresses, hostnames,
+worker names, call IDs and error text. The hosts have no shell by default, so
+this needs `EnableSessionManager=true`. Open a Session Manager session on each
+host and run the program installed there with `sudo`. The command reads
+`/run/relais` only to remove those secret values; without root it refuses.
+
+```sh
+cd /tmp
+sudo /opt/relais/bin/relais-control support-bundle   # control host (lean: also signal)
+sudo /opt/relais/bin/relais-relay support-bundle     # each relay host (relay and standby)
+sudo /opt/relais/bin/relais-worker support-bundle    # each worker host
+sudo cat relais-support-*.txt
+```
+
+Only the control host's bundle has control status, failure events and the
+store view. Read the file, then copy it out of the session. A custom worker
+built from an older `workerapp` has no `support-bundle` subcommand.
+
 ## Operation, restart and deletion limits
 
 Both profiles have two always-on relay hosts with separate stable public

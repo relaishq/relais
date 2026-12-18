@@ -16,6 +16,7 @@ import (
 
 	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/internal/processrun"
+	"github.com/relaishq/relais/internal/supportbundle"
 	"github.com/relaishq/relais/pkg/buildinfo"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -34,6 +35,9 @@ func run() error {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "usage" {
 		return runUsage(os.Args[2:], os.Stdout)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "support-bundle" {
+		return supportbundle.Main(os.Args[2:], "control", os.Stdout)
 	}
 	var storeConfig processrun.StoreConfig
 	storeConfig.Flags(flag.CommandLine)

@@ -16,3 +16,9 @@ func TestRunReturnsFlagErrorsWithoutExiting(t *testing.T) {
 		require.NoError(t, Run(context.Background(), []string{"-version"}, Options{}))
 	}
 }
+
+func TestRunWritesSupportBundleInsteadOfStartingWorker(t *testing.T) {
+	err := Run(context.Background(), []string{"support-bundle", "-state", t.TempDir()}, Options{})
+	require.ErrorContains(t, err, "written by start.sh")
+	require.NoError(t, Run(context.Background(), []string{"support-bundle", "-h"}, Options{}))
+}

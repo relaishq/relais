@@ -1,9 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"flag"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/relaishq/relais/internal/supportbundle"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,4 +35,38 @@ func TestFailureReportExplicitEmptyIsSet(t *testing.T) {
 	require.False(t, flagSet(flags, "failure-report"))
 	require.NoError(t, flags.Parse([]string{"-failure-report="}))
 	require.True(t, flagSet(flags, "failure-report"))
+}
+
+// The support bundle reads the reporter mode from control's startup line.
+func TestSupportBundleReadsEveryReporterStartupLine(t *testing.T) {
+	var logged bytes.Buffer
+	saved := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(saved) })
+	offFile := filepath.Join(t.TempDir(), "off")
+	paused := filepath.Join(t.TempDir(), "paused")
+	require.NoError(t, os.WriteFile(paused, nil, 0o600))
+	for _, tc := range []struct{ destination, offFile, mode, state string }{
+		{"off", offFile, "off", "off"},
+		{"log", offFile, "log", "on"},
+		{"https://collector.example/reports", offFile, "endpoint", "on"},
+		{"log", paused, "log", "paused"},
+		{"https://collector.example/reports", paused, "endpoint", "paused"},
+	} {
+		logged.Reset()
+		_, err := newFailureReporter(tc.destination, tc.offFile)
+		require.NoError(t, err)
+		line := strings.TrimSpace(logged.String())
+		mode, state, ok := supportbundle.ReporterState(line)
+		require.True(t, ok, line)
+		require.Equal(t, []string{tc.mode, tc.state}, []string{mode, state}, line)
+		require.NotContains(t, line, "collector.example", "the startup line never names the endpoint")
+	}
+}
+
+func TestSupportBundleSubcommandRunsBeforeControlFlags(t *testing.T) {
+	savedArgs, savedFlags := os.Args, flag.CommandLine
+	t.Cleanup(func() { os.Args, flag.CommandLine = savedArgs, savedFlags })
+	os.Args = []string{"relais-control", "support-bundle", "-state", t.TempDir()}
+	require.ErrorContains(t, run(), "written by start.sh", "the subcommand runs before control's own flags")
 }

@@ -19,6 +19,7 @@ if command -v go >/dev/null 2>&1; then echo 'Go must be absent from PATH' >&2; e
 printf 'Go-free PATH verified; logs: %s\n' "$logs"
 export INSTALL_ARCHIVE="$archive" INSTALL_LOGS="$logs" INSTALL_TEST_HELPERS="$helpers"
 python3 - <<'PY'
+import base64
 import datetime
 import json
 import os
@@ -278,6 +279,25 @@ try:
     save('status-finished.json', request(ctrl + '/status'))
     assert request(ctrl + '/status')['lost_count'] == 0
     print('(h) PASS: caller exit=0, one completed call, media after move+takeover, no failed/disconnected states or reconnect/decrypt failures', flush=True)
+
+    bundle = logs / 'support-bundle.txt'
+    with open(logs / 'support-bundle.log', 'w') as output:
+        subprocess.run([str(archive / 'relais-control'), 'support-bundle', '-state', str(state), '-o', str(bundle)],
+                       cwd=archive, env=env, stdout=output, stderr=subprocess.STDOUT, check=True, timeout=60)
+    assert bundle.stat().st_mode & 0o777 == 0o600, 'support bundle must be mode 0600'
+    text = bundle.read_bytes()
+    # Compare the generated secrets only in memory; never print a value.
+    for name in ('sessionstore.key', 'worker.credential', 'signal.token'):
+        value = (state / 'secrets' / name).read_text().strip()
+        forms = {value, value.upper(), value.lower()}
+        if re.fullmatch(r'[0-9a-fA-F]+', value) and len(value) % 2 == 0:
+            forms.add(base64.b64encode(bytes.fromhex(value)).decode())
+        assert all(form.encode() not in text for form in forms), f'{name} value appears in the support bundle'
+    for section in ('summary', 'versions', 'config', 'processes', 'status', 'failures', 'store', 'log'):
+        assert f' section={section} '.encode() in text, f'support bundle lacks section {section}'
+    assert b'"ready": true' in text and b'durability/eviction: NOT-CHECKED' in text
+    assert b'section=log component=control source=file' in text and b'reporter: mode=log state=on' in text
+    print('(i) PASS: support bundle has every section and none of the generated secret values', flush=True)
     success = True
 finally:
     # Preserve the private error and final observation before any service stops.

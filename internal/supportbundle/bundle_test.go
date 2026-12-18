@@ -1,0 +1,385 @@
+package supportbundle
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+var bundleNow = time.Date(2026, 12, 18, 9, 30, 0, 0, time.UTC)
+
+// fakeRunner answers external commands from a table keyed by the joined
+// command line; a key ending in "*" matches a prefix, the longest first.
+func fakeRunner(t *testing.T, answers map[string]string) func(context.Context, string, ...string) ([]byte, error) {
+	return func(_ context.Context, name string, args ...string) ([]byte, error) {
+		line := strings.Join(append([]string{name}, args...), " ")
+		if strings.HasSuffix(line, " -version") {
+			return []byte(filepath.Base(name) + " version=0.6.0 commit=abc1234 date=2026-12-18\n"), nil
+		}
+		if out, ok := answers[line]; ok {
+			return []byte(out), nil
+		}
+		best, found := "", false
+		for key := range answers {
+			if prefix, ok := strings.CutSuffix(key, "*"); ok && strings.HasPrefix(line, prefix) && len(key) > len(best) {
+				best, found = key, true
+			}
+		}
+		if found {
+			return []byte(answers[best]), nil
+		}
+		return nil, errors.New("exit status 1")
+	}
+}
+
+func writeFile(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, []byte(content), mode))
+}
+
+func failureLine(class string, at time.Time) string {
+	return fmt.Sprintf(`2026/12/18 09:00:00 failure-report {"schema":1,"version":"0.6.0","commit":"abc1234","class":%q,"at":%q,"dropped":0}`,
+		class, at.Format(time.RFC3339))
+}
+
+// fakeControl serves /status with a canary in error text and in a field
+// outside the allowlist, and /metrics with a canary in another metric.
+func fakeControl(t *testing.T, statusSecret, outside string) *httptest.Server {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			_, _ = fmt.Fprintf(w, `{"ready":true,"lost_count":0,"workers":[{"name":"w1","address":"127.0.0.1:25701","call_count":1}],
+"relays":[{"name":"r1","error":"relay refused %s"}],"calls":[{"id":"call-1","owner":"w1"}],"takeovers":[],
+"unknown_field":%q,"session_store_keys":{"state":"ok"},"rebuild":{"phase":"ready","error":"store said password=%s"},
+"pool":{"stale":false,"age_seconds":1}}`, statusSecret, outside, outside)
+		case "/metrics":
+			_, _ = fmt.Fprintf(w, "# HELP relais_control_takeovers_total Takeovers.\nrelais_control_takeovers_total 1\n"+
+				"relais_store_commands_total{result=\"ok\"} 5\nother_metric{label=%q} 1\n", outside)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func requireSections(t *testing.T, text string) {
+	t.Helper()
+	for _, name := range Sections {
+		require.Contains(t, text, "=== relais-support-bundle schema=1 section="+name+" ", "section %s", name)
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "=== ") {
+			for _, tag := range []string{"schema=", "section=", "component=", "source=", "redaction=", "truncated="} {
+				require.Contains(t, line, tag, line)
+			}
+		}
+	}
+	require.Contains(t, text, `"kept": "addresses, hostnames, worker names, call IDs and error text"`)
+	require.Contains(t, text, "durability/eviction: NOT-CHECKED")
+}
+
+// sectionText returns the first section with this name, without its header.
+func sectionText(text, name string) string {
+	_, rest, _ := strings.Cut(text, " section="+name+" ")
+	body, _, _ := strings.Cut(rest, "\n=== ")
+	return body
+}
+
+func requireNoCanary(t *testing.T, text string, canaries map[string]string) {
+	t.Helper()
+	for form, canary := range canaries {
+		require.NotContains(t, text, canary, "%s leaked into the bundle", form)
+	}
+}
+
+func TestLocalBundleRemovesSeededSecrets(t *testing.T) {
+	key := []byte("support-bundle-session-key-32byt")
+	hexKey := hex.EncodeToString(key)
+	credential := "workercredentialCANARY0123456789abcdef"
+	token := "signaltokenCANARY0123456789abcdefghijk"
+	canaries := map[string]string{
+		"session key hex":           hexKey,
+		"session key upper hex":     strings.ToUpper(hexKey),
+		"session key base64":        base64.StdEncoding.EncodeToString(key),
+		"worker credential raw":     credential,
+		"signal token raw":          token,
+		"assignment":                "assignmentCANARY77",
+		"bearer":                    "bearerCANARY.abc_def",
+		"json field":                "jsonCANARY-value",
+		"url password":              "urlpasswordCANARY",
+		"private key":               "pemCANARYbody",
+		"argv bridge token":         "bridgeCANARYspace",
+		"argv bridge token equals":  "bridgeCANARYequals",
+		"argv unknown flag":         "customflagCANARY",
+		"failure endpoint":          "collector.CANARY.example",
+		"environment api key":       "sk-environmentCANARY",
+		"status field outside view": "outsideCANARY",
+	}
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	bin := filepath.Join(root, "bin")
+	for _, name := range []string{"relais-relay", "relais-worker", "relais-control", "relais-signal"} {
+		writeFile(t, filepath.Join(bin, name), "#!/bin/sh\n", 0o755)
+	}
+	writeFile(t, filepath.Join(state, "config"), fmt.Sprintf("bin=%s\nredis_port=16480\nport_base=25700\nagent=echo\nworker_bin=%s\n", bin, filepath.Join(bin, "relais-worker")), 0o600)
+	writeFile(t, filepath.Join(state, "secrets/sessionstore.key"), hexKey+"\n", 0o600)
+	writeFile(t, filepath.Join(state, "secrets/worker.credential"), credential+"\n", 0o600)
+	writeFile(t, filepath.Join(state, "secrets/signal.token"), token+"\n", 0o600)
+	writeFile(t, filepath.Join(state, "pids"), "control|101|Fri Dec 18 09:00:00 2026|relais-control\n"+
+		"worker-1|102|Fri Dec 18 09:00:01 2026|relais-worker\nworker-2|103|Fri Dec 18 09:00:02 2026|relais-worker\n", 0o600)
+	offFile := "/etc/relais-test-off"
+	writeFile(t, filepath.Join(root, offFile), "", 0o600)
+	control := strings.Join([]string{
+		"2026/12/18 08:00:00 failure reporting on: one failure-report log line per failure class (versions, class, timing only); create /etc/relais-failure-report-off to stop it without a restart",
+		"RELAIS_REDIS_PASSWORD=" + canaries["assignment"],
+		"GET /calls Authorization: Bearer " + canaries["bearer"],
+		`provider reply {"api_key":"` + canaries["json field"] + `","ok":true}`,
+		"store startup failed: WRONGPASS " + credential + " rejected",
+		"snapshot key " + canaries["session key base64"] + " and " + canaries["session key upper hex"],
+		"dial redis://relais:" + canaries["url password"] + "@cache.example.invalid:6379",
+		"-----BEGIN RSA PRIVATE KEY-----\n" + canaries["private key"] + "\n-----END RSA PRIVATE KEY-----",
+		failureLine("worker_declared_dead", bundleNow.Add(-48*time.Hour)),
+		failureLine("takeover_completed", bundleNow.Add(-time.Hour)),
+		failureLine("control_store_unavailable", bundleNow.Add(-30*time.Minute)),
+	}, "\n")
+	writeFile(t, filepath.Join(state, "logs/control.log"), control+"\n", 0o600)
+	var worker strings.Builder
+	for i := range 6000 {
+		fmt.Fprintf(&worker, "worker line %d\n", i)
+	}
+	worker.WriteString("agent failed with " + token + "\n")
+	writeFile(t, filepath.Join(state, "logs/worker-1.log"), worker.String(), 0o600)
+	server := fakeControl(t, token, canaries["status field outside view"])
+	run := fakeRunner(t, map[string]string{
+		"ps -p 101 -o lstart=":   "Fri Dec 18 09:00:00 2026\n",
+		"ps -ww -p 101 -o args=": "/x/relais-control -http 127.0.0.1:25710 -failure-report https://" + canaries["failure endpoint"] + "/r -failure-report-off-file " + offFile + " -worker-registration\n",
+		"ps -p 102 -o lstart=":   "Fri Dec 18 09:00:01 2026\n",
+		"ps -ww -p 102 -o args=": "/x/relais-worker -name w1 -bridge-dev-token " + canaries["argv bridge token"] + " -bridge-dev-token=" + canaries["argv bridge token equals"] + " -custom " + canaries["argv unknown flag"] + " -agent echo\n",
+		"ps -p 103 -o lstart=":   "Fri Dec 18 10:00:00 2026\n",
+		"ps -ww -p 103 -o args=": "/x/other " + canaries["argv unknown flag"] + "\n",
+	})
+	output := filepath.Join(root, "bundle.txt")
+	config := Config{Role: "control", State: state, Control: server.URL, Since: 24 * time.Hour, Output: output, Root: root,
+		Now: func() time.Time { return bundleNow }, Run: run, Client: server.Client(),
+		Environ: func() []string { return []string{"OPENAI_API_KEY=" + canaries["environment api key"], "PATH=/usr/bin"} }}
+	path, err := Write(context.Background(), config)
+	require.NoError(t, err)
+	require.Equal(t, output, path)
+	info, err := os.Stat(output)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	data, err := os.ReadFile(output)
+	require.NoError(t, err)
+	text := string(data)
+	requireNoCanary(t, text, canaries)
+	requireSections(t, text)
+	require.Contains(t, text, "section=log component=worker-1 source=file redaction=scrubbed truncated=true")
+	require.Contains(t, text, "section=log component=control source=file redaction=scrubbed truncated=false")
+	require.Contains(t, text, "worker line 5999")
+	require.NotContains(t, text, "worker line 999\n", "older lines beyond the cap are dropped")
+	failures := sectionText(text, "failures")
+	require.Contains(t, failures, `"class":"takeover_completed"`)
+	require.NotContains(t, failures, `"class":"worker_declared_dead"`, "events before -since are left out")
+	require.Contains(t, text, "control_store_unavailable=1")
+	require.Contains(t, text, "reporter: mode=log state=on (latest control startup line) off_file="+offFile+" off_file_exists=true")
+	require.Contains(t, text, "relais_control_takeovers_total 1")
+	require.Contains(t, text, `relais_store_commands_total{result="ok"} 5`)
+	require.NotContains(t, text, "other_metric")
+	require.Contains(t, text, "-failure-report=endpoint")
+	require.Contains(t, text, "-bridge-dev-token=[omitted] -bridge-dev-token=[omitted] -custom=[omitted] -agent=echo")
+	require.Contains(t, text, "worker-2 pid=103: process identity changed; arguments not read")
+	require.Contains(t, text, `"owner_address"`, "addresses stay in the status view")
+	require.Contains(t, text, "127.0.0.1:25701")
+	require.Contains(t, text, "relais-control version=0.6.0 commit=abc1234")
+
+	_, err = Write(context.Background(), config)
+	require.ErrorIs(t, err, os.ErrExist, "an existing bundle is never overwritten")
+}
+
+func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
+	key := []byte("systemd-bundle-session-key-32byt")
+	password := "storepasswordCANARY0123456789abcdefghi"
+	credential := "registrationCANARY0123456789abcdefghij"
+	token := "signalsystemdCANARY0123456789abcdefghij"
+	canaries := map[string]string{
+		"store password raw":         password,
+		"worker credential raw":      credential,
+		"signal token raw":           token,
+		"session key base64":         base64.StdEncoding.EncodeToString(key),
+		"session key hex":            hex.EncodeToString(key),
+		"unit environment password":  "unitpasswordCANARY",
+		"node.env unknown setting":   "customsettingCANARY",
+		"node.env secret-named":      "extratokenCANARY",
+		"node.json secret ARN":       "secretarnCANARY",
+		"node.json worker URL":       "workerurlCANARY",
+		"argv bridge token":          "procbridgeCANARY",
+		"status field outside view":  "systemdoutsideCANARY",
+		"failure endpoint in node":   "endpointCANARY.example",
+		"failure endpoint in unit":   "unitendpointCANARY.example",
+		"journal bearer":             "journalbearerCANARY",
+		"journal json secret":        "journaljsonCANARY",
+		"environment turn secret":    "turnsecretCANARY0",
+		"control journal assignment": "controlassignCANARY",
+	}
+	root := t.TempDir()
+	server := fakeControl(t, credential, canaries["status field outside view"])
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	require.NoError(t, err)
+	writeFile(t, filepath.Join(root, "etc/relais/node.env"), strings.Join([]string{
+		"RELAIS_REDIS_ADDR=clustercfg.example.invalid:6379", "RELAIS_REDIS_CLUSTER=1", "RELAIS_REDIS_TLS=1",
+		"RELAIS_REDIS_PREFIX=relais:preview:", "CONTROL_PRIVATE=" + host, "CONTROL_HTTP_PORT=" + port,
+		"RELAIS_FAILURE_REPORT=https://" + canaries["failure endpoint in node"] + "/r",
+		"CUSTOM_SETTING=" + canaries["node.env unknown setting"], "EXTRA_TOKEN=" + canaries["node.env secret-named"],
+	}, "\n")+"\n", 0o644)
+	writeFile(t, filepath.Join(root, "etc/relais/node.json"), `{"region":"us-west-2","version":"0.6.0","architecture":"arm64","sha256":"`+
+		strings.Repeat("a", 64)+`","ssm":"true","components":["control","signal"],"secrets":{"control":"arn:aws:secretsmanager:us-west-2:1:secret:`+
+		canaries["node.json secret ARN"]+`"},"workerURL":"https://example.invalid/`+canaries["node.json worker URL"]+`"}`, 0o600)
+	writeFile(t, filepath.Join(root, "run/relais/control.env"), "RELAIS_REDIS_USERNAME=control\nRELAIS_REDIS_PASSWORD="+password+
+		"\nRELAIS_WORKER_CREDENTIAL="+credential+"\nRELAIS_SESSIONSTORE_KEY="+canaries["session key base64"]+"\n", 0o600)
+	writeFile(t, filepath.Join(root, "run/relais/signal.token"), token, 0o600)
+	writeFile(t, filepath.Join(root, "proc/4242/cmdline"), strings.Join([]string{"/opt/relais/bin/relais-control", "-http", host + ":" + port,
+		"-bridge-dev-token", canaries["argv bridge token"], "-worker-registration", ""}, "\x00"), 0o644)
+	writeFile(t, filepath.Join(root, "opt/relais/bin/relais-control"), "#!/bin/sh\n", 0o755)
+	writeFile(t, filepath.Join(root, "opt/relais/bin/compatibility.json"), `{"manifest_version":1,"version":"0.6.0","commit":"abc1234"}`, 0o644)
+	unitText := "# /etc/systemd/system/relais-control.service\n[Service]\nEnvironmentFile=/run/relais/control.env\n" +
+		"Environment=RELAIS_REDIS_PASSWORD=" + canaries["unit environment password"] + " RELAIS_REDIS_TLS=1 RELAIS_FAILURE_REPORT=https://" +
+		canaries["failure endpoint in unit"] + "/r\nExecStart=/opt/relais/boot/run.sh control\n"
+	since := "@" + fmt.Sprint(bundleNow.Add(-24*time.Hour).Unix())
+	run := fakeRunner(t, map[string]string{
+		"systemctl cat --no-pager *": unitText,
+		"systemctl show relais-control.service *": "ActiveState=active\nSubState=running\nNRestarts=0\nExecMainStatus=0\n" +
+			"ExecMainStartTimestamp=Fri 2026-12-18 08:00:00 UTC\nMainPID=4242\n",
+		"systemctl show *": "ActiveState=active\nSubState=running\nMainPID=0\n",
+		"journalctl --no-pager -o cat -u relais-control.service --since " + since: strings.Join([]string{
+			"failure reporting on: sent to the -failure-report endpoint (versions, class, timing only); create /etc/relais-failure-report-off to stop it without a restart",
+			"store startup retry store=control reason=\"WRONGPASS " + password + "\"",
+			"RELAIS_SESSIONSTORE_KEY=" + canaries["control journal assignment"],
+			failureLine("control_store_recovered", bundleNow.Add(-2*time.Hour)),
+		}, "\n"),
+		"journalctl --no-pager -o short-iso-precise -u relais-control.service *": "2026-12-18T09:00:00+00:00 host relais-control[4242]: key " +
+			hex.EncodeToString(key) + " registration " + credential + "\nRELAIS_SESSIONSTORE_KEY=" + canaries["control journal assignment"] + "\n",
+		"journalctl --no-pager -o short-iso-precise -u relais-signal.service *": "2026-12-18T09:00:00+00:00 host relais-signal[1]: Authorization: Bearer " +
+			canaries["journal bearer"] + " token " + token + " reply {\"secret\": \"" + canaries["journal json secret"] + "\"}\n",
+		"journalctl --no-pager -o short-iso-precise -u relais-prepare.service *": "2026-12-18T08:00:00+00:00 host python3[1]: role secrets prepared\n",
+	})
+	output := filepath.Join(root, "bundle.txt")
+	_, err = Write(context.Background(), Config{Role: "control", Since: 24 * time.Hour, Output: output, Root: root,
+		Now: func() time.Time { return bundleNow }, Run: run, Client: server.Client(),
+		Environ: func() []string { return []string{"RELAIS_TURN_SHARED_SECRET=" + canaries["environment turn secret"]} }})
+	require.NoError(t, err)
+	data, err := os.ReadFile(output)
+	require.NoError(t, err)
+	text := string(data)
+	requireNoCanary(t, text, canaries)
+	requireSections(t, text)
+	for _, component := range []string{"prepare", "control", "signal"} {
+		require.Contains(t, text, "section=log component="+component+" source=journald redaction=scrubbed")
+		require.Contains(t, text, "section=config component="+component+" source=systemd redaction=allowlist")
+	}
+	require.Contains(t, text, "role secrets prepared")
+	require.Contains(t, text, "CUSTOM_SETTING=[omitted]")
+	require.Contains(t, text, "RELAIS_FAILURE_REPORT=endpoint")
+	require.Contains(t, text, "Environment=RELAIS_REDIS_PASSWORD=[omitted] RELAIS_REDIS_TLS=1 RELAIS_FAILURE_REPORT=endpoint")
+	require.Contains(t, text, `version="0.6.0"`)
+	require.NotContains(t, text, "us-west-2:1:secret")
+	require.Contains(t, text, "relais-control.service argv: relais-control -http="+host+":"+port+" -bridge-dev-token=[omitted] -worker-registration")
+	require.Contains(t, text, "reporter: mode=endpoint state=on")
+	require.Contains(t, text, "control_store_recovered=1")
+	require.Contains(t, text, "RELAIS_REDIS_ADDR=clustercfg.example.invalid:6379")
+	require.Contains(t, text, "compatibility.json version=0.6.0 commit=abc1234")
+}
+
+func TestSystemdBundleNeedsReadableSecretDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 000 directory")
+	}
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "etc/relais/node.env"), "RELAIS_REDIS_TLS=1\n", 0o644)
+	writeFile(t, filepath.Join(root, "run/relais/relay.env"), "RELAIS_REDIS_PASSWORD=x\n", 0o600)
+	require.NoError(t, os.Chmod(filepath.Join(root, "run/relais"), 0))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "run/relais"), 0o700) })
+	_, err := Write(context.Background(), Config{Role: "relay", Since: time.Hour, Output: filepath.Join(root, "b.txt"), Root: root,
+		Run: fakeRunner(t, nil), Environ: func() []string { return nil }})
+	require.ErrorContains(t, err, "run with sudo")
+	_, err = os.Stat(filepath.Join(root, "b.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist, "no bundle is written without its secret values")
+}
+
+func TestRelayHostBundleNamesWhereControlEvidenceLives(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "etc/relais/node.env"), "RELAIS_REDIS_TLS=1\nCONTROL_PRIVATE=10.42.10.20\n", 0o644)
+	writeFile(t, filepath.Join(root, "etc/relais/node.json"), `{"components":["relay"]}`, 0o600)
+	output := filepath.Join(root, "relay.txt")
+	_, err := Write(context.Background(), Config{Role: "relay", Since: time.Hour, Output: output, Root: root,
+		Now: func() time.Time { return bundleNow }, Run: fakeRunner(t, map[string]string{"systemctl show *": "MainPID=0\n"}),
+		Environ: func() []string { return nil }})
+	require.NoError(t, err)
+	data, err := os.ReadFile(output)
+	require.NoError(t, err)
+	text := string(data)
+	requireSections(t, text)
+	require.Contains(t, text, "section=log component=relay-standby source=journald")
+	require.Contains(t, text, "not collected: control does not run on this host")
+	require.Contains(t, text, "/run/relais does not exist; no secret values were read for removal")
+}
+
+func TestMainRefusesPositionalArgumentsAndBadWindow(t *testing.T) {
+	var out strings.Builder
+	require.ErrorContains(t, Main([]string{"extra"}, "control", &out), "positional")
+	require.ErrorContains(t, Main([]string{"-since=0s", "-state", t.TempDir()}, "control", &out), "-since must be positive")
+	require.ErrorContains(t, Main([]string{"-state", t.TempDir()}, "worker", &out), "written by start.sh")
+}
+
+func TestScrubberRemovesEveryEncodingAndCredentialShape(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	s := newScrubber([]string{" " + base64.StdEncoding.EncodeToString(key) + "\n", "short"})
+	for _, tc := range []struct{ in, want string }{
+		{hex.EncodeToString(key), redacted},
+		{strings.ToUpper(hex.EncodeToString(key)), redacted},
+		{base64.RawURLEncoding.EncodeToString(key), redacted},
+		{"short stays", "short stays"},
+		{"RELAIS_REDIS_PASSWORD=abc def", "RELAIS_REDIS_PASSWORD=[redacted] def"},
+		{`{"token": "a b", "n": 1}`, `{"token": [redacted], "n": 1}`},
+		{"Authorization: Bearer abc.def", "Authorization: [redacted] [redacted]"},
+		{"https://user:pw@host/x", "https://[redacted]@host/x"},
+		{"session_store_keys={", "session_store_keys={"},
+		{"call=abc worker=w1 address=10.0.0.1:1", "call=abc worker=w1 address=10.0.0.1:1"},
+	} {
+		require.Equal(t, tc.want, s.text(tc.in), tc.in)
+	}
+}
+
+func TestArgvKeepsOnlyAllowlistedValues(t *testing.T) {
+	require.Equal(t, "relais-worker -name=w1 -standby --bridge-dev-token=[omitted] [omitted] -failure-report=off -redis-cluster=true",
+		redactArgv([]string{"/opt/relais-worker", "-name", "w1", "-standby", "--bridge-dev-token", "x", "y", "-failure-report=off", "-redis-cluster=true"}))
+}
+
+// The docs list every section; a test fails when they differ.
+func TestDocumentedSectionsMatchBundle(t *testing.T) {
+	body, err := os.ReadFile("../../docs/install.md")
+	require.NoError(t, err)
+	_, section, ok := strings.Cut(string(body), "\n## Support bundle\n")
+	require.True(t, ok, "install guide has no Support bundle section")
+	section, _, _ = strings.Cut(section, "\n## ")
+	var documented []string
+	for _, line := range strings.Split(section, "\n") {
+		if strings.HasPrefix(line, "| `") {
+			documented = append(documented, strings.Trim(strings.TrimSpace(strings.Split(line, "|")[1]), "`"))
+		}
+	}
+	require.Equal(t, Sections, documented, "sections and docs/install.md#support-bundle differ")
+}
