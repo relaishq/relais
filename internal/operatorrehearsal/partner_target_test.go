@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 // fakePartner is a two-worker deployment held in memory. Its private client
@@ -29,6 +31,10 @@ type fakePartner struct {
 	moves     uint64
 	ops       []string
 	call      *fakeCall
+	// unenrolled is how many status reads after a kill still show the
+	// restarted worker awaiting relay enrollment; drain has no target then.
+	unenrolled, pending int
+	drainErr            error // control's drain refusal, sent as plain text
 }
 
 func newFakePartner() *fakePartner {
@@ -77,11 +83,24 @@ func (f *fakePartner) serve(w http.ResponseWriter, r *http.Request) {
 		for _, name := range []string{"worker-a", "worker-b"} {
 			s.Workers = append(s.Workers, controlplane.WorkerStatus{Name: name, Address: f.workers[name], LastHeartbeat: time.Now()})
 		}
+		s.Pool = controlplane.PoolSample{Ready: 2}
+		if f.pending > 0 {
+			f.pending--
+			s.Pool = controlplane.PoolSample{Ready: 1, Pending: 1}
+		}
 		reply(s)
 	case r.Host == "control.test:24710" && r.Method == http.MethodPost && r.URL.Path == "/calls/call-1/move":
 		f.moves++
 		reply(f.moveTo(r.URL.Query().Get("to"), "move"))
 	case r.Host == "control.test:24710" && r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/workers/") && strings.HasSuffix(r.URL.Path, "/drain"):
+		switch {
+		case f.drainErr != nil:
+			http.Error(w, f.drainErr.Error(), http.StatusConflict)
+			return
+		case f.pending > 0:
+			http.Error(w, controlplane.ErrNoTarget.Error(), http.StatusConflict)
+			return
+		}
 		if name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/workers/"), "/drain"); name != f.owner {
 			reply(controlplane.DrainResult{Error: "drained a worker without the call"})
 			return
@@ -121,6 +140,7 @@ func (f *fakePartner) KillWorker(_ context.Context, addr netip.Addr) error {
 	f.ops = append(f.ops, "kill:"+f.owner)
 	r := f.moveTo(f.other(f.owner), "takeover")
 	f.takeovers = append(f.takeovers, r)
+	f.pending = f.unenrolled
 	return nil
 }
 
@@ -201,6 +221,12 @@ func TestPartnerProcedureRunsOnAnyTarget(t *testing.T) {
 		{"other-agent", func(f *fakePartner) { f.agent = "echo" }, "answer:other-agent-answered"},
 		{"unmapped-worker", func(f *fakePartner) { f.killErr = ErrCrashTargetUnknown }, "worker-crash:crash-target-unknown"},
 		{"kill-failed", func(f *fakePartner) { f.killErr = errors.New("remote command refused") }, "worker-crash:kill-failed"},
+		{"drain-no-target", func(f *fakePartner) { f.drainErr = controlplane.ErrNoTarget }, "drain:drain-failed-409-no-target"},
+		{"drain-busy", func(f *fakePartner) { f.drainErr = controlplane.ErrMoveInProgress }, "drain:drain-failed-409-move-in-progress"},
+		{"drain-lease-lost", func(f *fakePartner) {
+			f.drainErr = fmt.Errorf("controlplane: drain: %w", sessionstore.ErrLeaseLost)
+		}, "drain:drain-failed-409-lease-lost"},
+		{"drain-other", func(f *fakePartner) { f.drainErr = errors.New("private detail") }, "drain:drain-failed-409"},
 	} {
 		f := newFakePartner()
 		row.mutate(f)
@@ -209,5 +235,21 @@ func TestPartnerProcedureRunsOnAnyTarget(t *testing.T) {
 		if e.Evaluate(err); e.Passed || e.Cause != row.want || !f.call.hungUp || !f.call.closed {
 			t.Fatalf("MUTATION %s: passed=%v cause=%s hungUp=%v", row.name, e.Passed, e.Cause, f.call.hungUp)
 		}
+	}
+}
+
+// #782: right after a takeover the restarted worker's status row looks live
+// while control still waits to enroll it with the relay. Drain must wait for
+// the pool to count it ready instead of getting 409 no-target.
+func TestPartnerDrainWaitsForReturnedWorkerEnrollment(t *testing.T) {
+	f := newFakePartner()
+	f.unenrolled = 3
+	steps, transport, err := RunPartner(context.Background(), f)
+	e := PartnerEvidence{Steps: steps, Transport: transport, Cleanup: true}
+	if e.Evaluate(err); !e.Passed {
+		t.Fatalf("drain ran before the restarted worker was placeable: %s", e.Cause)
+	}
+	if f.pending != 0 {
+		t.Fatal("drain did not wait for enrollment", f.pending)
 	}
 }
