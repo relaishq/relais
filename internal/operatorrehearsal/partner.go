@@ -679,9 +679,13 @@ func (p *partnerCall) drain(ctx context.Context) PartnerStep {
 		return s
 	}
 	defer resp.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, privateapi.MaxBody))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, privateapi.MaxBody+1))
 	var reply controlplane.DrainResult
-	if decodeErr := json.Unmarshal(body, &reply); readErr != nil || decodeErr != nil || resp.StatusCode != http.StatusOK || reply.Error != "" {
+	switch {
+	case len(body) > privateapi.MaxBody:
+		// A cut reply could still parse; never read moves from it.
+		s.Cause = fmt.Sprintf("drain-failed-%d-too-large", resp.StatusCode)
+	case json.Unmarshal(body, &reply) != nil || readErr != nil || resp.StatusCode != http.StatusOK || reply.Error != "":
 		s.Cause = drainFailure(resp.StatusCode, string(body))
 	}
 	for _, m := range reply.Moves {
