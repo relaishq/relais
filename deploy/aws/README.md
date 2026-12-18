@@ -453,6 +453,32 @@ example a Session Manager session with `EnableSessionManager=true`. The
 template has no parameter for this setting yet, and a replaced control host
 starts with reporting on again.
 
+## Support bundle
+
+Each host writes its own [support bundle](../../docs/install.md#support-bundle):
+one text file with secrets and keys removed. It keeps addresses, hostnames,
+worker names, call IDs and error text. The hosts have no shell by default, so
+this needs `EnableSessionManager=true`. Open a Session Manager session on each
+host and run the program installed there with `sudo`. The command reads
+`/run/relais` only to remove those secret values. Without root, or before
+`relais-prepare` has written this host's secret files, it writes nothing.
+
+Run the line for the host, then read the file it names. `/root` keeps the
+bundle private to root:
+
+```sh
+sudo /opt/relais/bin/relais-control support-bundle -o /root/relais-support.txt  # control host (lean: also signal)
+sudo /opt/relais/bin/relais-relay support-bundle -o /root/relais-support.txt    # each relay host (relay and standby)
+sudo /opt/relais/bin/relais-worker support-bundle -o /root/relais-support.txt   # each worker host
+sudo /opt/relais/bin/relais-signal support-bundle -o /root/relais-support.txt   # resilience signaling host
+sudo cat /root/relais-support.txt
+```
+
+The command never overwrites a file: move or delete the old bundle before the
+next run. Only the control host's bundle has control status, failure events
+and the store view. Read the file, then copy it out of the session. A custom
+worker built from an older `workerapp` has no `support-bundle` subcommand.
+
 ## Operation, restart and deletion limits
 
 Both profiles have two always-on relay hosts with separate stable public

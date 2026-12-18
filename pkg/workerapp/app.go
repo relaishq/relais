@@ -16,6 +16,7 @@ import (
 
 	"github.com/relaishq/relais/internal/agentbridge"
 	"github.com/relaishq/relais/internal/processrun"
+	"github.com/relaishq/relais/internal/supportbundle"
 	"github.com/relaishq/relais/internal/udpbuffer"
 	"github.com/relaishq/relais/internal/workerauth"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
@@ -58,7 +59,12 @@ func (e *flagError) Unwrap() error { return e.error }
 // Run runs the worker with args (excluding the program name). It does not
 // install signal handlers or call os.Exit. Canceling ctx starts the same bounded
 // drain as SIGTERM in Main. Run returns flag.ErrHelp after printing help.
+// A first argument of support-bundle writes this host's redacted support
+// bundle instead of starting the worker.
 func Run(ctx context.Context, args []string, options Options) error {
+	if len(args) > 0 && args[0] == "support-bundle" {
+		return supportbundle.Main(ctx, args[1:], "worker", os.Stdout)
+	}
 	started := time.Now()
 	flags, f := newWorkerFlags(options)
 	name, leg, public, control, httpAddr, agentName := f.name, f.leg, f.public, f.control, f.httpAddr, f.agentName

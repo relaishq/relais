@@ -295,6 +295,56 @@ Workers and relays do not report. Their own failures (for example agent
 callback failures or relay buffer drops) stay in their metrics and logs.
 Control reports what it sees of them: a dead worker, a lost relay or a lost call.
 
+## Support bundle
+
+One command writes a support bundle: one text file that you read before you
+send it. It sends nothing anywhere. For the local topology, run it from the
+archive directory while the topology runs (it also works after `stop.sh`):
+
+```bash
+./relais-control support-bundle -state .relais-local
+```
+
+The file is `relais-support-control-<UTC time>.txt`, mode 0600, in the
+current directory; `-o PATH` chooses another path. The command never
+overwrites a file. `-since` (default `24h`) limits journal lines and failure
+events. Each log keeps its newest 5,000 lines or 1 MiB, and its section header
+says `truncated=true` when it dropped older lines.
+
+**Secrets and keys are removed.** The command reads the secret files only to
+find their values and remove them, in hex and base64 too. It also removes
+credential-shaped text such as `PASSWORD=…`, `Authorization: Bearer …` and
+`Basic …`, JSON `"token": …` fields, URL passwords, presigned URL query
+strings and private key blocks. Settings, `node.json` fields, process
+arguments, systemd unit directives and control status pass through
+allowlists; other values show as `[omitted]`. **The bundle keeps addresses, hostnames, worker names, call IDs
+and error text.** Remove them yourself before sending if you need to.
+
+Every section starts with one header line, for example
+`=== relais-support-bundle schema=1 section=log component=control source=file redaction=scrubbed truncated=false`.
+The first section is a JSON summary that lists the others.
+
+| Section | Contents |
+| --- | --- |
+| `summary` | Bundle schema, host layout, time window, what was removed and kept, and the section list |
+| `versions` | `-version` of each Relais program on this host |
+| `config` | Allowlisted settings: the state directory's `config`, or `/etc/relais/node.env`, `node.json` and the systemd units |
+| `processes` | Each running process with allowlisted arguments |
+| `status` | Control `GET /status` through a field allowlist |
+| `failures` | Reporter mode, whether the off file exists, `failure-report` lines in the window, and `relais_control_*`/`relais_store_*` metrics |
+| `store` | Store settings without credentials, control's view of the store and store outage events. Durability and eviction are `NOT-CHECKED`: check them with `make qualify-store` or `ready.py --store-policy` |
+| `log` | Each process log, newest lines last |
+
+If a secret file in the state directory is missing or empty, the command
+writes nothing: it could not remove that value from the logs. Failure and
+store outage counts say `unavailable` when control's log cannot show them, and
+`incomplete` when reporting was paused or events were dropped. Local logs
+carry control's local time without a zone, so run the bundle with the same
+`TZ` as the topology (the default when you run both from one shell).
+
+`relais-relay`, `relais-worker` and `relais-signal support-bundle` write the
+same file for their own host; see the [AWS guide](../deploy/aws/README.md#support-bundle).
+
 ## Checking the build
 
 Tag releases create a draft only after the tagged commit is on `main` and its
