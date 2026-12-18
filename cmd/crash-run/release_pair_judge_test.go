@@ -198,6 +198,17 @@ func TestJudgeReleasePairNeedsNoHandoverBeforeTheRelayStep(t *testing.T) {
 	requirePairOutcome(t, e, "inconclusive", "automatic-rollback: no planned-move evidence")
 }
 
+// A start failure the drill did not inject fails the pair even when the
+// automatic return kept every call; only the injected one can pass.
+func TestJudgeReleasePairFailsAnUnexpectedStartFailure(t *testing.T) {
+	e := cleanPairEvidence()
+	e.Phases[1].Kind = "automatic-rollback"
+	e.StartFailure = "worker worker-1 did not start: process exited\nlog tail"
+	requirePairOutcome(t, e, "fail", "target did not start, so the pool returned automatically: worker worker-1 did not start: process exited")
+	e.StartFailureInjected = true
+	requirePairOutcome(t, e, "pass", "")
+}
+
 func TestJudgeReleasePairTreatsMissingEvidenceAsInconclusive(t *testing.T) {
 	for name, tc := range map[string]struct {
 		mutate func(*pairEvidence)

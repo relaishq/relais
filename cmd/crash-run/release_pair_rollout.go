@@ -123,12 +123,15 @@ func (e *pairRefusal) Error() string {
 // pairCapacityRefusal is the typed code for a rollout the survivor cannot carry.
 const pairCapacityRefusal = "insufficient_capacity"
 
-// pairStartFailure is a target process that never became ready. The step
-// that launched it had already emptied that participant's slot.
+// pairStartFailure is a target process that did not start, or started and
+// never became ready. The step that launched it had already emptied that
+// participant's slot.
 type pairStartFailure struct {
 	Participant, Role string
-	// Proc is the failed process, stopped before its slot is reused.
-	Proc *pairProc
+	// Active marks a relay successor that failed after the active relay stopped.
+	Active bool
+	// Stop ends the failed process, if one started, before its slot is reused.
+	Stop func()
 	Err  error
 }
 

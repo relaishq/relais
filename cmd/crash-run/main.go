@@ -723,7 +723,7 @@ func run() (err error) {
 	flag.StringVar(&pair.ASHA256, "pair-a-sha256", "", "optional independent SHA-256 of A's host-platform archive")
 	flag.StringVar(&pair.BSHA256, "pair-b-sha256", "", "optional independent SHA-256 of B's host-platform archive")
 	flag.StringVar(&pair.ExpectRefusal, "pair-expect-refusal", "", "negative control: require this refusal code at B's first preflight and no process change")
-	flag.StringVar(&pair.FailStart, "pair-fail-start", "", "start-failure drill: worker-1 or control; that participant's B process exits before readiness and the pool must return to A automatically")
+	flag.StringVar(&pair.FailStart, "pair-fail-start", "", "start-failure drill: worker-1, worker-1-registered, standby, relay-takeover or control; that B process fails to start or become ready and the pool must return to A automatically")
 	flag.IntVar(&pair.Calls, "pair-calls", 2, "live callers kept through the whole rollout")
 	flag.IntVar(&pair.WorkerCallCap, "pair-worker-call-cap", 0, "control's per-worker call cap; 0 means -pair-calls. Below -pair-calls one worker cannot hold every call: expect refusal insufficient_capacity")
 	flag.DurationVar(&pair.Warmup, "pair-warmup", 3*time.Second, "media before the first preflight")

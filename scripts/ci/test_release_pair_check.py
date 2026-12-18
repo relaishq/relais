@@ -24,6 +24,13 @@ class ReleasePairCheck(unittest.TestCase):
         self.assertEqual(check.newest_older('0.5.1-rc.1', ['v0.5.0', 'v0.5.1']), '0.5.0')
         self.assertIsNone(check.newest_older('0.5.0', ['v0.5.0', 'v0.6.0']))
 
+    def test_refusal_target_fails_closed(self):
+        self.assertEqual(check.refusal_target('0.5.1', ['v0.5.0', 'v0.6.0']), '0.5.0')
+        self.assertIsNone(check.refusal_target('0.1.0', []), 'the first release has nothing to pair')
+        self.assertIsNone(check.refusal_target('0.1.0', ['fixture-partner-agent-665']))
+        with self.assertRaises(SystemExit):
+            check.refusal_target('0.3.0', ['v0.4.0', 'v0.5.0'])
+
 
 if __name__ == '__main__':
     unittest.main()

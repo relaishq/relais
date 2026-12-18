@@ -246,13 +246,13 @@ effect on calls that are already live:
 
 | Step | Effect on live calls |
 | --- | --- |
-| Worker | Each call on the worker moves to the other worker: a short media pause, no lost audio or video, no ICE restart or renegotiation, same caller address. |
+| Worker | Each call on the worker moves to the other worker: a short media pause, no ICE restart or renegotiation, same caller address. The drill lost no audio or video in moves, but a move can lose packets with the relay buffer off, under worker-to-relay reordering or after ring eviction (see [non-guarantees](guarantees.md#explicit-non-guarantees)). |
 | Relay | The staged standby takes over the same address: a media pause under 1 second. Some packets sent during the pause can be lost. |
 | Control | No media effect. Requests to create, move or end a call are refused until the new control is ready. No call is lost or taken over. |
 | Signaling | No media effect. The HTTPS frontend is unavailable until the new process listens. |
 
 On loopback, the release drill measured worker-move pauses of about one packet
-interval (20 ms audio, 33 ms video at p95). Relay pauses were 100 to 270 ms.
+interval (20 ms audio, 33 ms video at p95). Relay pauses were 100 to 400 ms.
 Its gates are 150 ms at p95 for a move and 1 second for a relay pause. These
 are not cloud timing bounds.
 
@@ -290,7 +290,9 @@ The local script also accepts
 The download archive does not contain that example binary.
 
 To build all four download archives, run `make dist`. Override the output or
-version with `make dist DIST_VERSION=0.3.0 DIST_DIR=dist`.
+version with `make dist DIST_VERSION=0.5.1 DIST_DIR=dist`. A release version
+cannot be older than the policy's floors in
+`scripts/release/compatibility-policy.json` (now 0.5.0).
 
 ## Flag reference
 

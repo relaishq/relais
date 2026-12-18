@@ -7,6 +7,8 @@ The candidate's compatibility policy decides the pairs. Each nominated tested
 peer is fetched from its published release and must pass every drill in
 pair-drill.sh. With no nominated peer, the newest published release older than
 the candidate must be refused (unsupported_pair) before any process changes.
+That release comes from every published release; when none is older, the check
+fails unless no release has been published at all.
 """
 import json
 from pathlib import Path
@@ -38,6 +40,23 @@ def newest_older(candidate, tags):
     return max(older, key=core).removeprefix('v') if older else None
 
 
+def published_tags():
+    """Every published, non-prerelease release tag, across all result pages."""
+    return subprocess.run(
+        ['gh', 'api', '--paginate', 'repos/{owner}/{repo}/releases',
+         '--jq', '.[] | select(.draft | not) | select(.prerelease | not) | .tag_name'],
+        check=True, capture_output=True, text=True,
+    ).stdout.split()
+
+
+def refusal_target(candidate, tags):
+    """The release the candidate must refuse, or None for the very first release."""
+    previous = newest_older(candidate, tags)
+    if previous is None and any(RELEASE_TAG.match(tag) for tag in tags):
+        raise SystemExit(f'no published release is older than {candidate}; refusing to skip the pair check')
+    return previous
+
+
 def run(*args):
     print('+', ' '.join(args), flush=True)
     subprocess.run(args, check=True, cwd=ROOT)
@@ -53,13 +72,9 @@ def main(argv):
         run('scripts/release/pair-drill.sh', str(work / peer), archives)
     if peers:
         return
-    tags = subprocess.run(
-        ['gh', 'release', 'list', '--exclude-drafts', '--exclude-pre-releases', '--limit', '200', '--json', 'tagName', '--jq', '.[].tagName'],
-        check=True, capture_output=True, text=True,
-    ).stdout.split()
-    previous = newest_older(candidate, tags)
+    previous = refusal_target(candidate, published_tags())
     if previous is None:
-        print(f'no published release is older than {candidate}; nothing to pair')
+        print(f'{candidate} is the first published release; nothing to pair')
         return
     print(f'{candidate} nominates no tested peer: {previous} must be refused before any process changes')
     run('scripts/release/pair-archives.sh', 'fetch', previous, str(work / previous))

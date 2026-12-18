@@ -45,19 +45,26 @@ refuses distinct builds.
 Every release tag runs the drill in the `release-pair` job of `release.yml`; the
 draft release waits for it. For each tested peer the tag's policy nominates, it
 downloads that published release as A, takes the tag's own archives as B and runs
-`pair-drill.sh`. All four runs must pass:
+`pair-drill.sh`. Every run must pass:
 
 1. Upgrade A to B and roll back, with live callers.
-2. B's `worker-1` exits before readiness (`-pair-fail-start worker-1`). The drill
-   restarts that slot on A without an operator, then rolls every B process back
-   to A, with live callers.
-3. The same with B's control, after workers and relays already run B.
-4. One worker cannot hold every call (`-pair-worker-call-cap 1`). The upgrade is
-   refused as `insufficient_capacity` before any process changes.
+2. One B process fails, once per kind of `-pair-fail-start`: `worker-1` and
+   `control` exit before readiness; `worker-1-registered` registers and is then
+   rejected as never ready; `standby` exits before `STANDBY_WAIT`;
+   `relay-takeover` takes over the relay addresses and is then rejected. Each
+   time the drill stops that process, restarts its slot on A without an
+   operator (a worker after control reports it dead and its draining mark is
+   reset; the active relay on the same addresses), then rolls every other B
+   process back to A, with live callers. A start failure that the drill did not
+   inject fails the pair even when the return succeeds.
+3. One worker cannot hold every call (`-pair-worker-call-cap 1`). The upgrade is
+   refused as `insufficient_capacity` before any process changes, and
+   `release-pair-verdict.json` records that refusal.
 
 A tag that nominates no peer must instead refuse the newest older published
 release (`unsupported_pair`) before any process changes. Another refusal code
-fails the check for a person to review.
+fails the check for a person to review, and so does a tag with no older
+published release unless none has been published yet.
 
 Each run boots A with a relay, a standby relay, two echo workers, control and
 signaling on a throwaway Redis that it owns. Before every change it collects
@@ -73,7 +80,7 @@ or `make release-pair-source PAIR_A_VERSION=0.5.0 PAIR_A_SOURCE=<ref-or-checkout
 PAIR_B_VERSION=0.5.1-rc.1 PAIR_B_SOURCE=<ref-or-checkout>`. Both run every drill
 above; the workflow's `expect_refusal` input runs only that refusal check.
 `make release-pair PAIR_A=<dir> PAIR_B=<dir>` runs one drill on existing archives,
-and `./scripts/release/pair-drill.sh <a-dir> <b-dir>` runs all four. See the
+and `./scripts/release/pair-drill.sh <a-dir> <b-dir>` runs them all. See the
 [operator procedure](../../deploy/aws/README.md#compatibility-gate-before-upgrade-or-rollback)
 for offline inventory sources.
 

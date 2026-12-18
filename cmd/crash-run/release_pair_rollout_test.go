@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -204,6 +205,30 @@ func TestPairRoundTripReturnsToAWhenBFailsToStart(t *testing.T) {
 	restore.Duration = 0
 	require.Equal(t, pairCheck{Operation: "automatic-rollback", Participant: "control", Role: "control", Action: "restore"}, restore)
 	require.Equal(t, "final-check", checks[len(checks)-1].Action)
+}
+
+// Whichever role fails to start, the restore comes first, then every later
+// change follows a fresh preflight and capacity check, and the pool ends on A.
+func TestPairRoundTripReturnsToAFromEveryRole(t *testing.T) {
+	for _, participant := range []string{"worker-0", "worker-1", "relay-standby", "relay-active", "control", "signal"} {
+		t.Run(participant, func(t *testing.T) {
+			f := pairFakeTopology("0.3.0")
+			f.failStart = participant
+			failed, _, err := pairRoundTrip(context.Background(), f, &pairRelease{Label: "A", Version: "0.3.0", Commit: "old"}, &pairRelease{Label: "B", Version: "0.3.1", Commit: "new"}, func(pairCheck) {})
+			require.NoError(t, err)
+			require.Equal(t, participant, failed.Participant)
+			restored := slices.Index(f.log, "restore "+participant)
+			require.Equal(t, "apply "+participant, f.log[restored-1], "the restore follows the failed step at once")
+			for i, entry := range f.log[restored+1:] {
+				if strings.HasPrefix(entry, "apply ") || entry == "replenish" {
+					require.Equal(t, []string{"inventory", "preflight", "capacity"}, f.log[restored+1+i-3:restored+1+i])
+				}
+			}
+			for _, p := range f.participants {
+				require.Equal(t, "0.3.0", p.Version, "%s returned to A", p.Name)
+			}
+		})
+	}
 }
 
 // Only a start failure returns automatically; any other failed step stops
