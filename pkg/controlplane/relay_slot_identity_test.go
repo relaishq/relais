@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 
 	"github.com/relaishq/relais/pkg/mediaworker"
@@ -52,7 +53,7 @@ func TestRelaySlotMismatchIsRefusedWithNamedReason(t *testing.T) {
 		}, map[string]string{"r1": `relay listed as "r1" serves slot "r2"`, "r2": `relay listed as "r2" serves slot "r1"`}},
 		{"slotless", func(r []*admissionRelay) []RelayBinding {
 			return []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: slotlessRelay{r[0]}}, {Slot: mediaworker.RelaySlot{ID: "r2"}, Relay: r[1]}}
-		}, map[string]string{"r1": `relay listed as "r1" serves no slot; start it with -relay-slot r1`}},
+		}, map[string]string{"r1": `relay listed as "r1" did not report a slot; start it with -relay-slot r1 -relay-lease r1, or replace a relay binary older than slot reporting`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := sessionstore.NewMemory()
@@ -87,4 +88,62 @@ func TestRelaySlotMismatchIsRefusedWithNamedReason(t *testing.T) {
 			}
 		})
 	}
+}
+
+// misreportingRelay reports a configured slot override, as a replacement
+// process started with the wrong -relay-slot would.
+type misreportingRelay struct {
+	*admissionRelay
+	report atomic.Pointer[string]
+}
+
+func (r *misreportingRelay) Status(ctx context.Context) (relay.RelayStatus, error) {
+	status, err := r.admissionRelay.Status(ctx)
+	if slot := r.report.Load(); slot != nil {
+		status.Slot = *slot
+	}
+	return status, err
+}
+
+// A misconfigured replacement of an admitted relay must invalidate the old
+// instance's pairs before refusing, so no call is placed through the slot
+// until a correctly configured replacement is admitted again.
+func TestMisconfiguredRelayReplacementInvalidatesAdmittedSlot(t *testing.T) {
+	store := sessionstore.NewMemory()
+	relays := newAdmissionRelays(t, store)
+	first := &misreportingRelay{admissionRelay: relays[0]}
+	p := New(first, store)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
+	require.NoError(t, p.ConfigureRelaySet(t.Context(), []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: first}, {Slot: mediaworker.RelaySlot{ID: "r2"}, Relay: relays[1]}}))
+	registerAdmissionWorker(t, p, store, relays[0].slot)
+	sync := func(slot string, r interface {
+		Status(context.Context) (relay.RelayStatus, error)
+		RegisterOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error
+	}) error {
+		registry := RelayWorkerRegistry{Slot: slot}
+		return registry.Sync(t.Context(), p, r)
+	}
+	eligible := func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.relayPairLocked(p.workers["w"], "r1")
+	}
+	require.NoError(t, sync("r1", first))
+	require.NoError(t, sync("r2", relays[1]))
+	require.True(t, eligible())
+
+	replaceAdmissionRelay(t, store, relays[0])
+	wrong := "rx"
+	first.report.Store(&wrong)
+	require.ErrorIs(t, sync("r1", first), ErrRelaySlotMismatch)
+	require.False(t, eligible(), "the replaced instance's pairs must not stay eligible")
+	require.True(t, relaySlotStatus(t, p, "r1").Pending)
+	for range 3 {
+		require.Equal(t, "r2", relayStatusOf(t, p, createAdmissionCall(t, p)).Slot)
+	}
+
+	first.report.Store(nil)
+	require.NoError(t, sync("r1", first))
+	require.True(t, eligible(), "the corrected replacement joins again")
+	require.Equal(t, RelayStatus{Name: "r1"}, relaySlotStatus(t, p, "r1"))
 }

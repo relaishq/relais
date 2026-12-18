@@ -206,7 +206,8 @@ func (p *Plane) syncRelaySlot(ctx context.Context, id string, remote interface {
 		// Never admit a relay under another slot's name: its lease, route
 		// restore and assignment checks all belong to the slot it serves.
 		if status.Slot == "" {
-			return fmt.Errorf("%w: relay listed as %q serves no slot; start it with -relay-slot %s", ErrRelaySlotMismatch, id, id)
+			// An older relay binary omits the field even when configured correctly.
+			return fmt.Errorf("%w: relay listed as %q did not report a slot; start it with -relay-slot %s -relay-lease %s, or replace a relay binary older than slot reporting", ErrRelaySlotMismatch, id, id, id)
 		}
 		return fmt.Errorf("%w: relay listed as %q serves slot %q", ErrRelaySlotMismatch, id, status.Slot)
 	}

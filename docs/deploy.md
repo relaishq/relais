@@ -422,8 +422,9 @@ driver strips the key from the relay environment. Run each with `-h` for flags:
   keeps legacy behavior without a relay set. With several entries, each name
   must equal its relay's `-relay-slot` and `-relay-lease` key. Each relay
   reports its slot in private status; control never admits a relay whose slot
-  differs from its listed name, or that has no slot, and shows the named
-  mismatch in its log and as that slot's `error` in `GET /status`. Each relay has
+  differs from its listed name, or that reports no slot (as relays from
+  v0.5.0 and earlier do), and shows the named mismatch in its log and as that
+  slot's `error` in `GET /status`. Each relay has
   its own public UDP, private UDP leg and private HTTP address. Control
   discovers those UDP addresses from each relay's private status. Listed
   relays start pending and join independently after worker registration and

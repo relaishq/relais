@@ -1,0 +1,1329 @@
+{
+  "manifest_version": 2,
+  "version": "0.5.0",
+  "commit": "ee75a58df1512d607556b630671360836069f85b",
+  "os": "linux",
+  "arch": "amd64",
+  "archive_layout": 1,
+  "store_contract": 22,
+  "scripts": {
+    "carrierUpdateLua": {
+      "sha": "171e85e4565365ef50ffbf2a64d4a0a5b5108971"
+    },
+    "clearInvalidRelayConfirmationLua": {
+      "sha": "f657ebaf57aa1827c2200f90e629fb4c1f7a3d03",
+      "unchanged_tuples": "New cleanup operation deletes only invalid or absent confirmation fields. Valid persisted tuples and existing wire behaviour are unchanged."
+    },
+    "componentCommitLua": {
+      "sha": "d7f190cb2413e6478ecdae5a2347bee198a9ea87"
+    },
+    "componentReadLua": {
+      "sha": "72198f93e1298a750cb0d185a98f5f8a7823d813"
+    },
+    "controlIntentLua": {
+      "sha": "fcc8459b250c1f3e9db82f7c62bd42360feec707"
+    },
+    "controlLeaseLua": {
+      "sha": "c43372445b78aac106c8cfac7fbb4fec79de786f"
+    },
+    "deleteRouteLua": {
+      "sha": "fc9eb1fef7c80cccc8b7da1c177d1ccfb99ba28d"
+    },
+    "indexLua": {
+      "sha": "db47f2c2bf586790c42ad5b4e4b0d52a3491a33a"
+    },
+    "indexRefreshLua": {
+      "sha": "9d4e4e30bb12d59cc1a087278afe654ce5b6c93e"
+    },
+    "pkg/framecache/appendLua": {
+      "sha": "1e78b51745fe6fa905f4f157c3a065fbcc15b135",
+      "unchanged_tuples": "Coverage added for the existing script; reviewed persisted state and wire behaviour are unchanged."
+    },
+    "pkg/framecache/currentLua": {
+      "sha": "f8089343dc00145c1957f96ee6807a35a9930408",
+      "unchanged_tuples": "Coverage added for the existing script; reviewed persisted state and wire behaviour are unchanged."
+    },
+    "putRouteLua": {
+      "sha": "c4086ffbaf70d582a550704e7e65143e1d755d3b"
+    },
+    "putSlotRouteLua": {
+      "sha": "c1b1ca5a1ac1d42c65879c6f5de5bb0390368b5e"
+    },
+    "relayAssignmentLua": {
+      "sha": "983ae188973969d038faaf6a875c667e5752d2cf"
+    },
+    "relayConfirmationLua": {
+      "sha": "ebcefb64aa5b2a5fca82bc80359c6225bff93845"
+    },
+    "relayIdleLua": {
+      "sha": "7bbb81d18706eb4b0c96425c89ae0d09250744de"
+    },
+    "relayLeaseLua": {
+      "sha": "729fabf7a7b59137a645cda3ec06b0a07b5fc7e2"
+    },
+    "sessionLua": {
+      "sha": "213ef3e7f63c1edd9a8a7828050ce04dcad6dfc1"
+    },
+    "storeClockLua": {
+      "sha": "104ae65debf45156ded1e8e613705534c8e62c17"
+    },
+    "usageAckLua": {
+      "sha": "d8fd8a2351a16bd7f256236747702c424ab98874"
+    },
+    "usageReadLua": {
+      "sha": "f05e9e5220e6c292c863592f001f2492ba11c57c"
+    },
+    "wakeLua": {
+      "sha": "89b543f67565404ae369de10556e81e984387ca9"
+    }
+  },
+  "private_http_contract": 31,
+  "redis_key_contract": 13,
+  "redis_key_golden_sha256": {
+    "framecache": "7df2f4606485a52e42840e7aa63f6f731db1f8dfeab858f41829b4119ad0dc35",
+    "sessionstore": "2025cf5390e025146e52b5118a6d2fe6a09e364aa38fbbd01e600a179c4720d7"
+  },
+  "relay_udp_contract": 3,
+  "relay_udp_golden_sha256": "3ff7baf9748f6b962e224bbc3e76b5489b4e12afbccd1428168da034409fe154",
+  "private_http_golden_sha256": "ad527f578935096267a42a72632ccaee68ae2fe8c91a624ef644c9f11e269f26",
+  "roles": {
+    "control": {
+      "default": {
+        "formats": {
+          "component": {
+            "reads": [
+              10
+            ],
+            "writes": null,
+            "continues": [
+              10
+            ]
+          },
+          "encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "legacy_encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "metadata": {
+            "reads": [
+              10
+            ],
+            "writes": null,
+            "continues": [
+              10
+            ]
+          },
+          "private_http": {
+            "reads": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ],
+            "writes": [
+              31
+            ],
+            "continues": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ]
+          },
+          "redis_keys": {
+            "reads": [
+              13
+            ],
+            "writes": [
+              13
+            ],
+            "continues": [
+              13
+            ]
+          },
+          "snapshot": {
+            "reads": [
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12
+            ],
+            "writes": null,
+            "continues": [
+              7,
+              8,
+              9,
+              10
+            ]
+          },
+          "store_contract": {
+            "reads": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ],
+            "writes": [
+              1,
+              4,
+              22
+            ],
+            "continues": [
+              1,
+              4,
+              6,
+              7,
+              22
+            ]
+          }
+        }
+      },
+      "dial-out": {
+        "formats": {
+          "component": {
+            "reads": [
+              10
+            ],
+            "writes": null,
+            "continues": [
+              10
+            ]
+          },
+          "encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "legacy_encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "metadata": {
+            "reads": [
+              10
+            ],
+            "writes": null,
+            "continues": [
+              10
+            ]
+          },
+          "private_http": {
+            "reads": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ],
+            "writes": [
+              31
+            ],
+            "continues": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ]
+          },
+          "redis_keys": {
+            "reads": [
+              13
+            ],
+            "writes": [
+              13
+            ],
+            "continues": [
+              13
+            ]
+          },
+          "snapshot": {
+            "reads": [
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12
+            ],
+            "writes": null,
+            "continues": [
+              7,
+              8,
+              9,
+              10
+            ]
+          },
+          "store_contract": {
+            "reads": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ],
+            "writes": [
+              1,
+              4,
+              22
+            ],
+            "continues": [
+              1,
+              4,
+              6,
+              7,
+              22
+            ]
+          }
+        }
+      },
+      "relay-change": {
+        "formats": {
+          "component": {
+            "reads": [
+              10,
+              12
+            ],
+            "writes": null,
+            "continues": [
+              10,
+              12
+            ]
+          },
+          "encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "legacy_encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "metadata": {
+            "reads": [
+              10
+            ],
+            "writes": null,
+            "continues": [
+              10
+            ]
+          },
+          "private_http": {
+            "reads": [
+              31
+            ],
+            "writes": [
+              31
+            ],
+            "continues": [
+              31
+            ]
+          },
+          "redis_keys": {
+            "reads": [
+              13
+            ],
+            "writes": [
+              13
+            ],
+            "continues": [
+              13
+            ]
+          },
+          "snapshot": {
+            "reads": [
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12
+            ],
+            "writes": null,
+            "continues": [
+              10,
+              11,
+              12
+            ]
+          },
+          "store_contract": {
+            "reads": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ],
+            "writes": [
+              3,
+              4,
+              5,
+              22
+            ],
+            "continues": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ]
+          }
+        }
+      }
+    },
+    "relay": {
+      "default": {
+        "formats": {
+          "private_http": {
+            "reads": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ],
+            "writes": [
+              2
+            ],
+            "continues": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ]
+          },
+          "redis_keys": {
+            "reads": [
+              13
+            ],
+            "writes": [
+              13
+            ],
+            "continues": [
+              13
+            ]
+          },
+          "relay_udp": {
+            "reads": [
+              1,
+              2,
+              3
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1,
+              2
+            ]
+          },
+          "store_contract": {
+            "reads": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ],
+            "writes": [
+              1,
+              22
+            ],
+            "continues": [
+              1,
+              4,
+              6,
+              7,
+              22
+            ]
+          }
+        }
+      },
+      "dial-out": {
+        "formats": {
+          "private_http": {
+            "reads": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ],
+            "writes": [
+              2
+            ],
+            "continues": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ]
+          },
+          "redis_keys": {
+            "reads": [
+              13
+            ],
+            "writes": [
+              13
+            ],
+            "continues": [
+              13
+            ]
+          },
+          "relay_udp": {
+            "reads": [
+              1,
+              2,
+              3
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1,
+              2
+            ]
+          },
+          "store_contract": {
+            "reads": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ],
+            "writes": [
+              1,
+              22
+            ],
+            "continues": [
+              1,
+              4,
+              6,
+              7,
+              22
+            ]
+          }
+        }
+      },
+      "relay-change": {
+        "formats": {
+          "private_http": {
+            "reads": [
+              31
+            ],
+            "writes": [
+              31
+            ],
+            "continues": [
+              31
+            ]
+          },
+          "redis_keys": {
+            "reads": [
+              13
+            ],
+            "writes": [
+              13
+            ],
+            "continues": [
+              13
+            ]
+          },
+          "relay_udp": {
+            "reads": [
+              3
+            ],
+            "writes": [
+              3
+            ],
+            "continues": [
+              3
+            ]
+          },
+          "store_contract": {
+            "reads": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ],
+            "writes": [
+              3,
+              22
+            ],
+            "continues": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ]
+          }
+        }
+      }
+    },
+    "signal": {
+      "default": {
+        "formats": {
+          "private_http": {
+            "reads": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ],
+            "writes": [
+              2,
+              31
+            ],
+            "continues": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ]
+          }
+        }
+      },
+      "relay-change": {
+        "formats": {
+          "private_http": {
+            "reads": [
+              31
+            ],
+            "writes": [
+              31
+            ],
+            "continues": [
+              31
+            ]
+          }
+        }
+      },
+      "wake": {
+        "formats": {
+          "private_http": {
+            "reads": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ],
+            "writes": [
+              2,
+              31
+            ],
+            "continues": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ]
+          }
+        }
+      }
+    },
+    "worker": {
+      "dial-out": {
+        "formats": {
+          "component": {
+            "reads": [
+              10
+            ],
+            "writes": null,
+            "continues": [
+              10
+            ]
+          },
+          "encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "legacy_encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "metadata": {
+            "reads": [
+              10
+            ],
+            "writes": null,
+            "continues": [
+              10
+            ]
+          },
+          "private_http": {
+            "reads": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ],
+            "writes": [
+              31
+            ],
+            "continues": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ]
+          },
+          "redis_keys": {
+            "reads": [
+              13
+            ],
+            "writes": [
+              13
+            ],
+            "continues": [
+              13
+            ]
+          },
+          "relay_udp": {
+            "reads": [
+              1,
+              2,
+              3
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1,
+              2
+            ]
+          },
+          "snapshot": {
+            "reads": [
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12
+            ],
+            "writes": [
+              7,
+              8,
+              9
+            ],
+            "continues": [
+              7,
+              8,
+              9,
+              10
+            ]
+          },
+          "store_contract": {
+            "reads": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ],
+            "writes": [
+              1,
+              6,
+              22
+            ],
+            "continues": [
+              1,
+              4,
+              6,
+              7,
+              22
+            ]
+          }
+        }
+      },
+      "legacy": {
+        "formats": {
+          "component": {
+            "reads": [
+              10
+            ],
+            "writes": null,
+            "continues": [
+              10
+            ]
+          },
+          "encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "legacy_encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "metadata": {
+            "reads": [
+              10
+            ],
+            "writes": null,
+            "continues": [
+              10
+            ]
+          },
+          "private_http": {
+            "reads": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ],
+            "writes": [
+              31
+            ],
+            "continues": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ]
+          },
+          "redis_keys": {
+            "reads": [
+              13
+            ],
+            "writes": [
+              13
+            ],
+            "continues": [
+              13
+            ]
+          },
+          "relay_udp": {
+            "reads": [
+              1,
+              2,
+              3
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1,
+              2
+            ]
+          },
+          "snapshot": {
+            "reads": [
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12
+            ],
+            "writes": [
+              7,
+              8,
+              9
+            ],
+            "continues": [
+              7,
+              8,
+              9,
+              10
+            ]
+          },
+          "store_contract": {
+            "reads": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ],
+            "writes": [
+              1,
+              6,
+              22
+            ],
+            "continues": [
+              1,
+              4,
+              6,
+              7,
+              22
+            ]
+          }
+        }
+      },
+      "relay-change": {
+        "formats": {
+          "component": {
+            "reads": [
+              10,
+              12
+            ],
+            "writes": [
+              10,
+              12
+            ],
+            "continues": [
+              10,
+              12
+            ]
+          },
+          "encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "legacy_encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "metadata": {
+            "reads": [
+              10
+            ],
+            "writes": [
+              10
+            ],
+            "continues": [
+              10
+            ]
+          },
+          "private_http": {
+            "reads": [
+              31
+            ],
+            "writes": [
+              31
+            ],
+            "continues": [
+              31
+            ]
+          },
+          "redis_keys": {
+            "reads": [
+              13
+            ],
+            "writes": [
+              13
+            ],
+            "continues": [
+              13
+            ]
+          },
+          "relay_udp": {
+            "reads": [
+              3
+            ],
+            "writes": [
+              3
+            ],
+            "continues": [
+              3
+            ]
+          },
+          "snapshot": {
+            "reads": [
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12
+            ],
+            "writes": [
+              10,
+              11,
+              12
+            ],
+            "continues": [
+              10,
+              11,
+              12
+            ]
+          },
+          "store_contract": {
+            "reads": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ],
+            "writes": [
+              3,
+              5,
+              6,
+              22
+            ],
+            "continues": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ]
+          }
+        }
+      },
+      "split": {
+        "formats": {
+          "component": {
+            "reads": [
+              10
+            ],
+            "writes": [
+              10
+            ],
+            "continues": [
+              10
+            ]
+          },
+          "encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "legacy_encryption_header": {
+            "reads": [
+              1
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1
+            ]
+          },
+          "metadata": {
+            "reads": [
+              10
+            ],
+            "writes": [
+              10
+            ],
+            "continues": [
+              10
+            ]
+          },
+          "private_http": {
+            "reads": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ],
+            "writes": [
+              31
+            ],
+            "continues": [
+              2,
+              3,
+              4,
+              5,
+              6,
+              16,
+              17,
+              18,
+              31
+            ]
+          },
+          "redis_keys": {
+            "reads": [
+              13
+            ],
+            "writes": [
+              13
+            ],
+            "continues": [
+              13
+            ]
+          },
+          "relay_udp": {
+            "reads": [
+              1,
+              2,
+              3
+            ],
+            "writes": [
+              1
+            ],
+            "continues": [
+              1,
+              2
+            ]
+          },
+          "snapshot": {
+            "reads": [
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12
+            ],
+            "writes": [
+              7,
+              8,
+              9,
+              10
+            ],
+            "continues": [
+              7,
+              8,
+              9,
+              10
+            ]
+          },
+          "store_contract": {
+            "reads": [
+              1,
+              3,
+              4,
+              5,
+              6,
+              7,
+              22
+            ],
+            "writes": [
+              1,
+              6,
+              22
+            ],
+            "continues": [
+              1,
+              4,
+              6,
+              7,
+              22
+            ]
+          }
+        }
+      }
+    }
+  },
+  "agents": [
+    {
+      "name": "echo",
+      "identity": "builtin-echo",
+      "limits": "builtin-echo",
+      "reads": [
+        1162037327
+      ],
+      "writes": [
+        1162037327
+      ]
+    }
+  ],
+  "oldest_live_peer": "0.5.0",
+  "oldest_rollback": "0.5.0",
+  "tested_peers": [
+    "0.5.0"
+  ]
+}

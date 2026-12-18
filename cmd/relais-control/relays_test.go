@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -165,9 +167,14 @@ func TestRelaySetBootstrapLeavesUnreachableSlotsPending(t *testing.T) {
 	require.False(t, status.Ready, "all-pending control serves management but refuses creates")
 }
 
-// #544: a typo in a -relay name is refused with a named reason in the
-// bootstrap log line and in GET /status, read from a real relay's status.
+// #544: a typo in a -relay name is refused with a named reason in the real
+// bootstrap loop's log line and in control's HTTP GET /status, read from a
+// real relay's status.
 func TestRelayNameMustMatchServedSlot(t *testing.T) {
+	var output relayBootstrapLog
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	store := sessionstore.NewMemory()
 	lease, err := store.ClaimRelay(t.Context(), "r2", sessionstore.RelayProcess{Owner: "r2-owner", PID: 1, Start: "test", Host: "test", Namespace: "test", Executable: "test"}, time.Hour)
 	require.NoError(t, err)
@@ -180,11 +187,26 @@ func TestRelayNameMustMatchServedSlot(t *testing.T) {
 	require.NoError(t, err)
 	plane := controlplane.New(relays[0].remote, store)
 	require.NoError(t, configureRelaySet(t.Context(), plane, relays, false))
-	registry := controlplane.RelayWorkerRegistry{Slot: "rx"}
-	syncErr := registry.Sync(t.Context(), plane, relays[1].remote)
-	require.ErrorIs(t, syncErr, controlplane.ErrRelaySlotMismatch)
-	require.Equal(t, `retry: controlplane: relay slot mismatch: relay listed as "rx" serves slot "r2"`, bootstrapResult(syncErr))
-	status, err := plane.Status(t.Context())
+	ctx, cancel := context.WithCancel(t.Context())
+	first, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); registerRelayLoop(ctx, plane, "rx", relays[1].remote, first, nil) }()
+	t.Cleanup(func() { cancel(); <-done })
+	select {
+	case <-first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay bootstrap did not finish its first attempt")
+	}
+	const reason = `controlplane: relay slot mismatch: relay listed as "rx" serves slot "r2"`
+	require.Contains(t, output.text(), "relay bootstrap attempt=1 instance= workers=0 result=retry: "+reason)
+	api := httptest.NewServer(controlHandler(plane, relays[0].remote, false, nil, nil, false))
+	t.Cleanup(api.Close)
+	resp, err := http.Get(api.URL + "/status")
 	require.NoError(t, err)
-	require.Contains(t, status.Relays, controlplane.RelayStatus{Name: "rx", Pending: true, Error: syncErr.Error()})
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var status struct {
+		Relays []controlplane.RelayStatus `json:"relays"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&status))
+	require.Contains(t, status.Relays, controlplane.RelayStatus{Name: "rx", Pending: true, Error: reason})
 }
