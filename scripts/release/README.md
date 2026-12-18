@@ -38,15 +38,51 @@ go run ./scripts/release/compat check --base BASE_COMMIT
 A version bump records a contract change, not live interoperability. Before
 publishing a supported pair, nominate its exact version and floors in the policy,
 then run both upgrade and rollback on that candidate. `tested_peers: ["self"]`
-refuses distinct builds. The required pair evidence is a passing **Release pair**
-workflow run (Actions, `workflow_dispatch` with both versions; build the
-unpublished side from its ref) or `make release-pair-source PAIR_A_VERSION=0.4.0
-PAIR_A_SOURCE=<ref-or-checkout> PAIR_B_VERSION=0.4.1 PAIR_B_SOURCE=<ref-or-checkout>`.
-It upgrades A to B and rolls back with live callers, runs the target archive's
-own `relais-compat preflight` before every step, and keeps `release-pair-verdict.json`.
-`make release-pair PAIR_A=<dir> PAIR_B=<dir>` runs existing archives;
-`PAIR_FLAGS=-pair-expect-refusal=unsupported_pair` is the unnominated control. See the [operator procedure](../../deploy/aws/README.md#compatibility-gate-before-upgrade-or-rollback)
-for the `0.4.0`/`0.4.1` nomination example and offline inventory sources.
+refuses distinct builds.
+
+### Release pair drill
+
+Every release tag runs the drill in the `release-pair` job of `release.yml`; the
+draft release waits for it. For each tested peer the tag's policy nominates, it
+downloads that published release as A, takes the tag's own archives as B and runs
+`pair-drill.sh`. Every run must pass:
+
+1. Upgrade A to B and roll back, with live callers.
+2. One B process fails, once per kind of `-pair-fail-start`: `worker-1` and
+   `control` exit before readiness; `worker-1-registered` registers and is then
+   rejected as never ready; `standby` exits before `STANDBY_WAIT`;
+   `relay-takeover` takes over the relay addresses and is then rejected. Each
+   time the drill stops that process, restarts its slot on A without an
+   operator (a worker after control reports it dead and its draining mark is
+   reset; the active relay on the same addresses), then rolls every other B
+   process back to A, with live callers. A start failure that the drill did not
+   inject fails the pair even when the return succeeds.
+3. One worker cannot hold every call (`-pair-worker-call-cap 1`). The upgrade is
+   refused as `insufficient_capacity` before any process changes, and
+   `release-pair-verdict.json` records that refusal.
+
+A tag that nominates no peer must instead refuse the newest older published
+release (`unsupported_pair`) before any process changes. Another refusal code
+fails the check for a person to review, and so does a tag with no older
+published release unless none has been published yet.
+
+Each run boots A with a relay, a standby relay, two echo workers, control and
+signaling on a throwaway Redis that it owns. Before every change it collects
+the inventory, runs the target archive's own `relais-compat preflight` and
+checks that the other worker can hold every call. It keeps
+`release-pair-verdict.json`. The judge fails on lost content outside a relay
+handover, a planned-move p95 gap over 150 ms, a relay handover gap of 1 s or
+more, a lost call, a crash takeover, an ICE restart or a decryption failure.
+
+Before tagging, try a pair with the **Release pair** workflow (Actions,
+`workflow_dispatch` with both versions; build the unpublished side from its ref)
+or `make release-pair-source PAIR_A_VERSION=0.5.0 PAIR_A_SOURCE=<ref-or-checkout>
+PAIR_B_VERSION=0.5.1-rc.1 PAIR_B_SOURCE=<ref-or-checkout>`. Both run every drill
+above; the workflow's `expect_refusal` input runs only that refusal check.
+`make release-pair PAIR_A=<dir> PAIR_B=<dir>` runs one drill on existing archives,
+and `./scripts/release/pair-drill.sh <a-dir> <b-dir>` runs them all. See the
+[operator procedure](../../deploy/aws/README.md#compatibility-gate-before-upgrade-or-rollback)
+for offline inventory sources.
 
 Dial-out is additive within manifest schema 2. Inbound profiles keep HTTP v2
 request bodies and UDP v1 media writes; new readers also understand HTTP v3/v4/v5 and

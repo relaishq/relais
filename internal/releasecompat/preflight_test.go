@@ -8,9 +8,15 @@ import (
 	"testing"
 )
 
+// generateFromTree builds this tree's manifest under a self-only policy, so a
+// test can label it with an older version than the live nomination's floors.
+func generateFromTree(version, commit, osName, arch string) (Manifest, error) {
+	return generate("../..", version, commit, osName, arch, Policy{OldestLivePeer: "self", OldestRollback: "self", TestedPeers: []string{"self"}})
+}
+
 func testManifest(t *testing.T, version string) Manifest {
 	t.Helper()
-	m, err := Generate("../..", version, strings.Repeat("a", 40), "linux", "arm64")
+	m, err := generateFromTree(version, strings.Repeat("a", 40), "linux", "arm64")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -120,14 +120,41 @@ func (e *pairRefusal) Error() string {
 	return fmt.Sprintf("%s preflight %d refused before mutation: %s: %s", e.Operation, e.Check, e.Refusal.Code, e.Refusal.Reason)
 }
 
+// pairCapacityRefusal is the typed code for a rollout the survivor cannot carry.
+const pairCapacityRefusal = "insufficient_capacity"
+
+// pairStartFailure is a target process that did not start, or started and
+// never became ready. The step that launched it had already emptied that
+// participant's slot.
+type pairStartFailure struct {
+	Participant, Role string
+	// Active marks a relay successor that failed after the active relay stopped.
+	Active bool
+	// Injected is set where the drill's fault actually fired, never inferred.
+	Injected bool
+	// Stop ends the failed process, if one started, before its slot is reused.
+	Stop func()
+	Err  error
+}
+
+func (e *pairStartFailure) Error() string {
+	return fmt.Sprintf("%s %s did not start: %v", e.Role, e.Participant, e.Err)
+}
+func (e *pairStartFailure) Unwrap() error { return e.Err }
+
 // pairActions is the live topology seen by the rollout loop.
 type pairActions interface {
 	Inventory(ctx context.Context) (pairPool, error)
 	Preflight(ctx context.Context, target *pairRelease, pool pairPool, operation string) (releasecompat.Verdict, error)
+	// CapacityShortfall names why the running pool cannot absorb a replacement,
+	// or returns "" when it can.
+	CapacityShortfall(ctx context.Context) (string, error)
 	// StandbyMissing reports a relay takeover that has not been replenished.
 	StandbyMissing() bool
 	ReplenishStandby(ctx context.Context, target *pairRelease) error
 	Apply(ctx context.Context, step releasecompat.Step, target *pairRelease) error
+	// Restore restarts a failed start's slot on the release it ran before.
+	Restore(ctx context.Context, failed *pairStartFailure, previous *pairRelease) error
 }
 
 type pairCheck struct {
@@ -170,9 +197,10 @@ func nextPairStep(verdict releasecompat.Verdict, pool pairPool, target *pairRele
 	return releasecompat.Step{}, false, nil
 }
 
-// pairRollout repeats inventory and the target preflight before every
-// mutation, including standby replenishment, and once more at the end. A
-// refusal returns before the step it would have authorized.
+// pairRollout repeats inventory, the target preflight and the capacity check
+// before every mutation, including standby replenishment, and the preflight
+// once more at the end. A refusal returns before the step it would have
+// authorized.
 func pairRollout(ctx context.Context, a pairActions, target *pairRelease, operation string, record func(pairCheck)) error {
 	const limit = 32
 	for check := 1; ; check++ {
@@ -197,7 +225,22 @@ func pairRollout(ctx context.Context, a pairActions, target *pairRelease, operat
 			return &pairRefusal{Operation: operation, Check: check, Refusal: refusal}
 		}
 		entry := pairCheck{Operation: operation, Check: check, Preflight: checked}
+		// Lean rollout has one worker of headroom: refuse before any mutation,
+		// not halfway through a drain.
+		capacity := func() error {
+			reason, err := a.CapacityShortfall(ctx)
+			if err != nil {
+				return fmt.Errorf("%s capacity check %d: %w", operation, check, err)
+			}
+			if reason != "" {
+				return &pairRefusal{Operation: operation, Check: check, Refusal: releasecompat.Refusal{Code: pairCapacityRefusal, Reason: reason}}
+			}
+			return nil
+		}
 		if a.StandbyMissing() {
+			if err := capacity(); err != nil {
+				return err
+			}
 			entry.Role, entry.Action = "relay", "replenish-standby"
 			started = time.Now()
 			err = a.ReplenishStandby(ctx, target)
@@ -223,6 +266,9 @@ func pairRollout(ctx context.Context, a pairActions, target *pairRelease, operat
 			record(entry)
 			return nil
 		}
+		if err := capacity(); err != nil {
+			return err
+		}
 		entry.Participant, entry.Role, entry.Action = step.Participant, step.Role, "replace"
 		started = time.Now()
 		err = a.Apply(ctx, step, target)
@@ -232,6 +278,33 @@ func pairRollout(ctx context.Context, a pairActions, target *pairRelease, operat
 			return fmt.Errorf("%s %s %s: %w", operation, step.Role, step.Participant, err)
 		}
 	}
+}
+
+// pairRoundTrip upgrades to b and rolls back to a. When a b process fails to
+// start, the upgrade stops there and the return to a starts at once, without
+// an operator: the failed slot restarts on a, the build the last allowed
+// preflight saw there, and the rollback re-checks before every other change.
+// rollbackStart marks the end of the upgrade phase.
+func pairRoundTrip(ctx context.Context, acts pairActions, a, b *pairRelease, record func(pairCheck)) (failed *pairStartFailure, rollbackStart time.Time, err error) {
+	upgradeErr := pairRollout(ctx, acts, b, "upgrade", record)
+	rollbackStart = time.Now()
+	if upgradeErr != nil {
+		if !errors.As(upgradeErr, &failed) {
+			return nil, rollbackStart, upgradeErr
+		}
+		// The readiness error carries the whole process log; print its first line.
+		fmt.Printf("RELEASE_PAIR_START_FAILURE role=%s participant=%s release=%s error=%q\n", failed.Role, failed.Participant, b, strings.SplitN(failed.Err.Error(), "\n", 2)[0])
+		started := time.Now()
+		err := acts.Restore(ctx, failed, a)
+		record(pairCheck{Operation: "automatic-rollback", Participant: failed.Participant, Role: failed.Role, Action: "restore", Duration: time.Since(started)})
+		if err != nil {
+			return failed, rollbackStart, errors.Join(upgradeErr, fmt.Errorf("automatic return of %s to %s: %w", failed.Participant, a, err))
+		}
+	}
+	if err := pairRollout(ctx, acts, a, "rollback", record); err != nil {
+		return failed, rollbackStart, errors.Join(upgradeErr, err)
+	}
+	return failed, rollbackStart, nil
 }
 
 // runReleasePairCommand owns its run directory, Redis and every process. It
@@ -277,7 +350,10 @@ func runReleasePairCommand(o releasePairOptions, bin, redisAddr, redisBinary str
 type releasePairOptions struct {
 	A, B, ASHA256, BSHA256 string
 	ExpectRefusal          string
-	RedisBinary            string
-	Calls                  int
-	Warmup, Settle         time.Duration
+	// FailStart names the participant whose B process exits before readiness.
+	FailStart      string
+	RedisBinary    string
+	Calls          int
+	WorkerCallCap  int
+	Warmup, Settle time.Duration
 }

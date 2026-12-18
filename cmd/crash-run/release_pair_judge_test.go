@@ -48,10 +48,11 @@ func cleanPairReport() *callharness.Report {
 func cleanPairEvidence() pairEvidence {
 	return pairEvidence{
 		Reports: []*callharness.Report{cleanPairReport()}, ExpectedCalls: 1, RelayMedia: "127.0.0.1:4000",
-		RelayWindows:  []pairWindow{{Kind: "relay", Start: pairStart.Add(20 * time.Second), End: pairStart.Add(20*time.Second + 90*time.Millisecond)}},
-		Phases:        []pairWindow{{Kind: "upgrade", Start: pairStart, End: pairStart.Add(30 * time.Second)}, {Kind: "rollback", Start: pairStart.Add(30 * time.Second), End: pairStart.Add(time.Minute)}},
-		ObservedUntil: pairStart.Add(time.Minute),
-		Observations:  []pairObservation{{Label: "boot", Calls: 1}, {Label: "final", Calls: 1}},
+		RelayWindows:        []pairWindow{{Kind: "relay", Start: pairStart.Add(20 * time.Second), End: pairStart.Add(20*time.Second + 90*time.Millisecond)}},
+		ExpectRelayHandover: true,
+		Phases:              []pairWindow{{Kind: "upgrade", Start: pairStart, End: pairStart.Add(30 * time.Second)}, {Kind: "rollback", Start: pairStart.Add(30 * time.Second), End: pairStart.Add(time.Minute)}},
+		ObservedUntil:       pairStart.Add(time.Minute),
+		Observations:        []pairObservation{{Label: "boot", Calls: 1}, {Label: "final", Calls: 1}},
 	}
 }
 
@@ -184,6 +185,49 @@ func TestJudgeReleasePairGatesEachPhaseSeparately(t *testing.T) {
 	}
 	require.Equal(t, 25*time.Millisecond, pairP95(pooled), "a whole-run p95 would pass")
 	requirePairOutcome(t, e, "fail", "rollback: audio planned-move p95 gap 200ms")
+}
+
+// A worker that fails to start stops the upgrade before any relay step, so
+// that run has no handover to judge; every other gate still applies.
+func TestJudgeReleasePairNeedsNoHandoverBeforeTheRelayStep(t *testing.T) {
+	e := cleanPairEvidence()
+	e.RelayWindows, e.ExpectRelayHandover = nil, false
+	e.Phases[1].Kind = "automatic-rollback"
+	requirePairOutcome(t, e, "pass", "")
+	e.Reports[0].Moves = e.Reports[0].Moves[:1]
+	requirePairOutcome(t, e, "inconclusive", "automatic-rollback: no planned-move evidence")
+}
+
+// A relay successor fails after it took over: B forwards until 10 ms after
+// registration, then needs 600 ms to exit, and A resumes 100 ms later. Loss
+// at +310 ms belongs to that 700 ms pause only when the restore window opens
+// before B is stopped; a window opened after the exit leaves it between the
+// two 250 ms margins.
+func TestJudgeReleasePairCountsASlowSuccessorExitInTheRestoreWindow(t *testing.T) {
+	registered := 20*time.Second + 90*time.Millisecond // end of the takeover window
+	e := cleanPairEvidence()
+	e.Reports[0].Tracks[0].MediaGaps = []callharness.MediaGap{{EndedAt: registered + 710*time.Millisecond, Duration: 700 * time.Millisecond}}
+	d := e.Reports[0].Recording.Delivery
+	d.Audio.Returned, d.Audio.Lost, d.Audio.LostAt = d.Audio.Returned-1, 1, []time.Duration{registered + 310*time.Millisecond}
+	restore := func(opened time.Duration) []pairWindow {
+		return append(cleanPairEvidence().RelayWindows, pairWindow{Kind: "relay", Start: pairStart.Add(opened), End: pairStart.Add(registered + 710*time.Millisecond)})
+	}
+	e.RelayWindows = restore(registered + 610*time.Millisecond)
+	requirePairOutcome(t, e, "fail", "lost outside every scheduled rollout event")
+	e.RelayWindows = restore(registered + 10*time.Millisecond)
+	j := requirePairOutcome(t, e, "pass", "")
+	require.Equal(t, 700*time.Millisecond, j.RelayGapMax)
+}
+
+// A start failure the drill did not inject fails the pair even when the
+// automatic return kept every call; only the injected one can pass.
+func TestJudgeReleasePairFailsAnUnexpectedStartFailure(t *testing.T) {
+	e := cleanPairEvidence()
+	e.Phases[1].Kind = "automatic-rollback"
+	e.StartFailure = "worker worker-1 did not start: process exited\nlog tail"
+	requirePairOutcome(t, e, "fail", "target did not start, so the pool returned automatically: worker worker-1 did not start: process exited")
+	e.StartFailureInjected = true
+	requirePairOutcome(t, e, "pass", "")
 }
 
 func TestJudgeReleasePairTreatsMissingEvidenceAsInconclusive(t *testing.T) {

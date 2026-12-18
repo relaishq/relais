@@ -695,7 +695,7 @@
       },
       {
         "File": "internal/releasecompat/generate.go",
-        "Function": "Generate",
+        "Function": "generate",
         "Old": "Reads: []uint32{uint32(echo)}, Writes: []uint32{uint32(echo)}",
         "New": "Reads: []int64{int64(echo)}, Writes: []int64{int64(echo)}"
       },

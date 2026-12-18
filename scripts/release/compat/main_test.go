@@ -112,7 +112,7 @@ func TestCheckRejectsFormatMutationWithoutManifestUpdate(t *testing.T) {
 
 func TestPreflightRefusalHasNoFileOrProcessChanges(t *testing.T) {
 	root := t.TempDir()
-	m, err := releasecompat.Generate("../../..", "0.3.0", strings.Repeat("a", 40), "linux", "arm64")
+	m, err := releasecompat.Generate("../../..", "0.5.0", strings.Repeat("a", 40), "linux", "arm64")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestMissingAndPreManifestFilesRefuseClearly(t *testing.T) {
 }
 func TestArtifactIdentityMismatchPrecedesBinaryExecution(t *testing.T) {
 	root := t.TempDir()
-	m, err := releasecompat.Generate("../../..", "0.3.0", strings.Repeat("a", 40), "linux", "arm64")
+	m, err := releasecompat.Generate("../../..", "0.5.0", strings.Repeat("a", 40), "linux", "arm64")
 	if err != nil {
 		t.Fatal(err)
 	}

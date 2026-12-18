@@ -65,11 +65,11 @@ PAIR_A_SOURCE ?=
 PAIR_B_VERSION ?=
 PAIR_B_SOURCE ?=
 PAIR_ARCHIVES = $(BIN_DIR)/release-pair-archives
-release-pair-source: ensure_bin_dir ## Build A and B with build-archives.sh from refs or clean checkouts (PAIR_*_SOURCE, stamped PAIR_*_VERSION), then run release-pair
+release-pair-source: ensure_bin_dir ## Build A and B with build-archives.sh from refs or clean checkouts (PAIR_*_SOURCE, stamped PAIR_*_VERSION), then run every pair drill
 	rm -rf $(PAIR_ARCHIVES)
 	./scripts/release/pair-archives.sh build "$(PAIR_A_VERSION)" "$(PAIR_A_SOURCE)" $(PAIR_ARCHIVES)/a
 	./scripts/release/pair-archives.sh build "$(PAIR_B_VERSION)" "$(PAIR_B_SOURCE)" $(PAIR_ARCHIVES)/b
-	$(MAKE) release-pair PAIR_A=$(PAIR_ARCHIVES)/a PAIR_B=$(PAIR_ARCHIVES)/b
+	./scripts/release/pair-drill.sh $(PAIR_ARCHIVES)/a $(PAIR_ARCHIVES)/b $(PAIR_FLAGS)
 
 ensure_bin_dir: ## Create bin directory if it doesn't exist
 	mkdir -p $(BIN_DIR)

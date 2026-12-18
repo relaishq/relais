@@ -42,6 +42,13 @@ type pairEvidence struct {
 	ExpectedCalls int
 	RelayMedia    string
 	RelayWindows  []pairWindow
+	// ExpectRelayHandover is false only when an injected start failure
+	// stopped the upgrade before the active relay changed.
+	ExpectRelayHandover bool
+	// StartFailure is a target process that did not start; the pool returned
+	// automatically. Unless the drill injected it, the pair fails.
+	StartFailure         string
+	StartFailureInjected bool
 	// Phases are the upgrade and rollback windows; each is judged alone.
 	Phases        []pairWindow
 	ObservedUntil time.Time
@@ -215,8 +222,11 @@ func judgeReleasePair(e pairEvidence) pairJudgement {
 	if e.ExpectedCalls <= 0 || len(e.Reports) != e.ExpectedCalls {
 		j.unknown("caller reports %d of %d", len(e.Reports), e.ExpectedCalls)
 	}
-	if len(e.RelayWindows) == 0 {
+	if e.ExpectRelayHandover && len(e.RelayWindows) == 0 {
 		j.unknown("no relay standby handover was observed")
+	}
+	if e.StartFailure != "" && !e.StartFailureInjected {
+		j.fail("target did not start, so the pool returned automatically: %s", strings.SplitN(e.StartFailure, "\n", 2)[0])
 	}
 	for _, name := range e.UnexpectedExits {
 		j.fail("%s exited unexpectedly before the observation boundary", name)

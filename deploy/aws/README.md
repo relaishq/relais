@@ -720,7 +720,14 @@ activate split admission while rolling the bridge for the first time.
 After the gate, freeze admissions and confirm survivor capacity. Apply the
 per-role procedures below in the emitted upgrade or rollback order. Lean rollout
 requires existing load to fit one worker and has no protection from a further
-worker failure; pause when capacity is insufficient. Pre-drain one worker while
+worker failure; refuse the rollout before any change when capacity is
+insufficient. If a target process does not start or become ready, stop it.
+Restart that slot on the release it ran before: for a worker, first wait until
+control reports it `dead` and call `/private/workers/{name}/replace` again; for
+a failed relay successor, start the previous relay on the same addresses. Then
+roll every other process back to that release with a fresh inventory and
+preflight before each step. The release pair drill proves this return for
+workers, the standby and active relay, and control. Pre-drain one worker while
 it stays running; verify local sessions, authoritative ownership, reservations
 and pending transfers are empty. Then stop it, wait until control reports `dead`,
 `recovering=false` and zero old calls, call `/private/workers/{name}/replace`,
@@ -739,12 +746,13 @@ record the tested older version and floors in that policy, run both upgrade and
 rollback tests, and regenerate `scripts/release/compatibility.json`. A floor alone
 never authorizes an unlisted version; semver proximity supplies no evidence.
 `0.0.0-dev` templates/manual CI artifacts can carry that policy but cannot
-authorize a live rollout. Stamp each #251 build with its own real release version.
-For example, build the first main revision as `0.4.0`; before building the second
-as `0.4.1`, nominate `0.4.0` in `tested_peers: ["self", "0.4.0"]` and set
-both floors to `0.4.0`. Regenerate the template, then build and test that candidate
+authorize a live rollout. Stamp each build with its own real release version, no
+older than the floors. For example, main nominates `0.5.0` in
+`tested_peers: ["0.5.0", "self"]` with both floors at `0.5.0`, so the next
+release (say `0.5.1`) may run beside and roll back to v0.5.0 and nothing older.
+Regenerate the template, then build and test that candidate
 pair in both directions before publishing or using its allowed verdict, with the
-[release pair test](../../scripts/release/README.md) as the required evidence. Without
+[release pair drill](../../scripts/release/README.md#release-pair-drill) as the required evidence. Without
 this policy change, two different main builds refuse with `unsupported_pair`.
 Nominating a peer records a compatibility claim; it is not test evidence.
 
