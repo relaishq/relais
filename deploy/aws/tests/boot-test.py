@@ -422,6 +422,7 @@ masterauth {self.passwords['admin']}
             expected = {'relais-prepare.service', *('relais-' + c + '.service' for c in config['components'])}
             if 'relay' in config['components']: expected.add('relais-relay-standby.service')
             assert {p.name for p in (image / 'etc/systemd/system').iterdir()} == expected
+            assert (image / 'opt/relais/boot/alerts.py').exists() == ('control' in config['components'])
         source.write_text(original)
         print('PASS: real UserData installs only each host role binaries/units; all executable ancestors searchable')
 

@@ -1949,7 +1949,13 @@ Resources:
             dimension: the stack name. It never publishes addresses, names, call
             identifiers, keys or text. It fails open: every failure is one log line and
             exit status 0, and nothing here waits on or changes control.
+
+            Call setup counts are deltas against a baseline in STATE_DIRECTORY. The
+            baseline moves only after CloudWatch accepts a publication, so a failed or
+            timed-out publication is counted again later: a duplicate is the safe error,
+            a lost failure is not. A dry run never writes the baseline.
             """
+            import http.client
             import ipaddress
             import json
             import math
@@ -1958,7 +1964,7 @@ Resources:
             import re
             import subprocess
             import sys
-            import urllib.error
+            import time
             import urllib.request
 
             NAMESPACE = 'Relais'
@@ -1968,12 +1974,21 @@ Resources:
             METRICS_LIMIT = 1 << 20
             STACK = re.compile(r'[A-Za-z][A-Za-z0-9-]{0,127}')
             REGION = re.compile(r'[a-z]{2}(-[a-z]+)+-[0-9]+')
-            SAMPLE = re.compile(r'([A-Za-z_:][A-Za-z0-9_:]*(?:\{[^}]*\})?) (\S+)(?: \S+)?')
-            COUNTERS = {'CallSetupFailures': 'relais_control_call_errors_total',
-                        'CallSetupSuccesses': 'relais_control_calls_total'}
+            NAME = re.compile(r'[A-Za-z_:][A-Za-z0-9_:]*')
+            SAMPLE = re.compile(r'([A-Za-z_:][A-Za-z0-9_:]*(?:\{[^}]*\})?) (\S+)(?: -?[0-9]+)?')
+            SETUPS = 'relais_control_call_setups_total'
+            COUNTERS = {'CallSetupFailures': SETUPS + '{outcome="failed"}',
+                        'CallSetupSuccesses': SETUPS + '{outcome="answered"}'}
+            START = 'relais_control_start_time_seconds'
             READY_WORKERS = 'relais_control_pool_workers{state="ready"}'
             POOL_STALE = 'relais_control_pool_sample_stale'
             STORE_LEASE = 'relais_control_store_lease_healthy'
+            # Only these families are read; a malformed or repeated sample of one of them
+            # makes the whole scrape unknown. Other families are not parsed.
+            FAMILIES = {SETUPS, START, 'relais_control_pool_workers', POOL_STALE, STORE_LEASE}
+            # Counts older than this are not published: an alarm window must not receive
+            # failures that accumulated while the probe could not publish.
+            MAX_GAP = 180
 
 
             def log(message):
@@ -1982,12 +1997,19 @@ Resources:
 
 
             def fetch(base, path, limit):
+                """Return the complete body, or None for any transport or size problem."""
                 try:
                     with urllib.request.urlopen(base + path, timeout=HTTP_TIMEOUT) as response:
                         body = response.read(limit + 1)
-                except (OSError, ValueError):
+                        length = response.headers.get('Content-Length')
+                except (OSError, ValueError, http.client.HTTPException):
                     return None
-                return body if len(body) <= limit else None
+                if len(body) > limit:
+                    return None
+                # A body cut short of its declared length is not a response.
+                if length is not None and (not length.isdigit() or int(length) != len(body)):
+                    return None
+                return body
 
 
             def health_state(base):
@@ -2006,61 +2028,107 @@ Resources:
                 return state, True
 
 
+            def whole(value):
+                """A count: a finite, nonnegative whole number that is not a boolean."""
+                return (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                        and value >= 0 and value == int(value))
+
+
+            def flag(value):
+                return value in (0, 1)
+
+
+            # Each value read must be in its domain, or the scrape is unknown.
+            DOMAINS = {COUNTERS['CallSetupFailures']: whole, COUNTERS['CallSetupSuccesses']: whole,
+                       START: lambda v: math.isfinite(v) and v > 0, READY_WORKERS: whole,
+                       POOL_STALE: flag, STORE_LEASE: flag}
+
+
+            def parse_metrics(text):
+                """Return the samples of FAMILIES, or None if any of them is malformed."""
+                values = {}
+                for line in text.splitlines():
+                    name = NAME.match(line)
+                    if line.startswith('#') or name is None or name.group(0) not in FAMILIES:
+                        continue
+                    match = SAMPLE.fullmatch(line)
+                    if match is None or match.group(1) in values:
+                        return None
+                    try:
+                        value = float(match.group(2))
+                    except ValueError:
+                        return None
+                    if match.group(1) in DOMAINS and not DOMAINS[match.group(1)](value):
+                        return None
+                    values[match.group(1)] = value
+                return values
+
+
             def control_metrics(base):
                 body = fetch(base, '/metrics', METRICS_LIMIT)
                 if body is None:
                     log('control metrics unavailable')
                     return None
-                values = {}
-                for line in body.decode('utf-8', 'replace').splitlines():
-                    match = SAMPLE.fullmatch(line)
-                    if match is None:
-                        continue
-                    try:
-                        value = float(match.group(2))
-                    except ValueError:
-                        continue
-                    if math.isfinite(value):
-                        values[match.group(1)] = value
+                values = parse_metrics(body.decode('utf-8', 'replace'))
+                if values is None:
+                    log('control metrics unreadable')
                 return values
 
 
-            def load_previous(path):
-                if path is None:
+            def scrape_counters(metrics):
+                """Return the baseline from one complete scrape, or None."""
+                if metrics is None or START not in metrics or not all(c in metrics for c in COUNTERS.values()):
                     return None
+                return {'start': metrics[START], **{metric: int(metrics[c]) for metric, c in COUNTERS.items()}}
+
+
+            def load_baseline(path):
                 try:
                     data = json.loads(path.read_text())
                 except (OSError, ValueError):
                     return None
-                if not isinstance(data, dict):
+                if not isinstance(data, dict) or set(data) != {'start', 'at', *COUNTERS}:
                     return None
-                counters = {name: data.get(name) for name in COUNTERS.values()}
-                if not all(isinstance(value, (int, float)) and value >= 0 for value in counters.values()):
+                for key in ('start', 'at'):
+                    value = data[key]
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                        return None
+                if not all(whole(data[metric]) for metric in COUNTERS):
                     return None
-                return counters
+                return data
 
 
-            def save_counters(path, metrics):
-                if path is None:
-                    return
-                counters = {name: metrics[name] for name in COUNTERS.values() if name in metrics}
-                if len(counters) != len(COUNTERS):
-                    return
+            def save_baseline(path, current, now):
                 try:
                     partial = path.with_suffix('.tmp')
-                    partial.write_text(json.dumps(counters))
+                    partial.write_text(json.dumps({**current, 'at': now}))
                     os.replace(partial, path)
                 except OSError:
                     log('counter state not saved')
 
 
-            def sample(state, metrics, previous):
+            def setup_counts(current, previous, now):
+                """Return the setup counts to publish now, both or neither."""
+                if current is None:
+                    return {}
+                if (previous is not None and previous['start'] == current['start'] and 0 <= now - previous['at'] <= MAX_GAP
+                        and all(current[m] >= previous[m] for m in COUNTERS)):
+                    return {m: current[m] - previous[m] for m in COUNTERS}
+                # Control started recently: everything it counted is recent. This also
+                # covers a restart, which resets both counters together.
+                if 0 <= now - current['start'] <= MAX_GAP:
+                    return {m: current[m] for m in COUNTERS}
+                return {}  # a long gap: start a new baseline without publishing old counts
+
+
+            def sample(state, metrics, relay_pair):
                 """Return metric name -> number; an unknown value is left out."""
                 values = {'ProbeHeartbeat': 1}
                 values['ControlServing'] = 1 if state in ('serving', 'relay_redundancy_missing') else 0
-                if state == 'serving':
+                # Control checks redundancy only with two relays; one relay has none.
+                if relay_pair and state == 'serving':
                     values['RelayRedundancy'] = 1
-                elif state == 'relay_redundancy_missing':
+                elif relay_pair and state == 'relay_redundancy_missing':
                     values['RelayRedundancy'] = 0
                 if metrics is None:
                     return values
@@ -2069,13 +2137,7 @@ Resources:
                     values['PlaceableWorkers'] = metrics[READY_WORKERS]
                 # Releases without the gauge report nothing: unknown is never healthy.
                 if STORE_LEASE in metrics:
-                    values['StoreLeaseHealthy'] = 1 if metrics[STORE_LEASE] == 1 else 0
-                if previous is not None:
-                    for metric, counter in COUNTERS.items():
-                        if counter in metrics:
-                            now, before = metrics[counter], previous[counter]
-                            # A smaller value means control restarted: count from zero.
-                            values[metric] = now - before if now >= before else now
+                    values['StoreLeaseHealthy'] = metrics[STORE_LEASE]
                 return values
 
 
@@ -2085,6 +2147,7 @@ Resources:
 
 
             def publish(region, data):
+                """Return True only when CloudWatch accepted the data."""
                 command = ['aws', 'cloudwatch', 'put-metric-data', '--region', region, '--namespace', NAMESPACE,
                            '--metric-data', json.dumps(data), '--cli-connect-timeout', '5', '--cli-read-timeout', '10',
                            '--no-cli-pager', '--no-cli-auto-prompt']
@@ -2093,12 +2156,14 @@ Resources:
                                             stderr=subprocess.DEVNULL, timeout=PUBLISH_TIMEOUT, check=False)
                 except subprocess.TimeoutExpired:
                     log('publish timed out')
-                    return
+                    return False
                 except OSError:
                     log('publish command unavailable')
-                    return
+                    return False
                 if result.returncode != 0:
                     log('publish failed: exit status ' + str(result.returncode))
+                    return False
+                return True
 
 
             def settings(environ):
@@ -2136,14 +2201,17 @@ Resources:
                 state, answered = health_state(base)
                 # One log line per failure: an unreachable control is not asked twice.
                 metrics = control_metrics(base) if answered else None
-                values = sample(state, metrics, load_previous(path))
-                if metrics is not None:
-                    save_counters(path, metrics)
+                values = sample(state, metrics, bool(environ.get('RELAY_TWO_PRIVATE')))
+                now = time.time()
+                current = scrape_counters(metrics)
+                if path is not None:
+                    values.update(setup_counts(current, load_baseline(path), now))
                 data = metric_data(stack, values)
                 if dry_run:
                     print(json.dumps({'Namespace': NAMESPACE, 'MetricData': data}, sort_keys=True))
                     return
-                publish(region, data)
+                if publish(region, data) and current is not None and path is not None:
+                    save_baseline(path, current, now)
 
 
             def main(argv, environ):
@@ -2331,6 +2399,9 @@ Resources:
                 units.add('relais-relay-standby.service')
             for name, entry in {**common, **host}.items():
                 if name.startswith('/etc/systemd/system/') and Path(name).name not in units:
+                    continue
+                # The alert probe reads control on its own host; no other host keeps it.
+                if name == '/opt/relais/boot/alerts.py' and 'control' not in components:
                     continue
                 path = root / name.lstrip('/')
                 if not path.parent.exists():

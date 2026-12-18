@@ -311,6 +311,18 @@ the store acknowledges control's lease again, then 1. It does not depend on
 failure reporting. Before control's first lease reply, and without a lease
 store, the metric is omitted: read its absence as unknown, never as healthy.
 
+`relais_control_call_setups_total{outcome="answered|failed"}` counts public
+call setups (warm `POST /calls` and reserved signal creates) once each, at the
+result the caller gets: `answered`, or `failed` when control refuses the call
+or ends it before an answer. A pending result is not counted, and a retry with
+the same request key replays the recorded result without counting it again. A
+reserved create without a launcher that finds no worker counts as `failed`; one
+with a launcher waits for a started worker and is not counted while it waits.
+`relais_control_calls_total` and `relais_control_call_errors_total` count
+internal creates instead; a create that the public path then ends is a created
+call there. `relais_control_start_time_seconds` is the Unix time the control
+process started; a new value means every control counter restarted from zero.
+
 ## Worker read-loop metric
 
 A worker's private `/metrics` serves `relais_worker_*` counters and gauges, such

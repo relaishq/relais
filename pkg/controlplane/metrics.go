@@ -14,6 +14,20 @@ type planeMetrics struct {
 	calls, callErrors, moves, moveErrors           atomic.Uint64
 	takeovers, takeoverErrors, drains, drainErrors atomic.Uint64
 	detections, uncertainMoveResumes               atomic.Uint64
+	// setupAnswered and setupFailed count public call setups once, at the
+	// result the caller gets; calls and callErrors count internal creates.
+	setupAnswered, setupFailed atomic.Uint64
+	started                    time.Time // identifies this control process to scrapers
+}
+
+// countSetup records one public call setup at its final result: an answer,
+// or a failure that ends the attempt. A pending result is not final.
+func (p *Plane) countSetup(answered bool) {
+	if answered {
+		p.metrics.setupAnswered.Add(1)
+	} else {
+		p.metrics.setupFailed.Add(1)
+	}
 }
 
 // countLossLocked records one definitive call loss by its terminal cause.
@@ -53,6 +67,14 @@ func (p *Plane) metricSamples() []metrics.Sample {
 	pool := p.poolLocked(time.Now())
 	p.mu.Unlock()
 	losses = append(losses, poolMetrics(pool)...)
+	for outcome, n := range map[string]uint64{"answered": p.metrics.setupAnswered.Load(), "failed": p.metrics.setupFailed.Load()} {
+		sample := metrics.Counter("relais_control_call_setups_total", "Public call setups by final result, counted once per call: answered, or failed (refused, or ended before an answer). Pending results are not counted.", n)
+		sample.Labels = prometheus.Labels{"outcome": outcome}
+		losses = append(losses, sample)
+	}
+	start := metrics.Gauge("relais_control_start_time_seconds", "Unix time this control process started; a new value means its counters restarted from zero.", 0)
+	start.Value = float64(p.metrics.started.UnixNano()) / 1e9
+	losses = append(losses, start)
 	// Absent until control's first lease reply, and without a lease store:
 	// an alert must read absence as unknown, never as healthy.
 	if p.restart != nil {

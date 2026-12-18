@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -62,22 +61,30 @@ func (p *storeProxy) serve() {
 			continue
 		}
 		server, err := net.Dial("tcp", p.target)
-		if err != nil {
+		if err != nil || !p.admit(client, server) {
 			_ = client.Close()
+			if server != nil {
+				_ = server.Close()
+			}
 			continue
 		}
-		p.track(client, server)
 		go func() { _, _ = io.Copy(server, client); _ = server.Close() }()
 		go func() { _, _ = io.Copy(client, server); _ = client.Close() }()
 	}
 }
 
-func (p *storeProxy) track(conns ...net.Conn) {
+// admit tracks a dialed pair unless a cut began during the dial. The check is
+// under the same lock as Cut's close, so no pair outlives a cut.
+func (p *storeProxy) admit(conns ...net.Conn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.cut.Load() {
+		return false
+	}
 	for _, c := range conns {
 		p.conns[c] = struct{}{}
 	}
+	return true
 }
 
 func (p *storeProxy) closeAll() {
@@ -91,13 +98,25 @@ func (p *storeProxy) closeAll() {
 
 // Cut refuses new store connections and closes the open ones.
 func (p *storeProxy) Cut() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.cut.Store(true)
-	p.closeAll()
+	for c := range p.conns {
+		_ = c.Close()
+	}
+	clear(p.conns)
 }
 
 func (p *storeProxy) Restore() { p.cut.Store(false) }
 
 type probeOutput map[string]float64
+
+// is reports whether the probe published name with exactly want. A missing
+// number is unknown, never zero.
+func (o probeOutput) is(name string, want float64) bool {
+	got, ok := o[name]
+	return ok && got == want
+}
 
 // runAlertProbe runs the shipped probe once, in dry-run mode, against control
 // and returns its numbers. It fails the test on anything but numbers under the
@@ -108,9 +127,11 @@ func runAlertProbe(t *testing.T, ctx context.Context, controlURL, state string) 
 	require.NoError(t, err)
 	host, port, err := net.SplitHostPort(parsed.Host)
 	require.NoError(t, err)
-	cmd := exec.CommandContext(ctx, "python3", "-I", "../../deploy/aws/boot/alerts.py", "--dry-run")
+	// A dry run never writes the baseline in state, so each call setup count
+	// is the total since control started (control is minutes old here).
+	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "../../deploy/aws/boot/alerts.py", "--dry-run")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "CONTROL_PRIVATE=" + host, "CONTROL_HTTP_PORT=" + port,
-		"RELAIS_STACK=relais-drill", "AWS_REGION=us-east-1", "STATE_DIRECTORY=" + state}
+		"RELAIS_STACK=relais-drill", "AWS_REGION=us-east-1", "STATE_DIRECTORY=" + state, "RELAY_TWO_PRIVATE=" + host}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	require.NoError(t, cmd.Run(), "the probe always exits 0: %s", stderr.String())
@@ -132,23 +153,47 @@ func runAlertProbe(t *testing.T, ctx context.Context, controlURL, state string) 
 		require.Equal(t, "Count", m.Unit)
 		out[m.MetricName] = m.Value
 	}
-	require.Equal(t, 1.0, out["ProbeHeartbeat"])
+	require.True(t, out.is("ProbeHeartbeat", 1))
 	return out
 }
 
-// awaitProbe reruns the probe until want holds, within probeBound of the fault.
+// pollProbe reruns the probe until want holds. A sample that finishes after
+// bound does not count, even when it matches.
+func pollProbe(run func() probeOutput, want func(probeOutput) bool, fault time.Time, bound, interval time.Duration) (probeOutput, bool) {
+	for {
+		last := run()
+		if time.Since(fault) > bound {
+			return last, false
+		}
+		if want(last) {
+			return last, true
+		}
+		time.Sleep(interval)
+	}
+}
+
+// awaitProbe requires want to hold within probeBound of the fault.
 func awaitProbe(t *testing.T, ctx context.Context, controlURL, state, class string, fault time.Time, want func(probeOutput) bool) probeOutput {
 	t.Helper()
-	var last probeOutput
-	for {
-		last = runAlertProbe(t, ctx, controlURL, state)
-		if want(last) {
-			t.Logf("%s: probe signal after %v", class, time.Since(fault).Round(10*time.Millisecond))
-			return last
-		}
-		require.Less(t, time.Since(fault), probeBound, "%s: probe output %v", class, last)
-		time.Sleep(250 * time.Millisecond)
-	}
+	last, ok := pollProbe(func() probeOutput { return runAlertProbe(t, ctx, controlURL, state) }, want, fault, probeBound, 250*time.Millisecond)
+	require.True(t, ok, "%s: no matching probe output within %v; last %v", class, probeBound, last)
+	t.Logf("%s: probe signal after %v", class, time.Since(fault).Round(10*time.Millisecond))
+	return last
+}
+
+// The drill's checks fail on a missing number and on a late match.
+func TestAlertProbeChecksNeedPresenceAndTime(t *testing.T) {
+	require.False(t, probeOutput{}.is("RelayRedundancy", 0), "missing is not zero")
+	require.True(t, probeOutput{"RelayRedundancy": 0}.is("RelayRedundancy", 0))
+	missing := func() probeOutput { return probeOutput{"ProbeHeartbeat": 1, "ControlServing": 1} }
+	zero := func(o probeOutput) bool { return o.is("PlaceableWorkers", 0) }
+	_, ok := pollProbe(missing, zero, time.Now(), 50*time.Millisecond, time.Millisecond)
+	require.False(t, ok, "a phase whose number is missing fails")
+	late := func() probeOutput { time.Sleep(20 * time.Millisecond); return probeOutput{"PlaceableWorkers": 0} }
+	_, ok = pollProbe(late, zero, time.Now(), 10*time.Millisecond, time.Millisecond)
+	require.False(t, ok, "a match after the bound fails")
+	_, ok = pollProbe(late, zero, time.Now(), time.Second, time.Millisecond)
+	require.True(t, ok)
 }
 
 // TestDefaultAlertSignalDrills drives one fault per default-alert class
@@ -167,15 +212,17 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	})
 	state := t.TempDir()
 	start := time.Now()
-	awaitProbe(t, ctx, s.controlURL, state, "baseline", start, func(o probeOutput) bool {
-		return o["ControlServing"] == 1 && o["RelayRedundancy"] == 1 && o["PlaceableWorkers"] == 2 && o["StoreLeaseHealthy"] == 1
+	baseline := awaitProbe(t, ctx, s.controlURL, state, "baseline", start, func(o probeOutput) bool {
+		return o.is("ControlServing", 1) && o.is("RelayRedundancy", 1) && o.is("PlaceableWorkers", 2) && o.is("StoreLeaseHealthy", 1) &&
+			o.is("CallSetupFailures", 0) && o.is("CallSetupSuccesses", 0)
 	})
+	require.Len(t, baseline, 7, "every class number is known: %v", baseline)
 
 	// Relay redundancy missing: one of the two relay slots stops taking calls.
 	fault := time.Now()
 	require.NoError(t, privateapi.Do(ctx, http.DefaultClient, s.controlURL, "POST", "/relays/second/drain", nil, nil, controlplane.RemoteErrors))
 	awaitProbe(t, ctx, s.controlURL, state, "relay redundancy missing", fault, func(o probeOutput) bool {
-		return o["RelayRedundancy"] == 0 && o["ControlServing"] == 1
+		return o.is("RelayRedundancy", 0) && o.is("ControlServing", 1)
 	})
 
 	// No placeable worker: both workers die.
@@ -185,36 +232,34 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 		<-worker.Done()
 	}
 	awaitProbe(t, ctx, s.controlURL, state, "no placeable worker", fault, func(o probeOutput) bool {
-		return o["PlaceableWorkers"] == 0 && o["ControlServing"] == 0
+		return o.is("PlaceableWorkers", 0) && o.is("ControlServing", 0)
 	})
 
-	// Repeated call setup failures: three offers with nowhere to go.
-	baseline := runAlertProbe(t, ctx, s.controlURL, state)
-	require.Equal(t, 0.0, baseline["CallSetupFailures"])
+	// Repeated call setup failures: three valid offers through the public,
+	// authenticated signal path, with no worker to take them.
+	offer, err := os.ReadFile("../../pkg/callharness/testdata/chrome-offer.sdp")
+	require.NoError(t, err)
+	caller := &http.Client{Transport: authenticatedTransport{base: s.transport}, Timeout: 10 * time.Second}
+	fault = time.Now()
 	for range 3 {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+"/calls", strings.NewReader("v=0\r\n"))
-		require.NoError(t, err)
-		req.Header.Set("Content-Type", "application/sdp")
-		resp, err := http.DefaultClient.Do(req)
-		require.NoError(t, err)
-		_ = resp.Body.Close()
-		require.GreaterOrEqual(t, resp.StatusCode, 400, "a refused call setup")
+		resp, body := request(t, caller, http.MethodPost, s.signalURL+"/calls", string(offer), "")
+		require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "a refused call setup: %s", body)
+		require.Contains(t, body, "startup_unavailable")
 	}
-	failed := runAlertProbe(t, ctx, s.controlURL, state)
-	require.Equal(t, 3.0, failed["CallSetupFailures"])
-	require.Equal(t, 0.0, failed["CallSetupSuccesses"])
+	awaitProbe(t, ctx, s.controlURL, state, "call setup failures", fault, func(o probeOutput) bool {
+		return o.is("CallSetupFailures", 3) && o.is("CallSetupSuccesses", 0)
+	})
 
 	// Store requirement not met: the store stops answering control.
 	fault = time.Now()
 	proxy.Cut()
 	awaitProbe(t, ctx, s.controlURL, state, "store unavailable", fault, func(o probeOutput) bool {
-		v, ok := o["StoreLeaseHealthy"]
-		return ok && v == 0
+		return o.is("StoreLeaseHealthy", 0)
 	})
 	fault = time.Now()
 	proxy.Restore()
 	awaitProbe(t, ctx, s.controlURL, state, "store recovered", fault, func(o probeOutput) bool {
-		return o["StoreLeaseHealthy"] == 1
+		return o.is("StoreLeaseHealthy", 1)
 	})
 
 	// Control unavailable: only the heartbeat and ControlServing=0 remain.
@@ -222,7 +267,7 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	require.NoError(t, s.control.SignalGroup(syscall.SIGKILL))
 	<-s.control.Done()
 	gone := awaitProbe(t, ctx, s.controlURL, state, "control unavailable", fault, func(o probeOutput) bool {
-		return o["ControlServing"] == 0
+		return o.is("ControlServing", 0)
 	})
 	require.Equal(t, probeOutput{"ProbeHeartbeat": 1, "ControlServing": 0}, gone, "nothing else is known without control")
 	client := &http.Client{Transport: s.transport, Timeout: 5 * time.Second}
