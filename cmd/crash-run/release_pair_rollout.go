@@ -130,6 +130,8 @@ type pairStartFailure struct {
 	Participant, Role string
 	// Active marks a relay successor that failed after the active relay stopped.
 	Active bool
+	// Injected is set where the drill's fault actually fired, never inferred.
+	Injected bool
 	// Stop ends the failed process, if one started, before its slot is reused.
 	Stop func()
 	Err  error
