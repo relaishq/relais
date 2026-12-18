@@ -1,7 +1,8 @@
 name: Release pair
 
-# Required evidence before publishing a release that nominates an older peer
-# (scripts/release/README.md). Run it by hand from Actions; it never publishes.
+# Run by hand from Actions to try a pair before nominating it, or to repeat the
+# release check's drills (release.yml runs them for every release tag). It
+# never publishes.
 on:
   workflow_dispatch:
     inputs:
@@ -34,7 +35,7 @@ on:
         type: string
         default: ''
       expect_refusal:
-        description: Optional negative control, for example unsupported_pair; requires that refusal before any change
+        description: Optional negative control, for example unsupported_pair; runs only this refusal check instead of every drill
         required: false
         type: string
         default: ''
@@ -45,7 +46,7 @@ permissions:
 jobs:
   pair:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
@@ -77,7 +78,7 @@ jobs:
           }
           collect "$VERSION_A" "$REF_A" pair-archives/a
           collect "$VERSION_B" "$REF_B" pair-archives/b
-      - name: Upgrade A to B and roll back with live calls
+      - name: Upgrade, roll back, return automatically from a failed start and refuse short capacity
         env:
           SHA256_A: ${{ inputs.sha256_a }}
           SHA256_B: ${{ inputs.sha256_b }}
@@ -90,8 +91,12 @@ jobs:
           [[ -z $EXPECT_REFUSAL || $EXPECT_REFUSAL =~ ^[a-z_]+$ ]] || { echo 'invalid refusal code' >&2; exit 2; }
           [ -z "$SHA256_A" ] || flags="$flags -pair-a-sha256 $SHA256_A"
           [ -z "$SHA256_B" ] || flags="$flags -pair-b-sha256 $SHA256_B"
-          [ -z "$EXPECT_REFUSAL" ] || flags="$flags -pair-expect-refusal $EXPECT_REFUSAL"
-          make release-pair PAIR_A=pair-archives/a PAIR_B=pair-archives/b PAIR_FLAGS="$flags"
+          if [ -n "$EXPECT_REFUSAL" ]; then
+            make release-pair PAIR_A=pair-archives/a PAIR_B=pair-archives/b PAIR_FLAGS="$flags -pair-expect-refusal $EXPECT_REFUSAL"
+          else
+            # shellcheck disable=SC2086 # flags is a list of crash-run arguments
+            ./scripts/release/pair-drill.sh pair-archives/a pair-archives/b $flags
+          fi
       - name: Upload pair evidence and logs
         if: always()
         uses: actions/upload-artifact@v7

@@ -24,7 +24,7 @@ func TestWorkerRegistrationRefusesPublishedUnauthenticatedPeers(t *testing.T) {
 	for _, version := range []string{"0.3.0", "0.3.1"} {
 		t.Run(version, func(t *testing.T) {
 			old := publishedManifest(t, version)
-			next, err := Generate("../..", "0.4.2", strings.Repeat("f", 40), old.OS, old.Arch)
+			next, err := generateFromTree("0.4.2", strings.Repeat("f", 40), old.OS, old.Arch)
 			if err != nil {
 				t.Fatal(err)
 			}

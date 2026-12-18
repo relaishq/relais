@@ -8,7 +8,7 @@ import (
 )
 
 func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
-	m, err := Generate("../..", "0.3.2", strings.Repeat("f", 40), "darwin", "arm64")
+	m, err := generateFromTree("0.3.2", strings.Repeat("f", 40), "darwin", "arm64")
 	require.NoError(t, err)
 	// Contract 3 adds the ADR 0016 confirmation record (relay_confirmation and
 	// relay_confirmation_state). Contract 4 adds atomic worker retirement for
@@ -63,7 +63,7 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 }
 
 func TestDefaultSignalRequiresReservedCreateContract(t *testing.T) {
-	m, err := Generate("../..", "0.3.2", strings.Repeat("f", 40), "darwin", "arm64")
+	m, err := generateFromTree("0.3.2", strings.Repeat("f", 40), "darwin", "arm64")
 	require.NoError(t, err)
 	for _, profile := range []string{"default", "wake"} {
 		require.Contains(t, m.Roles["signal"][profile].Formats["private_http"].Writes, m.HTTPContract)

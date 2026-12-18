@@ -48,10 +48,11 @@ func cleanPairReport() *callharness.Report {
 func cleanPairEvidence() pairEvidence {
 	return pairEvidence{
 		Reports: []*callharness.Report{cleanPairReport()}, ExpectedCalls: 1, RelayMedia: "127.0.0.1:4000",
-		RelayWindows:  []pairWindow{{Kind: "relay", Start: pairStart.Add(20 * time.Second), End: pairStart.Add(20*time.Second + 90*time.Millisecond)}},
-		Phases:        []pairWindow{{Kind: "upgrade", Start: pairStart, End: pairStart.Add(30 * time.Second)}, {Kind: "rollback", Start: pairStart.Add(30 * time.Second), End: pairStart.Add(time.Minute)}},
-		ObservedUntil: pairStart.Add(time.Minute),
-		Observations:  []pairObservation{{Label: "boot", Calls: 1}, {Label: "final", Calls: 1}},
+		RelayWindows:        []pairWindow{{Kind: "relay", Start: pairStart.Add(20 * time.Second), End: pairStart.Add(20*time.Second + 90*time.Millisecond)}},
+		ExpectRelayHandover: true,
+		Phases:              []pairWindow{{Kind: "upgrade", Start: pairStart, End: pairStart.Add(30 * time.Second)}, {Kind: "rollback", Start: pairStart.Add(30 * time.Second), End: pairStart.Add(time.Minute)}},
+		ObservedUntil:       pairStart.Add(time.Minute),
+		Observations:        []pairObservation{{Label: "boot", Calls: 1}, {Label: "final", Calls: 1}},
 	}
 }
 
@@ -184,6 +185,17 @@ func TestJudgeReleasePairGatesEachPhaseSeparately(t *testing.T) {
 	}
 	require.Equal(t, 25*time.Millisecond, pairP95(pooled), "a whole-run p95 would pass")
 	requirePairOutcome(t, e, "fail", "rollback: audio planned-move p95 gap 200ms")
+}
+
+// A worker that fails to start stops the upgrade before any relay step, so
+// that run has no handover to judge; every other gate still applies.
+func TestJudgeReleasePairNeedsNoHandoverBeforeTheRelayStep(t *testing.T) {
+	e := cleanPairEvidence()
+	e.RelayWindows, e.ExpectRelayHandover = nil, false
+	e.Phases[1].Kind = "automatic-rollback"
+	requirePairOutcome(t, e, "pass", "")
+	e.Reports[0].Moves = e.Reports[0].Moves[:1]
+	requirePairOutcome(t, e, "inconclusive", "automatic-rollback: no planned-move evidence")
 }
 
 func TestJudgeReleasePairTreatsMissingEvidenceAsInconclusive(t *testing.T) {

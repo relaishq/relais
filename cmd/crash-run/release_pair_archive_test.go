@@ -122,10 +122,25 @@ func TestFindPairArchiveSelectsTheHostArchive(t *testing.T) {
 }
 
 // The uploaded evidence keeps the verdict, inventories and logs, and drops
-// only extracted archive binaries. Patterns are matched per path segment, as
-// the artifact action does for single-star globs.
+// only extracted archive binaries, in the manual pair workflow and in the
+// release check. Patterns are matched per path segment, as the artifact
+// action does for single-star globs.
 func TestReleasePairWorkflowKeepsTheVerdictAndDropsBinaries(t *testing.T) {
-	data, err := os.ReadFile("../../.github/workflows/release-pair.yml")
+	for _, workflow := range []string{"release-pair.yml", "release.yml"} {
+		t.Run(workflow, func(t *testing.T) { requirePairEvidenceUpload(t, "../../.github/workflows/"+workflow) })
+	}
+}
+
+// A release draft exists only after the pair check passed for its tag.
+func TestReleaseDraftWaitsForThePairCheck(t *testing.T) {
+	data, err := os.ReadFile("../../.github/workflows/release.yml")
+	require.NoError(t, err)
+	require.Contains(t, string(data), "needs: [build, install-test, main-ci, release-pair]")
+	require.Contains(t, string(data), "run: python3 scripts/release/release_pair_check.py")
+}
+
+func requirePairEvidenceUpload(t *testing.T, workflow string) {
+	data, err := os.ReadFile(workflow)
 	require.NoError(t, err)
 	var excludes []string
 	for _, line := range strings.Split(string(data), "\n") {

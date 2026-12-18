@@ -214,9 +214,11 @@ not published releases.
 A live rollout that mixes two release versions needs a supported pair. The pair
 must be listed in `scripts/release/compatibility-policy.json`. Run
 `relais-compat preflight` from the new archive before each upgrade or rollback
-step. It refuses an unsupported pair. The release pair test proves a listed pair
-with live calls (`make release-pair`; see
-[release compatibility](../scripts/release/README.md)). The
+step. It refuses an unsupported pair. Every release tag runs the release pair
+drill against each listed pair before the release is drafted: upgrade and
+rollback with live calls, an automatic return when a new process fails to start,
+and a refusal when capacity is short (see
+[release compatibility](../scripts/release/README.md#release-pair-drill)). The
 [operator procedure](../deploy/aws/README.md#compatibility-gate-before-upgrade-or-rollback)
 gives the inventory and the role order. See also
 [ADR 0009](adr/0009-planned-move-export-replay.md#compatibility-and-upgrade-order).
@@ -233,7 +235,34 @@ archive's source tag, and let `relais-compat preflight` decide.
 
 Every release from v0.4.0 through v0.5.0 supports only itself. None joins a
 live pool with another release, and none can roll back to another release.
-Start a new pool or stack with v0.5.0.
+Start a new pool or stack with v0.5.0. The next release lists v0.5.0 as its
+tested peer, so a v0.5.0 pool can upgrade to it and roll back with live calls.
+
+### What live calls experience during an upgrade
+
+A rolling upgrade or rollback replaces one process at a time, in the order
+`relais-compat preflight` emits. Freeze new calls first. Each step has this
+effect on calls that are already live:
+
+| Step | Effect on live calls |
+| --- | --- |
+| Worker | Each call on the worker moves to the other worker: a short media pause, no lost audio or video, no ICE restart or renegotiation, same caller address. |
+| Relay | The staged standby takes over the same address: a media pause under 1 second. Some packets sent during the pause can be lost. |
+| Control | No media effect. Requests to create, move or end a call are refused until the new control is ready. No call is lost or taken over. |
+| Signaling | No media effect. The HTTPS frontend is unavailable until the new process listens. |
+
+On loopback, the release drill measured worker-move pauses of about one packet
+interval (20 ms audio, 33 ms video at p95). Relay pauses were 100 to 270 ms.
+Its gates are 150 ms at p95 for a move and 1 second for a relay pause. These
+are not cloud timing bounds.
+
+The other worker must hold every call while one worker is replaced. If it
+cannot, the rollout procedure refuses before it changes any process. If a new
+process fails to start, the procedure restarts that slot on the old release.
+Then it rolls every other process back to the old release, with the same effects
+per step. The release drill runs this procedure without an operator; the
+[operator procedure](../deploy/aws/README.md#compatibility-gate-before-upgrade-or-rollback)
+gives the same steps for a deployment.
 
 Stop this local topology before replacing its programs. Keep the state directory
 to reuse its secrets, then start with the new archive's `start.sh -state DIR`.

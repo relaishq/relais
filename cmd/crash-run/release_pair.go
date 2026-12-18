@@ -56,7 +56,14 @@ type pairTopology struct {
 	observations                                             []pairObservation
 	detail                                                   string
 	client                                                   *http.Client
+	// failStart names the participant whose next launch of failRelease
+	// receives an unknown flag, so that build exits before readiness.
+	failStart   string
+	failRelease *pairRelease
 }
+
+// pairInjectedStartFailure is an argument no Relais binary accepts.
+const pairInjectedStartFailure = "-release-pair-injected-start-failure"
 
 func pairWorkerName(i int) string { return "worker-" + strconv.Itoa(i) }
 
@@ -79,6 +86,10 @@ func newPairTopology(manager *clusterprocess.Manager, dir string, env []string, 
 
 func (t *pairTopology) launch(name, role string, release *pairRelease, env []string, args ...string) (*pairProc, error) {
 	t.launches++
+	if name == t.failStart && release == t.failRelease {
+		t.failStart = ""
+		args = append(args, pairInjectedStartFailure)
+	}
 	c, err := t.manager.Start(t.dir, fmt.Sprintf("%02d-%s-%s", t.launches, name, release.Version), env, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%s launch: %w", name, err)
@@ -178,7 +189,7 @@ func (t *pairTopology) startWorker(ctx context.Context, r *pairRelease, i int) (
 		return nil, err
 	}
 	if err := t.ready(ctx, p, 10*time.Second); err != nil {
-		return nil, err
+		return nil, &pairStartFailure{Participant: p.Name, Role: p.Role, Proc: p, Err: err}
 	}
 	if p.Ready.HTTP != "http://"+t.workerHTTP[i] {
 		return nil, fmt.Errorf("%s bound %s, not its fixed endpoint", p.Name, p.Ready.HTTP)
@@ -193,12 +204,14 @@ func (t *pairTopology) startControl(ctx context.Context, r *pairRelease) (time.D
 		return 0, err
 	}
 	if err := t.ready(ctx, p, 10*time.Second); err != nil {
-		return 0, err
+		return 0, &pairStartFailure{Participant: p.Name, Role: p.Role, Proc: p, Err: err}
+	}
+	// The listener line is not readiness; wait for the lease and rebuild.
+	if _, err := t.waitControl(ctx, 20*time.Second, "mutation readiness", func(s controlplane.Status) bool { return s.Ready }); err != nil {
+		return 0, &pairStartFailure{Participant: p.Name, Role: p.Role, Proc: p, Err: err}
 	}
 	t.control = p
-	// The listener line is not readiness; wait for the lease and rebuild.
-	_, err = t.waitControl(ctx, 20*time.Second, "mutation readiness", func(s controlplane.Status) bool { return s.Ready })
-	return time.Since(started), err
+	return time.Since(started), nil
 }
 
 func (t *pairTopology) startSignal(ctx context.Context, r *pairRelease) error {
@@ -211,10 +224,13 @@ func (t *pairTopology) startSignal(ctx context.Context, r *pairRelease) error {
 	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := p.Child.WaitLog(wait, "https="); err != nil {
-		return fmt.Errorf("signal readiness: %w", err)
+		return &pairStartFailure{Participant: p.Name, Role: p.Role, Proc: p, Err: fmt.Errorf("signal readiness: %w", err)}
+	}
+	if err := t.probeSignal(ctx, cert); err != nil {
+		return &pairStartFailure{Participant: p.Name, Role: p.Role, Proc: p, Err: err}
 	}
 	t.signal = p
-	return t.probeSignal(ctx, cert)
+	return nil
 }
 
 // probeSignal proves the authenticated HTTPS frontend reaches this control.
@@ -446,6 +462,71 @@ func (t *pairTopology) Preflight(ctx context.Context, target *pairRelease, pool 
 	return verdict, errors.Join(err, os.WriteFile(base+"-verdict.json", raw, 0600))
 }
 
+// CapacityShortfall applies the lean rollout rule before any mutation:
+// replacing one worker needs the other live and able to hold every call alone.
+func (t *pairTopology) CapacityShortfall(ctx context.Context) (string, error) {
+	s, err := t.controlStatus(ctx)
+	if err != nil {
+		return "", err
+	}
+	calls := 0
+	for i := range t.workers {
+		name := strconv.Itoa(i)
+		if !pairWorkerLive(s, name, time.Time{}) {
+			return "worker " + name + " is not live, so no survivor can absorb a drained worker's calls", nil
+		}
+		calls += pairCallsOn(s, name)
+	}
+	if calls > t.callCap {
+		return fmt.Sprintf("%d live calls exceed the %d-call cap of the one worker left during a replacement", calls, t.callCap), nil
+	}
+	return "", nil
+}
+
+// Restore stops the failed process and restarts its slot on previous, then
+// observes media for the settle time like every replacement step. The slot is
+// empty: a worker was drained and marked for replacement, control and
+// signaling had exited.
+func (t *pairTopology) Restore(ctx context.Context, failed *pairStartFailure, previous *pairRelease) error {
+	if failed.Proc != nil {
+		failed.Proc.Child.Stop()
+	}
+	var err error
+	switch failed.Role {
+	case "worker":
+		err = t.restoreWorker(ctx, failed.Participant, previous)
+	case "control":
+		_, err = t.startControl(ctx, previous)
+		t.observe(ctx, "after automatic return of control to "+previous.Version)
+	case "signal":
+		err = t.startSignal(ctx, previous)
+	default:
+		err = fmt.Errorf("no automatic return for %s %s", failed.Role, failed.Participant)
+	}
+	if err != nil {
+		return err
+	}
+	return t.pause(ctx, t.settle)
+}
+
+func (t *pairTopology) restoreWorker(ctx context.Context, participant string, previous *pairRelease) error {
+	for i := range t.workers {
+		if participant != pairWorkerName(i) {
+			continue
+		}
+		launched := time.Now()
+		next, err := t.startWorker(ctx, previous, i)
+		if err != nil {
+			return err
+		}
+		t.workers[i] = next
+		name := strconv.Itoa(i)
+		_, err = t.waitControl(ctx, 20*time.Second, "worker "+name+" rejoined", func(s controlplane.Status) bool { return pairWorkerLive(s, name, launched) })
+		return err
+	}
+	return fmt.Errorf("unknown worker %s", participant)
+}
+
 func (t *pairTopology) StandbyMissing() bool { return t.standby == nil }
 
 func (t *pairTopology) ReplenishStandby(ctx context.Context, target *pairRelease) error {
@@ -490,15 +571,12 @@ func (t *pairTopology) Apply(ctx context.Context, step releasecompat.Step, targe
 // replaceWorker drains a running worker, proves it empty, stops it, waits for
 // settled death, clears the sticky mark and rejoins the same endpoint.
 func (t *pairTopology) replaceWorker(ctx context.Context, i int, target *pairRelease) error {
-	name, peer := strconv.Itoa(i), strconv.Itoa(1-i)
+	name := strconv.Itoa(i)
 	status, err := t.controlStatus(ctx)
 	if err != nil {
 		return err
 	}
 	own := pairCallsOn(status, name)
-	if !pairWorkerLive(status, peer, time.Time{}) || own+pairCallsOn(status, peer) > t.callCap {
-		return fmt.Errorf("survivor %s cannot absorb %d calls (cap %d)", peer, own, t.callCap)
-	}
 	started := time.Now()
 	var drained controlplane.DrainResult
 	err = t.post(ctx, "http://"+t.controlAddr+"/workers/"+name+"/drain", &drained)
@@ -679,6 +757,16 @@ func runReleasePair(ctx context.Context, manager *clusterprocess.Manager, dir st
 	if o.Calls < 1 || o.Settle < 0 || o.Warmup < time.Second {
 		return errors.New("release-pair needs at least one call, a non-negative settle and a warmup of at least 1s")
 	}
+	if o.WorkerCallCap == 0 {
+		o.WorkerCallCap = o.Calls
+	}
+	if o.WorkerCallCap < 0 || (o.Calls+1)/2 > o.WorkerCallCap {
+		return fmt.Errorf("release-pair places %d calls on two workers; a worker call cap of %d cannot admit them", o.Calls, o.WorkerCallCap)
+	}
+	// worker-0 is the first B process: its failure leaves nothing to roll back.
+	if o.FailStart != "" && (o.FailStart != "worker-1" && o.FailStart != "control" || o.ExpectRefusal != "") {
+		return errors.New("release-pair -pair-fail-start accepts worker-1 or control and does not combine with -pair-expect-refusal")
+	}
 	a, err := openPairRelease(ctx, "A", o.A, o.ASHA256, dir)
 	if err != nil {
 		return err
@@ -725,10 +813,11 @@ func runReleasePair(ctx context.Context, manager *clusterprocess.Manager, dir st
 		return err
 	}
 	env := processEnv(hex.EncodeToString(key[:]), addr, "relais:pair:"+filepath.Base(dir)+":")
-	t, err := newPairTopology(manager, dir, env, hex.EncodeToString(token[:]), o.Calls, o.Settle)
+	t, err := newPairTopology(manager, dir, env, hex.EncodeToString(token[:]), o.WorkerCallCap, o.Settle)
 	if err != nil {
 		return err
 	}
+	t.failStart, t.failRelease = o.FailStart, b
 	defer t.close()
 	booted := time.Now()
 	if err := t.boot(ctx, a); err != nil {
@@ -801,15 +890,19 @@ func runReleasePair(ctx context.Context, manager *clusterprocess.Manager, dir st
 		return nil
 	}
 	upgradeStart := time.Now()
-	if err := pairRollout(ctx, t, b, "upgrade", record); err != nil {
+	failed, rollbackStart, err := pairRoundTrip(ctx, t, a, b, record)
+	if err != nil {
 		return err
 	}
-	rollbackStart := time.Now()
+	returnPhase := "rollback"
+	if failed != nil {
+		returnPhase = "automatic-rollback"
+	}
+	if o.FailStart != "" && (failed == nil || failed.Participant != o.FailStart) {
+		return fmt.Errorf("START FAILURE DRILL FAILED: expected B's %s to fail to start, got %v", o.FailStart, failed)
+	}
 	fmt.Printf("RELEASE_PAIR_PHASE operation=upgrade target=%s ms=%.1f\n", b, pairMillis(rollbackStart.Sub(upgradeStart)))
-	if err := pairRollout(ctx, t, a, "rollback", record); err != nil {
-		return err
-	}
-	fmt.Printf("RELEASE_PAIR_PHASE operation=rollback target=%s ms=%.1f\n", a, pairMillis(time.Since(rollbackStart)))
+	fmt.Printf("RELEASE_PAIR_PHASE operation=%s target=%s ms=%.1f\n", returnPhase, a, pairMillis(time.Since(rollbackStart)))
 	// The last worker rejoin settle is the consent and stability observation.
 	if err := t.pause(ctx, max(o.Settle, callharness.FreshnessPolicy{}.EvaluationWindow())); err != nil {
 		return err
@@ -817,7 +910,7 @@ func runReleasePair(ctx context.Context, manager *clusterprocess.Manager, dir st
 	t.observe(ctx, "final "+a.Version)
 	until := time.Now()
 	exits := t.unexpectedExits(store)
-	phases := []pairWindow{{Kind: "upgrade", Start: upgradeStart, End: rollbackStart}, {Kind: "rollback", Start: rollbackStart, End: until}}
+	phases := []pairWindow{{Kind: "upgrade", Start: upgradeStart, End: rollbackStart}, {Kind: returnPhase, Start: rollbackStart, End: until}}
 	stopMedia()
 	var mediaErr error
 	for range t.calls {
@@ -842,14 +935,21 @@ func runReleasePair(ctx context.Context, manager *clusterprocess.Manager, dir st
 	} else if err := os.WriteFile(filepath.Join(dir, "caller-reports.json"), encoded, 0600); err != nil {
 		return err
 	}
-	verdict := judgeReleasePair(pairEvidence{Reports: reports, ExpectedCalls: o.Calls, RelayMedia: t.relayMedia, RelayWindows: t.relayWindows, Phases: phases, ObservedUntil: until, Observations: t.observations, UnexpectedExits: exits})
+	// A worker start failure stops the upgrade before any relay step.
+	expectHandover := failed == nil || failed.Role != "worker"
+	verdict := judgeReleasePair(pairEvidence{Reports: reports, ExpectedCalls: o.Calls, RelayMedia: t.relayMedia, RelayWindows: t.relayWindows, ExpectRelayHandover: expectHandover, Phases: phases, ObservedUntil: until, Observations: t.observations, UnexpectedExits: exits})
 	fmt.Println(verdict.Summary())
+	startFailure := ""
+	if failed != nil {
+		startFailure = failed.Error()
+	}
 	encoded, err := json.MarshalIndent(struct {
 		A, B         *pairRelease
+		StartFailure string `json:",omitempty"`
 		Verdict      pairJudgement
 		RelayWindows []pairWindow
 		Ownership    []pairObservation
-	}{a, b, verdict, t.relayWindows, t.observations}, "", "  ")
+	}{a, b, startFailure, verdict, t.relayWindows, t.observations}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -858,6 +958,13 @@ func runReleasePair(ctx context.Context, manager *clusterprocess.Manager, dir st
 	}
 	if verdict.Outcome != "pass" {
 		return fmt.Errorf("release pair %s -> %s -> %s: %s", a.Version, b.Version, a.Version, verdict.Outcome)
+	}
+	if failed != nil && o.FailStart == "" {
+		return fmt.Errorf("release pair %s -> %s: %w; the pool returned to %s automatically with live calls intact", a.Version, b.Version, failed, a.Version)
+	}
+	if failed != nil {
+		fmt.Printf("RELEASE_PAIR_AUTOMATIC_ROLLBACK PASS %s -> %s (%s did not start) -> %s calls=%d\n", a.Version, b.Version, failed.Participant, a.Version, o.Calls)
+		return nil
 	}
 	fmt.Printf("RELEASE_PAIR PASS %s -> %s -> %s calls=%d\n", a.Version, b.Version, a.Version, o.Calls)
 	return nil

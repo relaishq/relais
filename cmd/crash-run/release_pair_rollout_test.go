@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +24,25 @@ type fakePairPool struct {
 	standbyGone  bool
 	stuck        bool
 	editPlan     func(*releasecompat.Verdict)
+	shortfall    string
+	failStart    string
+	failErr      error
+}
+
+func (f *fakePairPool) CapacityShortfall(context.Context) (string, error) {
+	f.log = append(f.log, "capacity")
+	return f.shortfall, nil
+}
+
+// Restore puts the failed slot back on previous; the fake keeps it there.
+func (f *fakePairPool) Restore(_ context.Context, failed *pairStartFailure, previous *pairRelease) error {
+	f.log = append(f.log, "restore "+failed.Participant)
+	for i, p := range f.participants {
+		if p.Name == failed.Participant {
+			f.participants[i].Version, f.participants[i].Commit = previous.Version, previous.Commit
+		}
+	}
+	return nil
 }
 
 func (f *fakePairPool) Inventory(context.Context) (pairPool, error) {
@@ -68,6 +88,12 @@ func (f *fakePairPool) Apply(_ context.Context, step releasecompat.Step, target 
 	if f.stuck {
 		return nil
 	}
+	if step.Participant == f.failStart && target.Label == "B" {
+		if f.failErr != nil {
+			return f.failErr
+		}
+		return &pairStartFailure{Participant: step.Participant, Role: step.Role, Err: errors.New("exited before readiness")}
+	}
 	for i, p := range f.participants {
 		if p.Name != step.Participant {
 			continue
@@ -109,8 +135,9 @@ func TestPairRolloutFollowsEmittedOrderWithPreflightBeforeEveryMutation(t *testi
 	require.Equal(t, []string{"apply worker-0", "apply worker-1", "apply relay-standby", "apply relay-active", "replenish", "apply control", "apply signal"}, appliedPairSteps(f.log))
 	for i, entry := range f.log {
 		if strings.HasPrefix(entry, "apply ") || entry == "replenish" {
-			require.Equal(t, "preflight", f.log[i-1], "every mutation follows a fresh preflight")
-			require.Equal(t, "inventory", f.log[i-2], "every preflight reads a fresh inventory")
+			require.Equal(t, "capacity", f.log[i-1], "every mutation follows a fresh capacity check")
+			require.Equal(t, "preflight", f.log[i-2], "every mutation follows a fresh preflight")
+			require.Equal(t, "inventory", f.log[i-3], "every preflight reads a fresh inventory")
 		}
 	}
 	require.Equal(t, "preflight", f.log[len(f.log)-1], "the final state is checked too")
@@ -134,6 +161,60 @@ func TestPairRolloutRefusalStopsBeforeMutation(t *testing.T) {
 		require.Len(t, appliedPairSteps(f.log), refuseAt-1, "the refused check authorizes nothing")
 		require.Equal(t, "preflight", f.log[len(f.log)-1])
 	}
+}
+
+func TestPairRolloutRefusesInsufficientCapacityBeforeMutation(t *testing.T) {
+	f := pairFakeTopology("0.3.0")
+	f.shortfall = "2 live calls exceed the 1-call cap"
+	err := pairRollout(context.Background(), f, &pairRelease{Version: "0.3.1", Commit: "new"}, "upgrade", func(pairCheck) {})
+	var refusal *pairRefusal
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, pairCapacityRefusal, refusal.Refusal.Code)
+	require.Equal(t, 1, refusal.Check)
+	require.Equal(t, []string{"inventory", "preflight", "capacity"}, f.log, "nothing changes after the refusal")
+}
+
+// B's control fails to start after workers and relays already run B. The
+// slot returns to A first, then the rollback returns every B participant,
+// with a fresh preflight and capacity check before each.
+func TestPairRoundTripReturnsToAWhenBFailsToStart(t *testing.T) {
+	f := pairFakeTopology("0.3.0")
+	f.failStart = "control"
+	a, b := &pairRelease{Label: "A", Version: "0.3.0", Commit: "old"}, &pairRelease{Label: "B", Version: "0.3.1", Commit: "new"}
+	var checks []pairCheck
+	failed, _, err := pairRoundTrip(context.Background(), f, a, b, func(c pairCheck) { checks = append(checks, c) })
+	require.NoError(t, err)
+	require.NotNil(t, failed)
+	require.Equal(t, "control", failed.Participant)
+	var steps []string
+	for _, entry := range f.log {
+		if strings.HasPrefix(entry, "apply ") || strings.HasPrefix(entry, "restore ") || entry == "replenish" {
+			steps = append(steps, entry)
+		}
+	}
+	require.Equal(t, []string{
+		"apply worker-0", "apply worker-1", "apply relay-standby", "apply relay-active", "replenish", "apply control",
+		"restore control",
+		"apply relay-standby", "apply relay-new", "apply worker-0", "apply worker-1",
+	}, steps)
+	for _, p := range f.participants {
+		require.Equal(t, "0.3.0", p.Version, "%s returned to A", p.Name)
+	}
+	restore := checks[6]
+	restore.Duration = 0
+	require.Equal(t, pairCheck{Operation: "automatic-rollback", Participant: "control", Role: "control", Action: "restore"}, restore)
+	require.Equal(t, "final-check", checks[len(checks)-1].Action)
+}
+
+// Only a start failure returns automatically; any other failed step stops
+// the drill where it is, for a person to read.
+func TestPairRoundTripStopsOnOtherStepFailures(t *testing.T) {
+	f := pairFakeTopology("0.3.0")
+	f.failStart, f.failErr = "worker-1", errors.New("drain move lost")
+	failed, _, err := pairRoundTrip(context.Background(), f, &pairRelease{Label: "A", Version: "0.3.0", Commit: "old"}, &pairRelease{Label: "B", Version: "0.3.1", Commit: "new"}, func(pairCheck) {})
+	require.ErrorContains(t, err, "drain move lost")
+	require.Nil(t, failed)
+	require.Equal(t, []string{"apply worker-0", "apply worker-1"}, appliedPairSteps(f.log))
 }
 
 // A plan of the right length that names control twice and omits signal must

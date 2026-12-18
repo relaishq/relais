@@ -42,6 +42,8 @@ type pairEvidence struct {
 	ExpectedCalls int
 	RelayMedia    string
 	RelayWindows  []pairWindow
+	// ExpectRelayHandover is false only when the rollout never reached a relay.
+	ExpectRelayHandover bool
 	// Phases are the upgrade and rollback windows; each is judged alone.
 	Phases        []pairWindow
 	ObservedUntil time.Time
@@ -215,7 +217,7 @@ func judgeReleasePair(e pairEvidence) pairJudgement {
 	if e.ExpectedCalls <= 0 || len(e.Reports) != e.ExpectedCalls {
 		j.unknown("caller reports %d of %d", len(e.Reports), e.ExpectedCalls)
 	}
-	if len(e.RelayWindows) == 0 {
+	if e.ExpectRelayHandover && len(e.RelayWindows) == 0 {
 		j.unknown("no relay standby handover was observed")
 	}
 	for _, name := range e.UnexpectedExits {

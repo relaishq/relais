@@ -167,6 +167,18 @@ func CheckStoreGolden(root string) (ScriptGolden, error) {
 // Generate reads production version values, script goldens, HTTP fixtures and
 // the reviewed pair policy. The repository template uses any/any, empty commit.
 func Generate(root, version, commit, osName, arch string) (Manifest, error) {
+	var p Policy
+	data, err := os.ReadFile(filepath.Join(root, "scripts/release/compatibility-policy.json"))
+	if err != nil {
+		return Manifest{}, err
+	}
+	if err = Decode(data, &p); err != nil {
+		return Manifest{}, err
+	}
+	return generate(root, version, commit, osName, arch, p)
+}
+
+func generate(root, version, commit, osName, arch string, p Policy) (Manifest, error) {
 	m := Manifest{Schema: ManifestVersion, Version: version, Commit: commit, OS: osName, Arch: arch, ArchiveLayout: 1, StoreContract: sessionstore.ScriptContractVersion, HTTPContract: privateapi.ContractVersion}
 	g, err := CheckStoreGolden(root)
 	if err != nil {
@@ -200,14 +212,6 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	}
 	sum := sha256.Sum256(httpData)
 	m.HTTPGolden = hex.EncodeToString(sum[:])
-	var p Policy
-	data, err := os.ReadFile(filepath.Join(root, "scripts/release/compatibility-policy.json"))
-	if err != nil {
-		return m, err
-	}
-	if err = Decode(data, &p); err != nil {
-		return m, err
-	}
 	stamp := func(v string) string {
 		if v == "self" {
 			return version

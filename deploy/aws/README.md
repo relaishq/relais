@@ -683,7 +683,11 @@ activate split admission while rolling the bridge for the first time.
 After the gate, freeze admissions and confirm survivor capacity. Apply the
 per-role procedures below in the emitted upgrade or rollback order. Lean rollout
 requires existing load to fit one worker and has no protection from a further
-worker failure; pause when capacity is insufficient. Pre-drain one worker while
+worker failure; refuse the rollout before any change when capacity is
+insufficient. If a target process does not become ready, stop it, restart that
+slot on the release it ran before, and roll every other process back to that
+release with a fresh inventory and preflight before each step; the release pair
+drill proves this return for a worker and for control. Pre-drain one worker while
 it stays running; verify local sessions, authoritative ownership, reservations
 and pending transfers are empty. Then stop it, wait until control reports `dead`,
 `recovering=false` and zero old calls, call `/private/workers/{name}/replace`,
@@ -707,7 +711,7 @@ For example, build the first main revision as `0.4.0`; before building the secon
 as `0.4.1`, nominate `0.4.0` in `tested_peers: ["self", "0.4.0"]` and set
 both floors to `0.4.0`. Regenerate the template, then build and test that candidate
 pair in both directions before publishing or using its allowed verdict, with the
-[release pair test](../../scripts/release/README.md) as the required evidence. Without
+[release pair drill](../../scripts/release/README.md#release-pair-drill) as the required evidence. Without
 this policy change, two different main builds refuse with `unsupported_pair`.
 Nominating a peer records a compatibility claim; it is not test evidence.
 
