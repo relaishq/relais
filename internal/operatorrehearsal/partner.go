@@ -23,6 +23,7 @@ import (
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 // The partner lane (#665) installs a custom Go worker through the template's
@@ -389,7 +390,11 @@ func (l localPartner) KillWorker(ctx context.Context, addr netip.Addr) error {
 			slot = w
 		}
 	}
-	args, err := l.d.execArgs(slot, nil, "systemctl", "kill", "--signal=SIGKILL", "relais-worker.service")
+	// Signal only the main process (#783): the unit runs one process. With
+	// the default kill-whom=all, systemd signals the main PID and then scans
+	// the cgroup while that process exits; a racing scan can fail the command
+	// with EIO ("auxiliary processes") although the kill was already sent.
+	args, err := l.d.execArgs(slot, nil, "systemctl", "kill", "--kill-whom=main", "--signal=SIGKILL", "relais-worker.service")
 	if err != nil {
 		return ErrCrashTargetUnknown
 	}
@@ -651,8 +656,12 @@ func (p *partnerCall) drain(ctx context.Context) PartnerStep {
 				other = &st.Workers[i]
 			}
 		}
+		// A returned worker's row looks live before control can place on it:
+		// with one relay it waits for relay enrollment (#782). Only the pool
+		// sample shows that, so every worker must count as ready there.
 		return owner != nil && other != nil && target(st, c.Owner) == other.Name && other.LastHeartbeat.After(p.killed) &&
-			(other.Link == nil || other.Link.Connected) && maps.Equal(other.RelayPairEpochs, owner.RelayPairEpochs)
+			(other.Link == nil || other.Link.Connected) && maps.Equal(other.RelayPairEpochs, owner.RelayPairEpochs) &&
+			!st.Pool.Stale && st.Pool.Ready == len(st.Workers)
 	})
 	if err != nil {
 		s.Cause = "restarted-worker-unready"
@@ -670,9 +679,10 @@ func (p *partnerCall) drain(ctx context.Context) PartnerStep {
 		return s
 	}
 	defer resp.Body.Close()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, privateapi.MaxBody))
 	var reply controlplane.DrainResult
-	if json.NewDecoder(resp.Body).Decode(&reply) != nil || resp.StatusCode != http.StatusOK || reply.Error != "" {
-		s.Cause = fmt.Sprintf("drain-failed-%d", resp.StatusCode)
+	if decodeErr := json.Unmarshal(body, &reply); readErr != nil || decodeErr != nil || resp.StatusCode != http.StatusOK || reply.Error != "" {
+		s.Cause = drainFailure(resp.StatusCode, string(body))
 	}
 	for _, m := range reply.Moves {
 		if m.ID == c.ID && !m.Start.IsZero() {
@@ -687,4 +697,22 @@ func (p *partnerCall) drain(ctx context.Context) PartnerStep {
 		return s
 	}
 	return p.settled(ctx, s)
+}
+
+// drainFailure names control's refusal with a fixed code, never its text.
+func drainFailure(status int, reply string) string {
+	cause := fmt.Sprintf("drain-failed-%d", status)
+	for _, known := range []struct {
+		err  error
+		code string
+	}{
+		{controlplane.ErrMoveInProgress, "move-in-progress"},
+		{controlplane.ErrNoTarget, "no-target"},
+		{sessionstore.ErrLeaseLost, "lease-lost"},
+	} {
+		if strings.Contains(reply, known.err.Error()) {
+			return cause + "-" + known.code
+		}
+	}
+	return cause
 }
