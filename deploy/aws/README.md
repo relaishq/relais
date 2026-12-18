@@ -488,16 +488,16 @@ outer limit. This is a Linux/sudo namespace rehearsal; Mac unit tests cover
 report grading and command wiring. Real netns execution and AWS host loss are
 separate evidence. The rehearsal does not prove the 60 s consent threshold.
 
-The service restart policy is deliberately different by role:
+Every application unit restarts on failure; the reason differs by role:
 
 | Unit | Failure policy | Reason |
 | --- | --- | --- |
 | Worker | `Restart=on-failure`, five-second delay | Restore the fixed endpoint after a process crash or failed startup store check. |
 | Control | `Restart=on-failure`, five-second delay | Its predecessor has exited. The successor waits for its store lease and reconciles saved state before accepting mutations. |
 | Signaling | `Restart=on-failure`, five-second delay | Restore the frontend. Call ownership and recovery remain with control. |
-| Relay and standby | `Restart=no` | Preserve ADR 0004's bounded same-host fencing and takeover model. |
+| Relay and standby | `Restart=on-failure`, five-second delay | Replenish the standby after a takeover. A restarted relay waits behind the live lease holder under ADR 0004's fencing. |
 
-The three restarting units disable the start-rate limit. Every retry waits
+The restarting units disable the start-rate limit. Every retry waits
 five seconds; a temporary store outage must not exhaust retries and leave
 the service down. This is a fixed five-second delay with unlimited retries.
 The explicit `ImageId` parameter does not pin a minimum systemd version of 254,
@@ -515,10 +515,22 @@ A clean exit or explicit service stop stays stopped. Enabled services start
 again on host boot after credential preparation succeeds.
 During store failover, worker/control exits restart; takeover stays visible.
 
-The waiting relay standby fences and takes over once. An automatic primary
-restart would race that standby; automatically restarting a former standby
-would also invent standby replenishment. After takeover, relay redundancy
-still needs deliberate operator recovery. Control restarts read previously registered worker names and addresses
+Both relay units restart into a waiting relay. The plain primary and the
+`-standby` relay run the same ADR 0004 lease observation: while another relay
+holds a live lease, a restarted relay does not claim, signal or bind. It claims
+only after verified holder exit or a full TTL of observed staleness, then
+fences, activates and binds as before. After a standby takeover, the fenced
+primary's unit restarts it five seconds later as the new waiting relay. A
+second relay fault is then survived in the same way, and the next restart
+replenishes the standby again (#669). A host without a standby, such as
+`relay-two`, finds its crashed predecessor dead and claims at once after the
+restart delay. A relay that stays alive behind a control cutoff does not exit,
+so it is not restarted. A fault during the five-second delay,
+or on a host lost entirely, still has no standby. A restart can race a
+takeover only through the store's atomic claim, so one relay wins and the
+other keeps waiting. A clean exit or explicit stop, including every operator
+`relay-stop`, `relay-stage` and `relay-replenish` step, does not restart.
+Control restarts read previously registered worker names and addresses
 from the fenced store, using the same store namespace and encryption key. They use the existing
 [control restart](../../docs/deploy.md#control-restart) reconciliation gates.
 Worker recovery does not wait for a restarted worker: calls on the dead worker
@@ -602,6 +614,18 @@ only child exit; it never sends a replace request or coordinates with control.
 `WORKER_RESTART` rows record each cycle's process IDs and audio packet counts.
 The final `PASS` requires every cycle. A short drill does not prove the existing
 60-second consent gate, systemd behavior or machine recovery.
+
+`./bin/crash-run -relay-replenish -runs=2 -after=1s -redis=127.0.0.1:16453`
+runs the relay counterpart. Both relay units run under the same supervisor
+model at fixed addresses. One live call takes two relay SIGKILLs in a row. After
+each takeover the killed relay's restart must wait for three lease TTLs without
+readiness, exit or a change to the active relay's instance and epoch. The
+second fault is then taken over by that restarted relay. `RELAY_FAULT` and
+`RELAY_REPLENISHED` rows record process IDs, epochs and timings. The caller's
+longest media gap, measured from the first fault, must stay under 1 s, with no
+reconnects, decryption failures or duplicates. `TestRelayReplenishProcessDrill`
+(opt-in with `RELAIS_TEST_RELAY_REPLENISH=1`) also runs the former
+`Restart=no` policy, where the second fault leaves no relay.
 
 Preview HTTP workers rejoin through the heartbeat token acknowledgement.
 `TestHTTPWorkerRestartDuringControlDowntimeRequiresTakeover` covers a missed

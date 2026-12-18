@@ -61,20 +61,8 @@ func relayStandbyTrial(ctx context.Context, manager *clusterprocess.Manager, bin
 	if err != nil {
 		return result{}, err
 	}
-	controlAddr, err := clusterprocess.FreeTCP()
+	controlURL, err := startRelayClients(ctx, bin, ready, start)
 	if err != nil {
-		return result{}, err
-	}
-	controlURL := "http://" + controlAddr
-	controlArgs := []string{filepath.Join(bin, "relais-control"), "-http", controlAddr, "-relay", ready.HTTP}
-	for _, name := range []string{"0", "1"} {
-		_, worker, err := start("worker-"+name, selectedWorker.Command(bin, "-media", "127.0.0.1:0", "-http", "127.0.0.1:0", "-name", name, "-control", controlURL, "-relay-leg", ready.Leg, "-relay-media", ready.Media)...)
-		if err != nil {
-			return result{}, err
-		}
-		controlArgs = append(controlArgs, "-worker", name+"="+worker.HTTP)
-	}
-	if _, _, err := start("control", controlArgs...); err != nil {
 		return result{}, err
 	}
 	addr, err := netip.ParseAddrPort(ready.Media)
@@ -146,26 +134,8 @@ func relayStandbyTrial(ctx context.Context, manager *clusterprocess.Manager, bin
 		}
 		fmt.Printf("SIGCONT old_pid=%d old_reaped=true resurrection=false\n", old.PID())
 	}
-	var status relay.RelayStatus
-	registerDeadline := time.NewTimer(time.Second)
-	defer registerDeadline.Stop()
-	registerTick := time.NewTicker(10 * time.Millisecond)
-	defer registerTick.Stop()
-	for {
-		status, err = remote.Status(ctx)
-		if err != nil {
-			return result{}, err
-		}
-		if status.Stats.Workers == 2 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return result{}, ctx.Err()
-		case <-registerDeadline.C:
-			return result{}, errors.New("standby workers did not re-register")
-		case <-registerTick.C:
-		}
+	if _, err := waitRelayWorkers(ctx, remote); err != nil {
+		return result{}, err
 	}
 	registeredAfter := time.Since(killed)
 	fmt.Printf("%s relay old_pid=%d new_pid=%d session=%s public=%s ready_ms=%.1f registered_ms=%.1f old_worker_packets=%d\n", label, old.PID(), standby.PID(), call.SessionID(), ready.Media, float64(readyAfter)/float64(time.Millisecond), float64(registeredAfter)/float64(time.Millisecond), oldStatus.Stats.WorkerPackets)
@@ -184,7 +154,7 @@ func relayStandbyTrial(ctx context.Context, manager *clusterprocess.Manager, bin
 	if mediaErr != nil && !errors.Is(mediaErr, context.Canceled) {
 		return result{}, mediaErr
 	}
-	status, err = remote.Status(ctx)
+	status, err := remote.Status(ctx)
 	if err != nil {
 		return result{}, err
 	}
@@ -196,6 +166,48 @@ func relayStandbyTrial(ctx context.Context, manager *clusterprocess.Manager, bin
 		fmt.Println(report.Summary())
 	}
 	return measureRelayStandby(report, ready.Media, killed, until, oldStatus, status, readyAfter, registeredAfter), nil
+}
+
+// startRelayClients starts two workers and control against a relay's fixed
+// addresses and returns control's URL.
+func startRelayClients(ctx context.Context, bin string, ready clusterprocess.Ready, start func(string, ...string) (*clusterprocess.Child, clusterprocess.Ready, error)) (string, error) {
+	controlAddr, err := clusterprocess.FreeTCP()
+	if err != nil {
+		return "", err
+	}
+	controlURL := "http://" + controlAddr
+	controlArgs := []string{filepath.Join(bin, "relais-control"), "-http", controlAddr, "-relay", ready.HTTP}
+	for _, name := range []string{"0", "1"} {
+		_, worker, err := start("worker-"+name, selectedWorker.Command(bin, "-media", "127.0.0.1:0", "-http", "127.0.0.1:0", "-name", name, "-control", controlURL, "-relay-leg", ready.Leg, "-relay-media", ready.Media)...)
+		if err != nil {
+			return "", err
+		}
+		controlArgs = append(controlArgs, "-worker", name+"="+worker.HTTP)
+	}
+	_, _, err = start("control", controlArgs...)
+	return controlURL, err
+}
+
+// waitRelayWorkers waits up to one second for both workers to register with a
+// relay that has just taken over.
+func waitRelayWorkers(ctx context.Context, remote *controlplane.RemoteRelay) (relay.RelayStatus, error) {
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		status, err := remote.Status(ctx)
+		if err != nil || status.Stats.Workers == 2 {
+			return status, err
+		}
+		select {
+		case <-ctx.Done():
+			return relay.RelayStatus{}, ctx.Err()
+		case <-deadline.C:
+			return relay.RelayStatus{}, errors.New("standby workers did not re-register")
+		case <-tick.C:
+		}
+	}
 }
 
 func measureRelayStandby(report *callharness.Report, public string, killed, until time.Time, oldStatus, status relay.RelayStatus, readyAfter, registeredAfter time.Duration) result {

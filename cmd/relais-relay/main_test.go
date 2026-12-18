@@ -877,3 +877,62 @@ func TestAdvertisedAddressRefusesBeforeLeaseAcquisition(t *testing.T) {
 		require.EqualError(t, err, "invalid advertised media address")
 	}
 }
+
+// #669: after a standby takeover, a supervisor restart of the fenced relay must
+// wait behind the healthy successor, never signal or bind, and survive a
+// second fault. A plain restart (the primary unit) and a standby restart (the
+// standby unit) use the same lease observation.
+func TestCommandRestartedRelayWaitsThenSurvivesSecondFault(t *testing.T) {
+	for _, standby := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart-standby=%t", standby), func(t *testing.T) {
+			s, addr, prefix := commandStore(t)
+			first := startCommand(t, addr, prefix, "-host-id", "replenish-host")
+			ready := readyCommand(t, first)
+			fixed := []string{"-host-id", "replenish-host", "-media", ready.Media, "-leg", ready.Leg, "-http", strings.TrimPrefix(ready.HTTP, "http://")}
+			second := startCommand(t, addr, prefix, append(fixed, "-standby")...)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			require.NoError(t, second.WaitLog(ctx, "STANDBY_WAIT"))
+
+			require.NoError(t, first.SignalGroup(syscall.SIGKILL))
+			readyCommand(t, second)
+			takeover, err := s.GetRelay(context.Background(), "default")
+			require.NoError(t, err)
+			require.Equal(t, second.PID(), takeover.Holder.PID)
+
+			args := fixed
+			if standby {
+				args = append(args, "-standby")
+			}
+			restarted := startCommand(t, addr, prefix, args...)
+			// Several TTLs of a healthy holder: no claim, no bind, no signal.
+			observe, stop := context.WithTimeout(context.Background(), 5*relaylease.DefaultTTL)
+			defer stop()
+			_, err = restarted.Ready(observe)
+			require.ErrorIs(t, err, context.DeadlineExceeded, "restarted relay must wait behind a live holder")
+			require.NoError(t, second.SignalGroup(0), "restarted relay must not fence a healthy holder")
+			select {
+			case <-restarted.Done():
+				t.Fatalf("restarted relay exited instead of waiting: %v", restarted.Err())
+			default:
+			}
+			current, err := s.GetRelay(context.Background(), "default")
+			require.NoError(t, err)
+			require.Equal(t, takeover.Holder, current.Holder)
+			require.Equal(t, takeover.Epoch, current.Epoch)
+
+			killed := time.Now()
+			require.NoError(t, second.SignalGroup(syscall.SIGKILL))
+			survive, done := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer done()
+			again, err := restarted.Ready(survive)
+			require.NoError(t, err, "replenished relay must take over the second fault")
+			t.Logf("second fault restart-standby=%t ready_ms=%.1f", standby, float64(time.Since(killed))/float64(time.Millisecond))
+			require.Equal(t, ready.Media, again.Media)
+			final, err := s.GetRelay(context.Background(), "default")
+			require.NoError(t, err)
+			require.Equal(t, restarted.PID(), final.Holder.PID)
+			require.Greater(t, final.Epoch, takeover.Epoch)
+		})
+	}
+}

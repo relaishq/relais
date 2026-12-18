@@ -706,6 +706,7 @@ func run() (err error) {
 	relayLossProcesses := flag.Bool("relay-loss-processes", false, "relay-loss drill using shipped relay, control and worker binaries")
 	relayDrain := flag.Bool("relay-drain", false, "drain eight live calls over the shipped control API; grade planned relay-change gaps")
 	relayStandby := flag.Bool("relay-standby", false, "fenced standby takeover after SIGKILL and SIGSTOP, ten runs each")
+	relayReplenish := flag.Bool("relay-replenish", false, "two relay faults in a row: Restart=on-failure supervision replenishes the standby after each takeover")
 	topologyOption := flag.String("topology", "loopback", "loopback or netns (Linux/root only)")
 	profile := flag.String("profile", "lan", "lan, region, far-caller or lossy-dc (shaping requires netns)")
 	privateRouteTuning := flag.Bool("private-route-tuning", true, "rto_min 5ms and quickack on owned namespace DC routes and the driver DC route; false measures the untuned baseline")
@@ -730,6 +731,11 @@ func run() (err error) {
 	flag.Parse()
 	if *lossReport != "" && (!*relayLossNetns || *runs != 1) {
 		return errors.New("relay-loss-report requires relay-loss-netns and runs=1")
+	}
+	if *relayReplenish {
+		if err := validateRelayReplenishFlags(flag.CommandLine); err != nil {
+			return err
+		}
 	}
 	if *workerRestart {
 		if err := validateWorkerRestartFlags(flag.CommandLine); err != nil {
@@ -929,6 +935,9 @@ func run() (err error) {
 	}
 	if *workerRestart {
 		return workerRestartDrill(ctx, manager, bin, dir, processEnv(hex.EncodeToString(key[:]), addr, "relais:restart:"+filepath.Base(dir)+":"), *runs, *after)
+	}
+	if *relayReplenish {
+		return relayReplenishDrill(ctx, manager, bin, dir, hex.EncodeToString(key[:]), addr, *runs, *after, *verbose)
 	}
 	if *storeStall != "" {
 		return runStoreStallTrials(ctx, manager, ownedRedis, bin, dir, hex.EncodeToString(key[:]), addr, *storeStall, *stallDuration, *runs, *after, *verbose)

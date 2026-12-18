@@ -215,6 +215,29 @@ observation. A stale release cannot erase a successor. A crash or failed release
 retains fencing evidence; verified exit permits the fast claim, while unknown
 exit retains the expired-tenure path with full reachable-staleness observation.
 
+## Supervised restart replenishes the standby
+
+A plain relay and a `-standby` relay run the same claim loop; only the
+unknown-host restart exception and the fixed-address and host-identity
+requirements differ. A relay that starts while another relay holds a live
+lease therefore waits like a standby. Its observation never signals: fencing
+runs only after its own atomic claim succeeds, and that claim needs verified
+holder exit or a full TTL of reachable staleness plus store expiry. A healthy
+holder renews every 200 ms, so the restarted relay never claims, signals or
+binds while it lives. An empty store or released tenure is still claimed at
+once by either mode.
+
+Deployment units may therefore restart relays on failure (#669). After a
+standby takeover, the fenced relay is restarted after the service manager's
+delay and becomes the next waiting relay. A second fault is taken over in the
+same way. A restart that races a takeover resolves through the atomic claim:
+one candidate wins and the other keeps observing. A crashed predecessor with
+no waiting relay is claimed at once on restart through the dead-holder path.
+`crash-run -relay-replenish` and
+`TestCommandRestartedRelayWaitsThenSurvivesSecondFault` cover two faults in a
+row with both a plain and a standby restart. The restart delay is a window
+with no waiting relay; a fault inside it is not survived.
+
 ## Evidence and limits
 
 `crash-run -relay-standby` runs SIGKILL and SIGSTOP trials with the existing
@@ -326,5 +349,5 @@ decisions are retained. Identity verification uses the kernel process query
 on macOS and a pinned pidfd on Linux; it is not a cross-host fencing primitive.
 Unsupported platforms, including Windows, retain plain relay operation without
 this process lease; `-standby` is refused with a clear error.
-Cross-host failover, a floating public IP, durable Redis failover policy and
-supervision that relaunches failed standbys remain outside this decision.
+Cross-host failover, a floating public IP and durable Redis failover policy
+remain outside this decision.

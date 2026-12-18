@@ -2369,7 +2369,9 @@ and for both relays to be joined and healthy in control `/status`. It then uses
 control reads are missing samples in the bounded rejoin wait. Known call loss
 still fails the run, but does not skip restoration or replenishing the standby.
 
-`relay-two` has one unit and no standby. Both relay units use `Restart=no`.
+`relay-two` has one unit and no standby. Both relay units use
+`Restart=on-failure` with a five-second delay (#669), but an isolated relay
+process stays alive and does not exit, so nothing restarts it.
 **A lost relay-two does not come back on its own after the network heals.**
 The R-only `relay-start` stops a surviving predecessor if necessary, confirms
 MainPID zero and predecessor exit, configures the pinned binary and starts
