@@ -508,7 +508,9 @@ for operator repair. Code 243 is the service manager's `EXIT_CREDENTIALS`:
 credential setup failed before the application started. Code 78 (`EX_CONFIG`)
 is the launcher's explicit unknown-component refusal. `relais-relay` also exits
 78 for refusals that a restart cannot fix: a standby without a host identity,
-a foreign or unverifiable lease scope, and invalid addresses or relay settings.
+a foreign or unverifiable lease scope, invalid relay settings or lease timing,
+a missing or invalid Redis endpoint, and malformed or unknown socket addresses.
+A resolver timeout or temporary resolver failure exits 1 and retries.
 These codes are distinct because code 2 also covers Go panics and argument
 errors. Codes 1 and 2 remain retryable; code 1 includes temporary startup store
 failures. A malformed command-line flag still exits 2 and retries.

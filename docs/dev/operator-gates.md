@@ -2363,9 +2363,11 @@ network restore the gate inspects the active service. A standby that already
 claimed a higher epoch stays active. If the old epoch remains, the R-only
 `relay-loss-stop` stops that confirmed active service; the waiting standby
 claims the next epoch. The step receives the inspected unit and its main PID.
-If a successor already fenced that PID, an on-failure unit may run a new
-waiting relay under the same name; the step then confirms only that the
-inspected PID exited and stops nothing. The gate never starts a second non-standby relay on the
+It never stops by unit name: an on-failure unit may already run a new waiting
+relay under that name. It pins the inspected PID with a pidfd, checks again
+that the PID is the unit's main process and owns the listener, and only then
+sends that process SIGTERM. If a successor already fenced that PID, the step
+confirms only that the inspected PID exited and signals nothing. The gate never starts a second non-standby relay on the
 public port. It waits for a higher target epoch with both workers registered
 and for both relays to be joined and healthy in control `/status`. It then uses
 `relay-replenish` to restore the inactive unit as a fresh standby. Definite failed
@@ -2380,7 +2382,15 @@ Either unit may hold the cut-off epoch. The R-only `relay-start` therefore
 stops both units, which also cancels a pending restart, and confirms MainPID
 zero and the exit of each predecessor. It configures the pinned binary and
 starts the primary, which claims a new epoch, then the standby, which waits.
-It then requires the same higher-epoch and control rejoin checks.
+Both units are `Type=simple`, so a successful start proves only a fork. The
+step waits up to 30 seconds until the primary's PID owns the listener and its
+`/status` reports an epoch, and only then starts the standby. It waits up to
+15 seconds for a running standby PID that logged `STANDBY_WAIT` (the pinned
+Part R release) or `RELAY_LEASE_WAIT` for that PID, and finally requires both
+PIDs unchanged with the primary still on the listener. It then requires the
+same higher-epoch and control rejoin checks. Before any step, the inventory
+preflight reviews the binary, manifest, unit start and overrides of both
+relay-two units, as on `relay`.
 The rejoin wait is bounded at 60 seconds. Known restoration failures produce
 `relay-loss-restore-failed`, with every call row retained. Unknown step results
 remain inconclusive and fenced; they do not authorize another service action.

@@ -19,7 +19,7 @@ CATEGORIES = {"node topology differs": "topology", "stable target process not ru
 UNITS = {"w1": [("w1", "worker")], "w2": [("w2", "worker")],
          "relay": [("relay-primary", "relay"), ("relay-standby", "relay")],
          "shared": [("control", "control"), ("signal", "signal")],
-         "relay-two": [("relay-two", "relay")]}
+         "relay-two": [("relay-two", "relay"), ("relay-two-standby", "relay")]}
 
 
 def collect(slot, expected, root=pathlib.Path("/"), run=None, require_running=False, architecture="arm64"):
@@ -31,7 +31,8 @@ def collect(slot, expected, root=pathlib.Path("/"), run=None, require_running=Fa
         raise ValueError("node topology differs")
     rows = []
     for name, role in UNITS[slot]:
-        suffix = "relay-standby" if name == "relay-standby" else role
+        # Every relay host installs a standby unit; R restoration restarts it.
+        suffix = "relay-standby" if name.endswith("-standby") else role
         unit = "relais-" + suffix + ".service"
         pid = int(run(["systemctl", "show", "--value", "-p", "MainPID", unit]))
         if require_running and pid <= 0:
@@ -63,7 +64,7 @@ def collect(slot, expected, root=pathlib.Path("/"), run=None, require_running=Fa
             else:
                 effective.append(start)
         allowed = ["/opt/relais/boot/run.sh " + suffix]
-        if role == "relay" and slot == "relay":
+        if role == "relay" and slot in ("relay", "relay-two"):
             allowed.append("/opt/relais/boot/run.sh relay-standby")
         if len(effective) != 1 or effective[0] not in allowed:
             raise ValueError("unreviewed unit start")

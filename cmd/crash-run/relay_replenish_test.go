@@ -117,6 +117,8 @@ func TestRelayReplenishProcessDrill(t *testing.T) {
 	require.NoError(t, err)
 	deployed, err := readRelayUnitPolicy(filepath.Join("..", "..", "deploy", "aws", "units"))
 	require.NoError(t, err)
+	// Without this, reverted units would run two negative controls and pass.
+	require.True(t, deployed.Restart, "deployed relay units must restart a failed relay")
 	for _, policy := range []relayUnitPolicy{{}, deployed} {
 		t.Run(fmt.Sprintf("restart=%t", policy.Restart), func(t *testing.T) {
 			manager := &clusterprocess.Manager{}

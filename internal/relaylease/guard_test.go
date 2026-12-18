@@ -437,6 +437,26 @@ func TestContinuousStoreAccessWaitsForReachableStaleness(t *testing.T) {
 	defer g.Close()
 	require.GreaterOrEqual(t, time.Since(started), cfg.TTL)
 }
+
+// #669: a restart cannot repair lease timing, so the relay unit must not retry it.
+func TestAcquireRefusesInvalidTimingAsConfiguration(t *testing.T) {
+	for name, edit := range map[string]func(*Config){
+		"renewal not below TTL": func(c *Config) { c.TTL, c.Renew = 100*time.Millisecond, 200*time.Millisecond },
+		"negative poll":         func(c *Config) { c.Poll = -time.Millisecond },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := sessionstore.NewMemory()
+			cfg := config(s)
+			edit(&cfg)
+			g, err := Acquire(context.Background(), cfg)
+			require.Nil(t, g)
+			require.ErrorIs(t, err, ErrConfiguration)
+			_, err = s.GetRelay(context.Background(), cfg.Key)
+			require.ErrorIs(t, err, sessionstore.ErrNotFound, "invalid timing must not claim")
+		})
+	}
+}
+
 func TestAcquireAllowsOwnPIDOne(t *testing.T) {
 	cfg := config(sessionstore.NewMemory())
 	cfg.Process.PID = 1

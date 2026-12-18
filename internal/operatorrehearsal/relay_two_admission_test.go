@@ -28,8 +28,8 @@ func TestRelayTwoAdmissionBindsSession(t *testing.T) {
 		Participants []releasecompat.Participant `json:"participants"`
 	}
 	require.NoError(t, json.Unmarshal(fixtures["relay"], &relay))
-	relay.Participants = relay.Participants[:1]
-	relay.Participants[0].Name = "relay-two"
+	// Like the first relay host, relay-two installs a primary and a standby.
+	relay.Participants[0].Name, relay.Participants[1].Name = "relay-two", "relay-two-standby"
 	fixtures["relay-two"], _ = json.Marshal(relay)
 	scenario := operator.Scenario{RelayTwo: true, SchemaVersion: 1, Gates: []operator.Gate{operator.Rollout}, ReleaseA: operator.Identity{SourceCommit: pins[0].Commit, SHA256: pins[0].ArchiveSHA256}, ReleaseB: operator.Identity{SourceCommit: pins[1].Commit, SHA256: pins[1].ArchiveSHA256}}
 	var err error

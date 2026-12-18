@@ -76,6 +76,9 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	}
 	advertised, err := validateAddresses(*standby, *public, *leg, *httpAddr, *advertise)
 	if err != nil {
+		return addressFailure(err)
+	}
+	if err := storeConfig.Validate(); err != nil {
 		return configuration(err)
 	}
 	ctx, cancel := processrun.Context()
@@ -211,11 +214,24 @@ func exitCode(err error) int {
 	}
 }
 
+// addressFailure keeps a resolver timeout or temporary failure retryable: the
+// name may resolve once DNS recovers. Any other address error is permanent.
+func addressFailure(err error) error {
+	var dns *net.DNSError
+	if errors.As(err, &dns) && (dns.IsTimeout || dns.IsTemporary) {
+		return err
+	}
+	return configuration(err)
+}
+
+// resolveUDP is a test seam for resolver failures.
+var resolveUDP = net.ResolveUDPAddr
+
 // Reject invalid socket configuration before a candidate can claim or signal.
 // Validation itself must not bind anything, including the private HTTP socket.
 func validateAddresses(standby bool, public, leg, httpAddr, advertise string) (netip.AddrPort, error) {
 	for _, addr := range []string{public, leg} {
-		udp, err := net.ResolveUDPAddr("udp", addr)
+		udp, err := resolveUDP("udp", addr)
 		if err != nil {
 			return netip.AddrPort{}, err
 		}

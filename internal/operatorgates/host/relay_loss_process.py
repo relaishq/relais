@@ -2,12 +2,42 @@
 RELAY_UNITS = ("relais-relay.service", "relais-relay-standby.service")
 
 
+def relay_main_pid(unit):
+    return int(command(["systemctl", "show", "--value", "-p", "MainPID", unit]))
+
+
+def relay_listeners(url):
+    # Listener ownership needs no HTTP read that could race a self-exit.
+    address = urlparse(url).netloc
+    return re.findall(re.escape(address) + r"\s+.*?pid=(\d+)", command(["ss", "-H", "-lntp"]))
+
+
+def relay_terminate(unit, pid, url):
+    """SIGTERM exactly the inspected relay; never a successor in its unit.
+
+    Restart=on-failure can relaunch the unit between inspection and this step,
+    so a stop by unit name could end the replacement. The pidfd pins the
+    process before its identity is checked again.
+    """
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return False
+    try:
+        if relay_main_pid(unit) != pid or relay_listeners(url) != [str(pid)]:
+            return False
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        return True
+    finally:
+        os.close(fd)
+
+
 def relay_loss_execute(op, p, evidence=None):
     if op == "relay-loss-stop":
         unit = p["activeUnit"]
         if unit not in RELAY_UNITS:
             raise ValueError("active relay unit unknown")
-        current = int(command(["systemctl", "show", "--value", "-p", "MainPID", unit]))
+        current = relay_main_pid(unit)
         # The inspected PID names the process to stop. Restart=on-failure units
         # can already run a new waiting relay under the same unit name; older
         # callers without it use the unit's current or last main PID.
@@ -16,27 +46,25 @@ def relay_loss_execute(op, p, evidence=None):
             # systemd retains the last main PID after a failed relay exits.
             old = current or int(command(["systemctl", "show", "--value", "-p", "ExecMainPID", unit]))
         if current > 0 and current == old:
-            # Check listener ownership without an HTTP read that could race
-            # self-exit. Only the requested unit's PID may be stopped.
-            address = urlparse(p["relay"]).netloc
-            matches = re.findall(re.escape(address) + r"\s+.*?pid=(\d+)", command(["ss", "-H", "-lntp"]))
-            if matches == [str(old)]:
-                command(["systemctl", "stop", unit])
+            matches = relay_listeners(p["relay"])
+            signalled = matches == [str(old)] and relay_terminate(unit, old, p["relay"])
+            # A SIGTERM exit releases the lease within a few seconds. Otherwise
+            # a self-exiting relay closes its listener before systemd records
+            # the exit, and an on-failure unit may then relaunch a waiting
+            # relay. Wait briefly; never signal another process.
+            for _ in range(100 if signalled else 50):
+                if relay_main_pid(unit) != old:
+                    break
+                time.sleep(0.1)
             else:
-                # A self-exiting relay closes its listener before systemd
-                # records the exit, and an on-failure unit may then relaunch a
-                # waiting relay. Wait briefly; never stop another unit.
-                for _ in range(50):
-                    if command(["systemctl", "show", "--value", "-p", "MainPID", unit]) != str(old):
-                        break
-                    time.sleep(0.1)
-                else:
-                    raise ValueError("active relay changed" if matches else "active relay unit unknown")
+                if signalled:
+                    raise ValueError("relay predecessor exit unconfirmed")
+                raise ValueError("active relay changed" if matches else "active relay unit unknown")
         # Only the inspected predecessor must be gone. A relaunched waiting
         # relay in this unit stays: it cannot claim while a healthy relay holds
         # the lease. Never infer recovery here: R's rejoin loop checks epoch,
         # workers and health.
-        if command(["systemctl", "show", "--value", "-p", "MainPID", unit]) == str(old) or old <= 0 or pathlib.Path(f"/proc/{old}").exists():
+        if relay_main_pid(unit) == old or old <= 0 or pathlib.Path(f"/proc/{old}").exists():
             raise ValueError("relay predecessor exit unconfirmed")
         return {"completed": True}
     if op != "relay-start" or p.get("slot") != "relay-two":
@@ -48,12 +76,46 @@ def relay_loss_execute(op, p, evidence=None):
     # Stop even an exited unit: it cancels a pending on-failure restart.
     olds = {}
     for unit in RELAY_UNITS:
-        olds[unit] = int(command(["systemctl", "show", "--value", "-p", "MainPID", unit]))
+        olds[unit] = relay_main_pid(unit)
         command(["systemctl", "stop", unit])
     for unit, old in olds.items():
-        if command(["systemctl", "show", "--value", "-p", "MainPID", unit]) != "0" or old > 0 and pathlib.Path(f"/proc/{old}").exists():
+        if relay_main_pid(unit) != 0 or old > 0 and pathlib.Path(f"/proc/{old}").exists():
             raise ValueError("relay predecessor exit unconfirmed")
-    for unit, role in zip(RELAY_UNITS, ("relay", "relay-standby")):
-        configure(unit, role, p["targetDir"])
-        command(["systemctl", "start", unit])
+    primary, standby = RELAY_UNITS
+    url = p["relayTwo"]
+    # Both units are Type=simple: a successful start proves only a fork.
+    # Confirm the outcome: the primary claimed and serves the slot, then the
+    # standby runs and waits behind it.
+    configure(primary, "relay", p["targetDir"])
+    command(["systemctl", "start", primary])
+    until = time.monotonic() + 30
+    while True:
+        pid = relay_main_pid(primary)
+        if pid > 0 and relay_listeners(url) == [str(pid)]:
+            try:
+                status = http(url + "/status")
+            except (OSError, ValueError):
+                status = {}
+            if (status.get("continuity") or {}).get("epoch", 0) > 0:
+                break
+        if time.monotonic() >= until:
+            raise ValueError("relay claim evidence missing")
+        time.sleep(0.1)
+    configure(standby, "relay-standby", p["targetDir"])
+    started = int(time.time())
+    command(["systemctl", "start", standby])
+    until = time.monotonic() + 15
+    while True:
+        waiting = relay_main_pid(standby)
+        log = command(["journalctl", "-u", standby, "--since", "@" + str(started), "--no-pager", "-o", "cat"])
+        # The pinned Part R release logs only STANDBY_WAIT; later releases
+        # also log RELAY_LEASE_WAIT once they observe the holder.
+        if waiting > 0 and (f"STANDBY_WAIT pid={waiting} lease=" in log or f"RELAY_LEASE_WAIT pid={waiting} lease=" in log):
+            break
+        if time.monotonic() >= until:
+            raise ValueError("standby waiting evidence missing")
+        time.sleep(0.1)
+    # The standby waits only while the same primary still holds the slot.
+    if relay_main_pid(primary) != pid or relay_main_pid(standby) != waiting or relay_listeners(url) != [str(pid)]:
+        raise ValueError("relay pair changed during start")
     return {"completed": True}

@@ -239,9 +239,12 @@ row with both a plain and a standby restart. The restart delay is a window
 with no waiting relay; a fault inside it is not survived. A waiting candidate
 logs `RELAY_LEASE_WAIT` once it has read the lease behind a holder, which the
 drill requires as evidence that the restart observes the lease. Refusals that
-a restart cannot fix (a standby without a host identity, a foreign or
-unverifiable scope, invalid addresses or relay settings) exit with `EX_CONFIG`
-(78), which the units exclude from restart.
+a restart cannot fix exit with `EX_CONFIG` (78), which the units exclude from
+restart: a standby without a host identity, a foreign or unverifiable scope,
+invalid relay settings, invalid lease timing, a missing or invalid Redis
+endpoint, and malformed or unknown socket addresses. A resolver timeout or
+temporary resolver failure exits 1 and retries, because the name may resolve
+once DNS recovers.
 
 ## Evidence and limits
 

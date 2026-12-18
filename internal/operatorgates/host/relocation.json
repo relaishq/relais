@@ -22,19 +22,19 @@
     "change": "Retain signal diagnostics and scoped priority boost; add move phase and HTTP error status/code evidence and a bounded pure-read service journal tail for #517. For #538, verify a runtime restart override before deliberate worker faults and restore policy only on explicit worker-start. Restoration verifies absence of the operator drop-in without assuming the installed restart policy. For #558, add the optional second relay inventory and fixed bounded isolation dispatch; default host behavior is characterized separately. For #688, match live leases to the configured worker name and the process instance reported by that worker. Use verified Redis layout 1 for address leases from pinned releases, and layout 12 for owner IDs."
   },
   "preview_inventory.py": {
-    "sha256": "201b75ebb64a4f2ea22357bd3f2158dd5fec300d9a5ac50c75f412bd253eb51c",
+    "sha256": "93d2f331597aa9448c5fe360b4453f2efbdb52d4d47bc5c82b37a692e4bcc606",
     "baseline_sha256": "21e32637253696f91c8f049dac75ac988b87c83212018cf9d18092228070858e",
-    "change": "Parameterize the required node architecture for the x86_64 rehearsal; default remains arm64. For #558, add the optional second relay inventory and fixed bounded isolation dispatch; default host behavior is characterized separately."
+    "change": "Parameterize the required node architecture for the x86_64 rehearsal; default remains arm64. For #558, add the optional second relay inventory and fixed bounded isolation dispatch; default host behavior is characterized separately. For #669, inventory relay-two's standby unit like the first relay host's, because R restoration restarts it."
   },
   "clock.py": {
     "function_sha256": "06e0e0b0c2ae9f4965f5d43238c03ed199ef6d8b264918703045eb8a353cf9ca"
   },
   "relay_loss_process.py": {
-    "sha256": "278fcf3eeb9f7f993aacf4277b27e35d0be3af6d8d810aae6fda57dca23a88aa",
-    "change": "For #541, confirm an R-only relay-loss-stop predecessor exit even if the active listener changed or is absent; retain fail-closed stop transcripts and byte-identical ordinary rendered steps. For #669, relay units restart on failure: relay-loss-stop confirms the inspected PID's exit even when the unit already relaunched a waiting relay, and relay-two's relay-start stops both relay units, confirms each exit and restarts the primary and its standby; both steps also hold for the Restart=no units of the Part R template f9c037c."
+    "sha256": "c13aca365da76c81918fc5bc7a02dc607a42d2af5d904c0e2a74d4046715351d",
+    "change": "For #541, confirm an R-only relay-loss-stop predecessor exit even if the active listener changed or is absent; retain fail-closed stop transcripts and byte-identical ordinary rendered steps. For #669, relay units restart on failure: relay-loss-stop confirms the inspected PID's exit even when the unit already relaunched a waiting relay, and relay-two's relay-start stops both relay units, confirms each exit and restarts the primary and its standby; both steps also hold for the Restart=no units of the Part R template f9c037c. relay-loss-stop sends SIGTERM only to the inspected PID through a pidfd after rechecking its unit and listener, never stopping a relaunched successor by unit name; relay-two's relay-start confirms the primary serves the slot and the standby runs and logs STANDBY_WAIT or RELAY_LEASE_WAIT."
   },
   "relay_loss_process_test.py": {
-    "sha256": "053d4745aafd5f5e945465112c6c8a9c6179eb36b8b5b5d208bc100b6b71eb58",
-    "change": "For #541, confirm an R-only relay-loss-stop predecessor exit even if the active listener changed or is absent; retain fail-closed stop transcripts and byte-identical ordinary rendered steps. For #669, relay units restart on failure: relay-loss-stop confirms the inspected PID's exit even when the unit already relaunched a waiting relay, and relay-two's relay-start stops both relay units, confirms each exit and restarts the primary and its standby; both steps also hold for the Restart=no units of the Part R template f9c037c."
+    "sha256": "b5f31032f239125af9a3b3edbe9ca21fa43cf6c251507341d268118dad737eb3",
+    "change": "For #541, confirm an R-only relay-loss-stop predecessor exit even if the active listener changed or is absent; retain fail-closed stop transcripts and byte-identical ordinary rendered steps. For #669, relay units restart on failure: relay-loss-stop confirms the inspected PID's exit even when the unit already relaunched a waiting relay, and relay-two's relay-start stops both relay units, confirms each exit and restarts the primary and its standby; both steps also hold for the Restart=no units of the Part R template f9c037c. relay-loss-stop sends SIGTERM only to the inspected PID through a pidfd after rechecking its unit and listener, never stopping a relaunched successor by unit name; relay-two's relay-start confirms the primary serves the slot and the standby runs and logs STANDBY_WAIT or RELAY_LEASE_WAIT."
   }
 }

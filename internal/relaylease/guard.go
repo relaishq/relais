@@ -27,7 +27,7 @@ var configurationErrors atomic.Uint64
 func ConfigurationErrorCount() uint64 { return configurationErrors.Load() }
 
 // ErrConfiguration marks a refusal that a restart cannot fix: the operator
-// must repair the host identity, scope or lease key first.
+// must repair the host identity, scope, lease key or lease timing first.
 var ErrConfiguration = errors.New("relay configuration error")
 
 func configurationError(err error) error {
@@ -121,7 +121,7 @@ func Acquire(ctx context.Context, cfg Config) (*Guard, error) {
 		cfg.Poll = DefaultPoll
 	}
 	if cfg.Store == nil || cfg.Key == "" || cfg.Process.Owner == "" || cfg.Process.PID <= 0 || cfg.Process.Start == "" || cfg.TTL < time.Millisecond || cfg.Renew <= 0 || cfg.Renew >= cfg.TTL || cfg.Poll <= 0 {
-		return nil, errors.New("relay lease needs a store, key and 0 < renewal < TTL, poll > 0")
+		return nil, configurationError(errors.New("relay lease needs a store, key and 0 < renewal < TTL, poll > 0"))
 	}
 	if cfg.Process.Host == "" || cfg.Process.Namespace == "" {
 		return nil, configurationError(processidentity.ErrForeignScope)
