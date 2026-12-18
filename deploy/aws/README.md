@@ -448,7 +448,7 @@ project. [Failure reporting](../../docs/install.md#failure-reporting) lists ever
 field and class.
 
 To stop reporting without a restart, create `/etc/relais-failure-report-off`
-on the control host; delete it to resume. This needs a shell on the host, for
+on the control host; reports stop within one second. Delete it to resume. This needs a shell on the host, for
 example a Session Manager session with `EnableSessionManager=true`. The
 template has no parameter for this setting yet, and a replaced control host
 starts with reporting on again.

@@ -208,14 +208,14 @@ as one line: `failure-report` followed by the JSON report. Your alerts can read
 that line. **Nothing is sent to the Relais project.** The project has no
 collector yet. Sending to the project starts only when the project publishes a
 collector address and you set that address with `-failure-report`. At startup,
-control logs whether reporting is on and which file turns it off.
+control logs whether reporting is on or paused, and which file turns it off.
 
 | Setting | Effect |
 | --- | --- |
 | `-failure-report log` (default), or `RELAIS_FAILURE_REPORT=log` | One log line per report, on the control host |
 | `-failure-report https://host/path` | Control sends each report as a JSON `POST` to that endpoint. The URL must not contain credentials, a query or a fragment. Plain HTTP is accepted only on loopback. |
 | `-failure-report off` | No reports. This needs a control restart. |
-| The file `/etc/relais-failure-report-off` exists | Reports stop at once, without a restart. Delete the file to resume. |
+| The file `/etc/relais-failure-report-off` exists | Reports stop within one second, without a restart. Delete the file to resume. |
 
 To stop reporting on a running control host:
 
@@ -223,7 +223,9 @@ To stop reporting on a running control host:
 sudo touch /etc/relais-failure-report-off
 ```
 
-Control checks this file before each report. Set another path with
+Control checks this file every second and again before it sends each report.
+While the file exists, control discards new reports and the reports already
+queued; it does not send them later. Set another path with
 `-failure-report-off-file` or `RELAIS_FAILURE_REPORT_OFF_FILE`. If control
 cannot check the file (for example, permission denied), it also stops
 reporting. For the local topology, start with
@@ -232,9 +234,12 @@ reporting. For the local topology, start with
 Reporting never waits and never slows a call. Control queues at most 64
 reports, and one background sender delivers them. When the queue is full,
 control drops the new report and counts it in the `dropped` field of the next
-delivered report. An endpoint gets 5 seconds for each report. Control does not
-retry a failed or slow send. It logs the failure without the endpoint URL.
-Reports still queued when control stops are dropped.
+delivered report. The count stays until a report is delivered. An endpoint gets
+5 seconds for each report. Control does not retry a failed or slow send. It logs
+only the kind of failure (`timeout`, `connection failed` or the HTTP status),
+never the endpoint address. Reports still queued when control stops are dropped.
+The report log line has its own logger, so a slow log output delays only the
+reporter, not control's other work.
 
 ### Report fields
 
@@ -248,7 +253,7 @@ These are all the fields. A test fails if the report and this table differ.
 | `class` | string | One failure class from the table below |
 | `at` | time | When control made the report, in UTC whole seconds (RFC 3339) |
 | `duration_ms` | integer | The class's timing in milliseconds; absent for a class without a timing |
-| `dropped` | integer | Reports dropped because the queue was full, since the previous delivered report |
+| `dropped` | integer | Reports not sent since the previous delivered report: the queue was full, or the class was not in the table below |
 
 For example:
 
@@ -268,7 +273,7 @@ control metric in the last column.
 | `takeover_failed` | A crash takeover ended without resuming the call | takeover duration | `relais_control_takeover_errors_total` |
 | `move_failed` | A planned move, including a drain move, failed | none | `relais_control_move_errors_total` |
 | `drain_failed` | A worker drain request failed or partly failed | none | `relais_control_drain_errors_total` |
-| `call_refused_at_capacity` | A new call was refused because every worker was at its call cap | none | `relais_control_refusals_total{reason="at_capacity"}` |
+| `call_refused_at_capacity` | A new call was refused for capacity: every worker was at its call cap, or control's store journal was full | none | `relais_control_refusals_total{reason="at_capacity"}` |
 | `call_refused_no_target` | A new call was refused because no worker could take it | none | `relais_control_refusals_total{reason="no_target"}` |
 | `call_lost_ownership_expired` | A call was lost: its ownership lease expired before recovery | none | `relais_control_losses_total{cause="ownership_expired"}` |
 | `call_lost_checkpoint_unsafe` | A call was lost: its checkpoint was too old to resume safely | none | `relais_control_losses_total{cause="checkpoint_unsafe"}` |
@@ -279,7 +284,7 @@ control metric in the last column.
 | `call_lost_relay_change_failed` | A call was lost: the change to another relay did not complete | none | none |
 | `call_lost_other` | A call was lost for a cause without its own class | none | none |
 | `relay_lost` | Control decided a relay slot is lost | none | `relais_control_relay_loss_decisions_total` |
-| `control_lease_lost` | Control lost its control lease to another control and must rebuild | none | none |
+| `control_lease_lost` | Control lost its control lease (it expired, or another control took it) and must rebuild | none | none |
 | `control_store_unavailable` | A control lease request to the store failed or timed out; once per outage | none | none |
 | `control_store_recovered` | The store acknowledged control's lease again after `control_store_unavailable` | outage duration | none |
 

@@ -480,11 +480,12 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 			case errors.Is(reply.err, sessionstore.ErrLeaseHeld), errors.Is(reply.err, sessionstore.ErrTransient), errors.Is(reply.err, context.DeadlineExceeded), errors.Is(reply.err, context.Canceled):
 				if !reply.started.Before(lastSuccess) {
 					p.restart.renewalFailed.Store(true)
-				}
-				// A held lease is another control's tenure, not an outage.
-				if storeDown.IsZero() && (errors.Is(reply.err, sessionstore.ErrTransient) || errors.Is(reply.err, context.DeadlineExceeded)) {
-					storeDown = reply.started
-					p.config.Failures.Report(failurereport.ControlStoreUnavailable)
+					// A held lease is another control's tenure, not an outage. A
+					// failure older than the last success cannot reopen an outage.
+					if storeDown.IsZero() && (errors.Is(reply.err, sessionstore.ErrTransient) || errors.Is(reply.err, context.DeadlineExceeded)) {
+						storeDown = reply.started
+						p.config.Failures.Report(failurereport.ControlStoreUnavailable)
+					}
 				}
 				if reply.claiming {
 					p.rebuildPhase("waiting_lease", reply.err)

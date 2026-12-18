@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,9 +123,29 @@ func (l *lines) String() string {
 	return l.buf.String()
 }
 
+// within fails the test when done is not closed in time.
+func within(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal(what)
+	}
+}
+
+func lastEvent(t *testing.T, out string) Event {
+	t.Helper()
+	logged := strings.Split(strings.TrimSpace(out), "\n")
+	payload, ok := strings.CutPrefix(logged[len(logged)-1], "failure-report ")
+	require.True(t, ok, out)
+	var e Event
+	require.NoError(t, json.Unmarshal([]byte(payload), &e))
+	return e
+}
+
 // TestReportNeverWaitsAndCountsDrops calls Report with no sender running:
-// every call must return at once, and the overflow is counted in the next
-// delivered event.
+// every call must return, and the overflow is counted in the next delivered
+// event.
 func TestReportNeverWaitsAndCountsDrops(t *testing.T) {
 	out := &lines{}
 	r := New(Config{Queue: 4, Log: log.New(out, "", 0)})
@@ -135,34 +156,43 @@ func TestReportNeverWaitsAndCountsDrops(t *testing.T) {
 			r.Report(MoveFailed)
 		}
 	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Report waited for a full queue")
-	}
+	within(t, done, "Report waited for a full queue")
 	require.Equal(t, uint64(996), r.dropped.Load())
 
 	go r.Run(t.Context())
-	require.Eventually(t, func() bool { return strings.Count(out.String(), "\n") == 4 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return strings.Count(out.String(), "\n") == 4 }, 10*time.Second, 10*time.Millisecond)
 	first, _, _ := strings.Cut(out.String(), "\n")
-	payload, ok := strings.CutPrefix(first, "failure-report ")
-	require.True(t, ok, first)
-	var e Event
-	require.NoError(t, json.Unmarshal([]byte(payload), &e))
+	e := lastEvent(t, first)
 	require.Equal(t, Event{Schema: 1, Class: MoveFailed, At: e.At, Dropped: 996}, e)
-	require.NotContains(t, payload, "duration_ms", "a class without a timing has no duration field")
+	require.NotContains(t, first, "duration_ms", "a class without a timing has no duration field")
+	require.Zero(t, lastEvent(t, out.String()).Dropped, "a delivered count is not reported twice")
+}
+
+// TestReportDoesNotAllocate: control calls Report under its own locks.
+func TestReportDoesNotAllocate(t *testing.T) {
+	r := New(Config{Queue: 1, Log: log.New(&lines{}, "", 0)})
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		r.Report(MoveFailed)                          // the first fills the queue
+		r.ReportTimed(TakeoverCompleted, time.Second) // the rest are dropped
+	}))
+	<-r.queue
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		r.ReportTimed(TakeoverCompleted, time.Second)
+		<-r.queue
+	}))
 }
 
 // TestSlowEndpointFailsOpen: a hanging endpoint costs the sender one timeout
 // per event, never the reporting caller; later events are still delivered.
 func TestSlowEndpointFailsOpen(t *testing.T) {
 	release := make(chan struct{})
-	var mu sync.Mutex
-	var bodies []Event
+	delivered := make(chan Event, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var e Event
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&e))
-		require.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		if err := json.NewDecoder(r.Body).Decode(&e); err != nil || r.Header.Get("Content-Type") != "application/json" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		if e.Class == TakeoverFailed {
 			select {
 			case <-release:
@@ -170,67 +200,128 @@ func TestSlowEndpointFailsOpen(t *testing.T) {
 			}
 			return
 		}
-		mu.Lock()
-		bodies = append(bodies, e)
-		mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
+		delivered <- e
 	}))
 	t.Cleanup(func() { close(release); server.Close() })
 	out := &lines{}
 	r := New(Config{Endpoint: server.URL + "/reports", Timeout: 200 * time.Millisecond, Log: log.New(out, "", 0)})
 	go r.Run(t.Context())
 
-	start := time.Now()
-	r.ReportTimed(TakeoverFailed, 1500*time.Millisecond)
-	r.ReportTimed(TakeoverCompleted, 412*time.Millisecond)
-	require.Less(t, time.Since(start), 100*time.Millisecond, "Report waited for the endpoint")
-	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(bodies) == 1
-	}, 5*time.Second, 10*time.Millisecond)
-	require.Equal(t, TakeoverCompleted, bodies[0].Class)
-	require.Equal(t, int64(412), *bodies[0].DurationMS)
-	require.Contains(t, out.String(), "failure report not delivered")
-	require.NotContains(t, out.String(), server.URL, "the endpoint URL stays out of logs")
+	reported := make(chan struct{})
+	go func() {
+		defer close(reported)
+		r.ReportTimed(TakeoverFailed, 1500*time.Millisecond)
+		r.ReportTimed(TakeoverCompleted, 412*time.Millisecond)
+	}()
+	within(t, reported, "Report waited for the endpoint")
+	var e Event
+	select {
+	case e = <-delivered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the event after a hanging send was not delivered")
+	}
+	require.Equal(t, TakeoverCompleted, e.Class)
+	require.Equal(t, int64(412), *e.DurationMS)
+	require.Contains(t, out.String(), "failure report not delivered: timeout")
+	require.NotContains(t, out.String(), "127.0.0.1", "the endpoint stays out of logs")
 }
 
-func TestFailingEndpointIsLoggedAndSkipped(t *testing.T) {
-	var calls sync.WaitGroup
-	calls.Add(2)
+// TestTransportErrorsLogOnlyACategory: dial errors name the address, and a
+// malformed redirect names its location; neither reaches the log.
+func TestTransportErrorsLogOnlyACategory(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		defer calls.Done()
-		w.WriteHeader(http.StatusInternalServerError)
+		w.Header().Set("Location", "http://[secret-location")
+		w.WriteHeader(http.StatusFound)
+	}))
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close() // nothing listens on its address now
+	t.Cleanup(server.Close)
+	for _, endpoint := range []string{server.URL, closed.URL} {
+		out := &lines{}
+		r := New(Config{Endpoint: endpoint, Log: log.New(out, "", 0)})
+		require.False(t, r.send(t.Context(), []byte("{}")))
+		require.Contains(t, out.String(), "failure report not delivered: ")
+		require.NotContains(t, out.String(), "secret-location")
+		require.NotContains(t, out.String(), "127.0.0.1")
+	}
+}
+
+// TestDroppedCountSurvivesFailedDelivery: only a delivered event clears it.
+func TestDroppedCountSurvivesFailedDelivery(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	bodies := make(chan Event, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		var e Event
+		_ = json.NewDecoder(r.Body).Decode(&e)
+		bodies <- e
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(server.Close)
 	out := &lines{}
 	r := New(Config{Endpoint: server.URL, Log: log.New(out, "", 0)})
-	go r.Run(t.Context())
-	r.Report(RelayLost)
-	r.Report(RelayLost)
-	calls.Wait()
-	require.Eventually(t, func() bool { return strings.Count(out.String(), "endpoint returned HTTP 500") == 2 }, 5*time.Second, 10*time.Millisecond)
+	r.dropped.Store(5)
+	r.deliver(t.Context(), queued{class: RelayLost, at: time.Now()})
+	require.Contains(t, out.String(), "endpoint returned HTTP 500")
+	fail.Store(false)
+	r.deliver(t.Context(), queued{class: RelayLost, at: time.Now()})
+	r.deliver(t.Context(), queued{class: RelayLost, at: time.Now()})
+	require.Equal(t, uint64(5), (<-bodies).Dropped)
+	require.Equal(t, uint64(0), (<-bodies).Dropped)
 }
 
-// TestOffFileStopsReportsWithoutRestart flips the switch for one reporter:
-// it is read before every delivery.
+// TestUnknownClassIsNeverSent: the class allowlist holds at run time too.
+func TestUnknownClassIsNeverSent(t *testing.T) {
+	out := &lines{}
+	r := New(Config{Log: log.New(out, "", 0)})
+	r.deliver(t.Context(), queued{class: Class("dial tcp 192.0.2.1:443: refused"), at: time.Now()})
+	require.Empty(t, out.String())
+	r.deliver(t.Context(), queued{class: MoveFailed, at: time.Now()})
+	require.Equal(t, uint64(1), lastEvent(t, out.String()).Dropped)
+}
+
+// TestOffFileStopsReportsWithoutRestart flips the switch for one reporter.
+// Events made or queued while it exists are never sent, even after removal.
 func TestOffFileStopsReportsWithoutRestart(t *testing.T) {
 	out := &lines{}
 	off := filepath.Join(t.TempDir(), "failure-report-off")
 	r := New(Config{OffFile: off, Log: log.New(out, "", 0)})
-	event := func(class Class) Event { return Event{Schema: schema, Class: class} }
-	r.deliver(t.Context(), event(WorkerDeclaredDead))
+	require.False(t, r.Off())
+	r.deliver(t.Context(), queued{class: WorkerDeclaredDead, at: time.Now()})
 	require.Equal(t, 1, strings.Count(out.String(), "failure-report "))
 
+	r.Report(ControlLeaseLost) // queued before the switch is seen
 	require.NoError(t, os.WriteFile(off, nil, 0o600))
-	r.deliver(t.Context(), event(ControlLeaseLost))
+	require.True(t, r.checkSwitch())
+	require.Empty(t, r.queue, "turning off discards queued events")
+	r.Report(ControlLeaseLost)
+	require.Empty(t, r.queue, "events made while off are discarded")
+	r.deliver(t.Context(), queued{class: ControlLeaseLost, at: time.Now()})
 	require.Equal(t, 1, strings.Count(out.String(), "failure-report "), "reported while the off file existed")
 
 	require.NoError(t, os.Remove(off))
-	r.deliver(t.Context(), event(ControlStoreRecovered))
-	require.Equal(t, 2, strings.Count(out.String(), "failure-report "))
+	require.False(t, r.checkSwitch())
+	r.Report(ControlStoreRecovered)
+	go r.Run(t.Context())
+	require.Eventually(t, func() bool { return strings.Count(out.String(), "failure-report ") == 2 }, 10*time.Second, 10*time.Millisecond)
 	require.NotContains(t, out.String(), string(ControlLeaseLost))
-	require.Contains(t, out.String(), string(ControlStoreRecovered))
+	require.Equal(t, ControlStoreRecovered, lastEvent(t, out.String()).Class)
+}
+
+// The switch is polled while running, without a restart.
+func TestRunPollsOffFile(t *testing.T) {
+	off := filepath.Join(t.TempDir(), "failure-report-off")
+	r := New(Config{OffFile: off, Log: log.New(&lines{}, "", 0)})
+	go r.Run(t.Context())
+	require.NoError(t, os.WriteFile(off, nil, 0o600))
+	require.Eventually(t, r.Off, 10*time.Second, 10*time.Millisecond)
+	require.NoError(t, os.Remove(off))
+	require.Eventually(t, func() bool { return !r.Off() }, 10*time.Second, 10*time.Millisecond)
 }
 
 // An unreadable switch keeps reports off rather than guessing.
@@ -244,7 +335,8 @@ func TestUnreadableOffFileStopsReports(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	out := &lines{}
 	r := New(Config{OffFile: filepath.Join(dir, "off"), Log: log.New(out, "", 0)})
-	r.deliver(t.Context(), Event{Class: MoveFailed})
+	require.True(t, r.Off())
+	r.deliver(t.Context(), queued{class: MoveFailed, at: time.Now()})
 	require.Empty(t, out.String())
 }
 

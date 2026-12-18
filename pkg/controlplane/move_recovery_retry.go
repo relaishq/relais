@@ -35,6 +35,7 @@ type moveTransfer struct {
 	planned                 bool
 	plannedStart            *time.Time // Original control-clock start, retained across retries.
 	held                    bool
+	moveInitiated           bool          // a planned move started this recovery (uncertain export)
 	plannedHoldTarget       *registration // A planned hold may auto-release to this possibly adopted target.
 	snapshot                recoverySnapshot
 	routed                  netip.AddrPort
@@ -920,19 +921,21 @@ func (m *moveRecovery) complete(source *registration, c *call, lease sessionstor
 	metricKind := res.Kind
 	if !lost && c.hungUp.Load() {
 		metricKind = "ended"
-	} else if pending != nil && pending.held && !pending.planned {
+	} else if pending != nil && pending.moveInitiated {
 		// Uncertain export uses crash recovery for safety, but its initiating
-		// operation was a move. Preserve status and recovery semantics.
+		// operation was a move. Preserve status and recovery semantics. A crash
+		// takeover's replay gate also marks the transfer held; it stays a takeover.
 		metricKind = "move"
 	}
+	var report failurereport.Class
 	switch metricKind {
 	case "takeover":
 		if lost || cause != nil {
 			p.metrics.takeoverErrors.Add(1)
-			p.config.Failures.ReportTimed(failurereport.TakeoverFailed, res.Result.Duration)
+			report = failurereport.TakeoverFailed
 		} else {
 			p.metrics.takeovers.Add(1)
-			p.config.Failures.ReportTimed(failurereport.TakeoverCompleted, res.Result.Duration)
+			report = failurereport.TakeoverCompleted
 		}
 	case "move":
 		if lost || cause != nil {
@@ -940,7 +943,7 @@ func (m *moveRecovery) complete(source *registration, c *call, lease sessionstor
 			// Only retained recovery completes a separate attempt here.
 			if pending != nil {
 				p.metrics.moveErrors.Add(1)
-				p.config.Failures.Report(failurereport.MoveFailed)
+				report = failurereport.MoveFailed
 			}
 		} else if !res.Result.RolledBack {
 			p.metrics.moves.Add(1)
@@ -950,6 +953,12 @@ func (m *moveRecovery) complete(source *registration, c *call, lease sessionstor
 		p.countLossLocked(res.LossCause)
 	}
 	p.mu.Unlock()
+	switch report {
+	case failurereport.TakeoverFailed, failurereport.TakeoverCompleted:
+		p.config.Failures.ReportTimed(report, res.Result.Duration)
+	case failurereport.MoveFailed:
+		p.config.Failures.Report(report)
+	}
 	// Publish terminal accounting before a slow or failed cleanup attempt.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -1176,7 +1185,7 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 		if linkDeadline.IsZero() {
 			linkDeadline = m.observationTime().Add(takeoverBudget)
 		}
-		m.pending[source][c.id] = &moveTransfer{call: c, lease: current, routed: source.addr, routedLease: current, excluded: map[netip.AddrPort]bool{source.addr: true}, attemptLimit: maxResumeAttempts, held: true, outageStarted: intent.Started, rebuilding: true, targetDeadline: linkDeadline}
+		m.pending[source][c.id] = &moveTransfer{call: c, lease: current, routed: source.addr, routedLease: current, excluded: map[netip.AddrPort]bool{source.addr: true}, attemptLimit: maxResumeAttempts, held: true, moveInitiated: intent.Kind == "move", outageStarted: intent.Started, rebuilding: true, targetDeadline: linkDeadline}
 		p.mu.Unlock()
 		bounded, stop := context.WithTimeout(ctx, takeoverBudget)
 		result := m.continueLocked(bounded, source, c, current, time.Now())

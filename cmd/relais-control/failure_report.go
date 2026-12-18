@@ -11,18 +11,23 @@ import (
 // until it publishes a collector and the operator names it here.
 func newFailureReporter(destination, offFile string) (*failurereport.Reporter, error) {
 	config := failurereport.Config{OffFile: offFile}
+	where := "one failure-report log line per failure class"
 	switch destination {
 	case "off":
 		log.Print("failure reporting off")
 		return nil, nil
 	case "log":
-		log.Printf("failure reporting on: one failure-report log line per failure class (versions, class, timing only); create %s to stop it without a restart", offFile)
 	default:
 		if err := validateEndpoint("-failure-report", destination); err != nil {
 			return nil, err
 		}
-		config.Endpoint = destination
-		log.Printf("failure reporting on: sent to the -failure-report endpoint (versions, class, timing only); create %s to stop it without a restart", offFile)
+		config.Endpoint, where = destination, "sent to the -failure-report endpoint"
 	}
-	return failurereport.New(config), nil
+	r := failurereport.New(config)
+	if r.Off() {
+		log.Printf("failure reporting paused: %s exists; delete it to resume (%s; versions, class, timing only)", offFile, where)
+	} else {
+		log.Printf("failure reporting on: %s (versions, class, timing only); create %s to stop it without a restart", where, offFile)
+	}
+	return r, nil
 }

@@ -12,8 +12,8 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -56,7 +56,8 @@ const (
 	ControlStoreRecovered     Class = "control_store_recovered"
 )
 
-// Classes lists every Class; the docs test compares it with the class table.
+// Classes is the class allowlist: the sender refuses any other class, and the
+// docs test compares this list with the documented class table.
 var Classes = []Class{
 	WorkerDeclaredDead, TakeoverCompleted, TakeoverFailed, MoveFailed, DrainFailed,
 	CallRefusedAtCapacity, CallRefusedNoTarget,
@@ -97,22 +98,37 @@ type Event struct {
 type Config struct {
 	Endpoint string        // HTTPS URL; empty writes one log line per event
 	OffFile  string        // reporting pauses while this file exists
-	Log      *log.Logger   // nil selects the standard logger
+	Log      *log.Logger   // nil selects a logger of its own on stderr
 	Timeout  time.Duration // per HTTPS send; zero selects 5 s
 	Queue    int           // zero selects 64 events
+}
+
+// switchPoll bounds how long an event made after the off file appears can
+// still be queued; delivery also checks the file.
+const switchPoll = time.Second
+
+// queued is what Report copies into the channel: no pointers, no allocation.
+type queued struct {
+	class    Class
+	at       time.Time
+	duration time.Duration
+	timed    bool
 }
 
 // Reporter queues events for one sender goroutine. A nil Reporter is off.
 type Reporter struct {
 	config  Config
-	queue   chan Event
-	dropped atomic.Uint64
+	queue   chan queued
+	off     atomic.Bool
+	dropped atomic.Uint64 // not sent since the last delivered event
 	client  *http.Client
+	known   map[Class]bool
 }
 
 func New(config Config) *Reporter {
 	if config.Log == nil {
-		config.Log = log.Default()
+		// Not the standard logger: only the sender may wait on a stalled stderr.
+		config.Log = log.New(os.Stderr, "", log.LstdFlags)
 	}
 	if config.Timeout <= 0 {
 		config.Timeout = defaultTimeout
@@ -120,79 +136,137 @@ func New(config Config) *Reporter {
 	if config.Queue <= 0 {
 		config.Queue = defaultQueue
 	}
-	return &Reporter{
+	r := &Reporter{
 		config: config,
-		queue:  make(chan Event, config.Queue),
+		queue:  make(chan queued, config.Queue),
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		known:  make(map[Class]bool, len(Classes)),
 	}
+	for _, class := range Classes {
+		r.known[class] = true
+	}
+	r.checkSwitch()
+	return r
 }
 
-// Report queues a class without a timing. It never blocks: when the queue
-// is full the event is dropped and counted in the next delivered event.
-func (r *Reporter) Report(class Class) { r.enqueue(class, nil) }
+// Off reports whether the off file was present at the last check.
+func (r *Reporter) Off() bool { return r.off.Load() }
+
+// Report queues a class without a timing. It never blocks and never
+// allocates: when the queue is full the event is dropped and counted in the
+// next delivered event. While the off file exists, events are discarded.
+func (r *Reporter) Report(class Class) { r.enqueue(queued{class: class}) }
 
 // ReportTimed queues a class with its timing, like Report.
 func (r *Reporter) ReportTimed(class Class, duration time.Duration) {
-	ms := duration.Milliseconds()
-	r.enqueue(class, &ms)
+	r.enqueue(queued{class: class, duration: duration, timed: true})
 }
 
-func (r *Reporter) enqueue(class Class, durationMS *int64) {
-	if r == nil {
+func (r *Reporter) enqueue(q queued) {
+	if r == nil || r.off.Load() {
 		return
 	}
-	e := Event{Schema: schema, Version: buildinfo.Version, Commit: buildinfo.Commit, Class: class,
-		At: time.Now().UTC().Truncate(time.Second), DurationMS: durationMS}
+	q.at = time.Now()
 	select {
-	case r.queue <- e:
+	case r.queue <- q:
 	default:
 		r.dropped.Add(1)
 	}
 }
 
+// checkSwitch reads the off file. A switch it cannot read also counts as off.
+// Turning off discards what is queued: those events may not be sent later.
+func (r *Reporter) checkSwitch() bool {
+	_, err := os.Stat(r.config.OffFile)
+	off := !errors.Is(err, fs.ErrNotExist)
+	r.off.Store(off)
+	for off {
+		select {
+		case <-r.queue:
+		default:
+			return off
+		}
+	}
+	return off
+}
+
 // Run sends queued events until ctx ends. Events still queued then are dropped.
 func (r *Reporter) Run(ctx context.Context) {
+	polled := make(chan struct{})
+	go func() {
+		defer close(polled)
+		ticker := time.NewTicker(switchPoll)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				r.checkSwitch()
+			}
+		}
+	}()
+	defer func() { <-polled }()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case e := <-r.queue:
-			r.deliver(ctx, e)
+		case q := <-r.queue:
+			r.deliver(ctx, q)
 		}
 	}
 }
 
-// deliver reads the off switch for every event, so creating the file stops
-// reporting without a restart. A switch it cannot read also stops it.
-func (r *Reporter) deliver(ctx context.Context, e Event) {
-	if _, err := os.Stat(r.config.OffFile); !errors.Is(err, fs.ErrNotExist) {
+// deliver checks the off file again, so no event is sent while it exists.
+// The dropped count is cleared only by a delivery that succeeded.
+func (r *Reporter) deliver(ctx context.Context, q queued) {
+	if r.checkSwitch() {
 		return
 	}
-	e.Dropped = r.dropped.Swap(0)
-	data, _ := json.Marshal(e) // Event has only plain fields
-	if r.config.Endpoint == "" {
-		r.config.Log.Printf("failure-report %s", data)
+	if !r.known[q.class] {
+		r.dropped.Add(1) // outside the documented allowlist: never sent
 		return
+	}
+	dropped := r.dropped.Load()
+	e := Event{Schema: schema, Version: buildinfo.Version, Commit: buildinfo.Commit, Class: q.class,
+		At: q.at.UTC().Truncate(time.Second), Dropped: dropped}
+	if q.timed {
+		ms := q.duration.Milliseconds()
+		e.DurationMS = &ms
+	}
+	data, _ := json.Marshal(e) // Event has only plain fields
+	if r.send(ctx, data) {
+		r.dropped.Add(^(dropped - 1)) // subtract what this event reported
+	}
+}
+
+// send logs only fixed failure categories: transport errors can carry the
+// endpoint's address or a redirect location.
+func (r *Reporter) send(ctx context.Context, data []byte) bool {
+	if r.config.Endpoint == "" {
+		return r.config.Log.Output(2, "failure-report "+string(data)) == nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.config.Endpoint, bytes.NewReader(data))
 	if err != nil {
-		r.config.Log.Printf("failure report not delivered: %v", err)
-		return
+		_ = r.config.Log.Output(2, "failure report not delivered: invalid endpoint")
+		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := r.client.Do(req)
 	if err != nil {
-		var transportErr *url.Error
-		if errors.As(err, &transportErr) {
-			err = transportErr.Err // keep the endpoint URL out of logs
+		category := "connection failed"
+		if errors.Is(err, context.DeadlineExceeded) {
+			category = "timeout"
 		}
-		r.config.Log.Printf("failure report not delivered: %v", err)
-		return
+		_ = r.config.Log.Output(2, "failure report not delivered: "+category)
+		return false
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		r.config.Log.Printf("failure report not delivered: endpoint returned HTTP %d", resp.StatusCode)
+		_ = r.config.Log.Output(2, "failure report not delivered: endpoint returned HTTP "+strconv.Itoa(resp.StatusCode))
+		return false
 	}
+	return true
 }
