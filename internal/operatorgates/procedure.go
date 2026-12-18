@@ -81,12 +81,15 @@ type MediaSummary struct {
 	ICERestarts         int                                `json:"iceRestarts"`
 }
 type ProcessExtra struct {
-	Worker     string   `json:"worker,omitempty"`
-	ActiveUnit string   `json:"activeUnit,omitempty"`
-	Session    string   `json:"session,omitempty"`
-	Owner      string   `json:"owner,omitempty"`
-	Epoch      uint64   `json:"epoch,omitempty"`
-	Sessions   []string `json:"sessions,omitempty"`
+	Worker     string `json:"worker,omitempty"`
+	ActiveUnit string `json:"activeUnit,omitempty"`
+	// ActivePID is the inspected active unit's main PID. Restart=on-failure
+	// units can relaunch a waiting relay under the same unit name.
+	ActivePID int      `json:"activePid,omitempty"`
+	Session   string   `json:"session,omitempty"`
+	Owner     string   `json:"owner,omitempty"`
+	Epoch     uint64   `json:"epoch,omitempty"`
+	Sessions  []string `json:"sessions,omitempty"`
 	// RelayLossStatus requires R's per-call relay assignment evidence.
 	RelayLossStatus bool `json:"-"`
 	// RecoveryStatus opts recovery waits into definite failed control reads.

@@ -64,6 +64,7 @@ func TestCrashRunFlagRefusalsPreserveFaultModes(t *testing.T) {
 	for _, other := range []string{"-relay-standby", "-relay-restart", "-worker-restart", "-relay-loss", "-sigterm", "-topology=loopback"} {
 		cases = append(cases, refusal{[]string{"-relay-replenish", other}, "relay-replenish cannot combine"})
 	}
+	cases = append(cases, refusal{[]string{"-relay-replenish", "-after=91s"}, "relay-replenish -after must be at most 1m30s"})
 	missing := filepath.Join(t.TempDir(), "missing-binaries")
 	for _, allowed := range [][]string{{"-relay-drain"}, {"-relay-loss"}, {"-relay-loss-processes"}, {"-relay-loss-netns", "-topology=netns"}, {"-worker-restart", "-runs=2", "-after=1s", "-redis=127.0.0.1:16453", "-redis-server=unused"}, {"-relay-replenish", "-runs=2", "-after=1s", "-verbose", "-redis=127.0.0.1:16453", "-redis-server=unused"}} {
 		cases = append(cases, refusal{allowed, missing})

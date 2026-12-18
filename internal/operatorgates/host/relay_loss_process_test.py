@@ -147,6 +147,55 @@ class RelayLossRestorationTests(unittest.TestCase):
         self.assertFalse(any(c[:2] == ["systemctl", "stop"] for c in t.calls))
         self.assertEqual(sleep.call_count, 50)
 
+    def test_relay_loss_stop_accepts_takeover_after_on_failure_restart(self):
+        # The successor fenced the inspected relay (111); Restart=on-failure
+        # already relaunched this unit as a waiting relay (333).
+        t = Transcript()
+        t.pids[P["activeUnit"]] = "333"
+        def moved(args):
+            if args[0] == "ss":
+                t.calls.append(args)
+                return 'LISTEN 0 128 10.0.0.2:24700 0.0.0.0:* users:(("relay",pid=222,fd=1))'
+            return t.command(args)
+        with patch.object(host, "command", moved), patch.object(host.pathlib.Path, "exists", autospec=True, return_value=False) as exists:
+            self.assertEqual(host.relay_loss_execute("relay-loss-stop", dict(P, activePid=111)), {"completed": True})
+        exists.assert_called_once_with(Path("/proc/111"))
+        self.assertFalse(any(c[:2] == ["systemctl", "stop"] for c in t.calls))
+        self.assertEqual(t.pids[P["activeUnit"]], "333", "the waiting relay keeps running")
+
+    def test_relay_loss_stop_accepts_restart_during_wait(self):
+        # The inspected relay self-exits after inspection and its unit
+        # relaunches a waiting relay while this step waits.
+        t = Transcript()
+        polls = []
+        def relaunched(args):
+            if args[0] == "ss":
+                t.calls.append(args)
+                return 'LISTEN 0 128 10.0.0.2:24700 0.0.0.0:* users:(("relay",pid=222,fd=1))'
+            if args[:5] == ["systemctl", "show", "--value", "-p", "MainPID"]:
+                polls.append(args)
+                return "111" if len(polls) < 3 else "333"
+            return t.command(args)
+        with patch.object(host, "command", relaunched), patch.object(host.time, "sleep"), patch.object(host.pathlib.Path, "exists", autospec=True, return_value=False) as exists:
+            self.assertEqual(host.relay_loss_execute("relay-loss-stop", dict(P, activePid=111)), {"completed": True})
+        exists.assert_called_once_with(Path("/proc/111"))
+        self.assertFalse(any(c[:2] == ["systemctl", "stop"] for c in t.calls))
+
+    def test_relay_loss_stop_with_inspected_pid_stops_live_active(self):
+        t = Transcript()
+        with patch.object(host, "command", t.command), patch.object(host.pathlib.Path, "exists", return_value=False):
+            self.assertEqual(host.relay_loss_execute("relay-loss-stop", dict(P, activePid=111)), {"completed": True})
+        self.assertIn(["systemctl", "stop", P["activeUnit"]], t.calls)
+
+    def test_relay_loss_stop_refuses_live_inspected_pid(self):
+        # The unit relaunched, but the inspected process still exists.
+        t = Transcript()
+        t.pids[P["activeUnit"]] = "333"
+        with patch.object(host, "command", t.command), patch.object(host.pathlib.Path, "exists", return_value=True):
+            with self.assertRaisesRegex(ValueError, "relay predecessor exit unconfirmed"):
+                host.relay_loss_execute("relay-loss-stop", dict(P, activePid=111))
+        self.assertFalse(any(c[:2] == ["systemctl", "stop"] for c in t.calls))
+
     def test_relay_loss_stop_uncertain_stop_is_not_replayed(self):
         t = Transcript()
         def lost(args):
@@ -159,17 +208,23 @@ class RelayLossRestorationTests(unittest.TestCase):
                 host.relay_loss_execute("relay-loss-stop", P)
         self.assertEqual(sum(c[:2] == ["systemctl", "stop"] for c in t.calls), 1)
 
-    def test_single_relay_restart_confirms_exit_before_start(self):
-        t = Transcript()
-        p = dict(P, slot="relay-two")
-        with patch.object(host, "command", t.command), patch.object(host, "configure") as configure, patch.object(host.pathlib.Path, "exists", return_value=False):
-            self.assertEqual(host.relay_loss_execute("relay-start", p), {"completed": True})
-        stop = t.calls.index(["systemctl", "stop", "relais-relay.service"])
-        start = t.calls.index(["systemctl", "start", "relais-relay.service"])
-        self.assertLess(stop, start)
-        self.assertIn(["systemctl", "show", "--value", "-p", "MainPID", "relais-relay.service"], t.calls[stop+1:start])
-        configure.assert_called_once_with("relais-relay.service", "relay", P["targetDir"])
-        self.assertNotIn(["systemctl", "start", "relais-relay-standby.service"], t.calls)
+    def test_relay_two_restarts_both_units_after_confirmed_exit(self):
+        # relay-two installs a primary and a standby; either may hold the cut-off epoch.
+        for exited in (None, "relais-relay.service", "relais-relay-standby.service"):
+            with self.subTest(exited=exited):
+                t = Transcript()
+                if exited:
+                    t.pids[exited] = "0"
+                p = dict(P, slot="relay-two")
+                with patch.object(host, "command", t.command), patch.object(host, "configure") as configure, patch.object(host.pathlib.Path, "exists", return_value=False):
+                    self.assertEqual(host.relay_loss_execute("relay-start", p), {"completed": True})
+                starts = [t.calls.index(["systemctl", "start", u]) for u in ("relais-relay.service", "relais-relay-standby.service")]
+                for unit in ("relais-relay.service", "relais-relay-standby.service"):
+                    stop = t.calls.index(["systemctl", "stop", unit])
+                    self.assertLess(stop, min(starts))
+                    self.assertIn(["systemctl", "show", "--value", "-p", "MainPID", unit], t.calls[stop+1:min(starts)])
+                self.assertLess(starts[0], starts[1], "the primary claims before the standby waits")
+                self.assertEqual(configure.call_args_list, [unittest.mock.call("relais-relay.service", "relay", P["targetDir"]), unittest.mock.call("relais-relay-standby.service", "relay-standby", P["targetDir"])])
 
     def test_unconfirmed_predecessor_never_starts(self):
         t = Transcript()

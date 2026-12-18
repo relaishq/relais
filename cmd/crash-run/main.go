@@ -706,7 +706,8 @@ func run() (err error) {
 	relayLossProcesses := flag.Bool("relay-loss-processes", false, "relay-loss drill using shipped relay, control and worker binaries")
 	relayDrain := flag.Bool("relay-drain", false, "drain eight live calls over the shipped control API; grade planned relay-change gaps")
 	relayStandby := flag.Bool("relay-standby", false, "fenced standby takeover after SIGKILL and SIGSTOP, ten runs each")
-	relayReplenish := flag.Bool("relay-replenish", false, "two relay faults in a row: Restart=on-failure supervision replenishes the standby after each takeover")
+	relayReplenish := flag.Bool("relay-replenish", false, "two relay faults in a row under the deployed relay units' restart policy; the second fault must be survived")
+	relayUnits := flag.String("relay-units", filepath.Join("deploy", "aws", "units"), "directory with relais-relay.service and relais-relay-standby.service; their Restart= policy drives -relay-replenish")
 	topologyOption := flag.String("topology", "loopback", "loopback or netns (Linux/root only)")
 	profile := flag.String("profile", "lan", "lan, region, far-caller or lossy-dc (shaping requires netns)")
 	privateRouteTuning := flag.Bool("private-route-tuning", true, "rto_min 5ms and quickack on owned namespace DC routes and the driver DC route; false measures the untuned baseline")
@@ -735,6 +736,9 @@ func run() (err error) {
 	if *relayReplenish {
 		if err := validateRelayReplenishFlags(flag.CommandLine); err != nil {
 			return err
+		}
+		if *after > maxReplenishAfter {
+			return fmt.Errorf("relay-replenish -after must be at most %s so both faults stay in the caller's recording history", maxReplenishAfter)
 		}
 	}
 	if *workerRestart {
@@ -937,7 +941,7 @@ func run() (err error) {
 		return workerRestartDrill(ctx, manager, bin, dir, processEnv(hex.EncodeToString(key[:]), addr, "relais:restart:"+filepath.Base(dir)+":"), *runs, *after)
 	}
 	if *relayReplenish {
-		return relayReplenishDrill(ctx, manager, bin, dir, hex.EncodeToString(key[:]), addr, *runs, *after, *verbose)
+		return relayReplenishDrill(ctx, manager, bin, dir, hex.EncodeToString(key[:]), addr, *relayUnits, *runs, *after, *verbose)
 	}
 	if *storeStall != "" {
 		return runStoreStallTrials(ctx, manager, ownedRedis, bin, dir, hex.EncodeToString(key[:]), addr, *storeStall, *stallDuration, *runs, *after, *verbose)

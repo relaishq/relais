@@ -25,10 +25,15 @@ var configurationErrors atomic.Uint64
 
 // ConfigurationErrorCount includes failures before any sockets are bound.
 func ConfigurationErrorCount() uint64 { return configurationErrors.Load() }
+
+// ErrConfiguration marks a refusal that a restart cannot fix: the operator
+// must repair the host identity, scope or lease key first.
+var ErrConfiguration = errors.New("relay configuration error")
+
 func configurationError(err error) error {
 	count := configurationErrors.Add(1)
 	log.Printf("relay configuration_error configuration_errors_total=%d; refusing claim and bind: %v", count, err)
-	return err
+	return fmt.Errorf("%w: %w", ErrConfiguration, err)
 }
 
 // ErrObservationStopped is returned only by the acquisition loop before it owns a tenure.
@@ -146,7 +151,7 @@ func Acquire(ctx context.Context, cfg Config) (*Guard, error) {
 
 	var observation staleness
 	var hadStoreFailure, sawRecord bool
-	var unknownClaim bool
+	var unknownClaim, waitLogged bool
 	for {
 		select {
 		case <-cfg.StopObserving:
@@ -195,6 +200,12 @@ func Acquire(ctx context.Context, cfg Config) (*Guard, error) {
 					claim = true
 				}
 			}
+		}
+		if readErr == nil && !claim && !waitLogged {
+			// Positive evidence that this candidate reached the store and waits
+			// behind a holder; it binds and signals nothing until a claim wins.
+			log.Printf("RELAY_LEASE_WAIT pid=%d lease=%s holder_pid=%d epoch=%d", cfg.Process.PID, cfg.Key, current.Holder.PID, current.Epoch)
+			waitLogged = true
 		}
 		err = readErr
 		if claim {

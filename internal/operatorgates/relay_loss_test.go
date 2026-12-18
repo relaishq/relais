@@ -150,6 +150,7 @@ func TestRelayLossProcedure(t *testing.T) {
 						}
 					}
 					r.Inspection.Active = "relais-relay.service"
+					r.Inspection.PIDs = map[string]int{"relais-relay.service": 111, "relais-relay-standby.service": 222}
 					if op == "relay-inspect" && tc.promoted {
 						renewed = true
 						r.Inspection.Status.Continuity.Epoch = 2
@@ -164,7 +165,7 @@ func TestRelayLossProcedure(t *testing.T) {
 					}
 				case "relay-start", "relay-loss-stop":
 					renewed = tc.name != "rejoin-failed" && tc.name != "self-exited-before-stop"
-					if op == "relay-loss-stop" && extra.ActiveUnit != "relais-relay.service" {
+					if op == "relay-loss-stop" && (extra.ActiveUnit != "relais-relay.service" || extra.ActivePID != 111) {
 						t.Fatal("stop must name the inspected predecessor", extra)
 					}
 					if tc.name == "unknown-start" || tc.name == "unknown-stop" {

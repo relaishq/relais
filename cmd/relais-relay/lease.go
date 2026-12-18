@@ -28,7 +28,7 @@ func acquireLeaseWithIdentity(ctx context.Context, standby bool, hostID string, 
 	}
 	if id.Host == processidentity.UnknownHost {
 		if standby {
-			return nil, errors.New("standby requires a host identity; set -host-id or RELAIS_HOST_ID")
+			return nil, configuration(errors.New("standby requires a host identity; set -host-id or RELAIS_HOST_ID"))
 		}
 		log.Printf("relay host identity unknown; single-relay mode only; set -host-id or RELAIS_HOST_ID before using a standby")
 	}

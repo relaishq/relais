@@ -173,7 +173,7 @@ func RunRelayLossGate(ctx context.Context, c *ProcessConfig, p RelayLossPorts, e
 						return fault("relay-loss-restore-failed")
 					}
 					if r.Inspection.Status.Continuity.Epoch <= priorEpoch {
-						if _, err = step("relay-loss-stop", "relay", ProcessExtra{ActiveUnit: r.Inspection.Active}); err != nil {
+						if _, err = step("relay-loss-stop", "relay", ProcessExtra{ActiveUnit: r.Inspection.Active, ActivePID: r.Inspection.PIDs[r.Inspection.Active]}); err != nil {
 							return err
 						}
 					}

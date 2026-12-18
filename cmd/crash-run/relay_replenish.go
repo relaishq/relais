@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -23,7 +25,70 @@ import (
 // waits, so a second relay fault leaves the public address unserved.
 var errSecondFaultUnsurvived = errors.New("second relay fault: no standby took over")
 
-func relayReplenishDrill(ctx context.Context, manager *clusterprocess.Manager, bin, dir, key, addr string, runs int, after time.Duration, verbose bool) error {
+// relayUnitPolicy is the restart policy shared by both relay units.
+type relayUnitPolicy struct {
+	Restart bool
+	Delay   time.Duration
+}
+
+// readRelayUnitPolicy reads Restart= and RestartSec= from the deployed relay
+// units, so reverting the units also reverts the drill's supervision.
+func readRelayUnitPolicy(dir string) (relayUnitPolicy, error) {
+	var policies []relayUnitPolicy
+	for _, name := range []string{"relais-relay.service", "relais-relay-standby.service"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return relayUnitPolicy{}, err
+		}
+		var restart, delay string
+		section := ""
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "[") {
+				section = line
+				continue
+			}
+			if key, value, ok := strings.Cut(line, "="); ok && section == "[Service]" {
+				switch key {
+				case "Restart":
+					restart = value
+				case "RestartSec":
+					delay = value
+				}
+			}
+		}
+		var policy relayUnitPolicy
+		switch restart {
+		case "", "no":
+		case "on-failure":
+			policy.Restart = true
+			// systemd reads a bare number as seconds; its default is 100 ms.
+			policy.Delay = 100 * time.Millisecond
+			if delay != "" {
+				if _, err := strconv.ParseFloat(delay, 64); err == nil {
+					delay += "s"
+				}
+				if policy.Delay, err = time.ParseDuration(delay); err != nil {
+					return relayUnitPolicy{}, fmt.Errorf("%s RestartSec: %w", name, err)
+				}
+			}
+		default:
+			return relayUnitPolicy{}, fmt.Errorf("%s: unsupported Restart=%s", name, restart)
+		}
+		policies = append(policies, policy)
+	}
+	if policies[0] != policies[1] {
+		return relayUnitPolicy{}, errors.New("relay and standby units use different restart policies")
+	}
+	return policies[0], nil
+}
+
+func relayReplenishDrill(ctx context.Context, manager *clusterprocess.Manager, bin, dir, key, addr, units string, runs int, after time.Duration, verbose bool) error {
+	policy, err := readRelayUnitPolicy(units)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("RELAY_UNIT_POLICY restart=%t delay=%s units=%s\n", policy.Restart, policy.Delay, units)
 	var results []result
 	for i := 1; i <= runs; i++ {
 		fmt.Printf("TRIAL %d MODE two-fault\n", i)
@@ -34,7 +99,7 @@ func relayReplenishDrill(ctx context.Context, manager *clusterprocess.Manager, b
 		env := processEnv(key, addr, fmt.Sprintf("relais:replenish:%s:%d:", filepath.Base(dir), i))
 		trialCtx, stop := context.WithTimeout(ctx, after+60*time.Second)
 		warmup := 2250*time.Millisecond + time.Duration(i%10)*7*time.Millisecond
-		r, err := relayReplenishTrial(trialCtx, manager, bin, trialDir, env, after, warmup, true, verbose)
+		r, err := relayReplenishTrial(trialCtx, manager, bin, trialDir, env, after, warmup, policy, verbose)
 		stop()
 		if err != nil {
 			return trialFailure(i, "two-fault", trialDir, err)
@@ -50,12 +115,12 @@ func relayReplenishDrill(ctx context.Context, manager *clusterprocess.Manager, b
 }
 
 // relayReplenishTrial runs two relay faults in a row on one live call. Each
-// relay unit runs under a Restart=on-failure supervisor with the units'
-// five-second delay. After the first takeover the fenced relay restarts, waits
-// behind the healthy successor, and then takes over the second fault. With
-// replenish false no unit restarts within the trial (Restart=no), and the trial
+// relay unit runs under a supervisor with the given unit policy. With
+// Restart=on-failure, after the first takeover the fenced relay restarts,
+// waits behind the healthy successor, and then takes over the second fault.
+// With Restart=no nothing restarts; the trial keeps the same fault spacing and
 // returns errSecondFaultUnsurvived once the second fault leaves no relay.
-func relayReplenishTrial(ctx context.Context, manager *clusterprocess.Manager, bin, dir string, env []string, after, warmup time.Duration, replenish, verbose bool) (result, error) {
+func relayReplenishTrial(ctx context.Context, manager *clusterprocess.Manager, bin, dir string, env []string, after, warmup time.Duration, policy relayUnitPolicy, verbose bool) (result, error) {
 	var processes []*clusterprocess.Child
 	var units []<-chan unitAttempt
 	supervisors, stopSupervisors := context.WithCancel(ctx)
@@ -92,8 +157,8 @@ func relayReplenishTrial(ctx context.Context, manager *clusterprocess.Manager, b
 	if err != nil {
 		return result{}, err
 	}
-	delay := unitRestartDelay
-	if !replenish {
+	delay := policy.Delay
+	if !policy.Restart {
 		delay = time.Hour // Restart=no for the life of the trial.
 	}
 	unit := func(name string, args ...string) <-chan unitAttempt {
@@ -118,7 +183,7 @@ func relayReplenishTrial(ctx context.Context, manager *clusterprocess.Manager, b
 	if err != nil {
 		return result{}, err
 	}
-	if err := standby.WaitLog(startup, "STANDBY_WAIT"); err != nil {
+	if err := standby.WaitLog(startup, leaseWaitLine(standby, active)); err != nil {
 		return result{}, err
 	}
 	controlURL, err := startRelayClients(ctx, bin, ready, start)
@@ -176,22 +241,32 @@ func relayReplenishTrial(ctx context.Context, manager *clusterprocess.Manager, b
 	fmt.Printf("RELAY_FAULT 1 old_pid=%d new_pid=%d epoch=%d ready_ms=%.1f\n", active.PID(), standby.PID(), midStatus.Continuity.Epoch, ms(time.Since(killed)))
 
 	var replenished *clusterprocess.Child
-	if replenish {
+	if policy.Restart {
 		// The fenced primary's unit restarts it as a plain relay after the delay.
-		if replenished, err = awaitWaitingRelay(ctx, primaryUnit, standby, remote, midStatus); err != nil {
+		if replenished, err = awaitWaitingRelay(ctx, primaryUnit, standby, remote, midStatus, policy.Delay); err != nil {
 			return result{}, fmt.Errorf("first replenishment: %w", err)
+		}
+	} else {
+		// Same spacing as a replenished run: the restart delay plus the waiting
+		// observation. No unit may restart in that time.
+		wait, stop := context.WithTimeout(ctx, unitRestartDelay+3*relaylease.DefaultTTL)
+		_, err := nextUnitAttempt(wait, primaryUnit)
+		stop()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return result{}, fmt.Errorf("Restart=no unit restarted: %v", err)
 		}
 	}
 	secondKilled := time.Now()
 	if err := standby.SignalGroup(syscall.SIGKILL); err != nil {
 		return result{}, err
 	}
-	if !replenish {
-		// Nothing waits: the public, worker-leg and HTTP addresses stay unbound.
+	if replenished == nil {
+		// Nothing waits: the addresses stay unbound for the whole takeover
+		// budget a replenished run gets, so the caller's gap exceeds 1 s.
 		select {
 		case <-ctx.Done():
 			return result{}, ctx.Err()
-		case <-time.After(3 * time.Second):
+		case <-time.After(takeoverBudget):
 		}
 		if _, err := remote.Status(ctx); err == nil {
 			return result{}, errors.New("a relay served after the second fault without a standby")
@@ -212,7 +287,7 @@ func relayReplenishTrial(ctx context.Context, manager *clusterprocess.Manager, b
 	}
 	fmt.Printf("RELAY_FAULT 2 old_pid=%d new_pid=%d epoch=%d ready_ms=%.1f registered_ms=%.1f\n", standby.PID(), replenished.PID(), status.Continuity.Epoch, ms(readyAfter), ms(registeredAfter))
 	// The killed standby's unit restarts it too: redundancy returns again.
-	if _, err := awaitWaitingRelay(ctx, standbyUnit, replenished, remote, status); err != nil {
+	if _, err := awaitWaitingRelay(ctx, standbyUnit, replenished, remote, status, policy.Delay); err != nil {
 		return result{}, fmt.Errorf("second replenishment: %w", err)
 	}
 	select {
@@ -248,11 +323,14 @@ func relayReplenishTrial(ctx context.Context, manager *clusterprocess.Manager, b
 	return r, nil
 }
 
+// takeoverBudget bounds readiness after each fault in both policies.
+const takeoverBudget = 3 * time.Second
+
 // takeOver waits for a waiting relay to become ready on the original
 // addresses. Ready implies the killed relay is already dead (the same 100 ms
 // reaping allowance as the standby trial).
 func takeOver(ctx context.Context, next, old *clusterprocess.Child, original clusterprocess.Ready) error {
-	startup, stop := context.WithTimeout(ctx, 3*time.Second)
+	startup, stop := context.WithTimeout(ctx, takeoverBudget)
 	defer stop()
 	ready, err := next.Ready(startup)
 	if err != nil {
@@ -269,15 +347,26 @@ func takeOver(ctx context.Context, next, old *clusterprocess.Child, original clu
 	}
 }
 
-// awaitWaitingRelay takes the unit's next restart and requires it to wait for
-// several lease TTLs: no readiness, no exit, and the active keeps its process,
-// instance and epoch (a claim would have fenced it).
-func awaitWaitingRelay(ctx context.Context, attempts <-chan unitAttempt, active *clusterprocess.Child, remote *controlplane.RemoteRelay, current relay.RelayStatus) (*clusterprocess.Child, error) {
-	restart, stop := context.WithTimeout(ctx, unitRestartDelay+5*time.Second)
+// leaseWaitLine is the relay's own log evidence that it read the lease from the
+// store and is waiting behind the named holder.
+func leaseWaitLine(waiting, holder *clusterprocess.Child) string {
+	return fmt.Sprintf("RELAY_LEASE_WAIT pid=%d lease=default holder_pid=%d ", waiting.PID(), holder.PID())
+}
+
+// awaitWaitingRelay takes the unit's next restart and requires positive
+// evidence that it observes the lease behind the active relay. It then
+// requires it to keep waiting for several lease TTLs: no readiness, no exit,
+// and the active keeps its process, instance and epoch (a claim would have
+// fenced it).
+func awaitWaitingRelay(ctx context.Context, attempts <-chan unitAttempt, active *clusterprocess.Child, remote *controlplane.RemoteRelay, current relay.RelayStatus, delay time.Duration) (*clusterprocess.Child, error) {
+	restart, stop := context.WithTimeout(ctx, delay+10*time.Second)
 	defer stop()
 	waiting, err := nextUnitAttempt(restart, attempts)
 	if err != nil {
 		return nil, err
+	}
+	if err := waiting.WaitLog(restart, leaseWaitLine(waiting, active)); err != nil {
+		return nil, fmt.Errorf("restarted relay never observed the lease: %w", err)
 	}
 	started := time.Now()
 	observe, stopObserve := context.WithTimeout(ctx, 3*relaylease.DefaultTTL)

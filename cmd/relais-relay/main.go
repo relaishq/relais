@@ -59,24 +59,24 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 		return buildinfo.PrintVersion(os.Stdout, "relais-relay")
 	}
 	if *slotID != "" && *slotID != *leaseKey {
-		return fmt.Errorf("relay-slot must equal relay-lease")
+		return configuration(errors.New("relay-slot must equal relay-lease"))
 	}
 	if err := validateBufferBounds(*bufferWindow, *bufferSession, *bufferTotal, *bufferSSRCs); err != nil {
-		return err
+		return configuration(err)
 	}
 	var buffer *relay.BufferConfig
 	if !*bufferOff {
 		buffer = &relay.BufferConfig{Window: *bufferWindow, MaxSessionBytes: *bufferSession, MaxTotalBytes: *bufferTotal, MaxSSRCs: *bufferSSRCs, TakeoverParallelism: bufferTakeoverParallelism}
 	}
 	if err := validatePlatform(*standby); err != nil {
-		return err
+		return configuration(err)
 	}
 	if *bindTimeout <= 0 {
-		return fmt.Errorf("relay bind timeout must be positive")
+		return configuration(errors.New("relay bind timeout must be positive"))
 	}
 	advertised, err := validateAddresses(*standby, *public, *leg, *httpAddr, *advertise)
 	if err != nil {
-		return err
+		return configuration(err)
 	}
 	ctx, cancel := processrun.Context()
 	defer cancel()
@@ -184,8 +184,30 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	return err
 }
 func main() {
-	if err := run(); err != nil {
-		log.Fatal(err)
+	err := run()
+	if err != nil {
+		log.Print(err)
+	}
+	os.Exit(exitCode(err))
+}
+
+// exitConfiguration is EX_CONFIG. The relay units list it in
+// RestartPreventExitStatus, so a refusal that a restart cannot fix stays
+// failed for the operator instead of retrying every five seconds.
+const exitConfiguration = 78
+
+var errConfiguration = errors.New("relay configuration error")
+
+func configuration(err error) error { return fmt.Errorf("%w: %w", errConfiguration, err) }
+
+func exitCode(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errConfiguration), errors.Is(err, relaylease.ErrConfiguration):
+		return exitConfiguration
+	default:
+		return 1
 	}
 }
 

@@ -506,9 +506,12 @@ worker is re-admitted each cycle; there is no quarantine.
 `RestartPreventExitStatus=243 78` keeps credential and launcher refusals failed
 for operator repair. Code 243 is the service manager's `EXIT_CREDENTIALS`:
 credential setup failed before the application started. Code 78 (`EX_CONFIG`)
-is the launcher's explicit unknown-component refusal. The launcher uses this
-distinct code because code 2 also covers Go panics and argument errors. Codes
-1 and 2 remain retryable; code 1 includes temporary startup store failures.
+is the launcher's explicit unknown-component refusal. `relais-relay` also exits
+78 for refusals that a restart cannot fix: a standby without a host identity,
+a foreign or unverifiable lease scope, and invalid addresses or relay settings.
+These codes are distinct because code 2 also covers Go panics and argument
+errors. Codes 1 and 2 remain retryable; code 1 includes temporary startup store
+failures. A malformed command-line flag still exits 2 and retries.
 Boot-only download, preparation and readiness scripts have their own failures;
 their exit codes are not application-unit restart exclusions.
 A clean exit or explicit service stop stays stopped. Enabled services start
@@ -522,14 +525,15 @@ only after verified holder exit or a full TTL of observed staleness, then
 fences, activates and binds as before. After a standby takeover, the fenced
 primary's unit restarts it five seconds later as the new waiting relay. A
 second relay fault is then survived in the same way, and the next restart
-replenishes the standby again (#669). A host without a standby, such as
-`relay-two`, finds its crashed predecessor dead and claims at once after the
-restart delay. A relay that stays alive behind a control cutoff does not exit,
-so it is not restarted. A fault during the five-second delay,
+replenishes the standby again (#669). Every relay host, including `relay-two`,
+installs and enables both units, so each is replenished the same way. A relay
+that stays alive behind a control cutoff does not exit, so it is not
+restarted. A fault during the five-second delay,
 or on a host lost entirely, still has no standby. A restart can race a
 takeover only through the store's atomic claim, so one relay wins and the
 other keeps waiting. A clean exit or explicit stop, including every operator
-`relay-stop`, `relay-stage` and `relay-replenish` step, does not restart.
+`relay-stop`, `relay-stage`, `relay-replenish`, `relay-loss-stop` and
+`relay-start` step, does not restart.
 Control restarts read previously registered worker names and addresses
 from the fenced store, using the same store namespace and encryption key. They use the existing
 [control restart](../../docs/deploy.md#control-restart) reconciliation gates.
@@ -616,16 +620,22 @@ The final `PASS` requires every cycle. A short drill does not prove the existing
 60-second consent gate, systemd behavior or machine recovery.
 
 `./bin/crash-run -relay-replenish -runs=2 -after=1s -redis=127.0.0.1:16453`
-runs the relay counterpart. Both relay units run under the same supervisor
-model at fixed addresses. One live call takes two relay SIGKILLs in a row. After
-each takeover the killed relay's restart must wait for three lease TTLs without
-readiness, exit or a change to the active relay's instance and epoch. The
-second fault is then taken over by that restarted relay. `RELAY_FAULT` and
-`RELAY_REPLENISHED` rows record process IDs, epochs and timings. The caller's
-longest media gap, measured from the first fault, must stay under 1 s, with no
-reconnects, decryption failures or duplicates. `TestRelayReplenishProcessDrill`
-(opt-in with `RELAIS_TEST_RELAY_REPLENISH=1`) also runs the former
-`Restart=no` policy, where the second fault leaves no relay.
+runs the relay counterpart. It reads `Restart=` and `RestartSec=` from
+`deploy/aws/units` (`-relay-units` selects another directory), so reverting
+the units to `Restart=no` makes the drill fail. Both relay units run under that
+supervisor model at fixed addresses. One live call takes two relay SIGKILLs in
+a row. After each takeover the killed relay's restart must log
+`RELAY_LEASE_WAIT` naming the active relay as holder, then wait for three
+lease TTLs without readiness, exit or a change to the active relay's instance
+and epoch. The second fault is then taken over by that restarted relay.
+`RELAY_FAULT` and `RELAY_REPLENISHED` rows record process IDs, epochs and
+timings. The caller's longest media gap, measured from the first fault, must
+stay under 1 s, with no reconnects, decryption failures or duplicates.
+Grading requires retained pre-fault media on both tracks, and `-after` is
+limited to 90 s so both faults stay in the caller's two-minute history.
+`TestRelayReplenishProcessDrill` (opt-in with `RELAIS_TEST_RELAY_REPLENISH=1`)
+also runs the former `Restart=no` policy with the same fault spacing; the
+second fault leaves no relay.
 
 Preview HTTP workers rejoin through the heartbeat token acknowledgement.
 `TestHTTPWorkerRestartDuringControlDowntimeRequiresTakeover` covers a missed

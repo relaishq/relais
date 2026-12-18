@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -72,11 +73,11 @@ func TestRelayCommandHelper(t *testing.T) {
 			return next(ctx, standby, host, cfg)
 		}
 	}
-	if err := runWithLease(acquire); err != nil {
+	err := runWithLease(acquire)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
 	}
-	os.Exit(0)
+	os.Exit(exitCode(err))
 }
 
 type heldCommandClaim struct {
@@ -160,6 +161,7 @@ func TestCommandWithoutMachineIDPlainRestartAndStandbyRefusal(t *testing.T) {
 	unresolved := startCommand(t, addr, prefix, "-standby", "-media", freeUDP(t), "-leg", freeUDP(t), "-http", httpAddr)
 	err = failedCommand(t, unresolved)
 	require.ErrorContains(t, err, "standby requires a host identity; set -host-id or RELAIS_HOST_ID")
+	require.ErrorContains(t, unresolved.Err(), "status 78", "a permanent configuration error must not restart")
 	_, err = s.GetRelay(context.Background(), "default")
 	require.ErrorIs(t, err, sessionstore.ErrNotFound, "unresolved standby must not create a lease")
 	active := startCommand(t, addr, prefix, "-relay-lease-ttl", "90ms", "-relay-lease-renew", "20ms")
@@ -184,6 +186,7 @@ func TestCommandWithoutMachineIDPlainRestartAndStandbyRefusal(t *testing.T) {
 	resolved := startCommand(t, addr, prefix, append(standbyArgs, "-host-id", "container-host")...)
 	err = failedCommand(t, resolved)
 	require.ErrorContains(t, err, "host or PID namespace is unverifiable")
+	require.ErrorContains(t, resolved.Err(), "status 78", "a foreign lease scope must not restart")
 	current, err := s.GetRelay(ctx, "default")
 	require.NoError(t, err)
 	require.Equal(t, old.Epoch, current.Epoch)
@@ -874,7 +877,8 @@ func TestAdvertisedAddressRefusesBeforeLeaseAcquisition(t *testing.T) {
 			t.Fatal("invalid advertised address reached relay fencing")
 			return nil, nil
 		})
-		require.EqualError(t, err, "invalid advertised media address")
+		require.EqualError(t, err, "relay configuration error: invalid advertised media address")
+		require.Equal(t, 78, exitCode(err))
 	}
 }
 
@@ -905,6 +909,9 @@ func TestCommandRestartedRelayWaitsThenSurvivesSecondFault(t *testing.T) {
 				args = append(args, "-standby")
 			}
 			restarted := startCommand(t, addr, prefix, args...)
+			waiting, stopWaiting := context.WithTimeout(context.Background(), 2*time.Second)
+			defer stopWaiting()
+			require.NoError(t, restarted.WaitLog(waiting, fmt.Sprintf("RELAY_LEASE_WAIT pid=%d lease=default holder_pid=%d", restarted.PID(), second.PID())))
 			// Several TTLs of a healthy holder: no claim, no bind, no signal.
 			observe, stop := context.WithTimeout(context.Background(), 5*relaylease.DefaultTTL)
 			defer stop()
@@ -935,4 +942,12 @@ func TestCommandRestartedRelayWaitsThenSurvivesSecondFault(t *testing.T) {
 			require.Greater(t, final.Epoch, takeover.Epoch)
 		})
 	}
+}
+
+func TestExitCodeStopsRestartsOnlyForConfiguration(t *testing.T) {
+	require.Equal(t, 0, exitCode(nil))
+	require.Equal(t, 1, exitCode(errors.New("store unavailable")))
+	require.Equal(t, 1, exitCode(sessionstore.ErrLeaseLost))
+	require.Equal(t, 78, exitCode(configuration(errors.New("invalid address"))))
+	require.Equal(t, 78, exitCode(fmt.Errorf("acquire: %w", fmt.Errorf("%w: %w", relaylease.ErrConfiguration, processidentity.ErrForeignScope))))
 }

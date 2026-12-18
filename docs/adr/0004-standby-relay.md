@@ -236,7 +236,12 @@ no waiting relay is claimed at once on restart through the dead-holder path.
 `crash-run -relay-replenish` and
 `TestCommandRestartedRelayWaitsThenSurvivesSecondFault` cover two faults in a
 row with both a plain and a standby restart. The restart delay is a window
-with no waiting relay; a fault inside it is not survived.
+with no waiting relay; a fault inside it is not survived. A waiting candidate
+logs `RELAY_LEASE_WAIT` once it has read the lease behind a holder, which the
+drill requires as evidence that the restart observes the lease. Refusals that
+a restart cannot fix (a standby without a host identity, a foreign or
+unverifiable scope, invalid addresses or relay settings) exit with `EX_CONFIG`
+(78), which the units exclude from restart.
 
 ## Evidence and limits
 

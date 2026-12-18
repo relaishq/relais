@@ -2362,20 +2362,25 @@ On `relay`, the primary and standby share the isolated host. After explicit
 network restore the gate inspects the active service. A standby that already
 claimed a higher epoch stays active. If the old epoch remains, the R-only
 `relay-loss-stop` stops that confirmed active service; the waiting standby
-claims the next epoch. The gate never starts a second non-standby relay on the
+claims the next epoch. The step receives the inspected unit and its main PID.
+If a successor already fenced that PID, an on-failure unit may run a new
+waiting relay under the same name; the step then confirms only that the
+inspected PID exited and stops nothing. The gate never starts a second non-standby relay on the
 public port. It waits for a higher target epoch with both workers registered
 and for both relays to be joined and healthy in control `/status`. It then uses
 `relay-replenish` to restore the inactive unit as a fresh standby. Definite failed
 control reads are missing samples in the bounded rejoin wait. Known call loss
 still fails the run, but does not skip restoration or replenishing the standby.
 
-`relay-two` has one unit and no standby. Both relay units use
-`Restart=on-failure` with a five-second delay (#669), but an isolated relay
-process stays alive and does not exit, so nothing restarts it.
+`relay-two` installs and enables a primary and a standby unit, like `relay`.
+Both relay units use `Restart=on-failure` with a five-second delay (#669), but
+an isolated relay process stays alive and does not exit, so nothing restarts it.
 **A lost relay-two does not come back on its own after the network heals.**
-The R-only `relay-start` stops a surviving predecessor if necessary, confirms
-MainPID zero and predecessor exit, configures the pinned binary and starts
-that one unit. It then requires the same higher-epoch and control rejoin checks.
+Either unit may hold the cut-off epoch. The R-only `relay-start` therefore
+stops both units, which also cancels a pending restart, and confirms MainPID
+zero and the exit of each predecessor. It configures the pinned binary and
+starts the primary, which claims a new epoch, then the standby, which waits.
+It then requires the same higher-epoch and control rejoin checks.
 The rejoin wait is bounded at 60 seconds. Known restoration failures produce
 `relay-loss-restore-failed`, with every call row retained. Unknown step results
 remain inconclusive and fenced; they do not authorize another service action.

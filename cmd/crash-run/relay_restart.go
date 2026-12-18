@@ -164,7 +164,10 @@ func measureRelayRestart(report *callharness.Report, relayAddr string, killed, u
 	for _, track := range report.Tracks {
 		gap, resumed, ok := relayRestartGap(track.Arrivals, at, until.Sub(report.StartedAt))
 		r.Gap = max(r.Gap, gap)
-		flowing = flowing && ok && resumed > at && track.Packets > 0 && until.Sub(report.StartedAt.Add(track.LastArrival)) < 150*time.Millisecond
+		// Pre-fault media must still be in the retained history. Otherwise a
+		// fault older than the recording window cannot be graded.
+		covered := len(track.Arrivals) > 0 && track.Arrivals[0] < at
+		flowing = flowing && covered && ok && resumed > at && track.Packets > 0 && until.Sub(report.StartedAt.Add(track.LastArrival)) < 150*time.Millisecond
 	}
 	// The baseline is an observation, not the <1s persisted-route acceptance.
 	limit := time.Second

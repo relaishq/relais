@@ -14,6 +14,6 @@ func relayStandbyTrial(context.Context, *clusterprocess.Manager, string, string,
 
 func printRelayStandbyTable(string, []result) {}
 
-func relayReplenishDrill(context.Context, *clusterprocess.Manager, string, string, string, string, int, time.Duration, bool) error {
+func relayReplenishDrill(context.Context, *clusterprocess.Manager, string, string, string, string, string, int, time.Duration, bool) error {
 	return processidentity.ErrUnsupported
 }
