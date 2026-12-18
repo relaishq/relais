@@ -5,14 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -31,10 +34,13 @@ type fakePartner struct {
 	moves     uint64
 	ops       []string
 	call      *fakeCall
-	// unenrolled is how many status reads after a kill still show the
+	// unenrolled is how many drain-step status reads still show the
 	// restarted worker awaiting relay enrollment; drain has no target then.
-	unenrolled, pending int
-	drainErr            error // control's drain refusal, sent as plain text
+	// killSnaps marks the caller's audio reads at the kill: the crash step
+	// reads status before it checks returned audio, the drain step after.
+	unenrolled, pending, killSnaps int
+	drainErr                       error // control's drain refusal, sent as plain text
+	drainPad                       int   // trailing spaces after control's drain reply
 }
 
 func newFakePartner() *fakePartner {
@@ -85,7 +91,9 @@ func (f *fakePartner) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		s.Pool = controlplane.PoolSample{Ready: 2}
 		if f.pending > 0 {
-			f.pending--
+			if f.call.snapshots() > f.killSnaps {
+				f.pending--
+			}
 			s.Pool = controlplane.PoolSample{Ready: 1, Pending: 1}
 		}
 		reply(s)
@@ -107,6 +115,7 @@ func (f *fakePartner) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.moves++
 		reply(controlplane.DrainResult{Moves: []controlplane.MoveResult{f.moveTo(f.other(f.owner), "drain")}})
+		_, _ = io.WriteString(w, strings.Repeat(" ", f.drainPad))
 	case strings.HasSuffix(r.Host, ":24701") && r.URL.Path == "/status" && r.URL.Query().Get("agent-session") == "call-1":
 		if r.Host != f.workers[f.owner].Addr().String()+":24701" {
 			http.Error(w, "no such session", http.StatusNotFound)
@@ -140,7 +149,7 @@ func (f *fakePartner) KillWorker(_ context.Context, addr netip.Addr) error {
 	f.ops = append(f.ops, "kill:"+f.owner)
 	r := f.moveTo(f.other(f.owner), "takeover")
 	f.takeovers = append(f.takeovers, r)
-	f.pending = f.unenrolled
+	f.pending, f.killSnaps = f.unenrolled, f.call.snapshots()
 	return nil
 }
 
@@ -167,6 +176,11 @@ func (c *fakeCall) RelaySnapshot() *callharness.Report {
 	defer c.mu.Unlock()
 	c.packets++
 	return &callharness.Report{StartedAt: c.started, Tracks: []callharness.TrackReport{{Kind: "audio", Packets: c.packets, FirstArrival: 3 * time.Second}}}
+}
+func (c *fakeCall) snapshots() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.packets
 }
 func (c *fakeCall) RecordExternalMove(controlplane.MoveResult) {
 	c.mu.Lock()
@@ -227,6 +241,8 @@ func TestPartnerProcedureRunsOnAnyTarget(t *testing.T) {
 			f.drainErr = fmt.Errorf("controlplane: drain: %w", sessionstore.ErrLeaseLost)
 		}, "drain:drain-failed-409-lease-lost"},
 		{"drain-other", func(f *fakePartner) { f.drainErr = errors.New("private detail") }, "drain:drain-failed-409"},
+		// Cut at the limit, this reply still parses and reports the move.
+		{"drain-too-large", func(f *fakePartner) { f.drainPad = privateapi.MaxBody }, "drain:drain-failed-200-too-large"},
 	} {
 		f := newFakePartner()
 		row.mutate(f)
@@ -243,6 +259,8 @@ func TestPartnerProcedureRunsOnAnyTarget(t *testing.T) {
 // the pool to count it ready instead of getting 409 no-target.
 func TestPartnerDrainWaitsForReturnedWorkerEnrollment(t *testing.T) {
 	f := newFakePartner()
+	// A drain that ignores the pool posts after its first held read, while
+	// two more held reads remain, and gets 409 no-target.
 	f.unenrolled = 3
 	steps, transport, err := RunPartner(context.Background(), f)
 	e := PartnerEvidence{Steps: steps, Transport: transport, Cleanup: true}
@@ -251,5 +269,24 @@ func TestPartnerDrainWaitsForReturnedWorkerEnrollment(t *testing.T) {
 	}
 	if f.pending != 0 {
 		t.Fatal("drain did not wait for enrollment", f.pending)
+	}
+}
+
+// #783: systemd's default kill-whom=all can fail the kill with EIO while the
+// worker exits, so the local partner signals only the unit's main process.
+func TestLocalPartnerKillsOnlyTheWorkerMainProcess(t *testing.T) {
+	runner := &fakeRunner{result: CommandResult{Code: code(0)}}
+	ids := fixtureContainerIDs()
+	d := &Deployment{Topology: &Topology{Hosts: map[string]Host{"w1": {IP: "10.42.10.11"}, "w2": {IP: "10.42.11.12"}}}, Runner: runner, containerIDs: ids}
+	l := localPartner{d: d}
+	if err := l.KillWorker(context.Background(), netip.MustParseAddr("10.42.11.12")); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"docker", "exec", ids["w2"], "systemctl", "kill", "--kill-whom=main", "--signal=SIGKILL", "relais-worker.service"}
+	if len(runner.commands) != 1 || runner.commands[0].Label != "partner-kill-w2" || !slices.Equal(runner.commands[0].Args, want) {
+		t.Fatalf("kill command %+v, want %q", runner.commands, want)
+	}
+	if err := l.KillWorker(context.Background(), netip.MustParseAddr("10.42.12.13")); !errors.Is(err, ErrCrashTargetUnknown) || len(runner.commands) != 1 {
+		t.Fatal("unmapped address", err, len(runner.commands))
 	}
 }
