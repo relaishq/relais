@@ -245,22 +245,41 @@ func (h *host) controlLog(ctx context.Context, visit func(string)) (string, erro
 		}
 		return "file", nil
 	}
-	return "journald", h.scanCommand(ctx, each, "journalctl", "--no-pager", "-o", "cat", "-u", "relais-control.service",
+	return "journald", h.scanCommand(ctx, each, "journalctl", "--no-pager", "-o", "short-unix", "-u", "relais-control.service",
 		"--since", "@"+strconv.FormatInt(h.since.Unix(), 10))
 }
 
-// journalReporter finds control's newest startup line, which can be older
-// than the window, by reading the journal newest first.
-func (h *host) journalReporter(ctx context.Context) (mode, state string, err error) {
-	mode, state = "unknown", "unknown"
-	err = h.scanCommand(ctx, func(line string) bool {
-		m, st, ok := ReporterState(line)
-		if ok {
-			mode, state = m, st
+// lineTime reads the time of a control log line: Go's log prefix, in this
+// host's local time, in the local files; journalctl's short-unix seconds on
+// systemd. ok is false for a line without one.
+func (h *host) lineTime(line string) (at time.Time, ok bool) {
+	if h.layout == "local" {
+		if len(line) < 19 {
+			return at, false
 		}
-		return !ok
-	}, "journalctl", "--no-pager", "-o", "cat", "-r", "-u", "relais-control.service")
-	return mode, state, err
+		at, err := time.ParseInLocation("2006/01/02 15:04:05", line[:19], time.Local)
+		return at, err == nil
+	}
+	field, _, _ := strings.Cut(line, " ")
+	seconds, err := strconv.ParseFloat(field, 64)
+	return time.Unix(0, int64(seconds*1e9)), err == nil
+}
+
+// reporterAt is control's reporting setting from one startup line.
+type reporterAt struct{ mode, state string }
+
+// journalStartBefore reads the journal newest first from the window start
+// and returns the startup line in effect then, if the journal still has one.
+func (h *host) journalStartBefore(ctx context.Context) (*reporterAt, error) {
+	var found *reporterAt
+	err := h.scanCommand(ctx, func(line string) bool {
+		if mode, state, ok := ReporterState(line); ok {
+			found = &reporterAt{mode, state}
+		}
+		return found == nil
+	}, "journalctl", "--no-pager", "-o", "short-unix", "-r", "-u", "relais-control.service",
+		"--until", "@"+strconv.FormatInt(h.since.Unix(), 10))
+	return found, err
 }
 
 // evidence is what control's log says about failure events in the window.
@@ -296,14 +315,21 @@ func (h *host) failures(ctx context.Context) (section, evidence) {
 		s.body = "not collected: control does not run on this host; failure events are on the control host"
 		return s, evidence{Why: "not collected: control does not run on this host"}
 	}
-	mode, state := "unknown", "unknown"
 	ev := evidence{Counts: map[string]int{}, Last: map[string]time.Time{}}
 	var lines []string
-	total, dropped, pausedInWindow := 0, uint64(0), false
+	total, dropped := 0, uint64(0)
+	// The setting in effect at the window start (the newest startup line
+	// before it) and every startup line inside the window. Older lines do
+	// not matter.
+	var atStart *reporterAt
+	var starts []reporterAt
 	source, readErr := h.controlLog(ctx, func(line string) {
-		if m, st, ok := ReporterState(line); ok {
-			mode, state = m, st
-			pausedInWindow = pausedInWindow || st != "on"
+		if mode, state, ok := ReporterState(line); ok {
+			if at, ok := h.lineTime(line); ok && at.Before(h.since) {
+				atStart = &reporterAt{mode, state}
+			} else {
+				starts = append(starts, reporterAt{mode, state})
+			}
 		}
 		i := strings.Index(line, "failure-report {")
 		if i < 0 {
@@ -329,11 +355,15 @@ func (h *host) failures(ctx context.Context) (section, evidence) {
 		lines = lines[len(lines)-logLines:]
 	}
 	s.Truncated = total > len(lines)
-	if h.layout == "systemd" {
-		var err error
-		if mode, state, err = h.journalReporter(ctx); err != nil {
-			mode, state = "unknown", "unknown"
-		}
+	if h.layout == "systemd" && readErr == nil {
+		atStart, readErr = h.journalStartBefore(ctx)
+	}
+	if atStart != nil {
+		starts = append([]reporterAt{*atStart}, starts...)
+	}
+	mode, state := "unknown", "unknown"
+	if len(starts) > 0 {
+		mode, state = starts[len(starts)-1].mode, starts[len(starts)-1].state
 	}
 	switch {
 	case readErr != nil:
@@ -359,8 +389,12 @@ func (h *host) failures(ctx context.Context) (section, evidence) {
 	if exists != "false" {
 		ev.Incomplete = append(ev.Incomplete, "off file exists="+exists+" now")
 	}
-	if pausedInWindow || state != "on" {
-		ev.Incomplete = append(ev.Incomplete, "reporting paused at a control start in the window")
+	seen := map[reporterAt]bool{}
+	for _, r := range starts {
+		if (r.mode != "log" || r.state != "on") && !seen[r] {
+			seen[r] = true
+			ev.Incomplete = append(ev.Incomplete, fmt.Sprintf("control ran with reporting mode=%s state=%s during the window", r.mode, r.state))
+		}
 	}
 	if dropped > 0 {
 		ev.Incomplete = append(ev.Incomplete, fmt.Sprintf("the reporter dropped %d events", dropped))

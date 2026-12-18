@@ -84,7 +84,7 @@ func (h *host) loadLocal(secrets []string) ([]string, error) {
 	// Fail closed: without a secret's value its logs cannot be scrubbed exactly.
 	for _, name := range localSecretFiles {
 		data, err := os.ReadFile(filepath.Join(h.c.State, "secrets", name))
-		if err == nil && strings.TrimSpace(string(data)) == "" {
+		if err == nil && blank(string(data)) {
 			err = errors.New("the file is empty")
 		}
 		if err != nil {
@@ -173,20 +173,24 @@ func (h *host) loadSystemd(secrets []string) ([]string, error) {
 		values := map[string]string{}
 		for _, line := range strings.Split(data, "\n") {
 			if key, value, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
-				values[key] = strings.TrimSpace(value)
+				values[key] = value
 			}
 		}
-		if keys == nil && strings.TrimSpace(data) == "" {
+		if keys == nil && blank(data) {
 			return nil, refuse(fmt.Errorf("%s is empty", name))
 		}
 		for _, key := range keys {
-			if values[key] == "" {
+			if blank(values[key]) {
 				return nil, refuse(fmt.Errorf("%s has no %s value", name, key))
 			}
 		}
 	}
 	return secrets, nil
 }
+
+// blank reports a secret with no value once surrounding white space and
+// quotes are removed, as envValues removes them.
+func blank(value string) bool { return strings.Trim(value, "\"' \t\r\n") == "" }
 
 // secretFiles maps each file prepare.py writes for this host's roles to the
 // keys it always sets; signal.token is one bare value.

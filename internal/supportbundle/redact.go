@@ -24,10 +24,12 @@ var (
 	secretNamePattern = regexp.MustCompile(`(?i)^` + secretName + `$`)
 	// NAME=value, NAME: value, "name":"value", name='value' and the same
 	// inside JSON-escaped text (\"name\":\"value\"). Quoted values may hold
-	// escaped quotes; an unquoted value runs to the next white space, so a
-	// value with & , ; or a backslash is removed whole.
+	// escaped quotes. An "Authorization: Bearer x" value takes its scheme
+	// word along. An unquoted value keeps backslashes and stops at a quote or
+	// a separator (& , ; }), so the text around it stays valid.
 	assignment = regexp.MustCompile(`(?i)(` + secretName + `)(\\?["']?[ \t]*[:=][ \t]*)(` +
-		`\\"(?:\\\\\\"|[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|\S+)`)
+		`\\"(?:\\\\\\"|[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|` +
+		`(?:bearer|basic)[ \t]+[^\s"',;}&]+|[^\s"',;}&]+)`)
 	bearer = regexp.MustCompile(`(?i)(bearer[ \t]+)[a-z0-9._~+/=-]+`)
 	// Case-sensitive: lowercase prose such as "basic auth" is left alone,
 	// and a capitalized "Basic word" in prose is removed too (accepted).
@@ -35,14 +37,43 @@ var (
 	// scheme://user:password@ and scheme://:password@.
 	userinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@:]*:[^/\s@]+@`)
 	// A presigned URL carries its credential in the query string.
-	amzQuery = regexp.MustCompile(`(?i)\?[^\s"'<>]*x-amz-[^\s"'<>]*`)
-	// A whole block; a block whose END is missing (the BEGIN line and the
-	// base64 lines after it); and a block whose BEGIN line was cut off by
-	// truncation (the base64 lines before the END line).
-	privateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	keyHead    = regexp.MustCompile(`(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*(?:\r?\n[^\n]*[A-Za-z0-9+/]{16,}={0,2}[ \t\r]*$)*`)
-	keyTail    = regexp.MustCompile(`(?m)(?:^[^\n]*[A-Za-z0-9+/]{16,}={0,2}[ \t]*\r?\n)*^[^\n]*-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	amzQuery   = regexp.MustCompile(`(?i)\?[^\s"'<>]*x-amz-[^\s"'<>]*`)
+	keyMarker  = regexp.MustCompile(`-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----`)
+	base64Line = regexp.MustCompile(`^[A-Za-z0-9+/]{4,}=*$`)
 )
+
+// redactKeys removes each BEGIN or END ... PRIVATE KEY line together with
+// the base64-only lines next to it. That covers a whole block, a block
+// without its END line, and one whose BEGIN line was cut off by truncation.
+func redactKeys(t string) string {
+	if !keyMarker.MatchString(t) {
+		return t
+	}
+	lines := strings.Split(t, "\n")
+	key := func(i int) bool { return base64Line.MatchString(strings.TrimSpace(lines[i])) }
+	drop := make([]bool, len(lines))
+	for i, line := range lines {
+		if !keyMarker.MatchString(line) {
+			continue
+		}
+		drop[i] = true
+		for j := i - 1; j >= 0 && key(j); j-- {
+			drop[j] = true
+		}
+		for j := i + 1; j < len(lines) && key(j); j++ {
+			drop[j] = true
+		}
+	}
+	var out []string
+	for i, line := range lines {
+		if !drop[i] {
+			out = append(out, line)
+		} else if i == 0 || !drop[i-1] {
+			out = append(out, "[redacted private key]")
+		}
+	}
+	return strings.Join(out, "\n")
+}
 
 // scrubber removes known secret values in every common encoding, then
 // credential-shaped text. Values are held in memory only.
@@ -96,23 +127,22 @@ func newScrubber(raw []string) *scrubber {
 }
 
 func (s *scrubber) text(t string) string {
+	t = redactKeys(t) // first: a replaced value would split a run of key lines
 	for _, v := range s.values {
 		t = strings.ReplaceAll(t, v, redacted)
 	}
-	t = privateKey.ReplaceAllString(t, "[redacted private key]")
-	t = keyHead.ReplaceAllString(t, "[redacted private key]")
-	t = keyTail.ReplaceAllString(t, "[redacted private key]")
 	t = amzQuery.ReplaceAllString(t, "?"+redacted)
-	t = bearer.ReplaceAllString(t, "${1}"+redacted)
-	t = basicAuth.ReplaceAllString(t, "${1}"+redacted)
 	t = userinfo.ReplaceAllString(t, "${1}"+redacted+"@")
-	return assignment.ReplaceAllStringFunc(t, func(match string) string {
+	// Labeled values first, so a scheme pattern cannot eat a label.
+	t = assignment.ReplaceAllStringFunc(t, func(match string) string {
 		parts := assignment.FindStringSubmatch(match)
 		if parts[3] == omitted {
 			return match // already removed by an allowlist
 		}
 		return parts[1] + parts[2] + redacted
 	})
+	t = bearer.ReplaceAllString(t, "${1}"+redacted)
+	return basicAuth.ReplaceAllString(t, "${1}"+redacted)
 }
 
 // scrubStrings scrubs every string field of a decoded value in place, before it is
@@ -238,13 +268,17 @@ func filterUnit(text string) string {
 	continued := false
 	for i, raw := range lines {
 		line := strings.TrimSpace(raw)
+		if continued {
+			// A continuation ends at a line without a trailing backslash;
+			// systemd skips comment lines inside it.
+			continued = strings.HasSuffix(line, "\\") || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";")
+			lines[i] = omitted
+			continue
+		}
+		continued = strings.HasSuffix(line, "\\")
 		name, value, assigned := strings.Cut(line, "=")
 		name = strings.TrimSpace(name)
-		previous := continued
-		continued = strings.HasSuffix(line, "\\")
 		switch {
-		case previous:
-			line = omitted
 		case line == "" || unitPath.MatchString(line):
 		case strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && !assigned:
 		case !assigned || !unitName.MatchString(name):
