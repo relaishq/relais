@@ -56,12 +56,20 @@ class FourHostTests(unittest.TestCase):
             # The reviewed drop-in that configure() writes stays accepted.
             extra["relais-relay-standby.service"] = "\n# preview.conf\n[Service]\nEnvironment=RELAIS_BIN_DIR=/opt/relais/preview/0.4.1\nExecStart=\nExecStart=/opt/relais/boot/run.sh relay-standby"
             self.assertEqual(len(inventory.collect("relay-two", [pin], root, run)["participants"]), 2)
+            # The same reviewed start with blanks around '=' is the same start.
+            for unit, role in starts.items():
+                extra[unit] = "\n[Service]\nExecStart =\nExecStart = /opt/relais/boot/run.sh " + role + " \t"
+            self.assertEqual(len(inventory.collect("relay-two", [pin], root, run)["participants"]), 2)
             extra.clear()
             drop_in = "\n# /etc/systemd/system/{}.d/zz.conf\n[Service]\n"
             cases = []
             for unit in ("relais-relay.service", "relais-relay-standby.service"):
-                for directive in ("EnvironmentFile=/tmp/override.env", "EnvironmentFile=\nEnvironmentFile=/tmp/override.env", "ExecStartPre=/tmp/hook", "ExecStopPost=/tmp/hook"):
-                    cases.append((f"{unit} {directive}", lambda unit=unit, directive=directive: extra.update({unit: drop_in.format(unit) + directive}), "unknown service configuration"))
+                # systemd also accepts blanks around '='.
+                for directive in ("EnvironmentFile=/tmp/override.env", "EnvironmentFile=\nEnvironmentFile=/tmp/override.env", "ExecStartPre=/tmp/hook", "ExecStopPost=/tmp/hook",
+                                  "EnvironmentFile = /etc/other.env", "ExecStartPre = /usr/bin/false", "  ExecStop\t=/tmp/hook", "EnvironmentFile =\nEnvironmentFile = /etc/other.env",
+                                  "ExecStart =\nExecStart = /tmp/other-relay", "ExecStart = /tmp/second-start"):
+                    error = "unreviewed unit start" if directive.startswith("ExecStart ") else "unknown service configuration"
+                    cases.append((f"{unit} {directive}", lambda unit=unit, directive=directive: extra.update({unit: drop_in.format(unit) + directive}), error))
             for name, edit, error in cases + [
                 ("standby override", lambda: environments.update({"relais-relay-standby.service": "RELAIS_BIN_DIR=/tmp/other"}), "unknown service configuration"),
                 ("standby start", lambda: starts.update({"relais-relay-standby.service": "worker"}), "unreviewed unit start"),

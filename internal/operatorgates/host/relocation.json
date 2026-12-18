@@ -22,9 +22,9 @@
     "change": "Retain signal diagnostics and scoped priority boost; add move phase and HTTP error status/code evidence and a bounded pure-read service journal tail for #517. For #538, verify a runtime restart override before deliberate worker faults and restore policy only on explicit worker-start. Restoration verifies absence of the operator drop-in without assuming the installed restart policy. For #558, add the optional second relay inventory and fixed bounded isolation dispatch; default host behavior is characterized separately. For #688, match live leases to the configured worker name and the process instance reported by that worker. Use verified Redis layout 1 for address leases from pinned releases, and layout 12 for owner IDs."
   },
   "preview_inventory.py": {
-    "sha256": "8272c15f7bda141f5c9881222ccc7942532dac24f4a06cf7c6ef8c45c6ff45ab",
+    "sha256": "9e83241a6510133dfdd923da1cbf78a41375d250e436682d24dba2c7de68e528",
     "baseline_sha256": "21e32637253696f91c8f049dac75ac988b87c83212018cf9d18092228070858e",
-    "change": "Parameterize the required node architecture for the x86_64 rehearsal; default remains arm64. For #558, add the optional second relay inventory and fixed bounded isolation dispatch; default host behavior is characterized separately. For #669, inventory relay-two's standby unit like the first relay host's, because R restoration restarts it. Both relay units must load exactly the reviewed environment files and no hook commands."
+    "change": "Parameterize the required node architecture for the x86_64 rehearsal; default remains arm64. For #558, add the optional second relay inventory and fixed bounded isolation dispatch; default host behavior is characterized separately. For #669, inventory relay-two's standby unit like the first relay host's, because R restoration restarts it. Both relay units must load exactly the reviewed environment files and no hook commands. Unit directives allow blanks around '=', as systemd does."
   },
   "clock.py": {
     "function_sha256": "06e0e0b0c2ae9f4965f5d43238c03ed199ef6d8b264918703045eb8a353cf9ca"

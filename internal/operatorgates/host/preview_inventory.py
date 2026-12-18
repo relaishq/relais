@@ -58,7 +58,8 @@ def collect(slot, expected, root=pathlib.Path("/"), run=None, require_running=Fa
             raise ValueError("unreviewed service arguments")
         unit_text = run(["systemctl", "cat", unit])
         effective = []
-        for start in re.findall(r'^ExecStart=(.*)$', unit_text, re.M):
+        # systemd accepts blanks around '='; [ \t] never crosses a line.
+        for start in re.findall(r'^[ \t]*ExecStart[ \t]*=[ \t]*(.*?)[ \t]*$', unit_text, re.M):
             if not start:
                 effective = []
             else:
@@ -73,7 +74,7 @@ def collect(slot, expected, root=pathlib.Path("/"), run=None, require_running=Fa
             # add an environment file, which could override the slot or binary
             # directory, or a hook command. An empty assignment resets a list.
             lists = {}
-            for key, value in re.findall(r'^(EnvironmentFile|ExecCondition|ExecStartPre|ExecStartPost|ExecReload|ExecStop|ExecStopPost)=(.*)$', unit_text, re.M):
+            for key, value in re.findall(r'^[ \t]*(EnvironmentFile|ExecCondition|ExecStartPre|ExecStartPost|ExecReload|ExecStop|ExecStopPost)[ \t]*=[ \t]*(.*?)[ \t]*$', unit_text, re.M):
                 lists[key] = lists.get(key, []) + [value] if value else []
             if lists.pop("EnvironmentFile", None) != ["/etc/relais/node.env", "/run/relais/relay.env"] or any(lists.values()):
                 raise ValueError("unknown service configuration")
