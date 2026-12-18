@@ -8,7 +8,6 @@ package supportbundle
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -53,16 +52,17 @@ type Config struct {
 	Since   time.Duration // journal and failure-event window
 	Output  string        // output path; empty selects relais-support-<role>-<UTC>.txt
 
-	Root    string                                                                 // filesystem root for the systemd layout and off file
-	Now     func() time.Time                                                       // clock
-	Run     func(ctx context.Context, name string, args ...string) ([]byte, error) // external commands (ps, systemctl, journalctl, -version)
-	Environ func() []string                                                        // this process's environment, read only to remove its secret values
-	Client  *http.Client                                                           // control /status and /metrics
+	Root    string                                                                        // filesystem root for the systemd layout and off file
+	Now     func() time.Time                                                              // clock
+	Run     func(ctx context.Context, name string, args ...string) ([]byte, error)        // external commands (ps, systemctl, journalctl, -version)
+	Stream  func(ctx context.Context, name string, args ...string) (io.ReadCloser, error) // streamed journal reads; Close returns the exit error
+	Environ func() []string                                                               // this process's environment, read only to remove its secret values
+	Client  *http.Client                                                                  // control /status and /metrics
 }
 
 // Main parses the support-bundle subcommand flags, writes the bundle and
-// prints its path.
-func Main(args []string, role string, stdout io.Writer) error {
+// prints its path. Canceling ctx stops collection and writes nothing.
+func Main(ctx context.Context, args []string, role string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("relais-"+role+" support-bundle", flag.ContinueOnError)
 	c := Config{Role: role}
 	flags.StringVar(&c.State, "state", "", "local topology state directory from start.sh (the archive's .relais-local); omit on a systemd host")
@@ -77,7 +77,7 @@ func Main(args []string, role string, stdout io.Writer) error {
 	if flags.NArg() != 0 {
 		return errors.New("support-bundle does not accept positional arguments")
 	}
-	path, err := Write(context.Background(), c)
+	path, err := Write(ctx, c)
 	if err != nil {
 		return err
 	}
@@ -99,6 +99,9 @@ func Write(ctx context.Context, c Config) (string, error) {
 	if c.Run == nil {
 		c.Run = runCommand
 	}
+	if c.Stream == nil {
+		c.Stream = streamCommand
+	}
 	if c.Environ == nil {
 		c.Environ = os.Environ
 	}
@@ -112,6 +115,9 @@ func Write(ctx context.Context, c Config) (string, error) {
 		return "", err
 	}
 	text := h.document(ctx)
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("no bundle written: %w", err)
+	}
 	path := c.Output
 	if path == "" {
 		path = fmt.Sprintf("relais-support-%s-%s.txt", c.Role, now.Format("20060102T150405Z"))
@@ -125,6 +131,30 @@ func Write(ctx context.Context, c Config) (string, error) {
 		return "", err
 	}
 	return path, f.Close()
+}
+
+// commandOutput waits for its command when closed and returns its exit error.
+type commandOutput struct {
+	io.ReadCloser
+	cmd *exec.Cmd
+}
+
+func (o commandOutput) Close() error {
+	_ = o.ReadCloser.Close()
+	return o.cmd.Wait()
+}
+
+func streamCommand(ctx context.Context, name string, args ...string) (io.ReadCloser, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "SYSTEMD_PAGER=")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return commandOutput{out, cmd}, nil
 }
 
 func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -173,14 +203,17 @@ func (h *host) document(ctx context.Context) string {
 	sections = append(sections, h.config(ctx)...)
 	sections = append(sections, h.processes(ctx))
 	status, observed := h.status(ctx)
-	failures, events := h.failures(ctx)
-	sections = append(sections, status, failures, h.store(observed, events))
+	failures, ev := h.failures(ctx)
+	sections = append(sections, status, failures, h.store(observed, ev))
 	sections = append(sections, h.logs(ctx)...)
 
 	s := summary{Bundle: "relais-support-bundle", Schema: Schema, Role: h.c.Role, Layout: h.layout,
 		CreatedAt: h.now, Since: h.since, Components: append([]string{}, h.components...), Removed: removed, Kept: kept,
 		NotCollected: NotCollected, SecretValues: len(h.scrub.values), Store: notChecked, Notes: h.notes, Sections: sections}
-	data, _ := json.MarshalIndent(s, "", "  ") // plain fields only
+	for i, note := range s.Notes {
+		s.Notes[i] = h.scrub.text(note)
+	}
+	data := encodeJSON(s, "  ")
 	var b strings.Builder
 	write := func(s section) {
 		b.WriteString(s.header())
@@ -188,7 +221,7 @@ func (h *host) document(ctx context.Context) string {
 		b.WriteString(strings.TrimRight(s.body, "\n"))
 		b.WriteString("\n\n")
 	}
-	write(section{Name: "summary", Component: "all", Source: "generated", Redaction: "none", body: string(data)})
+	write(section{Name: "summary", Component: "all", Source: "generated", Redaction: "none", body: data})
 	for _, s := range sections {
 		write(s)
 	}

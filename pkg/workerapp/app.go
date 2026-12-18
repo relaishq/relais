@@ -63,7 +63,7 @@ func (e *flagError) Unwrap() error { return e.error }
 // bundle instead of starting the worker.
 func Run(ctx context.Context, args []string, options Options) error {
 	if len(args) > 0 && args[0] == "support-bundle" {
-		return supportbundle.Main(args[1:], "worker", os.Stdout)
+		return supportbundle.Main(ctx, args[1:], "worker", os.Stdout)
 	}
 	started := time.Now()
 	flags, f := newWorkerFlags(options)

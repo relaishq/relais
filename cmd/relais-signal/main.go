@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/clockprobe"
+	"github.com/relaishq/relais/internal/supportbundle"
 	"github.com/relaishq/relais/pkg/buildinfo"
 )
 
@@ -213,12 +214,22 @@ func run(ctx context.Context, c config, output io.Writer) error {
 	}
 }
 
+// supportBundle runs "relais-signal support-bundle", for a signaling host
+// that has no other relais binary.
+func supportBundle(args []string, stdout io.Writer) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	return supportbundle.Main(ctx, args, "signal", stdout)
+}
+
 func main() {
-	c, err := parseConfig(os.Args[1:])
-	if errors.Is(err, flag.ErrHelp) {
+	var c config
+	var err error
+	if len(os.Args) > 1 && os.Args[1] == "support-bundle" {
+		err = supportBundle(os.Args[2:], os.Stdout)
+	} else if c, err = parseConfig(os.Args[1:]); errors.Is(err, flag.ErrHelp) {
 		return
-	}
-	if err == nil && c.Version {
+	} else if err == nil && c.Version {
 		err = buildinfo.PrintVersion(os.Stdout, "relais-signal")
 	} else if err == nil {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

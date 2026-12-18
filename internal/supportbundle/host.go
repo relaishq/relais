@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/relaishq/relais/pkg/buildinfo"
@@ -79,13 +78,11 @@ func (h *host) loadLocal(secrets []string) ([]string, error) {
 	if h.control == "" {
 		h.control = fmt.Sprintf("http://127.0.0.1:%d", base+10)
 	}
+	// Fail closed: without a secret's value its logs cannot be scrubbed exactly.
 	for _, name := range localSecretFiles {
 		data, err := os.ReadFile(filepath.Join(h.c.State, "secrets", name))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
 		if err != nil {
-			return nil, fmt.Errorf("read secrets/%s to remove its value: %w", name, err)
+			return nil, fmt.Errorf("no bundle written: secrets/%s is needed to remove its value from the logs: %w", name, err)
 		}
 		secrets = append(secrets, string(data))
 	}
@@ -127,31 +124,41 @@ func (h *host) loadSystemd(secrets []string) ([]string, error) {
 		}
 		h.control = "http://" + h.value("CONTROL_PRIVATE") + ":" + port
 	}
-	// Read the secret files only to remove their values from the bundle.
+	// Read the secret files only to remove their values from the bundle. Fail
+	// closed: prepare.py deletes them before a refresh, and the journal can
+	// still hold the old values.
 	dir := h.path("/run/relais")
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		h.notes = append(h.notes, "/run/relais does not exist; no secret values were read for removal")
-		return secrets, nil
+	refuse := func(err error) error {
+		return fmt.Errorf("no bundle written: run with sudo after relais-prepare succeeds; the bundle reads /run/relais only to remove those secret values: %w", err)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("run with sudo: the bundle reads /run/relais only to remove those secret values: %w", err)
+	if _, err := os.ReadDir(dir); err != nil {
+		return nil, refuse(err)
 	}
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+	for _, name := range h.secretFiles() {
+		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
-			return nil, fmt.Errorf("run with sudo: the bundle reads /run/relais only to remove those secret values: %w", err)
+			return nil, refuse(err)
 		}
-		if strings.HasSuffix(entry.Name(), ".env") {
+		if strings.HasSuffix(name, ".env") {
 			secrets = append(secrets, envValues(strings.Split(string(data), "\n"))...)
 		} else {
 			secrets = append(secrets, string(data))
 		}
 	}
 	return secrets, nil
+}
+
+// secretFiles lists the files prepare.py writes for this host's roles.
+func (h *host) secretFiles() []string {
+	var names []string
+	for _, c := range h.components {
+		if c == "signal" {
+			names = append(names, "signal.token")
+		} else {
+			names = append(names, c+".env")
+		}
+	}
+	return names
 }
 
 // parseSettings reads KEY=VALUE lines. start.sh writes its config values
@@ -182,6 +189,9 @@ func parseSettings(text string, shell bool) []kv {
 	return out
 }
 
+// binaries lists the programs to ask for -version. Locally these are the
+// recorded bin directory and worker_bin exactly as start.sh recorded them: the
+// same executables start.sh itself runs from this state directory.
 func (h *host) binaries() []string {
 	var dir string
 	var paths []string
@@ -191,12 +201,15 @@ func (h *host) binaries() []string {
 		dir = h.path("/opt/relais/bin")
 	}
 	for _, name := range []string{"relais-relay", "relais-worker", "relais-control", "relais-signal"} {
+		if !filepath.IsAbs(dir) {
+			break // never a program found through PATH or the working directory
+		}
 		path := filepath.Join(dir, name)
 		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
 			paths = append(paths, path)
 		}
 	}
-	if worker := h.value("worker_bin"); worker != "" && !slices.Contains(paths, worker) {
+	if worker := h.value("worker_bin"); filepath.IsAbs(worker) && !slices.Contains(paths, worker) {
 		paths = append(paths, worker)
 	}
 	return paths
@@ -258,24 +271,6 @@ func (h *host) config(ctx context.Context) []section {
 		out = append(out, section{Name: "config", Component: u.component, Source: "systemd", Redaction: "allowlist", body: body})
 	}
 	return out
-}
-
-// filterUnit passes Environment= assignments through the settings allowlist.
-func filterUnit(text string) string {
-	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "Environment=")
-		if !ok {
-			continue
-		}
-		var parts []string
-		for _, field := range strings.Fields(rest) {
-			key, value, _ := strings.Cut(strings.Trim(field, `"'`), "=")
-			parts = append(parts, setting(key, value))
-		}
-		lines[i] = "Environment=" + strings.Join(parts, " ")
-	}
-	return strings.Join(lines, "\n")
 }
 
 type unit struct{ component, name string }
@@ -399,17 +394,31 @@ func capLines(text string) (string, bool) {
 	return strings.Join(lines, "\n"), truncated
 }
 
+// openLog opens a regular file and never follows a symbolic link, so a link
+// in the state directory cannot pull an unrelated file into the bundle.
+func openLog(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
 // tailFile reads at most the newest logBytes of a file.
 func tailFile(path string) (string, bool, error) {
-	f, err := os.Open(path)
+	f, info, err := openLog(path)
 	if err != nil {
 		return "", false, err
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return "", false, err
-	}
 	offset := max(0, info.Size()-logBytes)
 	data := make([]byte, info.Size()-offset)
 	n, err := f.ReadAt(data, offset)
@@ -429,11 +438,14 @@ func tailFile(path string) (string, bool, error) {
 func (h *host) logs(ctx context.Context) []section {
 	var out []section
 	if h.layout == "local" {
-		paths, _ := filepath.Glob(filepath.Join(h.c.State, "logs", "*.log"))
-		slices.Sort(paths)
-		for _, path := range paths {
-			component := strings.TrimSuffix(filepath.Base(path), ".log")
-			text, truncated, err := tailFile(path)
+		// Only regular files directly in the logs directory; links are skipped.
+		entries, _ := os.ReadDir(filepath.Join(h.c.State, "logs"))
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".log") {
+				continue
+			}
+			component := strings.TrimSuffix(entry.Name(), ".log")
+			text, truncated, err := tailFile(filepath.Join(h.c.State, "logs", entry.Name()))
 			if err != nil {
 				text = "not collected: " + err.Error()
 			}

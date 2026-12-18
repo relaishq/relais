@@ -2,6 +2,7 @@ package supportbundle
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,10 +12,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/relaishq/relais/internal/failurereport"
 )
 
 const notChecked = "durability/eviction: NOT-CHECKED. The bundle never runs CONFIG GET. " +
@@ -138,7 +142,7 @@ func (h *host) status(ctx context.Context) (section, *statusView) {
 	}
 	data, code, err := h.get(ctx, "/status")
 	if err != nil {
-		s.body = "not collected: GET /status failed: " + err.Error()
+		s.body = "not collected: GET /status failed: " + h.scrub.text(err.Error())
 		return s, nil
 	}
 	var view statusView
@@ -146,9 +150,20 @@ func (h *host) status(ctx context.Context) (section, *statusView) {
 		s.body = fmt.Sprintf("not collected: GET /status returned HTTP %d without a status object", code)
 		return s, nil
 	}
-	out, _ := json.MarshalIndent(view, "", "  ") // plain fields only
-	s.body = fmt.Sprintf("# GET /status HTTP %d (allowlisted fields)\n%s", code, out)
+	h.scrub.scrubStrings(reflect.ValueOf(&view))
+	s.body = fmt.Sprintf("# GET /status HTTP %d (allowlisted fields)\n%s", code, encodeJSON(view, "  "))
 	return s, &view
+}
+
+// encodeJSON encodes values whose strings are already scrubbed, without the
+// HTML escaping that would hide a secret from the final text pass.
+func encodeJSON(v any, indent string) string {
+	var b bytes.Buffer
+	e := json.NewEncoder(&b)
+	e.SetEscapeHTML(false)
+	e.SetIndent("", indent)
+	_ = e.Encode(v) // plain fields only
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // ReporterState reads control's startup line about failure reporting. It
@@ -170,29 +185,52 @@ func ReporterState(line string) (mode, state string, ok bool) {
 	return "log", state, true
 }
 
-type failureEvent struct {
-	Class string    `json:"class"`
-	At    time.Time `json:"at"`
+// scanLines streams a reader line by line; visit returns false to stop.
+func scanLines(r io.Reader, visit func(string) bool) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64<<10), 4<<20)
+	for scanner.Scan() {
+		if !visit(scanner.Text()) {
+			return nil
+		}
+	}
+	return scanner.Err()
 }
 
-// controlLog streams control's log lines: the local log files, oldest first,
+// scanCommand streams a command's output. Stopping early cancels the command.
+func (h *host) scanCommand(ctx context.Context, visit func(string) bool, name string, args ...string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	out, err := h.c.Stream(ctx, name, args...)
+	if err != nil {
+		return err
+	}
+	stopped := false
+	err = scanLines(out, func(line string) bool {
+		stopped = !visit(line)
+		return !stopped
+	})
+	cancel()
+	if closeErr := out.Close(); err == nil && !stopped {
+		err = closeErr
+	}
+	return err
+}
+
+// controlLog streams control's log lines oldest first: the local log files,
 // or the control unit's journal within the window.
 func (h *host) controlLog(ctx context.Context, visit func(string)) (string, error) {
+	each := func(line string) bool { visit(line); return true }
 	if h.layout == "local" {
 		for _, name := range []string{"control.previous.log", "control.log"} {
-			f, err := os.Open(filepath.Join(h.c.State, "logs", name))
+			f, _, err := openLog(filepath.Join(h.c.State, "logs", name))
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
 			if err != nil {
 				return "file", err
 			}
-			scanner := bufio.NewScanner(f)
-			scanner.Buffer(make([]byte, 64<<10), 4<<20)
-			for scanner.Scan() {
-				visit(scanner.Text())
-			}
-			err = scanner.Err()
+			err = scanLines(f, each)
 			_ = f.Close()
 			if err != nil {
 				return "file", err
@@ -200,25 +238,57 @@ func (h *host) controlLog(ctx context.Context, visit func(string)) (string, erro
 		}
 		return "file", nil
 	}
-	data, err := h.c.Run(ctx, "journalctl", "--no-pager", "-o", "cat", "-u", "relais-control.service",
+	return "journald", h.scanCommand(ctx, each, "journalctl", "--no-pager", "-o", "cat", "-u", "relais-control.service",
 		"--since", "@"+strconv.FormatInt(h.since.Unix(), 10))
-	for _, line := range strings.Split(string(data), "\n") {
-		visit(line)
-	}
-	return "journald", err
 }
 
-func (h *host) failures(ctx context.Context) (section, []failureEvent) {
+// journalReporter finds control's newest startup line, which can be older
+// than the window, by reading the journal newest first.
+func (h *host) journalReporter(ctx context.Context) (mode, state string, err error) {
+	mode, state = "unknown", "unknown"
+	err = h.scanCommand(ctx, func(line string) bool {
+		m, st, ok := ReporterState(line)
+		if ok {
+			mode, state = m, st
+		}
+		return !ok
+	}, "journalctl", "--no-pager", "-o", "cat", "-r", "-u", "relais-control.service")
+	return mode, state, err
+}
+
+// evidence is what control's log says about failure events in the window.
+// Counts mean something only when Available; otherwise Why says what is
+// missing, and the bundle never reports a zero.
+type evidence struct {
+	Available bool
+	Why       string
+	Counts    map[string]int
+	Last      map[string]time.Time
+}
+
+func (e evidence) count(class string) string {
+	if !e.Available {
+		return "unavailable (" + e.Why + ")"
+	}
+	text := strconv.Itoa(e.Counts[class])
+	if e.Counts[class] > 0 {
+		text += " last=" + e.Last[class].Format(time.RFC3339)
+	}
+	return text
+}
+
+func (h *host) failures(ctx context.Context) (section, evidence) {
 	s := section{Name: "failures", Component: "control", Redaction: "scrubbed"}
 	if !h.onHost("control") {
 		s.Source = "none"
 		s.body = "not collected: control does not run on this host; failure events are on the control host"
-		return s, nil
+		return s, evidence{Why: "not collected: control does not run on this host"}
 	}
 	mode, state := "unknown", "unknown"
+	ev := evidence{Counts: map[string]int{}, Last: map[string]time.Time{}}
 	var lines []string
-	var events []failureEvent
-	source, err := h.controlLog(ctx, func(line string) {
+	total := 0
+	source, readErr := h.controlLog(ctx, func(line string) {
 		if m, st, ok := ReporterState(line); ok {
 			mode, state = m, st
 		}
@@ -226,17 +296,38 @@ func (h *host) failures(ctx context.Context) (section, []failureEvent) {
 		if i < 0 {
 			return
 		}
-		raw := line[i+len("failure-report "):]
-		var e failureEvent
-		if json.Unmarshal([]byte(raw), &e) != nil || e.At.Before(h.since) {
+		var e failurereport.Event
+		if json.Unmarshal([]byte(line[i+len("failure-report "):]), &e) != nil || e.At.Before(h.since) {
 			return
 		}
-		lines = append(lines, raw)
-		events = append(events, e)
+		// Count every event in the window before the listing is clipped.
+		total++
+		ev.Counts[string(e.Class)]++
+		ev.Last[string(e.Class)] = e.At
+		h.scrub.scrubStrings(reflect.ValueOf(&e))
+		lines = append(lines, encodeJSON(e, ""))
+		if len(lines) > 2*logLines {
+			lines = append(lines[:0], lines[len(lines)-logLines:]...)
+		}
 	})
 	s.Source = source
 	if len(lines) > logLines {
-		lines, events, s.Truncated = lines[len(lines)-logLines:], events[len(events)-logLines:], true
+		lines = lines[len(lines)-logLines:]
+	}
+	s.Truncated = total > len(lines)
+	if h.layout == "systemd" {
+		var err error
+		if mode, state, err = h.journalReporter(ctx); err != nil {
+			mode, state = "unknown", "unknown"
+		}
+	}
+	switch {
+	case readErr != nil:
+		ev.Why = "control log not fully read: " + h.scrub.text(readErr.Error())
+	case mode != "log":
+		ev.Why = fmt.Sprintf("reporter mode=%s writes no failure-report lines", mode)
+	default:
+		ev.Available = true
 	}
 	offFile := h.offFile
 	if offFile == "" {
@@ -253,10 +344,14 @@ func (h *host) failures(ctx context.Context) (section, []failureEvent) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "reporter: mode=%s state=%s (latest control startup line) off_file=%s off_file_exists=%s\n", mode, state, offFile, exists)
-	if err != nil {
-		fmt.Fprintf(&b, "control log not fully read: %v\n", err)
+	if state == "paused" || exists == "true" {
+		b.WriteString("reporting was paused at startup or is paused now: events while paused are missing\n")
 	}
-	fmt.Fprintf(&b, "# failure-report events since %s, oldest first (%d)\n", h.since.Format(time.RFC3339), len(lines))
+	if ev.Available {
+		fmt.Fprintf(&b, "# failure-report events since %s: %d in the window, newest %d listed, oldest first\n", h.since.Format(time.RFC3339), total, len(lines))
+	} else {
+		fmt.Fprintf(&b, "# failure-report events since %s: unavailable (%s); %d lines read are listed\n", h.since.Format(time.RFC3339), ev.Why, len(lines))
+	}
 	for _, line := range lines {
 		b.WriteString(line + "\n")
 	}
@@ -264,7 +359,7 @@ func (h *host) failures(ctx context.Context) (section, []failureEvent) {
 	if h.control == "" {
 		b.WriteString("not collected: no control URL\n")
 	} else if data, code, err := h.get(ctx, "/metrics"); err != nil {
-		fmt.Fprintf(&b, "not collected: GET /metrics failed: %v\n", err)
+		fmt.Fprintf(&b, "not collected: GET /metrics failed: %v\n", h.scrub.text(err.Error()))
 	} else if code != http.StatusOK {
 		fmt.Fprintf(&b, "not collected: GET /metrics returned HTTP %d\n", code)
 	} else {
@@ -276,7 +371,7 @@ func (h *host) failures(ctx context.Context) (section, []failureEvent) {
 		}
 	}
 	s.body = b.String()
-	return s, events
+	return s, ev
 }
 
 // onHost reports whether a component runs here. A local topology runs all.
@@ -284,7 +379,7 @@ func (h *host) onHost(component string) bool {
 	return h.layout == "local" || slices.Contains(h.components, component)
 }
 
-func (h *host) store(view *statusView, events []failureEvent) section {
+func (h *host) store(view *statusView, ev evidence) section {
 	var b strings.Builder
 	b.WriteString("# settings (no credentials)\n")
 	if h.layout == "local" {
@@ -311,20 +406,8 @@ func (h *host) store(view *statusView, events []failureEvent) section {
 		}
 	}
 	b.WriteString("# store outage events in the window\n")
-	counts := map[string]int{}
-	last := map[string]time.Time{}
-	for _, e := range events {
-		if e.Class == "control_store_unavailable" || e.Class == "control_store_recovered" {
-			counts[e.Class]++
-			last[e.Class] = e.At
-		}
-	}
 	for _, class := range []string{"control_store_unavailable", "control_store_recovered"} {
-		fmt.Fprintf(&b, "%s=%d", class, counts[class])
-		if counts[class] > 0 {
-			fmt.Fprintf(&b, " last=%s", last[class].Format(time.RFC3339))
-		}
-		b.WriteString("\n")
+		fmt.Fprintf(&b, "%s=%s\n", class, ev.count(class))
 	}
 	b.WriteString(notChecked + "\n")
 	return section{Name: "store", Component: "control", Source: "generated", Redaction: "allowlist", body: b.String()}

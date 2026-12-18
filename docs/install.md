@@ -313,10 +313,11 @@ says `truncated=true` when it dropped older lines.
 
 **Secrets and keys are removed.** The command reads the secret files only to
 find their values and remove them, in hex and base64 too. It also removes
-credential-shaped text such as `PASSWORD=…`, `Authorization: Bearer …`, JSON
-`"token": …` fields and URL passwords. Settings, `node.json` fields, process
-arguments and control status pass through allowlists; other values show as
-`[omitted]`. **The bundle keeps addresses, hostnames, worker names, call IDs
+credential-shaped text such as `PASSWORD=…`, `Authorization: Bearer …` and
+`Basic …`, JSON `"token": …` fields, URL passwords, presigned URL query
+strings and private key blocks. Settings, `node.json` fields, process
+arguments, systemd unit directives and control status pass through
+allowlists; other values show as `[omitted]`. **The bundle keeps addresses, hostnames, worker names, call IDs
 and error text.** Remove them yourself before sending if you need to.
 
 Every section starts with one header line, for example
@@ -334,8 +335,11 @@ The first section is a JSON summary that lists the others.
 | `store` | Store settings without credentials, control's view of the store and store outage events. Durability and eviction are `NOT-CHECKED`: check them with `make qualify-store` or `ready.py --store-policy` |
 | `log` | Each process log, newest lines last |
 
-`relais-relay support-bundle` and `relais-worker support-bundle` write the same
-file for their own host; see the [AWS guide](../deploy/aws/README.md#support-bundle).
+If a secret file in the state directory is missing, the command writes
+nothing: it could not remove that value from the logs.
+
+`relais-relay`, `relais-worker` and `relais-signal support-bundle` write the
+same file for their own host; see the [AWS guide](../deploy/aws/README.md#support-bundle).
 
 ## Checking the build
 

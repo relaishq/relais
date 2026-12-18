@@ -460,19 +460,24 @@ one text file with secrets and keys removed. It keeps addresses, hostnames,
 worker names, call IDs and error text. The hosts have no shell by default, so
 this needs `EnableSessionManager=true`. Open a Session Manager session on each
 host and run the program installed there with `sudo`. The command reads
-`/run/relais` only to remove those secret values; without root it refuses.
+`/run/relais` only to remove those secret values. Without root, or before
+`relais-prepare` has written this host's secret files, it writes nothing.
+
+Run the line for the host, then read the file it names. `/root` keeps the
+bundle private to root:
 
 ```sh
-cd /tmp
-sudo /opt/relais/bin/relais-control support-bundle   # control host (lean: also signal)
-sudo /opt/relais/bin/relais-relay support-bundle     # each relay host (relay and standby)
-sudo /opt/relais/bin/relais-worker support-bundle    # each worker host
-sudo cat relais-support-*.txt
+sudo /opt/relais/bin/relais-control support-bundle -o /root/relais-support.txt  # control host (lean: also signal)
+sudo /opt/relais/bin/relais-relay support-bundle -o /root/relais-support.txt    # each relay host (relay and standby)
+sudo /opt/relais/bin/relais-worker support-bundle -o /root/relais-support.txt   # each worker host
+sudo /opt/relais/bin/relais-signal support-bundle -o /root/relais-support.txt   # resilience signaling host
+sudo cat /root/relais-support.txt
 ```
 
-Only the control host's bundle has control status, failure events and the
-store view. Read the file, then copy it out of the session. A custom worker
-built from an older `workerapp` has no `support-bundle` subcommand.
+The command never overwrites a file: move or delete the old bundle before the
+next run. Only the control host's bundle has control status, failure events
+and the store view. Read the file, then copy it out of the session. A custom
+worker built from an older `workerapp` has no `support-bundle` subcommand.
 
 ## Operation, restart and deletion limits
 

@@ -37,7 +37,9 @@ func run() error {
 		return runUsage(os.Args[2:], os.Stdout)
 	}
 	if len(os.Args) > 1 && os.Args[1] == "support-bundle" {
-		return supportbundle.Main(os.Args[2:], "control", os.Stdout)
+		ctx, cancel := processrun.Context()
+		defer cancel()
+		return supportbundle.Main(ctx, os.Args[2:], "control", os.Stdout)
 	}
 	var storeConfig processrun.StoreConfig
 	storeConfig.Flags(flag.CommandLine)

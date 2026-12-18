@@ -25,7 +25,9 @@ import (
 
 func run() error {
 	if len(os.Args) > 1 && os.Args[1] == "support-bundle" {
-		return supportbundle.Main(os.Args[2:], "relay", os.Stdout)
+		ctx, cancel := processrun.Context()
+		defer cancel()
+		return supportbundle.Main(ctx, os.Args[2:], "relay", os.Stdout)
 	}
 	return runWithLease(acquireLease)
 }
