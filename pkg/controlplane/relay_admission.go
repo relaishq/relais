@@ -17,6 +17,10 @@ import (
 
 var errRelayAdmissionWaiting = errors.New("controlplane: relay admission waiting")
 
+// ErrRelaySlotMismatch refuses a relay whose configured -relay name differs
+// from the slot it reports. The slot stays pending until the names match.
+var ErrRelaySlotMismatch = errors.New("controlplane: relay slot mismatch")
+
 func relayAdmissionWait(reason error) error {
 	return fmt.Errorf("%w: %w", errRelayAdmissionWaiting, reason)
 }
@@ -198,6 +202,14 @@ func (p *Plane) syncRelaySlot(ctx context.Context, id string, remote interface {
 		p.loadVersion++
 	}
 	p.mu.Unlock()
+	if status.Slot != id {
+		// Never admit a relay under another slot's name: its lease, route
+		// restore and assignment checks all belong to the slot it serves.
+		if status.Slot == "" {
+			return fmt.Errorf("%w: relay listed as %q serves no slot; start it with -relay-slot %s", ErrRelaySlotMismatch, id, id)
+		}
+		return fmt.Errorf("%w: relay listed as %q serves slot %q", ErrRelaySlotMismatch, id, status.Slot)
+	}
 	leases, ok := p.store.(sessionstore.RelayLeases)
 	if !ok {
 		return mediaworker.ErrRelayUnsupported

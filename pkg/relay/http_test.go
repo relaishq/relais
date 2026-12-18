@@ -52,3 +52,17 @@ func TestRelayAdvertisesMappedAddressWithoutBindingIt(t *testing.T) {
 	}
 
 }
+
+// Control compares a relay's reported slot with its configured -relay name (#544).
+func TestStatusReportsServedSlot(t *testing.T) {
+	for _, slot := range []string{"", "r2"} {
+		r, err := New(Config{Owners: sessionstore.NewMemory(), SlotID: slot})
+		require.NoError(t, err)
+		response := httptest.NewRecorder()
+		r.PrivateHandler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/status", nil))
+		var status RelayStatus
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &status))
+		require.Equal(t, slot, status.Slot)
+		require.NoError(t, r.Close())
+	}
+}

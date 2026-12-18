@@ -382,7 +382,7 @@ func TestWorkerWakeUsesPlaceableRelay(t *testing.T) {
 func TestIdleReplacementJournalsLostRelayCleanup(t *testing.T) {
 	ctx := t.Context()
 	s := sessionstore.NewMemory()
-	_, remote, down := outageRelay(t, s, "lost", 1)
+	_, remote, down := outageRelay(t, s, "", "lost", 1)
 	down.Store(true)
 	p := NewWithConfig(remote, s, Config{IdleQuietInterval: time.Minute})
 	authorizeLongControl(t, p)

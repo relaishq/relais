@@ -33,7 +33,7 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 	// Contract 22 records the idle proposer and commits idle; key layout 13 is unchanged.
 	require.Equal(t, 22, m.StoreContract)
 	require.Equal(t, 13, m.KeyContract)
-	require.Equal(t, 31, m.HTTPContract)
+	require.Equal(t, 32, m.HTTPContract)
 	for role, profiles := range m.Roles {
 		for name, profile := range profiles {
 			if f, exists := profile.Formats["store_contract"]; exists {
