@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -103,8 +104,9 @@ type Config struct {
 	Queue    int           // zero selects 64 events
 }
 
-// switchPoll bounds how long an event made after the off file appears can
-// still be queued; delivery also checks the file.
+// switchPoll bounds how long after the off file appears an event can still be
+// queued or a request still run; delivery also checks the file. A file created
+// and removed within one poll may go unseen.
 const switchPoll = time.Second
 
 // queued is what Report copies into the channel: no pointers, no allocation.
@@ -123,11 +125,15 @@ type Reporter struct {
 	dropped atomic.Uint64 // not sent since the last delivered event
 	client  *http.Client
 	known   map[Class]bool
+
+	sendMu     sync.Mutex
+	cancelSend context.CancelFunc // the request in flight, if any
 }
 
 func New(config Config) *Reporter {
 	if config.Log == nil {
-		// Not the standard logger: only the sender may wait on a stalled stderr.
+		// Its own logger: a report line never waits on the standard logger's lock.
+		// The stderr file itself is shared, as for all of control's logging.
 		config.Log = log.New(os.Stderr, "", log.LstdFlags)
 	}
 	if config.Timeout <= 0 {
@@ -180,6 +186,13 @@ func (r *Reporter) checkSwitch() bool {
 	_, err := os.Stat(r.config.OffFile)
 	off := !errors.Is(err, fs.ErrNotExist)
 	r.off.Store(off)
+	if off {
+		r.sendMu.Lock()
+		if r.cancelSend != nil {
+			r.cancelSend() // nothing goes out after an observed opt-out
+		}
+		r.sendMu.Unlock()
+	}
 	for off {
 		select {
 		case <-r.queue:
@@ -212,6 +225,9 @@ func (r *Reporter) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case q := <-r.queue:
+			if ctx.Err() != nil {
+				return // select may pick a queued event over cancellation
+			}
 			r.deliver(ctx, q)
 		}
 	}
@@ -248,6 +264,19 @@ func (r *Reporter) send(ctx context.Context, data []byte) bool {
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
 	defer cancel()
+	r.sendMu.Lock()
+	r.cancelSend = cancel
+	r.sendMu.Unlock()
+	defer func() {
+		r.sendMu.Lock()
+		r.cancelSend = nil
+		r.sendMu.Unlock()
+	}()
+	// checkSwitch stores off before it reads cancelSend: either it cancels
+	// this request, or this check sees off.
+	if r.off.Load() {
+		return false
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.config.Endpoint, bytes.NewReader(data))
 	if err != nil {
 		_ = r.config.Log.Output(2, "failure report not delivered: invalid endpoint")
@@ -259,6 +288,8 @@ func (r *Reporter) send(ctx context.Context, data []byte) bool {
 		category := "connection failed"
 		if errors.Is(err, context.DeadlineExceeded) {
 			category = "timeout"
+		} else if errors.Is(err, context.Canceled) {
+			category = "canceled"
 		}
 		_ = r.config.Log.Output(2, "failure report not delivered: "+category)
 		return false

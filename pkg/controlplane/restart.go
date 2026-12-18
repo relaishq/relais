@@ -357,6 +357,39 @@ func newControlRequestTenure(ctx context.Context) controlRequestTenure {
 	return controlRequestTenure{next, cancel}
 }
 
+// storeOutage orders lease request results by request start (seq), so a
+// late reply can neither reopen nor close an outage that later requests
+// already decided.
+type storeOutage struct {
+	down                     time.Time
+	lastSuccess, lastFailure uint64
+}
+
+// failed records an outage-class failure and reports whether it opened one.
+func (o *storeOutage) failed(seq uint64, started time.Time) bool {
+	if seq < o.lastSuccess {
+		return false
+	}
+	o.lastFailure = max(o.lastFailure, seq)
+	if !o.down.IsZero() {
+		return false
+	}
+	o.down = started
+	return true
+}
+
+// succeeded reports the outage it closed, if this request started after
+// every failure seen.
+func (o *storeOutage) succeeded(seq uint64) (time.Duration, bool) {
+	o.lastSuccess = max(o.lastSuccess, seq)
+	if o.down.IsZero() || seq < o.lastFailure {
+		return 0, false
+	}
+	outage := time.Since(o.down)
+	o.down = time.Time{}
+	return outage, true
+}
+
 // maintainControl keeps trying the same tenure through transient store errors.
 // A definitive lost lease requires a fresh claim and a full rebuild.
 func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
@@ -370,6 +403,7 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 		ttl        time.Duration
 		generation uint64
 		claiming   bool
+		seq        uint64
 	}
 	const maxPending = 4
 	replies := make(chan result, maxPending)
@@ -380,8 +414,9 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 	defer timer.Stop()
 	holder := randomToken()
 	var lease sessionstore.ControlLease
-	var lastSuccess, storeDown time.Time
-	var generation uint64
+	var lastSuccess time.Time
+	var outage storeOutage
+	var generation, issued uint64
 	pending := 0
 	for {
 		select {
@@ -402,6 +437,8 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 			}
 			bounded, stop := context.WithTimeout(tenure, controlRequestTimeout)
 			pending++
+			issued++
+			seq := issued
 			wg.Go(func() {
 				defer stop()
 				var next sessionstore.ControlLease
@@ -412,7 +449,7 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 					next, err = p.restart.store.RenewControl(bounded, requestLease, ttl)
 				}
 				// The channel holds every pending reply, including canceled generations.
-				replies <- result{next, err, started, ttl, requestGeneration, claiming}
+				replies <- result{next, err, started, ttl, requestGeneration, claiming, seq}
 			})
 			if !claiming {
 				timer.Reset(controlRenewInterval)
@@ -440,9 +477,8 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 				}
 				lastSuccess = reply.started
 				lease = reply.lease
-				if !storeDown.IsZero() {
-					p.config.Failures.ReportTimed(failurereport.ControlStoreRecovered, time.Since(storeDown))
-					storeDown = time.Time{}
+				if down, closed := outage.succeeded(reply.seq); closed {
+					p.config.Failures.ReportTimed(failurereport.ControlStoreRecovered, down)
 				}
 				wasAuthoritative := p.controlAuthority()
 				wasHealthy := p.restart.healthy.Swap(true)
@@ -480,12 +516,10 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 			case errors.Is(reply.err, sessionstore.ErrLeaseHeld), errors.Is(reply.err, sessionstore.ErrTransient), errors.Is(reply.err, context.DeadlineExceeded), errors.Is(reply.err, context.Canceled):
 				if !reply.started.Before(lastSuccess) {
 					p.restart.renewalFailed.Store(true)
-					// A held lease is another control's tenure, not an outage. A
-					// failure older than the last success cannot reopen an outage.
-					if storeDown.IsZero() && (errors.Is(reply.err, sessionstore.ErrTransient) || errors.Is(reply.err, context.DeadlineExceeded)) {
-						storeDown = reply.started
-						p.config.Failures.Report(failurereport.ControlStoreUnavailable)
-					}
+				}
+				// A held lease is another control's tenure, not an outage.
+				if (errors.Is(reply.err, sessionstore.ErrTransient) || errors.Is(reply.err, context.DeadlineExceeded)) && outage.failed(reply.seq, reply.started) {
+					p.config.Failures.Report(failurereport.ControlStoreUnavailable)
 				}
 				if reply.claiming {
 					p.rebuildPhase("waiting_lease", reply.err)

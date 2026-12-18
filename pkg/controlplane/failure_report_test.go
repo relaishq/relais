@@ -105,64 +105,109 @@ func TestStoreOutageReportsOnceAndRecoveryWithTiming(t *testing.T) {
 	require.Contains(t, out.String(), `"duration_ms":`)
 }
 
-// reorderedRenewals makes renewal A outlive renewals B (fails) and C
-// (succeeds): A's late failure predates C and must not reopen the outage.
-type reorderedRenewals struct {
+// TestStoreOutageOrdersRepliesByRequestStart: a reply that arrives late
+// cannot reopen or close an outage that later requests already decided.
+func TestStoreOutageOrdersRepliesByRequestStart(t *testing.T) {
+	now := time.Now()
+	t.Run("late failure after recovery", func(t *testing.T) {
+		var o storeOutage
+		require.True(t, o.failed(2, now)) // B
+		_, closed := o.succeeded(3)       // C
+		require.True(t, closed)
+		require.False(t, o.failed(1, now)) // A, started before C
+		require.False(t, o.failed(1, now))
+		_, closed = o.succeeded(4)
+		require.False(t, closed, "no second outage to close")
+	})
+	t.Run("late success during outage", func(t *testing.T) {
+		var o storeOutage
+		require.True(t, o.failed(2, now)) // B
+		_, closed := o.succeeded(1)       // A, started before B
+		require.False(t, closed, "an older success does not end the outage")
+		require.False(t, o.failed(3, now), "C is the same outage")
+		_, closed = o.succeeded(4) // D
+		require.True(t, closed)
+	})
+}
+
+// heldRenewal holds the first renewal (A) until the test releases it, after
+// control has published C's success; A then fails. Later renewals fail
+// while failing is set.
+type heldRenewal struct {
 	*sessionstore.Memory
 	calls     atomic.Int32
-	succeeded chan struct{} // closed by C
+	release   chan struct{}
 	aReturned chan struct{}
+	failing   atomic.Bool
 	successes atomic.Int32
 }
 
-func (s *reorderedRenewals) RenewControl(ctx context.Context, lease sessionstore.ControlLease, ttl time.Duration) (sessionstore.ControlLease, error) {
-	switch s.calls.Add(1) {
-	case 1:
+func (s *heldRenewal) RenewControl(ctx context.Context, lease sessionstore.ControlLease, ttl time.Duration) (sessionstore.ControlLease, error) {
+	if s.calls.Add(1) == 1 {
 		defer close(s.aReturned)
-		select {
-		case <-s.succeeded:
-		case <-ctx.Done():
-		}
+		<-s.release // ignores ctx: the reply arrives only when released
 		return sessionstore.ControlLease{}, sessionstore.ErrTransient
-	case 2:
+	}
+	if s.failing.Load() {
 		return sessionstore.ControlLease{}, sessionstore.ErrTransient
 	}
 	next, err := s.Memory.RenewControl(ctx, lease, ttl)
-	if err == nil && s.successes.Add(1) == 1 {
-		close(s.succeeded)
+	if err == nil {
+		s.successes.Add(1)
 	}
 	return next, err
+}
+
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for !done() {
+		select {
+		case <-deadline:
+			t.Fatal(what)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 }
 
 func TestLateRenewalFailureDoesNotReopenStoreOutage(t *testing.T) {
 	out := &syncBuffer{}
 	reporter := failurereport.New(failurereport.Config{Log: log.New(out, "", 0)})
 	go reporter.Run(t.Context())
-	store := &reorderedRenewals{Memory: sessionstore.NewMemory(), succeeded: make(chan struct{}), aReturned: make(chan struct{})}
+	store := &heldRenewal{Memory: sessionstore.NewMemory(), release: make(chan struct{}), aReturned: make(chan struct{})}
+	store.failing.Store(true)
 	p := NewWithConfig(&fakeRelay{}, store, Config{Failures: reporter})
 	require.NoError(t, p.EnableRestart())
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); p.maintainControl(ctx, make(chan error, 1)) }()
-	defer func() { cancel(); <-done }()
-	select {
-	case <-store.aReturned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("renewal A did not return")
-	}
-	// Two later successes: a reopened outage would report a second recovery.
-	after := store.successes.Load()
-	deadline := time.After(5 * time.Second)
-	for store.successes.Load() < after+2 {
-		select {
-		case <-deadline:
-			t.Fatal("renewals did not continue")
-		case <-time.After(10 * time.Millisecond):
+	released := false
+	defer func() {
+		if !released {
+			close(store.release)
 		}
-	}
+		cancel()
+		<-done
+	}()
+	unavailable := `"class":"` + string(failurereport.ControlStoreUnavailable) + `"`
 	recovered := `"class":"` + string(failurereport.ControlStoreRecovered) + `"`
-	require.Eventually(t, func() bool { return strings.Contains(out.String(), recovered) }, 5*time.Second, 10*time.Millisecond)
+	waitFor(t, "B's failure was not reported", func() bool { return strings.Contains(out.String(), unavailable) })
+	store.failing.Store(false)
+	// C's success is published (reported) before A's late failure arrives.
+	waitFor(t, "C's success was not reported", func() bool { return strings.Contains(out.String(), recovered) })
+	close(store.release)
+	released = true
+	waitFor(t, "renewal A did not return", func() bool {
+		select {
+		case <-store.aReturned:
+			return true
+		default:
+			return false
+		}
+	})
+	after := store.successes.Load()
+	waitFor(t, "renewals did not continue", func() bool { return store.successes.Load() >= after+2 })
 	time.Sleep(100 * time.Millisecond) // let the sender log anything still queued
-	require.Equal(t, 1, strings.Count(out.String(), string(failurereport.ControlStoreUnavailable)), out.String())
+	require.Equal(t, 1, strings.Count(out.String(), unavailable), out.String())
 	require.Equal(t, 1, strings.Count(out.String(), recovered), out.String())
 }

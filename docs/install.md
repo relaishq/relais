@@ -212,7 +212,7 @@ control logs whether reporting is on or paused, and which file turns it off.
 
 | Setting | Effect |
 | --- | --- |
-| `-failure-report log` (default), or `RELAIS_FAILURE_REPORT=log` | One log line per report, on the control host |
+| `-failure-report log` (default), or `RELAIS_FAILURE_REPORT=log` | One log line per report, on the control host. The environment variable applies only when the flag is not given; an empty `-failure-report=` is refused at startup. |
 | `-failure-report https://host/path` | Control sends each report as a JSON `POST` to that endpoint. The URL must not contain credentials, a query or a fragment. Plain HTTP is accepted only on loopback. |
 | `-failure-report off` | No reports. This needs a control restart. |
 | The file `/etc/relais-failure-report-off` exists | Reports stop within one second, without a restart. Delete the file to resume. |
@@ -224,8 +224,10 @@ sudo touch /etc/relais-failure-report-off
 ```
 
 Control checks this file every second and again before it sends each report.
-While the file exists, control discards new reports and the reports already
-queued; it does not send them later. Set another path with
+When it sees the file, it cancels a report send in progress. While the file
+exists, control discards new reports and the reports already queued; it does
+not send them later. A file created and deleted within one second may go
+unseen. Set another path with
 `-failure-report-off-file` or `RELAIS_FAILURE_REPORT_OFF_FILE`. If control
 cannot check the file (for example, permission denied), it also stops
 reporting. For the local topology, start with
@@ -235,11 +237,12 @@ Reporting never waits and never slows a call. Control queues at most 64
 reports, and one background sender delivers them. When the queue is full,
 control drops the new report and counts it in the `dropped` field of the next
 delivered report. The count stays until a report is delivered. An endpoint gets
-5 seconds for each report. Control does not retry a failed or slow send. It logs
-only the kind of failure (`timeout`, `connection failed` or the HTTP status),
-never the endpoint address. Reports still queued when control stops are dropped.
-The report log line has its own logger, so a slow log output delays only the
-reporter, not control's other work.
+5 seconds for each report. Control does not retry a failed or slow send. It
+logs only the kind of failure (`timeout`, `canceled`, `connection failed` or
+the HTTP status), never the endpoint address. Reports still queued when control
+stops are dropped. Report lines go to the same standard error as control's
+other log lines, so reporting adds no new way for a slow log output to delay
+control.
 
 ### Report fields
 

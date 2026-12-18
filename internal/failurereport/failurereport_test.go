@@ -2,7 +2,9 @@ package failurereport
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"log"
 	"maps"
 	"net/http"
@@ -182,10 +184,24 @@ func TestReportDoesNotAllocate(t *testing.T) {
 	}))
 }
 
-// TestSlowEndpointFailsOpen: a hanging endpoint costs the sender one timeout
-// per event, never the reporting caller; later events are still delivered.
+// receive fails the test when nothing arrives in time.
+func receive[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatal(what)
+		panic("unreachable")
+	}
+}
+
+// TestSlowEndpointFailsOpen: Report returns while the endpoint still holds
+// the first request (the send timeout is longer than the test's bound, so a
+// sender that waited inside Report fails), and later events are delivered.
 func TestSlowEndpointFailsOpen(t *testing.T) {
 	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
 	delivered := make(chan Event, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var e Event
@@ -194,6 +210,7 @@ func TestSlowEndpointFailsOpen(t *testing.T) {
 			return
 		}
 		if e.Class == TakeoverFailed {
+			entered <- struct{}{}
 			select {
 			case <-release:
 			case <-r.Context().Done():
@@ -203,48 +220,89 @@ func TestSlowEndpointFailsOpen(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 		delivered <- e
 	}))
-	t.Cleanup(func() { close(release); server.Close() })
-	out := &lines{}
-	r := New(Config{Endpoint: server.URL + "/reports", Timeout: 200 * time.Millisecond, Log: log.New(out, "", 0)})
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			close(release)
+		}
+		server.Close()
+	})
+	r := New(Config{Endpoint: server.URL + "/reports", Timeout: time.Minute, Log: log.New(&lines{}, "", 0)})
 	go r.Run(t.Context())
 
 	reported := make(chan struct{})
 	go func() {
 		defer close(reported)
 		r.ReportTimed(TakeoverFailed, 1500*time.Millisecond)
+		receive(t, entered, "the first report did not reach the endpoint")
 		r.ReportTimed(TakeoverCompleted, 412*time.Millisecond)
 	}()
 	within(t, reported, "Report waited for the endpoint")
-	var e Event
-	select {
-	case e = <-delivered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the event after a hanging send was not delivered")
-	}
+	close(release)
+	released = true
+	e := receive(t, delivered, "the event after a held send was not delivered")
 	require.Equal(t, TakeoverCompleted, e.Class)
 	require.Equal(t, int64(412), *e.DurationMS)
-	require.Contains(t, out.String(), "failure report not delivered: timeout")
-	require.NotContains(t, out.String(), "127.0.0.1", "the endpoint stays out of logs")
+}
+
+// holdUntilClientLeaves reads the body first: the server notices a closed
+// connection, and cancels the request context, only after that.
+func holdUntilClientLeaves(_ http.ResponseWriter, r *http.Request) {
+	_, _ = io.Copy(io.Discard, r.Body)
+	<-r.Context().Done()
 }
 
 // TestTransportErrorsLogOnlyACategory: dial errors name the address, and a
 // malformed redirect names its location; neither reaches the log.
 func TestTransportErrorsLogOnlyACategory(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Location", "http://[secret-location")
 		w.WriteHeader(http.StatusFound)
 	}))
+	hang := httptest.NewServer(http.HandlerFunc(holdUntilClientLeaves))
 	closed := httptest.NewServer(http.NotFoundHandler())
 	closed.Close() // nothing listens on its address now
-	t.Cleanup(server.Close)
-	for _, endpoint := range []string{server.URL, closed.URL} {
+	t.Cleanup(func() { redirect.Close(); hang.Close() })
+	for endpoint, category := range map[string]string{redirect.URL: "connection failed", closed.URL: "connection failed", hang.URL: "timeout"} {
 		out := &lines{}
-		r := New(Config{Endpoint: endpoint, Log: log.New(out, "", 0)})
+		r := New(Config{Endpoint: endpoint, Timeout: 100 * time.Millisecond, Log: log.New(out, "", 0)})
 		require.False(t, r.send(t.Context(), []byte("{}")))
-		require.Contains(t, out.String(), "failure report not delivered: ")
-		require.NotContains(t, out.String(), "secret-location")
-		require.NotContains(t, out.String(), "127.0.0.1")
+		require.Equal(t, "failure report not delivered: "+category+"\n", out.String())
 	}
+}
+
+// TestOffSwitchCancelsRequestInFlight: once control sees the off file, a
+// request still in flight is canceled rather than completed.
+func TestOffSwitchCancelsRequestInFlight(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		holdUntilClientLeaves(w, r)
+	}))
+	t.Cleanup(server.Close)
+	off := filepath.Join(t.TempDir(), "failure-report-off")
+	out := &lines{}
+	r := New(Config{Endpoint: server.URL, OffFile: off, Timeout: time.Minute, Log: log.New(out, "", 0)})
+	sent := make(chan struct{})
+	go func() { defer close(sent); r.deliver(t.Context(), queued{class: MoveFailed, at: time.Now()}) }()
+	receive(t, entered, "the request did not reach the endpoint")
+	require.NoError(t, os.WriteFile(off, nil, 0o600))
+	require.True(t, r.checkSwitch())
+	within(t, sent, "the request in flight was not canceled")
+	require.Equal(t, "failure report not delivered: canceled\n", out.String())
+}
+
+// TestRunPrefersCancellation: events still queued at shutdown are dropped.
+func TestRunPrefersCancellation(t *testing.T) {
+	out := &lines{}
+	r := New(Config{Log: log.New(out, "", 0)})
+	for range defaultQueue {
+		r.Report(MoveFailed)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r.Run(ctx)
+	require.Empty(t, out.String())
 }
 
 // TestDroppedCountSurvivesFailedDelivery: only a delivered event clears it.
@@ -271,8 +329,8 @@ func TestDroppedCountSurvivesFailedDelivery(t *testing.T) {
 	fail.Store(false)
 	r.deliver(t.Context(), queued{class: RelayLost, at: time.Now()})
 	r.deliver(t.Context(), queued{class: RelayLost, at: time.Now()})
-	require.Equal(t, uint64(5), (<-bodies).Dropped)
-	require.Equal(t, uint64(0), (<-bodies).Dropped)
+	require.Equal(t, uint64(5), receive(t, bodies, "no delivery").Dropped)
+	require.Equal(t, uint64(0), receive(t, bodies, "no delivery").Dropped)
 }
 
 // TestUnknownClassIsNeverSent: the class allowlist holds at run time too.

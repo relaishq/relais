@@ -107,7 +107,8 @@ func run() error {
 	if *retirementGrace < 0 {
 		return errors.New("worker-retirement-grace must be nonnegative")
 	}
-	if *failureReport == "" {
+	// Only an unset flag reads the environment; an explicit empty value is refused.
+	if !flagSet(flag.CommandLine, "failure-report") {
 		*failureReport = processrun.Env("RELAIS_FAILURE_REPORT", "log")
 	}
 	failures, err := newFailureReporter(*failureReport, *failureReportOff)

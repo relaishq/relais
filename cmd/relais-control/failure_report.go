@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"log"
 
 	"github.com/relaishq/relais/internal/failurereport"
@@ -30,4 +31,10 @@ func newFailureReporter(destination, offFile string) (*failurereport.Reporter, e
 		log.Printf("failure reporting on: %s (versions, class, timing only); create %s to stop it without a restart", where, offFile)
 	}
 	return r, nil
+}
+
+func flagSet(flags *flag.FlagSet, name string) bool {
+	set := false
+	flags.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }
