@@ -23,10 +23,15 @@ var secretName = `[a-z0-9_.-]*(?:password|passwd|secret|token|credential|signatu
 var (
 	secretNamePattern = regexp.MustCompile(`(?i)^` + secretName + `$`)
 	// NAME=value, NAME: value, "name":"value", name='value' and the same
-	// inside JSON-escaped text (\"name\":\"value\").
-	assignment = regexp.MustCompile(`(?i)(` + secretName + `)(\\?"?[ \t]*[:=][ \t]*)(\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',;}&\\]+)`)
-	bearer     = regexp.MustCompile(`(?i)(bearer[ \t]+)[a-z0-9._~+/=-]+`)
-	basicAuth  = regexp.MustCompile(`\b(Basic[ \t]+)[A-Za-z0-9+/]{8,}={0,2}`)
+	// inside JSON-escaped text (\"name\":\"value\"). Quoted values may hold
+	// escaped quotes; an unquoted value runs to the next white space, so a
+	// value with & , ; or a backslash is removed whole.
+	assignment = regexp.MustCompile(`(?i)(` + secretName + `)(\\?["']?[ \t]*[:=][ \t]*)(` +
+		`\\"(?:\\\\\\"|[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|\S+)`)
+	bearer = regexp.MustCompile(`(?i)(bearer[ \t]+)[a-z0-9._~+/=-]+`)
+	// Case-sensitive: lowercase prose such as "basic auth" is left alone,
+	// and a capitalized "Basic word" in prose is removed too (accepted).
+	basicAuth = regexp.MustCompile(`\b(Basic[ \t]+)[A-Za-z0-9+/]{4,}={0,2}`)
 	// scheme://user:password@ and scheme://:password@.
 	userinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@:]*:[^/\s@]+@`)
 	// A presigned URL carries its credential in the query string.
@@ -35,8 +40,8 @@ var (
 	// base64 lines after it); and a block whose BEGIN line was cut off by
 	// truncation (the base64 lines before the END line).
 	privateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	keyHead    = regexp.MustCompile(`(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*(?:\r?\n[^\n]*[A-Za-z0-9+/]{40,}={0,2}[ \t\r]*$)*`)
-	keyTail    = regexp.MustCompile(`(?m)(?:^[^\n]*[A-Za-z0-9+/]{40,}={0,2}[ \t]*\r?\n)*^[^\n]*-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	keyHead    = regexp.MustCompile(`(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*(?:\r?\n[^\n]*[A-Za-z0-9+/]{16,}={0,2}[ \t\r]*$)*`)
+	keyTail    = regexp.MustCompile(`(?m)(?:^[^\n]*[A-Za-z0-9+/]{16,}={0,2}[ \t]*\r?\n)*^[^\n]*-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 )
 
 // scrubber removes known secret values in every common encoding, then
@@ -223,17 +228,26 @@ var unitValues = map[string]bool{
 // unitPath is the "# /path" line systemctl cat prints before each file.
 var unitPath = regexp.MustCompile(`^# /[^\s]+$`)
 
+// unitName is a plain directive name; anything else is not parsed.
+var unitName = regexp.MustCompile(`^[A-Za-z]+$`)
+
 // filterUnit passes systemctl cat output through the directive allowlist.
+// A continuation line (after a line ending in a backslash) is omitted whole.
 func filterUnit(text string) string {
 	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
-	for i, line := range lines {
-		line = strings.TrimSpace(line)
+	continued := false
+	for i, raw := range lines {
+		line := strings.TrimSpace(raw)
 		name, value, assigned := strings.Cut(line, "=")
 		name = strings.TrimSpace(name)
+		previous := continued
+		continued = strings.HasSuffix(line, "\\")
 		switch {
+		case previous:
+			line = omitted
 		case line == "" || unitPath.MatchString(line):
 		case strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && !assigned:
-		case !assigned:
+		case !assigned || !unitName.MatchString(name):
 			line = omitted
 		case unitValues[name]:
 		case name == "LoadCredential":
@@ -265,9 +279,15 @@ var (
 		"standby": true, "worker-registration": true, "redis-cluster": true, "demo-register": true,
 		"clock-prober": true, "scale-to-zero-store": true, "durable-store": true,
 		"agent-split-checkpoints": true, "buffer-off": true, "route-restore-off": true,
-		"idle-managed": true, "cache-off": true, "version": true,
+		"idle-managed": true, "frame-cache-off": true, "srtp-diagnostics": true, "version": true,
 	}
 )
+
+// IsBoolFlag reports whether the bundle parses a flag as taking no value.
+// Each Relais program's tests check that all of its boolean flags are listed:
+// a missing one would make the next argument look like its value and print
+// the argument after it, which may be a secret, as a flag name.
+func IsBoolFlag(name string) bool { return flagBools[name] }
 
 // redactArgv keeps the program name, every flag name and only allowlisted
 // flag values. It parses like Go's flag package: a flag that takes a value

@@ -157,8 +157,11 @@ func streamCommand(ctx context.Context, name string, args ...string) (io.ReadClo
 	return commandOutput{out, cmd}, nil
 }
 
+// commandTimeout bounds every external command and journal scan.
+const commandTimeout = 20 * time.Second
+
 func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "SYSTEMD_PAGER=")

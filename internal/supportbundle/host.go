@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -81,6 +84,9 @@ func (h *host) loadLocal(secrets []string) ([]string, error) {
 	// Fail closed: without a secret's value its logs cannot be scrubbed exactly.
 	for _, name := range localSecretFiles {
 		data, err := os.ReadFile(filepath.Join(h.c.State, "secrets", name))
+		if err == nil && strings.TrimSpace(string(data)) == "" {
+			err = errors.New("the file is empty")
+		}
 		if err != nil {
 			return nil, fmt.Errorf("no bundle written: secrets/%s is needed to remove its value from the logs: %w", name, err)
 		}
@@ -131,34 +137,72 @@ func (h *host) loadSystemd(secrets []string) ([]string, error) {
 	refuse := func(err error) error {
 		return fmt.Errorf("no bundle written: run with sudo after relais-prepare succeeds; the bundle reads /run/relais only to remove those secret values: %w", err)
 	}
-	if _, err := os.ReadDir(dir); err != nil {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
 		return nil, refuse(err)
 	}
-	for _, name := range h.secretFiles() {
-		data, err := os.ReadFile(filepath.Join(dir, name))
+	// Every regular file is a secret source: a custom unit may add its own.
+	files := map[string]string{}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		f, _, err := openRegular(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			return nil, refuse(err)
 		}
-		if strings.HasSuffix(name, ".env") {
+		data, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil {
+			return nil, refuse(err)
+		}
+		files[entry.Name()] = string(data)
+		if strings.HasSuffix(entry.Name(), ".env") {
 			secrets = append(secrets, envValues(strings.Split(string(data), "\n"))...)
 		} else {
 			secrets = append(secrets, string(data))
 		}
 	}
+	// prepare.py creates each file before it writes the values, so a file
+	// can exist and still be empty: require every value it writes.
+	for name, keys := range h.secretFiles() {
+		data, ok := files[name]
+		if !ok {
+			return nil, refuse(fmt.Errorf("%s is missing", name))
+		}
+		values := map[string]string{}
+		for _, line := range strings.Split(data, "\n") {
+			if key, value, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+				values[key] = strings.TrimSpace(value)
+			}
+		}
+		if keys == nil && strings.TrimSpace(data) == "" {
+			return nil, refuse(fmt.Errorf("%s is empty", name))
+		}
+		for _, key := range keys {
+			if values[key] == "" {
+				return nil, refuse(fmt.Errorf("%s has no %s value", name, key))
+			}
+		}
+	}
 	return secrets, nil
 }
 
-// secretFiles lists the files prepare.py writes for this host's roles.
-func (h *host) secretFiles() []string {
-	var names []string
+// secretFiles maps each file prepare.py writes for this host's roles to the
+// keys it always sets; signal.token is one bare value.
+func (h *host) secretFiles() map[string][]string {
+	files := map[string][]string{}
 	for _, c := range h.components {
-		if c == "signal" {
-			names = append(names, "signal.token")
-		} else {
-			names = append(names, c+".env")
+		switch c {
+		case "signal":
+			files["signal.token"] = nil
+		case "worker", "control":
+			files[c+".env"] = []string{"RELAIS_REDIS_USERNAME", "RELAIS_REDIS_PASSWORD", "RELAIS_WORKER_CREDENTIAL", "RELAIS_SESSIONSTORE_KEY"}
+		default:
+			files[c+".env"] = []string{"RELAIS_REDIS_USERNAME", "RELAIS_REDIS_PASSWORD"}
 		}
 	}
-	return names
+	return files
 }
 
 // parseSettings reads KEY=VALUE lines. start.sh writes its config values
@@ -394,9 +438,9 @@ func capLines(text string) (string, bool) {
 	return strings.Join(lines, "\n"), truncated
 }
 
-// openLog opens a regular file and never follows a symbolic link, so a link
-// in the state directory cannot pull an unrelated file into the bundle.
-func openLog(path string) (*os.File, os.FileInfo, error) {
+// openRegular opens a regular file and never follows a symbolic link in its
+// last path element, so a link cannot pull an unrelated file into the bundle.
+func openRegular(path string) (*os.File, os.FileInfo, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, nil, err
@@ -412,9 +456,20 @@ func openLog(path string) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
+// logsDir returns the state's logs directory. It refuses a symbolic link,
+// so a link cannot pull another directory's files into the bundle.
+func (h *host) logsDir() (string, error) {
+	dir := filepath.Join(h.c.State, "logs")
+	info, err := os.Lstat(dir)
+	if err == nil && !info.IsDir() {
+		err = fmt.Errorf("%s is not a directory; symbolic links are not followed", dir)
+	}
+	return dir, err
+}
+
 // tailFile reads at most the newest logBytes of a file.
 func tailFile(path string) (string, bool, error) {
-	f, info, err := openLog(path)
+	f, info, err := openRegular(path)
 	if err != nil {
 		return "", false, err
 	}
@@ -439,13 +494,17 @@ func (h *host) logs(ctx context.Context) []section {
 	var out []section
 	if h.layout == "local" {
 		// Only regular files directly in the logs directory; links are skipped.
-		entries, _ := os.ReadDir(filepath.Join(h.c.State, "logs"))
+		dir, err := h.logsDir()
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return []section{{Name: "log", Component: "all", Source: "file", Redaction: "scrubbed", body: "not collected: " + err.Error()}}
+		}
+		entries, _ := os.ReadDir(dir)
 		for _, entry := range entries {
 			if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".log") {
 				continue
 			}
 			component := strings.TrimSuffix(entry.Name(), ".log")
-			text, truncated, err := tailFile(filepath.Join(h.c.State, "logs", entry.Name()))
+			text, truncated, err := tailFile(filepath.Join(dir, entry.Name()))
 			if err != nil {
 				text = "not collected: " + err.Error()
 			}

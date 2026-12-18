@@ -197,9 +197,11 @@ func scanLines(r io.Reader, visit func(string) bool) error {
 	return scanner.Err()
 }
 
-// scanCommand streams a command's output. Stopping early cancels the command.
+// scanCommand streams a command's output within commandTimeout. After a
+// complete read it waits for the command's own exit status; it cancels the
+// command only when visit stops early or the read fails.
 func (h *host) scanCommand(ctx context.Context, visit func(string) bool, name string, args ...string) error {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	out, err := h.c.Stream(ctx, name, args...)
 	if err != nil {
@@ -210,11 +212,12 @@ func (h *host) scanCommand(ctx context.Context, visit func(string) bool, name st
 		stopped = !visit(line)
 		return !stopped
 	})
-	cancel()
-	if closeErr := out.Close(); err == nil && !stopped {
-		err = closeErr
+	if stopped || err != nil {
+		cancel()
+		_ = out.Close()
+		return err
 	}
-	return err
+	return out.Close()
 }
 
 // controlLog streams control's log lines oldest first: the local log files,
@@ -222,8 +225,12 @@ func (h *host) scanCommand(ctx context.Context, visit func(string) bool, name st
 func (h *host) controlLog(ctx context.Context, visit func(string)) (string, error) {
 	each := func(line string) bool { visit(line); return true }
 	if h.layout == "local" {
+		dir, err := h.logsDir()
+		if err != nil {
+			return "file", err
+		}
 		for _, name := range []string{"control.previous.log", "control.log"} {
-			f, _, err := openLog(filepath.Join(h.c.State, "logs", name))
+			f, _, err := openRegular(filepath.Join(dir, name))
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -258,12 +265,14 @@ func (h *host) journalReporter(ctx context.Context) (mode, state string, err err
 
 // evidence is what control's log says about failure events in the window.
 // Counts mean something only when Available; otherwise Why says what is
-// missing, and the bundle never reports a zero.
+// missing, and the bundle never reports a zero. Incomplete names a reason
+// some events may be missing (the reporter paused or dropped events).
 type evidence struct {
-	Available bool
-	Why       string
-	Counts    map[string]int
-	Last      map[string]time.Time
+	Available  bool
+	Why        string
+	Incomplete []string
+	Counts     map[string]int
+	Last       map[string]time.Time
 }
 
 func (e evidence) count(class string) string {
@@ -273,6 +282,9 @@ func (e evidence) count(class string) string {
 	text := strconv.Itoa(e.Counts[class])
 	if e.Counts[class] > 0 {
 		text += " last=" + e.Last[class].Format(time.RFC3339)
+	}
+	if len(e.Incomplete) > 0 {
+		text += " incomplete (" + strings.Join(e.Incomplete, "; ") + ")"
 	}
 	return text
 }
@@ -287,10 +299,11 @@ func (h *host) failures(ctx context.Context) (section, evidence) {
 	mode, state := "unknown", "unknown"
 	ev := evidence{Counts: map[string]int{}, Last: map[string]time.Time{}}
 	var lines []string
-	total := 0
+	total, dropped, pausedInWindow := 0, uint64(0), false
 	source, readErr := h.controlLog(ctx, func(line string) {
 		if m, st, ok := ReporterState(line); ok {
 			mode, state = m, st
+			pausedInWindow = pausedInWindow || st != "on"
 		}
 		i := strings.Index(line, "failure-report {")
 		if i < 0 {
@@ -302,6 +315,7 @@ func (h *host) failures(ctx context.Context) (section, evidence) {
 		}
 		// Count every event in the window before the listing is clipped.
 		total++
+		dropped += e.Dropped
 		ev.Counts[string(e.Class)]++
 		ev.Last[string(e.Class)] = e.At
 		h.scrub.scrubStrings(reflect.ValueOf(&e))
@@ -342,13 +356,24 @@ func (h *host) failures(ctx context.Context) (section, evidence) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		exists = "unknown"
 	}
+	if exists != "false" {
+		ev.Incomplete = append(ev.Incomplete, "off file exists="+exists+" now")
+	}
+	if pausedInWindow || state != "on" {
+		ev.Incomplete = append(ev.Incomplete, "reporting paused at a control start in the window")
+	}
+	if dropped > 0 {
+		ev.Incomplete = append(ev.Incomplete, fmt.Sprintf("the reporter dropped %d events", dropped))
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "reporter: mode=%s state=%s (latest control startup line) off_file=%s off_file_exists=%s\n", mode, state, offFile, exists)
-	if state == "paused" || exists == "true" {
-		b.WriteString("reporting was paused at startup or is paused now: events while paused are missing\n")
-	}
+	b.WriteString("# an off file created and deleted inside the window leaves no line: events while it existed are missing\n")
 	if ev.Available {
-		fmt.Fprintf(&b, "# failure-report events since %s: %d in the window, newest %d listed, oldest first\n", h.since.Format(time.RFC3339), total, len(lines))
+		complete := "complete as far as the log shows"
+		if len(ev.Incomplete) > 0 {
+			complete = "incomplete (" + strings.Join(ev.Incomplete, "; ") + ")"
+		}
+		fmt.Fprintf(&b, "# failure-report events since %s: %d in the window, %s; newest %d listed, oldest first\n", h.since.Format(time.RFC3339), total, complete, len(lines))
 	} else {
 		fmt.Fprintf(&b, "# failure-report events since %s: unavailable (%s); %d lines read are listed\n", h.since.Format(time.RFC3339), ev.Why, len(lines))
 	}

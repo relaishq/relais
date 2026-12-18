@@ -221,7 +221,7 @@ func TestLocalBundleRemovesSeededSecrets(t *testing.T) {
 	failures := sectionText(text, "failures")
 	require.Contains(t, failures, `"class":"takeover_completed"`)
 	require.NotContains(t, failures, `"class":"worker_declared_dead"`, "events before -since are left out")
-	require.Contains(t, text, "control_store_unavailable=1")
+	require.Contains(t, text, "control_store_unavailable=1 last=2026-12-18T09:00:00Z incomplete (off file exists=true now)")
 	require.Contains(t, text, "reporter: mode=log state=on (latest control startup line) off_file="+offFile+" off_file_exists=true")
 	require.Contains(t, text, "relais_control_takeovers_total 1")
 	require.Contains(t, text, `relais_store_commands_total{result="ok"} 5`)
@@ -237,7 +237,7 @@ func TestLocalBundleRemovesSeededSecrets(t *testing.T) {
 		`"error": "relay refused [redacted]"`} {
 		require.Contains(t, text, kept)
 	}
-	require.Contains(t, failures, "2 in the window, newest 2 listed")
+	require.Contains(t, failures, "2 in the window, incomplete (off file exists=true now); newest 2 listed")
 
 	_, err = Write(context.Background(), config)
 	require.ErrorIs(t, err, os.ErrExist, "an existing bundle is never overwritten")
@@ -255,6 +255,8 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 		"old key hex as base64":      base64.StdEncoding.EncodeToString(oldHex),
 		"old key base64 form":        base64.StdEncoding.EncodeToString(oldB64),
 		"environment cf token":       "cfturnCANARY0123",
+		"extra runtime env file":     "agentenvCANARY01",
+		"extra runtime plain file":   "agentplainCANARY",
 		"store password raw":         password,
 		"worker credential raw":      credential,
 		"signal token raw":           token,
@@ -291,6 +293,9 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 		"\nRELAIS_WORKER_CREDENTIAL="+credential+"\nRELAIS_SESSIONSTORE_KEY="+canaries["session key base64"]+
 		"\nRELAIS_SESSIONSTORE_OLD_KEYS="+fmt.Sprintf(`{"1":%q,"2":%q}`, canaries["old key hex form"], canaries["old key base64 form"])+"\n", 0o600)
 	writeFile(t, filepath.Join(root, "run/relais/signal.token"), token, 0o600)
+	// Files a custom unit adds next to prepare.py's are secret sources too.
+	writeFile(t, filepath.Join(root, "run/relais/agent.env"), "OPENAI_API_KEY="+canaries["extra runtime env file"]+"\n", 0o600)
+	writeFile(t, filepath.Join(root, "run/relais/agent.secret"), canaries["extra runtime plain file"]+"\n", 0o600)
 	writeFile(t, filepath.Join(root, "proc/4242/cmdline"), strings.Join([]string{"/opt/relais/bin/relais-control", "-http", host + ":" + port,
 		"-bridge-dev-token", canaries["argv bridge token"], "-worker-registration", ""}, "\x00"), 0o644)
 	writeFile(t, filepath.Join(root, "opt/relais/bin/relais-control"), "#!/bin/sh\n", 0o755)
@@ -319,7 +324,8 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 			"keep-5 old " + canaries["old key base64 form"] + " keep-6\nkeep-7 turn " + canaries["environment turn secret"] +
 			" cf " + canaries["environment cf token"] + " keep-8\n",
 		"journalctl --no-pager -o short-iso-precise -u relais-signal.service *": "2026-12-18T09:00:00+00:00 host relais-signal[1]: Authorization: Bearer " +
-			canaries["journal bearer"] + " token " + token + " reply {\"secret\": \"" + canaries["journal json secret"] + "\"}\nkeep-9 signal " + token + " keep-10\n",
+			canaries["journal bearer"] + " token " + token + " reply {\"secret\": \"" + canaries["journal json secret"] + "\"}\nkeep-9 signal " + token + " keep-10\n" +
+			"keep-11 agent " + canaries["extra runtime env file"] + " and " + canaries["extra runtime plain file"] + " keep-12\n",
 		"journalctl --no-pager -o short-iso-precise -u relais-prepare.service *": "2026-12-18T08:00:00+00:00 host python3[1]: role secrets prepared\n",
 	})
 	output := filepath.Join(root, "bundle.txt")
@@ -344,7 +350,7 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 	for _, kept := range []string{"Description=Relais control", "After=relais-prepare.service", "User=relais", "Restart=on-failure",
 		"LoadCredential=", "EnvironmentFile=[omitted]", "Environment=[omitted]", "ExecStart=[omitted]\n[omitted]",
 		"keep-1 store refused [redacted] keep-2", "keep-3 decrypt with [redacted] keep-4", "keep-5 old [redacted] keep-6",
-		"keep-7 turn [redacted] cf [redacted] keep-8", "keep-9 signal [redacted] keep-10"} {
+		"keep-7 turn [redacted] cf [redacted] keep-8", "keep-9 signal [redacted] keep-10", "keep-11 agent [redacted] and [redacted] keep-12"} {
 		require.Contains(t, text, kept)
 	}
 	require.Contains(t, text, `version="0.6.0"`)
@@ -377,7 +383,7 @@ func TestRelayHostBundleNamesWhereControlEvidenceLives(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "etc/relais/node.env"), "RELAIS_REDIS_TLS=1\nCONTROL_PRIVATE=10.42.10.20\n", 0o644)
 	writeFile(t, filepath.Join(root, "etc/relais/node.json"), `{"components":["relay"]}`, 0o600)
-	writeFile(t, filepath.Join(root, "run/relais/relay.env"), "RELAIS_REDIS_PASSWORD=relaypassword123\n", 0o600)
+	writeFile(t, filepath.Join(root, "run/relais/relay.env"), "RELAIS_REDIS_USERNAME=relay\nRELAIS_REDIS_PASSWORD=relaypassword123\n", 0o600)
 	output := filepath.Join(root, "relay.txt")
 	run := fakeRunner(t, map[string]string{"systemctl show *": "MainPID=0\n"})
 	_, err := Write(context.Background(), Config{Role: "relay", Since: time.Hour, Output: output, Root: root,
@@ -396,11 +402,18 @@ func TestRelayHostBundleNamesWhereControlEvidenceLives(t *testing.T) {
 // Without a secret file the bundle cannot remove that value from the logs,
 // so it writes nothing.
 func TestBundleRefusesWhenASecretSourceIsMissing(t *testing.T) {
+	relayEnv := "RELAIS_REDIS_USERNAME=relay\nRELAIS_REDIS_PASSWORD=p\n"
 	for name, files := range map[string]map[string]string{
-		"no /run/relais":        {"etc/relais/node.env": "RELAIS_REDIS_TLS=1\n", "etc/relais/node.json": `{"components":["relay"]}`},
-		"no role env file":      {"etc/relais/node.env": "RELAIS_REDIS_TLS=1\n", "etc/relais/node.json": `{"components":["relay","worker"]}`, "run/relais/relay.env": "X=1\n"},
-		"no signal token":       {"etc/relais/node.env": "RELAIS_REDIS_TLS=1\n", "etc/relais/node.json": `{"components":["signal"]}`, "run/relais/other": "x"},
-		"no local signal token": {"state/config": "bin=/x\n", "state/secrets/sessionstore.key": "k", "state/secrets/worker.credential": "c"},
+		"no /run/relais":           {"etc/relais/node.env": "X=1\n", "etc/relais/node.json": `{"components":["relay"]}`},
+		"no role env file":         {"etc/relais/node.env": "X=1\n", "etc/relais/node.json": `{"components":["relay","worker"]}`, "run/relais/relay.env": relayEnv},
+		"role env file empty":      {"etc/relais/node.env": "X=1\n", "etc/relais/node.json": `{"components":["relay"]}`, "run/relais/relay.env": ""},
+		"relay password empty":     {"etc/relais/node.env": "X=1\n", "etc/relais/node.json": `{"components":["relay"]}`, "run/relais/relay.env": "RELAIS_REDIS_USERNAME=relay\nRELAIS_REDIS_PASSWORD=\n"},
+		"worker credential absent": {"etc/relais/node.env": "X=1\n", "etc/relais/node.json": `{"components":["worker"]}`, "run/relais/worker.env": relayEnv + "RELAIS_SESSIONSTORE_KEY=k\n"},
+		"control key absent":       {"etc/relais/node.env": "X=1\n", "etc/relais/node.json": `{"components":["control"]}`, "run/relais/control.env": relayEnv + "RELAIS_WORKER_CREDENTIAL=c\n"},
+		"no signal token":          {"etc/relais/node.env": "X=1\n", "etc/relais/node.json": `{"components":["signal"]}`, "run/relais/other": "x"},
+		"signal token empty":       {"etc/relais/node.env": "X=1\n", "etc/relais/node.json": `{"components":["signal"]}`, "run/relais/signal.token": "\n"},
+		"no local signal token":    {"state/config": "bin=/x\n", "state/secrets/sessionstore.key": "k", "state/secrets/worker.credential": "c"},
+		"local signal token empty": {"state/config": "bin=/x\n", "state/secrets/sessionstore.key": "k", "state/secrets/worker.credential": "c", "state/secrets/signal.token": " \n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -420,28 +433,40 @@ func TestBundleRefusesWhenASecretSourceIsMissing(t *testing.T) {
 	}
 }
 
-// Every event in the window is counted, also when the listing is clipped;
-// a mode that writes no event lines reports the counts as unavailable.
+// Every event in the window is counted, also when the listing is clipped.
+// A mode that writes no event lines reports the counts as unavailable, and a
+// pause or dropped events mark them incomplete.
 func TestFailureCountsCoverTheWholeWindow(t *testing.T) {
-	for _, mode := range []string{"log", "endpoint"} {
-		t.Run(mode, func(t *testing.T) {
+	logStart := "failure reporting on: one failure-report log line per failure class"
+	for name, tc := range map[string]struct {
+		startup, last string
+		events        int
+		want          []string
+	}{
+		"log": {startup: logStart, events: logLines + 3, want: []string{ // more than the listing keeps
+			fmt.Sprintf("control_store_unavailable=%d last=2026-12-18T09:29:59Z\n", logLines+3),
+			fmt.Sprintf("%d in the window, complete as far as the log shows; newest %d listed", logLines+3, logLines),
+			"section=failures component=control source=file redaction=scrubbed truncated=true"}},
+		"endpoint": {startup: "failure reporting on: sent to the -failure-report endpoint", events: 3, want: []string{
+			"control_store_unavailable=unavailable (reporter mode=endpoint writes no failure-report lines)"}},
+		"paused": {startup: "failure reporting paused: /etc/relais-failure-report-off exists; delete it to resume (one failure-report log line per failure class)",
+			events: 3, want: []string{"control_store_unavailable=3 last=2026-12-18T09:29:59Z incomplete (reporting paused at a control start in the window)"}},
+		"dropped": {startup: logStart, events: 1, last: `2026/12/18 09:00:00 failure-report {"schema":1,"class":"control_store_recovered","at":"2026-12-18T09:00:00Z","dropped":4}`,
+			want: []string{"control_store_recovered=1 last=2026-12-18T09:00:00Z incomplete (the reporter dropped 4 events)"}},
+	} {
+		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			state := filepath.Join(root, "state")
 			writeFile(t, filepath.Join(state, "config"), "bin="+filepath.Join(root, "bin")+"\nredis_port=16480\n", 0o600)
 			for _, name := range localSecretFiles {
 				writeFile(t, filepath.Join(state, "secrets", name), "secretvalue-"+name, 0o600)
 			}
-			events := 3
-			startup := "failure reporting on: sent to the -failure-report endpoint"
-			if mode == "log" {
-				events = logLines + 3 // more than the listing keeps
-				startup = "failure reporting on: one failure-report log line per failure class"
-			}
 			var log strings.Builder
-			log.WriteString(startup + "\n")
-			for i := range events {
-				log.WriteString(failureLine("control_store_unavailable", bundleNow.Add(-time.Duration(events-i)*time.Second)) + "\n")
+			log.WriteString(tc.startup + "\n")
+			for i := range tc.events {
+				log.WriteString(failureLine("control_store_unavailable", bundleNow.Add(-time.Duration(tc.events-i)*time.Second)) + "\n")
 			}
+			log.WriteString(tc.last + "\n")
 			writeFile(t, filepath.Join(state, "logs/control.log"), log.String(), 0o600)
 			output := filepath.Join(root, "b.txt")
 			_, err := Write(context.Background(), Config{Role: "control", State: state, Control: "http://127.0.0.1:1", Since: 24 * time.Hour,
@@ -449,14 +474,11 @@ func TestFailureCountsCoverTheWholeWindow(t *testing.T) {
 			require.NoError(t, err)
 			data, err := os.ReadFile(output)
 			require.NoError(t, err)
-			text := string(data)
-			if mode == "log" {
-				require.Contains(t, text, fmt.Sprintf("control_store_unavailable=%d last=", logLines+3))
-				require.Contains(t, text, fmt.Sprintf("%d in the window, newest %d listed", logLines+3, logLines))
-				require.Contains(t, text, "section=failures component=control source=file redaction=scrubbed truncated=true")
-			} else {
-				require.Contains(t, text, "control_store_unavailable=unavailable (reporter mode=endpoint writes no failure-report lines)")
-				require.NotContains(t, text, "control_store_recovered=0")
+			for _, want := range tc.want {
+				require.Contains(t, string(data), want)
+			}
+			if name == "endpoint" {
+				require.NotContains(t, string(data), "control_store_recovered=0")
 			}
 		})
 	}
@@ -508,6 +530,38 @@ func TestLocalLogsSkipLinks(t *testing.T) {
 	require.NotContains(t, string(data), "component=linked")
 }
 
+func TestLocalLogsDirectoryLinkIsRefused(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	writeFile(t, filepath.Join(state, "config"), "bin=/x\n", 0o600)
+	for _, name := range localSecretFiles {
+		writeFile(t, filepath.Join(state, "secrets", name), "secretvalue", 0o600)
+	}
+	writeFile(t, filepath.Join(root, "elsewhere/control.log"), "outsideDIRCANARY\nfailure reporting on: one failure-report log line per failure class\n", 0o600)
+	require.NoError(t, os.Symlink(filepath.Join(root, "elsewhere"), filepath.Join(state, "logs")))
+	output := filepath.Join(root, "b.txt")
+	_, err := Write(context.Background(), Config{Role: "control", State: state, Control: "http://127.0.0.1:1", Since: time.Hour,
+		Output: output, Root: root, Now: func() time.Time { return bundleNow }, Run: fakeRunner(t, nil), Environ: func() []string { return nil }})
+	require.NoError(t, err)
+	data, err := os.ReadFile(output)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "outsideDIRCANARY")
+	require.Contains(t, string(data), "symbolic links are not followed")
+}
+
+// After a complete read the command's exit status counts; a command that
+// closes its output before it exits is not killed.
+func TestScanCommandWaitsForACompleteRead(t *testing.T) {
+	h := &host{c: Config{Stream: streamCommand}}
+	var lines []string
+	visit := func(line string) bool { lines = append(lines, line); return true }
+	require.NoError(t, h.scanCommand(context.Background(), visit, "sh", "-c", "echo one; exec 1>&-; sleep 0.3; exit 0"))
+	require.Equal(t, []string{"one"}, lines)
+	require.Error(t, h.scanCommand(context.Background(), visit, "sh", "-c", "echo two; exit 3"))
+	stop := func(string) bool { return false }
+	require.NoError(t, h.scanCommand(context.Background(), stop, "sh", "-c", "echo three; sleep 5"), "an intended early stop is not an error")
+}
+
 func TestScrubberRemovesEveryEncodingAndCredentialShape(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 	s := newScrubber([]string{" " + base64.StdEncoding.EncodeToString(key) + "\n", "short"})
@@ -520,6 +574,15 @@ func TestScrubberRemovesEveryEncodingAndCredentialShape(t *testing.T) {
 		{`{"token": "a b", "n": 1}`, `{"token": [redacted], "n": 1}`},
 		{"Authorization: Bearer abc.def", "Authorization: [redacted] [redacted]"},
 		{"https://user:pw@host/x", "https://[redacted]@host/x"},
+		{`{"password":"a\" suffixCANARY"} keep`, `{"password":[redacted]} keep`},
+		{`{'password':'a\' suffixCANARY'} keep`, `{'password':[redacted]} keep`},
+		{`err {\"password\":\"a\\\" suffixCANARY\"} keep`, `err {\"password\":[redacted]} keep`},
+		{`PASSWORD=\suffixCANARY keep`, `PASSWORD=[redacted] keep`},
+		{`password=abc&CANARY keep`, `password=[redacted] keep`},
+		{`password=abc\u0026CANARY keep`, `password=[redacted] keep`},
+		{"Authorization: Basic YTpi", "Authorization: [redacted] [redacted]"},
+		{"proxy Basic YTpi ok", "proxy Basic [redacted] ok"},
+		{"x\n" + strings.Repeat("Q", 64) + "\n" + strings.Repeat("Q", 64) + "\n" + strings.Repeat("R", 36) + "\n-----END PRIVATE KEY-----", "x\n[redacted private key]"},
 		{"dial redis://:storepw@cache:6379 failed", "dial redis://[redacted]@cache:6379 failed"},
 		{"Authorization: Basic dXNlcjpwYXNzd29yZA==", "Authorization: [redacted] [redacted]"},
 		{"proxy said Basic dXNlcjpwYXNzd29yZA== ok", "proxy said Basic [redacted] ok"},
@@ -532,6 +595,13 @@ func TestScrubberRemovesEveryEncodingAndCredentialShape(t *testing.T) {
 	} {
 		require.Equal(t, tc.want, s.text(tc.in), tc.in)
 	}
+}
+
+func TestUnitFilterOmitsContinuationsAndUnparsedLines(t *testing.T) {
+	in := "[Service]\nUser=relais\nExecStart=/opt/relais/bin/relais-worker \\\n  -bridge-dev-token abcdefghCANARY -name=w1 \\\n  -agent=echo\n" +
+		"Description=after \\\n  continued=CANARY2\nBad-Name=CANARY3\n  Restart=always\nRestart=on-failure"
+	require.Equal(t, "[Service]\nUser=relais\nExecStart=[omitted]\n[omitted]\n[omitted]\nDescription=after \\\n[omitted]\n[omitted]\nRestart=always\nRestart=on-failure",
+		filterUnit(in))
 }
 
 // A log line that JSON-encodes a secret escapes its quotes and backslashes.

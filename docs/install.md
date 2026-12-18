@@ -335,8 +335,10 @@ The first section is a JSON summary that lists the others.
 | `store` | Store settings without credentials, control's view of the store and store outage events. Durability and eviction are `NOT-CHECKED`: check them with `make qualify-store` or `ready.py --store-policy` |
 | `log` | Each process log, newest lines last |
 
-If a secret file in the state directory is missing, the command writes
-nothing: it could not remove that value from the logs.
+If a secret file in the state directory is missing or empty, the command
+writes nothing: it could not remove that value from the logs. Failure and
+store outage counts say `unavailable` when control's log cannot show them, and
+`incomplete` when reporting was paused or events were dropped.
 
 `relais-relay`, `relais-worker` and `relais-signal support-bundle` write the
 same file for their own host; see the [AWS guide](../deploy/aws/README.md#support-bundle).

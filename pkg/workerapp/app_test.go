@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/relaishq/relais/internal/supportbundle"
 )
 
 func TestRunReturnsFlagErrorsWithoutExiting(t *testing.T) {
@@ -37,4 +39,16 @@ func TestRunWritesSupportBundleInsteadOfStartingWorker(t *testing.T) {
 	err = Run(ctx, []string{"support-bundle", "-state", state, "-control", "http://127.0.0.1:1", "-o", output}, Options{})
 	require.ErrorIs(t, err, context.Canceled)
 	require.NoFileExists(t, output)
+}
+
+// The support bundle must know every boolean worker flag: otherwise it reads
+// the next argument as the flag's value and prints the one after it, which
+// may be a secret, as a flag name.
+func TestSupportBundleKnowsEveryBooleanWorkerFlag(t *testing.T) {
+	flags, _ := newWorkerFlags(Options{})
+	flags.VisitAll(func(f *flag.Flag) {
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			require.True(t, supportbundle.IsBoolFlag(f.Name), "add -%s to supportbundle's boolean flags", f.Name)
+		}
+	})
 }
