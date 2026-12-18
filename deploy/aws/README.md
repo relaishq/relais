@@ -73,7 +73,8 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 
 Select a region with Valkey 9.0, `cache.m7g.large`, synchronous durability, the
 EC2 types and at least two ordinary AZs. The template selects the first two
-AZs. Review quotas and the complete change set. Use a lowercase stack name of
+AZs. Run the [preflight](#preflight-before-creation), then review the complete
+change set. Use a lowercase stack name of
 at most 24 characters because it prefixes named IAM roles and store user IDs.
 The stack needs `CAPABILITY_NAMED_IAM`. The template is larger than the inline
 API body limit; upload the reviewed local file in the console or use your own
@@ -137,6 +138,114 @@ Each relay binds its private address and advertises its own stable
 public address. In a relay set, control lists both private relay API URLs. It enrolls every
 worker into both private relay paths before those pairs can carry calls. Outputs
 contain no token, password, snapshot key or credential-bearing URL.
+
+## Preflight before creation
+
+Run [preflight.py](preflight.py) before you create the stack, including when you
+create it in the console. The template itself does not run these checks. A wrong
+digest, a missing quota or an unsupported region otherwise fails only after the
+VPC, NAT, store and hosts exist, and the stack rolls back.
+
+The preflight needs Python 3 and AWS CLI v2, as in AWS CloudShell. It reads one
+region and your two local files, and makes no AWS changes. It runs your own `aws`
+CLI with its whole configuration: credentials (for example `AWS_PROFILE`), and
+any [endpoint override](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-endpoints.html)
+in your config file or environment, which then receives these read calls. The
+CLI may cache role credentials under `~/.aws/cli/cache`. Write the stack's
+parameters as a CloudFormation parameter list, the same file `create-stack
+--parameters file://params.json` takes. Use the `checksums.txt` you downloaded
+and reviewed from the same release:
+
+```sh
+cat > params.json <<'JSON'
+[{"ParameterKey": "ReleaseVersion", "ParameterValue": "0.5.0"},
+ {"ParameterKey": "ArchiveSHA256", "ParameterValue": "<64 hex digits>"},
+ {"ParameterKey": "ImageId", "ParameterValue": "ami-..."},
+ {"ParameterKey": "CertificateArn", "ParameterValue": "arn:aws:acm:..."}]
+JSON
+python3 deploy/aws/preflight.py --region "$AWS_REGION" --stack-name "$STACK_NAME" \
+  --parameters params.json --checksums checksums.txt
+```
+
+Each check prints one line, `PASS`, `WARN` or `FAIL`, and each `WARN` or `FAIL`
+names its fix. The exit status is 1 when any check fails and 0 otherwise,
+including with warnings. A fact the preflight cannot read, such as a denied
+call, is a `FAIL` that names the missing permission. A malformed AWS response is a
+`FAIL` that says `unexpected AWS response`; it does not stop the other checks.
+Neither is ever a `PASS`. Parameter values reach the CLI only after they match an
+AMI ID, instance type or certificate ARN pattern, and only as one `--option=value`
+argument each.
+
+| Check | What it reads | Result |
+| --- | --- | --- |
+| `stack.name` | The name | 1–24 lowercase letters, digits and single hyphens, starting with a letter |
+| `region.tested` | The region | `WARN` outside the tested regions (now only `us-east-1`); the checks below still decide |
+| `region.zones` | Zones and default subnets | At least two zones for `Fn::GetAZs` to select |
+| `region.instance-type` | The selected instance type and its zone offerings | Matches `Architecture`, supports automatic recovery and is offered in the expected zones |
+| `region.valkey` | ElastiCache engine versions | Valkey 9.0 (`valkey9` family) is offered |
+| `region.certificate` | The certificate | In this region and `ISSUED` |
+| `version.release` | `ReleaseVersion` | 0.5.0 or newer, the template floor |
+| `version.archive` | `checksums.txt` | `ArchiveSHA256` equals the entry for this version and architecture |
+| `version.image` | The AMI | Available, Amazon-owned standard AL2023 for `Architecture`, not minimal |
+| `quota.vcpu` | Pending and running On-Demand instances, including hidden managed instances; your Capacity Reservations | Standard-family vCPUs in use plus the stack's need fit the quota |
+| `quota.elastic-ip` | Elastic IPs, except addresses from your own (BYOIP) pools | In use plus the stack's need fit the quota |
+| `quota.vpc`, `quota.internet-gateway` | VPCs and internet gateways your account owns (`sts get-caller-identity`) | In use plus the stack's need fit each quota |
+| `quota.alb` | Application Load Balancers | In use plus the stack's need fit the quota |
+| `quota.nat-gateway` | NAT gateways per zone | One more fits in each zone that gets a NAT |
+
+The stack needs 5 instances and 3 Elastic IPs (`lean`) or 7 and 4
+(`resilience`); a custom worker needs one fewer of each. Both profiles need one
+VPC, internet gateway and Application Load Balancer, and one NAT gateway per
+zone in use (one for `lean`, two for `resilience`). Retained Elastic IPs and
+VPCs from deleted stacks count against these quotas.
+
+A Capacity Reservation that you own counts with its full reserved size while it
+is `assessing`, `scheduled`, `pending`, `active` or `delayed`, even when it is
+unused or another account uses it. A scheduled reservation counts its committed
+size. An instance running in a reservation is not counted twice, but a reservation
+never counts fewer instances than are running in it. An instance in a reservation another account owns still counts, which
+can overstate your usage. The vCPU check asks for managed instances with
+`--include-managed-resources`. If your CLI does not know that option, the check
+warns `could not verify managed instances` and never passes; upgrade the CLI and
+run it again. The CLI reference documents the option but no minimum version;
+aws-cli 2.27.49 does not have it. See
+[Capacity Reservation quotas](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-reservations.html),
+[shared reservations](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservation-sharing.html),
+[managed instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-managed-instances.html),
+[describe-instances](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-instances.html) and
+[Elastic IP addresses](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/elastic-ip-addresses-eip.html).
+
+AWS does not guarantee the order in which `Fn::GetAZs` lists zones. The
+preflight expects the first two in name order among the zones that have a
+default subnet, or among all zones when none does. A shortfall in an expected
+zone fails. A shortfall in another zone that `Fn::GetAZs` could still return
+warns `could not verify`. When Service Quotas returns no applied value, the
+preflight compares against the AWS default and warns that it could not verify
+the applied value. See
+[Fn::GetAZs](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/intrinsic-function-reference-getavailabilityzones.html),
+[GetServiceQuota](https://docs.aws.amazon.com/servicequotas/2019-06-24/apireference/API_GetServiceQuota.html),
+[On-Demand quotas](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-on-demand-instances.html),
+[EC2 quotas](https://docs.aws.amazon.com/general/latest/gr/ec2-service.html),
+[VPC quotas](https://docs.aws.amazon.com/general/latest/gr/vpc-service.html) and
+[load balancer quotas](https://docs.aws.amazon.com/general/latest/gr/elb.html)
+(read 2026-12-18).
+
+Grant the identity that runs it only these read-only actions:
+`sts:GetCallerIdentity`, `ec2:DescribeAvailabilityZones`, `ec2:DescribeSubnets`,
+`ec2:DescribeInstanceTypes`, `ec2:DescribeInstanceTypeOfferings`,
+`ec2:DescribeImages`, `ec2:DescribeInstances`,
+`ec2:DescribeCapacityReservations`, `ec2:DescribeAddresses`,
+`ec2:DescribeVpcs`, `ec2:DescribeInternetGateways`,
+`ec2:DescribeNatGateways`, `elasticloadbalancing:DescribeLoadBalancers`,
+`elasticache:DescribeCacheEngineVersions`, `acm:DescribeCertificate`,
+`servicequotas:GetServiceQuota` and `servicequotas:GetAWSDefaultServiceQuota`.
+
+It does not check `cache.m7g.large` or synchronous durability in the region,
+which have no read API; the tested regions cover them. It does not check
+non-Standard instance families, other quotas, IAM role or store user names
+left by a deleted stack of the same name, or a custom worker URL.
+[tests/preflight-test.py](tests/preflight-test.py) covers a pass for each
+profile, worker and architecture, and each failure, with a fake AWS CLI.
 
 ## Deploy a custom Go worker
 
@@ -938,6 +1047,7 @@ python3.12 -m venv /your/scratch/venv
 /your/scratch/venv/bin/cfn-lint -r us-east-1 us-west-2 -t deploy/aws/preview.yaml
 /your/scratch/venv/bin/python deploy/aws/tests/policy.py
 /your/scratch/venv/bin/python deploy/aws/tests/sync-files.py
+/your/scratch/venv/bin/python deploy/aws/tests/preflight-test.py
 shellcheck deploy/aws/boot/*.sh deploy/aws/tests/*.sh
 go build -tags noasm -o /your/scratch/bin/ ./cmd/relais-relay ./cmd/relais-worker ./cmd/relais-control ./cmd/relais-signal ./cmd/relais-load
 /your/scratch/venv/bin/python -u deploy/aws/tests/boot-test.py \
