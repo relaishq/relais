@@ -324,7 +324,7 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 			journal + "RELAIS_SESSIONSTORE_KEY=" + canaries["control journal assignment"],
 			journal + failureLine("control_store_recovered", bundleNow.Add(-2*time.Hour)),
 		}, "\n"),
-		"journalctl --no-pager -o short-unix -r -u relais-control.service --until " + since: "1766050000.000000 host relais-control[1]: " +
+		"journalctl --no-pager -o short-unix -r -u relais-control.service --until @" + fmt.Sprint(bundleNow.Add(-24*time.Hour).Unix()+1): "1766050000.000000 host relais-control[1]: " +
 			"failure reporting on: sent to the -failure-report endpoint (versions, class, timing only)\nolder line\n",
 		"journalctl --no-pager -o short-iso-precise -u relais-control.service *": "2026-12-18T09:00:00+00:00 host relais-control[4242]: key " +
 			hex.EncodeToString(key) + " registration " + credential + "\nRELAIS_SESSIONSTORE_KEY=" + canaries["control journal assignment"] + "\n" +
@@ -605,7 +605,7 @@ func TestScrubberRemovesEveryEncodingAndCredentialShape(t *testing.T) {
 		{"GET https://b.s3.amazonaws.com/k?X-Amz-Credential=AKIA%2F&X-Amz-Signature=abc done", "GET https://b.s3.amazonaws.com/k?[redacted] done"},
 		{`err {\"password\":\"p&w\",\"n\":1}`, `err {\"password\":[redacted],\"n\":1}`},
 		{"x -----BEGIN PRIVATE KEY-----\n" + strings.Repeat("Q", 64) + "\nafter it.", "[redacted private key]\nafter it."},
-		{"cut\n" + strings.Repeat("Q", 64) + "\n" + strings.Repeat("R", 40) + "==\n-----END EC PRIVATE KEY-----\nafter it.", "cut\n[redacted private key]\nafter it."},
+		{"cut:\n" + strings.Repeat("Q", 64) + "\n" + strings.Repeat("R", 40) + "==\n-----END EC PRIVATE KEY-----\nafter it.", "cut:\n[redacted private key]\nafter it."},
 		{"session_store_keys={", "session_store_keys={"},
 		{"call=abc worker=w1 address=10.0.0.1:1", "call=abc worker=w1 address=10.0.0.1:1"},
 	} {
@@ -645,6 +645,7 @@ func TestScrubberRemovesRealPrivateKeys(t *testing.T) {
 			"no END":      strings.Join(lines[:len(lines)-1], "\n"),
 			"journal END": strings.Join(body, "\n") + "\n2026-12-18T09:00:00+00:00 host relais[1]: " + lines[len(lines)-1],
 			"indented":    "  " + strings.Join(lines, "\n  "),
+			"blank line":  lines[0] + "\n\n" + strings.Join(lines[1:], "\n"),
 		} {
 			out := s.text("key follows:\n" + text + "\nkey done.")
 			require.Equal(t, "key follows:\n[redacted private key]\nkey done.", out, "%s %s", name, cut)
@@ -654,22 +655,103 @@ func TestScrubberRemovesRealPrivateKeys(t *testing.T) {
 
 // The final pass keeps the status JSON valid around a removed value.
 func TestStatusStaysValidJSON(t *testing.T) {
-	root := t.TempDir()
-	state := filepath.Join(root, "state")
-	writeFile(t, filepath.Join(state, "config"), "bin=/x\n", 0o600)
-	for _, name := range localSecretFiles {
-		writeFile(t, filepath.Join(state, "secrets", name), "secretvalue", 0o600)
+	for _, statusError := range []string{"password=abc", `error "relay said password=abc", next`} {
+		root := t.TempDir()
+		state := filepath.Join(root, "state")
+		writeFile(t, filepath.Join(state, "config"), "bin=/x\n", 0o600)
+		for _, name := range localSecretFiles {
+			writeFile(t, filepath.Join(state, "secrets", name), "secretvalue", 0o600)
+		}
+		server := fakeControl(t, statusError, "outside")
+		output := filepath.Join(root, "b.txt")
+		_, err := Write(context.Background(), Config{Role: "control", State: state, Control: server.URL, Since: time.Hour, Output: output,
+			Root: root, Now: func() time.Time { return bundleNow }, Run: fakeRunner(t, nil), Client: server.Client(), Environ: func() []string { return nil }})
+		require.NoError(t, err)
+		data, err := os.ReadFile(output)
+		require.NoError(t, err)
+		_, body, _ := strings.Cut(sectionText(string(data), "status"), "(allowlisted fields)\n")
+		require.Contains(t, body, "password=[redacted]")
+		require.True(t, json.Valid([]byte(body)), body)
 	}
-	server := fakeControl(t, "password=abc", "outside")
+}
+
+// A registered PKCS#8 key with a blank line after BEGIN is removed whole from
+// a status error, and a copy whose BEGIN line was cut off leaves no body line.
+func TestRegisteredPrivateKeyLeavesNoBody(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))), "\n")
+	body := lines[1 : len(lines)-1]
+	// The file's other text is part of the same secret value; only the
+	// exact-value pass, run first, removes it.
+	withBlank := lines[0] + "\n\n" + strings.Join(lines[1:], "\n") + "\nnote: TRAILCANARY rotate yearly\n"
+	root := t.TempDir()
+	server := fakeControl(t, withBlank, "outside")
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	require.NoError(t, err)
+	writeFile(t, filepath.Join(root, "etc/relais/node.env"), "CONTROL_PRIVATE="+host+"\nCONTROL_HTTP_PORT="+port+"\n", 0o644)
+	writeFile(t, filepath.Join(root, "etc/relais/node.json"), `{"components":["control"]}`, 0o600)
+	writeFile(t, filepath.Join(root, "run/relais/control.env"), "RELAIS_REDIS_USERNAME=control\nRELAIS_REDIS_PASSWORD=p\n"+
+		"RELAIS_WORKER_CREDENTIAL=c\nRELAIS_SESSIONSTORE_KEY=k\n", 0o600)
+	writeFile(t, filepath.Join(root, "run/relais/custom.pem"), withBlank, 0o600)
+	clipped := strings.Join(lines[2:], "\n") // BEGIN and the first body line cut off
+	run := fakeRunner(t, map[string]string{
+		"systemctl show *": "MainPID=0\n",
+		"journalctl --no-pager -o short-iso-precise -u relais-control.service *": "2026-12-18T09:00:00+00:00 host relais-control[1]: tls key:\n" + clipped + "\nkeep after.\n",
+	})
 	output := filepath.Join(root, "b.txt")
-	_, err := Write(context.Background(), Config{Role: "control", State: state, Control: server.URL, Since: time.Hour, Output: output,
-		Root: root, Now: func() time.Time { return bundleNow }, Run: fakeRunner(t, nil), Client: server.Client(), Environ: func() []string { return nil }})
+	_, err = Write(context.Background(), Config{Role: "control", Since: time.Hour, Output: output, Root: root,
+		Now: func() time.Time { return bundleNow }, Run: run, Stream: streamFrom(run), Client: server.Client(), Environ: func() []string { return nil }})
 	require.NoError(t, err)
 	data, err := os.ReadFile(output)
 	require.NoError(t, err)
-	_, body, _ := strings.Cut(sectionText(string(data), "status"), "(allowlisted fields)\n")
-	require.Contains(t, body, "password=[redacted]")
-	require.True(t, json.Valid([]byte(body)), body)
+	text := string(data)
+	for _, line := range body {
+		if len(line) >= 8 {
+			require.NotContains(t, text, line)
+		}
+	}
+	for _, line := range strings.Split(text, "\n") {
+		require.NotEqual(t, body[len(body)-1], strings.TrimSpace(line), "the short last body line survived")
+	}
+	_, status, _ := strings.Cut(sectionText(text, "status"), "(allowlisted fields)\n")
+	require.Contains(t, status, `"error": "relay refused [redacted]`)
+	require.NotContains(t, text, "TRAILCANARY")
+	require.Contains(t, text, "tls key:\n[redacted private key]\nkeep after.")
+}
+
+// The journal's --until takes whole seconds: a pause just before a
+// fractional window start still counts, and a line at the start does not
+// replace it.
+func TestJournalSettingAtAFractionalWindowStart(t *testing.T) {
+	now := bundleNow.Add(800 * time.Millisecond)
+	since := now.Add(-time.Hour)
+	stamp := func(d time.Duration) string {
+		at := since.Add(d)
+		return fmt.Sprintf("%d.%06d host relais-control[1]: ", at.Unix(), at.Nanosecond()/1000)
+	}
+	paused := stamp(-600*time.Millisecond) + "failure reporting paused: /etc/relais-failure-report-off exists; delete it to resume (one failure-report log line per failure class)"
+	logOn := stamp(100*time.Millisecond) + "failure reporting on: one failure-report log line per failure class"
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "etc/relais/node.env"), "X=1\n", 0o644)
+	writeFile(t, filepath.Join(root, "etc/relais/node.json"), `{"components":["control"]}`, 0o600)
+	writeFile(t, filepath.Join(root, "run/relais/control.env"), "RELAIS_REDIS_USERNAME=control\nRELAIS_REDIS_PASSWORD=p\n"+
+		"RELAIS_WORKER_CREDENTIAL=c\nRELAIS_SESSIONSTORE_KEY=k\n", 0o600)
+	run := fakeRunner(t, map[string]string{
+		"systemctl show *": "MainPID=0\n",
+		"journalctl --no-pager -o short-unix -u relais-control.service --since @" + fmt.Sprint(since.Unix()): paused + "\n" + logOn + "\n",
+		"journalctl --no-pager -o short-unix -r -u relais-control.service --until @" + fmt.Sprint(since.Unix()+1): logOn + "\n" + paused + "\n" +
+			stamp(-time.Hour) + "failure reporting on: one failure-report log line per failure class\n",
+	})
+	output := filepath.Join(root, "b.txt")
+	_, err := Write(context.Background(), Config{Role: "control", Control: "http://127.0.0.1:1", Since: time.Hour, Output: output, Root: root,
+		Now: func() time.Time { return now }, Run: run, Stream: streamFrom(run), Environ: func() []string { return nil }})
+	require.NoError(t, err)
+	data, err := os.ReadFile(output)
+	require.NoError(t, err)
+	require.Contains(t, string(data), "0 in the window, incomplete (control ran with reporting mode=log state=paused during the window)")
 }
 
 // The setting in effect at the window start and every start inside it count;

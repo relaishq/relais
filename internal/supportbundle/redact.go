@@ -25,11 +25,12 @@ var (
 	// NAME=value, NAME: value, "name":"value", name='value' and the same
 	// inside JSON-escaped text (\"name\":\"value\"). Quoted values may hold
 	// escaped quotes. An "Authorization: Bearer x" value takes its scheme
-	// word along. An unquoted value keeps backslashes and stops at a quote or
-	// a separator (& , ; }), so the text around it stays valid.
+	// word along. An unquoted value keeps backslashes, except one that escapes
+	// a quote, and stops at a quote or a separator (& , ; }), so the text
+	// around it stays valid.
 	assignment = regexp.MustCompile(`(?i)(` + secretName + `)(\\?["']?[ \t]*[:=][ \t]*)(` +
 		`\\"(?:\\\\\\"|[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|` +
-		`(?:bearer|basic)[ \t]+[^\s"',;}&]+|[^\s"',;}&]+)`)
+		`(?:bearer|basic)[ \t]+[^\s"',;}&]+|(?:[^\s"',;}&\\]|\\[^"'\s])+)`)
 	bearer = regexp.MustCompile(`(?i)(bearer[ \t]+)[a-z0-9._~+/=-]+`)
 	// Case-sensitive: lowercase prose such as "basic auth" is left alone,
 	// and a capitalized "Basic word" in prose is removed too (accepted).
@@ -37,20 +38,22 @@ var (
 	// scheme://user:password@ and scheme://:password@.
 	userinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@:]*:[^/\s@]+@`)
 	// A presigned URL carries its credential in the query string.
-	amzQuery   = regexp.MustCompile(`(?i)\?[^\s"'<>]*x-amz-[^\s"'<>]*`)
-	keyMarker  = regexp.MustCompile(`-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----`)
-	base64Line = regexp.MustCompile(`^[A-Za-z0-9+/]{4,}=*$`)
+	amzQuery  = regexp.MustCompile(`(?i)\?[^\s"'<>]*x-amz-[^\s"'<>]*`)
+	keyMarker = regexp.MustCompile(`-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----`)
+	// A key body line, a line a known value already replaced, or a blank line.
+	keyLine = regexp.MustCompile(`^(?:[A-Za-z0-9+/]{2,}=*|\[redacted\]|)$`)
 )
 
 // redactKeys removes each BEGIN or END ... PRIVATE KEY line together with
-// the base64-only lines next to it. That covers a whole block, a block
-// without its END line, and one whose BEGIN line was cut off by truncation.
+// the key lines next to it (base64, already redacted, or blank). That covers
+// a whole block, a block without its END line, and one whose BEGIN line was
+// cut off by truncation. It runs after the exact values are replaced.
 func redactKeys(t string) string {
 	if !keyMarker.MatchString(t) {
 		return t
 	}
 	lines := strings.Split(t, "\n")
-	key := func(i int) bool { return base64Line.MatchString(strings.TrimSpace(lines[i])) }
+	key := func(i int) bool { return keyLine.MatchString(strings.TrimSpace(lines[i])) }
 	drop := make([]bool, len(lines))
 	for i, line := range lines {
 		if !keyMarker.MatchString(line) {
@@ -127,10 +130,12 @@ func newScrubber(raw []string) *scrubber {
 }
 
 func (s *scrubber) text(t string) string {
-	t = redactKeys(t) // first: a replaced value would split a run of key lines
+	// Exact values first: they are the main guarantee and must see the
+	// text before any pattern changes it.
 	for _, v := range s.values {
 		t = strings.ReplaceAll(t, v, redacted)
 	}
+	t = redactKeys(t)
 	t = amzQuery.ReplaceAllString(t, "?"+redacted)
 	t = userinfo.ReplaceAllString(t, "${1}"+redacted+"@")
 	// Labeled values first, so a scheme pattern cannot eat a label.

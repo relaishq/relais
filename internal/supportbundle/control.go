@@ -270,15 +270,19 @@ type reporterAt struct{ mode, state string }
 
 // journalStartBefore reads the journal newest first from the window start
 // and returns the startup line in effect then, if the journal still has one.
+// --until takes whole seconds, so it reads up to the next second and skips
+// lines at or after the window start itself.
 func (h *host) journalStartBefore(ctx context.Context) (*reporterAt, error) {
 	var found *reporterAt
 	err := h.scanCommand(ctx, func(line string) bool {
 		if mode, state, ok := ReporterState(line); ok {
-			found = &reporterAt{mode, state}
+			if at, ok := h.lineTime(line); !ok || at.Before(h.since) {
+				found = &reporterAt{mode, state}
+			}
 		}
 		return found == nil
 	}, "journalctl", "--no-pager", "-o", "short-unix", "-r", "-u", "relais-control.service",
-		"--until", "@"+strconv.FormatInt(h.since.Unix(), 10))
+		"--until", "@"+strconv.FormatInt(h.since.Unix()+1, 10))
 	return found, err
 }
 
