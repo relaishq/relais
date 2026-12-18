@@ -84,7 +84,7 @@ class FakeAws:
         self.quotas = {'L-1216C47A': ('ec2', 32), 'L-0263D0A3': ('ec2', 5), 'L-F678F1CE': ('vpc', 5),
                        'L-A4707A72': ('vpc', 5), 'L-FE5A380F': ('vpc', 5), 'L-53DA6B97': ('elasticloadbalancing', 50)}
         self.no_applied = set()
-        self.quota_errors = set()
+        self.quota_errors = {}
         self.addresses = [{}]
         self.vpcs, self.igws = [ACCOUNT], [ACCOUNT]
         self.albs = 0
@@ -164,7 +164,7 @@ class FakeAws:
                 self.fail(argv, 'NoSuchResourceException', 'The request failed because the quota was not found.')
             quota = {'QuotaCode': code, 'ServiceCode': service, 'Value': float(self.quotas[code][1])}
             if code in self.quota_errors:
-                quota['ErrorReason'] = {'ErrorCode': 'DEPENDENCY_THROTTLING_ERROR', 'ErrorMessage': 'throttled'}
+                quota['ErrorReason'] = self.quota_errors[code]
             return {'Quota': quota}
         if operation == 'describe-addresses':
             return {'Addresses': self.addresses}
@@ -413,8 +413,12 @@ class PreflightTest(unittest.TestCase):
 
     def test_capacity_reservations_count_reserved_total_in_every_quota_state(self):
         def reservation(state, total=2, available=0, owner=ACCOUNT, cr_id='cr-1'):
-            return {'CapacityReservationId': cr_id, 'State': state, 'OwnerId': owner, 'InstanceType': 'c7g.xlarge',
-                    'TotalInstanceCount': total, 'AvailableInstanceCount': available}
+            entry = {'CapacityReservationId': cr_id, 'State': state, 'OwnerId': owner, 'InstanceType': 'c7g.xlarge',
+                     'TotalInstanceCount': total, 'AvailableInstanceCount': available}
+            if state == 'scheduled':
+                # Before its start date a future-dated reservation has no instances, only its commitment.
+                entry.update(TotalInstanceCount=0, AvailableInstanceCount=0, CommitmentInfo={'CommittedInstanceCount': total})
+            return entry
         # States that count toward the On-Demand quota, as listed in the AWS Capacity Reservations guide.
         for state in ('assessing', 'scheduled', 'pending', 'active', 'delayed'):
             with self.subTest(state=state):
@@ -434,6 +438,14 @@ class PreflightTest(unittest.TestCase):
         self.expect('quota.vcpu', 'PASS', 'needs 10 vCPU; 12 in use')
         self.aws.quotas['L-1216C47A'] = ('ec2', 21)
         self.expect('quota.vcpu', 'FAIL', '>= 22')
+
+    def test_reservation_never_counts_less_than_its_running_instances(self):
+        self.aws.capacity = [{'CapacityReservationId': 'cr-1', 'State': 'active', 'OwnerId': ACCOUNT,
+                              'InstanceType': 'c7g.xlarge', 'TotalInstanceCount': 1, 'AvailableInstanceCount': 0}]
+        self.aws.instances = [{'InstanceType': 'c7g.xlarge', 'CapacityReservationId': 'cr-1'}] * 2
+        self.expect('quota.vcpu', 'PASS', 'needs 10 vCPU; 8 in use')
+        self.aws.quotas['L-1216C47A'] = ('ec2', 14)
+        self.expect('quota.vcpu', 'FAIL', '>= 18')
 
     def test_hidden_managed_instances_count(self):
         self.aws.managed_instances = [{'InstanceType': 'c7g.xlarge'}, {'InstanceType': 'c7g.xlarge'}]
@@ -466,8 +478,11 @@ class PreflightTest(unittest.TestCase):
     def test_quota_error_reason_never_passes(self):
         for code, name in (('L-1216C47A', 'quota.vcpu'), ('L-FE5A380F', 'quota.nat-gateway'), ('L-53DA6B97', 'quota.alb')):
             with self.subTest(name=name):
-                self.aws.quota_errors = {code}
+                self.aws.quota_errors = {code: {'ErrorCode': 'DEPENDENCY_THROTTLING_ERROR', 'ErrorMessage': 'throttled'}}
                 self.expect(name, 'FAIL', 'DEPENDENCY_THROTTLING_ERROR')
+                # Both ErrorReason members are optional; an empty reason beside a value is still an error.
+                self.aws.quota_errors = {code: {}}
+                self.expect(name, 'FAIL', 'unknown error')
 
     def test_quota_service_codes(self):
         for code, (service, _) in self.aws.quotas.items():
@@ -514,6 +529,16 @@ class PreflightTest(unittest.TestCase):
             ('quota.elastic-ip', ('ec2', 'describe-addresses'), {'Addresses': {}}),
             ('quota.elastic-ip', ('ec2', 'describe-addresses'), {'Addresses': [{'PublicIpv4Pool': None}]}),
             ('quota.vpc', ('ec2', 'describe-vpcs'), {'Vpcs': [{'VpcId': 'vpc-1'}]}),
+            ('quota.vpc', ('ec2', 'describe-vpcs'), {'Vpcs': [{'VpcId': 'vpc-%d' % i, 'OwnerId': ACCOUNT} for i in range(4)]
+                                                    + [{'VpcId': 'vpc-4', 'OwnerId': ''}]}),
+            ('quota.internet-gateway', ('ec2', 'describe-internet-gateways'), {'InternetGateways': [{'OwnerId': '12345'}]}),
+            ('quota.elastic-ip', ('ec2', 'describe-addresses'), {'Addresses': [{}, {}, {'PublicIpv4Pool': ''}]}),
+            ('quota.vcpu', ('ec2', 'describe-capacity-reservations'), {'CapacityReservations': [
+                {'CapacityReservationId': 'cr-1', 'State': 'active', 'OwnerId': '', 'InstanceType': 'c7g.xlarge',
+                 'TotalInstanceCount': 2}]}),
+            ('quota.alb', ('elbv2', 'describe-load-balancers'), {'LoadBalancers': [{'Type': 'application'}] * 49 + [{'Type': ''}]}),
+            ('region.valkey', ('elasticache', 'describe-cache-engine-versions'),
+             {'CacheEngineVersions': [{'Engine': 'valkey', 'EngineVersion': '9.0.invalid', 'CacheParameterGroupFamily': 'valkey9'}]}),
             ('region.valkey', ('elasticache', 'describe-cache-engine-versions'),
              {'CacheEngineVersions': [{'Engine': 'valkey', 'EngineVersion': '9.1', 'CacheParameterGroupFamily': 'valkey9'}]}),
             ('region.certificate', ('acm', 'describe-certificate'), {'Certificate': None}),
@@ -539,9 +564,37 @@ class PreflightTest(unittest.TestCase):
                          {'region.zones', 'region.instance-type', 'quota.nat-gateway'})
         self.assertIn('duplicate zone names', results['region.zones'][1])
         self.aws.zones = ['us-east-1a', 'us-east-1b', 'us-east-1c']
+        self.aws.default_subnets = list(self.aws.zones)
+        subnets = [{'SubnetId': 'subnet-' + z, 'AvailabilityZone': z, 'DefaultForAz': True} for z in self.aws.zones]
+        for duplicate in (dict(subnets[0], DefaultForAz=False), dict(subnets[0])):
+            with self.subTest(duplicate=duplicate):
+                self.aws.overrides = {('ec2', 'describe-subnets'): {'Subnets': subnets + [duplicate]}}
+                code, results = self.run_preflight()
+                self.assertEqual({n for n, r in results.items() if r[0] == 'FAIL'},
+                                 {'region.zones', 'region.instance-type', 'quota.nat-gateway'})
+                self.assertIn('duplicate subnet IDs', results['region.zones'][1])
+        self.aws.default_subnets = []
         self.aws.overrides = {('service-quotas', 'get-service-quota'): {'Quota': {'QuotaCode': 'L-1216C47A'}}}
         code, results = self.run_preflight()
         self.assertEqual({n for n, r in results.items() if r[0] == 'FAIL'}, set(QUOTA_CHECKS))
+
+    def test_unencodable_values_never_stop_the_output(self):
+        self.params['ArmInstanceType'] = 'm7g.large\uff0e'
+        self.aws.valkey = [{'Engine': 'valkey', 'EngineVersion': '9.\udcff', 'CacheParameterGroupFamily': 'valkey9'}]
+        params = Path(self.dir.name, 'params.json')
+        params.write_text(json.dumps([{'ParameterKey': k, 'ParameterValue': v} for k, v in self.params.items()]))
+        checksums = Path(self.dir.name, 'checksums.txt')
+        checksums.write_text(self.checksums)
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding='ascii')
+        with patch('subprocess.check_output', side_effect=self.aws):
+            code = preflight.main(['--region', self.region, '--stack-name', self.stack, '--parameters', str(params),
+                                   '--checksums', str(checksums)], out)
+        out.flush()
+        lines = raw.getvalue().decode('ascii').splitlines()
+        self.assertEqual((code, len(lines)), (1, len(CHECKS) + 1))
+        self.assertIn('m7g.large\\uff0e', lines[CHECKS.index('region.instance-type')])
+        self.assertIn('9.\\udcff', lines[CHECKS.index('region.valkey')])
 
     def test_a_crashing_check_does_not_stop_the_others(self):
         def crash(_):

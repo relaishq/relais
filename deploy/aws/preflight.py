@@ -133,6 +133,13 @@ def field(entry, key, kind, optional=False):
     return value
 
 
+def owner_id(entry):
+    owner = field(entry, 'OwnerId', str)
+    if not re.fullmatch(r'[0-9]{12}', owner):
+        raise Unexpected('OwnerId is malformed')
+    return owner
+
+
 class Preflight:
     def __init__(self, region, stack, params, checksums):
         self.region, self.stack, self.p, self.checksums = region, stack, params, checksums
@@ -171,8 +178,13 @@ class Preflight:
         return account
 
     def subnets(self):
-        return {field(s, 'SubnetId', str): (field(s, 'AvailabilityZone', str), field(s, 'DefaultForAz', bool))
-                for s in items(self.aws('ec2', 'describe-subnets'), 'Subnets')}
+        subnets = {}
+        for s in items(self.aws('ec2', 'describe-subnets'), 'Subnets'):
+            subnet = field(s, 'SubnetId', str)
+            if subnet in subnets:
+                raise Unexpected('duplicate subnet IDs')
+            subnets[subnet] = (field(s, 'AvailabilityZone', str), field(s, 'DefaultForAz', bool))
+        return subnets
 
     def zones(self):
         """Fn::GetAZs candidates and the zones CloudFormation is expected to select, in that order."""
@@ -239,8 +251,8 @@ class Preflight:
         quota = field(reply, 'Quota', dict)
         if field(quota, 'QuotaCode', str) != code or field(quota, 'ServiceCode', str) != service:
             raise Unexpected('quota code mismatch')
-        reason = quota.get('ErrorReason')
-        if reason:
+        if 'ErrorReason' in quota:
+            reason = quota['ErrorReason']
             code_text = reason.get('ErrorCode') if isinstance(reason, dict) else None
             raise Finding('FAIL', 'Service Quotas reports an error for %s (%s): %s'
                           % (name, code, code_text or 'unknown error'),
@@ -316,7 +328,7 @@ class Preflight:
         offered = False
         for version in versions:
             number = field(version, 'EngineVersion', str)
-            if field(version, 'Engine', str) != 'valkey' or number.split('.')[:2] != VALKEY_VERSION.split('.'):
+            if field(version, 'Engine', str) != 'valkey' or not re.fullmatch(r'9\.0(\.[0-9]+)?', number):
                 raise Unexpected('engine version %s returned for Valkey %s' % (number, VALKEY_VERSION))
             offered = offered or field(version, 'CacheParameterGroupFamily', str) == VALKEY_FAMILY
         if not offered:
@@ -399,7 +411,7 @@ class Preflight:
             raise Finding('FAIL', '%s is not in the Standard (A, C, D, H, I, M, R, T, Z) family; preflight checks '
                           'only that quota' % self.instance_type, 'choose a Standard-family instance type')
         account = self.account()
-        counted, counts = set(), Counter()
+        reserved, observed, counts = {}, Counter(), Counter()
 
         def count(name, number):
             if not INSTANCE_TYPE.fullmatch(name):
@@ -412,13 +424,18 @@ class Preflight:
                                  'CapacityReservations'):
             if field(reservation, 'State', str) not in RESERVATION_STATES:
                 raise Unexpected('reservation state outside the filter')
-            if field(reservation, 'OwnerId', str) != account:
+            if owner_id(reservation) != account:
                 continue
-            counted.add(field(reservation, 'CapacityReservationId', str))
+            reservation_id = field(reservation, 'CapacityReservationId', str)
+            if reservation_id in reserved:
+                raise Unexpected('duplicate Capacity Reservation IDs')
+            # A scheduled reservation reports TotalInstanceCount 0 until it starts; its commitment already counts.
             total = field(reservation, 'TotalInstanceCount', int)
-            if total < 0:
-                raise Unexpected('negative TotalInstanceCount')
-            count(field(reservation, 'InstanceType', str), total)
+            commitment = field(reservation, 'CommitmentInfo', dict, optional=True)
+            committed = field(commitment, 'CommittedInstanceCount', int) if commitment is not None else 0
+            if total < 0 or committed < 0:
+                raise Unexpected('negative reservation size')
+            reserved[reservation_id] = (field(reservation, 'InstanceType', str), max(total, committed))
         managed_warning = ''
         filters = '--filters=Name=instance-state-name,Values=pending,running'
         try:
@@ -434,9 +451,15 @@ class Preflight:
             for instance in items(reservation, 'Instances'):
                 lifecycle = field(instance, 'InstanceLifecycle', str, optional=True)
                 in_reservation = field(instance, 'CapacityReservationId', str, optional=True)
-                # Instances in a counted reservation are already in its total.
-                if lifecycle != 'spot' and in_reservation not in counted:
+                if lifecycle == 'spot':
+                    continue
+                if in_reservation in reserved:
+                    observed[in_reservation] += 1
+                else:
                     count(field(instance, 'InstanceType', str), 1)
+        # Instances in a counted reservation are part of its size, but never count less than were seen running.
+        for reservation_id, (name, size) in reserved.items():
+            count(name, max(size, observed[reservation_id]))
         usage = sum(n * self.type_info(t)['vcpus'] for t, n in sorted(counts.items()) if n and standard_family(t))
         need = self.need['instances'] * info['vcpus']
         return self.quota('vcpu', usage, need, 'vCPU', 'stop unused On-Demand instances or cancel unused Capacity '
@@ -446,6 +469,8 @@ class Preflight:
         usage = 0
         for address in items(self.aws('ec2', 'describe-addresses'), 'Addresses'):
             pool = field(address, 'PublicIpv4Pool', str, optional=True)
+            if pool == '':
+                raise Unexpected('empty PublicIpv4Pool')
             # Addresses from your own (BYOIP) pools do not count toward the quota.
             usage += pool in (None, 'amazon')
         return self.quota('eip', usage, self.need['eips'], 'Elastic IPs',
@@ -453,7 +478,7 @@ class Preflight:
 
     def owned(self, operation, key):
         account = self.account()
-        return sum(field(entry, 'OwnerId', str) == account for entry in items(self.aws('ec2', operation), key))
+        return sum(owner_id(entry) == account for entry in items(self.aws('ec2', operation), key))
 
     def check_vpc(self):
         return self.quota('vpc', self.owned('describe-vpcs', 'Vpcs'), self.need['vpcs'], 'VPC',
@@ -492,8 +517,10 @@ class Preflight:
         return finding
 
     def check_alb(self):
-        usage = sum(field(lb, 'Type', str) == 'application'
-                    for lb in items(self.aws('elbv2', 'describe-load-balancers'), 'LoadBalancers'))
+        types = [field(lb, 'Type', str) for lb in items(self.aws('elbv2', 'describe-load-balancers'), 'LoadBalancers')]
+        if '' in types:
+            raise Unexpected('empty load balancer Type')
+        usage = types.count('application')
         return self.quota('alb', usage, self.need['albs'], 'Application Load Balancer',
                           'delete unused Application Load Balancers in %s' % self.region)
 
@@ -523,7 +550,8 @@ class Preflight:
                 detail = str(error) if isinstance(error, Unexpected) else type(error).__name__
                 status, finding, fix = 'FAIL', 'could not verify: unexpected AWS response (%s)' % detail, 'check this by hand'
             counts[status] += 1
-            print('%s %s: %s.%s' % (status, name, finding, ' Fix: %s.' % fix if fix else ''), file=out)
+            line = '%s %s: %s.%s' % (status, name, finding, ' Fix: %s.' % fix if fix else '')
+            print(line.encode('ascii', 'backslashreplace').decode('ascii'), file=out)
         print('preflight: %d failed, %d warnings, %d passed' % (counts['FAIL'], counts['WARN'], counts['PASS']), file=out)
         return 1 if counts['FAIL'] else 0
 

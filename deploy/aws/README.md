@@ -201,8 +201,9 @@ VPCs from deleted stacks count against these quotas.
 
 A Capacity Reservation that you own counts with its full reserved size while it
 is `assessing`, `scheduled`, `pending`, `active` or `delayed`, even when it is
-unused or another account uses it; an instance running in it is not counted
-twice. An instance in a reservation another account owns still counts, which
+unused or another account uses it. A scheduled reservation counts its committed
+size. An instance running in a reservation is not counted twice, but a reservation
+never counts fewer instances than are running in it. An instance in a reservation another account owns still counts, which
 can overstate your usage. The vCPU check asks for managed instances with
 `--include-managed-resources`. If your CLI does not know that option, the check
 warns `could not verify managed instances` and never passes; upgrade the CLI and
