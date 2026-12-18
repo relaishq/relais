@@ -22,6 +22,9 @@ def pidfd(t, unit=P["activeUnit"], exit_pid="0", missing=False, on_open=None, fa
         return pid
     def send(fd, sig):
         t.calls.append(["signal", fd, sig])
+        if isinstance(failure, ProcessLookupError):
+            # ESRCH: the process exited after the checks, e.g. fenced.
+            t.pids[unit] = exit_pid
         if failure:
             raise failure
         t.pids[unit] = exit_pid
@@ -30,9 +33,9 @@ def pidfd(t, unit=P["activeUnit"], exit_pid="0", missing=False, on_open=None, fa
 
 
 @contextmanager
-def clock():
-    """A fake monotonic clock that only sleep advances."""
-    now = [0.0]
+def clock(now=None):
+    """A fake monotonic clock that sleep, and optionally a slow probe, advance."""
+    now = now if now is not None else [0.0]
     def sleep(seconds):
         now[0] += seconds
     with patch.object(host.time, "monotonic", lambda: now[0]), patch.object(host.time, "sleep", sleep):
@@ -41,10 +44,12 @@ def clock():
 
 class RelayTwo(Transcript):
     """relay-two after both units stopped: start forks, then the outcome varies."""
-    def __init__(self, primary="444", standby="555", log=None, listener=None, epoch=7):
+    def __init__(self, primary="444", standby="555", log=None, listener=None, epoch=7, late=None, exits_after_wait=False):
         super().__init__()
         self.started = {PRIMARY: primary, STANDBY: standby}
         self.log, self.listener, self.epoch = log, listener, epoch
+        # late: seconds a probe ("http" or "journalctl") takes on the fake clock.
+        self.late, self.now, self.exits_after_wait = late or {}, [0.0], exits_after_wait
 
     def command(self, args):
         if args[0] == "ss":
@@ -53,7 +58,11 @@ class RelayTwo(Transcript):
             return "" if pid in (None, "0") else f'LISTEN 0 128 10.0.0.5:24700 0.0.0.0:* users:(("relay",pid={pid},fd=1))'
         if args[0] == "journalctl":
             self.calls.append(args)
-            return self.log if self.log is not None else f"STANDBY_WAIT pid={self.pids[STANDBY]} lease=preview-two"
+            self.now[0] += self.late.get("journalctl", 0)
+            log = self.log if self.log is not None else f"2026/12/18 09:00:00 STANDBY_WAIT pid={self.pids[STANDBY]} lease=preview-two"
+            if self.exits_after_wait:
+                self.pids[STANDBY] = "0"
+            return log
         if args[1] == "start":
             self.calls.append(args)
             self.pids[args[-1]] = self.started[args[-1]]
@@ -62,6 +71,7 @@ class RelayTwo(Transcript):
 
     def http(self, url, method="GET"):
         self.calls.append(["http", url])
+        self.now[0] += self.late.get("http", 0)
         return {} if self.epoch is None else {"continuity": {"epoch": self.epoch}}
 
 
@@ -280,6 +290,17 @@ class RelayLossRestorationTests(unittest.TestCase):
                 host.relay_loss_execute("relay-loss-stop", dict(P, activePid=111))
         self.assertFalse(any(c[:2] == ["systemctl", "stop"] for c in t.calls))
 
+    def test_relay_loss_stop_confirms_exit_when_signal_finds_no_process(self):
+        # A successor fenced the inspected relay between the checks and the
+        # signal; the existing exit confirmation decides, not an unknown result.
+        for exit_pid in ("0", "333"):
+            with self.subTest(exit_pid=exit_pid):
+                t = Transcript()
+                with patch.object(host, "command", t.command), patch.object(host.pathlib.Path, "exists", autospec=True, return_value=False) as exists, patch.object(host.time, "sleep"), pidfd(t, exit_pid=exit_pid, failure=ProcessLookupError()):
+                    self.assertEqual(host.relay_loss_execute("relay-loss-stop", dict(P, activePid=111)), {"completed": True})
+                exists.assert_called_once_with(Path("/proc/111"))
+                self.assertEqual(sum(c[0] == "signal" for c in t.calls), 1)
+
     def test_relay_loss_stop_failed_signal_is_not_replayed(self):
         t = Transcript()
         with patch.object(host, "command", t.command), patch.object(host, "http", t.http), pidfd(t, failure=PermissionError("refused")):
@@ -288,6 +309,10 @@ class RelayLossRestorationTests(unittest.TestCase):
         self.assertEqual(sum(c[0] == "signal" for c in t.calls), 1)
         self.assertFalse(any(c[:2] == ["systemctl", "stop"] for c in t.calls))
 
+    def start_pair(self, t):
+        with patch.object(host, "command", t.command), patch.object(host, "http", t.http), patch.object(host, "configure") as configure, patch.object(host.pathlib.Path, "exists", return_value=False), clock(t.now):
+            return host.relay_loss_execute("relay-start", P2), configure
+
     def test_relay_two_restarts_both_units_after_confirmed_exit(self):
         # relay-two installs a primary and a standby; either may hold the cut-off epoch.
         for exited in (None, PRIMARY, STANDBY):
@@ -295,8 +320,8 @@ class RelayLossRestorationTests(unittest.TestCase):
                 t = RelayTwo()
                 if exited:
                     t.pids[exited] = "0"
-                with patch.object(host, "command", t.command), patch.object(host, "http", t.http), patch.object(host, "configure") as configure, patch.object(host.pathlib.Path, "exists", return_value=False), clock():
-                    self.assertEqual(host.relay_loss_execute("relay-start", P2), {"completed": True})
+                result, configure = self.start_pair(t)
+                self.assertEqual(result, {"completed": True, "restored": True})
                 starts = [t.calls.index(["systemctl", "start", u]) for u in host.RELAY_UNITS]
                 for unit in host.RELAY_UNITS:
                     stop = t.calls.index(["systemctl", "stop", unit])
@@ -307,28 +332,33 @@ class RelayLossRestorationTests(unittest.TestCase):
 
     def test_relay_two_accepts_either_waiting_line(self):
         # The pinned Part R release logs STANDBY_WAIT only; #669 adds RELAY_LEASE_WAIT.
-        for log in ("STANDBY_WAIT pid=555 lease=preview-two", "RELAY_LEASE_WAIT pid=555 lease=preview-two holder_pid=444 epoch=7"):
+        for log in ("2026/12/18 09:00:00 STANDBY_WAIT pid=555 lease=preview-two",
+                    "2026/12/18 09:00:00 RELAY_LEASE_WAIT pid=555 lease=preview-two holder_pid=444 epoch=7",
+                    "2026/12/18 09:00:00 STANDBY_WAIT pid=555 lease=preview-two\n2026/12/18 09:00:00 RELAY_LEASE_WAIT pid=555 lease=preview-two holder_pid=444 epoch=7"):
             with self.subTest(log=log):
-                t = RelayTwo(log=log)
-                with patch.object(host, "command", t.command), patch.object(host, "http", t.http), patch.object(host, "configure"), patch.object(host.pathlib.Path, "exists", return_value=False), clock():
-                    self.assertEqual(host.relay_loss_execute("relay-start", P2), {"completed": True})
+                self.assertEqual(self.start_pair(RelayTwo(log=log))[0], {"completed": True, "restored": True})
 
-    def test_relay_two_refuses_unproven_pair(self):
+    def test_relay_two_definite_failures_are_unrestored(self):
+        # A definite failure completes the step with restored=false; the gate
+        # records relay-loss-restore-failed instead of an unknown result.
         # After the standby logs its wait, it holds the listener instead of waiting.
         standby_listens = lambda t: t.pids[STANDBY] if any(c[0] == "journalctl" for c in t.calls) else t.pids[PRIMARY]
-        for name, transcript, error, standby_started in (
-            ("primary never listens", RelayTwo(listener=lambda t: None), "relay claim evidence missing", False),
-            ("primary serves no epoch", RelayTwo(epoch=None), "relay claim evidence missing", False),
-            ("standby exits", RelayTwo(standby="0"), "standby waiting evidence missing", True),
-            ("standby never waits", RelayTwo(log="relay started"), "standby waiting evidence missing", True),
-            ("another pid waited", RelayTwo(log="STANDBY_WAIT pid=999 lease=preview-two"), "standby waiting evidence missing", True),
-            ("standby took the slot", RelayTwo(listener=standby_listens), "relay pair changed during start", True),
+        for name, t, standby_started in (
+            ("primary never listens", RelayTwo(listener=lambda t: None), False),
+            ("primary serves no epoch", RelayTwo(epoch=None), False),
+            ("primary claim after its deadline", RelayTwo(late={"http": 33}), False),
+            ("standby exits", RelayTwo(standby="0"), True),
+            ("standby exits after its wait", RelayTwo(exits_after_wait=True), True),
+            ("standby never waits", RelayTwo(log="relay started"), True),
+            ("another pid waited", RelayTwo(log="STANDBY_WAIT pid=999 lease=preview-two"), True),
+            ("wrong lease", RelayTwo(log="STANDBY_WAIT pid=555 lease=preview"), True),
+            ("wrong holder", RelayTwo(log="RELAY_LEASE_WAIT pid=555 lease=preview-two holder_pid=999 epoch=7"), True),
+            ("right line beside a wrong holder", RelayTwo(log="STANDBY_WAIT pid=555 lease=preview-two\nRELAY_LEASE_WAIT pid=555 lease=preview-two holder_pid=999 epoch=7"), True),
+            ("standby wait after its deadline", RelayTwo(late={"journalctl": 20}), True),
+            ("standby took the slot", RelayTwo(listener=standby_listens), True),
         ):
             with self.subTest(name):
-                t = transcript
-                with patch.object(host, "command", t.command), patch.object(host, "http", t.http), patch.object(host, "configure"), patch.object(host.pathlib.Path, "exists", return_value=False), clock():
-                    with self.assertRaisesRegex(ValueError, error):
-                        host.relay_loss_execute("relay-start", P2)
+                self.assertEqual(self.start_pair(t)[0], {"completed": True, "restored": False})
                 self.assertEqual(["systemctl", "start", STANDBY] in t.calls, standby_started)
 
     def test_unconfirmed_predecessor_never_starts(self):

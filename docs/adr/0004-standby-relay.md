@@ -242,8 +242,9 @@ drill requires as evidence that the restart observes the lease. Refusals that
 a restart cannot fix exit with `EX_CONFIG` (78), which the units exclude from
 restart: a standby without a host identity, a foreign or unverifiable scope,
 invalid relay settings, invalid lease timing, a missing or invalid Redis
-endpoint, and malformed or unknown socket addresses. A resolver timeout or
-temporary resolver failure exits 1 and retries, because the name may resolve
+endpoint, a malformed socket address and a name the resolver reports as
+nonexistent. Every other resolver error, including a timeout or a refusal
+from an overloaded server, exits 1 and retries, because the name may resolve
 once DNS recovers.
 
 ## Evidence and limits

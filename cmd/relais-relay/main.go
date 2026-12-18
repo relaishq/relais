@@ -214,11 +214,13 @@ func exitCode(err error) int {
 	}
 }
 
-// addressFailure keeps a resolver timeout or temporary failure retryable: the
-// name may resolve once DNS recovers. Any other address error is permanent.
+// addressFailure marks only positively permanent address failures: a
+// malformed address or a name the resolver reports as nonexistent. Any other
+// resolver error, such as a timeout or an overloaded server's REFUSED
+// (unflagged), stays retryable: the name may resolve once DNS recovers.
 func addressFailure(err error) error {
 	var dns *net.DNSError
-	if errors.As(err, &dns) && (dns.IsTimeout || dns.IsTemporary) {
+	if errors.As(err, &dns) && !dns.IsNotFound {
 		return err
 	}
 	return configuration(err)

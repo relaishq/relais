@@ -126,6 +126,8 @@ type StepResult struct {
 	LossKnown      bool
 	OwnershipKnown bool
 	ReadyMS        *int64
+	// Restored is relay-start's proof that the relay-two pair runs (#669).
+	Restored       bool
 	Raw            json.RawMessage
 	Moves, History []json.RawMessage
 	// KillExcluded marks a well-formed signal bracket wider than the selected

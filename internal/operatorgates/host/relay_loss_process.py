@@ -1,5 +1,7 @@
 """R-only restoration. Appended only to the two R service step scripts."""
 RELAY_UNITS = ("relais-relay.service", "relais-relay-standby.service")
+# relay-two's lease and slot name (relayLossSlots in relay_loss.go).
+RELAY_TWO_LEASE = "preview-two"
 
 
 def relay_main_pid(unit):
@@ -28,8 +30,24 @@ def relay_terminate(unit, pid, url):
             return False
         signal.pidfd_send_signal(fd, signal.SIGTERM)
         return True
+    except ProcessLookupError:
+        # It exited after the checks, e.g. fenced by its successor: the
+        # caller's exit confirmation decides, as for an exit before pidfd_open.
+        return False
     finally:
         os.close(fd)
+
+
+def relay_observe(seconds, probe):
+    """Poll probe until it returns a value; one returned after the deadline does not count."""
+    until = time.monotonic() + seconds
+    while True:
+        value = probe()
+        if time.monotonic() > until:
+            return None
+        if value is not None:
+            return value
+        time.sleep(0.1)
 
 
 def relay_loss_execute(op, p, evidence=None):
@@ -85,37 +103,43 @@ def relay_loss_execute(op, p, evidence=None):
     url = p["relayTwo"]
     # Both units are Type=simple: a successful start proves only a fork.
     # Confirm the outcome: the primary claimed and serves the slot, then the
-    # standby runs and waits behind it.
+    # standby runs and waits behind it. A definite failure is a completed step
+    # with restored=false, so the gate records relay-loss-restore-failed; only
+    # an ambiguous effect (an exception) stays unknown.
     configure(primary, "relay", p["targetDir"])
     command(["systemctl", "start", primary])
-    until = time.monotonic() + 30
-    while True:
+
+    def claimed():
         pid = relay_main_pid(primary)
-        if pid > 0 and relay_listeners(url) == [str(pid)]:
-            try:
-                status = http(url + "/status")
-            except (OSError, ValueError):
-                status = {}
-            if (status.get("continuity") or {}).get("epoch", 0) > 0:
-                break
-        if time.monotonic() >= until:
-            raise ValueError("relay claim evidence missing")
-        time.sleep(0.1)
+        if pid <= 0 or relay_listeners(url) != [str(pid)]:
+            return None
+        try:
+            status = http(url + "/status")
+        except (OSError, ValueError):
+            return None
+        return pid if (status.get("continuity") or {}).get("epoch", 0) > 0 else None
+    pid = relay_observe(30, claimed)
+    if pid is None:
+        return {"completed": True, "restored": False}
     configure(standby, "relay-standby", p["targetDir"])
     started = int(time.time())
     command(["systemctl", "start", standby])
-    until = time.monotonic() + 15
-    while True:
+
+    def waits():
         waiting = relay_main_pid(standby)
+        if waiting <= 0:
+            return None
         log = command(["journalctl", "-u", standby, "--since", "@" + str(started), "--no-pager", "-o", "cat"])
-        # The pinned Part R release logs only STANDBY_WAIT; later releases
-        # also log RELAY_LEASE_WAIT once they observe the holder.
-        if waiting > 0 and (f"STANDBY_WAIT pid={waiting} lease=" in log or f"RELAY_LEASE_WAIT pid={waiting} lease=" in log):
-            break
-        if time.monotonic() >= until:
-            raise ValueError("standby waiting evidence missing")
-        time.sleep(0.1)
+        # Every wait line of this PID must name relay-two's lease, and a
+        # holder must be the primary. The pinned Part R release logs only
+        # STANDBY_WAIT; later releases also log RELAY_LEASE_WAIT.
+        lines = re.findall(rf"(?:^|\s)((?:STANDBY_WAIT|RELAY_LEASE_WAIT) pid={waiting} .*)$", log, re.M)
+        expected = (rf"STANDBY_WAIT pid={waiting} lease={RELAY_TWO_LEASE}", rf"RELAY_LEASE_WAIT pid={waiting} lease={RELAY_TWO_LEASE} holder_pid={pid} epoch=\d+")
+        if lines and all(any(re.fullmatch(e, line) for e in expected) for line in lines):
+            return waiting
+        return None
+    waiting = relay_observe(15, waits)
     # The standby waits only while the same primary still holds the slot.
-    if relay_main_pid(primary) != pid or relay_main_pid(standby) != waiting or relay_listeners(url) != [str(pid)]:
-        raise ValueError("relay pair changed during start")
-    return {"completed": True}
+    if waiting is None or relay_main_pid(primary) != pid or relay_main_pid(standby) != waiting or relay_listeners(url) != [str(pid)]:
+        return {"completed": True, "restored": False}
+    return {"completed": True, "restored": True}

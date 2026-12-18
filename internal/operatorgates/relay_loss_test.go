@@ -52,6 +52,7 @@ func TestRelayLossProcedure(t *testing.T) {
 		{"self-exited-before-stop", "pass", "", false, false, false},
 		{"unknown-stop", "inconclusive", "", false, false, false},
 		{"second-host", "pass", "", false, true, false},
+		{"second-host-standby-missing", "fail", "relay-loss-restore-failed", false, true, false},
 		{"transient-inspection", "pass", "", false, false, false},
 		{"transient-control-status", "pass", "", false, false, false},
 		{"control-status-unavailable", "fail", "relay-loss-restore-failed", false, false, false},
@@ -171,6 +172,7 @@ func TestRelayLossProcedure(t *testing.T) {
 					if tc.name == "unknown-start" || tc.name == "unknown-stop" {
 						r.Certainty = operator.Unknown
 					}
+					r.Restored = op == "relay-start" && tc.name != "second-host-standby-missing"
 				case "relay-restore":
 					if tc.name == "unknown-restore" {
 						r.Certainty = operator.Unknown
@@ -302,6 +304,13 @@ func TestRelayLossProcedure(t *testing.T) {
 				}
 				return
 			}
+			if tc.name == "second-host-standby-missing" {
+				// A definite host result is a restoration failure, not unknown.
+				if out.Reason != "relay-loss-restore-failed" || out.Status != operator.Failure || out.Completed || ops[len(ops)-1] != "relay-start:relay-two" {
+					t.Fatal(out, ops)
+				}
+				return
+			}
 			if tc.name == "missing-population" {
 				if slices.Contains(ops, "relay-isolate:relay") || out.Reason != "relay-loss-missing" {
 					t.Fatal(ops, out)
@@ -366,5 +375,21 @@ func TestRelayLossControlReadFailureScope(t *testing.T) {
 				t.Fatal(r, err)
 			}
 		})
+	}
+}
+
+// #669: relay-start must say whether the relay-two pair runs; a missing proof
+// is an unknown result, while restored=false is a definite restoration failure.
+func TestRelayStartRequiresRestorationProof(t *testing.T) {
+	for raw, want := range map[string]bool{`{"completed":true,"restored":true}`: true, `{"completed":true,"restored":false}`: false} {
+		r, err := DecodeStepResult("relay-start", json.RawMessage(raw))
+		if err != nil || r.Restored != want {
+			t.Fatal(raw, r.Restored, err)
+		}
+	}
+	for _, raw := range []string{`{"completed":true}`, `{"completed":false,"restored":true}`} {
+		if _, err := DecodeStepResult("relay-start", json.RawMessage(raw)); err == nil {
+			t.Fatal("accepted", raw)
+		}
 	}
 }

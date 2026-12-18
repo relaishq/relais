@@ -68,6 +68,15 @@ def collect(slot, expected, root=pathlib.Path("/"), run=None, require_running=Fa
             allowed.append("/opt/relais/boot/run.sh relay-standby")
         if len(effective) != 1 or effective[0] not in allowed:
             raise ValueError("unreviewed unit start")
+        if role == "relay":
+            # #669: R restoration restarts both relay units. A drop-in must not
+            # add an environment file, which could override the slot or binary
+            # directory, or a hook command. An empty assignment resets a list.
+            lists = {}
+            for key, value in re.findall(r'^(EnvironmentFile|ExecCondition|ExecStartPre|ExecStartPost|ExecReload|ExecStop|ExecStopPost)=(.*)$', unit_text, re.M):
+                lists[key] = lists.get(key, []) + [value] if value else []
+            if lists.pop("EnvironmentFile", None) != ["/etc/relais/node.env", "/run/relais/relay.env"] or any(lists.values()):
+                raise ValueError("unknown service configuration")
         binary = installed / ("relais-" + role)
         if pid:
             actual = (root / f"proc/{pid}/exe").resolve(strict=True)

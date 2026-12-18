@@ -39,27 +39,37 @@ class FourHostTests(unittest.TestCase):
                 (root / f"proc/{pid}/cmdline").write_bytes(b"relais-relay\x00-standby\x00")
             pin = dict(version="0.4.1", commit="a" * 40, archiveSha256="b" * 64, manifestSha256=hashlib.sha256(manifest).hexdigest(), bootSha256=hashlib.sha256(b"reviewed").hexdigest())
             starts = {"relais-relay.service": "relay", "relais-relay-standby.service": "relay-standby"}
-            environments = {}
+            environments, extra = {}, {}
             seen = []
             def run(args):
                 if args[0] != "systemctl":
                     return "relais-relay version=0.4.1 commit=" + "a" * 40 + " date=fixture"
                 seen.append(args[-1])
                 if args[1] == "cat":
-                    return "ExecStart=/opt/relais/boot/run.sh " + starts[args[-1]]
+                    return "[Service]\nEnvironmentFile=/etc/relais/node.env\nEnvironmentFile=/run/relais/relay.env\nExecStart=/opt/relais/boot/run.sh " + starts[args[-1]] + extra.get(args[-1], "")
                 if args[-2] == "Environment":
                     return environments.get(args[-1], "")
                 return str(pids[args[-1]])
             result = inventory.collect("relay-two", [pin], root, run)
             self.assertEqual([r["name"] for r in result["participants"]], ["relay-two", "relay-two-standby"])
             self.assertIn("relais-relay-standby.service", seen)
-            for name, edit, error in (
+            # The reviewed drop-in that configure() writes stays accepted.
+            extra["relais-relay-standby.service"] = "\n# preview.conf\n[Service]\nEnvironment=RELAIS_BIN_DIR=/opt/relais/preview/0.4.1\nExecStart=\nExecStart=/opt/relais/boot/run.sh relay-standby"
+            self.assertEqual(len(inventory.collect("relay-two", [pin], root, run)["participants"]), 2)
+            extra.clear()
+            drop_in = "\n# /etc/systemd/system/{}.d/zz.conf\n[Service]\n"
+            cases = []
+            for unit in ("relais-relay.service", "relais-relay-standby.service"):
+                for directive in ("EnvironmentFile=/tmp/override.env", "EnvironmentFile=\nEnvironmentFile=/tmp/override.env", "ExecStartPre=/tmp/hook", "ExecStopPost=/tmp/hook"):
+                    cases.append((f"{unit} {directive}", lambda unit=unit, directive=directive: extra.update({unit: drop_in.format(unit) + directive}), "unknown service configuration"))
+            for name, edit, error in cases + [
                 ("standby override", lambda: environments.update({"relais-relay-standby.service": "RELAIS_BIN_DIR=/tmp/other"}), "unknown service configuration"),
                 ("standby start", lambda: starts.update({"relais-relay-standby.service": "worker"}), "unreviewed unit start"),
                 ("standby executable", lambda: ((root / "proc/42/exe").unlink(), (root / "proc/42/exe").symlink_to(other)), "running inode differs from installed binary"),
-            ):
+            ]:
                 with self.subTest(name):
                     saved = (dict(environments), dict(starts))
+                    extra.clear()
                     edit()
                     with self.assertRaisesRegex(ValueError, error):
                         inventory.collect("relay-two", [pin], root, run)

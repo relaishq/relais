@@ -253,7 +253,7 @@ func relayReplenishTrial(ctx context.Context, manager *clusterprocess.Manager, b
 		_, err := nextUnitAttempt(wait, primaryUnit)
 		stop()
 		if !errors.Is(err, context.DeadlineExceeded) {
-			return result{}, fmt.Errorf("Restart=no unit restarted: %v", err)
+			return result{}, fmt.Errorf("unit with Restart=no restarted: %v", err)
 		}
 	}
 	secondKilled := time.Now()

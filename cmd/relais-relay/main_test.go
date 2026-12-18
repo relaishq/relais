@@ -882,8 +882,8 @@ func TestAdvertisedAddressRefusesBeforeLeaseAcquisition(t *testing.T) {
 	}
 }
 
-// #669: a temporary resolver failure may clear once DNS recovers, so it must
-// stay retryable (exit 1). A malformed or unknown address, a missing Redis
+// #669: a resolver failure other than a nonexistent name may clear once DNS
+// recovers, so it must stay retryable (exit 1). A malformed or unknown address, a missing Redis
 // endpoint and lease timing that a restart cannot fix exit 78.
 func TestStartupFailuresRestartOnlyWhenRetryable(t *testing.T) {
 	previousFlags, previousArgs, previousResolve := flag.CommandLine, os.Args, resolveUDP
@@ -898,6 +898,7 @@ func TestStartupFailuresRestartOnlyWhenRetryable(t *testing.T) {
 	}{
 		{name: "resolver timeout", resolve: &net.DNSError{Err: "i/o timeout", Name: "relay.example", IsTimeout: true}, code: 1},
 		{name: "temporary resolver failure", resolve: &net.DNSError{Err: "server misbehaving", Name: "relay.example", IsTemporary: true}, code: 1},
+		{name: "refused resolver", resolve: &net.DNSError{Err: "server misbehaving", Name: "relay.example"}, code: 1},
 		{name: "unknown host", resolve: &net.DNSError{Err: "no such host", Name: "relay.example", IsNotFound: true}, code: 78},
 		{name: "missing port", args: []string{"-media", "127.0.0.1"}, code: 78},
 		{name: "missing redis endpoint", code: 78},

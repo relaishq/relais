@@ -2366,8 +2366,9 @@ claims the next epoch. The step receives the inspected unit and its main PID.
 It never stops by unit name: an on-failure unit may already run a new waiting
 relay under that name. It pins the inspected PID with a pidfd, checks again
 that the PID is the unit's main process and owns the listener, and only then
-sends that process SIGTERM. If a successor already fenced that PID, the step
-confirms only that the inspected PID exited and signals nothing. The gate never starts a second non-standby relay on the
+sends that process SIGTERM. If a successor already fenced that PID, even
+between the checks and the signal, the step confirms only that the inspected
+PID exited. The gate never starts a second non-standby relay on the
 public port. It waits for a higher target epoch with both workers registered
 and for both relays to be joined and healthy in control `/status`. It then uses
 `relay-replenish` to restore the inactive unit as a fresh standby. Definite failed
@@ -2385,12 +2386,18 @@ starts the primary, which claims a new epoch, then the standby, which waits.
 Both units are `Type=simple`, so a successful start proves only a fork. The
 step waits up to 30 seconds until the primary's PID owns the listener and its
 `/status` reports an epoch, and only then starts the standby. It waits up to
-15 seconds for a running standby PID that logged `STANDBY_WAIT` (the pinned
-Part R release) or `RELAY_LEASE_WAIT` for that PID, and finally requires both
-PIDs unchanged with the primary still on the listener. It then requires the
-same higher-epoch and control rejoin checks. Before any step, the inventory
-preflight reviews the binary, manifest, unit start and overrides of both
-relay-two units, as on `relay`.
+15 seconds for a running standby PID whose wait lines all name the
+`preview-two` lease: `STANDBY_WAIT` (the only line of the pinned Part R
+release) or `RELAY_LEASE_WAIT` with the primary as holder. It finally requires
+both PIDs unchanged with the primary still on the listener. An observation
+that completes after its deadline does not count. A definite failure completes
+the step with `restored: false`, and the gate records
+`relay-loss-restore-failed`; only an ambiguous effect is unknown. After success
+the gate requires the same higher-epoch and control rejoin checks. Before any
+step, the inventory preflight reviews the binary, manifest, unit start and
+overrides of both relay-two units, as on `relay`. On every relay host both
+relay units must load exactly the reviewed environment files and no hook
+commands (`ExecStartPre`, `ExecStop` and similar).
 The rejoin wait is bounded at 60 seconds. Known restoration failures produce
 `relay-loss-restore-failed`, with every call row retained. Unknown step results
 remain inconclusive and fenced; they do not authorize another service action.
