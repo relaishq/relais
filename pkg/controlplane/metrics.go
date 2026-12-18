@@ -53,6 +53,17 @@ func (p *Plane) metricSamples() []metrics.Sample {
 	pool := p.poolLocked(time.Now())
 	p.mu.Unlock()
 	losses = append(losses, poolMetrics(pool)...)
+	// Absent until control's first lease reply, and without a lease store:
+	// an alert must read absence as unknown, never as healthy.
+	if p.restart != nil {
+		if state := p.restart.storeLease.Load(); state != 0 {
+			healthy := 0
+			if state == storeLeaseAcknowledged {
+				healthy = 1
+			}
+			losses = append(losses, metrics.Gauge("relais_control_store_lease_healthy", "Whether the store acknowledges control's lease requests: 0 from the first failed request of an outage (control_store_unavailable) until the store acknowledges again.", healthy))
+		}
+	}
 	return append(losses, []metrics.Sample{
 		metrics.Gauge("relais_control_active_calls", "Calls currently tracked by the control plane.", calls),
 		metrics.Counter("relais_control_calls_total", "Successfully created calls.", p.metrics.calls.Load()),

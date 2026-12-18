@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Relais default-alert probe once a minute
+
+[Timer]
+# Mid-minute, so each run's data point lands inside one CloudWatch minute.
+OnCalendar=*-*-* *:*:30
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -68,12 +68,20 @@ func TestControlWorkerProcess(t *testing.T) {
 
 type signalTestCluster struct {
 	control               *clusterprocess.Child
+	workers               []*clusterprocess.Child
 	controlURL, signalURL string
 	relay, target         clusterprocess.Ready
 	transport             *http.Transport
 }
 
 func startSignalTestCluster(t *testing.T, ctx context.Context, relaySet bool) signalTestCluster {
+	t.Helper()
+	return startSignalTestClusterStore(t, ctx, relaySet, nil)
+}
+
+// startSignalTestClusterStore lets a test place a proxy between every process
+// and the dedicated Redis; store maps the Redis address to the one processes use.
+func startSignalTestClusterStore(t *testing.T, ctx context.Context, relaySet bool, store func(string) string) signalTestCluster {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("standalone signal/control/worker process gate")
@@ -84,6 +92,9 @@ func startSignalTestCluster(t *testing.T, ctx context.Context, relaySet bool) si
 			t.Fatal("dedicated Redis required")
 		}
 		t.Skip("dedicated Redis not configured")
+	}
+	if store != nil {
+		addr = store(addr)
 	}
 
 	dir := t.TempDir()
@@ -124,8 +135,8 @@ func startSignalTestCluster(t *testing.T, ctx context.Context, relaySet bool) si
 	executable, err := os.Executable()
 	require.NoError(t, err)
 	env = append(env, "RELAIS_CONTROL_WORKER_HELPER=1")
-	_, source := start("source", executable, "-test.run=^TestControlWorkerProcess$", "--", "-name", "0", "-control", controlURL, "-media", "127.0.0.1:0", "-http", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off")
-	_, target := start("target", executable, "-test.run=^TestControlWorkerProcess$", "--", "-name", "1", "-control", controlURL, "-media", "127.0.0.1:0", "-http", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off")
+	sourceChild, source := start("source", executable, "-test.run=^TestControlWorkerProcess$", "--", "-name", "0", "-control", controlURL, "-media", "127.0.0.1:0", "-http", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off")
+	targetChild, target := start("target", executable, "-test.run=^TestControlWorkerProcess$", "--", "-name", "1", "-control", controlURL, "-media", "127.0.0.1:0", "-http", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off")
 	control, _ := start("control", append([]string{filepath.Join(dir, "relais-control"), "-http", controlAddr, "-worker", "0=" + source.HTTP, "-worker", "1=" + target.HTTP}, controlRelays...)...)
 	signalAddr, err := clusterprocess.FreeTCP()
 	require.NoError(t, err)
@@ -141,7 +152,7 @@ func startSignalTestCluster(t *testing.T, ctx context.Context, relaySet bool) si
 	require.True(t, roots.AppendCertsFromPEM(pem))
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}
 	t.Cleanup(transport.CloseIdleConnections)
-	return signalTestCluster{control: control, controlURL: controlURL, signalURL: "https://" + signalAddr, relay: relay, target: target, transport: transport}
+	return signalTestCluster{control: control, workers: []*clusterprocess.Child{sourceChild, targetChild}, controlURL: controlURL, signalURL: "https://" + signalAddr, relay: relay, target: target, transport: transport}
 }
 
 func TestPublicHealthProcesses(t *testing.T) {

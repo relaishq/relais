@@ -51,6 +51,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" deploy/aws/tests/policy.py
           "$RUNNER_TEMP/venv/bin/python" deploy/aws/tests/boot-contract-test.py
           "$RUNNER_TEMP/venv/bin/python" deploy/aws/tests/sync-files.py
+          "$RUNNER_TEMP/venv/bin/python" -I deploy/aws/tests/alerts-test.py
           "$RUNNER_TEMP/tools/shellcheck-v0.11.0/shellcheck" deploy/aws/boot/*.sh deploy/aws/tests/*.sh
       - name: Verify units with the runner systemd-analyze (record version)
         run: |
@@ -58,7 +59,7 @@ jobs:
           sudo cp deploy/aws/boot/* /opt/relais/boot/
           export SYSTEMD_UNIT_PATH="$PWD/deploy/aws/units:/usr/lib/systemd/system"
           systemd-analyze --version
-          systemd-analyze verify deploy/aws/units/*.service
+          systemd-analyze verify deploy/aws/units/*.service deploy/aws/units/*.timer
   boot:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

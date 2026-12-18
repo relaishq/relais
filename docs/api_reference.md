@@ -304,6 +304,13 @@ Missing demand omits the demand metric and sets valid=0, stale=1. Cached demand
 retains its value with stale=1 on failure or age expiry; scrapes do not relabel an
 old observation with the current timestamp.
 
+With the store-backed control lease, private `/metrics` also serves
+`relais_control_store_lease_healthy`. It is 0 from the first failed lease
+request of a store outage (the `control_store_unavailable` failure class) until
+the store acknowledges control's lease again, then 1. It does not depend on
+failure reporting. Before control's first lease reply, and without a lease
+store, the metric is omitted: read its absence as unknown, never as healthy.
+
 ## Worker read-loop metric
 
 A worker's private `/metrics` serves `relais_worker_*` counters and gauges, such

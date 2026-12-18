@@ -288,8 +288,8 @@ control metric in the last column.
 | `call_lost_other` | A call was lost for a cause without its own class | none | none |
 | `relay_lost` | Control decided a relay slot is lost | none | `relais_control_relay_loss_decisions_total` |
 | `control_lease_lost` | Control lost its control lease (it expired, or another control took it) and must rebuild | none | none |
-| `control_store_unavailable` | A control lease request to the store failed or timed out; once per outage | none | none |
-| `control_store_recovered` | The store acknowledged control's lease again after `control_store_unavailable` | outage duration | none |
+| `control_store_unavailable` | A control lease request to the store failed or timed out; once per outage | none | `relais_control_store_lease_healthy` becomes 0 |
+| `control_store_recovered` | The store acknowledged control's lease again after `control_store_unavailable` | outage duration | `relais_control_store_lease_healthy` becomes 1 |
 
 Workers and relays do not report. Their own failures (for example agent
 callback failures or relay buffer drops) stay in their metrics and logs.
