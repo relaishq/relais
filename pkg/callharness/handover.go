@@ -169,6 +169,7 @@ func (c *Call) sessionID() (string, error) {
 // moveRecord is one handover the harness made.
 type moveRecord struct {
 	event               *DistributedEvent
+	status              *statusEvent // set for control /status takeovers
 	armedAt, receivedAt time.Time
 
 	kind       string
@@ -211,14 +212,32 @@ type consentSample struct {
 func (r *recorder) move(record moveRecord) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, existing := range r.moves {
-		if existing.event == nil && record.event == nil && existing.start.Equal(record.start) && existing.end.Equal(record.end) && existing.kind == record.kind {
-			return
+	if record.status != nil {
+		// A later read of the same control event may know the kill time;
+		// keep one record and take its newer start.
+		for i := range r.moves {
+			if existing := &r.moves[i]; existing.status.same(record.status) {
+				existing.start, existing.detection = record.start, record.detection
+				sort.SliceStable(r.moves, func(i, j int) bool { return r.moves[i].start.Before(r.moves[j].start) })
+				return
+			}
 		}
-	}
-	for _, existing := range r.savedMoves {
-		if existing.Identity == nil && record.event == nil && existing.Start == r.since(record.start) && existing.End == r.since(record.end) && existing.Kind == record.kind {
-			return
+		// A compacted entry keeps its first start; counting stays right.
+		for _, existing := range r.savedMoves {
+			if existing.status.same(record.status) {
+				return
+			}
+		}
+	} else {
+		for _, existing := range r.moves {
+			if existing.event == nil && record.event == nil && existing.start.Equal(record.start) && existing.end.Equal(record.end) && existing.kind == record.kind {
+				return
+			}
+		}
+		for _, existing := range r.savedMoves {
+			if existing.Identity == nil && record.event == nil && existing.Start == r.since(record.start) && existing.End == r.since(record.end) && existing.Kind == record.kind {
+				return
+			}
 		}
 	}
 	r.moves = append(r.moves, record)
@@ -236,6 +255,7 @@ type MoveReport struct {
 	Identity    *OperationIdentity      `json:"identity,omitempty"`
 	Distributed *DistributedMeasurement `json:"distributed,omitempty"`
 
+	status          *statusEvent
 	resumedAfterEnd time.Duration
 	Lost            bool   `json:"lost,omitempty"`
 	LossCause       string `json:"loss_cause,omitempty"`
@@ -410,6 +430,7 @@ func (r *recorder) measureMoves(until time.Duration, count int) []MoveReport {
 	}
 	for moveIndex, move := range r.moves[:count] {
 		report := MoveReport{
+			status:        move.status,
 			Kind:          move.kind,
 			Lost:          move.lost,
 			LossCause:     move.lossCause,

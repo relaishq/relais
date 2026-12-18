@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -20,6 +21,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/relaishq/relais/pkg/callharness"
 )
 
 const partnerAgentName = "delayed-loopback/v1"
@@ -432,5 +435,21 @@ func TestPartnerWorkflowDispatchesBoundedLane(t *testing.T) {
 	}
 	if !archive || !agent || !release || !sdk || !proof || !upload || !bytes {
 		t.Fatal("partner lane steps", archive, agent, release, sdk, proof, upload, bytes)
+	}
+}
+
+// A count that breaks a rule must be traceable to the caller's entries (#780).
+func TestPartnerTransportListsMoves(t *testing.T) {
+	r := &callharness.Report{Moves: []callharness.MoveReport{
+		{Kind: "move", Start: 1200 * time.Millisecond, End: 1230 * time.Millisecond},
+		{Kind: "takeover", Start: 5 * time.Second, End: 6277 * time.Millisecond, Lost: true, LossCause: "expired", Error: "dial tcp 10.0.0.1:24701"},
+	}}
+	got := partnerTransport(r)
+	want := []PartnerMove{{Kind: "move", StartMS: 1200, EndMS: 1230}, {Kind: "takeover", StartMS: 5000, EndMS: 6277, Failed: true, LossCause: "expired"}}
+	if !reflect.DeepEqual(got.Moves, want) || got.PlannedMoves != 1 || got.Takeovers != 1 || got.FailedMoves != 1 {
+		t.Fatalf("transport %+v", got)
+	}
+	if empty := partnerTransport(&callharness.Report{}); empty.Moves == nil {
+		t.Fatal("an empty move list must encode as [] so evidence shows it was recorded")
 	}
 }

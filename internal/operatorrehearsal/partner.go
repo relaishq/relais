@@ -113,15 +113,18 @@ type PartnerTopology struct {
 // PartnerStep is one caller procedure. ReturnedPackets counts audio packets
 // returned within partnerProgressWindow after the step completed.
 type PartnerStep struct {
-	Name            string `json:"name"`
-	From            string `json:"from,omitempty"`
-	To              string `json:"to,omitempty"`
-	ControlMS       int64  `json:"controlMs,omitempty"`
-	FirstReturnMS   int64  `json:"firstReturnMs,omitempty"`
-	AnsweringAgent  string `json:"answeringAgent,omitempty"`
-	ReturnedPackets int    `json:"returnedPackets"`
-	Passed          bool   `json:"passed"`
-	Cause           string `json:"cause,omitempty"`
+	Name      string `json:"name"`
+	From      string `json:"from,omitempty"`
+	To        string `json:"to,omitempty"`
+	ControlMS int64  `json:"controlMs,omitempty"`
+	// ControlTakeovers counts control's takeover entries for this call
+	// when the crash step saw the new owner.
+	ControlTakeovers int    `json:"controlTakeovers"`
+	FirstReturnMS    int64  `json:"firstReturnMs,omitempty"`
+	AnsweringAgent   string `json:"answeringAgent,omitempty"`
+	ReturnedPackets  int    `json:"returnedPackets"`
+	Passed           bool   `json:"passed"`
+	Cause            string `json:"cause,omitempty"`
 }
 
 // PartnerTransport is the caller's final report, reduced to the integrity and
@@ -138,6 +141,20 @@ type PartnerTransport struct {
 	PlannedMoves                  int  `json:"plannedMoves"`
 	Takeovers                     int  `json:"takeovers"`
 	FailedMoves                   int  `json:"failedMoves"`
+	// Moves lists each handover the caller counted, so a count that breaks
+	// a rule can be traced to its entries.
+	Moves []PartnerMove `json:"moves"`
+}
+
+// PartnerMove is one handover in the caller's report, as offsets from dialing.
+type PartnerMove struct {
+	Kind    string `json:"kind"`
+	StartMS int64  `json:"startMs"`
+	EndMS   int64  `json:"endMs"`
+	// Failed and LossCause carry no error text: errors can name private
+	// addresses, and this record is public.
+	Failed    bool   `json:"failed,omitempty"`
+	LossCause string `json:"lossCause,omitempty"`
 }
 
 // NewPartnerEvidence records what is installed before anything boots. The
@@ -277,7 +294,9 @@ func partnerTransport(r *callharness.Report) *PartnerTransport {
 	if audio := r.Track("audio"); audio != nil {
 		t.ReturnedAudioPackets = audio.Packets
 	}
+	t.Moves = []PartnerMove{}
 	for _, m := range r.Moves {
+		t.Moves = append(t.Moves, PartnerMove{Kind: m.Kind, StartMS: m.Start.Milliseconds(), EndMS: m.End.Milliseconds(), Failed: m.Error != "" || m.Lost, LossCause: m.LossCause})
 		if m.Kind == "takeover" {
 			t.Takeovers++
 		} else {
@@ -609,6 +628,9 @@ func (p *partnerCall) crash(ctx context.Context) PartnerStep {
 		return s
 	}
 	for _, t := range status.Takeovers {
+		if t.ID == c.ID && t.Kind == "takeover" {
+			s.ControlTakeovers++
+		}
 		if t.ID == c.ID && t.Kind == "takeover" && t.From == s.From && !t.End.IsZero() {
 			s.ControlMS = t.End.Sub(at).Milliseconds()
 		}
