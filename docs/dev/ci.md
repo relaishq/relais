@@ -123,8 +123,11 @@ add the full race harness and timing gates on memory and Redis, benchmarks,
 and `make crash-run`. The crash-run job also runs three repeated worker crashes
 with `-worker-restart -runs=3 -after=1s`. Each cycle requires takeover before
 restart, automatic HTTP re-admission at the same address, ordinary new-call
-placement, and clean audio on both calls. This short drill does not replace
-the existing 60-second consent trials.
+placement, and clean audio on both calls. It also runs two relay drills with
+`-relay-replenish -runs=2 -after=1s`. Each takes two relay SIGKILLs in a row on
+one live call. The drill reads the restart policy from the deployed relay
+units, and the restarted relay must log that it waits behind the new active,
+then take over the second fault. These short drills do not replace the existing 60-second consent trials.
 The same job runs `make test-video-process`, the video agent gate
 ([ADR 0019](../adr/0019-video-input-for-agents.md) slice 1) on separate
 `relais-relay`, `relais-control` and three worker processes on an owned

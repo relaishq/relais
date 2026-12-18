@@ -15,69 +15,6 @@ import (
 	"github.com/relaishq/relais/pkg/controlplane"
 )
 
-const workerRestartDelay = 5 * time.Second
-
-type workerAttempt struct {
-	child *clusterprocess.Child
-	err   error
-}
-
-// The supervisor observes only child exit. It never calls control or waits for
-// takeover. A zero exit or supervisor cancellation stops it permanently.
-func superviseWorker(ctx context.Context, manager *clusterprocess.Manager, dir string, env []string, delay time.Duration, args ...string) <-chan workerAttempt {
-	attempts := make(chan workerAttempt)
-	go func() {
-		defer close(attempts)
-		for generation := 1; ; generation++ {
-			if ctx.Err() != nil {
-				return
-			}
-			child, err := manager.Start(dir, fmt.Sprintf("supervised-worker-%d", generation), env, args...)
-			select {
-			case attempts <- workerAttempt{child, err}:
-			case <-ctx.Done():
-				if child != nil {
-					child.Stop()
-				}
-				return
-			}
-			if err != nil {
-				return
-			}
-			select {
-			case <-ctx.Done():
-				child.Stop()
-				return
-			case <-child.Done():
-				child.Stop() // Close the reaped child's log.
-			}
-			if child.Err() == nil {
-				return
-			}
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
-	}()
-	return attempts
-}
-
-func nextWorkerAttempt(ctx context.Context, attempts <-chan workerAttempt) (*clusterprocess.Child, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case attempt, ok := <-attempts:
-		if !ok {
-			return nil, errors.New("worker supervisor stopped")
-		}
-		return attempt.child, attempt.err
-	}
-}
-
 func workerRestartDrill(ctx context.Context, manager *clusterprocess.Manager, bin, dir string, env []string, runs int, after time.Duration) error {
 	topology, err := newPairTopology(manager, dir, env, "", 0, 0)
 	if err != nil {
@@ -91,7 +28,7 @@ func workerRestartDrill(ctx context.Context, manager *clusterprocess.Manager, bi
 		return err
 	}
 	supervisorCtx, stop := context.WithCancel(ctx)
-	attempts := superviseWorker(supervisorCtx, manager, dir, env, workerRestartDelay, topology.workerArgs(release, 0)...)
+	attempts := superviseUnit(supervisorCtx, manager, dir, "supervised-worker", env, unitRestartDelay, topology.workerArgs(release, 0)...)
 	defer func() {
 		stop()
 		for range attempts {
@@ -99,7 +36,7 @@ func workerRestartDrill(ctx context.Context, manager *clusterprocess.Manager, bi
 	}()
 	startup, cancelStartup := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelStartup()
-	worker, err := nextWorkerAttempt(startup, attempts)
+	worker, err := nextUnitAttempt(startup, attempts)
 	if err != nil {
 		return err
 	}
@@ -127,7 +64,7 @@ func workerRestartDrill(ctx context.Context, manager *clusterprocess.Manager, bi
 	return nil
 }
 
-func workerRestartCycle(ctx context.Context, topology *pairTopology, h *callharness.Harness, worker *clusterprocess.Child, attempts <-chan workerAttempt, cycle int, after time.Duration) (*clusterprocess.Child, error) {
+func workerRestartCycle(ctx context.Context, topology *pairTopology, h *callharness.Harness, worker *clusterprocess.Child, attempts <-chan unitAttempt, cycle int, after time.Duration) (*clusterprocess.Child, error) {
 	call, err := h.Dial(ctx, callharness.CallOptions{Worker: 0})
 	if err != nil {
 		return nil, err
@@ -173,7 +110,7 @@ func workerRestartCycle(ctx context.Context, topology *pairTopology, h *callharn
 	}
 	wait, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	restarted, err := nextWorkerAttempt(wait, attempts)
+	restarted, err := nextUnitAttempt(wait, attempts)
 	if err != nil {
 		return nil, err
 	}

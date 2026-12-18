@@ -51,7 +51,7 @@ func TestWorkerRestartSupervisorRetriesFailureAndStopsOnCleanExit(t *testing.T) 
 			defer cancel()
 			delay := 20 * time.Millisecond
 			started := time.Now()
-			attempts := superviseWorker(ctx, manager, dir, env, delay, os.Args[0], "-test.run=^TestWorkerRestartSupervisorHelper$")
+			attempts := superviseUnit(ctx, manager, dir, "supervised-worker", env, delay, os.Args[0], "-test.run=^TestWorkerRestartSupervisorHelper$")
 			count := 0
 			for {
 				select {
@@ -86,10 +86,10 @@ func TestWorkerRestartSupervisorCancellationStopsRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	env := append(os.Environ(), "RELAIS_RESTART_HELPER_COUNT="+filepath.Join(dir, "attempts"), "RELAIS_RESTART_HELPER_FAIL=1")
-	attempts := superviseWorker(ctx, manager, dir, env, time.Hour, os.Args[0], "-test.run=^TestWorkerRestartSupervisorHelper$")
+	attempts := superviseUnit(ctx, manager, dir, "supervised-worker", env, time.Hour, os.Args[0], "-test.run=^TestWorkerRestartSupervisorHelper$")
 	wait, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
-	child, err := nextWorkerAttempt(wait, attempts)
+	child, err := nextUnitAttempt(wait, attempts)
 	require.NoError(t, err)
 	select {
 	case <-child.Done():

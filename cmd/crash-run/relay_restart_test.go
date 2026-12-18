@@ -31,7 +31,10 @@ func TestRelayRestartMeasurementRejectsIncompleteCallerEvidence(t *testing.T) {
 		"slow recovery": func(r *callharness.Report) {
 			r.Tracks[0].Arrivals = []time.Duration{990 * time.Millisecond, 2 * time.Second}
 		},
-		"missing track":                       func(r *callharness.Report) { r.Tracks = r.Tracks[:1] },
+		"missing track": func(r *callharness.Report) { r.Tracks = r.Tracks[:1] },
+		"fault outside retained history": func(r *callharness.Report) {
+			r.Tracks[0].Arrivals = r.Tracks[0].Arrivals[2:]
+		},
 		"media stops before observation ends": func(r *callharness.Report) { r.Tracks[0].LastArrival = time.Second },
 		"no consent":                          func(r *callharness.Report) { r.Consent.ResponsesAfter = 0 },
 		"disconnected": func(r *callharness.Report) {

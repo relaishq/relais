@@ -60,20 +60,20 @@ func TestRelayTwoScenarioAdmission(t *testing.T) {
 		if err = json.Unmarshal(data, &envelope); err != nil {
 			t.Fatal(err)
 		}
-		envelope.Participants = envelope.Participants[:1]
-		envelope.Participants[0].Name = "relay-two"
+		// Like the first relay host, relay-two installs a primary and a standby.
+		envelope.Participants[0].Name, envelope.Participants[1].Name = "relay-two", "relay-two-standby"
 		encoded, err := json.Marshal(envelope)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return hostReply(t, encoded)
 	}
-	// Fresh inventory includes one additional participant; all default participants remain.
+	// Fresh inventory includes both relay-two units; all default participants remain.
 	pool, err := r.Session.FreshInventory(context.Background(), peer, r.Pins, time.Minute, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pool.Participants) != 7 {
+	if len(pool.Participants) != 8 {
 		t.Fatalf("participant count: %d", len(pool.Participants))
 	}
 	slot, ok := inventory.ComponentSlot(r.Session.inventoryComponents, "relay-two")

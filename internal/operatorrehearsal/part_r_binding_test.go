@@ -48,8 +48,7 @@ func TestPartRBindAdmissionFiveHosts(t *testing.T) {
 					}
 					fixtures[slot], _ = json.Marshal(value)
 					if slot == "relay" {
-						value.Participants = value.Participants[:1]
-						value.Participants[0].Name = "relay-two"
+						value.Participants[0].Name, value.Participants[1].Name = "relay-two", "relay-two-standby"
 						fixtures["relay-two"], _ = json.Marshal(value)
 					}
 				}

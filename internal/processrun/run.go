@@ -63,7 +63,7 @@ func (c *StoreConfig) ConnectionFlags(fs *flag.FlagSet) {
 func ValidateProductionRedis(addr string) error { return redisendpoint.Validate(addr) }
 
 func (c StoreConfig) Open(ctx context.Context) (*sessionstore.Redis, error) {
-	if err := c.validate(); err != nil {
+	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	key, opts, err := SessionStoreKeys(os.Getenv)
@@ -81,7 +81,7 @@ func (c StoreConfig) Open(ctx context.Context) (*sessionstore.Redis, error) {
 
 // OpenFrames shares the snapshot master key, using a separate HKDF domain.
 func (c StoreConfig) OpenFrames(ctx context.Context) (*framecache.Redis, error) {
-	if err := c.validate(); err != nil {
+	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	key, err := storeKey()
@@ -178,7 +178,7 @@ func Serve(ctx context.Context, listener net.Listener, handler http.Handler) err
 
 // OpenOwners grants the relay only address lookup, with no snapshot key.
 func (c StoreConfig) OpenOwners(ctx context.Context) (*sessionstore.RedisOwners, error) {
-	if err := c.validate(); err != nil {
+	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	cfg, err := c.redisConfig()
@@ -193,7 +193,7 @@ func (c StoreConfig) OpenOwners(ctx context.Context) (*sessionstore.RedisOwners,
 // redisConfig is shared by every production Redis connection, including the
 // keyless relay owner client. Credentials have no command-line representation.
 func (c StoreConfig) redisConfig() (storage.RedisConfig, error) {
-	if err := c.validate(); err != nil {
+	if err := c.Validate(); err != nil {
 		return storage.RedisConfig{}, err
 	}
 	config, err := redisendpoint.TLSFromEnv()
@@ -218,7 +218,10 @@ func (c StoreConfig) addresses() []string {
 	}
 	return addrs
 }
-func (c StoreConfig) validate() error {
+
+// Validate checks the endpoint settings without connecting. A failure is
+// permanent: a restart with the same settings fails the same way.
+func (c StoreConfig) Validate() error {
 	if c.clusterEnvErr != nil {
 		return c.clusterEnvErr
 	}

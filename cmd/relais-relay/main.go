@@ -59,24 +59,27 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 		return buildinfo.PrintVersion(os.Stdout, "relais-relay")
 	}
 	if *slotID != "" && *slotID != *leaseKey {
-		return fmt.Errorf("relay-slot must equal relay-lease")
+		return configuration(errors.New("relay-slot must equal relay-lease"))
 	}
 	if err := validateBufferBounds(*bufferWindow, *bufferSession, *bufferTotal, *bufferSSRCs); err != nil {
-		return err
+		return configuration(err)
 	}
 	var buffer *relay.BufferConfig
 	if !*bufferOff {
 		buffer = &relay.BufferConfig{Window: *bufferWindow, MaxSessionBytes: *bufferSession, MaxTotalBytes: *bufferTotal, MaxSSRCs: *bufferSSRCs, TakeoverParallelism: bufferTakeoverParallelism}
 	}
 	if err := validatePlatform(*standby); err != nil {
-		return err
+		return configuration(err)
 	}
 	if *bindTimeout <= 0 {
-		return fmt.Errorf("relay bind timeout must be positive")
+		return configuration(errors.New("relay bind timeout must be positive"))
 	}
 	advertised, err := validateAddresses(*standby, *public, *leg, *httpAddr, *advertise)
 	if err != nil {
-		return err
+		return addressFailure(err)
+	}
+	if err := storeConfig.Validate(); err != nil {
+		return configuration(err)
 	}
 	ctx, cancel := processrun.Context()
 	defer cancel()
@@ -184,16 +187,53 @@ func runWithLease(acquire func(context.Context, bool, string, relaylease.Config)
 	return err
 }
 func main() {
-	if err := run(); err != nil {
-		log.Fatal(err)
+	err := run()
+	if err != nil {
+		log.Print(err)
+	}
+	os.Exit(exitCode(err))
+}
+
+// exitConfiguration is EX_CONFIG. The relay units list it in
+// RestartPreventExitStatus, so a refusal that a restart cannot fix stays
+// failed for the operator instead of retrying every five seconds.
+const exitConfiguration = 78
+
+var errConfiguration = errors.New("relay configuration error")
+
+func configuration(err error) error { return fmt.Errorf("%w: %w", errConfiguration, err) }
+
+func exitCode(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errConfiguration), errors.Is(err, relaylease.ErrConfiguration):
+		return exitConfiguration
+	default:
+		return 1
 	}
 }
+
+// addressFailure marks only positively permanent address failures: a
+// malformed address or a name the resolver reports as nonexistent. Any other
+// resolver error, such as a timeout or an overloaded server's REFUSED
+// (unflagged), stays retryable: the name may resolve once DNS recovers.
+func addressFailure(err error) error {
+	var dns *net.DNSError
+	if errors.As(err, &dns) && !dns.IsNotFound {
+		return err
+	}
+	return configuration(err)
+}
+
+// resolveUDP is a test seam for resolver failures.
+var resolveUDP = net.ResolveUDPAddr
 
 // Reject invalid socket configuration before a candidate can claim or signal.
 // Validation itself must not bind anything, including the private HTTP socket.
 func validateAddresses(standby bool, public, leg, httpAddr, advertise string) (netip.AddrPort, error) {
 	for _, addr := range []string{public, leg} {
-		udp, err := net.ResolveUDPAddr("udp", addr)
+		udp, err := resolveUDP("udp", addr)
 		if err != nil {
 			return netip.AddrPort{}, err
 		}

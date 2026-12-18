@@ -145,8 +145,12 @@ func RunRelayLossGate(ctx context.Context, c *ProcessConfig, p RelayLossPorts, e
 		} else {
 			restore := func() error {
 				if in.TargetSlot == "relay-two" {
-					if _, err := step("relay-start", "relay-two", ProcessExtra{}); err != nil {
+					started, err := step("relay-start", "relay-two", ProcessExtra{})
+					if err != nil {
 						return err
+					}
+					if !started.Restored {
+						return fault("relay-loss-restore-failed")
 					}
 				} else {
 					// Healing may retain the cut-off epoch. Let a promoted standby survive;
@@ -173,7 +177,7 @@ func RunRelayLossGate(ctx context.Context, c *ProcessConfig, p RelayLossPorts, e
 						return fault("relay-loss-restore-failed")
 					}
 					if r.Inspection.Status.Continuity.Epoch <= priorEpoch {
-						if _, err = step("relay-loss-stop", "relay", ProcessExtra{ActiveUnit: r.Inspection.Active}); err != nil {
+						if _, err = step("relay-loss-stop", "relay", ProcessExtra{ActiveUnit: r.Inspection.Active, ActivePID: r.Inspection.PIDs[r.Inspection.Active]}); err != nil {
 							return err
 						}
 					}

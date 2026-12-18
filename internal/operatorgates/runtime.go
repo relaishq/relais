@@ -529,7 +529,19 @@ func DecodeStepResult(op string, data json.RawMessage) (r StepResult, err error)
 			err = fault("missing-readiness-evidence")
 		}
 		r.ReadyMS = &ready.ReadyMS
-	case "worker-start", "worker-stop", "worker-down", "control-stop", "freeze", "unfreeze", "signal-stop", "signal-start", "relay-stage", "relay-stop", "relay-replenish", "relay-isolate", "relay-restore", "relay-start", "relay-loss-stop", "worker-empty":
+	case "relay-start":
+		// restored=false is a definite outcome: the step completed, but the
+		// primary did not claim or the standby did not wait.
+		var proof struct {
+			Completed bool `json:"completed"`
+			Restored  bool `json:"restored"`
+		}
+		err = observe.Decode(data, &proof, observe.Contract{"completed", "restored"})
+		if err == nil && !proof.Completed {
+			err = fault("missing-completion-proof")
+		}
+		r.Restored = proof.Restored
+	case "worker-start", "worker-stop", "worker-down", "control-stop", "freeze", "unfreeze", "signal-stop", "signal-start", "relay-stage", "relay-stop", "relay-replenish", "relay-isolate", "relay-restore", "relay-loss-stop", "worker-empty":
 		var proof struct {
 			Completed bool `json:"completed"`
 		}

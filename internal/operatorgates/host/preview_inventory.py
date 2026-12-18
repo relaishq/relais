@@ -19,7 +19,7 @@ CATEGORIES = {"node topology differs": "topology", "stable target process not ru
 UNITS = {"w1": [("w1", "worker")], "w2": [("w2", "worker")],
          "relay": [("relay-primary", "relay"), ("relay-standby", "relay")],
          "shared": [("control", "control"), ("signal", "signal")],
-         "relay-two": [("relay-two", "relay")]}
+         "relay-two": [("relay-two", "relay"), ("relay-two-standby", "relay")]}
 
 
 def collect(slot, expected, root=pathlib.Path("/"), run=None, require_running=False, architecture="arm64"):
@@ -31,7 +31,8 @@ def collect(slot, expected, root=pathlib.Path("/"), run=None, require_running=Fa
         raise ValueError("node topology differs")
     rows = []
     for name, role in UNITS[slot]:
-        suffix = "relay-standby" if name == "relay-standby" else role
+        # Every relay host installs a standby unit; R restoration restarts it.
+        suffix = "relay-standby" if name.endswith("-standby") else role
         unit = "relais-" + suffix + ".service"
         pid = int(run(["systemctl", "show", "--value", "-p", "MainPID", unit]))
         if require_running and pid <= 0:
@@ -57,16 +58,26 @@ def collect(slot, expected, root=pathlib.Path("/"), run=None, require_running=Fa
             raise ValueError("unreviewed service arguments")
         unit_text = run(["systemctl", "cat", unit])
         effective = []
-        for start in re.findall(r'^ExecStart=(.*)$', unit_text, re.M):
+        # systemd accepts blanks around '='; [ \t] never crosses a line.
+        for start in re.findall(r'^[ \t]*ExecStart[ \t]*=[ \t]*(.*?)[ \t]*$', unit_text, re.M):
             if not start:
                 effective = []
             else:
                 effective.append(start)
         allowed = ["/opt/relais/boot/run.sh " + suffix]
-        if role == "relay" and slot == "relay":
+        if role == "relay" and slot in ("relay", "relay-two"):
             allowed.append("/opt/relais/boot/run.sh relay-standby")
         if len(effective) != 1 or effective[0] not in allowed:
             raise ValueError("unreviewed unit start")
+        if role == "relay":
+            # #669: R restoration restarts both relay units. A drop-in must not
+            # add an environment file, which could override the slot or binary
+            # directory, or a hook command. An empty assignment resets a list.
+            lists = {}
+            for key, value in re.findall(r'^[ \t]*(EnvironmentFile|ExecCondition|ExecStartPre|ExecStartPost|ExecReload|ExecStop|ExecStopPost)[ \t]*=[ \t]*(.*?)[ \t]*$', unit_text, re.M):
+                lists[key] = lists.get(key, []) + [value] if value else []
+            if lists.pop("EnvironmentFile", None) != ["/etc/relais/node.env", "/run/relais/relay.env"] or any(lists.values()):
+                raise ValueError("unknown service configuration")
         binary = installed / ("relais-" + role)
         if pid:
             actual = (root / f"proc/{pid}/exe").resolve(strict=True)

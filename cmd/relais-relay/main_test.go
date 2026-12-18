@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -72,11 +73,11 @@ func TestRelayCommandHelper(t *testing.T) {
 			return next(ctx, standby, host, cfg)
 		}
 	}
-	if err := runWithLease(acquire); err != nil {
+	err := runWithLease(acquire)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
 	}
-	os.Exit(0)
+	os.Exit(exitCode(err))
 }
 
 type heldCommandClaim struct {
@@ -160,6 +161,7 @@ func TestCommandWithoutMachineIDPlainRestartAndStandbyRefusal(t *testing.T) {
 	unresolved := startCommand(t, addr, prefix, "-standby", "-media", freeUDP(t), "-leg", freeUDP(t), "-http", httpAddr)
 	err = failedCommand(t, unresolved)
 	require.ErrorContains(t, err, "standby requires a host identity; set -host-id or RELAIS_HOST_ID")
+	require.ErrorContains(t, unresolved.Err(), "status 78", "a permanent configuration error must not restart")
 	_, err = s.GetRelay(context.Background(), "default")
 	require.ErrorIs(t, err, sessionstore.ErrNotFound, "unresolved standby must not create a lease")
 	active := startCommand(t, addr, prefix, "-relay-lease-ttl", "90ms", "-relay-lease-renew", "20ms")
@@ -184,6 +186,7 @@ func TestCommandWithoutMachineIDPlainRestartAndStandbyRefusal(t *testing.T) {
 	resolved := startCommand(t, addr, prefix, append(standbyArgs, "-host-id", "container-host")...)
 	err = failedCommand(t, resolved)
 	require.ErrorContains(t, err, "host or PID namespace is unverifiable")
+	require.ErrorContains(t, resolved.Err(), "status 78", "a foreign lease scope must not restart")
 	current, err := s.GetRelay(ctx, "default")
 	require.NoError(t, err)
 	require.Equal(t, old.Epoch, current.Epoch)
@@ -874,6 +877,125 @@ func TestAdvertisedAddressRefusesBeforeLeaseAcquisition(t *testing.T) {
 			t.Fatal("invalid advertised address reached relay fencing")
 			return nil, nil
 		})
-		require.EqualError(t, err, "invalid advertised media address")
+		require.EqualError(t, err, "relay configuration error: invalid advertised media address")
+		require.Equal(t, 78, exitCode(err))
 	}
+}
+
+// #669: a resolver failure other than a nonexistent name may clear once DNS
+// recovers, so it must stay retryable (exit 1). A malformed or unknown address, a missing Redis
+// endpoint and lease timing that a restart cannot fix exit 78.
+func TestStartupFailuresRestartOnlyWhenRetryable(t *testing.T) {
+	previousFlags, previousArgs, previousResolve := flag.CommandLine, os.Args, resolveUDP
+	defer func() { flag.CommandLine, os.Args, resolveUDP = previousFlags, previousArgs, previousResolve }()
+	t.Setenv("RELAIS_REDIS_ADDR", "")
+	media, leg := "127.0.0.1:24780", "127.0.0.1:24781"
+	for _, row := range []struct {
+		name    string
+		resolve error
+		args    []string
+		code    int
+	}{
+		{name: "resolver timeout", resolve: &net.DNSError{Err: "i/o timeout", Name: "relay.example", IsTimeout: true}, code: 1},
+		{name: "temporary resolver failure", resolve: &net.DNSError{Err: "server misbehaving", Name: "relay.example", IsTemporary: true}, code: 1},
+		{name: "refused resolver", resolve: &net.DNSError{Err: "server misbehaving", Name: "relay.example"}, code: 1},
+		{name: "unknown host", resolve: &net.DNSError{Err: "no such host", Name: "relay.example", IsNotFound: true}, code: 78},
+		{name: "missing port", args: []string{"-media", "127.0.0.1"}, code: 78},
+		{name: "missing redis endpoint", code: 78},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			resolveUDP = previousResolve
+			if row.resolve != nil {
+				resolveUDP = func(string, string) (*net.UDPAddr, error) { return nil, row.resolve }
+			}
+			flag.CommandLine = flag.NewFlagSet("relay", flag.ContinueOnError)
+			os.Args = append([]string{"relay", "-media", media, "-leg", leg, "-http", "127.0.0.1:24700"}, row.args...)
+			err := runWithLease(func(context.Context, bool, string, relaylease.Config) (commandGuard, error) {
+				t.Fatal("startup failure reached relay fencing")
+				return nil, nil
+			})
+			require.Error(t, err)
+			require.Equal(t, row.code, exitCode(err), err.Error())
+		})
+	}
+}
+
+func TestCommandInvalidLeaseTimingStopsRestarts(t *testing.T) {
+	s, addr, prefix := commandStore(t)
+	relay := startCommand(t, addr, prefix, "-relay-lease-ttl", "100ms", "-relay-lease-renew", "200ms")
+	err := failedCommand(t, relay)
+	require.ErrorContains(t, err, "relay lease needs a store, key and 0 < renewal < TTL")
+	require.ErrorContains(t, relay.Err(), "status 78", "invalid lease timing must not restart")
+	_, err = s.GetRelay(context.Background(), "default")
+	require.ErrorIs(t, err, sessionstore.ErrNotFound)
+}
+
+// #669: after a standby takeover, a supervisor restart of the fenced relay must
+// wait behind the healthy successor, never signal or bind, and survive a
+// second fault. A plain restart (the primary unit) and a standby restart (the
+// standby unit) use the same lease observation.
+func TestCommandRestartedRelayWaitsThenSurvivesSecondFault(t *testing.T) {
+	for _, standby := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart-standby=%t", standby), func(t *testing.T) {
+			s, addr, prefix := commandStore(t)
+			first := startCommand(t, addr, prefix, "-host-id", "replenish-host")
+			ready := readyCommand(t, first)
+			fixed := []string{"-host-id", "replenish-host", "-media", ready.Media, "-leg", ready.Leg, "-http", strings.TrimPrefix(ready.HTTP, "http://")}
+			second := startCommand(t, addr, prefix, append(fixed, "-standby")...)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			require.NoError(t, second.WaitLog(ctx, "STANDBY_WAIT"))
+
+			require.NoError(t, first.SignalGroup(syscall.SIGKILL))
+			readyCommand(t, second)
+			takeover, err := s.GetRelay(context.Background(), "default")
+			require.NoError(t, err)
+			require.Equal(t, second.PID(), takeover.Holder.PID)
+
+			args := fixed
+			if standby {
+				args = append(args, "-standby")
+			}
+			restarted := startCommand(t, addr, prefix, args...)
+			waiting, stopWaiting := context.WithTimeout(context.Background(), 2*time.Second)
+			defer stopWaiting()
+			require.NoError(t, restarted.WaitLog(waiting, fmt.Sprintf("RELAY_LEASE_WAIT pid=%d lease=default holder_pid=%d", restarted.PID(), second.PID())))
+			// Several TTLs of a healthy holder: no claim, no bind, no signal.
+			observe, stop := context.WithTimeout(context.Background(), 5*relaylease.DefaultTTL)
+			defer stop()
+			_, err = restarted.Ready(observe)
+			require.ErrorIs(t, err, context.DeadlineExceeded, "restarted relay must wait behind a live holder")
+			require.NoError(t, second.SignalGroup(0), "restarted relay must not fence a healthy holder")
+			select {
+			case <-restarted.Done():
+				t.Fatalf("restarted relay exited instead of waiting: %v", restarted.Err())
+			default:
+			}
+			current, err := s.GetRelay(context.Background(), "default")
+			require.NoError(t, err)
+			require.Equal(t, takeover.Holder, current.Holder)
+			require.Equal(t, takeover.Epoch, current.Epoch)
+
+			killed := time.Now()
+			require.NoError(t, second.SignalGroup(syscall.SIGKILL))
+			survive, done := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer done()
+			again, err := restarted.Ready(survive)
+			require.NoError(t, err, "replenished relay must take over the second fault")
+			t.Logf("second fault restart-standby=%t ready_ms=%.1f", standby, float64(time.Since(killed))/float64(time.Millisecond))
+			require.Equal(t, ready.Media, again.Media)
+			final, err := s.GetRelay(context.Background(), "default")
+			require.NoError(t, err)
+			require.Equal(t, restarted.PID(), final.Holder.PID)
+			require.Greater(t, final.Epoch, takeover.Epoch)
+		})
+	}
+}
+
+func TestExitCodeStopsRestartsOnlyForConfiguration(t *testing.T) {
+	require.Equal(t, 0, exitCode(nil))
+	require.Equal(t, 1, exitCode(errors.New("store unavailable")))
+	require.Equal(t, 1, exitCode(sessionstore.ErrLeaseLost))
+	require.Equal(t, 78, exitCode(configuration(errors.New("invalid address"))))
+	require.Equal(t, 78, exitCode(fmt.Errorf("acquire: %w", fmt.Errorf("%w: %w", relaylease.ErrConfiguration, processidentity.ErrForeignScope))))
 }
