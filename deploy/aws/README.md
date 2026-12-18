@@ -147,8 +147,11 @@ digest, a missing quota or an unsupported region otherwise fails only after the
 VPC, NAT, store and hosts exist, and the stack rolls back.
 
 The preflight needs Python 3 and AWS CLI v2, as in AWS CloudShell. It reads one
-region through the CLI's normal credentials (for example `AWS_PROFILE`) and your
-two local files. It creates nothing and contacts nothing else. Write the stack's
+region and your two local files, and makes no AWS changes. It runs your own `aws`
+CLI with its whole configuration: credentials (for example `AWS_PROFILE`), and
+any [endpoint override](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-endpoints.html)
+in your config file or environment, which then receives these read calls. The
+CLI may cache role credentials under `~/.aws/cli/cache`. Write the stack's
 parameters as a CloudFormation parameter list, the same file `create-stack
 --parameters file://params.json` takes. Use the `checksums.txt` you downloaded
 and reviewed from the same release:
@@ -167,7 +170,11 @@ python3 deploy/aws/preflight.py --region "$AWS_REGION" --stack-name "$STACK_NAME
 Each check prints one line, `PASS`, `WARN` or `FAIL`, and each `WARN` or `FAIL`
 names its fix. The exit status is 1 when any check fails and 0 otherwise,
 including with warnings. A fact the preflight cannot read, such as a denied
-call, is a `FAIL` that names the missing permission. It is never a `PASS`.
+call, is a `FAIL` that names the missing permission. A malformed AWS response is a
+`FAIL` that says `unexpected AWS response`; it does not stop the other checks.
+Neither is ever a `PASS`. Parameter values reach the CLI only after they match an
+AMI ID, instance type or certificate ARN pattern, and only as one `--option=value`
+argument each.
 
 | Check | What it reads | Result |
 | --- | --- | --- |
@@ -180,8 +187,10 @@ call, is a `FAIL` that names the missing permission. It is never a `PASS`.
 | `version.release` | `ReleaseVersion` | 0.5.0 or newer, the template floor |
 | `version.archive` | `checksums.txt` | `ArchiveSHA256` equals the entry for this version and architecture |
 | `version.image` | The AMI | Available, Amazon-owned standard AL2023 for `Architecture`, not minimal |
-| `quota.vcpu` | Running and pending On-Demand instances, active Capacity Reservations | Standard-family vCPUs in use plus the stack's need fit the quota |
-| `quota.elastic-ip`, `quota.vpc`, `quota.internet-gateway`, `quota.alb` | Current resources | In use plus the stack's need fit each regional quota |
+| `quota.vcpu` | Pending and running On-Demand instances, including hidden managed instances; your Capacity Reservations | Standard-family vCPUs in use plus the stack's need fit the quota |
+| `quota.elastic-ip` | Elastic IPs, except addresses from your own (BYOIP) pools | In use plus the stack's need fit the quota |
+| `quota.vpc`, `quota.internet-gateway` | VPCs and internet gateways your account owns (`sts get-caller-identity`) | In use plus the stack's need fit each quota |
+| `quota.alb` | Application Load Balancers | In use plus the stack's need fit the quota |
 | `quota.nat-gateway` | NAT gateways per zone | One more fits in each zone that gets a NAT |
 
 The stack needs 5 instances and 3 Elastic IPs (`lean`) or 7 and 4
@@ -189,6 +198,21 @@ The stack needs 5 instances and 3 Elastic IPs (`lean`) or 7 and 4
 VPC, internet gateway and Application Load Balancer, and one NAT gateway per
 zone in use (one for `lean`, two for `resilience`). Retained Elastic IPs and
 VPCs from deleted stacks count against these quotas.
+
+A Capacity Reservation that you own counts with its full reserved size while it
+is `assessing`, `scheduled`, `pending`, `active` or `delayed`, even when it is
+unused or another account uses it; an instance running in it is not counted
+twice. An instance in a reservation another account owns still counts, which
+can overstate your usage. The vCPU check asks for managed instances with
+`--include-managed-resources`. If your CLI does not know that option, the check
+warns `could not verify managed instances` and never passes; upgrade the CLI and
+run it again. The CLI reference documents the option but no minimum version;
+aws-cli 2.27.49 does not have it. See
+[Capacity Reservation quotas](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-reservations.html),
+[shared reservations](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservation-sharing.html),
+[managed instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-managed-instances.html),
+[describe-instances](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-instances.html) and
+[Elastic IP addresses](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/elastic-ip-addresses-eip.html).
 
 AWS does not guarantee the order in which `Fn::GetAZs` lists zones. The
 preflight expects the first two in name order among the zones that have a
@@ -206,7 +230,7 @@ the applied value. See
 (read 2026-12-18).
 
 Grant the identity that runs it only these read-only actions:
-`ec2:DescribeAvailabilityZones`, `ec2:DescribeSubnets`,
+`sts:GetCallerIdentity`, `ec2:DescribeAvailabilityZones`, `ec2:DescribeSubnets`,
 `ec2:DescribeInstanceTypes`, `ec2:DescribeInstanceTypeOfferings`,
 `ec2:DescribeImages`, `ec2:DescribeInstances`,
 `ec2:DescribeCapacityReservations`, `ec2:DescribeAddresses`,
