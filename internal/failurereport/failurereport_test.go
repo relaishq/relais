@@ -230,14 +230,13 @@ func TestSlowEndpointFailsOpen(t *testing.T) {
 	r := New(Config{Endpoint: server.URL + "/reports", Timeout: time.Minute, Log: log.New(&lines{}, "", 0)})
 	go r.Run(t.Context())
 
-	reported := make(chan struct{})
-	go func() {
-		defer close(reported)
-		r.ReportTimed(TakeoverFailed, 1500*time.Millisecond)
-		receive(t, entered, "the first report did not reach the endpoint")
-		r.ReportTimed(TakeoverCompleted, 412*time.Millisecond)
-	}()
-	within(t, reported, "Report waited for the endpoint")
+	first := make(chan struct{})
+	go func() { defer close(first); r.ReportTimed(TakeoverFailed, 1500*time.Millisecond) }()
+	within(t, first, "Report waited for the endpoint")
+	receive(t, entered, "the first report did not reach the endpoint")
+	second := make(chan struct{})
+	go func() { defer close(second); r.ReportTimed(TakeoverCompleted, 412*time.Millisecond) }()
+	within(t, second, "Report waited while the endpoint held a request")
 	close(release)
 	released = true
 	e := receive(t, delivered, "the event after a held send was not delivered")
@@ -253,7 +252,8 @@ func holdUntilClientLeaves(_ http.ResponseWriter, r *http.Request) {
 }
 
 // TestTransportErrorsLogOnlyACategory: dial errors name the address, and a
-// malformed redirect names its location; neither reaches the log.
+// malformed redirect names its location; neither reaches the log. Only the
+// hanging endpoint has a short deadline, so slow CI cannot change a category.
 func TestTransportErrorsLogOnlyACategory(t *testing.T) {
 	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Location", "http://[secret-location")
@@ -263,9 +263,17 @@ func TestTransportErrorsLogOnlyACategory(t *testing.T) {
 	closed := httptest.NewServer(http.NotFoundHandler())
 	closed.Close() // nothing listens on its address now
 	t.Cleanup(func() { redirect.Close(); hang.Close() })
-	for endpoint, category := range map[string]string{redirect.URL: "connection failed", closed.URL: "connection failed", hang.URL: "timeout"} {
+	for _, tc := range []struct {
+		endpoint, category string
+		timeout            time.Duration
+	}{
+		{redirect.URL, "connection failed", time.Minute},
+		{closed.URL, "connection failed", time.Minute},
+		{hang.URL, "timeout", 100 * time.Millisecond},
+	} {
+		endpoint, category := tc.endpoint, tc.category
 		out := &lines{}
-		r := New(Config{Endpoint: endpoint, Timeout: 100 * time.Millisecond, Log: log.New(out, "", 0)})
+		r := New(Config{Endpoint: endpoint, Timeout: tc.timeout, Log: log.New(out, "", 0)})
 		require.False(t, r.send(t.Context(), []byte("{}")))
 		require.Equal(t, "failure report not delivered: "+category+"\n", out.String())
 	}
@@ -290,6 +298,47 @@ func TestOffSwitchCancelsRequestInFlight(t *testing.T) {
 	require.True(t, r.checkSwitch())
 	within(t, sent, "the request in flight was not canceled")
 	require.Equal(t, "failure report not delivered: canceled\n", out.String())
+}
+
+// TestStaleSwitchObservationNeverWins: the sender reads "no file" and pauses
+// before publishing it; the operator then creates the file and the poller
+// sees it. The sender's stale observation must not reopen sending.
+func TestStaleSwitchObservationNeverWins(t *testing.T) {
+	arrived := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		holdUntilClientLeaves(w, r)
+	}))
+	t.Cleanup(server.Close)
+	off := filepath.Join(t.TempDir(), "failure-report-off")
+	r := New(Config{Endpoint: server.URL, OffFile: off, Timeout: time.Minute, Log: log.New(&lines{}, "", 0)})
+	paused, resume := make(chan struct{}), make(chan struct{})
+	var pause atomic.Bool
+	pause.Store(true)
+	r.stat = func(name string) (os.FileInfo, error) {
+		info, err := os.Stat(name)
+		if pause.CompareAndSwap(true, false) {
+			close(paused) // the sender has observed "no file"
+			<-resume
+		}
+		return info, err
+	}
+	sent := make(chan struct{})
+	go func() { defer close(sent); r.deliver(t.Context(), queued{class: MoveFailed, at: time.Now()}) }()
+	within(t, paused, "the sender did not read the switch")
+	require.NoError(t, os.WriteFile(off, nil, 0o600))
+	polled := make(chan struct{})
+	go func() { defer close(polled); r.checkSwitch() }()
+	// Serialized observation keeps the poller waiting for the sender. Give an
+	// unserialized one time to publish "off" before the sender resumes.
+	select {
+	case <-polled:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(resume)
+	within(t, polled, "the poller did not finish")
+	within(t, sent, "a request started after the observed opt-out and was not canceled")
+	require.True(t, r.Off(), "a stale observation overwrote a newer one")
 }
 
 // TestRunPrefersCancellation: events still queued at shutdown are dropped.

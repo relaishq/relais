@@ -126,8 +126,11 @@ type Reporter struct {
 	client  *http.Client
 	known   map[Class]bool
 
-	sendMu     sync.Mutex
-	cancelSend context.CancelFunc // the request in flight, if any
+	// switchMu orders every observation of the off file with its publication
+	// and with registering a request, so a stale observation never wins.
+	switchMu   sync.Mutex
+	cancelSend context.CancelFunc                // the request in flight, if any
+	stat       func(string) (os.FileInfo, error) // os.Stat; a test seam
 }
 
 func New(config Config) *Reporter {
@@ -147,6 +150,7 @@ func New(config Config) *Reporter {
 		queue:  make(chan queued, config.Queue),
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		known:  make(map[Class]bool, len(Classes)),
+		stat:   os.Stat,
 	}
 	for _, class := range Classes {
 		r.known[class] = true
@@ -183,16 +187,14 @@ func (r *Reporter) enqueue(q queued) {
 // checkSwitch reads the off file. A switch it cannot read also counts as off.
 // Turning off discards what is queued: those events may not be sent later.
 func (r *Reporter) checkSwitch() bool {
-	_, err := os.Stat(r.config.OffFile)
+	r.switchMu.Lock()
+	_, err := r.stat(r.config.OffFile)
 	off := !errors.Is(err, fs.ErrNotExist)
 	r.off.Store(off)
-	if off {
-		r.sendMu.Lock()
-		if r.cancelSend != nil {
-			r.cancelSend() // nothing goes out after an observed opt-out
-		}
-		r.sendMu.Unlock()
+	if off && r.cancelSend != nil {
+		r.cancelSend() // nothing goes out after an observed opt-out
 	}
+	r.switchMu.Unlock()
 	for off {
 		select {
 		case <-r.queue:
@@ -264,19 +266,20 @@ func (r *Reporter) send(ctx context.Context, data []byte) bool {
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
 	defer cancel()
-	r.sendMu.Lock()
-	r.cancelSend = cancel
-	r.sendMu.Unlock()
-	defer func() {
-		r.sendMu.Lock()
-		r.cancelSend = nil
-		r.sendMu.Unlock()
-	}()
-	// checkSwitch stores off before it reads cancelSend: either it cancels
-	// this request, or this check sees off.
-	if r.off.Load() {
-		return false
+	r.switchMu.Lock()
+	off := r.off.Load()
+	if !off {
+		r.cancelSend = cancel
 	}
+	r.switchMu.Unlock()
+	if off {
+		return false // either a later observation cancels this request, or this sees it
+	}
+	defer func() {
+		r.switchMu.Lock()
+		r.cancelSend = nil
+		r.switchMu.Unlock()
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.config.Endpoint, bytes.NewReader(data))
 	if err != nil {
 		_ = r.config.Log.Output(2, "failure report not delivered: invalid endpoint")
