@@ -18,15 +18,24 @@ func TestNextReleasePairsWithPublishedV050(t *testing.T) {
 	if err := CheckEvolution(old, next); err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []struct {
-		from, to Manifest
-		op       string
-	}{{old, next, "upgrade"}, {next, old, "rollback"}} {
-		t.Run(test.op, func(t *testing.T) {
-			v := Preflight(testPool(test.from), test.to, test.op)
-			if !v.Allowed || len(v.Steps) != 6 {
-				t.Fatalf("%+v", v)
-			}
-		})
+	for _, workers := range []string{"legacy", "split"} {
+		for _, test := range []struct {
+			from, to Manifest
+			op       string
+		}{{old, next, "upgrade"}, {next, old, "rollback"}} {
+			t.Run(workers+"/"+test.op, func(t *testing.T) {
+				pool := testPool(test.from)
+				pool.TargetWorkerProfile = workers
+				for i := range pool.Participants {
+					if pool.Participants[i].Role == "worker" {
+						pool.Participants[i].Profile = workers
+					}
+				}
+				v := Preflight(pool, test.to, test.op)
+				if !v.Allowed || len(v.Steps) != 6 {
+					t.Fatalf("%+v", v)
+				}
+			})
+		}
 	}
 }

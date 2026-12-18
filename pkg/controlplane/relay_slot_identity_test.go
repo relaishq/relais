@@ -51,7 +51,7 @@ func TestRelaySlotMismatchIsRefusedWithNamedReason(t *testing.T) {
 		{"swapped", func(r []*admissionRelay) []RelayBinding {
 			return []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: r[1]}, {Slot: mediaworker.RelaySlot{ID: "r2"}, Relay: r[0]}}
 		}, map[string]string{"r1": `relay listed as "r1" serves slot "r2"`, "r2": `relay listed as "r2" serves slot "r1"`}},
-		{"slotless", func(r []*admissionRelay) []RelayBinding {
+		{"slotless in a two-relay set", func(r []*admissionRelay) []RelayBinding {
 			return []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: slotlessRelay{r[0]}}, {Slot: mediaworker.RelaySlot{ID: "r2"}, Relay: r[1]}}
 		}, map[string]string{"r1": `relay listed as "r1" did not report a slot; start it with -relay-slot r1 -relay-lease r1, or replace a relay binary older than slot reporting`}},
 	} {
@@ -146,4 +146,33 @@ func TestMisconfiguredRelayReplacementInvalidatesAdmittedSlot(t *testing.T) {
 	require.NoError(t, sync("r1", first))
 	require.True(t, eligible(), "the corrected replacement joins again")
 	require.Equal(t, RelayStatus{Name: "r1"}, relaySlotStatus(t, p, "r1"))
+}
+
+// The cold carrier configures one named relay. A v0.5.0 relay there reports no
+// slot and is still admitted; a wrong reported slot is always refused.
+func TestSingleConfiguredRelaySlotIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		report *string
+		err    error
+	}{{"slotless admitted", new(""), nil}, {"wrong slot refused", new("rx"), ErrRelaySlotMismatch}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := sessionstore.NewMemory()
+			only := &misreportingRelay{admissionRelay: newAdmissionRelays(t, store)[0]}
+			only.report.Store(tc.report)
+			p := New(only, store)
+			p.ConfigureWorkerRegistration(fixtureCredential, false)
+			require.NoError(t, p.ConfigureRelaySet(t.Context(), []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: only}}))
+			registerAdmissionWorker(t, p, store, only.slot)
+			registry := RelayWorkerRegistry{Slot: "r1"}
+			err := registry.Sync(t.Context(), p, only)
+			if tc.err == nil {
+				require.NoError(t, err)
+				require.Equal(t, RelayStatus{Name: "r1"}, relaySlotStatus(t, p, "r1"))
+				return
+			}
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, RelayStatus{Name: "r1", Pending: true, Error: err.Error()}, relaySlotStatus(t, p, "r1"))
+		})
+	}
 }
