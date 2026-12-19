@@ -1039,6 +1039,10 @@ func (s *session) v2AgentEvents() {
 				s.agentFailed(err)
 				return
 			}
+			if err := s.commitModelHistory(); err != nil {
+				s.agentFailed(err)
+				return
+			}
 			if h.pendingInput == nil && s.unit.agent.latest.V2.Started {
 				select {
 				case in := <-s.unit.agent.queue:

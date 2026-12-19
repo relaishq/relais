@@ -112,7 +112,7 @@ func mustEndpoint(t *testing.T) realtime.Endpoint {
 // RTP payload per binary frame, and the adapter delivers fixture M in order.
 func TestRoundTrip(t *testing.T) {
 	m := realtimetest.FixtureM(150, realtimetest.TOC20ms) // a 3 s burst
-	h := newHarness(t, opuswsfake.Options{Output: m, Transcripts: []string{"hel", "hello"}}, Config{})
+	h := newHarness(t, opuswsfake.Options{Output: m, Transcripts: []string{"hel", "hello"}, BargeIn: true, BargeInDelay: 20 * time.Millisecond}, Config{})
 	s, f := h.open(t)
 	if f != nil {
 		t.Fatal(f)
@@ -156,13 +156,24 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal("no response.done")
 	}
 	var transcripts []string
+	var last int64
 	for _, e := range h.sink.Events() {
 		if e.Event.Kind == realtime.EventTranscript {
-			if !e.Event.Transcript.Cumulative || e.Event.Transcript.Speaker != realtime.SpeakerUser {
-				t.Fatalf("transcript %+v", e.Event.Transcript)
+			tr := e.Event.Transcript
+			if !tr.Cumulative || tr.Speaker != realtime.SpeakerUser {
+				t.Fatalf("transcript %+v", tr)
 			}
-			transcripts = append(transcripts, e.Event.Transcript.Text)
+			// The vendor sends no times: the adapter stamps arrival in
+			// session milliseconds, after the 20 ms barge-in delay.
+			if tr.StartMS != tr.EndMS || tr.StartMS < 20 || tr.StartMS < last {
+				t.Fatalf("transcript stamp %d-%d after %d", tr.StartMS, tr.EndMS, last)
+			}
+			last = tr.StartMS
+			transcripts = append(transcripts, tr.Text)
 		}
+	}
+	if n := countKind(h.sink, realtime.EventSpeechStarted); n != 1 {
+		t.Fatalf("%d speech-started events, want 1", n)
 	}
 	if strings.Join(transcripts, "|") != "hel|hello" {
 		t.Fatalf("transcripts %v", transcripts)

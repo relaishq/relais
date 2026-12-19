@@ -20,7 +20,7 @@ type PlayoutConfig struct {
 // Playout bounds per output framing (ADR 0021 "Playback"). RTP-framed output
 // arrives in real time, so a jitter-sized buffer is enough. Burst vendors send
 // raw-framed speech faster than real time, so the buffer must hold a full
-// reply; flushing it on caller barge-in is slice 2's interruption handling.
+// reply; a caller barge-in flushes it (Flush).
 const (
 	RTPPlayoutMaxDuration = time.Second
 	RTPPlayoutMaxBytes    = 64 << 10
@@ -53,6 +53,7 @@ type PlayoutCounters struct {
 	Duplicate uint64 `json:"duplicate"`
 	Overflow  uint64 `json:"overflow"`
 	Skipped   uint64 `json:"skipped"` // sequence numbers never received before the reorder deadline
+	Flushed   uint64 `json:"flushed"` // buffered when the caller barged in
 }
 
 // PlayoutSend is one packet to send to the caller now.
@@ -110,6 +111,14 @@ func (p *Playout) Reset(generation uint64) {
 	p.bytes, p.duration = 0, 0
 	p.seqKnown = false
 	p.gapSince = time.Time{}
+}
+
+// Flush drops every buffered packet: the caller barged in, so the rest of
+// the model's reply must not play. The generation, the talk spurt and the
+// caller timestamp clock continue.
+func (p *Playout) Flush() {
+	p.counters.Flushed += uint64(len(p.ready) + len(p.held))
+	p.Reset(p.generation)
 }
 
 func (p *Playout) Counters() PlayoutCounters { return p.counters }

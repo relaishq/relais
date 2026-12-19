@@ -421,3 +421,58 @@ func TestPlayoutOverflowEvictionRearmsReorderWait(t *testing.T) {
 		t.Fatalf("sent %d payloads, want 10, 13, 14; counters %+v", len(got), c)
 	}
 }
+
+// Barge-in (ADR 0021 slice 2 interruption handling), deterministic clock: a
+// burst vendor's 3 s reply is buffered; the caller barges in 100 ms into it.
+// Flush drops the unsent rest and counts it; nothing of it plays later. The
+// next reply, 300 ms on, plays as a new talk spurt whose timestamp step
+// covers the real gap, so the pacing rule holds across the flush.
+func TestPlayoutFlushOnBargeIn(t *testing.T) {
+	reply := realtimetest.FixtureM(150, realtimetest.TOC20ms) // 3 s
+	next := realtimetest.FixtureM(160, realtimetest.TOC20ms)[150:]
+	p := realtime.NewPlayout(realtime.DefaultPlayoutConfig(realtime.FramingRaw), 1, 0)
+	for _, payload := range reply {
+		p.Push(epoch, 1, realtime.Packet{Payload: payload})
+	}
+	var sent []realtimetest.Sent
+	drain := func(until time.Time) {
+		for now := epoch; !now.After(until); now = now.Add(time.Millisecond) {
+			sends, _ := p.Due(now)
+			for _, s := range sends {
+				sent = append(sent, realtimetest.Sent{At: now, PlayoutSend: s})
+			}
+		}
+	}
+	drain(epoch.Add(100 * time.Millisecond))
+	played := len(sent)
+	if played == 0 || played > 11 { // 100 ms plus the 100 ms allowance of 20 ms packets
+		t.Fatalf("%d packets played before the barge-in", played)
+	}
+	p.Flush()
+	if got := p.Counters(); got != (realtime.PlayoutCounters{Flushed: uint64(len(reply) - played)}) {
+		t.Fatalf("counters %+v, want %d flushed", got, len(reply)-played)
+	}
+	if p.Buffered() != 0 {
+		t.Fatalf("%v still buffered", p.Buffered())
+	}
+	at := epoch.Add(400 * time.Millisecond)
+	for _, payload := range next {
+		p.Push(at, 1, realtime.Packet{Payload: payload})
+	}
+	for now := at; len(sent) < played+len(next) && now.Before(at.Add(time.Second)); now = now.Add(time.Millisecond) {
+		sends, _ := p.Due(now)
+		for _, s := range sends {
+			sent = append(sent, realtimetest.Sent{At: now, PlayoutSend: s})
+		}
+	}
+	want := append(slices.Clone(reply[:played]), next...)
+	if d := realtimetest.CompareHashes(hashSent(sent), realtimetest.Hashes(want)); d != "" {
+		t.Fatal(d)
+	}
+	if problems := realtimetest.PacingProblems(sent, 100*time.Millisecond, false); len(problems) > 0 {
+		t.Fatalf("%d problems, first: %v", len(problems), problems[:min(5, len(problems))])
+	}
+	if !sent[played].Marker {
+		t.Fatal("the next reply does not start a new talk spurt")
+	}
+}

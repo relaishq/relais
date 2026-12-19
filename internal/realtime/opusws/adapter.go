@@ -167,6 +167,7 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 		s.abort()
 		return nil, a.refuse(req.Scope, f)
 	}
+	s.readyAt = time.Now()
 	go s.read()
 	sink.Event(req.Scope, realtime.Event{Kind: realtime.EventReady})
 	a.cfg.Logger.Info("model session ready", "adapter", Name, "generation", req.Scope.Generation)
@@ -221,6 +222,7 @@ type session struct {
 	closeTimeout time.Duration
 	conn         net.Conn
 	r            io.Reader
+	readyAt      time.Time // session time zero for transcript stamps
 	audio        chan []byte
 	control      chan ws.Frame
 	dropped      atomic.Uint64
@@ -396,7 +398,12 @@ func (s *session) read() {
 			}
 			switch ev.Type {
 			case "conversation.item.input_audio_transcription.updated":
-				s.sink.Event(s.scope, realtime.Event{Kind: realtime.EventTranscript, Transcript: &realtime.TranscriptFragment{Speaker: realtime.SpeakerUser, Text: ev.Transcript, Cumulative: true}})
+				// The vendor sends no times: the adapter stamps each
+				// fragment with its arrival, in session milliseconds.
+				at := time.Since(s.readyAt).Milliseconds()
+				s.sink.Event(s.scope, realtime.Event{Kind: realtime.EventTranscript, Transcript: &realtime.TranscriptFragment{Speaker: realtime.SpeakerUser, Text: ev.Transcript, StartMS: at, EndMS: at, Cumulative: true}})
+			case "input_audio_buffer.speech_started":
+				s.sink.Event(s.scope, realtime.Event{Kind: realtime.EventSpeechStarted})
 			case "response.done":
 				s.sink.Event(s.scope, realtime.Event{Kind: realtime.EventResponseDone})
 			case "error":

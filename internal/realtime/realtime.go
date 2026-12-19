@@ -155,10 +155,14 @@ const (
 	EventReady        EventKind = "ready"
 	EventTranscript   EventKind = "transcript"
 	EventResponseDone EventKind = "response_done"
-	EventUsage        EventKind = "usage"
-	EventWarning      EventKind = "warning"
-	EventClosed       EventKind = "closed"
-	EventVendor       EventKind = "vendor"
+	// EventSpeechStarted: the vendor heard the caller start speaking. While
+	// the model talks, that is a barge-in: the host flushes buffered model
+	// audio (ADR 0021 "Bounds and generations").
+	EventSpeechStarted EventKind = "speech_started"
+	EventUsage         EventKind = "usage"
+	EventWarning       EventKind = "warning"
+	EventClosed        EventKind = "closed"
+	EventVendor        EventKind = "vendor"
 )
 
 // Event is a normalized model event. Only the field named by Kind is set.

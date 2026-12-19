@@ -172,6 +172,7 @@ type modelRigConfig struct {
 	budget  mediaworker.ModelBridgeConfig
 	renew   time.Duration // lease renewal interval; zero keeps one second
 	actor   agent.Factory // the registration's actor; nil is ModelBridgeFactory
+	bounds  agenthost.Bounds
 }
 
 func startModelRig(t *testing.T, adapter realtime.Adapter, cfg modelRigConfig) modelRig {
@@ -181,7 +182,7 @@ func startModelRig(t *testing.T, adapter realtime.Adapter, cfg modelRigConfig) m
 	if actor == nil {
 		actor = agenthost.ModelBridgeFactory
 	}
-	factory := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: actor, Model: &agenthost.ModelBridge{Adapter: adapter}})
+	factory := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: actor, Bounds: cfg.bounds, Model: &agenthost.ModelBridge{Adapter: adapter}})
 	h, err := Start(Options{Relay: true, SplitCheckpoints: true, Workers: max(cfg.workers, 1), SessionStore: store, LeaseRenewInterval: cfg.renew, Agent: func(string) mediaworker.AgentConfig {
 		return mediaworker.AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"model/v1": factory}, ModelBridge: cfg.budget}
 	}})
