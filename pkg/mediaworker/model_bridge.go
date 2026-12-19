@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtp"
@@ -120,6 +121,9 @@ type modelHost struct {
 	dropped   uint64      // caller packets not handed to a model session
 	oversize  uint64      // model packets over the RTP MTU, dropped
 	warning   string      // the last vendor warning: an adapter's internal code
+	// workerDrops is the worker's lifetime input-drop counter: each drop
+	// counts there too.
+	workerDrops *atomic.Uint64
 
 	// Text history (ADR 0021 "Text history"). The actor holds the admitted
 	// copy; historyRev counts transcript changes and historySaved the one the
@@ -181,22 +185,42 @@ type modelInput struct {
 // caller audio the source authenticated but never handed over: the relay
 // treats it as consumed, so only this payload can deliver it. Started is
 // the source's accepted Started: a refused one also reads Started in the
-// envelope. Recent holds the ages, at export, of the creates still inside
-// the rolling spend window. Clock is the caller timestamp clock, once the
-// call has heard model audio.
+// envelope. Dropped counts the call's queued caller audio dropped so far,
+// the export's own cut included.
+//
+// Times cross hosts only as store time: At is the store time of the export,
+// and Recent (the creates still inside the rolling spend window) and the
+// caller timestamp clock are durations before it on the source's clock. The
+// target adds the store time that passed until its restore (moveClock).
+// Version is mandatory: a payload without it is refused.
 type modelMove struct {
+	Version int             `json:"v"`
 	Revoked *modelScopeID   `json:"r,omitempty"`
 	Audio   []modelInput    `json:"a,omitempty"`
 	Started bool            `json:"s,omitempty"`
+	Dropped uint64          `json:"d,omitempty"`
+	At      time.Time       `json:"t"`
 	Recent  []time.Duration `json:"w,omitempty"`
 	Clock   *modelClock     `json:"c,omitempty"`
 }
 
-// modelClock is the caller timestamp clock: the next packet's timestamp and
-// the worker time it is due (realtime.Playout.Clock).
+const modelMoveVersion = 1
+
+// modelClock is the caller timestamp clock (realtime.Playout.Clock): the
+// next packet's timestamp, and how long before the export it fell due.
 type modelClock struct {
-	TS uint32    `json:"t"`
-	At time.Time `json:"a"`
+	TS  uint32        `json:"t"`
+	Due time.Duration `json:"d"`
+}
+
+// moveClock pairs one reading of a host's own clock with the store clock.
+type moveClock struct{ local, store time.Time }
+
+// before is the local time ago before an export taken at store time at:
+// the store time since the export counts as elapsed. A store clock that
+// stepped back counts none.
+func (c moveClock) before(at time.Time, ago time.Duration) time.Time {
+	return c.local.Add(-(max(0, c.store.Sub(at)) + ago))
 }
 
 type modelScopeID struct {
@@ -621,6 +645,7 @@ func (s *session) endModelScope(scope realtime.Scope) {
 	m := s.unit.agent.v2.model
 	if m.current == scope {
 		m.current, m.live = realtime.Scope{}, nil
+		m.feedStart = time.Time{} // the next generation's backlog is paced from its start
 		m.playout.Reset(0)
 		m.revokePermitLocked()
 		m.transcript.Close()
@@ -784,6 +809,9 @@ func (m *modelHost) dropOldestLocked(over func() bool) {
 	}
 	m.input = slices.Delete(m.input, 0, drop)
 	m.dropped += uint64(drop)
+	if m.workerDrops != nil {
+		m.workerDrops.Add(uint64(drop))
+	}
 }
 
 func inputDuration(payload []byte) time.Duration {
@@ -820,7 +848,7 @@ func (s *session) modelFeedLoop() {
 	defer timer.Stop()
 	for {
 		s.mu.Lock()
-		wait := s.feedModelLocked(time.Now())
+		wait := s.feedModelLocked(m.now())
 		s.mu.Unlock()
 		if wait <= 0 {
 			wait = time.Hour // until a wake
@@ -915,13 +943,17 @@ func (s *session) exportModelLocked(payload *movePayload) *modelMove {
 	// inputBytes charges each packet as modelMoveBytes does, at half.
 	m.dropOldestLocked(func() bool { return 2*int64(m.inputBytes) > allowance })
 	now := time.Now()
-	m.windowOpenLocked(now) // prune creates outside the window
-	move := &modelMove{Audio: slices.Clone(m.input), Started: m.started}
-	for _, at := range m.recent {
-		move.Recent = append(move.Recent, now.Sub(at))
+	at, ok := s.unit.storeNow()
+	if !ok {
+		at = now
 	}
-	if ts, at, ok := m.playout.Clock(); ok {
-		move.Clock = &modelClock{TS: ts, At: at}
+	m.windowOpenLocked(now) // prune creates outside the window
+	move := &modelMove{Version: modelMoveVersion, Audio: slices.Clone(m.input), Started: m.started, Dropped: m.dropped, At: at}
+	for _, created := range m.recent {
+		move.Recent = append(move.Recent, now.Sub(created))
+	}
+	if ts, due, ok := m.playout.Clock(); ok {
+		move.Clock = &modelClock{TS: ts, Due: now.Sub(due)}
 	}
 	if s.modelPredecessorGoneLocked() {
 		move.Revoked = &modelScopeID{Epoch: m.state.Epoch, Generation: m.state.Generation}
@@ -990,8 +1022,8 @@ func (s *session) restoreModelHost(m *modelHost, move *movePayload) error {
 		m.inert = true
 		return nil
 	}
-	if move.Model == nil {
-		return fmt.Errorf("%w: model move state missing", agent.ErrIncompatibleAgent)
+	if move.Model == nil || move.Model.Version != modelMoveVersion {
+		return fmt.Errorf("%w: model move state missing or of another version", agent.ErrIncompatibleAgent)
 	}
 	if err := s.validateModelMove(move.Model); err != nil {
 		return err
@@ -1000,24 +1032,32 @@ func (s *session) restoreModelHost(m *modelHost, move *movePayload) error {
 	if r := move.Model.Revoked; r != nil {
 		m.revoked = *r == modelScopeID{Epoch: m.state.Epoch, Generation: m.state.Generation}
 	}
-	now := time.Now()
-	for _, age := range move.Model.Recent {
-		m.recent = append(m.recent, now.Add(-age))
-	}
-	if c := move.Model.Clock; c != nil {
-		at := c.At
-		if at.After(now) {
-			at = now // another host's clock ahead of this one must not delay output
-		}
-		m.playout.ContinueClock(c.TS, at)
-	}
 	for _, p := range move.Model.Audio {
 		m.queueLocked(p)
 	}
 	if m.dropped > 0 {
 		return fmt.Errorf("%w: queued model input exceeds its bounds", agent.ErrIncompatibleAgent)
 	}
+	m.dropped = move.Model.Dropped
 	return nil
+}
+
+// restoreModelMoveTime places a move's spend-window creates and caller
+// timestamp clock on this host's clock, once the restore has read the store
+// clock (c): the store time since the export counts as elapsed, so neither
+// the transfer's duration nor a difference between host clocks distorts
+// them.
+func (m *modelHost) restoreModelMoveTime(move *modelMove, c moveClock) {
+	for _, age := range move.Recent {
+		m.recent = append(m.recent, c.before(move.At, age))
+	}
+	if k := move.Clock; k != nil {
+		due := c.before(move.At, k.Due)
+		if due.After(c.local) {
+			due = c.local // due later on the source: not a reason to wait here
+		}
+		m.playout.ContinueClock(k.TS, due)
+	}
 }
 
 // validateModelMove checks a move's model state against the restored
@@ -1035,7 +1075,10 @@ func (s *session) validateModelMove(move *modelMove) error {
 		window = ^uint64(0) // an inexact window counts every index as received
 	}
 	cursor := s.unit.agentState.Progress
-	if cursor.Consumed > 0 && (!audio.Anchored || cursor.SSRC != audio.InboundSSRC || !haveHigh || cursor.Index > high) {
+	received := func(index uint64) bool {
+		return high-index >= replayWindow || window&(1<<(high-index)) != 0
+	}
+	if cursor.Consumed > 0 && (!audio.Anchored || cursor.SSRC != audio.InboundSSRC || !haveHigh || cursor.Index > high || !received(cursor.Index)) {
 		return bad("cursor outside the received audio")
 	}
 	seen := make(map[uint64]bool, len(move.Audio))
@@ -1045,7 +1088,7 @@ func (s *session) validateModelMove(move *modelMove) error {
 			return bad("audio on another SSRC")
 		case p.Index > high:
 			return bad("audio above the transport counters")
-		case high-p.Index < replayWindow && window&(1<<(high-p.Index)) == 0:
+		case !received(p.Index):
 			return bad("audio outside the receive window")
 		case seen[p.Index]:
 			return bad("duplicate audio")

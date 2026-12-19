@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/relaishq/relais/internal/agenthost"
 	legacy "github.com/relaishq/relais/pkg/agent"
@@ -192,6 +193,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 				return s.v2RestoreError(err)
 			}
 		}
+		h.model.workerDrops = &s.worker.agents.drops
 		s.projectModelLocked(s.unit.agentState.V2)
 	} else if restoring && move != nil && move.Model != nil {
 		return s.v2RestoreError(agent.ErrIncompatibleAgent)
@@ -220,7 +222,14 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 			// The transfer committed before this read: its store time plus
 			// the permit cap has passed by this local deadline.
 			h.model.replaceAfter = s.unit.storeClockAt.Add(BridgePermitCap)
+			if move != nil && move.Model != nil {
+				h.model.restoreModelMoveTime(move.Model, moveClock{local: s.unit.storeClockAt, store: s.unit.storeClock})
+			}
 		}
+	} else if restoring && h.model != nil && move != nil && move.Model != nil {
+		// Shared-socket moves stay on one host, whose clock both sides read.
+		now := time.Now()
+		h.model.restoreModelMoveTime(move.Model, moveClock{local: now, store: now})
 	}
 	if restoring {
 		if err := s.unit.checkpoint.restore(checkpointRestore{quota: s.unit.agentState.V2.Quota}); err != nil {

@@ -317,9 +317,17 @@ export bytes, after the session is gone. It refuses a later adoption of that
 call at a lower epoch. At the same epoch, it accepts only those exact bytes:
 the control plane's rollback after a failed transfer resends the export at
 the source's unchanged lease. A delayed adoption of an older snapshot is
-refused. Each new export replaces the record. The worker drops it when the
-store shows another owner or a higher epoch, or when the unrenewed lease has
-certainly expired and the call has no session there.
+refused. Each new export replaces the record. A per-call lock serializes the
+call's adoptions with its export on the worker: an adoption holds it from this
+check through persistence and registration, an export from capture through
+recording the export and removing the session. The worker drops a record only
+on evidence that its lease is gone: the store shows a higher epoch (store
+epochs strictly advance, so the owner does not matter) or no lease, or the
+worker adopted the call at a higher epoch. Elapsed time is no evidence: a
+rollback that renews the lease and then fails keeps the tenure alive. To bound
+memory, each export also reads the store for the records whose call has no
+session there; a record stays while the store still shows its epoch or the
+read fails.
 
 **Freeze at export.** When the export fence is set, the bridge stops forwarding
 and starts nothing, but keeps the model session open. If the export fails and
@@ -436,11 +444,19 @@ and speakers overlap. The adapter assembles; the core stores and trims.
 - **Uncertain tail.** Audio the old model heard before the checkpoint, whose
   transcript was not committed, is lost to the new model.
 - **Backlog while a session opens.** The queue keeps at most 2 s of caller
-  audio. On ready it sends the backlog at up to 2× real time, then live audio.
-  Older audio is dropped, counted and still consumed. A packet the adapter
-  refuses because its queue is full stays queued. A planned move's export
-  also drops the oldest queued audio, counted, until the move payload fits
-  the registration's mailbox limit that the target's restore enforces.
+  audio. On ready it sends the backlog at up to 2× real time, then live audio;
+  each generation's pace starts at its own start, so a reconnect earns no
+  burst. Older audio is dropped, counted and still consumed. A packet the
+  adapter refuses (its queue is full, its writer stopped, or the session
+  ended) stays queued. A planned move's export also drops the oldest queued
+  audio until the move payload fits the registration's mailbox limit that the
+  target's restore enforces; the source worker counts it, and the move
+  payload carries the call's drop count to the target.
+- **Time across a move.** The move payload carries times only as store time:
+  the export's store time, and the ages of the spend window's creates and of
+  the caller timestamp clock before it. The target adds the store time that
+  passed until its restore, so neither the transfer's duration nor a
+  difference between host clocks moves them.
 - **Slice 2 gates.** A packet queued at export reaches the target's model
   session exactly once; an export racing a transcript commit keeps the cursor
   and history consistent (the cursor in the checkpoint is never behind an

@@ -6,11 +6,14 @@ package mediaworker
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/relaishq/relais/internal/realtime"
 	legacy "github.com/relaishq/relais/pkg/agent"
+	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -102,7 +105,7 @@ func TestModelBridgeBudgetRollbackRetry(t *testing.T) {
 	full := w.cfg.SnapshotLimits.MoveBytesTotal
 	w.moveBytes.Add(full)
 	require.ErrorIs(t, rig.rollback(0, y), ErrMoveBudget)
-	require.Nil(t, w.session(rig.source.id))
+	require.True(t, w.session(rig.source.id) == nil)
 	w.moveBytes.Add(-full)
 	require.NoError(t, rig.rollback(0, y))
 	next := liveModel(t, rig.adapters[0], w.session(rig.source.id))
@@ -125,10 +128,185 @@ func TestModelBridgeStaleRollbackAfterNewerExport(t *testing.T) {
 
 	err = rig.rollback(0, y)
 	require.ErrorIs(t, err, ErrStaleTenure)
-	require.Nil(t, w.session(rig.source.id))
+	require.True(t, w.session(rig.source.id) == nil)
 	noOpen(t, rig.adapters[0], 2500*time.Millisecond, "the stale rollback")
 
 	require.NoError(t, rig.rollback(0, newer))
 	next := liveModel(t, rig.adapters[0], w.session(rig.source.id))
 	require.Equal(t, uint64(3), next.req.Scope.Generation)
+}
+
+// commitCountStore counts component commits per lease owner.
+type commitCountStore struct {
+	*hostRecordingStore
+	mu      sync.Mutex
+	commits map[sessionstore.OwnerID]int
+}
+
+func (c *commitCountStore) CommitComponents(ctx context.Context, lease sessionstore.Lease, commit sessionstore.ComponentCommit) (sessionstore.ComponentTuple, error) {
+	tuple, err := c.hostRecordingStore.CommitComponents(ctx, lease, commit)
+	if err == nil {
+		c.mu.Lock()
+		if c.commits == nil {
+			c.commits = make(map[sessionstore.OwnerID]int)
+		}
+		c.commits[lease.Worker]++
+		c.mu.Unlock()
+	}
+	return tuple, err
+}
+
+func (c *commitCountStore) count(owner sessionstore.OwnerID) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.commits[owner]
+}
+
+// finishes reports whether f returns within d, and its error.
+func finishes(f func() error) chan error {
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	return done
+}
+
+func result(t *testing.T, done chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("never finished")
+		return nil
+	}
+}
+
+// A model-bridge adoption is serialized with the call's export (Codex
+// round-2 P0). B adopted X at E2 and runs generation 2.
+//
+// A duplicate ResumeSession(X, E2) is suspended after the exported-tenure
+// check, and B exports. The duplicate holds the call, so the export waits;
+// released, the duplicate finds B's live tenure and only acknowledges it,
+// and the export goes on. Without the lock the export would finish first
+// and the duplicate would reopen E2 on B. In the other order the export
+// holds the call, and a duplicate that waits for it is refused by the new
+// record. Neither duplicate publishes a checkpoint or opens a model
+// session, and B holds no tenure afterwards.
+func TestModelBridgeAdoptionSerializedWithExport(t *testing.T) {
+	for _, first := range []string{"adoption", "export"} {
+		t.Run(first+"-first", func(t *testing.T) {
+			var store *commitCountStore
+			rig := startMoveRig(t, moveRigOptions{wrap: func(h *hostRecordingStore) sessionstore.Store {
+				store = &commitCountStore{hostRecordingStore: h}
+				return store
+			}})
+			liveModel(t, rig.adapters[0], rig.source)
+			var x []byte
+			b := rig.moveBetween(t, 0, 1, func(state []byte) []byte { x = state; return state })
+			liveModel(t, rig.adapters[1], b)
+			w := rig.workers[1]
+			lease, err := rig.store.Get(context.Background(), b.id)
+			require.NoError(t, err)
+			duplicate := func() error {
+				_, err := w.ResumeSession(x, ResumeOptions{Kind: legacy.PlannedMove, Lease: lease})
+				return err
+			}
+			export := func() error { _, err := w.ExportSession(b.id); return err }
+			entered, release := make(chan struct{}), make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseOnce)
+			hook := func(string) {
+				close(entered)
+				<-release
+			}
+			var held, waiting chan error
+			if first == "adoption" {
+				w.afterTenureCheck = hook
+				held = finishes(duplicate)
+				<-entered
+				waiting = finishes(export)
+			} else {
+				w.afterExportCapture = hook
+				held = finishes(export)
+				<-entered
+				waiting = finishes(duplicate)
+			}
+			select {
+			case err := <-waiting: // not serialized: the checks below fail
+				waiting <- err
+			case <-time.After(200 * time.Millisecond):
+			}
+			releaseOnce()
+			if first == "adoption" {
+				heldErr, waitingErr := result(t, held), result(t, waiting)
+				require.NoError(t, waitingErr, "the export")
+				require.NoError(t, heldErr, "the live tenure is acknowledged")
+			} else {
+				require.NoError(t, result(t, held), "the export")
+				require.ErrorIs(t, result(t, waiting), ErrStaleTenure)
+			}
+			commits := store.count(w.OwnerID())
+			require.True(t, w.session(b.id) == nil, "B holds no tenure")
+			noOpen(t, rig.adapters[1], 2500*time.Millisecond, "the duplicate") // two renewal intervals
+			require.Equal(t, commits, store.count(w.OwnerID()), "no checkpoint after the export")
+		})
+	}
+}
+
+// Only a higher epoch supersedes a record (Codex round-2 P0). B exported Y
+// at E2, C took E3 and gave the call back to B at E4, and B exported W. A
+// delayed store reply that still names C at E3 keeps the E4 record; a
+// higher epoch, or a missing lease, ends it.
+func TestModelBridgeTenureObservation(t *testing.T) {
+	rig := startModelMoveRig(t, ModelBridgeConfig{})
+	w := rig.workers[0]
+	w.mu.Lock()
+	w.sweeping = true // no sweep: the store has no lease for this call
+	w.mu.Unlock()
+	const id = "call"
+	w.rememberExport(id, 2, []byte("Y"))
+	w.rememberExport(id, 4, []byte("W"))
+	w.observeOwner(id, 3) // C at E3, delivered late
+	require.ErrorIs(t, w.admitExportedTenure(id, 4, []byte("Z")), ErrStaleTenure, "a duplicate Z at E4")
+	w.observeOwnerErr(id, 4, errors.New("store unavailable"))
+	require.ErrorIs(t, w.admitExportedTenure(id, 4, []byte("Z")), ErrStaleTenure, "a failed read is no evidence")
+	w.observeOwner(id, 4)
+	require.ErrorIs(t, w.admitExportedTenure(id, 4, []byte("Z")), ErrStaleTenure, "the same epoch is no evidence")
+	w.observeOwnerErr(id, 4, sessionstore.ErrNotFound)
+	require.NoError(t, w.admitExportedTenure(id, 4, []byte("Z")), "no lease")
+	w.rememberExport(id, 4, []byte("W"))
+	w.observeOwner(id, 5)
+	require.NoError(t, w.admitExportedTenure(id, 4, []byte("Z")), "a higher epoch")
+}
+
+// A record stays while the store still shows its tenure, however long
+// (Codex round-2 P0). Exact rollbacks that renew the lease and then fail
+// before registration keep it alive; sweeps triggered by later exports read
+// the store and keep the record, so an older same-epoch adoption is still
+// refused.
+func TestModelBridgeTenureKeptWhileLeaseRenewed(t *testing.T) {
+	rig := startModelMoveRig(t, ModelBridgeConfig{})
+	w := rig.workers[0]
+	liveModel(t, rig.adapters[0], rig.source)
+	y, err := w.ExportSession(rig.source.id)
+	require.NoError(t, err)
+	stale := rewriteExport(t, y, func(s *snapshot) { s.AgentMoveOnly.Model.Revoked = nil })
+	rig.store.setRefuse(func(v2Envelope) bool { return true }) // persistence fails after the renewal
+	for range 3 {
+		before, err := rig.store.Get(context.Background(), rig.source.id)
+		require.NoError(t, err)
+		require.Error(t, rig.rollback(0, y))
+		after, err := rig.store.Get(context.Background(), rig.source.id)
+		require.NoError(t, err)
+		require.True(t, after.ExpiresAt.After(before.ExpiresAt), "precondition: the rollback renewed the lease")
+		require.True(t, w.session(rig.source.id) == nil)
+	}
+	rig.store.setRefuse(nil)
+	w.mu.Lock()
+	w.sweeping = true
+	w.running.Add(1)
+	w.mu.Unlock()
+	func() { defer w.running.Done(); w.sweepExported() }()
+	require.ErrorIs(t, rig.rollback(0, stale), ErrStaleTenure)
+	noOpen(t, rig.adapters[0], 500*time.Millisecond, "the stale adoption")
+	require.NoError(t, rig.rollback(0, y), "the exact rollback")
 }

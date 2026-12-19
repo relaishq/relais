@@ -9,9 +9,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -455,6 +455,12 @@ type cursorStore struct {
 	inspected int
 	errs      []error
 	behind    []string
+	// Armed, the first commit whose tuple holds more than baseline
+	// transcripts reports their count on contest once it committed, and
+	// returns only after release closes.
+	contest  chan int
+	baseline int
+	release  chan struct{}
 }
 
 func (c *cursorStore) CommitComponents(ctx context.Context, lease sessionstore.Lease, commit sessionstore.ComponentCommit) (sessionstore.ComponentTuple, error) {
@@ -462,23 +468,38 @@ func (c *cursorStore) CommitComponents(ctx context.Context, lease sessionstore.L
 	if err != nil {
 		return tuple, err
 	}
-	n, inspectErr := c.inspect(ctx, lease.SessionID)
+	// The committed tuple itself, not a later read that may race the
+	// session's end.
+	n, inspectErr := c.inspect(tuple)
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if inspectErr != nil {
 		c.errs = append(c.errs, inspectErr)
 	} else if n > 0 {
 		c.inspected++
 	}
+	contest := c.contest
+	if contest != nil && n > c.baseline {
+		c.contest = nil
+	} else {
+		contest = nil
+	}
+	c.mu.Unlock()
+	if contest != nil {
+		contest <- n
+		<-c.release
+	}
 	return tuple, nil
 }
 
-func (c *cursorStore) inspect(ctx context.Context, id string) (int, error) {
-	stored, err := c.ReadComponents(ctx, id)
-	if err != nil {
-		return 0, err
-	}
-	data, err := ComponentSnapshot(stored)
+func (c *cursorStore) arm(baseline int) (contest chan int, release chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.contest, c.baseline, c.release = make(chan int, 1), baseline, make(chan struct{})
+	return c.contest, c.release
+}
+
+func (c *cursorStore) inspect(tuple sessionstore.ComponentTuple) (int, error) {
+	data, err := ComponentSnapshot(tuple)
 	if err != nil {
 		return 0, err
 	}
@@ -515,9 +536,10 @@ func (c *cursorStore) check(what string, snap *snapshot) (int, error) {
 // ADR 0021 gate: an export racing a transcript commit keeps the cursor and
 // the history consistent. Each caller packet is handed to the model, then
 // the model transcribes it; history transactions commit the transcript
-// while packets go on, and the export lands among them. No durable
-// checkpoint and not the export holds a transcript of a packet above its
-// cursor.
+// while packets go on. A commit barrier holds the first history transaction
+// with new transcripts after it committed, before the worker learns its
+// result, and the export runs inside that window. Neither that committed
+// tuple nor the export holds a transcript of a packet above its cursor.
 func TestModelBridgeExportRacesTranscriptCommit(t *testing.T) {
 	var store *cursorStore
 	rig := startModelMoveRig(t, ModelBridgeConfig{}, func(h *hostRecordingStore) sessionstore.Store {
@@ -537,6 +559,9 @@ func TestModelBridgeExportRacesTranscriptCommit(t *testing.T) {
 		speak(seq)
 		time.Sleep(20 * time.Millisecond)
 	}
+	contest, release := store.arm(len(durableModelHistory(t, s)))
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
@@ -550,20 +575,40 @@ func TestModelBridgeExportRacesTranscriptCommit(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	time.Sleep(300 * time.Millisecond)
-	state, err := rig.workers[0].ExportSession(s.id)
+	var contested int
+	select {
+	case contested = <-contest:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no history transaction committed new transcripts")
+	}
+	type result struct {
+		state []byte
+		err   error
+	}
+	exported := make(chan result, 1)
+	go func() {
+		state, err := rig.workers[0].ExportSession(s.id)
+		exported <- result{state, err}
+	}()
+	var r result
+	select {
+	case r = <-exported: // the export did not wait for the transaction
+		releaseOnce()
+	case <-time.After(200 * time.Millisecond): // it waits: let the transaction finish
+		releaseOnce()
+		r = <-exported
+	}
 	close(stop)
 	<-done
+	require.NoError(t, r.err)
+	snap, err := decodeSnapshot(r.state)
 	require.NoError(t, err)
-	snap, err := decodeSnapshot(state)
+	n, err := store.check("export", snap)
 	require.NoError(t, err)
-	exported, err := store.check("export", snap)
-	require.NoError(t, err)
-	require.Positive(t, exported, "precondition: the export holds transcripts")
+	require.GreaterOrEqual(t, n, contested, "the export holds the contested transcripts")
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	require.Empty(t, store.errs)
-	require.Positive(t, store.inspected, "durable checkpoints holding transcripts were checked")
 	require.Empty(t, store.behind)
 }
 
@@ -614,13 +659,17 @@ func TestModelBridgeExportFitsRestoreMailbox(t *testing.T) {
 		payload[0], payload[1], payload[2] = 0xf8, byte(seq>>8), byte(seq)
 		handPayload(rig.source, 42, seq, payload)
 	}
+	drops := rig.workers[0].AgentStats().InputDrops
 	var exported *modelMove
 	target := rig.move(t, func(state []byte) []byte {
 		_, exported = exportedModel(t, state)
 		return state
 	})
 	require.Equal(t, []uint64{2, 3, 4, 5, 6, 7, 8, 9, 10}, seqs(packetsOf(exported.Audio)))
-	readModel(rig.source, func(m *modelHost) { require.Equal(t, uint64(1), m.dropped, "the oldest is dropped and counted") })
+	require.Equal(t, drops+1, rig.workers[0].AgentStats().InputDrops, "the source worker counts the cut")
+	status, err := rig.workers[1].ModelBridgeStatus(target.id)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), status.InputDrops, "the restored model reports it")
 	heard(t, liveModel(t, rig.adapters[1], target), []uint64{2, 3, 4, 5, 6, 7, 8, 9, 10})
 }
 
@@ -632,6 +681,8 @@ func TestModelBridgeOpenCompletingAfterCapture(t *testing.T) {
 	for _, exported := range []bool{true, false} {
 		t.Run(map[bool]string{true: "export", false: "failed-export"}[exported], func(t *testing.T) {
 			hold := make(chan struct{})
+			releaseOpen := sync.OnceFunc(func() { close(hold) })
+			t.Cleanup(releaseOpen) // before any assertion: the scripted Open ignores cancellation
 			rig := startMoveRig(t, moveRigOptions{prepare: func(i int, a *scriptAdapter) {
 				if i == 0 {
 					a.hold = hold
@@ -643,17 +694,20 @@ func TestModelBridgeOpenCompletingAfterCapture(t *testing.T) {
 			for seq := uint16(1); seq <= 3; seq++ {
 				handAudio(s, 42, seq)
 			}
-			state, release, err := s.export()
-			require.NoError(t, err)
-			close(hold)
-			require.Eventually(t, func() bool {
-				var live bool
-				readModel(s, func(m *modelHost) { live = m.live != nil })
-				return live
-			}, 5*time.Second, 5*time.Millisecond, "the Open completed under the fence")
-			time.Sleep(100 * time.Millisecond)
-			require.Empty(t, open.session.received(), "the fence holds the captured queue")
+			openUnderFence := func() {
+				releaseOpen()
+				require.Eventually(t, func() bool {
+					var live bool
+					readModel(s, func(m *modelHost) { live = m.live != nil })
+					return live
+				}, 5*time.Second, 5*time.Millisecond, "the Open completed under the fence")
+				time.Sleep(100 * time.Millisecond)
+				require.Empty(t, open.session.received(), "the fence holds the captured queue")
+			}
 			if !exported {
+				_, release, err := s.export()
+				require.NoError(t, err)
+				openUnderFence()
 				s.mu.Lock()
 				s.fenced.Store(false)
 				s.unit.agent.paused = false
@@ -662,12 +716,8 @@ func TestModelBridgeOpenCompletingAfterCapture(t *testing.T) {
 				heard(t, open, []uint64{1, 2, 3})
 				return
 			}
-			rig.workers[0].rememberExport(s, state)
-			s.endModelAtExport()
-			s.close()
-			release()
-			target, err := rig.resumeOn(1, state)
-			require.NoError(t, err)
+			rig.workers[0].afterExportCapture = func(string) { openUnderFence() }
+			target := rig.move(t, nil)
 			heard(t, liveModel(t, rig.adapters[1], target), []uint64{1, 2, 3})
 			require.Empty(t, open.session.received())
 		})
@@ -682,23 +732,32 @@ func sentAudio(s *session) (packets uint64, last uint32, index uint64) {
 }
 
 // The caller's RTP timestamps go on across a move: the target's first model
-// packet is later than the source's last, as its sequence number is.
+// packet is later than the source's last, as its sequence number is, by
+// the real silence. The store clock runs 5 s behind both workers, which
+// adds no false gap.
 func TestModelBridgeMoveContinuesCallerTimestamps(t *testing.T) {
-	rig := startModelMoveRig(t, ModelBridgeConfig{})
+	rig := startMoveRig(t, moveRigOptions{wrap: func(h *hostRecordingStore) sessionstore.Store {
+		store := &clockStore{hostRecordingStore: h}
+		store.offset.Store(int64(-5 * time.Second))
+		return store
+	}})
 	open := liveModel(t, rig.adapters[0], rig.source)
 	for _, p := range realtimetest.FixtureM(5, realtimetest.TOC20ms) {
 		open.sink.Audio(open.req.Scope, realtime.Packet{Payload: p})
 	}
 	require.Eventually(t, func() bool { n, _, _ := sentAudio(rig.source); return n == 5 }, 5*time.Second, 5*time.Millisecond)
 	_, sourceTS, sourceIndex := sentAudio(rig.source)
+	lastSent := time.Now()
 	time.Sleep(300 * time.Millisecond) // the caller hears silence
 	target := rig.move(t, nil)
 	next := liveModel(t, rig.adapters[1], target)
 	next.sink.Audio(next.req.Scope, realtime.Packet{Payload: realtimetest.FixtureM(1, realtimetest.TOC20ms)[0]})
 	require.Eventually(t, func() bool { n, _, _ := sentAudio(target); return n == 6 }, 5*time.Second, 5*time.Millisecond)
 	_, targetTS, targetIndex := sentAudio(target)
+	silence := time.Since(lastSent)
 	require.Equal(t, sourceIndex+1, targetIndex)
 	require.Greater(t, int32(targetTS-sourceTS), int32(300*48), "the timestamp moved on by at least the silence")
+	require.Less(t, int32(targetTS-sourceTS), int32(rtpClockTicks(silence+100*time.Millisecond)), "and by no more than the real silence")
 }
 
 // The rolling spend window counts the source's creates: with one create
@@ -717,15 +776,22 @@ func TestModelBridgeMoveKeepsSpendWindow(t *testing.T) {
 
 // ADR 0021 backlog: queued audio goes to the model at up to 2x real time,
 // and a packet the adapter's full queue refuses stays queued, so none is
-// lost. 200 packets of 10 ms (the 2 s bound) against a 100-slot queue.
+// lost. 200 packets of 10 ms (the 2 s bound) against a 100-slot queue, on
+// the model host's clock: one packet each 5 ms. After a refusal, and after
+// a reconnect, the pace starts again; neither stall earns a burst.
 func TestModelBridgeBacklogPacedAndKept(t *testing.T) {
 	hold := make(chan struct{})
-	rig := startMoveRig(t, moveRigOptions{prepare: func(i int, a *scriptAdapter) {
+	releaseOpen := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(releaseOpen)
+	rig := startMoveRig(t, moveRigOptions{budget: ModelBridgeConfig{Backoff: []time.Duration{10 * time.Millisecond}}, prepare: func(i int, a *scriptAdapter) {
 		if i == 0 {
 			a.hold, a.capacity = hold, 100
 		}
 	}})
 	s := rig.source
+	clock := &fakeClock{}
+	clock.set(time.Unix(1_700_000_000, 0))
+	useClock(s, clock)
 	open := rig.adapters[0].next(t)
 	t.Cleanup(open.session.Close)
 	want := make([]uint64, 200)
@@ -734,21 +800,57 @@ func TestModelBridgeBacklogPacedAndKept(t *testing.T) {
 		handPayload(s, 42, seq, audio10ms(seq))
 		want[i] = uint64(seq)
 	}
-	close(hold)
-	require.Eventually(t, func() bool {
-		open.session.mu.Lock()
-		defer open.session.mu.Unlock()
-		return open.session.refused > 0
-	}, 5*time.Second, 5*time.Millisecond, "the adapter queue filled")
-	open.session.mu.Lock()
-	at := slices.Clone(open.session.at)
-	open.session.mu.Unlock()
-	require.Len(t, at, 100)
-	for k := range at {
-		require.GreaterOrEqual(t, at[k].Sub(at[0]), time.Duration(k)*5*time.Millisecond-time.Millisecond, "packet %d ahead of 2x real time", k)
+	releaseOpen()
+	waitLive := func(live bool) {
+		require.Eventually(t, func() bool {
+			var now bool
+			readModel(s, func(m *modelHost) { now = m.live != nil })
+			return now == live
+		}, 5*time.Second, time.Millisecond)
 	}
+	// feed runs the feed at the clock's time, as the feed loop does: both
+	// see the same time, so it is deterministic which packets are due.
+	feed := func() {
+		s.mu.Lock()
+		s.feedModelLocked(clock.now())
+		s.mu.Unlock()
+	}
+	paced := func(o scriptOpen, from, n int) {
+		t.Helper()
+		for k := range n {
+			if k > 0 {
+				clock.add(5 * time.Millisecond)
+			}
+			feed()
+			require.Len(t, o.session.received(), from+k+1, "after %d steps of 5 ms", k)
+		}
+	}
+	waitLive(true)
+	paced(open, 0, 100)
+
+	clock.add(5 * time.Millisecond)
+	feed()
+	require.Len(t, open.session.received(), 100, "the adapter queue is full")
+	open.session.mu.Lock()
+	refused := open.session.refused
+	open.session.mu.Unlock()
+	require.Positive(t, refused)
+	clock.add(50 * time.Millisecond) // the stall
 	open.session.consume()
-	heard(t, open, want)
+	paced(open, 100, 3)
+
+	open.session.drop(realtime.NewFailure(realtime.ReasonConnectionLost, "test_drop"))
+	waitLive(false)
+	clock.add(time.Second) // the reconnect
+	next := rig.adapters[0].next(t)
+	t.Cleanup(next.session.Close)
+	waitLive(true)
+	paced(next, 0, 3)
+	for range 200 {
+		clock.add(5 * time.Millisecond)
+		feed()
+	}
+	require.Equal(t, want, append(seqs(open.session.received()), seqs(next.session.received())...), "every packet once, in order")
 	readModel(s, func(m *modelHost) {
 		require.Zero(t, m.dropped)
 		require.Empty(t, m.input)
@@ -766,7 +868,15 @@ func TestModelBridgeMoveRejectsMalformedModelState(t *testing.T) {
 		"above-high":      func(s *snapshot) { s.AgentMoveOnly.Model.Audio[1].Index = 6 },
 		"not-received":    func(s *snapshot) { s.AgentMoveOnly.Model.Audio[0].Index = 4 },
 		"at-cursor":       func(s *snapshot) { s.AgentMoveOnly.Model.Audio[0].Index = 2 },
-		"future-create":   func(s *snapshot) { s.AgentMoveOnly.Model.Recent[0] = -time.Second },
+		"cursor-not-received": func(s *snapshot) {
+			s.State.Agent.Progress.Index = 4 // high 5, queued 3 and 5: 4 never arrived
+		},
+		"old-format": func(s *snapshot) {
+			// A 1788dc0 payload: no version, Started or window fields.
+			m := s.AgentMoveOnly.Model
+			m.Version, m.Started, m.Recent, m.Clock, m.At = 0, false, nil, nil, time.Time{}
+		},
+		"future-create": func(s *snapshot) { s.AgentMoveOnly.Model.Recent[0] = -time.Second },
 		"extra-creates": func(s *snapshot) {
 			m := s.AgentMoveOnly.Model
 			m.Recent = append(m.Recent, 0, 0)
@@ -801,4 +911,68 @@ func TestModelBridgeMoveRejectsMalformedModelState(t *testing.T) {
 			noOpen(t, rig.adapters[1], 100*time.Millisecond, "a refused restore")
 		})
 	}
+}
+
+// A packet reordered below the cursor is legitimate queued audio: it was
+// authenticated after the model heard a later one.
+func TestModelBridgeMoveKeepsReorderedAudio(t *testing.T) {
+	rig := startModelMoveRig(t, ModelBridgeConfig{Backoff: []time.Duration{time.Hour}})
+	open := liveModel(t, rig.adapters[0], rig.source)
+	handAudio(rig.source, 42, 1)
+	handAudio(rig.source, 42, 3)
+	dropModel(t, rig.source, open)
+	handAudio(rig.source, 42, 2) // late
+	target := rig.move(t, nil)
+	heard(t, liveModel(t, rig.adapters[1], target), []uint64{2})
+}
+
+// clockStore offsets the store clock the workers read.
+type clockStore struct {
+	*hostRecordingStore
+	offset atomic.Int64
+}
+
+func (c *clockStore) Clock(ctx context.Context, id string) (time.Time, error) {
+	now, err := c.hostRecordingStore.Clock(ctx, id)
+	return now.Add(time.Duration(c.offset.Load())), err
+}
+
+// The rolling window's ages count the transfer, in store time: a create
+// 58 s old at export, with 3 s of store time to the restore, is 61 s old and
+// outside a 60 s window, so the target opens the next generation.
+func TestModelBridgeMoveSpendAgesCountTransfer(t *testing.T) {
+	var store *clockStore
+	rig := startMoveRig(t, moveRigOptions{budget: ModelBridgeConfig{CreatesPerWindow: 1, Window: time.Minute},
+		wrap: func(h *hostRecordingStore) sessionstore.Store {
+			store = &clockStore{hostRecordingStore: h}
+			return store
+		}})
+	liveModel(t, rig.adapters[0], rig.source)
+	readModel(rig.source, func(m *modelHost) {
+		require.Len(t, m.recent, 1)
+		m.recent[0] = time.Now().Add(-58 * time.Second)
+	})
+	state, err := rig.workers[0].ExportSession(rig.source.id)
+	require.NoError(t, err)
+	store.offset.Store(int64(3 * time.Second)) // the transfer
+	target, err := rig.resumeOn(1, state)
+	require.NoError(t, err)
+	next := liveModel(t, rig.adapters[1], target)
+	require.Equal(t, uint64(2), next.req.Scope.Generation)
+	status, err := rig.workers[1].ModelBridgeStatus(target.id)
+	require.NoError(t, err)
+	require.Empty(t, status.Unavailable)
+}
+
+// The caller timestamp clock crosses hosts as a duration before the
+// export's store time. With the source and target clocks 5 s apart and 1 s
+// of store time between export and restore, a packet due 300 ms before the
+// export is due 1.3 s before the restore on the target's own clock.
+func TestModelBridgeMoveClockAcrossSkewedHosts(t *testing.T) {
+	source := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	exportStore := source // the source agrees with the store
+	due := source.Add(-300 * time.Millisecond)
+	ago := source.Sub(due)
+	target := moveClock{local: source.Add(5*time.Second + time.Second), store: exportStore.Add(time.Second)}
+	require.Equal(t, 1300*time.Millisecond, target.local.Sub(target.before(exportStore, ago)), "no false gap")
 }

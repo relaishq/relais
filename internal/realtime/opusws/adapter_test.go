@@ -586,3 +586,65 @@ func TestAuthorizeAfterTLSHandshake(t *testing.T) {
 		t.Fatal("authorized before the TLS handshake")
 	}
 }
+
+// testSession builds a session around conn with no reader.
+func testSession(conn net.Conn, sink realtime.Sink) *session {
+	return &session{scope: scope, sink: sink, conn: conn, audio: make(chan []byte, 4), control: make(chan ws.Frame, 4), done: make(chan struct{}), writerDone: make(chan struct{})}
+}
+
+// Once the writer has failed, no frame can carry a packet: WriteAudio
+// refuses it, so the host keeps it for the next generation.
+func TestWriteAudioRefusedAfterWriterFails(t *testing.T) {
+	client, server := net.Pipe()
+	_ = server.Close()
+	s := testSession(client, realtimetest.NewSink())
+	go s.write()
+	t.Cleanup(func() { close(s.done); <-s.writerDone })
+	if !s.WriteAudio(realtime.Packet{Payload: []byte{realtimetest.TOC20ms}}) {
+		t.Fatal("the first packet was refused")
+	}
+	if !realtimetest.WaitFor(3*time.Second, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.failure != nil
+	}) {
+		t.Fatal("the writer did not fail")
+	}
+	if s.WriteAudio(realtime.Packet{Payload: []byte{realtimetest.TOC20ms}}) {
+		t.Fatal("a packet was accepted after the writer failed")
+	}
+}
+
+// blockingSink holds its first event until release closes.
+type blockingSink struct {
+	*realtimetest.Sink
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (b *blockingSink) Event(sc realtime.Scope, ev realtime.Event) {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	b.Sink.Event(sc, ev)
+}
+
+// A finishing session tells its sink before it is done; the host's sink
+// callback may wait for the lock the host holds while it writes audio.
+// From the start of finish, WriteAudio refuses packets.
+func TestWriteAudioRefusedWhileFinishing(t *testing.T) {
+	client, server := net.Pipe()
+	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+	sink := &blockingSink{Sink: realtimetest.NewSink(), entered: make(chan struct{}), release: make(chan struct{})}
+	s := testSession(client, sink)
+	finished := make(chan struct{})
+	go func() { defer close(finished); s.finish(nil) }()
+	<-sink.entered
+	refused := !s.WriteAudio(realtime.Packet{Payload: []byte{realtimetest.TOC20ms}})
+	close(sink.release)
+	<-finished
+	if !refused {
+		t.Fatal("a packet was accepted while the session was finishing")
+	}
+}

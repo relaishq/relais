@@ -236,14 +236,29 @@ func (w *Worker) exportSession(sessionID string) ([]byte, func(), error) {
 	if sess == nil {
 		return nil, func() {}, ErrUnknownSession
 	}
+	sess.mu.Lock()
+	model := sess.modelHostLocked() != nil && w.cfg.Relay != nil
+	epoch := sess.unit.lease.Epoch
+	sess.mu.Unlock()
+	if model {
+		// From capture to removal, serialized with the call's adoptions.
+		unlock := w.lockCall(sessionID)
+		defer unlock()
+		if w.session(sessionID) != sess {
+			return nil, func() {}, ErrUnknownSession
+		}
+	}
 	state, release, err := sess.export()
 	if err != nil {
 		return nil, release, err
 	}
-	// Before the session leaves the worker map, so that no adoption can
-	// slip between them.
-	w.rememberExport(sess, state)
-	sess.endModelAtExport()
+	if model {
+		if w.afterExportCapture != nil {
+			w.afterExportCapture(sessionID)
+		}
+		w.rememberExport(sessionID, epoch, state)
+		sess.endModelAtExport()
+	}
 	sess.close() // fenced: its close_notify never leaves the worker
 	return state, release, nil
 }
@@ -282,8 +297,22 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 	if err != nil {
 		return "", err
 	}
-	if err := w.admitExportedTenure(snap.State.ID, opts.Lease.Epoch, state); err != nil {
-		return "", err
+	if v2 := snap.State.Agent.V2; v2 != nil && v2.Model != nil && w.cfg.Relay != nil {
+		// Through persistence and registration, serialized with the call's
+		// export (lockCall).
+		unlock := w.lockCall(snap.State.ID)
+		defer unlock()
+		if err := w.admitExportedTenure(snap.State.ID, opts.Lease.Epoch, state); err != nil {
+			return "", err
+		}
+		if w.afterTenureCheck != nil {
+			w.afterTenureCheck(snap.State.ID)
+		}
+		defer func() {
+			if resumeErr == nil {
+				w.observeOwner(snap.State.ID, opts.Lease.Epoch)
+			}
+		}()
 	}
 	if path := snap.State.ICE.Relay; path != nil {
 		w.mu.Lock()
@@ -329,9 +358,10 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 			current, err := w.cfg.Relay.Owners.Get(ctx, snap.State.ID)
 			cancel()
 			if err != nil {
+				w.observeOwnerErr(snap.State.ID, opts.Lease.Epoch, err)
 				return "", err
 			}
-			w.observeOwner(current)
+			w.observeOwner(snap.State.ID, current.Epoch)
 			if current.Worker != opts.Lease.Worker || current.Epoch != opts.Lease.Epoch {
 				return "", sessionstore.ErrLeaseLost
 			}

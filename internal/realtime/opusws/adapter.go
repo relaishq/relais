@@ -233,6 +233,7 @@ type session struct {
 	mu       sync.Mutex
 	closing  bool
 	finished bool
+	stopped  bool              // the writer sends no more audio
 	failure  *realtime.Failure // first failure seen by the writer
 	result   realtime.Result
 
@@ -438,6 +439,7 @@ func (s *session) write() {
 		}
 		if err := s.writeFrame(f); err != nil {
 			s.mu.Lock()
+			s.stopped = true
 			if s.failure == nil && !s.closing {
 				s.failure = realtime.NewFailure(realtime.ReasonConnectionLost, "write_failed")
 			}
@@ -449,6 +451,9 @@ func (s *session) write() {
 		if f.Header.OpCode == ws.OpClose {
 			// A sent close frame is the last frame: queued audio is
 			// discarded, so no caller media follows it on the wire.
+			s.mu.Lock()
+			s.stopped = true
+			s.mu.Unlock()
 			<-s.done
 			return
 		}
@@ -505,13 +510,15 @@ func (s *session) finish(f *realtime.Failure) {
 }
 
 // WriteAudio sends one raw Opus packet per binary frame: the caller's RTP
-// payload, unchanged.
+// payload, unchanged. It refuses the packet once the session is closing or
+// has finished, or its writer has stopped: no frame would carry it. The
+// session counts finished as soon as it ends, before its sink hears it.
 func (s *session) WriteAudio(p realtime.Packet) bool {
-	select {
-	case <-s.done:
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.finished || s.stopped {
 		s.dropped.Add(1)
 		return false
-	default:
 	}
 	select {
 	case s.audio <- slices.Clone(p.Payload):
