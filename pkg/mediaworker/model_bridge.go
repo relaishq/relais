@@ -114,6 +114,7 @@ type modelHost struct {
 	stale     uint64      // sink callbacks dropped for an old scope
 	dropped   uint64      // caller packets not handed to a model session
 	oversize  uint64      // model packets over the RTP MTU, dropped
+	warning   string      // the last vendor warning: an adapter's internal code
 }
 
 func newModelHost(cfg agenthost.ModelBridge, budget ModelBridgeConfig, initialTS uint32) *modelHost {
@@ -587,8 +588,12 @@ func (k modelSink) Event(scope realtime.Scope, ev realtime.Event) {
 	s := k.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if m := s.unit.agent.v2.model; scope != m.current {
+	m := s.unit.agent.v2.model
+	switch {
+	case scope != m.current:
 		m.stale++
+	case ev.Kind == realtime.EventWarning:
+		m.warning = ev.Warning
 	}
 	// Transcripts and history are slice 2. Failures arrive through Result.
 }
@@ -604,6 +609,7 @@ type ModelBridgeStatus struct {
 	Unavailable       string                   `json:"unavailable,omitempty"`
 	StaleCallbacks    uint64                   `json:"stale_callbacks"`
 	OversizedPackets  uint64                   `json:"oversized_packets"`
+	Warning           string                   `json:"warning,omitempty"` // the last vendor warning, as an internal code
 	InputDrops        uint64                   `json:"input_drops"`
 	Playout           realtime.PlayoutCounters `json:"playout"`
 }
@@ -614,7 +620,7 @@ func (s *session) modelStatusLocked() *ModelBridgeStatus {
 		return nil
 	}
 	status := &ModelBridgeStatus{Adapter: m.state.Adapter, Generation: m.state.Generation, Epoch: m.state.Epoch, Creates: m.state.Creates, Live: m.live != nil,
-		Unavailable: m.state.Unavailable, StaleCallbacks: m.stale, OversizedPackets: m.oversize, InputDrops: m.dropped, Playout: m.playout.Counters()}
+		Unavailable: m.state.Unavailable, StaleCallbacks: m.stale, OversizedPackets: m.oversize, Warning: m.warning, InputDrops: m.dropped, Playout: m.playout.Counters()}
 	if d := s.unit.checkpoint.durableAgent.V2; d != nil && d.Model != nil {
 		status.DurableGeneration = d.Model.Generation
 	}
