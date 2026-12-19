@@ -47,12 +47,12 @@ func DefaultPlayoutConfig(framing string) PlayoutConfig {
 
 // PlayoutCounters count every packet that is not sent.
 type PlayoutCounters struct {
-	Stale     uint64 // from another generation
-	Invalid   uint64 // failed Opus framing validation
-	Late      uint64 // sequence below the playout point
-	Duplicate uint64
-	Overflow  uint64
-	Skipped   uint64 // sequence numbers never received before the reorder deadline
+	Stale     uint64 `json:"stale"`   // from another generation
+	Invalid   uint64 `json:"invalid"` // failed Opus framing validation
+	Late      uint64 `json:"late"`    // sequence below the playout point
+	Duplicate uint64 `json:"duplicate"`
+	Overflow  uint64 `json:"overflow"`
+	Skipped   uint64 `json:"skipped"` // sequence numbers never received before the reorder deadline
 }
 
 // PlayoutSend is one packet to send to the caller now.
