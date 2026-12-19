@@ -115,8 +115,11 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		}
 	}
 	if reg.Model != nil {
-		if reg.Model.Adapter == nil || !s.componentMode || s.worker.cfg.Relay == nil {
-			return s.agentError(fmt.Errorf("%w: model bridge requires split checkpoints and a relay", agent.ErrIncompatibleAgent))
+		if err := validateModelRegistration(reg, s.componentMode); err != nil {
+			return s.agentError(err)
+		}
+		if s.worker.cfg.Relay == nil {
+			return s.agentError(fmt.Errorf("%w: model bridge requires a relay", agent.ErrIncompatibleAgent))
 		}
 	}
 	if reg.Name == "" || reg.Name == "echo" || reg.Name == "demo" || reg.Factory == nil ||

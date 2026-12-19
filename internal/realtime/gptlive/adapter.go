@@ -307,6 +307,11 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 	if !a.variant.noBearer {
 		a.cfg.Key.SetAuthorization(hreq.Header)
 	}
+	// The host's last permit check, after ICE gathering and immediately
+	// before the create.
+	if req.Authorize != nil && req.Authorize() != nil {
+		return "", "", realtime.NewFailure(realtime.ReasonNetwork, "not_authorized")
+	}
 	resp, err := a.client.Do(hreq)
 	if err != nil {
 		switch {

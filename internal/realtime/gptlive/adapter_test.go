@@ -564,3 +564,30 @@ func TestTerminalEventBeatsPeerClose(t *testing.T) {
 		}
 	})
 }
+
+// The host's last permit check runs after ICE gathering, immediately before
+// the create; a refusal there sends nothing.
+func TestAuthorizeRefusalSendsNoCreate(t *testing.T) {
+	h := newHarness(t, gptlivefake.Options{}, Config{})
+	var calls atomic.Int32
+	_, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error {
+		calls.Add(1)
+		return errors.New("permit expired")
+	}}, h.sink)
+	var f *realtime.Failure
+	if !errors.As(err, &f) {
+		t.Fatalf("Open = %v, want a failure", err)
+	}
+	if calls.Load() != 1 || h.fake.Requests() != 0 {
+		t.Fatalf("authorize calls %d, vendor requests %d; want 1 and 0", calls.Load(), h.fake.Requests())
+	}
+	h2 := newHarness(t, gptlivefake.Options{}, Config{})
+	s, err := h2.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error { calls.Add(1); return nil }}, h2.sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	if calls.Load() != 2 || h2.fake.Requests() != 1 {
+		t.Fatalf("authorize calls %d, vendor requests %d; want 2 and 1", calls.Load(), h2.fake.Requests())
+	}
+}

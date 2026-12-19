@@ -468,3 +468,21 @@ func TestNoAudioAfterCloseFrame(t *testing.T) {
 		}
 	}
 }
+
+// The host's last permit check runs immediately before the dial; a refusal
+// there sends nothing.
+func TestAuthorizeRefusalSendsNoRequest(t *testing.T) {
+	h := newHarness(t, opuswsfake.Options{}, Config{})
+	calls := 0
+	_, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error {
+		calls++
+		return errors.New("permit expired")
+	}}, h.sink)
+	var f *realtime.Failure
+	if !errors.As(err, &f) {
+		t.Fatalf("Open = %v, want a failure", err)
+	}
+	if calls != 1 || h.fake.Requests() != 0 {
+		t.Fatalf("authorize calls %d, vendor requests %d; want 1 and 0", calls, h.fake.Requests())
+	}
+}

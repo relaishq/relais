@@ -59,6 +59,7 @@ type relayTopology struct {
 	checkpointEnvelope   mediaworker.CheckpointEnvelope
 	newWorker            func(mediaworker.Config) (*mediaworker.Worker, error)
 	splitCheckpoints     bool
+	renewInterval        time.Duration
 
 	frames                              framecache.Store
 	disableFrameCache, disableResumePLI bool
@@ -77,7 +78,7 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 		topology.frames = framecache.NewMemory(framecache.Limits{})
 	}
 	topology.disableFrameCache, topology.disableResumePLI = opts.DisableFrameCache, opts.DisableResumePLI
-	topology.splitCheckpoints = opts.SplitCheckpoints
+	topology.splitCheckpoints, topology.renewInterval = opts.SplitCheckpoints, opts.LeaseRenewInterval
 	r, err := relay.New(relay.Config{
 		PublicAddr:    "127.0.0.1:0",
 		WorkerAddr:    "127.0.0.1:0",
@@ -127,10 +128,11 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 			SnapshotLimits:         harnessSnapshotLimits(opts.SnapshotInterval),
 			SplitCheckpoints:       opts.SplitCheckpoints,
 			Relay: &mediaworker.RelayConfig{
-				DialOut:    dialOut,
-				Addr:       r.WorkerAddr(),
-				PublicAddr: r.PublicAddr(),
-				Owners:     topology.owners,
+				DialOut:            dialOut,
+				Addr:               r.WorkerAddr(),
+				PublicAddr:         r.PublicAddr(),
+				Owners:             topology.owners,
+				LeaseRenewInterval: opts.LeaseRenewInterval,
 			},
 		})
 		if err != nil {

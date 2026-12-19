@@ -1,6 +1,7 @@
 package mediaworker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/relaishq/relais/internal/agenthost"
 	"github.com/relaishq/relais/internal/realtime"
+	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 )
 
@@ -34,6 +36,9 @@ type ModelBridgeConfig struct {
 	// Backoff is the wait before each retry after a retryable model drop
 	// (default 0.5 s, 1 s, 2 s; the last value repeats).
 	Backoff []time.Duration
+	// OpenTimeout bounds each model open (default 10 s). After an ambiguous
+	// create the next one waits until this deadline has passed.
+	OpenTimeout time.Duration
 }
 
 func (c ModelBridgeConfig) defaults() ModelBridgeConfig {
@@ -48,6 +53,9 @@ func (c ModelBridgeConfig) defaults() ModelBridgeConfig {
 	}
 	if len(c.Backoff) == 0 {
 		c.Backoff = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
+	}
+	if c.OpenTimeout <= 0 {
+		c.OpenTimeout = 10 * time.Second
 	}
 	return c
 }
@@ -68,9 +76,21 @@ type modelBridgeState struct {
 	Unavailable string `json:"u,omitempty"` // failure class once the model is gone for good
 }
 
+// modelPermit is a renewal-derived permit for one (epoch, generation). It
+// comes only from a renewal issued after that generation's intent: a
+// renewal captures the generation and grant sequence at its request start,
+// and its reply counts only if neither changed. A failed renewal or the end
+// of a scope drops the permit and advances the sequence (ADR 0014: a new
+// generation cannot borrow an old generation's renewal).
 type modelPermit struct {
-	epoch    uint64
-	deadline time.Time
+	epoch      uint64
+	generation uint64
+	deadline   time.Time
+}
+
+// modelRenewal is what a renewal captured at its request start.
+type modelRenewal struct {
+	generation, seq uint64
 }
 
 type modelHost struct {
@@ -80,14 +100,19 @@ type modelHost struct {
 	restored bool
 
 	// Guarded by session.mu.
-	state   modelBridgeState
-	permit  modelPermit
-	current realtime.Scope   // the one authorized scope; zero when none
-	live    realtime.Session // nil until Open returns for current
-	playout *realtime.Playout
-	recent  []time.Time // create intents inside the rate window
-	stale   uint64      // sink callbacks dropped for an old scope
-	dropped uint64      // caller packets not handed to a model session
+	state     modelBridgeState
+	permit    modelPermit
+	grantSeq  uint64           // advanced whenever permits are revoked
+	pending   uint64           // a durable-or-pending generation not yet sent
+	started   bool             // the actor accepted Started (not a refusal)
+	notBefore time.Time        // after an ambiguous create: no intent before this
+	current   realtime.Scope   // the one authorized scope; zero when none
+	live      realtime.Session // nil until Open returns for current
+	playout   *realtime.Playout
+	recent    []time.Time // creates sent inside the rate window
+	stale     uint64      // sink callbacks dropped for an old scope
+	dropped   uint64      // caller packets not handed to a model session
+	oversize  uint64      // model packets over the RTP MTU, dropped
 }
 
 func newModelHost(cfg agenthost.ModelBridge, budget ModelBridgeConfig, initialTS uint32) *modelHost {
@@ -96,26 +121,52 @@ func newModelHost(cfg agenthost.ModelBridge, budget ModelBridgeConfig, initialTS
 		state: modelBridgeState{Adapter: cfg.Adapter.Name()}, playout: realtime.NewPlayout(realtime.DefaultPlayoutConfig(caps.Output.Framing), 0, initialTS)}
 }
 
-// ValidateModelBridges checks every model-bridge registration at worker
-// startup: v1 has no codec plug-in, so an adapter that declares PCM, G.711 or
-// image input fails with codec_unsupported; and text history needs the split
-// checkpoint profile, as the Python bridge does.
-func ValidateModelBridges(cfg Config) error {
-	for name, factory := range cfg.Agent.Registrations {
+// modelAdapters resolves every model-bridge registration of cfg: the
+// Registrations map and the default Factory.
+func modelAdapters(cfg AgentConfig) map[string]*agenthost.Adapter {
+	found := map[string]*agenthost.Adapter{}
+	factories := map[string]legacy.Factory{"": cfg.Factory}
+	for name, f := range cfg.Registrations {
+		factories[name] = f
+	}
+	for name, factory := range factories {
 		if factory == nil {
 			continue
 		}
-		adapter, ok := factory("").(*agenthost.Adapter)
-		if !ok || adapter == nil || adapter.Registration.Model == nil {
-			continue
+		if adapter, ok := factory("").(*agenthost.Adapter); ok && adapter != nil && adapter.Registration.Model != nil {
+			if name == "" {
+				name = adapter.Registration.Name
+			}
+			found[name] = adapter
 		}
-		if adapter.Registration.Model.Adapter == nil {
-			return fmt.Errorf("registration %q: %w: model bridge has no adapter", name, agent.ErrIncompatibleAgent)
-		}
-		if !cfg.SplitCheckpoints {
-			return fmt.Errorf("registration %q: %w: model bridge requires split checkpoints", name, agent.ErrIncompatibleAgent)
-		}
-		if err := realtime.ValidateCapabilities(adapter.Registration.Model.Adapter.Capabilities()); err != nil {
+	}
+	return found
+}
+
+// validateModelRegistration is the one model-bridge check, at startup and
+// again when a session builds its host. v1 has no codec plug-in, so an
+// adapter that declares PCM, G.711 or image input fails with
+// codec_unsupported. The bridge needs the split checkpoint profile, and the
+// full host metadata profile: its state grows in the host envelope as
+// generations are written, and restore enforces MaxPendingBytes, so a smaller
+// limit could persist a checkpoint this configuration refuses to restore.
+func validateModelRegistration(reg agenthost.Registration, split bool) error {
+	switch {
+	case reg.Model.Adapter == nil:
+		return fmt.Errorf("%w: model bridge has no adapter", agent.ErrIncompatibleAgent)
+	case !split:
+		return fmt.Errorf("%w: model bridge requires split checkpoints", agent.ErrIncompatibleAgent)
+	case agenthost.Bounds(reg.Declared).Defaults().MaxPendingBytes < v2HostMetadataBytes:
+		return fmt.Errorf("%w: model bridge requires the full host metadata profile", agent.ErrIncompatibleAgent)
+	}
+	return realtime.ValidateCapabilities(reg.Model.Adapter.Capabilities())
+}
+
+// ValidateModelBridges checks every model-bridge registration at worker
+// startup, including one that is only the default Factory.
+func ValidateModelBridges(cfg Config) error {
+	for name, adapter := range modelAdapters(cfg.Agent) {
+		if err := validateModelRegistration(adapter.Registration, cfg.SplitCheckpoints); err != nil {
 			return fmt.Errorf("registration %q: %w", name, err)
 		}
 	}
@@ -131,13 +182,8 @@ func validateModelBridgeWorker(cfg Config) error {
 	if cfg.Relay != nil {
 		return nil
 	}
-	for name, factory := range cfg.Agent.Registrations {
-		if factory == nil {
-			continue
-		}
-		if adapter, ok := factory("").(*agenthost.Adapter); ok && adapter != nil && adapter.Registration.Model != nil {
-			return fmt.Errorf("registration %q: %w: model bridge requires a relay", name, agent.ErrIncompatibleAgent)
-		}
+	for name := range modelAdapters(cfg.Agent) {
+		return fmt.Errorf("registration %q: %w: model bridge requires a relay", name, agent.ErrIncompatibleAgent)
 	}
 	return nil
 }
@@ -161,28 +207,59 @@ func (s *session) projectModelLocked(e *v2Envelope) {
 	e.Model = &state
 }
 
-// cacheModelRenewal derives the permit from a successful renewal only: its
-// deadline is the renewal's request start plus min(5 s, lease TTL), so a late
-// reply cannot extend it. Called under session.mu after the lease update.
-func (s *session) cacheModelRenewal(start time.Time, success bool) {
+// modelRenewalLocked captures, at a renewal's request start, what its
+// permit may authorize.
+func (s *session) modelRenewalLocked() modelRenewal {
 	m := s.modelHostLocked()
-	if m == nil || !success {
-		return
+	if m == nil {
+		return modelRenewal{}
 	}
-	m.permit = modelPermit{epoch: s.unit.lease.Epoch, deadline: start.Add(min(BridgePermitCap, s.worker.cfg.Relay.LeaseTTL))}
+	return modelRenewal{generation: m.state.Generation, seq: m.grantSeq}
 }
 
-func (s *session) modelPermitLocked(now time.Time) bool {
+// cacheModelRenewal derives the permit from a successful renewal only: its
+// deadline is the renewal's request start plus min(5 s, lease TTL), so a late
+// reply cannot extend it. A reply whose generation or grant sequence changed
+// while it was in flight grants nothing; a failed renewal revokes the permit.
+// Called under session.mu after the lease update.
+func (s *session) cacheModelRenewal(r modelRenewal, start time.Time, success bool) {
+	m := s.modelHostLocked()
+	if m == nil {
+		return
+	}
+	if !success {
+		m.revokePermitLocked()
+		return
+	}
+	if r.seq != m.grantSeq || r.generation != m.state.Generation {
+		return
+	}
+	m.permit = modelPermit{epoch: s.unit.lease.Epoch, generation: r.generation, deadline: start.Add(min(BridgePermitCap, s.worker.cfg.Relay.LeaseTTL))}
+}
+
+func (m *modelHost) revokePermitLocked() {
+	m.permit = modelPermit{}
+	m.grantSeq++
+}
+
+// modelPermitLocked: the session may act for generation now. It is owned, not
+// fenced or paused, and holds a permit from a renewal issued after that
+// generation's intent.
+func (s *session) modelPermitLocked(generation uint64, now time.Time) bool {
 	m := s.unit.agent.v2.model
-	return s.ctx.Err() == nil && !s.fenced.Load() && !s.unit.agent.paused && m.permit.epoch == s.unit.lease.Epoch && now.Before(m.permit.deadline)
+	return s.ctx.Err() == nil && !s.fenced.Load() && !s.unit.agent.paused && !m.permit.deadline.IsZero() &&
+		m.permit.epoch == s.unit.lease.Epoch && m.permit.generation == generation && now.Before(m.permit.deadline)
 }
 
 // modelStartedDurableLocked: a successful fenced checkpoint contains the
 // accepted Started. The handshake checkpoint precedes Started, and checkpoint
-// readiness only proves that some checkpoint exists, so neither counts.
+// readiness only proves that some checkpoint exists, so neither counts. A
+// Started refused by snapshot admission also writes Started into a durable
+// checkpoint, but the actor rolled it back; only the accept commit sets
+// started.
 func (s *session) modelStartedDurableLocked() bool {
 	d := s.unit.checkpoint.durableAgent.V2
-	return d != nil && d.Started
+	return s.unit.agent.v2.model.started && d != nil && d.Started
 }
 
 func (s *session) modelGenerationDurableLocked(generation uint64) bool {
@@ -207,15 +284,22 @@ func (s *session) modelLoop() {
 		if !ok {
 			return
 		}
-		failure, opened := s.runModelSession(generation)
+		out := s.runModelSession(generation)
 		if s.ctx.Err() != nil {
 			return
 		}
-		if opened {
+		if out.unavailable != "" {
+			s.modelUnavailable(out.unavailable)
+			<-s.ctx.Done()
+			return
+		}
+		if out.opened {
 			retries = 0
 		}
-		if !failure.Retryable {
-			s.modelUnavailable(failure.Reason)
+		// An open that sent nothing keeps its generation pending: the retry
+		// reuses it, under a permit from a later renewal.
+		if !out.failure.Retryable {
+			s.modelUnavailable(out.failure.Reason)
 			<-s.ctx.Done()
 			return
 		}
@@ -230,19 +314,18 @@ func (s *session) modelLoop() {
 }
 
 // awaitModelActivation checks, in order: a renewal-derived permit, a durable
-// Started, then writes the next generation with its spend counters and
-// activation epoch and waits until a checkpoint contains it. A failed renewal,
-// refused admission or store error only delays; nothing reaches the vendor.
+// accepted Started, then writes the next generation with its spend counters
+// and activation epoch, and waits until a checkpoint contains it and a
+// renewal issued after it grants its permit. A failed renewal, refused
+// admission or store error only delays; nothing reaches the vendor.
 func (s *session) awaitModelActivation() (uint64, bool) {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
-	var pending uint64
 	for {
 		now := time.Now()
 		s.mu.Lock()
 		m := s.unit.agent.v2.model
-		permitted := s.modelPermitLocked(now)
-		if pending == 0 && permitted && s.modelStartedDurableLocked() {
+		if m.pending == 0 && s.modelPermitLocked(m.state.Generation, now) && s.modelStartedDurableLocked() && !now.Before(m.notBefore) {
 			if !s.modelBudgetLocked(now) {
 				s.mu.Unlock()
 				s.modelUnavailable("spend_budget")
@@ -252,12 +335,12 @@ func (s *session) awaitModelActivation() (uint64, bool) {
 			m.state.Generation++
 			m.state.Epoch = s.unit.lease.Epoch
 			m.state.Creates++
-			m.recent = append(m.recent, now)
-			pending = m.state.Generation
+			m.pending = m.state.Generation
 			s.projectModelLocked(s.unit.agentState.V2)
 			s.unit.checkpoint.request()
 		}
-		ready := pending != 0 && permitted && s.modelGenerationDurableLocked(pending)
+		pending := m.pending
+		ready := pending != 0 && s.modelGenerationDurableLocked(pending) && s.modelPermitLocked(pending, now)
 		s.mu.Unlock()
 		if ready {
 			return pending, true
@@ -270,36 +353,77 @@ func (s *session) awaitModelActivation() (uint64, bool) {
 	}
 }
 
-// modelBudgetLocked: at most CreatesPerWindow in any Window and CreatesPerCall
-// per call, counted at intent, so a crash between intent and create counts.
+// modelBudgetLocked: at most CreatesPerWindow creates sent in any Window, and
+// CreatesPerCall intents per call. The lifetime count is written with the
+// intent, so a crash between intent and create counts; the window counts
+// creates when they are sent.
 func (s *session) modelBudgetLocked(now time.Time) bool {
 	m := s.unit.agent.v2.model
+	return int(m.state.Creates) < m.budget.CreatesPerCall && m.windowOpenLocked(now)
+}
+
+func (m *modelHost) windowOpenLocked(now time.Time) bool {
 	m.recent = slices.DeleteFunc(m.recent, func(at time.Time) bool { return now.Sub(at) >= m.budget.Window })
-	return int(m.state.Creates) < m.budget.CreatesPerCall && len(m.recent) < m.budget.CreatesPerWindow
+	return len(m.recent) < m.budget.CreatesPerWindow
+}
+
+type modelOutcome struct {
+	failure     *realtime.Failure
+	sent        bool   // Authorize passed: a create may have reached the vendor
+	opened      bool   // the model session was live
+	unavailable string // the budget ended the bridge before any create
 }
 
 // runModelSession opens the durable generation and runs it until it ends.
-// Network I/O never holds session.mu.
-func (s *session) runModelSession(generation uint64) (*realtime.Failure, bool) {
+// Network I/O never holds session.mu. The open context ends when the permit
+// lapses, the export fence is placed or the open deadline passes, and the
+// adapter calls Authorize for one last check immediately before its create.
+func (s *session) runModelSession(generation uint64) modelOutcome {
 	s.mu.Lock()
 	m := s.unit.agent.v2.model
 	scope := realtime.Scope{Call: s.id, Epoch: m.state.Epoch, Generation: generation}
 	m.current = scope
 	m.playout.Reset(generation)
-	request := realtime.OpenRequest{Scope: scope, Instructions: m.config.Instructions, Vendor: slices.Clone(m.config.Vendor)}
+	deadline := time.Now().Add(m.budget.OpenTimeout)
+	var out modelOutcome
+	request := realtime.OpenRequest{Scope: scope, Instructions: m.config.Instructions, Vendor: slices.Clone(m.config.Vendor), Authorize: func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		now := time.Now()
+		switch {
+		case m.current != scope || !s.modelPermitLocked(generation, now):
+			return errors.New("model permit lapsed")
+		case !m.windowOpenLocked(now):
+			out.unavailable = "spend_budget"
+			return errors.New("model spend window full")
+		}
+		m.recent = append(m.recent, now)
+		m.pending, out.sent = 0, true
+		return nil
+	}}
 	s.mu.Unlock()
 
-	session, err := m.config.Adapter.Open(s.ctx, request, modelSink{s})
+	ctx, cancel := context.WithDeadline(s.ctx, deadline)
+	defer cancel()
+	opening := make(chan struct{})
+	go s.watchModelOpen(ctx, cancel, scope, opening)
+	session, err := m.config.Adapter.Open(ctx, request, modelSink{s})
+	close(opening)
 	var failure *realtime.Failure
 	if err != nil && !errors.As(err, &failure) {
 		failure = realtime.NewFailure(realtime.ReasonNetwork, "open")
 	}
 	s.mu.Lock()
+	sent, unavailable := out.sent, out.unavailable
 	if failure == nil && (s.ctx.Err() != nil || m.current != scope) {
 		failure = realtime.NewFailure(realtime.ReasonNetwork, "superseded")
 	}
 	if failure == nil {
 		m.live = session
+	}
+	if failure != nil && failure.Reason == realtime.ReasonBillingUncertain {
+		// A billed session may exist; no new generation before the deadline.
+		m.notBefore = deadline
 	}
 	s.mu.Unlock()
 	if failure != nil {
@@ -307,7 +431,7 @@ func (s *session) runModelSession(generation uint64) (*realtime.Failure, bool) {
 			session.Close()
 		}
 		s.endModelScope(scope)
-		return failure, false
+		return modelOutcome{failure: failure, sent: sent, unavailable: unavailable}
 	}
 	select {
 	case <-session.Done():
@@ -318,11 +442,34 @@ func (s *session) runModelSession(generation uint64) (*realtime.Failure, bool) {
 	if failure = session.Result().Failure; failure == nil {
 		failure = realtime.NewFailure(realtime.ReasonRemoteHangup, "ended")
 	}
-	return failure, true
+	return modelOutcome{failure: failure, sent: true, opened: true}
+}
+
+// watchModelOpen ends the open context as soon as the open is no longer
+// authorized: permit lapsed, fence placed, or scope ended.
+func (s *session) watchModelOpen(ctx context.Context, cancel context.CancelFunc, scope realtime.Scope, opening <-chan struct{}) {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-opening:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		s.mu.Lock()
+		ok := s.unit.agent.v2.model.current == scope && s.modelPermitLocked(scope.Generation, time.Now())
+		s.mu.Unlock()
+		if !ok {
+			cancel()
+			return
+		}
+	}
 }
 
 // endModelScope invalidates scope: later sink calls and buffered output from
-// it are dropped.
+// it are dropped, and its permits are revoked.
 func (s *session) endModelScope(scope realtime.Scope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -330,6 +477,7 @@ func (s *session) endModelScope(scope realtime.Scope) {
 	if m.current == scope {
 		m.current, m.live = realtime.Scope{}, nil
 		m.playout.Reset(0)
+		m.revokePermitLocked()
 	}
 }
 
@@ -386,6 +534,12 @@ func (k modelSink) Audio(scope realtime.Scope, p realtime.Packet) {
 		s.mu.Unlock()
 		return
 	}
+	if len(p.Payload) > opusPacketMTU {
+		// It cannot fit one RTP packet; sending it would fail the call.
+		m.oversize++
+		s.mu.Unlock()
+		return
+	}
 	m.playout.Push(time.Now(), scope.Generation, p)
 	s.mu.Unlock()
 	s.wakePacer()
@@ -413,6 +567,7 @@ type ModelBridgeStatus struct {
 	Live              bool                     `json:"live"`
 	Unavailable       string                   `json:"unavailable,omitempty"`
 	StaleCallbacks    uint64                   `json:"stale_callbacks"`
+	OversizedPackets  uint64                   `json:"oversized_packets"`
 	InputDrops        uint64                   `json:"input_drops"`
 	Playout           realtime.PlayoutCounters `json:"playout"`
 }
@@ -423,7 +578,7 @@ func (s *session) modelStatusLocked() *ModelBridgeStatus {
 		return nil
 	}
 	status := &ModelBridgeStatus{Adapter: m.state.Adapter, Generation: m.state.Generation, Epoch: m.state.Epoch, Creates: m.state.Creates, Live: m.live != nil,
-		Unavailable: m.state.Unavailable, StaleCallbacks: m.stale, InputDrops: m.dropped, Playout: m.playout.Counters()}
+		Unavailable: m.state.Unavailable, StaleCallbacks: m.stale, OversizedPackets: m.oversize, InputDrops: m.dropped, Playout: m.playout.Counters()}
 	if d := s.unit.checkpoint.durableAgent.V2; d != nil && d.Model != nil {
 		status.DurableGeneration = d.Model.Generation
 	}

@@ -120,6 +120,9 @@ type Options struct {
 	// component store, including restarted workers. Model-bridge and Python
 	// bridge registrations require it.
 	SplitCheckpoints bool
+	// LeaseRenewInterval overrides the relay workers' lease renewal interval
+	// (default one second). Model-bridge permits derive from renewals.
+	LeaseRenewInterval time.Duration
 }
 
 // Harness runs a caller against either local workers and signaling, or an

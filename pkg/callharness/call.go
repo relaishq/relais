@@ -33,6 +33,9 @@ const (
 
 // CallOptions shape the call the caller makes.
 type CallOptions struct {
+	// RecordAudioHashes keeps the ordered SHA-256 of every received audio
+	// payload for ReceivedAudio. Off by default: it grows with the call.
+	RecordAudioHashes bool
 	// AudioTrace observes audio boundaries synchronously. It must be fast,
 	// concurrent-safe and must not call back into the caller.
 	AudioTrace func(AudioReceipt)
@@ -196,6 +199,7 @@ func (h *Harness) Dial(ctx context.Context, opts CallOptions) (*Call, error) {
 
 func (h *Harness) dial(ctx context.Context, opts CallOptions, configureICE func(*webrtc.SettingEngine)) (call *Call, err error) {
 	rec := newRecorder()
+	rec.recordAudio = opts.RecordAudioHashes
 	if opts.AudioTrace != nil {
 		rec.trace = &audioTrace{record: opts.AudioTrace, rec: rec}
 	}
@@ -961,7 +965,8 @@ func (c *Call) SendAudioPayloads(ctx context.Context, payloads [][]byte, interva
 }
 
 // ReceivedAudio is the ordered SHA-256 of every audio payload the caller
-// received, echoed or not, until hangup.
+// received, echoed or not, until hangup. It is empty unless the call was
+// dialed with CallOptions.RecordAudioHashes.
 func (c *Call) ReceivedAudio() [][32]byte {
 	c.rec.mu.Lock()
 	defer c.rec.mu.Unlock()

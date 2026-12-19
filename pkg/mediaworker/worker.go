@@ -1056,6 +1056,7 @@ func (w *Worker) renewLease(sess *session) {
 	if sess.unit.agent != nil && sess.unit.agent.v2 != nil && sess.unit.agent.v2.bridge != nil && sess.unit.agent.v2.bridge.state != nil {
 		permitScope = BridgeOutputScope(sess.unit.agent.v2.bridge.state.Scope)
 	}
+	modelRenewal := sess.modelRenewalLocked()
 	sess.mu.Unlock()
 	if fenced {
 		return
@@ -1070,7 +1071,7 @@ func (w *Worker) renewLease(sess *session) {
 		sess.unit.lease = renewed
 	}
 	sess.cacheBridgeRenewal(permitScope, renewalStart, err == nil)
-	sess.cacheModelRenewal(renewalStart, err == nil)
+	sess.cacheModelRenewal(modelRenewal, renewalStart, err == nil)
 
 	lost := errors.Is(err, sessionstore.ErrLeaseLost) && !sess.fenced.Load()
 	if lost {

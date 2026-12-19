@@ -119,16 +119,18 @@ func TestCharacterizeHandshakeCheckpointPrecedesStarted(t *testing.T) {
 	store := &hostRecordingStore{Memory: sessionstore.NewMemory()}
 	w := splitV2Workers(t, store, characterizationFactory(&characterizationAgent{}), 1)[0]
 	call, _ := dialDTLSCaller(t, w)
+	s := w.session(call.id)
+	// The store records a commit before the worker acknowledges it, so wait
+	// for both observations.
 	require.Eventually(t, func() bool {
 		hosts := store.committed()
-		return len(hosts) > 0 && hosts[len(hosts)-1].Started
+		s.mu.Lock()
+		durable := s.unit.checkpoint.durableAgent.V2
+		s.mu.Unlock()
+		return len(hosts) > 0 && hosts[len(hosts)-1].Started && durable != nil && durable.Started
 	}, 5*time.Second, 5*time.Millisecond)
 	hosts := store.committed()
 	require.False(t, hosts[0].Started, "the handshake checkpoint precedes the accepted Started")
-	s := w.session(call.id)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	require.True(t, s.unit.checkpoint.durableAgent.V2.Started)
 }
 
 // Checkpoint readiness reports only that some checkpoint is durable: it is

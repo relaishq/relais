@@ -123,6 +123,10 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.cfg.OpenTimeout)
 	defer cancel()
+	// The host's last permit check, immediately before the connect.
+	if req.Authorize != nil && req.Authorize() != nil {
+		return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonNetwork, "not_authorized"))
+	}
 	header := http.Header{}
 	a.cfg.Key.SetAuthorization(header)
 	conn, br, _, err := ws.Dialer{Header: ws.HandshakeHeaderHTTP(header)}.Dial(ctx, a.cfg.Endpoint.URL(path))

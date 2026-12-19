@@ -89,7 +89,9 @@ type recorder struct {
 
 	tracks []*trackRecord
 	// receivedAudio is the ordered SHA-256 of every audio payload the caller
-	// received, whatever its source (ADR 0021 fixture comparison).
+	// received, whatever its source (ADR 0021 fixture comparison). Only
+	// calls that opt in (CallOptions.RecordAudioHashes) keep it.
+	recordAudio   bool
 	receivedAudio [][32]byte
 
 	// Handovers and consent checks; see handover.go.
@@ -416,7 +418,7 @@ func (r *recorder) packet(track *trackRecord, pkt *rtp.Packet, arrived time.Time
 	if duplicate {
 		track.duplicatePackets++
 	}
-	if track.video == nil {
+	if track.video == nil && r.recordAudio {
 		r.receivedAudio = append(r.receivedAudio, sha256.Sum256(pkt.Payload))
 	}
 	track.seenPackets[pkt.SequenceNumber] = pkt.Timestamp

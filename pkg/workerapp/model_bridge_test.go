@@ -52,3 +52,11 @@ func TestModelBridgeGate10StartupRefusals(t *testing.T) {
 	_, err = registeredAgents(bad, "model/v1", mediaworker.SnapshotLimits{}, true)
 	require.ErrorIs(t, err, agent.ErrIncompatibleAgent, "a model bridge takes no application factory")
 }
+
+// The review's 320-byte counterexample through the application entry point.
+func TestModelBridgeMetadataProfileAtStartup(t *testing.T) {
+	opts := Options{Agents: []Registration{{Name: "model/v1", Limits: agent.Limits{MaxPendingBytes: 320}, Model: &ModelBridge{Adapter: declaredAdapter{opusCaps()}}}}, DefaultAgent: "model/v1"}
+	_, err := registeredAgents(opts, "model/v1", mediaworker.SnapshotLimits{}, true)
+	require.ErrorIs(t, err, agent.ErrIncompatibleAgent)
+	require.ErrorContains(t, err, "full host metadata profile")
+}

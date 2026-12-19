@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,6 +86,10 @@ type Options struct {
 	// Generation, when set, is read at the moment each create arrives, so a
 	// test can compare the durable generation with the request.
 	Generation func() uint64
+	// BeforeDrop, when set with FaultDropAfterOutput, runs before the fake
+	// drops the session of its create'th create (1-based); a test can hold
+	// one session open until its checks finish.
+	BeforeDrop func(create int)
 }
 
 // Create records one accepted create request.
@@ -493,6 +498,10 @@ func (p *peer) start() {
 	}
 	p.speak()
 	if p.server.opts.Fault == FaultDropAfterOutput {
+		if hook := p.server.opts.BeforeDrop; hook != nil {
+			n, _ := strconv.Atoi(strings.TrimPrefix(p.id, "live_fake_"))
+			hook(n)
+		}
 		p.closeAfterDelivery() // session.started reaches the adapter first
 	}
 }
