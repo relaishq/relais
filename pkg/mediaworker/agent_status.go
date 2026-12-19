@@ -67,6 +67,7 @@ func (w *Worker) agentSessionStatus(id string) (*AgentSessionStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pair := s.unit.agentState
+	s.projectModelInputLocked(&pair)
 	progress := s.unit.checkpoint.progress(checkpointProgressRequest{})
 	status := &AgentSessionStatus{PendingBytes: pendingBytes, ID: id, State: legacy.State{Version: pair.State.Version, Bytes: append([]byte(nil), pair.State.Bytes...)}, Progress: pair.Progress, CheckpointKnown: progress.known}
 	status.HistoryBytes = len(pair.History)

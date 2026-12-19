@@ -325,3 +325,16 @@ func TestOpenHistory(t *testing.T) {
 	two := []realtime.HistoryItem{item(user, "x", 1, 0), item(user, strings.Repeat("y", 6144), 1, 1)}
 	require.Equal(t, two[1:], realtime.OpenHistory(two, gptLive))
 }
+
+// A restored history commits as ordinary items in history order; the next
+// generation's fragments follow it, and the budget evicts the oldest.
+func TestTranscriptRestore(t *testing.T) {
+	tr := realtime.NewTranscript(3*(5+32), 32) // three 5-byte items
+	partial := item(assistant, "three", 1, 900)
+	partial.Partial = true
+	tr.Restore([]realtime.HistoryItem{item(user, "two..", 1, 500), item(user, "one..", 1, 0), partial, item(user, "", 1, 950)})
+	require.Equal(t, []realtime.HistoryItem{item(user, "one..", 1, 0), item(user, "two..", 1, 500), item(assistant, "three", 1, 900)}, tr.Snapshot())
+	tr.Fragment(t0, 2, frag(user, "four.", 0, 100))
+	tr.Close()
+	require.Equal(t, []realtime.HistoryItem{item(user, "two..", 1, 500), item(assistant, "three", 1, 900), item(user, "four.", 2, 0)}, tr.Snapshot())
+}

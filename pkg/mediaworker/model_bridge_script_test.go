@@ -2,6 +2,7 @@ package mediaworker
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -54,9 +55,22 @@ type scriptSession struct {
 	done   chan struct{}
 	mu     sync.Mutex
 	result realtime.Result
+	audio  []realtime.Packet // caller audio handed to this session, in order
 }
 
-func (s *scriptSession) WriteAudio(realtime.Packet)  {}
+func (s *scriptSession) WriteAudio(p realtime.Packet) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.audio = append(s.audio, p)
+}
+
+// received is the caller audio handed to this session so far.
+func (s *scriptSession) received() []realtime.Packet {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.audio)
+}
+
 func (s *scriptSession) WriteVideo(realtime.Packet)  {}
 func (s *scriptSession) Send(realtime.Command) error { return realtime.ErrUnsupported }
 func (s *scriptSession) Close()                      { s.end(nil) }

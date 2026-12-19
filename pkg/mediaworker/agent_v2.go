@@ -78,6 +78,7 @@ type movePayload struct {
 	Bytes      []byte
 	Tasks      []taskMove    `json:",omitempty"`
 	Audio      []agent.Audio `json:",omitempty"`
+	Model      *modelMove    `json:"model_bridge/v1,omitempty"`
 }
 
 func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeOptions, move *movePayload) error {
@@ -158,8 +159,11 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 	}
 	// Crash metadata has no payload to copy or reserve. Exact restores only
 	// reserve the one move-payload copy they make, for its actual byte length.
-	if restoring && move != nil && (len(move.Bytes) > 0 || len(move.Tasks) > 0 || (len(move.Audio) > 0 || move.Bridge != nil)) {
+	if restoring && move != nil && (len(move.Bytes) > 0 || len(move.Tasks) > 0 || (len(move.Audio) > 0 || move.Bridge != nil) || (move.Model != nil && len(move.Model.Audio) > 0)) {
 		scratch := int64(len(move.Bytes) + audioRefsBytes(move.Audio))
+		if move.Model != nil {
+			scratch += int64(modelMoveBytes(move.Model.Audio))
+		}
 		if move.Bridge != nil {
 			for _, r := range move.Bridge.Records {
 				scratch += int64(bridgeRecordCharge + len(r.Payload))
@@ -201,12 +205,13 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 	if reg.Model != nil {
 		h.model = newModelHost(*reg.Model, s.worker.cfg.Agent.ModelBridge, s.state.Audio.InitialTS, reg.Bounds.MaxHistoryBytes)
 		if restoring {
-			// Slice 1: one tenure per call. The restored state keeps its spend
-			// counters, but this tenure never starts a model session.
-			h.model.state = *s.unit.agentState.V2.Model
-			h.model.restored = true
+			if err := s.restoreModelHost(h.model, move); err != nil {
+				return s.v2RestoreError(err)
+			}
 		}
 		s.projectModelLocked(s.unit.agentState.V2)
+	} else if restoring && move != nil && move.Model != nil {
+		return s.v2RestoreError(agent.ErrIncompatibleAgent)
 	}
 	if restoring && s.unit.agentState.V2.Bridge != nil && h.bridge == nil {
 		return s.v2RestoreError(agent.ErrIncompatibleAgent)
@@ -228,6 +233,11 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 			return sessionstore.ErrUnsafeCheckpointClock
 		}
 		s.unit.observeStoreClock(now)
+		if h.model != nil {
+			// The transfer committed before this read: its store time plus
+			// the permit cap has passed by this local deadline.
+			h.model.replaceAfter = s.unit.storeClockAt.Add(BridgePermitCap)
+		}
 	}
 	if restoring {
 		if err := s.unit.checkpoint.restore(checkpointRestore{quota: s.unit.agentState.V2.Quota}); err != nil {
@@ -515,6 +525,11 @@ func (s *session) reserveV2ExportScratch() error {
 		scratch = required
 	} else {
 		n := s.unit.agent.latest.V2.MoveOnlyLength + audioRefsBytes(s.unit.agent.v2.playback.queue)
+		if m := s.unit.agent.v2.model; m != nil {
+			// Paused audio is never authenticated, so the queue cannot grow
+			// before capture copies it.
+			n += modelMoveBytes(m.input)
+		}
 		for _, t := range s.unit.agent.v2.tasks {
 			n += len(t.request) + t.mailboxBytes + len(t.intent.ID) + 64
 		}

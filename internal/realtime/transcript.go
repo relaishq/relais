@@ -198,7 +198,26 @@ func (t *Transcript) commitOne(i int, sameItem bool) {
 	if u.text == "" {
 		return
 	}
-	it := HistoryItem{Speaker: speakers[i], Text: u.text, Generation: t.generation, StartMS: u.startMS}
+	t.add(HistoryItem{Speaker: speakers[i], Text: u.text, Generation: t.generation, StartMS: u.startMS})
+}
+
+// Restore commits the history a predecessor checkpointed, before this
+// host's first model session. Its partial prefixes become ordinary items:
+// the session that spoke them has ended. The budget still holds, so the
+// oldest go first.
+func (t *Transcript) Restore(items []HistoryItem) {
+	for _, it := range items {
+		if it.Text != "" {
+			it.Partial = false
+			t.add(it)
+		}
+	}
+}
+
+// add commits one item in history order, then evicts the oldest while the
+// committed items exceed the budget. An item at or before the kept
+// suffix's boundary is not kept.
+func (t *Transcript) add(it HistoryItem) {
 	if t.beforeBoundary(it) {
 		return
 	}

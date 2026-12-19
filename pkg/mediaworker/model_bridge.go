@@ -12,6 +12,7 @@ import (
 
 	"github.com/pion/rtp"
 	"github.com/relaishq/relais/internal/agenthost"
+	"github.com/relaishq/relais/internal/opuspacket"
 	"github.com/relaishq/relais/internal/realtime"
 	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
@@ -24,9 +25,9 @@ import (
 // the call's accepted events and checkpoints, and the host state below rides
 // in the v2 envelope.
 //
-// Slice 1 keeps one tenure per call: a restored session never activates a
-// model session, because cross-epoch replacement (predecessor revocation or
-// permit expiry) is slice 2 work.
+// A planned move's target activates a new generation once the predecessor's
+// permit is gone: confirmed by the export, or expired. A crash takeover's
+// restored session still never activates one (slice 2b-ii).
 
 // ModelBridgeConfig is the operator's per-call spend budget and retry policy.
 type ModelBridgeConfig struct {
@@ -97,10 +98,12 @@ type modelRenewal struct {
 }
 
 type modelHost struct {
-	config   agenthost.ModelBridge
-	caps     realtime.Capabilities
-	budget   ModelBridgeConfig
-	restored bool
+	config agenthost.ModelBridge
+	caps   realtime.Capabilities
+	budget ModelBridgeConfig
+	// inert: a restore this slice never activates (a crash takeover, or a
+	// model already gone for good).
+	inert bool
 
 	// Guarded by session.mu.
 	state     modelBridgeState
@@ -128,6 +131,59 @@ type modelHost struct {
 	historyAt    time.Time // the last history transaction
 	historyRetry uint64    // transactions refused for capacity, retried later
 	now          func() time.Time
+
+	// Model input (ADR 0021 "Model input and duplicates"). input is caller
+	// audio already authenticated but not yet handed to a model session,
+	// oldest first, bounded by modelInputDuration and modelInputBytes.
+	// cursor is the highest caller audio index handed to the adapter; every
+	// capture projects it into Progress.
+	input      []modelInput
+	inputBytes int
+	inputTime  time.Duration
+	cursor     legacy.Progress
+
+	// Cross-epoch replacement. A restored generation from an earlier epoch
+	// may still hold the predecessor's permit: the new owner needs its
+	// confirmed revocation (revoked, from the move payload) or the worker
+	// clock (now) at replaceAfter, the transfer's store time plus the
+	// pool's maximum permit cap.
+	revoked      bool
+	replaceAfter time.Time
+}
+
+// Queued caller audio is bounded by both time and bytes (ADR 0021: 2 s and
+// 32 KiB). Each packet is charged its payload plus modelInputCharge, which
+// covers its move-payload fields; a packet whose duration cannot be read
+// counts only its bytes.
+const (
+	modelInputDuration = 2 * time.Second
+	modelInputBytes    = 32 << 10
+	modelInputCharge   = 64
+)
+
+// modelInput is one caller audio packet not yet handed to a model session.
+type modelInput struct {
+	SSRC    uint32 `json:"s"`
+	Index   uint64 `json:"i"` // extended RTP index
+	RTPTime uint32 `json:"t"`
+	Marker  bool   `json:"m,omitempty"`
+	Payload []byte `json:"p"`
+}
+
+// modelMove is the model bridge's move-only state in a planned move's
+// export. Revoked is the source's report that it stopped granting permits
+// for that exact (Epoch, Generation) and invalidated its scope; it is
+// absent when the source cannot vouch for every earlier owner. Audio is the
+// caller audio the source authenticated but never handed over: the relay
+// treats it as consumed, so only this payload can deliver it.
+type modelMove struct {
+	Revoked *modelScopeID `json:"r,omitempty"`
+	Audio   []modelInput  `json:"a,omitempty"`
+}
+
+type modelScopeID struct {
+	Epoch      uint64 `json:"e"`
+	Generation uint64 `json:"g"`
 }
 
 // newModelHost bounds the transcript by the registration's effective
@@ -312,9 +368,9 @@ func (s *session) modelGenerationDurableLocked(generation uint64) bool {
 func (s *session) modelLoop() {
 	s.mu.Lock()
 	m := s.unit.agent.v2.model
-	restored := m.restored
+	inert := m.inert
 	s.mu.Unlock()
-	if restored {
+	if inert {
 		<-s.ctx.Done()
 		return
 	}
@@ -365,7 +421,7 @@ func (s *session) awaitModelActivation() (uint64, bool) {
 		now := time.Now()
 		s.mu.Lock()
 		m := s.unit.agent.v2.model
-		if m.pending == 0 && s.modelPermitLocked(m.state.Generation, now) && s.modelStartedDurableLocked() && !now.Before(m.notBefore) {
+		if m.pending == 0 && s.modelPermitLocked(m.state.Generation, now) && s.modelStartedDurableLocked() && !now.Before(m.notBefore) && s.modelPredecessorGoneLocked() {
 			if !s.modelBudgetLocked(now) {
 				s.mu.Unlock()
 				s.modelUnavailable("spend_budget")
@@ -391,6 +447,15 @@ func (s *session) awaitModelActivation() (uint64, bool) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// modelPredecessorGoneLocked: no earlier owner can still hold a permit for
+// the restored generation (ADR 0021 "Cross-epoch replacement"). It holds
+// when no generation was written, when this epoch wrote it, after the
+// predecessor's confirmed revocation, or once its permit has expired.
+func (s *session) modelPredecessorGoneLocked() bool {
+	m := s.unit.agent.v2.model
+	return m.state.Generation == 0 || m.state.Epoch == s.unit.lease.Epoch || m.revoked || !m.now().Before(m.replaceAfter)
 }
 
 // modelBudgetLocked: at most CreatesPerWindow creates sent in any Window, and
@@ -469,6 +534,9 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 	}
 	if failure == nil {
 		m.live = session
+		// Queued audio goes first: the backlog, or what a planned move's
+		// source authenticated and never handed over.
+		m.handQueuedLocked()
 	}
 	if failure != nil && failure.Reason == realtime.ReasonBillingUncertain {
 		// A billed session may exist; no new generation before the deadline.
@@ -661,16 +729,143 @@ func (s *session) modelUnavailable(reason string) {
 	s.log.Warnf("session %s: %s (%s); the caller stays connected", s.id, ReasonModelUnavailable, reason)
 }
 
-// forwardModelAudioLocked hands one caller packet to the live model session.
-// WriteAudio never blocks. Packets before the model is ready are dropped.
+// forwardModelAudioLocked hands one caller packet to the live model session,
+// after any queued audio. WriteAudio never blocks. Without a live, unfrozen
+// session the packet is queued.
 func (s *session) forwardModelAudioLocked(in *rtp.Packet) {
 	m := s.unit.agent.v2.model
+	p := modelInput{SSRC: in.SSRC, Index: extendIndex(s.state.SRTP.Inbound[in.SSRC], in.SequenceNumber), RTPTime: in.Timestamp, Marker: in.Marker, Payload: slices.Clone(in.Payload)}
 	if m.live == nil || s.unit.agent.paused || s.fenced.Load() || s.ctx.Err() != nil {
-		m.dropped++
+		m.queueLocked(p)
 		return
 	}
-	m.live.WriteAudio(realtime.Packet{Payload: slices.Clone(in.Payload), Seq: extendIndex(s.state.SRTP.Inbound[in.SSRC], in.SequenceNumber),
-		RTPTime: in.Timestamp, Timing: true, Marker: in.Marker})
+	m.handQueuedLocked()
+	m.handLocked(p)
+}
+
+// queueLocked appends p to the queued audio and drops the oldest, counted,
+// while the queue is over its bounds. Dropped audio stays consumed.
+func (m *modelHost) queueLocked(p modelInput) {
+	m.input = append(m.input, p)
+	m.inputBytes += len(p.Payload) + modelInputCharge
+	m.inputTime += inputDuration(p.Payload)
+	drop := 0
+	for drop < len(m.input) && (m.inputBytes > modelInputBytes || m.inputTime > modelInputDuration) {
+		m.inputBytes -= len(m.input[drop].Payload) + modelInputCharge
+		m.inputTime -= inputDuration(m.input[drop].Payload)
+		drop++
+	}
+	m.input = slices.Delete(m.input, 0, drop)
+	m.dropped += uint64(drop)
+}
+
+func inputDuration(payload []byte) time.Duration {
+	d, err := opuspacket.Duration(payload)
+	if err != nil {
+		return 0
+	}
+	return d
+}
+
+// handQueuedLocked hands the queued audio, oldest first, to the live session.
+func (m *modelHost) handQueuedLocked() {
+	for _, p := range m.input {
+		m.handLocked(p)
+	}
+	m.input, m.inputBytes, m.inputTime = nil, 0, 0
+}
+
+// handLocked hands one packet to the live session and advances the cursor
+// to the highest index handed over.
+func (m *modelHost) handLocked(p modelInput) {
+	m.live.WriteAudio(realtime.Packet{Payload: p.Payload, Seq: p.Index, RTPTime: p.RTPTime, Timing: true, Marker: p.Marker})
+	if m.cursor.Consumed == 0 || p.SSRC != m.cursor.SSRC || p.Index > m.cursor.Index {
+		m.cursor.SSRC, m.cursor.Index, m.cursor.Timestamp = p.SSRC, p.Index, p.RTPTime
+	}
+	m.cursor.Consumed++
+}
+
+// projectModelInputLocked copies the live model-input cursor into a
+// capture's Progress, under the packet lock that also guards the transport
+// counters the capture copies. The cursor is a host field: the actor's copy
+// of the pair, which publication restores, would be behind it.
+func (s *session) projectModelInputLocked(a *agentState) {
+	if m := s.modelHostLocked(); m != nil {
+		a.Progress = m.cursor
+	}
+}
+
+// exportModelLocked is the model bridge's part of a planned move's payload,
+// taken under the export fence. The fence already stops every permit,
+// create and forward; the export closes the session once it succeeds.
+// Revoked names the restored or written generation only when no earlier
+// owner can still hold its permit.
+func (s *session) exportModelLocked() *modelMove {
+	m := s.modelHostLocked()
+	if m == nil {
+		return nil
+	}
+	move := &modelMove{Audio: slices.Clone(m.input)}
+	if s.modelPredecessorGoneLocked() {
+		move.Revoked = &modelScopeID{Epoch: m.state.Epoch, Generation: m.state.Generation}
+	}
+	return move
+}
+
+// modelMoveBytes bounds the encoded size of queued audio in a move payload:
+// base64 payloads plus their fields, which the charge per packet covers.
+func modelMoveBytes(input []modelInput) int {
+	n := 0
+	for _, p := range input {
+		n += len(p.Payload) + modelInputCharge
+	}
+	return 2 * n
+}
+
+// restoreModelHost restores the model bridge on a resumed session: the
+// spend counters, the cursor and the decoded history. A planned move's
+// target activates later through the normal path; its payload carries the
+// source's revocation and queued audio. Without a payload (a crash
+// takeover) the host stays inert.
+func (s *session) restoreModelHost(m *modelHost, move *movePayload) error {
+	v2 := s.unit.agentState.V2
+	if v2.Model == nil {
+		return fmt.Errorf("%w: model bridge state missing", agent.ErrIncompatibleAgent)
+	}
+	m.state = *v2.Model
+	m.started = v2.Started
+	m.cursor = s.unit.agentState.Progress
+	if len(s.unit.agentState.History) > 0 {
+		var items []modelHistoryItem
+		if err := json.Unmarshal(s.unit.agentState.History, &items); err != nil {
+			return fmt.Errorf("%w: model history: %w", legacy.ErrRestore, err)
+		}
+		restored := make([]realtime.HistoryItem, len(items))
+		for i, it := range items {
+			restored[i] = realtime.HistoryItem{Speaker: it.Speaker, Text: it.Text, Generation: it.Generation, StartMS: it.StartMS, Partial: it.Partial}
+		}
+		m.transcript.Restore(restored)
+	}
+	if move == nil || m.state.Unavailable != "" {
+		m.inert = true
+		return nil
+	}
+	if move.Model == nil {
+		return nil
+	}
+	if r := move.Model.Revoked; r != nil {
+		m.revoked = *r == modelScopeID{Epoch: m.state.Epoch, Generation: m.state.Generation}
+	}
+	for _, p := range move.Model.Audio {
+		if high, ok := s.state.SRTP.Inbound[p.SSRC]; !ok || p.Index > high {
+			return fmt.Errorf("%w: queued model input above the transport counters", agent.ErrIncompatibleAgent)
+		}
+		m.queueLocked(p)
+	}
+	if m.dropped > 0 {
+		return fmt.Errorf("%w: queued model input exceeds its bounds", agent.ErrIncompatibleAgent)
+	}
+	return nil
 }
 
 // paceModelLocked sends due model audio behind paceOne's pause, fence and

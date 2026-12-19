@@ -702,6 +702,7 @@ func (w *Worker) SessionAgent(id string) (agent.State, agent.Progress, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := cloneAgentState(s.unit.agentState)
+	s.projectModelInputLocked(&state)
 	return state.State, state.Progress, nil
 }
 
