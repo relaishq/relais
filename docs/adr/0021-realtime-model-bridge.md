@@ -310,6 +310,17 @@ after transfer before the new model session starts. This is slice 2 work. Until
 it passes, slice 1 keeps one tenure per call (no moves or takeovers in its
 gates) and the adapter is not used for paid tests.
 
+**Exported tenure.** A confirmed revocation holds only if the exporting worker
+never opens that tenure again. After a successful export of a model-bridge
+call, the worker keeps the exported epoch and a SHA-256 digest of the exact
+export bytes, after the session is gone. It refuses a later adoption of that
+call at a lower epoch. At the same epoch, it accepts only those exact bytes:
+the control plane's rollback after a failed transfer resends the export at
+the source's unchanged lease. A delayed adoption of an older snapshot is
+refused. Each new export replaces the record. The worker drops it when the
+store shows another owner or a higher epoch, or when the unrenewed lease has
+certainly expired and the call has no session there.
+
 **Freeze at export.** When the export fence is set, the bridge stops forwarding
 and starts nothing, but keeps the model session open. If the export fails and
 the fence clears (`checkpoint_capture.go:49-62`), the bridge unfreezes and
@@ -426,7 +437,10 @@ and speakers overlap. The adapter assembles; the core stores and trims.
   transcript was not committed, is lost to the new model.
 - **Backlog while a session opens.** The queue keeps at most 2 s of caller
   audio. On ready it sends the backlog at up to 2× real time, then live audio.
-  Older audio is dropped, counted and still consumed.
+  Older audio is dropped, counted and still consumed. A packet the adapter
+  refuses because its queue is full stays queued. A planned move's export
+  also drops the oldest queued audio, counted, until the move payload fits
+  the registration's mailbox limit that the target's restore enforces.
 - **Slice 2 gates.** A packet queued at export reaches the target's model
   session exactly once; an export racing a transcript commit keeps the cursor
   and history consistent (the cursor in the checkpoint is never behind an

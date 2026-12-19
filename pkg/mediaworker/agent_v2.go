@@ -160,24 +160,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 	// Crash metadata has no payload to copy or reserve. Exact restores only
 	// reserve the one move-payload copy they make, for its actual byte length.
 	if restoring && move != nil && (len(move.Bytes) > 0 || len(move.Tasks) > 0 || (len(move.Audio) > 0 || move.Bridge != nil) || (move.Model != nil && len(move.Model.Audio) > 0)) {
-		scratch := int64(len(move.Bytes) + audioRefsBytes(move.Audio))
-		if move.Model != nil {
-			scratch += int64(modelMoveBytes(move.Model.Audio))
-		}
-		if move.Bridge != nil {
-			for _, r := range move.Bridge.Records {
-				scratch += int64(bridgeRecordCharge + len(r.Payload))
-			}
-		}
-		for _, t := range move.Tasks {
-			scratch += int64(len(t.Request))
-			for _, r := range t.Results {
-				scratch += int64(taskResultBytes(r))
-			}
-			for _, r := range t.Audio {
-				scratch += int64(taskRetainedAudioBytes(r))
-			}
-		}
+		scratch := moveScratchBytes(move)
 		if scratch > int64(reg.Bounds.MaxMailboxBytes) {
 			return s.v2RestoreError(agent.ErrCapacity)
 		}
@@ -449,6 +432,34 @@ func (s *session) reserveMoveBytes(n int64, requestBytes ...int64) error {
 	s.unit.moveRequestBytes.Store(requests)
 	return nil
 }
+
+// moveScratchBytes is the copy a restore makes of a move payload; restore
+// refuses a payload over the registration's MaxMailboxBytes.
+func moveScratchBytes(move *movePayload) int64 {
+	if move == nil {
+		return 0
+	}
+	scratch := int64(len(move.Bytes) + audioRefsBytes(move.Audio))
+	if move.Model != nil {
+		scratch += int64(modelMoveBytes(move.Model.Audio))
+	}
+	if move.Bridge != nil {
+		for _, r := range move.Bridge.Records {
+			scratch += int64(bridgeRecordCharge + len(r.Payload))
+		}
+	}
+	for _, t := range move.Tasks {
+		scratch += int64(len(t.Request))
+		for _, r := range t.Results {
+			scratch += int64(taskResultBytes(r))
+		}
+		for _, r := range t.Audio {
+			scratch += int64(taskRetainedAudioBytes(r))
+		}
+	}
+	return scratch
+}
+
 func (w *Worker) reserveMoveBytes(n int64) bool {
 	return w.reserveMoveBytesWithin(n, w.cfg.SnapshotLimits.MoveBytesTotal)
 }

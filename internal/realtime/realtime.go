@@ -121,8 +121,10 @@ var (
 )
 
 // Session is one live model session. WriteAudio and WriteVideo never block.
+// WriteAudio reports whether the session took the packet: false when its
+// queue is full or it is not live, so the host keeps the packet.
 type Session interface {
-	WriteAudio(Packet)
+	WriteAudio(Packet) bool
 	WriteVideo(Packet)
 	Send(Command) error
 	// Close ends the session gracefully. It can block up to the adapter's close

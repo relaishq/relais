@@ -72,7 +72,7 @@ func (c *sessionCheckpoint) capture(kind checkpointCaptureKind, payload *movePay
 		exported.Agent.V2.Quota = c.captureSnapshotQuotaMode(now, true)
 		payload.ControlAck = c.controlAck
 		s.projectModelInputLocked(&exported.Agent)
-		payload.Model = s.exportModelLocked()
+		payload.Model = s.exportModelLocked(payload)
 	}
 	value := snapshot{
 		Version:        s.state.Version,

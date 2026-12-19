@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -17,29 +18,52 @@ import (
 	"github.com/pion/rtp"
 	"github.com/relaishq/relais/internal/agenthost"
 	"github.com/relaishq/relais/internal/realtime"
+	"github.com/relaishq/relais/internal/realtime/realtimetest"
 	legacy "github.com/relaishq/relais/pkg/agent"
+	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
-// modelMoveRig is two relayed workers sharing one store, each with its own
+// modelMoveRig is relayed workers sharing one store, each with its own
 // script adapter, and one call on the first.
 type modelMoveRig struct {
 	store    *hostRecordingStore
-	workers  [2]*Worker
-	adapters [2]*scriptAdapter
+	workers  []*Worker
+	adapters []*scriptAdapter
 	source   *session
 }
 
-// startModelMoveRig starts the rig; wrap, when set, puts a store in front
-// of the recording store for the workers.
+// moveRigOptions: workers defaults to two; wrap, when set, puts a store in
+// front of the recording store for the workers; prepare adjusts each
+// adapter before its worker starts.
+type moveRigOptions struct {
+	workers int
+	budget  ModelBridgeConfig
+	wrap    func(*hostRecordingStore) sessionstore.Store
+	bounds  agenthost.Bounds
+	prepare func(int, *scriptAdapter)
+}
+
 func startModelMoveRig(t *testing.T, budget ModelBridgeConfig, wrap ...func(*hostRecordingStore) sessionstore.Store) *modelMoveRig {
 	t.Helper()
-	rig := &modelMoveRig{store: &hostRecordingStore{Memory: sessionstore.NewMemory()}}
+	o := moveRigOptions{budget: budget}
+	if len(wrap) > 0 {
+		o.wrap = wrap[0]
+	}
+	return startMoveRig(t, o)
+}
+
+func startMoveRig(t *testing.T, o moveRigOptions) *modelMoveRig {
+	t.Helper()
+	if o.workers == 0 {
+		o.workers = 2
+	}
+	rig := &modelMoveRig{store: &hostRecordingStore{Memory: sessionstore.NewMemory()}, workers: make([]*Worker, o.workers), adapters: make([]*scriptAdapter, o.workers)}
 	var owners sessionstore.Store = rig.store
-	for _, w := range wrap {
-		owners = w(rig.store)
+	if o.wrap != nil {
+		owners = o.wrap(rig.store)
 	}
 	r, err := relay.New(relay.Config{Owners: rig.store})
 	require.NoError(t, err)
@@ -47,8 +71,11 @@ func startModelMoveRig(t *testing.T, budget ModelBridgeConfig, wrap ...func(*hos
 	for i := range rig.workers {
 		rig.adapters[i] = newScriptAdapter(opusModelCaps())
 		rig.adapters[i].caps.History = realtime.HistoryLimits{MaxItems: 128, MaxBytes: 6144}
-		f := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: agenthost.ModelBridgeFactory, Model: &agenthost.ModelBridge{Adapter: rig.adapters[i]}})
-		w, err := New(Config{Name: "worker", SplitCheckpoints: true, Agent: AgentConfig{Factory: f, Registrations: map[string]legacy.Factory{"model/v1": f}, ModelBridge: budget},
+		if o.prepare != nil {
+			o.prepare(i, rig.adapters[i])
+		}
+		f := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: agenthost.ModelBridgeFactory, Bounds: o.bounds, Model: &agenthost.ModelBridge{Adapter: rig.adapters[i]}})
+		w, err := New(Config{Name: "worker", SplitCheckpoints: true, Agent: AgentConfig{Factory: f, Registrations: map[string]legacy.Factory{"model/v1": f}, ModelBridge: o.budget},
 			Relay: &RelayConfig{Owners: owners, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
@@ -76,29 +103,95 @@ func (r *modelMoveRig) moveBetween(t *testing.T, from, to int, edit func([]byte)
 	if edit != nil {
 		state = edit(state)
 	}
-	lease, err := r.store.Get(context.Background(), id)
+	target, err := r.resumeOn(to, state)
 	require.NoError(t, err)
-	lease, err = r.store.Transfer(context.Background(), lease, r.workers[to].OwnerID(), time.Minute)
-	require.NoError(t, err)
-	_, err = r.workers[to].ResumeSession(state, ResumeOptions{Kind: legacy.PlannedMove, Lease: lease})
-	require.NoError(t, err)
-	target := r.workers[to].session(id)
-	require.NotNil(t, target)
 	return target
+}
+
+// resumeOn transfers the lease to worker to and resumes state there.
+func (r *modelMoveRig) resumeOn(to int, state []byte) (*session, error) {
+	id := r.source.id
+	lease, err := r.store.Get(context.Background(), id)
+	if err != nil {
+		return nil, err
+	}
+	lease, err = r.store.Transfer(context.Background(), lease, r.workers[to].OwnerID(), time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := r.workers[to].ResumeSession(state, ResumeOptions{Kind: legacy.PlannedMove, Lease: lease}); err != nil {
+		return nil, err
+	}
+	return r.workers[to].session(id), nil
+}
+
+// rollback resumes state on worker at the call's current lease, as the
+// control plane's rollback does after a transfer that failed: same worker,
+// same epoch, the exact export.
+func (r *modelMoveRig) rollback(worker int, state []byte) error {
+	lease, err := r.store.Get(context.Background(), r.source.id)
+	if err != nil {
+		return err
+	}
+	_, err = r.workers[worker].ResumeSession(state, ResumeOptions{Kind: legacy.PlannedMove, Lease: lease})
+	return err
+}
+
+// rewriteExport decodes an export, edits it and encodes it again.
+func rewriteExport(t *testing.T, state []byte, edit func(*snapshot)) []byte {
+	t.Helper()
+	snap, err := decodeSnapshot(state)
+	require.NoError(t, err)
+	edit(snap)
+	out, err := encodeComponentSnapshot(*snap)
+	require.NoError(t, err)
+	return out
+}
+
+// noOpen fails if the adapter opens a model session within d.
+func noOpen(t *testing.T, a *scriptAdapter, d time.Duration, why string) {
+	t.Helper()
+	select {
+	case o := <-a.opened:
+		o.session.Close()
+		t.Fatalf("%s: a model session opened for generation %d", why, o.req.Scope.Generation)
+	case <-time.After(d):
+	}
 }
 
 // handAudio stands in for an authenticated caller audio packet: the
 // transport counters advance as decryption advances them, then the packet
 // takes the model path, all under the packet lock.
 func handAudio(s *session, ssrc uint32, seq uint16) {
+	handPayload(s, ssrc, seq, audioPayload(seq))
+}
+
+// handPayload anchors the audio track on its first packet, as the packet
+// path's rewrite does.
+func handPayload(s *session, ssrc uint32, seq uint16, payload []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	header := rtp.Header{Version: 2, SSRC: ssrc, SequenceNumber: seq, Timestamp: uint32(seq) * 960}
+	if _, ok := s.state.Audio.rewrite(&header); !ok {
+		panic("caller audio on another SSRC")
+	}
 	s.state.SRTP.noteInbound(ssrc, seq)
-	s.forwardModelAudioLocked(&rtp.Packet{Header: rtp.Header{Version: 2, SSRC: ssrc, SequenceNumber: seq, Timestamp: uint32(seq) * 960}, Payload: audioPayload(seq)})
+	s.forwardModelAudioLocked(&rtp.Packet{Header: header, Payload: payload})
 }
 
 // audioPayload is a valid 20 ms Opus packet unique to seq.
 func audioPayload(seq uint16) []byte { return []byte{0xf8, byte(seq >> 8), byte(seq)} }
+
+// audio10ms is a valid 10 ms Opus packet unique to seq.
+func audio10ms(seq uint16) []byte { return []byte{0x00, byte(seq >> 8), byte(seq)} }
+
+// heard waits until the session holds want and reports what it holds.
+func heard(t *testing.T, o scriptOpen, want []uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(o.session.received()) >= len(want) }, 5*time.Second, 5*time.Millisecond)
+	time.Sleep(50 * time.Millisecond) // a duplicate would arrive by now
+	require.Equal(t, want, seqs(o.session.received()))
+}
 
 func seqs(packets []realtime.Packet) []uint64 {
 	out := make([]uint64, len(packets))
@@ -130,7 +223,7 @@ func TestModelBridgeFreezeAtExport(t *testing.T) {
 	}
 	placeFence(s, false) // the export failed
 	handAudio(s, 42, 3)
-	require.Equal(t, []uint64{1, 2, 3}, seqs(open.session.received()), "the same session goes on, queued audio first")
+	heard(t, open, []uint64{1, 2, 3}) // the same session goes on, queued audio first
 	var generation uint64
 	readModel(s, func(m *modelHost) { generation = m.state.Generation })
 	require.Equal(t, uint64(1), generation)
@@ -206,9 +299,8 @@ func TestModelBridgeMoveConfirmedRevocation(t *testing.T) {
 // time plus the permit cap, on the worker clock.
 func TestModelBridgeMoveExpiryWait(t *testing.T) {
 	for name, edit := range map[string]func(*modelMove){
-		"absent":        func(m *modelMove) { m.Revoked = nil },
-		"other-scope":   func(m *modelMove) { m.Revoked.Generation-- },
-		"older-payload": nil, // a source that sends no model move-only state
+		"absent":      func(m *modelMove) { m.Revoked = nil },
+		"other-scope": func(m *modelMove) { m.Revoked.Generation-- },
 	} {
 		t.Run(name, func(t *testing.T) {
 			rig := startModelMoveRig(t, ModelBridgeConfig{})
@@ -217,11 +309,7 @@ func TestModelBridgeMoveExpiryWait(t *testing.T) {
 				snap, err := decodeSnapshot(state)
 				require.NoError(t, err)
 				require.NotNil(t, snap.AgentMoveOnly.Model.Revoked, "precondition: the source confirmed its revocation")
-				if edit == nil {
-					snap.AgentMoveOnly.Model = nil
-				} else {
-					edit(snap.AgentMoveOnly.Model)
-				}
+				edit(snap.AgentMoveOnly.Model)
 				out, err := encodeComponentSnapshot(*snap)
 				require.NoError(t, err)
 				return out
@@ -314,10 +402,10 @@ func TestModelBridgeMoveQueuedAudioExactlyOnce(t *testing.T) {
 	})
 	require.Equal(t, []uint64{3, 4, 5}, seqs(packetsOf(exported.Audio)))
 	handAudio(target, 42, 6) // the target's own audio, before it is live
-	next := rig.adapters[1].next(t)
-	t.Cleanup(next.session.Close)
+	next := liveModel(t, rig.adapters[1], target)
+	heard(t, next, []uint64{3, 4, 5, 6})
 	handAudio(target, 42, 7)
-	require.Equal(t, []uint64{3, 4, 5, 6, 7}, seqs(next.session.received()), "queued audio first, each packet once")
+	heard(t, next, []uint64{3, 4, 5, 6, 7}) // queued audio first, each packet once
 	for i, p := range next.session.received()[:3] {
 		require.Equal(t, audioPayload(uint16(3+i)), p.Payload)
 	}
@@ -359,12 +447,14 @@ func TestModelBridgeQueuedAudioBounds(t *testing.T) {
 // cursorStore checks every durable checkpoint as it commits: the stored
 // cursor is never behind a caller packet whose transcript the stored history
 // contains. A transcript's text is the decimal index of the packet it
-// transcribes.
+// transcribes. inspected counts the checkpoints that held transcripts and
+// passed the check; errs holds every failure to inspect one.
 type cursorStore struct {
 	*hostRecordingStore
-	mu      sync.Mutex
-	checked int
-	behind  []string
+	mu        sync.Mutex
+	inspected int
+	errs      []error
+	behind    []string
 }
 
 func (c *cursorStore) CommitComponents(ctx context.Context, lease sessionstore.Lease, commit sessionstore.ComponentCommit) (sessionstore.ComponentTuple, error) {
@@ -372,36 +462,54 @@ func (c *cursorStore) CommitComponents(ctx context.Context, lease sessionstore.L
 	if err != nil {
 		return tuple, err
 	}
-	stored, readErr := c.ReadComponents(ctx, lease.SessionID)
-	if readErr != nil {
-		return tuple, err
+	n, inspectErr := c.inspect(ctx, lease.SessionID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if inspectErr != nil {
+		c.errs = append(c.errs, inspectErr)
+	} else if n > 0 {
+		c.inspected++
 	}
-	data, readErr := ComponentSnapshot(stored)
-	if readErr != nil {
-		return tuple, err
-	}
-	snap, readErr := decodeSnapshot(data)
-	if readErr != nil {
-		return tuple, err
-	}
-	c.check("checkpoint", snap)
-	return tuple, err
+	return tuple, nil
 }
 
-func (c *cursorStore) check(what string, snap *snapshot) {
+func (c *cursorStore) inspect(ctx context.Context, id string) (int, error) {
+	stored, err := c.ReadComponents(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	data, err := ComponentSnapshot(stored)
+	if err != nil {
+		return 0, err
+	}
+	snap, err := decodeSnapshot(data)
+	if err != nil {
+		return 0, err
+	}
+	return c.check("checkpoint", snap)
+}
+
+// check reports how many transcripts snap holds, after recording each one
+// above its cursor.
+func (c *cursorStore) check(what string, snap *snapshot) (int, error) {
 	var items []modelHistoryItem
 	if snap.split != nil && len(snap.split.history) > 0 {
-		_ = json.Unmarshal(snap.split.history, &items)
+		if err := json.Unmarshal(snap.split.history, &items); err != nil {
+			return 0, err
+		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.checked++
 	for _, it := range items {
 		index, err := strconv.ParseUint(it.Text, 10, 64)
-		if err == nil && (snap.State.Agent.Progress.Consumed == 0 || index > snap.State.Agent.Progress.Index) {
+		if err != nil {
+			return 0, err
+		}
+		if snap.State.Agent.Progress.Consumed == 0 || index > snap.State.Agent.Progress.Index {
 			c.behind = append(c.behind, fmt.Sprintf("%s: cursor %d behind transcript of %d", what, snap.State.Agent.Progress.Index, index))
 		}
 	}
+	return len(items), nil
 }
 
 // ADR 0021 gate: an export racing a transcript commit keeps the cursor and
@@ -424,7 +532,8 @@ func TestModelBridgeExportRacesTranscriptCommit(t *testing.T) {
 		say(open, realtime.SpeakerUser, strconv.Itoa(int(seq)), start, start+10)
 	}
 	seq := uint16(1)
-	for ; len(durableModelHistory(t, s)) < 3; seq++ {
+	for deadline := time.Now().Add(10 * time.Second); len(durableModelHistory(t, s)) < 3; seq++ {
+		require.True(t, time.Now().Before(deadline), "precondition: transcripts never became durable")
 		speak(seq)
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -448,14 +557,14 @@ func TestModelBridgeExportRacesTranscriptCommit(t *testing.T) {
 	require.NoError(t, err)
 	snap, err := decodeSnapshot(state)
 	require.NoError(t, err)
-	store.check("export", snap)
+	exported, err := store.check("export", snap)
+	require.NoError(t, err)
+	require.Positive(t, exported, "precondition: the export holds transcripts")
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	require.Positive(t, store.checked)
+	require.Empty(t, store.errs)
+	require.Positive(t, store.inspected, "durable checkpoints holding transcripts were checked")
 	require.Empty(t, store.behind)
-	var items []modelHistoryItem
-	require.NoError(t, json.Unmarshal(snap.split.history, &items))
-	require.NotEmpty(t, items, "precondition: the export holds transcripts")
 }
 
 // A non-model v2 planned move is unchanged: its move payload has no model
@@ -478,4 +587,218 @@ func TestModelBridgeNonModelMoveUnchanged(t *testing.T) {
 	require.Nil(t, move)
 	require.Equal(t, want, snap.State.Agent.Progress)
 	require.NotContains(t, string(state), "model_bridge/v1")
+}
+
+// dropModel ends the live model session; with a one-hour backoff the host
+// stays without one, so caller audio is queued.
+func dropModel(t *testing.T, s *session, o scriptOpen) {
+	t.Helper()
+	o.session.drop(realtime.NewFailure(realtime.ReasonConnectionLost, "test_drop"))
+	require.Eventually(t, func() bool {
+		var live bool
+		readModel(s, func(m *modelHost) { live = m.live != nil })
+		return !live
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
+// The source fits the queued audio to the restore-side allowance, so a
+// target or a rollback source with the same registration accepts the
+// move. A 4 KiB mailbox and ten 160-byte packets: the payload's ten would
+// need 4,480 bytes; the export keeps the newest nine (4,032) and counts the
+// oldest as dropped.
+func TestModelBridgeExportFitsRestoreMailbox(t *testing.T) {
+	rig := startMoveRig(t, moveRigOptions{budget: ModelBridgeConfig{Backoff: []time.Duration{time.Hour}}, bounds: agenthost.Bounds{MaxMailboxBytes: 4 << 10}})
+	dropModel(t, rig.source, liveModel(t, rig.adapters[0], rig.source))
+	for seq := uint16(1); seq <= 10; seq++ {
+		payload := make([]byte, 160)
+		payload[0], payload[1], payload[2] = 0xf8, byte(seq>>8), byte(seq)
+		handPayload(rig.source, 42, seq, payload)
+	}
+	var exported *modelMove
+	target := rig.move(t, func(state []byte) []byte {
+		_, exported = exportedModel(t, state)
+		return state
+	})
+	require.Equal(t, []uint64{2, 3, 4, 5, 6, 7, 8, 9, 10}, seqs(packetsOf(exported.Audio)))
+	readModel(rig.source, func(m *modelHost) { require.Equal(t, uint64(1), m.dropped, "the oldest is dropped and counted") })
+	heard(t, liveModel(t, rig.adapters[1], target), []uint64{2, 3, 4, 5, 6, 7, 8, 9, 10})
+}
+
+// An Open authorized before the export completes after the capture: the
+// export fence holds the queue, so the captured packets reach exactly one
+// model session. After a successful export that is the target's; after a
+// failed one, the unfrozen source's.
+func TestModelBridgeOpenCompletingAfterCapture(t *testing.T) {
+	for _, exported := range []bool{true, false} {
+		t.Run(map[bool]string{true: "export", false: "failed-export"}[exported], func(t *testing.T) {
+			hold := make(chan struct{})
+			rig := startMoveRig(t, moveRigOptions{prepare: func(i int, a *scriptAdapter) {
+				if i == 0 {
+					a.hold = hold
+				}
+			}})
+			s := rig.source
+			open := rig.adapters[0].next(t) // authorized; Open has not returned
+			t.Cleanup(open.session.Close)
+			for seq := uint16(1); seq <= 3; seq++ {
+				handAudio(s, 42, seq)
+			}
+			state, release, err := s.export()
+			require.NoError(t, err)
+			close(hold)
+			require.Eventually(t, func() bool {
+				var live bool
+				readModel(s, func(m *modelHost) { live = m.live != nil })
+				return live
+			}, 5*time.Second, 5*time.Millisecond, "the Open completed under the fence")
+			time.Sleep(100 * time.Millisecond)
+			require.Empty(t, open.session.received(), "the fence holds the captured queue")
+			if !exported {
+				s.mu.Lock()
+				s.fenced.Store(false)
+				s.unit.agent.paused = false
+				s.mu.Unlock()
+				release()
+				heard(t, open, []uint64{1, 2, 3})
+				return
+			}
+			rig.workers[0].rememberExport(s, state)
+			s.endModelAtExport()
+			s.close()
+			release()
+			target, err := rig.resumeOn(1, state)
+			require.NoError(t, err)
+			heard(t, liveModel(t, rig.adapters[1], target), []uint64{1, 2, 3})
+			require.Empty(t, open.session.received())
+		})
+	}
+}
+
+// sentAudio reads the caller audio track's send counters.
+func sentAudio(s *session) (packets uint64, last uint32, index uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.Audio.Packets, s.state.Audio.LastTimestamp, s.state.Audio.HighestSentIndex
+}
+
+// The caller's RTP timestamps go on across a move: the target's first model
+// packet is later than the source's last, as its sequence number is.
+func TestModelBridgeMoveContinuesCallerTimestamps(t *testing.T) {
+	rig := startModelMoveRig(t, ModelBridgeConfig{})
+	open := liveModel(t, rig.adapters[0], rig.source)
+	for _, p := range realtimetest.FixtureM(5, realtimetest.TOC20ms) {
+		open.sink.Audio(open.req.Scope, realtime.Packet{Payload: p})
+	}
+	require.Eventually(t, func() bool { n, _, _ := sentAudio(rig.source); return n == 5 }, 5*time.Second, 5*time.Millisecond)
+	_, sourceTS, sourceIndex := sentAudio(rig.source)
+	time.Sleep(300 * time.Millisecond) // the caller hears silence
+	target := rig.move(t, nil)
+	next := liveModel(t, rig.adapters[1], target)
+	next.sink.Audio(next.req.Scope, realtime.Packet{Payload: realtimetest.FixtureM(1, realtimetest.TOC20ms)[0]})
+	require.Eventually(t, func() bool { n, _, _ := sentAudio(target); return n == 6 }, 5*time.Second, 5*time.Millisecond)
+	_, targetTS, targetIndex := sentAudio(target)
+	require.Equal(t, sourceIndex+1, targetIndex)
+	require.Greater(t, int32(targetTS-sourceTS), int32(300*48), "the timestamp moved on by at least the silence")
+}
+
+// The rolling spend window counts the source's creates: with one create
+// per window, a move inside the window gives the target none. Past the
+// budget the bridge is unavailable, as for a same-tenure drop.
+func TestModelBridgeMoveKeepsSpendWindow(t *testing.T) {
+	rig := startModelMoveRig(t, ModelBridgeConfig{CreatesPerWindow: 1})
+	liveModel(t, rig.adapters[0], rig.source)
+	target := rig.move(t, nil)
+	require.Eventually(t, func() bool {
+		status, err := rig.workers[1].ModelBridgeStatus(target.id)
+		return err == nil && status.Unavailable == "spend_budget"
+	}, 10*time.Second, 10*time.Millisecond)
+	noOpen(t, rig.adapters[1], 500*time.Millisecond, "a full window")
+}
+
+// ADR 0021 backlog: queued audio goes to the model at up to 2x real time,
+// and a packet the adapter's full queue refuses stays queued, so none is
+// lost. 200 packets of 10 ms (the 2 s bound) against a 100-slot queue.
+func TestModelBridgeBacklogPacedAndKept(t *testing.T) {
+	hold := make(chan struct{})
+	rig := startMoveRig(t, moveRigOptions{prepare: func(i int, a *scriptAdapter) {
+		if i == 0 {
+			a.hold, a.capacity = hold, 100
+		}
+	}})
+	s := rig.source
+	open := rig.adapters[0].next(t)
+	t.Cleanup(open.session.Close)
+	want := make([]uint64, 200)
+	for i := range want {
+		seq := uint16(i + 1)
+		handPayload(s, 42, seq, audio10ms(seq))
+		want[i] = uint64(seq)
+	}
+	close(hold)
+	require.Eventually(t, func() bool {
+		open.session.mu.Lock()
+		defer open.session.mu.Unlock()
+		return open.session.refused > 0
+	}, 5*time.Second, 5*time.Millisecond, "the adapter queue filled")
+	open.session.mu.Lock()
+	at := slices.Clone(open.session.at)
+	open.session.mu.Unlock()
+	require.Len(t, at, 100)
+	for k := range at {
+		require.GreaterOrEqual(t, at[k].Sub(at[0]), time.Duration(k)*5*time.Millisecond-time.Millisecond, "packet %d ahead of 2x real time", k)
+	}
+	open.session.consume()
+	heard(t, open, want)
+	readModel(s, func(m *modelHost) {
+		require.Zero(t, m.dropped)
+		require.Empty(t, m.input)
+		require.Equal(t, legacy.Progress{SSRC: 42, Index: 200, Timestamp: 200 * 960, Consumed: 200}, m.cursor)
+	})
+}
+
+// Restore checks the move's model state: malformed queued audio, cursor,
+// window creates or history speakers refuse the move before any model work.
+func TestModelBridgeMoveRejectsMalformedModelState(t *testing.T) {
+	for name, edit := range map[string]func(*snapshot){
+		"missing":         func(s *snapshot) { s.AgentMoveOnly.Model = nil },
+		"duplicate-audio": func(s *snapshot) { m := s.AgentMoveOnly.Model; m.Audio = append(m.Audio, m.Audio[0]) },
+		"other-ssrc":      func(s *snapshot) { s.AgentMoveOnly.Model.Audio[0].SSRC = 43 },
+		"above-high":      func(s *snapshot) { s.AgentMoveOnly.Model.Audio[1].Index = 6 },
+		"not-received":    func(s *snapshot) { s.AgentMoveOnly.Model.Audio[0].Index = 4 },
+		"at-cursor":       func(s *snapshot) { s.AgentMoveOnly.Model.Audio[0].Index = 2 },
+		"future-create":   func(s *snapshot) { s.AgentMoveOnly.Model.Recent[0] = -time.Second },
+		"extra-creates": func(s *snapshot) {
+			m := s.AgentMoveOnly.Model
+			m.Recent = append(m.Recent, 0, 0)
+		},
+		"speaker": func(s *snapshot) {
+			var items []modelHistoryItem
+			if err := json.Unmarshal(s.split.history, &items); err != nil {
+				panic(err)
+			}
+			items[0].Speaker = "system"
+			s.split.history, _ = json.Marshal(items)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := startModelMoveRig(t, ModelBridgeConfig{Backoff: []time.Duration{time.Hour}})
+			open := liveModel(t, rig.adapters[0], rig.source)
+			say(open, realtime.SpeakerUser, "hello", 0, 400)
+			say(open, realtime.SpeakerAssistant, "hi there", 450, 900)
+			require.Eventually(t, func() bool { return len(durableModelHistory(t, rig.source)) == 2 }, 5*time.Second, 10*time.Millisecond)
+			handAudio(rig.source, 42, 1)
+			handAudio(rig.source, 42, 2)
+			dropModel(t, rig.source, open)
+			handAudio(rig.source, 42, 3)
+			handAudio(rig.source, 42, 5) // 4 never arrives
+			state, err := rig.workers[0].ExportSession(rig.source.id)
+			require.NoError(t, err)
+			_, move := exportedModel(t, state)
+			require.Equal(t, []uint64{3, 5}, seqs(packetsOf(move.Audio)), "precondition")
+			require.Len(t, move.Recent, 1, "precondition")
+			_, err = rig.resumeOn(1, rewriteExport(t, state, edit))
+			require.ErrorIs(t, err, agent.ErrIncompatibleAgent)
+			noOpen(t, rig.adapters[1], 100*time.Millisecond, "a refused restore")
+		})
+	}
 }

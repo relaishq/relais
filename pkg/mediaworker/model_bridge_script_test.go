@@ -16,6 +16,10 @@ import (
 type scriptAdapter struct {
 	caps   realtime.Capabilities
 	opened chan scriptOpen
+	// hold, when set, keeps each authorized Open from returning until it
+	// is closed; capacity bounds each new session's queue (scriptSession).
+	hold     chan struct{}
+	capacity int
 }
 
 type scriptOpen struct {
@@ -34,8 +38,11 @@ func (a *scriptAdapter) Open(_ context.Context, req realtime.OpenRequest, sink r
 	if err := req.Authorize(); err != nil {
 		return nil, realtime.NewFailure(realtime.ReasonNetwork, "not_authorized")
 	}
-	s := &scriptSession{done: make(chan struct{})}
+	s := &scriptSession{done: make(chan struct{}), capacity: a.capacity}
 	a.opened <- scriptOpen{req: req, sink: sink, session: s}
+	if a.hold != nil {
+		<-a.hold
+	}
 	return s, nil
 }
 
@@ -56,12 +63,31 @@ type scriptSession struct {
 	mu     sync.Mutex
 	result realtime.Result
 	audio  []realtime.Packet // caller audio handed to this session, in order
+	at     []time.Time       // when each was accepted
+	// capacity, when set, bounds the accepted packets not yet consumed; a
+	// write past it is refused, as a full adapter queue refuses it.
+	capacity, pending int
+	refused           int
 }
 
-func (s *scriptSession) WriteAudio(p realtime.Packet) {
+func (s *scriptSession) WriteAudio(p realtime.Packet) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.capacity > 0 && s.pending >= s.capacity {
+		s.refused++
+		return false
+	}
+	s.pending++
 	s.audio = append(s.audio, p)
+	s.at = append(s.at, time.Now())
+	return true
+}
+
+// consume empties the adapter queue.
+func (s *scriptSession) consume() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = 0
 }
 
 // received is the caller audio handed to this session so far.

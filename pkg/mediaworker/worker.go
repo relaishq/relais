@@ -312,6 +312,7 @@ type Worker struct {
 	sessions                  map[string]*session         // by session ID, which is also the worker's ICE ufrag
 	byAddr                    map[netip.AddrPort]*session // caller addresses that passed an ICE check
 	byAddrConsent             map[netip.AddrPort]time.Time
+	exported                  map[string]exportedTenure // model-bridge exports by session ID (model_bridge_tenure.go)
 	closed                    bool
 	draining                  bool
 	running                   sync.WaitGroup // session goroutines

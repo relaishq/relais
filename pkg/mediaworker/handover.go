@@ -240,6 +240,10 @@ func (w *Worker) exportSession(sessionID string) ([]byte, func(), error) {
 	if err != nil {
 		return nil, release, err
 	}
+	// Before the session leaves the worker map, so that no adoption can
+	// slip between them.
+	w.rememberExport(sess, state)
+	sess.endModelAtExport()
 	sess.close() // fenced: its close_notify never leaves the worker
 	return state, release, nil
 }
@@ -276,6 +280,9 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 	}
 	snap, err := decodeSnapshot(state)
 	if err != nil {
+		return "", err
+	}
+	if err := w.admitExportedTenure(snap.State.ID, opts.Lease.Epoch, state); err != nil {
 		return "", err
 	}
 	if path := snap.State.ICE.Relay; path != nil {
@@ -324,6 +331,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 			if err != nil {
 				return "", err
 			}
+			w.observeOwner(current)
 			if current.Worker != opts.Lease.Worker || current.Epoch != opts.Lease.Epoch {
 				return "", sessionstore.ErrLeaseLost
 			}

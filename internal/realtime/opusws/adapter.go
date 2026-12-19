@@ -506,17 +506,19 @@ func (s *session) finish(f *realtime.Failure) {
 
 // WriteAudio sends one raw Opus packet per binary frame: the caller's RTP
 // payload, unchanged.
-func (s *session) WriteAudio(p realtime.Packet) {
+func (s *session) WriteAudio(p realtime.Packet) bool {
 	select {
 	case <-s.done:
 		s.dropped.Add(1)
-		return
+		return false
 	default:
 	}
 	select {
 	case s.audio <- slices.Clone(p.Payload):
+		return true
 	default:
 		s.dropped.Add(1)
+		return false
 	}
 }
 

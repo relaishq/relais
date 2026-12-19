@@ -628,12 +628,13 @@ func (a *startRefusingAgent) Restore(context.Context, agent.State) error {
 }
 
 // Gate 5: a Started refused by local snapshot admission never authorizes
-// activation, although a durable checkpoint then says Started.
+// activation, although a durable checkpoint then says Started; nor does it
+// after a planned move, whose target restores that checkpoint.
 func TestModelBridgeGate5LocalAdmissionRefusal(t *testing.T) {
 	fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey})
 	require.NoError(t, err)
 	t.Cleanup(fake.Close)
-	r := startModelRig(t, gptAdapter(t, fake.URL), modelRigConfig{actor: func(agent.FactoryArgs) agent.Agent { return &startRefusingAgent{} }})
+	r := startModelRig(t, gptAdapter(t, fake.URL), modelRigConfig{workers: 2, actor: func(agent.FactoryArgs) agent.Agent { return &startRefusingAgent{} }})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	call := r.dial(t, ctx, 0)
@@ -641,6 +642,17 @@ func TestModelBridgeGate5LocalAdmissionRefusal(t *testing.T) {
 	time.Sleep(2500 * time.Millisecond)
 	require.Positive(t, r.store.renewals(), "precondition: the permit is granted")
 	require.Zero(t, r.status(t, call).Generation, "no generation intent from a refused Started")
+	require.Zero(t, fake.Requests())
+
+	require.NoError(t, call.Handover(HandoverOptions{To: 1}))
+	id, err := call.sessionID()
+	require.NoError(t, err)
+	renewals := r.store.renewals()
+	time.Sleep(2500 * time.Millisecond)
+	require.Greater(t, r.store.renewals(), renewals, "precondition: the target's permit is granted")
+	status, err := r.h.workers.list[1].ModelBridgeStatus(id)
+	require.NoError(t, err)
+	require.Zero(t, status.Generation, "no generation intent on the target either")
 	require.Zero(t, fake.Requests())
 }
 
