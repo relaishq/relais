@@ -215,12 +215,26 @@ type createBody struct {
 	Transport createTransport `json:"transport"`
 }
 type createSession struct {
-	Model        string        `json:"model"`
-	Instructions string        `json:"instructions,omitempty"`
-	Audio        *createAudio  `json:"audio,omitempty"`
-	IdleTimeout  int           `json:"idle_timeout_s,omitempty"`
-	Input        []historyItem `json:"input,omitempty"`
+	Model        string            `json:"model"`
+	Instructions string            `json:"instructions,omitempty"`
+	Audio        *createAudio      `json:"audio,omitempty"`
+	IdleTimeout  int               `json:"idle_timeout_s,omitempty"`
+	Input        []historyItem     `json:"input,omitempty"`
+	Delegation   *createDelegation `json:"delegation,omitempty"`
 }
+
+// createDelegation is session.delegation (ADR 0021 adapter table). Hosted
+// delegation runs delegated reasoning and tools on OpenAI's own model, so
+// no delegated task waits on Relais: the bridge has no client-delegation
+// path that would answer session.delegation.created. The exact field shape
+// is assumed from the public guides and checked only by the fake until the
+// paid test.
+type createDelegation struct {
+	Type string `json:"type"`
+}
+
+const delegationHosted = "hosted"
+
 type createAudio struct {
 	Output struct {
 		Voice string `json:"voice"`
@@ -270,7 +284,7 @@ func (a *Adapter) errorCode(e errorBody) string {
 
 func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor vendorSettings, offer string) (string, string, *realtime.Failure) {
 	body := createBody{
-		Session:   createSession{Model: a.cfg.Model, Instructions: req.Instructions, IdleTimeout: vendor.IdleTimeout},
+		Session:   createSession{Model: a.cfg.Model, Instructions: req.Instructions, IdleTimeout: vendor.IdleTimeout, Delegation: &createDelegation{Type: delegationHosted}},
 		Transport: createTransport{Type: "webrtc", SDP: offer},
 	}
 	if vendor.Voice != "" {

@@ -240,7 +240,7 @@ Data}` that the core never interprets.
 | Media | Opus and H.264 RTP on the leg; the adapter sets its own sequence numbers (`TrackLocalStaticRTP` does not). |
 | Events | `session.input_transcript.delta` → `TranscriptFragment{user}`; `session.output_transcript.delta` → `{assistant}`; `session.closed` → `Usage` and `Closed`; `error` → `Warning` or `Failure`. |
 | `Close` | `session.close`; wait up to 15 s for `session.closed`; close the PeerConnection outside any session lock. No `session.closed` → `Usage{Confirmed: false}`. |
-| `delegation` | Open question for slice 2: the mode in which no delegated task waits on Relais. |
+| `delegation` | Hosted, sent as `{"type": "hosted"}`: OpenAI's hosted model runs delegated reasoning and tools, so no delegated task waits on Relais. Client delegation would leave each `session.delegation.created` waiting for an answer that the model bridge never sends. **Assumed (slice 2):** the guides name both modes but not the exact create field; the paid test checks it. Hosted backend usage is billed separately. |
 
 ### Mapping: raw-Opus WebSocket vendor (Grok-shaped)
 
@@ -339,6 +339,10 @@ does it invalidate the scope and close the session, with network I/O outside
 **Ambiguous create.** A create whose reply is lost (timeout, reset) may have
 started a billed session. The bridge records `billing_uncertain`, counts it in
 the spend budget, and opens the next generation only after the open deadline.
+Across tenures, each attempt's checkpoint also holds its open deadline as
+store time, cleared once the create's outcome is known. A new owner after a
+crash between intent and outcome waits for the later of the permit expiry and
+that deadline.
 
 **Spend budget per call.** At most 3 creates in any 60 s and at most 12 per
 call lifetime, counting moves, takeovers, drops and uncertain creates. The

@@ -97,6 +97,10 @@ type Options struct {
 	// TranscriptsFor, when set, replaces Transcripts for the create'th
 	// create (1-based); each session's clock starts at zero.
 	TranscriptsFor func(create int) []Transcript
+	// TranscriptsAfterOutput, when set, is called once the create'th
+	// session spoke its output; the transcripts it returns are sent then.
+	// It may block, so a test can choose when they arrive.
+	TranscriptsAfterOutput func(create int) []Transcript
 }
 
 // InputItem is one text history message of a create's session.input.
@@ -111,6 +115,7 @@ type Create struct {
 	InputItems   int
 	Input        []InputItem // nil when an item is not one text part
 	Voice        string
+	Delegation   string // session.delegation.type; empty when absent
 	Generation   uint64
 }
 
@@ -225,6 +230,9 @@ type createBody struct {
 				Voice string `json:"voice"`
 			} `json:"output"`
 		} `json:"audio"`
+		Delegation *struct {
+			Type string `json:"type"`
+		} `json:"delegation"`
 	} `json:"session"`
 	Transport struct {
 		Type string `json:"type"`
@@ -319,6 +327,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	c := Create{Model: body.Session.Model, Instructions: body.Session.Instructions, InputItems: len(body.Session.Input), Input: inputItems(body.Session.Input)}
 	if body.Session.Audio != nil {
 		c.Voice = body.Session.Audio.Output.Voice
+	}
+	if body.Session.Delegation != nil {
+		c.Delegation = body.Session.Delegation.Type
 	}
 	if s.opts.Generation != nil {
 		c.Generation = s.opts.Generation()
@@ -526,14 +537,11 @@ func (p *peer) start() {
 	if p.server.opts.TranscriptsFor != nil {
 		transcripts = p.server.opts.TranscriptsFor(p.create())
 	}
-	for _, t := range transcripts {
-		typ := "session.input_transcript.delta"
-		if t.Output {
-			typ = "session.output_transcript.delta"
-		}
-		p.send(map[string]any{"type": typ, "delta": t.Delta, "start_ms": t.StartMS, "end_ms": t.EndMS})
-	}
+	p.transcribe(transcripts)
 	p.speak()
+	if hook := p.server.opts.TranscriptsAfterOutput; hook != nil {
+		p.transcribe(hook(p.create()))
+	}
 	if p.server.opts.Fault == FaultDropAfterOutput {
 		if hook := p.server.opts.BeforeDrop; hook != nil {
 			hook(p.create())
@@ -542,6 +550,16 @@ func (p *peer) start() {
 		if hook := p.server.opts.AfterDrop; hook != nil {
 			hook(p.create())
 		}
+	}
+}
+
+func (p *peer) transcribe(transcripts []Transcript) {
+	for _, t := range transcripts {
+		typ := "session.input_transcript.delta"
+		if t.Output {
+			typ = "session.output_transcript.delta"
+		}
+		p.send(map[string]any{"type": typ, "delta": t.Delta, "start_ms": t.StartMS, "end_ms": t.EndMS})
 	}
 }
 

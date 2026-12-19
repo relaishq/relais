@@ -26,9 +26,10 @@ import (
 // the call's accepted events and checkpoints, and the host state below rides
 // in the v2 envelope.
 //
-// A planned move's target activates a new generation once the predecessor's
-// permit is gone: confirmed by the export, or expired. A crash takeover's
-// restored session still never activates one (slice 2b-ii).
+// A new owner after a planned move or a crash takeover activates a new
+// generation once the predecessor's permit is gone (confirmed by the
+// export, or expired) and any create it may still have open has reached
+// its open deadline.
 
 // ModelBridgeConfig is the operator's per-call spend budget and retry policy.
 type ModelBridgeConfig struct {
@@ -71,14 +72,21 @@ func (c ModelBridgeConfig) defaults() ModelBridgeConfig {
 const ReasonModelUnavailable = "model_unavailable"
 
 // modelBridgeState is host-owned bridge state in the v2 envelope. The
-// generation, its activation epoch and the spend counter are written before
-// a model session is created (intent before start).
+// generation, its activation epoch, the spend counter and the open deadline
+// are written before a model session is created (intent before start).
+// Started is the actor's accepted Started, not a snapshot-capacity refusal.
+// NotBefore is the store time by which the open of the current attempt
+// ends: until its outcome is known, a create may be in flight, so no later
+// owner opens a generation before it. It is cleared once the outcome is
+// known, unless the create's reply was lost.
 type modelBridgeState struct {
-	Adapter     string `json:"a"`
-	Generation  uint64 `json:"g,omitempty"`
-	Epoch       uint64 `json:"e,omitempty"`
-	Creates     uint64 `json:"c,omitempty"`
-	Unavailable string `json:"u,omitempty"` // failure class once the model is gone for good
+	Adapter     string    `json:"a"`
+	Generation  uint64    `json:"g,omitempty"`
+	Epoch       uint64    `json:"e,omitempty"`
+	Creates     uint64    `json:"c,omitempty"`
+	Unavailable string    `json:"u,omitempty"` // failure class once the model is gone for good
+	Started     bool      `json:"s,omitempty"`
+	NotBefore   time.Time `json:"n,omitzero"`
 }
 
 // modelPermit is a renewal-derived permit for one (epoch, generation). It
@@ -102,8 +110,7 @@ type modelHost struct {
 	config agenthost.ModelBridge
 	caps   realtime.Capabilities
 	budget ModelBridgeConfig
-	// inert: a restore this slice never activates (a crash takeover, or a
-	// model already gone for good).
+	// inert: a restored model already gone for good never activates.
 	inert bool
 
 	// Guarded by session.mu.
@@ -111,8 +118,8 @@ type modelHost struct {
 	permit    modelPermit
 	grantSeq  uint64           // advanced whenever permits are revoked
 	pending   uint64           // a durable-or-pending generation not yet sent
-	started   bool             // the actor accepted Started (not a refusal)
 	notBefore time.Time        // after an ambiguous create: no intent before this
+	openBy    time.Time        // the worker-clock form of state.NotBefore
 	current   realtime.Scope   // the one authorized scope; zero when none
 	live      realtime.Session // nil until Open returns for current
 	playout   *realtime.Playout
@@ -292,7 +299,8 @@ func modelMetadataBytes(reg agenthost.Registration) int {
 	declared := reg.Declared
 	envelope := v2Envelope{Name: reg.Name, Contract: v2Contract, TaskKinds: reg.TaskKinds, Limits: &declared, Started: true,
 		Quota: &snapshotQuota{Version: 1, Balance: quotaBalance(0), At: time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.UTC)},
-		Model: &modelBridgeState{Adapter: reg.Model.Adapter.Name(), Generation: math.MaxUint64, Epoch: math.MaxUint64, Creates: math.MaxUint64, Unavailable: reason}}
+		Model: &modelBridgeState{Adapter: reg.Model.Adapter.Name(), Generation: math.MaxUint64, Epoch: math.MaxUint64, Creates: math.MaxUint64, Unavailable: reason,
+			Started: true, NotBefore: time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.UTC)}}
 	metadata, err := json.Marshal(envelope)
 	if err != nil {
 		return math.MaxInt
@@ -397,12 +405,15 @@ func (s *session) modelPermitLocked(generation uint64, now time.Time) bool {
 // started.
 func (s *session) modelStartedDurableLocked() bool {
 	d := s.unit.checkpoint.durableAgent.V2
-	return s.unit.agent.v2.model.started && d != nil && d.Started
+	return s.unit.agent.v2.model.state.Started && d != nil && d.Started
 }
 
+// modelGenerationDurableLocked: a checkpoint of this epoch holds generation
+// and the current attempt's open deadline.
 func (s *session) modelGenerationDurableLocked(generation uint64) bool {
 	d := s.unit.checkpoint.durableAgent.V2
-	return d != nil && d.Model != nil && d.Model.Generation >= generation && d.Model.Epoch == s.unit.lease.Epoch
+	return d != nil && d.Model != nil && d.Model.Generation >= generation && d.Model.Epoch == s.unit.lease.Epoch &&
+		!d.Model.NotBefore.Before(s.unit.agent.v2.model.state.NotBefore)
 }
 
 // modelLoop is the one activation path. It runs on its own goroutine, never
@@ -454,11 +465,14 @@ func (s *session) modelLoop() {
 // awaitModelActivation checks, in order: a renewal-derived permit, a durable
 // accepted Started, then writes the next generation with its spend counters
 // and activation epoch, and waits until a checkpoint contains it and a
-// renewal issued after it grants its permit. A failed renewal, refused
-// admission or store error only delays; nothing reaches the vendor.
+// renewal issued after it grants its permit. Each attempt, a new generation
+// or a retry of a pending one, first writes its open deadline as store time
+// into the same state. A failed renewal, refused admission or store error
+// only delays; nothing reaches the vendor.
 func (s *session) awaitModelActivation() (uint64, bool) {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
+	armed := false
 	for {
 		now := time.Now()
 		s.mu.Lock()
@@ -474,11 +488,16 @@ func (s *session) awaitModelActivation() (uint64, bool) {
 			m.state.Epoch = s.unit.lease.Epoch
 			m.state.Creates++
 			m.pending = m.state.Generation
-			s.projectModelLocked(s.unit.agentState.V2)
-			s.unit.checkpoint.request()
+		}
+		if m.pending != 0 && !armed {
+			if at, ok := s.unit.storeNow(); ok {
+				m.state.NotBefore, m.openBy, armed = at.Add(m.budget.OpenTimeout).UTC(), now.Add(m.budget.OpenTimeout), true
+				s.projectModelLocked(s.unit.agentState.V2)
+				s.unit.checkpoint.request()
+			}
 		}
 		pending := m.pending
-		ready := pending != 0 && s.modelGenerationDurableLocked(pending) && s.modelPermitLocked(pending, now)
+		ready := armed && s.modelGenerationDurableLocked(pending) && s.modelPermitLocked(pending, now)
 		s.mu.Unlock()
 		if ready {
 			return pending, true
@@ -532,7 +551,11 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 	scope := realtime.Scope{Call: s.id, Epoch: m.state.Epoch, Generation: generation}
 	m.current = scope
 	m.playout.Reset(generation)
+	// The open ends by the durable deadline a later owner waits for.
 	deadline := time.Now().Add(m.budget.OpenTimeout)
+	if m.openBy.Before(deadline) {
+		deadline = m.openBy
+	}
 	items := m.transcript.Snapshot()
 	maxHistory := s.unit.agent.v2.registration.Bounds.MaxHistoryBytes
 	s.mu.Unlock()
@@ -582,8 +605,14 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 		m.wakeFeed()
 	}
 	if failure != nil && failure.Reason == realtime.ReasonBillingUncertain {
-		// A billed session may exist; no new generation before the deadline.
+		// A billed session may exist; no new generation before the deadline,
+		// here or, through the durable state.NotBefore, on a later owner.
 		m.notBefore = deadline
+	} else {
+		// The create's outcome is known: a later owner need not wait for it.
+		m.state.NotBefore = time.Time{}
+		s.projectModelLocked(s.unit.agentState.V2)
+		s.unit.checkpoint.request()
 	}
 	s.mu.Unlock()
 	if failure != nil {
@@ -948,7 +977,7 @@ func (s *session) exportModelLocked(payload *movePayload) *modelMove {
 		at = now
 	}
 	m.windowOpenLocked(now) // prune creates outside the window
-	move := &modelMove{Version: modelMoveVersion, Audio: slices.Clone(m.input), Started: m.started, Dropped: m.dropped, At: at}
+	move := &modelMove{Version: modelMoveVersion, Audio: slices.Clone(m.input), Started: m.state.Started, Dropped: m.dropped, At: at}
 	for _, created := range m.recent {
 		move.Recent = append(move.Recent, now.Sub(created))
 	}
@@ -992,11 +1021,13 @@ func modelMoveBytes(input []modelInput) int {
 }
 
 // restoreModelHost restores the model bridge on a resumed session: the
-// spend counters, the cursor and the decoded history. A planned move's
-// target activates later through the normal path; its payload carries the
-// source's revocation, accepted Started, rolling-window creates, caller
-// timestamp clock and queued audio. Without a payload (a crash takeover)
-// the host stays inert. Restored data is checked here, once.
+// spend counters, accepted Started, the open deadline, the cursor and the
+// decoded history. The new owner activates later through the normal path.
+// A planned move's payload also carries the source's revocation,
+// rolling-window creates, caller timestamp clock and queued audio; without
+// one (a crash takeover, or an export whose reply was lost) the new owner
+// waits for the predecessor's permit to expire. Only a model already gone
+// for good stays inert. Restored data is checked here, once.
 func (s *session) restoreModelHost(m *modelHost, move *movePayload) error {
 	v2 := s.unit.agentState.V2
 	if v2.Model == nil {
@@ -1018,8 +1049,11 @@ func (s *session) restoreModelHost(m *modelHost, move *movePayload) error {
 		}
 		m.transcript.Restore(restored)
 	}
-	if move == nil || m.state.Unavailable != "" {
+	if m.state.Unavailable != "" {
 		m.inert = true
+		return nil
+	}
+	if move == nil {
 		return nil
 	}
 	if move.Model == nil || move.Model.Version != modelMoveVersion {
@@ -1028,7 +1062,7 @@ func (s *session) restoreModelHost(m *modelHost, move *movePayload) error {
 	if err := s.validateModelMove(move.Model); err != nil {
 		return err
 	}
-	m.started = move.Model.Started
+	m.state.Started = move.Model.Started
 	if r := move.Model.Revoked; r != nil {
 		m.revoked = *r == modelScopeID{Epoch: m.state.Epoch, Generation: m.state.Generation}
 	}

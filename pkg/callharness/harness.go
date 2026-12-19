@@ -36,6 +36,7 @@ import (
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/framecache"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
@@ -123,6 +124,9 @@ type Options struct {
 	// LeaseRenewInterval overrides the relay workers' lease renewal interval
 	// (default one second). Model-bridge permits derive from renewals.
 	LeaseRenewInterval time.Duration
+	// RelayBuffer enables the relay's caller-input buffer, so a crash
+	// takeover replays input above the checkpoint's floor. Nil disables it.
+	RelayBuffer *relay.BufferConfig
 }
 
 // Harness runs a caller against either local workers and signaling, or an

@@ -115,7 +115,7 @@ func createContractProblems(t *testing.T, v testVariant) []string {
 	if r := h.fake.Rejections(); len(r) > 0 {
 		problems = append(problems, "fake rejected: "+strings.Join(r, ","))
 	}
-	if c := h.fake.Creates(); len(c) != 1 || c[0].Model != DefaultModel || c[0].Voice != "marin" || c[0].InputItems != 2 || c[0].Instructions != "be brief" {
+	if c := h.fake.Creates(); len(c) != 1 || c[0].Model != DefaultModel || c[0].Voice != "marin" || c[0].InputItems != 2 || c[0].Instructions != "be brief" || c[0].Delegation != "hosted" {
 		problems = append(problems, fmt.Sprintf("creates %+v", c))
 	}
 	return problems
