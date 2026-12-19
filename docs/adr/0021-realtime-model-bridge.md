@@ -466,9 +466,13 @@ Sink.KeyframeRequest --> pending keyframe request --> PLI to the caller
   32-bit wrap). After an idle gap of 200 ms or more (DTX or a pause), the
   rebase moves the timestamp forward by the real elapsed time, so the caller's
   receiver plays the silence instead of collapsing it.
-- **Bounds and generations.** The buffer holds at most 1 s or 64 KiB; overflow
-  drops the oldest and counts. A new generation clears it; packets from older
-  generations are dropped.
+- **Bounds and generations.** The bound depends on the adapter's output
+  framing. RTP-framed output, which arrives in real time, keeps a jitter bound
+  of 1 s or 64 KiB. Raw-framed output gets 30 s or 1 MiB per session: burst
+  vendors send speech faster than real time, so the buffer must hold a full
+  reply; flushing on caller barge-in is slice 2's interruption handling.
+  Overflow drops the oldest and counts. A new generation clears the buffer;
+  packets from older generations are dropped.
 - **Slice 1 pacing gate** (deterministic clock): streams of 2.5 ms, 10 ms and
   20 ms packets, a 3 s burst from the WebSocket fake, reorder
   `100, 102, 101`, and a DTX gap. Pass: the cumulative-duration rule holds at
@@ -697,7 +701,8 @@ H.264 delivery to application code.
    export; queued input in move-only state and the projected cursor;
    transcript assembly, `(Generation, start_ms)` order and both trims; the
    duplicate window; ambiguous create across tenures; delegation mode
-   decision; one planned move and one crash takeover on memory and Redis.
+   decision; interruption handling, including flushing the raw-framed
+   playout buffer on caller barge-in; one planned move and one crash takeover on memory and Redis.
    **The adapter is not used for any paid test until these gates pass.**
 3. **Caller codec and compatibility.** H.264 selection with RFC 6184 levels
    and feedback intersection; immutable selection in bridge state and the

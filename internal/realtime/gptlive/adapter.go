@@ -1,0 +1,380 @@
+// Package gptlive is the realtime model adapter for an OpenAI GPT-Live
+// shaped WebRTC Live API (ADR 0021 "Mapping: OpenAI GPT-Live"). Slice 1 is
+// audio only: Opus both ways on RTP, the oai-events data channel for events,
+// a JSON create request with a fully gathered offer, session.started
+// readiness and session.close/session.closed at the end.
+package gptlive
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/pion/ice/v4"
+	"github.com/pion/interceptor"
+	"github.com/pion/sdp/v3"
+	"github.com/pion/webrtc/v4"
+	"github.com/relaishq/relais/internal/realtime"
+)
+
+const (
+	Name         = "openai-gpt-live/v1"
+	DefaultModel = "gpt-live-1.2"
+	createPath   = "/v1/live/sessions"
+	eventsLabel  = "oai-events"
+	// The documented limits for text history; per-message overhead is not
+	// documented, so the byte budget is a conservative proxy for 8,192 tokens.
+	historyItems = 128
+	historyBytes = 6144
+
+	defaultOpenTimeout  = 10 * time.Second
+	defaultCloseTimeout = 15 * time.Second
+	audioQueuePackets   = 100 // 2 s of 20 ms packets
+	maxCreateReply      = 1 << 20
+	maxErrorReply       = 64 << 10
+)
+
+var opusCapability = webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1"}
+
+// Codes maps documented vendor error values to internal codes. Every other
+// value becomes realtime.CodeUnknown.
+var Codes = realtime.CodeTable{
+	"invalid_model":          "rejected_model",
+	"immutable_field_update": "immutable_field",
+	"invalid_request_error":  "invalid_request",
+}
+
+// closeReasons maps documented session.closed reasons to failure classes.
+var closeReasons = map[string]string{
+	"expired":         realtime.ReasonExpired,
+	"content":         realtime.ReasonContent,
+	"remote_hangup":   realtime.ReasonRemoteHangup,
+	"connection_lost": realtime.ReasonConnectionLost,
+}
+
+type Config struct {
+	Endpoint realtime.Endpoint
+	Key      realtime.Key
+	Model    string
+	Voice    string
+	// OpenTimeout is one deadline for create, ICE, DTLS, the data channel and
+	// session.started.
+	OpenTimeout time.Duration
+	// CloseTimeout bounds the wait for session.closed and its final usage.
+	CloseTimeout time.Duration
+	Logger       *slog.Logger
+}
+
+// testVariant breaks one part of the documented contract, so tests can show
+// that the fake rejects it. Production code never sets it.
+type testVariant struct {
+	noBearer, wrongContentType, noTransportType, ungathered, commandBeforeStarted bool
+	copyVendorCode                                                                bool
+}
+
+type Adapter struct {
+	cfg     Config
+	api     *webrtc.API
+	variant testVariant
+}
+
+var errConfig = errors.New("gptlive: invalid configuration")
+
+func New(cfg Config) (*Adapter, error) {
+	if !cfg.Endpoint.Valid() || cfg.Key.Empty() {
+		return nil, errConfig
+	}
+	if cfg.Model == "" {
+		cfg.Model = DefaultModel
+	}
+	if cfg.OpenTimeout <= 0 {
+		cfg.OpenTimeout = defaultOpenTimeout
+	}
+	if cfg.CloseTimeout <= 0 {
+		cfg.CloseTimeout = defaultCloseTimeout
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	api, err := newAPI(cfg.Endpoint.Loopback())
+	if err != nil {
+		return nil, err
+	}
+	return &Adapter{cfg: cfg, api: api}, nil
+}
+
+func newAPI(loopback bool) (*webrtc.API, error) {
+	m := &webrtc.MediaEngine{}
+	if err := m.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: opusCapability, PayloadType: 111}, webrtc.RTPCodecTypeAudio); err != nil {
+		return nil, err
+	}
+	registry := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(m, registry); err != nil {
+		return nil, err
+	}
+	se := webrtc.SettingEngine{}
+	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
+	if loopback {
+		se.SetIncludeLoopbackCandidate(true)
+		se.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	}
+	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(registry), webrtc.WithSettingEngine(se)), nil
+}
+
+func (a *Adapter) Name() string { return Name }
+
+func (a *Adapter) Capabilities() realtime.Capabilities {
+	opus := realtime.AudioFormat{Encoding: realtime.EncodingOpus, Framing: realtime.FramingRTP, Channels: 2}
+	return realtime.Capabilities{
+		Input:    opus,
+		Output:   opus,
+		Commands: []realtime.CommandKind{realtime.CommandClose},
+		History:  realtime.HistoryLimits{MaxItems: historyItems, MaxBytes: historyBytes},
+	}
+}
+
+// vendorSettings are the adapter-only OpenRequest.Vendor fields.
+type vendorSettings struct {
+	Voice       string `json:"voice,omitempty"`
+	IdleTimeout int    `json:"idle_timeout_s,omitempty"`
+}
+
+func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realtime.Sink) (realtime.Session, error) {
+	if req.Video != nil {
+		return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonCodecUnsupported, "video_not_declared"))
+	}
+	var vendor vendorSettings
+	if len(req.Vendor) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(req.Vendor))
+		dec.DisallowUnknownFields()
+		if len(req.Vendor) > realtime.MaxVendorSettingsBytes || dec.Decode(&vendor) != nil || (vendor.IdleTimeout != 0 && (vendor.IdleTimeout < 5 || vendor.IdleTimeout > 60)) {
+			return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonRejected, "vendor_settings"))
+		}
+	}
+	if vendor.Voice == "" {
+		vendor.Voice = a.cfg.Voice
+	}
+	ctx, cancel := context.WithTimeout(ctx, a.cfg.OpenTimeout)
+	defer cancel()
+
+	s, err := a.newSession(req.Scope, sink)
+	if err != nil {
+		return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonNetwork, "peer_setup"))
+	}
+	offer, f := s.offer(ctx, a.variant.ungathered)
+	if f != nil {
+		s.abort()
+		return nil, a.refuse(req.Scope, f)
+	}
+	id, answer, f := a.create(ctx, req, vendor, offer)
+	if f != nil {
+		s.abort()
+		return nil, a.refuse(req.Scope, f)
+	}
+	if f := s.connect(ctx, answer, a.cfg.Endpoint, a.variant.commandBeforeStarted); f != nil {
+		s.abort()
+		return nil, a.refuse(req.Scope, f)
+	}
+	s.providerID = id
+	go s.writeAudio()
+	sink.Event(req.Scope, realtime.Event{Kind: realtime.EventReady, ProviderSessionID: id})
+	a.cfg.Logger.Info("model session ready", "adapter", Name, "generation", req.Scope.Generation)
+	return s, nil
+}
+
+func (a *Adapter) refuse(scope realtime.Scope, f *realtime.Failure) *realtime.Failure {
+	a.cfg.Logger.Warn("model session open failed", "adapter", Name, "generation", scope.Generation, "reason", f.Reason, "code", f.Code)
+	return f
+}
+
+type createBody struct {
+	Session   createSession   `json:"session"`
+	Transport createTransport `json:"transport"`
+}
+type createSession struct {
+	Model        string        `json:"model"`
+	Instructions string        `json:"instructions,omitempty"`
+	Audio        *createAudio  `json:"audio,omitempty"`
+	IdleTimeout  int           `json:"idle_timeout_s,omitempty"`
+	Input        []historyItem `json:"input,omitempty"`
+}
+type createAudio struct {
+	Output struct {
+		Voice string `json:"voice"`
+	} `json:"output"`
+}
+type createTransport struct {
+	Type string `json:"type,omitempty"`
+	SDP  string `json:"sdp"`
+}
+type historyItem struct {
+	Type    string        `json:"type"`
+	Role    string        `json:"role"`
+	Content []historyPart `json:"content"`
+}
+type historyPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+type createReply struct {
+	Session struct {
+		ID string `json:"id"`
+	} `json:"session"`
+	Transport struct {
+		Type string `json:"type"`
+		SDP  string `json:"sdp"`
+	} `json:"transport"`
+}
+type errorBody struct {
+	Error struct {
+		Type          string `json:"type"`
+		Code          string `json:"code"`
+		ClientEventID string `json:"client_event_id"`
+	} `json:"error"`
+}
+
+// errorCode maps a vendor error to an internal code: the documented code
+// first, then the documented type, otherwise realtime.CodeUnknown.
+func (a *Adapter) errorCode(e errorBody) string {
+	if a.variant.copyVendorCode {
+		return e.Error.Code
+	}
+	if code := Codes.Map(e.Error.Code); code != realtime.CodeUnknown {
+		return code
+	}
+	return Codes.Map(e.Error.Type)
+}
+
+func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor vendorSettings, offer string) (string, string, *realtime.Failure) {
+	body := createBody{
+		Session:   createSession{Model: a.cfg.Model, Instructions: req.Instructions, IdleTimeout: vendor.IdleTimeout},
+		Transport: createTransport{Type: "webrtc", SDP: offer},
+	}
+	if vendor.Voice != "" {
+		body.Session.Audio = &createAudio{}
+		body.Session.Audio.Output.Voice = vendor.Voice
+	}
+	for _, h := range req.History {
+		part := historyPart{Type: "input_text", Text: h.Text}
+		if h.Speaker == realtime.SpeakerAssistant {
+			part.Type = "output_text"
+		}
+		body.Session.Input = append(body.Session.Input, historyItem{Type: "message", Role: string(h.Speaker), Content: []historyPart{part}})
+	}
+	if a.variant.noTransportType {
+		body.Transport.Type = ""
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return "", "", realtime.NewFailure(realtime.ReasonRejected, "encode_request")
+	}
+	var wrote atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) {
+		if i.Err == nil {
+			wrote.Store(true)
+		}
+	}})
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.Endpoint.URL(createPath), bytes.NewReader(payload))
+	if err != nil {
+		return "", "", realtime.NewFailure(realtime.ReasonRejected, "encode_request")
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	if a.variant.wrongContentType {
+		hreq.Header.Set("Content-Type", "application/sdp")
+	}
+	if !a.variant.noBearer {
+		a.cfg.Key.SetAuthorization(hreq.Header)
+	}
+	resp, err := a.cfg.Endpoint.HTTPClient(0).Do(hreq)
+	if err != nil {
+		switch {
+		case errors.Is(err, realtime.ErrRedirect):
+			return "", "", realtime.NewFailure(realtime.ReasonRejected, "redirect_refused")
+		case wrote.Load():
+			// The create may have started a billed session whose reply was lost.
+			return "", "", realtime.NewFailure(realtime.ReasonBillingUncertain, "reply_lost")
+		default:
+			return "", "", realtime.NewFailure(realtime.ReasonNetwork, "connect")
+		}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		var e errorBody
+		_ = json.NewDecoder(io.LimitReader(resp.Body, maxErrorReply)).Decode(&e)
+		return "", "", realtime.HTTPFailure(resp.StatusCode, a.errorCode(e))
+	}
+	var reply createReply
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxCreateReply)).Decode(&reply); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return "", "", realtime.NewFailure(realtime.ReasonBillingUncertain, "reply_lost")
+		}
+		return "", "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
+	}
+	if reply.Session.ID == "" || reply.Transport.SDP == "" {
+		return "", "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
+	}
+	return reply.Session.ID, reply.Transport.SDP, nil
+}
+
+// checkAnswer applies the strict local check to the model's answer and keeps
+// only ICE candidates whose destination the endpoint allows.
+func checkAnswer(raw string, endpoint realtime.Endpoint) (string, *realtime.Failure) {
+	var d sdp.SessionDescription
+	if err := d.UnmarshalString(raw); err != nil {
+		return "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
+	}
+	audio := false
+	kept := 0
+	filter := func(attrs []sdp.Attribute) []sdp.Attribute {
+		out := attrs[:0]
+		for _, attr := range attrs {
+			if attr.Key == "candidate" {
+				c, err := ice.UnmarshalCandidate(attr.Value)
+				if err != nil {
+					continue
+				}
+				ip := net.ParseIP(c.Address())
+				if ip == nil || !endpoint.AllowedRemote(ip) {
+					continue
+				}
+				kept++
+			}
+			out = append(out, attr)
+		}
+		return out
+	}
+	d.Attributes = filter(d.Attributes)
+	for _, m := range d.MediaDescriptions {
+		m.Attributes = filter(m.Attributes)
+		if m.MediaName.Media != "audio" || m.MediaName.Port.Value == 0 {
+			continue
+		}
+		for _, attr := range m.Attributes {
+			if attr.Key == "rtpmap" && strings.HasSuffix(strings.ToLower(attr.Value), " opus/48000/2") {
+				audio = true
+			}
+		}
+	}
+	if !audio {
+		return "", realtime.NewFailure(realtime.ReasonRejected, "answer_without_opus")
+	}
+	if kept == 0 {
+		return "", realtime.NewFailure(realtime.ReasonNetwork, "no_allowed_candidate")
+	}
+	out, err := d.Marshal()
+	if err != nil {
+		return "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
+	}
+	return string(out), nil
+}

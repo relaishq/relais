@@ -7,6 +7,7 @@ toolchain go1.27.4
 require (
 	github.com/chromedp/chromedp v0.14.2
 	github.com/gen2brain/vpx v0.4.1
+	github.com/gobwas/ws v1.4.0
 	github.com/pion/dtls/v3 v3.1.14
 	github.com/pion/ice/v4 v4.4.2
 	github.com/pion/interceptor v0.1.48
@@ -39,7 +40,6 @@ require (
 	github.com/go-json-experiment/json v0.0.0-20250725192818-e39067aee2d2 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect
 	github.com/gobwas/pool v0.2.1 // indirect
-	github.com/gobwas/ws v1.4.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/pion/datachannel v1.6.2 // indirect
 	github.com/pion/mdns/v2 v2.2.0 // indirect
