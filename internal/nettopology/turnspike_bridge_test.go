@@ -154,7 +154,7 @@ func startCarrierWorker(t *testing.T, store carrierBackend, cfg mediaworker.Conf
 	require.NoError(t, err)
 	_, err = store.ActivateRelay(t.Context(), lease)
 	require.NoError(t, err)
-	cold := coldSlot{relay.RelayStatus{Instance: slot, Private: legAddr, Public: public, Continuity: &relay.ContinuityStatus{Epoch: lease.Epoch}}}
+	cold := coldSlot{relay.RelayStatus{Slot: slot, Instance: slot, Private: legAddr, Public: public, Continuity: &relay.ContinuityStatus{Epoch: lease.Epoch}}}
 	p := controlplane.New(cold, store)
 	require.NoError(t, p.Register("cold", w.LocalAddr(), w))
 	bindings := append([]controlplane.RelayBinding{{Slot: mediaworker.RelaySlot{ID: slot}, Relay: cold}}, late...)

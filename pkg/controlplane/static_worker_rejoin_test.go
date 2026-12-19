@@ -55,9 +55,9 @@ func TestStaticRestartReEnrollsNewOwner(t *testing.T) {
 	require.True(t, plane.workers["a"].observation.knowledge().eligible)
 }
 
-func outageRelay(t *testing.T, store sessionstore.Store, instance string, epoch uint64) (*relay.Relay, *RemoteRelay, *atomic.Bool) {
+func outageRelay(t *testing.T, store sessionstore.Store, slot, instance string, epoch uint64) (*relay.Relay, *RemoteRelay, *atomic.Bool) {
 	t.Helper()
-	server, err := relay.New(relay.Config{PublicAddr: "127.0.0.1:0", WorkerAddr: "127.0.0.1:0", Owners: store, InstanceID: instance, Continuity: &relay.ContinuityStatus{Epoch: epoch}})
+	server, err := relay.New(relay.Config{PublicAddr: "127.0.0.1:0", WorkerAddr: "127.0.0.1:0", Owners: store, SlotID: slot, InstanceID: instance, Continuity: &relay.ContinuityStatus{Epoch: epoch}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, server.Close()) })
 	var offline atomic.Bool
@@ -78,7 +78,7 @@ func TestWorkerLifecycleDuringRelayOutage(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			ctx := t.Context()
 			p, worker, _, _ := setup(t)
-			server, remote, offline := outageRelay(t, p.store, "original", 0)
+			server, remote, offline := outageRelay(t, p.store, "", "original", 0)
 			p.relay = remote
 			var registry RelayWorkerRegistry
 			require.NoError(t, registry.Sync(ctx, p, remote))
@@ -130,7 +130,7 @@ func TestRetiredRoutesRecoverPerRelay(t *testing.T) {
 		proc := sessionstore.RelayProcess{Owner: id, PID: i + 1, Start: "1", Host: "host", Namespace: "ns", Executable: "relay"}
 		lease, err := store.ClaimRelay(ctx, id, proc, time.Minute)
 		require.NoError(t, err)
-		server, remote, down := outageRelay(t, store, id, lease.Epoch)
+		server, remote, down := outageRelay(t, store, id, id, lease.Epoch)
 		bindings[i].Relay = remote
 		bindings[i].Slot.Leg, bindings[i].Slot.Public = server.WorkerAddr(), server.PublicAddr()
 		servers, remotes = append(servers, server), append(remotes, remote)
@@ -169,7 +169,7 @@ func TestDeferredRouteRemovalSurvivesControlRestart(t *testing.T) {
 		t.Run(fmt.Sprintf("relay_restarted=%t", restarted), func(t *testing.T) {
 			ctx := t.Context()
 			store := sessionstore.NewMemory()
-			server, remote, offline := outageRelay(t, store, "original", 0)
+			server, remote, offline := outageRelay(t, store, "", "original", 0)
 			p := New(remote, store)
 			authorizeLongControl(t, p)
 			addr := netip.MustParseAddrPort("127.0.0.1:17001")
@@ -182,7 +182,7 @@ func TestDeferredRouteRemovalSurvivesControlRestart(t *testing.T) {
 			require.NoError(t, p.ReleaseControl(ctx))
 			offline.Store(false)
 			if restarted {
-				server, remote, _ = outageRelay(t, store, "replacement", 0)
+				server, remote, _ = outageRelay(t, store, "", "replacement", 0)
 			}
 			next := New(remote, store)
 			authorizeLongControl(t, next)
@@ -210,7 +210,7 @@ func TestDeferredRouteRemovalSurvivesControlRestart(t *testing.T) {
 func TestRetireRouteWhenControlJournalFull(t *testing.T) {
 	ctx := t.Context()
 	store := sessionstore.NewMemory()
-	server, remote, _ := outageRelay(t, store, "original", 0)
+	server, remote, _ := outageRelay(t, store, "", "original", 0)
 	p := New(remote, store)
 	authorizeLongControl(t, p)
 	addr := netip.MustParseAddrPort("127.0.0.1:17001")

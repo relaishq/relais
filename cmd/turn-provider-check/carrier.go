@@ -96,7 +96,7 @@ func startCarrier(ctx context.Context, a *allocation, eligible func(netip.Addr) 
 	if err != nil {
 		return nil, errors.New("carrier registration failed")
 	}
-	cold := coldSlot{relay.RelayStatus{Instance: coldID, Private: legAddr, Public: public, Continuity: &relay.ContinuityStatus{Epoch: epoch}}}
+	cold := coldSlot{relay.RelayStatus{Slot: coldID, Instance: coldID, Private: legAddr, Public: public, Continuity: &relay.ContinuityStatus{Epoch: epoch}}}
 	f.plane = controlplane.New(cold, f.store)
 	bindings := []controlplane.RelayBinding{{Slot: mediaworker.RelaySlot{ID: coldID}, Relay: cold}}
 	if r1Bind.IsValid() {

@@ -33,7 +33,7 @@ func TestRelayAssignmentContractKeepsLegacyStoreWriters(t *testing.T) {
 	// Contract 22 records the idle proposer and commits idle; key layout 13 is unchanged.
 	require.Equal(t, 22, m.StoreContract)
 	require.Equal(t, 13, m.KeyContract)
-	require.Equal(t, 31, m.HTTPContract)
+	require.Equal(t, 32, m.HTTPContract)
 	for role, profiles := range m.Roles {
 		for name, profile := range profiles {
 			if f, exists := profile.Formats["store_contract"]; exists {
@@ -66,6 +66,6 @@ func TestDefaultSignalRequiresReservedCreateContract(t *testing.T) {
 	m, err := generateFromTree("0.3.2", strings.Repeat("f", 40), "darwin", "arm64")
 	require.NoError(t, err)
 	for _, profile := range []string{"default", "wake"} {
-		require.Contains(t, m.Roles["signal"][profile].Formats["private_http"].Writes, m.HTTPContract)
+		require.Contains(t, m.Roles["signal"][profile].Formats["private_http"].Writes, defaultHTTPContract)
 	}
 }
