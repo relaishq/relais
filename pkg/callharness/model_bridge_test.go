@@ -374,14 +374,17 @@ func TestModelBridgeGate5FailedHandshake(t *testing.T) {
 	require.Zero(t, fake.Requests())
 }
 
-// Slice 1 keeps one tenure per call: after a planned move the target never
-// starts a model session (cross-epoch replacement is slice 2), and the
-// activation never runs from Resumed.
-func TestModelBridgeGate5NoActivationAfterMove(t *testing.T) {
-	fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey})
+// After a planned move the target starts exactly one new generation in its
+// own epoch, through the normal activation path (never from Resumed), and
+// the source closes its model session. Slice 1 pinned the opposite (the
+// target made no vendor request); ADR 0021 slice 2 requires the new
+// generation.
+func TestModelBridgeGate5ActivationAfterMove(t *testing.T) {
+	var r modelRig
+	fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey, Generation: func() uint64 { return r.store.durableHost().generation() }})
 	require.NoError(t, err)
 	t.Cleanup(fake.Close)
-	r := startModelRig(t, gptAdapter(t, fake.URL), modelRigConfig{workers: 2})
+	r = startModelRig(t, gptAdapter(t, fake.URL), modelRigConfig{workers: 2})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	call := r.dial(t, ctx, 0)
@@ -389,13 +392,18 @@ func TestModelBridgeGate5NoActivationAfterMove(t *testing.T) {
 	require.NoError(t, call.Handover(HandoverOptions{To: 1}))
 	id, err := call.sessionID()
 	require.NoError(t, err)
-	waitFor(t, 5*time.Second, "the target adopted the call", func() bool { _, err := r.h.workers.list[1].ModelBridgeStatus(id); return err == nil })
-	time.Sleep(2500 * time.Millisecond)
-	require.Equal(t, 1, fake.Requests(), "the target made no vendor request")
+	waitFor(t, 10*time.Second, "the target's model session live", func() bool {
+		status, err := r.h.workers.list[1].ModelBridgeStatus(id)
+		return err == nil && status.Live
+	})
+	time.Sleep(1500 * time.Millisecond)
+	require.Equal(t, 2, fake.Requests(), "the target made exactly one vendor request")
+	require.Equal(t, uint64(2), fake.Creates()[1].Generation, "the store held the new generation at the create")
 	status, err := r.h.workers.list[1].ModelBridgeStatus(id)
 	require.NoError(t, err)
-	require.False(t, status.Live)
-	require.Equal(t, uint64(1), status.Generation, "the restored state keeps its spend counters")
+	require.Equal(t, uint64(2), status.Generation)
+	require.Equal(t, uint64(2), status.Creates, "the restored spend counters count both creates")
+	require.Greater(t, status.Epoch, uint64(1))
 	waitFor(t, 5*time.Second, "the source closed its model session", func() bool { return fake.CloseRequests() == 1 })
 }
 
@@ -620,12 +628,13 @@ func (a *startRefusingAgent) Restore(context.Context, agent.State) error {
 }
 
 // Gate 5: a Started refused by local snapshot admission never authorizes
-// activation, although a durable checkpoint then says Started.
+// activation, although a durable checkpoint then says Started; nor does it
+// after a planned move, whose target restores that checkpoint.
 func TestModelBridgeGate5LocalAdmissionRefusal(t *testing.T) {
 	fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey})
 	require.NoError(t, err)
 	t.Cleanup(fake.Close)
-	r := startModelRig(t, gptAdapter(t, fake.URL), modelRigConfig{actor: func(agent.FactoryArgs) agent.Agent { return &startRefusingAgent{} }})
+	r := startModelRig(t, gptAdapter(t, fake.URL), modelRigConfig{workers: 2, actor: func(agent.FactoryArgs) agent.Agent { return &startRefusingAgent{} }})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	call := r.dial(t, ctx, 0)
@@ -633,6 +642,17 @@ func TestModelBridgeGate5LocalAdmissionRefusal(t *testing.T) {
 	time.Sleep(2500 * time.Millisecond)
 	require.Positive(t, r.store.renewals(), "precondition: the permit is granted")
 	require.Zero(t, r.status(t, call).Generation, "no generation intent from a refused Started")
+	require.Zero(t, fake.Requests())
+
+	require.NoError(t, call.Handover(HandoverOptions{To: 1}))
+	id, err := call.sessionID()
+	require.NoError(t, err)
+	renewals := r.store.renewals()
+	time.Sleep(2500 * time.Millisecond)
+	require.Greater(t, r.store.renewals(), renewals, "precondition: the target's permit is granted")
+	status, err := r.h.workers.list[1].ModelBridgeStatus(id)
+	require.NoError(t, err)
+	require.Zero(t, status.Generation, "no generation intent on the target either")
 	require.Zero(t, fake.Requests())
 }
 

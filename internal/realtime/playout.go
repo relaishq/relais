@@ -130,6 +130,19 @@ func (p *Playout) Flush() {
 
 func (p *Playout) Counters() PlayoutCounters { return p.counters }
 
+// Clock reports the caller timestamp clock: the next packet's timestamp and
+// the time it is due at real speed. ok is false before the first send.
+func (p *Playout) Clock() (ts uint32, at time.Time, ok bool) {
+	return p.nextTS, p.spurtStart.Add(p.spurtSent), p.started
+}
+
+// ContinueClock resumes a clock that Clock reported, on another playout:
+// a planned move's target goes on from the source's caller timestamps. The
+// first send after an idle gap moves the timestamp forward by the gap.
+func (p *Playout) ContinueClock(ts uint32, at time.Time) {
+	p.nextTS, p.started, p.spurtStart, p.spurtSent = ts, true, at, 0
+}
+
 // Buffered reports the encoded audio waiting to be sent.
 func (p *Playout) Buffered() time.Duration { return p.duration }
 

@@ -409,19 +409,21 @@ func (s *session) writeAudio() {
 	}
 }
 
-func (s *session) WriteAudio(p realtime.Packet) {
+func (s *session) WriteAudio(p realtime.Packet) bool {
 	s.mu.Lock()
 	live := s.started && !s.finished
 	s.mu.Unlock()
 	if !live || !p.Timing {
 		s.dropped.Add(1)
-		return
+		return false
 	}
 	p.Payload = slices.Clone(p.Payload)
 	select {
 	case s.audio <- p:
+		return true
 	default:
 		s.dropped.Add(1)
+		return false
 	}
 }
 
@@ -475,5 +477,5 @@ func (s *session) Result() realtime.Result {
 	return s.result
 }
 
-// Dropped counts media packets that were not forwarded to the model.
+// Dropped counts media writes the session refused or could not forward.
 func (s *session) Dropped() uint64 { return s.dropped.Load() }

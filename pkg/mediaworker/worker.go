@@ -312,6 +312,9 @@ type Worker struct {
 	sessions                  map[string]*session         // by session ID, which is also the worker's ICE ufrag
 	byAddr                    map[netip.AddrPort]*session // caller addresses that passed an ICE check
 	byAddrConsent             map[netip.AddrPort]time.Time
+	exported                  map[string]exportedTenure // model-bridge exports by session ID (model_bridge_tenure.go)
+	callLocks                 map[string]*callLock      // model-bridge adoption and export, by session ID
+	sweeping                  bool                      // sweepExported runs
 	closed                    bool
 	draining                  bool
 	running                   sync.WaitGroup // session goroutines
@@ -324,6 +327,12 @@ type Worker struct {
 	cacheQueueClosed          bool
 	cachePending, cacheBytes  int
 	cacheDropped, cacheErrors uint64
+
+	// Test hooks, nil outside tests: afterTenureCheck runs in a model-bridge
+	// ResumeSession after the exported-tenure check, afterExportCapture in
+	// a model-bridge export after the capture, both under the call lock.
+	afterTenureCheck   func(id string)
+	afterExportCapture func(id string)
 }
 
 // New starts a media worker listening on cfg.ListenAddr.
