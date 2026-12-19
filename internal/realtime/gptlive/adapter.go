@@ -41,6 +41,10 @@ const (
 	audioQueuePackets   = 100 // 2 s of 20 ms packets
 	maxCreateReply      = 1 << 20
 	maxErrorReply       = 64 << 10
+	// deliveryGrace bounds the wait, after the peer connection ends, for the
+	// data channel to hand every message it already received to the session.
+	// That hand-off takes microseconds; the bound only covers a stuck sink.
+	deliveryGrace = 2 * time.Second
 )
 
 var opusCapability = webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1"}
@@ -79,6 +83,9 @@ type Config struct {
 type testVariant struct {
 	noBearer, wrongContentType, noTransportType, ungathered, commandBeforeStarted bool
 	copyVendorCode                                                                bool
+	// handleDelay slows every data channel message handler, so transport
+	// closure can overtake application delivery.
+	handleDelay time.Duration
 }
 
 type Adapter struct {

@@ -541,3 +541,26 @@ func TestCreatesReuseOneClient(t *testing.T) {
 		t.Fatalf("two creates used %d connections", n)
 	}
 }
+
+// A terminal event that reached the adapter before the vendor closed the
+// transport is handled first, even when its message handler runs late.
+func TestTerminalEventBeatsPeerClose(t *testing.T) {
+	const delay = time.Second
+	t.Run("startup error", func(t *testing.T) {
+		h := newHarness(t, gptlivefake.Options{Fault: gptlivefake.FaultStartupError, ErrorCode: "invalid_model"}, Config{})
+		h.adapter.variant.handleDelay = delay
+		assertOpenFailure(t, h, realtime.ReasonRejected, "rejected_model")
+	})
+	t.Run("session.closed", func(t *testing.T) {
+		h := newHarness(t, gptlivefake.Options{UsageSeconds: 42}, Config{})
+		h.adapter.variant.handleDelay = delay
+		s, f := h.open(t)
+		if f != nil {
+			t.Fatal(f)
+		}
+		s.Close()
+		if r := s.Result(); r.Failure != nil || r.Usage != (realtime.Usage{Seconds: 42, Confirmed: true}) {
+			t.Fatalf("result %+v failure %v", r.Usage, r.Failure)
+		}
+	})
+}

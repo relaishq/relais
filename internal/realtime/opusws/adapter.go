@@ -253,10 +253,12 @@ func (s *session) readMessage() (ws.OpCode, []byte, *realtime.Failure) {
 		if err != nil {
 			return 0, nil, readFailure(err)
 		}
-		if h.Masked || h.Rsv != 0 || (h.OpCode.IsControl() && (!h.Fin || h.Length > ws.MaxControlFramePayloadSize)) {
+		if h.Length < 0 || h.Masked || h.Rsv != 0 || (h.OpCode.IsControl() && (!h.Fin || h.Length > ws.MaxControlFramePayloadSize)) {
 			return 0, nil, realtime.NewFailure(realtime.ReasonProviderError, "protocol_error")
 		}
-		if !h.OpCode.IsControl() && int64(len(msg))+h.Length > maxMessageBytes {
+		// Compare with the remaining room, never a sum: a declared length
+		// near math.MaxInt64 must not overflow or reach make.
+		if !h.OpCode.IsControl() && uint64(h.Length) > uint64(maxMessageBytes-len(msg)) {
 			return 0, nil, realtime.NewFailure(realtime.ReasonProviderError, "message_too_large")
 		}
 		payload := make([]byte, h.Length)
@@ -361,8 +363,9 @@ func (s *session) read() {
 
 // write is the only goroutine that writes to the socket. Control frames go
 // before queued audio. A write that misses its deadline may leave a partial
-// frame, so it ends the session. After the session ends, the writer flushes
-// queued control frames (a close reply) and closes the socket.
+// frame, so it ends the session. A close frame is the last frame written.
+// After the session ends, the writer flushes queued control frames (a close
+// reply) and closes the socket.
 func (s *session) write() {
 	defer close(s.writerDone)
 	defer func() { _ = s.conn.Close() }()
@@ -390,6 +393,12 @@ func (s *session) write() {
 			<-s.done
 			return
 		}
+		if f.Header.OpCode == ws.OpClose {
+			// A sent close frame is the last frame: queued audio is
+			// discarded, so no caller media follows it on the wire.
+			<-s.done
+			return
+		}
 	}
 }
 
@@ -397,7 +406,7 @@ func (s *session) flushControl() {
 	for {
 		select {
 		case f := <-s.control:
-			if s.writeFrame(f) != nil {
+			if s.writeFrame(f) != nil || f.Header.OpCode == ws.OpClose {
 				return
 			}
 		default:

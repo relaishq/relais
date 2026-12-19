@@ -412,3 +412,59 @@ func TestReadinessHonoursCancellation(t *testing.T) {
 		t.Fatalf("cancellation took %v", d)
 	}
 }
+
+// A continuation fragment that declares math.MaxInt64 bytes is refused by
+// size before anything is allocated, at startup and live.
+func TestFragmentLengthOverflow(t *testing.T) {
+	t.Run("startup", func(t *testing.T) {
+		h := newHarness(t, opuswsfake.Options{OverflowStartup: true, Fault: opuswsfake.FaultNoUpdated}, Config{OpenTimeout: 2 * time.Second})
+		assertOpenFailure(t, h, realtime.ReasonProviderError, "message_too_large")
+	})
+	t.Run("live", func(t *testing.T) {
+		h := newHarness(t, opuswsfake.Options{OverflowLive: true}, Config{})
+		s, f := h.open(t)
+		if f != nil {
+			t.Fatal(f)
+		}
+		select {
+		case <-s.Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("overflowing fragment did not end the session")
+		}
+		if r := s.Result(); r.Failure == nil || r.Failure.Code != "message_too_large" {
+			t.Fatalf("result %+v", r)
+		}
+	})
+}
+
+// After a remote close, no caller audio follows the close frame on the wire,
+// even with the audio queue full.
+func TestNoAudioAfterCloseFrame(t *testing.T) {
+	for run := range 5 {
+		h := newHarness(t, opuswsfake.Options{Fault: opuswsfake.FaultCloseAfterOutput, CloseCode: ws.StatusNormalClosure, CloseDelay: 50 * time.Millisecond}, Config{})
+		s, f := h.open(t)
+		if f != nil {
+			t.Fatal(f)
+		}
+		payload := append(bytes.Repeat([]byte{realtimetest.TOC20ms}, 200), 0)
+		for {
+			select {
+			case <-s.Done():
+			default:
+				s.WriteAudio(realtime.Packet{Payload: payload})
+				time.Sleep(20 * time.Microsecond)
+				continue
+			}
+			break
+		}
+		if !realtimetest.WaitFor(3*time.Second, func() bool { return h.fake.Ended() == 1 }) {
+			t.Fatal("the fake connection did not end")
+		}
+		if h.fake.CloseFrames() != 1 || len(h.fake.Received()) == 0 {
+			t.Fatalf("run %d: control did not reach its precondition: close frames %d, audio %d", run, h.fake.CloseFrames(), len(h.fake.Received()))
+		}
+		if n := h.fake.AudioAfterClose(); n != 0 {
+			t.Fatalf("run %d: %d audio frames followed the close frame", run, n)
+		}
+	}
+}

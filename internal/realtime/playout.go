@@ -187,6 +187,7 @@ func (p *Playout) dropOldest(now time.Time) {
 		delete(p.held, seq)
 		p.counters.Skipped += seq - p.nextSeq
 		p.nextSeq = seq + 1
+		p.gapSince = time.Time{} // the eviction closed the gap; a later one gets its own wait
 		p.drainHeld(now)
 	}
 	p.bytes -= len(item.payload)

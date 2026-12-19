@@ -8,10 +8,12 @@ package opuswsfake
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -63,6 +65,11 @@ type Options struct {
 	// fragments, before session.updated. OversizeLive sends a binary one
 	// after it.
 	OversizeStartup, OversizeLive int
+	// OverflowStartup and OverflowLive send a small text fragment and then
+	// a continuation header that declares math.MaxInt64 bytes.
+	OverflowStartup, OverflowLive bool
+	// CloseDelay delays the FaultCloseAfterOutput close frame.
+	CloseDelay time.Duration
 }
 
 type Server struct {
@@ -77,6 +84,8 @@ type Server struct {
 	mediaBeforeUpdated int
 	closeFrames        int
 	protocolErrors     int
+	audioAfterClose    int
+	ended              int
 	conns              []net.Conn
 }
 
@@ -122,6 +131,13 @@ func (s *Server) MediaBeforeUpdated() int {
 
 // ProtocolErrors counts client frames the fake could not parse.
 func (s *Server) ProtocolErrors() int { s.mu.Lock(); defer s.mu.Unlock(); return s.protocolErrors }
+
+// AudioAfterClose counts client audio frames that followed the client's
+// close frame.
+func (s *Server) AudioAfterClose() int { s.mu.Lock(); defer s.mu.Unlock(); return s.audioAfterClose }
+
+// Ended counts WebSocket connections that have ended.
+func (s *Server) Ended() int { s.mu.Lock(); defer s.mu.Unlock(); return s.ended }
 
 // CloseFrames counts client close frames.
 func (s *Server) CloseFrames() int { s.mu.Lock(); defer s.mu.Unlock(); return s.closeFrames }
@@ -180,7 +196,13 @@ type side struct {
 }
 
 func (s *Server) session(conn net.Conn) {
-	defer conn.Close()
+	defer func() {
+		_ = conn.Close()
+		s.mu.Lock()
+		s.ended++
+		s.mu.Unlock()
+	}()
+	clientClosed := false
 	var writeMu sync.Mutex
 	// Every write, control replies included, goes through one lock so frames
 	// never interleave.
@@ -191,6 +213,16 @@ func (s *Server) session(conn net.Conn) {
 	}
 	send := func(op ws.OpCode, p []byte) error { return writeFrame(ws.NewFrame(op, true, p)) }
 	sendJSON := func(v any) { b, _ := json.Marshal(v); _ = send(ws.OpText, b) }
+	// sendOverflow sends a one-byte text fragment and then a continuation
+	// header that declares math.MaxInt64 bytes, with no payload.
+	sendOverflow := func() {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if ws.WriteFrame(conn, ws.NewFrame(ws.OpText, false, []byte("x"))) == nil {
+			_ = ws.WriteHeader(conn, ws.Header{Fin: true, OpCode: ws.OpContinuation, Length: math.MaxInt64})
+		}
+	}
+	var serverClosed atomic.Bool
 	updated := false
 	for {
 		f, err := ws.ReadFrame(conn)
@@ -214,12 +246,17 @@ func (s *Server) session(conn net.Conn) {
 			s.mu.Lock()
 			s.closeFrames++
 			s.mu.Unlock()
-			_ = send(ws.OpClose, f.Payload)
-			return
+			clientClosed = true
+			if !serverClosed.Swap(true) {
+				_ = send(ws.OpClose, f.Payload)
+			}
+			continue // keep reading: frames after the close are counted
 		case ws.OpBinary:
 			h := sha256.Sum256(f.Payload)
 			s.mu.Lock()
-			if updated {
+			if clientClosed {
+				s.audioAfterClose++
+			} else if updated {
 				s.received = append(s.received, h)
 			} else {
 				s.mediaBeforeUpdated++
@@ -248,6 +285,9 @@ func (s *Server) session(conn net.Conn) {
 		if s.opts.OversizeStartup > 0 {
 			sendFragmented(writeFrame, ws.OpText, s.opts.OversizeStartup)
 		}
+		if s.opts.OverflowStartup {
+			sendOverflow()
+		}
 		if s.opts.Fault == FaultNoUpdated {
 			continue
 		}
@@ -256,7 +296,7 @@ func (s *Server) session(conn net.Conn) {
 		updated = true
 		s.mu.Unlock()
 		sendJSON(map[string]any{"type": "session.updated", "session": ev.Session})
-		go s.speak(send, writeFrame, sendJSON)
+		go s.speak(send, writeFrame, sendJSON, sendOverflow, &serverClosed)
 		if s.opts.Fault == FaultStopReading {
 			<-make(chan struct{}) // until the server closes the connection
 		}
@@ -281,7 +321,7 @@ func sendFragmented(writeFrame func(ws.Frame) error, op ws.OpCode, n int) {
 	}
 }
 
-func (s *Server) speak(send func(ws.OpCode, []byte) error, writeFrame func(ws.Frame) error, sendJSON func(any)) {
+func (s *Server) speak(send func(ws.OpCode, []byte) error, writeFrame func(ws.Frame) error, sendJSON func(any), sendOverflow func(), serverClosed *atomic.Bool) {
 	o := s.opts
 	if o.Pings > 0 {
 		go func() {
@@ -298,6 +338,9 @@ func (s *Server) speak(send func(ws.OpCode, []byte) error, writeFrame func(ws.Fr
 	}
 	if o.OversizeLive > 0 {
 		sendFragmented(writeFrame, ws.OpBinary, o.OversizeLive)
+	}
+	if o.OverflowLive {
+		sendOverflow()
 	}
 	burst := o.BurstPackets
 	if burst <= 0 {
@@ -317,7 +360,9 @@ func (s *Server) speak(send func(ws.OpCode, []byte) error, writeFrame func(ws.Fr
 	sendJSON(map[string]any{"type": "response.done"})
 	if o.Fault == FaultCloseAfterOutput {
 		// TCP keeps order: the close frame follows the output. The reader
-		// closes the connection after the client's close reply.
+		// keeps reading until the client closes the connection.
+		time.Sleep(o.CloseDelay)
+		serverClosed.Store(true)
 		_ = send(ws.OpClose, ws.NewCloseFrameBody(o.CloseCode, "fake close"))
 	}
 }

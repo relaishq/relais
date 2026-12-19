@@ -395,3 +395,29 @@ func TestPlayoutResetDropsHeldPackets(t *testing.T) {
 		t.Fatalf("sent %d payloads; want old[0] then the 3 fresh payloads; counters %+v", len(got), p.Counters())
 	}
 }
+
+// An overflow eviction that moves past a gap re-arms the reorder wait like
+// any other gap closure. 20 ms buffer: play 10, hold 12 (20 ms); at 50 ms,
+// 14 (10 ms) evicts 12 and opens gap 13; 13 at 65 ms is inside its wait.
+func TestPlayoutOverflowEvictionRearmsReorderWait(t *testing.T) {
+	cfg := realtime.DefaultPlayoutConfig(realtime.FramingRTP)
+	cfg.MaxDuration = 20 * time.Millisecond
+	p := realtime.NewPlayout(cfg, 1, 0)
+	m20 := realtimetest.FixtureM(3, realtimetest.TOC20ms)
+	m10 := realtimetest.FixtureM(5, realtimetest.TOC10ms)
+	push := func(payload []byte, seq int) func(time.Time) {
+		return func(now time.Time) { p.Push(now, 1, realtime.Packet{Payload: payload, Seq: uint64(seq), Timing: true}) }
+	}
+	var got [][]byte
+	got = append(got, drainAll(p, 0, 0, map[time.Duration][]func(time.Time){0: {push(m20[0], 10)}})...)
+	push(m20[2], 12)(epoch) // after 10 is sent, so it fits the 20 ms buffer
+	got = append(got, drainAll(p, 5*time.Millisecond, 300*time.Millisecond, map[time.Duration][]func(time.Time){
+		50 * time.Millisecond: {push(m10[4], 14)},
+		65 * time.Millisecond: {push(m10[3], 13)},
+	})...)
+	want := [][]byte{m20[0], m10[3], m10[4]}
+	c := p.Counters()
+	if c.Overflow != 1 || c.Late != 0 || !slices.EqualFunc(got, want, func(a, b []byte) bool { return string(a) == string(b) }) {
+		t.Fatalf("sent %d payloads, want 10, 13, 14; counters %+v", len(got), c)
+	}
+}

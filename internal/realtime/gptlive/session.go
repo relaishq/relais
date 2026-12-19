@@ -32,6 +32,7 @@ type session struct {
 	ready  chan struct{} // session.started
 	failed chan *realtime.Failure
 	closed chan struct{} // session.closed received
+	dcDone chan struct{} // data channel read loop ended: every received message was handled
 	done   chan struct{}
 
 	seqOffset uint16
@@ -59,7 +60,7 @@ func (a *Adapter) newSession(scope realtime.Scope, sink realtime.Sink) (*session
 	s := &session{
 		scope: scope, sink: sink, logger: a.cfg.Logger, closeTimeout: a.cfg.CloseTimeout, errorCode: a.errorCode, pc: pc,
 		audio: make(chan realtime.Packet, audioQueuePackets), opened: make(chan struct{}), ready: make(chan struct{}),
-		failed: make(chan *realtime.Failure, 1), closed: make(chan struct{}), done: make(chan struct{}),
+		failed: make(chan *realtime.Failure, 1), closed: make(chan struct{}), dcDone: make(chan struct{}), done: make(chan struct{}),
 		seqOffset: binary.BigEndian.Uint16(offsets[:2]), tsOffset: binary.BigEndian.Uint32(offsets[2:]),
 	}
 	if s.track, err = webrtc.NewTrackLocalStaticRTP(opusCapability, "audio", "relais-model"); err == nil {
@@ -75,8 +76,15 @@ func (a *Adapter) newSession(scope realtime.Scope, sink realtime.Sink) (*session
 	}
 	var openOnce sync.Once
 	s.dc.OnOpen(func() { openOnce.Do(func() { close(s.opened) }) })
-	s.dc.OnMessage(func(m webrtc.DataChannelMessage) { s.handle(m.Data) })
-	s.dc.OnClose(func() { s.lost() })
+	s.dc.OnMessage(func(m webrtc.DataChannelMessage) {
+		time.Sleep(a.variant.handleDelay)
+		s.handle(m.Data)
+	})
+	var dcOnce sync.Once
+	s.dc.OnClose(func() {
+		dcOnce.Do(func() { close(s.dcDone) })
+		s.lost()
+	})
 	pc.OnTrack(func(t *webrtc.TrackRemote, r *webrtc.RTPReceiver) {
 		go drainReceiverRTCP(r)
 		if t.Kind() == webrtc.RTPCodecTypeAudio {
@@ -85,7 +93,7 @@ func (a *Adapter) newSession(scope realtime.Scope, sink realtime.Sink) (*session
 	})
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		if st == webrtc.PeerConnectionStateFailed || st == webrtc.PeerConnectionStateClosed {
-			s.lost()
+			go s.peerEnded()
 		}
 	})
 	return s, nil
@@ -269,6 +277,30 @@ func (s *session) sendEvent(v any) error {
 
 // lost handles a data channel or peer connection that ended without
 // session.closed.
+// peerEnded reports transport loss only after the data channel has handled
+// every message that reached this side. A vendor may send its terminal event
+// (a startup error or session.closed) and close at once. DTLS keeps order, so
+// that event is already in the SCTP receive queue when the close arrives,
+// and Pion's read loop hands queued messages to OnMessage before it reports
+// the closed stream through OnClose. Closing the peer connection ends the
+// read loop after a Failed state too.
+func (s *session) peerEnded() {
+	select {
+	case <-s.opened:
+	default:
+		s.lost() // no data channel, so no event can be pending
+		return
+	}
+	s.closePeer()
+	timer := time.NewTimer(deliveryGrace)
+	defer timer.Stop()
+	select {
+	case <-s.dcDone:
+	case <-timer.C:
+	}
+	s.lost()
+}
+
 func (s *session) lost() {
 	s.mu.Lock()
 	started, closing := s.started, s.closing
