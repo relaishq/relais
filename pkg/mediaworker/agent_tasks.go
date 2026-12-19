@@ -996,6 +996,10 @@ func (s *session) v2AgentLoop() {
 		s.worker.running.Add(1)
 		go func() { defer s.worker.running.Done(); s.bridgeOutputLoop() }()
 	}
+	if h.model != nil {
+		s.worker.running.Add(1)
+		go func() { defer s.worker.running.Done(); s.modelLoop() }()
+	}
 	s.v2AgentEvents()
 }
 

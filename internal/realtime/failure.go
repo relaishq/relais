@@ -2,7 +2,9 @@ package realtime
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 )
 
@@ -33,6 +35,11 @@ var retryable = map[string]bool{
 	ReasonRejected:         false,
 	ReasonAuth:             false,
 	ReasonCodecUnsupported: false,
+}
+
+// Reasons lists every failure class.
+func Reasons() []string {
+	return slices.Sorted(maps.Keys(retryable))
 }
 
 // CodeUnknown replaces every vendor value that is not in an adapter's table.

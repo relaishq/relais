@@ -93,6 +93,7 @@ func (c *sessionCheckpoint) captureSnapshotCandidateMode(captured time.Time, can
 	if s.unit.agent != nil && s.unit.agent.v2 != nil && s.unit.agent.v2.bridge != nil {
 		s.projectBridgeLocked(state.Agent.V2)
 	}
+	s.projectModelLocked(state.Agent.V2)
 	var split *componentSnapshotState
 	if s.componentMode {
 		history := s.componentHistory

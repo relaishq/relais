@@ -133,6 +133,19 @@ func Write(ctx context.Context, c Config) (string, error) {
 	return path, f.Close()
 }
 
+// childEnv is this process's environment without its secret-named entries,
+// in the C locale and with no pager. The bundle's commands need no secret,
+// and a -version run is another program that might print its environment.
+func childEnv() []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); !secretNamePattern.MatchString(name) {
+			env = append(env, entry)
+		}
+	}
+	return append(env, "LC_ALL=C", "SYSTEMD_PAGER=")
+}
+
 // commandOutput waits for its command when closed and returns its exit error.
 type commandOutput struct {
 	io.ReadCloser
@@ -146,7 +159,7 @@ func (o commandOutput) Close() error {
 
 func streamCommand(ctx context.Context, name string, args ...string) (io.ReadCloser, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = append(os.Environ(), "LC_ALL=C", "SYSTEMD_PAGER=")
+	cmd.Env = childEnv()
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -164,7 +177,7 @@ func runCommand(ctx context.Context, name string, args ...string) ([]byte, error
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = append(os.Environ(), "LC_ALL=C", "SYSTEMD_PAGER=")
+	cmd.Env = childEnv()
 	return cmd.Output()
 }
 

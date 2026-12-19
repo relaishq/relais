@@ -213,6 +213,12 @@ func newSessionWithCarrier(w *Worker, offer *remoteOffer, carrier *carrierICE, g
 		sess.close()
 		return nil, err
 	}
+	// A model bridge needs an accepted Opus audio m-line: a video-only offer,
+	// or one whose audio is not Opus, is refused before any model work.
+	if sess.unit.agent.v2 != nil && sess.unit.agent.v2.model != nil && offer.accepted(mediaAudio) == nil {
+		sess.close()
+		return nil, fmt.Errorf("%w: model bridge requires Opus audio", ErrUnsupportedOffer)
+	}
 	return sess, nil
 }
 
@@ -581,6 +587,10 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 	}
 
 	if track == &s.state.Audio && s.unit.agent != nil {
+		if s.unit.agent.v2 != nil && s.unit.agent.v2.model != nil {
+			s.forwardModelAudioLocked(&in)
+			return
+		}
 		if _, echo := s.unit.agent.instance.(*agent.Echo); !echo {
 			if s.worker.cfg.Relay != nil {
 				s.audioRate.observe(time.Now(), extendIndex(s.state.SRTP.Inbound[in.SSRC], in.SequenceNumber), in.Timestamp, 48000)

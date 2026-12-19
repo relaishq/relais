@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,6 +86,14 @@ type Options struct {
 	// Generation, when set, is read at the moment each create arrives, so a
 	// test can compare the durable generation with the request.
 	Generation func() uint64
+	// BeforeDrop, when set with FaultDropAfterOutput, runs before the fake
+	// drops the session of its create'th create (1-based); a test can hold
+	// one session open until its checks finish. AfterDrop runs once the
+	// peer connection is closed.
+	BeforeDrop, AfterDrop func(create int)
+	// OutputFor, when set, replaces Output for the create'th create
+	// (1-based), so each model session can speak its own packets.
+	OutputFor func(create int) [][]byte
 }
 
 // Create records one accepted create request.
@@ -493,13 +502,29 @@ func (p *peer) start() {
 	}
 	p.speak()
 	if p.server.opts.Fault == FaultDropAfterOutput {
+		if hook := p.server.opts.BeforeDrop; hook != nil {
+			hook(p.create())
+		}
 		p.closeAfterDelivery() // session.started reaches the adapter first
+		if hook := p.server.opts.AfterDrop; hook != nil {
+			hook(p.create())
+		}
 	}
+}
+
+// create is the peer's 1-based create index.
+func (p *peer) create() int {
+	n, _ := strconv.Atoi(strings.TrimPrefix(p.id, "live_fake_"))
+	return n
 }
 
 func (p *peer) speak() {
 	o := p.server.opts
-	for i, payload := range o.Output {
+	output := o.Output
+	if o.OutputFor != nil {
+		output = o.OutputFor(p.create())
+	}
+	for i, payload := range output {
 		seq := uint16(100 + i)
 		if i < len(o.OutputSeqs) {
 			seq = o.OutputSeqs[i]

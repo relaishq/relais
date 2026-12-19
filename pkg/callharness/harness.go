@@ -116,6 +116,13 @@ type Options struct {
 	DisableResumePLI  bool
 	// ReplayMaxBurstDuration overrides the worker's one-frame replay cap.
 	ReplayMaxBurstDuration time.Duration
+	// SplitCheckpoints admits the relay topology's new calls to the v10
+	// component store, including restarted workers. Model-bridge and Python
+	// bridge registrations require it.
+	SplitCheckpoints bool
+	// LeaseRenewInterval overrides the relay workers' lease renewal interval
+	// (default one second). Model-bridge permits derive from renewals.
+	LeaseRenewInterval time.Duration
 }
 
 // Harness runs a caller against either local workers and signaling, or an
@@ -148,6 +155,9 @@ type Harness struct {
 func Start(opts Options) (*Harness, error) {
 	if len(opts.DialOutWorkers) > 0 && !opts.Relay {
 		return nil, errors.New("callharness: dial-out workers require Relay")
+	}
+	if opts.SplitCheckpoints && !opts.Relay {
+		return nil, errors.New("callharness: split checkpoints require Relay")
 	}
 
 	if opts.External != nil {

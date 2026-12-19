@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,9 @@ const (
 
 // CallOptions shape the call the caller makes.
 type CallOptions struct {
+	// RecordAudioHashes keeps the ordered SHA-256 of every received audio
+	// payload for ReceivedAudio. Off by default: it grows with the call.
+	RecordAudioHashes bool
 	// AudioTrace observes audio boundaries synchronously. It must be fast,
 	// concurrent-safe and must not call back into the caller.
 	AudioTrace func(AudioReceipt)
@@ -195,6 +199,7 @@ func (h *Harness) Dial(ctx context.Context, opts CallOptions) (*Call, error) {
 
 func (h *Harness) dial(ctx context.Context, opts CallOptions, configureICE func(*webrtc.SettingEngine)) (call *Call, err error) {
 	rec := newRecorder()
+	rec.recordAudio = opts.RecordAudioHashes
 	if opts.AudioTrace != nil {
 		rec.trace = &audioTrace{record: opts.AudioTrace, rec: rec}
 	}
@@ -937,4 +942,33 @@ func iceUfrag(desc *webrtc.SessionDescription) string {
 	}
 
 	return ""
+}
+
+// SendAudioPayloads sends each payload once, unchanged, as one Opus sample
+// per interval. Unlike SendMedia it stamps no identity into the payloads, so
+// a fixture's hashes survive the trip (ADR 0021 fixture C).
+func (c *Call) SendAudioPayloads(ctx context.Context, payloads [][]byte, interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for _, payload := range payloads {
+		if err := c.audio.WriteSample(media.Sample{Data: slices.Clone(payload), Duration: interval}); err != nil {
+			return fmt.Errorf("callharness: send audio payload: %w", err)
+		}
+		c.rec.sent(kindAudio, false)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+	return nil
+}
+
+// ReceivedAudio is the ordered SHA-256 of every audio payload the caller
+// received, echoed or not, until hangup. It is empty unless the call was
+// dialed with CallOptions.RecordAudioHashes.
+func (c *Call) ReceivedAudio() [][32]byte {
+	c.rec.mu.Lock()
+	defer c.rec.mu.Unlock()
+	return slices.Clone(c.rec.receivedAudio)
 }

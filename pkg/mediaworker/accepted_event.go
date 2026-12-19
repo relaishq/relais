@@ -309,6 +309,10 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		}
 		s.projectBridgeLocked(candidate.V2)
 	}
+	if h.v2.model != nil && event.Kind == agent.Started {
+		h.v2.model.started = true // accepted, not a snapshot-capacity refusal
+	}
+	s.projectModelLocked(candidate.V2)
 	candidate.V2.Playback = s.playbackSnapshotLocked()
 	candidate.V2.Tasks = cloneTaskIntents(intents)
 	h.latest = candidate

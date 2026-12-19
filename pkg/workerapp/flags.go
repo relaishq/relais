@@ -1,6 +1,7 @@
 package workerapp
 
 import (
+	"errors"
 	"flag"
 	"io"
 	"os"
@@ -99,6 +100,16 @@ func SplitCheckpoints(args []string) bool {
 		return false
 	}
 	return *f.split
+}
+
+// InfoOnly reports whether args ask only for -version or -help, which Run
+// answers before it uses any agent. A wrapper can then skip agent setup that
+// needs a secret. It uses Run's flag parser and does not consume args.
+func InfoOnly(args []string) bool {
+	flags, f := newWorkerFlags(Options{})
+	flags.SetOutput(io.Discard)
+	err := flags.Parse(args)
+	return errors.Is(err, flag.ErrHelp) || err == nil && *f.version
 }
 
 // SnapshotLimitsForArgs resolves the operator budgets through the worker's own

@@ -7,6 +7,7 @@ package opusws
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -60,7 +61,11 @@ type Config struct {
 	Logger       *slog.Logger
 }
 
-type Adapter struct{ cfg Config }
+type Adapter struct {
+	cfg Config
+	// netDial replaces the TCP dial in tests only; nil uses the default.
+	netDial func(ctx context.Context, network, addr string) (net.Conn, error)
+}
 
 var errConfig = errors.New("opusws: invalid configuration")
 
@@ -125,8 +130,16 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	defer cancel()
 	header := http.Header{}
 	a.cfg.Key.SetAuthorization(header)
-	conn, br, _, err := ws.Dialer{Header: ws.HandshakeHeaderHTTP(header)}.Dial(ctx, a.cfg.Endpoint.URL(path))
+	var gate *authorizedConn
+	dialer := ws.Dialer{Header: ws.HandshakeHeaderHTTP(header), NetDial: a.netDial, WrapConn: func(c net.Conn) net.Conn {
+		gate = &authorizedConn{Conn: c, ctx: ctx, authorize: req.Authorize}
+		return gate
+	}}
+	conn, br, _, err := dialer.Dial(ctx, a.cfg.Endpoint.URL(path))
 	if err != nil {
+		if gate != nil && gate.refused.Load() {
+			return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonNetwork, "not_authorized"))
+		}
 		var status ws.StatusError
 		if errors.As(err, &status) {
 			return nil, a.refuse(req.Scope, realtime.HTTPFailure(int(status), ""))
@@ -158,6 +171,39 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	sink.Event(req.Scope, realtime.Event{Kind: realtime.EventReady})
 	a.cfg.Logger.Info("model session ready", "adapter", Name, "generation", req.Scope.Generation)
 	return s, nil
+}
+
+// authorizedConn runs the host's last permit check at the first write: after
+// the TCP connection and the TLS handshake, immediately before the upgrade
+// request, which carries the key and opens the vendor session. A refusal
+// fails that write, so the vendor receives no request.
+type authorizedConn struct {
+	net.Conn
+	ctx       context.Context
+	authorize func() error
+	once      sync.Once
+	err       error
+	refused   atomic.Bool
+}
+
+var errNotAuthorized = errors.New("opusws: session not authorized")
+
+func (c *authorizedConn) Write(p []byte) (int, error) {
+	c.once.Do(func() {
+		if tc, ok := c.Conn.(*tls.Conn); ok {
+			if c.err = tc.HandshakeContext(c.ctx); c.err != nil {
+				return
+			}
+		}
+		if c.authorize != nil && c.authorize() != nil {
+			c.refused.Store(true)
+			c.err = errNotAuthorized
+		}
+	})
+	if c.err != nil {
+		return 0, c.err
+	}
+	return c.Conn.Write(p)
 }
 
 func (a *Adapter) refuse(scope realtime.Scope, f *realtime.Failure) *realtime.Failure {

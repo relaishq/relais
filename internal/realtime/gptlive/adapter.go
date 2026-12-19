@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -296,10 +297,14 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 			wrote.Store(true)
 		}
 	}})
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.Endpoint.URL(createPath), bytes.NewReader(payload))
+	gated := &authorizedBody{r: bytes.NewReader(payload), authorize: req.Authorize}
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.Endpoint.URL(createPath), gated)
 	if err != nil {
 		return "", "", realtime.NewFailure(realtime.ReasonRejected, "encode_request")
 	}
+	// A declared length, and no GetBody: the transport neither probes nor
+	// replays the body, so Authorize runs once, on the connection in use.
+	hreq.ContentLength = int64(len(payload))
 	hreq.Header.Set("Content-Type", "application/json")
 	if a.variant.wrongContentType {
 		hreq.Header.Set("Content-Type", "application/sdp")
@@ -308,8 +313,13 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 		a.cfg.Key.SetAuthorization(hreq.Header)
 	}
 	resp, err := a.client.Do(hreq)
+	// The transport may read the body after Do returns (it closes or drains
+	// it in its own goroutine): from here on, a first read never authorizes.
+	gated.seal()
 	if err != nil {
 		switch {
+		case gated.refused.Load():
+			return "", "", realtime.NewFailure(realtime.ReasonNetwork, "not_authorized")
 		case errors.Is(err, realtime.ErrRedirect):
 			return "", "", realtime.NewFailure(realtime.ReasonRejected, "redirect_refused")
 		case wrote.Load():
@@ -337,6 +347,40 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 		return "", "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
 	}
 	return reply.Session.ID, reply.Transport.SDP, nil
+}
+
+// authorizedBody runs the host's last permit check at the transport's first
+// read of the create body: after the connection (and TLS) is ready, and
+// before any body byte is written. The transport may already have sent the
+// headers (it flushes them before a body it cannot see into), but with a
+// declared Content-Length the vendor cannot act on a request whose body
+// never arrives: a refusal aborts it, and no create is handled.
+type authorizedBody struct {
+	r         io.Reader
+	authorize func() error
+	once      sync.Once
+	refused   atomic.Bool
+	sealed    atomic.Bool
+}
+
+var errNotAuthorized = errors.New("gptlive: create not authorized")
+
+func (b *authorizedBody) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		if b.authorize != nil && b.authorize() != nil {
+			b.refused.Store(true)
+		}
+	})
+	if b.refused.Load() || b.sealed.Load() {
+		return 0, errNotAuthorized
+	}
+	return b.r.Read(p)
+}
+
+// seal ends the window in which a first read may authorize. After it
+// returns, Authorize has either run already or never will.
+func (b *authorizedBody) seal() {
+	b.once.Do(func() { b.sealed.Store(true) })
 }
 
 // checkAnswer applies the strict local check to the model's answer and keeps

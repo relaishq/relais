@@ -71,6 +71,38 @@ func TestSupportBundleSubcommandRunsBeforeControlFlags(t *testing.T) {
 	require.ErrorContains(t, run(), "written by start.sh", "the subcommand runs before control's own flags")
 }
 
+// The documented support-bundle entrypoint keeps exact-value redaction for a
+// key in its environment, and the programs it runs never see that key.
+func TestSupportBundleRedactsAndWithholdsEnvironmentSecrets(t *testing.T) {
+	const key = "sk-canary-control-bundle-4d81e2"
+	savedArgs, savedFlags := os.Args, flag.CommandLine
+	t.Cleanup(func() { os.Args, flag.CommandLine = savedArgs, savedFlags })
+	t.Setenv("RELAIS_MODEL_API_KEY", key)
+	state := t.TempDir()
+	for _, dir := range []string{"logs", "secrets", "bin"} {
+		require.NoError(t, os.Mkdir(filepath.Join(state, dir), 0o700))
+	}
+	for name, value := range map[string]string{"sessionstore.key": "store-secret", "worker.credential": "worker-secret", "signal.token": "signal-secret"} {
+		require.NoError(t, os.WriteFile(filepath.Join(state, "secrets", name), []byte(value), 0o600))
+	}
+	// An unlabeled key: only its exact value identifies it.
+	require.NoError(t, os.WriteFile(filepath.Join(state, "logs", "control.log"), []byte("vendor said "+key+" during setup\n"), 0o600))
+	probeEnv := filepath.Join(state, "probe.env")
+	require.NoError(t, os.WriteFile(filepath.Join(state, "bin", "relais-relay"), []byte("#!/bin/sh\nenv > '"+probeEnv+"'\necho relais-relay version=probe\n"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(state, "config"), []byte("port_base=25700\nbin="+filepath.Join(state, "bin")+"\n"), 0o600))
+	out := filepath.Join(state, "bundle.txt")
+	os.Args = []string{"relais-control", "support-bundle", "-state", state, "-control", "http://127.0.0.1:9", "-o", out}
+	require.NoError(t, run())
+	bundle, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.True(t, strings.Contains(string(bundle), "vendor said"), "precondition: the bundle holds the log")
+	require.True(t, strings.Contains(string(bundle), "relais-relay version=probe"), "precondition: the bundle ran the probe")
+	require.False(t, strings.Contains(string(bundle), key), "the key's value is removed from the bundle")
+	env, err := os.ReadFile(probeEnv)
+	require.NoError(t, err)
+	require.False(t, strings.Contains(string(env), key), "the bundle's child never sees the key")
+}
+
 // The support bundle must know every boolean control flag: otherwise it reads
 // the next argument as the flag's value and prints the one after it, which
 // may be a secret, as a flag name.

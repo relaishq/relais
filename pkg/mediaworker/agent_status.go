@@ -29,6 +29,8 @@ type AgentSessionStatus struct {
 	CheckpointKnown bool              `json:"checkpoint_known"`
 	CheckpointAgeMS float64           `json:"checkpoint_age_ms"`
 	SnapshotAgeMS   float64           `json:"snapshot_age_ms"`
+	// Model is set for a model-bridge call (ADR 0021): internal codes only.
+	Model *ModelBridgeStatus `json:"model,omitempty"`
 }
 
 // AgentTaskLaunch is copied at the handler launch boundary. The witness checks
@@ -68,6 +70,7 @@ func (w *Worker) agentSessionStatus(id string) (*AgentSessionStatus, error) {
 	progress := s.unit.checkpoint.progress(checkpointProgressRequest{})
 	status := &AgentSessionStatus{PendingBytes: pendingBytes, ID: id, State: legacy.State{Version: pair.State.Version, Bytes: append([]byte(nil), pair.State.Bytes...)}, Progress: pair.Progress, CheckpointKnown: progress.known}
 	status.HistoryBytes = len(pair.History)
+	status.Model = s.modelStatusLocked()
 	status.SideEffectLaunches = s.unit.sideEffectLaunches
 	if s.unit.lastTaskLaunch != nil {
 		copy := *s.unit.lastTaskLaunch

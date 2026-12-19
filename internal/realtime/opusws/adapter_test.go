@@ -3,10 +3,12 @@ package opusws
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -466,5 +468,110 @@ func TestNoAudioAfterCloseFrame(t *testing.T) {
 		if n := h.fake.AudioAfterClose(); n != 0 {
 			t.Fatalf("run %d: %d audio frames followed the close frame", run, n)
 		}
+	}
+}
+
+// The host's last permit check runs immediately before the upgrade
+// request; a refusal there sends nothing.
+func TestAuthorizeRefusalSendsNoRequest(t *testing.T) {
+	h := newHarness(t, opuswsfake.Options{}, Config{})
+	calls := 0
+	_, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error {
+		calls++
+		return errors.New("permit expired")
+	}}, h.sink)
+	var f *realtime.Failure
+	if !errors.As(err, &f) {
+		t.Fatalf("Open = %v, want a failure", err)
+	}
+	if calls != 1 || h.fake.Requests() != 0 {
+		t.Fatalf("authorize calls %d, vendor requests %d; want 1 and 0", calls, h.fake.Requests())
+	}
+}
+
+// The host's last permit check runs after the connection, immediately
+// before the upgrade request that opens the vendor session: a transport hold
+// before it (here, the dial) comes before Authorize, so a fence placed
+// during the hold refuses the session and the vendor sees no request.
+func TestAuthorizeAfterConnection(t *testing.T) {
+	h := newHarness(t, opuswsfake.Options{}, Config{})
+	dialing, release := make(chan struct{}, 1), make(chan struct{})
+	var dialed, fenced, onConnection atomic.Bool
+	var d net.Dialer
+	h.adapter.netDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		select {
+		case dialing <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		c, err := d.DialContext(ctx, network, addr)
+		dialed.Store(err == nil)
+		return c, err
+	}
+	var calls atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error {
+			calls.Add(1)
+			onConnection.Store(dialed.Load())
+			if fenced.Load() {
+				return errors.New("fenced")
+			}
+			return nil
+		}}, h.sink)
+		done <- err
+	}()
+	select {
+	case <-dialing:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("no connection attempt")
+	}
+	fenced.Store(true) // the export fence, placed while the transport waits
+	close(release)
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Open did not return")
+	}
+	var f *realtime.Failure
+	if !errors.As(err, &f) || f.Code != "not_authorized" {
+		t.Fatalf("Open = %v, want not_authorized", err)
+	}
+	if calls.Load() != 1 || !onConnection.Load() {
+		t.Fatalf("authorize calls %d, on the connection %v; want 1 and true", calls.Load(), onConnection.Load())
+	}
+	time.Sleep(100 * time.Millisecond)
+	if h.fake.Requests() != 0 {
+		t.Fatalf("vendor requests %d; want 0", h.fake.Requests())
+	}
+}
+
+// On wss the check runs after the TLS handshake, before the first byte of
+// the upgrade request.
+func TestAuthorizeAfterTLSHandshake(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(srv.Close)
+	raw, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := tls.Client(raw, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // loopback test server
+	t.Cleanup(func() { _ = tc.Close() })
+	var handshaken bool
+	c := &authorizedConn{Conn: tc, ctx: context.Background(), authorize: func() error {
+		handshaken = tc.ConnectionState().HandshakeComplete
+		return errors.New("fenced")
+	}}
+	if _, err := c.Write([]byte("GET / HTTP/1.1\r\n")); !errors.Is(err, errNotAuthorized) || !c.refused.Load() {
+		t.Fatalf("Write = %v, want a refusal", err)
+	}
+	if !handshaken {
+		t.Fatal("authorized before the TLS handshake")
 	}
 }

@@ -32,6 +32,7 @@ const (
 // Versions 8 and 9 contain this subtree. The legacy state/progress encoding is unchanged.
 type v2Envelope struct {
 	Bridge          *bridgeOutputState `json:"bridge_output/v1,omitempty"`
+	Model           *modelBridgeState  `json:"model_bridge/v1,omitempty"`
 	Controls        []controlRecord    `json:"ct,omitempty"`
 	ControlFloor    uint64             `json:"cl,omitempty"`
 	ControlHigh     uint64             `json:"ch,omitempty"`
@@ -54,6 +55,7 @@ type v2Envelope struct {
 
 type v2Host struct {
 	bridge         *bridgeOutputHost
+	model          *modelHost // ADR 0021 model bridge; nil for other registrations
 	instance       agent.Agent
 	registration   agenthost.Registration
 	ready          chan struct{}
@@ -112,6 +114,14 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 			reg.Bounds.MaxAudioDuration = s.worker.cfg.Agent.BridgeOutput.AudioDuration
 		}
 	}
+	if reg.Model != nil {
+		if err := validateModelRegistration(reg, s.componentMode); err != nil {
+			return s.agentError(err)
+		}
+		if s.worker.cfg.Relay == nil {
+			return s.agentError(fmt.Errorf("%w: model bridge requires a relay", agent.ErrIncompatibleAgent))
+		}
+	}
 	if reg.Name == "" || reg.Name == "echo" || reg.Name == "demo" || reg.Factory == nil ||
 		reg.Declared.MaxHistoryBytes < 0 || reg.Declared.MaxHistoryBytes > componentMaxHistoryBytes || reg.Bounds.MaxStateBytes <= 0 || reg.Bounds.MaxStateBytes > 64<<10 || reg.Bounds.MaxPendingBytes <= 0 ||
 		reg.Bounds.MaxMailboxBytes <= 0 || reg.Bounds.MaxMailboxBytes > s.snapshotLimits().MoveBytesPerSession || reg.Bounds.MaxActiveTasks <= 0 ||
@@ -128,7 +138,8 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 	}
 	if restoring {
 		e := s.unit.agentState.V2
-		if e == nil || e.Contract != v2Contract || e.Name != reg.Name || !slices.Equal(e.TaskKinds, reg.TaskKinds) || (e.Limits != nil && *e.Limits != reg.Declared) || (e.Limits == nil && e.Bounds != legacyBounds) {
+		if e == nil || e.Contract != v2Contract || e.Name != reg.Name || !slices.Equal(e.TaskKinds, reg.TaskKinds) || (e.Limits != nil && *e.Limits != reg.Declared) || (e.Limits == nil && e.Bounds != legacyBounds) ||
+			(e.Model == nil) != (reg.Model == nil) || (e.Model != nil && e.Model.Adapter != reg.Model.Adapter.Name()) {
 			return s.agentError(fmt.Errorf("%w: %w", legacy.ErrRestore, agent.ErrIncompatibleAgent))
 		}
 		if err := s.validateRestoredAgentBounds(reg.Bounds, move != nil); err != nil {
@@ -186,6 +197,16 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		if total, _ := s.bridgeMoveCost(0, 0); total+bridgeCreditRecordCost(BridgeOutputScope{}, 1)+5*bridgeBinaryBytes > s.bridgeLookaheadBudget() {
 			return fmt.Errorf("%w: bridge actor envelope leaves no output credit", agent.ErrCapacity)
 		}
+	}
+	if reg.Model != nil {
+		h.model = newModelHost(*reg.Model, s.worker.cfg.Agent.ModelBridge, s.state.Audio.InitialTS)
+		if restoring {
+			// Slice 1: one tenure per call. The restored state keeps its spend
+			// counters, but this tenure never starts a model session.
+			h.model.state = *s.unit.agentState.V2.Model
+			h.model.restored = true
+		}
+		s.projectModelLocked(s.unit.agentState.V2)
 	}
 	if restoring && s.unit.agentState.V2.Bridge != nil && h.bridge == nil {
 		return s.v2RestoreError(agent.ErrIncompatibleAgent)
@@ -568,10 +589,17 @@ func v2EnvelopeEqual(a, b *v2Envelope) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return bridgeStateEqual(a.Bridge, b.Bridge) && a.Name == b.Name && a.Contract == b.Contract && slices.Equal(a.TaskKinds, b.TaskKinds) && a.Bounds == b.Bounds && limitsEqual(a.Limits, b.Limits) &&
+	return bridgeStateEqual(a.Bridge, b.Bridge) && modelStateEqual(a.Model, b.Model) && a.Name == b.Name && a.Contract == b.Contract && slices.Equal(a.TaskKinds, b.TaskKinds) && a.Bounds == b.Bounds && limitsEqual(a.Limits, b.Limits) &&
 		a.HasMoveOnly == b.HasMoveOnly && a.MoveOnlyLength == b.MoveOnlyLength && a.Started == b.Started && taskIntentsEqual(a.Tasks, b.Tasks) && slices.Equal(a.Capacity, b.Capacity) &&
 		a.ControlHigh == b.ControlHigh && a.ControlFloor == b.ControlFloor && slices.Equal(a.Controls, b.Controls) &&
 		a.CancelFloor == b.CancelFloor && a.TimerGeneration == b.TimerGeneration && slices.Equal(a.Timers, b.Timers) && playbackEqual(a.Playback, b.Playback)
+}
+
+func modelStateEqual(a, b *modelBridgeState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func limitsEqual(a, b *agent.Limits) bool {
