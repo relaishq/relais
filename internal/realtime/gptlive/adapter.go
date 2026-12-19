@@ -84,6 +84,7 @@ type testVariant struct {
 type Adapter struct {
 	cfg     Config
 	api     *webrtc.API
+	client  *http.Client // one pinned client, so creates share its connections
 	variant testVariant
 }
 
@@ -105,14 +106,16 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	api, err := newAPI(cfg.Endpoint.Loopback())
+	api, err := newAPI(cfg.Endpoint.Loopback(), cfg.Endpoint.AllowedRemote)
 	if err != nil {
 		return nil, err
 	}
-	return &Adapter{cfg: cfg, api: api}, nil
+	return &Adapter{cfg: cfg, api: api, client: cfg.Endpoint.HTTPClient(0)}, nil
 }
 
-func newAPI(loopback bool) (*webrtc.API, error) {
+// newAPI builds the model leg's WebRTC stack. remote filters every remote
+// candidate the ICE agent learns, from the answer or from inbound checks.
+func newAPI(loopback bool, remote func(net.IP) bool) (*webrtc.API, error) {
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: opusCapability, PayloadType: 111}, webrtc.RTPCodecTypeAudio); err != nil {
 		return nil, err
@@ -124,6 +127,7 @@ func newAPI(loopback bool) (*webrtc.API, error) {
 	se := webrtc.SettingEngine{}
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
+	se.SetRemoteIPFilter(remote)
 	if loopback {
 		se.SetIncludeLoopbackCandidate(true)
 		se.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
@@ -296,7 +300,7 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 	if !a.variant.noBearer {
 		a.cfg.Key.SetAuthorization(hreq.Header)
 	}
-	resp, err := a.cfg.Endpoint.HTTPClient(0).Do(hreq)
+	resp, err := a.client.Do(hreq)
 	if err != nil {
 		switch {
 		case errors.Is(err, realtime.ErrRedirect):
@@ -314,14 +318,15 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 		_ = json.NewDecoder(io.LimitReader(resp.Body, maxErrorReply)).Decode(&e)
 		return "", "", realtime.HTTPFailure(resp.StatusCode, a.errorCode(e))
 	}
-	var reply createReply
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxCreateReply)).Decode(&reply); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return "", "", realtime.NewFailure(realtime.ReasonBillingUncertain, "reply_lost")
-		}
-		return "", "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
+	// A 201 means the vendor started a billed session. A body lost after the
+	// headers, by a read error or by EOF before any JSON, is an ambiguous
+	// create (ADR 0021 "Ambiguous create").
+	replyBody, err := io.ReadAll(io.LimitReader(resp.Body, maxCreateReply+1))
+	if err != nil || len(replyBody) == 0 {
+		return "", "", realtime.NewFailure(realtime.ReasonBillingUncertain, "reply_lost")
 	}
-	if reply.Session.ID == "" || reply.Transport.SDP == "" {
+	var reply createReply
+	if len(replyBody) > maxCreateReply || json.Unmarshal(replyBody, &reply) != nil || reply.Session.ID == "" || reply.Transport.SDP == "" {
 		return "", "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
 	}
 	return reply.Session.ID, reply.Transport.SDP, nil

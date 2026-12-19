@@ -157,6 +157,29 @@ func TestPacingGateControls(t *testing.T) {
 			t.Fatal("collapsing the DTX gap passed the gate")
 		}
 	})
+	t.Run("pacer misreads 10 ms packets as 5 ms", func(t *testing.T) {
+		right := func(toc byte) time.Duration {
+			switch toc {
+			case realtimetest.TOC2500us:
+				return 2500 * time.Microsecond
+			case realtimetest.TOC10ms:
+				return 10 * time.Millisecond
+			}
+			return 20 * time.Millisecond
+		}
+		if problems := realtimetest.PacingProblems(durationPacer(rawPushes, right), 100*time.Millisecond, true); len(problems) > 0 {
+			t.Fatalf("control did not reach its precondition: a correct duration pacer fails: %v", problems[0])
+		}
+		misread := func(toc byte) time.Duration {
+			if toc == realtimetest.TOC10ms {
+				return 5 * time.Millisecond
+			}
+			return right(toc)
+		}
+		if problems := realtimetest.PacingProblems(durationPacer(rawPushes, misread), 100*time.Millisecond, true); len(problems) == 0 {
+			t.Fatal("a pacer that misreads 10 ms packets as 5 ms passed the gate")
+		}
+	})
 	t.Run("skip the reorder buffer", func(t *testing.T) {
 		pushes, want := pacingPushes(rtpStreams, 700*time.Millisecond, false)
 		raw := slices.Clone(pushes)
@@ -189,6 +212,30 @@ func countingPacer(pushes []realtimetest.Push) []realtimetest.Sent {
 			ts += uint32(d * 48000 / time.Second)
 		}
 		now = now.Add(20 * time.Millisecond)
+	}
+	return out
+}
+
+// durationPacer is a control: it sends each packet when the previous one's
+// audio ends, using its own reading of packet durations, and reports that
+// reading as the sent duration, so its log is self-consistent.
+func durationPacer(pushes []realtimetest.Push, duration func(toc byte) time.Duration) []realtimetest.Sent {
+	var out []realtimetest.Sent
+	var end time.Time
+	var ts uint32
+	tick := func(d time.Duration) uint32 { return uint32(d * 48000 / time.Second) }
+	for _, p := range pushes {
+		d := duration(p.Packet.Payload[0])
+		at, marker := end, false
+		if len(out) == 0 || p.At.After(end) {
+			if len(out) > 0 {
+				ts += tick(p.At.Sub(end))
+			}
+			at, marker = p.At, true
+		}
+		out = append(out, realtimetest.Sent{At: at, PlayoutSend: realtime.PlayoutSend{Payload: p.Packet.Payload, Timestamp: ts, Duration: d, Marker: marker}})
+		ts += tick(d)
+		end = at.Add(d)
 	}
 	return out
 }
@@ -282,5 +329,69 @@ func TestPlayoutBoundsAndGaps(t *testing.T) {
 	q.Push(epoch, 1, realtime.Packet{Payload: []byte{}, Seq: 13, Timing: true})
 	if c := q.Counters(); c.Late != 1 || c.Invalid != 1 {
 		t.Fatalf("counters %+v", c)
+	}
+}
+
+// drainAll wakes the pacer every 5 ms from start to end, applying each push
+// at its time, and returns every sent payload in order.
+func drainAll(p *realtime.Playout, start, end time.Duration, pushes map[time.Duration][]func(time.Time)) [][]byte {
+	var out [][]byte
+	for at := start; at <= end; at += 5 * time.Millisecond {
+		now := epoch.Add(at)
+		for _, push := range pushes[at] {
+			push(now)
+		}
+		sends, _ := p.Due(now)
+		for _, s := range sends {
+			out = append(out, s.Payload)
+		}
+	}
+	return out
+}
+
+// A second gap that opens after the first one closes gets its own reorder
+// wait: the clock re-arms per gap.
+func TestPlayoutReorderWaitRearmsPerGap(t *testing.T) {
+	p := realtime.NewPlayout(realtime.DefaultPlayoutConfig(realtime.FramingRTP), 1, 0)
+	m := realtimetest.FixtureM(5, realtimetest.TOC20ms)
+	push := func(seq int) func(time.Time) {
+		return func(now time.Time) {
+			p.Push(now, 1, realtime.Packet{Payload: m[seq-10], Seq: uint64(seq), Timing: true})
+		}
+	}
+	got := drainAll(p, 0, 300*time.Millisecond, map[time.Duration][]func(time.Time){
+		0:                     {push(10), push(12)},
+		50 * time.Millisecond: {push(14)},
+		55 * time.Millisecond: {push(11)}, // closes gap 11; gap 13 opens now
+		65 * time.Millisecond: {push(13)}, // 10 ms into gap 13's wait
+	})
+	if c := p.Counters(); c.Skipped != 0 || c.Late != 0 || !slices.EqualFunc(got, m, func(a, b []byte) bool { return string(a) == string(b) }) {
+		t.Fatalf("sent %d of 5 in order? counters %+v", len(got), c)
+	}
+}
+
+// Reset drops packets held behind a gap, so a new generation that reuses
+// their sequence numbers plays only its own audio.
+func TestPlayoutResetDropsHeldPackets(t *testing.T) {
+	p := realtime.NewPlayout(realtime.DefaultPlayoutConfig(realtime.FramingRTP), 1, 0)
+	old := realtimetest.FixtureM(3, realtimetest.TOC20ms)
+	fresh := realtimetest.FixtureC(3)
+	got := drainAll(p, 0, 300*time.Millisecond, map[time.Duration][]func(time.Time){
+		0: {
+			func(now time.Time) { p.Push(now, 1, realtime.Packet{Payload: old[0], Seq: 5, Timing: true}) },
+			func(now time.Time) { p.Push(now, 1, realtime.Packet{Payload: old[2], Seq: 7, Timing: true}) }, // held behind gap 6
+		},
+		10 * time.Millisecond: {
+			func(time.Time) { p.Reset(2) },
+			func(now time.Time) {
+				for i, payload := range fresh {
+					p.Push(now, 2, realtime.Packet{Payload: payload, Seq: uint64(6 + i), Timing: true}) // reuses seq 7
+				}
+			},
+		},
+	})
+	want := append([][]byte{old[0]}, fresh...)
+	if !slices.EqualFunc(got, want, func(a, b []byte) bool { return string(a) == string(b) }) {
+		t.Fatalf("sent %d payloads; want old[0] then the 3 fresh payloads; counters %+v", len(got), p.Counters())
 	}
 }

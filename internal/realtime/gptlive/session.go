@@ -174,7 +174,7 @@ type serverEvent struct {
 	Error  *errInf `json:"error"`
 }
 type usage struct {
-	Seconds float64 `json:"seconds"`
+	Seconds *float64 `json:"seconds"`
 }
 type errInf struct {
 	Type string `json:"type"`
@@ -221,9 +221,10 @@ func (s *session) handle(data []byte) {
 		}
 		s.emit(realtime.Event{Kind: realtime.EventTranscript, Transcript: &realtime.TranscriptFragment{Speaker: speaker, Text: ev.Delta, StartMS: ev.Start, EndMS: ev.End}})
 	case "session.closed":
-		var seconds float64
-		if ev.Usage != nil {
-			seconds = ev.Usage.Seconds
+		// Usage is confirmed only when the vendor reported it.
+		var u realtime.Usage
+		if ev.Usage != nil && ev.Usage.Seconds != nil {
+			u = realtime.Usage{Seconds: *ev.Usage.Seconds, Confirmed: true}
 		}
 		s.mu.Lock()
 		closing := s.closing
@@ -240,7 +241,7 @@ func (s *session) handle(data []byte) {
 			}
 			f = realtime.NewFailure(reason, code)
 		}
-		s.finish(f, realtime.Usage{Seconds: seconds, Confirmed: true})
+		s.finish(f, u)
 		select {
 		case <-s.closed:
 		default:

@@ -174,45 +174,64 @@ func Drive(p *realtime.Playout, pushes []Push, wakeLate func(int) time.Duration)
 	panic("realtimetest: playout did not drain")
 }
 
+// tocDurations is the gate's own reading of the fixtures' TOC bytes, kept
+// apart from the pacer's Opus parser so a misreading pacer cannot pass.
+var tocDurations = map[byte]time.Duration{
+	TOC2500us: 2500 * time.Microsecond,
+	TOC10ms:   10 * time.Millisecond,
+	TOC20ms:   20 * time.Millisecond,
+}
+
 // PacingProblems checks ADR 0021 slice 1 gate 8 on a send log split into talk
 // spurts by Marker: the cumulative encoded duration sent never exceeds the
 // elapsed time since the spurt started plus catchUp; when ideal is set, each
 // spurt plays within 1% of real time; timestamps step by encoded duration
-// inside a spurt and by the elapsed time across a spurt boundary.
+// inside a spurt and by the elapsed time across a spurt boundary. Encoded
+// durations come from each fixture payload's TOC byte, not from the pacer.
 func PacingProblems(sent []Sent, catchUp time.Duration, ideal bool) []string {
 	var problems []string
+	durations := make([]time.Duration, len(sent))
+	for i, s := range sent {
+		d, ok := tocDurations[s.Payload[0]]
+		if !ok {
+			return []string{fmt.Sprintf("send %d: payload TOC %#x is not a fixture TOC", i, s.Payload[0])}
+		}
+		if s.Duration != d {
+			problems = append(problems, fmt.Sprintf("send %d: pacer reports %v, payload TOC encodes %v", i, s.Duration, d))
+		}
+		durations[i] = d
+	}
 	var start time.Time
 	var total time.Duration
 	for i, s := range sent {
 		if i == 0 || s.Marker {
 			if i > 0 {
-				problems = append(problems, spurtSpeed(sent[:i], start, total, ideal)...)
+				problems = append(problems, spurtSpeed(sent[i-1].At, durations[i-1], start, total, ideal)...)
 				prev := sent[i-1]
 				// The previous packet's audio ends at start+total; the gap
 				// after it is silence the receiver must play.
-				want := ticks(prev.Duration) + ticks(s.At.Sub(start.Add(total)))
+				want := ticks(durations[i-1]) + ticks(s.At.Sub(start.Add(total)))
 				if got := s.Timestamp - prev.Timestamp; got != want {
 					problems = append(problems, fmt.Sprintf("send %d: timestamp step across the gap is %d ticks, want %d", i, got, want))
 				}
 			}
 			start, total = s.At, 0
-		} else if got, want := s.Timestamp-sent[i-1].Timestamp, ticks(sent[i-1].Duration); got != want {
+		} else if got, want := s.Timestamp-sent[i-1].Timestamp, ticks(durations[i-1]); got != want {
 			problems = append(problems, fmt.Sprintf("send %d: timestamp step %d ticks, want encoded duration %d", i, got, want))
 		}
-		total += s.Duration
+		total += durations[i]
 		if limit := s.At.Sub(start) + catchUp; total > limit {
 			problems = append(problems, fmt.Sprintf("send %d: %v sent after %v of spurt (limit %v)", i, total, s.At.Sub(start), limit))
 		}
 	}
 	if len(sent) > 0 {
-		problems = append(problems, spurtSpeed(sent, start, total, ideal)...)
+		problems = append(problems, spurtSpeed(sent[len(sent)-1].At, durations[len(sent)-1], start, total, ideal)...)
 	}
 	return problems
 }
 
-func spurtSpeed(sent []Sent, start time.Time, total time.Duration, ideal bool) []string {
-	last := sent[len(sent)-1]
-	wall := last.At.Add(last.Duration).Sub(start)
+func spurtSpeed(lastAt time.Time, lastDuration time.Duration, start time.Time, total time.Duration, ideal bool) []string {
+	wall := lastAt.Add(lastDuration).Sub(start)
 	if !ideal || wall <= 0 {
 		return nil
 	}

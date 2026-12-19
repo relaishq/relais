@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -455,5 +457,87 @@ func TestAnswerCandidatesMustBePublic(t *testing.T) {
 	out, f := checkAnswer(withPublic, public)
 	if f != nil || strings.Contains(out, "10.0.0.5") || strings.Contains(out, "169.254.169.254") || strings.Contains(out, "127.0.0.1") || !strings.Contains(out, "8.8.8.8") {
 		t.Fatalf("filtered answer %v:\n%s", f, out)
+	}
+}
+
+// Formatting or logging the adapter itself never shows the key.
+func TestAdapterFormattingHidesKey(t *testing.T) {
+	h := newHarness(t, gptlivefake.Options{}, Config{})
+	var logs bytes.Buffer
+	for _, handler := range []slog.Handler{slog.NewTextHandler(&logs, nil), slog.NewJSONHandler(&logs, nil)} {
+		slog.New(handler).Info("adapter", "adapter", h.adapter, "config", h.adapter.cfg, "value", *h.adapter)
+	}
+	all := fmt.Sprintf("%v %+v %#v %v %+v %#v", h.adapter, h.adapter, h.adapter, *h.adapter, *h.adapter, *h.adapter) + logs.String()
+	if strings.Contains(all, canaryKey) {
+		t.Fatalf("key leaked:\n%s", all)
+	}
+}
+
+// A peer-reflexive candidate learned from an inbound check is
+// filtered like an answer candidate. The answer names only an unreachable
+// private address, so the fake is reachable only through its loopback
+// inbound checks.
+func TestPeerReflexiveCandidatesAreFiltered(t *testing.T) {
+	answer := []string{"1 1 udp 2130706431 10.255.255.1 9 typ host"} // allowed by the loopback test option, unreachable
+	t.Run("precondition: loopback filter connects through peer reflexive", func(t *testing.T) {
+		h := newHarness(t, gptlivefake.Options{AnswerCandidates: answer}, Config{})
+		if _, f := h.open(t); f != nil {
+			t.Fatalf("control did not reach its precondition: %v", f)
+		}
+	})
+	t.Run("public-only filter refuses the loopback source", func(t *testing.T) {
+		h := newHarness(t, gptlivefake.Options{AnswerCandidates: answer}, Config{OpenTimeout: 2 * time.Second})
+		api, err := newAPI(true, func(ip net.IP) bool {
+			a, ok := netip.AddrFromSlice(ip)
+			return ok && realtime.PublicUnicast(a)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.adapter.api = api
+		if s, f := h.open(t); f == nil || f.Reason != realtime.ReasonNetwork {
+			t.Fatalf("open through a filtered peer-reflexive candidate: session %v failure %v", s != nil, f)
+		}
+	})
+}
+
+// A reply lost after the 201 headers may hide a billed session.
+func TestLostReplyAfterHeaders(t *testing.T) {
+	for name, fault := range map[string]gptlivefake.Fault{"after headers": gptlivefake.FaultLostReplyAfterHeaders, "mid body": gptlivefake.FaultLostReplyMidBody} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, gptlivefake.Options{Fault: fault}, Config{})
+			assertOpenFailure(t, h, realtime.ReasonBillingUncertain, "reply_lost")
+			if len(h.fake.Creates()) != 1 {
+				t.Fatal("the fake did not start a session")
+			}
+		})
+	}
+}
+
+// Session.closed without usage leaves usage unconfirmed.
+func TestClosedWithoutUsageIsUnconfirmed(t *testing.T) {
+	h := newHarness(t, gptlivefake.Options{OmitUsage: true}, Config{})
+	s, f := h.open(t)
+	if f != nil {
+		t.Fatal(f)
+	}
+	s.Close()
+	if r := s.Result(); r.Failure != nil || r.Usage.Confirmed || h.fake.CloseRequests() != 1 {
+		t.Fatalf("result %+v closes %d", r, h.fake.CloseRequests())
+	}
+}
+
+// Creates share one pinned client and its connections.
+func TestCreatesReuseOneClient(t *testing.T) {
+	h := newHarness(t, gptlivefake.Options{}, Config{})
+	for range 2 {
+		s, f := h.open(t)
+		if f != nil {
+			t.Fatal(f)
+		}
+		s.Close()
+	}
+	if n := h.fake.Connections(); n != 1 {
+		t.Fatalf("two creates used %d connections", n)
 	}
 }

@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/gobwas/ws"
-	"github.com/gobwas/ws/wsutil"
 	"github.com/relaishq/relais/internal/realtime"
 )
 
@@ -29,6 +28,13 @@ const (
 	defaultOpenTimeout  = 10 * time.Second
 	defaultCloseTimeout = 5 * time.Second
 	audioQueuePackets   = 100
+	controlQueueFrames  = 16
+	// writeTimeout bounds each frame write. A vendor that stops reading for
+	// this long ends the session.
+	writeTimeout = 2 * time.Second
+	// maxMessageBytes bounds one vendor message, at startup and live. Raw
+	// Opus packets and JSON events are far smaller.
+	maxMessageBytes = 64 << 10
 )
 
 // Codes maps vendor error values to internal codes. No error values are
@@ -128,12 +134,12 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 		return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonNetwork, "connect"))
 	}
 	s := &session{
-		scope: req.Scope, sink: sink, logger: a.cfg.Logger, closeTimeout: a.cfg.CloseTimeout, conn: conn,
-		audio: make(chan []byte, audioQueuePackets), done: make(chan struct{}), readerDone: make(chan struct{}),
+		scope: req.Scope, sink: sink, logger: a.cfg.Logger, closeTimeout: a.cfg.CloseTimeout, conn: conn, r: conn,
+		audio: make(chan []byte, audioQueuePackets), control: make(chan ws.Frame, controlQueueFrames),
+		done: make(chan struct{}), readerDone: make(chan struct{}), writerDone: make(chan struct{}),
 	}
-	s.rw = readWriter{Reader: conn, Writer: conn}
 	if br != nil {
-		s.rw.Reader = io.MultiReader(br, conn)
+		s.r = io.MultiReader(br, conn)
 	}
 	var update sessionUpdate
 	update.Type = "session.update"
@@ -143,12 +149,12 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	update.Session.Audio.Output.Format.Type = "audio/opus"
 	update.Session.Audio.Output.Format.Ptime = int(a.cfg.OutputPtime / time.Millisecond)
 	update.Session.Audio.Output.Transport = "binary"
+	go s.write()
 	if f := s.ready(ctx, update); f != nil {
-		_ = conn.Close()
+		s.abort()
 		return nil, a.refuse(req.Scope, f)
 	}
 	go s.read()
-	go s.write()
 	sink.Event(req.Scope, realtime.Event{Kind: realtime.EventReady})
 	a.cfg.Logger.Info("model session ready", "adapter", Name, "generation", req.Scope.Generation)
 	return s, nil
@@ -159,27 +165,27 @@ func (a *Adapter) refuse(scope realtime.Scope, f *realtime.Failure) *realtime.Fa
 	return f
 }
 
-type readWriter struct {
-	io.Reader
-	io.Writer
-}
-
+// session owns one WebSocket. One reader goroutine parses frames under the
+// message size limit; one writer goroutine performs every write, control
+// replies included, each under a write deadline.
 type session struct {
 	scope        realtime.Scope
 	sink         realtime.Sink
 	logger       *slog.Logger
 	closeTimeout time.Duration
 	conn         net.Conn
-	rw           readWriter
-	writeMu      sync.Mutex
+	r            io.Reader
 	audio        chan []byte
+	control      chan ws.Frame
 	dropped      atomic.Uint64
 	done         chan struct{}
 	readerDone   chan struct{}
+	writerDone   chan struct{}
 
 	mu       sync.Mutex
 	closing  bool
 	finished bool
+	failure  *realtime.Failure // first failure seen by the writer
 	result   realtime.Result
 
 	closeOnce sync.Once
@@ -191,31 +197,31 @@ type serverEvent struct {
 }
 
 // ready sends session.update and waits for session.updated under the open
-// deadline. The vendor has no explicit ready event; this is the declared rule.
+// context. The vendor has no explicit ready event; this is the declared rule.
+// Cancelling the context, or its deadline, ends the wait at once.
 func (s *session) ready(ctx context.Context, update sessionUpdate) *realtime.Failure {
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = s.conn.SetDeadline(deadline)
-	}
-	defer func() { _ = s.conn.SetDeadline(time.Time{}) }()
 	b, err := json.Marshal(update)
-	if err == nil {
-		err = s.writeFrame(ws.OpText, b)
-	}
-	if err != nil {
+	if err != nil || !s.queueControl(ws.NewTextFrame(b)) {
 		return realtime.NewFailure(realtime.ReasonNetwork, "connect")
 	}
+	stop := context.AfterFunc(ctx, func() { _ = s.conn.SetReadDeadline(time.Now()) })
+	f := s.awaitUpdated()
+	if !stop() && f == nil {
+		// The context ended as session.updated arrived; the read deadline
+		// may already be set, so the session cannot continue.
+		f = realtime.NewFailure(realtime.ReasonNetwork, "ready_timeout")
+	}
+	return f
+}
+
+func (s *session) awaitUpdated() *realtime.Failure {
 	for {
-		data, op, err := wsutil.ReadServerData(s.rw)
-		if err != nil {
-			var closed wsutil.ClosedError
-			if errors.As(err, &closed) {
-				return closeFailure(closed.Code)
+		op, data, f := s.readMessage()
+		if f != nil {
+			if f.Code == "transport_closed" {
+				return realtime.NewFailure(realtime.ReasonNetwork, "transport_closed")
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				return realtime.NewFailure(realtime.ReasonNetwork, "ready_timeout")
-			}
-			return realtime.NewFailure(realtime.ReasonNetwork, "transport_closed")
+			return f
 		}
 		if op != ws.OpText {
 			s.dropped.Add(1) // audio before the ready rule is not live
@@ -234,6 +240,66 @@ func (s *session) ready(ctx context.Context, update sessionUpdate) *realtime.Fai
 	}
 }
 
+// readMessage returns the next data message. It answers pings through the
+// writer, maps a close frame to its failure, and refuses any message larger
+// than maxMessageBytes before reading its payload.
+func (s *session) readMessage() (ws.OpCode, []byte, *realtime.Failure) {
+	var (
+		op  ws.OpCode
+		msg []byte
+	)
+	for {
+		h, err := ws.ReadHeader(s.r)
+		if err != nil {
+			return 0, nil, readFailure(err)
+		}
+		if h.Masked || h.Rsv != 0 || (h.OpCode.IsControl() && (!h.Fin || h.Length > ws.MaxControlFramePayloadSize)) {
+			return 0, nil, realtime.NewFailure(realtime.ReasonProviderError, "protocol_error")
+		}
+		if !h.OpCode.IsControl() && int64(len(msg))+h.Length > maxMessageBytes {
+			return 0, nil, realtime.NewFailure(realtime.ReasonProviderError, "message_too_large")
+		}
+		payload := make([]byte, h.Length)
+		if _, err := io.ReadFull(s.r, payload); err != nil {
+			return 0, nil, readFailure(err)
+		}
+		switch h.OpCode {
+		case ws.OpPing:
+			s.queueControl(ws.NewPongFrame(payload))
+			continue
+		case ws.OpPong:
+			continue
+		case ws.OpClose:
+			code, _ := ws.ParseCloseFrameData(payload)
+			s.queueControl(ws.NewCloseFrame(ws.NewCloseFrameBody(code, "")))
+			return 0, nil, closeFailure(code)
+		case ws.OpContinuation:
+			if op == 0 {
+				return 0, nil, realtime.NewFailure(realtime.ReasonProviderError, "protocol_error")
+			}
+		case ws.OpText, ws.OpBinary:
+			if op != 0 {
+				return 0, nil, realtime.NewFailure(realtime.ReasonProviderError, "protocol_error")
+			}
+			op = h.OpCode
+		default:
+			return 0, nil, realtime.NewFailure(realtime.ReasonProviderError, "protocol_error")
+		}
+		msg = append(msg, payload...)
+		if h.Fin {
+			return op, msg, nil
+		}
+	}
+}
+
+func readFailure(err error) *realtime.Failure {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return realtime.NewFailure(realtime.ReasonNetwork, "ready_timeout")
+	}
+	return realtime.NewFailure(realtime.ReasonConnectionLost, "transport_closed")
+}
+
 func closeFailure(code ws.StatusCode) *realtime.Failure {
 	if c, ok := closeCodes[code]; ok {
 		return realtime.NewFailure(c.reason, c.code)
@@ -241,35 +307,40 @@ func closeFailure(code ws.StatusCode) *realtime.Failure {
 	return realtime.NewFailure(realtime.ReasonRemoteHangup, realtime.CodeUnknown)
 }
 
-func (s *session) writeFrame(op ws.OpCode, p []byte) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return wsutil.WriteClientMessage(s.conn, op, p)
+// queueControl hands a frame to the writer. It reports false once the
+// session has ended or the control queue is full.
+func (s *session) queueControl(f ws.Frame) bool {
+	select {
+	case <-s.done:
+		return false
+	case s.control <- f:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *session) read() {
 	defer close(s.readerDone)
 	for {
-		data, op, err := wsutil.ReadServerData(s.rw)
-		if err != nil {
+		op, data, f := s.readMessage()
+		if f != nil {
 			s.mu.Lock()
-			closing := s.closing
-			s.mu.Unlock()
-			var f *realtime.Failure
-			var closed wsutil.ClosedError
 			switch {
-			case closing:
-			case errors.As(err, &closed):
-				f = closeFailure(closed.Code)
-			default:
+			case s.failure != nil:
+				f = s.failure
+			case s.closing:
+				f = nil
+			case f.Code == "ready_timeout":
 				f = realtime.NewFailure(realtime.ReasonConnectionLost, "transport_closed")
 			}
+			s.mu.Unlock()
 			s.finish(f)
 			return
 		}
 		switch op {
 		case ws.OpBinary:
-			s.sink.Audio(s.scope, realtime.Packet{Payload: slices.Clone(data)})
+			s.sink.Audio(s.scope, realtime.Packet{Payload: data})
 		case ws.OpText:
 			var ev serverEvent
 			if json.Unmarshal(data, &ev) != nil {
@@ -288,17 +359,68 @@ func (s *session) read() {
 	}
 }
 
+// write is the only goroutine that writes to the socket. Control frames go
+// before queued audio. A write that misses its deadline may leave a partial
+// frame, so it ends the session. After the session ends, the writer flushes
+// queued control frames (a close reply) and closes the socket.
 func (s *session) write() {
+	defer close(s.writerDone)
+	defer func() { _ = s.conn.Close() }()
 	for {
+		var f ws.Frame
 		select {
-		case <-s.done:
-			return
-		case p := <-s.audio:
-			if s.writeFrame(ws.OpBinary, p) != nil {
-				s.dropped.Add(1)
+		case f = <-s.control:
+		default:
+			select {
+			case <-s.done:
+				s.flushControl()
+				return
+			case f = <-s.control:
+			case p := <-s.audio:
+				f = ws.NewBinaryFrame(p)
 			}
 		}
+		if err := s.writeFrame(f); err != nil {
+			s.mu.Lock()
+			if s.failure == nil && !s.closing {
+				s.failure = realtime.NewFailure(realtime.ReasonConnectionLost, "write_failed")
+			}
+			s.mu.Unlock()
+			_ = s.conn.Close() // the reader sees the closed socket and finishes
+			<-s.done
+			return
+		}
 	}
+}
+
+func (s *session) flushControl() {
+	for {
+		select {
+		case f := <-s.control:
+			if s.writeFrame(f) != nil {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (s *session) writeFrame(f ws.Frame) error {
+	if err := s.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return err
+	}
+	return ws.WriteFrame(s.conn, ws.MaskFrame(f))
+}
+
+// abort ends a session that never became ready: no events, socket closed.
+func (s *session) abort() {
+	s.mu.Lock()
+	s.finished = true
+	s.mu.Unlock()
+	close(s.done)
+	_ = s.conn.Close()
+	<-s.writerDone
 }
 
 // finish records the result once. The vendor reports no final usage, so
@@ -318,7 +440,6 @@ func (s *session) finish(f *realtime.Failure) {
 	s.sink.Event(s.scope, realtime.Event{Kind: realtime.EventUsage, Usage: &realtime.Usage{}})
 	s.sink.Event(s.scope, realtime.Event{Kind: realtime.EventClosed, Failure: f})
 	close(s.done)
-	_ = s.conn.Close()
 }
 
 // WriteAudio sends one raw Opus packet per binary frame: the caller's RTP
@@ -352,17 +473,16 @@ func (s *session) Send(c realtime.Command) error {
 	return nil
 }
 
-// Close sends a normal close frame and waits up to the close timeout for the
-// vendor to close the connection.
+// Close sends a normal close frame through the writer and waits up to the
+// close timeout for the vendor to close the connection. Then it closes the
+// socket, which ends a blocked read or write at once, so Close is bounded by
+// the close timeout plus one write deadline.
 func (s *session) Close() {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closing = true
 		s.mu.Unlock()
-		s.writeMu.Lock()
-		err := ws.WriteFrame(s.conn, ws.MaskFrame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))))
-		s.writeMu.Unlock()
-		if err == nil {
+		if s.queueControl(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))) {
 			timer := time.NewTimer(s.closeTimeout)
 			select {
 			case <-s.readerDone:
@@ -372,7 +492,7 @@ func (s *session) Close() {
 		}
 		_ = s.conn.Close()
 		<-s.readerDone
-		s.finish(nil)
+		<-s.writerDone
 	})
 	<-s.done
 }

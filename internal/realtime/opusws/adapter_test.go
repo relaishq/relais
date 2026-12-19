@@ -195,6 +195,7 @@ func TestReadinessAndFailures(t *testing.T) {
 	for code, want := range map[ws.StatusCode][2]string{
 		ws.StatusInternalServerError: {realtime.ReasonProviderError, "server_error"},
 		ws.StatusPolicyViolation:     {realtime.ReasonRejected, "policy_violation"},
+		1013:                         {realtime.ReasonRateLimited, "try_again_later"},
 		4321:                         {realtime.ReasonRemoteHangup, realtime.CodeUnknown},
 	} {
 		t.Run(fmt.Sprintf("close code %d", code), func(t *testing.T) {
@@ -288,5 +289,126 @@ func TestHostileRedirectGetsNoKey(t *testing.T) {
 	assertOpenFailure(t, h, realtime.ReasonRejected, "redirect_refused")
 	if hits.Load() != 0 || h.fake.Requests() != 1 {
 		t.Fatalf("redirect target hits %d, fake requests %d", hits.Load(), h.fake.Requests())
+	}
+}
+
+// Formatting or logging the adapter itself never shows the key.
+func TestAdapterFormattingHidesKey(t *testing.T) {
+	h := newHarness(t, opuswsfake.Options{}, Config{})
+	var logs bytes.Buffer
+	for _, handler := range []slog.Handler{slog.NewTextHandler(&logs, nil), slog.NewJSONHandler(&logs, nil)} {
+		slog.New(handler).Info("adapter", "adapter", h.adapter, "config", h.adapter.cfg, "value", *h.adapter)
+	}
+	all := fmt.Sprintf("%v %+v %#v %v %+v %#v", h.adapter, h.adapter, h.adapter, *h.adapter, *h.adapter, *h.adapter) + logs.String()
+	if strings.Contains(all, canaryKey) {
+		t.Fatalf("key leaked:\n%s", all)
+	}
+}
+
+// Close is bounded even when the vendor stops reading and the
+// audio writer is blocked on a full socket.
+func TestCloseIsBoundedWhenVendorStopsReading(t *testing.T) {
+	h := newHarness(t, opuswsfake.Options{Fault: opuswsfake.FaultStopReading}, Config{CloseTimeout: 300 * time.Millisecond})
+	s, f := h.open(t)
+	if f != nil {
+		t.Fatal(f)
+	}
+	payload := bytes.Repeat([]byte{realtimetest.TOC20ms}, 16<<10)
+	for range 2000 {
+		s.WriteAudio(realtime.Packet{Payload: payload})
+		time.Sleep(50 * time.Microsecond)
+	}
+	closed := make(chan struct{})
+	go func() { s.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return within 5 s")
+	}
+	select {
+	case <-s.Done():
+	default:
+		t.Fatal("Done not closed after Close")
+	}
+}
+
+// Pong replies share the one writer with audio, so frames never
+// interleave on the wire.
+func TestControlRepliesDoNotCorruptAudio(t *testing.T) {
+	h := newHarness(t, opuswsfake.Options{Pings: 2000, PingInterval: 100 * time.Microsecond}, Config{})
+	s, f := h.open(t)
+	if f != nil {
+		t.Fatal(f)
+	}
+	c := make([][]byte, 2000)
+	for i := range c {
+		c[i] = append(bytes.Repeat([]byte{realtimetest.TOC20ms}, 1200), byte(i>>8), byte(i))
+	}
+	for _, p := range c {
+		s.WriteAudio(realtime.Packet{Payload: p})
+		time.Sleep(100 * time.Microsecond)
+	}
+	realtimetest.WaitFor(3*time.Second, func() bool { return len(h.fake.Received()) == len(c) || h.fake.ProtocolErrors() > 0 })
+	if n := h.fake.ProtocolErrors(); n > 0 {
+		t.Fatalf("%d corrupted frames reached the vendor", n)
+	}
+	got, want := h.fake.Received(), realtimetest.Hashes(c)
+	for i, j := 0, 0; i < len(got); i++ {
+		for j < len(want) && want[j] != got[i] {
+			j++
+		}
+		if j == len(want) {
+			t.Fatalf("received payload %d is not the next sent payload", i)
+		}
+	}
+	if len(got) < len(c)*9/10 {
+		t.Fatalf("only %d of %d payloads arrived", len(got), len(c))
+	}
+}
+
+// Message size limits apply at startup and on the live session.
+func TestOversizeMessagesFail(t *testing.T) {
+	t.Run("startup", func(t *testing.T) {
+		h := newHarness(t, opuswsfake.Options{OversizeStartup: 1 << 20, Fault: opuswsfake.FaultNoUpdated}, Config{OpenTimeout: 2 * time.Second})
+		assertOpenFailure(t, h, realtime.ReasonProviderError, "message_too_large")
+	})
+	t.Run("live", func(t *testing.T) {
+		h := newHarness(t, opuswsfake.Options{OversizeLive: 1 << 20, Output: realtimetest.FixtureM(3, realtimetest.TOC20ms)}, Config{})
+		s, f := h.open(t)
+		if f != nil {
+			t.Fatal(f)
+		}
+		select {
+		case <-s.Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("oversize message did not end the session")
+		}
+		if r := s.Result(); r.Failure == nil || r.Failure.Code != "message_too_large" || r.Failure.Reason != realtime.ReasonProviderError {
+			t.Fatalf("result %+v", r)
+		}
+		if n := len(h.sink.AudioPackets()); n != 0 {
+			t.Fatalf("sink got %d packets", n)
+		}
+	})
+}
+
+// Cancelling the open context ends readiness promptly, even if the
+// vendor answers afterwards.
+func TestReadinessHonoursCancellation(t *testing.T) {
+	h := newHarness(t, opuswsfake.Options{UpdatedDelay: 400 * time.Millisecond}, Config{OpenTimeout: 3 * time.Second})
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	start := time.Now()
+	s, err := h.adapter.Open(ctx, realtime.OpenRequest{Scope: scope}, h.sink)
+	if err == nil {
+		s.Close()
+		t.Fatal("open succeeded after cancellation")
+	}
+	var f *realtime.Failure
+	if !errors.As(err, &f) || f.Reason != realtime.ReasonNetwork || f.Code != "ready_timeout" {
+		t.Fatalf("failure %v", err)
+	}
+	if d := time.Since(start); d > 350*time.Millisecond {
+		t.Fatalf("cancellation took %v", d)
 	}
 }

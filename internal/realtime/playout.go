@@ -153,7 +153,11 @@ func (p *Playout) Push(now time.Time, generation uint64, pkt Packet) {
 	}
 }
 
+// drainHeld moves in-order packets to the ready queue. Each gap gets its own
+// reorder wait: when the drain closes a gap and packets stay held, a new gap
+// starts now.
 func (p *Playout) drainHeld(now time.Time) {
+	advanced := false
 	for {
 		item, ok := p.held[p.nextSeq]
 		if !ok {
@@ -162,11 +166,12 @@ func (p *Playout) drainHeld(now time.Time) {
 		delete(p.held, p.nextSeq)
 		p.ready = append(p.ready, item)
 		p.nextSeq++
+		advanced = true
 	}
 	switch {
 	case len(p.held) == 0:
 		p.gapSince = time.Time{}
-	case p.gapSince.IsZero():
+	case advanced || p.gapSince.IsZero():
 		p.gapSince = now
 	}
 }

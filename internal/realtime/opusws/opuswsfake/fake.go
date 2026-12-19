@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/gobwas/ws"
-	"github.com/gobwas/ws/wsutil"
 )
 
 const Path = "/v1/realtime"
@@ -35,6 +34,9 @@ const (
 	// FaultErrorAfterUpdated sends one error event carrying Options.ErrorType
 	// and Options.ErrorCode after session.updated.
 	FaultErrorAfterUpdated
+	// FaultStopReading stops reading the socket after session.updated, so the
+	// client's writes eventually block.
+	FaultStopReading
 )
 
 type Options struct {
@@ -52,6 +54,15 @@ type Options struct {
 	CloseCode   ws.StatusCode
 	// ErrorType and ErrorCode fill error events.
 	ErrorType, ErrorCode string
+	// UpdatedDelay delays session.updated.
+	UpdatedDelay time.Duration
+	// Pings are sent, one per PingInterval, while the session runs.
+	Pings        int
+	PingInterval time.Duration
+	// OversizeStartup sends a text message of this many bytes, in 16 KiB
+	// fragments, before session.updated. OversizeLive sends a binary one
+	// after it.
+	OversizeStartup, OversizeLive int
 }
 
 type Server struct {
@@ -65,6 +76,7 @@ type Server struct {
 	received           [][32]byte
 	mediaBeforeUpdated int
 	closeFrames        int
+	protocolErrors     int
 	conns              []net.Conn
 }
 
@@ -107,6 +119,9 @@ func (s *Server) MediaBeforeUpdated() int {
 	defer s.mu.Unlock()
 	return s.mediaBeforeUpdated
 }
+
+// ProtocolErrors counts client frames the fake could not parse.
+func (s *Server) ProtocolErrors() int { s.mu.Lock(); defer s.mu.Unlock(); return s.protocolErrors }
 
 // CloseFrames counts client close frames.
 func (s *Server) CloseFrames() int { s.mu.Lock(); defer s.mu.Unlock(); return s.closeFrames }
@@ -167,25 +182,42 @@ type side struct {
 func (s *Server) session(conn net.Conn) {
 	defer conn.Close()
 	var writeMu sync.Mutex
-	send := func(op ws.OpCode, p []byte) error {
+	// Every write, control replies included, goes through one lock so frames
+	// never interleave.
+	writeFrame := func(f ws.Frame) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		return wsutil.WriteServerMessage(conn, op, p)
+		return ws.WriteFrame(conn, f)
 	}
+	send := func(op ws.OpCode, p []byte) error { return writeFrame(ws.NewFrame(op, true, p)) }
 	sendJSON := func(v any) { b, _ := json.Marshal(v); _ = send(ws.OpText, b) }
 	updated := false
 	for {
-		data, op, err := wsutil.ReadClientData(conn)
+		f, err := ws.ReadFrame(conn)
 		if err != nil {
-			if _, ok := err.(wsutil.ClosedError); ok {
-				s.mu.Lock()
-				s.closeFrames++
-				s.mu.Unlock()
-			}
 			return
 		}
-		if op == ws.OpBinary {
-			h := sha256.Sum256(data)
+		if !f.Header.Masked || !f.Header.Fin {
+			s.mu.Lock()
+			s.protocolErrors++
+			s.mu.Unlock()
+			return
+		}
+		ws.Cipher(f.Payload, f.Header.Mask, 0)
+		switch f.Header.OpCode {
+		case ws.OpPing:
+			_ = send(ws.OpPong, f.Payload)
+			continue
+		case ws.OpPong:
+			continue
+		case ws.OpClose:
+			s.mu.Lock()
+			s.closeFrames++
+			s.mu.Unlock()
+			_ = send(ws.OpClose, f.Payload)
+			return
+		case ws.OpBinary:
+			h := sha256.Sum256(f.Payload)
 			s.mu.Lock()
 			if updated {
 				s.received = append(s.received, h)
@@ -194,9 +226,15 @@ func (s *Server) session(conn net.Conn) {
 			}
 			s.mu.Unlock()
 			continue
+		case ws.OpText:
+		default:
+			s.mu.Lock()
+			s.protocolErrors++
+			s.mu.Unlock()
+			return
 		}
 		var ev clientEvent
-		if json.Unmarshal(data, &ev) != nil || ev.Type != "session.update" || updated {
+		if json.Unmarshal(f.Payload, &ev) != nil || ev.Type != "session.update" || updated {
 			continue
 		}
 		a := ev.Session.Audio
@@ -207,21 +245,59 @@ func (s *Server) session(conn net.Conn) {
 			sendJSON(map[string]any{"type": "error", "error": map[string]string{"type": "invalid_request_error", "code": "audio_format"}})
 			continue
 		}
+		if s.opts.OversizeStartup > 0 {
+			sendFragmented(writeFrame, ws.OpText, s.opts.OversizeStartup)
+		}
 		if s.opts.Fault == FaultNoUpdated {
 			continue
 		}
+		time.Sleep(s.opts.UpdatedDelay)
 		s.mu.Lock()
 		updated = true
 		s.mu.Unlock()
 		sendJSON(map[string]any{"type": "session.updated", "session": ev.Session})
-		go s.speak(conn, send, sendJSON)
+		go s.speak(send, writeFrame, sendJSON)
+		if s.opts.Fault == FaultStopReading {
+			<-make(chan struct{}) // until the server closes the connection
+		}
 	}
 }
 
-func (s *Server) speak(conn net.Conn, send func(ws.OpCode, []byte) error, sendJSON func(any)) {
+// sendFragmented sends one message of n bytes in 16 KiB fragments.
+func sendFragmented(writeFrame func(ws.Frame) error, op ws.OpCode, n int) {
+	chunk := make([]byte, 16<<10)
+	for i := range chunk {
+		chunk[i] = 'x'
+	}
+	for sent := 0; sent < n; sent += len(chunk) {
+		part := chunk[:min(len(chunk), n-sent)]
+		frameOp := op
+		if sent > 0 {
+			frameOp = ws.OpContinuation
+		}
+		if writeFrame(ws.NewFrame(frameOp, sent+len(part) >= n, part)) != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) speak(send func(ws.OpCode, []byte) error, writeFrame func(ws.Frame) error, sendJSON func(any)) {
 	o := s.opts
+	if o.Pings > 0 {
+		go func() {
+			for range o.Pings {
+				if writeFrame(ws.NewPingFrame([]byte("p"))) != nil {
+					return
+				}
+				time.Sleep(o.PingInterval)
+			}
+		}()
+	}
 	if o.Fault == FaultErrorAfterUpdated {
 		sendJSON(map[string]any{"type": "error", "error": map[string]string{"type": o.ErrorType, "code": o.ErrorCode}})
+	}
+	if o.OversizeLive > 0 {
+		sendFragmented(writeFrame, ws.OpBinary, o.OversizeLive)
 	}
 	burst := o.BurstPackets
 	if burst <= 0 {
@@ -240,9 +316,8 @@ func (s *Server) speak(conn net.Conn, send func(ws.OpCode, []byte) error, sendJS
 	}
 	sendJSON(map[string]any{"type": "response.done"})
 	if o.Fault == FaultCloseAfterOutput {
-		time.Sleep(50 * time.Millisecond)
+		// TCP keeps order: the close frame follows the output. The reader
+		// closes the connection after the client's close reply.
 		_ = send(ws.OpClose, ws.NewCloseFrameBody(o.CloseCode, "fake close"))
-		time.Sleep(50 * time.Millisecond)
-		_ = conn.Close()
 	}
 }

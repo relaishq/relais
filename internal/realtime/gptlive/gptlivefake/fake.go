@@ -47,6 +47,12 @@ const (
 	FaultDropAfterOutput
 	// FaultErrorAfterStarted sends one error event after session.started.
 	FaultErrorAfterStarted
+	// FaultLostReplyAfterHeaders starts the session, sends the 201 headers
+	// and then drops the connection before any body.
+	FaultLostReplyAfterHeaders
+	// FaultLostReplyMidBody starts the session and drops the connection
+	// halfway through the 201 body.
+	FaultLostReplyMidBody
 )
 
 type Transcript struct {
@@ -71,6 +77,11 @@ type Options struct {
 	ErrorType, ErrorCode string
 	RedirectTo           string
 	UsageSeconds         float64
+	// OmitUsage sends session.closed without usage.
+	OmitUsage bool
+	// AnswerCandidates, when set, replace every candidate in the answer, so
+	// the only way to reach the fake is a peer-reflexive candidate.
+	AnswerCandidates []string
 	// Generation, when set, is read at the moment each create arrives, so a
 	// test can compare the durable generation with the request.
 	Generation func() uint64
@@ -100,6 +111,7 @@ type Server struct {
 	commandsBeforeStarted int
 	closeRequests         int
 	sentClosed            int
+	connections           int
 	peers                 []*webrtc.PeerConnection
 }
 
@@ -120,7 +132,15 @@ func New(opts Options) (*Server, error) {
 	se.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	s := &Server{opts: opts, api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))}
-	s.http = httptest.NewServer(http.HandlerFunc(s.serve))
+	s.http = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
+	s.http.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			s.mu.Lock()
+			s.connections++
+			s.mu.Unlock()
+		}
+	}
+	s.http.Start()
 	s.URL = s.http.URL
 	return s, nil
 }
@@ -173,6 +193,9 @@ func (s *Server) CommandsBeforeStarted() int {
 }
 
 func (s *Server) CloseRequests() int { s.mu.Lock(); defer s.mu.Unlock(); return s.closeRequests }
+
+// Connections counts TCP connections accepted by the create endpoint.
+func (s *Server) Connections() int { s.mu.Lock(); defer s.mu.Unlock(); return s.connections }
 
 type createBody struct {
 	Session struct {
@@ -272,6 +295,24 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "server_error", "fake_answer")
 		return
 	}
+	reply, _ := json.Marshal(map[string]any{"session": map[string]string{"id": id}, "transport": map[string]string{"type": "webrtc", "sdp": answer}})
+	if s.opts.Fault == FaultLostReplyAfterHeaders || s.opts.Fault == FaultLostReplyMidBody {
+		// The session exists; the connection ends after the status line, or
+		// halfway through a body whose length was announced.
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		head := "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\n"
+		if s.opts.Fault == FaultLostReplyMidBody {
+			head += "Content-Length: " + strconv.Itoa(len(reply)) + "\r\n\r\n" + string(reply[:len(reply)/2])
+		} else {
+			head += "\r\n"
+		}
+		_, _ = conn.Write([]byte(head))
+		_ = conn.Close()
+		return
+	}
 	if s.opts.Fault == FaultLostReply {
 		if hj, ok := w.(http.Hijacker); ok {
 			if conn, _, err := hj.Hijack(); err == nil {
@@ -282,7 +323,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(map[string]any{"session": map[string]string{"id": id}, "transport": map[string]string{"type": "webrtc", "sdp": answer}})
+	_, _ = w.Write(reply)
 }
 
 // offerCheck returns the failed check, or "" for a gathered offer with audio.
@@ -349,14 +390,28 @@ func (s *Server) answer(id, offer string) (string, error) {
 	}
 	<-gathered
 	out := pc.LocalDescription().SDP
-	if s.opts.Fault == FaultNoDataChannel {
+	if s.opts.Fault == FaultNoDataChannel || s.opts.AnswerCandidates != nil {
 		var d sdp.SessionDescription
 		if err := d.UnmarshalString(out); err != nil {
 			return "", err
 		}
-		for _, m := range d.MediaDescriptions {
-			if m.MediaName.Media == "application" {
+		for i, m := range d.MediaDescriptions {
+			if m.MediaName.Media == "application" && s.opts.Fault == FaultNoDataChannel {
 				m.MediaName.Port.Value = 0
+			}
+			if s.opts.AnswerCandidates != nil {
+				kept := m.Attributes[:0]
+				for _, a := range m.Attributes {
+					if a.Key != "candidate" {
+						kept = append(kept, a)
+					}
+				}
+				m.Attributes = kept
+				if i == 0 {
+					for _, c := range s.opts.AnswerCandidates {
+						m.Attributes = append(m.Attributes, sdp.NewAttribute("candidate", c))
+					}
+				}
 			}
 		}
 		b, err := d.Marshal()
@@ -387,6 +442,23 @@ func (p *peer) send(v any) {
 	_ = p.dc.SendText(string(b))
 }
 
+// sendThenClose sends a final event and closes only after the adapter's SCTP
+// stack has acknowledged it, so shutdown cannot overtake the event.
+func (p *peer) sendThenClose(v any) {
+	p.send(v)
+	p.closeAfterDelivery()
+}
+
+// closeAfterDelivery closes the peer once every data channel message sent so
+// far has been acknowledged by the adapter's SCTP stack.
+func (p *peer) closeAfterDelivery() {
+	deadline := time.Now().Add(5 * time.Second)
+	for p.dc.BufferedAmount() > 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = p.pc.Close()
+}
+
 func (p *peer) errorEvent(clientEventID string) map[string]any {
 	e := map[string]any{"type": p.server.opts.ErrorType, "code": p.server.opts.ErrorCode, "message": "fake error"}
 	if clientEventID != "" {
@@ -401,9 +473,7 @@ func (p *peer) start() {
 		return
 	}
 	if p.server.opts.Fault == FaultStartupError {
-		p.send(p.errorEvent(""))
-		time.Sleep(50 * time.Millisecond)
-		_ = p.pc.Close()
+		p.sendThenClose(p.errorEvent(""))
 		return
 	}
 	p.mu.Lock()
@@ -423,8 +493,7 @@ func (p *peer) start() {
 	}
 	p.speak()
 	if p.server.opts.Fault == FaultDropAfterOutput {
-		time.Sleep(100 * time.Millisecond)
-		_ = p.pc.Close()
+		p.closeAfterDelivery() // session.started reaches the adapter first
 	}
 }
 
@@ -470,14 +539,14 @@ func (p *peer) command(data []byte) {
 	if s.opts.Fault == FaultNoClosed {
 		return
 	}
-	p.send(map[string]any{"type": "session.closed", "reason": "close_requested", "usage": map[string]any{"seconds": s.opts.UsageSeconds}})
+	closed := map[string]any{"type": "session.closed", "reason": "close_requested", "usage": map[string]any{"seconds": s.opts.UsageSeconds}}
+	if s.opts.OmitUsage {
+		delete(closed, "usage")
+	}
 	s.mu.Lock()
 	s.sentClosed++
 	s.mu.Unlock()
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		_ = p.pc.Close()
-	}()
+	go p.sendThenClose(closed)
 }
 
 func (p *peer) readCaller(t *webrtc.TrackRemote) {
