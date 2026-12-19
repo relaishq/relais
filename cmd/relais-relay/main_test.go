@@ -370,9 +370,13 @@ func TestCommandMismatchedIdentityRecoversWithoutSignalling(t *testing.T) {
 	target, err := clusterprocess.Start(t.TempDir(), "target", os.Environ(), "sleep", "30")
 	require.NoError(t, err)
 	t.Cleanup(target.Stop)
-	l, err := s.ClaimRelay(context.Background(), "default", commandIdentity(t, "target", target.PID(), "mismatched-start"), 30*time.Millisecond)
+	// Activate under a long TTL, then expire by renewal: a 30 ms claim could
+	// expire before activation on a loaded runner (#796).
+	l, err := s.ClaimRelay(context.Background(), "default", commandIdentity(t, "target", target.PID(), "mismatched-start"), time.Hour)
 	require.NoError(t, err)
 	_, err = s.ActivateRelay(context.Background(), l)
+	require.NoError(t, err)
+	_, err = s.RenewRelay(context.Background(), l, 30*time.Millisecond)
 	require.NoError(t, err)
 	time.Sleep(40 * time.Millisecond)
 	public, leg := freeUDP(t), freeUDP(t)

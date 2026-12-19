@@ -43,7 +43,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --disable-pip-version-check -r deploy/aws/tests/requirements.txt
           deploy/aws/tests/install-ci-tools.sh lint "$RUNNER_TEMP/tools"
-      - name: Lint, policy, parameter branches and embedded-file parity
+      - name: Lint, policy, parameter branches, embedded-file parity and preflight
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
@@ -52,6 +52,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" deploy/aws/tests/boot-contract-test.py
           "$RUNNER_TEMP/venv/bin/python" deploy/aws/tests/sync-files.py
           "$RUNNER_TEMP/venv/bin/python" -I -B deploy/aws/tests/alerts-test.py
+          "$RUNNER_TEMP/venv/bin/python" deploy/aws/tests/preflight-test.py
           "$RUNNER_TEMP/tools/shellcheck-v0.11.0/shellcheck" deploy/aws/boot/*.sh deploy/aws/tests/*.sh
       - name: Verify units with the runner systemd-analyze (record version)
         run: |
