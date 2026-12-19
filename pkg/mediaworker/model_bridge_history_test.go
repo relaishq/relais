@@ -195,30 +195,51 @@ func TestModelBridgeHistoryTranscriptBounded(t *testing.T) {
 }
 
 // A history transaction refused for the snapshot byte budget changes
-// nothing: the store keeps the old history, and the retry once the budget
-// refills stores every item, the refused one included.
+// nothing, though its encoding was trimmed: the store keeps the old history,
+// and the retry once the budget refills stores every item that fits by then.
+// Under a 1,024 B limit, a committed 500 B item and an open 455 B one encode
+// to 1,032 B, so the refused transaction holds only the open one. After the
+// close, both encode to 1,023 B: the retry and the next session keep both.
 func TestModelBridgeHistoryRefusedThenRetried(t *testing.T) {
 	adapter := newScriptAdapter(opusModelCaps())
-	_, s := startModelWorker(t, adapter, ModelBridgeConfig{})
+	adapter.caps.History = realtime.HistoryLimits{MaxItems: 128, MaxBytes: 6144}
+	_, s := startModelWorkerBounds(t, adapter, ModelBridgeConfig{Backoff: []time.Duration{10 * time.Millisecond}}, agenthost.Bounds{MaxHistoryBytes: 1024})
 	open := liveModel(t, adapter, s)
 	clock := &fakeClock{} // a transaction runs only when the clock moves 500 ms
 	clock.set(time.Unix(1_700_000_000, 0))
 	useClock(s, clock)
-	say(open, realtime.SpeakerUser, "first", 0, 100)
-	old := []modelHistoryItem{{Speaker: realtime.SpeakerUser, Text: "first", Generation: 1, Partial: true}}
+	a, b := strings.Repeat("a", 500), strings.Repeat("b", 455)
+	itemA := realtime.HistoryItem{Speaker: realtime.SpeakerUser, Text: a, Generation: 1}
+	itemB := realtime.HistoryItem{Speaker: realtime.SpeakerUser, Text: b, Generation: 1, StartMS: 2000}
+	partialB := itemB
+	partialB.Partial = true
+	_, full := encodeModelHistory([]realtime.HistoryItem{itemA, partialB}, 1<<20)
+	require.Len(t, full, 1032)
+	_, closed := encodeModelHistory([]realtime.HistoryItem{itemA, itemB}, 1<<20)
+	require.Len(t, closed, 1023)
+
+	say(open, realtime.SpeakerUser, a, 0, 100)
+	old := []modelHistoryItem{{Speaker: realtime.SpeakerUser, Text: a, Generation: 1, Partial: true}}
 	require.Eventually(t, func() bool { return slices.Equal(old, durableModelHistory(t, s)) }, 5*time.Second, 10*time.Millisecond)
 	// Clamp the byte budget to 1.5 hot checkpoints: hot writes go on, but a
 	// history transaction, which reserves two hot checkpoints and more, is
-	// refused.
+	// refused. The clock is read before the budget lock: a checkpoint
+	// writer takes session.mu, then the budget lock.
 	c := &s.unit.checkpoint
 	clamp := float64(s.snapshotLimits().MaxBytes) * 3 / 2
-	stop, stopped := make(chan struct{}), make(chan struct{})
+	stop, stopped, clamped := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
+		first := true
 		for {
+			now := s.taskNow()
 			c.snapshotBudgetMu.Lock()
-			c.snapshotBytesBudget = snapshotBucket{tokens: clamp, at: s.taskNow()}
+			c.snapshotBytesBudget = snapshotBucket{tokens: clamp, at: now}
 			c.snapshotBudgetMu.Unlock()
+			if first {
+				close(clamped)
+				first = false
+			}
 			select {
 			case <-stop:
 				return
@@ -228,7 +249,8 @@ func TestModelBridgeHistoryRefusedThenRetried(t *testing.T) {
 	}()
 	release := sync.OnceFunc(func() { close(stop); <-stopped })
 	t.Cleanup(release)
-	say(open, realtime.SpeakerAssistant, "reply", 2000, 2100) // commits "first"
+	<-clamped
+	say(open, realtime.SpeakerUser, b, 2000, 2100) // commits a
 	clock.add(500 * time.Millisecond)
 	require.Eventually(t, func() bool {
 		var retry uint64
@@ -236,14 +258,19 @@ func TestModelBridgeHistoryRefusedThenRetried(t *testing.T) {
 		return retry > 0
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, old, durableModelHistory(t, s), "the refused history is not stored")
+
+	open.session.drop(realtime.NewFailure(realtime.ReasonConnectionLost, "test_drop")) // closes b
+	next := adapter.next(t)
+	t.Cleanup(next.session.Close)
+	require.Equal(t, []realtime.HistoryItem{itemA, itemB}, next.req.History)
 	release()
 	c.snapshotBudgetMu.Lock()
 	c.snapshotBytesBudget = snapshotBucket{} // full
 	c.snapshotBudgetMu.Unlock()
-	clock.add(500 * time.Millisecond) // the retry; 1 s after "reply", which stays open
+	clock.add(500 * time.Millisecond) // the retry
 	want := []modelHistoryItem{
-		{Speaker: realtime.SpeakerUser, Text: "first", Generation: 1},
-		{Speaker: realtime.SpeakerAssistant, Text: "reply", Generation: 1, StartMS: 2000, Partial: true},
+		{Speaker: realtime.SpeakerUser, Text: a, Generation: 1},
+		{Speaker: realtime.SpeakerUser, Text: b, Generation: 1, StartMS: 2000},
 	}
 	require.Eventually(t, func() bool { return slices.Equal(want, durableModelHistory(t, s)) }, 5*time.Second, 10*time.Millisecond)
 }

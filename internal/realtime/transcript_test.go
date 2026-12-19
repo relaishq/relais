@@ -112,6 +112,26 @@ func TestTranscriptCumulative(t *testing.T) {
 		tr.Close()
 		require.Equal(t, []realtime.HistoryItem{item(user, "yes", 1, 0), item(user, "yes", 1, 500)}, items(tr))
 	})
+	t.Run("close clears the baseline", func(t *testing.T) {
+		// A 1,024 B cumulative fragment commits at once and keeps its
+		// baseline; the session closes; generation 2 says the same text.
+		tr := newTranscript()
+		text := strings.Repeat("s", commitBytes)
+		tr.Fragment(t0, 1, cum(text, 0))
+		tr.Close()
+		tr.Fragment(t0, 2, cum(text, 0))
+		tr.Close()
+		require.Equal(t, []realtime.HistoryItem{item(user, text, 1, 0), item(user, text, 2, 0)}, items(tr))
+	})
+	t.Run("silence clears a baseline with no open text", func(t *testing.T) {
+		tr := newTranscript()
+		text := strings.Repeat("s", commitBytes)
+		tr.Fragment(t0, 1, cum(text, 0))
+		require.False(t, tr.Idle(t0.Add(silenceMS*time.Millisecond)), "nothing open to commit")
+		tr.Fragment(t0.Add(2*time.Second), 1, cum(text, 500))
+		tr.Close()
+		require.Equal(t, []realtime.HistoryItem{item(user, text, 1, 0), item(user, text, 1, 500)}, items(tr))
+	})
 	t.Run("a fragment that does not extend the prefix", func(t *testing.T) {
 		tr := newTranscript()
 		tr.Fragment(t0, 1, cum("what is the", 0))
@@ -146,13 +166,23 @@ func TestTranscriptCommitRules(t *testing.T) {
 		require.Equal(t, []realtime.HistoryItem{item(user, "question", 1, 0), item(assistant, "hello", 1, 2000)}, items(tr))
 	})
 	t.Run("a fragment that spans the other speaker's deadline", func(t *testing.T) {
-		// The user's commit is due at 1,600 ms, inside the assistant's first
-		// fragment: it still commits before the reply opens.
+		// The user's commit is due at 1,600 ms, inside the assistant's
+		// 1,000-1,700 ms fragment: the user commits after the reply started,
+		// so the reply commits too, with the whole fragment.
+		tr := newTranscript()
+		reply := strings.Repeat("r", 700)
+		tr.Fragment(t0, 1, frag(user, "question", 0, 100))
+		tr.Fragment(t0, 1, frag(assistant, reply, 1000, 1700))
+		require.Equal(t, []realtime.HistoryItem{item(user, "question", 1, 0), item(assistant, reply, 1, 1000)}, items(tr))
+		tr.Fragment(t0, 1, frag(assistant, "more", 1700, 1800))
+		require.Equal(t, []realtime.HistoryItem{item(user, "question", 1, 0), item(assistant, reply, 1, 1000), partial(assistant, "more", 1, 1700)}, items(tr))
+	})
+	t.Run("a deadline at the fragment's start", func(t *testing.T) {
 		tr := newTranscript()
 		tr.Fragment(t0, 1, frag(user, "question", 0, 100))
-		tr.Fragment(t0, 1, frag(assistant, "long", 1000, 1700))
-		tr.Fragment(t0, 1, frag(assistant, "er", 1700, 1800))
-		require.Equal(t, []realtime.HistoryItem{item(user, "question", 1, 0), partial(assistant, "longer", 1, 1000)}, items(tr))
+		tr.Fragment(t0, 1, frag(assistant, "hel", 1600, 1700))
+		tr.Fragment(t0, 1, frag(assistant, "lo", 1700, 1800))
+		require.Equal(t, []realtime.HistoryItem{item(user, "question", 1, 0), partial(assistant, "hello", 1, 1600)}, items(tr))
 	})
 	t.Run("the other speaker's commit", func(t *testing.T) {
 		// The user's reply started before the assistant's silence commit:
@@ -190,6 +220,18 @@ func TestTranscriptIdle(t *testing.T) {
 	require.True(t, tr.Idle(t0.Add(silenceMS*time.Millisecond)))
 	require.Equal(t, []realtime.HistoryItem{item(user, "last words", 1, 0), item(assistant, "ok", 1, 200)}, items(tr))
 	require.False(t, tr.Idle(t0.Add(time.Hour)), "nothing left open")
+}
+
+// A fragment that arrives after 1.5 s of worker silence starts a new
+// utterance even when the host has not checked Idle since, and even when
+// its vendor times show a shorter gap.
+func TestTranscriptIdleBeforeFragment(t *testing.T) {
+	tr := newTranscript()
+	tr.Fragment(t0, 1, frag(user, "one", 0, 100))
+	tr.Fragment(t0.Add(silenceMS*time.Millisecond), 1, frag(user, "two", 200, 300))
+	require.Equal(t, []realtime.HistoryItem{item(user, "one", 1, 0), partial(user, "two", 1, 200)}, items(tr))
+	tr.Fragment(t0.Add((2*silenceMS-1)*time.Millisecond), 1, frag(user, " more", 300, 400))
+	require.Equal(t, []realtime.HistoryItem{item(user, "one", 1, 0), partial(user, "two more", 1, 200)}, items(tr), "1,499 ms: the same utterance")
 }
 
 // Order: (Generation, start_ms), user before assistant on ties, whatever
@@ -237,6 +279,29 @@ func TestTranscriptBound(t *testing.T) {
 	}, items(tr), "two committed items cost 80 of 100; a third would cost 120; open utterances do not count")
 	tr.Close()
 	require.Empty(t, items(tr), "the newest item alone costs 210: it and everything older go")
+}
+
+// Once an item is evicted, nothing at or before it in history order is
+// kept: not an item that commits later through the cascade, a late
+// fragment's item, or an open prefix.
+func TestTranscriptEvictionBoundary(t *testing.T) {
+	t.Run("cascade", func(t *testing.T) {
+		tr := realtime.NewTranscript(1024, 32)
+		tr.Fragment(t0, 1, frag(user, "older", 0, 100))
+		tr.Fragment(t0, 1, frag(assistant, strings.Repeat("a", commitBytes), 200, 300)) // costs 1,056: evicts itself, then the user commits
+		require.Empty(t, items(tr))
+	})
+	t.Run("late arrival and open prefix", func(t *testing.T) {
+		tr := realtime.NewTranscript(100, 10)
+		tr.Fragment(t0, 1, frag(user, strings.Repeat("a", 30), 1000, 1010))
+		tr.Fragment(t0, 1, frag(user, strings.Repeat("b", 95), 3000, 3010)) // commits "a…"
+		tr.Fragment(t0, 1, frag(user, "c", 5000, 5010))                     // commits "b…" (105): evicts it and "a…"
+		require.Equal(t, []realtime.HistoryItem{partial(user, "c", 1, 5000)}, items(tr))
+		tr.Fragment(t0, 1, frag(assistant, "late", 500, 600)) // sorts before the boundary
+		require.Equal(t, []realtime.HistoryItem{partial(user, "c", 1, 5000)}, items(tr), "no open prefix before the boundary")
+		tr.Close()
+		require.Equal(t, []realtime.HistoryItem{item(user, "c", 1, 5000)}, items(tr))
+	})
 }
 
 // At open, the oldest items are dropped until the rest fits the adapter's

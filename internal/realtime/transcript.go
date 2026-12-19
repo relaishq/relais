@@ -37,8 +37,10 @@ const (
 // overhead, and the oldest are evicted while the total exceeds the budget.
 // With a budget no larger than the host's encoded history limit, and an
 // overhead no larger than any item's encoded overhead, eviction removes only
-// items that no later trim could keep. Transcript is not safe for
-// concurrent use; the host guards it.
+// items that no later trim could keep. History keeps a suffix: once an item
+// is evicted, no item at or before it in history order is kept, even one
+// that commits later. Transcript is not safe for concurrent use; the host
+// guards it.
 type Transcript struct {
 	budget, overhead int
 	cost             int // of the committed items
@@ -49,6 +51,12 @@ type Transcript struct {
 	// already committed, so a later cumulative fragment of that item adds
 	// only its tail.
 	base [2]string
+	// last is each speaker's last fragment arrival on the worker clock.
+	last [2]time.Time
+	// evicted is the order key of the newest evicted item, if evictedAny:
+	// the boundary of the kept suffix.
+	evicted    HistoryItem
+	evictedAny bool
 }
 
 type utterance struct {
@@ -56,7 +64,6 @@ type utterance struct {
 	cumulative     bool
 	text           string
 	startMS, endMS int64
-	last           time.Time // worker clock: the last fragment's arrival
 }
 
 // NewTranscript bounds the committed items to budget bytes, counting
@@ -78,22 +85,33 @@ var speakers = [2]Speaker{SpeakerUser, SpeakerAssistant}
 // the worker clock. A fragment of a newer generation first closes the older
 // one, whose clock it does not share.
 func (t *Transcript) Fragment(now time.Time, g uint64, f TranscriptFragment) {
+	// Silence on the worker clock expired before this fragment arrived,
+	// whenever the host last checked.
+	t.Idle(now)
 	if g != t.generation {
 		t.Close()
 		t.generation = g
 	}
-	// Silence first, before the fragment joins anything. The speaker's own
-	// fragment shows its silence by where it starts. The other speaker's
-	// fragment shows that the vendor clock reached its end: the other
-	// speaker's silence deadline passed while this speaker talked, so the
-	// other speaker's utterance commits before this fragment opens one.
+	// Silence on the vendor clock. The speaker's own fragment shows its
+	// silence by where it starts. The other speaker's silence deadline (its
+	// last end plus CommitSilenceMS) is reached at or before this fragment's
+	// start: the other speaker commits before this fragment opens anything.
+	// The deadline falls inside this fragment: the other speaker commits
+	// after this utterance started, so the fragment joins first and commits
+	// with it.
 	i := speakerIndex(f.Speaker)
 	u, other := &t.open[i], &t.open[1-i]
 	if u.open && f.StartMS-u.endMS >= CommitSilenceMS {
 		t.commit(i, false)
 	}
-	if other.open && f.EndMS-other.endMS >= CommitSilenceMS {
-		t.commit(1-i, false)
+	crossed := false
+	if other.open {
+		deadline := other.endMS + CommitSilenceMS
+		if deadline <= f.StartMS {
+			t.commit(1-i, false)
+		} else {
+			crossed = deadline <= f.EndMS
+		}
 	}
 	text := f.Text
 	if f.Cumulative {
@@ -117,31 +135,41 @@ func (t *Transcript) Fragment(now time.Time, g uint64, f TranscriptFragment) {
 		u.text += text
 	}
 	u.endMS = max(u.endMS, f.EndMS)
-	u.last = now
-	if len(u.text) >= CommitBytes {
+	t.last[i] = now
+	switch {
+	case crossed && other.open:
+		t.commit(1-i, false) // and this utterance with it
+	case len(u.text) >= CommitBytes:
 		t.commit(i, true)
 	}
 }
 
-// Idle commits every open utterance whose speaker sent no fragment for
-// CommitSilence before now, on the worker clock. It reports whether any
-// committed.
+// Idle ends the turn of every speaker that sent no fragment for
+// CommitSilence before now, on the worker clock: its open utterance
+// commits, and its cumulative baseline expires. It reports whether any
+// utterance committed.
 func (t *Transcript) Idle(now time.Time) bool {
 	committed := false
 	for i := range t.open {
-		if t.open[i].open && now.Sub(t.open[i].last) >= CommitSilence {
+		if now.Sub(t.last[i]) < CommitSilence {
+			continue
+		}
+		if t.open[i].open {
 			t.commit(i, false)
 			committed = true
 		}
+		t.base[i] = ""
 	}
 	return committed
 }
 
-// Close commits both open utterances: the model session ended.
+// Close commits both open utterances: the model session ended, and with it
+// every vendor item.
 func (t *Transcript) Close() {
 	for i := range t.open {
 		t.commitOne(i, false)
 	}
+	t.base = [2]string{}
 }
 
 // commit commits speaker i's open utterance, and with it the other
@@ -171,15 +199,26 @@ func (t *Transcript) commitOne(i int, sameItem bool) {
 		return
 	}
 	it := HistoryItem{Speaker: speakers[i], Text: u.text, Generation: t.generation, StartMS: u.startMS}
+	if t.beforeBoundary(it) {
+		return
+	}
 	at := sort.Search(len(t.committed), func(k int) bool { return compareHistory(it, t.committed[k]) < 0 })
 	t.committed = slices.Insert(t.committed, at, it)
 	t.cost += len(it.Text) + t.overhead
 	evict := 0
 	for t.cost > t.budget {
 		t.cost -= len(t.committed[evict].Text) + t.overhead
+		e := t.committed[evict]
+		t.evicted, t.evictedAny = HistoryItem{Speaker: e.Speaker, Generation: e.Generation, StartMS: e.StartMS}, true // the order key only
 		evict++
 	}
 	t.committed = slices.Delete(t.committed, 0, evict)
+}
+
+// beforeBoundary reports whether it sorts at or before the newest evicted
+// item: keeping it would break the suffix.
+func (t *Transcript) beforeBoundary(it HistoryItem) bool {
+	return t.evictedAny && compareHistory(it, t.evicted) <= 0
 }
 
 // Snapshot copies the committed items and each speaker's open prefix,
@@ -190,8 +229,9 @@ func (t *Transcript) Snapshot() []HistoryItem {
 	out := make([]HistoryItem, 0, len(t.committed)+2)
 	out = append(out, t.committed...)
 	for i, u := range t.open {
-		if u.open && u.text != "" {
-			out = append(out, HistoryItem{Speaker: speakers[i], Text: prefix(u.text, PartialPrefixBytes), Generation: t.generation, StartMS: u.startMS, Partial: true})
+		it := HistoryItem{Speaker: speakers[i], Text: prefix(u.text, PartialPrefixBytes), Generation: t.generation, StartMS: u.startMS, Partial: true}
+		if u.open && u.text != "" && !t.beforeBoundary(it) {
+			out = append(out, it)
 		}
 	}
 	return out
