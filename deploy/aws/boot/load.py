@@ -26,6 +26,9 @@ if 'relay' in components:
 for name, entry in {**common, **host}.items():
     if name.startswith('/etc/systemd/system/') and Path(name).name not in units:
         continue
+    # The alert probe reads control on its own host; no other host keeps it.
+    if name == '/opt/relais/boot/alerts.py' and 'control' not in components:
+        continue
     path = root / name.lstrip('/')
     if not path.parent.exists():
         path.parent.mkdir(parents=True, mode=0o755)

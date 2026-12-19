@@ -24,7 +24,17 @@ func (s publicCreateState) answer(sdp string) ReservedAnswer {
 	return ReservedAnswer{ID: s.ID, Answer: sdp, RelayChange: s.Mode == sessionstore.RelayConfirmDelivery || s.Mode == sessionstore.RelayConfirmDecode, MediaProgress: s.Mode == sessionstore.RelayConfirmDecode}
 }
 
+// publicCreate counts an answer when the caller really gets one: after any
+// carrier handoff commits, on first execution or on the replay completing it.
 func (p *Plane) publicCreate(ctx context.Context, key string, in CreateInput) (ReservedAnswer, error) {
+	answer, err := p.runPublicCreate(ctx, key, in)
+	if err == nil {
+		p.countSetup(key, true)
+	}
+	return answer, err
+}
+
+func (p *Plane) runPublicCreate(ctx context.Context, key string, in CreateInput) (ReservedAnswer, error) {
 	var empty ReservedAnswer
 	in.public = &publicCreateState{RelayChange: in.RelayChange, MediaProgress: in.MediaProgress}
 	if err := p.lockCreateRequest(key, in); err != nil {
@@ -53,11 +63,15 @@ func (p *Plane) publicCreate(ctx context.Context, key string, in CreateInput) (R
 		case "ending":
 			return p.finishPublicEnd(ctx, intent)
 		case "ended":
+			p.countSetup(key, false)
 			return empty, RemoteErrors[intent.Public.Failure]
 		}
 		reply, err := p.observeCreateReceipt(ctx, key, intent)
 		if err != nil {
 			if intent.Disposition != "" {
+				if createDisposition(err) == intent.Disposition {
+					p.countSetup(key, false) // the stored worker refusal
+				}
 				return empty, err
 			}
 			return empty, p.publicWorkerError(ctx, lease, key, err)
@@ -104,6 +118,7 @@ func (p *Plane) publicWorkerError(ctx context.Context, lease sessionstore.Contro
 	if err != nil || json.Unmarshal(data, &intent) != nil || intent.Disposition != disposition {
 		return mediaworker.ErrCreatePending
 	}
+	p.countSetup(key, false) // stored as the call's outcome
 	return cause
 }
 
@@ -215,6 +230,9 @@ func (p *Plane) finishPublicEnd(ctx context.Context, intent createIntent) (Reser
 	next.Disposition = "ended"
 	if err := p.advancePublic(ctx, intent, next, true, ""); err != nil {
 		return empty, err
+	}
+	if intent.Wake != nil {
+		p.countSetup(intent.Wake.RequestID, false)
 	}
 	return empty, RemoteErrors[intent.Public.Failure]
 }

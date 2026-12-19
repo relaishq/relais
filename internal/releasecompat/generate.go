@@ -178,6 +178,13 @@ func Generate(root, version, commit, osName, arch string) (Manifest, error) {
 	return generate(root, version, commit, osName, arch, p)
 }
 
+// defaultHTTPContract is the newest private HTTP contract whose payloads every
+// profile outside relay-change mode writes. Contract 32 only adds the relay's
+// slot to its status response: contract-31 readers ignore it and only
+// relay-change admission needs it, so these profiles still pair with v0.5.0.
+// Raise this when a contract changes a payload those profiles depend on.
+const defaultHTTPContract = 31
+
 func generate(root, version, commit, osName, arch string, p Policy) (Manifest, error) {
 	m := Manifest{Schema: ManifestVersion, Version: version, Commit: commit, OS: osName, Arch: arch, ArchiveLayout: 1, StoreContract: sessionstore.ScriptContractVersion, HTTPContract: privateapi.ContractVersion}
 	g, err := CheckStoreGolden(root)
@@ -312,11 +319,14 @@ func generate(root, version, commit, osName, arch string, p Policy) (Manifest, e
 	state := func(writes []int) Format {
 		return Format{Reads: slices.Clone(reads), Writes: writes, Continues: []int{legacy, v2, control, split}}
 	}
+	live := []int{2, 3, 4, 5, 6, 16, 17, 18, defaultHTTPContract, m.HTTPContract}
+	slices.Sort(live)
+	live = slices.Compact(live)
 	common := func() map[string]Format {
 		// Versions 3/4/5 add optional responses and dial-out-only endpoints. Inbound
 		// requests retain v2 bodies. Older tools validate every profile, including
 		// unselected ones, so mode support uses profiles in the existing v2 schema.
-		return map[string]Format{"private_http": {Reads: []int{2, 3, 4, 5, 6, 16, 17, 18, m.HTTPContract}, Writes: []int{2}, Continues: []int{2, 3, 4, 5, 6, 16, 17, 18, m.HTTPContract}}}
+		return map[string]Format{"private_http": {Reads: slices.Clone(live), Writes: []int{2}, Continues: slices.Clone(live)}}
 	}
 	platform := func() map[string]Format {
 		fs := common()
@@ -351,7 +361,7 @@ func generate(root, version, commit, osName, arch string, p Policy) (Manifest, e
 		// Every process worker and control now writes authenticated registration
 		// requests. A peer predating this contract cannot complete admission.
 		registration := fs["private_http"]
-		registration.Writes = []int{m.HTTPContract}
+		registration.Writes = []int{defaultHTTPContract}
 		fs["private_http"] = registration
 		fs["relay_udp"] = Format{Reads: []int{1, 2, m.UDPContract}, Writes: []int{1}, Continues: []int{1, 2}}
 		writes := []int{legacy, v2, control}
@@ -389,7 +399,7 @@ func generate(root, version, commit, osName, arch string, p Policy) (Manifest, e
 	// Both signaling profiles submit keyed reserved creates, even on a warm start.
 	wakeFormats := common()
 	wakeHTTP := wakeFormats["private_http"]
-	wakeHTTP.Writes = []int{2, m.HTTPContract}
+	wakeHTTP.Writes = []int{2, defaultHTTPContract}
 	wakeFormats["private_http"] = wakeHTTP
 	m.Roles["signal"]["default"] = Profile{Formats: wakeFormats}
 	m.Roles["signal"]["wake"] = Profile{Formats: wakeFormats}

@@ -88,6 +88,9 @@ type ContinuityStatus struct {
 	StoreFailures   uint64        `json:"store_failures"`
 }
 type RelayStatus struct {
+	// Slot is the relay-set slot this relay serves (its -relay-slot, equal to
+	// its lease key). Empty means legacy single-relay routing with no slot.
+	Slot          string            `json:"slot,omitempty"`
 	RouteRevision uint64            `json:"route_revision"`
 	Continuity    *ContinuityStatus `json:"continuity,omitempty"`
 	Instance      string            `json:"instance"`
@@ -248,7 +251,7 @@ func (r *Relay) PrivateHandler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
-		privateapi.Write(w, RelayStatus{RouteRevision: r.routeRevision.Load(), Continuity: r.cfg.Continuity, Instance: r.instance, Public: r.PublicAddr(), Private: r.WorkerAddr(), Stats: r.Stats()})
+		privateapi.Write(w, RelayStatus{Slot: r.cfg.SlotID, RouteRevision: r.routeRevision.Load(), Continuity: r.cfg.Continuity, Instance: r.instance, Public: r.PublicAddr(), Private: r.WorkerAddr(), Stats: r.Stats()})
 	})
 	return mux
 }

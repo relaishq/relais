@@ -82,6 +82,7 @@ func (p *Plane) Handler() http.Handler {
 			if err != nil {
 				// Never echo a mode that is not durable or not supported.
 				_ = p.End(context.WithoutCancel(r.Context()), id)
+				p.countSetup("", false) // control ended the created call: terminal
 				if errors.Is(err, mediaworker.ErrRelayUnsupported) {
 					privateapi.Error(w, err, RemoteErrors)
 					return
@@ -101,6 +102,7 @@ func (p *Plane) Handler() http.Handler {
 		}
 		w.Header().Set("Location", "/calls/"+id)
 		w.WriteHeader(http.StatusCreated)
+		p.countSetup("", true)
 		_, _ = io.WriteString(w, answer)
 	})
 	mux.HandleFunc("DELETE /calls/{id}", func(w http.ResponseWriter, r *http.Request) {

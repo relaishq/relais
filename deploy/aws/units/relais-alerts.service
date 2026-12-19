@@ -1,0 +1,30 @@
+[Unit]
+Description=Relais preview default-alert probe (numbers only)
+After=network-online.target relais-control.service
+Wants=network-online.target
+
+[Service]
+# One run per timer tick. The probe always exits 0 and logs one line per
+# failure; it only reads control's private health and metrics on this host.
+Type=oneshot
+DynamicUser=yes
+EnvironmentFile=/etc/relais/node.env
+Environment=HOME=/tmp
+StateDirectory=relais-alerts
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I /opt/relais/boot/alerts.py
+TimeoutStartSec=50s
+Nice=10
+MemoryMax=256M
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+StandardOutput=journal
+StandardError=journal

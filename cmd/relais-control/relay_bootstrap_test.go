@@ -201,7 +201,7 @@ func TestBothRelayLoopsAdmitPromptlyAfterControlRebuild(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/status" {
 				addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 18001+uint16(i))
-				privateapi.Write(w, relay.RelayStatus{Instance: id, Continuity: &relay.ContinuityStatus{Epoch: lease.Epoch}, Private: addr, Public: addr})
+				privateapi.Write(w, relay.RelayStatus{Slot: id, Instance: id, Continuity: &relay.ContinuityStatus{Epoch: lease.Epoch}, Private: addr, Public: addr})
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)

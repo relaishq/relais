@@ -18,6 +18,22 @@ import (
 func process(owner string) sessionstore.RelayProcess {
 	return sessionstore.RelayProcess{Owner: owner, PID: 42, Start: "start", Host: "test-host", Namespace: "test-namespace", Executable: "test-executable"}
 }
+
+// expiredActive leaves p as the active holder of key whose lease has expired.
+// Claim and activate run under a long TTL: a 1 ms claim could expire before
+// activation on a loaded runner (#796). A 1 ms renewal then expires it.
+func expiredActive(t *testing.T, s sessionstore.RelayLeases, key string, p sessionstore.RelayProcess) sessionstore.RelayLease {
+	t.Helper()
+	ctx := context.Background()
+	l, err := s.ClaimRelay(ctx, key, p, time.Hour)
+	require.NoError(t, err)
+	_, err = s.ActivateRelay(ctx, l)
+	require.NoError(t, err)
+	_, err = s.RenewRelay(ctx, l, time.Millisecond)
+	require.NoError(t, err)
+	time.Sleep(3 * time.Millisecond)
+	return l
+}
 func config(s sessionstore.RelayLeases) Config {
 	return Config{Store: s, Key: "one", Process: process("b"), TTL: 90 * time.Millisecond, Renew: 20 * time.Millisecond, Poll: 5 * time.Millisecond, Gone: func(context.Context, processidentity.Identity) (bool, error) { return false, nil }}
 }
@@ -103,11 +119,7 @@ func TestUnknownHostRestartSettlesUncertainClaim(t *testing.T) {
 		s := &unknownClaimReplyLost{RelayLeases: sessionstore.NewMemory()}
 		old := process("old")
 		old.Host = processidentity.UnknownHost
-		l, err := s.ClaimRelay(context.Background(), "one", old, time.Millisecond)
-		require.NoError(t, err)
-		_, err = s.ActivateRelay(context.Background(), l)
-		require.NoError(t, err)
-		time.Sleep(3 * time.Millisecond)
+		l := expiredActive(t, s, "one", old)
 		cfg := config(s)
 		cfg.AllowUnknownHostRestart = true
 		if unknownCandidate {
@@ -355,12 +367,8 @@ func TestUnavailableStoreNoTakeoverAndActiveKeepsForwarding(t *testing.T) {
 func TestFencesPendingHolderAndLastForwarderBeforeActivate(t *testing.T) {
 	s := sessionstore.NewMemory()
 	ctx := context.Background()
-	a, err := s.ClaimRelay(ctx, "one", process("a"), time.Millisecond)
-	require.NoError(t, err)
-	_, err = s.ActivateRelay(ctx, a)
-	require.NoError(t, err)
-	time.Sleep(3 * time.Millisecond)
-	_, err = s.ClaimRelay(ctx, "one", process("pending"), time.Millisecond)
+	expiredActive(t, s, "one", process("a"))
+	_, err := s.ClaimRelay(ctx, "one", process("pending"), time.Millisecond)
 	require.NoError(t, err)
 	time.Sleep(3 * time.Millisecond)
 	var fenced []processidentity.Identity
@@ -393,11 +401,8 @@ func (s *activationBlip) RenewRelay(ctx context.Context, l sessionstore.RelayLea
 func TestActivationRetriesAfterFencingWithRenewals(t *testing.T) {
 	s := &activationBlip{RelayLeases: sessionstore.NewMemory()}
 	cfg := config(s)
-	a, err := s.ClaimRelay(context.Background(), cfg.Key, process("a"), time.Millisecond)
-	require.NoError(t, err)
-	_, err = s.RelayLeases.ActivateRelay(context.Background(), a)
-	require.NoError(t, err)
-	time.Sleep(3 * time.Millisecond)
+	// Seed through the plain store so its renewal and activation are not counted.
+	expiredActive(t, s.RelayLeases, cfg.Key, process("a"))
 	fences := 0
 	cfg.Fence = func(context.Context, processidentity.Identity) error { fences++; return nil }
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -849,11 +854,7 @@ func (s *isolatedPollBlips) GetRelay(ctx context.Context, key string) (sessionst
 // again while logging each failed poll would make this never take over.
 func TestAcquireFrozenHolderSurvivesIsolatedPollBlips(t *testing.T) {
 	base := sessionstore.NewMemory()
-	old, e := base.ClaimRelay(context.Background(), "one", process("a"), time.Millisecond)
-	require.NoError(t, e)
-	_, e = base.ActivateRelay(context.Background(), old)
-	require.NoError(t, e)
-	time.Sleep(3 * time.Millisecond)
+	expiredActive(t, base, "one", process("a"))
 	s := &isolatedPollBlips{RelayLeases: base}
 	cfg := config(s)
 	fenced := 0

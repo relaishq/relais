@@ -33,7 +33,7 @@ func (r *admissionRelay) Status(context.Context) (relay.RelayStatus, error) {
 	if !r.online.Load() {
 		return relay.RelayStatus{}, errors.New("relay unreachable")
 	}
-	return relay.RelayStatus{Instance: r.lease.Holder.Owner, Continuity: &relay.ContinuityStatus{Epoch: r.lease.Epoch}, Private: r.slot.Leg, Public: r.slot.Public}, nil
+	return relay.RelayStatus{Slot: r.slot.ID, Instance: r.lease.Holder.Owner, Continuity: &relay.ContinuityStatus{Epoch: r.lease.Epoch}, Private: r.slot.Leg, Public: r.slot.Public}, nil
 }
 func (r *admissionRelay) RegisterOwner(ctx context.Context, _ sessionstore.OwnerID, _ netip.AddrPort) error {
 	if r.entered != nil {

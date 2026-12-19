@@ -9,7 +9,7 @@ def copies():
     for source in sorted((ROOT / 'boot').iterdir()):
         if source.is_file() and source.name != 'user-data.sh':
             yield ('/etc/sysctl.d/60-relais-udp.conf' if source.suffix == '.conf' else '/opt/relais/boot/' + source.name), source.read_text(), ('000644' if source.suffix == '.conf' else '000755')
-    for source in sorted((ROOT / 'units').glob('*.service')):
+    for source in sorted([*(ROOT / 'units').glob('*.service'), *(ROOT / 'units').glob('*.timer')]):
         yield '/etc/systemd/system/' + source.name, source.read_text(), '000644'
 
 
