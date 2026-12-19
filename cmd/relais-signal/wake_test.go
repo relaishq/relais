@@ -192,6 +192,12 @@ func TestColdFirstCallWaitsForEligibleWorker(t *testing.T) {
 			}
 			require.EqualValues(t, 1, store.count.Load())
 			require.Equal(t, 1, worker.SessionCount())
+			// The refused first attempt was retried within the request: one
+			// answered setup, no failure.
+			metrics := httptest.NewRecorder()
+			plane.ProcessHandler().ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			require.Contains(t, metrics.Body.String(), "relais_control_call_setups_total{outcome=\"answered\"} 1\n")
+			require.Contains(t, metrics.Body.String(), "relais_control_call_setups_total{outcome=\"failed\"} 0\n")
 		})
 	}
 }

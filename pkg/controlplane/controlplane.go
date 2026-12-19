@@ -271,6 +271,7 @@ func NewWithConfig(r Relay, store sessionstore.Store, config Config) *Plane {
 		workerChanged:   make(chan struct{}),
 	}
 	p.recovery = &moveRecovery{plane: p, pending: make(map[*registration]map[string]*moveTransfer)}
+	p.metrics.started = time.Now()
 	return p
 }
 

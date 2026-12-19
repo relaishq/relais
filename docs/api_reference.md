@@ -304,6 +304,28 @@ Missing demand omits the demand metric and sets valid=0, stale=1. Cached demand
 retains its value with stale=1 on failure or age expiry; scrapes do not relabel an
 old observation with the current timestamp.
 
+With the store-backed control lease, private `/metrics` also serves
+`relais_control_store_lease_healthy`. It is 0 from the first failed lease
+request of a store outage (the `control_store_unavailable` failure class) until
+the store acknowledges control's lease again, then 1. It does not depend on
+failure reporting. Before control's first lease reply, and without a lease
+store, the metric is omitted: read its absence as unknown, never as healthy.
+
+`relais_control_call_setups_total{outcome="answered|failed"}` counts public
+call setups (warm `POST /calls` and reserved signal creates) once each, at a
+terminal outcome. `answered` counts when the caller really gets the answer,
+after any cold carrier handoff commits. `failed` counts only a refusal stored as
+the call's outcome, such as `create_failed`, `relay_unsupported` or a stored
+worker refusal, or a warm call that control ends before answering. Retryable
+refusals are not setup failures: `startup_unavailable`, no target and capacity
+refusals ask the caller to retry with the same ID, and the placeable-worker and
+control health signals cover them. Pending results are not counted, and a
+replay of the same request ID is not counted again.
+`relais_control_calls_total` and `relais_control_call_errors_total` count
+internal creates instead; a create that the public path then ends is a created
+call there. `relais_control_start_time_seconds` is the Unix time the control
+process started; a new value means every control counter restarted from zero.
+
 ## Worker read-loop metric
 
 A worker's private `/metrics` serves `relais_worker_*` counters and gauges, such

@@ -1,12 +1,14 @@
 package controlplane
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/relaishq/relais/internal/failurereport"
+	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/metrics"
 )
 
@@ -14,6 +16,44 @@ type planeMetrics struct {
 	calls, callErrors, moves, moveErrors           atomic.Uint64
 	takeovers, takeoverErrors, drains, drainErrors atomic.Uint64
 	detections, uncertainMoveResumes               atomic.Uint64
+	// setupAnswered and setupFailed count public call setups once, at their
+	// terminal outcome; calls and callErrors count internal creates.
+	setupAnswered, setupFailed atomic.Uint64
+	setupMu                    sync.Mutex
+	setupKeys                  map[string]time.Time // counted request keys, kept while a replay can arrive
+	started                    time.Time            // identifies this control process to scrapers
+}
+
+// countSetup records one public call setup at its terminal outcome: a
+// delivered answer, or a refusal stored as the call's outcome. Retryable
+// refusals and pending results are not outcomes. A replay of a counted key
+// (same request ID) is not counted again; key "" is never a replay.
+func (p *Plane) countSetup(key string, answered bool) {
+	if key != "" {
+		m := &p.metrics
+		now := time.Now()
+		m.setupMu.Lock()
+		if _, counted := m.setupKeys[key]; counted {
+			m.setupMu.Unlock()
+			return
+		}
+		for k, until := range m.setupKeys {
+			if now.After(until) {
+				delete(m.setupKeys, k)
+			}
+		}
+		if m.setupKeys == nil {
+			m.setupKeys = make(map[string]time.Time)
+		}
+		// A key is not accepted after its own expiry, at most this far ahead.
+		m.setupKeys[key] = now.Add(mediaworker.CreateRetryWindow + time.Second)
+		m.setupMu.Unlock()
+	}
+	if answered {
+		p.metrics.setupAnswered.Add(1)
+	} else {
+		p.metrics.setupFailed.Add(1)
+	}
 }
 
 // countLossLocked records one definitive call loss by its terminal cause.
@@ -53,6 +93,25 @@ func (p *Plane) metricSamples() []metrics.Sample {
 	pool := p.poolLocked(time.Now())
 	p.mu.Unlock()
 	losses = append(losses, poolMetrics(pool)...)
+	for outcome, n := range map[string]uint64{"answered": p.metrics.setupAnswered.Load(), "failed": p.metrics.setupFailed.Load()} {
+		sample := metrics.Counter("relais_control_call_setups_total", "Public call setups by final result, counted once per call: answered, or failed (refused, or ended before an answer). Pending results are not counted.", n)
+		sample.Labels = prometheus.Labels{"outcome": outcome}
+		losses = append(losses, sample)
+	}
+	start := metrics.Gauge("relais_control_start_time_seconds", "Unix time this control process started; a new value means its counters restarted from zero.", 0)
+	start.Value = float64(p.metrics.started.UnixNano()) / 1e9
+	losses = append(losses, start)
+	// Absent until control's first lease reply, and without a lease store:
+	// an alert must read absence as unknown, never as healthy.
+	if p.restart != nil {
+		if state := p.restart.storeLease.Load(); state != 0 {
+			healthy := 0
+			if state == storeLeaseAcknowledged {
+				healthy = 1
+			}
+			losses = append(losses, metrics.Gauge("relais_control_store_lease_healthy", "Whether the store acknowledges control's lease requests: 0 from the first failed request of an outage (control_store_unavailable) until the store acknowledges again.", healthy))
+		}
+	}
 	return append(losses, []metrics.Sample{
 		metrics.Gauge("relais_control_active_calls", "Calls currently tracked by the control plane.", calls),
 		metrics.Counter("relais_control_calls_total", "Successfully created calls.", p.metrics.calls.Load()),

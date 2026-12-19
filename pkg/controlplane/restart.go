@@ -119,6 +119,10 @@ type restartState struct {
 	healthy        atomic.Bool
 	renewalFailed  atomic.Bool
 	stopping       atomic.Bool
+	// storeLease mirrors the store outage that control reports as
+	// control_store_unavailable: 0 before the first lease reply, then
+	// storeLeaseAcknowledged or storeLeaseUnavailable.
+	storeLease atomic.Int32
 	// retiring refuses mutations and renews under RetirementLeaseTTL while
 	// RunManaged attempts the idle commit. It never claims a new tenure.
 	retiring atomic.Bool
@@ -357,6 +361,11 @@ func newControlRequestTenure(ctx context.Context) controlRequestTenure {
 	return controlRequestTenure{next, cancel}
 }
 
+const (
+	storeLeaseAcknowledged int32 = 1
+	storeLeaseUnavailable  int32 = 2
+)
+
 // storeOutage orders lease request results by request start (seq), so a
 // late reply can neither reopen nor close an outage that later requests
 // already decided.
@@ -480,6 +489,9 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 				if down, closed := outage.succeeded(reply.seq); closed {
 					p.config.Failures.ReportTimed(failurereport.ControlStoreRecovered, down)
 				}
+				if outage.down.IsZero() {
+					p.restart.storeLease.Store(storeLeaseAcknowledged)
+				}
 				wasAuthoritative := p.controlAuthority()
 				wasHealthy := p.restart.healthy.Swap(true)
 				p.restart.renewalFailed.Store(false)
@@ -520,6 +532,9 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 				// A held lease is another control's tenure, not an outage.
 				if (errors.Is(reply.err, sessionstore.ErrTransient) || errors.Is(reply.err, context.DeadlineExceeded)) && outage.failed(reply.seq, reply.started) {
 					p.config.Failures.Report(failurereport.ControlStoreUnavailable)
+				}
+				if !outage.down.IsZero() {
+					p.restart.storeLease.Store(storeLeaseUnavailable)
 				}
 				if reply.claiming {
 					p.rebuildPhase("waiting_lease", reply.err)

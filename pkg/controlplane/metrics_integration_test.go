@@ -30,6 +30,7 @@ func readMetrics(t *testing.T, handler http.Handler) map[string]float64 {
 	require.NoError(t, err)
 	values := make(map[string]float64)
 	allowedLabels := map[string][]string{
+		"relais_control_call_setups_total":       {"outcome"},
 		"relais_control_losses_total":            {"cause"},
 		"relais_control_pool_workers":            {"state"},
 		"relais_control_refusals_total":          {"reason"},
@@ -52,6 +53,9 @@ func readMetrics(t *testing.T, handler http.Handler) map[string]float64 {
 				}
 				if name == "relais_control_refusals_total" {
 					require.Contains(t, []string{"at_capacity", "no_target"}, label.GetValue())
+				}
+				if name == "relais_control_call_setups_total" {
+					require.Contains(t, []string{"answered", "failed"}, label.GetValue())
 				}
 				key += "{" + label.GetName() + "=" + strconv.Quote(label.GetValue()) + "}"
 			}
