@@ -342,6 +342,9 @@ func New(cfg Config) (*Worker, error) {
 	if err := validateVideoRegistrations(cfg.Agent); err != nil {
 		return nil, err
 	}
+	if err := validateModelBridgeWorker(cfg); err != nil {
+		return nil, err
+	}
 	// Only declared v2 registrations or split admission impose a cadence rule.
 	// Opaque factory-only adapters still validate when a real session resolves.
 	if len(cfg.Agent.Registrations) > 0 || cfg.SplitCheckpoints {
@@ -1067,6 +1070,7 @@ func (w *Worker) renewLease(sess *session) {
 		sess.unit.lease = renewed
 	}
 	sess.cacheBridgeRenewal(permitScope, renewalStart, err == nil)
+	sess.cacheModelRenewal(renewalStart, err == nil)
 
 	lost := errors.Is(err, sessionstore.ErrLeaseLost) && !sess.fenced.Load()
 	if lost {

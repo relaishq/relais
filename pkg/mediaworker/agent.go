@@ -34,11 +34,14 @@ type AgentConfig struct {
 	MaxStateBytes   int           // default 8 KiB
 	// Video holds the operator's limits for agent video input (ADR 0019).
 	Video VideoConfig
+	// ModelBridge holds the spend budget of model-bridge calls (ADR 0021).
+	ModelBridge ModelBridgeConfig
 }
 
 func (c AgentConfig) defaults() AgentConfig {
 	c.BridgeOutput = c.BridgeOutput.Defaults()
 	c.Video = c.Video.defaults()
+	c.ModelBridge = c.ModelBridge.defaults()
 	if c.Factory == nil {
 		c.Factory = func(string) agent.Agent { return &agent.Echo{} }
 	}
@@ -135,6 +138,10 @@ func cloneAgentState(state agentState) agentState {
 		e.Playback.Window = slices.Clone(e.Playback.Window)
 		e.Playback.Notify = slices.Clone(e.Playback.Notify)
 		e.Bridge = cloneBridgeState(e.Bridge)
+		if e.Model != nil {
+			model := *e.Model
+			e.Model = &model
+		}
 		state.V2 = &e
 	}
 	return state
@@ -308,6 +315,7 @@ func (s *session) publishAgent() {
 		if s.unit.agent.v2 != nil {
 			s.unit.agentState.V2.Playback = s.playbackSnapshotLocked()
 			s.projectBridgeLocked(s.unit.agentState.V2)
+			s.projectModelLocked(s.unit.agentState.V2)
 		}
 	}
 	s.mu.Unlock()

@@ -342,11 +342,15 @@ func (s *session) paceOne() (time.Duration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := &s.unit.agent.v2.playback
-	if s.unit.agent.paused || s.worker.paused.Load() || s.fenced.Load() || s.ctx.Err() != nil || s.srtpOut == nil || (len(p.queue) == 0 && len(p.bridgeQueue) == 0) {
+	model := s.unit.agent.v2.model
+	if s.unit.agent.paused || s.worker.paused.Load() || s.fenced.Load() || s.ctx.Err() != nil || s.srtpOut == nil || (len(p.queue) == 0 && len(p.bridgeQueue) == 0 && (model == nil || model.playout.Buffered() == 0)) {
 		return time.Hour, nil
 	}
 	if !s.trackSendableLocked(&s.state.Audio) {
 		return time.Hour, nil // hold; opened wakes the pacer (#738)
+	}
+	if model != nil {
+		return s.paceModelLocked()
 	}
 	if s.unit.agent.v2.bridge != nil {
 		return s.paceBridgeLocked()

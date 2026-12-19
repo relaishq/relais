@@ -58,6 +58,7 @@ type relayTopology struct {
 	packetTrace          func(mediaworker.PacketTrace)
 	checkpointEnvelope   mediaworker.CheckpointEnvelope
 	newWorker            func(mediaworker.Config) (*mediaworker.Worker, error)
+	splitCheckpoints     bool
 
 	frames                              framecache.Store
 	disableFrameCache, disableResumePLI bool
@@ -76,6 +77,7 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 		topology.frames = framecache.NewMemory(framecache.Limits{})
 	}
 	topology.disableFrameCache, topology.disableResumePLI = opts.DisableFrameCache, opts.DisableResumePLI
+	topology.splitCheckpoints = opts.SplitCheckpoints
 	r, err := relay.New(relay.Config{
 		PublicAddr:    "127.0.0.1:0",
 		WorkerAddr:    "127.0.0.1:0",
@@ -123,6 +125,7 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 			LoggerFactory:          opts.WorkerLoggerFactory,
 			SnapshotInterval:       opts.SnapshotInterval,
 			SnapshotLimits:         harnessSnapshotLimits(opts.SnapshotInterval),
+			SplitCheckpoints:       opts.SplitCheckpoints,
 			Relay: &mediaworker.RelayConfig{
 				DialOut:    dialOut,
 				Addr:       r.WorkerAddr(),

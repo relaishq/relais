@@ -1,6 +1,7 @@
 package callharness
 
 import (
+	"crypto/sha256"
 	"image"
 	"slices"
 	"strings"
@@ -87,6 +88,9 @@ type recorder struct {
 	audioDelivery, videoDelivery ContentDelivery
 
 	tracks []*trackRecord
+	// receivedAudio is the ordered SHA-256 of every audio payload the caller
+	// received, whatever its source (ADR 0021 fixture comparison).
+	receivedAudio [][32]byte
 
 	// Handovers and consent checks; see handover.go.
 	moves   []moveRecord
@@ -411,6 +415,9 @@ func (r *recorder) packet(track *trackRecord, pkt *rtp.Packet, arrived time.Time
 	}
 	if duplicate {
 		track.duplicatePackets++
+	}
+	if track.video == nil {
+		r.receivedAudio = append(r.receivedAudio, sha256.Sum256(pkt.Payload))
 	}
 	track.seenPackets[pkt.SequenceNumber] = pkt.Timestamp
 	track.packets++

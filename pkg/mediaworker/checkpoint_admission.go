@@ -372,6 +372,11 @@ func (c *sessionCheckpoint) preflightHost(r checkpointHostPreflight) (int, error
 		s.projectBridgeLocked(&envelope)
 		s.mu.Unlock()
 	}
+	if s.unit.agent.v2.model != nil {
+		s.mu.Lock()
+		s.projectModelLocked(&envelope)
+		s.mu.Unlock()
+	}
 	envelope.Quota = c.captureSnapshotQuota(s.taskNow())
 	limit := min(s.unit.agent.v2.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes)
 	metadata := s.compactControlMetadata(&envelope, limit)

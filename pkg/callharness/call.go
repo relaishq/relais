@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -937,4 +938,32 @@ func iceUfrag(desc *webrtc.SessionDescription) string {
 	}
 
 	return ""
+}
+
+// SendAudioPayloads sends each payload once, unchanged, as one Opus sample
+// per interval. Unlike SendMedia it stamps no identity into the payloads, so
+// a fixture's hashes survive the trip (ADR 0021 fixture C).
+func (c *Call) SendAudioPayloads(ctx context.Context, payloads [][]byte, interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for _, payload := range payloads {
+		if err := c.audio.WriteSample(media.Sample{Data: slices.Clone(payload), Duration: interval}); err != nil {
+			return fmt.Errorf("callharness: send audio payload: %w", err)
+		}
+		c.rec.sent(kindAudio, false)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+	return nil
+}
+
+// ReceivedAudio is the ordered SHA-256 of every audio payload the caller
+// received, echoed or not, until hangup.
+func (c *Call) ReceivedAudio() [][32]byte {
+	c.rec.mu.Lock()
+	defer c.rec.mu.Unlock()
+	return slices.Clone(c.rec.receivedAudio)
 }

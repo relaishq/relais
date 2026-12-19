@@ -309,6 +309,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		}
 		s.projectBridgeLocked(candidate.V2)
 	}
+	s.projectModelLocked(candidate.V2)
 	candidate.V2.Playback = s.playbackSnapshotLocked()
 	candidate.V2.Tasks = cloneTaskIntents(intents)
 	h.latest = candidate

@@ -3,11 +3,13 @@ package agenthost
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
 	"time"
 
+	"github.com/relaishq/relais/internal/realtime"
 	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 )
@@ -35,6 +37,39 @@ type Registration struct {
 	// Video declares decoded video input (ADR 0019). It is worker-local: it is
 	// not part of the persisted registration identity.
 	Video *agent.VideoInputConfig
+	// Model makes this a model-bridge registration (ADR 0021): the host joins
+	// the caller to a hosted realtime model and Factory is ModelBridgeFactory.
+	Model *ModelBridge
+}
+
+// ModelBridge is a model-bridge registration's worker-local configuration.
+// The adapter's Name is part of the persisted identity; the key it holds
+// never leaves the worker.
+type ModelBridge struct {
+	Adapter      realtime.Adapter
+	Instructions string
+	// Vendor is adapter-only and opaque to the host (realtime.OpenRequest).
+	Vendor json.RawMessage
+}
+
+// ModelBridgeFactory is the actor agent of a model-bridge registration. The
+// host owns the model session outside the actor; the actor only accepts the
+// call's lifecycle events, so the agent has no state of its own.
+func ModelBridgeFactory(agent.FactoryArgs) agent.Agent { return modelBridgeAgent{} }
+
+type modelBridgeAgent struct{}
+
+func (modelBridgeAgent) Handle(context.Context, agent.Event) (agent.Effects, error) {
+	return agent.Effects{}, nil
+}
+func (modelBridgeAgent) Save(context.Context) (agent.State, error) {
+	return agent.State{Version: 1}, nil
+}
+func (modelBridgeAgent) Restore(_ context.Context, state agent.State) error {
+	if state.Version != 1 || len(state.Bytes) != 0 {
+		return agent.ErrVersion
+	}
+	return nil
 }
 
 // Factory carries a registration through the existing legacy configuration
@@ -45,6 +80,11 @@ func Factory(r Registration) legacy.Factory {
 	if r.Video != nil {
 		video := *r.Video
 		r.Video = &video
+	}
+	if r.Model != nil {
+		model := *r.Model
+		model.Vendor = slices.Clone(model.Vendor)
+		r.Model = &model
 	}
 	r.SkipDrainWait = slices.Clone(r.SkipDrainWait)
 	r.TaskKinds = slices.Clone(r.TaskKinds)
