@@ -311,9 +311,9 @@ func TestModelBridgeEndScopeCharacterization(t *testing.T) {
 	}
 	s.mu.Lock()
 	m := s.unit.agent.v2.model
-	require.Greater(t, m.playout.Buffered(), 2*time.Second)
-	seq := m.grantSeq
+	buffered, seq := m.playout.Buffered(), m.grantSeq
 	s.mu.Unlock()
+	require.Greater(t, buffered, 2*time.Second)
 
 	type view struct {
 		current  realtime.Scope

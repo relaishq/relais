@@ -476,3 +476,22 @@ func TestPlayoutFlushOnBargeIn(t *testing.T) {
 		t.Fatal("the next reply does not start a new talk spurt")
 	}
 }
+
+// RTP-framed output arrives in real time: a barge-in leaves its buffer and
+// its sequence floor alone, so a late packet stays late.
+func TestPlayoutFlushIgnoresRTP(t *testing.T) {
+	p := realtime.NewPlayout(realtime.DefaultPlayoutConfig(realtime.FramingRTP), 1, 0)
+	pkts := realtimetest.FixtureM(4, realtimetest.TOC20ms)
+	for i, payload := range pkts[1:] {
+		p.Push(epoch, 1, realtime.Packet{Payload: payload, Seq: uint64(10 + i), Timing: true})
+	}
+	buffered := p.Buffered()
+	p.Flush()
+	if p.Buffered() != buffered || buffered != 60*time.Millisecond {
+		t.Fatalf("buffered %v after the flush, want %v", p.Buffered(), buffered)
+	}
+	p.Push(epoch, 1, realtime.Packet{Payload: pkts[0], Seq: 9, Timing: true})
+	if got := p.Counters(); got != (realtime.PlayoutCounters{Late: 1}) {
+		t.Fatalf("counters %+v, want one late packet", got)
+	}
+}

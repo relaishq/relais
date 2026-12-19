@@ -120,17 +120,23 @@ type modelHost struct {
 
 	// Text history (ADR 0021 "Text history"). The actor holds the admitted
 	// copy; historyRev counts transcript changes and historySaved the one the
-	// actor last admitted.
-	transcript   realtime.Transcript
+	// actor last admitted. now is the worker clock for silence expiry and
+	// history transactions; tests replace it.
+	transcript   *realtime.Transcript
 	historyRev   uint64
 	historySaved uint64
 	historyAt    time.Time // the last history transaction
+	historyRetry uint64    // transactions refused for capacity, retried later
+	now          func() time.Time
 }
 
-func newModelHost(cfg agenthost.ModelBridge, budget ModelBridgeConfig, initialTS uint32) *modelHost {
+// newModelHost bounds the transcript by the registration's effective
+// MaxHistoryBytes: what exceeds it could never be admitted.
+func newModelHost(cfg agenthost.ModelBridge, budget ModelBridgeConfig, initialTS uint32, maxHistoryBytes int) *modelHost {
 	caps := cfg.Adapter.Capabilities()
 	return &modelHost{config: cfg, caps: caps, budget: budget.defaults(),
-		state: modelBridgeState{Adapter: cfg.Adapter.Name()}, playout: realtime.NewPlayout(realtime.DefaultPlayoutConfig(caps.Output.Framing), 0, initialTS)}
+		state: modelBridgeState{Adapter: cfg.Adapter.Name()}, playout: realtime.NewPlayout(realtime.DefaultPlayoutConfig(caps.Output.Framing), 0, initialTS),
+		transcript: realtime.NewTranscript(maxHistoryBytes, modelHistoryItemOverhead), now: time.Now}
 }
 
 // modelAdapters resolves the named model-bridge registrations of cfg, each
@@ -420,9 +426,11 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 	m.current = scope
 	m.playout.Reset(generation)
 	deadline := time.Now().Add(m.budget.OpenTimeout)
-	kept, _ := s.modelHistoryLocked()
-	history := realtime.OpenHistory(kept, m.caps.History)
+	items := m.transcript.Snapshot()
+	maxHistory := s.unit.agent.v2.registration.Bounds.MaxHistoryBytes
 	s.mu.Unlock()
+	kept, _ := encodeModelHistory(items, maxHistory)
+	history := realtime.OpenHistory(kept, m.caps.History)
 
 	ctx, cancel := context.WithDeadline(s.ctx, deadline)
 	defer cancel()
@@ -538,7 +546,9 @@ func (s *session) endModelScope(scope realtime.Scope) {
 const modelHistoryInterval = 500 * time.Millisecond
 
 // modelHistoryItem is one item of the model bridge's encoded history, the
-// actor's State.History (version 1).
+// actor's State.History (version 1). Its smallest encoding, a user item with
+// empty text, generation 1 and start 0, is 31 bytes; with its separator in
+// the array, 32: modelHistoryItemOverhead.
 type modelHistoryItem struct {
 	Speaker    realtime.Speaker `json:"s"`
 	Text       string           `json:"t"`
@@ -547,9 +557,13 @@ type modelHistoryItem struct {
 	Partial    bool             `json:"p,omitempty"`
 }
 
-// encodeModelHistory keeps the newest items whose encoding, a JSON array,
-// fits limit bytes: trimming drops the oldest first. No item encodes as nil.
+const modelHistoryItemOverhead = 32
+
+// encodeModelHistory sorts items into history order and keeps the newest
+// whose encoding, a JSON array, fits limit bytes: trimming drops the oldest
+// first. No item encodes as nil. It sorts items in place.
 func encodeModelHistory(items []realtime.HistoryItem, limit int) ([]realtime.HistoryItem, []byte) {
+	realtime.SortHistory(items)
 	parts := make([][]byte, len(items))
 	for i, it := range items {
 		parts[i], _ = json.Marshal(modelHistoryItem{Speaker: it.Speaker, Text: it.Text, Generation: it.Generation, StartMS: it.StartMS, Partial: it.Partial})
@@ -569,43 +583,34 @@ func encodeModelHistory(items []realtime.HistoryItem, limit int) ([]realtime.His
 	return items[start:], append(encoded, ']')
 }
 
-// modelHistoryLocked trims the transcript, oldest first, until its encoding
-// fits the registration's MaxHistoryBytes, forgets the trimmed items, and
-// returns the kept items and their encoding.
-func (s *session) modelHistoryLocked() ([]realtime.HistoryItem, []byte) {
-	m := s.unit.agent.v2.model
-	items := m.transcript.Items()
-	kept, encoded := encodeModelHistory(items, s.unit.agent.v2.registration.Bounds.MaxHistoryBytes)
-	trimmed := 0
-	for _, it := range items[:len(items)-len(kept)] {
-		if !it.Partial {
-			trimmed++
-		}
-	}
-	m.transcript.Forget(trimmed)
-	return kept, encoded
-}
-
-// commitModelHistory runs on the actor goroutine. It moves the transcript
-// into the actor's history: trimmed to MaxHistoryBytes before admission, set
-// on the actor, admitted like any accepted state, then published. A refused
-// admission (the snapshot byte budget) leaves it pending for a later try.
+// commitModelHistory runs on the actor goroutine. It first commits open
+// utterances whose speaker fell silent on the worker clock. Then it moves
+// the transcript into the actor's history: trimmed to MaxHistoryBytes before
+// admission, set on the actor, admitted like any accepted state, then
+// published. Only a bounded copy is taken under session.mu; sorting and
+// encoding run outside it. Trimming never changes the transcript, so a
+// refused admission (the snapshot byte budget) loses nothing: the next try
+// encodes it again.
 func (s *session) commitModelHistory() error {
 	h := s.unit.agent
 	m := h.v2.model
 	if m == nil {
 		return nil
 	}
-	now := time.Now()
 	s.mu.Lock()
+	now := m.now()
+	if m.transcript.Idle(now) {
+		m.historyRev++
+	}
 	if m.historyRev == m.historySaved || now.Sub(m.historyAt) < modelHistoryInterval {
 		s.mu.Unlock()
 		return nil
 	}
 	rev := m.historyRev
 	m.historyAt = now
-	_, encoded := s.modelHistoryLocked()
+	items := m.transcript.Snapshot()
 	s.mu.Unlock()
+	_, encoded := encodeModelHistory(items, h.v2.registration.Bounds.MaxHistoryBytes)
 	before := cloneAgentState(h.latest)
 	if !bytes.Equal(before.History, encoded) {
 		candidate := cloneAgentState(before)
@@ -623,6 +628,9 @@ func (s *session) commitModelHistory() error {
 			}
 			s.unit.checkpoint.rollback(before)
 			if errors.Is(err, agent.ErrCapacity) {
+				s.mu.Lock()
+				m.historyRetry++
+				s.mu.Unlock()
 				return nil
 			}
 			return err
@@ -720,10 +728,10 @@ func (k modelSink) Event(scope realtime.Scope, ev realtime.Event) {
 	case ev.Kind == realtime.EventWarning:
 		m.warning = ev.Warning
 	case ev.Kind == realtime.EventTranscript:
-		m.transcript.Fragment(scope.Generation, *ev.Transcript)
+		m.transcript.Fragment(m.now(), scope.Generation, *ev.Transcript)
 		m.historyRev++
 	case ev.Kind == realtime.EventSpeechStarted:
-		// Caller barge-in: the rest of the model's reply must not play.
+		// Caller barge-in: the rest of a raw-framed reply must not play.
 		m.playout.Flush()
 	}
 	// Failures arrive through Result.

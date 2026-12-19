@@ -9,6 +9,7 @@ import (
 
 // PlayoutConfig bounds model-to-caller playback (ADR 0021 "Playback").
 type PlayoutConfig struct {
+	Framing     string        // the adapter's output framing: FramingRTP or FramingRaw
 	ReorderWait time.Duration // how long a sequence gap may hold later packets
 	MaxDuration time.Duration // buffered encoded audio; overflow drops the oldest
 	MaxBytes    int
@@ -36,6 +37,7 @@ func DefaultPlayoutConfig(framing string) PlayoutConfig {
 		maxDuration, maxBytes = RawPlayoutMaxDuration, RawPlayoutMaxBytes
 	}
 	return PlayoutConfig{
+		Framing:     framing,
 		ReorderWait: 60 * time.Millisecond,
 		MaxDuration: maxDuration,
 		MaxBytes:    maxBytes,
@@ -113,10 +115,15 @@ func (p *Playout) Reset(generation uint64) {
 	p.gapSince = time.Time{}
 }
 
-// Flush drops every buffered packet: the caller barged in, so the rest of
-// the model's reply must not play. The generation, the talk spurt and the
-// caller timestamp clock continue.
+// Flush drops every buffered packet of raw-framed output: the caller barged
+// in, so the rest of a burst vendor's reply must not play. The generation,
+// the talk spurt and the caller timestamp clock continue. RTP-framed output
+// arrives in real time and keeps its sequence floor, so Flush leaves it
+// alone.
 func (p *Playout) Flush() {
+	if p.cfg.Framing != FramingRaw {
+		return
+	}
 	p.counters.Flushed += uint64(len(p.ready) + len(p.held))
 	p.Reset(p.generation)
 }
