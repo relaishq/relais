@@ -575,6 +575,38 @@ func TestScanCommandWaitsForACompleteRead(t *testing.T) {
 	require.NoError(t, h.scanCommand(context.Background(), stop, "sh", "-c", "echo three; sleep 5"), "an intended early stop is not an error")
 }
 
+// The bundle's child processes (ps, systemctl, journalctl, a binary's
+// -version) need no secret: they get this process's environment without its
+// secret-named entries, whatever the entrypoint left in it.
+func TestCommandsRunWithoutSecretEnvironment(t *testing.T) {
+	secrets := map[string]string{
+		"RELAIS_MODEL_API_KEY":         "modelKEYCANARY",
+		"RELAIS_SESSIONSTORE_KEY":      "storeKEYCANARY",
+		"RELAIS_SESSIONSTORE_OLD_KEYS": "oldKEYSCANARY",
+		"RELAIS_WORKER_CREDENTIAL":     "credentialCANARY",
+		"RELAIS_REDIS_PASSWORD":        "passwordCANARY",
+	}
+	for name, value := range secrets {
+		require.True(t, secretNamePattern.MatchString(name), "%s is a secret name", name)
+		t.Setenv(name, value)
+	}
+	t.Setenv("RELAIS_REDIS_ADDR", "keptADDR")
+	out, err := runCommand(context.Background(), "env")
+	require.NoError(t, err)
+	stream, err := streamCommand(context.Background(), "env")
+	require.NoError(t, err)
+	streamed, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.NoError(t, stream.Close())
+	for source, env := range map[string]string{"runCommand": string(out), "streamCommand": string(streamed)} {
+		for name, value := range secrets {
+			require.False(t, strings.Contains(env, value), "%s: the child saw %s", source, name)
+		}
+		require.True(t, strings.Contains(env, "RELAIS_REDIS_ADDR=keptADDR"), "%s: other settings stay", source)
+		require.True(t, strings.Contains(env, "LC_ALL=C"), "%s: the C locale", source)
+	}
+}
+
 func TestScrubberRemovesEveryEncodingAndCredentialShape(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 	s := newScrubber([]string{" " + base64.StdEncoding.EncodeToString(key) + "\n", "short"})

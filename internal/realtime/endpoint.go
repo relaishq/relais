@@ -1,6 +1,7 @@
 package realtime
 
 import (
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -71,9 +72,19 @@ func (e Endpoint) SameOrigin(u *url.URL) bool {
 }
 
 // HTTPClient refuses every redirect and every request to another origin, so
-// the key cannot leave the pinned origin through the client.
+// the key cannot leave the pinned origin through the client. It speaks
+// HTTP/1.1 only: GODEBUG=http2debug would print HTTP/2 header values, the
+// Authorization header included.
 func (e Endpoint) HTTPClient(timeout time.Duration) *http.Client {
 	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Protocols = new(http.Protocols)
+	base.Protocols.SetHTTP1(true)
+	// Once the default transport has been used it holds an HTTP/2 upgrade and
+	// offers h2; the clone must drop both.
+	base.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	if base.TLSClientConfig != nil {
+		base.TLSClientConfig.NextProtos = nil
+	}
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: pinnedTransport{endpoint: e, next: base},

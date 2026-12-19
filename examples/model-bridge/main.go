@@ -3,8 +3,11 @@
 // Opus audio comes back. It needs -agent-split-checkpoints and a relay.
 //
 // The model key comes from RELAIS_MODEL_API_KEY. main removes it from the
-// process environment before anything else runs, so no child process
-// inherits it; only the adapter holds it.
+// process environment before the worker starts, so no child process inherits
+// it; only the adapter holds it. -version and -help need no key. The
+// support-bundle subcommand keeps the variable: the bundle reads its value
+// only to remove it from what it collects, and starts its own commands
+// without any secret-named variable.
 //
 //	RELAIS_MODEL_ADAPTER    openai-gpt-live/v1 (default) or raw-opus-ws/v1
 //	RELAIS_MODEL_ENDPOINT   the vendor origin (https or wss)
@@ -32,10 +35,15 @@ const (
 )
 
 func main() {
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "support-bundle" {
+		workerapp.Main(workerapp.Options{})
+		return
+	}
 	key := realtime.NewKey(os.Getenv(keyEnv))
 	_ = os.Unsetenv(keyEnv)
-	if len(os.Args) > 1 && os.Args[1] == "support-bundle" {
-		workerapp.Main(workerapp.Options{})
+	if workerapp.InfoOnly(args) {
+		workerapp.Main(workerapp.Options{DefaultAgent: Name})
 		return
 	}
 	adapter, err := newAdapter(key, os.Getenv("RELAIS_MODEL_ADAPTER"), os.Getenv("RELAIS_MODEL_ENDPOINT"), os.Getenv("RELAIS_MODEL_LOOPBACK_TEST") == "1")

@@ -1,14 +1,18 @@
 package realtime_test
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,6 +126,44 @@ func TestEndpointPinning(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodGet, "https://other.example/x", nil)
 	if _, err := e.HTTPClient(time.Second).Do(req); !errors.Is(err, realtime.ErrEndpoint) {
 		t.Fatalf("other origin: %v", err)
+	}
+}
+
+// GODEBUG=http2debug prints HTTP/2 header values, the Authorization header
+// included. The client must never offer HTTP/2: the server below would take it.
+func TestEndpointClientOffersHTTP1Only(t *testing.T) {
+	var mu sync.Mutex
+	var offered [][]string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		offered = append(offered, hello.SupportedProtos)
+		return nil, nil
+	}}
+	srv.StartTLS()
+	defer srv.Close()
+	// The worst case: the default transport has set up its HTTP/2 upgrade,
+	// as any earlier request through it does.
+	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+	e, err := realtime.LoopbackTestEndpoint(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/x", nil)
+	if resp, err := e.HTTPClient(time.Second).Do(req); err == nil {
+		_ = resp.Body.Close() // the test certificate is untrusted; the hello is what counts
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(offered) == 0 {
+		t.Fatal("precondition: no TLS hello reached the server")
+	}
+	for _, protos := range offered {
+		if slices.Contains(protos, "h2") {
+			t.Fatalf("the client offered HTTP/2: %v", protos)
+		}
 	}
 }
 
