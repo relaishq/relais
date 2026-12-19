@@ -94,6 +94,14 @@ type Options struct {
 	// OutputFor, when set, replaces Output for the create'th create
 	// (1-based), so each model session can speak its own packets.
 	OutputFor func(create int) [][]byte
+	// TranscriptsFor, when set, replaces Transcripts for the create'th
+	// create (1-based); each session's clock starts at zero.
+	TranscriptsFor func(create int) []Transcript
+}
+
+// InputItem is one text history message of a create's session.input.
+type InputItem struct {
+	Role, Type, Text string
 }
 
 // Create records one accepted create request.
@@ -101,6 +109,7 @@ type Create struct {
 	Model        string
 	Instructions string
 	InputItems   int
+	Input        []InputItem // nil when an item is not one text part
 	Voice        string
 	Generation   uint64
 }
@@ -229,6 +238,26 @@ const (
 	maxInputTokens = 8192
 )
 
+// inputItems decodes text history messages with exactly one text part each.
+func inputItems(raw []json.RawMessage) []InputItem {
+	var out []InputItem
+	for _, r := range raw {
+		var m struct {
+			Type    string `json:"type"`
+			Role    string `json:"role"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(r, &m) != nil || m.Type != "message" || len(m.Content) != 1 {
+			return nil
+		}
+		out = append(out, InputItem{Role: m.Role, Type: m.Content[0].Type, Text: m.Content[0].Text})
+	}
+	return out
+}
+
 func (s *Server) reject(w http.ResponseWriter, status int, check string) {
 	s.mu.Lock()
 	s.rejections = append(s.rejections, check)
@@ -287,7 +316,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.reject(w, http.StatusBadRequest, "input_limit")
 		return
 	}
-	c := Create{Model: body.Session.Model, Instructions: body.Session.Instructions, InputItems: len(body.Session.Input)}
+	c := Create{Model: body.Session.Model, Instructions: body.Session.Instructions, InputItems: len(body.Session.Input), Input: inputItems(body.Session.Input)}
 	if body.Session.Audio != nil {
 		c.Voice = body.Session.Audio.Output.Voice
 	}
@@ -493,7 +522,11 @@ func (p *peer) start() {
 	if p.server.opts.Fault == FaultErrorAfterStarted {
 		p.send(p.errorEvent(""))
 	}
-	for _, t := range p.server.opts.Transcripts {
+	transcripts := p.server.opts.Transcripts
+	if p.server.opts.TranscriptsFor != nil {
+		transcripts = p.server.opts.TranscriptsFor(p.create())
+	}
+	for _, t := range transcripts {
 		typ := "session.input_transcript.delta"
 		if t.Output {
 			typ = "session.output_transcript.delta"

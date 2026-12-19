@@ -199,7 +199,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		}
 	}
 	if reg.Model != nil {
-		h.model = newModelHost(*reg.Model, s.worker.cfg.Agent.ModelBridge, s.state.Audio.InitialTS)
+		h.model = newModelHost(*reg.Model, s.worker.cfg.Agent.ModelBridge, s.state.Audio.InitialTS, reg.Bounds.MaxHistoryBytes)
 		if restoring {
 			// Slice 1: one tenure per call. The restored state keeps its spend
 			// counters, but this tenure never starts a model session.

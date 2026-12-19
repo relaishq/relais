@@ -1,6 +1,7 @@
 package mediaworker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/relaishq/relais/internal/agenthost"
 	"github.com/relaishq/relais/internal/realtime"
+	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 )
 
@@ -115,12 +117,26 @@ type modelHost struct {
 	dropped   uint64      // caller packets not handed to a model session
 	oversize  uint64      // model packets over the RTP MTU, dropped
 	warning   string      // the last vendor warning: an adapter's internal code
+
+	// Text history (ADR 0021 "Text history"). The actor holds the admitted
+	// copy; historyRev counts transcript changes and historySaved the one the
+	// actor last admitted. now is the worker clock for silence expiry and
+	// history transactions; tests replace it.
+	transcript   *realtime.Transcript
+	historyRev   uint64
+	historySaved uint64
+	historyAt    time.Time // the last history transaction
+	historyRetry uint64    // transactions refused for capacity, retried later
+	now          func() time.Time
 }
 
-func newModelHost(cfg agenthost.ModelBridge, budget ModelBridgeConfig, initialTS uint32) *modelHost {
+// newModelHost bounds the transcript by the registration's effective
+// MaxHistoryBytes: what exceeds it could never be admitted.
+func newModelHost(cfg agenthost.ModelBridge, budget ModelBridgeConfig, initialTS uint32, maxHistoryBytes int) *modelHost {
 	caps := cfg.Adapter.Capabilities()
 	return &modelHost{config: cfg, caps: caps, budget: budget.defaults(),
-		state: modelBridgeState{Adapter: cfg.Adapter.Name()}, playout: realtime.NewPlayout(realtime.DefaultPlayoutConfig(caps.Output.Framing), 0, initialTS)}
+		state: modelBridgeState{Adapter: cfg.Adapter.Name()}, playout: realtime.NewPlayout(realtime.DefaultPlayoutConfig(caps.Output.Framing), 0, initialTS),
+		transcript: realtime.NewTranscript(maxHistoryBytes, modelHistoryItemOverhead), now: time.Now}
 }
 
 // modelAdapters resolves the named model-bridge registrations of cfg, each
@@ -410,7 +426,11 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 	m.current = scope
 	m.playout.Reset(generation)
 	deadline := time.Now().Add(m.budget.OpenTimeout)
+	items := m.transcript.Snapshot()
+	maxHistory := s.unit.agent.v2.registration.Bounds.MaxHistoryBytes
 	s.mu.Unlock()
+	kept, _ := encodeModelHistory(items, maxHistory)
+	history := realtime.OpenHistory(kept, m.caps.History)
 
 	ctx, cancel := context.WithDeadline(s.ctx, deadline)
 	defer cancel()
@@ -419,7 +439,7 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 	// session.mu, so a create is either refused or sent before the fence.
 	// The window slot is taken here, when the create is sent.
 	var out modelOutcome
-	request := realtime.OpenRequest{Scope: scope, Instructions: m.config.Instructions, Vendor: slices.Clone(m.config.Vendor), Authorize: func() error {
+	request := realtime.OpenRequest{Scope: scope, Instructions: m.config.Instructions, History: history, Vendor: slices.Clone(m.config.Vendor), Authorize: func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		now := time.Now()
@@ -506,7 +526,8 @@ func (s *session) watchModelOpen(ctx context.Context, cancel context.CancelFunc,
 }
 
 // endModelScope invalidates scope: later sink calls and buffered output from
-// it are dropped, and its permits are revoked.
+// it are dropped, and its permits are revoked. The session's open
+// utterances commit.
 func (s *session) endModelScope(scope realtime.Scope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -515,7 +536,119 @@ func (s *session) endModelScope(scope realtime.Scope) {
 		m.current, m.live = realtime.Scope{}, nil
 		m.playout.Reset(0)
 		m.revokePermitLocked()
+		m.transcript.Close()
+		m.historyRev++
 	}
+}
+
+// modelHistoryInterval spaces history transactions: each reserves a full
+// history checkpoint from the snapshot byte budget.
+const modelHistoryInterval = 500 * time.Millisecond
+
+// modelHistoryItem is one item of the model bridge's encoded history, the
+// actor's State.History (version 1). Its smallest encoding, a user item with
+// empty text, generation 1 and start 0, is 31 bytes; with its separator in
+// the array, 32: modelHistoryItemOverhead.
+type modelHistoryItem struct {
+	Speaker    realtime.Speaker `json:"s"`
+	Text       string           `json:"t"`
+	Generation uint64           `json:"g"`
+	StartMS    int64            `json:"m"`
+	Partial    bool             `json:"p,omitempty"`
+}
+
+const modelHistoryItemOverhead = 32
+
+// encodeModelHistory sorts items into history order and keeps the newest
+// whose encoding, a JSON array, fits limit bytes: trimming drops the oldest
+// first. No item encodes as nil. It sorts items in place.
+func encodeModelHistory(items []realtime.HistoryItem, limit int) ([]realtime.HistoryItem, []byte) {
+	realtime.SortHistory(items)
+	parts := make([][]byte, len(items))
+	for i, it := range items {
+		parts[i], _ = json.Marshal(modelHistoryItem{Speaker: it.Speaker, Text: it.Text, Generation: it.Generation, StartMS: it.StartMS, Partial: it.Partial})
+	}
+	// n items encode as 1 + sum(len) + n bytes: brackets and n-1 commas.
+	start, size := len(items), 1
+	for start > 0 && size+len(parts[start-1])+1 <= limit {
+		start--
+		size += len(parts[start]) + 1
+	}
+	if start == len(items) {
+		return nil, nil
+	}
+	encoded := make([]byte, 0, size)
+	encoded = append(encoded, '[')
+	encoded = append(encoded, bytes.Join(parts[start:], []byte{','})...)
+	return items[start:], append(encoded, ']')
+}
+
+// commitModelHistory runs on the actor goroutine. It first commits open
+// utterances whose speaker fell silent on the worker clock. Then it moves
+// the transcript into the actor's history: trimmed to MaxHistoryBytes before
+// admission, set on the actor, admitted like any accepted state, then
+// published. Only a bounded copy is taken under session.mu; sorting and
+// encoding run outside it. Trimming never changes the transcript, so a
+// refused admission (the snapshot byte budget) loses nothing: the next try
+// encodes it again.
+func (s *session) commitModelHistory() error {
+	h := s.unit.agent
+	m := h.v2.model
+	if m == nil {
+		return nil
+	}
+	s.mu.Lock()
+	now := m.now()
+	if m.transcript.Idle(now) {
+		m.historyRev++
+	}
+	if m.historyRev == m.historySaved || now.Sub(m.historyAt) < modelHistoryInterval {
+		s.mu.Unlock()
+		return nil
+	}
+	rev := m.historyRev
+	m.historyAt = now
+	items := m.transcript.Snapshot()
+	s.mu.Unlock()
+	_, encoded := encodeModelHistory(items, h.v2.registration.Bounds.MaxHistoryBytes)
+	before := cloneAgentState(h.latest)
+	if !bytes.Equal(before.History, encoded) {
+		candidate := cloneAgentState(before)
+		candidate.History = encoded
+		candidate.Revision++
+		set := func(pair agentState) error {
+			return s.agentCall(func(ctx context.Context) error { return h.v2.instance.Restore(ctx, cloneV2State(v2State(pair))) }, true)
+		}
+		if err := set(candidate); err != nil {
+			return fmt.Errorf("%w: %w", legacy.ErrRestore, err)
+		}
+		if _, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: candidate, prior: before}); err != nil {
+			if restoreErr := set(before); restoreErr != nil {
+				return fmt.Errorf("%w: %w", legacy.ErrRestore, restoreErr)
+			}
+			s.unit.checkpoint.rollback(before)
+			if errors.Is(err, agent.ErrCapacity) {
+				s.mu.Lock()
+				m.historyRetry++
+				s.mu.Unlock()
+				return nil
+			}
+			return err
+		}
+		s.mu.Lock()
+		h.latest = candidate
+		if !s.fenced.Load() && s.ctx.Err() == nil {
+			s.unit.agentState = cloneAgentState(candidate)
+			s.unit.agentState.V2.Playback = s.playbackSnapshotLocked()
+			s.projectModelLocked(s.unit.agentState.V2)
+		}
+		s.mu.Unlock()
+		s.unit.checkpoint.request()
+	}
+	s.mu.Lock()
+	m.historySaved = rev
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *session) modelUnavailable(reason string) {
@@ -594,8 +727,14 @@ func (k modelSink) Event(scope realtime.Scope, ev realtime.Event) {
 		m.stale++
 	case ev.Kind == realtime.EventWarning:
 		m.warning = ev.Warning
+	case ev.Kind == realtime.EventTranscript:
+		m.transcript.Fragment(m.now(), scope.Generation, *ev.Transcript)
+		m.historyRev++
+	case ev.Kind == realtime.EventSpeechStarted:
+		// Caller barge-in: the rest of a raw-framed reply must not play.
+		m.playout.Flush()
 	}
-	// Transcripts and history are slice 2. Failures arrive through Result.
+	// Failures arrive through Result.
 }
 
 // ModelBridgeStatus is private diagnostic metadata with internal codes only.

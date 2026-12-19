@@ -96,6 +96,10 @@ func TestCapabilitiesPassStartupCheck(t *testing.T) {
 	if err := realtime.ValidateCapabilities(a.Capabilities()); err != nil {
 		t.Fatal(err)
 	}
+	// ADR 0021 "Text history": the open trim is 128 items or 6,144 B.
+	if got := a.Capabilities().History; got != (realtime.HistoryLimits{MaxItems: 128, MaxBytes: 6144}) {
+		t.Fatalf("history limits %+v", got)
+	}
 }
 
 // Gate 2 check: problems with the adapter's create, as the fake judged it.

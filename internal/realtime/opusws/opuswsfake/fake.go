@@ -50,10 +50,16 @@ type Options struct {
 	BurstInterval time.Duration
 	// Transcripts are cumulative caller transcripts sent after the output.
 	Transcripts []string
-	Fault       Fault
-	Status      int
-	RedirectTo  string
-	CloseCode   ws.StatusCode
+	// BargeIn sends input_audio_buffer.speech_started BargeInDelay after
+	// Output, as the vendor does when the caller talks over the model; after
+	// ReplyDelay it speaks Reply, the next response.
+	BargeIn                  bool
+	BargeInDelay, ReplyDelay time.Duration
+	Reply                    [][]byte
+	Fault                    Fault
+	Status                   int
+	RedirectTo               string
+	CloseCode                ws.StatusCode
 	// ErrorType and ErrorCode fill error events.
 	ErrorType, ErrorCode string
 	// UpdatedDelay delays session.updated.
@@ -352,6 +358,16 @@ func (s *Server) speak(send func(ws.OpCode, []byte) error, writeFrame func(ws.Fr
 		}
 		if send(ws.OpBinary, p) != nil {
 			return
+		}
+	}
+	if o.BargeIn {
+		time.Sleep(o.BargeInDelay)
+		sendJSON(map[string]any{"type": "input_audio_buffer.speech_started"})
+		time.Sleep(o.ReplyDelay)
+		for _, p := range o.Reply {
+			if send(ws.OpBinary, p) != nil {
+				return
+			}
 		}
 	}
 	for _, t := range o.Transcripts {

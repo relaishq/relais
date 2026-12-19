@@ -1,0 +1,73 @@
+package mediaworker
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/relaishq/relais/internal/realtime"
+)
+
+// scriptAdapter opens model sessions that stay live until closed, and hands
+// each open's scope, request and sink to the test, so the test can play the
+// vendor through the sink.
+type scriptAdapter struct {
+	caps   realtime.Capabilities
+	opened chan scriptOpen
+}
+
+type scriptOpen struct {
+	req     realtime.OpenRequest
+	sink    realtime.Sink
+	session *scriptSession
+}
+
+func newScriptAdapter(caps realtime.Capabilities) *scriptAdapter {
+	return &scriptAdapter{caps: caps, opened: make(chan scriptOpen, 8)}
+}
+
+func (a *scriptAdapter) Name() string                        { return "script/v1" }
+func (a *scriptAdapter) Capabilities() realtime.Capabilities { return a.caps }
+func (a *scriptAdapter) Open(_ context.Context, req realtime.OpenRequest, sink realtime.Sink) (realtime.Session, error) {
+	if err := req.Authorize(); err != nil {
+		return nil, realtime.NewFailure(realtime.ReasonNetwork, "not_authorized")
+	}
+	s := &scriptSession{done: make(chan struct{})}
+	a.opened <- scriptOpen{req: req, sink: sink, session: s}
+	return s, nil
+}
+
+func (a *scriptAdapter) next(t *testing.T) scriptOpen {
+	t.Helper()
+	select {
+	case o := <-a.opened:
+		return o
+	case <-time.After(10 * time.Second):
+		t.Fatal("the host never opened a model session")
+		return scriptOpen{}
+	}
+}
+
+type scriptSession struct {
+	once   sync.Once
+	done   chan struct{}
+	mu     sync.Mutex
+	result realtime.Result
+}
+
+func (s *scriptSession) WriteAudio(realtime.Packet)  {}
+func (s *scriptSession) WriteVideo(realtime.Packet)  {}
+func (s *scriptSession) Send(realtime.Command) error { return realtime.ErrUnsupported }
+func (s *scriptSession) Close()                      { s.end(nil) }
+func (s *scriptSession) Done() <-chan struct{}       { return s.done }
+func (s *scriptSession) Result() realtime.Result     { s.mu.Lock(); defer s.mu.Unlock(); return s.result }
+func (s *scriptSession) drop(f *realtime.Failure)    { s.end(f) }
+func (s *scriptSession) end(f *realtime.Failure) {
+	s.once.Do(func() {
+		s.mu.Lock()
+		s.result = realtime.Result{Failure: f}
+		s.mu.Unlock()
+		close(s.done)
+	})
+}

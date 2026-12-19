@@ -18,6 +18,7 @@ import (
 	"github.com/relaishq/relais/internal/agenthost"
 	"github.com/relaishq/relais/internal/componentcodec"
 	"github.com/relaishq/relais/internal/realtime"
+	"github.com/relaishq/relais/internal/realtime/realtimetest"
 	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/relay"
@@ -287,4 +288,54 @@ func TestModelBridgeWorkerStartupRefusals(t *testing.T) {
 	w, err := New(config(caps, true))
 	require.NoError(t, err)
 	require.NoError(t, w.Close())
+}
+
+// Characterization (ADR 0021 slice 2a, before the close path changes):
+// endModelScope ends only the current scope. A stale scope changes nothing;
+// the current one clears the live session, drops buffered model audio and
+// revokes the permit.
+func TestModelBridgeEndScopeCharacterization(t *testing.T) {
+	adapter := newScriptAdapter(opusModelCaps())
+	_, s := startModelWorker(t, adapter, ModelBridgeConfig{})
+	open := adapter.next(t)
+	t.Cleanup(open.session.Close)
+	scope := open.req.Scope
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.unit.agent.v2.model.live != nil
+	}, 5*time.Second, 5*time.Millisecond)
+	// A 3 s raw burst: the pacer sends a few packets, the rest stay buffered.
+	for _, p := range realtimetest.FixtureM(150, realtimetest.TOC20ms) {
+		open.sink.Audio(scope, realtime.Packet{Payload: p})
+	}
+	s.mu.Lock()
+	m := s.unit.agent.v2.model
+	buffered, seq := m.playout.Buffered(), m.grantSeq
+	s.mu.Unlock()
+	require.Greater(t, buffered, 2*time.Second)
+
+	type view struct {
+		current  realtime.Scope
+		live     bool
+		buffered time.Duration
+		grantSeq uint64
+		permit   bool
+	}
+	read := func() view {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return view{m.current, m.live != nil, m.playout.Buffered(), m.grantSeq, !m.permit.deadline.IsZero()}
+	}
+	stale := scope
+	stale.Generation++
+	s.endModelScope(stale)
+	v := read()
+	require.Equal(t, scope, v.current, "a stale scope changes nothing")
+	require.True(t, v.live)
+	require.Positive(t, v.buffered)
+	require.Equal(t, seq, v.grantSeq)
+
+	s.endModelScope(scope)
+	require.Equal(t, view{grantSeq: seq + 1}, read(), "no scope, no live session, nothing buffered, permit revoked")
 }

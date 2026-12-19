@@ -118,8 +118,15 @@ func TestModelBridgeMetadataFitsPendingLimit(t *testing.T) {
 // and dials one caller to it.
 func startModelWorker(t *testing.T, adapter realtime.Adapter, budget ModelBridgeConfig) (*Worker, *session) {
 	t.Helper()
+	return startModelWorkerBounds(t, adapter, budget, agenthost.Bounds{})
+}
+
+// startModelWorkerBounds is startModelWorker with declared registration
+// bounds.
+func startModelWorkerBounds(t *testing.T, adapter realtime.Adapter, budget ModelBridgeConfig, bounds agenthost.Bounds) (*Worker, *session) {
+	t.Helper()
 	store := &hostRecordingStore{Memory: sessionstore.NewMemory()}
-	f := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: agenthost.ModelBridgeFactory, Model: &agenthost.ModelBridge{Adapter: adapter}})
+	f := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: agenthost.ModelBridgeFactory, Bounds: bounds, Model: &agenthost.ModelBridge{Adapter: adapter}})
 	r, err := relay.New(relay.Config{Owners: store})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })

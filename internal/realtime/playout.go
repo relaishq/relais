@@ -9,6 +9,7 @@ import (
 
 // PlayoutConfig bounds model-to-caller playback (ADR 0021 "Playback").
 type PlayoutConfig struct {
+	Framing     string        // the adapter's output framing: FramingRTP or FramingRaw
 	ReorderWait time.Duration // how long a sequence gap may hold later packets
 	MaxDuration time.Duration // buffered encoded audio; overflow drops the oldest
 	MaxBytes    int
@@ -20,7 +21,7 @@ type PlayoutConfig struct {
 // Playout bounds per output framing (ADR 0021 "Playback"). RTP-framed output
 // arrives in real time, so a jitter-sized buffer is enough. Burst vendors send
 // raw-framed speech faster than real time, so the buffer must hold a full
-// reply; flushing it on caller barge-in is slice 2's interruption handling.
+// reply; a caller barge-in flushes it (Flush).
 const (
 	RTPPlayoutMaxDuration = time.Second
 	RTPPlayoutMaxBytes    = 64 << 10
@@ -36,6 +37,7 @@ func DefaultPlayoutConfig(framing string) PlayoutConfig {
 		maxDuration, maxBytes = RawPlayoutMaxDuration, RawPlayoutMaxBytes
 	}
 	return PlayoutConfig{
+		Framing:     framing,
 		ReorderWait: 60 * time.Millisecond,
 		MaxDuration: maxDuration,
 		MaxBytes:    maxBytes,
@@ -53,6 +55,7 @@ type PlayoutCounters struct {
 	Duplicate uint64 `json:"duplicate"`
 	Overflow  uint64 `json:"overflow"`
 	Skipped   uint64 `json:"skipped"` // sequence numbers never received before the reorder deadline
+	Flushed   uint64 `json:"flushed"` // buffered when the caller barged in
 }
 
 // PlayoutSend is one packet to send to the caller now.
@@ -110,6 +113,19 @@ func (p *Playout) Reset(generation uint64) {
 	p.bytes, p.duration = 0, 0
 	p.seqKnown = false
 	p.gapSince = time.Time{}
+}
+
+// Flush drops every buffered packet of raw-framed output: the caller barged
+// in, so the rest of a burst vendor's reply must not play. The generation,
+// the talk spurt and the caller timestamp clock continue. RTP-framed output
+// arrives in real time and keeps its sequence floor, so Flush leaves it
+// alone.
+func (p *Playout) Flush() {
+	if p.cfg.Framing != FramingRaw {
+		return
+	}
+	p.counters.Flushed += uint64(len(p.ready) + len(p.held))
+	p.Reset(p.generation)
 }
 
 func (p *Playout) Counters() PlayoutCounters { return p.counters }

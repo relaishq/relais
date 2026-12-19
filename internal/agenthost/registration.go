@@ -53,22 +53,24 @@ type ModelBridge struct {
 }
 
 // ModelBridgeFactory is the actor agent of a model-bridge registration. The
-// host owns the model session outside the actor; the actor only accepts the
-// call's lifecycle events, so the agent has no state of its own.
-func ModelBridgeFactory(agent.FactoryArgs) agent.Agent { return modelBridgeAgent{} }
+// host owns the model session outside the actor; the actor accepts the
+// call's lifecycle events and keeps the call's encoded text history, which
+// the host sets through Restore, so every Save carries it.
+func ModelBridgeFactory(agent.FactoryArgs) agent.Agent { return &modelBridgeAgent{} }
 
-type modelBridgeAgent struct{}
+type modelBridgeAgent struct{ history []byte }
 
-func (modelBridgeAgent) Handle(context.Context, agent.Event) (agent.Effects, error) {
+func (*modelBridgeAgent) Handle(context.Context, agent.Event) (agent.Effects, error) {
 	return agent.Effects{}, nil
 }
-func (modelBridgeAgent) Save(context.Context) (agent.State, error) {
-	return agent.State{Version: 1}, nil
+func (a *modelBridgeAgent) Save(context.Context) (agent.State, error) {
+	return agent.State{Version: 1, History: slices.Clone(a.history)}, nil
 }
-func (modelBridgeAgent) Restore(_ context.Context, state agent.State) error {
+func (a *modelBridgeAgent) Restore(_ context.Context, state agent.State) error {
 	if state.Version != 1 || len(state.Bytes) != 0 {
 		return agent.ErrVersion
 	}
+	a.history = slices.Clone(state.History)
 	return nil
 }
 
