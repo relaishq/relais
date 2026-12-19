@@ -2,15 +2,16 @@ package mediaworker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
 	"github.com/pion/rtp"
 	"github.com/relaishq/relais/internal/agenthost"
 	"github.com/relaishq/relais/internal/realtime"
-	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 )
 
@@ -121,22 +122,17 @@ func newModelHost(cfg agenthost.ModelBridge, budget ModelBridgeConfig, initialTS
 		state: modelBridgeState{Adapter: cfg.Adapter.Name()}, playout: realtime.NewPlayout(realtime.DefaultPlayoutConfig(caps.Output.Framing), 0, initialTS)}
 }
 
-// modelAdapters resolves every model-bridge registration of cfg: the
-// Registrations map and the default Factory.
+// modelAdapters resolves the named model-bridge registrations of cfg, each
+// under its own key. Registered factories are host registrations, which take
+// no session ID. The default Factory is opaque: a legacy factory is called
+// once per session (agent.go), so it is checked when a session resolves it.
 func modelAdapters(cfg AgentConfig) map[string]*agenthost.Adapter {
 	found := map[string]*agenthost.Adapter{}
-	factories := map[string]legacy.Factory{"": cfg.Factory}
-	for name, f := range cfg.Registrations {
-		factories[name] = f
-	}
-	for name, factory := range factories {
+	for name, factory := range cfg.Registrations {
 		if factory == nil {
 			continue
 		}
 		if adapter, ok := factory("").(*agenthost.Adapter); ok && adapter != nil && adapter.Registration.Model != nil {
-			if name == "" {
-				name = adapter.Registration.Name
-			}
 			found[name] = adapter
 		}
 	}
@@ -146,24 +142,51 @@ func modelAdapters(cfg AgentConfig) map[string]*agenthost.Adapter {
 // validateModelRegistration is the one model-bridge check, at startup and
 // again when a session builds its host. v1 has no codec plug-in, so an
 // adapter that declares PCM, G.711 or image input fails with
-// codec_unsupported. The bridge needs the split checkpoint profile, and the
-// full host metadata profile: its state grows in the host envelope as
-// generations are written, and restore enforces MaxPendingBytes, so a smaller
-// limit could persist a checkpoint this configuration refuses to restore.
+// codec_unsupported. The bridge needs the split checkpoint profile, and its
+// worst-case host metadata must fit MaxPendingBytes: the bridge state grows
+// in the host envelope as generations are written, and restore enforces the
+// limit, so a smaller limit could persist a checkpoint this configuration
+// refuses to restore, or never write the generation at all.
 func validateModelRegistration(reg agenthost.Registration, split bool) error {
 	switch {
 	case reg.Model.Adapter == nil:
 		return fmt.Errorf("%w: model bridge has no adapter", agent.ErrIncompatibleAgent)
 	case !split:
 		return fmt.Errorf("%w: model bridge requires split checkpoints", agent.ErrIncompatibleAgent)
-	case agenthost.Bounds(reg.Declared).Defaults().MaxPendingBytes < v2HostMetadataBytes:
-		return fmt.Errorf("%w: model bridge requires the full host metadata profile", agent.ErrIncompatibleAgent)
 	}
-	return realtime.ValidateCapabilities(reg.Model.Adapter.Capabilities())
+	if err := realtime.ValidateCapabilities(reg.Model.Adapter.Capabilities()); err != nil {
+		return err
+	}
+	limit := min(agenthost.Bounds(reg.Declared).Defaults().MaxPendingBytes, v2HostMetadataBytes)
+	if need := modelMetadataBytes(reg); need > limit {
+		return fmt.Errorf("%w: model bridge host metadata needs %d bytes; MaxPendingBytes is %d", agent.ErrCapacity, need, limit)
+	}
+	return nil
 }
 
-// ValidateModelBridges checks every model-bridge registration at worker
-// startup, including one that is only the default Factory.
+// modelMetadataBytes encodes the registration's worst-case host envelope:
+// its name and declared limits, the snapshot quota, an accepted Started, and
+// the model state at maximum counters with the longest unavailable reason.
+func modelMetadataBytes(reg agenthost.Registration) int {
+	reason := "spend_budget"
+	for _, r := range realtime.Reasons() {
+		if len(r) > len(reason) {
+			reason = r
+		}
+	}
+	declared := reg.Declared
+	envelope := v2Envelope{Name: reg.Name, Contract: v2Contract, TaskKinds: reg.TaskKinds, Limits: &declared, Started: true,
+		Quota: &snapshotQuota{Version: 1, Balance: quotaBalance(0), At: time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.UTC)},
+		Model: &modelBridgeState{Adapter: reg.Model.Adapter.Name(), Generation: math.MaxUint64, Epoch: math.MaxUint64, Creates: math.MaxUint64, Unavailable: reason}}
+	metadata, err := json.Marshal(envelope)
+	if err != nil {
+		return math.MaxInt
+	}
+	return len(metadata)
+}
+
+// ValidateModelBridges checks every named model-bridge registration at
+// worker startup.
 func ValidateModelBridges(cfg Config) error {
 	for name, adapter := range modelAdapters(cfg.Agent) {
 		if err := validateModelRegistration(adapter.Registration, cfg.SplitCheckpoints); err != nil {
@@ -375,9 +398,10 @@ type modelOutcome struct {
 }
 
 // runModelSession opens the durable generation and runs it until it ends.
-// Network I/O never holds session.mu. The open context ends when the permit
-// lapses, the export fence is placed or the open deadline passes, and the
-// adapter calls Authorize for one last check immediately before its create.
+// Network I/O never holds session.mu. Until the adapter's Authorize passes,
+// immediately before the create's first byte, the open context ends when the
+// permit lapses or the export fence is placed; after it, only the session's
+// end or the open deadline ends it.
 func (s *session) runModelSession(generation uint64) modelOutcome {
 	s.mu.Lock()
 	m := s.unit.agent.v2.model
@@ -385,13 +409,21 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 	m.current = scope
 	m.playout.Reset(generation)
 	deadline := time.Now().Add(m.budget.OpenTimeout)
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithDeadline(s.ctx, deadline)
+	defer cancel()
+	// Authorize runs on the adapter's connection, immediately before the
+	// create's first byte. It and the export fence are both placed under
+	// session.mu, so a create is either refused or sent before the fence.
+	// The window slot is taken here, when the create is sent.
 	var out modelOutcome
 	request := realtime.OpenRequest{Scope: scope, Instructions: m.config.Instructions, Vendor: slices.Clone(m.config.Vendor), Authorize: func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		now := time.Now()
 		switch {
-		case m.current != scope || !s.modelPermitLocked(generation, now):
+		case ctx.Err() != nil || m.current != scope || !s.modelPermitLocked(generation, now):
 			return errors.New("model permit lapsed")
 		case !m.windowOpenLocked(now):
 			out.unavailable = "spend_budget"
@@ -401,12 +433,8 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 		m.pending, out.sent = 0, true
 		return nil
 	}}
-	s.mu.Unlock()
-
-	ctx, cancel := context.WithDeadline(s.ctx, deadline)
-	defer cancel()
 	opening := make(chan struct{})
-	go s.watchModelOpen(ctx, cancel, scope, opening)
+	go s.watchModelOpen(ctx, cancel, scope, &out, opening)
 	session, err := m.config.Adapter.Open(ctx, request, modelSink{s})
 	close(opening)
 	var failure *realtime.Failure
@@ -446,8 +474,12 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 }
 
 // watchModelOpen ends the open context as soon as the open is no longer
-// authorized: permit lapsed, fence placed, or scope ended.
-func (s *session) watchModelOpen(ctx context.Context, cancel context.CancelFunc, scope realtime.Scope, opening <-chan struct{}) {
+// authorized: permit lapsed, fence placed, or scope ended. Once Authorize
+// has passed, the create is sent and the watch ends: ADR 0021 "Freeze at
+// export" keeps a started model session through the fence, and only the
+// session's own end (a successful export closes it) or the open deadline
+// stops it. Canceling it would turn a sent create into an ambiguous one.
+func (s *session) watchModelOpen(ctx context.Context, cancel context.CancelFunc, scope realtime.Scope, out *modelOutcome, opening <-chan struct{}) {
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -459,8 +491,12 @@ func (s *session) watchModelOpen(ctx context.Context, cancel context.CancelFunc,
 		case <-ticker.C:
 		}
 		s.mu.Lock()
+		sent := out.sent
 		ok := s.unit.agent.v2.model.current == scope && s.modelPermitLocked(scope.Generation, time.Now())
 		s.mu.Unlock()
+		if sent {
+			return
+		}
 		if !ok {
 			cancel()
 			return

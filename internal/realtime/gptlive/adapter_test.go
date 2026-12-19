@@ -578,8 +578,11 @@ func TestAuthorizeRefusalSendsNoCreate(t *testing.T) {
 	if !errors.As(err, &f) {
 		t.Fatalf("Open = %v, want a failure", err)
 	}
-	if calls.Load() != 1 || h.fake.Requests() != 0 {
-		t.Fatalf("authorize calls %d, vendor requests %d; want 1 and 0", calls.Load(), h.fake.Requests())
+	// The headers may reach the vendor, but the declared body never does:
+	// the create handler never runs.
+	time.Sleep(100 * time.Millisecond)
+	if calls.Load() != 1 || len(h.fake.Creates()) != 0 {
+		t.Fatalf("authorize calls %d, creates %d; want 1 and 0", calls.Load(), len(h.fake.Creates()))
 	}
 	h2 := newHarness(t, gptlivefake.Options{}, Config{})
 	s, err := h2.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error { calls.Add(1); return nil }}, h2.sink)
@@ -589,5 +592,96 @@ func TestAuthorizeRefusalSendsNoCreate(t *testing.T) {
 	t.Cleanup(s.Close)
 	if calls.Load() != 2 || h2.fake.Requests() != 1 {
 		t.Fatalf("authorize calls %d, vendor requests %d; want 2 and 1", calls.Load(), h2.fake.Requests())
+	}
+}
+
+// heldDial holds the create's connection until release, and records whether
+// a connection was made.
+func heldDial(h *harness) (dialing chan struct{}, release chan struct{}, dialed *atomic.Bool) {
+	dialing, release, dialed = make(chan struct{}, 1), make(chan struct{}), &atomic.Bool{}
+	var d net.Dialer
+	h.adapter.client = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		select {
+		case dialing <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		c, err := d.DialContext(ctx, network, addr)
+		dialed.Store(err == nil)
+		return c, err
+	}}}
+	return dialing, release, dialed
+}
+
+// The host's last permit check runs on the create's connection, at the
+// first read of the request body: a transport hold before the first request
+// byte (here, the connection) comes before Authorize, so a fence placed
+// during the hold refuses the create and the vendor never handles one.
+func TestAuthorizeAfterConnection(t *testing.T) {
+	h := newHarness(t, gptlivefake.Options{}, Config{})
+	dialing, release, dialed := heldDial(h)
+	var fenced, onConnection atomic.Bool
+	var calls atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error {
+			calls.Add(1)
+			onConnection.Store(dialed.Load())
+			if fenced.Load() {
+				return errors.New("fenced")
+			}
+			return nil
+		}}, h.sink)
+		done <- err
+	}()
+	select {
+	case <-dialing:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("no connection attempt")
+	}
+	fenced.Store(true) // the export fence, placed while the transport waits
+	close(release)
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Open did not return")
+	}
+	var f *realtime.Failure
+	if !errors.As(err, &f) || f.Code != "not_authorized" {
+		t.Fatalf("Open = %v, want not_authorized", err)
+	}
+	if calls.Load() != 1 || !onConnection.Load() {
+		t.Fatalf("authorize calls %d, on the connection %v; want 1 and true", calls.Load(), onConnection.Load())
+	}
+	time.Sleep(100 * time.Millisecond)
+	if len(h.fake.Creates()) != 0 {
+		t.Fatalf("creates %d; want 0", len(h.fake.Creates()))
+	}
+}
+
+// TestAuthorizedBodySealedAfterDo: the transport may read the create body
+// after Do returns. A first read after seal must neither authorize (which
+// would count a create the host already treats as failed) nor send bytes.
+func TestAuthorizedBodySealedAfterDo(t *testing.T) {
+	calls := 0
+	b := &authorizedBody{r: strings.NewReader("{}"), authorize: func() error { calls++; return nil }}
+	b.seal()
+	if n, err := b.Read(make([]byte, 8)); !errors.Is(err, errNotAuthorized) || n != 0 || calls != 0 {
+		t.Fatalf("read after seal = %d, %v, authorize calls %d; want 0, errNotAuthorized, 0", n, err, calls)
+	}
+	// Authorized before Do returned: seal changes nothing, the body drains.
+	b = &authorizedBody{r: strings.NewReader("{}"), authorize: func() error { calls++; return nil }}
+	if n, err := b.Read(make([]byte, 1)); err != nil || n != 1 {
+		t.Fatalf("first read = %d, %v", n, err)
+	}
+	b.seal()
+	if n, err := b.Read(make([]byte, 8)); err != nil || n != 1 || calls != 1 {
+		t.Fatalf("read after seal = %d, %v, authorize calls %d; want 1, nil, 1", n, err, calls)
 	}
 }

@@ -3,6 +3,7 @@ package workerapp
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/relaishq/relais/internal/realtime"
@@ -53,10 +54,20 @@ func TestModelBridgeGate10StartupRefusals(t *testing.T) {
 	require.ErrorIs(t, err, agent.ErrIncompatibleAgent, "a model bridge takes no application factory")
 }
 
-// The review's 320-byte counterexample through the application entry point.
+// The worst-case host metadata check through the application entry point:
+// the 320-byte counterexample and a 1,734-character name are refused, a
+// short name at 1,024 bytes is accepted.
 func TestModelBridgeMetadataProfileAtStartup(t *testing.T) {
-	opts := Options{Agents: []Registration{{Name: "model/v1", Limits: agent.Limits{MaxPendingBytes: 320}, Model: &ModelBridge{Adapter: declaredAdapter{opusCaps()}}}}, DefaultAgent: "model/v1"}
-	_, err := registeredAgents(opts, "model/v1", mediaworker.SnapshotLimits{}, true)
-	require.ErrorIs(t, err, agent.ErrIncompatibleAgent)
-	require.ErrorContains(t, err, "full host metadata profile")
+	options := func(name string, pending int) Options {
+		return Options{Agents: []Registration{{Name: name, Limits: agent.Limits{MaxPendingBytes: pending}, Model: &ModelBridge{Adapter: declaredAdapter{opusCaps()}}}}, DefaultAgent: name}
+	}
+	_, err := registeredAgents(options("model/v1", 320), "model/v1", mediaworker.SnapshotLimits{}, true)
+	require.ErrorIs(t, err, agent.ErrCapacity)
+	require.ErrorContains(t, err, "model bridge host metadata")
+	_, err = registeredAgents(options("model/v1", 1024), "model/v1", mediaworker.SnapshotLimits{}, true)
+	require.NoError(t, err)
+	long := strings.Repeat("m", 1734)
+	_, err = registeredAgents(options(long, 2048), long, mediaworker.SnapshotLimits{}, true)
+	require.ErrorIs(t, err, agent.ErrCapacity)
+	require.ErrorContains(t, err, "model bridge host metadata")
 }

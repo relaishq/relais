@@ -43,9 +43,12 @@ type modelGateStore struct {
 	refusals      int
 	renewed       int
 	// holdRenew, when set, holds the next renewal in flight until it is
-	// closed; heldRenew is closed when one is held.
-	holdRenew chan struct{}
-	heldRenew chan struct{}
+	// closed; heldRenew is closed when one is held. The held renewal then
+	// runs as a delayed reply, past the worker's own request timeout, and
+	// reports its result on heldResult.
+	holdRenew  chan struct{}
+	heldRenew  chan struct{}
+	heldResult chan error
 }
 
 // storedHost is the part of the v2 host envelope the gates read: the actor's
@@ -80,20 +83,20 @@ func (s *modelGateStore) Claim(ctx context.Context, id string, worker sessionsto
 
 func (s *modelGateStore) Renew(ctx context.Context, lease sessionstore.Lease, ttl time.Duration) (sessionstore.Lease, error) {
 	s.mu.Lock()
-	withhold, hold, held := s.withholdRenew, s.holdRenew, s.heldRenew
+	withhold, hold, held, result := s.withholdRenew, s.holdRenew, s.heldRenew, s.heldResult
 	if hold != nil {
 		s.holdRenew = nil
 	}
 	s.mu.Unlock()
-	if withhold {
+	if hold == nil && withhold {
 		return sessionstore.Lease{}, errGateWithheld
 	}
 	if hold != nil {
 		close(held)
-		select {
-		case <-hold:
-		case <-ctx.Done():
-		}
+		<-hold // every test releases its hold on cleanup
+		renewed, err := s.Memory.Renew(context.WithoutCancel(ctx), lease, ttl)
+		result <- err
+		return renewed, err
 	}
 	renewed, err := s.Memory.Renew(ctx, lease, ttl)
 	if err == nil {
@@ -516,7 +519,7 @@ func (l *createLog) snapshot() ([]time.Time, []uint64, []uint64) {
 type heldOpen struct {
 	realtime.Adapter
 	once    sync.Once
-	entered chan context.Context
+	entered chan context.Context // buffered: the send never waits for the test
 	release chan struct{}
 }
 
@@ -536,7 +539,7 @@ func TestModelBridgeGate5PermitRecheckedAtCreate(t *testing.T) {
 		fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey})
 		require.NoError(t, err)
 		t.Cleanup(fake.Close)
-		held := &heldOpen{Adapter: gptAdapter(t, fake.URL), entered: make(chan context.Context), release: make(chan struct{})}
+		held := &heldOpen{Adapter: gptAdapter(t, fake.URL), entered: make(chan context.Context, 1), release: make(chan struct{})}
 		r := startModelRig(t, held, modelRigConfig{})
 		var released sync.Once
 		release := func() { released.Do(func() { close(held.release) }) }
@@ -640,64 +643,77 @@ func TestModelBridgeGate5LocalAdmissionRefusal(t *testing.T) {
 func TestModelBridgeGate6SameTenureRetry(t *testing.T) {
 	const backoff = time.Second
 	var (
-		r      modelRig
-		mu     sync.Mutex
-		drop1  time.Time
-		holdG2 = make(chan struct{})
+		r       modelRig
+		mu      sync.Mutex
+		closed1 time.Time
+		holdG2  = make(chan struct{})
 	)
 	log := &createLog{r: &r}
-	m := realtimetest.FixtureM(5, realtimetest.TOC20ms)
-	fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey, Output: m, Fault: gptlivefake.FaultDropAfterOutput, Generation: log.generation,
+	// Generation 2 speaks its own packet, never part of M; the old
+	// generation's packet is injected later through its stale scope.
+	all := realtimetest.FixtureM(7, realtimetest.TOC20ms)
+	m, staleMark, currentMark := all[:5], all[5], all[6]
+	fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey, Fault: gptlivefake.FaultDropAfterOutput, Generation: log.generation,
+		OutputFor: func(create int) [][]byte {
+			if create == 2 {
+				return [][]byte{currentMark}
+			}
+			return m
+		},
 		BeforeDrop: func(create int) {
-			switch create {
-			case 1:
-				mu.Lock()
-				drop1 = time.Now()
-				mu.Unlock()
-			case 2:
+			if create == 2 {
 				<-holdG2
+			}
+		},
+		AfterDrop: func(create int) {
+			if create == 1 {
+				mu.Lock()
+				closed1 = time.Now() // the backoff starts at the actual close
+				mu.Unlock()
 			}
 		}})
 	require.NoError(t, err)
 	t.Cleanup(fake.Close)
-	t.Cleanup(func() { close(holdG2) })
 	adapter := &openRecorder{Adapter: gptAdapter(t, fake.URL)}
 	r = startModelRig(t, adapter, modelRigConfig{renew: 100 * time.Millisecond, budget: mediaworker.ModelBridgeConfig{CreatesPerWindow: 3, Backoff: []time.Duration{backoff}}})
+	var g2Released sync.Once
+	releaseG2 := func() { g2Released.Do(func() { close(holdG2) }) }
+	t.Cleanup(releaseG2) // before the harness and the fake close
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	call := r.dial(t, ctx, 0)
 
-	waitFor(t, 15*time.Second, "generation 2 live after the first connection loss", func() bool {
-		s := r.status(t, call)
-		return s.Generation == 2 && s.Live
+	currentHash, staleHash := realtimetest.Hashes([][]byte{currentMark})[0], realtimetest.Hashes([][]byte{staleMark})[0]
+	waitFor(t, 15*time.Second, "generation 2's own packet reached the caller over RTP", func() bool {
+		return slices.Contains(call.ReceivedAudio(), currentHash)
 	})
+	status := r.status(t, call)
+	require.Equal(t, uint64(2), status.Generation)
+	require.True(t, status.Live)
 	times, _, _ := log.snapshot()
 	require.Len(t, times, 2)
 	mu.Lock()
-	require.GreaterOrEqual(t, times[1].Sub(drop1), backoff, "the retry waited for its backoff")
+	require.False(t, closed1.IsZero(), "generation 1's connection was closed")
+	require.GreaterOrEqual(t, times[1].Sub(closed1), backoff, "the retry waited for its backoff after the close")
 	mu.Unlock()
 	opens := adapter.recorded()
 	require.Len(t, opens, 2)
 	old, current := opens[0], opens[1]
 	require.Equal(t, uint64(1), old.scope.Generation)
+	require.Equal(t, uint64(2), current.scope.Generation)
 	require.Equal(t, old.scope.Epoch, current.scope.Epoch, "same tenure, same epoch")
 
-	// Untimed payloads with 10 ms framing, never part of M: each would play
-	// at once if accepted.
-	marks := realtimetest.FixtureM(2, realtimetest.TOC10ms)
-	staleHash, currentHash := realtimetest.Hashes(marks[:1])[0], realtimetest.Hashes(marks[1:])[0]
+	// An untimed packet would play at once if accepted.
 	before := r.status(t, call).StaleCallbacks
-	old.sink.Audio(old.scope, realtime.Packet{Payload: marks[0]})
-	current.sink.Audio(current.scope, realtime.Packet{Payload: marks[1]})
-	waitFor(t, 2*time.Second, "generation 2's packet reached the caller", func() bool { return slices.Contains(call.ReceivedAudio(), currentHash) })
+	old.sink.Audio(old.scope, realtime.Packet{Payload: staleMark})
 	time.Sleep(300 * time.Millisecond)
 	require.False(t, slices.Contains(call.ReceivedAudio(), staleHash), "the old generation's packet never reached the caller")
 	require.Equal(t, before+1, r.status(t, call).StaleCallbacks)
-	holdG2 <- struct{}{} // controls done: generation 2 drops
+	releaseG2() // controls done: generation 2 drops
 
 	waitFor(t, 20*time.Second, "model_unavailable after the window budget", func() bool { return r.status(t, call).Unavailable != "" })
 	time.Sleep(time.Second)
-	status := r.status(t, call)
+	status = r.status(t, call)
 	require.Equal(t, "spend_budget", status.Unavailable)
 	require.Equal(t, uint64(3), status.Creates)
 	require.Equal(t, 3, fake.Requests(), "no create beyond the budget")
@@ -710,19 +726,22 @@ func TestModelBridgeGate6SameTenureRetry(t *testing.T) {
 }
 
 // Gate 6: a new generation cannot borrow a renewal issued before its
-// intent. A renewal is held in flight, then succeeds after every later
-// renewal has started failing. Two cases: the held renewal spans the end of
-// generation 1, or it spans generation 2's intent.
+// intent. A renewal is held in flight, then succeeds as a delayed reply
+// while the next renewal is held. Two cases: the held renewal spans the end
+// of generation 1, or it spans generation 2's intent.
 func TestModelBridgeGate6RetryCannotBorrowRenewal(t *testing.T) {
 	type rig struct {
-		r      modelRig
-		log    *createLog
-		call   *Call
-		fake   *gptlivefake.Server
-		dropG1 chan struct{}
+		r       modelRig
+		log     *createLog
+		call    *Call
+		fake    *gptlivefake.Server
+		dropG1  chan struct{}
+		dropped sync.Once
+		drop    func() // lets generation 1 drop; idempotent
 	}
 	start := func(t *testing.T, backoff time.Duration) *rig {
 		g := &rig{dropG1: make(chan struct{})}
+		g.drop = func() { g.dropped.Do(func() { close(g.dropG1) }) }
 		g.log = &createLog{r: &g.r}
 		fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey, Output: realtimetest.FixtureM(3, realtimetest.TOC20ms), Fault: gptlivefake.FaultDropAfterOutput,
 			Generation: g.log.generation, BeforeDrop: func(create int) {
@@ -734,55 +753,84 @@ func TestModelBridgeGate6RetryCannotBorrowRenewal(t *testing.T) {
 		t.Cleanup(fake.Close)
 		g.fake = fake
 		g.r = startModelRig(t, gptAdapter(t, fake.URL), modelRigConfig{budget: mediaworker.ModelBridgeConfig{Backoff: []time.Duration{backoff}}})
+		t.Cleanup(g.drop) // a failed test must not leave the fake waiting
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		t.Cleanup(cancel)
 		g.call = g.r.dial(t, ctx, 0)
 		waitFor(t, 10*time.Second, "generation 1 live", func() bool { return g.r.status(t, g.call).Live })
 		return g
 	}
-	holdNextRenewal := func(t *testing.T, r modelRig) func() {
-		hold, held := make(chan struct{}), make(chan struct{})
+	// armRenewalHold holds the next renewal in flight. release lets it
+	// succeed as a delayed reply; result reports that it did.
+	armRenewalHold := func(t *testing.T, r modelRig) (release func(), result func() error, held chan struct{}) {
+		hold, done := make(chan struct{}), make(chan error, 1)
+		held = make(chan struct{})
 		var released sync.Once
-		t.Cleanup(func() { released.Do(func() { close(hold) }) }) // a failed test must not hold a renewal
-		r.store.set(func(s *modelGateStore) { s.holdRenew, s.heldRenew = hold, held })
+		release = func() { released.Do(func() { close(hold) }) }
+		t.Cleanup(release) // a failed test must not hold a renewal
+		r.store.set(func(s *modelGateStore) { s.holdRenew, s.heldRenew, s.heldResult = hold, held, done })
+		return release, func() error {
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(5 * time.Second):
+				return errors.New("the held renewal never returned")
+			}
+		}, held
+	}
+	holdNextRenewal := func(t *testing.T, r modelRig) (release func(), result func() error) {
+		release, result, held := armRenewalHold(t, r)
 		select {
 		case <-held:
 		case <-time.After(3 * time.Second):
 			t.Fatal("no renewal started")
 		}
-		return func() { released.Do(func() { close(hold) }) }
+		return release, result
 	}
-	finish := func(t *testing.T, g *rig, release func()) {
-		g.r.store.set(func(s *modelGateStore) { s.withholdRenew = true })
-		release() // the held renewal succeeds; every later one fails
-		time.Sleep(3 * time.Second)
+	// finish lets the held renewal succeed while the next renewal is held in
+	// turn, so nothing else grants or revokes a permit: the stale reply must
+	// grant nothing. Then renewals resume.
+	finish := func(t *testing.T, g *rig, release func(), result func() error, generation uint64) {
+		releaseNext, resultNext, heldNext := armRenewalHold(t, g.r)
+		release()
+		require.NoError(t, result(), "the held renewal itself succeeded")
+		select {
+		case <-heldNext:
+		case <-time.After(3 * time.Second):
+			t.Fatal("no renewal after the held one")
+		}
+		time.Sleep(time.Second) // the worker has applied the stale reply; an intent would follow within 10 ms
+		require.Equal(t, generation, g.r.status(t, g.call).Generation, "the stale reply wrote no intent")
 		require.Len(t, g.fake.Creates(), 1, "generation 2 waits for a renewal issued after its intent")
-		g.r.store.set(func(s *modelGateStore) { s.withholdRenew = false })
+		releaseNext()
+		require.NoError(t, resultNext())
 		waitFor(t, 10*time.Second, "generation 2 after renewals resume", func() bool { return len(g.fake.Creates()) == 2 })
 		_, gens, _ := g.log.snapshot()
 		require.Equal(t, []uint64{1, 2}, gens)
 	}
 	t.Run("across-scope-end", func(t *testing.T) {
 		g := start(t, 300*time.Millisecond)
-		hold := holdNextRenewal(t, g.r)
-		close(g.dropG1)
+		release, result := holdNextRenewal(t, g.r)
+		g.drop()
 		waitFor(t, time.Second, "generation 1 ended", func() bool { return !g.r.status(t, g.call).Live })
 		// The end of generation 1 revoked its permit, and the only renewal
 		// is held: no intent for generation 2 past its backoff.
-		time.Sleep(time.Second)
+		time.Sleep(500 * time.Millisecond)
 		require.Equal(t, uint64(1), g.r.status(t, g.call).Generation, "no intent on a revoked permit")
-		finish(t, g, hold)
+		// The held renewal started before the scope ended, for the same
+		// generation: only the grant sequence tells its reply is stale.
+		finish(t, g, release, result, 1)
 	})
 	t.Run("across-intent", func(t *testing.T) {
 		g := start(t, 2500*time.Millisecond)
-		close(g.dropG1)
+		g.drop()
 		waitFor(t, time.Second, "generation 1 ended", func() bool { return !g.r.status(t, g.call).Live })
 		renewed := g.r.store.renewals()
 		waitFor(t, 2*time.Second, "a renewal after generation 1 ended", func() bool { return g.r.store.renewals() > renewed })
-		hold := holdNextRenewal(t, g.r) // starts before generation 2's intent
+		release, result := holdNextRenewal(t, g.r) // starts before generation 2's intent
 		require.Equal(t, uint64(1), g.r.status(t, g.call).Generation, "precondition: held before the intent")
 		waitFor(t, 3*time.Second, "generation 2 intent while the renewal is held", func() bool { return g.r.status(t, g.call).Generation == 2 })
-		finish(t, g, hold)
+		finish(t, g, release, result, 2)
 	})
 }
 

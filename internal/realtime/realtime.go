@@ -92,10 +92,12 @@ type OpenRequest struct {
 	History      []HistoryItem // committed, oldest first, already trimmed to Capabilities.History
 	Video        *VideoFormat  // the call's fixed selection; nil means none
 	Vendor       json.RawMessage
-	// Authorize, when set, is called immediately before the adapter sends
-	// its vendor create request, after any local setup such as ICE
-	// gathering. A non-nil error means the adapter sends nothing and Open
-	// fails. The host uses it to recheck its permit at the last moment.
+	// Authorize, when set, is called once, on the connection that carries
+	// the vendor create request, immediately before its first byte is
+	// written: after local setup such as ICE gathering, after the TCP
+	// connection and TLS. A non-nil error means the adapter writes no
+	// request and Open fails. The host rechecks its permit there and counts
+	// the create as sent when it passes.
 	Authorize func() error
 }
 
