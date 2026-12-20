@@ -2,7 +2,10 @@ package mediaworker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/netip"
 	"strings"
 	"sync"
@@ -112,6 +115,66 @@ func TestModelBridgeMetadataFitsPendingLimit(t *testing.T) {
 	_, err = New(config(long, v2HostMetadataBytes))
 	require.ErrorIs(t, err, agent.ErrCapacity)
 	require.ErrorContains(t, err, "model bridge host metadata")
+}
+
+// A spend window of more creates than host metadata has bytes is refused at
+// startup, before its worst case is built (Codex R2).
+func TestModelBridgeRefusesUnboundedSpendWindow(t *testing.T) {
+	f := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: agenthost.ModelBridgeFactory,
+		Model: &agenthost.ModelBridge{Adapter: namedModelAdapter{"raw-opus-ws/v1", opusModelCaps()}}})
+	_, err := New(modelWorkerConfig(AgentConfig{Registrations: map[string]legacy.Factory{"model/v1": f}, ModelBridge: ModelBridgeConfig{CreatesPerWindow: math.MaxInt}}))
+	require.ErrorIs(t, err, agent.ErrCapacity)
+	require.ErrorContains(t, err, "spend window")
+}
+
+// Control receipts are admitted only next to the model bridge state's worst
+// case (Codex R2): the state grows after admission, as generations, window
+// creates and the caller clock are written, and restore enforces
+// MaxPendingBytes. With room for that worst case and less than one receipt,
+// a control is refused; with room for one receipt, every control admitted
+// leaves room for the worst case, so every later checkpoint restores.
+func TestModelBridgeControlReservesModelState(t *testing.T) {
+	registration := func(adapter realtime.Adapter) agenthost.Registration {
+		f := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: agenthost.ModelBridgeFactory, Model: &agenthost.ModelBridge{Adapter: adapter}})
+		return f("").(*agenthost.Adapter).Registration
+	}
+	worst := modelMetadataBytes(registration(newScriptAdapter(opusModelCaps())), ModelBridgeConfig{})
+	one := controlMetadataBytes(1)
+	for name, pending := range map[string]int{"no room": worst + one/2, "one receipt": worst + 2*one} {
+		t.Run(name, func(t *testing.T) {
+			adapter := newScriptAdapter(opusModelCaps())
+			w, s := startModelWorkerBounds(t, adapter, ModelBridgeConfig{}, agenthost.Bounds{MaxPendingBytes: pending})
+			liveModel(t, adapter, s)
+			accepted := 0
+			for seq := uint64(1); seq <= 3; seq++ {
+				_, err := w.AgentControl(context.Background(), s.id, agent.ControlMessage{ID: fmt.Sprint(seq), Sequence: seq, Name: "note"})
+				if err != nil {
+					require.True(t, errors.Is(err, agent.ErrCapacity) || errors.Is(err, agent.ErrControlUnsupported), "control %d: %v", seq, err)
+					break
+				}
+				accepted++
+				var envelope v2Envelope
+				require.Eventually(t, func() bool {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					d := s.unit.checkpoint.durableAgent.V2
+					if d != nil && d.ControlHigh == seq {
+						envelope = withWorstModel(s, *d)
+					}
+					return d != nil && d.ControlHigh == seq
+				}, 5*time.Second, 5*time.Millisecond, "control %d is checkpointed", seq)
+				metadata, err := json.Marshal(envelope)
+				require.NoError(t, err)
+				require.LessOrEqual(t, len(metadata), pending, "control %d leaves room for the bridge state's worst case", seq)
+			}
+			t.Logf("MaxPendingBytes %d (worst case %d, one receipt %d): %d controls admitted", pending, worst, one, accepted)
+			if name == "no room" {
+				require.Zero(t, accepted)
+			} else {
+				require.Positive(t, accepted)
+			}
+		})
+	}
 }
 
 // startModelWorker runs one relayed worker with adapter as its model bridge

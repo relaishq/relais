@@ -349,16 +349,18 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 		_ = json.NewDecoder(io.LimitReader(resp.Body, maxErrorReply)).Decode(&e)
 		return "", "", realtime.HTTPFailure(resp.StatusCode, a.errorCode(e))
 	}
-	// A 201 means the vendor started a billed session. A body lost after the
-	// headers, by a read error or by EOF before any JSON, is an ambiguous
-	// create (ADR 0021 "Ambiguous create").
+	// A 201 means the vendor started a billed session. Any reply this side
+	// cannot use leaves that session unknown here, so it is an ambiguous
+	// create (ADR 0021 "Ambiguous create"): a body lost after the headers,
+	// by a read error, or cut short at a close-delimited EOF so it does not
+	// parse; or a body that parses without the session.
 	replyBody, err := io.ReadAll(io.LimitReader(resp.Body, maxCreateReply+1))
-	if err != nil || len(replyBody) == 0 {
+	var reply createReply
+	if err != nil || json.Unmarshal(replyBody, &reply) != nil {
 		return "", "", realtime.NewFailure(realtime.ReasonBillingUncertain, "reply_lost")
 	}
-	var reply createReply
-	if len(replyBody) > maxCreateReply || json.Unmarshal(replyBody, &reply) != nil || reply.Session.ID == "" || reply.Transport.SDP == "" {
-		return "", "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
+	if len(replyBody) > maxCreateReply || reply.Session.ID == "" || reply.Transport.SDP == "" {
+		return "", "", realtime.NewFailure(realtime.ReasonBillingUncertain, "malformed_answer")
 	}
 	return reply.Session.ID, reply.Transport.SDP, nil
 }

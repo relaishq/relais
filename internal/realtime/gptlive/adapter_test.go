@@ -505,9 +505,12 @@ func TestPeerReflexiveCandidatesAreFiltered(t *testing.T) {
 	})
 }
 
-// A reply lost after the 201 headers may hide a billed session.
+// A reply lost after the 201 headers may hide a billed session, also when
+// a body without a declared length is cut short and ends at an ordinary
+// EOF.
 func TestLostReplyAfterHeaders(t *testing.T) {
-	for name, fault := range map[string]gptlivefake.Fault{"after headers": gptlivefake.FaultLostReplyAfterHeaders, "mid body": gptlivefake.FaultLostReplyMidBody} {
+	for name, fault := range map[string]gptlivefake.Fault{"after headers": gptlivefake.FaultLostReplyAfterHeaders, "mid body": gptlivefake.FaultLostReplyMidBody,
+		"close-delimited": gptlivefake.FaultLostReplyCloseDelimited} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, gptlivefake.Options{Fault: fault}, Config{})
 			assertOpenFailure(t, h, realtime.ReasonBillingUncertain, "reply_lost")

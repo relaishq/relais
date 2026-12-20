@@ -221,16 +221,11 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		s.unit.observeStoreClock(now, sent)
 		if h.model != nil {
 			// The transfer committed before this read, which the store took
-			// no later than its reply's arrival: the transfer's store time
-			// plus the permit cap has passed by this local deadline. A create
-			// the predecessor may still have open ends by its durable
-			// deadline, mapped at the same lower bound on the store's time,
-			// so it falls no earlier here than in the store.
+			// no later than its reply's arrival. The predecessor's permit
+			// and a create it may still have open end before the waits
+			// placed from this reading (takeoverWaits).
 			clock := moveClock{local: s.unit.storeClockAt, store: s.unit.storeClock}
-			h.model.replaceAfter = clock.local.Add(BridgePermitCap)
-			if at := h.model.state.NotBefore; !at.IsZero() {
-				h.model.notBefore = clock.local.Add(at.Sub(clock.store))
-			}
+			h.model.replaceAfter, h.model.notBefore = takeoverWaits(clock, h.model.state.NotBefore)
 			if move != nil && move.Model != nil {
 				h.model.restoreModelMoveTime(move.Model, clock)
 			} else if move == nil {
@@ -649,7 +644,7 @@ func modelStateEqual(a, b *modelBridgeState) bool {
 	}
 	return a.Version == b.Version && a.Adapter == b.Adapter && a.Generation == b.Generation && a.Epoch == b.Epoch && a.Creates == b.Creates &&
 		a.Unavailable == b.Unavailable && a.Started == b.Started && a.Attempt == b.Attempt && a.NotBefore.Equal(b.NotBefore) &&
-		slices.EqualFunc(a.Recent, b.Recent, time.Time.Equal)
+		slices.EqualFunc(a.Recent, b.Recent, func(x, y modelCreate) bool { return x.Generation == y.Generation && x.At.Equal(y.At) })
 }
 
 func limitsEqual(a, b *agent.Limits) bool {

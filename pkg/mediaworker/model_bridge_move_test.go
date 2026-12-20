@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -333,7 +334,7 @@ func TestModelBridgeMoveExpiryWait(t *testing.T) {
 			target.mu.Unlock()
 			require.True(t, view.permit && view.started, "precondition: only the predecessor gate is missing")
 			require.Equal(t, uint64(1), view.generation, "no generation intent while the predecessor may hold a permit")
-			clock.add(BridgePermitCap)
+			clock.add(slewLonger(BridgePermitCap)) // the permit cap, outlasted under clock slew
 			next := rig.adapters[1].next(t)
 			t.Cleanup(next.session.Close)
 			require.Equal(t, uint64(2), next.req.Scope.Generation)
@@ -369,7 +370,7 @@ func TestModelBridgeMoveChainedExpiryWait(t *testing.T) {
 		t.Fatal("the target opened before the first owner's permit expired")
 	case <-time.After(2500 * time.Millisecond):
 	}
-	clock.add(BridgePermitCap)
+	clock.add(slewLonger(BridgePermitCap)) // the permit cap, outlasted under clock slew
 	next := rig.adapters[0].next(t)
 	t.Cleanup(next.session.Close)
 	require.Equal(t, uint64(2), next.req.Scope.Generation)
@@ -879,7 +880,21 @@ func TestModelBridgeMoveRejectsMalformedModelState(t *testing.T) {
 			m.Version, m.Started, m.Recent, m.Clock, m.At = 0, false, nil, nil, time.Time{}
 		},
 		"old-state-format": func(s *snapshot) { s.State.Agent.V2.Model.Version = 0 },
-		"future-create":    func(s *snapshot) { s.AgentMoveOnly.Model.Recent[0] = -time.Second },
+		"creates-above-generations": func(s *snapshot) {
+			m := s.State.Agent.V2.Model
+			m.Generation, m.Creates = 1, math.MaxUint64
+		},
+		"window-above-limit": func(s *snapshot) {
+			m := s.State.Agent.V2.Model
+			m.Generation, m.Creates = 4, 4
+			m.Recent = []modelCreate{{1, m.Recent[0].At}, {2, m.Recent[0].At}, {3, m.Recent[0].At}, {4, m.Recent[0].At}}
+		},
+		"window-out-of-order": func(s *snapshot) {
+			m := s.State.Agent.V2.Model
+			m.Recent = append(m.Recent, m.Recent[0])
+		},
+		"zero-clock-due": func(s *snapshot) { s.State.Agent.V2.Model.Clock = &modelStoreClock{TS: 1} },
+		"future-create":  func(s *snapshot) { s.AgentMoveOnly.Model.Recent[0] = -time.Second },
 		"extra-creates": func(s *snapshot) {
 			m := s.AgentMoveOnly.Model
 			m.Recent = append(m.Recent, 0, 0)

@@ -54,6 +54,10 @@ const (
 	// FaultLostReplyMidBody starts the session and drops the connection
 	// halfway through the 201 body.
 	FaultLostReplyMidBody
+	// FaultLostReplyCloseDelimited starts the session and sends half of a
+	// 201 body that declares no length, then closes: the reader sees an
+	// ordinary EOF.
+	FaultLostReplyCloseDelimited
 )
 
 type Transcript struct {
@@ -345,17 +349,21 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply, _ := json.Marshal(map[string]any{"session": map[string]string{"id": id}, "transport": map[string]string{"type": "webrtc", "sdp": answer}})
-	if s.opts.Fault == FaultLostReplyAfterHeaders || s.opts.Fault == FaultLostReplyMidBody {
+	if s.opts.Fault == FaultLostReplyAfterHeaders || s.opts.Fault == FaultLostReplyMidBody || s.opts.Fault == FaultLostReplyCloseDelimited {
 		// The session exists; the connection ends after the status line, or
-		// halfway through a body whose length was announced.
+		// halfway through a body whose length was announced, or halfway
+		// through one that ends at the close.
 		conn, _, err := w.(http.Hijacker).Hijack()
 		if err != nil {
 			return
 		}
 		head := "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\n"
-		if s.opts.Fault == FaultLostReplyMidBody {
+		switch s.opts.Fault {
+		case FaultLostReplyMidBody:
 			head += "Content-Length: " + strconv.Itoa(len(reply)) + "\r\n\r\n" + string(reply[:len(reply)/2])
-		} else {
+		case FaultLostReplyCloseDelimited:
+			head += "\r\n" + string(reply[:len(reply)/2])
+		default:
 			head += "\r\n"
 		}
 		_, _ = conn.Write([]byte(head))

@@ -66,16 +66,18 @@ func (host acceptedEvents) control(m agent.ControlMessage, mode eventMode) (agen
 	limit := min(s.unit.agent.v2.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes)
 	// A small declared limit can shorten the sparse window. Only acknowledged
 	// prefixes may be compacted; a full unacknowledged window refuses admission.
-	for v2MetadataCharge(candidate, limit) > limit && len(next.Controls) > 0 && next.Controls[0].Sequence <= ack {
+	// Receipts stay after admission while model bridge state still grows,
+	// so its worst case is charged.
+	for v2MetadataCharge(withWorstModel(s, candidate), limit) > limit && len(next.Controls) > 0 && next.Controls[0].Sequence <= ack {
 		next.ControlFloor = next.Controls[0].Sequence
 		next.Controls = next.Controls[1:]
 		candidate = next
 		stageControl(&candidate, event)
 	}
-	wire, _ := json.Marshal(candidate)
+	wire, _ := json.Marshal(withWorstModel(s, candidate))
 	// Callback-local Data shares pending bytes by its real JSON encoding.
 	data, _ := json.Marshal(m.Data)
-	if v2MetadataCharge(candidate, limit) > limit || len(wire)+len(data) > limit {
+	if v2MetadataCharge(withWorstModel(s, candidate), limit) > limit || len(wire)+len(data) > limit {
 		return agent.ControlReceipt{}, agent.ErrCapacity
 	}
 	// Pruning is transaction-local. No observer, rollback or callback sees a

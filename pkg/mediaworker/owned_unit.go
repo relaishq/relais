@@ -66,11 +66,17 @@ func (u *ownedUnit) storeNow() (now time.Time, ok bool) {
 
 // storeLatest is an upper bound on the store's time now: the store read its
 // clock no earlier than the request started, so the local time since then
-// covers the reply's delay as well. A time published for a later owner to
-// wait out uses it.
+// covers the reply's delay as well, and storeClockResolution covers a
+// reading truncated to the store's resolution. A time published for a later
+// owner to wait out uses it.
 func (u *ownedUnit) storeLatest() (now time.Time, ok bool) {
 	if u.storeClockSent.IsZero() {
 		return time.Time{}, false
 	}
-	return u.storeClock.Add(time.Since(u.storeClockSent)), true
+	return u.storeClock.Add(time.Since(u.storeClockSent) + storeClockResolution), true
 }
+
+// storeClockResolution is the store clock's resolution: Redis reports its
+// time truncated to the millisecond, so a reading can be up to this much
+// behind the store's time.
+const storeClockResolution = time.Millisecond

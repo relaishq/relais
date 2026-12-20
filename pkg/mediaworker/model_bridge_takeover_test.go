@@ -7,13 +7,16 @@ package mediaworker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/componentcodec"
 	"github.com/relaishq/relais/internal/realtime"
 	"github.com/relaishq/relais/internal/realtime/realtimetest"
 	legacy "github.com/relaishq/relais/pkg/agent"
@@ -142,9 +145,7 @@ func TestModelBridgeTakeoverAmbiguousCreateWaits(t *testing.T) {
 	var notBefore time.Time
 	readModel(target, func(m *modelHost) { restored, notBefore = m.state, m.notBefore })
 	require.Equal(t, uint64(1), restored.Creates, "the create in flight counts as possibly billed")
-	// The in-memory store's clock is this host's wall clock; the worker
-	// clock is monotonic. The two differ by microseconds.
-	require.False(t, notBefore.Before(openBy.Add(-time.Millisecond)), "the old create's deadline, on this worker's clock, %s early", openBy.Sub(notBefore))
+	require.False(t, notBefore.Before(openBy), "the old create's deadline, on this worker's clock, %s early", openBy.Sub(notBefore))
 	clock := frozenClock(target)
 	_, _, _, replaceAfter := takeoverView(target)
 	clock.set(replaceAfter) // the permit expiry has passed; only the open deadline is left
@@ -289,9 +290,18 @@ func TestModelBridgeTakeoverDelayedClockReply(t *testing.T) {
 	t.Cleanup(sync.OnceFunc(func() { close(hold) }))
 	sent := rig.adapters[0].next(t)
 	t.Cleanup(sent.session.Close)
-	var openBy time.Time
+	var openBy, published time.Time
 	var attempt uint64
-	readModel(rig.source, func(m *modelHost) { openBy, attempt = m.openBy, m.state.Attempt })
+	readModel(rig.source, func(m *modelHost) { openBy, attempt, published = m.openBy, m.state.Attempt, m.state.NotBefore })
+	// The in-memory store's clock is this host's wall clock, so the store's
+	// time at the arm is the wall reading of the arm's local time, openBy
+	// less the open's shortened span. The published deadline is that time
+	// plus the span at least. storeLatest's millisecond for the store's
+	// resolution also covers the microseconds by which this host's wall and
+	// monotonic clocks can drift apart.
+	span := time.Duration(min(attempt, modelMaxAllowance)+1) * 3 * time.Second
+	armedAt := openBy.Add(-slewShorter(span))
+	require.False(t, published.Before(armedAt.Add(span)), "the published deadline is %s early", armedAt.Add(span).Sub(published))
 	require.Eventually(t, func() bool {
 		rig.source.mu.Lock()
 		defer rig.source.mu.Unlock()
@@ -303,7 +313,7 @@ func TestModelBridgeTakeoverDelayedClockReply(t *testing.T) {
 	target, _ := rig.takeover(t, 1)
 	var notBefore time.Time
 	readModel(target, func(m *modelHost) { notBefore = m.notBefore })
-	require.False(t, notBefore.Before(openBy.Add(-time.Millisecond)), "the deadline falls %s before the source's open ends", openBy.Sub(notBefore))
+	require.False(t, notBefore.Before(openBy), "the deadline falls %s before the source's open ends", openBy.Sub(notBefore))
 	clock := frozenClock(target)
 	_, _, _, replaceAfter := takeoverView(target)
 	clock.set(replaceAfter)
@@ -313,18 +323,23 @@ func TestModelBridgeTakeoverDelayedClockReply(t *testing.T) {
 	require.False(t, next.authorized.Before(openBy), "authorized %s before the source's open ended", openBy.Sub(next.authorized))
 }
 
-// stepStore offsets the store clock the workers read and, once armed, holds
-// the reply of the next component commit after the commit landed, within
-// the commit's timeout.
+// stepStore offsets the store clock the workers read and, once armed with
+// an attempt, holds the reply of the commit that clears that attempt's open
+// deadline after the commit landed, within the commit's timeout.
 type stepStore struct {
 	*clockStore
-	holdNext atomic.Bool
+	holdClearing atomic.Uint64
 }
 
 func (s *stepStore) CommitComponents(ctx context.Context, lease sessionstore.Lease, c sessionstore.ComponentCommit) (sessionstore.ComponentTuple, error) {
 	tuple, err := s.clockStore.CommitComponents(ctx, lease, c)
-	if s.holdNext.CompareAndSwap(true, false) {
-		time.Sleep(1900 * time.Millisecond)
+	if attempt := s.holdClearing.Load(); err == nil && attempt != 0 {
+		value, _, decodeErr := componentcodec.UnmarshalTransport(c.Components.Transport)
+		var host v2Envelope
+		if decodeErr == nil && json.Unmarshal(value.Host, &host) == nil && host.Model != nil && host.Model.Attempt == attempt && host.Model.NotBefore.IsZero() &&
+			s.holdClearing.CompareAndSwap(attempt, 0) {
+			time.Sleep(1900 * time.Millisecond)
+		}
 	}
 	return tuple, err
 }
@@ -333,10 +348,13 @@ func (s *stepStore) CommitComponents(ctx context.Context, lease sessionstore.Lea
 // store clock steps back, and the checkpoint that clears the open deadline
 // lands while its reply is late. The retry's attempt has an earlier
 // deadline than the last acknowledged checkpoint holds, and the store holds
-// none. The retry sends nothing until a checkpoint holds its own attempt.
+// none. The retry sends nothing until a checkpoint holds its own attempt;
+// when it is authorized, the durable checkpoint holds that attempt.
 func TestModelBridgeRetryWaitsForItsOwnAttempt(t *testing.T) {
 	var store *stepStore
 	var failed atomic.Bool
+	var source atomic.Pointer[session]
+	var durableAtRetry, armedAtRetry atomic.Uint64
 	// The backoff lets the clearing checkpoint read the stepped clock first.
 	rig := startMoveRig(t, moveRigOptions{budget: ModelBridgeConfig{Backoff: []time.Duration{300 * time.Millisecond}},
 		wrap: func(h *hostRecordingStore) sessionstore.Store {
@@ -348,14 +366,23 @@ func TestModelBridgeRetryWaitsForItsOwnAttempt(t *testing.T) {
 				return
 			}
 			a.unsent = func() *realtime.Failure {
-				if !failed.CompareAndSwap(false, true) {
-					return nil
+				if failed.CompareAndSwap(false, true) {
+					store.offset.Store(int64(-time.Minute)) // the store clock steps back
+					store.holdClearing.Store(1)             // the commit clearing attempt 1 lands; its reply is late
+					return realtime.NewFailure(realtime.ReasonNetwork, "connect")
 				}
-				store.offset.Store(int64(-time.Minute)) // the store clock steps back
-				store.holdNext.Store(true)              // the clearing commit lands; its reply is late
-				return realtime.NewFailure(realtime.ReasonNetwork, "connect")
+				if s := source.Load(); s != nil { // the retry, entering its open
+					s.mu.Lock()
+					armedAtRetry.Store(s.unit.agent.v2.model.state.Attempt)
+					if d := s.unit.checkpoint.durableAgent.V2; d != nil && d.Model != nil {
+						durableAtRetry.Store(d.Model.Attempt)
+					}
+					s.mu.Unlock()
+				}
+				return nil
 			}
 		}})
+	source.Store(rig.source)
 	var retry modelBridgeState
 	var acked *modelBridgeState
 	require.Eventually(t, func() bool {
@@ -379,6 +406,8 @@ func TestModelBridgeRetryWaitsForItsOwnAttempt(t *testing.T) {
 
 	next := liveModel(t, rig.adapters[0], rig.source)
 	require.Equal(t, uint64(1), next.req.Scope.Generation)
+	require.GreaterOrEqual(t, armedAtRetry.Load(), retry.Attempt, "the open is the armed retry")
+	require.Equal(t, armedAtRetry.Load(), durableAtRetry.Load(), "the durable checkpoint holds the retry's attempt when it enters its open")
 	var held bool
 	for _, host := range rig.store.committed() {
 		held = held || (host.Model != nil && host.Model.Attempt >= retry.Attempt && !host.Model.NotBefore.IsZero())
@@ -494,7 +523,10 @@ func TestModelBridgeChainedTakeoverKeepsAmbiguousCreate(t *testing.T) {
 // once more (its timestamp moves on by the silence) and crashes with no
 // later checkpoint. The new owner goes on from the checkpoint's caller
 // timestamp clock, so its first packet is still later than the source's
-// last. In "wrap" the 32-bit timestamp wraps between the two.
+// last. In "wrap" the 32-bit timestamp wraps between the two: the clock is
+// placed 1 s below 2^32 just before the checkpoint, the source's last
+// packet must come within that second, and the new owner speaks 2 s after
+// it, so the wrap falls between them with a second to spare either side.
 func TestModelBridgeTakeoverContinuesCallerTimestamps(t *testing.T) {
 	const silence = 4 * time.Second
 	for name, wrap := range map[string]bool{"silence": false, "wrap": true} {
@@ -505,11 +537,7 @@ func TestModelBridgeTakeoverContinuesCallerTimestamps(t *testing.T) {
 				return partition
 			})
 			open := liveModel(t, rig.adapters[0], rig.source)
-			if wrap {
-				// The source's last packet falls about 300 ms below 2^32.
-				start := uint32(math.MaxUint32) - rtpClockTicks(silence+300*time.Millisecond)
-				readModel(rig.source, func(m *modelHost) { m.playout.ContinueClock(start, time.Now()) })
-			}
+			start := uint32(math.MaxUint32) - rtpClockTicks(time.Second)
 			speak := func(o scriptOpen, s *session) uint32 {
 				t.Helper()
 				before, _, _ := sentAudio(s)
@@ -521,6 +549,9 @@ func TestModelBridgeTakeoverContinuesCallerTimestamps(t *testing.T) {
 			first := speak(open, rig.source)
 			spoke := time.Now()
 			time.Sleep(silence - 400*time.Millisecond)
+			if wrap {
+				readModel(rig.source, func(m *modelHost) { m.playout.ContinueClock(start, time.Now()) })
+			}
 			mark := time.Now()
 			rig.source.unit.checkpoint.request()
 			require.Eventually(t, func() bool {
@@ -532,13 +563,22 @@ func TestModelBridgeTakeoverContinuesCallerTimestamps(t *testing.T) {
 			partition.cut.Store(&stale) // none after it
 			time.Sleep(time.Until(spoke.Add(silence)))
 			last := speak(open, rig.source)
-			require.Greater(t, int32(last-first), int32(rtpClockTicks(silence-200*time.Millisecond)), "precondition: the last packet moved on by the silence") //nolint:gosec // wraps on purpose
+			lastAt := time.Now()
+			if wrap {
+				require.GreaterOrEqual(t, last, start, "precondition: the source's last packet comes within the second before the wrap")
+			} else {
+				require.Greater(t, int32(last-first), int32(rtpClockTicks(silence-200*time.Millisecond)), "precondition: the last packet moved on by the silence") //nolint:gosec // wraps on purpose
+			}
 
 			target, _ := rig.takeover(t, 1)
 			clock := frozenClock(target)
 			_, _, _, replaceAfter := takeoverView(target)
 			clock.set(replaceAfter)
-			got := speak(liveModel(t, rig.adapters[1], target), target)
+			newOpen := liveModel(t, rig.adapters[1], target)
+			if wrap {
+				time.Sleep(time.Until(lastAt.Add(2 * time.Second)))
+			}
+			got := speak(newOpen, target)
 			t.Logf("first=%d last=%d new owner=%d", first, last, got)
 			require.Positive(t, int32(got-last), "the new owner's first timestamp follows the source's last") //nolint:gosec // wraps on purpose
 			if wrap {
@@ -624,4 +664,243 @@ func TestModelBridgeTakeoverDelayedRenewalReply(t *testing.T) {
 	default:
 	}
 	require.NotNil(t, rig.workers[0].session(rig.source.id), "precondition: the stale owner is alive")
+}
+
+// startAmbiguousRig starts workers whose source sends its first create and
+// never learns the outcome: the create is held, and the source is cut from
+// the store as it is sent, so no checkpoint after the intent lands.
+func startAmbiguousRig(t *testing.T, workers int, budget ModelBridgeConfig) (*modelMoveRig, *partitionStore) {
+	t.Helper()
+	hold := make(chan struct{})
+	var partition *partitionStore
+	rig := startMoveRig(t, moveRigOptions{workers: workers, budget: budget,
+		wrap: func(h *hostRecordingStore) sessionstore.Store {
+			partition = &partitionStore{hostRecordingStore: h}
+			return partition
+		},
+		prepare: func(i int, a *scriptAdapter) {
+			if i != 0 {
+				return
+			}
+			a.hold = hold
+			a.unsent = func() *realtime.Failure {
+				partition.all.Store(true) // no checkpoint after the intent lands
+				return nil
+			}
+		}})
+	t.Cleanup(sync.OnceFunc(func() { close(hold) }))
+	sent := rig.adapters[0].next(t)
+	t.Cleanup(sent.session.Close)
+	stale := rig.workers[0].OwnerID()
+	partition.cut.Store(&stale)
+	partition.all.Store(false)
+	return rig, partition
+}
+
+// windowGenerations lists the generations of the creates in a bridge
+// state's spend window, in order.
+func windowGenerations(state modelBridgeState) []uint64 {
+	var generations []uint64
+	for _, created := range state.Recent {
+		generations = append(generations, created.Generation)
+	}
+	return generations
+}
+
+// A takeover, then at once a planned move (Codex R2). The create the
+// crashed owner may have sent joins the new owner's spend window no later
+// than its restore: counted at its open deadline, it would lie in the
+// future, the move's window ages would be negative, and both the
+// destination and a rollback would refuse the export and lose the call.
+func TestModelBridgeTakeoverThenMove(t *testing.T) {
+	for _, to := range []string{"destination", "rollback"} {
+		t.Run(to, func(t *testing.T) {
+			rig, _ := startAmbiguousRig(t, 3, ModelBridgeConfig{OpenTimeout: 3 * time.Second})
+			b, _ := rig.takeover(t, 1)
+			var recent []time.Time
+			var notBefore time.Time
+			readModel(b, func(m *modelHost) { recent, notBefore = slices.Clone(m.recent), m.notBefore })
+			now := time.Now()
+			require.Len(t, recent, 1, "the create in flight counts")
+			require.False(t, recent[0].After(now), "the window create lies %s in the future", recent[0].Sub(now))
+			require.True(t, notBefore.After(now), "precondition: the open deadline is still ahead")
+			state, err := rig.workers[1].ExportSession(b.id)
+			require.NoError(t, err)
+			if to == "destination" {
+				_, err = rig.resumeOn(2, state)
+			} else {
+				err = rig.rollback(1, state)
+			}
+			require.NoError(t, err, "the %s restores the move", to)
+		})
+	}
+}
+
+// One create takes one window slot across a takeover (Codex R2).
+// Generation 1 is settled; generation 2's create is sent and its reply is
+// held, and a checkpoint taken during that open holds both the create in
+// the window and its open deadline. The source crashes. The new owner's
+// window holds the two creates, once each.
+func TestModelBridgeTakeoverCountsSentCreateOnce(t *testing.T) {
+	hold := make(chan struct{})
+	var partition *partitionStore
+	rig := startMoveRig(t, moveRigOptions{budget: ModelBridgeConfig{Backoff: []time.Duration{50 * time.Millisecond}, OpenTimeout: 3 * time.Second},
+		wrap: func(h *hostRecordingStore) sessionstore.Store {
+			partition = &partitionStore{hostRecordingStore: h}
+			return partition
+		},
+		prepare: func(i int, a *scriptAdapter) {
+			if i == 0 {
+				a.hold, a.holdFrom = hold, 2 // generation 2's create is never answered
+			}
+		}})
+	t.Cleanup(sync.OnceFunc(func() { close(hold) }))
+	open := liveModel(t, rig.adapters[0], rig.source)
+	settled(t, rig.source)
+	open.session.drop(realtime.NewFailure(realtime.ReasonConnectionLost, "test_drop"))
+	sent := rig.adapters[0].next(t)
+	t.Cleanup(sent.session.Close)
+	require.Equal(t, uint64(2), sent.req.Scope.Generation)
+	rig.source.unit.checkpoint.request()
+	require.Eventually(t, func() bool {
+		rig.source.mu.Lock()
+		defer rig.source.mu.Unlock()
+		d := rig.source.unit.checkpoint.durableAgent.V2
+		return d != nil && d.Model != nil && d.Model.Generation == 2 && !d.Model.NotBefore.IsZero() && slices.Equal(windowGenerations(*d.Model), []uint64{1, 2})
+	}, 5*time.Second, 5*time.Millisecond, "precondition: a checkpoint during the open holds the create and its open deadline")
+	stale := rig.workers[0].OwnerID()
+	partition.cut.Store(&stale)
+
+	b, _ := rig.takeover(t, 1)
+	var state modelBridgeState
+	var recent int
+	readModel(b, func(m *modelHost) { state, recent = m.state, len(m.recent) })
+	require.Equal(t, []uint64{1, 2}, windowGenerations(state), "each create once")
+	require.Equal(t, 2, recent)
+}
+
+// Two takeovers in a row before the new owner activates (Codex R2): the
+// create the first owner may have sent is counted once, by its generation,
+// on every later owner.
+func TestModelBridgeTakeoversBeforeActivationCountOnce(t *testing.T) {
+	rig, partition := startAmbiguousRig(t, 3, ModelBridgeConfig{OpenTimeout: 3 * time.Second})
+	b, _ := rig.takeover(t, 1)
+	require.Eventually(t, func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		d := b.unit.checkpoint.durableAgent.V2
+		return d != nil && d.Model != nil && slices.Equal(windowGenerations(*d.Model), []uint64{1})
+	}, 5*time.Second, 5*time.Millisecond, "precondition: the new owner's checkpoint holds the create")
+	var generation uint64
+	readModel(b, func(m *modelHost) { generation = m.state.Generation })
+	require.Equal(t, uint64(1), generation, "precondition: the new owner has not activated")
+	stale := rig.workers[1].OwnerID()
+	partition.cut.Store(&stale)
+
+	c, _ := rig.takeover(t, 2)
+	var state modelBridgeState
+	var recent int
+	readModel(c, func(m *modelHost) { state, recent = m.state, len(m.recent) })
+	require.Equal(t, []uint64{1}, windowGenerations(state), "the create once")
+	require.Equal(t, 1, recent)
+}
+
+// Waits across hosts outlast clocks that run at different rates (Codex R2;
+// ADR 0002: each host's clock may run up to 83,333 ppm fast or slow). Fake
+// clocks replay the review's ±8% schedules, and a grid around them, in real
+// seconds: a local span d on a clock running at rate r lasts d/r.
+func TestModelBridgeWaitsOutlastSlewedClocks(t *testing.T) {
+	rates := []float64{0.92, 1, 1.08}
+	realOf := func(d time.Duration, rate float64) float64 { return d.Seconds() / rate }
+	base := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+
+	// A's renewal starts at real 0, and its permit lasts BridgePermitCap on
+	// A's clock. The transfer and B's store-clock read follow 50 ms later.
+	t.Run("permit", func(t *testing.T) {
+		replaceAfter, _ := takeoverWaits(moveClock{local: base, store: base}, time.Time{})
+		for _, a := range rates {
+			for _, b := range rates {
+				permitEnds, replaces := realOf(BridgePermitCap, a), 0.05+realOf(replaceAfter.Sub(base), b)
+				require.GreaterOrEqual(t, replaces, permitEnds, "A at %.2f, B at %.2f: B replaces the generation while A's permit is valid", a, b)
+			}
+		}
+	})
+
+	// A arms at real 0 with an exact store reading: the store's time is
+	// base then. B reads the store clock at real read.
+	t.Run("open deadline", func(t *testing.T) {
+		const openTimeout = 10 * time.Second
+		for _, allowance := range []time.Duration{openTimeout, 2 * openTimeout, modelMaxAllowance * openTimeout} {
+			notBefore, openBy, authorizeBy := armModelAttempt(base, base, allowance, openTimeout)
+			require.Equal(t, openTimeout, openBy.Sub(authorizeBy), "an open entered before authorizeBy gets the full OpenTimeout")
+			for _, a := range rates {
+				for _, st := range rates {
+					// The source's open ends before the store reaches the
+					// deadline it published.
+					openEnds, storeAt := realOf(openBy.Sub(base), a), realOf(notBefore.Sub(base), st)
+					require.LessOrEqual(t, openEnds, storeAt, "allowance %s, A at %.2f, store at %.2f: the open outlasts its published deadline", allowance, a, st)
+					for _, b := range rates {
+						for _, read := range []float64{0.5, 5, 11.2, 15, 20, 30, 45} {
+							store := base.Add(time.Duration(read * st * float64(time.Second)))
+							_, until := takeoverWaits(moveClock{local: base, store: store}, notBefore)
+							opens := read + max(0, realOf(until.Sub(base), b))
+							// The new owner waits until the store reaches the
+							// deadline, and so until the source's open ended.
+							require.GreaterOrEqual(t, opens, storeAt, "allowance %s, store at %.2f, B at %.2f, read %.1f s: B opens before the store reaches the deadline", allowance, st, b, read)
+							require.GreaterOrEqual(t, opens, openEnds, "allowance %s, A at %.2f, store at %.2f, B at %.2f, read %.1f s", allowance, a, st, b, read)
+						}
+					}
+				}
+			}
+		}
+	})
+}
+
+// Re-arming is bounded (Codex R2): with checkpoints that never land, each
+// attempt is armed again with a longer allowance, up to modelMaxAllowance,
+// so a later owner's wait stays finite: each arm's open ends at most
+// slewShorter(4 OpenTimeouts) after it.
+func TestModelBridgeRearmAllowanceIsCapped(t *testing.T) {
+	const openTimeout = 50 * time.Millisecond
+	var store *hostRecordingStore
+	rig := startMoveRig(t, moveRigOptions{workers: 1, budget: ModelBridgeConfig{OpenTimeout: openTimeout},
+		wrap: func(h *hostRecordingStore) sessionstore.Store { store = h; return h }})
+	store.setRefuse(func(e v2Envelope) bool { return e.Model != nil && !e.Model.NotBefore.IsZero() })
+	left := map[uint64]time.Duration{} // each attempt's open deadline, from when it was first seen
+	require.Eventually(t, func() bool {
+		var attempt uint64
+		readModel(rig.source, func(m *modelHost) {
+			attempt = m.state.Attempt
+			if _, seen := left[attempt]; attempt > 0 && !seen {
+				left[attempt] = time.Until(m.openBy)
+			}
+		})
+		return attempt >= 8
+	}, 10*time.Second, time.Millisecond, "the attempt is armed again and again")
+	for attempt, d := range left {
+		require.LessOrEqual(t, d, slewShorter((modelMaxAllowance+1)*openTimeout), "attempt %d", attempt)
+	}
+	noOpen(t, rig.adapters[0], 100*time.Millisecond, "no attempt is durable")
+}
+
+// Restored spend counters at their maximum end the bridge as a spent
+// budget: the lifetime count compares as an unsigned count and never wraps
+// into a new generation (Codex R2).
+func TestModelBridgeRestoredCountersAtMaximum(t *testing.T) {
+	rig := startModelMoveRig(t, ModelBridgeConfig{})
+	liveModel(t, rig.adapters[0], rig.source)
+	target := rig.move(t, func(state []byte) []byte {
+		return rewriteExport(t, state, func(s *snapshot) {
+			m := s.State.Agent.V2.Model
+			m.Generation, m.Creates = math.MaxUint64, math.MaxUint64
+			if r := s.AgentMoveOnly.Model.Revoked; r != nil {
+				r.Generation = math.MaxUint64
+			}
+		})
+	})
+	require.Eventually(t, func() bool {
+		status, err := rig.workers[1].ModelBridgeStatus(target.id)
+		return err == nil && status.Unavailable == "spend_budget"
+	}, 10*time.Second, 10*time.Millisecond)
+	noOpen(t, rig.adapters[1], 200*time.Millisecond, "a spent budget")
 }

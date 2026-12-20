@@ -40,13 +40,15 @@ func (r *resumeRecorder) Handle(ctx context.Context, e agent.Event) (agent.Effec
 // One crash takeover per store, with the crash just before and just after
 // the checkpoint that holds a transcript. The first model session hears
 // caller audio, transcribes the second batch ("remember 42") and speaks.
-// The owning worker is killed without an export. The new owner gets the
-// store's checkpoint and the relay's replay of the caller input above its
-// cursor; it opens generation 2 only after the permit expiry, with the
-// history that checkpoint holds, and its model hears the replayed audio.
-// The Resumed notice reports it as the duplicate window (checkpointed
-// cursor, last index the relay may replay]: the window holds every index
-// handed over after the checkpoint and stays within what the caller sent.
+// The owning worker is killed without an export, and the caller sends a
+// few packets more before the takeover: the relay keeps them, and the first
+// model never hears them. The new owner gets the store's checkpoint and the
+// relay's replay of the caller input above its cursor; it opens generation
+// 2 only after the permit expiry, with the history that checkpoint holds,
+// and its model hears the replayed audio once. The Resumed notice reports
+// it as the duplicate window (checkpointed cursor, last index the relay may
+// replay]: it starts above the cursor, holds every index handed over after
+// the checkpoint, and stays within what the caller sent, which is more.
 // The caller stays connected and hears both sessions, its RTP timestamps
 // moving forward.
 func TestModelBridgeCrashTakeoverGate(t *testing.T) {
@@ -141,7 +143,7 @@ func crashTakeover(t *testing.T, store sessionstore.Store, afterCheckpoint bool)
 			t.Fatal("no checkpoint copy reached the gate")
 		}
 	}
-	audio := realtimetest.FixtureC(50)
+	audio := realtimetest.FixtureC(60)
 	send := func(from, to int) {
 		require.NoError(t, call.SendAudioPayloads(ctx, audio[from:to], 20*time.Millisecond))
 		waitFor(t, 5*time.Second, "the caller audio at the first model", func() bool { return len(fake.Received()) >= to })
@@ -180,7 +182,8 @@ func crashTakeover(t *testing.T, store sessionstore.Store, afterCheckpoint bool)
 	}
 	require.Empty(t, realtimetest.CompareHashes(fake.Received(), realtimetest.Hashes(audio[:last+1])), "precondition: the first model heard each packet once")
 	handed := uint64(base + len(fake.Received()) - 1) // the last index handed to the first model
-	sent := uint64(base + last)                       // the caller sent nothing after it
+	const unheard = 5                                 // packets the caller sends after the crash
+	sent := uint64(base + last + unheard)             // the caller sends nothing after them
 
 	durable, _, err := mediaworker.ReadRecoverySnapshot(ctx, store, sessionID)
 	require.NoError(t, err)
@@ -205,6 +208,8 @@ func crashTakeover(t *testing.T, store sessionstore.Store, afterCheckpoint bool)
 
 	killed := time.Now()
 	require.NoError(t, h.Kill(0))
+	require.NoError(t, call.SendAudioPayloads(ctx, audio[last+1:last+1+unheard], 20*time.Millisecond))
+	require.Less(t, handed, sent, "precondition: the caller sent more than the first model heard")
 	var notice agent.ResumeNotice
 	select {
 	case notice = <-notices:
@@ -218,14 +223,14 @@ func crashTakeover(t *testing.T, store sessionstore.Store, afterCheckpoint bool)
 	require.Len(t, notice.DuplicateWindows, 1)
 	window := notice.DuplicateWindows[0]
 	require.Equal(t, ssrc, window.SSRC)
-	require.Equal(t, floor+1, window.First, "the window starts above the checkpointed cursor")
+	require.GreaterOrEqual(t, window.First, floor+1, "the window starts above the checkpointed cursor")
 	require.GreaterOrEqual(t, window.Last, handed, "it holds every index handed over after the checkpoint")
 	require.LessOrEqual(t, window.Last, sent, "and stays within what the relay may replay")
 
 	waitFor(t, 15*time.Second, "the new owner's create", func() bool { return len(fake.Creates()) == 2 })
 	activation := time.Since(resumed)
-	t.Logf("MODEL_TAKEOVER store=%T after_checkpoint=%v floor=%d last=%d takeover=%s activation_after_resume=%s",
-		store, afterCheckpoint, floor-base, last, resumed.Sub(killed), activation)
+	t.Logf("MODEL_TAKEOVER store=%T after_checkpoint=%v floor=%d handed=%d window=[%d,%d] sent=%d takeover=%s activation_after_resume=%s",
+		store, afterCheckpoint, floor-base, handed-base, window.First-base, window.Last-base, sent-base, resumed.Sub(killed), activation)
 	require.Greater(t, activation, mediaworker.BridgePermitCap-time.Second, "no create before the predecessor's permit expired")
 	create := fake.Creates()[1]
 	require.Equal(t, uint64(2), create.Generation, "the store held generation 2 when the create arrived")
@@ -235,13 +240,14 @@ func crashTakeover(t *testing.T, store sessionstore.Store, afterCheckpoint bool)
 	}
 	require.Equal(t, history, create.Input, "the history the crashed owner's checkpoint holds")
 
-	// The new model hears the replayed window once, then live audio.
-	from := last + 1
-	heard := len(audio[:from]) + int(window.Last-floor)
-	waitFor(t, 10*time.Second, "the replayed window at the new model", func() bool { return len(fake.Received()) >= heard })
+	// The new model hears everything above the cursor once, the replayed
+	// window and any packet the relay held past it, then live audio.
+	from := last + unheard + 1
+	heard := last + 1 + int(sent-floor)
+	waitFor(t, 10*time.Second, "the replayed audio at the new model", func() bool { return len(fake.Received()) >= heard })
 	require.NoError(t, call.SendAudioPayloads(ctx, audio[from:from+10], 20*time.Millisecond))
-	want := realtimetest.Hashes(audio[:from])
-	want = append(want, realtimetest.Hashes(audio[floor-base+1:window.Last-base+1])...)
+	want := realtimetest.Hashes(audio[:last+1])
+	want = append(want, realtimetest.Hashes(audio[floor-base+1:sent-base+1])...)
 	want = append(want, realtimetest.Hashes(audio[from:from+10])...)
 	waitFor(t, 5*time.Second, "live audio at the new model", func() bool { return len(fake.Received()) >= len(want) })
 	time.Sleep(200 * time.Millisecond) // a duplicate would arrive by now

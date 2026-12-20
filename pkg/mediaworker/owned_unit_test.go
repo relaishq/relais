@@ -29,10 +29,14 @@ func TestOwnedUnitStoreLatestCountsTheReplyDelay(t *testing.T) {
 	_, ok := u.storeLatest()
 	require.False(t, ok)
 	store := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-	u.observeStoreClock(store, time.Now().Add(-1500*time.Millisecond))
+	sent := time.Now().Add(-1500 * time.Millisecond)
+	u.observeStoreClock(store, sent)
 	low, _ := u.storeNow()
+	before := time.Since(sent)
 	high, ok := u.storeLatest()
 	require.True(t, ok)
 	require.InDelta(t, float64(1500*time.Millisecond), float64(high.Sub(low)), float64(100*time.Millisecond))
-	require.GreaterOrEqual(t, high.Sub(store), 1500*time.Millisecond)
+	// The store's reading may be truncated to its millisecond: the bound
+	// adds that too.
+	require.GreaterOrEqual(t, high.Sub(store), before+storeClockResolution)
 }

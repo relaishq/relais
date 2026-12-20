@@ -81,10 +81,12 @@ const ReasonModelUnavailable = "model_unavailable"
 // NotBefore, the store time by which its open ends: until its outcome is
 // known, a create may be in flight, so no later owner opens a generation
 // before it. It is cleared once the outcome is known, unless the create's
-// reply was lost. Recent is the store time of each create still inside the
-// rolling spend window, at most CreatesPerWindow. Clock is the caller
-// timestamp clock (realtime.Playout.Clock) with its due time as store time;
-// every capture projects it.
+// reply was lost. Recent is each create still inside the rolling spend
+// window, at most CreatesPerWindow, one per generation: the store time it
+// was sent, or, for a create a crashed owner may have sent, when a later
+// owner found it (restoreModelTakeoverTime). Clock is the caller timestamp
+// clock (realtime.Playout.Clock) with its due time as store time; every
+// capture projects it.
 //
 // Times a later owner waits out (NotBefore, Recent) are upper bounds on
 // store time (ownedUnit.storeLatest); Clock.Due is a lower bound, so a later
@@ -99,11 +101,36 @@ type modelBridgeState struct {
 	Started     bool             `json:"s,omitempty"`
 	Attempt     uint64           `json:"t,omitempty"`
 	NotBefore   time.Time        `json:"n,omitzero"`
-	Recent      []time.Time      `json:"w,omitempty"`
+	Recent      []modelCreate    `json:"w,omitempty"`
 	Clock       *modelStoreClock `json:"k,omitempty"`
 }
 
 const modelStateVersion = 1
+
+// modelCreate is one create in the rolling spend window: its generation and
+// the store time it counts from.
+type modelCreate struct {
+	Generation uint64    `json:"g"`
+	At         time.Time `json:"t"`
+}
+
+// worstModelState is the bridge state at its largest encoding for this
+// adapter and budget: maximum counters, the longest unavailable reason, a
+// full spend window and the caller timestamp clock. Metadata admission
+// reserves it, as the state grows after admission. The budget's window is
+// bounded first (validateModelRegistration).
+func worstModelState(adapter string, budget ModelBridgeConfig) modelBridgeState {
+	reason := "spend_budget"
+	for _, r := range realtime.Reasons() {
+		if len(r) > len(reason) {
+			reason = r
+		}
+	}
+	longest := time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.UTC)
+	return modelBridgeState{Version: modelStateVersion, Adapter: adapter, Generation: math.MaxUint64, Epoch: math.MaxUint64, Creates: math.MaxUint64,
+		Unavailable: reason, Started: true, Attempt: math.MaxUint64, NotBefore: longest,
+		Recent: slices.Repeat([]modelCreate{{Generation: math.MaxUint64, At: longest}}, budget.defaults().CreatesPerWindow), Clock: &modelStoreClock{TS: math.MaxUint32, Due: longest}}
+}
 
 // modelStoreClock is the caller timestamp clock in bridge state: the next
 // packet's timestamp, and the store time it fell due.
@@ -146,11 +173,12 @@ type modelHost struct {
 	current   realtime.Scope   // the one authorized scope; zero when none
 	live      realtime.Session // nil until Open returns for current
 	playout   *realtime.Playout
-	recent    []time.Time // creates sent inside the rate window
-	stale     uint64      // sink callbacks dropped for an old scope
-	dropped   uint64      // caller packets not handed to a model session
-	oversize  uint64      // model packets over the RTP MTU, dropped
-	warning   string      // the last vendor warning: an adapter's internal code
+	recent    []time.Time      // creates sent inside the rate window, never later than now
+	worst     modelBridgeState // worstModelState, reserved by control admission
+	stale     uint64           // sink callbacks dropped for an old scope
+	dropped   uint64           // caller packets not handed to a model session
+	oversize  uint64           // model packets over the RTP MTU, dropped
+	warning   string           // the last vendor warning: an adapter's internal code
 	// workerDrops is the worker's lifetime input-drop counter: each drop
 	// counts there too.
 	workerDrops *atomic.Uint64
@@ -262,7 +290,7 @@ type modelScopeID struct {
 // MaxHistoryBytes: what exceeds it could never be admitted.
 func newModelHost(cfg agenthost.ModelBridge, budget ModelBridgeConfig, initialTS uint32, maxHistoryBytes int) *modelHost {
 	caps := cfg.Adapter.Capabilities()
-	return &modelHost{config: cfg, caps: caps, budget: budget.defaults(),
+	return &modelHost{config: cfg, caps: caps, budget: budget.defaults(), worst: worstModelState(cfg.Adapter.Name(), budget),
 		state: modelBridgeState{Version: modelStateVersion, Adapter: cfg.Adapter.Name()}, playout: realtime.NewPlayout(realtime.DefaultPlayoutConfig(caps.Output.Framing), 0, initialTS),
 		transcript: realtime.NewTranscript(maxHistoryBytes, modelHistoryItemOverhead), now: time.Now, feed: make(chan struct{}, 1)}
 }
@@ -291,13 +319,17 @@ func modelAdapters(cfg AgentConfig) map[string]*agenthost.Adapter {
 // worst-case host metadata must fit MaxPendingBytes: the bridge state grows
 // in the host envelope as generations are written, and restore enforces the
 // limit, so a smaller limit could persist a checkpoint this configuration
-// refuses to restore, or never write the generation at all.
+// refuses to restore, or never write the generation at all. Each window
+// create encodes to more than a byte, so a window of more creates than the
+// host metadata has bytes is refused before its worst case is built.
 func validateModelRegistration(reg agenthost.Registration, split bool, budget ModelBridgeConfig) error {
 	switch {
 	case reg.Model.Adapter == nil:
 		return fmt.Errorf("%w: model bridge has no adapter", agent.ErrIncompatibleAgent)
 	case !split:
 		return fmt.Errorf("%w: model bridge requires split checkpoints", agent.ErrIncompatibleAgent)
+	case budget.CreatesPerWindow > v2HostMetadataBytes:
+		return fmt.Errorf("%w: model bridge spend window of %d creates", agent.ErrCapacity, budget.CreatesPerWindow)
 	}
 	if err := realtime.ValidateCapabilities(reg.Model.Adapter.Capabilities()); err != nil {
 		return err
@@ -311,27 +343,28 @@ func validateModelRegistration(reg agenthost.Registration, split bool, budget Mo
 
 // modelMetadataBytes encodes the registration's worst-case host envelope:
 // its name and declared limits, the snapshot quota, an accepted Started, and
-// the model state at maximum counters with the longest unavailable reason,
-// a full spend window and the caller timestamp clock.
+// the worst-case model state (worstModelState).
 func modelMetadataBytes(reg agenthost.Registration, budget ModelBridgeConfig) int {
-	reason := "spend_budget"
-	for _, r := range realtime.Reasons() {
-		if len(r) > len(reason) {
-			reason = r
-		}
-	}
 	declared := reg.Declared
-	longest := time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.UTC)
+	worst := worstModelState(reg.Model.Adapter.Name(), budget)
 	envelope := v2Envelope{Name: reg.Name, Contract: v2Contract, TaskKinds: reg.TaskKinds, Limits: &declared, Started: true,
-		Quota: &snapshotQuota{Version: 1, Balance: quotaBalance(0), At: longest},
-		Model: &modelBridgeState{Version: modelStateVersion, Adapter: reg.Model.Adapter.Name(), Generation: math.MaxUint64, Epoch: math.MaxUint64, Creates: math.MaxUint64,
-			Unavailable: reason, Started: true, Attempt: math.MaxUint64, NotBefore: longest,
-			Recent: slices.Repeat([]time.Time{longest}, budget.defaults().CreatesPerWindow), Clock: &modelStoreClock{TS: math.MaxUint32, Due: longest}}}
+		Quota: &snapshotQuota{Version: 1, Balance: quotaBalance(0), At: worst.NotBefore}, Model: &worst}
 	metadata, err := json.Marshal(envelope)
 	if err != nil {
 		return math.MaxInt
 	}
 	return len(metadata)
+}
+
+// withWorstModel is e with a model bridge's state at its worst case: what
+// metadata admitted now must leave room for, as the state grows later
+// without admission. The host's worst case is fixed when it is built.
+func withWorstModel(s *session, e v2Envelope) v2Envelope {
+	if m := s.unit.agent.v2.model; m != nil {
+		worst := m.worst
+		e.Model = &worst
+	}
+	return e
 }
 
 // ValidateModelBridges checks every named model-bridge registration at
@@ -507,11 +540,11 @@ func (s *session) modelLoop() {
 //
 // Each attempt, a new generation or a retry of a pending one, is armed
 // first: a new attempt number and its open deadline, written into the same
-// state. The deadline is the store's time at most, plus an allowance to be
-// authorized in, plus OpenTimeout. An attempt not authorized within its
-// allowance is armed again, with a longer allowance, before anything is
-// sent, so checkpoints slower than OpenTimeout delay activation but never
-// stop it. Arming again spends no create.
+// state (armModelAttempt). An attempt that cannot enter its open by
+// authorizeBy is armed again, before anything is sent, with an allowance
+// longer by OpenTimeout, up to modelMaxAllowance: checkpoints slower than
+// OpenTimeout delay activation, and a later owner's wait stays bounded.
+// Arming again spends no create.
 func (s *session) awaitModelActivation() (uint64, bool) {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -535,10 +568,9 @@ func (s *session) awaitModelActivation() (uint64, bool) {
 		}
 		if m.pending != 0 && (authorizeBy.IsZero() || !now.Before(authorizeBy)) {
 			if at, ok := s.unit.storeLatest(); ok {
-				allowance += m.budget.OpenTimeout
+				allowance = min(allowance+m.budget.OpenTimeout, modelMaxAllowance*m.budget.OpenTimeout)
 				m.state.Attempt++
-				m.state.NotBefore = at.Add(allowance + m.budget.OpenTimeout).UTC()
-				m.openBy, authorizeBy = now.Add(allowance+m.budget.OpenTimeout), now.Add(allowance)
+				m.state.NotBefore, m.openBy, authorizeBy = armModelAttempt(now, at, allowance, m.budget.OpenTimeout)
 				s.projectModelLocked(s.unit.agentState.V2)
 				s.unit.checkpoint.request()
 			}
@@ -557,6 +589,58 @@ func (s *session) awaitModelActivation() (uint64, bool) {
 	}
 }
 
+// modelMaxAllowance caps an attempt's authorization allowance, in
+// OpenTimeouts: an armed deadline is at most 4 OpenTimeouts after the store
+// time it was armed at.
+const modelMaxAllowance = 3
+
+// armModelAttempt is one attempt's deadlines, armed at local time now with
+// at an upper bound on the store's time. notBefore, published as store
+// time, is at plus the allowance plus OpenTimeout. openBy, when the open
+// must end here, is that span shortened for clock slew (slewShorter), so it
+// ends no later in real time than the store's time reaches notBefore.
+// authorizeBy gates entry into the open: an attempt entering before it gets
+// the full OpenTimeout, and the open itself ends by openBy.
+func armModelAttempt(now, at time.Time, allowance, openTimeout time.Duration) (notBefore, openBy, authorizeBy time.Time) {
+	span := allowance + openTimeout
+	openBy = now.Add(slewShorter(span))
+	return at.Add(span).UTC(), openBy, openBy.Add(-openTimeout)
+}
+
+// maxClockSlewPPM is how much faster or slower than real time a host's
+// clock may run: chrony's default maxslewrate, 83,333 ppm, which also moves
+// CLOCK_MONOTONIC (ADR 0002 "Hold bound"; OpenHoldBound covers the same
+// slew with a rounded 20%).
+const maxClockSlewPPM = 83_333
+
+// slewLonger is how long a local wait must be to outlast d measured on
+// another host's clock: d·(1+s)/(1−s), both clocks slewed the worst way.
+func slewLonger(d time.Duration) time.Duration {
+	return time.Duration(math.Ceil(float64(d) * (1e6 + maxClockSlewPPM) / (1e6 - maxClockSlewPPM)))
+}
+
+// slewShorter is how long a local duration may be to end before d passes on
+// another host's clock: d·(1−s)/(1+s).
+func slewShorter(d time.Duration) time.Duration {
+	return time.Duration(math.Floor(float64(d) * (1e6 - maxClockSlewPPM) / (1e6 + maxClockSlewPPM)))
+}
+
+// takeoverWaits places a new owner's waits on its own clock, once its
+// restore read the store clock (c: the reply arrived at c.local, and
+// c.store is a lower bound on the store's time then). The transfer
+// committed before that read, and the predecessor's permit, counted on its
+// own clock from a renewal issued before the transfer, lasts at most
+// BridgePermitCap there: replaceAfter outlasts it. openEnds outlasts the
+// store time left until notBefore, the deadline of a create the
+// predecessor may still have open; zero when there is none.
+func takeoverWaits(c moveClock, notBefore time.Time) (replaceAfter, openEnds time.Time) {
+	replaceAfter = c.local.Add(slewLonger(BridgePermitCap))
+	if !notBefore.IsZero() {
+		openEnds = c.local.Add(slewLonger(notBefore.Sub(c.store)))
+	}
+	return replaceAfter, openEnds
+}
+
 // modelPredecessorGoneLocked: no earlier owner can still hold a permit for
 // the restored generation (ADR 0021 "Cross-epoch replacement"). It holds
 // when no generation was written, when this epoch wrote it, after the
@@ -572,7 +656,7 @@ func (s *session) modelPredecessorGoneLocked() bool {
 // creates when they are sent.
 func (s *session) modelBudgetLocked(now time.Time) bool {
 	m := s.unit.agent.v2.model
-	return int(m.state.Creates) < m.budget.CreatesPerCall && m.windowOpenLocked(now)
+	return m.state.Creates < uint64(m.budget.CreatesPerCall) && m.windowOpenLocked(now)
 }
 
 func (m *modelHost) windowOpenLocked(now time.Time) bool {
@@ -580,17 +664,18 @@ func (m *modelHost) windowOpenLocked(now time.Time) bool {
 	return len(m.recent) < m.budget.CreatesPerWindow
 }
 
-// recordCreateLocked writes a create sent at store time at into the bridge
-// state's window: the creates still inside it, newest last, at most
-// CreatesPerWindow. A new slice, as projections share the old one.
-func (m *modelHost) recordCreateLocked(at time.Time) {
-	var kept []time.Time
+// recordCreateLocked writes generation's create, counted from store time
+// at, into the bridge state's window: the creates still inside it, newest
+// last, at most CreatesPerWindow. A new slice, as projections share the old
+// one.
+func (m *modelHost) recordCreateLocked(generation uint64, at time.Time) {
+	var kept []modelCreate
 	for _, created := range m.state.Recent {
-		if at.Sub(created) < m.budget.Window {
+		if at.Sub(created.At) < m.budget.Window {
 			kept = append(kept, created)
 		}
 	}
-	kept = append(kept, at.UTC())
+	kept = append(kept, modelCreate{Generation: generation, At: at.UTC()})
 	m.state.Recent = kept[max(0, len(kept)-m.budget.CreatesPerWindow):]
 }
 
@@ -612,8 +697,9 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 	scope := realtime.Scope{Call: s.id, Epoch: m.state.Epoch, Generation: generation}
 	m.current = scope
 	m.playout.Reset(generation)
-	// The open ends by the durable deadline a later owner waits for; an
-	// attempt authorized within its allowance gets the full OpenTimeout.
+	// The open ends by openBy, before the store reaches the durable deadline
+	// a later owner waits for; an attempt entering before authorizeBy gets
+	// the full OpenTimeout.
 	deadline := time.Now().Add(m.budget.OpenTimeout)
 	if m.openBy.Before(deadline) {
 		deadline = m.openBy
@@ -644,7 +730,7 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 		}
 		m.recent = append(m.recent, now)
 		at, _ := s.unit.storeLatest() // observed: the attempt was armed with it
-		m.recordCreateLocked(at)
+		m.recordCreateLocked(generation, at)
 		m.pending, out.sent = 0, true
 		return nil
 	}}
@@ -1099,6 +1185,9 @@ func (s *session) restoreModelHost(m *modelHost, move *movePayload) error {
 	if v2.Model == nil || v2.Model.Version != modelStateVersion {
 		return fmt.Errorf("%w: model bridge state missing or of another version", agent.ErrIncompatibleAgent)
 	}
+	if err := validateModelState(*v2.Model, m.budget); err != nil {
+		return err
+	}
 	m.state = *v2.Model
 	m.cursor = s.unit.agentState.Progress
 	if len(s.unit.agentState.History) > 0 {
@@ -1142,6 +1231,34 @@ func (s *session) restoreModelHost(m *modelHost, move *movePayload) error {
 	return nil
 }
 
+// validateModelState checks restored bridge state's invariants: a create
+// spends a generation, so there are no more creates than generations; the
+// window holds at most CreatesPerWindow creates, one per generation written,
+// in generation order, each with a time; a caller timestamp clock has its
+// due time.
+func validateModelState(state modelBridgeState, budget ModelBridgeConfig) error {
+	bad := func(what string) error {
+		return fmt.Errorf("%w: model bridge state %s", agent.ErrIncompatibleAgent, what)
+	}
+	if state.Creates > state.Generation {
+		return bad("has more creates than generations")
+	}
+	if len(state.Recent) > budget.CreatesPerWindow {
+		return bad("window above its limit")
+	}
+	var last uint64
+	for _, created := range state.Recent {
+		if created.Generation <= last || created.Generation > state.Generation || created.At.IsZero() {
+			return bad("window create out of order")
+		}
+		last = created.Generation
+	}
+	if state.Clock != nil && state.Clock.Due.IsZero() {
+		return bad("caller clock without its due time")
+	}
+	return nil
+}
+
 // restoreModelMoveTime places a move's spend-window creates and caller
 // timestamp clock on this host's clock, once the restore has read the store
 // clock (c): the store time since the export counts as elapsed, so neither
@@ -1162,28 +1279,33 @@ func (m *modelHost) restoreModelMoveTime(move *modelMove, c moveClock) {
 
 // restoreModelTakeoverTime places the bridge state's times on this host's
 // clock after a takeover, once the restore has read the store clock (c, its
-// reply arriving at c.local; the read's request started at sent). Times to
-// wait out map at c.store, a lower bound on the store's time at c.local, so
-// they fall no earlier here than in the store: the rolling window's creates,
-// and a create the predecessor may have sent, counted at its open deadline.
-// That one also joins the window in the bridge state, so a later owner
-// counts it too. The caller timestamp clock maps at the upper bound, so its
-// due time falls no later here than it did. Without one (nothing sent by
-// that checkpoint) the clock starts at the initial timestamp, due at the
-// checkpoint's capture: the predecessor's first send came after it.
+// reply arriving at c.local; the read's request started at sent).
+//
+// The rolling window's creates map at c.store, a lower bound on the store's
+// time at c.local, so they fall no earlier here than in the store, and none
+// later than now: the predecessor sent each before this restore. A create
+// the predecessor may have sent (an open deadline in the state) and that
+// the window does not hold yet, by its generation, joins it at the earlier
+// of that deadline and c.store: the predecessor is gone, so it was sent, if
+// at all, before this restore. The window in the bridge state holds it too,
+// so every later owner counts the same create once.
+//
+// The caller timestamp clock maps at the upper bound, so its due time falls
+// no later here than it did. Without one (nothing sent by that checkpoint)
+// the clock starts at the initial timestamp, due at the checkpoint's
+// capture: the predecessor's first send came after it.
 func (m *modelHost) restoreModelTakeoverTime(c moveClock, sent time.Time, initialTS uint32, capturedAt time.Time) {
-	local := func(at time.Time) time.Time { return c.local.Add(at.Sub(c.store)) }
-	if !m.state.NotBefore.IsZero() {
-		m.recordCreateLocked(m.state.NotBefore)
+	if !m.state.NotBefore.IsZero() && !slices.ContainsFunc(m.state.Recent, func(r modelCreate) bool { return r.Generation == m.state.Generation }) {
+		m.recordCreateLocked(m.state.Generation, minTime(m.state.NotBefore, c.store))
 	}
 	for _, created := range m.state.Recent {
-		m.recent = append(m.recent, local(created))
+		m.recent = append(m.recent, c.local.Add(minTime(created.At, c.store).Sub(c.store)))
 	}
 	ts, due := initialTS, capturedAt
 	if k := m.state.Clock; k != nil {
 		ts, due = k.TS, k.Due
 	}
-	latest := c.store.Add(c.local.Sub(sent))
+	latest := c.store.Add(c.local.Sub(sent) + storeClockResolution)
 	at := c.local.Add(due.Sub(latest))
 	if at.After(c.local) {
 		at = c.local // due later: not a reason to wait here

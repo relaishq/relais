@@ -301,12 +301,17 @@ needs either:
   `(Epoch, Generation)`, that it stopped granting permits and invalidated the
   scope. For a planned move this rides on the successful export reply; it is
   absent when that reply is lost; or
-- **expiry:** wait until the transfer's store time plus the pool's maximum
-  permit cap (5 s) has passed. Delayed renewal replies cannot extend the
+- **expiry:** wait until the pool's maximum permit cap (5 s), measured on
+  the predecessor's clock, has passed since the transfer. The new owner
+  counts it from its first store-clock reply after the transfer, lengthened
+  for clock slew: each host's clock may run up to 83,333 ppm fast or slow
+  (ADR 0002 "Hold bound"), so a local wait that must outlast a span measured
+  on another host's clock is that span times (1+s)/(1−s), about 13/11; for
+  the cap, about 5.9 s. Delayed renewal replies cannot extend the
   predecessor's deadline, because it is anchored at request start.
 
-So a takeover, and a planned move with a lost export reply, wait up to 5 s
-after transfer before the new model session starts. This is slice 2 work. Until
+So a takeover, and a planned move with a lost export reply, wait about
+5.9 s after transfer before the new model session starts. This is slice 2 work. Until
 it passes, slice 1 keeps one tenure per call (no moves or takeovers in its
 gates) and the adapter is not used for paid tests.
 
@@ -342,29 +347,44 @@ the spend budget, and opens the next generation only after the open deadline.
 An adapter reports it once the request that opens the vendor session may have
 been sent: for the WebSocket adapter, any failure after its upgrade request
 may have been written, except a status reply; only a dial or TLS failure stays
-`network`.
+`network`. For GPT-Live, a `201` whose body is lost, cut short (also at a
+close-delimited EOF) or does not name the session is one too.
 
 Across tenures, each open attempt is armed before it can be authorized: a new
 attempt number and its open deadline as store time, cleared once the create's
 outcome is known. The deadline is an upper bound on the store's time when it
 is armed (the last store-clock reading plus the local time since that read's
-request started, so a slow reply cannot make it early), plus an
-authorization allowance (`OpenTimeout`), plus `OpenTimeout`. The create is
-authorized only once a checkpoint holds that exact attempt and within its
-allowance; otherwise the attempt is armed again, with a longer allowance,
-before anything is sent, so slow checkpoints delay activation but never stop
-it. Arming again spends no create. A new owner after a crash between intent
-and outcome maps the deadline at its own lower bound on store time and waits
-for the later of the permit expiry and that deadline.
+request started, plus 1 ms for a reading truncated to the millisecond, so a
+slow reply cannot make it early), plus an authorization allowance, plus
+`OpenTimeout`. The open must end here before the store's time reaches that
+deadline, so its local span is shortened for clock slew by (1−s)/(1+s): the
+open ends at `openBy`, and `authorizeBy` is `OpenTimeout` before it. The
+open is entered only before `authorizeBy` and once a checkpoint holds that
+exact attempt, so it gets the full `OpenTimeout`; the adapter's own
+authorization may pass later, but the open itself ends by `openBy`.
+Otherwise the attempt is armed again before anything is sent, its allowance
+longer by `OpenTimeout`, up to 3 `OpenTimeout`s, so slow checkpoints delay
+activation. Arming again spends no create. A new owner after a crash
+between intent and outcome maps the deadline at its own lower bound on store
+time, lengthens the wait by (1+s)/(1−s), and waits for the later of the
+permit expiry and that deadline. Worst case: a deadline is at most 4
+`OpenTimeout`s (plus the arming clock read's round trip and 1 ms) after the
+store's time at the new owner's read, so the new owner waits at most about
+4.73 `OpenTimeout`s from its restore, about 47 s at the default 10 s. With
+the first allowance, it waits at most about 23.6 s.
 
 **Spend budget per call.** At most 3 creates in any 60 s and at most 12 per
 call lifetime, counting moves, takeovers, drops and uncertain creates. The
 lifetime count is in bridge state, so it survives takeovers. So are the
-creates still inside the rolling window, as upper bounds on their store
-times; a new owner after a takeover also counts a create that may have been
-in flight, at its open deadline, and keeps it in the window for any later
-owner. Values are operator-configurable; these defaults are for review. Past
-the budget the outcome is `model_unavailable`.
+creates still inside the rolling window, one per generation, as upper
+bounds on their store times. A new owner after a takeover also counts a
+create that may have been in flight, if the window does not hold its
+generation yet, at the earlier of its open deadline and the store's time at
+the restore: the old owner is gone, so the create was sent, if at all,
+before then, and no window create lies in the future. It keeps it in the
+window, so every later owner counts the same create once. Values are
+operator-configurable; these defaults are for review. Past the budget the
+outcome is `model_unavailable`.
 
 **One producer, not one remote session.** The invariant is: at most one
 authorized local producer per call (scope plus permit). It does not promise one
@@ -384,8 +404,8 @@ and the paid test measure remote overlap.
 | --- | --- | --- |
 | Model drop, retryable | Connected; silence | New generation after 0.5 s, 1 s, 2 s backoff, within the spend budget |
 | Not retryable, or budget spent | Connected | None; typed `model_unavailable` event |
-| Planned move | Move gap, then setup time | Frozen at fence; closed after successful export; new generation after adoption and confirmed revocation (or up to 5 s expiry wait if the export reply was lost) |
-| Takeover | Takeover gap, up to 5 s permit expiry wait, then setup time | Dead worker's session ends at the vendor on connection loss; new generation after adoption and predecessor permit expiry |
+| Planned move | Move gap, then setup time | Frozen at fence; closed after successful export; new generation after adoption and confirmed revocation (or about 5.9 s expiry wait if the export reply was lost) |
+| Takeover | Takeover gap, about 5.9 s permit expiry wait, then setup time | Dead worker's session ends at the vendor on connection loss; new generation after adoption and predecessor permit expiry |
 | Stale owner | Fenced by the relay | Stops forwarding at fence or confirmed lease loss; starts nothing without a permit; closes |
 
 **Model permanently gone (owner decision, 2026-12-19).** Keep the caller
@@ -480,12 +500,22 @@ and speakers overlap. The adapter assembles; the core stores and trims.
   passed until its restore, so neither the transfer's duration nor a
   difference between host clocks moves them.
 - **Time across a takeover.** The bridge state carries its own times as store
-  time: the open deadline and the spend window's creates as upper bounds, and
-  the caller timestamp clock (the next timestamp and its due time, read at each
-  capture) as a lower bound. Between readings that clock runs no faster than
-  real time, so any checkpoint's reading is a safe point to go on from: the
-  new owner's first timestamp follows everything the old owner sent, across a
-  32-bit wrap too.
+  time: the open deadline and the spend window's creates (each with its
+  generation) as upper bounds, and the caller timestamp clock (the next
+  timestamp and its due time, read at each capture) as a lower bound. Between
+  readings that clock runs no faster than real time, so any checkpoint's
+  reading is a safe point to go on from: the new owner's first timestamp
+  follows everything the old owner sent, across a 32-bit wrap too. Waits
+  that must outlast a span on another host's clock (the permit cap, the
+  open deadline) are lengthened for clock slew, and the source's open is
+  shortened against the deadline it publishes; the caller timestamp clock
+  is mapped without a slew factor.
+- **Metadata envelope.** Control receipts are admitted next to the bridge
+  state's worst case (maximum counters, a full window, the caller clock),
+  fixed when the host is built, as the state grows after admission and
+  restore enforces `MaxPendingBytes`. Restore also refuses bridge state
+  whose window is above its limit or out of generation order, that has more
+  creates than generations, or a caller clock without its due time.
 - **Bridge state version.** The bridge state carries a mandatory version; a
   restore refuses any other, the earlier unversioned format included
   (`ErrIncompatibleAgent`).

@@ -111,7 +111,7 @@ func (s *session) controlSupported() bool {
 		return false
 	}
 	baseline := v2Envelope{Name: r.Name, Contract: v2Contract, TaskKinds: r.TaskKinds, Limits: &r.Declared, Quota: &snapshotQuota{Version: 1, Balance: quotaBalance(0), At: time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.UTC)}}
-	metadata, _ := json.Marshal(baseline)
+	metadata, _ := json.Marshal(withWorstModel(s, baseline))
 	return len(metadata)+one+4 <= limit // actual JSON null for absent callback Data
 }
 func v2MetadataCharge(envelope v2Envelope, limit int) int {
