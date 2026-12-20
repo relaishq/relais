@@ -372,8 +372,8 @@ and the paid test measure remote overlap.
 | Takeover | Takeover gap, up to 5 s permit expiry wait, then setup time | Dead worker's session ends at the vendor on connection loss; new generation after adoption and predecessor permit expiry |
 | Stale owner | Fenced by the relay | Stops forwarding at fence or confirmed lease loss; starts nothing without a permit; closes |
 
-**Model permanently gone (awaiting owner confirmation).** Recommended default:
-keep the caller connected, emit a typed `model_unavailable` event (with the
+**Model permanently gone (owner decision, 2026-12-19).** Keep the caller
+connected, emit a typed `model_unavailable` event (with the
 failure class) to the application through the call's event stream and agent
 status, and let the application decide to end the call. Relais does not end
 the call by itself.
@@ -815,8 +815,8 @@ its gate fail; a control that does not reach its precondition fails the run.
 
 ## Owner decisions
 
-1. **Model permanently gone:** recommended default above (keep connected,
-   typed event, application ends). Awaiting confirmation.
+1. **Model permanently gone:** decided 2026-12-19 as above (keep connected,
+   typed event, application ends).
 2. Paid test: account, key, spend caps, timing.
 3. Terms review before Relais offers proxied GPT-Live sessions as a service.
 4. Any AWS egress change after slice 5's rehearsal, and how it fits the plan to
