@@ -54,6 +54,10 @@ const (
 	// FaultLostReplyMidBody starts the session and drops the connection
 	// halfway through the 201 body.
 	FaultLostReplyMidBody
+	// FaultLostReplyCloseDelimited starts the session and sends half of a
+	// 201 body that declares no length, then closes: the reader sees an
+	// ordinary EOF.
+	FaultLostReplyCloseDelimited
 )
 
 type Transcript struct {
@@ -97,6 +101,10 @@ type Options struct {
 	// TranscriptsFor, when set, replaces Transcripts for the create'th
 	// create (1-based); each session's clock starts at zero.
 	TranscriptsFor func(create int) []Transcript
+	// TranscriptsAfterOutput, when set, is called once the create'th
+	// session spoke its output; the transcripts it returns are sent then.
+	// It may block, so a test can choose when they arrive.
+	TranscriptsAfterOutput func(create int) []Transcript
 }
 
 // InputItem is one text history message of a create's session.input.
@@ -111,6 +119,7 @@ type Create struct {
 	InputItems   int
 	Input        []InputItem // nil when an item is not one text part
 	Voice        string
+	Delegation   string // session.delegation.type; empty when absent
 	Generation   uint64
 }
 
@@ -225,6 +234,9 @@ type createBody struct {
 				Voice string `json:"voice"`
 			} `json:"output"`
 		} `json:"audio"`
+		Delegation *struct {
+			Type string `json:"type"`
+		} `json:"delegation"`
 	} `json:"session"`
 	Transport struct {
 		Type string `json:"type"`
@@ -320,6 +332,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if body.Session.Audio != nil {
 		c.Voice = body.Session.Audio.Output.Voice
 	}
+	if body.Session.Delegation != nil {
+		c.Delegation = body.Session.Delegation.Type
+	}
 	if s.opts.Generation != nil {
 		c.Generation = s.opts.Generation()
 	}
@@ -334,17 +349,21 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply, _ := json.Marshal(map[string]any{"session": map[string]string{"id": id}, "transport": map[string]string{"type": "webrtc", "sdp": answer}})
-	if s.opts.Fault == FaultLostReplyAfterHeaders || s.opts.Fault == FaultLostReplyMidBody {
+	if s.opts.Fault == FaultLostReplyAfterHeaders || s.opts.Fault == FaultLostReplyMidBody || s.opts.Fault == FaultLostReplyCloseDelimited {
 		// The session exists; the connection ends after the status line, or
-		// halfway through a body whose length was announced.
+		// halfway through a body whose length was announced, or halfway
+		// through one that ends at the close.
 		conn, _, err := w.(http.Hijacker).Hijack()
 		if err != nil {
 			return
 		}
 		head := "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\n"
-		if s.opts.Fault == FaultLostReplyMidBody {
+		switch s.opts.Fault {
+		case FaultLostReplyMidBody:
 			head += "Content-Length: " + strconv.Itoa(len(reply)) + "\r\n\r\n" + string(reply[:len(reply)/2])
-		} else {
+		case FaultLostReplyCloseDelimited:
+			head += "\r\n" + string(reply[:len(reply)/2])
+		default:
 			head += "\r\n"
 		}
 		_, _ = conn.Write([]byte(head))
@@ -526,14 +545,11 @@ func (p *peer) start() {
 	if p.server.opts.TranscriptsFor != nil {
 		transcripts = p.server.opts.TranscriptsFor(p.create())
 	}
-	for _, t := range transcripts {
-		typ := "session.input_transcript.delta"
-		if t.Output {
-			typ = "session.output_transcript.delta"
-		}
-		p.send(map[string]any{"type": typ, "delta": t.Delta, "start_ms": t.StartMS, "end_ms": t.EndMS})
-	}
+	p.transcribe(transcripts)
 	p.speak()
+	if hook := p.server.opts.TranscriptsAfterOutput; hook != nil {
+		p.transcribe(hook(p.create()))
+	}
 	if p.server.opts.Fault == FaultDropAfterOutput {
 		if hook := p.server.opts.BeforeDrop; hook != nil {
 			hook(p.create())
@@ -542,6 +558,16 @@ func (p *peer) start() {
 		if hook := p.server.opts.AfterDrop; hook != nil {
 			hook(p.create())
 		}
+	}
+}
+
+func (p *peer) transcribe(transcripts []Transcript) {
+	for _, t := range transcripts {
+		typ := "session.input_transcript.delta"
+		if t.Output {
+			typ = "session.output_transcript.delta"
+		}
+		p.send(map[string]any{"type": typ, "delta": t.Delta, "start_ms": t.StartMS, "end_ms": t.EndMS})
 	}
 }
 

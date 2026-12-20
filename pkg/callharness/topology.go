@@ -60,6 +60,7 @@ type relayTopology struct {
 	newWorker            func(mediaworker.Config) (*mediaworker.Worker, error)
 	splitCheckpoints     bool
 	renewInterval        time.Duration
+	relayBuffer          *relay.BufferConfig
 
 	frames                              framecache.Store
 	disableFrameCache, disableResumePLI bool
@@ -78,12 +79,13 @@ func startRelayedWorkers(opts Options) (*workers, error) {
 		topology.frames = framecache.NewMemory(framecache.Limits{})
 	}
 	topology.disableFrameCache, topology.disableResumePLI = opts.DisableFrameCache, opts.DisableResumePLI
-	topology.splitCheckpoints, topology.renewInterval = opts.SplitCheckpoints, opts.LeaseRenewInterval
+	topology.splitCheckpoints, topology.renewInterval, topology.relayBuffer = opts.SplitCheckpoints, opts.LeaseRenewInterval, opts.RelayBuffer
 	r, err := relay.New(relay.Config{
 		PublicAddr:    "127.0.0.1:0",
 		WorkerAddr:    "127.0.0.1:0",
 		Owners:        topology.owners,
 		LoggerFactory: opts.WorkerLoggerFactory,
+		Buffer:        topology.relayBuffer,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("callharness: start relay: %w", err)
@@ -250,6 +252,7 @@ func (h *Harness) RestartRelay() (time.Duration, error) {
 		WorkerAddr:    old.WorkerAddr().String(),
 		Owners:        t.owners,
 		LoggerFactory: t.loggerFactory,
+		Buffer:        t.relayBuffer,
 	}
 	down := time.Now()
 	if err := old.Close(); err != nil {

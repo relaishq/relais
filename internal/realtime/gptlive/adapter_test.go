@@ -115,7 +115,7 @@ func createContractProblems(t *testing.T, v testVariant) []string {
 	if r := h.fake.Rejections(); len(r) > 0 {
 		problems = append(problems, "fake rejected: "+strings.Join(r, ","))
 	}
-	if c := h.fake.Creates(); len(c) != 1 || c[0].Model != DefaultModel || c[0].Voice != "marin" || c[0].InputItems != 2 || c[0].Instructions != "be brief" {
+	if c := h.fake.Creates(); len(c) != 1 || c[0].Model != DefaultModel || c[0].Voice != "marin" || c[0].InputItems != 2 || c[0].Instructions != "be brief" || c[0].Delegation != "hosted" {
 		problems = append(problems, fmt.Sprintf("creates %+v", c))
 	}
 	return problems
@@ -505,9 +505,12 @@ func TestPeerReflexiveCandidatesAreFiltered(t *testing.T) {
 	})
 }
 
-// A reply lost after the 201 headers may hide a billed session.
+// A reply lost after the 201 headers may hide a billed session, also when
+// a body without a declared length is cut short and ends at an ordinary
+// EOF.
 func TestLostReplyAfterHeaders(t *testing.T) {
-	for name, fault := range map[string]gptlivefake.Fault{"after headers": gptlivefake.FaultLostReplyAfterHeaders, "mid body": gptlivefake.FaultLostReplyMidBody} {
+	for name, fault := range map[string]gptlivefake.Fault{"after headers": gptlivefake.FaultLostReplyAfterHeaders, "mid body": gptlivefake.FaultLostReplyMidBody,
+		"close-delimited": gptlivefake.FaultLostReplyCloseDelimited} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, gptlivefake.Options{Fault: fault}, Config{})
 			assertOpenFailure(t, h, realtime.ReasonBillingUncertain, "reply_lost")
@@ -596,6 +599,25 @@ func TestAuthorizeRefusalSendsNoCreate(t *testing.T) {
 	t.Cleanup(s.Close)
 	if calls.Load() != 2 || h2.fake.Requests() != 1 {
 		t.Fatalf("authorize calls %d, vendor requests %d; want 2 and 1", calls.Load(), h2.fake.Requests())
+	}
+}
+
+// A create whose connection never opened sent nothing: a network failure,
+// without the permit check. Once the request may have been written, a lost
+// reply is an ambiguous create ("lost create reply", TestLostReplyAfterHeaders).
+func TestDialFailureIsNetwork(t *testing.T) {
+	h := newHarness(t, gptlivefake.Options{}, Config{})
+	h.adapter.client = &http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("connection refused")
+	}}}
+	var calls atomic.Int32
+	_, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error {
+		calls.Add(1)
+		return nil
+	}}, h.sink)
+	var f *realtime.Failure
+	if !errors.As(err, &f) || f.Reason != realtime.ReasonNetwork || f.Code != "connect" || calls.Load() != 0 {
+		t.Fatalf("Open = %v with %d authorize calls; want network/connect and none", err, calls.Load())
 	}
 }
 

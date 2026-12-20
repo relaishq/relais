@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,15 +18,22 @@ type scriptAdapter struct {
 	caps   realtime.Capabilities
 	opened chan scriptOpen
 	// hold, when set, keeps each authorized Open from returning until it
-	// is closed; capacity bounds each new session's queue (scriptSession).
+	// is closed, from the holdFrom'th authorized Open on (every one when
+	// zero); capacity bounds each new session's queue (scriptSession).
 	hold     chan struct{}
+	holdFrom int64
+	sent     atomic.Int64 // authorized Opens
 	capacity int
+	// unsent, when set, runs at each Open before Authorize: a failure it
+	// returns ends that open with nothing sent.
+	unsent func() *realtime.Failure
 }
 
 type scriptOpen struct {
-	req     realtime.OpenRequest
-	sink    realtime.Sink
-	session *scriptSession
+	req        realtime.OpenRequest
+	sink       realtime.Sink
+	session    *scriptSession
+	authorized time.Time // when Authorize passed: the create was sent
 }
 
 func newScriptAdapter(caps realtime.Capabilities) *scriptAdapter {
@@ -35,12 +43,18 @@ func newScriptAdapter(caps realtime.Capabilities) *scriptAdapter {
 func (a *scriptAdapter) Name() string                        { return "script/v1" }
 func (a *scriptAdapter) Capabilities() realtime.Capabilities { return a.caps }
 func (a *scriptAdapter) Open(_ context.Context, req realtime.OpenRequest, sink realtime.Sink) (realtime.Session, error) {
+	if a.unsent != nil {
+		if f := a.unsent(); f != nil {
+			return nil, f
+		}
+	}
 	if err := req.Authorize(); err != nil {
 		return nil, realtime.NewFailure(realtime.ReasonNetwork, "not_authorized")
 	}
+	authorized := time.Now()
 	s := &scriptSession{done: make(chan struct{}), capacity: a.capacity}
-	a.opened <- scriptOpen{req: req, sink: sink, session: s}
-	if a.hold != nil {
+	a.opened <- scriptOpen{req: req, sink: sink, session: s, authorized: authorized}
+	if n := a.sent.Add(1); a.hold != nil && n >= a.holdFrom {
 		<-a.hold
 	}
 	return s, nil

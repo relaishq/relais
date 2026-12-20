@@ -240,7 +240,7 @@ Data}` that the core never interprets.
 | Media | Opus and H.264 RTP on the leg; the adapter sets its own sequence numbers (`TrackLocalStaticRTP` does not). |
 | Events | `session.input_transcript.delta` → `TranscriptFragment{user}`; `session.output_transcript.delta` → `{assistant}`; `session.closed` → `Usage` and `Closed`; `error` → `Warning` or `Failure`. |
 | `Close` | `session.close`; wait up to 15 s for `session.closed`; close the PeerConnection outside any session lock. No `session.closed` → `Usage{Confirmed: false}`. |
-| `delegation` | Open question for slice 2: the mode in which no delegated task waits on Relais. |
+| `delegation` | Hosted, sent as `{"type": "hosted"}`: OpenAI's hosted model runs delegated reasoning and tools, so no delegated task waits on Relais. Client delegation would leave each `session.delegation.created` waiting for an answer that the model bridge never sends. **Assumed (slice 2):** the guides name both modes but not the exact create field; the paid test checks it. Hosted backend usage is billed separately. |
 
 ### Mapping: raw-Opus WebSocket vendor (Grok-shaped)
 
@@ -301,12 +301,17 @@ needs either:
   `(Epoch, Generation)`, that it stopped granting permits and invalidated the
   scope. For a planned move this rides on the successful export reply; it is
   absent when that reply is lost; or
-- **expiry:** wait until the transfer's store time plus the pool's maximum
-  permit cap (5 s) has passed. Delayed renewal replies cannot extend the
+- **expiry:** wait until the pool's maximum permit cap (5 s), measured on
+  the predecessor's clock, has passed since the transfer. The new owner
+  counts it from its first store-clock reply after the transfer, lengthened
+  for clock slew: each host's clock may run up to 83,333 ppm fast or slow
+  (ADR 0002 "Hold bound"), so a local wait that must outlast a span measured
+  on another host's clock is that span times (1+s)/(1−s), about 13/11; for
+  the cap, about 5.9 s. Delayed renewal replies cannot extend the
   predecessor's deadline, because it is anchored at request start.
 
-So a takeover, and a planned move with a lost export reply, wait up to 5 s
-after transfer before the new model session starts. This is slice 2 work. Until
+So a takeover, and a planned move with a lost export reply, wait about
+5.9 s after transfer before the new model session starts. This is slice 2 work. Until
 it passes, slice 1 keeps one tenure per call (no moves or takeovers in its
 gates) and the adapter is not used for paid tests.
 
@@ -339,10 +344,45 @@ does it invalidate the scope and close the session, with network I/O outside
 **Ambiguous create.** A create whose reply is lost (timeout, reset) may have
 started a billed session. The bridge records `billing_uncertain`, counts it in
 the spend budget, and opens the next generation only after the open deadline.
+An adapter reports it once the request that opens the vendor session may have
+been sent: for the WebSocket adapter, any failure after its upgrade request
+may have been written, except a status reply; only a dial or TLS failure stays
+`network`. For GPT-Live, a `201` whose body is lost, cut short (also at a
+close-delimited EOF) or does not name the session is one too.
+
+Across tenures, each open attempt is armed before it can be authorized: a new
+attempt number and its open deadline as store time, cleared once the create's
+outcome is known. The deadline is an upper bound on the store's time when it
+is armed (the last store-clock reading plus the local time since that read's
+request started, plus 1 ms for a reading truncated to the millisecond, so a
+slow reply cannot make it early), plus an authorization allowance, plus
+`OpenTimeout`. The open must end here before the store's time reaches that
+deadline, so its local span is shortened for clock slew by (1−s)/(1+s): the
+open ends at `openBy`, and `authorizeBy` is `OpenTimeout` before it. The
+open is entered only before `authorizeBy` and once a checkpoint holds that
+exact attempt, so it gets the full `OpenTimeout`; the adapter's own
+authorization may pass later, but the open itself ends by `openBy`.
+Otherwise the attempt is armed again before anything is sent, its allowance
+longer by `OpenTimeout`, up to 3 `OpenTimeout`s, so slow checkpoints delay
+activation. Arming again spends no create. A new owner after a crash
+between intent and outcome maps the deadline at its own lower bound on store
+time, lengthens the wait by (1+s)/(1−s), and waits for the later of the
+permit expiry and that deadline. Worst case: a deadline is at most 4
+`OpenTimeout`s (plus the arming clock read's round trip and 1 ms) after the
+store's time at the new owner's read, so the new owner waits at most about
+4.73 `OpenTimeout`s from its restore, about 47 s at the default 10 s. With
+the first allowance, it waits at most about 23.6 s.
 
 **Spend budget per call.** At most 3 creates in any 60 s and at most 12 per
 call lifetime, counting moves, takeovers, drops and uncertain creates. The
-lifetime count is in bridge state, so it survives takeovers. Values are
+lifetime count is in bridge state, so it survives takeovers. So are the
+creates still inside the rolling window, one per generation, as upper
+bounds on their store times. A new owner after a takeover also counts a
+create that may have been in flight, if the window does not hold its
+generation yet, at the earlier of its open deadline and the store's time at
+the restore: the old owner is gone, so the create was sent, if at all,
+before then, and no window create lies in the future. It keeps it in the
+window, so every later owner counts the same create once. Values are
 operator-configurable; these defaults are for review. Past the budget the
 outcome is `model_unavailable`.
 
@@ -364,12 +404,12 @@ and the paid test measure remote overlap.
 | --- | --- | --- |
 | Model drop, retryable | Connected; silence | New generation after 0.5 s, 1 s, 2 s backoff, within the spend budget |
 | Not retryable, or budget spent | Connected | None; typed `model_unavailable` event |
-| Planned move | Move gap, then setup time | Frozen at fence; closed after successful export; new generation after adoption and confirmed revocation (or up to 5 s expiry wait if the export reply was lost) |
-| Takeover | Takeover gap, up to 5 s permit expiry wait, then setup time | Dead worker's session ends at the vendor on connection loss; new generation after adoption and predecessor permit expiry |
+| Planned move | Move gap, then setup time | Frozen at fence; closed after successful export; new generation after adoption and confirmed revocation (or about 5.9 s expiry wait if the export reply was lost) |
+| Takeover | Takeover gap, about 5.9 s permit expiry wait, then setup time | Dead worker's session ends at the vendor on connection loss; new generation after adoption and predecessor permit expiry |
 | Stale owner | Fenced by the relay | Stops forwarding at fence or confirmed lease loss; starts nothing without a permit; closes |
 
-**Model permanently gone (awaiting owner confirmation).** Recommended default:
-keep the caller connected, emit a typed `model_unavailable` event (with the
+**Model permanently gone (owner decision, 2026-12-19).** Keep the caller
+connected, emit a typed `model_unavailable` event (with the
 failure class) to the application through the call's event stream and agent
 status, and let the application decide to end the call. Relais does not end
 the call by itself.
@@ -435,11 +475,13 @@ and speakers overlap. The adapter assembles; the core stores and trims.
   ADR 0009 relay, control and receive-window rules unchanged for every other
   call. Move-only state is lost on a crash, which is the takeover case below.
 - **After a takeover.** The relay replays caller audio above the checkpointed
-  cursor. The duplicate window is (checkpointed cursor, last index handed over
-  before the crash]; it is reported in `ResumeNotice.DuplicateWindows` as
-  today. Audio in that window may already have reached the old model, and its
-  transcript may or may not be in the restored history, so a new model can
-  hear a request twice. Queued audio that was never handed over lies above
+  cursor. The duplicate window is (checkpointed cursor, last index the relay
+  may replay], reported in `ResumeNotice.DuplicateWindows` as today. Its upper
+  end is a conservative bound, not the exact last index handed to the old
+  model: it contains every index handed over after the checkpoint, and caller
+  audio the old model never heard may also lie in it. Audio in that window
+  may already have reached the old model, and its transcript may or may not
+  be in the restored history, so a new model can hear a request twice. Queued audio that was never handed over lies above
   the cursor and is replayed, if the relay ring still holds it.
 - **Uncertain tail.** Audio the old model heard before the checkpoint, whose
   transcript was not committed, is lost to the new model.
@@ -457,6 +499,26 @@ and speakers overlap. The adapter assembles; the core stores and trims.
   the caller timestamp clock before it. The target adds the store time that
   passed until its restore, so neither the transfer's duration nor a
   difference between host clocks moves them.
+- **Time across a takeover.** The bridge state carries its own times as store
+  time: the open deadline and the spend window's creates (each with its
+  generation) as upper bounds, and the caller timestamp clock (the next
+  timestamp and its due time, read at each capture) as a lower bound. Between
+  readings that clock runs no faster than real time, so any checkpoint's
+  reading is a safe point to go on from: the new owner's first timestamp
+  follows everything the old owner sent, across a 32-bit wrap too. Waits
+  that must outlast a span on another host's clock (the permit cap, the
+  open deadline) are lengthened for clock slew, and the source's open is
+  shortened against the deadline it publishes; the caller timestamp clock
+  is mapped without a slew factor.
+- **Metadata envelope.** Control receipts are admitted next to the bridge
+  state's worst case (maximum counters, a full window, the caller clock),
+  fixed when the host is built, as the state grows after admission and
+  restore enforces `MaxPendingBytes`. Restore also refuses bridge state
+  whose window is above its limit or out of generation order, that has more
+  creates than generations, or a caller clock without its due time.
+- **Bridge state version.** The bridge state carries a mandatory version; a
+  restore refuses any other, the earlier unversioned format included
+  (`ErrIncompatibleAgent`).
 - **Slice 2 gates.** A packet queued at export reaches the target's model
   session exactly once; an export racing a transcript commit keeps the cursor
   and history consistent (the cursor in the checkpoint is never behind an
@@ -811,8 +873,8 @@ its gate fail; a control that does not reach its precondition fails the run.
 
 ## Owner decisions
 
-1. **Model permanently gone:** recommended default above (keep connected,
-   typed event, application ends). Awaiting confirmation.
+1. **Model permanently gone:** decided 2026-12-19 as above (keep connected,
+   typed event, application ends).
 2. Paid test: account, key, spend caps, timing.
 3. Terms review before Relais offers proxied GPT-Live sessions as a service.
 4. Any AWS egress change after slice 5's rehearsal, and how it fits the plan to

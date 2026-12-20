@@ -215,12 +215,26 @@ type createBody struct {
 	Transport createTransport `json:"transport"`
 }
 type createSession struct {
-	Model        string        `json:"model"`
-	Instructions string        `json:"instructions,omitempty"`
-	Audio        *createAudio  `json:"audio,omitempty"`
-	IdleTimeout  int           `json:"idle_timeout_s,omitempty"`
-	Input        []historyItem `json:"input,omitempty"`
+	Model        string            `json:"model"`
+	Instructions string            `json:"instructions,omitempty"`
+	Audio        *createAudio      `json:"audio,omitempty"`
+	IdleTimeout  int               `json:"idle_timeout_s,omitempty"`
+	Input        []historyItem     `json:"input,omitempty"`
+	Delegation   *createDelegation `json:"delegation,omitempty"`
 }
+
+// createDelegation is session.delegation (ADR 0021 adapter table). Hosted
+// delegation runs delegated reasoning and tools on OpenAI's own model, so
+// no delegated task waits on Relais: the bridge has no client-delegation
+// path that would answer session.delegation.created. The exact field shape
+// is assumed from the public guides and checked only by the fake until the
+// paid test.
+type createDelegation struct {
+	Type string `json:"type"`
+}
+
+const delegationHosted = "hosted"
+
 type createAudio struct {
 	Output struct {
 		Voice string `json:"voice"`
@@ -270,7 +284,7 @@ func (a *Adapter) errorCode(e errorBody) string {
 
 func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor vendorSettings, offer string) (string, string, *realtime.Failure) {
 	body := createBody{
-		Session:   createSession{Model: a.cfg.Model, Instructions: req.Instructions, IdleTimeout: vendor.IdleTimeout},
+		Session:   createSession{Model: a.cfg.Model, Instructions: req.Instructions, IdleTimeout: vendor.IdleTimeout, Delegation: &createDelegation{Type: delegationHosted}},
 		Transport: createTransport{Type: "webrtc", SDP: offer},
 	}
 	if vendor.Voice != "" {
@@ -335,16 +349,18 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 		_ = json.NewDecoder(io.LimitReader(resp.Body, maxErrorReply)).Decode(&e)
 		return "", "", realtime.HTTPFailure(resp.StatusCode, a.errorCode(e))
 	}
-	// A 201 means the vendor started a billed session. A body lost after the
-	// headers, by a read error or by EOF before any JSON, is an ambiguous
-	// create (ADR 0021 "Ambiguous create").
+	// A 201 means the vendor started a billed session. Any reply this side
+	// cannot use leaves that session unknown here, so it is an ambiguous
+	// create (ADR 0021 "Ambiguous create"): a body lost after the headers,
+	// by a read error, or cut short at a close-delimited EOF so it does not
+	// parse; or a body that parses without the session.
 	replyBody, err := io.ReadAll(io.LimitReader(resp.Body, maxCreateReply+1))
-	if err != nil || len(replyBody) == 0 {
+	var reply createReply
+	if err != nil || json.Unmarshal(replyBody, &reply) != nil {
 		return "", "", realtime.NewFailure(realtime.ReasonBillingUncertain, "reply_lost")
 	}
-	var reply createReply
-	if len(replyBody) > maxCreateReply || json.Unmarshal(replyBody, &reply) != nil || reply.Session.ID == "" || reply.Transport.SDP == "" {
-		return "", "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
+	if len(replyBody) > maxCreateReply || reply.Session.ID == "" || reply.Transport.SDP == "" {
+		return "", "", realtime.NewFailure(realtime.ReasonBillingUncertain, "malformed_answer")
 	}
 	return reply.Session.ID, reply.Transport.SDP, nil
 }

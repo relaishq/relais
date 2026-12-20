@@ -117,7 +117,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		}
 	}
 	if reg.Model != nil {
-		if err := validateModelRegistration(reg, s.componentMode); err != nil {
+		if err := validateModelRegistration(reg, s.componentMode, s.worker.cfg.Agent.ModelBridge); err != nil {
 			return s.agentError(err)
 		}
 		if s.worker.cfg.Relay == nil {
@@ -207,6 +207,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 
 	if restoring && s.worker.cfg.Relay != nil {
 		ctx, cancel := context.WithTimeout(s.ctx, ownershipTimeout)
+		sent := time.Now()
 		now, err := s.worker.cfg.Relay.Owners.Clock(ctx, s.id)
 		cancel()
 		if err != nil {
@@ -217,13 +218,18 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		if now.Before(capturedAt) {
 			return sessionstore.ErrUnsafeCheckpointClock
 		}
-		s.unit.observeStoreClock(now)
+		s.unit.observeStoreClock(now, sent)
 		if h.model != nil {
-			// The transfer committed before this read: its store time plus
-			// the permit cap has passed by this local deadline.
-			h.model.replaceAfter = s.unit.storeClockAt.Add(BridgePermitCap)
+			// The transfer committed before this read, which the store took
+			// no later than its reply's arrival. The predecessor's permit
+			// and a create it may still have open end before the waits
+			// placed from this reading (takeoverWaits).
+			clock := moveClock{local: s.unit.storeClockAt, store: s.unit.storeClock}
+			h.model.replaceAfter, h.model.notBefore = takeoverWaits(clock, h.model.state.NotBefore)
 			if move != nil && move.Model != nil {
-				h.model.restoreModelMoveTime(move.Model, moveClock{local: s.unit.storeClockAt, store: s.unit.storeClock})
+				h.model.restoreModelMoveTime(move.Model, clock)
+			} else if move == nil {
+				h.model.restoreModelTakeoverTime(clock, sent, s.state.Audio.InitialTS, capturedAt)
 			}
 		}
 	} else if restoring && h.model != nil && move != nil && move.Model != nil {
@@ -630,11 +636,15 @@ func v2EnvelopeEqual(a, b *v2Envelope) bool {
 		a.CancelFloor == b.CancelFloor && a.TimerGeneration == b.TimerGeneration && slices.Equal(a.Timers, b.Timers) && playbackEqual(a.Playback, b.Playback)
 }
 
+// modelStateEqual ignores the caller timestamp clock, which every capture
+// projects afresh, as agentStateEqual ignores Progress.
 func modelStateEqual(a, b *modelBridgeState) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return *a == *b
+	return a.Version == b.Version && a.Adapter == b.Adapter && a.Generation == b.Generation && a.Epoch == b.Epoch && a.Creates == b.Creates &&
+		a.Unavailable == b.Unavailable && a.Started == b.Started && a.Attempt == b.Attempt && a.NotBefore.Equal(b.NotBefore) &&
+		slices.EqualFunc(a.Recent, b.Recent, func(x, y modelCreate) bool { return x.Generation == y.Generation && x.At.Equal(y.At) })
 }
 
 func limitsEqual(a, b *agent.Limits) bool {
