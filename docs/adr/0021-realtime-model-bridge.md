@@ -339,16 +339,32 @@ does it invalidate the scope and close the session, with network I/O outside
 **Ambiguous create.** A create whose reply is lost (timeout, reset) may have
 started a billed session. The bridge records `billing_uncertain`, counts it in
 the spend budget, and opens the next generation only after the open deadline.
-Across tenures, each attempt's checkpoint also holds its open deadline as
-store time, cleared once the create's outcome is known. A new owner after a
-crash between intent and outcome waits for the later of the permit expiry and
-that deadline.
+An adapter reports it once the request that opens the vendor session may have
+been sent: for the WebSocket adapter, any failure after its upgrade request
+may have been written, except a status reply; only a dial or TLS failure stays
+`network`.
+
+Across tenures, each open attempt is armed before it can be authorized: a new
+attempt number and its open deadline as store time, cleared once the create's
+outcome is known. The deadline is an upper bound on the store's time when it
+is armed (the last store-clock reading plus the local time since that read's
+request started, so a slow reply cannot make it early), plus an
+authorization allowance (`OpenTimeout`), plus `OpenTimeout`. The create is
+authorized only once a checkpoint holds that exact attempt and within its
+allowance; otherwise the attempt is armed again, with a longer allowance,
+before anything is sent, so slow checkpoints delay activation but never stop
+it. Arming again spends no create. A new owner after a crash between intent
+and outcome maps the deadline at its own lower bound on store time and waits
+for the later of the permit expiry and that deadline.
 
 **Spend budget per call.** At most 3 creates in any 60 s and at most 12 per
 call lifetime, counting moves, takeovers, drops and uncertain creates. The
-lifetime count is in bridge state, so it survives takeovers. Values are
-operator-configurable; these defaults are for review. Past the budget the
-outcome is `model_unavailable`.
+lifetime count is in bridge state, so it survives takeovers. So are the
+creates still inside the rolling window, as upper bounds on their store
+times; a new owner after a takeover also counts a create that may have been
+in flight, at its open deadline, and keeps it in the window for any later
+owner. Values are operator-configurable; these defaults are for review. Past
+the budget the outcome is `model_unavailable`.
 
 **One producer, not one remote session.** The invariant is: at most one
 authorized local producer per call (scope plus permit). It does not promise one
@@ -439,11 +455,13 @@ and speakers overlap. The adapter assembles; the core stores and trims.
   ADR 0009 relay, control and receive-window rules unchanged for every other
   call. Move-only state is lost on a crash, which is the takeover case below.
 - **After a takeover.** The relay replays caller audio above the checkpointed
-  cursor. The duplicate window is (checkpointed cursor, last index handed over
-  before the crash]; it is reported in `ResumeNotice.DuplicateWindows` as
-  today. Audio in that window may already have reached the old model, and its
-  transcript may or may not be in the restored history, so a new model can
-  hear a request twice. Queued audio that was never handed over lies above
+  cursor. The duplicate window is (checkpointed cursor, last index the relay
+  may replay], reported in `ResumeNotice.DuplicateWindows` as today. Its upper
+  end is a conservative bound, not the exact last index handed to the old
+  model: it contains every index handed over after the checkpoint, and caller
+  audio the old model never heard may also lie in it. Audio in that window
+  may already have reached the old model, and its transcript may or may not
+  be in the restored history, so a new model can hear a request twice. Queued audio that was never handed over lies above
   the cursor and is replayed, if the relay ring still holds it.
 - **Uncertain tail.** Audio the old model heard before the checkpoint, whose
   transcript was not committed, is lost to the new model.
@@ -461,6 +479,16 @@ and speakers overlap. The adapter assembles; the core stores and trims.
   the caller timestamp clock before it. The target adds the store time that
   passed until its restore, so neither the transfer's duration nor a
   difference between host clocks moves them.
+- **Time across a takeover.** The bridge state carries its own times as store
+  time: the open deadline and the spend window's creates as upper bounds, and
+  the caller timestamp clock (the next timestamp and its due time, read at each
+  capture) as a lower bound. Between readings that clock runs no faster than
+  real time, so any checkpoint's reading is a safe point to go on from: the
+  new owner's first timestamp follows everything the old owner sent, across a
+  32-bit wrap too.
+- **Bridge state version.** The bridge state carries a mandatory version; a
+  restore refuses any other, the earlier unversioned format included
+  (`ErrIncompatibleAgent`).
 - **Slice 2 gates.** A packet queued at export reaches the target's model
   session exactly once; an export racing a transcript commit keeps the cursor
   and history consistent (the cursor in the checkpoint is never behind an

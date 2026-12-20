@@ -97,7 +97,7 @@ func TestModelBridgeMetadataFitsPendingLimit(t *testing.T) {
 		return modelWorkerConfig(AgentConfig{Registrations: map[string]legacy.Factory{name: f}})
 	}
 	worst := func(name string) int {
-		return modelMetadataBytes(config(name, 0).Agent.Registrations[name]("").(*agenthost.Adapter).Registration)
+		return modelMetadataBytes(config(name, 0).Agent.Registrations[name]("").(*agenthost.Adapter).Registration, ModelBridgeConfig{})
 	}
 	t.Logf("worst-case host metadata: model/v1 %d bytes, 1,734-character name %d bytes", worst("model/v1"), worst(strings.Repeat("m", 1734)))
 	// The review's counterexample: fits after Started (314 bytes), not

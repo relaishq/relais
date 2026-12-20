@@ -683,7 +683,9 @@ func TestModelBridgeOpenCompletingAfterCapture(t *testing.T) {
 			hold := make(chan struct{})
 			releaseOpen := sync.OnceFunc(func() { close(hold) })
 			t.Cleanup(releaseOpen) // before any assertion: the scripted Open ignores cancellation
-			rig := startMoveRig(t, moveRigOptions{prepare: func(i int, a *scriptAdapter) {
+			// The export captures the open deadline of the create in flight;
+			// the target waits it out (arm + allowance + OpenTimeout).
+			rig := startMoveRig(t, moveRigOptions{budget: ModelBridgeConfig{OpenTimeout: 2 * time.Second}, prepare: func(i int, a *scriptAdapter) {
 				if i == 0 {
 					a.hold = hold
 				}
@@ -876,7 +878,8 @@ func TestModelBridgeMoveRejectsMalformedModelState(t *testing.T) {
 			m := s.AgentMoveOnly.Model
 			m.Version, m.Started, m.Recent, m.Clock, m.At = 0, false, nil, nil, time.Time{}
 		},
-		"future-create": func(s *snapshot) { s.AgentMoveOnly.Model.Recent[0] = -time.Second },
+		"old-state-format": func(s *snapshot) { s.State.Agent.V2.Model.Version = 0 },
+		"future-create":    func(s *snapshot) { s.AgentMoveOnly.Model.Recent[0] = -time.Second },
 		"extra-creates": func(s *snapshot) {
 			m := s.AgentMoveOnly.Model
 			m.Recent = append(m.Recent, 0, 0)

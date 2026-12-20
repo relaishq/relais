@@ -43,10 +43,12 @@ func (r *resumeRecorder) Handle(ctx context.Context, e agent.Event) (agent.Effec
 // The owning worker is killed without an export. The new owner gets the
 // store's checkpoint and the relay's replay of the caller input above its
 // cursor; it opens generation 2 only after the permit expiry, with the
-// history that checkpoint holds, and its model hears the replayed audio,
-// which the Resumed notice reports as the duplicate window (checkpointed
-// cursor, last index handed over before the crash]. The caller stays
-// connected and hears both sessions, its RTP timestamps moving forward.
+// history that checkpoint holds, and its model hears the replayed audio.
+// The Resumed notice reports it as the duplicate window (checkpointed
+// cursor, last index the relay may replay]: the window holds every index
+// handed over after the checkpoint and stays within what the caller sent.
+// The caller stays connected and hears both sessions, its RTP timestamps
+// moving forward.
 func TestModelBridgeCrashTakeoverGate(t *testing.T) {
 	relayBufferStores(t, func(t *testing.T, store sessionstore.Store) {
 		t.Run("before transcript checkpoint", func(t *testing.T) { crashTakeover(t, store, false) })
@@ -170,9 +172,15 @@ func crashTakeover(t *testing.T, store sessionstore.Store, afterCheckpoint bool)
 		send(30, 40)
 		last = 39
 	} else {
+		waitFor(t, 5*time.Second, "the transcript reached the source's history", func() bool {
+			status, err := drainAgentStatus(h.workers.list[0], sessionID)
+			return err == nil && status != nil && status.HistoryBytes > 0
+		})
 		time.Sleep(time.Second) // two history transactions: both are held
 	}
 	require.Empty(t, realtimetest.CompareHashes(fake.Received(), realtimetest.Hashes(audio[:last+1])), "precondition: the first model heard each packet once")
+	handed := uint64(base + len(fake.Received()) - 1) // the last index handed to the first model
+	sent := uint64(base + last)                       // the caller sent nothing after it
 
 	durable, _, err := mediaworker.ReadRecoverySnapshot(ctx, store, sessionID)
 	require.NoError(t, err)
@@ -207,8 +215,12 @@ func crashTakeover(t *testing.T, store sessionstore.Store, afterCheckpoint bool)
 	require.Equal(t, legacy.Takeover, notice.Kind)
 	require.Equal(t, floor, notice.Progress.Index, "the restored cursor is the checkpoint's")
 	require.True(t, notice.InputMayBeDuplicated)
-	require.Equal(t, []legacy.DuplicateWindow{{SSRC: ssrc, First: floor + 1, Last: uint64(base + last)}}, notice.DuplicateWindows,
-		"(checkpointed cursor, last index handed over before the crash]")
+	require.Len(t, notice.DuplicateWindows, 1)
+	window := notice.DuplicateWindows[0]
+	require.Equal(t, ssrc, window.SSRC)
+	require.Equal(t, floor+1, window.First, "the window starts above the checkpointed cursor")
+	require.GreaterOrEqual(t, window.Last, handed, "it holds every index handed over after the checkpoint")
+	require.LessOrEqual(t, window.Last, sent, "and stays within what the relay may replay")
 
 	waitFor(t, 15*time.Second, "the new owner's create", func() bool { return len(fake.Creates()) == 2 })
 	activation := time.Since(resumed)
@@ -225,11 +237,11 @@ func crashTakeover(t *testing.T, store sessionstore.Store, afterCheckpoint bool)
 
 	// The new model hears the replayed window once, then live audio.
 	from := last + 1
-	heard := len(audio[:from]) + int(uint64(base+last)-floor)
+	heard := len(audio[:from]) + int(window.Last-floor)
 	waitFor(t, 10*time.Second, "the replayed window at the new model", func() bool { return len(fake.Received()) >= heard })
 	require.NoError(t, call.SendAudioPayloads(ctx, audio[from:from+10], 20*time.Millisecond))
 	want := realtimetest.Hashes(audio[:from])
-	want = append(want, realtimetest.Hashes(audio[floor-base+1:from])...)
+	want = append(want, realtimetest.Hashes(audio[floor-base+1:window.Last-base+1])...)
 	want = append(want, realtimetest.Hashes(audio[from:from+10])...)
 	waitFor(t, 5*time.Second, "live audio at the new model", func() bool { return len(fake.Received()) >= len(want) })
 	time.Sleep(200 * time.Millisecond) // a duplicate would arrive by now

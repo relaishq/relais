@@ -203,6 +203,9 @@ func TestModelBridgeAdoptionSerializedWithExport(t *testing.T) {
 			var x []byte
 			b := rig.moveBetween(t, 0, 1, func(state []byte) []byte { x = state; return state })
 			liveModel(t, rig.adapters[1], b)
+			// The checkpoint that clears the open deadline is written: an
+			// export does not wait for a write already in flight.
+			settled(t, b)
 			w := rig.workers[1]
 			lease, err := rig.store.Get(context.Background(), b.id)
 			require.NoError(t, err)

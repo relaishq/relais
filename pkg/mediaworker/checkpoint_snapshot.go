@@ -273,10 +273,11 @@ func (c *sessionCheckpoint) persistSnapshotBudgetMode(parent context.Context, fo
 		measuredForced = true
 	}
 	s.mu.Unlock()
+	clockSent := time.Now()
 	captured, err := s.worker.cfg.Relay.Owners.Clock(ctx, s.id)
 	if err == nil {
 		s.mu.Lock()
-		s.unit.observeStoreClock(captured)
+		s.unit.observeStoreClock(captured, clockSent)
 		s.mu.Unlock()
 	}
 	var state []byte

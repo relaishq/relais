@@ -23,11 +23,12 @@ type ownedUnit struct {
 	// or empty. It is set when the session is built and never changes, so
 	// it is read without mu. The carrier's ICE state and allocation stay
 	// with the member transport (session.carrier).
-	carrierGuard sessionstore.ControlLease
-	storeClock   time.Time         // last successful store-clock observation
-	storeClockAt time.Time         // local time of that observation
-	checkpoint   sessionCheckpoint // the unit's one fenced checkpoint transaction
-	agent        *agentHost        // nil until initAgent
+	carrierGuard   sessionstore.ControlLease
+	storeClock     time.Time         // last successful store-clock observation
+	storeClockAt   time.Time         // local time its reply arrived
+	storeClockSent time.Time         // local time its request started
+	checkpoint     sessionCheckpoint // the unit's one fenced checkpoint transaction
+	agent          *agentHost        // nil until initAgent
 	// agentState is the agent's saved state and progress. The snapshot still
 	// encodes it as sessionState.Agent, in the same place; see
 	// session.snapshotState and session.adoptSnapshotState.
@@ -46,16 +47,30 @@ type ownedUnit struct {
 	lastTaskLaunch     *AgentTaskLaunch // guarded by mu; bounded last-launch witness
 }
 
-// observeStoreClock records a successful store-clock reading.
-func (u *ownedUnit) observeStoreClock(at time.Time) {
-	u.storeClock, u.storeClockAt = at, time.Now()
+// observeStoreClock records a successful store-clock reading at, whose
+// request started at local time sent.
+func (u *ownedUnit) observeStoreClock(at, sent time.Time) {
+	u.storeClock, u.storeClockAt, u.storeClockSent = at, time.Now(), sent
 }
 
 // storeNow extrapolates the last store-clock observation with local elapsed
-// time. ok is false when the unit has never observed the store clock.
+// time since its reply arrived: a lower bound on the store's time now, as
+// the store read its clock no later than that. ok is false when the unit
+// has never observed the store clock.
 func (u *ownedUnit) storeNow() (now time.Time, ok bool) {
 	if u.storeClockAt.IsZero() {
 		return time.Time{}, false
 	}
 	return u.storeClock.Add(time.Since(u.storeClockAt)), true
+}
+
+// storeLatest is an upper bound on the store's time now: the store read its
+// clock no earlier than the request started, so the local time since then
+// covers the reply's delay as well. A time published for a later owner to
+// wait out uses it.
+func (u *ownedUnit) storeLatest() (now time.Time, ok bool) {
+	if u.storeClockSent.IsZero() {
+		return time.Time{}, false
+	}
+	return u.storeClock.Add(time.Since(u.storeClockSent)), true
 }

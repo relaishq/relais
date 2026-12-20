@@ -599,6 +599,25 @@ func TestAuthorizeRefusalSendsNoCreate(t *testing.T) {
 	}
 }
 
+// A create whose connection never opened sent nothing: a network failure,
+// without the permit check. Once the request may have been written, a lost
+// reply is an ambiguous create ("lost create reply", TestLostReplyAfterHeaders).
+func TestDialFailureIsNetwork(t *testing.T) {
+	h := newHarness(t, gptlivefake.Options{}, Config{})
+	h.adapter.client = &http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("connection refused")
+	}}}
+	var calls atomic.Int32
+	_, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error {
+		calls.Add(1)
+		return nil
+	}}, h.sink)
+	var f *realtime.Failure
+	if !errors.As(err, &f) || f.Reason != realtime.ReasonNetwork || f.Code != "connect" || calls.Load() != 0 {
+		t.Fatalf("Open = %v with %d authorize calls; want network/connect and none", err, calls.Load())
+	}
+}
+
 // heldDial holds the create's connection until release, and records whether
 // a connection was made.
 func heldDial(h *harness) (dialing chan struct{}, release chan struct{}, dialed *atomic.Bool) {

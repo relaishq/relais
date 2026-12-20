@@ -117,7 +117,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		}
 	}
 	if reg.Model != nil {
-		if err := validateModelRegistration(reg, s.componentMode); err != nil {
+		if err := validateModelRegistration(reg, s.componentMode, s.worker.cfg.Agent.ModelBridge); err != nil {
 			return s.agentError(err)
 		}
 		if s.worker.cfg.Relay == nil {
@@ -207,6 +207,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 
 	if restoring && s.worker.cfg.Relay != nil {
 		ctx, cancel := context.WithTimeout(s.ctx, ownershipTimeout)
+		sent := time.Now()
 		now, err := s.worker.cfg.Relay.Owners.Clock(ctx, s.id)
 		cancel()
 		if err != nil {
@@ -217,11 +218,14 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 		if now.Before(capturedAt) {
 			return sessionstore.ErrUnsafeCheckpointClock
 		}
-		s.unit.observeStoreClock(now)
+		s.unit.observeStoreClock(now, sent)
 		if h.model != nil {
-			// The transfer committed before this read: its store time plus
-			// the permit cap has passed by this local deadline. A create the
-			// predecessor may still have open ends by its durable deadline.
+			// The transfer committed before this read, which the store took
+			// no later than its reply's arrival: the transfer's store time
+			// plus the permit cap has passed by this local deadline. A create
+			// the predecessor may still have open ends by its durable
+			// deadline, mapped at the same lower bound on the store's time,
+			// so it falls no earlier here than in the store.
 			clock := moveClock{local: s.unit.storeClockAt, store: s.unit.storeClock}
 			h.model.replaceAfter = clock.local.Add(BridgePermitCap)
 			if at := h.model.state.NotBefore; !at.IsZero() {
@@ -230,15 +234,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 			if move != nil && move.Model != nil {
 				h.model.restoreModelMoveTime(move.Model, clock)
 			} else if move == nil {
-				// A takeover goes on from the checkpoint's caller timestamp,
-				// due when the checkpoint was captured: the first send moves
-				// it forward by the real time since, which covers what the
-				// predecessor sent after that checkpoint at real-time pace.
-				ts := s.state.Audio.InitialTS
-				if s.state.Audio.Packets > 0 {
-					ts = s.state.Audio.LastTimestamp
-				}
-				h.model.playout.ContinueClock(ts, clock.before(capturedAt, 0))
+				h.model.restoreModelTakeoverTime(clock, sent, s.state.Audio.InitialTS, capturedAt)
 			}
 		}
 	} else if restoring && h.model != nil && move != nil && move.Model != nil {
@@ -645,13 +641,15 @@ func v2EnvelopeEqual(a, b *v2Envelope) bool {
 		a.CancelFloor == b.CancelFloor && a.TimerGeneration == b.TimerGeneration && slices.Equal(a.Timers, b.Timers) && playbackEqual(a.Playback, b.Playback)
 }
 
+// modelStateEqual ignores the caller timestamp clock, which every capture
+// projects afresh, as agentStateEqual ignores Progress.
 func modelStateEqual(a, b *modelBridgeState) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	x, y := *a, *b
-	x.NotBefore, y.NotBefore = time.Time{}, time.Time{}
-	return x == y && a.NotBefore.Equal(b.NotBefore)
+	return a.Version == b.Version && a.Adapter == b.Adapter && a.Generation == b.Generation && a.Epoch == b.Epoch && a.Creates == b.Creates &&
+		a.Unavailable == b.Unavailable && a.Started == b.Started && a.Attempt == b.Attempt && a.NotBefore.Equal(b.NotBefore) &&
+		slices.EqualFunc(a.Recent, b.Recent, time.Time.Equal)
 }
 
 func limitsEqual(a, b *agent.Limits) bool {

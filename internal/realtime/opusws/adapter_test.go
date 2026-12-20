@@ -1,6 +1,7 @@
 package opusws
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -560,6 +561,64 @@ func TestAuthorizeAfterConnection(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if h.fake.Requests() != 0 {
 		t.Fatalf("vendor requests %d; want 0", h.fake.Requests())
+	}
+}
+
+// The vendor read the upgrade request and the connection reset before its
+// reply: the request may have opened a session, so the open is an
+// ambiguous create. A dial that fails sends nothing and stays a network
+// failure, without the permit check.
+func TestLostUpgradeReplyIsAmbiguous(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		r := bufio.NewReader(c)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil || line == "\r\n" {
+				break
+			}
+		}
+		_ = c.(*net.TCPConn).SetLinger(0)
+		_ = c.Close() // a reset: the reply never leaves
+	}()
+	for name, tc := range map[string]struct {
+		dial   func(ctx context.Context, network, addr string) (net.Conn, error)
+		reason string
+		code   string
+		calls  int32
+	}{
+		"reply lost": {dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, ln.Addr().String())
+		}, reason: realtime.ReasonBillingUncertain, code: "reply_lost", calls: 1},
+		"dial failed": {dial: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("connection refused")
+		}, reason: realtime.ReasonNetwork, code: "connect"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, opuswsfake.Options{}, Config{})
+			h.adapter.netDial = tc.dial
+			var calls atomic.Int32
+			_, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error {
+				calls.Add(1)
+				return nil
+			}}, h.sink)
+			var f *realtime.Failure
+			if !errors.As(err, &f) || f.Reason != tc.reason || f.Code != tc.code {
+				t.Fatalf("Open = %v, want %s/%s", err, tc.reason, tc.code)
+			}
+			if calls.Load() != tc.calls {
+				t.Fatalf("authorize calls %d; want %d", calls.Load(), tc.calls)
+			}
+		})
 	}
 }
 

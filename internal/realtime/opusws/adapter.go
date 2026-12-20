@@ -137,14 +137,19 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	}}
 	conn, br, _, err := dialer.Dial(ctx, a.cfg.Endpoint.URL(path))
 	if err != nil {
-		if gate != nil && gate.refused.Load() {
-			return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonNetwork, "not_authorized"))
-		}
 		var status ws.StatusError
-		if errors.As(err, &status) {
+		switch {
+		case gate != nil && gate.refused.Load():
+			return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonNetwork, "not_authorized"))
+		case errors.As(err, &status):
 			return nil, a.refuse(req.Scope, realtime.HTTPFailure(int(status), ""))
+		case gate != nil && gate.authorized.Load():
+			// The upgrade request may have reached the vendor and opened a
+			// session whose reply was lost (ADR 0021 "Ambiguous create").
+			return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonBillingUncertain, "reply_lost"))
+		default: // the dial or the TLS handshake: no request was sent
+			return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonNetwork, "connect"))
 		}
-		return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonNetwork, "connect"))
 	}
 	s := &session{
 		scope: req.Scope, sink: sink, logger: a.cfg.Logger, closeTimeout: a.cfg.CloseTimeout, conn: conn, r: conn,
@@ -177,14 +182,16 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 // authorizedConn runs the host's last permit check at the first write: after
 // the TCP connection and the TLS handshake, immediately before the upgrade
 // request, which carries the key and opens the vendor session. A refusal
-// fails that write, so the vendor receives no request.
+// fails that write, so the vendor receives no request; once it passed
+// (authorized), the vendor may have the request.
 type authorizedConn struct {
 	net.Conn
-	ctx       context.Context
-	authorize func() error
-	once      sync.Once
-	err       error
-	refused   atomic.Bool
+	ctx        context.Context
+	authorize  func() error
+	once       sync.Once
+	err        error
+	refused    atomic.Bool
+	authorized atomic.Bool
 }
 
 var errNotAuthorized = errors.New("opusws: session not authorized")
@@ -199,7 +206,9 @@ func (c *authorizedConn) Write(p []byte) (int, error) {
 		if c.authorize != nil && c.authorize() != nil {
 			c.refused.Store(true)
 			c.err = errNotAuthorized
+			return
 		}
+		c.authorized.Store(true)
 	})
 	if c.err != nil {
 		return 0, c.err
