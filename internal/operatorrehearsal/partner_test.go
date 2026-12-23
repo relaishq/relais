@@ -405,7 +405,9 @@ func TestPartnerWorkflowDispatchesBoundedLane(t *testing.T) {
 	for _, s := range job.Steps {
 		for _, text := range []string{s.Run, fmt.Sprint(s.Env)} {
 			for _, banned := range []string{"secrets.", "github.token", "gh release", "git tag", "git push"} {
-				if strings.Contains(text, banned) || s.ContinueOnError {
+				// Boot still pulls and checks each image that the cache step missed.
+				failsOpen := s.ContinueOnError && s.Uses != "./.github/actions/rehearsal-images"
+				if strings.Contains(text, banned) || failsOpen {
 					t.Fatal("partner lane uses a token, writes a release or fails open", s.Name)
 				}
 			}
