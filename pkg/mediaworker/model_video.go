@@ -31,7 +31,8 @@ type modelVideoFeed struct {
 	rejected bool          // this generation's model refused the video
 
 	pending bool      // a complete keyframe is needed
-	tries   int       // keyframe requests sent since pending was set
+	run     uint64    // counts the keyframes that ended a pending request
+	tries   int       // keyframe requests sent since a picture was delivered
 	asked   time.Time // the last one sent to the caller, whatever its trigger
 
 	haveSeq bool
@@ -63,8 +64,17 @@ func (f *modelVideoFeed) start() {
 // What is still queued goes: the model gets nothing before the keyframe.
 func (f *modelVideoFeed) request() {
 	if !f.pending {
-		f.pending, f.tries = true, 0
+		f.pending = true
 		f.queue, f.queueBytes = nil, 0
+	}
+}
+
+// delivered records that the model got a picture to its end. Until then the
+// retries keep slowing down: a caller whose every keyframe is refused is not
+// asked twice a second for good.
+func (f *modelVideoFeed) delivered() {
+	if !f.pending {
+		f.tries = 0
 	}
 }
 
@@ -79,7 +89,9 @@ func (f *modelVideoFeed) due(now time.Time) bool {
 // requested records a keyframe request sent to the caller.
 func (f *modelVideoFeed) requested(now time.Time) {
 	f.asked = now
-	f.tries++
+	if f.pending {
+		f.tries++
+	}
 }
 
 // push takes the caller's next video packet. It reports whether the queue
@@ -125,6 +137,7 @@ func (f *modelVideoFeed) assemble(p realtime.Packet, now time.Time) {
 		}
 		f.queue, f.queueBytes = f.unit, f.unitBytes // empty while pending
 		f.pending = false
+		f.run++
 		f.dropUnit()
 		f.wakeWriter()
 		return
@@ -217,7 +230,7 @@ func (n *nalScan) read(payload []byte) bool {
 		}
 		return len(rest) == 0
 	case kind == 28: // FU-A
-		if len(payload) < 3 {
+		if len(payload) < 2 { // a fragment may be empty
 			return false
 		}
 		kind, first, last := payload[1]&0x1f, payload[1]&0x80 != 0, payload[1]&0x40 != 0
@@ -261,6 +274,7 @@ func (s *session) forwardModelVideoLocked(in *rtp.Packet) {
 // the export fence or flush is set. A packet it took just before may still be
 // written: it goes to this owner's own model session, which the export ends.
 func (s *session) modelVideoLoop(scope realtime.Scope, live realtime.Session) {
+	delivered := false
 	for {
 		s.mu.Lock()
 		m := s.unit.agent.v2.model
@@ -268,16 +282,23 @@ func (s *session) modelVideoLoop(scope realtime.Scope, live realtime.Session) {
 			s.mu.Unlock()
 			return
 		}
+		if delivered {
+			m.video.delivered()
+			delivered = false
+		}
 		wake, frozen := m.video.wake, s.modelFrozenLocked()
 		var p realtime.Packet
 		var ok bool
 		if !frozen {
 			p, ok = m.video.next(m.now())
 		}
+		run := m.video.run
 		s.mu.Unlock()
 		if ok {
-			if !live.WriteVideo(p) {
-				s.modelVideoRefused(scope)
+			if sent := live.WriteVideo(p); !sent {
+				s.modelVideoRefused(scope, run)
+			} else {
+				delivered = p.Marker
 			}
 			continue
 		}
@@ -297,11 +318,12 @@ func (s *session) modelVideoLoop(scope realtime.Scope, live realtime.Session) {
 }
 
 // modelVideoRefused handles a packet the live session did not send. The model
-// misses it like a lost one, so it needs a new keyframe.
-func (s *session) modelVideoRefused(scope realtime.Scope) {
+// misses it like a lost one, so it needs a new keyframe, unless one has
+// arrived since the packet was taken.
+func (s *session) modelVideoRefused(scope realtime.Scope, run uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if m := s.unit.agent.v2.model; m.current == scope {
+	if m := s.unit.agent.v2.model; m.current == scope && m.video.run == run {
 		m.video.request()
 	}
 }

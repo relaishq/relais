@@ -119,6 +119,7 @@ func TestModelVideoKeyframeGate(t *testing.T) {
 		{"STAP-A with a cut unit after SPS and PPS", renumber(with([]realtime.Packet{extend(stap, 0, 9, 6)}, idr...)...), false},
 		{"STAP-A with bytes after its units", renumber(with([]realtime.Packet{extend(stap, 0)}, idr...)...), false},
 		{"a packet type outside packetization mode 1", renumber(with(key[:1:1], append([]realtime.Packet{{Payload: []byte{25, 0, 0}, RTPTime: stap.RTPTime}}, idr...)...)...), false},
+		{"an empty FU-A fragment", renumber(with(key[:2:2], append([]realtime.Packet{{Payload: []byte{0x7c, 0x05}, RTPTime: stap.RTPTime}}, key[2:]...)...)...), true},
 		{"padding inside the unit", renumber(with(key[:2:2], append([]realtime.Packet{{RTPTime: stap.RTPTime}}, key[2:]...)...)...), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -312,7 +313,17 @@ func TestModelVideoRequestSchedule(t *testing.T) {
 	run(0, 8*time.Second)
 	require.Equal(t, []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond, 3500 * time.Millisecond, 5500 * time.Millisecond, 7500 * time.Millisecond}, sent)
 
+	f.pending = false // a keyframe came, and the session refused it
+	f.request()
+	sent = nil
+	run(8*time.Second, 14*time.Second)
+	require.Equal(t, []time.Duration{9500 * time.Millisecond, 11500 * time.Millisecond, 13500 * time.Millisecond}, sent, "still every 2 s")
+	f.delivered()
+	require.NotZero(t, f.tries, "an earlier picture does not restart the schedule")
+
 	f.pending = false // the keyframe came
+	f.delivered()
+	start = start.Add(10 * time.Second)
 	require.False(t, f.due(start.Add(time.Hour)))
 	f.requested(start.Add(9 * time.Second)) // the caller's own PLI
 	f.request()
@@ -528,6 +539,28 @@ func TestModelVideoRefusedPacketNeedsKeyframe(t *testing.T) {
 	key := pictures(units, inter[len(inter)-1].Seq+1, 0, 1)
 	handVideo(s, key...)
 	sawVideo(t, open, slices.Concat(want, []realtime.Packet{big}, key))
+}
+
+// A refusal that comes back late, after a new keyframe arrived, does not cost
+// that keyframe.
+func TestModelVideoLateRefusalKeepsNewKeyframe(t *testing.T) {
+	units := h264Units(t)
+	block := make(chan struct{})
+	rig := startVideoRig(t, func(_ int, a *scriptAdapter) { a.blockVideo = block })
+	s := rig.source
+	open := liveModel(t, rig.adapters[0], s)
+	readModel(s, func(m *modelHost) { m.video.pending = false })
+	big := realtime.Packet{Payload: append([]byte{0x41}, make([]byte, 1499)...), Seq: 1, RTPTime: 90, Marker: true}
+	handVideo(s, big)
+	sawVideo(t, open, []realtime.Packet{big}) // the writer is held in it
+	key := pictures(units, 3, 0)              // after a gap
+	handVideo(s, key...)
+	close(block)
+	sawVideo(t, open, append([]realtime.Packet{big}, key...))
+	require.Eventually(t, func() (ok bool) {
+		readModel(s, func(m *modelHost) { ok = !m.video.pending && m.video.tries == 0 })
+		return ok
+	}, 5*time.Second, time.Millisecond, "the delivered keyframe restarts the retry schedule")
 }
 
 // The export fence holds queued video; a failed export goes on with it.

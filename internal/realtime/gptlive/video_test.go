@@ -232,6 +232,10 @@ func TestVideoAnswerCheck(t *testing.T) {
 		{"rejected section", callVideo, editVideo("m=video 9", "m=video 0"), false},
 		{"a second format without a mapping", callVideo, editVideo("SAVPF 102", "SAVPF 102 103"), true},
 		{"a second fmtp line", callVideo, editVideo("42e01f", "42e01f\r\na=fmtp:102 packetization-mode=1;profile-level-id=42e00a"), false},
+		{"a first fmtp line of a lower level", callVideo, editVideo("a=fmtp:102 ", "a=fmtp:102 packetization-mode=1;profile-level-id=42e00a\r\na=fmtp:102 "), false},
+		{"a first rtpmap line of another codec", callVideo, editVideo("a=rtpmap:102 ", "a=rtpmap:102 VP8/90000\r\na=rtpmap:102 "), false},
+		{"wildcard mappings", callVideo, editVideo("a=rtpmap:102 ", "a=rtpmap:* ", "a=fmtp:102 ", "a=fmtp:* "), false},
+		{"wildcard feedback", callVideo, editVideo("a=rtpmap:102 ", "a=rtcp-fb:* nack pli\r\na=rtpmap:102 "), true},
 		{"a second rtpmap line", callVideo, editVideo("H264/90000", "H264/90000\r\na=rtpmap:102 VP8/90000"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

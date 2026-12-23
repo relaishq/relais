@@ -503,7 +503,7 @@ func answersH264(m *sdp.MediaDescription, video *realtime.VideoFormat) bool {
 		case "inactive", "sendonly":
 			return false
 		case "rtpmap", "fmtp", "rtcp-fb":
-			if of != pt && of != "*" { // "*" is every payload type (RFC 4585 section 4.2)
+			if of != pt && (attr.Key != "rtcp-fb" || of != "*") { // "*": RFC 4585 section 4.2
 				continue
 			}
 			switch attr.Key {
