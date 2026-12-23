@@ -552,6 +552,9 @@ func TestModelBridgeTakeoverContinuesCallerTimestamps(t *testing.T) {
 			if wrap {
 				readModel(rig.source, func(m *modelHost) { m.playout.ContinueClock(start, time.Now()) })
 			}
+			// A write that began before the clock moved can still be
+			// finishing: it is not the checkpoint this test waits for.
+			rig.source.unit.checkpoint.wait()
 			mark := time.Now()
 			rig.source.unit.checkpoint.request()
 			require.Eventually(t, func() bool {

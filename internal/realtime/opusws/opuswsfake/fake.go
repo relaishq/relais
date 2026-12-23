@@ -55,11 +55,13 @@ type Options struct {
 	// ReplyDelay it speaks Reply, the next response.
 	BargeIn                  bool
 	BargeInDelay, ReplyDelay time.Duration
-	Reply                    [][]byte
-	Fault                    Fault
-	Status                   int
-	RedirectTo               string
-	CloseCode                ws.StatusCode
+	// BargeInAfter, when set, is closed by the test to start BargeInDelay.
+	BargeInAfter <-chan struct{}
+	Reply        [][]byte
+	Fault        Fault
+	Status       int
+	RedirectTo   string
+	CloseCode    ws.StatusCode
 	// ErrorType and ErrorCode fill error events.
 	ErrorType, ErrorCode string
 	// UpdatedDelay delays session.updated.
@@ -361,6 +363,9 @@ func (s *Server) speak(send func(ws.OpCode, []byte) error, writeFrame func(ws.Fr
 		}
 	}
 	if o.BargeIn {
+		if o.BargeInAfter != nil {
+			<-o.BargeInAfter
+		}
 		time.Sleep(o.BargeInDelay)
 		sendJSON(map[string]any{"type": "input_audio_buffer.speech_started"})
 		time.Sleep(o.ReplyDelay)
