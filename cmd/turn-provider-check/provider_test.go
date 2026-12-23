@@ -261,6 +261,27 @@ func TestCIRefusesProviderBeforeReadingFile(t *testing.T) {
 	require.Empty(t, files)
 }
 
+// Chrome's network service can outlive the browser and create the profile
+// again after its removal (#803). The stand-in helper does so on every run.
+func TestChromeHelperCannotRestoreProfile(t *testing.T) {
+	f := newFixture(t, "udp4", "127.0.0.1:0")
+	browser := filepath.Join(t.TempDir(), "browser")
+	require.NoError(t, os.WriteFile(browser, []byte(`#!/bin/sh
+: > "$0.started"
+for arg; do case $arg in --user-data-dir=*) profile=${arg#*=} ;; esac; done
+(while [ -d "$profile" ]; do sleep 0.01; done; mkdir -p "$profile/Default/Cache") >/dev/null 2>&1 &
+`), 0700))
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report.json")
+	err := run([]string{"-only", "chrome", "-provider-env", f.keyPath, "-provider-base", f.base, "-chrome", browser, "-out", path}, io.Discard)
+	require.EqualError(t, err, "partial measurements recorded")
+	require.FileExists(t, browser+".started")
+	time.Sleep(500 * time.Millisecond) // Longer than the helper's poll.
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a helper created the profile again")
+}
+
 func TestChromeColdCallWithLocalTURN(t *testing.T) {
 	binary := os.Getenv("RELAIS_TURN_FIXTURE_CHROME")
 	if binary == "" {

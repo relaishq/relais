@@ -12,7 +12,9 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/chromedp/chromedp"
@@ -21,19 +23,35 @@ import (
 //go:embed chrome.js
 var chromeJS string
 
-func chromeCall(ctx context.Context, p provider, dir, binary string) error {
+// browserAttr gives Chrome its own process group, so that cleanup can reach
+// the helper processes that outlive it.
+var browserAttr = syscall.SysProcAttr{Setpgid: true}
+
+func chromeCall(ctx context.Context, p provider, dir, binary string) (err error) {
 	profile, err := os.MkdirTemp(dir, "chrome-profile-")
 	if err != nil {
 		return errors.New("cannot create browser profile")
 	}
+	var browserCmd *exec.Cmd
 	defer func() {
-		// Chrome's helper processes can still write to the profile for a
-		// moment after the browser exits; retry briefly so no profile is left.
+		// chromedp ends only the main browser process. Chrome's network service
+		// outlives it and saves its cache index, which creates the profile again
+		// after a successful removal. End the whole group before removing.
+		if browserCmd != nil && browserCmd.Process != nil {
+			end := time.Now().Add(5 * time.Second)
+			for syscall.Kill(-browserCmd.Process.Pid, syscall.SIGKILL) != syscall.ESRCH && time.Now().Before(end) {
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		// A helper in its own session can still write for a moment.
 		for range 50 {
 			if os.RemoveAll(profile) == nil {
 				return
 			}
 			time.Sleep(100 * time.Millisecond)
+		}
+		if err == nil {
+			err = errors.New("cannot remove browser profile")
 		}
 	}()
 	c, err := p.mint(ctx, 120)
@@ -63,6 +81,10 @@ func chromeCall(ctx context.Context, p provider, dir, binary string) error {
 	page := httptest.NewServer(mux)
 	defer page.Close()
 	opts := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.UserDataDir(profile), chromedp.Flag("remote-debugging-port", "0"),
+		chromedp.ModifyCmdFunc(func(cmd *exec.Cmd) {
+			cmd.SysProcAttr = &browserAttr
+			browserCmd = cmd
+		}),
 		chromedp.Flag("autoplay-policy", "no-user-gesture-required"))
 	if binary != "" {
 		opts = append(opts, chromedp.ExecPath(binary))
