@@ -643,6 +643,13 @@ func TestTerminalEventBeatsPeerClose(t *testing.T) {
 		h.adapter.variant.handleDelay = delay
 		assertOpenFailure(t, h, realtime.ReasonRejected, "rejected_model")
 	})
+	// The open handler has no order with the messages after it, so the close
+	// can also come before the adapter knows that the channel opened.
+	t.Run("startup error before the open handler", func(t *testing.T) {
+		h := newHarness(t, gptlivefake.Options{Fault: gptlivefake.FaultStartupError, ErrorCode: "invalid_model"}, Config{})
+		h.adapter.variant.handleDelay, h.adapter.variant.openDelay = delay, 2*delay
+		assertOpenFailure(t, h, realtime.ReasonRejected, "rejected_model")
+	})
 	t.Run("session.closed", func(t *testing.T) {
 		h := newHarness(t, gptlivefake.Options{UsageSeconds: 42}, Config{})
 		h.adapter.variant.handleDelay = delay

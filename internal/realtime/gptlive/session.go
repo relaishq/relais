@@ -107,7 +107,10 @@ func (a *Adapter) newSession(req realtime.OpenRequest, sink realtime.Sink) (*ses
 		return nil, err
 	}
 	var openOnce sync.Once
-	s.dc.OnOpen(func() { openOnce.Do(func() { close(s.opened) }) })
+	s.dc.OnOpen(func() {
+		time.Sleep(a.variant.openDelay)
+		openOnce.Do(func() { close(s.opened) })
+	})
 	s.dc.OnMessage(func(m webrtc.DataChannelMessage) {
 		time.Sleep(a.variant.handleDelay)
 		s.handle(m.Data)
@@ -364,10 +367,10 @@ func (s *session) sendEvent(v any) error {
 // the closed stream through OnClose. Closing the peer connection ends the
 // read loop after a Failed state too.
 func (s *session) peerEnded() {
-	select {
-	case <-s.opened:
-	default:
-		s.lost() // no data channel, so no event can be pending
+	// Pion sets the ID before it dials the channel. The opened signal is no
+	// substitute: its handler can run after the vendor's event and the close.
+	if s.dc.ID() == nil {
+		s.lost() // never dialed, so no event can be pending
 		return
 	}
 	s.closePeer()

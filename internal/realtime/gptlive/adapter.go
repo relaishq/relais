@@ -99,6 +99,9 @@ type testVariant struct {
 	// handleDelay slows every data channel message handler, so transport
 	// closure can overtake application delivery.
 	handleDelay time.Duration
+	// openDelay slows the data channel's open handler, which Pion runs in its
+	// own goroutine, so transport closure can overtake it too.
+	openDelay time.Duration
 }
 
 type Adapter struct {
