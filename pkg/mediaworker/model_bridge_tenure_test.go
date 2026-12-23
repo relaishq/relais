@@ -247,6 +247,8 @@ func TestModelBridgeAdoptionSerializedWithExport(t *testing.T) {
 				require.NoError(t, result(t, held), "the export")
 				require.ErrorIs(t, result(t, waiting), ErrStaleTenure)
 			}
+			// A write that began before the export can still be finishing.
+			b.unit.checkpoint.wait()
 			commits := store.count(w.OwnerID())
 			require.True(t, w.session(b.id) == nil, "B holds no tenure")
 			noOpen(t, rig.adapters[1], 2500*time.Millisecond, "the duplicate") // two renewal intervals
