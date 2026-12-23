@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/relaishq/relais/internal/httpidle"
 	"github.com/relaishq/relais/internal/loadgen"
 	"github.com/relaishq/relais/pkg/operator"
 )
@@ -189,7 +190,7 @@ func runBridge(ctx context.Context, c BridgeConfig, box Store, load string, host
 	if !roots.AppendCertsFromPEM(ca) {
 		return errors.New("invalid-caller-ca")
 	}
-	signalClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}, Timeout: 5 * time.Second}
+	signalClient := &http.Client{Transport: &http.Transport{IdleConnTimeout: httpidle.ClientTimeout, TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}, Timeout: 5 * time.Second}
 	defer signalClient.CloseIdleConnections()
 	raw, err := box.Read(ctx, m.Root()+"/caller-token.json")
 	if err != nil {

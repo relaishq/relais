@@ -22,6 +22,34 @@ var _ = "s.state.Agent"
         self.assertFalse(source_errors('pkg/other/x.go', 'package other\nvar _ = s.state.Agent'))
 
 
+class IdleTimeoutOrder(unittest.TestCase):
+    def errors(self, literal, path='cmd/x/main.go'):
+        return source_errors(path, 'package main\nvar _ = ' + literal)
+
+    def test_client_or_server_without_the_shared_timeout_fails(self):
+        for literal in ('&http.Transport{}', 'http.Transport{Proxy: nil}',
+                        '&http.Transport{IdleConnTimeout: 30 * time.Second}',
+                        '&http.Transport{IdleConnTimeout: httpidle.ServerTimeout}',
+                        '&http.Transport{IdleConnTimeout: httpidle.ClientTimeout * 2, Proxy: nil}',
+                        '&http.Transport{IdleConnTimeout: httpidle.ClientTimeout * 0}',
+                        '&http.Server{IdleTimeout: 10 * time.Second}',
+                        '&http.Server{IdleTimeout: httpidle.ServerTimeout / 4}',
+                        '&http.Server{Handler: h, ReadTimeout: time.Second}'):
+            with self.subTest(literal=literal):
+                self.assertTrue(self.errors(literal))
+
+    def test_ordered_timeouts_pass(self):
+        for literal in ('&http.Transport{TLSClientConfig: &tls.Config{}, IdleConnTimeout: httpidle.ClientTimeout}',
+                        '&http.Transport{DisableKeepAlives: true}',
+                        '&http.Server{ReadTimeout: time.Second, IdleTimeout: httpidle.ServerTimeout}',
+                        '&http.Server{Handler: h, ReadHeaderTimeout: time.Second}'):
+            with self.subTest(literal=literal):
+                self.assertFalse(self.errors(literal))
+        self.assertFalse(self.errors('0\nfunc f() *http.Transport { return shared }'))
+        self.assertFalse(self.errors('&http.Transport{}', 'cmd/x/main_test.go'))
+        self.assertFalse(self.errors('&http.Transport{}', 'cmd/turn-provider-check/provider.go'))
+
+
 class BehaviourNames(unittest.TestCase):
     def test_process_names_fail(self):
         for name in ('TestFooRound2', 'foo_fix3_test.go', 'ReviewState',

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/clockprobe"
+	"github.com/relaishq/relais/internal/httpidle"
 	"github.com/relaishq/relais/internal/supportbundle"
 	"github.com/relaishq/relais/pkg/buildinfo"
 )
@@ -136,7 +137,7 @@ func newServer(handler http.Handler, cert tls.Certificate) *http.Server {
 		ReadHeaderTimeout:            5 * time.Second,
 		ReadTimeout:                  15 * time.Second,
 		WriteTimeout:                 15 * time.Second,
-		IdleTimeout:                  30 * time.Second,
+		IdleTimeout:                  httpidle.ServerTimeout,
 		MaxHeaderBytes:               32 << 10,
 	}
 }

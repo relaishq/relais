@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/relaishq/relais/internal/httpidle"
 	"github.com/relaishq/relais/internal/privateapi"
 )
 
@@ -18,7 +19,7 @@ func parseEpoch(value string) uint64 { epoch, _ := strconv.ParseUint(value, 10, 
 func Transport() *http.Transport {
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
-	return &http.Transport{Protocols: protocols, HTTP2: &http.HTTP2Config{SendPingTimeout: PingInterval, PingTimeout: LostAfter - PingInterval}}
+	return &http.Transport{Protocols: protocols, IdleConnTimeout: httpidle.ClientTimeout, HTTP2: &http.HTTP2Config{SendPingTimeout: PingInterval, PingTimeout: LostAfter - PingInterval}}
 }
 
 // WriteValue and ReadValue bound registration messages by the same wire cap.

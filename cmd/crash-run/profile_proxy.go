@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/relaishq/relais/internal/httpidle"
 	"github.com/relaishq/relais/internal/movediag"
 	"github.com/relaishq/relais/internal/privateapi"
 )
@@ -37,7 +38,7 @@ func newUncertainProxy(host, endpoint string) (*uncertainProxy, error) {
 	}
 	fault := &uncertainProxy{}
 	proxy := httputil.NewSingleHostReverseProxy(target)
-	fault.transport = &http.Transport{Proxy: nil}
+	fault.transport = &http.Transport{Proxy: nil, IdleConnTimeout: httpidle.ClientTimeout}
 	proxy.Transport = diagnosticProxyTransport{base: fault.transport}
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		if resp.Request.Method == http.MethodPost && resp.Request.URL.Path == "/resume" && resp.StatusCode/100 == 2 && fault.armed.CompareAndSwap(true, false) {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/clusterprocess"
+	"github.com/relaishq/relais/internal/httpidle"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/controlplane"
 )
@@ -305,7 +306,7 @@ func (d *demo) handler(files http.Handler) http.Handler {
 		r.Out.Header.Del("X-Relais-Demo-Token")
 		r.Out.Host = target.Host
 	}}
-	proxy.Transport = &http.Transport{ResponseHeaderTimeout: 10 * time.Second}
+	proxy.Transport = &http.Transport{ResponseHeaderTimeout: 10 * time.Second, IdleConnTimeout: httpidle.ClientTimeout}
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 	}

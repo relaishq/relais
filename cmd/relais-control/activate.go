@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/activation"
+	"github.com/relaishq/relais/internal/httpidle"
 	"github.com/relaishq/relais/internal/processrun"
 )
 
@@ -86,7 +87,7 @@ func serveActivationSocket(ctx context.Context, socket string, handler http.Hand
 	if err := os.Chmod(socket, 0660); err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: handler, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
+	srv := &http.Server{Handler: handler, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: httpidle.ServerTimeout, MaxHeaderBytes: 8192}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
 	return srv.Serve(l)

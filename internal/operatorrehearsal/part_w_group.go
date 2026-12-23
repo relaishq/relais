@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/relaishq/relais/internal/httpidle"
 	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
 	"github.com/relaishq/relais/internal/operatorgates/workerloss"
 	"github.com/relaishq/relais/internal/packettrace"
@@ -50,7 +51,7 @@ type groupActivity struct {
 
 func (g *simulatedGroup) cursor() uint64 { return uint64(1 + len(g.history)) }
 func newSimulatedGroup(ctx context.Context, d *Deployment, mode string) (*simulatedGroup, error) {
-	g := &simulatedGroup{d: d, client: &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{}}, name: d.Topology.Config.Name, mode: mode, shared: d.containerIDs["shared"], zones: []string{simZoneOne, simZoneTwo}}
+	g := &simulatedGroup{d: d, client: &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{IdleConnTimeout: httpidle.ClientTimeout}}, name: d.Topology.Config.Name, mode: mode, shared: d.containerIDs["shared"], zones: []string{simZoneOne, simZoneTwo}}
 	for i, slot := range []string{"w1", "w2"} {
 		g.members[i] = groupMember{slot, d.Topology.Hosts[slot].IP, g.zones[i], d.containerIDs[slot]}
 	}

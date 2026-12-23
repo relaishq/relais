@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/clusterprocess"
+	"github.com/relaishq/relais/internal/httpidle"
 	"github.com/relaishq/relais/internal/redisendpoint"
 	"github.com/relaishq/relais/internal/releasecompat"
 	"github.com/relaishq/relais/pkg/callharness"
@@ -282,7 +283,7 @@ func (t *pairTopology) probeSignal(ctx context.Context, cert string) error {
 	if !roots.AppendCertsFromPEM(pem) {
 		return errors.New("signal certificate unreadable")
 	}
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{IdleConnTimeout: httpidle.ClientTimeout, TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}
 	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+t.signalAddr+"/status", nil)
 	if err != nil {
