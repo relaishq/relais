@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/pion/sdp/v3"
+	"github.com/relaishq/relais/internal/realtime"
 )
 
 const (
@@ -30,11 +31,14 @@ type codecSpec struct {
 	// caller) and nothing that needs the worker to retransmit or estimate
 	// bandwidth: no nack, transport-cc or goog-remb.
 	feedback []string
+
+	// pick, when set, decides on a matching payload and completes its answer.
+	pick func(*codec) bool
 }
 
 // supportedCodecs is what the worker echoes: Opus audio and VP8 video. Any
 // other codec in an offer (RTX, RED, FEC, VP9, H264, AV1, ...) is left out
-// of the answer.
+// of the answer, except H.264 on a model-bridge call (h264Codec).
 var supportedCodecs = map[string]codecSpec{
 	mediaAudio: {name: "opus", clockRate: 48000},
 	mediaVideo: {name: "VP8", clockRate: 90000, feedback: []string{"nack pli", "ccm fir"}},
@@ -77,9 +81,10 @@ type offeredMedia struct {
 // codec is the payload format the worker picked from an offered m-line.
 type codec struct {
 	payloadType  uint8
-	rtpmap       string   // e.g. "opus/48000/2"
-	fmtp         string   // e.g. "minptime=10;useinbandfec=1"
-	rtcpFeedback []string // e.g. "nack pli", answered as a=rtcp-fb
+	rtpmap       string      // e.g. "opus/48000/2"
+	fmtp         string      // e.g. "minptime=10;useinbandfec=1"
+	rtcpFeedback []string    // e.g. "nack pli", answered as a=rtcp-fb
+	h264         *modelVideo // set for H.264 only
 }
 
 // ValidateOffer checks the worker's offer contract before activating compute.
@@ -92,7 +97,9 @@ func ValidateOffer(raw string) error {
 // the first sendrecv audio m-line that offers Opus and the first sendrecv
 // video m-line that offers VP8. Both must be in one BUNDLE group. Every
 // other m-line, and every other codec, is rejected in the answer.
-func parseOffer(raw string) (*remoteOffer, error) {
+// callerVideo is what the call's model can take as caller video; a usable
+// H.264 payload then goes before VP8 (selectH264).
+func parseOffer(raw string, callerVideo ...realtime.VideoFormat) (*remoteOffer, error) {
 	var desc sdp.SessionDescription
 	if err := desc.UnmarshalString(raw); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnsupportedOffer, err)
@@ -109,7 +116,14 @@ func parseOffer(raw string) (*remoteOffer, error) {
 		if !supported || offer.accepted(media.kind) != nil || md.MediaName.Port.Value == 0 || !isSendRecv(&desc, md) {
 			continue
 		}
-		picked, ok := findCodec(md, spec)
+		var picked codec
+		var ok bool
+		if media.kind == mediaVideo && len(callerVideo) > 0 {
+			picked, ok = findCodec(md, h264Codec(callerVideo))
+		}
+		if !ok {
+			picked, ok = findCodec(md, spec)
+		}
 		if !ok {
 			continue
 		}
@@ -152,7 +166,7 @@ func parseOffer(raw string) (*remoteOffer, error) {
 	// The session tells its tracks apart by payload type.
 	if audio, video := offer.accepted(mediaAudio), offer.accepted(mediaVideo); audio != nil && video != nil &&
 		audio.codec.payloadType == video.codec.payloadType {
-		return nil, fmt.Errorf("%w: Opus and VP8 share payload type %d", ErrUnsupportedOffer, audio.codec.payloadType)
+		return nil, fmt.Errorf("%w: audio and video share payload type %d", ErrUnsupportedOffer, audio.codec.payloadType)
 	}
 
 	if len(offer.bundle) == 0 {
@@ -365,6 +379,10 @@ func findCodec(md *sdp.MediaDescription, spec codecSpec) (codec, bool) {
 			if slices.Contains(feedback[format], fb) || slices.Contains(feedback["*"], fb) {
 				picked.rtcpFeedback = append(picked.rtcpFeedback, fb)
 			}
+		}
+
+		if spec.pick != nil && !spec.pick(&picked) {
+			continue
 		}
 
 		return picked, true

@@ -436,7 +436,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 		return "", err
 	}
 	var replayPackets [][]byte
-	if opts.SequenceMargin > 0 && !opts.RelayReplay && !opts.RelayInputReplay && w.cfg.socket == nil && sess.state.Video.negotiated() && w.cfg.cacheEnabled() {
+	if opts.SequenceMargin > 0 && !opts.RelayReplay && !opts.RelayInputReplay && w.cfg.socket == nil && sess.state.Video.negotiated() && sess.h264Locked() == nil && w.cfg.cacheEnabled() {
 		timeout := w.cfg.CacheReadTimeout
 		if timeout <= 0 {
 			timeout = 150 * time.Millisecond

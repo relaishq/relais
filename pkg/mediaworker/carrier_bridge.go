@@ -48,7 +48,7 @@ func (w *Worker) createAuthorizedCarrier(ctx context.Context, raw string, cfg Ca
 	if w.cfg.Relay.DialOut && !w.linkReady.Load() {
 		return "", "", lease, ErrNotEstablished
 	}
-	offer, err := parseOffer(raw)
+	offer, err := parseOffer(raw, w.callerVideo...)
 	if err != nil {
 		return "", "", lease, err
 	}
