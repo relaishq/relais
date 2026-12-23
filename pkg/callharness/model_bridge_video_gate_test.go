@@ -390,7 +390,9 @@ func (g *modelCall) settled(t *testing.T, create int) {
 	waitFor(t, 15*time.Second, fmt.Sprintf("session %d settles", create), func() bool {
 		_, late := g.toModel(create)
 		counts, _ := gptlivefake.SpeechProblems(g.call.ReceivedAudio(), g.spoken())
-		return len(late) >= 100 && late[len(late)-1] <= audioLateLimit && len(g.fake.Video(create)) >= 60 && len(counts) == create && counts[create-1] >= 50
+		spoken, _ := g.toCaller()
+		return len(late) >= 100 && late[len(late)-1] <= audioLateLimit && len(g.fake.Video(create)) >= 60 && len(counts) == create && counts[create-1] >= 50 &&
+			time.Since(spoken[len(spoken)-1]) < 200*time.Millisecond // and it still speaks
 	})
 	require.Empty(t, gptlivefake.VideoProblems(g.fake.Video(create)), "video of session %d", create)
 	_, problems := g.input(create)
@@ -412,7 +414,8 @@ func callerProblems(r *Report) []string {
 	return problems
 }
 
-// Ten planned moves and ten takeovers of one call, on each store. After each,
+// Ten planned moves and ten takeovers of one call, on each store; two of each
+// in short mode. After each,
 // the new owner's model session starts from a whole new keyframe, both audio
 // directions go on, and the caller keeps its connection.
 //
@@ -435,12 +438,16 @@ func TestModelBridgeVideoOwnerChangeGate(t *testing.T) {
 }
 
 func ownerChanges(t *testing.T, store sessionstore.Store, kind string) {
+	events := modelGateEvents
+	if testing.Short() {
+		events = 2
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), modelGateDeadline)
 	defer cancel()
 	g := startModelCall(t, ctx, store, nil, nil)
 	g.settled(t, 1)
 	var creates, keyframes []time.Duration // from the event to the new session's create and first video
-	for event := range modelGateEvents {
+	for event := range events {
 		owner, next := event%2, event+2
 		at := time.Now()
 		if kind == "move" {
@@ -457,7 +464,7 @@ func ownerChanges(t *testing.T, store sessionstore.Store, kind string) {
 		}
 	}
 	g.stop()
-	const sessions = modelGateEvents + 1
+	sessions := events + 1
 	last := sha256.Sum256(g.audio[len(g.sent())-1])
 	waitFor(t, 10*time.Second, "the caller's last packet arrives", func() bool {
 		audio := g.fake.Audio(sessions)
@@ -489,28 +496,29 @@ func ownerChanges(t *testing.T, store sessionstore.Store, kind string) {
 	_, late := g.toCaller()
 	require.LessOrEqual(t, percentile(late, 100), audioLateLimit, "model audio at the caller")
 	var silences []time.Duration
-	for i, heard := 0, 0; i < modelGateEvents; i++ {
+	for i, heard := 0, 0; i < events; i++ {
 		heard += counts[i]
 		silences = append(silences, at[heard].Sub(at[heard-1]))
 	}
 	if kind == "move" {
 		require.Less(t, percentile(silences, 100), mediaworker.BridgePermitCap, "no permit expiry wait")
 	} else {
-		// The kill comes before the transfer, so this bound is safe.
+		// The kill comes before the transfer, so this bound never fails a
+		// correct run; pkg/mediaworker checks the wait from the transfer.
 		require.GreaterOrEqual(t, percentile(creates, 0), modelPermitWait, "no create before the dead owner's permit expired")
 		require.Less(t, percentile(silences, 100), 2*modelPermitWait)
 	}
 	report, err := g.call.Hangup(ctx)
 	require.NoError(t, err)
 	require.Empty(t, callerProblems(report))
-	require.Len(t, report.Moves, modelGateEvents)
+	require.Len(t, report.Moves, events)
 	for _, move := range report.Moves {
 		require.Equal(t, kind, move.Kind)
 		require.Empty(t, move.Error)
 		require.False(t, move.Lost)
 	}
 	t.Logf("MODEL_VIDEO_GATE kind=%s store=%T events=%d create_after_event min=%s max=%s keyframe_after_event median=%s max=%s model_silence median=%s max=%s model_audio_late p95=%s max=%s caller_packets=%d lost_per_event=%v",
-		kind, store, modelGateEvents, percentile(creates, 0), percentile(creates, 100), percentile(keyframes, 50), percentile(keyframes, 100), percentile(silences, 50), percentile(silences, 100), percentile(late, 95), percentile(late, 100), len(g.sent()), lost)
+		kind, store, events, percentile(creates, 0), percentile(creates, 100), percentile(keyframes, 50), percentile(keyframes, 100), percentile(silences, 50), percentile(silences, 100), percentile(late, 95), percentile(late, 100), len(g.sent()), lost)
 }
 
 // leakyAdapter loses one video and one audio packet between the worker and

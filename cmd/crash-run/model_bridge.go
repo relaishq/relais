@@ -47,18 +47,26 @@ func keepsGoing(ctx context.Context, d, stall time.Duration, streams map[string]
 	for name, count := range streams {
 		marks[name] = mark{count(), start}
 	}
+	var atEnd map[string]int // the counts at the first look after d
 	for {
 		now := time.Now()
-		done := true
+		first := atEnd == nil && now.Sub(start) >= d
+		if first {
+			atEnd = map[string]int{}
+		}
+		done := atEnd != nil
 		for name, count := range streams {
-			if n := count(); n > marks[name].count {
+			n := count()
+			if n > marks[name].count {
 				marks[name] = mark{n, now}
 			}
-			last := marks[name].at
-			if now.Sub(last) > stall {
+			if last := marks[name].at; now.Sub(last) > stall {
 				return fmt.Errorf("%s stopped %s into the observation of %s", name, last.Sub(start), d)
 			}
-			done = done && last.Sub(start) >= d
+			if first {
+				atEnd[name] = n
+			}
+			done = done && n > atEnd[name]
 		}
 		if done {
 			return nil
@@ -231,7 +239,9 @@ func modelBridgeRun(ctx context.Context, manager *clusterprocess.Manager, bin, d
 	}
 
 	creates := fake.Creates()
-	// Control starts a takeover before the transfer, so this bound is safe.
+	// Control starts a takeover before the transfer, so this bound never fails
+	// a correct run, but it misses a wait cut short by less than that lead.
+	// pkg/mediaworker's takeover tests check the wait from the transfer.
 	// Both are wall clock times on this host.
 	permitWait := creates[1].At.Round(0).Sub(event.Start)
 	activation := fake.Audio(2)[0].At.Sub(killed)

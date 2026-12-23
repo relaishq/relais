@@ -29,15 +29,21 @@ func TestJudges(t *testing.T) {
 		cut = append(slices.Clone(video[:2]), cut...)
 		require.NotEmpty(t, VideoProblems(cut), "a cut keyframe before a whole one")
 		require.NotEmpty(t, VideoProblems(video[:2]), "only a cut keyframe")
+		swapped := slices.Clone(video)
+		swapped[2].Packet.Payload = video[1].Packet.Payload
+		require.NotEmpty(t, VideoProblems(swapped), "a fragment replaced by the one before it")
 		other := slices.Clone(video)
 		other[len(other)-1].SSRC = 2
 		require.NotEmpty(t, VideoProblems(other), "a second source")
 	})
 	t.Run("audio", func(t *testing.T) {
-		audio := []AudioPacket{{Seq: 65534}, {Seq: 65535}, {Seq: 0}, {Seq: 1}}
+		audio := []AudioPacket{{Hash: [32]byte{1}, Seq: 65534}, {Hash: [32]byte{2}, Seq: 65535}, {Hash: [32]byte{3}, Seq: 0}, {Hash: [32]byte{4}, Seq: 1}}
 		require.Empty(t, AudioProblems(audio))
 		require.NotEmpty(t, AudioProblems(slices.Delete(slices.Clone(audio), 1, 2)), "a hole")
 		require.NotEmpty(t, AudioProblems(append(slices.Clone(audio), audio[3])), "a repeat")
+		same := slices.Clone(audio)
+		same[2].Hash = same[1].Hash
+		require.NotEmpty(t, AudioProblems(same), "one payload under a new number")
 	})
 	t.Run("fixture", func(t *testing.T) {
 		fixture := realtimetest.FixtureC(10)
@@ -51,7 +57,6 @@ func TestJudges(t *testing.T) {
 		for name, hash := range map[string][32]byte{"the packet before it": audio[1].Hash, "a foreign packet": {}} {
 			damaged := slices.Clone(audio)
 			damaged[2].Hash = hash
-			require.Empty(t, AudioProblems(damaged), "the numbering does not show it")
 			_, problems := FixtureProblems(damaged, fixture)
 			require.NotEmpty(t, problems, "one packet replaced by "+name)
 		}

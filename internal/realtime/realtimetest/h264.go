@@ -100,13 +100,11 @@ func h264Kinds(unit []realtime.Packet) []byte {
 	started := false
 	for _, p := range unit {
 		if len(p.Payload) > 1 && p.Payload[0]&0x1f == 28 {
-			started = started || p.Payload[1]&0x80 != 0
-			if !started {
-				continue // the first fragments are missing
+			start, end := p.Payload[1]&0x80 != 0, p.Payload[1]&0x40 != 0
+			if start == started {
+				return nil // a fragment is missing or repeated: nothing is sure
 			}
-			if p.Payload[1]&0x40 != 0 {
-				started = false
-			}
+			started = !end
 		}
 		nals, err := depacketizer.Unmarshal(p.Payload)
 		if err != nil {

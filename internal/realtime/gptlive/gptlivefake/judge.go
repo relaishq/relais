@@ -24,9 +24,18 @@ func VideoProblems(video []VideoPacket) []string {
 }
 
 // AudioProblems lists the holes and repeats in one session's caller audio.
+// Every caller payload must be unique.
 func AudioProblems(audio []AudioPacket) []string {
 	var problems []string
-	for i := 1; i < len(audio); i++ {
+	seen := map[[32]byte]bool{}
+	for i, p := range audio {
+		if seen[p.Hash] {
+			problems = append(problems, fmt.Sprintf("packet %d: its payload came before", i))
+		}
+		seen[p.Hash] = true
+		if i == 0 {
+			continue
+		}
 		if step := audio[i].Seq - audio[i-1].Seq; step != 1 {
 			problems = append(problems, fmt.Sprintf("packet %d: sequence step %d", i, int16(step)))
 		}
