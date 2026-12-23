@@ -75,7 +75,7 @@ OpenAI GPT-Live, Live API:
 | Transcripts: `session.input_transcript.delta` and `session.output_transcript.delta` with `delta`, `start_ms`, `end_ms`. "Transcript deltas have no item ID or event that marks a completed conversational turn." `start_ms`/`end_ms` are session milliseconds, so each new session's clock starts again. The session is full duplex; both speakers can talk at once. | conversations guide |
 | Startup rejection: OpenAI tries to send a JSON `error` before closing. Command rejections arrive as `error` with `client_event_id`. | conversations guide |
 | WebRTC init bills 15 s of voice up front, credited once the session runs. Backend and tool costs are separate. | WebRTC guide; [cost guide](https://developers.openai.com/api/docs/guides/voice-latency-cost.md?api=live) |
-| Client delegation: `session.delegation.created` (no task text); the client answers with `session.commentary.append` or `session.thinking.append`. No documented timeout. What an omitted `delegation` means at creation is not stated. | [delegation guide](https://developers.openai.com/api/docs/guides/live-delegation.md) |
+| Client delegation: `session.delegation.created` (no task text); the client answers with `session.commentary.append` or `session.thinking.append`. No documented timeout. An omitted or null `delegation` selects this mode. | [delegation guide](https://developers.openai.com/api/docs/guides/live-delegation.md) |
 | Not documented: TURN or TCP candidates, accepted H.264 profiles, session duration and concurrency limits for 1.2. | — |
 
 xAI Grok Voice Agent ([docs](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech)):
@@ -240,7 +240,7 @@ Data}` that the core never interprets.
 | Media | Opus and H.264 RTP on the leg; the adapter sets its own sequence numbers (`TrackLocalStaticRTP` does not). |
 | Events | `session.input_transcript.delta` → `TranscriptFragment{user}`; `session.output_transcript.delta` → `{assistant}`; `session.closed` → `Usage` and `Closed`; `error` → `Warning` or `Failure`. |
 | `Close` | `session.close`; wait up to 15 s for `session.closed`; close the PeerConnection outside any session lock. No `session.closed` → `Usage{Confirmed: false}`. |
-| `delegation` | Hosted, sent as `{"type": "hosted"}`: OpenAI's hosted model runs delegated reasoning and tools, so no delegated task waits on Relais. Client delegation would leave each `session.delegation.created` waiting for an answer that the model bridge never sends. **Assumed (slice 2):** the guides name both modes but not the exact create field; the paid test checks it. Hosted backend usage is billed separately. |
+| `delegation` | `{"type": "responses", "responses": {"model": "gpt-6-luna"}}`: OpenAI runs delegated reasoning on its own backend model, so no delegated task waits on Relais. No tools are configured. The default, `client`, would leave each `session.delegation.created` waiting for an answer that the model bridge never sends. The backend model is the one the [delegation guide](https://developers.openai.com/api/docs/guides/live-delegation.md) names to start with; its tokens are billed separately. **Corrected 2026-12-23:** slice 2 sent `{"type": "hosted"}`, which the [create reference](https://developers.openai.com/api/reference/resources/live/methods/create) does not list. The paid test still checks it. |
 
 ### Mapping: raw-Opus WebSocket vendor (Grok-shaped)
 
