@@ -34,12 +34,13 @@ func chromeCall(ctx context.Context, p provider, dir, binary string) (err error)
 	}
 	var browserCmd *exec.Cmd
 	defer func() {
-		// chromedp ends only the main browser process. Chrome's network service
-		// outlives it and saves its cache index, which creates the profile again
-		// after a successful removal. End the whole group before removing.
+		// Chrome's network service can outlive the browser and save its cache
+		// index, which creates the profile again after a successful removal. Wait
+		// for the whole group to end. chromedp has reaped its leader, so the group
+		// ID may be another group's by now: probe it, never signal it.
 		if browserCmd != nil && browserCmd.Process != nil {
 			end := time.Now().Add(5 * time.Second)
-			for syscall.Kill(-browserCmd.Process.Pid, syscall.SIGKILL) != syscall.ESRCH && time.Now().Before(end) {
+			for syscall.Kill(-browserCmd.Process.Pid, 0) != syscall.ESRCH && time.Now().Before(end) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
@@ -83,6 +84,16 @@ func chromeCall(ctx context.Context, p provider, dir, binary string) (err error)
 	opts := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.UserDataDir(profile), chromedp.Flag("remote-debugging-port", "0"),
 		chromedp.ModifyCmdFunc(func(cmd *exec.Cmd) {
 			cmd.SysProcAttr = &browserAttr
+			// Every way to stop the browser cancels its context, which calls this
+			// in place of a kill of the main process alone. An unreaped leader
+			// reserves the group ID. A leader that ends by itself and is reaped
+			// between the two calls leaves a small window.
+			cmd.Cancel = func() error {
+				if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+					return err
+				}
+				return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
 			browserCmd = cmd
 		}),
 		chromedp.Flag("autoplay-policy", "no-user-gesture-required"))
