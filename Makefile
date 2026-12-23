@@ -41,6 +41,7 @@ build: ensure_bin_dir ## Build relay, worker, control, signal, crash-run and dem
 
 	$(GOBUILD) -o $(BIN_DIR)/delayed-loopback $(LDFLAGS) ./examples/delayed-loopback
 	$(GOBUILD) -o $(BIN_DIR)/voice-agent $(LDFLAGS) ./examples/voice-agent
+	$(GOBUILD) -o $(BIN_DIR)/model-bridge $(LDFLAGS) ./examples/model-bridge
 
 DEMO_CLUSTER_FLAGS ?=
 demo-cluster: build ## Run three separate workers and the browser move/drain/kill page on loopback; starts its own Redis (never 6379)

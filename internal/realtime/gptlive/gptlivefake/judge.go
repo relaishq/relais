@@ -1,0 +1,66 @@
+package gptlivefake
+
+import (
+	"crypto/sha256"
+	"fmt"
+
+	"github.com/relaishq/relais/internal/realtime"
+	"github.com/relaishq/relais/internal/realtime/realtimetest"
+)
+
+// VideoProblems lists what a decoder in one session could not play: any inter
+// picture before the session's first whole keyframe or after a loss, and any
+// second video source.
+func VideoProblems(video []VideoPacket) []string {
+	var packets []realtime.Packet
+	var problems []string
+	for i, p := range video {
+		if p.SSRC != video[0].SSRC {
+			problems = append(problems, fmt.Sprintf("packet %d: a second video source", i))
+		}
+		packets = append(packets, p.Packet)
+	}
+	return append(problems, realtimetest.H264Problems(packets)...)
+}
+
+// AudioProblems lists the holes and repeats in one session's caller audio.
+func AudioProblems(audio []AudioPacket) []string {
+	var problems []string
+	for i := 1; i < len(audio); i++ {
+		if step := audio[i].Seq - audio[i-1].Seq; step != 1 {
+			problems = append(problems, fmt.Sprintf("packet %d: sequence step %d", i, int16(step)))
+		}
+	}
+	return problems
+}
+
+// SpeechProblems checks what the caller heard, as ordered hashes, against
+// what each session spoke, in order: each session's speech from its first
+// packet, with no hole, repeat or foreign packet, until the next session's. It
+// returns how many packets of each session the caller heard.
+func SpeechProblems(heard [][32]byte, spoken [][][]byte) (counts []int, problems []string) {
+	type place struct{ session, index int }
+	places := map[[32]byte]place{}
+	for session, payloads := range spoken {
+		for index, payload := range payloads {
+			places[sha256.Sum256(payload)] = place{session, index}
+		}
+	}
+	counts = make([]int, len(spoken))
+	last := 0
+	for i, hash := range heard {
+		at, ok := places[hash]
+		switch {
+		case !ok:
+			problems = append(problems, fmt.Sprintf("packet %d: no session spoke it", i))
+			continue
+		case at.session < last:
+			problems = append(problems, fmt.Sprintf("packet %d: session %d after session %d", i, at.session+1, last+1))
+		case at.index != counts[at.session]:
+			problems = append(problems, fmt.Sprintf("packet %d: session %d speech %d, want %d", i, at.session+1, at.index, counts[at.session]))
+		}
+		last = max(last, at.session)
+		counts[at.session] = at.index + 1
+	}
+	return counts, problems
+}

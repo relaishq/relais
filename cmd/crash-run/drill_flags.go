@@ -27,6 +27,10 @@ func validateWorkerRestartFlags(flags *flag.FlagSet) error {
 	return validateDrillFlags(flags, "worker-restart", "runs", "after", "bin", "redis", "redis-server")
 }
 
+func validateModelBridgeFlags(flags *flag.FlagSet) error {
+	return validateDrillFlags(flags, "model-bridge", "runs", "after", "bin", "redis", "redis-server")
+}
+
 func validateRelayReplenishFlags(flags *flag.FlagSet) error {
 	return validateDrillFlags(flags, "relay-replenish", "relay-units", "runs", "after", "bin", "redis", "redis-server", "verbose")
 }

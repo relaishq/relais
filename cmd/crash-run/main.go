@@ -699,6 +699,7 @@ func run() (err error) {
 	cacheOff := flag.Bool("frame-cache-off", false, "run PLI only; disable cache writes and replay (overrides comparison)")
 	pauseWorker := flag.Bool("worker-stop", false, "SIGSTOP the owning worker; prove heartbeat takeover without waiting for lease expiry")
 	workerRestart := flag.Bool("worker-restart", false, "repeated worker crashes with automatic same-address restart and new-call placement")
+	modelBridge := flag.Bool("model-bridge", false, "SIGKILL the model-bridge example worker that owns an H.264 call on the loopback model fake (ADR 0021)")
 	terminate := flag.Bool("sigterm", false, "verify graceful owning-worker drain instead of crash takeover")
 	relayLoss := flag.Bool("relay-loss", false, "eight-call relay-slot loss: interleaved SIGSTOP/SIGCONT and SIGKILL of active plus standby")
 	lossReport := flag.String("relay-loss-report", "", "sanitized one-trial operator report; netns only; doubles operational waits, keeps the 5s product budget")
@@ -749,6 +750,11 @@ func run() (err error) {
 		}
 		if *runs < 2 {
 			return errors.New("worker-restart requires at least two crashes")
+		}
+	}
+	if *modelBridge {
+		if err := validateModelBridgeFlags(flag.CommandLine); err != nil {
+			return err
 		}
 	}
 	if *relayDrain && (*workerRestart || *relayLoss || *relayLossProcesses || *relayLossNetns || *relayStandby || *relayRestart || *terminate || *pauseWorker || *bufferOn || *compareBuffer || *storeStall != "" || *scenario != "" || *releasePair || *topologyOption != "loopback" || workerdriver.IsCustom(selectedWorker.Agent)) {
@@ -941,6 +947,11 @@ func run() (err error) {
 	}
 	if *workerRestart {
 		return workerRestartDrill(ctx, manager, bin, dir, processEnv(hex.EncodeToString(key[:]), addr, "relais:restart:"+filepath.Base(dir)+":"), *runs, *after)
+	}
+	if *modelBridge {
+		return modelBridgeDrill(ctx, manager, bin, dir, func(run int) []string {
+			return processEnv(hex.EncodeToString(key[:]), addr, fmt.Sprintf("relais:model-bridge:%s:%d:", filepath.Base(dir), run))
+		}, *runs, *after)
 	}
 	if *relayReplenish {
 		return relayReplenishDrill(ctx, manager, bin, dir, hex.EncodeToString(key[:]), addr, *relayUnits, *runs, *after, *verbose)

@@ -119,6 +119,19 @@ func TestWorkerRestartFlagsRefuseOtherFaultModes(t *testing.T) {
 	}
 }
 
+func TestModelBridgeFlagsRefuseOtherFaultModes(t *testing.T) {
+	for _, name := range []string{"runs", "after", "bin", "redis", "redis-server", "model-bridge", "worker-bin", "agent", "worker-restart", "sigterm", "scenario"} {
+		flags := flag.NewFlagSet("model", flag.ContinueOnError)
+		flags.String(name, "", "")
+		require.NoError(t, flags.Parse([]string{"-" + name + "=test"}))
+		if err := validateModelBridgeFlags(flags); strings.Contains(" runs after bin redis redis-server model-bridge ", " "+name+" ") {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+		}
+	}
+}
+
 // Opt-in process coverage: two crashes on the same worker, using an existing
 // dedicated test store. The ordinary unit lane exercises the supervisor above.
 func TestWorkerRestartProcessDrill(t *testing.T) {
