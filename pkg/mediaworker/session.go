@@ -530,7 +530,7 @@ func (s *session) handlePacket(pkt []byte) {
 
 // handleRTP decrypts a packet from the caller and echoes it back on the
 // outbound track for its payload type (Opus on the audio track, VP8 on the
-// video track). A model-bridge call's H.264 is not echoed.
+// video track). A model-bridge call's H.264 goes to its model, not back.
 func (s *session) handleRTP(pkt []byte) {
 	s.handleSRTPPacket(earlyPacket{data: pkt})
 }
@@ -583,7 +583,8 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 		return
 	}
 	if track == &s.state.Video && s.h264Locked() != nil {
-		return // the track stays anchored: a keyframe request names its SSRC
+		s.forwardModelVideoLocked(&in)
+		return
 	}
 	if track == &s.state.Video && s.video != nil {
 		now := time.Now()
@@ -806,6 +807,9 @@ func (s *session) requestKeyframe(trigger string) bool {
 		return false
 	}
 	s.needsKeyframe = false
+	if m := s.modelHostLocked(); m != nil {
+		m.video.requested(m.now()) // whatever asked, the model's request is answered too
+	}
 	if relaytrace.Enabled() {
 		relaytrace.Emit("keyframe-request", s.currentLeg().String(), nil)
 	}

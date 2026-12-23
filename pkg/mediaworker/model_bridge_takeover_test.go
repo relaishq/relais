@@ -51,7 +51,7 @@ func (r *modelMoveRig) takeoverEdited(t *testing.T, to int, edit func(*snapshot)
 	if edit != nil {
 		state = rewriteExport(t, state, edit)
 	}
-	_, err = r.workers[to].ResumeSession(state, ResumeOptions{Kind: legacy.Takeover, Lease: lease, SequenceMargin: 8192})
+	_, err = r.workers[to].ResumeSession(state, ResumeOptions{Kind: legacy.Takeover, Lease: lease, SequenceMargin: 8192, SRTCPIndexMargin: 128})
 	return lease.ExpiresAt.Add(-time.Minute), err
 }
 
