@@ -113,7 +113,8 @@ func mustEndpoint(t *testing.T) realtime.Endpoint {
 // RTP payload per binary frame, and the adapter delivers fixture M in order.
 func TestRoundTrip(t *testing.T) {
 	m := realtimetest.FixtureM(150, realtimetest.TOC20ms) // a 3 s burst
-	h := newHarness(t, opuswsfake.Options{Output: m, Transcripts: []string{"hel", "hello"}, BargeIn: true, BargeInDelay: 20 * time.Millisecond}, Config{})
+	h := newHarness(t, opuswsfake.Options{Output: m, Transcripts: []string{"hel", "hello"}, BargeIn: true, BargeInDelay: 200 * time.Millisecond}, Config{})
+	opening := time.Now()
 	s, f := h.open(t)
 	if f != nil {
 		t.Fatal(f)
@@ -156,6 +157,7 @@ func TestRoundTrip(t *testing.T) {
 	if !realtimetest.WaitFor(2*time.Second, func() bool { return countKind(h.sink, realtime.EventResponseDone) == 1 }) {
 		t.Fatal("no response.done")
 	}
+	sinceOpening := time.Since(opening).Milliseconds()
 	var transcripts []string
 	var last int64
 	for _, e := range h.sink.Events() {
@@ -165,8 +167,9 @@ func TestRoundTrip(t *testing.T) {
 				t.Fatalf("transcript %+v", tr)
 			}
 			// The vendor sends no times: the adapter stamps arrival in
-			// session milliseconds, after the 20 ms barge-in delay.
-			if tr.StartMS != tr.EndMS || tr.StartMS < 20 || tr.StartMS < last {
+			// session milliseconds. The fake's 200 ms barge-in delay starts
+			// before the adapter's session time, so 100 ms is the floor.
+			if tr.StartMS != tr.EndMS || tr.StartMS < 100 || tr.StartMS > sinceOpening || tr.StartMS < last {
 				t.Fatalf("transcript stamp %d-%d after %d", tr.StartMS, tr.EndMS, last)
 			}
 			last = tr.StartMS
