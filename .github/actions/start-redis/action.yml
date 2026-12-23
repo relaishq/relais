@@ -1,0 +1,21 @@
+name: Start Redis
+description: Start a throwaway Redis from the installed redis-server package on 127.0.0.1:16379
+# Not a service container: anonymous image pulls are limited per IP address,
+# and hosted runners share addresses (#593).
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        dir=$(mktemp -d "$RUNNER_TEMP/redis.XXXXXX")
+        redis-server --bind 127.0.0.1 --port 16379 --save '' --appendonly no --dir "$dir" --daemonize yes --logfile "$dir/redis.log"
+        for _ in $(seq 1 50); do
+          if [ "$(redis-cli -h 127.0.0.1 -p 16379 ping 2>/dev/null)" = PONG ]; then
+            redis-server --version
+            exit 0
+          fi
+          sleep 0.2
+        done
+        cat "$dir/redis.log"
+        exit 1

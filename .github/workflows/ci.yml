@@ -299,17 +299,6 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
-    services:
-      redis:
-        # Docker official image via ECR Public; Docker Hub refused anonymous pulls on 2026-12-16.
-        image: public.ecr.aws/docker/library/redis:7
-        ports:
-          - 16379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
     env:
       RELAIS_TEST_REDIS_ADDR: "127.0.0.1:16379"
       RELAIS_TEST_REDIS_REQUIRE: "1"
@@ -331,6 +320,8 @@ jobs:
         timeout-minutes: 10
         with:
           packages: redis-server
+      - name: Start Redis
+        uses: ./.github/actions/start-redis
       # ADR 0019 decoder gate: downloads the pinned libvpx vectors.
       - name: VP8 decoder conformance and fuzz (noasm)
         run: make test-vp8decode
@@ -370,17 +361,6 @@ jobs:
     # harness plus 30-minute timing step) and setup reserve.
     timeout-minutes: 150
     runs-on: ubuntu-24.04
-    services:
-      redis:
-        # Docker official image via ECR Public; Docker Hub refused anonymous pulls on 2026-12-16.
-        image: public.ecr.aws/docker/library/redis:7
-        ports:
-          - 16379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
     env:
       RELAIS_TEST_REDIS_ADDR: "127.0.0.1:16379"
       RELAIS_TEST_REDIS_REQUIRE: "1"
@@ -391,11 +371,13 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
-      - name: Install ffmpeg
+      - name: Install Redis and ffmpeg
         uses: ./.github/actions/ubuntu-packages
         timeout-minutes: 10
         with:
-          packages: ffmpeg
+          packages: redis-server ffmpeg
+      - name: Start Redis
+        uses: ./.github/actions/start-redis
       - name: Run short call harness (race detector, memory only)
         if: github.event_name == 'pull_request'
         run: make test-harness-short
