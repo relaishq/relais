@@ -180,7 +180,9 @@ func TestFlowingCallPrintsSRTPFailureSamples(t *testing.T) {
 	events := slices.Clone(recorder.events)
 	recorder.mu.Unlock()
 	for _, event := range events {
-		t.Log(event)
+		// Mark the provoked failure, so that a CI log of a passing run does not
+		// read as a real one (#795).
+		t.Log("provoked by this test: " + event)
 	}
 	failure := slices.IndexFunc(events, func(event string) bool { return strings.HasPrefix(event, "error: ") })
 	require.NotEqual(t, -1, failure)

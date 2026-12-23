@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -259,6 +260,59 @@ func TestCIRefusesProviderBeforeReadingFile(t *testing.T) {
 	files, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, files)
+}
+
+// Chrome's network service can outlive the browser and create the profile
+// again after its removal (#803). A stand-in browser with one helper does so on
+// every run. The helper holds a FIFO open, so its exit is an EOF here.
+func TestChromeHelperCannotRestoreProfile(t *testing.T) {
+	for _, test := range []struct{ name, helper, leader, want string }{
+		{
+			// Cleanup must end this helper with its browser.
+			name:   "browser is stopped",
+			helper: `exec >/dev/null 2>&1; i=0; while [ -d "$profile" ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done; mkdir -p "$profile/Default/Cache"; echo restored >&3`,
+			leader: `exec sleep 30 >/dev/null 2>&1`, // Both closed the output: the launch fails.
+			want:   "ready\n",
+		},
+		{
+			// chromedp reaps the browser before this launch fails, because the
+			// helper still holds the output. Cleanup may then only wait: the group
+			// ID is no longer ours to signal.
+			name:   "browser ended by itself",
+			helper: `sleep 0.5; mkdir -p "$profile/Default/Cache"; echo finished >&3`,
+			leader: `exit 0`,
+			want:   "ready\nfinished\n",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, "udp4", "127.0.0.1:0")
+			browser := filepath.Join(t.TempDir(), "browser")
+			require.NoError(t, syscall.Mkfifo(browser+".fifo", 0600))
+			require.NoError(t, os.WriteFile(browser, []byte(`#!/bin/sh
+for arg; do case $arg in --user-data-dir=*) profile=${arg#*=} ;; esac; done
+(exec 3>"$0.fifo"; echo ready >&3; : >"$0.ready"; `+test.helper+`) &
+i=0; while [ ! -e "$0.ready" ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done
+`+test.leader+"\n"), 0700))
+			helper := make(chan string, 1)
+			go func() {
+				said, _ := os.ReadFile(browser + ".fifo") // Returns when the helper has exited.
+				helper <- string(said)
+			}()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "report.json")
+			err := run([]string{"-only", "chrome", "-provider-env", f.keyPath, "-provider-base", f.base, "-chrome", browser, "-out", path}, io.Discard)
+			require.EqualError(t, err, "partial measurements recorded")
+			select {
+			case said := <-helper:
+				require.Equal(t, test.want, said)
+			case <-time.After(30 * time.Second):
+				t.Fatal("the helper did not start or did not exit")
+			}
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Len(t, entries, 1, "a helper created the profile again")
+		})
+	}
 }
 
 func TestChromeColdCallWithLocalTURN(t *testing.T) {
