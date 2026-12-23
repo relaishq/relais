@@ -29,10 +29,12 @@ type CreateReply struct {
 	Code    string
 	Param   string
 	Message string
+	// SessionID names a 201's session, known once its body was read.
+	SessionID string
 }
 
 // CaptureCreateReplies reports every create reply to f, with the context
-// of the Open that sent it, and adds the secrets a reply carries to secrets.
+// of the Open that sent it, a 201 once more with its session ID, and adds the secrets a reply carries to secrets.
 // It also copies vendor error codes into failures unmapped, so a contract
 // mismatch on the data channel can be read too: the caller must pass every
 // failure and event through LiveSecrets before anything else sees it. Call
@@ -66,6 +68,7 @@ func (s *LiveSecrets) Add(secret string) {
 const (
 	liveFieldBytes   = 200
 	liveMessageBytes = 500
+	liveTextBytes    = 2000
 	liveMasked       = "[masked]"
 )
 
@@ -76,6 +79,9 @@ var secretLike = regexp.MustCompile(`(?i)sk-[a-z0-9_*.\-]+|ek_[a-z0-9_*.\-]{8,}|
 // Mask makes one vendor field reportable: known secrets and secret-like
 // text are masked, and what is left is cut to 200 bytes.
 func (s *LiveSecrets) Mask(v string) string { return s.mask(v, liveFieldBytes) }
+
+// MaskText is Mask for a transcript: cut to 2,000 bytes.
+func (s *LiveSecrets) MaskText(v string) string { return s.mask(v, liveTextBytes) }
 
 func (s *LiveSecrets) mask(v string, limit int) string {
 	s.mu.Lock()
@@ -143,7 +149,14 @@ func (t captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	reply := CreateReply{Status: resp.StatusCode, Elapsed: time.Since(start)}
 	if resp.StatusCode == http.StatusCreated {
 		// Open reads this body to its end or its error, then closes it.
-		resp.Body = &notedBody{ReadCloser: resp.Body, secrets: t.secrets}
+		resp.Body = &notedBody{ReadCloser: resp.Body, done: func(body []byte) {
+			t.secrets.addFrom(body)
+			var created createReply
+			if json.Unmarshal(body, &created) == nil && created.Session.ID != "" {
+				reply.SessionID = t.secrets.Mask(created.Session.ID)
+				t.report(r.Context(), reply)
+			}
+		}}
 	} else {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorReply))
 		_ = resp.Body.Close()
@@ -166,11 +179,11 @@ func (t captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// notedBody adds a create reply's secrets when Open closes it.
+// notedBody hands on what Open read of a create reply when Open closes it.
 type notedBody struct {
 	io.ReadCloser
-	secrets *LiveSecrets
-	read    bytes.Buffer
+	done func([]byte)
+	read bytes.Buffer
 }
 
 func (b *notedBody) Read(p []byte) (int, error) {
@@ -180,7 +193,7 @@ func (b *notedBody) Read(p []byte) (int, error) {
 }
 
 func (b *notedBody) Close() error {
-	b.secrets.addFrom(b.read.Bytes())
+	b.done(b.read.Bytes())
 	return b.ReadCloser.Close()
 }
 

@@ -25,15 +25,18 @@
 #   12 minutes. Ctrl-C, TERM and HUP close every open session first.
 #   What it cannot bound: a session the vendor keeps open after we lose it.
 #   That happens when a create's reply is lost, when a session never starts
-#   after its create, when the vendor does not confirm a close (the report
-#   counts these three), or when the test process dies without closing: kill
-#   -9, power loss, a fatal panic, or the 12 minute go test timeout. Such a
-#   session runs until the vendor ends it; its idle timeout does not.
+#   after its create, or when the vendor does not confirm a close. Each of
+#   these stops all further creates and fails the run, and the report names
+#   the session. It also happens, with no report, when the test process dies
+#   without closing: kill -9, power loss, a fatal panic, or the 12 minute go
+#   test timeout. Such a session runs until the vendor ends it; its idle
+#   timeout does not.
 #   Model work the vendor does behind a session (responses delegation) is
 #   billed apart from session time, and is not counted here.
 #
-# Negative controls: RELAIS_LIVE_CHECK_FAULT=silent|forget|reject|leak-key|
-# leak-token with --fake; each must fail.
+# Negative controls, with --fake: RELAIS_LIVE_CHECK_FAULT=silent|forget|
+# wrong|guess|reject|no-closed|reply-lost|no-start|leak-key|leak-token must
+# fail; secret must pass, with the secrets masked in the report.
 # Needs macOS say and ffmpeg with libopus. Uses no Redis.
 set -euo pipefail
 set +x

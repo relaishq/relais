@@ -9,7 +9,8 @@ package callharness
 // one tenure through Relais, a planned move, a crash takeover and the
 // adapter opened directly. Spend guards live here, in code: a create cap, a
 // per-session cap and a whole-run cap, teardown included; any hit, SIGINT or
-// SIGTERM closes every model session and fails the run. So does a model that
+// SIGTERM closes every model session and fails the run, and so does a session
+// that may still be open at the vendor. The run also fails for a model that
 // never answers or does not recall the fact, once everything is measured.
 
 import (
@@ -28,6 +29,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -105,9 +107,11 @@ var (
 	errCreateCap  = errors.New("live check guard: create cap reached")
 	errSessionCap = errors.New("live check guard: model session cap reached")
 	errRunCap     = errors.New("live check guard: run wall-time cap reached")
+	errMaybeOpen  = errors.New("live check guard: a model session may still be open and billed at the vendor")
 	errStopped    = errors.New("live check guard: stopped by a signal")
 	errSecrets    = errors.New("live check guard: more secrets seen than the leak scan can take")
 	errGuardOpen  = realtime.NewFailure(realtime.ReasonRejected, "live_check_guard")
+	errGuardWait  = realtime.NewFailure(realtime.ReasonNetwork, "live_check_previous_session_open")
 )
 
 // TestModelLiveCheck runs the five scenarios in the mode the wrapper script
@@ -129,7 +133,7 @@ func TestModelLiveCheck(t *testing.T) {
 		require.NoError(t, err)
 		r = newLiveRun(t, endpoint, key, paidLimits, nil)
 	case "fake":
-		require.Empty(t, os.Getenv(liveKeyEnv), "fake mode never holds a vendor key")
+		require.Zero(t, len(os.Getenv(liveKeyEnv)), "fake mode never holds a vendor key")
 		r = newFakeLiveRun(t, paidLimits, os.Getenv(liveFaultEnv))
 	default:
 		t.Fatalf("%s=%q: want fake or live", liveModeEnv, mode)
@@ -153,8 +157,31 @@ func TestModelLiveCheck(t *testing.T) {
 // TestModelLiveGuards shows each spend guard failing a fake-mode run with
 // every model session closed inside its cap. It never uses a vendor key.
 func TestModelLiveGuards(t *testing.T) {
+	t.Run("recall verdicts", func(t *testing.T) {
+		ms := int64(1)
+		for _, tc := range []struct {
+			before, answer string // before arrived while the caller still spoke
+			sent           bool
+			want           string
+		}{
+			{"", "Your favorite color is teal.", true, stepOK},
+			{"Got it, teal.", "", true, stepUnconfirmed},
+			{"Got it, teal.", "I am unsure.", true, stepNoRecall},
+			{"", "It is red, not teal.", true, stepNoRecall},
+			{"", "It isn't really teal.", true, stepNoRecall},
+			{"", "It is teal, not red.", true, stepUnconfirmed},
+			{"", "Your favorite color is teal.", false, stepUnconfirmed},
+		} {
+			ask := &liveTurn{ToFirstModelAudioMS: &ms, ToFirstModelSpeechMS: &ms, ToFirstAudioAtCallerMS: &ms,
+				AssistantTranscript: tc.before + tc.answer, AnswerTranscript: tc.answer}
+			got, detail := judgeRecall(&liveTurn{}, true, tc.sent, ask)
+			require.Equal(t, tc.want, got, "%+v: %s", tc, detail)
+		}
+	})
 	// The session and run caps trip 3 s and 5 s after their start.
 	shortSession, shortRun := liveSessionTeardown+3*time.Second, liveRunTeardown+5*time.Second
+	// The cap allows 8 creates; the assertion below holds these runs to one.
+	oneCreate := paidLimits
 	for _, tc := range []struct {
 		name   string
 		limits liveLimits
@@ -165,6 +192,9 @@ func TestModelLiveGuards(t *testing.T) {
 		{"session cap, close unanswered", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "no-closed", errSessionCap},
 		{"create cap", liveLimits{creates: 1, session: 90 * time.Second, run: 2 * time.Minute}, "", errCreateCap},
 		{"run cap", liveLimits{creates: 8, session: 90 * time.Second, run: shortRun}, "silent", errRunCap},
+		{"close never confirmed", oneCreate, "no-closed", errMaybeOpen},
+		{"create reply lost", oneCreate, "reply-lost", errMaybeOpen},
+		{"session never starts", oneCreate, "no-start", errMaybeOpen},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newFakeLiveRun(t, tc.limits, tc.fault)
@@ -182,6 +212,10 @@ func TestModelLiveGuards(t *testing.T) {
 			require.NotEmpty(t, creates)
 			require.LessOrEqual(t, len(creates), tc.limits.creates)
 			require.Equal(t, len(creates), r.fake.Requests(), "the guard counts every create it let through")
+			if tc.want == errMaybeOpen {
+				require.Len(t, creates, 1, "no create after a session that may still be open")
+				require.Equal(t, 1, rep.Cost.MaybeOpenAtVendor)
+			}
 			longest := r.checkClosed(t)
 			t.Logf("LIVE_GUARD %s: run failed with %q; report guard_tripped=%q; creates=%d longest session %.1f s of %.0f s; maybe open at vendor=%d",
 				tc.name, runErr, rep.GuardTripped, len(creates), longest.Seconds(), tc.limits.session.Seconds(), rep.Cost.MaybeOpenAtVendor)
@@ -192,7 +226,7 @@ func TestModelLiveGuards(t *testing.T) {
 		ctx := r.guard.start()
 		defer r.guard.stop()
 		for i := range uint64(3) {
-			_, err := r.adapter.Open(ctx, realtime.OpenRequest{Scope: realtime.Scope{Call: "live-check-signal", Epoch: 1, Generation: i + 1}}, nopSink{})
+			_, err := r.adapter.Open(ctx, realtime.OpenRequest{Scope: realtime.Scope{Call: fmt.Sprint("live-check-signal-", i), Epoch: 1, Generation: 1}}, nopSink{})
 			require.NoError(t, err)
 		}
 		require.Zero(t, r.fake.CloseRequests())
@@ -201,6 +235,36 @@ func TestModelLiveGuards(t *testing.T) {
 		require.Equal(t, 3, r.fake.CloseRequests())
 		r.checkClosed(t)
 	})
+	// The model session drops, and the bridge's retry is in flight, its
+	// session already started at the vendor, when the scenario ends.
+	for _, kill := range []bool{false, true} {
+		t.Run(fmt.Sprintf("teardown with a retry in flight, kill=%v", kill), func(t *testing.T) {
+			r := newFakeLiveRun(t, paidLimits, "slow-retry")
+			ctx := r.guard.start()
+			defer r.guard.stop()
+			r.guard.setScenario("tenure")
+			h, _, err := r.harness(nil, nil)
+			require.NoError(t, err)
+			_, _, mic, err := r.dial(ctx, h)
+			require.NoError(t, err)
+			first, err := r.guard.waitReady(ctx, "tenure")
+			require.NoError(t, err)
+			r.guard.get(first).session.(*liveSession).Session.Close() // under the bridge: it sees a drop
+			require.NoError(t, liveWait(ctx, 10*time.Second, func() bool { return len(r.fake.Creates()) == 2 }))
+			require.True(t, r.guard.snapshot()[1].readyAt.IsZero(), "the retry is in flight")
+			mic.stop()
+			if kill {
+				r.guard.hold(false)
+				require.Equal(t, 2, r.fake.CloseRequests(), "the retry's session is closed before the kill")
+				require.Nil(t, r.guard.current("tenure"), "so the scenario does not kill")
+			}
+			r.closeHarness(h)
+			require.NoError(t, r.guard.err())
+			require.Len(t, r.guard.snapshot(), 2)
+			require.False(t, r.guard.snapshot()[1].maybeOpenAtVendor())
+			r.checkClosed(t)
+		})
+	}
 }
 
 // checkClosed holds a fake-mode run, however it ended, to the spend
@@ -265,11 +329,17 @@ func newLiveRun(t *testing.T, endpoint realtime.Endpoint, key string, limits liv
 //
 //	silent      the model never speaks
 //	forget      the model answers, but never recalls the fact
+//	wrong       the model answers "red, not teal"
+//	guess       the model names the color, but was never told it
 //	reject      the second create gets a 400 with a canary in every field
-//	no-closed   the model ignores session.close (guards test only)
+//	no-closed   the model never confirms session.close
+//	reply-lost  the create starts a session, but its 201 is cut short
+//	no-start    the create succeeds, but the session never starts
+//	slow-retry  the second create's reply takes 3 s (guards test only)
+//	secret      the model speaks secrets; the run passes with them masked
 //	leak-key    the run writes its key to the log
 //	leak-token  the run writes an ephemeral token of a create reply to the log
-var liveFaults = []string{"", "silent", "forget", "reject", "no-closed", "leak-key", "leak-token"}
+var liveFaults = []string{"", "silent", "forget", "wrong", "guess", "reject", "no-closed", "reply-lost", "no-start", "slow-retry", "secret", "leak-key", "leak-token"}
 
 const (
 	liveTokenCanary  = "ephemeral-canary-0123456789"
@@ -282,14 +352,19 @@ const (
 func newFakeLiveRun(t *testing.T, limits liveLimits, fault string) *liveRun {
 	t.Helper()
 	require.Contains(t, liveFaults, fault, liveFaultEnv)
-	speaks := fault != "silent" && fault != "no-closed"
+	speaks := fault != "silent"
 	turns := make(chan fakeTurn, 1)
 	stop := make(chan struct{})
 	var mu sync.Mutex
 	pending := map[int][]gptlivefake.Transcript{}
 	opts := gptlivefake.Options{Key: modelTestKey, OutputInterval: liveFrame, UsageSeconds: 15}
-	if fault == "no-closed" {
+	switch fault {
+	case "no-closed":
 		opts.Fault = gptlivefake.FaultNoClosed
+	case "no-start":
+		opts.Fault = gptlivefake.FaultStartupError
+	case "reply-lost":
+		opts.Fault = gptlivefake.FaultLostReplyMidBody
 	}
 	if speaks {
 		opts.OutputFor = func(create int) [][]byte {
@@ -314,7 +389,7 @@ func newFakeLiveRun(t *testing.T, limits liveLimits, fault string) *liveRun {
 	t.Cleanup(fake.Close)
 	t.Cleanup(func() { close(stop) })
 	origin := fake.URL
-	if fault == "reject" || fault == "leak-token" {
+	if fault == "reject" || fault == "slow-retry" || fault == "leak-token" {
 		origin = liveFaultProxy(t, fake.URL, fault)
 	}
 	endpoint, err := realtime.LoopbackTestEndpoint(origin)
@@ -333,7 +408,11 @@ func liveFaultProxy(t *testing.T, origin, fault string) string {
 	target, err := url.Parse(origin)
 	require.NoError(t, err)
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	var creates atomic.Int32
 	proxy.ModifyResponse = func(resp *http.Response) error {
+		if fault == "slow-retry" && creates.Load() == 2 {
+			time.Sleep(3 * time.Second)
+		}
 		if fault != "leak-token" {
 			return nil
 		}
@@ -350,7 +429,6 @@ func liveFaultProxy(t *testing.T, origin, fault string) string {
 		resp.Header.Set("Content-Length", fmt.Sprint(len(b)))
 		return nil
 	}
-	var creates atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if creates.Add(1) != 2 || fault != "reject" {
 			proxy.ServeHTTP(w, req)
@@ -378,18 +456,24 @@ func (r *liveRun) run() (err error) {
 		r.guard.closeAll()
 		r.guard.stop()
 		if tripped := r.guard.err(); tripped != nil && !errors.Is(err, tripped) {
-			err = errors.Join(tripped, err)
+			if err == nil {
+				err = tripped
+			} else {
+				err = fmt.Errorf("%w; %w", tripped, err)
+			}
 		}
 		r.rep.FinishedAt = time.Now().UTC()
 		r.rep.WallSeconds = r.rep.FinishedAt.Sub(r.rep.StartedAt).Seconds()
 	}()
-	if err := r.moveScenarios(ctx); err != nil {
-		return err
+	for _, scenario := range []func(context.Context) error{r.moveScenarios, r.takeoverScenario, r.directScenario} {
+		if err := scenario(ctx); err != nil {
+			return err
+		}
+		if err := r.guard.err(); err != nil { // its last close was not confirmed
+			return err
+		}
 	}
-	if err := r.takeoverScenario(ctx); err != nil {
-		return err
-	}
-	return r.directScenario(ctx)
+	return nil
 }
 
 // harness starts two relayed workers whose registration is the guarded
@@ -411,14 +495,13 @@ func (r *liveRun) harness(notices chan agent.ResumeNotice, buffer *relay.BufferC
 	return h, store, err
 }
 
-// closeHarness ends a scenario. After an error it first closes the model
-// sessions: closing the workers cancels a create in flight, and a create
-// whose reply is lost can leave a session at the vendor.
-func (r *liveRun) closeHarness(h *Harness, err error) {
-	if err != nil {
-		r.guard.closeAll()
-	}
+// closeHarness ends a scenario. It first closes the model sessions, those of
+// opens in flight included: closing the workers would cancel such an open,
+// and a create whose reply is lost can leave a session at the vendor.
+func (r *liveRun) closeHarness(h *Harness) {
+	r.guard.closeAll()
 	_ = h.Close()
+	r.guard.release()
 }
 
 // dial places a call on worker 0 and starts its microphone: silence until
@@ -441,19 +524,19 @@ func (r *liveRun) dial(ctx context.Context, h *Harness) (*Call, string, *liveMic
 }
 
 // moveScenarios: the create contract and one tenure, then a planned move.
-func (r *liveRun) moveScenarios(ctx context.Context) (err error) {
+func (r *liveRun) moveScenarios(ctx context.Context) error {
 	r.guard.setScenario("tenure")
 	h, store, err := r.harness(nil, nil)
 	if err != nil {
 		return err
 	}
-	defer func() { r.closeHarness(h, err) }()
+	defer r.closeHarness(h)
 	call, id, mic, err := r.dial(ctx, h)
 	if err != nil {
 		return err
 	}
 	defer mic.stop()
-	_, err = r.guard.waitReady(ctx, "tenure")
+	old, err := r.guard.waitReady(ctx, "tenure")
 	r.rep.CreateContract = r.contract()
 	if err != nil {
 		return fmt.Errorf("create contract: %w", err)
@@ -473,6 +556,11 @@ func (r *liveRun) moveScenarios(ctx context.Context) (err error) {
 		return err
 	}
 
+	// A live session means no create in flight, and the bridge's first retry
+	// waits 2 s: the move cannot cancel a create.
+	if r.guard.current("tenure") != old {
+		return errors.New("live check: the model session ended before the move")
+	}
 	r.guard.setScenario("move")
 	moveStart := time.Now()
 	if err := call.Handover(HandoverOptions{To: 1}); err != nil {
@@ -493,13 +581,12 @@ func (r *liveRun) moveScenarios(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	move.RecallTeal = strings.Contains(strings.ToLower(move.Turn.AssistantTranscript), liveWord)
 	return nil
 }
 
 // takeoverScenario: a tenure that makes the fact durable, then the owning
 // worker dies (the crash gate's in-process kill) and another takes over.
-func (r *liveRun) takeoverScenario(ctx context.Context) (err error) {
+func (r *liveRun) takeoverScenario(ctx context.Context) error {
 	r.guard.setScenario("takeover_tenure")
 	defer workerprobe.Enable()()
 	notices := make(chan agent.ResumeNotice, 4)
@@ -507,7 +594,7 @@ func (r *liveRun) takeoverScenario(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { r.closeHarness(h, err) }()
+	defer r.closeHarness(h)
 	rep := &liveTakeoverReport{}
 	r.rep.CrashTakeover = rep
 	call, id, mic, err := r.dial(ctx, h)
@@ -529,11 +616,17 @@ func (r *liveRun) takeoverScenario(ctx context.Context) (err error) {
 		return err
 	}
 
+	// The kill must not cancel a create in flight either.
+	r.guard.hold(false)
+	if r.guard.current("takeover_tenure") != old {
+		return errors.New("live check: the model session ended before the kill")
+	}
 	r.guard.setScenario("takeover")
 	killed := time.Now()
 	if err := h.Kill(0); err != nil {
 		return fmt.Errorf("kill: %w", err)
 	}
+	r.guard.release()
 	var notice agent.ResumeNotice
 	select {
 	case notice = <-notices:
@@ -559,7 +652,6 @@ func (r *liveRun) takeoverScenario(ctx context.Context) (err error) {
 	if rep.Turn, err = r.turn(ctx, mic, "takeover", r.ask, call, r.recallTurn()); err != nil {
 		return err
 	}
-	rep.RecallTeal = strings.Contains(strings.ToLower(rep.Turn.AssistantTranscript), liveWord)
 	o := r.guard.get(old)
 	rep.OldLeg = liveOldLeg{
 		LastCallerAudioAfterKillMS: relMS(o.lastIn, killed),
@@ -577,7 +669,7 @@ func (r *liveRun) takeoverScenario(ctx context.Context) (err error) {
 // fact, for a latency baseline.
 func (r *liveRun) directScenario(ctx context.Context) error {
 	r.guard.setScenario("direct")
-	// Not canceled with the run: see closeHarness. The open has its own timeout.
+	// Not canceled with the run: see closeHarness. The adapter bounds the open.
 	s, err := r.adapter.Open(context.WithoutCancel(ctx), realtime.OpenRequest{Scope: realtime.Scope{Call: "live-check-direct", Epoch: 1, Generation: 1},
 		Instructions: liveInstructions, Vendor: json.RawMessage(liveVendor)}, nopSink{})
 	if err != nil {
@@ -604,16 +696,27 @@ func (r *liveRun) directScenario(ctx context.Context) error {
 }
 
 func (r *liveRun) factTurn() fakeTurn {
-	return fakeTurn{speech: r.fact[:min(50, len(r.fact))], transcripts: []gptlivefake.Transcript{
+	transcripts := []gptlivefake.Transcript{
 		{Delta: liveFact, StartMS: 0, EndMS: 2800},
 		{Output: true, Delta: "Got it, your favorite color is teal.", StartMS: 3000, EndMS: 4500},
-	}}
+	}
+	switch r.fault {
+	case "guess":
+		transcripts[0].Delta, transcripts[1].Delta = "Please remember it.", "Got it."
+	case "secret": // the key is split, so no single delta holds it
+		transcripts = append(transcripts, gptlivefake.Transcript{Output: true, Delta: " " + liveRejectCanary + " " + modelTestKey[:6], StartMS: 4500, EndMS: 4600},
+			gptlivefake.Transcript{Output: true, Delta: modelTestKey[6:], StartMS: 4600, EndMS: 4700})
+	}
+	return fakeTurn{speech: r.fact[:min(50, len(r.fact))], transcripts: transcripts}
 }
 
 func (r *liveRun) recallTurn() fakeTurn {
 	answer := "Your favorite color is teal."
-	if r.fault == "forget" {
+	switch r.fault {
+	case "forget":
 		answer = "I do not know your favorite color."
+	case "wrong":
+		answer = "It is red, not teal."
 	}
 	return fakeTurn{speech: r.ask[:min(50, len(r.ask))], transcripts: []gptlivefake.Transcript{
 		{Delta: liveAsk, StartMS: 0, EndMS: 1500},
@@ -670,7 +773,7 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 		// Transcripts trail the audio.
 		if err := liveWait(ctx, 5*time.Second, func() bool {
 			pollCaller()
-			last := r.guard.get(c).lastAssistant(start)
+			last := r.guard.get(c).lastAssistant(end)
 			return !last.IsZero() && time.Since(last) > time.Second
 		}); err != nil && !errors.Is(err, errLiveTimeout) {
 			return nil, err
@@ -682,8 +785,10 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 		ToFirstModelSpeechMS:     relMS(s.firstOut(end, liveSilentBytes), end),
 		ToFirstTranscriptMS:      relMS(s.firstAssistant(end), end),
 		ModelPacketsDuringSpeech: s.outBetween(start, end),
-		UserTranscript:           s.text(realtime.SpeakerUser, start),
-		AssistantTranscript:      s.text(realtime.SpeakerAssistant, start)}
+		// Masked once joined: a secret can span two deltas.
+		UserTranscript:      r.guard.secrets.MaskText(s.text(realtime.SpeakerUser, start)),
+		AssistantTranscript: r.guard.secrets.MaskText(s.text(realtime.SpeakerAssistant, start)),
+		AnswerTranscript:    r.guard.secrets.MaskText(s.text(realtime.SpeakerAssistant, end))}
 	if caller != nil {
 		turn.ToFirstAudioAtCallerMS = relMS(callerAt, end)
 	}
@@ -753,12 +858,14 @@ func (r *liveRun) steps(runErr error) []liveStep {
 			s.Result, s.Detail = judgeTurn(r.rep.Tenure, true)
 		case i == 2:
 			m := r.rep.PlannedMove
-			s.Result, s.Detail = judgeRecall(r.rep.Tenure, m.FactDurable, m.HistoryHasFact, m.Turn, m.RecallTeal)
+			s.Result, s.Detail = judgeRecall(r.rep.Tenure, m.FactDurable, m.HistoryHasFact, m.Turn)
+			m.RecallTeal = s.Result == stepOK
 		case i == 3:
 			c := r.rep.CrashTakeover
 			if s.Result, s.Detail = judgeTurn(c.Tenure, true); s.Result == stepOK {
-				s.Result, s.Detail = judgeRecall(c.Tenure, c.FactDurable, c.HistoryHasFact, c.Turn, c.RecallTeal)
+				s.Result, s.Detail = judgeRecall(c.Tenure, c.FactDurable, c.HistoryHasFact, c.Turn)
 			}
+			c.RecallTeal = s.Result == stepOK
 		case i == 4:
 			s.Result, s.Detail = judgeTurn(r.rep.DirectBaseline.Turn, false)
 		}
@@ -783,11 +890,20 @@ func judgeTurn(t *liveTurn, relayed bool) (result, detail string) {
 	return stepOK, ""
 }
 
+var (
+	namesFact = regexp.MustCompile(`(?i)\b` + liveWord + `\b`)
+	// deniesFact: "not teal", "isn't really teal", "never said teal".
+	deniesFact = regexp.MustCompile(`(?i)(\b(not|never|no|cannot)|n['’]t)(\s+\w+){0,2}\s+` + liveWord + `\b`)
+	negation   = regexp.MustCompile(`(?i)\b(not|never|no|cannot)\b|n['’]t\b`)
+)
+
 // judgeRecall judges the question asked after a move or a takeover. If the
 // tenure's transcripts held the fact, storing it and sending it to the new
-// session was the bridge's job.
-func judgeRecall(tenure *liveTurn, durable, sent bool, ask *liveTurn, recalled bool) (result, detail string) {
-	said := strings.Contains(strings.ToLower(tenure.UserTranscript+" "+tenure.AssistantTranscript), liveWord)
+// session was the bridge's job. Only text that arrived after the question
+// ended is the answer. The rule is simple, and the detail quotes the answer
+// for a person to judge.
+func judgeRecall(tenure *liveTurn, durable, sent bool, ask *liveTurn) (result, detail string) {
+	said := namesFact.MatchString(tenure.UserTranscript + " " + tenure.AssistantTranscript)
 	switch {
 	case said && !durable:
 		return stepBridge, "the fact was in a transcript but not in the stored history within 15 s"
@@ -797,13 +913,20 @@ func judgeRecall(tenure *liveTurn, durable, sent bool, ask *liveTurn, recalled b
 	if result, detail = judgeTurn(ask, true); result != stepOK {
 		return result, detail
 	}
+	answer := fmt.Sprintf("answer %q", ask.AnswerTranscript)
 	switch {
-	case !recalled && !sent:
-		return stepNoRecall, "no transcript of the first session held the fact, so the new session never got it"
-	case !recalled:
-		return stepNoRecall, "the new session got the fact in its history, and its answer does not name it"
+	case ask.AnswerTranscript == "":
+		return stepUnconfirmed, "no assistant transcript arrived after the question ended"
+	case !namesFact.MatchString(ask.AnswerTranscript):
+		return stepNoRecall, answer + " does not name the color"
+	case deniesFact.MatchString(ask.AnswerTranscript):
+		return stepNoRecall, answer + " denies the color"
+	case !sent:
+		return stepUnconfirmed, answer + " names the color, but the history sent to the new session did not: a guess"
+	case negation.MatchString(ask.AnswerTranscript):
+		return stepUnconfirmed, answer + " names the color and holds a negation; read it"
 	}
-	return stepOK, ""
+	return stepOK, answer
 }
 
 // checkFake holds a fake-mode run to every field the paid run must fill.
@@ -1062,30 +1185,27 @@ type liveGuard struct {
 	timer   *time.Timer
 	signals chan os.Signal
 
-	// inflight counts Opens between admit and opened; closeAll waits for
-	// them, so a session that starts during a trip is closed too.
-	inflight sync.WaitGroup
-
 	mu       sync.Mutex
 	scenario string
 	creates  []*liveCreate
 	tripped  error
 	open     int  // sessions open when a guard tripped
-	closed   bool // closeAll ran: no further create is admitted
+	closed   bool // no create is admitted, and one in flight is closed: see hold
 }
 
 // liveCreate is one model create and its session. Guarded by liveGuard.mu.
 type liveCreate struct {
-	scenario          string
+	scenario, call    string
 	generation, epoch uint64
 	history           []realtime.HistoryItem
+	held              time.Duration // the wait for the call's previous session to end
 	openAt, readyAt   time.Time
 	closeAt, doneAt   time.Time
 	reply             *gptlive.CreateReply
 	failure           *realtime.Failure
 	providerID        string
 	session           realtime.Session
-	ended             chan struct{} // closed once doneAt and the result are recorded
+	ended             chan struct{} // closed once doneAt and the failure or result are recorded
 	timer             *time.Timer
 	in                int
 	lastIn            time.Time
@@ -1198,9 +1318,18 @@ func (g *liveGuard) err() error {
 // model session.
 func (g *liveGuard) trip(cause error) {
 	g.mu.Lock()
+	tripped := g.tripLocked(cause)
+	g.mu.Unlock()
+	if tripped {
+		g.closeAll()
+	}
+}
+
+// tripLocked is trip without the closing: from here on no create is
+// admitted. It reports false when a guard tripped before.
+func (g *liveGuard) tripLocked(cause error) bool {
 	if g.tripped != nil {
-		g.mu.Unlock()
-		return
+		return false
 	}
 	g.tripped = cause
 	for _, c := range g.creates {
@@ -1208,53 +1337,82 @@ func (g *liveGuard) trip(cause error) {
 			g.open++
 		}
 	}
-	cancel := g.cancel
-	g.mu.Unlock()
-	if cancel != nil {
-		cancel(cause)
+	if g.cancel != nil {
+		g.cancel(cause)
 	}
-	g.closeAll()
+	return true
 }
 
 // closeAll admits no further create, closes every model session
 // (session.close) and waits until each one's end is recorded. It does not
-// wait for an open in flight before it closes the others; opened closes a
-// session that starts late. Close is idempotent.
-func (g *liveGuard) closeAll() {
+// wait for an open in flight before it closes the others. Close is
+// idempotent.
+func (g *liveGuard) closeAll() { g.hold(true) }
+
+// hold admits no further create, waits until each open in flight returned
+// and the session it started is closed again, and with live set also closes
+// the live sessions. The adapter's open and close timeouts bound it.
+func (g *liveGuard) hold(live bool) {
 	g.mu.Lock()
 	g.closed = true
+	var ended []chan struct{}
 	for _, c := range g.creates {
-		if c.session != nil {
+		if c.session != nil && live {
 			go c.session.Close()
+		}
+		if c.session == nil || live {
+			ended = append(ended, c.ended)
 		}
 	}
 	g.mu.Unlock()
-	g.inflight.Wait()
-	for _, c := range g.snapshot() {
-		if c.session != nil {
-			<-c.ended
-		}
+	for _, e := range ended {
+		<-e
 	}
 }
 
-// admit counts a create before it is sent; past the cap it trips.
-func (g *liveGuard) admit(req realtime.OpenRequest) (*liveCreate, error) {
+// release ends a hold. It does not undo a trip.
+func (g *liveGuard) release() {
 	g.mu.Lock()
-	if g.tripped != nil || g.closed {
+	g.closed = false
+	g.mu.Unlock()
+}
+
+// admit counts a create before it is sent; past the cap it trips. A call has
+// one model session at a time, so a new create first waits until the
+// previous session's close is confirmed. If it is not, there is no create.
+func (g *liveGuard) admit(ctx context.Context, req realtime.OpenRequest) (*liveCreate, error) {
+	asked := time.Now()
+	g.mu.Lock()
+	for {
+		if g.tripped != nil || g.closed {
+			g.mu.Unlock()
+			return nil, errGuardOpen
+		}
+		i := slices.IndexFunc(g.creates, func(c *liveCreate) bool { return c.call == req.Scope.Call && c.doneAt.IsZero() })
+		if i < 0 {
+			break
+		}
+		previous := g.creates[i].ended
 		g.mu.Unlock()
-		return nil, errGuardOpen
+		select {
+		case <-previous:
+		case <-ctx.Done():
+			return nil, errGuardWait
+		}
+		g.mu.Lock()
 	}
 	if len(g.creates) >= g.limits.creates {
 		g.mu.Unlock()
 		g.trip(fmt.Errorf("%w (%d)", errCreateCap, g.limits.creates))
 		return nil, errGuardOpen
 	}
-	c := &liveCreate{scenario: g.scenario, generation: req.Scope.Generation, epoch: req.Scope.Epoch, history: slices.Clone(req.History), openAt: time.Now()}
+	now := time.Now()
+	c := &liveCreate{scenario: g.scenario, call: req.Scope.Call, generation: req.Scope.Generation, epoch: req.Scope.Epoch, history: slices.Clone(req.History),
+		held: now.Sub(asked), openAt: now, ended: make(chan struct{})}
 	c.timer = time.AfterFunc(g.limits.session-liveSessionTeardown, func() {
 		g.trip(fmt.Errorf("%w (%s, %s generation %d)", errSessionCap, g.limits.session, c.scenario, c.generation))
 	})
 	g.creates = append(g.creates, c)
-	g.inflight.Add(1) // under mu: a trip's closeAll waits for this Open
 	g.mu.Unlock()
 	return c, nil
 }
@@ -1266,42 +1424,49 @@ func (g *liveGuard) reply(ctx context.Context, r gptlive.CreateReply) {
 	}
 	g.mu.Lock()
 	c.reply = &r
+	c.providerID = or(c.providerID, r.SessionID) // names a session that never starts
 	g.mu.Unlock()
 }
 
 // opened records an Open's outcome and watches the session's end.
 func (g *liveGuard) opened(c *liveCreate, s realtime.Session, err error) {
-	defer g.inflight.Done()
 	g.mu.Lock()
-	now := time.Now()
 	if err != nil {
-		c.doneAt = now
-		c.timer.Stop()
 		if !errors.As(err, &c.failure) {
 			c.failure = realtime.NewFailure(realtime.ReasonNetwork, "open")
 		}
+		g.endedLocked(c)
 		g.mu.Unlock()
 		return
 	}
-	c.readyAt, c.session, c.ended = now, s, make(chan struct{})
-	tripped := g.tripped != nil || g.closed
+	c.readyAt, c.session = time.Now(), s
+	closed := g.tripped != nil || g.closed
 	g.mu.Unlock()
 	go func() {
-		defer close(c.ended)
 		<-s.Done()
 		result := s.Result()
 		g.mu.Lock()
-		c.doneAt = time.Now()
-		c.timer.Stop()
+		defer g.mu.Unlock()
 		c.closeFailure = result.Failure // masked: s is a liveSession
 		if result.Usage.Confirmed || !c.usage.Confirmed {
 			c.usage = result.Usage
 		}
-		g.mu.Unlock()
+		g.endedLocked(c)
 	}()
-	if tripped {
+	if closed {
 		s.Close()
 	}
+}
+
+// endedLocked records a create's end. One that may have left a session at
+// the vendor trips the guard before anyone who waits for this end goes on.
+func (g *liveGuard) endedLocked(c *liveCreate) {
+	c.doneAt = time.Now()
+	c.timer.Stop()
+	if c.maybeOpenAtVendor() && g.tripLocked(fmt.Errorf("%w: create %d at %s (%s, session %s): %s", errMaybeOpen, slices.Index(g.creates, c)+1, c.openAt.UTC().Format(time.TimeOnly), c.scenario, or(c.providerID, "unknown"), c.result())) {
+		go g.closeAll()
+	}
+	close(c.ended)
 }
 
 func (g *liveGuard) snapshot() []liveCreate {
@@ -1441,21 +1606,27 @@ func (c liveCreate) vendorError() *liveVendorError {
 }
 
 // maybeOpenAtVendor: the vendor may have started, or kept, a session this
-// side could not close: no usable reply or no start after a 201, or no
-// session.closed with usage.
+// side could not close: no usable reply or no start after a 201, or a
+// session that ended with neither its usage nor a vendor close reason. An
+// answer to session.close without usage looks like no answer here.
 func (c liveCreate) maybeOpenAtVendor() bool {
 	if !c.readyAt.IsZero() {
-		return !c.usage.Confirmed
+		vendorClosed := c.closeFailure != nil && c.closeFailure.Code != "transport_closed"
+		return !c.usage.Confirmed && !vendorClosed
 	}
 	return c.reply != nil && c.reply.Status == http.StatusCreated || c.failure != nil && c.failure.Reason == realtime.ReasonBillingUncertain
 }
 
 func (c liveCreate) result() string {
-	if c.doneAt.IsZero() {
+	switch {
+	case c.doneAt.IsZero():
 		return "open"
-	}
-	if c.closeFailure != nil {
+	case c.failure != nil:
+		return "not started: " + c.failure.Reason + "/" + c.failure.Code
+	case c.closeFailure != nil:
 		return c.closeFailure.Reason + "/" + c.closeFailure.Code
+	case !c.usage.Confirmed:
+		return "close not confirmed"
 	}
 	return "closed"
 }
@@ -1467,7 +1638,7 @@ type liveAdapter struct {
 }
 
 func (a liveAdapter) Open(ctx context.Context, req realtime.OpenRequest, sink realtime.Sink) (realtime.Session, error) {
-	c, err := a.guard.admit(req)
+	c, err := a.guard.admit(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -1586,7 +1757,7 @@ func (g *liveGuard) cost() (liveCost, []liveCreateReport) {
 			cost.UsageConfirmed++
 		}
 		rep := liveCreateReport{Scenario: c.scenario, Generation: c.generation, Epoch: c.epoch, ProviderSessionID: c.providerID,
-			SessionSeconds: seconds, VendorUsageSeconds: c.usage.Seconds, UsageConfirmed: c.usage.Confirmed,
+			At: c.openAt.UTC(), HeldMS: liveMS(c.held), SessionSeconds: seconds, VendorUsageSeconds: c.usage.Seconds, UsageConfirmed: c.usage.Confirmed,
 			CallerPacketsToModel: c.in, ModelPacketsOut: len(c.out), Result: c.result()}
 		rep.HistoryItems, rep.HistoryHasFact = historyFact(c.history)
 		if c.reply != nil {
@@ -1672,6 +1843,8 @@ type liveTurn struct {
 	ModelPacketsDuringSpeech int    `json:"model_packets_during_caller_speech"`
 	UserTranscript           string `json:"user_transcript"`
 	AssistantTranscript      string `json:"assistant_transcript"`
+	// AnswerTranscript is the part that arrived after the caller stopped.
+	AnswerTranscript string `json:"assistant_transcript_after_caller"`
 }
 
 type liveMoveReport struct {
@@ -1737,6 +1910,8 @@ type liveCreateReport struct {
 	Epoch                uint64           `json:"epoch"`
 	HTTPStatus           int              `json:"http_status"`
 	CreateMS             int64            `json:"create_ms"`
+	At                   time.Time        `json:"at"`
+	HeldMS               int64            `json:"held_for_previous_close_ms"` // before the create; part of any "to create" time
 	OpenToReadyMS        int64            `json:"open_to_ready_ms"`
 	OpenFailure          string           `json:"open_failure,omitempty"`
 	VendorError          *liveVendorError `json:"vendor_error,omitempty"`
@@ -1805,8 +1980,10 @@ func (r liveReport) text() string {
 		s := r.Cost.PerScenario[name]
 		p("  %s: %d creates, %.1f s measured, %.1f s vendor", name, s.Creates, s.SessionSeconds, s.VendorUsageSeconds)
 	}
-	if n := r.Cost.MaybeOpenAtVendor; n > 0 {
-		p("  WARNING: %d sessions may still be open and billed at the vendor; check its dashboard", n)
+	for i, c := range r.Creates {
+		if c.MaybeOpenAtVendor {
+			p("  WARNING: create %d at %s UTC (%s, session %s) may still be open and billed at the vendor (%s); check its dashboard", i+1, c.At.Format(time.TimeOnly), c.Scenario, or(c.ProviderSessionID, "unknown"), c.Result)
+		}
 	}
 	p("not observable: %s", strings.Join(r.NotObservable, "; "))
 	return b.String()
