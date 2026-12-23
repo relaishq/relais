@@ -100,7 +100,8 @@ model bridge (ADR 0021). No released binary registers one, so the published
 manifest has no such profile. The custom build's reviewed manifest adds it with
 the formats of `split`, and lists the bridge registration under `agents`.
 Preflight refuses a pool that has the bridge on some workers only, and an upgrade
-or rollback that would add or remove it one worker at a time (`agent_incompatible`).
+or rollback that would add or remove it one worker at a time (`agent_incompatible`;
+a release without this profile, such as 0.5.0, refuses with `unknown_agent`).
 To add or remove the bridge, start a new pool.
 
 The capability profiles use the existing format domains because published

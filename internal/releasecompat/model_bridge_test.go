@@ -59,6 +59,11 @@ func TestModelBridgePoolIsNeverMixed(t *testing.T) {
 				} else if !v.Allowed || len(v.Steps) != 6 {
 					t.Fatalf("%s: %+v", op.name, v.Refusal)
 				}
+				for _, step := range v.Steps {
+					if step.Role == "worker" && step.Profile != tc.target {
+						t.Fatalf("%s: %s runs as %s, not %s", op.name, step.Participant, step.Profile, tc.target)
+					}
+				}
 			}
 		})
 	}
