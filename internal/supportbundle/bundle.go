@@ -17,6 +17,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/relaishq/relais/internal/httpidle"
 )
 
 // Schema is the bundle format version in every section header.
@@ -107,7 +109,7 @@ func Write(ctx context.Context, c Config) (string, error) {
 	}
 	if c.Client == nil {
 		// Never send private status through an environment proxy.
-		c.Client = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
+		c.Client = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil, IdleConnTimeout: httpidle.ClientTimeout}}
 	}
 	now := c.Now().UTC()
 	h, err := load(c, now)

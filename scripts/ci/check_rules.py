@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 HELPER_PACKAGE = 'internal/redistestenv/'
 # This test filters child-process environment keys, rather than reading an endpoint.
 REDIS_LITERAL_ALLOWLIST = {'internal/redistestcluster/standalone_gate_test.go'}
+# These clients call only provider endpoints, never a private Relais server.
+EXTERNAL_HTTP_CLIENTS = {'cmd/turn-provider-check/provider.go'}
 PROCESS_WORDS = {'review', 'reviews', 'reviewer', 'reviewers', 'reviewed', 'reviewing', 'rereview'}
 REDIS_VARS = {'RELAIS_TEST_REDIS_ADDR', 'RELAIS_TEST_REDIS_CLUSTER_ADDRS'}
 GO_TOKEN = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|`[^`]*`|\'(?:\\.|[^\'\\])*\'|[^\W\d]\w*|[^\s]')
@@ -79,6 +81,36 @@ def go_string(token):
     return None
 
 
+def idle_timeout_errors(path, tokens):
+    """Private HTTP clients must drop an idle connection before the server closes it (internal/httpidle)."""
+    errors, values = [], [token for token, _ in tokens]
+    for i in range(len(values) - 3):
+        kind = values[i + 2]
+        if values[i:i + 2] != ['http', '.'] or kind not in ('Transport', 'Server') or values[i + 3] != '{':
+            continue
+        if values[i - 1] == '*':  # a pointer result type before a function body, not a literal
+            continue
+        depth, end = 0, i + 3
+        while end < len(values):
+            depth += (values[end] == '{') - (values[end] == '}')
+            if depth == 0:
+                break
+            end += 1
+        literal = ' '.join(values[i + 3:end])
+        if kind == 'Transport':
+            safe = 'IdleConnTimeout : httpidle . ClientTimeout' in literal or 'DisableKeepAlives : true' in literal
+            want = 'IdleConnTimeout: httpidle.ClientTimeout'
+        else:
+            # Without either field the server never closes an idle connection.
+            # ReadTimeout alone is also the idle timeout.
+            safe = ('IdleTimeout : httpidle . ServerTimeout' in literal
+                    or not re.search(r'\b(?:IdleTimeout|ReadTimeout) :', literal))
+            want = 'IdleTimeout: httpidle.ServerTimeout'
+        if not safe:
+            errors.append(f'{path}:{tokens[i][1]}: http.{kind} breaks the idle timeout order; set {want}')
+    return errors
+
+
 def source_errors(path, source):
     errors = []
     if bad_name(path):
@@ -112,6 +144,8 @@ def source_errors(path, source):
             if (not path.startswith(HELPER_PACKAGE) and path not in REDIS_LITERAL_ALLOWLIST
                     and go_string(token) in REDIS_VARS):
                 errors.append(f'{path}:{line}: Redis test endpoint literal; use internal/redistestenv')
+        if not path.endswith('_test.go') and path.startswith(('cmd/', 'internal/', 'pkg/')) and path not in EXTERNAL_HTTP_CLIENTS:
+            errors.extend(idle_timeout_errors(path, tokens))
         # The agent state lives in the owned unit (ADR 0020 section 2); a
         # live session's state.Agent is always zero. Encoded values are read
         # as snap.State.Agent or a local state.Agent, never as x.state.Agent.
