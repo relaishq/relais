@@ -190,7 +190,7 @@ class PreflightTest(unittest.TestCase):
         self.region = 'us-east-1'
         self.stack = 'relais-preview'
         self.aws = FakeAws(self.region)
-        self.params = {'ReleaseVersion': '0.5.0', 'ArchiveSHA256': DIGEST, 'ImageId': 'ami-0123456789abcdef0',
+        self.params = {'AlertEmail': 'ops@example.org', 'ReleaseVersion': '0.5.0', 'ArchiveSHA256': DIGEST, 'ImageId': 'ami-0123456789abcdef0',
                        'CertificateArn': 'arn:aws:acm:us-east-1:%s:certificate/0f0e0d0c-0000-4000-8000-000000000000' % ACCOUNT}
         self.checksums = '%s  relais_0.5.0_linux_arm64.tar.gz\n%s  relais_0.5.0_linux_amd64.tar.gz\n' % (DIGEST, 'ef' * 32)
 
@@ -245,6 +245,28 @@ class PreflightTest(unittest.TestCase):
                     self.assertIn('needs %d Elastic IPs' % eips, results['quota.elastic-ip'][1])
                     zones = 'us-east-1a, us-east-1b;' if profile == 'resilience' else 'us-east-1a;'
                     self.assertIn(zones, results['quota.nat-gateway'][1])
+
+    def test_alarms_without_a_destination_warn(self):
+        del self.params['AlertEmail']
+        self.expect('alerts.destination', 'WARN', 'NOBODY WILL BE NOTIFIED', 'AlertEmail or AlertTopicArn')
+        self.params['EnableDefaultAlarms'] = 'false'
+        self.expect('alerts.destination', 'PASS', 'alarms are off')
+        self.params.update(EnableDefaultAlarms='true', AlertTopicArn='arn:aws:sns:us-east-1:%s:ops' % ACCOUNT)
+        self.expect('alerts.destination', 'PASS')
+        self.params.update(AlertTopicArn='', AlertEmail='ops@example.org')
+        code, results = self.run_preflight()
+        self.assertEqual(results['alerts.destination'][0], 'PASS')
+        self.assertNotIn('ops@example.org', str(results), 'the address is never printed')
+
+    def test_alert_destinations_the_template_refuses_fail(self):
+        template = (ROOT / 'preview.yaml').read_text()
+        topic = 'arn:aws:sns:us-east-1:%s:ops' % ACCOUNT
+        for name, pattern in preflight.ALERT_PATTERNS.items():
+            self.assertIn("  %s:\n    Type: String\n" % name, template)
+            self.assertIn('    AllowedPattern: %s\n' % pattern, template)
+        for email, arn in (('****', ''), ('ops@example', ''), ('', topic + '.fifo'), ('ops@example.org', topic)):
+            self.params.update(AlertEmail=email, AlertTopicArn=arn)
+            self.expect('alerts.destination', 'FAIL', 'template refuses')
 
     def test_custom_agent_without_artifact_uses_one_relay(self):
         self.params['WorkerAgent'] = 'delayed-loopback/v1'

@@ -47,6 +47,8 @@ SSM_ACTIONS = {'ssmmessages:CreateControlChannel', 'ssmmessages:CreateDataChanne
 SECRET_SCOPE = {'Relay': {'RelayPassword'}, 'Worker': {'WorkerPassword', 'SnapshotKey', 'WorkerCredential'},
                 'Control': {'ControlPassword', 'SnapshotKey', 'WorkerCredential'}, 'Signal': {'SignalToken'},
                 'Shared': {'ControlPassword', 'SnapshotKey', 'WorkerCredential', 'SignalToken'}}
+PUBLISH_ALERTS = {'Effect': 'Allow', 'Action': ['cloudwatch:PutMetricData'], 'Resource': '*',
+                  'Condition': {'StringEquals': {'cloudwatch:namespace': 'Relais'}}}
 
 
 def check_component_ports(template, launcher):
@@ -123,8 +125,37 @@ def check_worker_profile(template):
                     assert 'workerURL' not in node and 'workerSHA256' not in node
 
 
+def check_alert_access(template):
+    # PutMetricData takes the namespace condition as its scope. Only the role of
+    # the host that runs the probe gets it, and only while alarms are on.
+    for profile, publisher in (('lean', 'SharedRole'), ('resilience', 'ControlRole')):
+        for enabled in ('true', 'false'):
+            resources = resolve(template, profile, EnableDefaultAlarms=enabled)
+            granted = {}
+            for name, resource in resources.items():
+                if resource['Type'] == 'AWS::IAM::Role':
+                    for statement in filter(None, resource['Properties']['Policies'][0]['PolicyDocument']['Statement']):
+                        if any(action.startswith('cloudwatch:') for action in statement['Action']):
+                            granted.setdefault(name, []).append(statement)
+            assert granted == ({publisher: [PUBLISH_ALERTS]} if enabled == 'true' else {}), 'alert publishing scope'
+
+
+def check_alert_email(template):
+    # NoEcho masks the parameter only. Metadata and outputs would still show it.
+    assert template['Parameters']['AlertEmail'].get('NoEcho') is True, 'alert address must be masked'
+    address = 'ops@example.org'
+    for profile in ('lean', 'resilience'):
+        resources = copy.deepcopy(resolve(template, profile, AlertEmail=address))
+        assert resources['AlertEmailSubscription']['Properties'].pop('Endpoint') == address
+        assert address not in json.dumps(resources), 'the alert address belongs only in its subscription'
+    assert '"AlertEmail"' not in json.dumps(template['Outputs'])
+    assert '${AlertEmail}' not in json.dumps(template)
+
+
 def check(template):
     check_worker_profile(template)
+    check_alert_access(template)
+    check_alert_email(template)
     for role in ('relay', 'relay-standby', 'worker', 'control', 'signal'):
         text = (ROOT / 'units' / ('relais-' + role + '.service')).read_text()
         fields = [line for line in text.splitlines() if line and not line.startswith('[')]
@@ -307,7 +338,9 @@ def check(template):
                     assert set(settings) == {'RELAIS_REDIS_ADDR', 'RELAIS_REDIS_CLUSTER', 'RELAIS_REDIS_TLS',
                         'RELAIS_REDIS_PREFIX', 'RELAIS_PRIVATE_NETS', 'RELAY_PRIVATE', 'RELAY_PUBLIC',
                         'RELAY_TWO_PRIVATE', 'RELAY_SLOT', 'CONTROL_PRIVATE', 'WORKER_CALL_CAP',
-                        'NODE_PRIVATE', 'WORKER_NAME'} | ({'WORKER_AGENT'} if role == 'worker' else set())
+                        'NODE_PRIVATE', 'WORKER_NAME'} | ({'WORKER_AGENT'} if role == 'worker' else set()) | (
+                        {'RELAIS_STACK', 'AWS_REGION'} if role in ('control', 'shared') else set())
+                    assert ('alerts' in node) == (role in ('control', 'shared')), 'only the control host runs the alert probe'
                     assert settings['RELAY_PRIVATE'] == p['RelayTwoInterface' if name == 'RelayTwoHost' else 'RelayInterface']['PrivateIpAddress']
                     assert settings['RELAY_TWO_PRIVATE'] == p['RelayTwoInterface']['PrivateIpAddress']
                     assert settings['RELAY_SLOT'] == ('preview-two' if name == 'RelayTwoHost' else 'preview')
@@ -337,10 +370,14 @@ def check(template):
                         'secretsmanager:GetSecretValue', 'cloudformation:DescribeStackResource', 'cloudformation:SignalResource')}
                     if ssm == 'true':
                         expected_actions |= {frozenset(SSM_ACTIONS), frozenset(['ssm:UpdateInstanceInformation'])}
+                    if role == ('Shared' if profile == 'lean' else 'Control'):
+                        expected_actions.add(frozenset(PUBLISH_ALERTS['Action']))
                     assert action_sets == expected_actions
                     for statement in filter(None, statements):
                         actions = statement['Action']
                         assert not any('*' in a or a.lower() == 'iam:passrole' for a in actions)
+                        if statement == PUBLISH_ALERTS:
+                            continue  # check_alert_access pins its role
                         if statement['Resource'] == '*':
                             assert ssm == 'true' and set(actions) == SSM_ACTIONS
                         elif actions == ['ssm:UpdateInstanceInformation']:
@@ -378,6 +415,11 @@ def check(template):
     assert not any(re.search(r'Secret|Password|Credential|SnapshotKey|SignalToken', json.dumps(v)) for v in template['Outputs'].values())
 
 
+def alert_grant(template, role):
+    statement = template['Resources'][role]['Properties']['Policies'][0]['PolicyDocument']['Statement'][-1]
+    return statement['Fn::If'][1]['Fn::If'][1]
+
+
 def regression_tests(template):
     # Each mutation targets a required boundary. A green test that misses one fails here.
     mutations = [
@@ -409,6 +451,15 @@ def regression_tests(template):
              'single_inline_role_policy','no_secret_output','host_uses_own_role']
     mutations = list(zip(names, mutations))
     mutations += [
+        ('alert_namespace_condition', lambda t: alert_grant(t, 'SharedRole').pop('Condition')),
+        ('alert_namespace_value', lambda t: alert_grant(t, 'ControlRole')['Condition']['StringEquals'].update({'cloudwatch:namespace': '*'})),
+        ('alert_action_only', lambda t: alert_grant(t, 'SharedRole')['Action'].append('cloudwatch:DeleteAlarms')),
+        ('alert_publisher_only', lambda t: t['Resources']['WorkerRole']['Properties']['Policies'][0]['PolicyDocument']['Statement'].append(PUBLISH_ALERTS)),
+        ('alert_grant_needs_alarms', lambda t: t['Resources']['SharedRole']['Properties']['Policies'][0]['PolicyDocument']['Statement'].append(PUBLISH_ALERTS)),
+        ('alert_email_not_an_output', lambda t: t['Outputs'].update(AlertEmail={'Value': {'Ref': 'AlertEmail'}})),
+        ('alert_email_masked', lambda t: t['Parameters']['AlertEmail'].pop('NoEcho')),
+        ('alert_email_not_in_metadata', lambda t: t['Resources']['SharedHost']['Metadata'].update(Contact={'Ref': 'AlertEmail'})),
+        ('alert_email_not_in_alarm_text', lambda t: t['Resources']['AlertTopic']['Properties'].update(DisplayName={'Ref': 'AlertEmail'})),
         ('health_path', lambda t: t['Resources']['SignalTargets']['Properties'].update(HealthCheckPath='/status')),
         ('health_rejects_401', lambda t: t['Resources']['SignalTargets']['Properties'].update(Matcher={'HttpCode': '200,401'})),
         ('health_public_route', lambda t: t['Resources']['SignalRoutes']['Properties']['Conditions'][0]['Values'].append('/health')),

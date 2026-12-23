@@ -46,7 +46,9 @@ relais_test_private_labels{{address="10.42.0.10:24780",call="{CALL_ID}"}} 1
 
 
 ALLOWED = {'ProbeHeartbeat', 'ControlServing', 'RelayRedundancy', 'PlaceableWorkers',
-           'StoreLeaseHealthy', 'CallSetupFailures', 'CallSetupSuccesses'}
+           'StoreLeaseHealthy', 'CallSetupFailures15m', 'CallSetupSuccesses15m', 'CallSetupCountKnown'}
+FAILURES, SUCCESSES, KNOWN = 'CallSetupFailures15m', 'CallSetupSuccesses15m', 'CallSetupCountKnown'
+RESTARTED = 'relais-alerts: call setup count incomplete: observation restarted\n'
 HEALTHY = {'ProbeHeartbeat': 1, 'ControlServing': 1, 'RelayRedundancy': 1, 'PlaceableWorkers': 2, 'StoreLeaseHealthy': 1}
 FAKE_AWS = """#!{python}
 import json, os, sys, time
@@ -151,8 +153,14 @@ class ProbeTest(unittest.TestCase):
     def last(self):
         return self.published(self.calls()[-1])
 
-    def baseline(self):
+    def history(self):
         return json.loads((self.state / 'counters.json').read_text())
+
+    def observe_since(self, seconds, **counters):
+        """Save a history whose unbroken observation began that long ago."""
+        now = time.time()
+        history = alerts.observe(None, {'start': OLD_START, FAILURES: 2, SUCCESSES: 7, **counters}, now - 60)
+        (self.state / 'counters.json').write_text(json.dumps({**history, 'since': now - seconds}))
 
     def assert_numbers_only(self, text):
         self.assertIsNone(re.search(r'\b\d{1,3}(\.\d{1,3}){3}\b', text), 'an IP address left the host')
@@ -161,7 +169,8 @@ class ProbeTest(unittest.TestCase):
 
     def test_publishes_every_class_signal_as_numbers_only(self):
         first = self.probe()
-        self.assertEqual((first.returncode, first.stdout, first.stderr), (0, '', ''))
+        self.assertEqual((first.returncode, first.stdout, first.stderr), (0, '', RESTARTED))
+        self.observe_since(3600)
         self.control.metrics = metrics_text(failed=5, answered=9).encode()
         second = self.probe()
         self.assertEqual((second.returncode, second.stderr), (0, ''))
@@ -169,114 +178,89 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         for argv in calls:
             self.assert_numbers_only(json.dumps(argv))
-        self.assertEqual(self.published(calls[0]), HEALTHY, 'no baseline yet and an old start: no counts')
-        self.assertEqual(self.published(calls[1]), {**HEALTHY, 'CallSetupFailures': 3, 'CallSetupSuccesses': 2})
-        # The baseline holds four numbers and nothing else.
-        baseline = self.baseline()
-        self.assertEqual(set(baseline), {'start', 'at', 'CallSetupFailures', 'CallSetupSuccesses'})
-        self.assertEqual(baseline['start'], OLD_START)
-        self.assertIsInstance(baseline['at'], float)
-        self.assertEqual((baseline['CallSetupFailures'], baseline['CallSetupSuccesses']), (5, 9))
+        self.assertEqual(self.published(calls[0]), {**HEALTHY, KNOWN: 0}, 'an old control seen for the first time: unknown, not zero')
+        self.assertEqual(self.published(calls[1]), {**HEALTHY, KNOWN: 1, FAILURES: 3, SUCCESSES: 2})
+        # The saved history holds numbers and nothing else.
+        history = self.history()
+        self.assertEqual(set(history), {'start', 'at', 'since', 'minutes', FAILURES, SUCCESSES})
+        self.assertRegex(json.dumps([*history.values()]), r'^[-0-9.e+, \[\]]+$')
+        self.assertEqual((history['start'], history[FAILURES], history[SUCCESSES]), (OLD_START, 5, 9))
 
     def test_single_relay_deployment_publishes_no_redundancy(self):
         self.probe(RELAY_TWO_PRIVATE='')
         self.assertNotIn('RelayRedundancy', self.last())
 
-    def test_failed_publication_keeps_the_baseline(self):
-        self.probe()
+    def test_an_undelivered_or_repeated_publication_changes_no_count(self):
+        # The fake CLI records the data, then fails: the same as an accepted
+        # publication whose acknowledgement is lost.
+        self.observe_since(3600)
         self.control.metrics = metrics_text(failed=5).encode()
         result = self.probe(FAKE_AWS_EXIT='255')
         self.assertEqual((result.returncode, result.stderr), (0, 'relais-alerts: publish failed: exit status 255\n'))
-        self.assertEqual(self.last()['CallSetupFailures'], 3)
-        self.probe()
-        self.assertEqual(self.last()['CallSetupFailures'], 3, 'the failed delivery is sent again')
-        self.probe()
-        self.assertEqual(self.last()['CallSetupFailures'], 0)
+        self.assertEqual(self.last()[FAILURES], 3)
+        for _ in range(3):
+            self.probe()
+            self.assertEqual(self.last()[FAILURES], 3, 'still three failures, neither lost nor doubled')
 
-    def test_timed_out_publication_keeps_the_baseline(self):
-        self.probe()
-        before = self.baseline()
+    def test_a_timed_out_publication_changes_no_count(self):
+        self.observe_since(3600)
         self.control.metrics = metrics_text(failed=4).encode()
         stderr = io.StringIO()
         with mock.patch.dict(os.environ, self.env(FAKE_AWS_SLEEP='5'), clear=True), \
                 mock.patch.object(alerts, 'PUBLISH_TIMEOUT', 0.5), mock.patch.object(sys, 'stderr', stderr):
             alerts.main([], dict(os.environ))
         self.assertEqual(stderr.getvalue(), 'relais-alerts: publish timed out\n')
-        self.assertEqual(self.baseline(), before, 'an ambiguous delivery is counted again: a duplicate is safe')
         self.probe()
-        self.assertEqual(self.last()['CallSetupFailures'], 2)
+        self.assertEqual(self.last()[FAILURES], 2)
 
     def test_dry_run_prints_the_payload_and_never_writes_state(self):
         result = self.probe('--dry-run')
-        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual((result.returncode, result.stderr), (0, RESTARTED))
         payload = json.loads(result.stdout)
         self.assertEqual(payload['Namespace'], 'Relais')
-        self.assertEqual({e['MetricName'] for e in payload['MetricData']}, set(HEALTHY))
+        self.assertEqual({e['MetricName'] for e in payload['MetricData']}, {*HEALTHY, KNOWN})
         self.assertEqual(self.calls(), [])
         self.assertFalse((self.state / 'counters.json').exists())
-        self.probe()
-        before = self.baseline()
+        self.observe_since(3600)
+        before = self.history()
         self.control.metrics = metrics_text(failed=6).encode()
         for _ in range(2):
             counts = {e['MetricName']: e['Value'] for e in json.loads(self.probe('--dry-run').stdout)['MetricData']}
-            self.assertEqual(counts['CallSetupFailures'], 4)
-        self.assertEqual(self.baseline(), before)
+            self.assertEqual(counts[FAILURES], 4)
+        self.assertEqual(self.history(), before)
         self.probe()
-        self.assertEqual(self.last()['CallSetupFailures'], 4, 'a dry run consumed nothing')
+        self.assertEqual(self.last()[FAILURES], 4, 'a dry run consumed nothing')
 
-    def test_control_restart_resets_both_counts(self):
-        # Codex's two cases as (failures, successes): (3,10)->(3,0) and (3,2)->(4,3).
-        for before, after in (((3, 10), (3, 0)), ((3, 2), (4, 3))):
-            with self.subTest(before=before):
-                self.control.metrics = metrics_text(failed=before[0], answered=before[1]).encode()
-                self.probe()
-                self.control.metrics = metrics_text(failed=after[0], answered=after[1], start=time.time() - 5).encode()
-                self.probe()
-                last = self.last()
-                self.assertEqual((last['CallSetupFailures'], last['CallSetupSuccesses']), after)
-
-    def test_failed_state_write_never_sends_counts_twice(self):
-        self.probe()
+    def test_failed_state_write_neither_hides_nor_doubles_a_count(self):
+        self.observe_since(3600)
         self.control.metrics = metrics_text(failed=5).encode()
         self.state.chmod(0o500)
         try:
-            result = self.probe()
+            results = [self.probe() for _ in range(2)]
         finally:
             self.state.chmod(0o700)
-        self.assertEqual(result.stderr, 'relais-alerts: counter state not saved\n')
-        self.assertFalse({'CallSetupFailures', 'CallSetupSuccesses'} & set(self.last()), 'skipped, not sent unrecorded')
+        for result, argv in zip(results, self.calls()):
+            self.assertEqual(result.stderr, 'relais-alerts: counter state not saved\n')
+            self.assertEqual(self.published(argv)[FAILURES], 3)
         self.probe()
-        self.assertEqual(self.last()['CallSetupFailures'], 3)
-        self.probe()
-        self.assertEqual(self.last()['CallSetupFailures'], 0, 'each failure is sent once')
+        self.assertEqual(self.last()[FAILURES], 3)
 
-    def test_long_gap_starts_a_new_baseline(self):
-        self.probe()
-        stale = {**self.baseline(), 'at': time.time() - 600}
-        (self.state / 'counters.json').write_text(json.dumps(stale))
-        self.control.metrics = metrics_text(failed=9).encode()
-        self.probe()
-        self.assertNotIn('CallSetupFailures', self.last())
-        self.assertEqual(self.baseline()['CallSetupFailures'], 9)
-        self.probe()
-        self.assertEqual(self.last()['CallSetupFailures'], 0)
-
-    def test_partial_scrape_publishes_neither_count(self):
-        self.probe()
-        before = self.baseline()
+    def test_partial_scrape_is_unknown_and_loses_nothing(self):
+        self.observe_since(3600)
+        before = self.history()
         self.control.metrics = metrics_text(failed=4).replace('outcome="answered"', 'outcome="other"').encode()
         self.probe()
-        self.assertFalse({'CallSetupFailures', 'CallSetupSuccesses'} & set(self.last()))
-        self.assertEqual(self.baseline(), before)
+        self.assertEqual(self.last(), {**HEALTHY, KNOWN: 0})
+        self.assertEqual(self.history(), before)
         self.control.metrics = metrics_text(failed=4).encode()
         self.probe()
-        self.assertEqual(self.last()['CallSetupFailures'], 2, 'counted once')
+        self.assertEqual((self.last()[KNOWN], self.last()[FAILURES]), (1, 2))
 
     def test_truncated_health_is_control_unavailable(self):
         self.control.truncated.add('/private/health')
         result = self.probe()
         self.assertEqual(result.stderr, 'relais-alerts: control unavailable\n')
-        self.assertEqual(self.last(), {'ProbeHeartbeat': 1, 'ControlServing': 0})
+        self.assertEqual(self.last(), {'ProbeHeartbeat': 1, 'ControlServing': 0, KNOWN: 0})
 
     def test_broken_metrics_keep_the_health_signals(self):
         for broken in ('truncated', 'chunk_cut'):
@@ -285,21 +269,23 @@ class ProbeTest(unittest.TestCase):
                 result = self.probe()
                 getattr(self.control, broken).discard('/metrics')
                 self.assertEqual((result.returncode, result.stderr), (0, 'relais-alerts: control metrics unavailable\n'))
-                self.assertEqual(self.last(), {'ProbeHeartbeat': 1, 'ControlServing': 1, 'RelayRedundancy': 1})
+                self.assertEqual(self.last(), {'ProbeHeartbeat': 1, 'ControlServing': 1, 'RelayRedundancy': 1, KNOWN: 0})
 
     def test_unreachable_control_still_beats_and_logs_one_line(self):
         self.control.close()
         result = self.probe()
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, 'relais-alerts: control unavailable\n')
-        self.assertEqual(self.published(self.calls()[0]), {'ProbeHeartbeat': 1, 'ControlServing': 0})
+        self.assertEqual(self.published(self.calls()[0]), {'ProbeHeartbeat': 1, 'ControlServing': 0, KNOWN: 0})
 
     def test_publish_failure_is_one_fixed_line_without_tool_output(self):
+        self.observe_since(3600)
         result = self.probe(FAKE_AWS_EXIT='255')
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, 'relais-alerts: publish failed: exit status 255\n')
 
     def test_missing_aws_cli_fails_open(self):
+        self.observe_since(3600)
         result = self.probe(PATH=str(self.dir / 'empty'))
         self.assertEqual((result.returncode, result.stderr), (0, 'relais-alerts: publish command unavailable\n'))
 
@@ -383,42 +369,109 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(alerts.parse_metrics(metrics_text().replace(
             'relais_control_store_lease_healthy 1', 'relais_control_store_lease_healthy 1 1797600000000'))[alerts.STORE_LEASE], 1)
 
-    def test_setup_counts(self):
-        now = OLD_START + 1000
-        base = {'start': OLD_START, 'at': now - 60, 'CallSetupFailures': 3, 'CallSetupSuccesses': 10}
-
-        def current(failed, answered, start=OLD_START):
-            return {'start': start, 'CallSetupFailures': failed, 'CallSetupSuccesses': answered}
-
-        both = lambda failed, answered: {'CallSetupFailures': failed, 'CallSetupSuccesses': answered}
-        self.assertEqual(alerts.setup_counts(current(5, 12), base, now), both(2, 2))
-        self.assertEqual(alerts.setup_counts(current(3, 0, start=now - 5), base, now), both(3, 0))
-        self.assertEqual(alerts.setup_counts(current(4, 3, start=now - 5), {**base, 'CallSetupSuccesses': 2}, now), both(4, 3))
-        self.assertEqual(alerts.setup_counts(current(9, 12), {**base, 'at': now - 600}, now), {}, 'long gap')
-        self.assertEqual(alerts.setup_counts(current(9, 12), {**base, 'at': now + 60}, now), {}, 'clock stepped back')
-        young = {'start': 1000, 'at': 1090, 'CallSetupFailures': 2, 'CallSetupSuccesses': 0}
-        self.assertEqual(alerts.setup_counts(current(2, 0, start=1000), young, 1080), {},
-                         'clock stepped back on a young process: no fallback to its totals')
-        self.assertEqual(alerts.setup_counts(current(2, 12), base, now), {}, 'a decrease without a restart')
-        self.assertEqual(alerts.setup_counts(current(1, 2, start=now - 30), None, now), both(1, 2), 'first run after start')
-        self.assertEqual(alerts.setup_counts(current(1, 2), None, now), {})
-        self.assertEqual(alerts.setup_counts(None, base, now), {})
-
-    def test_corrupt_state_gives_no_baseline(self):
-        good = {'start': OLD_START, 'at': OLD_START + 10, 'CallSetupFailures': 3, 'CallSetupSuccesses': 1}
+    def test_corrupt_state_is_no_history(self):
+        good = {'start': OLD_START, 'at': OLD_START + 90, 'since': OLD_START, FAILURES: 3, SUCCESSES: 1, 'minutes': [[28333333, 1, 0]]}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'counters.json'
             path.write_text(json.dumps(good))
-            self.assertEqual(alerts.load_baseline(path), good)
-            for text in ('', 'not json', '[]', '{}', json.dumps({**good, 'extra': 1}),
-                         json.dumps({**good, 'CallSetupFailures': True}), json.dumps({**good, 'CallSetupFailures': -1}),
-                         json.dumps({**good, 'CallSetupFailures': 1.5}), json.dumps({**good, 'CallSetupFailures': '1'}),
-                         json.dumps({**good, 'CallSetupFailures': float('inf')}), json.dumps({**good, 'start': True}),
-                         json.dumps({**good, 'at': float('nan')})):
+            self.assertEqual(alerts.load_history(path), good)
+            bad = [{**good, **change} for change in (
+                {'extra': 1}, {FAILURES: True}, {FAILURES: -1}, {FAILURES: 1.5}, {FAILURES: '1'}, {FAILURES: float('inf')},
+                {'start': 'x'}, {'at': float('nan')}, {'since': 0}, {'since': None}, {'minutes': None}, {'minutes': [[1, 2]]},
+                {'minutes': [[1, 2, -1]]}, {'minutes': [7]}, {'minutes': good['minutes'] * (alerts.KEPT + 1)},
+                {'minutes': [[10 ** 350, 1, 0]]})]
+            for text in ('', 'not json', '[]', '{}', '7', *map(json.dumps, bad)):
                 with self.subTest(text):
                     path.write_text(text)
-                    self.assertIsNone(alerts.load_baseline(path))
-            self.assertIsNone(alerts.load_baseline(Path(tmp) / 'absent.json'))
+                    self.assertIsNone(alerts.load_history(path))
+            self.assertIsNone(alerts.load_history(Path(tmp) / 'absent.json'))
+
+
+class SetupCountTest(unittest.TestCase):
+    """The rolling count over a simulated clock."""
+
+    def setUp(self):
+        self.now, self.start, self.total, self.history = OLD_START + 7200.0, OLD_START, [0, 0], None
+        self.tick()
+        for _ in range(15):
+            self.now += 60
+            self.tick()
+
+    def tick(self, failed=0, answered=0):
+        self.total = [self.total[0] + failed, self.total[1] + answered]
+        current = {'start': self.start, FAILURES: self.total[0], SUCCESSES: self.total[1]}
+        self.history = alerts.observe(self.history, current, self.now)
+        self.assertLessEqual(len(self.history['minutes']), alerts.KEPT)
+        return alerts.setup_gauges(self.history, True, self.now)
+
+    def later(self, seconds, **counts):
+        self.now += seconds
+        return self.tick(**counts)
+
+    def test_window_covers_fifteen_minutes_at_every_second(self):
+        # Five failures 15 minutes apart at most are in two samples or more.
+        for second in range(0, 60, 7):
+            for spread in (0, 60, 840, 899):
+                with self.subTest(second=second, spread=spread):
+                    self.setUp()
+                    self.later(60 + second, failed=4)
+                    due = self.now + spread
+                    while self.now + 60 < due:
+                        self.later(60)
+                    self.assertEqual(self.later(due - self.now, failed=1)[FAILURES], 5)
+                    self.assertEqual(self.later(60)[FAILURES], 5)
+
+    def test_window_is_fifteen_to_seventeen_minutes(self):
+        self.assertEqual(self.later(60, failed=2, answered=1), {KNOWN: 1, FAILURES: 2, SUCCESSES: 1})
+        for minute in range(1, 17):
+            self.assertEqual(self.later(60)[FAILURES], 2, minute)
+        self.assertEqual(self.later(60), {KNOWN: 1, FAILURES: 0, SUCCESSES: 0})
+
+    def test_first_observation_becomes_complete_after_the_window(self):
+        self.history = None
+        self.assertEqual(self.tick(), {KNOWN: 0})
+        for _ in range(14):
+            self.assertEqual(self.later(60), {KNOWN: 0})
+        self.assertEqual(self.later(60), {KNOWN: 1, FAILURES: 0, SUCCESSES: 0})
+
+    def test_a_short_scrape_gap_keeps_its_failures(self):
+        self.assertEqual(self.later(240, failed=5), {KNOWN: 1, FAILURES: 5, SUCCESSES: 0})
+        self.assertEqual(self.later(780, failed=1)[FAILURES], 6)
+        self.assertEqual(self.later(240)[FAILURES], 1)
+
+    def test_a_gap_longer_than_the_window_is_unknown_not_zero(self):
+        self.assertEqual(self.later(901, failed=9), {KNOWN: 0})
+        self.assertEqual(self.later(60, failed=4), {KNOWN: 0}, 'four known failures prove nothing')
+        self.assertEqual(self.later(60, failed=1), {KNOWN: 0, FAILURES: 5}, 'five do')
+
+    def test_unreadable_control_is_unknown_and_known_failures_still_count(self):
+        self.later(60, failed=4)
+        self.assertEqual(alerts.setup_gauges(self.history, False, self.now + 60), {KNOWN: 0})
+        self.later(60, failed=1)
+        self.assertEqual(alerts.setup_gauges(self.history, False, self.now + 60), {KNOWN: 0, FAILURES: 5})
+        self.assertEqual(alerts.setup_gauges(self.history, False, self.now + 1200), {KNOWN: 0}, 'old failures expire')
+
+    def test_control_restart_keeps_old_failures_and_marks_the_gap(self):
+        self.later(60, failed=3, answered=10)
+        # Both counters restart, and the new totals can be higher than the old.
+        self.start, self.total = self.now + 30, [0, 0]
+        self.assertEqual(self.later(60, failed=1, answered=11), {KNOWN: 0})
+        self.assertEqual(self.later(60, failed=1), {KNOWN: 0, FAILURES: 5})
+        for _ in range(13):
+            self.assertEqual(self.later(60), {KNOWN: 0, FAILURES: 5})
+        self.assertEqual(self.later(60), {KNOWN: 1, FAILURES: 5, SUCCESSES: 21}, 'complete 15 minutes after the restart')
+        self.assertEqual(self.later(60), {KNOWN: 1, FAILURES: 2, SUCCESSES: 11})
+
+    def test_clock_step_back_keeps_counts_but_not_coverage(self):
+        self.later(60, failed=5)
+        self.assertEqual(self.later(-3600), {KNOWN: 0, FAILURES: 5})
+        self.assertEqual(self.later(900), {KNOWN: 1, FAILURES: 5, SUCCESSES: 0})
+        self.assertEqual(self.later(120), {KNOWN: 1, FAILURES: 0, SUCCESSES: 0})
+
+    def test_a_decrease_without_a_restart_is_unknown(self):
+        self.later(60, failed=3)
+        self.total[0] -= 2
+        self.assertEqual(self.later(60), {KNOWN: 0})
 
 
 class UnitTest(unittest.TestCase):
@@ -444,30 +497,29 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(timer['Timer']['OnCalendar'], '*-*-* *:*:30')
         self.assertEqual(timer['Install']['WantedBy'], 'timers.target')
 
-    def test_probe_units_are_not_installed_on_any_host_yet(self):
-        # Template alarms, IAM and enabling the timer land together later.
-        for script in ('load.py', 'install.sh'):
-            self.assertNotIn('relais-alerts', (ROOT / 'boot' / script).read_text())
-
-    def test_probe_script_is_written_only_on_the_control_host(self):
-        # Run the real loader: every host gets the common boot files except
-        # the probe, which only the control host keeps. No host gets its units.
+    def test_probe_is_installed_only_on_a_control_host_with_alarms_on(self):
+        # Run the real loader: every host gets the common boot files. Only the
+        # control host keeps the probe, and its units need alarms on.
         files = {'/opt/relais/boot/alerts.py': {'content': '# probe\n', 'mode': '000755'},
                  '/opt/relais/boot/run.sh': {'content': '# run\n', 'mode': '000755'},
                  '/etc/systemd/system/relais-alerts.service': {'content': '# unit\n', 'mode': '000644'},
                  '/etc/systemd/system/relais-alerts.timer': {'content': '# unit\n', 'mode': '000644'}}
-        for components in (['control'], ['relay'], ['worker'], ['signal'], ['relay', 'worker', 'control', 'signal']):
-            with self.subTest(components=components), tempfile.TemporaryDirectory() as tmp:
+        roles = (['control'], ['relay'], ['worker'], ['signal'], ['relay', 'worker', 'control', 'signal'])
+        for components, flag in ((c, f) for c in roles for f in ('true', 'false', None)):
+            with self.subTest(components=components, alerts=flag), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / 'etc/relais').mkdir(parents=True)
                 (root / 'etc/relais/common.json').write_text(json.dumps({'RelaisFiles': files}))
-                host = {'/etc/relais/node.json': {'content': json.dumps({'components': components}), 'mode': '000600'},
+                node = {'components': components, **({'alerts': flag} if flag else {})}
+                host = {'/etc/relais/node.json': {'content': json.dumps(node), 'mode': '000600'},
                         '/etc/relais/node.env': {'content': 'CONTROL_PRIVATE=10.42.0.10\n', 'mode': '000600'}}
                 (root / 'etc/relais/host.json').write_text(json.dumps({'RelaisFiles': host}))
                 subprocess.run([sys.executable, '-I', '-B', str(ROOT / 'boot/load.py'), str(root)], check=True, timeout=30)
                 self.assertTrue((root / 'opt/relais/boot/run.sh').exists())
                 self.assertEqual((root / 'opt/relais/boot/alerts.py').exists(), 'control' in components)
-                self.assertFalse((root / 'etc/systemd/system').exists())
+                installed = {p.name for p in (root / 'etc/systemd/system').glob('*')}
+                self.assertEqual(installed, {'relais-alerts.service', 'relais-alerts.timer'}
+                                 if 'control' in components and flag == 'true' else set())
 
 
 if __name__ == '__main__':

@@ -415,13 +415,18 @@ masterauth {self.passwords['admin']}
             properties = (template['WorkerRecoveryTemplate']['Properties']['LaunchTemplateData'] if name == 'WorkerPool' else template[name]['Properties'])
             script.write_text(properties['UserData']); script.chmod(0o755)
             env['RELAIS_INSTALL_ROOT'] = str(image)
+            manager_log = self.work / 'manager.log'
+            logged = len(manager_log.read_text())
             result = self.run([str(script)], env, 30)
             assert result.returncode == 0, name + ' UserData failed: ' + result.stderr.decode()
             check_program_access(image)
             assert {p.name for p in (image / 'opt/relais/bin').iterdir()} == ({'relais-' + c for c in config['components']} | {'relais-compat', 'compatibility.json'})
             expected = {'relais-prepare.service', *('relais-' + c + '.service' for c in config['components'])}
             if 'relay' in config['components']: expected.add('relais-relay-standby.service')
+            # Default alarms are on: the control host, and no other, runs the probe.
+            if 'control' in config['components']: expected |= {'relais-alerts.service', 'relais-alerts.timer'}
             assert {p.name for p in (image / 'etc/systemd/system').iterdir()} == expected
+            assert ('enable --now relais-alerts.timer' in manager_log.read_text()[logged:]) == ('control' in config['components'])
             assert (image / 'opt/relais/boot/alerts.py').exists() == ('control' in config['components'])
         source.write_text(original)
         print('PASS: real UserData installs only each host role binaries/units; all executable ancestors searchable')
