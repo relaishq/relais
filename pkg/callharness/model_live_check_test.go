@@ -693,7 +693,7 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 // contract reads the create contract from the run's first create.
 func (r *liveRun) contract() liveContract {
 	creates := r.guard.snapshot()
-	k := liveContract{DelegationSent: "hosted"} // the adapter sends it on every create
+	k := liveContract{DelegationSent: "responses"} // the adapter sends it on every create
 	if len(creates) == 0 {
 		return k
 	}
@@ -811,7 +811,7 @@ func (r *liveRun) checkFake(t *testing.T) {
 	rep := r.rep
 	require.Equal(t, 201, rep.CreateContract.HTTPStatus)
 	require.True(t, rep.CreateContract.SessionStarted)
-	require.Equal(t, "hosted", rep.CreateContract.FakeSawDelegation)
+	require.Equal(t, "responses", rep.CreateContract.FakeSawDelegation)
 	require.NotEmpty(t, rep.CreateContract.ProviderSessionID)
 	turns := map[string]*liveTurn{"tenure": rep.Tenure, "move": rep.PlannedMove.Turn, "takeover_tenure": rep.CrashTakeover.Tenure,
 		"takeover": rep.CrashTakeover.Turn, "direct": rep.DirectBaseline.Turn}

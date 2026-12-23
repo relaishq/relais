@@ -29,7 +29,7 @@
 #   counts these three), or when the test process dies without closing: kill
 #   -9, power loss, a fatal panic, or the 12 minute go test timeout. Such a
 #   session runs until the vendor ends it; its idle timeout does not.
-#   Model work the vendor does behind a session (hosted delegation) is
+#   Model work the vendor does behind a session (responses delegation) is
 #   billed apart from session time, and is not counted here.
 #
 # Negative controls: RELAIS_LIVE_CHECK_FAULT=silent|forget|reject|leak-key|
