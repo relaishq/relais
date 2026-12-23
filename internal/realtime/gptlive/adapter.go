@@ -31,6 +31,7 @@ import (
 const (
 	Name         = "openai-gpt-live/v1"
 	DefaultModel = "gpt-live-1.2"
+	backendModel = "gpt-6-luna" // runs delegated reasoning; billed by token
 	createPath   = "/v1/live/sessions"
 	eventsLabel  = "oai-events"
 	// The documented limits for text history; per-message overhead is not
@@ -92,8 +93,8 @@ type Config struct {
 // testVariant breaks one part of the documented contract, so tests can show
 // that the fake rejects it. Production code never sets it.
 type testVariant struct {
-	noBearer, wrongContentType, noTransportType, ungathered, commandBeforeStarted bool
-	copyVendorCode                                                                bool
+	noBearer, wrongContentType, noTransportType, noBackendModel, unknownDelegation, ungathered, commandBeforeStarted bool
+	copyVendorCode                                                                                                   bool
 	// handleDelay slows every data channel message handler, so transport
 	// closure can overtake application delivery.
 	handleDelay time.Duration
@@ -248,17 +249,17 @@ type createSession struct {
 	Delegation   *createDelegation `json:"delegation,omitempty"`
 }
 
-// createDelegation is session.delegation (ADR 0021 adapter table). Hosted
-// delegation runs delegated reasoning and tools on OpenAI's own model, so
-// no delegated task waits on Relais: the bridge has no client-delegation
-// path that would answer session.delegation.created. The exact field shape
-// is assumed from the public guides and checked only by the fake until the
-// paid test.
+// createDelegation is session.delegation (ADR 0021 adapter table). With
+// "responses" OpenAI runs delegated reasoning on its own backend model. The
+// default, "client", would send session.delegation.created here, and the
+// bridge has no path that answers it.
 type createDelegation struct {
-	Type string `json:"type"`
+	Type      string           `json:"type"`
+	Responses *createResponses `json:"responses,omitempty"`
 }
-
-const delegationHosted = "hosted"
+type createResponses struct {
+	Model string `json:"model"`
+}
 
 type createAudio struct {
 	Output struct {
@@ -309,7 +310,7 @@ func (a *Adapter) errorCode(e errorBody) string {
 
 func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor vendorSettings, offer string) (string, string, *realtime.Failure) {
 	body := createBody{
-		Session:   createSession{Model: a.cfg.Model, Instructions: req.Instructions, IdleTimeout: vendor.IdleTimeout, Delegation: &createDelegation{Type: delegationHosted}},
+		Session:   createSession{Model: a.cfg.Model, Instructions: req.Instructions, IdleTimeout: vendor.IdleTimeout, Delegation: &createDelegation{Type: "responses", Responses: &createResponses{Model: backendModel}}},
 		Transport: createTransport{Type: "webrtc", SDP: offer},
 	}
 	if vendor.Voice != "" {
@@ -322,6 +323,12 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 			part.Type = "output_text"
 		}
 		body.Session.Input = append(body.Session.Input, historyItem{Type: "message", Role: string(h.Speaker), Content: []historyPart{part}})
+	}
+	if a.variant.noBackendModel {
+		body.Session.Delegation.Responses = nil
+	}
+	if a.variant.unknownDelegation {
+		body.Session.Delegation.Type = "hosted"
 	}
 	if a.variant.noTransportType {
 		body.Transport.Type = ""

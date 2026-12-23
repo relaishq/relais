@@ -115,7 +115,7 @@ func createContractProblems(t *testing.T, v testVariant) []string {
 	if r := h.fake.Rejections(); len(r) > 0 {
 		problems = append(problems, "fake rejected: "+strings.Join(r, ","))
 	}
-	if c := h.fake.Creates(); len(c) != 1 || c[0].Model != DefaultModel || c[0].Voice != "marin" || c[0].InputItems != 2 || c[0].Instructions != "be brief" || c[0].Delegation != "hosted" {
+	if c := h.fake.Creates(); len(c) != 1 || c[0].Model != DefaultModel || c[0].Voice != "marin" || c[0].InputItems != 2 || c[0].Instructions != "be brief" || c[0].Delegation != "responses" {
 		problems = append(problems, fmt.Sprintf("creates %+v", c))
 	}
 	return problems
@@ -134,6 +134,8 @@ func TestCreateContract(t *testing.T) {
 		"no bearer":          {testVariant{noBearer: true}, "bearer"},
 		"wrong content type": {testVariant{wrongContentType: true}, "content_type"},
 		"no transport type":  {testVariant{noTransportType: true}, "transport_type"},
+		"no backend model":   {testVariant{noBackendModel: true}, "delegation"},
+		"unknown delegation": {testVariant{unknownDelegation: true}, "delegation"},
 		"ungathered offer":   {testVariant{ungathered: true}, "ungathered_offer"},
 	} {
 		t.Run("control/"+name, func(t *testing.T) {

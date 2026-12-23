@@ -282,8 +282,10 @@ func TestEchoHoldThenTakeoverMovesAnchoredMapping(t *testing.T) {
 	caller, receiver := echoContexts(t, owner)
 	initial := snap.State.Audio.InitialSeq
 
+	release := store.hold(t)
 	owner.handleRTP(callerPacket(t, caller, 111, 100))
 	require.Empty(t, wire.packets, "held: the first echo waits for the durable mark")
+	release()
 	require.Equal(t, initial, echoSequence(t, receiver, wire), "release sends the held echo at InitialSeq")
 	owner.handleRTP(callerPacket(t, caller, 111, 101))
 	require.Equal(t, initial+1, echoSequence(t, receiver, wire), "release keeps the anchored source mapping")
@@ -304,14 +306,16 @@ func TestEchoHoldThenTakeoverMovesAnchoredMapping(t *testing.T) {
 // through the receiver's own request, keeping keyframe-request counts as before.
 func TestHeldVideoReleaseSendsNoKeyframeRequest(t *testing.T) {
 	ctx := context.Background()
-	store := sessionstore.NewMemory()
+	store := &recordingStore{Store: sessionstore.NewMemory()}
 	snap := dtlsFixture(t)
 	lease, err := store.Claim(ctx, snap.State.ID, testowner.ID("worker-0"), time.Hour)
 	require.NoError(t, err)
 	owner, wire := openingSession(t, store, lease)
 	caller, receiver := echoContexts(t, owner)
+	release := store.hold(t)
 	owner.handleRTP(callerPacket(t, caller, 96, 7000))
-	require.Empty(t, wire.packets)
+	require.Empty(t, wire.packets, "held: the first packet waits for the durable mark")
+	release()
 	require.Equal(t, snap.State.Video.InitialSeq, echoSequence(t, receiver, wire), "the held packet is sent at release")
 	owner.handleRTP(callerPacket(t, caller, 96, 7001))
 	require.Equal(t, snap.State.Video.InitialSeq+1, echoSequence(t, receiver, wire))
@@ -411,11 +415,23 @@ func TestAnchoredOpenedVideoReplayThenLiveEcho(t *testing.T) {
 // mark write even when a later checkpoint follows at once.
 type recordingStore struct {
 	sessionstore.Store
+	held sync.Mutex // see hold
 	mu   sync.Mutex
 	puts [][]byte
 }
 
+// hold blocks every write until the returned function is called, so a test
+// can look at held packets before the checkpoint goroutine writes the mark.
+func (s *recordingStore) hold(t *testing.T) (release func()) {
+	s.held.Lock()
+	release = sync.OnceFunc(s.held.Unlock)
+	t.Cleanup(release)
+	return release
+}
+
 func (s *recordingStore) PutState(ctx context.Context, lease sessionstore.Lease, data []byte) error {
+	s.held.Lock()
+	s.held.Unlock() //nolint:staticcheck // Wait for a holding test; no mutation is needed.
 	err := s.Store.PutState(ctx, lease, data)
 	if err == nil {
 		s.mu.Lock()

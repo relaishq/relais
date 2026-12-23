@@ -336,7 +336,10 @@ type createBody struct {
 			} `json:"output"`
 		} `json:"audio"`
 		Delegation *struct {
-			Type string `json:"type"`
+			Type      string `json:"type"`
+			Responses struct {
+				Model string `json:"model"`
+			} `json:"responses"`
 		} `json:"delegation"`
 	} `json:"session"`
 	Transport struct {
@@ -434,8 +437,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if body.Session.Audio != nil {
 		c.Voice = body.Session.Audio.Output.Voice
 	}
-	if body.Session.Delegation != nil {
-		c.Delegation = body.Session.Delegation.Type
+	if d := body.Session.Delegation; d != nil {
+		c.Delegation = d.Type
+		// The create reference's types; "decisions" is not modelled here.
+		if d.Type != "client" && (d.Type != "responses" || d.Responses.Model == "") {
+			s.reject(w, http.StatusBadRequest, "delegation")
+			return
+		}
 	}
 	if s.opts.Generation != nil {
 		c.Generation = s.opts.Generation()
