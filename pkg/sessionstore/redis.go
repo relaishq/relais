@@ -445,9 +445,10 @@ func (r *Redis) retryRead(ctx context.Context, op string, fn func() error) error
 // it triggers is asynchronous and can take longer than three quick refusals.
 // redisMovedHook repeats inside each attempt. MOVED still keeps its attempts
 // here: after a promotion a discovery source can report the old map until the
-// change reaches it, and a later attempt reloads again. The worst case for one
-// command is six sends and three reloads, inside the command limit; a script
-// cache miss adds its EVAL. retryRead does the same.
+// change reaches it, and a later attempt reloads again. If MOVED is the only
+// failure, that is at most six sends and three reloads; a failed dial or a
+// script cache miss adds sends. The command limit bounds them all. retryRead
+// does the same.
 func (r *Redis) retryWrite(ctx context.Context, op string, fn func() error) error {
 	delay := 20 * time.Millisecond
 	// Dial retries do not count toward the other kinds' three attempts.
