@@ -585,7 +585,7 @@ one for call setups comes about 15 minutes after control starts. They need no ac
 Once a minute, a probe on the control host reads control's private health and
 metrics and publishes numbers to the CloudWatch namespace `Relais`, with the stack
 name as the only dimension. `CallSetupFailures15m` and `CallSetupSuccesses15m` are the
-counts of the last 15 minutes, not of the last minute: do not add them up. An alert holds the alarm's text, state, threshold and numbers, plus
+counts of the last 15 to 17 minutes, not of the last minute: do not add them up. An alert holds the alarm's text, state, threshold and numbers, plus
 the account, region and resource names that AWS adds. It holds no media,
 transcripts, IP addresses, keys or call IDs.
 
@@ -630,15 +630,15 @@ keeps the missing-signal alarm quiet until its first six minutes of data exist.
 
 **When the setup count is not known.** The probe keeps its own 15-minute history
 on the control host, so a refused, lost or repeated publication loses and doubles
-nothing. Only when every publication fails for 15 minutes do failures expire
-unseen, and by then the missing-signal alarm is on. A control restart, a replaced control host or more than 15 minutes
+nothing. A count that reaches 5 is in at least two samples, so one failed
+publication does not hide it; two or more in a row can. A control restart, a replaced control host or more than 15 minutes
 without a readable control leaves a hole in that history. A restart can lose the
 failures of up to its last minute. Until the hole is 15 minutes old,
 `CallSetupCountKnown` is 0, the journal has the line `call setup count incomplete`,
 and the probe leaves the counts out instead of publishing a zero. The alarm then
 keeps its state. It still fires when the known failures alone reach 5. After a
 shorter gap in reading control, failures count from the minute they are seen, so
-they can stay in the count longer than 15 minutes.
+they can stay in the count longer than 17 minutes.
 
 **What these alarms do not tell you:**
 
@@ -684,14 +684,15 @@ An empty answer means that no alarm is on now. An alarm in `INSUFFICIENT_DATA` i
 not in this list and is not healthy either: it has no data yet.
 
 `AlertEmail` is masked (`NoEcho`), so stack descriptions show asterisks. People who can read
-the topic's subscriptions still see the address. **Every stack update must pass
-`AlertEmail` again**, either the address or
+the topic's subscriptions still see the address. **Every update with
+`update-stack` or a change set must pass `AlertEmail` again**, either the address or
 `ParameterKey=AlertEmail,UsePreviousValue=true`. When an update leaves the
 parameter out, CloudFormation
 [uses the template's default](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_Parameter.html)
 (read 2026-12-23), which is empty: that removes the topic, and nobody is notified. Never
 pass the asterisks as the value. The same rule applies to
-`AlertTopicArn` and to every other optional parameter.
+`AlertTopicArn` and to every other optional parameter. `aws cloudformation deploy` is
+different: it [keeps the value of a parameter that you leave out](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/deploy.html).
 
 ### Turn alerts on or off
 

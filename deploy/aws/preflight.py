@@ -23,6 +23,11 @@ DEFAULTS = {
     'EnableSessionManager': 'false', 'EnableDefaultAlarms': 'true', 'AlertEmail': '', 'AlertTopicArn': '',
     'WorkerCallCap': '2', 'SignalRateLimit': '100',
 }
+# preview.yaml's AllowedPattern of each alert destination.
+ALERT_PATTERNS = {
+    'AlertEmail': r'([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)?',
+    'AlertTopicArn': r'(arn:[a-z-]+:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]{1,256})?',
+}
 REQUIRED = ('ReleaseVersion', 'ArchiveSHA256', 'CertificateArn', 'ImageId')
 VALKEY_VERSION, VALKEY_FAMILY = '9.0', 'valkey9'
 STACK_NAME = re.compile(r'[a-z](?:[a-z0-9-]{0,22}[a-z0-9])?')
@@ -285,6 +290,11 @@ class Preflight:
         return 'stack name %s' % self.stack
 
     def check_alerts(self):
+        for name, pattern in ALERT_PATTERNS.items():
+            if not re.fullmatch(pattern, self.p[name]):
+                raise Finding('FAIL', name + ' is not valid, so the template refuses it', 'correct ' + name)
+        if self.p['AlertEmail'] and self.p['AlertTopicArn']:
+            raise Finding('FAIL', 'the template refuses AlertEmail together with AlertTopicArn', 'set only one of them')
         if self.p['EnableDefaultAlarms'] != 'true':
             return 'default alarms are off'
         if not (self.p['AlertEmail'] or self.p['AlertTopicArn']):

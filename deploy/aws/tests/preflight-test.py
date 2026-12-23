@@ -258,6 +258,16 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(results['alerts.destination'][0], 'PASS')
         self.assertNotIn('ops@example.org', str(results), 'the address is never printed')
 
+    def test_alert_destinations_the_template_refuses_fail(self):
+        template = (ROOT / 'preview.yaml').read_text()
+        topic = 'arn:aws:sns:us-east-1:%s:ops' % ACCOUNT
+        for name, pattern in preflight.ALERT_PATTERNS.items():
+            self.assertIn("  %s:\n    Type: String\n" % name, template)
+            self.assertIn('    AllowedPattern: %s\n' % pattern, template)
+        for email, arn in (('****', ''), ('ops@example', ''), ('', topic + '.fifo'), ('ops@example.org', topic)):
+            self.params.update(AlertEmail=email, AlertTopicArn=arn)
+            self.expect('alerts.destination', 'FAIL', 'template refuses')
+
     def test_custom_agent_without_artifact_uses_one_relay(self):
         self.params['WorkerAgent'] = 'delayed-loopback/v1'
         code, results = self.run_preflight()

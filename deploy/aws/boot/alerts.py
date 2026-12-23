@@ -8,7 +8,7 @@ identifiers, keys or text. It fails open: every failure is one log line and
 exit status 0, and nothing here waits on or changes control.
 
 Call setup counts are gauges: the failures and successes seen in the last 15
-minutes. STATE_DIRECTORY holds control's last counters and one count per
+to 17 minutes. STATE_DIRECTORY holds control's last counters and one count per
 minute, so a lost, refused or repeated publication changes no count. While
 part of the window was not observed (control restarted, or could not be read),
 CallSetupCountKnown is 0 and the counts are left out, never zero. Failures that
@@ -47,6 +47,9 @@ STORE_LEASE = 'relais_control_store_lease_healthy'
 # makes the whole scrape unknown. Other families are not parsed.
 FAMILIES = {SETUPS, START, 'relais_control_pool_workers', POOL_STALE, STORE_LEASE}
 WINDOW = 15  # minutes
+# 15 minutes can touch 16 clock minutes. One more keeps a count that reaches the
+# threshold in at least two samples, so one lost publication does not hide it.
+KEPT = WINDOW + 2
 ALARM_FAILURES = 5  # CallSetupFailuresAlarm's threshold in preview.yaml
 
 
@@ -149,7 +152,7 @@ def load_history(path):
     """Return the saved history, or None when it is absent or malformed."""
     try:
         data = json.loads(path.read_text())
-        if set(data) != {'start', 'at', 'since', 'minutes', *COUNTERS} or len(data['minutes']) > WINDOW:
+        if set(data) != {'start', 'at', 'since', 'minutes', *COUNTERS} or len(data['minutes']) > KEPT:
             return None
         counts = [data[metric] for metric in COUNTERS]
         for minute, failed, answered in data['minutes']:
@@ -157,7 +160,7 @@ def load_history(path):
         times = [data['start'], data['at'], data['since']]
         if not all(map(whole, counts)) or not all(math.isfinite(v) and v > 0 for v in times):
             return None
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, OverflowError):
         return None
     return data
 
@@ -177,7 +180,7 @@ def observe(previous, current, now):
 
     `since` is when unbroken observation began. A new count goes into the
     minute it was seen, so after a scrape gap it can stay in the window longer
-    than 15 minutes, never shorter.
+    than 17 minutes, never shorter than 15.
     """
     span = WINDOW * 60
     same = previous is not None and previous['start'] == current['start']
@@ -195,7 +198,7 @@ def observe(previous, current, now):
     minutes = {}
     for minute, failed, answered in [*(previous['minutes'] if previous else []), [this, *new]]:
         minute = min(minute, this)
-        if minute > this - WINDOW:
+        if minute > this - KEPT:
             old = minutes.get(minute, [0, 0])
             minutes[minute] = [old[0] + failed, old[1] + answered]
     return {**current, 'at': now, 'since': since, 'minutes': [[m, *c] for m, c in sorted(minutes.items())]}
@@ -203,7 +206,7 @@ def observe(previous, current, now):
 
 def setup_gauges(history, scraped, now):
     """Return the 15-minute counts, and whether they are complete."""
-    recent = [m for m in history['minutes'] if m[0] > int(now // 60) - WINDOW] if history else []
+    recent = [m for m in history['minutes'] if m[0] > int(now // 60) - KEPT] if history else []
     counts = {FAILURES: sum(m[1] for m in recent), SUCCESSES: sum(m[2] for m in recent)}
     if scraped and now - history['since'] >= WINDOW * 60:
         return {'CallSetupCountKnown': 1, **counts}

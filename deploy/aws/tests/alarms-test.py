@@ -200,7 +200,7 @@ class AlarmTest(unittest.TestCase):
             'control host restarts': [HOST_GONE] * 3 + [CONTROL_DOWN] * 2 + [{'restart': True}],
             'the probe misses single minutes': [HOST_GONE, HEALTHY] * 20,
             # Two workers with the default cap of two calls, each lost once in 15 minutes.
-            'a failure every four minutes': ([SETUP_FAILED] + [HEALTHY] * 3) * 20,
+            'a failure every five minutes': ([SETUP_FAILED] + [HEALTHY] * 4) * 16,
             'setups in flight on two replaced workers': [{'failed': 2}] + [HEALTHY] * 5 + [{'failed': 2}],
         }
         for name, minutes in cases.items():
@@ -208,15 +208,18 @@ class AlarmTest(unittest.TestCase):
                 self.assertEqual(fired(minutes + [HEALTHY] * 30), {})
 
     def test_spread_out_failures_fire(self):
-        for spacing in (1, 2, 3):
+        for spacing in (1, 2, 3, 4):
             minutes = ([SETUP_FAILED] + [HEALTHY] * spacing) * 5
             last = 4 * (spacing + 1) + 1  # minute of the fifth failure
-            self.assertEqual(fired(minutes), {'CallSetupFailuresAlarm': last} if last <= 15 else {}, spacing)
+            self.assertEqual(fired(minutes), {'CallSetupFailuresAlarm': last} if last <= 17 else {}, spacing)
         # The widest spread that is still inside 15 minutes.
         minutes = [HEALTHY] * 15
         for i in (0, 3, 7, 11, 14):
             minutes[i] = SETUP_FAILED
         self.assertEqual(fired(minutes), {'CallSetupFailuresAlarm': 15})
+        # One lost publication delays the alarm but does not hide it.
+        minutes = [{'failed': 4}] + [HEALTHY] * 13 + [{'failed': 1, 'delivered': False}] + [HEALTHY] * 10
+        self.assertEqual(fired(minutes), {'CallSetupFailuresAlarm': 16})
 
     def test_a_missed_minute_does_not_reset_a_fault(self):
         self.assertEqual(fired([CONTROL_DOWN] * 3 + [HOST_GONE] + [CONTROL_DOWN] * 3 + [HEALTHY] * 20), {'ControlUnavailableAlarm': 7})

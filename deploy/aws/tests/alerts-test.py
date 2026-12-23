@@ -378,7 +378,8 @@ class SampleTest(unittest.TestCase):
             bad = [{**good, **change} for change in (
                 {'extra': 1}, {FAILURES: True}, {FAILURES: -1}, {FAILURES: 1.5}, {FAILURES: '1'}, {FAILURES: float('inf')},
                 {'start': 'x'}, {'at': float('nan')}, {'since': 0}, {'since': None}, {'minutes': None}, {'minutes': [[1, 2]]},
-                {'minutes': [[1, 2, -1]]}, {'minutes': [7]}, {'minutes': good['minutes'] * (alerts.WINDOW + 1)})]
+                {'minutes': [[1, 2, -1]]}, {'minutes': [7]}, {'minutes': good['minutes'] * (alerts.KEPT + 1)},
+                {'minutes': [[10 ** 350, 1, 0]]})]
             for text in ('', 'not json', '[]', '{}', '7', *map(json.dumps, bad)):
                 with self.subTest(text):
                     path.write_text(text)
@@ -400,16 +401,29 @@ class SetupCountTest(unittest.TestCase):
         self.total = [self.total[0] + failed, self.total[1] + answered]
         current = {'start': self.start, FAILURES: self.total[0], SUCCESSES: self.total[1]}
         self.history = alerts.observe(self.history, current, self.now)
-        self.assertLessEqual(len(self.history['minutes']), alerts.WINDOW)
+        self.assertLessEqual(len(self.history['minutes']), alerts.KEPT)
         return alerts.setup_gauges(self.history, True, self.now)
 
     def later(self, seconds, **counts):
         self.now += seconds
         return self.tick(**counts)
 
-    def test_window_is_fifteen_minutes(self):
+    def test_window_covers_fifteen_minutes_at_every_second(self):
+        # Five failures 15 minutes apart at most are in two samples or more.
+        for second in range(0, 60, 7):
+            for spread in (0, 60, 840, 899):
+                with self.subTest(second=second, spread=spread):
+                    self.setUp()
+                    self.later(60 + second, failed=4)
+                    due = self.now + spread
+                    while self.now + 60 < due:
+                        self.later(60)
+                    self.assertEqual(self.later(due - self.now, failed=1)[FAILURES], 5)
+                    self.assertEqual(self.later(60)[FAILURES], 5)
+
+    def test_window_is_fifteen_to_seventeen_minutes(self):
         self.assertEqual(self.later(60, failed=2, answered=1), {KNOWN: 1, FAILURES: 2, SUCCESSES: 1})
-        for minute in range(1, 15):
+        for minute in range(1, 17):
             self.assertEqual(self.later(60)[FAILURES], 2, minute)
         self.assertEqual(self.later(60), {KNOWN: 1, FAILURES: 0, SUCCESSES: 0})
 
@@ -422,7 +436,8 @@ class SetupCountTest(unittest.TestCase):
 
     def test_a_short_scrape_gap_keeps_its_failures(self):
         self.assertEqual(self.later(240, failed=5), {KNOWN: 1, FAILURES: 5, SUCCESSES: 0})
-        self.assertEqual(self.later(900, failed=1)[FAILURES], 1)
+        self.assertEqual(self.later(780, failed=1)[FAILURES], 6)
+        self.assertEqual(self.later(240)[FAILURES], 1)
 
     def test_a_gap_longer_than_the_window_is_unknown_not_zero(self):
         self.assertEqual(self.later(901, failed=9), {KNOWN: 0})
@@ -442,15 +457,16 @@ class SetupCountTest(unittest.TestCase):
         self.start, self.total = self.now + 30, [0, 0]
         self.assertEqual(self.later(60, failed=1, answered=11), {KNOWN: 0})
         self.assertEqual(self.later(60, failed=1), {KNOWN: 0, FAILURES: 5})
-        for _ in range(12):
-            self.later(60)
-        self.assertEqual(self.later(60), {KNOWN: 0})
-        self.assertEqual(self.later(60), {KNOWN: 1, FAILURES: 1, SUCCESSES: 0}, 'complete once the restart leaves the window')
+        for _ in range(13):
+            self.assertEqual(self.later(60), {KNOWN: 0, FAILURES: 5})
+        self.assertEqual(self.later(60), {KNOWN: 1, FAILURES: 5, SUCCESSES: 21}, 'complete 15 minutes after the restart')
+        self.assertEqual(self.later(60), {KNOWN: 1, FAILURES: 2, SUCCESSES: 11})
 
     def test_clock_step_back_keeps_counts_but_not_coverage(self):
         self.later(60, failed=5)
         self.assertEqual(self.later(-3600), {KNOWN: 0, FAILURES: 5})
-        self.assertEqual(self.later(900), {KNOWN: 1, FAILURES: 0, SUCCESSES: 0})
+        self.assertEqual(self.later(900), {KNOWN: 1, FAILURES: 5, SUCCESSES: 0})
+        self.assertEqual(self.later(120), {KNOWN: 1, FAILURES: 0, SUCCESSES: 0})
 
     def test_a_decrease_without_a_restart_is_unknown(self):
         self.later(60, failed=3)
