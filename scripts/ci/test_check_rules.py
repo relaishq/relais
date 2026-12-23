@@ -30,7 +30,10 @@ class IdleTimeoutOrder(unittest.TestCase):
         for literal in ('&http.Transport{}', 'http.Transport{Proxy: nil}',
                         '&http.Transport{IdleConnTimeout: 30 * time.Second}',
                         '&http.Transport{IdleConnTimeout: httpidle.ServerTimeout}',
+                        '&http.Transport{IdleConnTimeout: httpidle.ClientTimeout * 2, Proxy: nil}',
+                        '&http.Transport{IdleConnTimeout: httpidle.ClientTimeout * 0}',
                         '&http.Server{IdleTimeout: 10 * time.Second}',
+                        '&http.Server{IdleTimeout: httpidle.ServerTimeout / 4}',
                         '&http.Server{Handler: h, ReadTimeout: time.Second}'):
             with self.subTest(literal=literal):
                 self.assertTrue(self.errors(literal))

@@ -98,12 +98,12 @@ def idle_timeout_errors(path, tokens):
             end += 1
         literal = ' '.join(values[i + 3:end])
         if kind == 'Transport':
-            safe = 'IdleConnTimeout : httpidle . ClientTimeout' in literal or 'DisableKeepAlives : true' in literal
+            safe = re.search(r'\bIdleConnTimeout : httpidle \. ClientTimeout(?: ,|$)', literal) or 'DisableKeepAlives : true' in literal
             want = 'IdleConnTimeout: httpidle.ClientTimeout'
         else:
             # Without either field the server never closes an idle connection.
             # ReadTimeout alone is also the idle timeout.
-            safe = ('IdleTimeout : httpidle . ServerTimeout' in literal
+            safe = (re.search(r'\bIdleTimeout : httpidle \. ServerTimeout(?: ,|$)', literal)
                     or not re.search(r'\b(?:IdleTimeout|ReadTimeout) :', literal))
             want = 'IdleTimeout: httpidle.ServerTimeout'
         if not safe:
