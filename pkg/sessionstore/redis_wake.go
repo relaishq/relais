@@ -350,8 +350,8 @@ func (r *Redis) wakeOperation(ctx context.Context, op string, lease ControlLease
 }
 
 // A failed dial proves the script did not run. Retry with the same reservation
-// IDs and deadline, letting the normal client route the script. The client's
-// redisMovedHook already repeats a script once after MOVED.
+// IDs and deadline, letting the normal client route the script. MOVED does not
+// come here: redisMovedHook has already repeated the refused command once.
 func (r *Redis) retryWakeIngress(ctx context.Context, cause error, keys []string, args []any) ([]string, error) {
 	if !storage.IsRedisDialError(cause) {
 		return nil, cause
