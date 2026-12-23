@@ -1,0 +1,209 @@
+//go:build modellive
+
+package gptlive
+
+// Live-check hooks (pkg/callharness model live check). Built only with the
+// modellive tag: no worker, test or CI build contains them.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// CreateReply is what the live check records of one create reply: the HTTP
+// status, the time to the reply headers and, for a status other than 201,
+// the vendor's error fields, each one masked. Never a header, the request or
+// an SDP.
+type CreateReply struct {
+	Status  int
+	Elapsed time.Duration
+	Type    string
+	Code    string
+	Param   string
+	Message string
+	// SessionID names a 201's session, known once its body was read.
+	SessionID string
+}
+
+// CaptureCreateReplies reports every create reply to f, with the context
+// of the Open that sent it, a 201 once more with its session ID, and adds the secrets a reply carries to secrets.
+// It also copies vendor error codes into failures unmapped, so a contract
+// mismatch on the data channel can be read too: the caller must pass every
+// failure and event through LiveSecrets before anything else sees it. Call
+// it before the first Open.
+func (a *Adapter) CaptureCreateReplies(secrets *LiveSecrets, f func(context.Context, CreateReply)) {
+	a.client.Transport = captureTransport{next: a.client.Transport, secrets: secrets, report: f}
+	a.variant.copyVendorCode = true
+}
+
+// LiveSecrets holds, in memory only, the key and every ephemeral secret one
+// live check saw, and masks them in vendor text.
+type LiveSecrets struct {
+	note func(string) // called once per new secret
+
+	mu   sync.Mutex
+	seen []string
+}
+
+func NewLiveSecrets(note func(string)) *LiveSecrets { return &LiveSecrets{note: note} }
+
+func (s *LiveSecrets) Add(secret string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if secret == "" || slices.Contains(s.seen, secret) {
+		return
+	}
+	s.seen = append(s.seen, secret)
+	s.note(secret)
+}
+
+const (
+	liveFieldBytes   = 200
+	liveMessageBytes = 500
+	liveTextBytes    = 2000
+	liveMasked       = "[masked]"
+)
+
+// secretLike is what is masked by shape: key and token prefixes, an
+// authorization value, and SDP lines with a credential or an address.
+var secretLike = regexp.MustCompile(`(?i)sk-[a-z0-9_*.\-]+|ek_[a-z0-9_*.\-]{8,}|(authorization:\s*)?bearer\s+\S+|authorization:\s*\S+|a=(ice-pwd|ice-ufrag|fingerprint|candidate):[^\r\n]*`)
+
+// Mask makes one vendor field reportable: known secrets and secret-like
+// text are masked, and what is left is cut to 200 bytes.
+func (s *LiveSecrets) Mask(v string) string { return s.mask(v, liveFieldBytes) }
+
+// MaskText is Mask for a transcript: cut to 2,000 bytes.
+func (s *LiveSecrets) MaskText(v string) string { return s.mask(v, liveTextBytes) }
+
+func (s *LiveSecrets) mask(v string, limit int) string {
+	s.mu.Lock()
+	for _, secret := range s.seen {
+		v = strings.ReplaceAll(v, secret, liveMasked)
+	}
+	s.mu.Unlock()
+	v = secretLike.ReplaceAllString(v, liveMasked)
+	if len(v) > limit { // cut last: a cut secret would no longer match
+		v = strings.ToValidUTF8(v[:limit], "") + "..."
+	}
+	return v
+}
+
+var (
+	tokenLike  = regexp.MustCompile(`sk-[A-Za-z0-9_\-]{16,}|ek_[A-Za-z0-9_\-]{16,}`)
+	icePwd     = regexp.MustCompile(`a=ice-pwd:([^\s\\"]+)`)
+	secretName = regexp.MustCompile(`(?i)secret|token|password|credential|api_?key`)
+)
+
+// addFrom adds the secrets in one reply body: token-shaped text, ICE
+// passwords, and every string under a field named like a secret.
+func (s *LiveSecrets) addFrom(body []byte) {
+	for _, m := range tokenLike.FindAll(body, -1) {
+		s.Add(string(m))
+	}
+	for _, m := range icePwd.FindAllSubmatch(body, -1) {
+		s.Add(string(m[1]))
+	}
+	var walk func(v any, named bool)
+	walk = func(v any, named bool) {
+		switch v := v.(type) {
+		case map[string]any:
+			for name, field := range v {
+				walk(field, named || secretName.MatchString(name))
+			}
+		case []any:
+			for _, item := range v {
+				walk(item, named)
+			}
+		case string:
+			if named && len(v) >= 16 { // shorter: a word such as a token type
+				s.Add(v)
+			}
+		}
+	}
+	var v any
+	if json.Unmarshal(body, &v) == nil {
+		walk(v, false)
+	}
+}
+
+type captureTransport struct {
+	next    http.RoundTripper // the pinned transport: the origin check runs first
+	secrets *LiveSecrets
+	report  func(context.Context, CreateReply)
+}
+
+func (t captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	start := time.Now()
+	resp, err := t.next.RoundTrip(r)
+	if err != nil {
+		return resp, err
+	}
+	reply := CreateReply{Status: resp.StatusCode, Elapsed: time.Since(start)}
+	if resp.StatusCode == http.StatusCreated {
+		// Open reads this body to its end or its error, then closes it.
+		resp.Body = &notedBody{ReadCloser: resp.Body, done: func(body []byte) {
+			t.secrets.addFrom(body)
+			var created createReply
+			if json.Unmarshal(body, &created) == nil && created.Session.ID != "" {
+				reply.SessionID = t.secrets.Mask(created.Session.ID)
+				t.report(r.Context(), reply)
+			}
+		}}
+	} else {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorReply))
+		_ = resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		t.secrets.addFrom(body)
+		var e struct {
+			Error struct {
+				Type    any `json:"type"`
+				Code    any `json:"code"`
+				Param   any `json:"param"`
+				Message any `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(body, &e) == nil {
+			reply.Type, reply.Code, reply.Param = t.secrets.Mask(text(e.Error.Type)), t.secrets.Mask(text(e.Error.Code)), t.secrets.Mask(text(e.Error.Param))
+			reply.Message = t.secrets.mask(text(e.Error.Message), liveMessageBytes)
+		}
+	}
+	t.report(r.Context(), reply)
+	return resp, nil
+}
+
+// notedBody hands on what Open read of a create reply when Open closes it.
+type notedBody struct {
+	io.ReadCloser
+	done func([]byte)
+	read bytes.Buffer
+}
+
+func (b *notedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read.Write(p[:n])
+	return n, err
+}
+
+func (b *notedBody) Close() error {
+	b.done(b.read.Bytes())
+	return b.ReadCloser.Close()
+}
+
+func text(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
