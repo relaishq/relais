@@ -46,8 +46,21 @@ func TestWorkflowUsesPublicRunnerAndNarrowArtifacts(t *testing.T) {
 	if strings.Fields(schedule)[1] == "8" {
 		t.Fatal("nightly clashes with existing CI")
 	}
+	// Every job here boots the topology, so each loads the cached images first.
+	for name, job := range w.Jobs {
+		loaded := false
+		for _, step := range job.Steps {
+			loaded = loaded || step.Uses == "./.github/actions/rehearsal-images" && step.TimeoutMinutes == 5
+			if !loaded && (strings.Contains(step.Run, "^TestContainer") || strings.Contains(step.Run, "-prepared")) {
+				t.Fatal("job boots without the cached images", name)
+			}
+		}
+		if !loaded {
+			t.Fatal("job lacks the cached images", name)
+		}
+	}
 	boot := w.Jobs["template-boot"]
-	if boot.RunsOn != "ubuntu-24.04" || boot.TimeoutMinutes != 20 {
+	if boot.RunsOn != "ubuntu-24.04" || boot.TimeoutMinutes != 25 {
 		t.Fatal("missing bounded Linux container proof job")
 	}
 	proof, headArchive := false, false
@@ -136,7 +149,7 @@ func TestWorkflowUsesPublicRunnerAndNarrowArtifacts(t *testing.T) {
 		t.Fatal(tokens, uploads, execute, summaries, builds, recorded)
 	}
 	paths := w.On["pull_request"].(map[string]any)["paths"].([]any)
-	for _, expected := range []string{"internal/clusterprocess/**", "internal/relaylease/**", "internal/processrun/**", "pkg/workerapp/**", "scripts/ci/rehearsal_summary.py", "cmd/crash-run/**", "cmd/relais-relay/**", "cmd/relais-control/**", "cmd/relais-worker/**", "internal/nettopology/**", "internal/relayloss/**", "internal/operator*/**", "deploy/aws/**", "cmd/relais-gates/**", "pkg/operator/**", "scripts/ci/gate-mutation/**", ".github/workflows/operator-rehearsal.yml"} {
+	for _, expected := range []string{"internal/clusterprocess/**", "internal/relaylease/**", "internal/processrun/**", "pkg/workerapp/**", "scripts/ci/rehearsal_summary.py", "cmd/crash-run/**", "cmd/relais-relay/**", "cmd/relais-control/**", "cmd/relais-worker/**", "internal/nettopology/**", "internal/relayloss/**", "internal/operator*/**", "deploy/aws/**", "cmd/relais-gates/**", "pkg/operator/**", "scripts/ci/gate-mutation/**", ".github/actions/rehearsal-images/**", ".github/workflows/operator-rehearsal.yml"} {
 		found := false
 		for _, p := range paths {
 			found = found || p == expected

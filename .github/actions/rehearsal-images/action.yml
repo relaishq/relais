@@ -1,0 +1,43 @@
+name: Rehearsal images
+description: Load the pinned rehearsal images from the Actions cache and pull them only on a miss
+# Anonymous registry pulls are limited per IP address, and hosted runners share
+# addresses (#593). A failed step here is not a verdict: the rehearsal pulls each
+# missing image itself, with its own retry and rate-limit classification.
+runs:
+  using: composite
+  steps:
+    - name: Restore the images
+      id: cache
+      uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
+      with:
+        path: ${{ runner.temp }}/rehearsal-images.tar
+        key: rehearsal-images-${{ runner.arch }}-${{ hashFiles('internal/operatorrehearsal/assets/images.txt') }}
+    - name: Load the cached images
+      if: steps.cache.outputs.cache-hit == 'true'
+      continue-on-error: true
+      shell: bash
+      run: docker load --input "$RUNNER_TEMP/rehearsal-images.tar"
+    - name: Pull the images by digest
+      id: pull
+      if: steps.cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        tags=()
+        while read -r _ image; do
+          timeout 90 docker pull "$image"
+          # docker load restores tags, not registry digests, so the archive
+          # and the rehearsal refer to the tag.
+          docker tag "$image" "${image%@*}"
+          tags+=("${image%@*}")
+        done < internal/operatorrehearsal/assets/images.txt
+        docker save --output "$RUNNER_TEMP/rehearsal-images.tar" "${tags[@]}"
+    - name: Save the images
+      if: steps.pull.outcome == 'success'
+      uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      with:
+        path: ${{ runner.temp }}/rehearsal-images.tar
+        key: ${{ steps.cache.outputs.cache-primary-key }}

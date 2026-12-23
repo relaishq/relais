@@ -397,7 +397,7 @@ func TestPartnerWorkflowDispatchesBoundedLane(t *testing.T) {
 		}
 	}
 	job, ok := w.Jobs["partner-agent"]
-	if !ok || job.If != "github.event_name == 'workflow_dispatch' && inputs.partner_agent" || job.RunsOn != "ubuntu-24.04" || job.TimeoutMinutes != 35 {
+	if !ok || job.If != "github.event_name == 'workflow_dispatch' && inputs.partner_agent" || job.RunsOn != "ubuntu-24.04" || job.TimeoutMinutes != 40 {
 		t.Fatal("partner lane must be a bounded dispatch-only hosted job")
 	}
 	const built, published = "${{ !inputs.partner_published }}", "${{ inputs.partner_published }}"

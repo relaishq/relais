@@ -223,6 +223,32 @@ media statuses, timing-undecided rows, untrusted caller event counts and the clo
 selection cause to the run page. It reads only `report.json` and
 `clock-selection-status.json` and never changes the job result.
 
+### Rehearsal images
+
+Hosted runners share IP addresses, and public registries limit anonymous pulls
+per address ([#593](https://github.com/relaishq/relais/issues/593)). A normal
+rehearsal run therefore pulls no image. `internal/operatorrehearsal/assets/images.txt`
+pins the two registry images, the Amazon Linux base and the Valkey store, by
+digest. Every job in `operator-rehearsal.yml` first runs
+`.github/actions/rehearsal-images`:
+
+- On a cache hit it runs `docker load`. The cache key contains the hash of
+  `images.txt`, so new pins never match an old entry.
+- On a miss it pulls both images by digest, tags them, and saves one archive.
+
+The host build and the store refer to the tag, because `docker load` restores
+tags but not registry digests. With the runner's default Docker builder, `FROM`
+prefers a local tag. The build still installs packages from the Amazon Linux
+package mirror.
+
+A failure in the action does not fail the job. Boot checks each tag and pulls a
+missing image by digest, with the retry and classification described below.
+
+PR runs can read the cache of `main`; a cache that a PR saves stays with that PR.
+The nightly run on `main` reads the entry daily, which keeps it inside the 7-day
+retention. To change an image, edit `images.txt` and the tag in
+`assets/Dockerfile` or `storeImage`; a test compares them.
+
 ## One automatic rehearsal rerun
 
 `operator-rehearsal-flake-rerun.yml` handles failed `Operator rehearsal` runs
@@ -266,11 +292,12 @@ be empty. Calibration must be unstarted: failed with only
 window. This signature covers clock selection failure before any gate or caller
 work starts.
 
-`registry-rate-limit-flake` covers a base image metadata request or the store
-image pull that returns HTTP 429. Boot waits 30 seconds and retries the image
-build or the pull once. The pull is a separate `docker pull` step, so a failed
-pull prints its redacted output; it retries any confirmed pull failure once. If
-the registry rate-limits the last attempt, the four-gate report records
+`registry-rate-limit-flake` covers an image pull or a base image metadata request
+that returns HTTP 429. Boot pulls only an image that has no local tag. It waits
+30 seconds and retries the pull or the image build once. The pull is a separate
+`docker pull` step, so a failed pull prints its redacted output; it retries any
+confirmed pull failure once. If the registry rate-limits the last attempt, the
+four-gate report records
 `boot-failed` and `registry-rate-limited`. The rerun rule requires confirmed cleanup and an
 unstarted calibration, with no latch, uncertainty, or evidence of later work.
 The failure list must contain only those two errors and the expected failures
