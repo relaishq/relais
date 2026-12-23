@@ -425,6 +425,57 @@ func TestErrorsAndKey(t *testing.T) {
 	})
 }
 
+// OpenAI checks the delegation settings after session.started. When it refuses
+// them, the call goes on and the application gets a warning with its own code.
+func TestBackendSettingsRejectedKeepsSession(t *testing.T) {
+	h := newHarness(t, gptlivefake.Options{Fault: gptlivefake.FaultErrorAfterStarted, ErrorCode: "responses_validation_failed"}, Config{})
+	s, f := h.open(t)
+	if f != nil {
+		t.Fatalf("open: %+v", f)
+	}
+	var warnings []string
+	if !realtimetest.WaitFor(3*time.Second, func() bool {
+		warnings = nil
+		for _, e := range h.sink.Events() {
+			if e.Event.Kind == realtime.EventWarning {
+				warnings = append(warnings, e.Event.Warning)
+			}
+		}
+		return len(warnings) > 0
+	}) {
+		t.Fatal("no warning event")
+	}
+	if len(warnings) != 1 || warnings[0] != "rejected_backend_settings" {
+		t.Fatalf("warnings %q", warnings)
+	}
+	audioReaches(t, h, s)
+	s.Close()
+	if r := s.Result(); r.Failure != nil || !r.Usage.Confirmed {
+		t.Fatalf("result %+v", r)
+	}
+	all := h.logs.String()
+	for _, e := range h.sink.Events() {
+		all += fmt.Sprintf("%+v\n", e.Event)
+	}
+	if strings.Contains(all, "fake error") { // the fake's error.message
+		t.Fatalf("the vendor's message leaked:\n%s", all)
+	}
+}
+
+// OpenAI documents idle_timeout_s only for sessions with a speech wake policy,
+// which the adapter never sends, so the option is refused before any create.
+func TestIdleTimeoutRefused(t *testing.T) {
+	h := newHarness(t, gptlivefake.Options{}, Config{})
+	s, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Vendor: json.RawMessage(`{"idle_timeout_s":30}`)}, h.sink)
+	if err == nil {
+		s.Close()
+	}
+	var f *realtime.Failure
+	if !errors.As(err, &f) || f.Reason != realtime.ReasonRejected || f.Code != "vendor_settings" || h.fake.Requests() != 0 {
+		t.Fatalf("error %v, %d requests", err, h.fake.Requests())
+	}
+}
+
 // Gate 9: a hostile 307 to another host gets no request, so no key.
 func TestHostileRedirectGetsNoKey(t *testing.T) {
 	var hits atomic.Int32
