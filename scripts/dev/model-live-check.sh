@@ -10,9 +10,30 @@
 # Live mode reads the key from RELAIS_LIVE_KEY_FILE (default
 # .relais-local/openai-live.env), a KEY=value line: OPENAI_API_KEY,
 # RELAIS_MODEL_API_KEY, or the file's only such line. The key goes only
-# into the test process's environment, which removes it once read. Spend
-# guards are in the test: at most 8 creates, 90 s per model session and
-# 10 minutes per run; any hit closes every session and fails the run.
+# into the test process's environment, which removes it once read.
+#
+# Exit status: 0 when every step passed; 3 when a report file held a secret
+# (that file is deleted); otherwise non-zero, with one "step" line per
+# scenario that tells a bridge failure from a model that did not answer or
+# did not recall.
+#
+# SPEND. There is no dollar guarantee here. The outer limit is the budget
+# of the vendor project that owns the key; set it before a live run.
+#   What this check bounds: at most 8 creates (a clean run needs 5). Each
+#   session is closed at most 90 s after its create, closing included, and
+#   the run ends within 10 minutes. Worst case 8 x 90 = 720 session-seconds,
+#   12 minutes. Ctrl-C, TERM and HUP close every open session first.
+#   What it cannot bound: a session the vendor keeps open after we lose it.
+#   That happens when a create's reply is lost, when a session never starts
+#   after its create, when the vendor does not confirm a close (the report
+#   counts these three), or when the test process dies without closing: kill
+#   -9, power loss, a fatal panic, or the 12 minute go test timeout. Such a
+#   session runs until the vendor ends it; its idle timeout does not.
+#   Model work the vendor does behind a session (hosted delegation) is
+#   billed apart from session time, and is not counted here.
+#
+# Negative controls: RELAIS_LIVE_CHECK_FAULT=silent|forget|reject|leak-key|
+# leak-token with --fake; each must fail.
 # Needs macOS say and ffmpeg with libopus. Uses no Redis.
 set -euo pipefail
 set +x
@@ -24,7 +45,7 @@ for arg in "$@"; do
   case $arg in
     --fake) mode=fake ;;
     --live) mode=live ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set /{/^#/p;}' "$0"; exit 0 ;;
     *) echo "model-live-check: unknown argument $arg" >&2; exit 2 ;;
   esac
 done
@@ -71,28 +92,71 @@ extra=$(printf '%s' "${GOFLAGS:-}" | sed -n 's/.*-tags=\([^ ]*\).*/\1/p')
 [[ -z $extra ]] || tags="$tags,$extra"
 (cd "$repo" && go test -c -tags "$tags" -o "$work/callharness.test" ./pkg/callharness)
 echo "model-live-check: $mode mode; report in $report"
-status=0
+
+# The run writes each secret it saw (the key, and tokens and ICE passwords of
+# create replies) to this pipe, so the scan can look for it and it is never
+# in a file or an argument.
+mkfifo -m 600 "$work/secrets"
+exec 3<>"$work/secrets"
+
+# The test runs in the background so that a signal reaches this script at
+# once. Bash starts it with SIGINT ignored, so every signal goes on as TERM.
+status=0 pid='' stopped=0
+forward() {
+  stopped=1
+  [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || true
+}
+trap forward INT TERM HUP
 (
   cd "$repo/pkg/callharness"
+  unset RELAIS_MODEL_API_KEY
+  export RELAIS_LIVE_CHECK_MODE=$mode RELAIS_LIVE_CHECK_REPORT=$report RELAIS_LIVE_CHECK_SECRETS=1
+  tests='^TestModelLiveCheck$|^TestModelLiveGuards$'
   if [[ $mode == live ]]; then
-    RELAIS_LIVE_CHECK_MODE=live RELAIS_LIVE_CHECK_REPORT="$report" RELAIS_MODEL_API_KEY="$key" \
-      "$work/callharness.test" -test.run '^TestModelLiveCheck$' -test.count 1 -test.timeout 12m -test.v
-  else
-    env -u RELAIS_MODEL_API_KEY RELAIS_LIVE_CHECK_MODE=fake RELAIS_LIVE_CHECK_REPORT="$report" \
-      "$work/callharness.test" -test.run '^TestModelLiveCheck$|^TestModelLiveGuards$' -test.count 1 -test.timeout 12m -test.v
+    export RELAIS_MODEL_API_KEY="$key"
+    tests='^TestModelLiveCheck$'
   fi
-) > "$report/test.log" 2>&1 || status=$?
+  exec "$work/callharness.test" -test.run "$tests" -test.count 1 -test.timeout 12m -test.failfast -test.v
+) > "$report/test.log" 2>&1 &
+pid=$!
+[[ $stopped -eq 0 ]] || forward
+while :; do
+  status=0
+  wait "$pid" || status=$?
+  kill -0 "$pid" 2>/dev/null || break # a signal ends wait early
+  echo "model-live-check: stopping; closing every model session" >&2
+done
 
-# Nothing written may hold the key, an Authorization header or SDP secrets.
-leak=0
-if [[ -n $key ]] && grep -rqF -- "$key" "$report"; then leak=1; fi
-if grep -rqiE 'authorization:|bearer [a-z0-9]|a=ice-pwd|a=fingerprint' "$report"; then leak=1; fi
+# Nothing written may hold the key, a token the run saw, an Authorization
+# header or SDP secrets. grep reads the secrets from a pipe. Any grep status
+# but 1 (no match) deletes the file: a scan that failed proves nothing.
+secrets=$key
 key=''
-if [[ $leak -ne 0 ]]; then
-  echo "model-live-check: the report directory holds secret material; delete $report" >&2
-  exit 3
+printf '\n.\n' >&3
+while IFS= read -r line <&3 && [[ $line != . ]]; do
+  [[ -z $line ]] || secrets+=$'\n'$line
+done
+exec 3>&-
+secrets=${secrets#$'\n'}
+leaked=0
+for file in "$report"/*; do
+  known=1 shaped=0
+  if [[ -n $secrets ]]; then # empty when the run failed before it began
+    known=0
+    printf '%s\n' "$secrets" | grep -aqF -f /dev/stdin -- "$file" || known=$?
+  fi
+  grep -aqiE 'authorization:|bearer [a-z0-9]|a=ice-pwd|a=fingerprint|(^|[^a-z0-9])(sk-|ek_)[a-z0-9_-]{8}' -- "$file" || shaped=$?
+  if [[ $known -ne 1 || $shaped -ne 1 ]]; then
+    rm -f -- "$file"
+    echo "model-live-check: deleted ${file##*/}: it held secret material" >&2
+    leaked=1
+  fi
+done
+secrets='' line=''
+if [[ -f $report/test.log ]]; then
+  grep -E '^(--- |ok|FAIL|PASS|panic:)|LIVE_(GUARD|CLOSED)' "$report/test.log" || true
 fi
-grep -E '^(--- |ok|FAIL|PASS)|LIVE_GUARD' "$report/test.log" || true
-[[ -f $report/report.txt ]] && cat "$report/report.txt"
+[[ ! -f $report/report.txt ]] || cat "$report/report.txt"
+[[ $leaked -eq 0 ]] || status=3
 echo "model-live-check: report in $report (exit $status)"
 exit "$status"

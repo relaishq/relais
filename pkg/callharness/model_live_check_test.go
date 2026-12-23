@@ -8,8 +8,9 @@ package callharness
 // with scripts/dev/model-live-check.sh. Five scenarios: the create contract,
 // one tenure through Relais, a planned move, a crash takeover and the
 // adapter opened directly. Spend guards live here, in code: a create cap, a
-// per-session cap and a whole-run cap; any hit closes every model session
-// and fails the run.
+// per-session cap and a whole-run cap, teardown included; any hit, SIGINT or
+// SIGTERM closes every model session and fails the run. So does a model that
+// never answers or does not recall the fact, once everything is measured.
 
 import (
 	"bytes"
@@ -19,12 +20,19 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -47,7 +55,12 @@ const (
 	liveModeEnv   = "RELAIS_LIVE_CHECK_MODE"   // fake or live
 	liveReportEnv = "RELAIS_LIVE_CHECK_REPORT" // the report directory
 	liveKeyEnv    = "RELAIS_MODEL_API_KEY"     // live mode only; unset once read
+	liveFaultEnv  = "RELAIS_LIVE_CHECK_FAULT"  // fake mode only: a negative control, see liveFaults
 	liveOrigin    = "https://api.openai.com"
+	// liveSecretsFD, when liveSecretsEnv is set, is a pipe to the script. It
+	// gets every secret the run saw, one per line, for the leak scan.
+	liveSecretsEnv = "RELAIS_LIVE_CHECK_SECRETS"
+	liveSecretsFD  = 3
 
 	liveFact = "My favorite color is teal. Please remember it."
 	liveAsk  = "What is my favorite color?"
@@ -56,7 +69,8 @@ const (
 	// transcript carries it into history even without input transcripts.
 	liveInstructions = "You are a voice assistant in an automated test call. Answer in one short sentence. " +
 		"When the caller tells you a fact, confirm it by repeating it. When the caller asks about an earlier fact, answer with it."
-	// liveVendor bounds a session the vendor keeps after a lost close.
+	// liveVendor is no spend bound: an idle GPT-Live session goes to standby,
+	// which stays open and billed.
 	liveVendor = `{"idle_timeout_s":60}`
 
 	liveFrame = 20 * time.Millisecond
@@ -65,9 +79,17 @@ const (
 	liveSilentBytes = 12
 	// liveQuiet ends a model turn: no speech packet for this long.
 	liveQuiet = 1500 * time.Millisecond
+
+	liveOpenTimeout  = 10 * time.Second
+	liveCloseTimeout = 15 * time.Second
+	// Teardown starts this long before a cap, so the cap holds with it: a
+	// session needs its close timeout, and the run may first have to wait
+	// for an open in flight. Each has 5 s to spare.
+	liveSessionTeardown = liveCloseTimeout + 5*time.Second
+	liveRunTeardown     = liveOpenTimeout + liveCloseTimeout + 5*time.Second
 )
 
-// liveLimits are the spend guards.
+// liveLimits are the spend guards. Both durations include teardown.
 type liveLimits struct {
 	creates      int
 	session, run time.Duration
@@ -83,6 +105,8 @@ var (
 	errCreateCap  = errors.New("live check guard: create cap reached")
 	errSessionCap = errors.New("live check guard: model session cap reached")
 	errRunCap     = errors.New("live check guard: run wall-time cap reached")
+	errStopped    = errors.New("live check guard: stopped by a signal")
+	errSecrets    = errors.New("live check guard: more secrets seen than the leak scan can take")
 	errGuardOpen  = realtime.NewFailure(realtime.ReasonRejected, "live_check_guard")
 )
 
@@ -98,41 +122,52 @@ func TestModelLiveCheck(t *testing.T) {
 	var r *liveRun
 	switch mode {
 	case "live":
-		key := realtime.NewKey(os.Getenv(liveKeyEnv))
+		key := os.Getenv(liveKeyEnv)
 		require.NoError(t, os.Unsetenv(liveKeyEnv))
-		require.False(t, key.Empty(), liveKeyEnv+" is required in live mode")
+		require.NotZero(t, len(key), liveKeyEnv+" is required in live mode") // the length: a failure must not print the key
 		endpoint, err := realtime.ParseEndpoint(liveOrigin)
 		require.NoError(t, err)
 		r = newLiveRun(t, endpoint, key, paidLimits, nil)
 	case "fake":
 		require.Empty(t, os.Getenv(liveKeyEnv), "fake mode never holds a vendor key")
-		r = newFakeLiveRun(t, paidLimits, true)
+		r = newFakeLiveRun(t, paidLimits, os.Getenv(liveFaultEnv))
 	default:
 		t.Fatalf("%s=%q: want fake or live", liveModeEnv, mode)
 	}
 	err := r.run()
 	require.NoError(t, r.write(dir, err))
-	require.NoError(t, err)
 	if r.fake != nil {
+		r.checkClosed(t)
+	}
+	for _, s := range r.rep.Steps {
+		if s.Result != stepOK {
+			t.Errorf("LIVE_STEP %s: %s: %s", s.Name, s.Result, s.Detail)
+		}
+	}
+	require.NoError(t, err)
+	if r.fake != nil && !t.Failed() {
 		r.checkFake(t)
 	}
 }
 
 // TestModelLiveGuards shows each spend guard failing a fake-mode run with
-// every model session closed. It never uses a vendor key.
+// every model session closed inside its cap. It never uses a vendor key.
 func TestModelLiveGuards(t *testing.T) {
+	// The session and run caps trip 3 s and 5 s after their start.
+	shortSession, shortRun := liveSessionTeardown+3*time.Second, liveRunTeardown+5*time.Second
 	for _, tc := range []struct {
 		name   string
 		limits liveLimits
-		speaks bool
+		fault  string
 		want   error
 	}{
-		{"session cap", liveLimits{creates: 8, session: 3 * time.Second, run: 2 * time.Minute}, false, errSessionCap},
-		{"create cap", liveLimits{creates: 1, session: 90 * time.Second, run: 2 * time.Minute}, true, errCreateCap},
-		{"run cap", liveLimits{creates: 8, session: 90 * time.Second, run: 5 * time.Second}, false, errRunCap},
+		{"session cap", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "silent", errSessionCap},
+		{"session cap, close unanswered", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "no-closed", errSessionCap},
+		{"create cap", liveLimits{creates: 1, session: 90 * time.Second, run: 2 * time.Minute}, "", errCreateCap},
+		{"run cap", liveLimits{creates: 8, session: 90 * time.Second, run: shortRun}, "silent", errRunCap},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newFakeLiveRun(t, tc.limits, tc.speaks)
+			r := newFakeLiveRun(t, tc.limits, tc.fault)
 			runErr := r.run()
 			require.ErrorIs(t, runErr, tc.want)
 			dir := t.TempDir()
@@ -142,21 +177,49 @@ func TestModelLiveGuards(t *testing.T) {
 			var rep liveReport
 			require.NoError(t, json.Unmarshal(raw, &rep))
 			require.Contains(t, rep.GuardTripped, tc.want.Error())
+			require.LessOrEqual(t, rep.WallSeconds, tc.limits.run.Seconds())
 			creates := r.guard.snapshot()
 			require.NotEmpty(t, creates)
 			require.LessOrEqual(t, len(creates), tc.limits.creates)
 			require.Equal(t, len(creates), r.fake.Requests(), "the guard counts every create it let through")
-			started := 0
-			for _, c := range creates {
-				require.False(t, c.doneAt.IsZero(), "every model session ended")
-				if !c.readyAt.IsZero() {
-					started++
-				}
-			}
-			require.Equal(t, started, r.fake.CloseRequests(), "every started model session got session.close")
-			t.Logf("LIVE_GUARD %s: run failed with %q; report guard_tripped=%q; creates=%d session.close=%d", tc.name, runErr, rep.GuardTripped, len(creates), r.fake.CloseRequests())
+			longest := r.checkClosed(t)
+			t.Logf("LIVE_GUARD %s: run failed with %q; report guard_tripped=%q; creates=%d longest session %.1f s of %.0f s; maybe open at vendor=%d",
+				tc.name, runErr, rep.GuardTripped, len(creates), longest.Seconds(), tc.limits.session.Seconds(), rep.Cost.MaybeOpenAtVendor)
 		})
 	}
+	t.Run("signal with several sessions open", func(t *testing.T) {
+		r := newFakeLiveRun(t, paidLimits, "silent")
+		ctx := r.guard.start()
+		defer r.guard.stop()
+		for i := range uint64(3) {
+			_, err := r.adapter.Open(ctx, realtime.OpenRequest{Scope: realtime.Scope{Call: "live-check-signal", Epoch: 1, Generation: i + 1}}, nopSink{})
+			require.NoError(t, err)
+		}
+		require.Zero(t, r.fake.CloseRequests())
+		r.guard.trip(errStopped)
+		require.ErrorIs(t, context.Cause(ctx), errStopped)
+		require.Equal(t, 3, r.fake.CloseRequests())
+		r.checkClosed(t)
+	})
+}
+
+// checkClosed holds a fake-mode run, however it ended, to the spend
+// contract: every session that started got session.close and ended inside
+// the session cap. It returns the longest session.
+func (r *liveRun) checkClosed(t *testing.T) time.Duration {
+	t.Helper()
+	started, longest := 0, time.Duration(0)
+	for _, c := range r.guard.snapshot() {
+		require.False(t, c.doneAt.IsZero(), "every model session ended")
+		longest = max(longest, c.doneAt.Sub(c.openAt))
+		if !c.readyAt.IsZero() {
+			started++
+		}
+	}
+	require.LessOrEqual(t, longest, r.guard.limits.session, "teardown is inside the session cap")
+	require.Equal(t, started, r.fake.CloseRequests(), "every started model session got session.close")
+	t.Logf("LIVE_CLOSED sessions started=%d, open when a guard tripped=%d, session.close seen by the fake=%d", started, r.guard.openAtTrip(), r.fake.CloseRequests())
+	return longest
 }
 
 // liveRun is one run of the check.
@@ -170,6 +233,7 @@ type liveRun struct {
 	// fake mode: the fake, and the turns it speaks, one per caller turn.
 	fake  *gptlivefake.Server
 	turns chan fakeTurn
+	fault string
 	rep   liveReport
 }
 
@@ -178,13 +242,14 @@ type fakeTurn struct {
 	transcripts []gptlivefake.Transcript
 }
 
-func newLiveRun(t *testing.T, endpoint realtime.Endpoint, key realtime.Key, limits liveLimits, fake *gptlivefake.Server) *liveRun {
+func newLiveRun(t *testing.T, endpoint realtime.Endpoint, key string, limits liveLimits, fake *gptlivefake.Server) *liveRun {
 	t.Helper()
-	a, err := gptlive.New(gptlive.Config{Endpoint: endpoint, Key: key})
+	a, err := gptlive.New(gptlive.Config{Endpoint: endpoint, Key: realtime.NewKey(key), OpenTimeout: liveOpenTimeout, CloseTimeout: liveCloseTimeout})
 	require.NoError(t, err)
 	r := &liveRun{t: t, fake: fake}
 	r.guard = newLiveGuard(limits)
-	a.CaptureCreateReplies(r.guard.reply)
+	r.guard.secrets.Add(key)
+	a.CaptureCreateReplies(r.guard.secrets, r.guard.reply)
 	r.adapter = liveAdapter{Adapter: a, guard: r.guard}
 	r.fact, r.ask, r.silence = liveClips(t)
 	mode := "live"
@@ -196,16 +261,36 @@ func newLiveRun(t *testing.T, endpoint realtime.Endpoint, key realtime.Key, limi
 	return r
 }
 
+// Fake-mode faults, the negative controls:
+//
+//	silent      the model never speaks
+//	forget      the model answers, but never recalls the fact
+//	reject      the second create gets a 400 with a canary in every field
+//	no-closed   the model ignores session.close (guards test only)
+//	leak-key    the run writes its key to the log
+//	leak-token  the run writes an ephemeral token of a create reply to the log
+var liveFaults = []string{"", "silent", "forget", "reject", "no-closed", "leak-key", "leak-token"}
+
+const (
+	liveTokenCanary  = "ephemeral-canary-0123456789"
+	liveRejectCanary = "sk-canary_reflected_0123456789"
+)
+
 // newFakeLiveRun starts the loopback fake. A speaking fake answers each
 // caller turn with voiced Opus and transcripts; the recall answer names the
-// fact, so the check's recall path runs. A silent fake never speaks.
-func newFakeLiveRun(t *testing.T, limits liveLimits, speaks bool) *liveRun {
+// fact, so the check's recall path runs.
+func newFakeLiveRun(t *testing.T, limits liveLimits, fault string) *liveRun {
 	t.Helper()
+	require.Contains(t, liveFaults, fault, liveFaultEnv)
+	speaks := fault != "silent" && fault != "no-closed"
 	turns := make(chan fakeTurn, 1)
 	stop := make(chan struct{})
 	var mu sync.Mutex
 	pending := map[int][]gptlivefake.Transcript{}
 	opts := gptlivefake.Options{Key: modelTestKey, OutputInterval: liveFrame, UsageSeconds: 15}
+	if fault == "no-closed" {
+		opts.Fault = gptlivefake.FaultNoClosed
+	}
 	if speaks {
 		opts.OutputFor = func(create int) [][]byte {
 			select {
@@ -228,13 +313,60 @@ func newFakeLiveRun(t *testing.T, limits liveLimits, speaks bool) *liveRun {
 	require.NoError(t, err)
 	t.Cleanup(fake.Close)
 	t.Cleanup(func() { close(stop) })
-	endpoint, err := realtime.LoopbackTestEndpoint(fake.URL)
+	origin := fake.URL
+	if fault == "reject" || fault == "leak-token" {
+		origin = liveFaultProxy(t, fake.URL, fault)
+	}
+	endpoint, err := realtime.LoopbackTestEndpoint(origin)
 	require.NoError(t, err)
-	r := newLiveRun(t, endpoint, realtime.NewKey(modelTestKey), limits, fake)
+	r := newLiveRun(t, endpoint, modelTestKey, limits, fake)
+	r.fault = fault
 	if speaks {
 		r.turns = turns
 	}
 	return r
+}
+
+// liveFaultProxy stands in front of the fake and changes one reply.
+func liveFaultProxy(t *testing.T, origin, fault string) string {
+	t.Helper()
+	target, err := url.Parse(origin)
+	require.NoError(t, err)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if fault != "leak-token" {
+			return nil
+		}
+		var reply map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+			return err
+		}
+		reply["client_secret"] = map[string]any{"value": liveTokenCanary, "expires_at": 1}
+		b, err := json.Marshal(reply)
+		if err != nil {
+			return err
+		}
+		resp.Body, resp.ContentLength = io.NopCloser(bytes.NewReader(b)), int64(len(b))
+		resp.Header.Set("Content-Length", fmt.Sprint(len(b)))
+		return nil
+	}
+	var creates atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if creates.Add(1) != 2 || fault != "reject" {
+			proxy.ServeHTTP(w, req)
+			return
+		}
+		_, _ = io.Copy(io.Discard, req.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+			"type": "invalid_request_error " + modelTestKey, "code": "invalid_value_" + liveRejectCanary,
+			"param":   "session.input[0].content " + liveRejectCanary,
+			"message": "Invalid value 'output_text' for session.input[0].content; key " + liveRejectCanary + ". " + strings.Repeat("long ", 200),
+		}})
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
 }
 
 // run runs every scenario in order and stops at the first error. Every
@@ -245,6 +377,9 @@ func (r *liveRun) run() (err error) {
 	defer func() {
 		r.guard.closeAll()
 		r.guard.stop()
+		if tripped := r.guard.err(); tripped != nil && !errors.Is(err, tripped) {
+			err = errors.Join(tripped, err)
+		}
 		r.rep.FinishedAt = time.Now().UTC()
 		r.rep.WallSeconds = r.rep.FinishedAt.Sub(r.rep.StartedAt).Seconds()
 	}()
@@ -276,6 +411,16 @@ func (r *liveRun) harness(notices chan agent.ResumeNotice, buffer *relay.BufferC
 	return h, store, err
 }
 
+// closeHarness ends a scenario. After an error it first closes the model
+// sessions: closing the workers cancels a create in flight, and a create
+// whose reply is lost can leave a session at the vendor.
+func (r *liveRun) closeHarness(h *Harness, err error) {
+	if err != nil {
+		r.guard.closeAll()
+	}
+	_ = h.Close()
+}
+
 // dial places a call on worker 0 and starts its microphone: silence until
 // a turn, as a browser would send.
 func (r *liveRun) dial(ctx context.Context, h *Harness) (*Call, string, *liveMic, error) {
@@ -296,13 +441,13 @@ func (r *liveRun) dial(ctx context.Context, h *Harness) (*Call, string, *liveMic
 }
 
 // moveScenarios: the create contract and one tenure, then a planned move.
-func (r *liveRun) moveScenarios(ctx context.Context) error {
+func (r *liveRun) moveScenarios(ctx context.Context) (err error) {
+	r.guard.setScenario("tenure")
 	h, store, err := r.harness(nil, nil)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = h.Close() }()
-	r.guard.setScenario("tenure")
+	defer func() { r.closeHarness(h, err) }()
 	call, id, mic, err := r.dial(ctx, h)
 	if err != nil {
 		return err
@@ -354,17 +499,17 @@ func (r *liveRun) moveScenarios(ctx context.Context) error {
 
 // takeoverScenario: a tenure that makes the fact durable, then the owning
 // worker dies (the crash gate's in-process kill) and another takes over.
-func (r *liveRun) takeoverScenario(ctx context.Context) error {
+func (r *liveRun) takeoverScenario(ctx context.Context) (err error) {
+	r.guard.setScenario("takeover_tenure")
 	defer workerprobe.Enable()()
 	notices := make(chan agent.ResumeNotice, 4)
 	h, store, err := r.harness(notices, &relay.BufferConfig{Window: 20 * time.Second})
 	if err != nil {
 		return err
 	}
-	defer func() { _ = h.Close() }()
+	defer func() { r.closeHarness(h, err) }()
 	rep := &liveTakeoverReport{}
 	r.rep.CrashTakeover = rep
-	r.guard.setScenario("takeover_tenure")
 	call, id, mic, err := r.dial(ctx, h)
 	if err != nil {
 		return err
@@ -432,7 +577,8 @@ func (r *liveRun) takeoverScenario(ctx context.Context) error {
 // fact, for a latency baseline.
 func (r *liveRun) directScenario(ctx context.Context) error {
 	r.guard.setScenario("direct")
-	s, err := r.adapter.Open(ctx, realtime.OpenRequest{Scope: realtime.Scope{Call: "live-check-direct", Epoch: 1, Generation: 1},
+	// Not canceled with the run: see closeHarness. The open has its own timeout.
+	s, err := r.adapter.Open(context.WithoutCancel(ctx), realtime.OpenRequest{Scope: realtime.Scope{Call: "live-check-direct", Epoch: 1, Generation: 1},
 		Instructions: liveInstructions, Vendor: json.RawMessage(liveVendor)}, nopSink{})
 	if err != nil {
 		return fmt.Errorf("direct open: %w", err)
@@ -465,9 +611,13 @@ func (r *liveRun) factTurn() fakeTurn {
 }
 
 func (r *liveRun) recallTurn() fakeTurn {
+	answer := "Your favorite color is teal."
+	if r.fault == "forget" {
+		answer = "I do not know your favorite color."
+	}
 	return fakeTurn{speech: r.ask[:min(50, len(r.ask))], transcripts: []gptlivefake.Transcript{
 		{Delta: liveAsk, StartMS: 0, EndMS: 1500},
-		{Output: true, Delta: "Your favorite color is teal.", StartMS: 1700, EndMS: 3000},
+		{Output: true, Delta: answer, StartMS: 1700, EndMS: 3000},
 	}}
 }
 
@@ -553,10 +703,8 @@ func (r *liveRun) contract() liveContract {
 	if c.reply != nil {
 		k.HTTPStatus = c.reply.Status
 		k.CreateMS = liveMS(c.reply.Elapsed)
-		if c.reply.Status != 201 {
-			k.VendorError = &liveVendorError{Type: c.reply.Type, Code: c.reply.Code, Param: c.reply.Param, Message: c.reply.Message}
-		}
 	}
+	k.VendorError = c.vendorError()
 	if c.failure != nil {
 		k.FailureReason, k.FailureCode = c.failure.Reason, c.failure.Code
 	}
@@ -564,6 +712,98 @@ func (r *liveRun) contract() liveContract {
 		k.FakeSawDelegation = r.fake.Creates()[0].Delegation
 	}
 	return k
+}
+
+// Step results. "bridge failed" is this side, or a create the vendor
+// refused; the model results mean the bridge did its part.
+const (
+	stepOK          = "ok"
+	stepBridge      = "bridge failed"
+	stepNoAnswer    = "model did not answer"
+	stepUnconfirmed = "model answer unconfirmed"
+	stepNoRecall    = "model did not recall"
+	stepStopped     = "stopped by a guard"
+	stepNotRun      = "not run"
+)
+
+// steps judges the measured run, one result per scenario. runErr ended the
+// run in the guard's current scenario.
+func (r *liveRun) steps(runErr error) []liveStep {
+	steps := []liveStep{{Name: "create contract"}, {Name: "tenure"}, {Name: "planned move"}, {Name: "crash takeover"}, {Name: "direct baseline"}}
+	ended := len(steps)
+	if runErr != nil {
+		ended = map[string]int{"tenure": 1, "move": 2, "takeover_tenure": 3, "takeover": 3, "direct": 4}[r.guard.currentScenario()]
+		if ended == 1 && !r.rep.CreateContract.SessionStarted {
+			ended = 0
+		}
+	}
+	for i := range steps {
+		s := &steps[i]
+		switch {
+		case i > ended:
+			s.Result = stepNotRun
+		case i == ended:
+			s.Result, s.Detail = stepBridge, runErr.Error()
+			if r.guard.err() != nil {
+				s.Result = stepStopped
+			}
+		case i == 0:
+			s.Result = stepOK // the run goes on only from a started session
+		case i == 1:
+			s.Result, s.Detail = judgeTurn(r.rep.Tenure, true)
+		case i == 2:
+			m := r.rep.PlannedMove
+			s.Result, s.Detail = judgeRecall(r.rep.Tenure, m.FactDurable, m.HistoryHasFact, m.Turn, m.RecallTeal)
+		case i == 3:
+			c := r.rep.CrashTakeover
+			if s.Result, s.Detail = judgeTurn(c.Tenure, true); s.Result == stepOK {
+				s.Result, s.Detail = judgeRecall(c.Tenure, c.FactDurable, c.HistoryHasFact, c.Turn, c.RecallTeal)
+			}
+		case i == 4:
+			s.Result, s.Detail = judgeTurn(r.rep.DirectBaseline.Turn, false)
+		}
+	}
+	return steps
+}
+
+// judgeTurn: an answer is speech-sized packets and an assistant transcript.
+// Packet size alone does not prove speech.
+func judgeTurn(t *liveTurn, relayed bool) (result, detail string) {
+	spoke, text := t.ToFirstModelSpeechMS != nil, t.AssistantTranscript != ""
+	switch {
+	case !spoke && !text:
+		return stepNoAnswer, "no speech packet and no assistant transcript after the caller spoke"
+	case relayed && t.ToFirstModelAudioMS != nil && t.ToFirstAudioAtCallerMS == nil:
+		return stepBridge, "model audio reached the worker but not the caller"
+	case !text:
+		return stepUnconfirmed, "speech-sized packets but no assistant transcript"
+	case !spoke:
+		return stepUnconfirmed, "an assistant transcript but no speech-sized packet"
+	}
+	return stepOK, ""
+}
+
+// judgeRecall judges the question asked after a move or a takeover. If the
+// tenure's transcripts held the fact, storing it and sending it to the new
+// session was the bridge's job.
+func judgeRecall(tenure *liveTurn, durable, sent bool, ask *liveTurn, recalled bool) (result, detail string) {
+	said := strings.Contains(strings.ToLower(tenure.UserTranscript+" "+tenure.AssistantTranscript), liveWord)
+	switch {
+	case said && !durable:
+		return stepBridge, "the fact was in a transcript but not in the stored history within 15 s"
+	case said && !sent:
+		return stepBridge, "the fact was in a transcript but not in the history sent to the new session"
+	}
+	if result, detail = judgeTurn(ask, true); result != stepOK {
+		return result, detail
+	}
+	switch {
+	case !recalled && !sent:
+		return stepNoRecall, "no transcript of the first session held the fact, so the new session never got it"
+	case !recalled:
+		return stepNoRecall, "the new session got the fact in its history, and its answer does not name it"
+	}
+	return stepOK, ""
 }
 
 // checkFake holds a fake-mode run to every field the paid run must fill.
@@ -605,17 +845,26 @@ func (r *liveRun) checkFake(t *testing.T) {
 
 // write records the report as JSON and short text in dir.
 func (r *liveRun) write(dir string, runErr error) error {
-	r.rep.Outcome = "ok"
-	if runErr != nil {
-		r.rep.Outcome = runErr.Error()
-	}
 	if err := r.guard.err(); err != nil {
 		r.rep.GuardTripped = err.Error()
 	}
 	if r.rep.CreateContract.DelegationSent == "" {
 		r.rep.CreateContract = r.contract()
 	}
+	r.rep.Steps = r.steps(runErr)
+	r.rep.Outcome = "ok"
+	if runErr != nil {
+		r.rep.Outcome = "failed: " + runErr.Error()
+	} else if slices.ContainsFunc(r.rep.Steps, func(s liveStep) bool { return s.Result != stepOK }) {
+		r.rep.Outcome = "failed: see the steps"
+	}
 	r.rep.Cost, r.rep.Creates = r.guard.cost()
+	switch r.fault {
+	case "leak-key":
+		r.t.Log(modelTestKey)
+	case "leak-token":
+		r.t.Log(liveTokenCanary)
+	}
 	r.rep.NotObservable = []string{
 		"vendor-side billing start and end of each session; vendor usage is only what session.closed reports",
 		"whether the vendor kept the crashed owner's session alive after our side stopped: the in-process kill closes it with session.close, which a real SIGKILL would not send",
@@ -807,9 +1056,11 @@ func (nopSink) Event(realtime.Scope, realtime.Event)  {}
 
 // liveGuard enforces the spend guards and records every create.
 type liveGuard struct {
-	limits liveLimits
-	cancel context.CancelCauseFunc
-	timer  *time.Timer
+	limits  liveLimits
+	secrets *gptlive.LiveSecrets
+	cancel  context.CancelCauseFunc
+	timer   *time.Timer
+	signals chan os.Signal
 
 	// inflight counts Opens between admit and opened; closeAll waits for
 	// them, so a session that starts during a trip is closed too.
@@ -819,6 +1070,7 @@ type liveGuard struct {
 	scenario string
 	creates  []*liveCreate
 	tripped  error
+	open     int  // sessions open when a guard tripped
 	closed   bool // closeAll ran: no further create is admitted
 }
 
@@ -856,20 +1108,58 @@ type liveFragment struct {
 
 type liveCreateKey struct{}
 
-func newLiveGuard(limits liveLimits) *liveGuard { return &liveGuard{limits: limits} }
+func newLiveGuard(limits liveLimits) *liveGuard {
+	g := &liveGuard{limits: limits, signals: make(chan os.Signal, 1)}
+	var pipe *os.File
+	if os.Getenv(liveSecretsEnv) != "" {
+		syscall.CloseOnExec(liveSecretsFD) // say and ffmpeg must not hold it
+		pipe = secretsPipe()
+	}
+	noted := 0
+	g.secrets = gptlive.NewLiveSecrets(func(secret string) {
+		if pipe == nil {
+			return
+		}
+		// The script reads the pipe after the run, so all of it must fit in
+		// the pipe's buffer. A prefix is enough to find a long token.
+		secret = secret[:min(len(secret), 256)]
+		if noted += len(secret) + 1; noted > 8<<10 {
+			go g.trip(errSecrets)
+			return
+		}
+		if _, err := pipe.WriteString(secret + "\n"); err != nil {
+			go g.trip(fmt.Errorf("%w: %w", errSecrets, err))
+		}
+	})
+	return g
+}
 
-// start begins the run's wall-time cap and returns the run context, which
-// ends with the guard's cause when any guard trips.
+// secretsPipe is one file for the whole process: a second os.File on the
+// descriptor would close it under the first when collected.
+var secretsPipe = sync.OnceValue(func() *os.File { return os.NewFile(liveSecretsFD, "secrets") })
+
+// start begins the run's wall-time cap, takes over SIGINT, SIGTERM and
+// SIGHUP, and returns the run context, which ends with the guard's cause
+// when any guard trips.
 func (g *liveGuard) start() context.Context {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	g.mu.Lock()
 	g.cancel = cancel
-	g.timer = time.AfterFunc(g.limits.run, func() { g.trip(errRunCap) })
+	g.timer = time.AfterFunc(g.limits.run-liveRunTeardown, func() { g.trip(errRunCap) })
 	g.mu.Unlock()
+	signal.Notify(g.signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		select {
+		case <-g.signals:
+			g.trip(errStopped)
+		case <-ctx.Done():
+		}
+	}()
 	return ctx
 }
 
 func (g *liveGuard) stop() {
+	signal.Stop(g.signals)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.timer != nil {
@@ -884,6 +1174,18 @@ func (g *liveGuard) setScenario(s string) {
 	g.mu.Lock()
 	g.scenario = s
 	g.mu.Unlock()
+}
+
+func (g *liveGuard) currentScenario() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.scenario
+}
+
+func (g *liveGuard) openAtTrip() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.open
 }
 
 func (g *liveGuard) err() error {
@@ -901,6 +1203,11 @@ func (g *liveGuard) trip(cause error) {
 		return
 	}
 	g.tripped = cause
+	for _, c := range g.creates {
+		if c.session != nil && c.doneAt.IsZero() {
+			g.open++
+		}
+	}
 	cancel := g.cancel
 	g.mu.Unlock()
 	if cancel != nil {
@@ -910,30 +1217,23 @@ func (g *liveGuard) trip(cause error) {
 }
 
 // closeAll admits no further create, closes every model session
-// (session.close) and waits until each one's end is recorded. Close is
-// idempotent.
+// (session.close) and waits until each one's end is recorded. It does not
+// wait for an open in flight before it closes the others; opened closes a
+// session that starts late. Close is idempotent.
 func (g *liveGuard) closeAll() {
 	g.mu.Lock()
 	g.closed = true
-	g.mu.Unlock()
-	g.inflight.Wait()
-	g.mu.Lock()
-	var sessions []realtime.Session
-	var ended []chan struct{}
 	for _, c := range g.creates {
 		if c.session != nil {
-			sessions = append(sessions, c.session)
-			ended = append(ended, c.ended)
+			go c.session.Close()
 		}
 	}
 	g.mu.Unlock()
-	var wg sync.WaitGroup
-	for _, s := range sessions {
-		wg.Go(s.Close)
-	}
-	wg.Wait()
-	for _, e := range ended {
-		<-e
+	g.inflight.Wait()
+	for _, c := range g.snapshot() {
+		if c.session != nil {
+			<-c.ended
+		}
 	}
 }
 
@@ -950,7 +1250,7 @@ func (g *liveGuard) admit(req realtime.OpenRequest) (*liveCreate, error) {
 		return nil, errGuardOpen
 	}
 	c := &liveCreate{scenario: g.scenario, generation: req.Scope.Generation, epoch: req.Scope.Epoch, history: slices.Clone(req.History), openAt: time.Now()}
-	c.timer = time.AfterFunc(g.limits.session, func() {
+	c.timer = time.AfterFunc(g.limits.session-liveSessionTeardown, func() {
 		g.trip(fmt.Errorf("%w (%s, %s generation %d)", errSessionCap, g.limits.session, c.scenario, c.generation))
 	})
 	g.creates = append(g.creates, c)
@@ -993,7 +1293,7 @@ func (g *liveGuard) opened(c *liveCreate, s realtime.Session, err error) {
 		g.mu.Lock()
 		c.doneAt = time.Now()
 		c.timer.Stop()
-		c.closeFailure = result.Failure
+		c.closeFailure = result.Failure // masked: s is a liveSession
 		if result.Usage.Confirmed || !c.usage.Confirmed {
 			c.usage = result.Usage
 		}
@@ -1132,6 +1432,24 @@ func (c liveCreate) text(speaker realtime.Speaker, t time.Time) string {
 	return strings.TrimSpace(b.String())
 }
 
+// vendorError is a refused create's reply, or nil.
+func (c liveCreate) vendorError() *liveVendorError {
+	if c.reply == nil || c.reply.Status == http.StatusCreated {
+		return nil
+	}
+	return &liveVendorError{Type: c.reply.Type, Code: c.reply.Code, Param: c.reply.Param, Message: c.reply.Message}
+}
+
+// maybeOpenAtVendor: the vendor may have started, or kept, a session this
+// side could not close: no usable reply or no start after a 201, or no
+// session.closed with usage.
+func (c liveCreate) maybeOpenAtVendor() bool {
+	if !c.readyAt.IsZero() {
+		return !c.usage.Confirmed
+	}
+	return c.reply != nil && c.reply.Status == http.StatusCreated || c.failure != nil && c.failure.Reason == realtime.ReasonBillingUncertain
+}
+
 func (c liveCreate) result() string {
 	if c.doneAt.IsZero() {
 		return "open"
@@ -1155,12 +1473,26 @@ func (a liveAdapter) Open(ctx context.Context, req realtime.OpenRequest, sink re
 	}
 	s, err := a.Adapter.Open(context.WithValue(ctx, liveCreateKey{}, c), req, liveSink{next: sink, guard: a.guard, c: c})
 	if err != nil {
+		var f *realtime.Failure
+		if errors.As(err, &f) {
+			err = maskFailure(a.guard.secrets, f)
+		}
 		a.guard.opened(c, nil, err)
 		return nil, err
 	}
 	ls := &liveSession{Session: s, guard: a.guard, c: c}
 	a.guard.opened(c, ls, nil)
 	return ls, nil
+}
+
+// maskFailure returns f with its code masked. The capture copies vendor
+// codes into failures, so liveAdapter, liveSession and liveSink pass each
+// one through here before the bridge, a log or the report sees it.
+func maskFailure(secrets *gptlive.LiveSecrets, f *realtime.Failure) *realtime.Failure {
+	if f == nil {
+		return nil
+	}
+	return &realtime.Failure{Reason: f.Reason, Retryable: f.Retryable, Code: secrets.Mask(f.Code)}
 }
 
 type liveSession struct {
@@ -1178,6 +1510,12 @@ func (s *liveSession) WriteAudio(p realtime.Packet) bool {
 		s.guard.mu.Unlock()
 	}
 	return ok
+}
+
+func (s *liveSession) Result() realtime.Result {
+	result := s.Session.Result()
+	result.Failure = maskFailure(s.guard.secrets, result.Failure)
+	return result
 }
 
 func (s *liveSession) Close() {
@@ -1205,6 +1543,8 @@ func (s liveSink) Audio(scope realtime.Scope, p realtime.Packet) {
 func (s liveSink) KeyframeRequest(scope realtime.Scope) { s.next.KeyframeRequest(scope) }
 
 func (s liveSink) Event(scope realtime.Scope, e realtime.Event) {
+	e.Warning, e.Failure = s.guard.secrets.Mask(e.Warning), maskFailure(s.guard.secrets, e.Failure)
+	e.ProviderSessionID = s.guard.secrets.Mask(e.ProviderSessionID)
 	s.guard.mu.Lock()
 	switch e.Kind {
 	case realtime.EventReady:
@@ -1258,6 +1598,10 @@ func (g *liveGuard) cost() (liveCost, []liveCreateReport) {
 		if c.failure != nil {
 			rep.OpenFailure = c.failure.Reason + "/" + c.failure.Code
 		}
+		rep.VendorError = c.vendorError()
+		if rep.MaybeOpenAtVendor = c.maybeOpenAtVendor(); rep.MaybeOpenAtVendor {
+			cost.MaybeOpenAtVendor++
+		}
 		reports = append(reports, rep)
 	}
 	return cost, reports
@@ -1273,6 +1617,7 @@ type liveReport struct {
 	FinishedAt     time.Time           `json:"finished_at"`
 	WallSeconds    float64             `json:"wall_seconds"`
 	Outcome        string              `json:"outcome"`
+	Steps          []liveStep          `json:"steps"`
 	GuardTripped   string              `json:"guard_tripped,omitempty"`
 	Limits         liveLimitsReport    `json:"limits"`
 	CreateContract liveContract        `json:"create_contract"`
@@ -1283,6 +1628,12 @@ type liveReport struct {
 	Cost           liveCost            `json:"cost"`
 	Creates        []liveCreateReport  `json:"creates"`
 	NotObservable  []string            `json:"not_observable"`
+}
+
+type liveStep struct {
+	Name   string `json:"name"`
+	Result string `json:"result"`
+	Detail string `json:"detail,omitempty"`
 }
 
 type liveLimitsReport struct {
@@ -1370,6 +1721,7 @@ type liveCost struct {
 	SessionSecondsTotal     float64                      `json:"session_seconds_total"`
 	VendorUsageSecondsTotal float64                      `json:"vendor_usage_seconds_total"`
 	UsageConfirmed          int                          `json:"sessions_with_vendor_usage"`
+	MaybeOpenAtVendor       int                          `json:"sessions_maybe_open_at_vendor"`
 	PerScenario             map[string]*liveScenarioCost `json:"per_scenario"`
 }
 
@@ -1380,22 +1732,24 @@ type liveScenarioCost struct {
 }
 
 type liveCreateReport struct {
-	Scenario             string  `json:"scenario"`
-	Generation           uint64  `json:"generation"`
-	Epoch                uint64  `json:"epoch"`
-	HTTPStatus           int     `json:"http_status"`
-	CreateMS             int64   `json:"create_ms"`
-	OpenToReadyMS        int64   `json:"open_to_ready_ms"`
-	OpenFailure          string  `json:"open_failure,omitempty"`
-	ProviderSessionID    string  `json:"provider_session_id,omitempty"`
-	HistoryItems         int     `json:"history_items"`
-	HistoryHasFact       bool    `json:"history_has_fact"`
-	CallerPacketsToModel int     `json:"caller_packets_to_model"`
-	ModelPacketsOut      int     `json:"model_packets_out"`
-	SessionSeconds       float64 `json:"session_seconds"`
-	VendorUsageSeconds   float64 `json:"vendor_usage_seconds"`
-	UsageConfirmed       bool    `json:"vendor_usage_confirmed"`
-	Result               string  `json:"result"`
+	Scenario             string           `json:"scenario"`
+	Generation           uint64           `json:"generation"`
+	Epoch                uint64           `json:"epoch"`
+	HTTPStatus           int              `json:"http_status"`
+	CreateMS             int64            `json:"create_ms"`
+	OpenToReadyMS        int64            `json:"open_to_ready_ms"`
+	OpenFailure          string           `json:"open_failure,omitempty"`
+	VendorError          *liveVendorError `json:"vendor_error,omitempty"`
+	ProviderSessionID    string           `json:"provider_session_id,omitempty"`
+	HistoryItems         int              `json:"history_items"`
+	HistoryHasFact       bool             `json:"history_has_fact"`
+	CallerPacketsToModel int              `json:"caller_packets_to_model"`
+	ModelPacketsOut      int              `json:"model_packets_out"`
+	SessionSeconds       float64          `json:"session_seconds"`
+	VendorUsageSeconds   float64          `json:"vendor_usage_seconds"`
+	UsageConfirmed       bool             `json:"vendor_usage_confirmed"`
+	MaybeOpenAtVendor    bool             `json:"maybe_open_at_vendor"`
+	Result               string           `json:"result"`
 }
 
 func (r liveReport) text() string {
@@ -1403,13 +1757,18 @@ func (r liveReport) text() string {
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	p("Relais model live check (%s mode, %s, %s)", r.Mode, r.Adapter, r.Model)
 	p("outcome: %s; wall %.1f s; guard: %s", r.Outcome, r.WallSeconds, or(r.GuardTripped, "not tripped"))
+	for _, s := range r.Steps {
+		p("step %s: %s%s", s.Name, s.Result, strings.TrimSuffix(": "+s.Detail, ": "))
+	}
 	k := r.CreateContract
 	p("1 create contract: delegation=%s http=%d create=%d ms started=%v session=%s", k.DelegationSent, k.HTTPStatus, k.CreateMS, k.SessionStarted, k.ProviderSessionID)
 	if k.FailureReason != "" {
 		p("  failure: %s/%s", k.FailureReason, k.FailureCode)
 	}
-	if e := k.VendorError; e != nil {
-		p("  vendor error: type=%s code=%s param=%s message=%q", e.Type, e.Code, e.Param, e.Message)
+	for i, c := range r.Creates {
+		if e := c.VendorError; e != nil {
+			p("  create %d (%s) refused: http=%d type=%q code=%q param=%q message=%q", i+1, c.Scenario, c.HTTPStatus, e.Type, e.Code, e.Param, e.Message)
+		}
 	}
 	turn := func(name string, t *liveTurn) {
 		if t == nil {
@@ -1445,6 +1804,9 @@ func (r liveReport) text() string {
 	for _, name := range slices.Sorted(maps.Keys(r.Cost.PerScenario)) {
 		s := r.Cost.PerScenario[name]
 		p("  %s: %d creates, %.1f s measured, %.1f s vendor", name, s.Creates, s.SessionSeconds, s.VendorUsageSeconds)
+	}
+	if n := r.Cost.MaybeOpenAtVendor; n > 0 {
+		p("  WARNING: %d sessions may still be open and billed at the vendor; check its dashboard", n)
 	}
 	p("not observable: %s", strings.Join(r.NotObservable, "; "))
 	return b.String()
