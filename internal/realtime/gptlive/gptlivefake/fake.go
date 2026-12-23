@@ -132,6 +132,7 @@ type Create struct {
 	Delegation   string // session.delegation.type; empty when absent
 	Generation   uint64
 	Video        string // the video section's H.264 fmtp; empty without one
+	At           time.Time
 }
 
 type Server struct {
@@ -151,14 +152,28 @@ type Server struct {
 	sentClosed            int
 	connections           int
 	peers                 []*webrtc.PeerConnection
-	video                 map[int][]VideoPacket // by create, 1-based
+	audio                 map[int][]AudioPacket // by create, 1-based
+	spoken                map[int][]time.Time
+	video                 map[int][]VideoPacket
 	videoSSRC             map[int]uint32
+	closed                chan struct{}
+	speaking              sync.WaitGroup // Add only under mu and before closed
+}
+
+// AudioPacket is one packet of caller audio, as the fake received it. The
+// adapter keeps the caller's numbering at a fixed distance, so a step in Seq
+// is a packet the session never got.
+type AudioPacket struct {
+	Hash [32]byte
+	Seq  uint16
+	At   time.Time
 }
 
 // VideoPacket is one packet of caller video, as the fake received it.
 type VideoPacket struct {
 	SSRC   uint32
 	Packet realtime.Packet // Seq is the 16-bit RTP sequence number
+	At     time.Time
 }
 
 func New(opts Options) (*Server, error) {
@@ -187,7 +202,7 @@ func New(opts Options) (*Server, error) {
 	se.SetIncludeLoopbackCandidate(true)
 	se.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-	s := &Server{opts: opts, video: map[int][]VideoPacket{}, videoSSRC: map[int]uint32{}, api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))}
+	s := &Server{opts: opts, audio: map[int][]AudioPacket{}, spoken: map[int][]time.Time{}, video: map[int][]VideoPacket{}, videoSSRC: map[int]uint32{}, closed: make(chan struct{}), api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))}
 	s.http = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
 	s.http.Config.ConnState = func(_ net.Conn, st http.ConnState) {
 		if st == http.StateNew {
@@ -206,9 +221,22 @@ func (s *Server) Close() {
 	s.mu.Lock()
 	peers := s.peers
 	s.peers = nil
+	if !isClosed(s.closed) {
+		close(s.closed)
+	}
 	s.mu.Unlock()
 	for _, pc := range peers {
 		_ = pc.Close()
+	}
+	s.speaking.Wait()
+}
+
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -246,6 +274,22 @@ func (s *Server) CommandsBeforeStarted() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.commandsBeforeStarted
+}
+
+// Audio is the caller audio the create'th session (1-based) received after
+// session.started, in arrival order.
+func (s *Server) Audio(create int) []AudioPacket {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]AudioPacket(nil), s.audio[create]...)
+}
+
+// Spoken is when the create'th session (1-based) sent each packet of its
+// output.
+func (s *Server) Spoken(create int) []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]time.Time(nil), s.spoken[create]...)
 }
 
 // Video is the caller video the create'th session (1-based) received after
@@ -389,7 +433,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.reject(w, http.StatusBadRequest, "input_limit")
 		return
 	}
-	c := Create{Video: video, Model: body.Session.Model, Instructions: body.Session.Instructions, InputItems: len(body.Session.Input), Input: inputItems(body.Session.Input)}
+	c := Create{At: time.Now(), Video: video, Model: body.Session.Model, Instructions: body.Session.Instructions, InputItems: len(body.Session.Input), Input: inputItems(body.Session.Input)}
 	if body.Session.Audio != nil {
 		c.Voice = body.Session.Audio.Output.Voice
 	}
@@ -524,7 +568,13 @@ func (s *Server) answer(id, offer string) (string, error) {
 	if _, err := pc.AddTrack(track); err != nil {
 		return "", err
 	}
-	p := &peer{server: s, pc: pc, track: track, id: id, ready: make(chan struct{})}
+	p := &peer{server: s, pc: pc, track: track, id: id, ready: make(chan struct{}), gone: make(chan struct{})}
+	p.leave = sync.OnceFunc(func() { close(p.gone) })
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+			p.leave()
+		}
+	})
 	pc.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { go p.readCaller(t) })
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		if dc.Label() != "oai-events" {
@@ -593,6 +643,9 @@ type peer struct {
 	mu      sync.Mutex
 	started bool
 	ready   chan struct{}
+
+	gone  chan struct{} // closed when the session's connection has ended
+	leave func()        // closes gone
 }
 
 func (p *peer) isStarted() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.started }
@@ -616,6 +669,7 @@ func (p *peer) closeAfterDelivery() {
 	for p.dc.BufferedAmount() > 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
+	p.leave()
 	_ = p.pc.Close()
 }
 
@@ -649,7 +703,9 @@ func (p *peer) start() {
 		transcripts = p.server.opts.TranscriptsFor(p.create())
 	}
 	p.transcribe(transcripts)
-	p.speak()
+	if !p.speak() {
+		return
+	}
 	if hook := p.server.opts.TranscriptsAfterOutput; hook != nil {
 		p.transcribe(hook(p.create()))
 	}
@@ -680,25 +736,47 @@ func (p *peer) create() int {
 	return n
 }
 
-func (p *peer) speak() {
-	o := p.server.opts
+// speak sends the session's output. It reports false when the session ended
+// first: Pion takes packets for a closed connection without an error.
+func (p *peer) speak() bool {
+	s := p.server
+	s.mu.Lock()
+	if isClosed(s.closed) {
+		s.mu.Unlock()
+		return false
+	}
+	s.speaking.Add(1)
+	s.mu.Unlock()
+	defer s.speaking.Done()
+	o := s.opts
 	output := o.Output
 	if o.OutputFor != nil {
 		output = o.OutputFor(p.create())
 	}
 	for i, payload := range output {
+		if isClosed(p.gone) || isClosed(s.closed) {
+			return false
+		}
 		seq := uint16(100 + i)
 		if i < len(o.OutputSeqs) {
 			seq = o.OutputSeqs[i]
 		}
 		h := rtp.Header{Version: 2, SequenceNumber: seq, Timestamp: uint32(seq) * 960}
+		s.mu.Lock()
+		s.spoken[p.create()] = append(s.spoken[p.create()], time.Now())
+		s.mu.Unlock()
 		if err := p.track.WriteRTP(&rtp.Packet{Header: h, Payload: payload}); err != nil {
-			return
+			return true
 		}
 		if o.OutputInterval > 0 {
-			time.Sleep(o.OutputInterval)
+			select {
+			case <-time.After(o.OutputInterval):
+			case <-p.gone:
+			case <-s.closed:
+			}
 		}
 	}
+	return true
 }
 
 func (p *peer) command(data []byte) {
@@ -748,9 +826,10 @@ func (p *peer) readCaller(t *webrtc.TrackRemote) {
 		s.mu.Lock()
 		if started && t.Kind() == webrtc.RTPCodecTypeVideo {
 			s.videoSSRC[p.create()] = pkt.SSRC
-			s.video[p.create()] = append(s.video[p.create()], VideoPacket{SSRC: pkt.SSRC, Packet: realtime.Packet{Payload: pkt.Payload, Seq: uint64(pkt.SequenceNumber), RTPTime: pkt.Timestamp, Timing: true, Marker: pkt.Marker}})
+			s.video[p.create()] = append(s.video[p.create()], VideoPacket{SSRC: pkt.SSRC, At: time.Now(), Packet: realtime.Packet{Payload: pkt.Payload, Seq: uint64(pkt.SequenceNumber), RTPTime: pkt.Timestamp, Timing: true, Marker: pkt.Marker}})
 		} else if started {
 			s.received = append(s.received, h)
+			s.audio[p.create()] = append(s.audio[p.create()], AudioPacket{Hash: h, Seq: pkt.SequenceNumber, At: time.Now()})
 		} else {
 			s.mediaBeforeStarted++
 		}

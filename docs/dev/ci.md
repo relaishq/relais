@@ -123,7 +123,12 @@ add the full race harness and timing gates on memory and Redis, benchmarks,
 and `make crash-run`. The crash-run job also runs three repeated worker crashes
 with `-worker-restart -runs=3 -after=1s`. Each cycle requires takeover before
 restart, automatic HTTP re-admission at the same address, ordinary new-call
-placement, and clean audio on both calls. It also runs two relay drills with
+placement, and clean audio on both calls. `-model-bridge -runs=3 -after=5s`
+SIGKILLs the `examples/model-bridge` worker that owns an H.264 call on the
+loopback model fake
+([ADR 0021](../adr/0021-realtime-model-bridge.md) slice 4). After each crash
+the new model session must start from a whole keyframe, audio must go on in
+both directions, and the caller must keep its connection. It also runs two relay drills with
 `-relay-replenish -runs=2 -after=1s`. Each takes two relay SIGKILLs in a row on
 one live call. The drill reads the restart policy from the deployed relay
 units, and the restarted relay must log that it waits behind the new active,

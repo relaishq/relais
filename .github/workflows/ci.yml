@@ -463,6 +463,9 @@ jobs:
       - name: Verify repeated worker restart and re-admission
         if: ${{ !cancelled() && steps.install-packages.outcome == 'success' }}
         run: make crash-run CRASH_FLAGS="-worker-restart -runs=3 -after=1s"
+      - name: Verify model-bridge worker crashes with H.264 video
+        if: ${{ !cancelled() && steps.install-packages.outcome == 'success' }}
+        run: make crash-run CRASH_FLAGS="-model-bridge -runs=3 -after=5s"
       - name: Verify relay standby replenishment over two faults
         if: ${{ !cancelled() && steps.install-packages.outcome == 'success' }}
         run: make crash-run CRASH_FLAGS="-relay-replenish -runs=2 -after=1s"
