@@ -827,9 +827,9 @@ Before **any** drain, process stop, replacement or new standby launch, collect
 | Field | Operator source |
 | --- | --- |
 | `inventory_version: 1`, `complete: true` | Attest that the inventory covers every process in this pool, including active **and** standby relay, all workers, control and signaling. Unknown/unreachable inventory is a refusal. |
-| `target_worker_profile` | Reviewed target service arguments: `legacy` with new split admission off, or `split` with it on. This is not proof that old v10 calls disappeared. |
+| `target_worker_profile` | Reviewed target service arguments: `legacy` with new split admission off, `split` with it on, or `model-bridge` when every worker registers a model bridge. This is not proof that old v10 calls disappeared. |
 | Each participant's unique `name` and `role` | Fixed stack host/service inventory and installed unit definitions. Role is `worker`, `relay`, `control` or `signal`; name each relay process separately. |
-| `profile` | Installed arguments/configuration: worker `legacy` or `split` from `-agent-split-checkpoints`; other roles `default`. Read configuration without exposing credentials. |
+| `profile` | Installed arguments/configuration: worker `legacy` or `split` from `-agent-split-checkpoints`, or `model-bridge` when the worker registers a model bridge; other roles `default`. Read configuration without exposing credentials. |
 | `default_budgets` | For workers, attest `true` only when snapshot size/rate/burst and move-memory settings retain the defaults for that profile. Overrides or unknown settings refuse; their compatibility needs separate evidence. Other roles use `false`. |
 | `version`, `commit` | Run that installed binary with `-version`. Commit must be the full SHA and must match its manifest. Do this on each host; cached control status does not report build identity. |
 | `archive_sha256` | Original independently verified release checksum/install record for that host's archive. |

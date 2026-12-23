@@ -57,8 +57,8 @@ func Preflight(pool Pool, target Manifest, operation string) Verdict {
 	if pool.Schema != 1 || !pool.Complete || len(pool.Participants) == 0 || len(pool.Participants) > 256 {
 		return fail(refuse("unknown_inventory", "complete bounded inventory is required"))
 	}
-	if pool.TargetWorkerProfile != "legacy" && pool.TargetWorkerProfile != "split" && pool.TargetWorkerProfile != "bridge" && pool.TargetWorkerProfile != "dial-out" {
-		return fail(refuse("unknown_profile", "target_worker_profile must be legacy, split, bridge or dial-out"))
+	if !workerProfile(pool.TargetWorkerProfile) {
+		return fail(refuse("unknown_profile", "target_worker_profile must be legacy, split, bridge, model-bridge or dial-out"))
 	}
 	current := slices.Clone(pool.Participants)
 	names, roles := map[string]bool{}, map[string]int{}
@@ -90,7 +90,7 @@ func Preflight(pool Pool, target Manifest, operation string) Verdict {
 		if !ok {
 			return fail(refuse("unknown_profile", p.Name))
 		}
-		if p.Role == "worker" && (p.Profile != "legacy" && p.Profile != "split" && p.Profile != "bridge" && p.Profile != "dial-out" || len(p.Agents) == 0) {
+		if p.Role == "worker" && (!workerProfile(p.Profile) || len(p.Agents) == 0) {
 			return fail(refuse("unknown_agent", "worker requires an explicit profile and agent inventory"))
 		}
 		if p.Role == "worker" && slices.Contains(p.Agents, "bridge") && (p.Profile != "bridge" || pool.TargetWorkerProfile != "bridge") {
@@ -137,6 +137,11 @@ func Preflight(pool Pool, target Manifest, operation string) Verdict {
 	for _, participant := range current {
 		if participant.Role != "worker" {
 			continue
+		}
+		// A call on a model bridge can only move to a worker that registers it,
+		// so a pool has the bridge on every worker or on none, at every step.
+		if (participant.Profile == "model-bridge") != (pool.TargetWorkerProfile == "model-bridge") {
+			return fail(refuse("agent_incompatible", "a pool cannot mix workers that register a model bridge with workers that do not: "+participant.Name))
 		}
 		if participant.Profile == "dial-out" {
 			if !supportsDialOut(target, "worker") || !supportsDialOut(target, "control") || !supportsDialOut(target, "relay") {
@@ -202,6 +207,9 @@ func Preflight(pool Pool, target Manifest, operation string) Verdict {
 		steps = append(steps, Step{Participant: p.Name, Role: p.Role, Profile: profileName, Version: target.Version})
 	}
 	return Verdict{Allowed: true, Steps: steps}
+}
+func workerProfile(s string) bool {
+	return s == "legacy" || s == "split" || s == "bridge" || s == "model-bridge" || s == "dial-out"
 }
 func stateDomain(s string) bool {
 	return bridgeDomain(s) || s == "redis_keys" || s == "snapshot" || s == "component" || s == "metadata" || s == "encryption_header" || s == "legacy_encryption_header"
