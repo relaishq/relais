@@ -41,7 +41,7 @@ names one authorized model session (see "Model sessions").
   drop. After a planned move, a crash takeover or a model-side drop, the worker
   opens a new model session with the saved text history. The caller stays
   connected. The model loses its audio context; recovery is not seamless.
-- **Money is bounded.** Each new model session is billed. The worker starts one
+- **Billed creates are bounded, money is not.** Each new model session is billed. The worker starts one
   only with a valid ownership permit, and a per-call budget caps how many it
   starts. A create whose reply is lost is counted as billed.
 - **Key stays on the worker.** The vendor key never reaches callers, signal,
@@ -66,7 +66,7 @@ OpenAI GPT-Live, Live API:
 | Fact | Source |
 | --- | --- |
 | `POST /v1/live/sessions`, `Content-Type: application/json`, bearer key. Body: `session` (startup configuration) and `transport` (`type: "webrtc"`, `sdp`: the offer). The offer must include audio; video needs an H.264 video section in the initial offer. The guide's server waits for ICE gathering to complete before posting the offer. | [create reference](https://developers.openai.com/api/reference/resources/live/methods/create); WebRTC guide |
-| `session` holds `model` (`gpt-live-1.2`), `instructions` (≤16,384 tokens, immutable after startup), `input` (text-only initial history: ≤128 messages, one text part each, a rendered-token limit of 8,192 by default), `audio.output.voice` (immutable), `delegation`, `idle_timeout_s`, `speech_eagerness` (immutable), `store` (default false). | same |
+| `session` holds `model` (`gpt-live-1.2`), `instructions` (≤16,384 tokens, immutable after startup), `input` (text-only initial history: ≤128 messages, one text part each, a rendered-token limit of 8,192 by default), `audio.output.voice` (immutable), `delegation`, `speech_eagerness` (immutable), `store` (default false). | same |
 | `201 Created` after initialization; body `session.id` (opaque) and `transport.sdp` (the answer). Error bodies and status codes are not documented. | same; [WebRTC guide](https://developers.openai.com/api/docs/guides/voice-webrtc.md?api=live) |
 | The offerer creates the `oai-events` data channel before the offer. The client waits for `session.started` on it before sending commands. The client must not send `session.start` there. | WebRTC guide |
 | Video: a `sendonly` H.264 transceiver in the offer; video can start and stop without a new offer. | WebRTC guide |
@@ -238,7 +238,7 @@ Data}` that the core never interprets.
 | `Capabilities` | Input and output: Opus, RTP framing, 1–2 channels. Video: H.264 mode 1, profiles from the call policy. Commands: `Close`. History: 128 items and a conservative byte budget (see "Text history"). |
 | `Open` | Pion offer (Opus `sendrecv`, H.264 `sendonly` if `req.Video`, `oai-events` created before the offer); wait for ICE gathering to complete (Pion then writes all candidates and `a=end-of-candidates`, `webrtc/v4@v4.2.20/sdp.go:335-357`). JSON create request with `session.model`, `instructions`, `input` (history), voice, `delegation`, and `transport.sdp`. Check the 201 body's `transport.sdp` with a strict local fmtp check. Wait for DTLS, the data channel and `session.started`, each under one open deadline. |
 | Media | Opus and H.264 RTP on the leg; the adapter sets its own sequence numbers (`TrackLocalStaticRTP` does not). |
-| Events | `session.input_transcript.delta` → `TranscriptFragment{user}`; `session.output_transcript.delta` → `{assistant}`; `session.closed` → `Usage` and `Closed`; `error` → `Warning` or `Failure`. |
+| Events | `session.input_transcript.delta` → `TranscriptFragment{user}`; `session.output_transcript.delta` → `{assistant}`; `session.closed` → `Usage` and `Closed`; `error` → `Warning` or `Failure`. After `session.started`, `responses_validation_failed` (OpenAI refused the delegation settings) → `Warning{rejected_backend_settings}`; the session continues. |
 | `Close` | `session.close`; wait up to 15 s for `session.closed`; close the PeerConnection outside any session lock. No `session.closed` → `Usage{Confirmed: false}`. |
 | `delegation` | `{"type": "responses", "responses": {"model": "gpt-6-luna"}}`: OpenAI runs delegated reasoning on its own backend model, so no delegated task waits on Relais. No tools are configured. The default, `client`, would leave each `session.delegation.created` waiting for an answer that the model bridge never sends. The backend model is the one the [delegation guide](https://developers.openai.com/api/docs/guides/live-delegation.md) names to start with; its tokens are billed separately. **Corrected 2026-12-23:** slice 2 sent `{"type": "hosted"}`, which the [create reference](https://developers.openai.com/api/reference/resources/live/methods/create) does not list. The paid test still checks it. |
 
@@ -384,7 +384,10 @@ the restore: the old owner is gone, so the create was sent, if at all,
 before then, and no window create lies in the future. It keeps it in the
 window, so every later owner counts the same create once. Values are
 operator-configurable; these defaults are for review. Past the budget the
-outcome is `model_unavailable`.
+outcome is `model_unavailable`. The budget limits creates, not money. The
+usage that the adapter reports is voice seconds only: the vendor bills the
+backend model's tokens apart (see `delegation` in the GPT-Live mapping), and
+nothing counts them. The worker does not show usage in its status.
 
 **One producer, not one remote session.** The invariant is: at most one
 authorized local producer per call (scope plus permit). It does not promise one

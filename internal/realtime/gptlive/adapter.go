@@ -64,9 +64,10 @@ const h264MaxLevel = "1f"
 // Codes maps documented vendor error values to internal codes. Every other
 // value becomes realtime.CodeUnknown.
 var Codes = realtime.CodeTable{
-	"invalid_model":          "rejected_model",
-	"immutable_field_update": "immutable_field",
-	"invalid_request_error":  "invalid_request",
+	"invalid_model":               "rejected_model",
+	"immutable_field_update":      "immutable_field",
+	"invalid_request_error":       "invalid_request",
+	"responses_validation_failed": "rejected_backend_settings", // the session stays open
 }
 
 // closeReasons maps documented session.closed reasons to failure classes.
@@ -183,8 +184,7 @@ func (a *Adapter) Capabilities() realtime.Capabilities {
 
 // vendorSettings are the adapter-only OpenRequest.Vendor fields.
 type vendorSettings struct {
-	Voice       string `json:"voice,omitempty"`
-	IdleTimeout int    `json:"idle_timeout_s,omitempty"`
+	Voice string `json:"voice,omitempty"`
 }
 
 func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realtime.Sink) (realtime.Session, error) {
@@ -192,7 +192,7 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	if len(req.Vendor) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(req.Vendor))
 		dec.DisallowUnknownFields()
-		if len(req.Vendor) > realtime.MaxVendorSettingsBytes || dec.Decode(&vendor) != nil || (vendor.IdleTimeout != 0 && (vendor.IdleTimeout < 5 || vendor.IdleTimeout > 60)) {
+		if len(req.Vendor) > realtime.MaxVendorSettingsBytes || dec.Decode(&vendor) != nil || dec.Decode(&struct{}{}) != io.EOF {
 			return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonRejected, "vendor_settings"))
 		}
 	}
@@ -244,7 +244,6 @@ type createSession struct {
 	Model        string            `json:"model"`
 	Instructions string            `json:"instructions,omitempty"`
 	Audio        *createAudio      `json:"audio,omitempty"`
-	IdleTimeout  int               `json:"idle_timeout_s,omitempty"`
 	Input        []historyItem     `json:"input,omitempty"`
 	Delegation   *createDelegation `json:"delegation,omitempty"`
 }
@@ -310,7 +309,7 @@ func (a *Adapter) errorCode(e errorBody) string {
 
 func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor vendorSettings, offer string) (string, string, *realtime.Failure) {
 	body := createBody{
-		Session:   createSession{Model: a.cfg.Model, Instructions: req.Instructions, IdleTimeout: vendor.IdleTimeout, Delegation: &createDelegation{Type: "responses", Responses: &createResponses{Model: backendModel}}},
+		Session:   createSession{Model: a.cfg.Model, Instructions: req.Instructions, Delegation: &createDelegation{Type: "responses", Responses: &createResponses{Model: backendModel}}},
 		Transport: createTransport{Type: "webrtc", SDP: offer},
 	}
 	if vendor.Voice != "" {
