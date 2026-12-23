@@ -71,9 +71,6 @@ const (
 	// transcript carries it into history even without input transcripts.
 	liveInstructions = "You are a voice assistant in an automated test call. Answer in one short sentence. " +
 		"When the caller tells you a fact, confirm it by repeating it. When the caller asks about an earlier fact, answer with it."
-	// liveVendor is no spend bound: an idle GPT-Live session goes to standby,
-	// which stays open and billed.
-	liveVendor = `{"idle_timeout_s":60}`
 
 	liveFrame = 20 * time.Millisecond
 	// liveSilentBytes: an Opus packet this small carries silence or comfort
@@ -487,7 +484,7 @@ func (r *liveRun) harness(notices chan agent.ResumeNotice, buffer *relay.BufferC
 		}
 	}
 	factory := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: actor,
-		Model: &agenthost.ModelBridge{Adapter: r.adapter, Instructions: liveInstructions, Vendor: json.RawMessage(liveVendor)}})
+		Model: &agenthost.ModelBridge{Adapter: r.adapter, Instructions: liveInstructions}})
 	h, err := Start(Options{Relay: true, SplitCheckpoints: true, Workers: 2, SessionStore: store, LeaseRenewInterval: 200 * time.Millisecond, RelayBuffer: buffer,
 		Agent: func(string) mediaworker.AgentConfig {
 			return mediaworker.AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"model/v1": factory}, ModelBridge: liveBudget}
@@ -671,7 +668,7 @@ func (r *liveRun) directScenario(ctx context.Context) error {
 	r.guard.setScenario("direct")
 	// Not canceled with the run: see closeHarness. The adapter bounds the open.
 	s, err := r.adapter.Open(context.WithoutCancel(ctx), realtime.OpenRequest{Scope: realtime.Scope{Call: "live-check-direct", Epoch: 1, Generation: 1},
-		Instructions: liveInstructions, Vendor: json.RawMessage(liveVendor)}, nopSink{})
+		Instructions: liveInstructions}, nopSink{})
 	if err != nil {
 		return fmt.Errorf("direct open: %w", err)
 	}

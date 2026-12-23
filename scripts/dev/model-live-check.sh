@@ -29,8 +29,7 @@
 #   these stops all further creates and fails the run, and the report names
 #   the session. It also happens, with no report, when the test process dies
 #   without closing: kill -9, power loss, a fatal panic, or the 12 minute go
-#   test timeout. Such a session runs until the vendor ends it; its idle
-#   timeout does not.
+#   test timeout. Such a session runs until the vendor ends it.
 #   Model work the vendor does behind a session (responses delegation) is
 #   billed apart from session time, and is not counted here.
 #
