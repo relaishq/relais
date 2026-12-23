@@ -1,9 +1,7 @@
 package mediaworker
 
 import (
-	"regexp"
 	"slices"
-	"strings"
 
 	"github.com/relaishq/relais/internal/realtime"
 )
@@ -60,7 +58,7 @@ func h264Codec(formats []realtime.VideoFormat) codecSpec {
 // the caller the answer states the level the model can receive; otherwise the
 // answer cannot exceed the offered level (RFC 6184 section 8.2.2).
 func selectH264(c *codec, formats []realtime.VideoFormat) bool {
-	offered, ok := parseH264(c.fmtp)
+	offered, ok := realtime.ParseH264(c.fmtp)
 	if !ok || offered.Mode != 1 || !slices.Contains(c.rtcpFeedback, nackPLI) {
 		return false
 	}
@@ -76,42 +74,8 @@ func selectH264(c *codec, formats []realtime.VideoFormat) bool {
 		level = min(level, offered.Level) // two lower-case hex digits
 	}
 	c.fmtp += "packetization-mode=1;profile-level-id=" + offered.Profile + level
-	offered.Policy, offered.PayloadType, offered.Level = modelVideoPolicy, c.payloadType, level
-	c.h264 = &offered
+	c.h264 = &modelVideo{Policy: modelVideoPolicy, PayloadType: c.payloadType, Mode: 1, Profile: offered.Profile, Level: level, Asymmetry: offered.Asymmetry}
 	return true
-}
-
-var profileLevelID = regexp.MustCompile(`^[0-9a-f]{6}$`)
-
-// parseH264 reads the negotiated parameters of an H.264 fmtp value. An absent
-// parameter has its RFC 6184 section 8.1 default. It reports false for a
-// malformed value.
-func parseH264(fmtp string) (modelVideo, bool) {
-	params := map[string]string{}
-	for part := range strings.SplitSeq(fmtp, ";") {
-		if part = strings.TrimSpace(part); part == "" {
-			continue
-		}
-		key, value, ok := strings.Cut(part, "=")
-		key = strings.ToLower(key)
-		if _, repeated := params[key]; !ok || repeated {
-			return modelVideo{}, false
-		}
-		params[key] = strings.ToLower(value)
-	}
-	id, ok := params["profile-level-id"]
-	if !ok {
-		id = "42000a" // Baseline, level 1
-	}
-	asymmetry, ok := params["level-asymmetry-allowed"]
-	if !profileLevelID.MatchString(id) || ok && asymmetry != "0" && asymmetry != "1" {
-		return modelVideo{}, false
-	}
-	video := modelVideo{Profile: id[:4], Level: id[4:], Asymmetry: asymmetry == "1"}
-	if params["packetization-mode"] == "1" {
-		video.Mode = 1
-	}
-	return video, true
 }
 
 // h264 is the offer's H.264 selection, nil when its video answers VP8 or
@@ -133,6 +97,12 @@ func (m *modelHost) fixCallerVideo(offer *remoteOffer) {
 	if len(m.caps.Video) > 0 && m.state.Video == nil && offersVideo {
 		m.warning = reasonVideoCodecUnavailable
 	}
+}
+
+// format is the selection as the model must take it. Level is the highest the
+// caller may send: the answer stated it (selectH264).
+func (v *modelVideo) format() *realtime.VideoFormat {
+	return &realtime.VideoFormat{Encoding: realtime.EncodingH264, PacketizationMode: v.Mode, Profiles: []string{v.Profile}, MaxLevel: v.Level}
 }
 
 // declared reports whether formats can have led to a restored selection under

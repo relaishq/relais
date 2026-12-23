@@ -120,12 +120,15 @@ var (
 	ErrClosed = errors.New("realtime: session closed")
 )
 
-// Session is one live model session. WriteAudio and WriteVideo never block.
-// WriteAudio reports whether the session took the packet: false when its
-// queue is full or it is not live, so the host keeps the packet.
+// Session is one live model session. WriteAudio never blocks. It reports
+// whether the session took the packet: false when its queue is full or it is
+// not live, so the host keeps the packet. WriteVideo may block while the
+// model's network does, so that the host's video queue holds the backlog. It
+// reports whether the packet was sent: false costs the model a keyframe. The
+// host calls it from one writer, apart from audio and outside every lock.
 type Session interface {
 	WriteAudio(Packet) bool
-	WriteVideo(Packet)
+	WriteVideo(Packet) bool
 	Send(Command) error
 	// Close ends the session gracefully. It can block up to the adapter's close
 	// timeout, so never call it under a lock.
@@ -185,6 +188,10 @@ type TranscriptFragment struct {
 	EndMS      int64
 	Cumulative bool // the text replaces the open utterance instead of appending
 }
+
+// WarningVideoRejected is the EventWarning of a model that refused the
+// requested video: this session takes none, and its audio continues.
+const WarningVideoRejected = "video_rejected"
 
 // VendorEvent is opt-in and never interpreted by the core.
 type VendorEvent struct {

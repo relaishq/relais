@@ -213,6 +213,7 @@ type modelHost struct {
 	feed       chan struct{}
 	feedStart  time.Time
 	feedSent   time.Duration
+	video      modelVideoFeed // caller H.264 for the live session
 
 	// Cross-epoch replacement. A restored generation from an earlier epoch
 	// may still hold the predecessor's permit: the new owner needs its
@@ -703,6 +704,10 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 	scope := realtime.Scope{Call: s.id, Epoch: m.state.Epoch, Generation: generation}
 	m.current = scope
 	m.playout.Reset(generation)
+	var video *realtime.VideoFormat
+	if selected := m.state.Video; selected != nil {
+		video = selected.format()
+	}
 	// The open ends by openBy, before the store reaches the durable deadline
 	// a later owner waits for; an attempt entering before authorizeBy gets
 	// the full OpenTimeout.
@@ -723,7 +728,7 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 	// session.mu, so a create is either refused or sent before the fence.
 	// The window slot is taken here, when the create is sent.
 	var out modelOutcome
-	request := realtime.OpenRequest{Scope: scope, Instructions: m.config.Instructions, History: history, Vendor: slices.Clone(m.config.Vendor), Authorize: func() error {
+	request := realtime.OpenRequest{Scope: scope, Instructions: m.config.Instructions, History: history, Video: video, Vendor: slices.Clone(m.config.Vendor), Authorize: func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		now := time.Now()
@@ -759,6 +764,11 @@ func (s *session) runModelSession(generation uint64) modelOutcome {
 		// source authenticated and never handed over. The feed holds it
 		// while the export fence or flush pause is set.
 		m.wakeFeed()
+		if video != nil && !m.video.rejected {
+			m.video.start()
+			s.worker.running.Add(1)
+			go func() { defer s.worker.running.Done(); s.modelVideoLoop(scope, session) }()
+		}
 	}
 	if failure != nil && failure.Reason == realtime.ReasonBillingUncertain {
 		// A billed session may exist; no new generation before the deadline,
@@ -832,6 +842,7 @@ func (s *session) endModelScope(scope realtime.Scope) {
 		m.current, m.live = realtime.Scope{}, nil
 		m.feedStart = time.Time{} // the next generation's backlog is paced from its start
 		m.playout.Reset(0)
+		m.video.reset()
 		m.revokePermitLocked()
 		m.transcript.Close()
 		m.historyRev++
@@ -1412,7 +1423,18 @@ func (k modelSink) Audio(scope realtime.Scope, p realtime.Packet) {
 	s.wakePacer()
 }
 
-func (k modelSink) KeyframeRequest(realtime.Scope) {} // no model video in slice 1
+// KeyframeRequest is pending until a complete keyframe arrives; the caller's
+// next video packet sends it (modelVideoFeed).
+func (k modelSink) KeyframeRequest(scope realtime.Scope) {
+	k.s.mu.Lock()
+	defer k.s.mu.Unlock()
+	m := k.s.unit.agent.v2.model
+	if scope != m.current {
+		m.stale++
+		return
+	}
+	m.video.request()
+}
 
 func (k modelSink) Event(scope realtime.Scope, ev realtime.Event) {
 	s := k.s
@@ -1424,6 +1446,7 @@ func (k modelSink) Event(scope realtime.Scope, ev realtime.Event) {
 		m.stale++
 	case ev.Kind == realtime.EventWarning:
 		m.warning = ev.Warning
+		m.video.rejected = m.video.rejected || ev.Warning == realtime.WarningVideoRejected
 	case ev.Kind == realtime.EventTranscript:
 		m.transcript.Fragment(m.now(), scope.Generation, *ev.Transcript)
 		m.historyRev++

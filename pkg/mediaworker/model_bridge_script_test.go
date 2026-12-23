@@ -24,6 +24,11 @@ type scriptAdapter struct {
 	holdFrom int64
 	sent     atomic.Int64 // authorized Opens
 	capacity int
+	// warn, when set, is raised as each Open's warning before it returns.
+	warn string
+	// blockVideo, when set, holds every WriteVideo until it is closed or
+	// the session ends.
+	blockVideo chan struct{}
 	// unsent, when set, runs at each Open before Authorize: a failure it
 	// returns ends that open with nothing sent.
 	unsent func() *realtime.Failure
@@ -52,7 +57,10 @@ func (a *scriptAdapter) Open(_ context.Context, req realtime.OpenRequest, sink r
 		return nil, realtime.NewFailure(realtime.ReasonNetwork, "not_authorized")
 	}
 	authorized := time.Now()
-	s := &scriptSession{done: make(chan struct{}), capacity: a.capacity}
+	s := &scriptSession{done: make(chan struct{}), capacity: a.capacity, blockVideo: a.blockVideo}
+	if a.warn != "" {
+		sink.Event(req.Scope, realtime.Event{Kind: realtime.EventWarning, Warning: a.warn})
+	}
 	a.opened <- scriptOpen{req: req, sink: sink, session: s, authorized: authorized}
 	if n := a.sent.Add(1); a.hold != nil && n >= a.holdFrom {
 		<-a.hold
@@ -82,6 +90,9 @@ type scriptSession struct {
 	// write past it is refused, as a full adapter queue refuses it.
 	capacity, pending int
 	refused           int
+
+	video      []realtime.Packet // caller video handed to this session, in order
+	blockVideo chan struct{}
 }
 
 func (s *scriptSession) WriteAudio(p realtime.Packet) bool {
@@ -111,7 +122,26 @@ func (s *scriptSession) received() []realtime.Packet {
 	return slices.Clone(s.audio)
 }
 
-func (s *scriptSession) WriteVideo(realtime.Packet)  {}
+func (s *scriptSession) WriteVideo(p realtime.Packet) bool {
+	s.mu.Lock()
+	s.video = append(s.video, p)
+	s.mu.Unlock()
+	if s.blockVideo != nil {
+		select {
+		case <-s.blockVideo:
+		case <-s.done:
+		}
+	}
+	return len(p.Payload) <= 1460 // as gptlive
+}
+
+// saw is the caller video handed to this session so far.
+func (s *scriptSession) saw() []realtime.Packet {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.video)
+}
+
 func (s *scriptSession) Send(realtime.Command) error { return realtime.ErrUnsupported }
 func (s *scriptSession) Close()                      { s.end(nil) }
 func (s *scriptSession) Done() <-chan struct{}       { return s.done }

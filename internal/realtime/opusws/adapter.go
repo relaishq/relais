@@ -538,7 +538,7 @@ func (s *session) WriteAudio(p realtime.Packet) bool {
 	}
 }
 
-func (s *session) WriteVideo(realtime.Packet) { s.dropped.Add(1) }
+func (s *session) WriteVideo(realtime.Packet) bool { s.dropped.Add(1); return false }
 
 func (s *session) Send(c realtime.Command) error {
 	if c.Kind != realtime.CommandClose {
