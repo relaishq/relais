@@ -192,7 +192,7 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	if len(req.Vendor) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(req.Vendor))
 		dec.DisallowUnknownFields()
-		if len(req.Vendor) > realtime.MaxVendorSettingsBytes || dec.Decode(&vendor) != nil {
+		if len(req.Vendor) > realtime.MaxVendorSettingsBytes || dec.Decode(&vendor) != nil || dec.Decode(&struct{}{}) != io.EOF {
 			return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonRejected, "vendor_settings"))
 		}
 	}

@@ -466,13 +466,15 @@ func TestBackendSettingsRejectedKeepsSession(t *testing.T) {
 // which the adapter never sends, so the option is refused before any create.
 func TestIdleTimeoutRefused(t *testing.T) {
 	h := newHarness(t, gptlivefake.Options{}, Config{})
-	s, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Vendor: json.RawMessage(`{"idle_timeout_s":30}`)}, h.sink)
-	if err == nil {
-		s.Close()
-	}
-	var f *realtime.Failure
-	if !errors.As(err, &f) || f.Reason != realtime.ReasonRejected || f.Code != "vendor_settings" || h.fake.Requests() != 0 {
-		t.Fatalf("error %v, %d requests", err, h.fake.Requests())
+	for _, vendor := range []string{`{"idle_timeout_s":30}`, `{} {"idle_timeout_s":30}`} {
+		s, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Vendor: json.RawMessage(vendor)}, h.sink)
+		if err == nil {
+			s.Close()
+		}
+		var f *realtime.Failure
+		if !errors.As(err, &f) || f.Reason != realtime.ReasonRejected || f.Code != "vendor_settings" || h.fake.Requests() != 0 {
+			t.Fatalf("%s: error %v, %d requests", vendor, err, h.fake.Requests())
+		}
 	}
 }
 

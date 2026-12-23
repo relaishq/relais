@@ -41,7 +41,7 @@ names one authorized model session (see "Model sessions").
   drop. After a planned move, a crash takeover or a model-side drop, the worker
   opens a new model session with the saved text history. The caller stays
   connected. The model loses its audio context; recovery is not seamless.
-- **Money is bounded.** Each new model session is billed. The worker starts one
+- **Billed creates are bounded, money is not.** Each new model session is billed. The worker starts one
   only with a valid ownership permit, and a per-call budget caps how many it
   starts. A create whose reply is lost is counted as billed.
 - **Key stays on the worker.** The vendor key never reaches callers, signal,
@@ -385,9 +385,9 @@ before then, and no window create lies in the future. It keeps it in the
 window, so every later owner counts the same create once. Values are
 operator-configurable; these defaults are for review. Past the budget the
 outcome is `model_unavailable`. The budget limits creates, not money. The
-usage that the bridge reports is voice seconds only: the vendor bills the
+usage that the adapter reports is voice seconds only: the vendor bills the
 backend model's tokens apart (see `delegation` in the GPT-Live mapping), and
-the bridge does not count them.
+nothing counts them. The worker does not show usage in its status.
 
 **One producer, not one remote session.** The invariant is: at most one
 authorized local producer per call (scope plus permit). It does not promise one
