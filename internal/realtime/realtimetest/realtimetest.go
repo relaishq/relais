@@ -98,6 +98,13 @@ func (s *Sink) KeyframeRequest(realtime.Scope) {
 	s.mu.Unlock()
 }
 
+// Keyframes counts the keyframe requests.
+func (s *Sink) Keyframes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.keyframes
+}
+
 func (s *Sink) Event(scope realtime.Scope, ev realtime.Event) {
 	s.mu.Lock()
 	s.events = append(s.events, Event{scope, ev})

@@ -8,20 +8,24 @@ package gptlivefake
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
+	"github.com/relaishq/relais/internal/realtime"
 )
 
 const CreatePath = "/v1/live/sessions"
@@ -105,6 +109,12 @@ type Options struct {
 	// session spoke its output; the transcripts it returns are sent then.
 	// It may block, so a test can choose when they arrive.
 	TranscriptsAfterOutput func(create int) []Transcript
+	// VideoProfiles are the H.264 profiles the fake accepts, as profile_idc
+	// and profile_iop; the default is constrained baseline. The real
+	// vendor's are not documented.
+	VideoProfiles []string
+	// EditAnswer, when set, rewrites each answer before it is sent.
+	EditAnswer func(sdp string) string
 }
 
 // InputItem is one text history message of a create's session.input.
@@ -121,6 +131,7 @@ type Create struct {
 	Voice        string
 	Delegation   string // session.delegation.type; empty when absent
 	Generation   uint64
+	Video        string // the video section's H.264 fmtp; empty without one
 }
 
 type Server struct {
@@ -140,6 +151,14 @@ type Server struct {
 	sentClosed            int
 	connections           int
 	peers                 []*webrtc.PeerConnection
+	video                 map[int][]VideoPacket // by create, 1-based
+	videoSSRC             map[int]uint32
+}
+
+// VideoPacket is one packet of caller video, as the fake received it.
+type VideoPacket struct {
+	SSRC   uint32
+	Packet realtime.Packet // Seq is the 16-bit RTP sequence number
 }
 
 func New(opts Options) (*Server, error) {
@@ -149,16 +168,26 @@ func New(opts Options) (*Server, error) {
 	if opts.UsageSeconds == 0 {
 		opts.UsageSeconds = 15
 	}
+	if opts.VideoProfiles == nil {
+		opts.VideoProfiles = []string{"42e0"}
+	}
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1"}, PayloadType: 111}, webrtc.RTPCodecTypeAudio); err != nil {
 		return nil, err
+	}
+	for i, profile := range opts.VideoProfiles {
+		if err := m.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+			SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=" + profile + "1f",
+			RTCPFeedback: []webrtc.RTCPFeedback{{Type: "ccm", Parameter: "fir"}, {Type: "nack", Parameter: "pli"}}}, PayloadType: webrtc.PayloadType(120 + i)}, webrtc.RTPCodecTypeVideo); err != nil {
+			return nil, err
+		}
 	}
 	se := webrtc.SettingEngine{}
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	se.SetIncludeLoopbackCandidate(true)
 	se.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-	s := &Server{opts: opts, api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))}
+	s := &Server{opts: opts, video: map[int][]VideoPacket{}, videoSSRC: map[int]uint32{}, api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))}
 	s.http = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
 	s.http.Config.ConnState = func(_ net.Conn, st http.ConnState) {
 		if st == http.StateNew {
@@ -217,6 +246,34 @@ func (s *Server) CommandsBeforeStarted() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.commandsBeforeStarted
+}
+
+// Video is the caller video the create'th session (1-based) received after
+// session.started, in arrival order.
+func (s *Server) Video(create int) []VideoPacket {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]VideoPacket(nil), s.video[create]...)
+}
+
+// SendRTCP sends the adapter one compound packet from the create'th session
+// (1-based). build gets the SSRC of the video it receives, which must have
+// started.
+func (s *Server) SendRTCP(create int, build func(video uint32) []rtcp.Packet) error {
+	s.mu.Lock()
+	ssrc, pc := s.videoSSRC[create], s.peers[create-1]
+	s.mu.Unlock()
+	if ssrc == 0 {
+		return errors.New("gptlivefake: no video received yet")
+	}
+	return pc.WriteRTCP(build(ssrc))
+}
+
+// RequestKeyframe asks for a keyframe with a PLI for the received video.
+func (s *Server) RequestKeyframe(create int) error {
+	return s.SendRTCP(create, func(video uint32) []rtcp.Packet {
+		return []rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: video}}
+	})
 }
 
 func (s *Server) CloseRequests() int { s.mu.Lock(); defer s.mu.Unlock(); return s.closeRequests }
@@ -316,7 +373,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.reject(w, http.StatusBadRequest, "transport_type")
 		return
 	}
-	if check := offerCheck(body.Transport.SDP); check != "" {
+	video, check := offerCheck(body.Transport.SDP, s.opts.VideoProfiles)
+	if check != "" {
 		s.reject(w, http.StatusBadRequest, check)
 		return
 	}
@@ -328,7 +386,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.reject(w, http.StatusBadRequest, "input_limit")
 		return
 	}
-	c := Create{Model: body.Session.Model, Instructions: body.Session.Instructions, InputItems: len(body.Session.Input), Input: inputItems(body.Session.Input)}
+	c := Create{Video: video, Model: body.Session.Model, Instructions: body.Session.Instructions, InputItems: len(body.Session.Input), Input: inputItems(body.Session.Input)}
 	if body.Session.Audio != nil {
 		c.Voice = body.Session.Audio.Output.Voice
 	}
@@ -385,28 +443,62 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 
 // offerCheck returns the failed check, or "" for a gathered offer with audio.
 // A gathered offer has candidates and a=end-of-candidates on its bundled
-// transport: the first media section.
-func offerCheck(raw string) string {
+// transport: the first media section. A video section must be one sendonly
+// H.264 section with packetization mode 1 and an accepted profile; video is
+// its fmtp.
+func offerCheck(raw string, profiles []string) (video, check string) {
 	var d sdp.SessionDescription
 	if raw == "" || d.UnmarshalString(raw) != nil || len(d.MediaDescriptions) == 0 {
-		return "offer"
+		return "", "offer"
 	}
 	audio := false
 	for _, m := range d.MediaDescriptions {
-		if m.MediaName.Media == "audio" && m.MediaName.Port.Value != 0 {
-			audio = true
+		switch m.MediaName.Media {
+		case "audio":
+			audio = audio || m.MediaName.Port.Value != 0
+		case "video":
+			if video != "" {
+				return "", "second_video_section"
+			}
+			if _, ok := m.Attribute("sendonly"); !ok {
+				return "", "video_direction"
+			}
+			if video = h264Fmtp(m, profiles); video == "" {
+				return "", "video_fmtp"
+			}
 		}
 	}
 	if !audio {
-		return "audio_section"
+		return "", "audio_section"
 	}
 	first := d.MediaDescriptions[0]
 	_, end := first.Attribute("end-of-candidates")
 	_, candidate := first.Attribute("candidate")
 	if !end || !candidate {
-		return "ungathered_offer"
+		return "", "ungathered_offer"
 	}
-	return ""
+	return video, ""
+}
+
+// h264Fmtp is the fmtp of the section's preferred payload when the fake
+// accepts it, else "".
+func h264Fmtp(m *sdp.MediaDescription, profiles []string) string {
+	pt := m.MediaName.Formats[0]
+	h264, fmtp := false, ""
+	for _, a := range m.Attributes {
+		h264 = h264 || a.Key == "rtpmap" && a.Value == pt+" H264/90000"
+		if of, value, _ := strings.Cut(a.Value, " "); a.Key == "fmtp" && of == pt {
+			fmtp = value
+		}
+	}
+	if !h264 || !strings.Contains(fmtp, "packetization-mode=1") {
+		return ""
+	}
+	_, id, _ := strings.Cut(fmtp, "profile-level-id=")
+	if len(id) < 6 || !slices.Contains(profiles, id[:4]) {
+		return ""
+	}
+	return fmtp
 }
 
 func (s *Server) answer(id, offer string) (string, error) {
@@ -476,6 +568,9 @@ func (s *Server) answer(id, offer string) (string, error) {
 			return "", err
 		}
 		out = string(b)
+	}
+	if s.opts.EditAnswer != nil {
+		out = s.opts.EditAnswer(out)
 	}
 	return out, nil
 }
@@ -643,7 +738,10 @@ func (p *peer) readCaller(t *webrtc.TrackRemote) {
 		started := p.isStarted()
 		s := p.server
 		s.mu.Lock()
-		if started {
+		if started && t.Kind() == webrtc.RTPCodecTypeVideo {
+			s.videoSSRC[p.create()] = pkt.SSRC
+			s.video[p.create()] = append(s.video[p.create()], VideoPacket{SSRC: pkt.SSRC, Packet: realtime.Packet{Payload: pkt.Payload, Seq: uint64(pkt.SequenceNumber), RTPTime: pkt.Timestamp, Timing: true, Marker: pkt.Marker}})
+		} else if started {
 			s.received = append(s.received, h)
 		} else {
 			s.mediaBeforeStarted++

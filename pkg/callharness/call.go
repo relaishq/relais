@@ -89,6 +89,11 @@ type CallOptions struct {
 	// including which keyframes answered a PLI or FIR. It runs on the send
 	// path and must be fast and concurrency-safe.
 	VideoFrameSent func(VideoFrameSent)
+	// H264Video makes the caller send the H.264 fixture instead of VP8 (it
+	// implies Video and BrowserLikeOffer), for a model bridge whose adapter
+	// takes H.264. The worker echoes none of it. VideoData, VideoFrameSent
+	// and DropVideoFrame are for VP8 only.
+	H264Video bool
 	// DropVideoFrame, if set, chooses video frames whose packets the caller
 	// socket discards after packetization, as a network loss would: the
 	// receiver sees an RTP sequence and PictureID gap. VideoFrameSent does
@@ -160,6 +165,7 @@ type Call struct {
 	// the video sender answers it the way a browser's encoder would.
 	keyframeWanted   atomic.Pointer[keyframeResponseRequest]
 	videoData        []byte
+	h264             bool
 	initialSequences *RTPSequenceNumbers
 
 	// socket is the caller's UDP socket, which observes its consent checks
@@ -242,7 +248,7 @@ func (h *Harness) dial(ctx context.Context, opts CallOptions, configureICE func(
 	if checks == 0 {
 		checks = callerICEChecks
 	}
-	api, err := newCallerAPI(rec, opts.BrowserLikeOffer, socket, checks, configureICE)
+	api, err := newCallerAPI(rec, opts.BrowserLikeOffer || opts.H264Video, socket, checks, configureICE)
 	if err != nil {
 		return nil, errors.Join(err, socket.close())
 	}
@@ -286,9 +292,12 @@ func (h *Harness) dial(ctx context.Context, opts CallOptions, configureICE func(
 		return call, err
 	}
 	rec.sentAudio.SSRC = call.audioSSRC
-	if opts.Video {
-		call.video, call.videoSSRC, err = call.addTrack(
-			webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: vp8ClockRate}, kindVideo)
+	if opts.Video || opts.H264Video {
+		capability := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: vp8ClockRate}
+		if call.h264 = opts.H264Video; call.h264 {
+			capability = h264Capability
+		}
+		call.video, call.videoSSRC, err = call.addTrack(capability, kindVideo)
 		if err != nil {
 			return call, err
 		}
@@ -369,6 +378,9 @@ func (h *Harness) dial(ctx context.Context, opts CallOptions, configureICE func(
 // addTrack adds one of the caller's tracks and reads the RTCP sent to it.
 func (c *Call) addTrack(capability webrtc.RTPCodecCapability, kind string) (*webrtc.TrackLocalStaticSample, uint32, error) {
 	options := []func(*webrtc.TrackLocalStaticRTP){webrtc.WithPayloader(func(_ webrtc.RTPCodecCapability) (rtp.Payloader, error) {
+		if capability.MimeType == webrtc.MimeTypeH264 {
+			return &codecs.H264Payloader{}, nil
+		}
 		if kind == kindVideo {
 			return &codecs.VP8Payloader{EnablePictureID: true}, nil
 		}
@@ -517,7 +529,7 @@ func (c *Call) startReader(fn func()) {
 }
 
 // SendMedia plays the pre-encoded media in real time, looping it, for the
-// given duration: Opus audio, and VP8 video when the call has video.
+// given duration: Opus audio, and VP8 or H.264 video when the call has video.
 func (c *Call) SendMedia(ctx context.Context, duration time.Duration) error {
 	c.inboundMedia.Store(timePointer(time.Now()))
 	c.liveMedia.Store(true)
@@ -535,7 +547,11 @@ func (c *Call) SendMedia(ctx context.Context, duration time.Duration) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			videoErr = c.sendVideo(ctx, end)
+			if c.h264 {
+				videoErr = c.sendH264(ctx, end)
+			} else {
+				videoErr = c.sendVideo(ctx, end)
+			}
 		}()
 	}
 	wg.Wait()

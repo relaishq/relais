@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/relaishq/relais/internal/realtime"
@@ -35,9 +36,14 @@ type session struct {
 	dcDone chan struct{} // data channel read loop ended: every received message was handled
 	done   chan struct{}
 
-	seqOffset uint16
-	tsOffset  uint32
-	dropped   atomic.Uint64
+	audioOffset, videoOffset offset
+	dropped                  atomic.Uint64
+
+	// videoTrack is nil without requested video; takesVideo is the answer's
+	// check, set before session.started counts.
+	videoTrack *webrtc.TrackLocalStaticRTP
+	video      *realtime.VideoFormat
+	takesVideo bool
 
 	mu       sync.Mutex
 	started  bool
@@ -50,18 +56,41 @@ type session struct {
 	doneOnce  sync.Once
 }
 
-func (a *Adapter) newSession(scope realtime.Scope, sink realtime.Sink) (*session, error) {
-	pc, err := a.api.NewPeerConnection(webrtc.Configuration{})
+// offset maps the caller's numbering to the leg's own, by a fixed random
+// distance per stream and session: the caller's loss gaps stay visible to the
+// model.
+type offset struct {
+	seq uint16
+	ts  uint32
+}
+
+func newOffset() offset {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return offset{seq: binary.BigEndian.Uint16(b[:2]), ts: binary.BigEndian.Uint32(b[2:])}
+}
+
+func (o offset) header(p realtime.Packet) rtp.Header {
+	return rtp.Header{Version: 2, SequenceNumber: uint16(p.Seq) + o.seq, Timestamp: p.RTPTime + o.ts, Marker: p.Marker}
+}
+
+func (a *Adapter) newSession(req realtime.OpenRequest, sink realtime.Sink) (*session, error) {
+	api := a.api
+	if req.Video != nil {
+		var err error
+		if api, err = newAPI(a.cfg.Endpoint.Loopback(), a.cfg.Endpoint.AllowedRemote, req.Video); err != nil {
+			return nil, err
+		}
+	}
+	pc, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return nil, err
 	}
-	var offsets [6]byte
-	_, _ = rand.Read(offsets[:])
 	s := &session{
-		scope: scope, sink: sink, logger: a.cfg.Logger, closeTimeout: a.cfg.CloseTimeout, errorCode: a.errorCode, pc: pc,
+		scope: req.Scope, video: req.Video, sink: sink, logger: a.cfg.Logger, closeTimeout: a.cfg.CloseTimeout, errorCode: a.errorCode, pc: pc,
 		audio: make(chan realtime.Packet, audioQueuePackets), opened: make(chan struct{}), ready: make(chan struct{}),
 		failed: make(chan *realtime.Failure, 1), closed: make(chan struct{}), dcDone: make(chan struct{}), done: make(chan struct{}),
-		seqOffset: binary.BigEndian.Uint16(offsets[:2]), tsOffset: binary.BigEndian.Uint32(offsets[2:]),
+		audioOffset: newOffset(), videoOffset: newOffset(),
 	}
 	if s.track, err = webrtc.NewTrackLocalStaticRTP(opusCapability, "audio", "relais-model"); err == nil {
 		var sender *webrtc.RTPSender
@@ -69,6 +98,9 @@ func (a *Adapter) newSession(scope realtime.Scope, sink realtime.Sink) (*session
 			go drainRTCP(sender)
 			s.dc, err = pc.CreateDataChannel(eventsLabel, nil)
 		}
+	}
+	if err == nil && req.Video != nil {
+		err = s.addVideo()
 	}
 	if err != nil {
 		s.closePeer()
@@ -97,6 +129,52 @@ func (a *Adapter) newSession(scope realtime.Scope, sink realtime.Sink) (*session
 		}
 	})
 	return s, nil
+}
+
+// addVideo adds the sendonly H.264 section with its own SSRC.
+func (s *session) addVideo() error {
+	track, err := webrtc.NewTrackLocalStaticRTP(h264Capability(s.video), "video", "relais-model")
+	if err != nil {
+		return err
+	}
+	t, err := s.pc.AddTransceiverFromTrack(track, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	if err != nil {
+		return err
+	}
+	s.videoTrack = track
+	go s.readVideoRTCP(t.Sender())
+	return nil
+}
+
+// readVideoRTCP turns the model's keyframe requests into sink callbacks.
+func (s *session) readVideoRTCP(sender *webrtc.RTPSender) {
+	own := uint32(sender.GetParameters().Encodings[0].SSRC)
+	buf := make([]byte, 1500)
+	for {
+		n, _, err := sender.Read(buf)
+		if err != nil {
+			return
+		}
+		packets, err := rtcp.Unmarshal(buf[:n])
+		if err == nil && asksKeyframe(packets, own) {
+			s.sink.KeyframeRequest(s.scope)
+		}
+	}
+}
+
+// asksKeyframe reports a PLI whose media SSRC, or a FIR with an entry whose
+// SSRC, is the video sender's own. A FIR's media SSRC is unused (RFC 5104
+// section 4.3.1.2).
+func asksKeyframe(packets []rtcp.Packet, own uint32) bool {
+	return slices.ContainsFunc(packets, func(packet rtcp.Packet) bool {
+		switch p := packet.(type) {
+		case *rtcp.PictureLossIndication:
+			return p.MediaSSRC == own
+		case *rtcp.FullIntraRequest:
+			return slices.ContainsFunc(p.FIR, func(e rtcp.FIREntry) bool { return e.SSRC == own })
+		}
+		return false
+	})
 }
 
 func drainRTCP(sender *webrtc.RTPSender) {
@@ -145,10 +223,11 @@ func (s *session) offer(ctx context.Context, ungathered bool) (string, *realtime
 // connect applies the answer and waits, under the open deadline, for the data
 // channel and then session.started.
 func (s *session) connect(ctx context.Context, raw string, endpoint realtime.Endpoint, commandBeforeStarted bool) *realtime.Failure {
-	answer, f := checkAnswer(raw, endpoint)
+	answer, takesVideo, f := checkAnswer(raw, endpoint, s.video)
 	if f != nil {
 		return f
 	}
+	s.takesVideo = takesVideo
 	if err := s.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
 		return realtime.NewFailure(realtime.ReasonRejected, "answer_refused")
 	}
@@ -393,16 +472,13 @@ func (e *seqExtender) extend(seq uint16) uint64 {
 	return ext
 }
 
-// The adapter owns the leg's numbering: fixed per-session offsets keep the
-// caller's loss gaps visible to the model.
 func (s *session) writeAudio() {
 	for {
 		select {
 		case <-s.done:
 			return
 		case p := <-s.audio:
-			h := rtp.Header{Version: 2, SequenceNumber: uint16(p.Seq) + s.seqOffset, Timestamp: p.RTPTime + s.tsOffset, Marker: p.Marker}
-			if err := s.track.WriteRTP(&rtp.Packet{Header: h, Payload: p.Payload}); err != nil {
+			if err := s.track.WriteRTP(&rtp.Packet{Header: s.audioOffset.header(p), Payload: p.Payload}); err != nil {
 				s.dropped.Add(1)
 			}
 		}
@@ -427,8 +503,13 @@ func (s *session) WriteAudio(p realtime.Packet) bool {
 	}
 }
 
-// WriteVideo drops: this adapter declares no video in slice 1.
-func (s *session) WriteVideo(realtime.Packet) { s.dropped.Add(1) }
+// WriteVideo writes one H.264 payload on the caller's goroutine. Closing the
+// peer connection ends a blocked write.
+func (s *session) WriteVideo(p realtime.Packet) {
+	if !s.takesVideo || s.videoTrack.WriteRTP(&rtp.Packet{Header: s.videoOffset.header(p), Payload: p.Payload}) != nil {
+		s.dropped.Add(1)
+	}
+}
 
 func (s *session) Send(c realtime.Command) error {
 	if c.Kind != realtime.CommandClose {

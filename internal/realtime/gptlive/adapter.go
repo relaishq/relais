@@ -1,8 +1,8 @@
 // Package gptlive is the realtime model adapter for an OpenAI GPT-Live
-// shaped WebRTC Live API (ADR 0021 "Mapping: OpenAI GPT-Live"). Slice 1 is
-// audio only: Opus both ways on RTP, the oai-events data channel for events,
-// a JSON create request with a fully gathered offer, session.started
-// readiness and session.close/session.closed at the end.
+// shaped WebRTC Live API (ADR 0021 "Mapping: OpenAI GPT-Live"): Opus both
+// ways and the caller's H.264 to the model on RTP, the oai-events data channel
+// for events, a JSON create request with a fully gathered offer,
+// session.started readiness and session.close/session.closed at the end.
 package gptlive
 
 import (
@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,7 @@ const (
 	defaultOpenTimeout  = 10 * time.Second
 	defaultCloseTimeout = 15 * time.Second
 	audioQueuePackets   = 100 // 2 s of 20 ms packets
+	videoPayloadType    = 102
 	maxCreateReply      = 1 << 20
 	maxErrorReply       = 64 << 10
 	// deliveryGrace bounds the wait, after the peer connection ends, for the
@@ -49,6 +51,14 @@ const (
 )
 
 var opusCapability = webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1"}
+
+// h264Profiles and h264MaxLevel are ASSUMED: OpenAI does not document which
+// H.264 profiles and levels GPT-Live accepts (ADR 0021 "Vendor facts").
+// Constrained baseline is WebRTC's mandatory H.264 profile (RFC 7742 section
+// 6.2), and browsers offer it at level 3.1. The paid test checks both.
+var h264Profiles = []string{"42e0"}
+
+const h264MaxLevel = "1f"
 
 // Codes maps documented vendor error values to internal codes. Every other
 // value becomes realtime.CodeUnknown.
@@ -114,7 +124,7 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	api, err := newAPI(cfg.Endpoint.Loopback(), cfg.Endpoint.AllowedRemote)
+	api, err := newAPI(cfg.Endpoint.Loopback(), cfg.Endpoint.AllowedRemote, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -123,10 +133,18 @@ func New(cfg Config) (*Adapter, error) {
 
 // newAPI builds the model leg's WebRTC stack. remote filters every remote
 // candidate the ICE agent learns, from the answer or from inbound checks.
-func newAPI(loopback bool, remote func(net.IP) bool) (*webrtc.API, error) {
+// video, when set, is the one H.264 format the leg offers.
+func newAPI(loopback bool, remote func(net.IP) bool, video *realtime.VideoFormat) (*webrtc.API, error) {
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: opusCapability, PayloadType: 111}, webrtc.RTPCodecTypeAudio); err != nil {
 		return nil, err
+	}
+	if video != nil {
+		codec := webrtc.RTPCodecParameters{RTPCodecCapability: h264Capability(video), PayloadType: videoPayloadType}
+		codec.RTCPFeedback = []webrtc.RTCPFeedback{{Type: "ccm", Parameter: "fir"}} // the NACK interceptor adds nack and nack pli
+		if err := m.RegisterCodec(codec, webrtc.RTPCodecTypeVideo); err != nil {
+			return nil, err
+		}
 	}
 	registry := &interceptor.Registry{}
 	if err := webrtc.RegisterDefaultInterceptors(m, registry); err != nil {
@@ -144,6 +162,11 @@ func newAPI(loopback bool, remote func(net.IP) bool) (*webrtc.API, error) {
 	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(registry), webrtc.WithSettingEngine(se)), nil
 }
 
+func h264Capability(v *realtime.VideoFormat) webrtc.RTPCodecCapability {
+	return webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+		SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=" + v.Profiles[0] + v.MaxLevel}
+}
+
 func (a *Adapter) Name() string { return Name }
 
 func (a *Adapter) Capabilities() realtime.Capabilities {
@@ -151,6 +174,7 @@ func (a *Adapter) Capabilities() realtime.Capabilities {
 	return realtime.Capabilities{
 		Input:    opus,
 		Output:   opus,
+		Video:    []realtime.VideoFormat{{Encoding: realtime.EncodingH264, PacketizationMode: 1, Profiles: h264Profiles, MaxLevel: h264MaxLevel}},
 		Commands: []realtime.CommandKind{realtime.CommandClose},
 		History:  realtime.HistoryLimits{MaxItems: historyItems, MaxBytes: historyBytes},
 	}
@@ -163,9 +187,6 @@ type vendorSettings struct {
 }
 
 func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realtime.Sink) (realtime.Session, error) {
-	if req.Video != nil {
-		return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonCodecUnsupported, "video_not_declared"))
-	}
 	var vendor vendorSettings
 	if len(req.Vendor) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(req.Vendor))
@@ -180,7 +201,7 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	ctx, cancel := context.WithTimeout(ctx, a.cfg.OpenTimeout)
 	defer cancel()
 
-	s, err := a.newSession(req.Scope, sink)
+	s, err := a.newSession(req, sink)
 	if err != nil {
 		return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonNetwork, "peer_setup"))
 	}
@@ -201,6 +222,10 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	s.providerID = id
 	go s.writeAudio()
 	sink.Event(req.Scope, realtime.Event{Kind: realtime.EventReady, ProviderSessionID: id})
+	if req.Video != nil && !s.takesVideo {
+		a.cfg.Logger.Warn("model warning", "adapter", Name, "generation", req.Scope.Generation, "code", realtime.WarningVideoRejected)
+		sink.Event(req.Scope, realtime.Event{Kind: realtime.EventWarning, Warning: realtime.WarningVideoRejected})
+	}
 	a.cfg.Logger.Info("model session ready", "adapter", Name, "generation", req.Scope.Generation)
 	return s, nil
 }
@@ -400,11 +425,14 @@ func (b *authorizedBody) seal() {
 }
 
 // checkAnswer applies the strict local check to the model's answer and keeps
-// only ICE candidates whose destination the endpoint allows.
-func checkAnswer(raw string, endpoint realtime.Endpoint) (string, *realtime.Failure) {
+// only ICE candidates whose destination the endpoint allows. It reports
+// whether the model takes the offered video: Pion's own match is too loose
+// (ADR 0021 "Model answer check"). A video section that fails the check
+// becomes a rejected one, so audio goes on without it.
+func checkAnswer(raw string, endpoint realtime.Endpoint, video *realtime.VideoFormat) (out string, takesVideo bool, f *realtime.Failure) {
 	var d sdp.SessionDescription
 	if err := d.UnmarshalString(raw); err != nil {
-		return "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
+		return "", false, realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
 	}
 	audio := false
 	kept := 0
@@ -429,6 +457,12 @@ func checkAnswer(raw string, endpoint realtime.Endpoint) (string, *realtime.Fail
 	d.Attributes = filter(d.Attributes)
 	for _, m := range d.MediaDescriptions {
 		m.Attributes = filter(m.Attributes)
+		if m.MediaName.Media == "video" && video != nil {
+			if takesVideo = answersH264(m, video); !takesVideo {
+				rejectSection(m, video)
+			}
+			continue
+		}
 		if m.MediaName.Media != "audio" || m.MediaName.Port.Value == 0 {
 			continue
 		}
@@ -439,14 +473,55 @@ func checkAnswer(raw string, endpoint realtime.Endpoint) (string, *realtime.Fail
 		}
 	}
 	if !audio {
-		return "", realtime.NewFailure(realtime.ReasonRejected, "answer_without_opus")
+		return "", false, realtime.NewFailure(realtime.ReasonRejected, "answer_without_opus")
 	}
 	if kept == 0 {
-		return "", realtime.NewFailure(realtime.ReasonNetwork, "no_allowed_candidate")
+		return "", false, realtime.NewFailure(realtime.ReasonNetwork, "no_allowed_candidate")
 	}
-	out, err := d.Marshal()
+	marshaled, err := d.Marshal()
 	if err != nil {
-		return "", realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
+		return "", false, realtime.NewFailure(realtime.ReasonProviderError, "malformed_answer")
 	}
-	return string(out), nil
+	return string(marshaled), takesVideo, nil
+}
+
+// answersH264 reports whether an answered section receives the offered H.264:
+// the same profile, packetization mode 1 and at least the level the caller
+// may send, on the payload type the section prefers.
+func answersH264(m *sdp.MediaDescription, video *realtime.VideoFormat) bool {
+	if m.MediaName.Port.Value == 0 || len(m.MediaName.Formats) == 0 {
+		return false
+	}
+	pt, codec, fmtp := m.MediaName.Formats[0], "", ""
+	for _, attr := range m.Attributes {
+		of, value, _ := strings.Cut(attr.Value, " ")
+		switch {
+		case attr.Key == "inactive" || attr.Key == "sendonly":
+			return false
+		case attr.Key == "rtpmap" && of == pt:
+			codec = value
+		case attr.Key == "fmtp" && of == pt:
+			fmtp = value
+		}
+	}
+	answered, ok := realtime.ParseH264(fmtp)
+	return ok && strings.EqualFold(codec, "H264/90000") && answered.Mode == 1 &&
+		answered.Profile == video.Profiles[0] && answered.Level >= video.MaxLevel // two lower-case hex digits
+}
+
+// rejectSection turns m into a rejected section (RFC 3264 section 6). It
+// names the offered format: Pion refuses the whole answer when the offered
+// track has no codec in it.
+func rejectSection(m *sdp.MediaDescription, offered *realtime.VideoFormat) {
+	pt := strconv.Itoa(videoPayloadType)
+	m.MediaName.Port.Value = 0
+	m.MediaName.Formats = []string{pt}
+	kept := []sdp.Attribute{{Key: "inactive"}, {Key: "rtpmap", Value: pt + " H264/90000"},
+		{Key: "fmtp", Value: pt + " " + h264Capability(offered).SDPFmtpLine}}
+	for _, attr := range m.Attributes {
+		if attr.Key == "mid" {
+			kept = append(kept, attr)
+		}
+	}
+	m.Attributes = kept
 }

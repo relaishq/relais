@@ -454,11 +454,11 @@ func TestAnswerCandidatesMustBePublic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, f := checkAnswer(answer, public); f == nil || f.Code != "no_allowed_candidate" {
+	if _, _, f := checkAnswer(answer, public, nil); f == nil || f.Code != "no_allowed_candidate" {
 		t.Fatalf("private candidates accepted: %+v", f)
 	}
 	withPublic := answer + "a=candidate:4 1 udp 2130706431 8.8.8.8 4000 typ host\r\n"
-	out, f := checkAnswer(withPublic, public)
+	out, _, f := checkAnswer(withPublic, public, nil)
 	if f != nil || strings.Contains(out, "10.0.0.5") || strings.Contains(out, "169.254.169.254") || strings.Contains(out, "127.0.0.1") || !strings.Contains(out, "8.8.8.8") {
 		t.Fatalf("filtered answer %v:\n%s", f, out)
 	}
@@ -494,7 +494,7 @@ func TestPeerReflexiveCandidatesAreFiltered(t *testing.T) {
 		api, err := newAPI(true, func(ip net.IP) bool {
 			a, ok := netip.AddrFromSlice(ip)
 			return ok && realtime.PublicUnicast(a)
-		})
+		}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
