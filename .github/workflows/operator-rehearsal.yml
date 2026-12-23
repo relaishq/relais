@@ -87,6 +87,7 @@ jobs:
           go-version-file: go.mod
       - uses: ./.github/actions/rehearsal-images
         timeout-minutes: 5
+        continue-on-error: true
       - name: Build native container proof archive
         timeout-minutes: 5
         run: bash scripts/ci/build-rehearsal-archive.sh "$RUNNER_TEMP/template-boot"
@@ -117,6 +118,7 @@ jobs:
           go-version-file: go.mod
       - uses: ./.github/actions/rehearsal-images
         timeout-minutes: 5
+        continue-on-error: true
       - name: Build the native release-candidate archive
         if: ${{ !inputs.partner_published }}
         timeout-minutes: 5
@@ -208,6 +210,7 @@ jobs:
           go-version-file: go.mod
       - uses: ./.github/actions/rehearsal-images
         timeout-minutes: 5
+        continue-on-error: true
       - name: Install caller prerequisites
         timeout-minutes: 10
         uses: ./.github/actions/ubuntu-packages
@@ -294,6 +297,7 @@ jobs:
           go-version-file: go.mod
       - uses: ./.github/actions/rehearsal-images
         timeout-minutes: 5
+        continue-on-error: true
       - name: Install caller prerequisites
         timeout-minutes: 10
         uses: ./.github/actions/ubuntu-packages
@@ -367,6 +371,7 @@ jobs:
           go-version-file: go.mod
       - uses: ./.github/actions/rehearsal-images
         timeout-minutes: 5
+        continue-on-error: true
       - uses: ./.github/actions/ubuntu-packages
         timeout-minutes: 10
         with:

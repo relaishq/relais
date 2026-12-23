@@ -50,7 +50,7 @@ func TestWorkflowUsesPublicRunnerAndNarrowArtifacts(t *testing.T) {
 	for name, job := range w.Jobs {
 		loaded := false
 		for _, step := range job.Steps {
-			loaded = loaded || step.Uses == "./.github/actions/rehearsal-images" && step.TimeoutMinutes == 5
+			loaded = loaded || step.Uses == "./.github/actions/rehearsal-images" && step.TimeoutMinutes == 5 && step.ContinueOnError
 			if !loaded && (strings.Contains(step.Run, "^TestContainer") || strings.Contains(step.Run, "-prepared")) {
 				t.Fatal("job boots without the cached images", name)
 			}
