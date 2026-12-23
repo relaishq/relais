@@ -39,6 +39,9 @@ const nackPLI = "nack pli"
 // callerVideo is what a new call's model can take as caller video, from the
 // Default registration. Nil answers VP8.
 func (c AgentConfig) callerVideo() []realtime.VideoFormat {
+	if c.Default == "" {
+		return nil // new calls use Factory, whatever Registrations holds
+	}
 	if adapter := modelAdapters(c)[c.Default]; adapter != nil {
 		return adapter.Registration.Model.Adapter.Capabilities().Video
 	}
@@ -100,8 +103,8 @@ func parseH264(fmtp string) (modelVideo, bool) {
 	if !ok {
 		id = "42000a" // Baseline, level 1
 	}
-	asymmetry := params["level-asymmetry-allowed"]
-	if !profileLevelID.MatchString(id) || asymmetry != "" && asymmetry != "0" && asymmetry != "1" {
+	asymmetry, ok := params["level-asymmetry-allowed"]
+	if !profileLevelID.MatchString(id) || ok && asymmetry != "0" && asymmetry != "1" {
 		return modelVideo{}, false
 	}
 	video := modelVideo{Profile: id[:4], Level: id[4:], Asymmetry: asymmetry == "1"}

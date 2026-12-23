@@ -399,10 +399,9 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 		return RestartReply{}, err
 	}
 	params.iceUfrag, params.icePwd, params.candidate = iceufrag.Format(id, req.Generation), pwd, slot.Public
-	answer, err := buildAnswer(offer, params)
-	if err != nil {
-		return RestartReply{}, err
-	}
+	// An offer whose selection moved to another m-line has no answer. It is
+	// refused below as a mismatch, with its reason.
+	answer, answerErr := buildAnswer(offer, params)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.carrier != nil && !s.carrier.cutoff && req.Generation > maxCarrierGeneration {
@@ -424,6 +423,8 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 		return RestartReply{}, restartMismatch(id, "missing_relay", "")
 	case s.state.ICE.Relay.ID != a.Slot:
 		return RestartReply{}, restartMismatch(id, "relay_slot", "")
+	case answerErr != nil:
+		return RestartReply{}, answerErr
 	}
 	if s.pendingRestart != nil {
 		if s.pendingRestart.from == a {

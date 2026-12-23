@@ -117,10 +117,10 @@ type modelCreate struct {
 
 // worstModelState is the bridge state at its largest encoding for this
 // adapter and budget: maximum counters, the longest unavailable reason, a
-// full spend window, the caller timestamp clock and an H.264 selection.
-// Metadata admission reserves it, as the state grows after admission. The
+// full spend window, the caller timestamp clock and, for an adapter that
+// takes video, an H.264 selection. Metadata admission reserves it, as the state grows after admission. The
 // budget's window is bounded first (validateModelRegistration).
-func worstModelState(adapter string, budget ModelBridgeConfig) modelBridgeState {
+func worstModelState(adapter realtime.Adapter, budget ModelBridgeConfig) modelBridgeState {
 	reason := "spend_budget"
 	for _, r := range realtime.Reasons() {
 		if len(r) > len(reason) {
@@ -128,10 +128,14 @@ func worstModelState(adapter string, budget ModelBridgeConfig) modelBridgeState 
 		}
 	}
 	longest := time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.UTC)
-	return modelBridgeState{Version: modelStateVersion, Adapter: adapter, Generation: math.MaxUint64, Epoch: math.MaxUint64, Creates: math.MaxUint64,
+	var video *modelVideo
+	if len(adapter.Capabilities().Video) > 0 {
+		video = &modelVideo{Policy: modelVideoPolicy, PayloadType: math.MaxUint8, Mode: 1, Profile: "ffff", Level: "ff", Asymmetry: true}
+	}
+	return modelBridgeState{Version: modelStateVersion, Adapter: adapter.Name(), Generation: math.MaxUint64, Epoch: math.MaxUint64, Creates: math.MaxUint64,
 		Unavailable: reason, Started: true, Attempt: math.MaxUint64, NotBefore: longest,
 		Recent: slices.Repeat([]modelCreate{{Generation: math.MaxUint64, At: longest}}, budget.defaults().CreatesPerWindow), Clock: &modelStoreClock{TS: math.MaxUint32, Due: longest},
-		Video: &modelVideo{Policy: modelVideoPolicy, PayloadType: math.MaxUint8, Mode: 1, Profile: "ffff", Level: "ff", Asymmetry: true}}
+		Video: video}
 }
 
 // modelStoreClock is the caller timestamp clock in bridge state: the next
@@ -292,7 +296,7 @@ type modelScopeID struct {
 // MaxHistoryBytes: what exceeds it could never be admitted.
 func newModelHost(cfg agenthost.ModelBridge, budget ModelBridgeConfig, initialTS uint32, maxHistoryBytes int) *modelHost {
 	caps := cfg.Adapter.Capabilities()
-	return &modelHost{config: cfg, caps: caps, budget: budget.defaults(), worst: worstModelState(cfg.Adapter.Name(), budget),
+	return &modelHost{config: cfg, caps: caps, budget: budget.defaults(), worst: worstModelState(cfg.Adapter, budget),
 		state: modelBridgeState{Version: modelStateVersion, Adapter: cfg.Adapter.Name()}, playout: realtime.NewPlayout(realtime.DefaultPlayoutConfig(caps.Output.Framing), 0, initialTS),
 		transcript: realtime.NewTranscript(maxHistoryBytes, modelHistoryItemOverhead), now: time.Now, feed: make(chan struct{}, 1)}
 }
@@ -348,7 +352,7 @@ func validateModelRegistration(reg agenthost.Registration, split bool, budget Mo
 // the worst-case model state (worstModelState).
 func modelMetadataBytes(reg agenthost.Registration, budget ModelBridgeConfig) int {
 	declared := reg.Declared
-	worst := worstModelState(reg.Model.Adapter.Name(), budget)
+	worst := worstModelState(reg.Model.Adapter, budget)
 	envelope := v2Envelope{Name: reg.Name, Contract: v2Contract, TaskKinds: reg.TaskKinds, Limits: &declared, Started: true,
 		Quota: &snapshotQuota{Version: 1, Balance: quotaBalance(0), At: worst.NotBefore}, Model: &worst}
 	metadata, err := json.Marshal(envelope)

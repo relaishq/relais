@@ -105,13 +105,15 @@ func goldenAnswer(bundle, video string) string {
 var goldenVP8Answer = goldenAnswer("0 1", goldenVideoAnswer("96", "a=rtpmap:96 VP8/90000\na=rtcp-fb:96 nack pli\na=rtcp-fb:96 ccm fir\n"))
 
 // codecWorker runs a relayed worker whose new calls use a model bridge with
-// caps; nil caps is a worker without a model bridge.
+// caps; nil caps is a worker without a model bridge. The registration also
+// declares a video tap, which workerapp refuses, so that tests can see H.264
+// stay away from it.
 func codecWorker(t *testing.T, caps *realtime.Capabilities) *Worker {
 	t.Helper()
 	cfg := modelWorkerConfig(AgentConfig{})
 	cfg.Name = "worker"
 	if caps != nil {
-		f := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: agenthost.ModelBridgeFactory, Model: &agenthost.ModelBridge{Adapter: newScriptAdapter(*caps)}})
+		f := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: agenthost.ModelBridgeFactory, Video: &agent.VideoInputConfig{Rate: 1}, Model: &agenthost.ModelBridge{Adapter: newScriptAdapter(*caps)}})
 		cfg.Agent = AgentConfig{Default: "model/v1", Registrations: map[string]legacy.Factory{"model/v1": f}}
 	}
 	w, err := New(cfg)
@@ -228,6 +230,18 @@ func (s *adoptionStore) CommitComponents(ctx context.Context, lease sessionstore
 	return s.hostRecordingStore.CommitComponents(ctx, lease, c)
 }
 
+// noReadCache fails the test on a cached replay's read: an H.264 call has no
+// cached group, and a takeover would wait for the lookup.
+type noReadCache struct {
+	*framecache.Memory
+	t *testing.T
+}
+
+func (c noReadCache) Current(ctx context.Context, session string, track framecache.Track) ([]framecache.Frame, error) {
+	c.t.Error("the resumed H.264 call read the frame cache")
+	return c.Memory.Current(ctx, session, track)
+}
+
 // resumeCodecRig moves or takes over the rig's call and returns the target
 // and what its first commit, the last blocking step before adoption, saw:
 // whether the session was registered (only a registered session gets
@@ -247,6 +261,7 @@ func resumeCodecRig(t *testing.T, o moveRigOptions, takeover bool) (rig *modelMo
 	liveModel(t, rig.adapters[0], rig.source)
 	settled(t, rig.source)
 	store.worker.Store(rig.workers[1])
+	rig.workers[1].cfg.FrameCache = noReadCache{framecache.NewMemory(framecache.Limits{}), t}
 	if takeover {
 		target, _ = rig.takeover(t, 1)
 	} else {
@@ -306,6 +321,9 @@ func requireNoVP8Path(t *testing.T, s *session, caller *srtp.Context, payloadTyp
 	frame, _, err := s.handleRTPLocked(packet, relayPath{})
 	require.NoError(t, err)
 	require.Nil(t, frame, "no VP8 frame for the cache")
+	if s.video != nil {
+		require.False(t, s.video.haveSeq, "no packet for the video tap")
+	}
 	require.True(t, s.state.Video.Anchored)
 	require.Equal(t, uint32(789), s.state.Video.InboundSSRC)
 	require.Zero(t, s.state.Video.Packets, "no echo")
@@ -340,6 +358,8 @@ func TestH264SkipsVP8Path(t *testing.T) {
 	vp8.worker.cfg.FrameCache = framecache.NewMemory(framecache.Limits{})
 	frame, _, err := vp8.handleRTPLocked(packet, relayPath{})
 	require.NoError(t, err)
+	require.NotNil(t, h264.video, "both calls have a tap")
+	require.True(t, vp8.video.haveSeq, "control: the tap sees the packet")
 	require.NotNil(t, frame, "control: the packet is a VP8 keyframe")
 	require.Len(t, vp8.held, 1, "control: the echo waits for its durable mark")
 }
@@ -365,8 +385,8 @@ func TestH264GoldenAnswer(t *testing.T) {
 	require.NoError(t, ValidateOffer(chromeVideoOffer()), "signaling validates without agent context")
 }
 
-// A real WebRTC peer accepts the answer and sends H.264 on the selected
-// payload type.
+// A real WebRTC peer accepts the answer and negotiates H.264 on the selected
+// payload type. No media is sent.
 func TestH264AnswerNegotiatesWithPion(t *testing.T) {
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
 	require.NoError(t, err)
@@ -468,6 +488,7 @@ func TestH264Selection(t *testing.T) {
 		// Malformed fmtp is skipped.
 		{"malformed profile", baseline, h264Offer(mode1+"42e01", mode1+"42e01f"), 101, mode1 + "42e01f", nil},
 		{"malformed asymmetry", baseline, h264Offer("level-asymmetry-allowed=yes;"+mode1+"42e01f", mode1+"42e01f"), 101, mode1 + "42e01f", nil},
+		{"empty asymmetry", baseline, h264Offer("level-asymmetry-allowed=;"+mode1+"42e01f", mode1+"42e01f"), 101, mode1 + "42e01f", nil},
 		{"parameter without a value", baseline, h264Offer("packetization-mode;"+mode1+"42e01f", mode1+"42e01f"), 101, mode1 + "42e01f", nil},
 		{"repeated parameter", baseline, h264Offer("packetization-mode=0;"+mode1+"42e01f", mode1+"42e01f"), 101, mode1 + "42e01f", nil},
 		// Feedback is the intersection with the offer; nack pli is required.
@@ -543,6 +564,19 @@ func TestH264RestartReproducesOrRefuses(t *testing.T) {
 		})
 	}
 
+	// Without the first video m-line's nack pli the VP8 m-line the create
+	// rejected wins. It has no track to answer, but the reason stays codec.
+	t.Run("another m-line", func(t *testing.T) {
+		second := noVP8 + "m=video 9 UDP/TLS/RTP/SAVPF 120\r\nc=IN IP4 0.0.0.0\r\na=mid:2\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:120 VP8/90000\r\n"
+		second = strings.Replace(second, "a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2", 1)
+		require.Contains(t, second, "a=group:BUNDLE 0 1 2")
+		reason := refusal(t)
+		_, restart := codecRestart(t, &caps, second)
+		_, err := restart(without(second, "a=rtcp-fb:109 nack pli"))
+		require.ErrorIs(t, err, ErrRestartMismatch)
+		require.Equal(t, "codec", *reason)
+	})
+
 	// A lower-ranked H.264 payload is another selection too.
 	t.Run("another H.264 payload", func(t *testing.T) {
 		both := h264ModelCaps()
@@ -608,4 +642,25 @@ func TestCarrierH264(t *testing.T) {
 func TestDefaultAgentMustBeRegistered(t *testing.T) {
 	_, err := New(modelWorkerConfig(AgentConfig{Default: "model/v1"}))
 	require.ErrorContains(t, err, `default agent "model/v1" is not registered`)
+}
+
+// Without Default, new calls use Factory: a registration under an empty name
+// must not make the worker answer H.264 for them.
+func TestUnnamedRegistrationKeepsVP8(t *testing.T) {
+	cfg := modelWorkerConfig(AgentConfig{Registrations: map[string]legacy.Factory{
+		"": agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: agenthost.ModelBridgeFactory, Model: &agenthost.ModelBridge{Adapter: newScriptAdapter(h264ModelCaps())}}),
+	}})
+	cfg.Name = "worker"
+	w, err := New(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, w.Close()) })
+	_, answer, err := w.CreateSession(context.Background(), chromeVideoOffer())
+	require.NoError(t, err)
+	require.Equal(t, goldenVP8Answer, normalAnswer(answer))
+}
+
+// Only an adapter that takes video reserves host metadata for a selection.
+func TestVideoSelectionReservation(t *testing.T) {
+	require.Nil(t, worstModelState(newScriptAdapter(opusModelCaps()), ModelBridgeConfig{}).Video)
+	require.NotNil(t, worstModelState(newScriptAdapter(h264ModelCaps()), ModelBridgeConfig{}).Video)
 }
