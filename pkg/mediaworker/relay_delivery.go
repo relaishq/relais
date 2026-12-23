@@ -36,10 +36,11 @@ type relayDelivery struct {
 // requiredMIDsLocked returns the negotiated tracks on which the worker is
 // sending media now. A retained carrier requires all negotiated tracks, even
 // if one has not sent yet. Releasing it on partial evidence loses rollback.
+// An H.264 call's video track never sends, so no evidence can cover it.
 func (s *session) requiredMIDsLocked() []string {
 	var mids []string
 	for _, t := range []*trackState{&s.state.Audio, &s.state.Video} {
-		if t.negotiated() && (t.Packets > 0 || s.carrier != nil && !s.carrier.cutoff) {
+		if t.negotiated() && (t.Packets > 0 || s.carrier != nil && !s.carrier.cutoff && (t != &s.state.Video || s.h264Locked() == nil)) {
 			mids = append(mids, t.MID)
 		}
 	}

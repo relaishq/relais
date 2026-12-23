@@ -388,7 +388,8 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 		traceRestartOffer("worker-restart-refused/identity_parse", id, "")
 		return RestartReply{}, err
 	}
-	offer, err := parseOffer(req.Offer)
+	video, formats := s.restartVideo()
+	offer, err := parseOffer(req.Offer, formats...)
 	if err != nil {
 		return RestartReply{}, restartMismatch(id, "offer_parse", "")
 	}
@@ -416,6 +417,9 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	switch {
 	case identity != s.state.RestartIdentity:
 		return RestartReply{}, restartMismatch(id, "identity", req.Offer)
+	case video != nil && (offer.h264() == nil || *offer.h264() != *video):
+		// The identity strips rtcp-fb, which decides whether H.264 is usable.
+		return RestartReply{}, restartMismatch(id, "codec", "")
 	case s.state.ICE.Relay == nil:
 		return RestartReply{}, restartMismatch(id, "missing_relay", "")
 	case s.state.ICE.Relay.ID != a.Slot:

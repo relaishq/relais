@@ -24,6 +24,10 @@ type AgentConfig struct {
 	// Registrations for startup cadence, admission-fit checks and adoption warnings; an opaque factory-only v2
 	// adapter is validated when resolved, without probing legacy factories.
 	Factory agent.Factory
+	// Default names the registration new calls use, instead of Factory. Only
+	// it can take caller video as H.264 (ADR 0021): the worker answers an
+	// offer before it makes the call's agent, and Factory is opaque.
+	Default string
 	// Registrations resolves v2 restores by their persisted name, independently
 	// of the factory selected for new calls. Nil preserves the single-factory seam.
 	BridgeOutput    BridgeOutputLimits
@@ -42,6 +46,9 @@ func (c AgentConfig) defaults() AgentConfig {
 	c.BridgeOutput = c.BridgeOutput.Defaults()
 	c.Video = c.Video.defaults()
 	c.ModelBridge = c.ModelBridge.defaults()
+	if c.Default != "" {
+		c.Factory = c.Registrations[c.Default]
+	}
 	if c.Factory == nil {
 		c.Factory = func(string) agent.Agent { return &agent.Echo{} }
 	}

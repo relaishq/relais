@@ -103,9 +103,10 @@ type modelBridgeState struct {
 	NotBefore   time.Time        `json:"n,omitzero"`
 	Recent      []modelCreate    `json:"w,omitempty"`
 	Clock       *modelStoreClock `json:"k,omitempty"`
+	Video       *modelVideo      `json:"h,omitempty"` // the call's H.264 selection
 }
 
-const modelStateVersion = 1
+const modelStateVersion = 2
 
 // modelCreate is one create in the rolling spend window: its generation and
 // the store time it counts from.
@@ -116,9 +117,9 @@ type modelCreate struct {
 
 // worstModelState is the bridge state at its largest encoding for this
 // adapter and budget: maximum counters, the longest unavailable reason, a
-// full spend window and the caller timestamp clock. Metadata admission
-// reserves it, as the state grows after admission. The budget's window is
-// bounded first (validateModelRegistration).
+// full spend window, the caller timestamp clock and an H.264 selection.
+// Metadata admission reserves it, as the state grows after admission. The
+// budget's window is bounded first (validateModelRegistration).
 func worstModelState(adapter string, budget ModelBridgeConfig) modelBridgeState {
 	reason := "spend_budget"
 	for _, r := range realtime.Reasons() {
@@ -129,7 +130,8 @@ func worstModelState(adapter string, budget ModelBridgeConfig) modelBridgeState 
 	longest := time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.UTC)
 	return modelBridgeState{Version: modelStateVersion, Adapter: adapter, Generation: math.MaxUint64, Epoch: math.MaxUint64, Creates: math.MaxUint64,
 		Unavailable: reason, Started: true, Attempt: math.MaxUint64, NotBefore: longest,
-		Recent: slices.Repeat([]modelCreate{{Generation: math.MaxUint64, At: longest}}, budget.defaults().CreatesPerWindow), Clock: &modelStoreClock{TS: math.MaxUint32, Due: longest}}
+		Recent: slices.Repeat([]modelCreate{{Generation: math.MaxUint64, At: longest}}, budget.defaults().CreatesPerWindow), Clock: &modelStoreClock{TS: math.MaxUint32, Due: longest},
+		Video: &modelVideo{Policy: modelVideoPolicy, PayloadType: math.MaxUint8, Mode: 1, Profile: "ffff", Level: "ff", Asymmetry: true}}
 }
 
 // modelStoreClock is the caller timestamp clock in bridge state: the next
@@ -1185,7 +1187,7 @@ func (s *session) restoreModelHost(m *modelHost, move *movePayload) error {
 	if v2.Model == nil || v2.Model.Version != modelStateVersion {
 		return fmt.Errorf("%w: model bridge state missing or of another version", agent.ErrIncompatibleAgent)
 	}
-	if err := validateModelState(*v2.Model, m.budget); err != nil {
+	if err := validateModelState(*v2.Model, m.budget, m.caps.Video); err != nil {
 		return err
 	}
 	m.state = *v2.Model
@@ -1235,8 +1237,8 @@ func (s *session) restoreModelHost(m *modelHost, move *movePayload) error {
 // spends a generation, so there are no more creates than generations; the
 // window holds at most CreatesPerWindow creates, one per generation written,
 // in generation order, each with a time; a caller timestamp clock has its
-// due time.
-func validateModelState(state modelBridgeState, budget ModelBridgeConfig) error {
+// due time; an H.264 selection is one this registration's policy makes.
+func validateModelState(state modelBridgeState, budget ModelBridgeConfig, video []realtime.VideoFormat) error {
 	bad := func(what string) error {
 		return fmt.Errorf("%w: model bridge state %s", agent.ErrIncompatibleAgent, what)
 	}
@@ -1255,6 +1257,9 @@ func validateModelState(state modelBridgeState, budget ModelBridgeConfig) error 
 	}
 	if state.Clock != nil && state.Clock.Due.IsZero() {
 		return bad("caller clock without its due time")
+	}
+	if state.Video != nil && !state.Video.declared(video) {
+		return bad("caller video of another codec policy")
 	}
 	return nil
 }
@@ -1436,7 +1441,7 @@ type ModelBridgeStatus struct {
 	Unavailable       string                   `json:"unavailable,omitempty"`
 	StaleCallbacks    uint64                   `json:"stale_callbacks"`
 	OversizedPackets  uint64                   `json:"oversized_packets"`
-	Warning           string                   `json:"warning,omitempty"` // the last vendor warning, as an internal code
+	Warning           string                   `json:"warning,omitempty"` // the last vendor warning or a caller video warning, as an internal code
 	InputDrops        uint64                   `json:"input_drops"`
 	Playout           realtime.PlayoutCounters `json:"playout"`
 }

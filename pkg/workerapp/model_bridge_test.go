@@ -45,8 +45,12 @@ func TestModelBridgeGate10StartupRefusals(t *testing.T) {
 	require.ErrorAs(t, err, &failure)
 	require.Equal(t, realtime.ReasonCodecUnsupported, failure.Reason)
 
-	_, err = registeredAgents(model(opusCaps()), "model/v1", mediaworker.SnapshotLimits{}, true)
+	cfg, err := registeredAgents(model(opusCaps()), "model/v1", mediaworker.SnapshotLimits{}, true)
 	require.NoError(t, err, "a valid model bridge passes the startup preflight")
+	require.Equal(t, "model/v1", cfg.Default, "the caller codec policy needs the registration, not an opaque factory")
+	cfg, err = registeredAgents(model(opusCaps()), "echo", mediaworker.SnapshotLimits{}, true)
+	require.NoError(t, err)
+	require.Empty(t, cfg.Default, "echo calls keep the VP8 policy on a worker that registers a model bridge")
 
 	bad := model(opusCaps())
 	bad.Agents[0].Factory = func(agent.FactoryArgs) agent.Agent { return nil }
