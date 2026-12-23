@@ -44,6 +44,7 @@ func TestWakeIngressAfterIdleSlotChange(t *testing.T) {
 			}
 			client := redis.NewClusterClient(opts)
 			defer client.Close()
+			client.AddHook(redisMovedHook{client: client})
 			routed := &countScriptsHook{}
 			client.AddHook(routed)
 			ingress := &RedisWakeIngress{store: &Redis{client: client, prefix: "wake:"}}

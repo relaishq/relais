@@ -349,10 +349,11 @@ func (r *Redis) wakeOperation(ctx context.Context, op string, lease ControlLease
 	return nil, errors.New("sessionstore: invalid wake reply")
 }
 
-// MOVED and failed dials prove the script did not run. Retry with the same
-// reservation IDs and deadline, letting the normal client route the script.
+// A failed dial proves the script did not run. Retry with the same reservation
+// IDs and deadline, letting the normal client route the script. The client's
+// redisMovedHook already repeats a script once after MOVED.
 func (r *Redis) retryWakeIngress(ctx context.Context, cause error, keys []string, args []any) ([]string, error) {
-	if !redis.HasErrorPrefix(cause, "MOVED ") && !storage.IsRedisDialError(cause) {
+	if !storage.IsRedisDialError(cause) {
 		return nil, cause
 	}
 	if cluster, ok := r.client.(*redis.ClusterClient); ok {

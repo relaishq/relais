@@ -1054,7 +1054,39 @@ func connectRedis(cfg storage.RedisConfig, label string) (redis.UniversalClient,
 		client = metrics.RedisClient(options.Simple(), label)
 	}
 	client.AddHook(metrics.StoreHook(label))
+	if cluster, ok := client.(*redis.ClusterClient); ok {
+		client.AddHook(redisMovedHook{client: cluster})
+	}
 	return client, stop, nil
+}
+
+// redisMovedHook reloads the slot map and repeats a command once after MOVED.
+// MOVED proves that the command did not run, so the same arguments and fencing
+// stay valid; every other error returns unchanged. The driver only schedules a
+// reload after MOVED and spaces reloads by 200 ms, longer than the write and
+// read loops' three attempts last. MaxRedirects stays off because the driver's
+// redirect loop also repeats commands whose reply was lost.
+type redisMovedHook struct{ client *redis.ClusterClient }
+
+func (redisMovedHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h redisMovedHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if !redis.HasErrorPrefix(err, "MOVED ") {
+			return err
+		}
+		// Some callers have no deadline; the reload never waits longer than one command.
+		reload, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+		defer cancel()
+		// ForEachMaster reloads the slot map synchronously. ReloadState only schedules a refresh.
+		if reloadErr := h.client.ForEachMaster(reload, func(context.Context, *redis.Client) error { return nil }); reloadErr != nil || ctx.Err() != nil {
+			return err // still the definite refusal, not an uncertain timeout
+		}
+		return next(ctx, cmd)
+	}
+}
+func (redisMovedHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
 }
 
 const storeClockLua = `return redis.call('TIME')`
