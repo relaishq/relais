@@ -215,9 +215,12 @@ func newSessionWithCarrier(w *Worker, offer *remoteOffer, carrier *carrierICE, g
 	}
 	// A model bridge needs an accepted Opus audio m-line: a video-only offer,
 	// or one whose audio is not Opus, is refused before any model work.
-	if sess.unit.agent.v2 != nil && sess.unit.agent.v2.model != nil && offer.accepted(mediaAudio) == nil {
-		sess.close()
-		return nil, fmt.Errorf("%w: model bridge requires Opus audio", ErrUnsupportedOffer)
+	if m := sess.modelHostLocked(); m != nil {
+		if offer.accepted(mediaAudio) == nil {
+			sess.close()
+			return nil, fmt.Errorf("%w: model bridge requires Opus audio", ErrUnsupportedOffer)
+		}
+		m.fixCallerVideo(offer)
 	}
 	return sess, nil
 }
@@ -527,7 +530,7 @@ func (s *session) handlePacket(pkt []byte) {
 
 // handleRTP decrypts a packet from the caller and echoes it back on the
 // outbound track for its payload type (Opus on the audio track, VP8 on the
-// video track).
+// video track). A model-bridge call's H.264 is not echoed.
 func (s *session) handleRTP(pkt []byte) {
 	s.handleSRTPPacket(earlyPacket{data: pkt})
 }
@@ -578,6 +581,9 @@ func (s *session) handleRTPLocked(pkt []byte, path relayPath) (complete *frameca
 	header, ok := track.rewrite(&in.Header)
 	if !ok {
 		return
+	}
+	if track == &s.state.Video && s.h264Locked() != nil {
+		return // the track stays anchored: a keyframe request names its SSRC
 	}
 	if track == &s.state.Video && s.video != nil {
 		now := time.Now()

@@ -88,8 +88,8 @@ func registeredAgents(options Options, selected string, limits mediaworker.Snaps
 		return mediaworker.AgentConfig{}, err
 	}
 	cfg, err := selectAgent(selected)
-	if f, ok := factories[selected]; ok {
-		cfg.Factory = f
+	if factories[selected] != nil {
+		cfg.Default = selected
 		err = nil
 	}
 	if err != nil {

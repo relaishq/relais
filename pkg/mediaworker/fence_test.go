@@ -180,10 +180,11 @@ func TestOverlappingHandoverIsRefused(t *testing.T) {
 
 // dialDTLSCaller sets up an established session on worker: a caller that
 // nominates its address and completes the DTLS handshake as the client,
-// with the certificate its offer's fingerprint names.
-func dialDTLSCaller(t *testing.T, worker *Worker) (*testCall, *dtls.Conn) {
+// with the certificate its offer's fingerprint names. offer replaces the
+// default testOffer.
+func dialDTLSCaller(t *testing.T, worker *Worker, offer ...string) (*testCall, *dtls.Conn) {
 	t.Helper()
-	call, client, _ := handshakeDTLSCaller(t, worker)
+	call, client, _ := handshakeDTLSCaller(t, worker, offer...)
 	sess := worker.session(call.id)
 	require.NotNil(t, sess)
 	require.Eventually(t, func() bool {
@@ -196,7 +197,7 @@ func dialDTLSCaller(t *testing.T, worker *Worker) (*testCall, *dtls.Conn) {
 
 // handshakeDTLSCaller returns at the caller's handshake completion, without
 // waiting for the worker to install its keys.
-func handshakeDTLSCaller(t *testing.T, worker *Worker) (*testCall, *dtls.Conn, *testEndpoint) {
+func handshakeDTLSCaller(t *testing.T, worker *Worker, offers ...string) (*testCall, *dtls.Conn, *testEndpoint) {
 	t.Helper()
 
 	cert, err := selfsign.GenerateSelfSigned()
@@ -205,7 +206,11 @@ func handshakeDTLSCaller(t *testing.T, worker *Worker) (*testCall, *dtls.Conn, *
 	require.NoError(t, err)
 	callerFingerprint, err := fingerprint.Fingerprint(parsed, crypto.SHA256)
 	require.NoError(t, err)
-	offer := strings.ReplaceAll(testOffer(testOfferAttrs{}),
+	offer := testOffer(testOfferAttrs{})
+	if len(offers) > 0 {
+		offer = offers[0]
+	}
+	offer = strings.ReplaceAll(offer,
 		strings.TrimSuffix(strings.Repeat("AB:", 32), ":"), callerFingerprint)
 
 	id, answerSDP, err := worker.CreateSession(context.Background(), offer)

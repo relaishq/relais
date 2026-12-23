@@ -91,6 +91,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/relaishq/relais/internal/realtime"
 	"github.com/relaishq/relais/internal/relaytrace"
 
 	"github.com/pion/logging"
@@ -292,7 +293,8 @@ type Worker struct {
 	agents       agentCounters
 	metrics      workerMetrics
 	video        videoCounters
-	videoSlots   chan struct{} // worker-wide decode slots for agent video (ADR 0019)
+	callerVideo  []realtime.VideoFormat // what a new call's model takes as caller video (ADR 0021)
+	videoSlots   chan struct{}          // worker-wide decode slots for agent video (ADR 0019)
 	cfg          Config
 	log          logging.LeveledLogger
 	conn         packetConn // its own UDP socket, a port on a shared Socket, or the relay leg (relayConn)
@@ -347,6 +349,9 @@ func New(cfg Config) (*Worker, error) {
 	}
 	if err := cfg.Agent.BridgeOutput.Validate(); err != nil {
 		return nil, err
+	}
+	if name := cfg.Agent.Default; name != "" && cfg.Agent.Registrations[name] == nil {
+		return nil, fmt.Errorf("mediaworker: default agent %q is not registered", name)
 	}
 	if err := validateVideoRegistrations(cfg.Agent); err != nil {
 		return nil, err
@@ -457,6 +462,7 @@ func start(cfg Config, conn packetConn, localAddr netip.AddrPort) *Worker {
 		cfg.FunctionStartedAt = time.Now()
 	}
 	worker := &Worker{
+		callerVideo:   cfg.Agent.callerVideo(),
 		videoSlots:    make(chan struct{}, cfg.Agent.Video.DecodeSlots),
 		idleExit:      make(chan struct{}),
 		instance:      instance,
@@ -580,7 +586,7 @@ func (w *Worker) admitSession(ctx context.Context, offerSDP, slotID string, plac
 	if draining {
 		return "", "", ErrDraining
 	}
-	offer, err := parseOffer(offerSDP)
+	offer, err := parseOffer(offerSDP, w.callerVideo...)
 	if err != nil {
 		return "", "", err
 	}

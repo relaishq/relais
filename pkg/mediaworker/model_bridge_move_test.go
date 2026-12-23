@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/dtls/v3"
 	"github.com/pion/rtp"
 	"github.com/relaishq/relais/internal/agenthost"
 	"github.com/relaishq/relais/internal/realtime"
@@ -34,17 +35,19 @@ type modelMoveRig struct {
 	workers  []*Worker
 	adapters []*scriptAdapter
 	source   *session
+	client   *dtls.Conn // the caller's end
 }
 
 // moveRigOptions: workers defaults to two; wrap, when set, puts a store in
 // front of the recording store for the workers; prepare adjusts each
-// adapter before its worker starts.
+// adapter before its worker starts; offer replaces the caller's testOffer.
 type moveRigOptions struct {
 	workers int
 	budget  ModelBridgeConfig
 	wrap    func(*hostRecordingStore) sessionstore.Store
 	bounds  agenthost.Bounds
 	prepare func(int, *scriptAdapter)
+	offer   []string
 }
 
 func startModelMoveRig(t *testing.T, budget ModelBridgeConfig, wrap ...func(*hostRecordingStore) sessionstore.Store) *modelMoveRig {
@@ -76,14 +79,15 @@ func startMoveRig(t *testing.T, o moveRigOptions) *modelMoveRig {
 			o.prepare(i, rig.adapters[i])
 		}
 		f := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: agenthost.ModelBridgeFactory, Bounds: o.bounds, Model: &agenthost.ModelBridge{Adapter: rig.adapters[i]}})
-		w, err := New(Config{Name: "worker", SplitCheckpoints: true, Agent: AgentConfig{Factory: f, Registrations: map[string]legacy.Factory{"model/v1": f}, ModelBridge: o.budget},
+		w, err := New(Config{Name: "worker", SplitCheckpoints: true, Agent: AgentConfig{Default: "model/v1", Registrations: map[string]legacy.Factory{"model/v1": f}, ModelBridge: o.budget},
 			Relay: &RelayConfig{Owners: owners, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr()}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, w.Close()) })
 		require.NoError(t, r.RegisterOwner(w.OwnerID(), w.LocalAddr()))
 		rig.workers[i] = w
 	}
-	call, _ := dialDTLSCaller(t, rig.workers[0])
+	call, client := dialDTLSCaller(t, rig.workers[0], o.offer...)
+	rig.client = client
 	rig.source = rig.workers[0].session(call.id)
 	return rig
 }
