@@ -20,7 +20,8 @@ CERTIFICATE_PATTERN = r'arn:[a-z-]+:acm:[a-z0-9-]+:[0-9]{12}:certificate/[a-f0-9
 DEFAULTS = {
     'Profile': 'lean', 'WorkerArtifactURL': '', 'WorkerArtifactSHA256': '', 'WorkerAgent': 'echo',
     'Architecture': 'arm64', 'ArmInstanceType': 'm7g.large', 'X86InstanceType': 'm7i.large',
-    'EnableSessionManager': 'false', 'WorkerCallCap': '2', 'SignalRateLimit': '100',
+    'EnableSessionManager': 'false', 'EnableDefaultAlarms': 'true', 'AlertEmail': '', 'AlertTopicArn': '',
+    'WorkerCallCap': '2', 'SignalRateLimit': '100',
 }
 REQUIRED = ('ReleaseVersion', 'ArchiveSHA256', 'CertificateArn', 'ImageId')
 VALKEY_VERSION, VALKEY_FAMILY = '9.0', 'valkey9'
@@ -283,6 +284,14 @@ class Preflight:
                           'choose such a name; it prefixes IAM role names and store user IDs')
         return 'stack name %s' % self.stack
 
+    def check_alerts(self):
+        if self.p['EnableDefaultAlarms'] != 'true':
+            return 'default alarms are off'
+        if not (self.p['AlertEmail'] or self.p['AlertTopicArn']):
+            raise Finding('WARN', 'NOBODY WILL BE NOTIFIED when this deployment fails: default alarms are on without a destination',
+                          'set AlertEmail or AlertTopicArn')
+        return 'alerts have a destination'
+
     def check_region_tested(self):
         if self.region not in TESTED_REGIONS:
             raise Finding('WARN', 'region %s has not been tested by the project; the checks below still apply'
@@ -525,7 +534,8 @@ class Preflight:
                           'delete unused Application Load Balancers in %s' % self.region)
 
     CHECKS = (
-        ('stack.name', check_stack_name), ('region.tested', check_region_tested), ('region.zones', check_zones),
+        ('stack.name', check_stack_name), ('alerts.destination', check_alerts),
+        ('region.tested', check_region_tested), ('region.zones', check_zones),
         ('region.instance-type', check_instance_type), ('region.valkey', check_valkey),
         ('region.certificate', check_certificate), ('version.release', check_release),
         ('version.archive', check_archive), ('version.image', check_image), ('quota.vcpu', check_vcpu),

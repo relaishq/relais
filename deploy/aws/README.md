@@ -39,6 +39,8 @@ These resources exist with **zero calls**:
 | Explicit subnet address reservations / metadata handle | 4 / 1 | 4 / 1 | No interfaces or running compute |
 | Worker launch template / fixed-size group | 1 / 1 | 1 / 1 | Replaces lost worker instances |
 | IAM instance roles / instance profiles | 5 / 5 | 5 / 5 | Only the profile's hosts use them |
+| CloudWatch alarms / custom metrics | 6 / 8 | 6 / 8 | [Default alerts](#default-alerts); 5 / 7 with a custom worker, none with `EnableDefaultAlarms=false` |
+| SNS topic / email subscription | 0 or 1 / 0 or 1 | 0 or 1 / 0 or 1 | Only with `AlertEmail` |
 
 The second relay adds one more always-on relay instance, one encrypted root
 volume, one network interface and one more public address. Both relays stay
@@ -68,6 +70,9 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | `ImageId` | Required explicit **standard AL2023 AMI ID** matching `Architecture`; no default or changing SSM alias |
 | `CertificateArn` | Your ACM certificate in the stack region; no certificate or DNS zone is created |
 | `EnableSessionManager` | `false` by default; `true` grants the limited SSM agent permissions and enables its service |
+| `EnableDefaultAlarms` | `true` by default. `false` creates no alarms, topic, publish permission or alert probe. Choose at creation: see [turn alerts on or off](#turn-alerts-on-or-off) |
+| `AlertEmail` | Optional. Creates an SNS topic that sends every alert to this address. Masked in stack descriptions; [every update must pass it again](#connect-or-change-a-destination) |
+| `AlertTopicArn` | Optional ARN of your own standard SNS topic in the stack's region. The template refuses it together with `AlertEmail` |
 | `WorkerCallCap` | Default 2, accepted range 1–8; a refusal boundary, **not** measured EC2 capacity |
 | `SignalRateLimit` | Default 100 requests per source IP per five-minute window; minimum 10 |
 
@@ -179,6 +184,7 @@ argument each.
 | Check | What it reads | Result |
 | --- | --- | --- |
 | `stack.name` | The name | 1–24 lowercase letters, digits and single hyphens, starting with a letter |
+| `alerts.destination` | `EnableDefaultAlarms`, `AlertEmail`, `AlertTopicArn` | `WARN` when alarms are on and would notify nobody |
 | `region.tested` | The region | `WARN` outside the tested regions (now only `us-east-1`); the checks below still decide |
 | `region.zones` | Zones and default subnets | At least two zones for `Fn::GetAZs` to select |
 | `region.instance-type` | The selected instance type and its zone offerings | Matches `Architecture`, supports automatic recovery and is offered in the expected zones |
@@ -457,8 +463,14 @@ All identities may describe resources for boot metadata and signal outcomes only
 within their own stack. The stack ARN ends with `/*` because CloudFormation allocates the stack
 ID. This grant exposes public configuration and secret ARNs throughout that
 stack, not secret values. No runtime role has `iam:PassRole`, EC2 mutation,
-secret enumeration, secret writes or wildcard actions. The only `Resource: '*'`
-statements are optional SSM channel actions, which have no resource-ARN scope.
+secret enumeration, secret writes or wildcard actions. Two kinds of statement use
+`Resource: '*'`: the optional SSM channel actions, which have no resource-ARN
+scope, and `cloudwatch:PutMetricData`. That one action is granted only to the
+control host's role (`STACK-shared` in lean, `STACK-control` in resilience), only
+with `EnableDefaultAlarms=true`, and only for the `Relais` namespace. The
+namespace condition is AWS's documented way to
+[limit PutMetricData](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/iam-cw-condition-keys-namespace.html)
+(read 2026-12-23). It does not separate two Relais stacks in one account and region.
 The optional `ssm:UpdateInstanceInformation` grant uses the account/region EC2
 instance ARN prefix and requires both this stack's `RelaisStack` tag and the
 role's `RelaisRole` tag. Its instance-ID suffix is a documented wildcard because
@@ -545,6 +557,162 @@ a live call to require route restoration and continuing audio. Narrowing these
 writes uses selectors and requires no binary change. See
 [AWS RBAC and selectors](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Clusters.RBAC.html)
 (read 2026-10-20).
+
+## Default alerts
+
+**Without a destination, nobody is notified.** The alarms are on by default, but
+they send messages only when you set `AlertEmail` or `AlertTopicArn`. With
+neither, a failure changes only an alarm's state in the CloudWatch console. The
+[preflight](#preflight-before-creation) warns about this.
+
+The alarms cover failures that Relais does not repair by itself. To receive them:
+
+1. Create the stack with `AlertEmail=you@example.org`.
+2. Open the confirmation link that AWS sends to that address. **Until you do, no
+   alert reaches you.**
+3. [Check the current alarm states](#connect-or-change-a-destination) once.
+
+To use a topic that you already have, set `AlertTopicArn` instead. The topic's
+policy must let CloudWatch in this account publish to it. An encrypted topic needs a
+customer managed key that also allows CloudWatch
+([SNS key policy](https://docs.aws.amazon.com/sns/latest/dg/sns-key-management.html),
+read 2026-12-23).
+
+You receive one message when an alarm fires and one when it clears. A new stack also
+sends up to six healthy (`OK`) messages, one as each alarm gets its first data. The
+one for call setups comes about 15 minutes after control starts. They need no action.
+
+Once a minute, a probe on the control host reads control's private health and
+metrics and publishes numbers to the CloudWatch namespace `Relais`, with the stack
+name as the only dimension. `CallSetupFailures15m` and `CallSetupSuccesses15m` are the
+counts of the last 15 minutes, not of the last minute: do not add them up. An alert holds the alarm's text, state, threshold and numbers, plus
+the account, region and resource names that AWS adds. It holds no media,
+transcripts, IP addresses, keys or call IDs.
+
+| Alarm | Meaning | Fires when | Time until it fires | What to do |
+| --- | --- | --- | --- | --- |
+| `ControlUnavailableAlarm` | New calls are refused | `ControlServing` is 0 in the last 6 samples | 6–8 min | If the worker or store alarm also fired, start there. Otherwise read the `relais-control` journal on the control host, then restart that service |
+| `NoReadyWorkerAlarm` | No worker is ready. This is worker readiness, not free capacity | `PlaceableWorkers` is 0 in the last 6 samples | 6–8 min | Look at the worker Auto Scaling group's activity and instance health. If instances keep being replaced, check the worker artifact and `relais-worker` journal |
+| `StoreRequirementAlarm` | The session store does not acknowledge control's lease | `StoreLeaseHealthy` is 0 in the last 6 samples | 6–8 min | Look at the Valkey replication group's status and events. Do not delete or recreate it: it holds the state of live calls |
+| `RelayRedundancyMissingAlarm` | Calls work, but at least one ready worker has only one usable relay, so its calls cannot survive losing that relay. Other workers may still have both | `RelayRedundancy` is 0 in the last 15 samples | 15–17 min | Look at both relay hosts in EC2 and their `relais-relay` journals, then at the worker journals. If you drained a relay on purpose, end the drain. With a custom worker this alarm does not exist, because there is one relay |
+| `CallSetupFailuresAlarm` | Callers reach Relais, but their calls do not start | `CallSetupFailures15m` is 5 or more | 1–3 min after the fifth failure | Read the `relais-control` and `relais-worker` journals. After a worker change, suspect the new worker first |
+| `AlertSignalMissingAlarm` | The probe or the control host is gone, so the other alarms see nothing | No `ProbeHeartbeat` for 6 minutes | about 7–11 min | Look at the control host's EC2 status. If it runs, read the `relais-alerts` journal: a refused or failed publish leaves one line there. No lines at all means that the timer did not start: run `sudo systemctl enable --now relais-alerts.timer` |
+
+Reading a journal or restarting a service needs a shell on the host. The hosts have none by
+default: create the stack with `EnableSessionManager=true` if you want one.
+
+The times are calculated from the settings, not measured on AWS. They include up to
+one minute for the next sample and one for the alarm's evaluation. For missing
+data, CloudWatch also looks at a few older minutes, and AWS does not publish how
+many. So one missed sample does not reset an alarm: three bad samples, one missing and
+three bad again still fire ([missing data](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html),
+read 2026-12-23).
+
+**Why these thresholds.** Normal operation must stay about two times below them.
+
+- **6 minutes** is twice the longest wait that boot accepts for control to become
+  ready, or for a worker's test call (180 s each, in `boot/ready.py` and `boot/worker_smoke.py`).
+- **0 workers** cannot come from one worker replacement: both profiles run at
+  least two workers.
+- **15 minutes** for a relay is five times that 180 s. Calls continue meanwhile, so
+  a relay restart does not need you.
+- **5 failures** is more than one worker replacement can cause twice in 15
+  minutes: with the default `WorkerCallCap` of 2, a lost worker has at most two
+  setups in progress. With a higher cap, one lost worker can reach 5.
+
+**What missing data means for each alarm.** `AlertSignalMissingAlarm` treats it as a
+failure, because silence is the thing it looks for. The other five keep
+their last state (`ignore`): silence does not show that control, a worker,
+a relay or the store failed, and it must not clear an alarm that is on. So a lost
+control host gives one alert, not six. For the first 15 minutes after creation, a
+[warm-up](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarm-warm-up.html)
+keeps the missing-signal alarm quiet until its first six minutes of data exist.
+
+**When the setup count is not known.** The probe keeps its own 15-minute history
+on the control host, so a refused, lost or repeated publication loses and doubles
+nothing. Only when every publication fails for 15 minutes do failures expire
+unseen, and by then the missing-signal alarm is on. A control restart, a replaced control host or more than 15 minutes
+without a readable control leaves a hole in that history. A restart can lose the
+failures of up to its last minute. Until the hole is 15 minutes old,
+`CallSetupCountKnown` is 0, the journal has the line `call setup count incomplete`,
+and the probe leaves the counts out instead of publishing a zero. The alarm then
+keeps its state. It still fires when the known failures alone reach 5. After a
+shorter gap in reading control, failures count from the minute they are seen, so
+they can stay in the count longer than 15 minutes.
+
+**What these alarms do not tell you:**
+
+- **A full deployment raises no alarm.** Workers that are at `WorkerCallCap` are still
+  ready, and a capacity refusal asks the caller to retry, so it is not a failed
+  setup. In `lean` with the default cap, four long calls fill both workers and every
+  new call is refused while all alarms are healthy. Watch your own callers' 503
+  `at_capacity` responses.
+- One good sample resets the count of bad ones. A control that fails and recovers
+  every few minutes may not fire an alarm.
+- With few callers, five failures in 15 minutes may never happen.
+- No worker or no store also makes control unavailable, so two alerts can arrive
+  for one cause. Start with the more specific one.
+- If control's metrics are unreadable while its health answers, the worker, store and
+  setup alarms keep their last state. Only `CallSetupCountKnown` shows it.
+- Release 0.5.0 does not publish `StoreLeaseHealthy` or `CallSetupFailures15m`. With
+  that release those two alarms stay in `INSUFFICIENT_DATA`, and a store outage
+  shows as `ControlUnavailableAlarm` alone.
+- A failed activation has no alarm. This template has fixed hosts and activates
+  nothing.
+- The probe is on the control host. It does not test the load balancer, DNS, your
+  certificate or media from outside.
+
+**Cost.** Two relays give 6 alarms, 8 custom metrics and one `PutMetricData` request
+per minute; one relay gives 5 alarms and 7 metrics. Release 0.5.0 publishes three
+metrics fewer. See the [CloudWatch prices](https://aws.amazon.com/cloudwatch/pricing/).
+
+### Connect or change a destination
+
+CloudWatch sends a message only when an alarm changes state. An update
+[leaves the state unchanged](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-cloudwatch-alarm.html)
+(read 2026-12-23). So an alarm that fired before you added a
+destination or opened the confirmation link **does not send its message again**.
+Right after you connect a destination, look at the stack's alarms in the CloudWatch
+console, or list the ones that are on:
+
+```sh
+aws cloudwatch describe-alarms --alarm-name-prefix "$STACK_NAME-" --state-value ALARM \
+  --query 'MetricAlarms[].[AlarmName,AlarmDescription]' --output text
+```
+
+An empty answer means that no alarm is on now. An alarm in `INSUFFICIENT_DATA` is
+not in this list and is not healthy either: it has no data yet.
+
+`AlertEmail` is masked (`NoEcho`), so stack descriptions show asterisks. People who can read
+the topic's subscriptions still see the address. **Every stack update must pass
+`AlertEmail` again**, either the address or
+`ParameterKey=AlertEmail,UsePreviousValue=true`. When an update leaves the
+parameter out, CloudFormation
+[uses the template's default](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_Parameter.html)
+(read 2026-12-23), which is empty: that removes the topic, and nobody is notified. Never
+pass the asterisks as the value. The same rule applies to
+`AlertTopicArn` and to every other optional parameter.
+
+### Turn alerts on or off
+
+Choose `EnableDefaultAlarms` when you create the stack. A host reads its boot
+files once, at its first boot, so a later stack update cannot start or stop its probe.
+
+- **Updating a stack from an earlier template:** set `EnableDefaultAlarms=false`.
+  Its control host has no probe, so the missing-signal alarm would fire after its
+  warm-up and stay on. The same applies to a stack created with `false`.
+- **Turning alerts off later:** the update removes the alarms, topic and permission. The
+  probe stays on the host and each publish is refused, which leaves one journal line a minute.
+  `sudo systemctl disable --now relais-alerts.timer` on the control host stops it.
+- **No alert setting replaces or restarts a host.** These settings change only host metadata,
+  never `UserData` or another instance property. `tests/alarms-test.py` compares them.
+
+You can [add or change a destination](#connect-or-change-a-destination) at any time:
+this changes only the alarms' actions and the topic.
+
+If the alert timer cannot start at boot, the boot log says `timer did not start` and
+the host continues: a monitoring problem never rolls back a working deployment. The
+missing-signal alarm reports it.
 
 ## Failure reporting
 
@@ -1005,7 +1173,9 @@ measured hosted result.
 
 The template job lints both regional schemas, checks public/private paths,
 IAM scope, secrets, IMDSv2, disks, retention, synchronous durability and the no-eviction
-parameter group. It resolves both profiles, both architectures and SSM off/on. Named unsafe template
+parameter group. It resolves both profiles, both architectures and SSM off/on. Each
+default alarm runs against probe samples of its failure and of normal operation, through an
+offline copy of CloudWatch's documented evaluation rules. Named unsafe template
 and restart-policy mutations must fail. Embedded boot-file parity, shell lint
 and unit verification are separate checks.
 
@@ -1047,6 +1217,7 @@ python3.12 -m venv /your/scratch/venv
 /your/scratch/venv/bin/cfn-lint -r us-east-1 us-west-2 -t deploy/aws/preview.yaml
 /your/scratch/venv/bin/python deploy/aws/tests/policy.py
 /your/scratch/venv/bin/python deploy/aws/tests/sync-files.py
+/your/scratch/venv/bin/python deploy/aws/tests/alarms-test.py
 /your/scratch/venv/bin/python deploy/aws/tests/preflight-test.py
 shellcheck deploy/aws/boot/*.sh deploy/aws/tests/*.sh
 go build -tags noasm -o /your/scratch/bin/ ./cmd/relais-relay ./cmd/relais-worker ./cmd/relais-control ./cmd/relais-signal ./cmd/relais-load

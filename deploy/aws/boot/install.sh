@@ -15,6 +15,7 @@ c = json.load(open(sys.argv[1]))
 print(c['version']); print(c['architecture']); print(c['sha256'])
 print(' '.join(c['components'])); print(c['ssm'])
 print(c.get('workerURL', '')); print(c.get('workerSHA256', ''))
+print(c.get('alerts', ''))
 PY
 )
 "$boot/download.sh" "${settings[0]}" "${settings[1]}" "${settings[2]}" "$root/opt/relais/bin" "${settings[3]}" "${settings[5]}" "${settings[6]}"
@@ -70,5 +71,11 @@ else
   if [[ " ${settings[3]} " == *" worker "* ]]; then
     python3 "$boot/worker_smoke.py" "$root/etc/relais/node.env"
   fi
+fi
+# The alert probe starts last, so its first sample sees a ready control. Only a
+# control host's node.json turns it on, and only with default alarms on. Without
+# it calls still work, so boot continues; the missing-signal alarm reports it.
+if [[ ${settings[7]} == true ]] && ! "$manager" enable --now relais-alerts.timer; then
+  echo 'relais-alerts: timer did not start; boot continues' >&2
 fi
 echo 'boot services started and ready'

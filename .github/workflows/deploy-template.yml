@@ -52,6 +52,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" deploy/aws/tests/boot-contract-test.py
           "$RUNNER_TEMP/venv/bin/python" deploy/aws/tests/sync-files.py
           "$RUNNER_TEMP/venv/bin/python" -I -B deploy/aws/tests/alerts-test.py
+          "$RUNNER_TEMP/venv/bin/python" deploy/aws/tests/alarms-test.py
           "$RUNNER_TEMP/venv/bin/python" deploy/aws/tests/preflight-test.py
           "$RUNNER_TEMP/tools/shellcheck-v0.11.0/shellcheck" deploy/aws/boot/*.sh deploy/aws/tests/*.sh
       - name: Verify units with the runner systemd-analyze (record version)

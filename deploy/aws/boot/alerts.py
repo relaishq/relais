@@ -7,10 +7,13 @@ dimension: the stack name. It never publishes addresses, names, call
 identifiers, keys or text. It fails open: every failure is one log line and
 exit status 0, and nothing here waits on or changes control.
 
-Call setup counts are deltas against a baseline in STATE_DIRECTORY. The new
-baseline is written before publishing, and the old one is put back when the
-publication fails or times out, so those counts are sent again later. A dry
-run never writes the baseline.
+Call setup counts are gauges: the failures and successes seen in the last 15
+minutes. STATE_DIRECTORY holds control's last counters and one count per
+minute, so a lost, refused or repeated publication changes no count. While
+part of the window was not observed (control restarted, or could not be read),
+CallSetupCountKnown is 0 and the counts are left out, never zero. Failures that
+reach the alarm's threshold by themselves are still published. A dry run never
+writes the state.
 """
 import http.client
 import ipaddress
@@ -34,8 +37,8 @@ REGION = re.compile(r'[a-z]{2}(-[a-z]+)+-[0-9]+')
 NAME = re.compile(r'[A-Za-z_:][A-Za-z0-9_:]*')
 SAMPLE = re.compile(r'([A-Za-z_:][A-Za-z0-9_:]*(?:\{[^}]*\})?) (\S+)(?: -?[0-9]+)?')
 SETUPS = 'relais_control_call_setups_total'
-COUNTERS = {'CallSetupFailures': SETUPS + '{outcome="failed"}',
-            'CallSetupSuccesses': SETUPS + '{outcome="answered"}'}
+FAILURES, SUCCESSES = 'CallSetupFailures15m', 'CallSetupSuccesses15m'
+COUNTERS = {FAILURES: SETUPS + '{outcome="failed"}', SUCCESSES: SETUPS + '{outcome="answered"}'}
 START = 'relais_control_start_time_seconds'
 READY_WORKERS = 'relais_control_pool_workers{state="ready"}'
 POOL_STALE = 'relais_control_pool_sample_stale'
@@ -43,9 +46,8 @@ STORE_LEASE = 'relais_control_store_lease_healthy'
 # Only these families are read; a malformed or repeated sample of one of them
 # makes the whole scrape unknown. Other families are not parsed.
 FAMILIES = {SETUPS, START, 'relais_control_pool_workers', POOL_STALE, STORE_LEASE}
-# Counts older than this are not published: an alarm window must not receive
-# failures that accumulated while the probe could not publish.
-MAX_GAP = 180
+WINDOW = 15  # minutes
+ALARM_FAILURES = 5  # CallSetupFailuresAlarm's threshold in preview.yaml
 
 
 def log(message):
@@ -96,7 +98,7 @@ def flag(value):
 
 
 # Each value read must be in its domain, or the scrape is unknown.
-DOMAINS = {COUNTERS['CallSetupFailures']: whole, COUNTERS['CallSetupSuccesses']: whole,
+DOMAINS = {COUNTERS[FAILURES]: whole, COUNTERS[SUCCESSES]: whole,
            START: lambda v: math.isfinite(v) and v > 0, READY_WORKERS: whole,
            POOL_STALE: flag, STORE_LEASE: flag}
 
@@ -137,56 +139,79 @@ def control_metrics(base):
 
 
 def scrape_counters(metrics):
-    """Return the baseline from one complete scrape, or None."""
+    """Return control's start and counters from one complete scrape, or None."""
     if metrics is None or START not in metrics or not all(c in metrics for c in COUNTERS.values()):
         return None
     return {'start': metrics[START], **{metric: int(metrics[c]) for metric, c in COUNTERS.items()}}
 
 
-def load_baseline(path):
+def load_history(path):
+    """Return the saved history, or None when it is absent or malformed."""
     try:
         data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or set(data) != {'start', 'at', *COUNTERS}:
-        return None
-    for key in ('start', 'at'):
-        value = data[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        if set(data) != {'start', 'at', 'since', 'minutes', *COUNTERS} or len(data['minutes']) > WINDOW:
             return None
-    if not all(whole(data[metric]) for metric in COUNTERS):
+        counts = [data[metric] for metric in COUNTERS]
+        for minute, failed, answered in data['minutes']:
+            counts += [minute, failed, answered]
+        times = [data['start'], data['at'], data['since']]
+        if not all(map(whole, counts)) or not all(math.isfinite(v) and v > 0 for v in times):
+            return None
+    except (OSError, ValueError, TypeError):
         return None
     return data
 
 
-def save_baseline(path, baseline):
-    """Replace the baseline atomically, or remove it for None; True on success."""
+def save_history(path, history):
+    """Replace the history atomically."""
     try:
-        if baseline is None:
-            path.unlink(missing_ok=True)
-            return True
         partial = path.with_suffix('.tmp')
-        partial.write_text(json.dumps(baseline))
+        partial.write_text(json.dumps(history))
         os.replace(partial, path)
-        return True
     except OSError:
         log('counter state not saved')
-        return False
 
 
-def setup_counts(current, previous, now):
-    """Return the setup counts to publish now, both or neither."""
-    if current is None:
-        return {}
-    if previous is not None and previous['start'] == current['start']:
-        if 0 <= now - previous['at'] <= MAX_GAP and all(current[m] >= previous[m] for m in COUNTERS):
-            return {m: current[m] - previous[m] for m in COUNTERS}
-        return {}  # a long gap or a clock step: start a new baseline
-    # No baseline for this process, which started recently: everything it
-    # counted is recent. This also covers a restart, which resets both counters.
-    if 0 <= now - current['start'] <= MAX_GAP:
-        return {m: current[m] for m in COUNTERS}
-    return {}
+def observe(previous, current, now):
+    """Return the history after one complete scrape.
+
+    `since` is when unbroken observation began. A new count goes into the
+    minute it was seen, so after a scrape gap it can stay in the window longer
+    than 15 minutes, never shorter.
+    """
+    span = WINDOW * 60
+    same = previous is not None and previous['start'] == current['start']
+    new, since = [0, 0], now
+    if same and now - previous['at'] <= span and all(current[m] >= previous[m] for m in COUNTERS):
+        new = [current[m] - previous[m] for m in COUNTERS]
+        if now >= previous['at']:  # a clock that stepped back keeps the counts, not the coverage
+            since = previous['since']
+    elif not same and 0 <= now - current['start'] <= span:
+        # A new control process: all it counted is recent. What the last one
+        # counted after its last scrape is lost, so coverage starts again.
+        new, since = [current[m] for m in COUNTERS], current['start']
+    # Otherwise new counts cannot be placed in the window: coverage starts now.
+    this = int(now // 60)
+    minutes = {}
+    for minute, failed, answered in [*(previous['minutes'] if previous else []), [this, *new]]:
+        minute = min(minute, this)
+        if minute > this - WINDOW:
+            old = minutes.get(minute, [0, 0])
+            minutes[minute] = [old[0] + failed, old[1] + answered]
+    return {**current, 'at': now, 'since': since, 'minutes': [[m, *c] for m, c in sorted(minutes.items())]}
+
+
+def setup_gauges(history, scraped, now):
+    """Return the 15-minute counts, and whether they are complete."""
+    recent = [m for m in history['minutes'] if m[0] > int(now // 60) - WINDOW] if history else []
+    counts = {FAILURES: sum(m[1] for m in recent), SUCCESSES: sum(m[2] for m in recent)}
+    if scraped and now - history['since'] >= WINDOW * 60:
+        return {'CallSetupCountKnown': 1, **counts}
+    # A part of the count is missing. The known part alone can prove the alarm;
+    # below its threshold it proves nothing, and CloudWatch keeps the state.
+    if counts[FAILURES] >= ALARM_FAILURES:
+        return {'CallSetupCountKnown': 0, FAILURES: counts[FAILURES]}
+    return {'CallSetupCountKnown': 0}
 
 
 def sample(state, metrics, relay_pair):
@@ -215,7 +240,7 @@ def metric_data(stack, values):
 
 
 def publish(region, data):
-    """Return True only when CloudWatch accepted the data."""
+    """Send one data set or log a failure; the next tick sends new gauges."""
     command = ['aws', 'cloudwatch', 'put-metric-data', '--region', region, '--namespace', NAMESPACE,
                '--metric-data', json.dumps(data), '--cli-connect-timeout', '5', '--cli-read-timeout', '10',
                '--no-cli-pager', '--no-cli-auto-prompt']
@@ -224,14 +249,12 @@ def publish(region, data):
                                 stderr=subprocess.DEVNULL, timeout=PUBLISH_TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
         log('publish timed out')
-        return False
+        return
     except OSError:
         log('publish command unavailable')
-        return False
+        return
     if result.returncode != 0:
         log('publish failed: exit status ' + str(result.returncode))
-        return False
-    return True
 
 
 def settings(environ):
@@ -272,21 +295,20 @@ def run(argv, environ):
     values = sample(state, metrics, bool(environ.get('RELAY_TWO_PRIVATE')))
     now = time.time()
     current = scrape_counters(metrics)
-    previous = load_baseline(path) if path is not None else None
-    counts = setup_counts(current, previous, now) if path is not None else {}
-    # Write the new baseline before publishing. If that write fails, skip the
-    # counts: a stale baseline after a delivered publication would send them
-    # twice, and a skipped delta is the smaller error for this alarm.
-    if not dry_run and current is not None and path is not None:
-        if not save_baseline(path, {**current, 'at': now}):
-            counts = {}
-    values.update(counts)
+    history = load_history(path) if path is not None else None
+    if current is not None:
+        since = history['since'] if history else None
+        history = observe(history, current, now)
+        if history['since'] != since:
+            log('call setup count incomplete: observation restarted')
+        if not dry_run and path is not None:
+            save_history(path, history)
+    values.update(setup_gauges(history, current is not None, now))
     data = metric_data(stack, values)
     if dry_run:
         print(json.dumps({'Namespace': NAMESPACE, 'MetricData': data}, sort_keys=True))
         return
-    if not publish(region, data) and counts:
-        save_baseline(path, previous)  # undelivered: count these again next run
+    publish(region, data)
 
 
 def main(argv, environ):

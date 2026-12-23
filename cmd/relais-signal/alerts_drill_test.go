@@ -128,8 +128,9 @@ func runAlertProbe(t *testing.T, ctx context.Context, controlURL, state string) 
 	require.NoError(t, err)
 	host, port, err := net.SplitHostPort(parsed.Host)
 	require.NoError(t, err)
-	// A dry run never writes the baseline in state, so each call setup count
-	// is the total since control started (control is minutes old here).
+	// A dry run never writes its history in state, so the call setup count is
+	// the total since control started. Control is minutes old here, so the
+	// 15-minute count is incomplete: it appears only at the alarm's threshold.
 	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "../../deploy/aws/boot/alerts.py", "--dry-run")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "CONTROL_PRIVATE=" + host, "CONTROL_HTTP_PORT=" + port,
 		"RELAIS_STACK=relais-drill", "AWS_REGION=us-east-1", "STATE_DIRECTORY=" + state, "RELAY_TWO_PRIVATE=" + host}
@@ -216,16 +217,16 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	start := time.Now()
 	baseline := awaitProbe(t, ctx, s.controlURL, state, "baseline", start, func(o probeOutput) bool {
 		return o.is("ControlServing", 1) && o.is("RelayRedundancy", 1) && o.is("PlaceableWorkers", 2) && o.is("StoreLeaseHealthy", 1) &&
-			o.is("CallSetupFailures", 0) && o.is("CallSetupSuccesses", 0)
+			o.is("CallSetupCountKnown", 0)
 	})
-	require.Len(t, baseline, 7, "every class number is known: %v", baseline)
+	require.Len(t, baseline, 6, "every state is known, and an incomplete setup count is left out: %v", baseline)
 
 	// Repeated call setup failures: refusals stored as each call's outcome.
 	// Signal rejects an offer no worker supports before control sees it, so
 	// these go to control's reserved-call API, the hop signal itself uses. A
 	// same-ID retry replays the stored refusal and is not counted again.
 	fault := time.Now()
-	for range 3 {
+	for range 5 {
 		call := controlplane.ReservedCall{Key: mediaworker.NewCreateKey(), Input: controlplane.CreateInput{Caller: "drill", Offer: "v=0\r\n"}, Deadline: time.Now().Add(10 * time.Second)}
 		for range 2 {
 			err := privateapi.Do(ctx, http.DefaultClient, s.controlURL, http.MethodPost, "/private/reserved-calls", call, nil, controlplane.RemoteErrors)
@@ -233,7 +234,7 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 		}
 	}
 	awaitProbe(t, ctx, s.controlURL, state, "call setup failures", fault, func(o probeOutput) bool {
-		return o.is("CallSetupFailures", 3) && o.is("CallSetupSuccesses", 0)
+		return o.is("CallSetupFailures15m", 5)
 	})
 
 	// Relay redundancy missing: one of the two relay slots stops taking calls.
@@ -254,7 +255,7 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	})
 
 	// Retryable refusals are not setup failures: three valid offers through
-	// the public signal path find no worker, and the count stays at 3.
+	// the public signal path find no worker, and the count stays at 5.
 	offer, err := os.ReadFile("../../pkg/callharness/testdata/chrome-offer.sdp")
 	require.NoError(t, err)
 	caller := &http.Client{Transport: authenticatedTransport{base: s.transport}, Timeout: 10 * time.Second}
@@ -263,7 +264,7 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 		require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "a refused call setup: %s", body)
 		require.Contains(t, body, "startup_unavailable")
 	}
-	require.True(t, runAlertProbe(t, ctx, s.controlURL, state).is("CallSetupFailures", 3))
+	require.True(t, runAlertProbe(t, ctx, s.controlURL, state).is("CallSetupFailures15m", 5))
 
 	// Store requirement not met: the store stops answering control.
 	fault = time.Now()
@@ -277,14 +278,15 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 		return o.is("StoreLeaseHealthy", 1)
 	})
 
-	// Control unavailable: only the heartbeat and ControlServing=0 remain.
+	// Control unavailable: only the heartbeat, ControlServing=0 and the unknown
+	// setup count remain.
 	fault = time.Now()
 	require.NoError(t, s.control.SignalGroup(syscall.SIGKILL))
 	<-s.control.Done()
 	gone := awaitProbe(t, ctx, s.controlURL, state, "control unavailable", fault, func(o probeOutput) bool {
 		return o.is("ControlServing", 0)
 	})
-	require.Equal(t, probeOutput{"ProbeHeartbeat": 1, "ControlServing": 0}, gone, "nothing else is known without control")
+	require.Equal(t, probeOutput{"ProbeHeartbeat": 1, "ControlServing": 0, "CallSetupCountKnown": 0}, gone, "nothing else is known without control")
 	client := &http.Client{Transport: s.transport, Timeout: 5 * time.Second}
 	resp, body := request(t, client, "GET", s.signalURL+"/health", "", "")
 	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "the load-balancer alarm sees the same fault")

@@ -16,7 +16,7 @@ WORKER_BYTES = b'#!/bin/bash\nprintf "%s\\n" "$@"\n'
 
 
 class InstallBootContracts(unittest.TestCase):
-    def install_boot(self, components, ssm, fail='', fail_code=42, custom_digest=None):
+    def install_boot(self, components, ssm, fail='', fail_code=42, custom_digest=None, alerts=None):
         """Real user-data/loader/install and exit trap, with local host commands."""
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
@@ -65,7 +65,7 @@ if name == 'timeout':
                 files['/opt/relais/boot/' + name] = {'content': command.read_text(), 'mode': '000755'}
             files['/etc/sysctl.d/60-relais-udp.conf'] = {'content': '# fixture\n', 'mode': '000644'}
             node = {'version': '0.4.0', 'architecture': 'arm64', 'sha256': 'a' * 64,
-                    'components': components, 'ssm': ssm}
+                    'components': components, 'ssm': ssm, **({'alerts': alerts} if alerts else {})}
             resource = 'NODE_RESOURCE'
             script = ROOT / 'boot/user-data.sh'
             if custom_digest is not None:
@@ -173,6 +173,21 @@ shutil.copyfile(Path(os.environ['TMPDIR']) / 'worker-artifact', args[args.index(
                     self.assertEqual(result.returncode, 42, result.stderr)
                     self.assertEqual(trace, [*steps[:i+1], 'signal 42'])
                     self.assertNotIn('boot services started and ready', result.stdout)
+
+    def test_alert_timer_starts_last_and_only_with_alarms_on(self):
+        timer = 'enable --now relais-alerts.timer'
+        for components in (['control'], ['control', 'signal']):
+            steps = self.non_relay_steps(components, 'false')
+            _, trace = self.install_boot(components, 'false', alerts='false')
+            self.assertEqual(trace, steps)
+            result, trace = self.install_boot(components, 'false', alerts='true')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(trace, [*steps[:-1], timer, 'signal 0'])
+            # A healthy deployment never rolls back because its alert timer failed.
+            result, trace = self.install_boot(components, 'false', fail=timer, alerts='true')
+            self.assertEqual((result.returncode, trace), (0, [*steps[:-1], timer, 'signal 0']))
+            self.assertIn('relais-alerts: timer did not start; boot continues', result.stderr)
+            self.assertIn('boot services started and ready', result.stdout)
 
     def test_ssm_relay_installs_and_checks_nft_before_starting_services(self):
         result, trace = self.install_boot(['relay'], 'true')
