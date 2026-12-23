@@ -41,7 +41,11 @@ func pictures(units [][]byte, first uint64, which ...int) []realtime.Packet {
 // drain empties the feed's queue.
 func drain(f *modelVideoFeed) []realtime.Packet {
 	var out []realtime.Packet
-	for p, ok := f.next(); ok; p, ok = f.next() {
+	for len(f.queue) > 0 {
+		p, ok := f.next(f.queue[0].at)
+		if !ok {
+			break
+		}
 		out = append(out, p)
 	}
 	return out
@@ -82,6 +86,15 @@ func TestModelVideoKeyframeGate(t *testing.T) {
 	with := func(first []realtime.Packet, more ...realtime.Packet) []realtime.Packet {
 		return append(slices.Clone(first), more...)
 	}
+	retype := func(p realtime.Packet, kind byte) realtime.Packet {
+		p.Payload = slices.Clone(p.Payload)
+		p.Payload[1] = p.Payload[1]&0xe0 | kind
+		return p
+	}
+	extend := func(p realtime.Packet, more ...byte) realtime.Packet {
+		p.Payload = append(slices.Clone(p.Payload), more...)
+		return p
+	}
 	for _, tc := range []struct {
 		name   string
 		unit   []realtime.Packet
@@ -99,6 +112,14 @@ func TestModelVideoKeyframeGate(t *testing.T) {
 		{"marker before the last FU-A fragment", renumber(key[:len(key)-1]...), false},
 		{"parameter sets under another timestamp", with([]realtime.Packet{otherTime}, idr...), false},
 		{"an inter picture", inter, false},
+		{"IDR without its first FU-A fragment", renumber(with(key[:1:1], key[2:]...)...), false},
+		{"IDR of two FU-A fragments that both begin it", renumber(with(key[:2:2], key[1:]...)...), false},
+		{"another NAL unit inside the FU-A fragments", renumber(with(key[:2:2], append([]realtime.Packet{{Payload: []byte{0x41, 1}, RTPTime: stap.RTPTime}}, key[2:]...)...)...), false},
+		{"FU-A fragments of another type inside the IDR", renumber(with(key[:2:2], append([]realtime.Packet{retype(key[2], 1)}, key[2:]...)...)...), false},
+		{"STAP-A with a cut unit after SPS and PPS", renumber(with([]realtime.Packet{extend(stap, 0, 9, 6)}, idr...)...), false},
+		{"STAP-A with bytes after its units", renumber(with([]realtime.Packet{extend(stap, 0)}, idr...)...), false},
+		{"a packet type outside packetization mode 1", renumber(with(key[:1:1], append([]realtime.Packet{{Payload: []byte{25, 0, 0}, RTPTime: stap.RTPTime}}, idr...)...)...), false},
+		{"padding inside the unit", renumber(with(key[:2:2], append([]realtime.Packet{{RTPTime: stap.RTPTime}}, key[2:]...)...)...), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := startedFeed()
@@ -113,6 +134,7 @@ func TestModelVideoKeyframeGate(t *testing.T) {
 			}
 			require.True(t, f.pending)
 			require.Empty(t, f.queue)
+			require.Zero(t, f.queueBytes)
 			// The next picture cannot complete it, and an inter picture
 			// after it reaches nobody.
 			next := tc.unit[len(tc.unit)-1].Seq + 1
@@ -219,15 +241,45 @@ func TestModelVideoQueueBounds(t *testing.T) {
 		require.Empty(t, f.queue)
 		require.True(t, f.pending)
 	})
+	t.Run("age while the caller sends nothing", func(t *testing.T) {
+		f, _ := filled(t)
+		n := len(f.queue)
+		_, ok := f.next(start.Add(time.Second))
+		require.True(t, ok, "1 s is inside the bound")
+		require.Len(t, f.queue, n-1)
+		_, ok = f.next(start.Add(time.Second + time.Millisecond))
+		require.False(t, ok)
+		require.Empty(t, f.queue)
+		require.True(t, f.pending)
+	})
+	t.Run("a keyframe that arrives slowly", func(t *testing.T) {
+		f := startedFeed()
+		key := pictures(units, 1, 0)
+		at := start
+		for _, p := range key {
+			f.push(p, at)
+			at = at.Add(time.Second)
+		}
+		_, ok := f.next(at)
+		require.True(t, ok, "its age counts from its last packet")
+	})
+	t.Run("a unit of many small packets", func(t *testing.T) {
+		f := startedFeed()
+		for seq := uint64(1); seq <= 40000; seq++ {
+			f.push(realtime.Packet{Payload: []byte{0x41}, Seq: seq, RTPTime: 1}, start)
+			require.LessOrEqual(t, len(f.unit), modelVideoBytes/modelInputCharge)
+			require.Empty(t, f.queue)
+		}
+	})
 	t.Run("a new keyframe replaces an old queue", func(t *testing.T) {
 		f, seq := filled(t)
 		f.request() // the model asked
 		key := pictures(units, seq, 0)
-		overflow := false
+		require.Empty(t, f.queue, "the model gets nothing more before the keyframe")
+		require.Zero(t, f.queueBytes)
 		for _, p := range key {
-			overflow = f.push(p, start.Add(2*time.Second)) || overflow
+			require.False(t, f.push(p, start.Add(2*time.Second)))
 		}
-		require.True(t, overflow)
 		require.False(t, f.pending)
 		require.Equal(t, key, drain(f))
 	})
@@ -449,6 +501,33 @@ func TestModelVideoBlockedWriterKeepsAudio(t *testing.T) {
 	key := pictures(units, late[len(late)-1].Seq+1, 0, 1)
 	handVideo(s, key...)
 	sawVideo(t, open, append(slices.Clone(before[:1]), key...))
+}
+
+// A packet the session did not send is a loss for the model: it gets nothing
+// more before a new keyframe.
+func TestModelVideoRefusedPacketNeedsKeyframe(t *testing.T) {
+	units := h264Units(t)
+	rig := startVideoRig(t, nil)
+	s := rig.source
+	open := liveModel(t, rig.adapters[0], s)
+	clock := pinnedClock(s)
+	want := pictures(units, 1, 0)
+	handVideo(s, want...)
+	sawVideo(t, open, want)
+	asked := videoPLIs(s)
+	big := realtime.Packet{Payload: append([]byte{0x41}, make([]byte, 1499)...), Seq: want[len(want)-1].Seq + 1, RTPTime: 5000, Marker: true}
+	handVideo(s, big)
+	require.Eventually(t, func() (pending bool) {
+		readModel(s, func(m *modelHost) { pending = m.video.pending })
+		return pending
+	}, 5*time.Second, time.Millisecond)
+	clock.add(time.Second)
+	inter := pictures(units, big.Seq+1, 1, 2)
+	handVideo(s, inter...)
+	require.Equal(t, asked+1, videoPLIs(s))
+	key := pictures(units, inter[len(inter)-1].Seq+1, 0, 1)
+	handVideo(s, key...)
+	sawVideo(t, open, slices.Concat(want, []realtime.Packet{big}, key))
 }
 
 // The export fence holds queued video; a failed export goes on with it.

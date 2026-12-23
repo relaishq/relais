@@ -122,7 +122,7 @@ func (s *scriptSession) received() []realtime.Packet {
 	return slices.Clone(s.audio)
 }
 
-func (s *scriptSession) WriteVideo(p realtime.Packet) {
+func (s *scriptSession) WriteVideo(p realtime.Packet) bool {
 	s.mu.Lock()
 	s.video = append(s.video, p)
 	s.mu.Unlock()
@@ -132,6 +132,7 @@ func (s *scriptSession) WriteVideo(p realtime.Packet) {
 		case <-s.done:
 		}
 	}
+	return len(p.Payload) <= 1460 // as gptlive
 }
 
 // saw is the caller video handed to this session so far.

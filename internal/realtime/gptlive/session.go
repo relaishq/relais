@@ -503,12 +503,14 @@ func (s *session) WriteAudio(p realtime.Packet) bool {
 	}
 }
 
-// WriteVideo writes one H.264 payload on the caller's goroutine. Closing the
-// peer connection ends a blocked write.
-func (s *session) WriteVideo(p realtime.Packet) {
+// WriteVideo writes one H.264 payload to the leg's UDP socket on the caller's
+// goroutine. Pion refuses a payload over its 1,460-byte retransmission buffer.
+func (s *session) WriteVideo(p realtime.Packet) bool {
 	if !s.takesVideo || s.videoTrack.WriteRTP(&rtp.Packet{Header: s.videoOffset.header(p), Payload: p.Payload}) != nil {
 		s.dropped.Add(1)
+		return false
 	}
+	return true
 }
 
 func (s *session) Send(c realtime.Command) error {

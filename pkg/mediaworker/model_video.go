@@ -37,11 +37,11 @@ type modelVideoFeed struct {
 	haveSeq bool
 	seq     uint64 // the last packet's extended index
 
-	unit      []realtime.Packet // the current access unit, a possible keyframe
+	unit      []modelVideoPacket // the current access unit, a possible keyframe
 	unitBytes int
-	unitNALs  nalSet
+	unitNALs  nalScan
 
-	queue      []modelVideoPacket
+	queue      []modelVideoPacket // empty while pending
 	queueBytes int
 }
 
@@ -60,9 +60,11 @@ func (f *modelVideoFeed) start() {
 }
 
 // request sets the pending keyframe request; one already pending covers it.
+// What is still queued goes: the model gets nothing before the keyframe.
 func (f *modelVideoFeed) request() {
 	if !f.pending {
 		f.pending, f.tries = true, 0
+		f.queue, f.queueBytes = nil, 0
 	}
 }
 
@@ -81,7 +83,7 @@ func (f *modelVideoFeed) requested(now time.Time) {
 }
 
 // push takes the caller's next video packet. It reports whether the queue
-// overflowed: then everything queued is dropped, up to the next keyframe.
+// overflowed.
 func (f *modelVideoFeed) push(p realtime.Packet, now time.Time) (overflow bool) {
 	if f.haveSeq && p.Seq != f.seq+1 {
 		// Lost or reordered: some access unit is incomplete.
@@ -89,66 +91,68 @@ func (f *modelVideoFeed) push(p realtime.Packet, now time.Time) (overflow bool) 
 		f.dropUnit()
 	}
 	f.haveSeq, f.seq = true, p.Seq
-	if !f.pending && f.full(now, videoCharge(p)) {
-		f.queue, f.queueBytes = nil, 0
+	charge := videoCharge(p)
+	if !f.pending && (f.stale(now) || f.queueBytes+charge > modelVideoBytes) {
 		f.request()
 		overflow = true
 	}
-	if f.pending {
-		return f.assemble(p, now) || overflow
-	}
 	p.Payload = slices.Clone(p.Payload)
-	f.enqueue(p, now)
+	if f.pending {
+		f.assemble(p, now)
+		return overflow
+	}
+	f.queue = append(f.queue, modelVideoPacket{p, now})
+	f.queueBytes += charge
+	f.wakeWriter()
 	return false
 }
 
 // assemble collects the current access unit, which may answer the pending
 // request. Parameter sets precede every slice, so a unit that holds an SPS
 // lost no slice before it; push drops a unit with a loss after its start.
-func (f *modelVideoFeed) assemble(p realtime.Packet, now time.Time) (overflow bool) {
+// The unit's age counts from its last packet: a keyframe that takes long to
+// arrive on a slow uplink is still the newest picture.
+func (f *modelVideoFeed) assemble(p realtime.Packet, now time.Time) {
 	if len(f.unit) > 0 && p.RTPTime != f.unit[0].RTPTime {
 		f.dropUnit() // its marker never came
 	}
-	p.Payload = slices.Clone(p.Payload)
-	f.unit = append(f.unit, p)
+	f.unit = append(f.unit, modelVideoPacket{Packet: p})
 	f.unitBytes += videoCharge(p)
-	f.unitNALs |= h264NALs(p.Payload)
-	if len(f.queue) > 0 && f.full(now, f.unitBytes) {
-		f.queue, f.queueBytes = nil, 0
-		overflow = true
-	}
-	complete := p.Marker && f.unitNALs == nalSPS|nalPPS|nalIDR
-	if f.unitBytes > modelVideoBytes || p.Marker && !complete {
-		f.dropUnit()
-		return overflow
-	}
-	if complete {
-		for _, p := range f.unit {
-			f.enqueue(p, now)
+	wellFormed := f.unitNALs.read(p.Payload)
+	if wellFormed && p.Marker && f.unitNALs.keyframe() && f.unitBytes <= modelVideoBytes {
+		for i := range f.unit {
+			f.unit[i].at = now
 		}
-		f.dropUnit()
+		f.queue, f.queueBytes = f.unit, f.unitBytes // empty while pending
 		f.pending = false
+		f.dropUnit()
+		f.wakeWriter()
+		return
 	}
-	return overflow
+	if !wellFormed || p.Marker || f.unitBytes > modelVideoBytes {
+		f.dropUnit()
+	}
 }
 
-func (f *modelVideoFeed) dropUnit() { f.unit, f.unitBytes, f.unitNALs = nil, 0, 0 }
+func (f *modelVideoFeed) dropUnit() { f.unit, f.unitBytes, f.unitNALs = nil, 0, nalScan{} }
 
-func (f *modelVideoFeed) full(now time.Time, more int) bool {
-	return len(f.queue) > 0 && now.Sub(f.queue[0].at) > modelVideoAge || f.queueBytes+more > modelVideoBytes
+func (f *modelVideoFeed) stale(now time.Time) bool {
+	return len(f.queue) > 0 && now.Sub(f.queue[0].at) > modelVideoAge
 }
 
-func (f *modelVideoFeed) enqueue(p realtime.Packet, now time.Time) {
-	f.queue = append(f.queue, modelVideoPacket{p, now})
-	f.queueBytes += videoCharge(p)
+func (f *modelVideoFeed) wakeWriter() {
 	select {
 	case f.wake <- struct{}{}:
 	default:
 	}
 }
 
-// next removes the oldest queued packet.
-func (f *modelVideoFeed) next() (realtime.Packet, bool) {
+// next removes the oldest queued packet. One that waited too long is not
+// sent: the queue goes, up to the next keyframe.
+func (f *modelVideoFeed) next(now time.Time) (realtime.Packet, bool) {
+	if f.stale(now) {
+		f.request()
+	}
 	if len(f.queue) == 0 {
 		return realtime.Packet{}, false
 	}
@@ -170,40 +174,67 @@ const (
 	nalIDR
 )
 
-// h264NALs reads which of them end in an RTP payload of packetization mode 1
-// (RFC 6184 section 5.4): a single NAL unit, a STAP-A or an FU-A.
-func h264NALs(payload []byte) (found nalSet) {
-	add := func(header byte) {
-		switch header & 0x1f {
-		case 5:
-			found |= nalIDR
-		case 7:
-			found |= nalSPS
-		case 8:
-			found |= nalPPS
-		}
+// nalScan reads the NAL units of one access unit from RTP payloads of
+// packetization mode 1 (RFC 6184 section 5.4), in order without a gap.
+type nalScan struct {
+	found    nalSet // whole NAL units
+	fragment byte   // the type of the NAL unit that FU-A fragments have begun, or 0
+}
+
+func (n *nalScan) keyframe() bool { return n.found == nalSPS|nalPPS|nalIDR && n.fragment == 0 }
+
+func (n *nalScan) add(kind byte) {
+	switch kind {
+	case 5:
+		n.found |= nalIDR
+	case 7:
+		n.found |= nalSPS
+	case 8:
+		n.found |= nalPPS
 	}
+}
+
+// read takes the next payload. It reports false for one that is malformed or
+// breaks a fragmented NAL unit. An empty payload is padding.
+func (n *nalScan) read(payload []byte) bool {
 	if len(payload) == 0 {
-		return 0
+		return true
 	}
-	switch payload[0] & 0x1f {
-	case 24: // STAP-A: 16-bit sizes
-		for rest := payload[1:]; len(rest) > 2; {
+	kind := payload[0] & 0x1f
+	if n.fragment != 0 && kind != 28 {
+		return false
+	}
+	switch {
+	case kind == 24: // STAP-A: 16-bit sizes
+		rest := payload[1:]
+		for len(rest) > 2 {
 			size := int(binary.BigEndian.Uint16(rest))
 			if size == 0 || len(rest) < 2+size {
-				break
+				return false
 			}
-			add(rest[2])
+			n.add(rest[2] & 0x1f)
 			rest = rest[2+size:]
 		}
-	case 28: // FU-A: the NAL unit ends with the fragment that has the E bit
-		if len(payload) > 1 && payload[1]&0x40 != 0 {
-			add(payload[1])
+		return len(rest) == 0
+	case kind == 28: // FU-A
+		if len(payload) < 3 {
+			return false
 		}
-	default:
-		add(payload[0])
+		kind, first, last := payload[1]&0x1f, payload[1]&0x80 != 0, payload[1]&0x40 != 0
+		if first == (n.fragment != 0) || first && last || !first && kind != n.fragment {
+			return false
+		}
+		n.fragment = kind
+		if last {
+			n.fragment = 0
+			n.add(kind)
+		}
+		return true
+	case kind == 0 || kind > 24:
+		return false
 	}
-	return found
+	n.add(kind)
+	return true
 }
 
 // forwardModelVideoLocked hands one caller H.264 packet to the live model
@@ -226,8 +257,9 @@ func (s *session) forwardModelVideoLocked(in *rtp.Packet) {
 }
 
 // modelVideoLoop is one model session's video writer, apart from audio's: a
-// blocked WriteVideo holds only video. It stops forwarding while the export
-// fence or flush is set.
+// blocked WriteVideo holds only video. It takes nothing from the queue while
+// the export fence or flush is set. A packet it took just before may still be
+// written: it goes to this owner's own model session, which the export ends.
 func (s *session) modelVideoLoop(scope realtime.Scope, live realtime.Session) {
 	for {
 		s.mu.Lock()
@@ -240,11 +272,13 @@ func (s *session) modelVideoLoop(scope realtime.Scope, live realtime.Session) {
 		var p realtime.Packet
 		var ok bool
 		if !frozen {
-			p, ok = m.video.next()
+			p, ok = m.video.next(m.now())
 		}
 		s.mu.Unlock()
 		if ok {
-			live.WriteVideo(p)
+			if !live.WriteVideo(p) {
+				s.modelVideoRefused(scope)
+			}
 			continue
 		}
 		var thaw <-chan time.Time
@@ -259,5 +293,15 @@ func (s *session) modelVideoLoop(scope realtime.Scope, live realtime.Session) {
 		case <-wake:
 		case <-thaw:
 		}
+	}
+}
+
+// modelVideoRefused handles a packet the live session did not send. The model
+// misses it like a lost one, so it needs a new keyframe.
+func (s *session) modelVideoRefused(scope realtime.Scope) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.unit.agent.v2.model; m.current == scope {
+		m.video.request()
 	}
 }

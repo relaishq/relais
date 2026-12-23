@@ -105,6 +105,23 @@ func TestVideoRoundTrip(t *testing.T) {
 	}
 }
 
+// A payload that Pion refuses is reported: the host then asks the caller for
+// a keyframe.
+func TestVideoRefusedPayload(t *testing.T) {
+	h := newHarness(t, gptlivefake.Options{}, Config{})
+	s, f := h.openVideo(t, callVideo)
+	if f != nil {
+		t.Fatal(f)
+	}
+	payload := append([]byte{0x65}, make([]byte, 1499)...)
+	if s.WriteVideo(realtime.Packet{Payload: payload, Seq: 1}) {
+		t.Fatal("1,500 bytes were taken")
+	}
+	if !s.WriteVideo(realtime.Packet{Payload: payload[:1200], Seq: 2}) {
+		t.Fatal("1,200 bytes were refused")
+	}
+}
+
 // Without requested video the offer has no video section, as before.
 func TestAudioOnlyOfferUnchanged(t *testing.T) {
 	h := newHarness(t, gptlivefake.Options{}, Config{})
@@ -213,6 +230,9 @@ func TestVideoAnswerCheck(t *testing.T) {
 		{"inactive", callVideo, editVideo("a=recvonly", "a=inactive"), false},
 		{"sendonly", callVideo, editVideo("a=recvonly", "a=sendonly"), false},
 		{"rejected section", callVideo, editVideo("m=video 9", "m=video 0"), false},
+		{"a second format without a mapping", callVideo, editVideo("SAVPF 102", "SAVPF 102 103"), true},
+		{"a second fmtp line", callVideo, editVideo("42e01f", "42e01f\r\na=fmtp:102 packetization-mode=1;profile-level-id=42e00a"), false},
+		{"a second rtpmap line", callVideo, editVideo("H264/90000", "H264/90000\r\na=rtpmap:102 VP8/90000"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			edited := tc.edit == nil

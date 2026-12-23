@@ -123,12 +123,12 @@ var (
 // Session is one live model session. WriteAudio never blocks. It reports
 // whether the session took the packet: false when its queue is full or it is
 // not live, so the host keeps the packet. WriteVideo may block while the
-// model's network does, so that the host's video queue holds the backlog; it
-// returns once the session is done. The host calls it from one writer, apart
-// from audio and outside every lock.
+// model's network does, so that the host's video queue holds the backlog. It
+// reports whether the packet was sent: false costs the model a keyframe. The
+// host calls it from one writer, apart from audio and outside every lock.
 type Session interface {
 	WriteAudio(Packet) bool
-	WriteVideo(Packet)
+	WriteVideo(Packet) bool
 	Send(Command) error
 	// Close ends the session gracefully. It can block up to the adapter's close
 	// timeout, so never call it under a lock.

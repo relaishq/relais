@@ -487,26 +487,44 @@ func checkAnswer(raw string, endpoint realtime.Endpoint, video *realtime.VideoFo
 
 // answersH264 reports whether an answered section receives the offered H.264:
 // the same profile, packetization mode 1 and at least the level the caller
-// may send, on the payload type the section prefers.
+// may send, on the payload type the section prefers. It leaves only that
+// payload type in the section, so Pion reads the format checked here and
+// cannot refuse the whole answer over another one.
 func answersH264(m *sdp.MediaDescription, video *realtime.VideoFormat) bool {
 	if m.MediaName.Port.Value == 0 || len(m.MediaName.Formats) == 0 {
 		return false
 	}
-	pt, codec, fmtp := m.MediaName.Formats[0], "", ""
+	pt := m.MediaName.Formats[0]
+	var codecs, fmtps []string
+	var kept []sdp.Attribute
 	for _, attr := range m.Attributes {
 		of, value, _ := strings.Cut(attr.Value, " ")
-		switch {
-		case attr.Key == "inactive" || attr.Key == "sendonly":
+		switch attr.Key {
+		case "inactive", "sendonly":
 			return false
-		case attr.Key == "rtpmap" && of == pt:
-			codec = value
-		case attr.Key == "fmtp" && of == pt:
-			fmtp = value
+		case "rtpmap", "fmtp", "rtcp-fb":
+			if of != pt && of != "*" { // "*" is every payload type (RFC 4585 section 4.2)
+				continue
+			}
+			switch attr.Key {
+			case "rtpmap":
+				codecs = append(codecs, value)
+			case "fmtp":
+				fmtps = append(fmtps, value)
+			}
 		}
+		kept = append(kept, attr)
 	}
-	answered, ok := realtime.ParseH264(fmtp)
-	return ok && strings.EqualFold(codec, "H264/90000") && answered.Mode == 1 &&
-		answered.Profile == video.Profiles[0] && answered.Level >= video.MaxLevel // two lower-case hex digits
+	if len(codecs) != 1 || len(fmtps) != 1 {
+		return false
+	}
+	answered, ok := realtime.ParseH264(fmtps[0])
+	if !ok || !strings.EqualFold(codecs[0], "H264/90000") || answered.Mode != 1 ||
+		answered.Profile != video.Profiles[0] || answered.Level < video.MaxLevel { // two lower-case hex digits
+		return false
+	}
+	m.MediaName.Formats, m.Attributes = []string{pt}, kept
+	return true
 }
 
 // rejectSection turns m into a rejected section (RFC 3264 section 6). It

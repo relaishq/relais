@@ -6,6 +6,7 @@ package callharness
 import (
 	"context"
 	"crypto/sha256"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +56,12 @@ func modelVideo(t *testing.T, fake *gptlivefake.Server, create, n int) []realtim
 	return packets
 }
 
+func callerKeyframeRequests(c *Call) int {
+	c.rec.mu.Lock()
+	defer c.rec.mu.Unlock()
+	return int(c.rec.sentVideo.KeyframeRequests)
+}
+
 func keyframesIn(packets []realtime.Packet) (n int) {
 	for _, p := range packets {
 		if p.Payload[0]&0x1f == 24 { // the fixture's only STAP-A is SPS and PPS
@@ -73,8 +80,14 @@ func TestModelBridgeVideoRoundTrip(t *testing.T) {
 	before := modelVideo(t, fake, 1, 60)
 	require.Equal(t, 1, keyframesIn(before))
 	require.Equal(t, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", fake.Creates()[0].Video)
+	asked := callerKeyframeRequests(call)
 	require.NoError(t, fake.RequestKeyframe(1))
-	waitFor(t, 5*time.Second, "a second keyframe at the model", func() bool { return keyframesIn(modelVideo(t, fake, 1, 0)) == 2 })
+	waitFor(t, 10*time.Second, "a second keyframe at the model", func() bool { return keyframesIn(modelVideo(t, fake, 1, 0)) >= 2 })
+	require.Greater(t, callerKeyframeRequests(call), asked, "the request reached the caller")
+	packets := modelVideo(t, fake, 1, 0)
+	second := 1 + slices.IndexFunc(packets[1:], func(p realtime.Packet) bool { return p.Payload[0]&0x1f == 24 })
+	fixture := len(realtimetest.H264Packets(realtimetest.H264Units(callerH264), 0))
+	require.Less(t, int(uint16(packets[second].Seq)-uint16(packets[0].Seq)), fixture, "the keyframe answers the request: the file had not ended")
 	require.NotEmpty(t, fake.Received(), "audio goes on beside it")
 	call.rec.mu.Lock()
 	defer call.rec.mu.Unlock()
