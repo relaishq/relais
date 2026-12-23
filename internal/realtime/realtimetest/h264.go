@@ -54,16 +54,20 @@ func H264Packets(units [][]byte, first uint64) []realtime.Packet {
 
 // H264Problems plays packets, in arrival order, as a receiver that decodes
 // nothing: it lists every inter picture that arrives with no intact keyframe
-// before it, or after a loss. A keyframe is an unbroken access unit with SPS,
-// PPS and a whole IDR slice. It reads the NAL units with Pion's depacketizer,
+// before it, or after a loss, and a first picture that is not whole. A
+// keyframe is an unbroken access unit with SPS, PPS and a whole IDR slice. It
+// reads the NAL units with Pion's depacketizer,
 // not with the worker's parser.
 func H264Problems(packets []realtime.Packet) []string {
 	var problems []string
-	needKey := true
+	needKey, whole := true, false // whole: some picture was complete
 	var unit []realtime.Packet
 	for i, p := range packets {
 		gap := i > 0 && uint16(p.Seq) != uint16(packets[i-1].Seq)+1
 		if gap {
+			if !whole {
+				problems = append(problems, fmt.Sprintf("packet %d: a loss in the first picture", i))
+			}
 			needKey, unit = true, nil
 		}
 		if len(unit) > 0 && unit[0].RTPTime != p.RTPTime {
@@ -75,13 +79,16 @@ func H264Problems(packets []realtime.Packet) []string {
 			continue
 		}
 		kinds := h264Kinds(unit)
-		unit = nil
+		unit, whole = nil, true
 		switch {
 		case slices.Contains(kinds, 7) && slices.Contains(kinds, 8) && slices.Contains(kinds, 5):
 			needKey = false
 		case needKey:
 			problems = append(problems, fmt.Sprintf("packet %d: a picture with NAL units %v and no keyframe to refer to", i, kinds))
 		}
+	}
+	if len(packets) > 0 && !whole {
+		problems = append(problems, "no whole picture")
 	}
 	return problems
 }

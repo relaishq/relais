@@ -756,6 +756,10 @@ func run() (err error) {
 		if err := validateModelBridgeFlags(flag.CommandLine); err != nil {
 			return err
 		}
+		// No child process may inherit a real model key (ADR 0021).
+		if err := os.Unsetenv("RELAIS_MODEL_API_KEY"); err != nil {
+			return err
+		}
 	}
 	if *relayDrain && (*workerRestart || *relayLoss || *relayLossProcesses || *relayLossNetns || *relayStandby || *relayRestart || *terminate || *pauseWorker || *bufferOn || *compareBuffer || *storeStall != "" || *scenario != "" || *releasePair || *topologyOption != "loopback" || workerdriver.IsCustom(selectedWorker.Agent)) {
 		return errors.New("relay-drain requires the loopback echo topology and cannot combine with another fault mode")

@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -27,7 +26,60 @@ import (
 const (
 	modelBridgeKey     = "crash-run-loopback-key"
 	modelBridgePackets = 50 // 20 ms packets per second of speech
+	// modelPermitWait is the least time from a takeover's transfer to the new
+	// owner's create: the permit cap, lengthened for clocks that run up to
+	// 83,333 ppm fast or slow (ADR 0021 "Cross-epoch replacement"), 5.909 s.
+	modelPermitWait = mediaworker.BridgePermitCap * (1e6 + 83_333) / (1e6 - 83_333)
+	// modelMediaStall is how long a stream may stand still after the new
+	// session settled. It asks only for progress, not for low latency.
+	modelMediaStall = time.Second
 )
+
+// keepsGoing watches streams, each a packet count, for d. Every stream must
+// go on, with no pause over stall, and still go on after d.
+func keepsGoing(ctx context.Context, d, stall time.Duration, streams map[string]func() int) error {
+	type mark struct {
+		count int
+		at    time.Time
+	}
+	marks := map[string]mark{}
+	start := time.Now()
+	for name, count := range streams {
+		marks[name] = mark{count(), start}
+	}
+	for {
+		now := time.Now()
+		done := true
+		for name, count := range streams {
+			if n := count(); n > marks[name].count {
+				marks[name] = mark{n, now}
+			}
+			last := marks[name].at
+			if now.Sub(last) > stall {
+				return fmt.Errorf("%s stopped %s into the observation of %s", name, last.Sub(start), d)
+			}
+			done = done && last.Sub(start) >= d
+		}
+		if done {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// onlyCanceled reports an error made only of context.Canceled. SendMedia joins
+// the audio and video senders' errors, so errors.Is would hide a real failure
+// of one behind the other's cancellation.
+func onlyCanceled(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		return !slices.ContainsFunc(joined.Unwrap(), func(e error) bool { return !onlyCanceled(e) })
+	}
+	return err == context.Canceled
+}
 
 // modelBridgeDrill SIGKILLs the worker that owns an H.264 call on a realtime
 // model (ADR 0021 slice 4), once per run, each on a fresh topology. The
@@ -109,8 +161,9 @@ func modelBridgeRun(ctx context.Context, manager *clusterprocess.Manager, bin, d
 		}
 	}()
 
+	spoken := [][][]byte{speech(1), speech(2)}
 	heard := func(create int) int {
-		counts, _ := gptlivefake.SpeechProblems(call.ReceivedAudio(), [][][]byte{speech(1), speech(2)})
+		counts, _ := gptlivefake.SpeechProblems(call.ReceivedAudio(), spoken)
 		return counts[create-1]
 	}
 	// settled waits until a session has two seconds of media in each direction.
@@ -151,20 +204,25 @@ func modelBridgeRun(ctx context.Context, manager *clusterprocess.Manager, bin, d
 	if err != nil {
 		return err
 	}
-	if event := status.Takeovers[0]; event.Lost || event.Error != "" || status.LostCount != 0 {
+	event := status.Takeovers[0]
+	if event.Lost || event.Error != "" || status.LostCount != 0 {
 		return fmt.Errorf("takeover failed: %+v", event)
 	}
 	takeover := time.Since(killed)
 	if err := settled(2); err != nil {
 		return err
 	}
-	if err := topology.pause(ctx, after); err != nil {
+	if err := keepsGoing(ctx, after, modelMediaStall, map[string]func() int{
+		"caller audio at the model": func() int { return len(fake.Audio(2)) },
+		"caller video at the model": func() int { return len(fake.Video(2)) },
+		"model audio at the caller": func() int { return len(call.ReceivedAudio()) },
+	}); err != nil {
 		return err
 	}
 	stop()
 	mediaErr := <-sent
 	joined = true
-	if !errors.Is(mediaErr, context.Canceled) {
+	if !onlyCanceled(mediaErr) {
 		return fmt.Errorf("caller media: %w", mediaErr)
 	}
 	report, err := call.Hangup(ctx)
@@ -172,25 +230,29 @@ func modelBridgeRun(ctx context.Context, manager *clusterprocess.Manager, bin, d
 		return err
 	}
 
+	creates := fake.Creates()
+	// Control starts a takeover before the transfer, so this bound is safe.
+	// Both are wall clock times on this host.
+	permitWait := creates[1].At.Round(0).Sub(event.Start)
 	activation := fake.Audio(2)[0].At.Sub(killed)
 	keyframe := fake.Video(2)[0].At.Sub(killed)
-	fmt.Printf("MODEL_BRIDGE run=%d killed_worker=%d pid=%d takeover_ms=%.1f model_audio_ms=%.1f model_keyframe_ms=%.1f session_1_video=%d session_2_video=%d session_2_audio=%d caller_heard=%d/%d\n",
-		run, owner, victim.PID(), ms(takeover), ms(activation), ms(keyframe), len(fake.Video(1)), len(fake.Video(2)), len(fake.Audio(2)), heard(1), heard(2))
+	fmt.Printf("MODEL_BRIDGE run=%d killed_worker=%d pid=%d takeover_ms=%.1f takeover_to_create_ms=%.1f model_audio_ms=%.1f model_keyframe_ms=%.1f session_1_video=%d session_2_video=%d session_2_audio=%d caller_heard=%d/%d\n",
+		run, owner, victim.PID(), ms(takeover), ms(permitWait), ms(activation), ms(keyframe), len(fake.Video(1)), len(fake.Video(2)), len(fake.Audio(2)), heard(1), heard(2))
 	var problems []string
 	for create := 1; create <= 2; create++ {
 		for _, p := range append(gptlivefake.VideoProblems(fake.Video(create)), gptlivefake.AudioProblems(fake.Audio(create))...) {
 			problems = append(problems, fmt.Sprintf("model session %d: %s", create, p))
 		}
 	}
-	_, speechProblems := gptlivefake.SpeechProblems(call.ReceivedAudio(), [][][]byte{speech(1), speech(2)})
+	_, speechProblems := gptlivefake.SpeechProblems(call.ReceivedAudio(), spoken)
 	for _, p := range speechProblems {
 		problems = append(problems, "model audio at the caller: "+p)
 	}
-	if n := len(fake.Creates()); n != 2 {
+	if n := len(creates); n != 2 {
 		problems = append(problems, fmt.Sprintf("%d model sessions, want one per owner", n))
 	}
-	if activation < mediaworker.BridgePermitCap-time.Second {
-		problems = append(problems, "a new model session before the dead owner's permit expired")
+	if permitWait < modelPermitWait {
+		problems = append(problems, fmt.Sprintf("a new model session %s after the takeover began: the dead owner's permit had not expired", permitWait))
 	}
 	if heard(1) < before {
 		problems = append(problems, "the caller heard less than before the crash")

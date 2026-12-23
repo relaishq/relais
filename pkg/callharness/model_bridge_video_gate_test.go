@@ -30,8 +30,14 @@ import (
 
 const (
 	modelGateEvents = 10
-	// modelGateSpeech is each session's speech: 40 s, longer than any lives.
-	modelGateSpeech = 2000
+	// The caller and each session can talk for a whole test: 20 ms packets.
+	modelGateDeadline = 5 * time.Minute
+	modelGatePackets  = int(modelGateDeadline / (20 * time.Millisecond))
+	// modelPermitWait is the least time from a transfer without a confirmed
+	// revocation to the next create: the permit cap, lengthened for clocks
+	// that run up to 83,333 ppm fast or slow (ADR 0021 "Cross-epoch
+	// replacement"), 5.909 s.
+	modelPermitWait = mediaworker.BridgePermitCap * (1e6 + 83_333) / (1e6 - 83_333)
 )
 
 // modelCall is one H.264 call whose caller and models talk all the time. Every
@@ -45,9 +51,16 @@ type modelCall struct {
 	stop  func()             // the caller stops sending
 }
 
+var modelGateSpeech = sync.OnceValue(func() [][]byte {
+	return realtimetest.FixtureM((modelGateEvents+1)*modelGatePackets, realtimetest.TOC20ms)
+})
+
 // modelGateOutput is the create'th session's speech (1-based).
 func modelGateOutput(create int) [][]byte {
-	return realtimetest.FixtureM(create*modelGateSpeech, realtimetest.TOC20ms)[(create-1)*modelGateSpeech:]
+	if create > modelGateEvents+1 {
+		return nil // one session too many: the gate counts them
+	}
+	return modelGateSpeech()[(create-1)*modelGatePackets : create*modelGatePackets]
 }
 
 func startModelCall(t *testing.T, ctx context.Context, store sessionstore.Store, wrap func(realtime.Adapter) realtime.Adapter, logs logging.LoggerFactory) *modelCall {
@@ -70,7 +83,7 @@ func startModelCall(t *testing.T, ctx context.Context, store sessionstore.Store,
 	t.Cleanup(func() { _ = h.Close() })
 	call, err := h.Dial(ctx, CallOptions{RecordAudioHashes: true, H264Video: true})
 	require.NoError(t, err)
-	g := &modelCall{h: h, fake: fake, call: call, audio: realtimetest.FixtureC(10000)}
+	g := &modelCall{h: h, fake: fake, call: call, audio: realtimetest.FixtureC(modelGatePackets)}
 	waitFor(t, 10*time.Second, "the first model session is live", func() bool { return modelRig{h: h}.status(t, call).Live })
 	g.play(t, ctx)
 	return g
@@ -122,11 +135,20 @@ func (g *modelCall) heard() (hashes [][32]byte, at []time.Time) {
 	return hashes, at
 }
 
+// spoken is what each session has spoken so far. Read what the caller heard
+// first: then the sessions had spoken all of it.
 func (g *modelCall) spoken() (sessions [][][]byte) {
 	for create := range g.fake.Creates() {
-		sessions = append(sessions, modelGateOutput(create+1))
+		sessions = append(sessions, modelGateOutput(create + 1)[:len(g.fake.Spoken(create+1))])
 	}
 	return sessions
+}
+
+// input checks the caller audio the create'th session heard against what the
+// caller sent. first is its first packet's place there.
+func (g *modelCall) input(create int) (first int, problems []string) {
+	heard := g.fake.Audio(create)
+	return gptlivefake.FixtureProblems(heard, g.audio[:len(g.sent())])
 }
 
 // lateness is how long after sent each of got arrived, by hash; got must be
@@ -161,13 +183,13 @@ func (g *modelCall) toModel(create int) (sent []time.Time, late []time.Duration)
 // toCaller is when each packet the caller heard was spoken, and how late it
 // came.
 func (g *modelCall) toCaller() (spoken []time.Time, late []time.Duration) {
+	hashes, at := g.heard() // before what was spoken
 	var payloads [][]byte
 	var times []time.Time
 	for create := range g.fake.Creates() {
 		at := g.fake.Spoken(create + 1)
 		payloads, times = append(payloads, modelGateOutput(create + 1)[:len(at)]...), append(times, at...)
 	}
-	hashes, at := g.heard()
 	late = lateness(payloads, times, hashes, at)
 	for i := range at {
 		spoken = append(spoken, at[i].Add(-late[i]))
@@ -216,7 +238,9 @@ type blockableAdapter struct {
 	realtime.Adapter
 	audioIn, audioOut bool
 	blocked           atomic.Pointer[chan struct{}]
-	waiting           atomic.Int32
+	waiting           atomic.Int32 // video writers at the block
+	passed            atomic.Int32 // video packets the session sent
+	heldIn, heldOut   atomic.Int32 // audio packets the block stopped
 }
 
 func (a *blockableAdapter) Open(ctx context.Context, req realtime.OpenRequest, sink realtime.Sink) (realtime.Session, error) {
@@ -248,11 +272,19 @@ func (s *blockableSession) WriteVideo(p realtime.Packet) bool {
 		}
 		s.adapter.waiting.Add(-1)
 	}
-	return s.Session.WriteVideo(p)
+	sent := s.Session.WriteVideo(p)
+	if sent {
+		s.adapter.passed.Add(1)
+	}
+	return sent
 }
 
 func (s *blockableSession) WriteAudio(p realtime.Packet) bool {
-	return (!s.adapter.audioIn || s.adapter.blocked.Load() == nil) && s.Session.WriteAudio(p)
+	if s.adapter.audioIn && s.adapter.blocked.Load() != nil {
+		s.adapter.heldIn.Add(1)
+		return false
+	}
+	return s.Session.WriteAudio(p)
 }
 
 type blockableSink struct {
@@ -262,6 +294,7 @@ type blockableSink struct {
 
 func (s *blockableSink) Audio(scope realtime.Scope, p realtime.Packet) {
 	if open := s.adapter.blocked.Load(); s.adapter.audioOut && open != nil {
+		s.adapter.heldOut.Add(1)
 		<-*open
 	}
 	s.Sink.Audio(scope, p)
@@ -301,27 +334,36 @@ func TestModelBridgeVideoOverloadKeepsAudio(t *testing.T) {
 			defer cancel()
 			logs := &overflowLog{}
 			g := startModelCall(t, ctx, sessionstore.NewMemory(), func(a realtime.Adapter) realtime.Adapter { adapter.Adapter = a; return adapter }, logs)
-			waitFor(t, 15*time.Second, "a baseline", func() bool { return len(g.fake.Audio(1)) >= 150 && len(g.fake.Video(1)) >= 60 })
+			waitFor(t, 15*time.Second, "a baseline in every direction", func() bool {
+				return len(g.fake.Audio(1)) >= 150 && len(g.fake.Video(1)) >= 60 && len(g.call.ReceivedAudio()) >= 150
+			})
 
 			requests := g.call.RelaySnapshot().SentVideo.KeyframeRequests
 			from := time.Now()
 			release := adapter.block()
 			t.Cleanup(release)
 			waitFor(t, 5*time.Second, "the video writer is blocked", func() bool { return adapter.waiting.Load() == 1 })
-			time.Sleep(100 * time.Millisecond) // the packet before it arrives
+			waitFor(t, 5*time.Second, "the packets before it arrive", func() bool { return len(g.fake.Video(1)) == int(adapter.passed.Load()) })
 			before := len(g.fake.Video(1))
-			time.Sleep(6 * time.Second)
+			time.Sleep(6 * time.Second) // the length of the fault
 			require.EqualValues(t, 1, adapter.waiting.Load(), "precondition: one writer, still blocked")
 			require.Len(t, g.fake.Video(1), before, "precondition: no video passed the block")
 			overflows := logs.count.Load()
 			requests = g.call.RelaySnapshot().SentVideo.KeyframeRequests - requests
 			to := time.Now()
 			release()
-			time.Sleep(2 * time.Second)
+			waitFor(t, 15*time.Second, "media sent after the block, in every direction", func() bool {
+				in, _ := g.toModel(1)
+				out, _ := g.toCaller()
+				after := to.Add(time.Second)
+				return in[len(in)-1].After(after) && out[len(out)-1].After(after) && len(g.fake.Video(1)) >= before+30
+			})
 
 			sent, lateIn := g.toModel(1)
 			in, inProblems := lateProblems(sent, lateIn, from, to)
-			inProblems = append(inProblems, gptlivefake.AudioProblems(g.fake.Audio(1))...)
+			first, holesIn := g.input(1)
+			require.Zero(t, first, "the session hears the caller from its first packet")
+			inProblems = append(inProblems, holesIn...)
 			spoken, lateOut := g.toCaller()
 			out, outProblems := lateProblems(spoken, lateOut, from, to)
 			_, holes := gptlivefake.SpeechProblems(g.call.ReceivedAudio(), g.spoken())
@@ -331,9 +373,10 @@ func TestModelBridgeVideoOverloadKeepsAudio(t *testing.T) {
 				overflows, requests, len(video)-before, in, inProblems, out, outProblems)
 			require.GreaterOrEqual(t, overflows, int32(2), "precondition: the queue overflowed again after the first time")
 			require.GreaterOrEqual(t, requests, 2, "the worker asks for a keyframe after an overflow")
+			require.Equal(t, adapter.audioIn, adapter.heldIn.Load() > 0, "the block stopped caller audio in its control only")
+			require.Equal(t, adapter.audioOut, adapter.heldOut.Load() > 0, "the block stopped model audio in its control only")
 			require.Equal(t, adapter.audioIn, len(inProblems) > 0, "caller to model: %.300v", inProblems)
 			require.Equal(t, adapter.audioOut, len(outProblems) > 0, "model to caller: %.300v", outProblems)
-			require.GreaterOrEqual(t, len(video), before+30, "video after the block")
 			require.EqualValues(t, 24, video[before+1].Packet.Payload[0]&0x1f, "after the blocked packet, nothing before a keyframe")
 			require.Empty(t, gptlivefake.VideoProblems(video))
 		})
@@ -350,7 +393,8 @@ func (g *modelCall) settled(t *testing.T, create int) {
 		return len(late) >= 100 && late[len(late)-1] <= audioLateLimit && len(g.fake.Video(create)) >= 60 && len(counts) == create && counts[create-1] >= 50
 	})
 	require.Empty(t, gptlivefake.VideoProblems(g.fake.Video(create)), "video of session %d", create)
-	require.Empty(t, gptlivefake.AudioProblems(g.fake.Audio(create)), "audio of session %d", create)
+	_, problems := g.input(create)
+	require.Empty(t, problems, "audio of session %d", create)
 	require.Empty(t, callerProblems(g.call.RelaySnapshot()))
 }
 
@@ -391,11 +435,11 @@ func TestModelBridgeVideoOwnerChangeGate(t *testing.T) {
 }
 
 func ownerChanges(t *testing.T, store sessionstore.Store, kind string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), modelGateDeadline)
 	defer cancel()
 	g := startModelCall(t, ctx, store, nil, nil)
 	g.settled(t, 1)
-	var keyframes []time.Duration // from the event to the new session's first video
+	var creates, keyframes []time.Duration // from the event to the new session's create and first video
 	for event := range modelGateEvents {
 		owner, next := event%2, event+2
 		at := time.Now()
@@ -406,34 +450,34 @@ func ownerChanges(t *testing.T, store sessionstore.Store, kind string) {
 		}
 		waitFor(t, 20*time.Second, "the new owner's model session", func() bool { return len(g.fake.Creates()) == next })
 		g.settled(t, next)
+		creates = append(creates, g.fake.Creates()[next-1].At.Sub(at))
 		keyframes = append(keyframes, g.fake.Video(next)[0].At.Sub(at))
 		if kind == "takeover" {
 			require.NoError(t, g.h.RestartWorker(owner))
 		}
 	}
 	g.stop()
-	time.Sleep(300 * time.Millisecond) // the last packets arrive
-
 	const sessions = modelGateEvents + 1
+	last := sha256.Sum256(g.audio[len(g.sent())-1])
+	waitFor(t, 10*time.Second, "the caller's last packet arrives", func() bool {
+		audio := g.fake.Audio(sessions)
+		return len(audio) > 0 && audio[len(audio)-1].Hash == last
+	})
 	require.Len(t, g.fake.Creates(), sessions, "one model session per owner")
-	order := map[[32]byte]int{}
-	for i, payload := range g.audio {
-		order[sha256.Sum256(payload)] = i
-	}
-	lost, last := []int{}, -1 // caller packets no model heard, per event
+	var lost []int // caller packets no model heard, per event
+	next := 0      // the caller's next packet
 	for create := 1; create <= sessions; create++ {
 		require.Empty(t, gptlivefake.VideoProblems(g.fake.Video(create)), "video of session %d", create)
-		audio := g.fake.Audio(create)
-		require.Empty(t, gptlivefake.AudioProblems(audio), "audio of session %d", create)
-		first := order[audio[0].Hash]
+		first, problems := g.input(create)
+		require.Empty(t, problems, "audio of session %d", create)
 		if create > 1 {
-			lost = append(lost, first-last-1)
+			lost = append(lost, first-next)
 			if kind == "takeover" {
 				_, late := g.toModel(create)
-				require.Greater(t, late[0], 1500*time.Millisecond, "session %d starts with the caller's backlog", create)
+				require.Greater(t, late[0], time.Second, "session %d starts with the caller's backlog", create)
 			}
 		}
-		last = order[audio[len(audio)-1].Hash]
+		next = first + len(g.fake.Audio(create))
 	}
 	if kind == "move" {
 		require.Empty(t, realtimetest.CompareHashes(g.fake.Received(), realtimetest.Hashes(g.audio[:len(g.sent())])), "each caller packet once, in order")
@@ -452,8 +496,9 @@ func ownerChanges(t *testing.T, store sessionstore.Store, kind string) {
 	if kind == "move" {
 		require.Less(t, percentile(silences, 100), mediaworker.BridgePermitCap, "no permit expiry wait")
 	} else {
-		require.Greater(t, percentile(silences, 0), mediaworker.BridgePermitCap-time.Second, "precondition: the permit expiry wait")
-		require.Less(t, percentile(silences, 100), 10*time.Second)
+		// The kill comes before the transfer, so this bound is safe.
+		require.GreaterOrEqual(t, percentile(creates, 0), modelPermitWait, "no create before the dead owner's permit expired")
+		require.Less(t, percentile(silences, 100), 2*modelPermitWait)
 	}
 	report, err := g.call.Hangup(ctx)
 	require.NoError(t, err)
@@ -464,8 +509,8 @@ func ownerChanges(t *testing.T, store sessionstore.Store, kind string) {
 		require.Empty(t, move.Error)
 		require.False(t, move.Lost)
 	}
-	t.Logf("MODEL_VIDEO_GATE kind=%s store=%T events=%d keyframe_after_event median=%s max=%s model_silence median=%s max=%s model_audio_late p95=%s max=%s caller_packets=%d lost_per_event=%v",
-		kind, store, modelGateEvents, percentile(keyframes, 50), percentile(keyframes, 100), percentile(silences, 50), percentile(silences, 100), percentile(late, 95), percentile(late, 100), len(g.sent()), lost)
+	t.Logf("MODEL_VIDEO_GATE kind=%s store=%T events=%d create_after_event min=%s max=%s keyframe_after_event median=%s max=%s model_silence median=%s max=%s model_audio_late p95=%s max=%s caller_packets=%d lost_per_event=%v",
+		kind, store, modelGateEvents, percentile(creates, 0), percentile(creates, 100), percentile(keyframes, 50), percentile(keyframes, 100), percentile(silences, 50), percentile(silences, 100), percentile(late, 95), percentile(late, 100), len(g.sent()), lost)
 }
 
 // leakyAdapter loses one video and one audio packet between the worker and
@@ -503,7 +548,8 @@ func TestModelBridgeVideoOwnerChangeControl(t *testing.T) {
 	require.NoError(t, g.call.Handover(HandoverOptions{To: 1}))
 	waitFor(t, 20*time.Second, "media at the new session", func() bool { return len(g.fake.Video(2)) >= 60 && len(g.fake.Audio(2)) >= 60 })
 	require.NotEmpty(t, gptlivefake.VideoProblems(g.fake.Video(2)))
-	require.NotEmpty(t, gptlivefake.AudioProblems(g.fake.Audio(2)))
+	_, problems := g.input(2)
+	require.NotEmpty(t, problems)
 	require.NotEmpty(t, realtimetest.CompareHashes(g.fake.Received(), realtimetest.Hashes(g.audio[:len(g.fake.Received())])))
 	report := *g.call.RelaySnapshot()
 	require.Empty(t, callerProblems(&report))

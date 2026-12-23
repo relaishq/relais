@@ -275,6 +275,36 @@ func TestClose(t *testing.T) {
 	})
 }
 
+// The fake stops speaking when its session or the fake itself ends, though
+// Pion takes packets for a closed connection without an error.
+func TestFakeStopsSpeaking(t *testing.T) {
+	for name, end := range map[string]func(*harness, realtime.Session){
+		"session closed": func(_ *harness, s realtime.Session) { s.Close() },
+		"fake closed":    func(h *harness, _ realtime.Session) { h.fake.Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			const packets = 1000 // 10 s
+			h := newHarness(t, gptlivefake.Options{Output: realtimetest.FixtureM(packets, realtimetest.TOC20ms), OutputInterval: 10 * time.Millisecond}, Config{})
+			s, f := h.open(t)
+			if f != nil {
+				t.Fatal(f)
+			}
+			if !realtimetest.WaitFor(5*time.Second, func() bool { return len(h.fake.Spoken(1)) >= 5 }) {
+				t.Fatal("precondition: the session speaks")
+			}
+			end(h, s)
+			quiet := func() bool {
+				before := len(h.fake.Spoken(1))
+				time.Sleep(200 * time.Millisecond)
+				return len(h.fake.Spoken(1)) == before
+			}
+			if !realtimetest.WaitFor(3*time.Second, quiet) || len(h.fake.Spoken(1)) == packets {
+				t.Fatal("it speaks on")
+			}
+		})
+	}
+}
+
 func assertClosedEvent(t *testing.T, sink *realtimetest.Sink, u realtime.Usage) {
 	t.Helper()
 	var usage *realtime.Usage

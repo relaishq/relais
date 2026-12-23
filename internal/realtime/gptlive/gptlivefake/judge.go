@@ -34,6 +34,28 @@ func AudioProblems(audio []AudioPacket) []string {
 	return problems
 }
 
+// FixtureProblems also checks the payloads: each packet is the next one of
+// the fixture the caller sent. first is where in the fixture audio starts.
+func FixtureProblems(audio []AudioPacket, fixture [][]byte) (first int, problems []string) {
+	problems = AudioProblems(audio)
+	places := map[[32]byte]int{}
+	for i, payload := range fixture {
+		places[sha256.Sum256(payload)] = i
+	}
+	for i, p := range audio {
+		at, ok := places[p.Hash]
+		switch {
+		case !ok:
+			problems = append(problems, fmt.Sprintf("packet %d: not in the fixture", i))
+		case i == 0:
+			first = at
+		case at != first+i:
+			problems = append(problems, fmt.Sprintf("packet %d: fixture packet %d, want %d", i, at, first+i))
+		}
+	}
+	return first, problems
+}
+
 // SpeechProblems checks what the caller heard, as ordered hashes, against
 // what each session spoke, in order: each session's speech from its first
 // packet, with no hole, repeat or foreign packet, until the next session's. It
