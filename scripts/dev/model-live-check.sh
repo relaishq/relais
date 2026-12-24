@@ -10,6 +10,12 @@
 #                 The caller shows a card with a number and asks for it: in a
 #                 first tenure, after a planned move, after a crash takeover,
 #                 each with a new card, and on a call with video off.
+#   ... --tcp     with either: the TCP check instead. A short video check, a
+#                 first tenure and a planned move, whose model leg has no UDP
+#                 and may use only the TCP candidate in the vendor's answer.
+#                 A step fails if its session's own ICE path is not TCP or,
+#                 in live mode, not to port 443. The caller's leg does not
+#                 change.
 #
 # Live mode reads the key from RELAIS_LIVE_KEY_FILE (default
 # .relais-local/openai-live.env), a KEY=value line: OPENAI_API_KEY,
@@ -32,6 +38,9 @@
 #   With --video: at most 6 creates (a clean run needs 4), the same caps for
 #   a session and the run, worst case 6 x 90 = 540 session-seconds, 9
 #   minutes. A session with video can cost more per minute than one without.
+#   With --tcp: at most 3 creates (a clean run needs 2), the same 90 s for a
+#   session, the run ends within 4 minutes, worst case 3 x 90 = 270
+#   session-seconds, 4.5 minutes, with video.
 #   What it cannot bound: a session the vendor keeps open after we lose it.
 #   That happens when a create's reply is lost, when a session never starts
 #   after its create, or when the vendor does not confirm a close. Each of
@@ -39,6 +48,11 @@
 #   the session. It also happens, with no report, when the test process dies
 #   without closing: kill -9, power loss, a fatal panic, or the 12 minute go
 #   test timeout. Such a session runs until the vendor ends it.
+#   With --tcp, expect this risk: when the create succeeds and then no TCP
+#   path opens (ice_timeout), nothing can carry session.close. The run stops
+#   at the first such create and does not retry, so the cost is one session,
+#   billed for as long as the vendor keeps it. This check does not know how
+#   long that is.
 #   Model work the vendor does behind a session (responses delegation) is
 #   billed apart from session time, and is not counted here.
 #
@@ -47,23 +61,28 @@
 # fail; secret must pass, with the secrets masked in the report, and so must
 # slow-close. With --fake --video: video-refused|video-400|contract-400|blind|
 # stale-card|guess-number|overlap|no-picture|silent|no-closed|reply-lost|
-# no-start|leak-key|leak-token must fail; greeting|slow-close must pass.
+# no-start|leak-key|leak-token must fail; greeting|slow-close must pass. With
+# --fake --tcp: no-tcp|udp-open|stale-card|leak-key|leak-token must fail.
 # Needs macOS say and ffmpeg with libopus. Uses no Redis.
 set -euo pipefail
 set +x
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 key_file=${RELAIS_LIVE_KEY_FILE:-$repo/.relais-local/openai-live.env}
-mode='' video=''
+mode='' check=''
 for arg in "$@"; do
   case $arg in
     --fake) mode=fake ;;
     --live) mode=live ;;
-    --video) video=1 ;;
+    --video|--tcp)
+      [[ -z $check ]] || { echo "model-live-check: pass one of --video and --tcp" >&2; exit 2; }
+      check=${arg#--}
+      ;;
     -h|--help) sed -n '2,/^set /{/^#/p;}' "$0"; exit 0 ;;
     *) echo "model-live-check: unknown argument $arg" >&2; exit 2 ;;
   esac
 done
+check=${check:-audio}
 if [[ -z $mode ]]; then
   if [[ -e $key_file ]]; then
     echo "model-live-check: a key file exists; pass --live to spend money, or --fake" >&2
@@ -106,7 +125,7 @@ tags=modellive
 extra=$(printf '%s' "${GOFLAGS:-}" | sed -n 's/.*-tags=\([^ ]*\).*/\1/p')
 [[ -z $extra ]] || tags="$tags,$extra"
 (cd "$repo" && go test -c -tags "$tags" -o "$work/callharness.test" ./pkg/callharness)
-echo "model-live-check: $mode mode${video:+, video}; report in $report"
+echo "model-live-check: $mode mode, $check check; report in $report"
 
 # The run writes each secret it saw (the key, and tokens and ICE passwords of
 # create replies) to this pipe, so the scan can look for it and it is never
@@ -125,7 +144,7 @@ trap forward INT TERM HUP
 (
   cd "$repo/pkg/callharness"
   unset RELAIS_MODEL_API_KEY
-  export RELAIS_LIVE_CHECK_MODE=$mode RELAIS_LIVE_CHECK_REPORT=$report RELAIS_LIVE_CHECK_SECRETS=1 RELAIS_LIVE_CHECK_VIDEO=$video
+  export RELAIS_LIVE_CHECK_MODE=$mode RELAIS_LIVE_CHECK_REPORT=$report RELAIS_LIVE_CHECK_SECRETS=1 RELAIS_LIVE_CHECK_SCENARIOS=$check
   tests='^TestModelLiveCheck$|^TestModelLiveGuards$'
   if [[ $mode == live ]]; then
     export RELAIS_MODEL_API_KEY="$key"

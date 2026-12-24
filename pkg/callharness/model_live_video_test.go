@@ -9,6 +9,10 @@ package callharness
 // only once the call's previous session has ended, so an answer from the
 // history names an older card. A second call sends no video: a model that
 // names a card there did not need to see it.
+//
+// The --tcp check is the first two sessions of that call, with a model leg
+// that has no UDP and may dial the TCP candidate in the vendor's answer. Each
+// step also needs that session's own ICE path to be TCP.
 
 import (
 	"context"
@@ -47,6 +51,9 @@ const (
 
 // paidVideoLimits: a clean run needs 4 creates.
 var paidVideoLimits = liveLimits{creates: 6, session: 90 * time.Second, run: 10 * time.Minute}
+
+// paidTCPLimits: a clean run needs 2 creates.
+var paidTCPLimits = liveLimits{creates: 3, session: 90 * time.Second, run: 4 * time.Minute}
 
 // liveVideoBudget allows the video call its three generations and one retry.
 var liveVideoBudget = mediaworker.ModelBridgeConfig{CreatesPerCall: 4, CreatesPerWindow: 4, Window: time.Minute, Backoff: []time.Duration{2 * time.Second}}
@@ -159,8 +166,16 @@ var namesVideo = regexp.MustCompile(`(?i)video|h\.?264|profile-level`)
 //	no-picture     the caller's camera never starts: a bridge failure
 var liveVideoFaults = []string{"", "video-refused", "video-400", "blind", "stale-card", "guess-number", "contract-400", "overlap", "greeting", "slow-close", "no-picture", "silent", "no-closed", "reply-lost", "no-start", "leak-key", "leak-token"}
 
-// videoScenarios is one call: a first tenure, a planned move to worker 1 and
-// that worker's crash.
+// Fake-mode faults of the TCP check:
+//
+//	no-tcp      the answer offers no TCP candidate
+//	udp-open    the model leg's UDP is not blocked
+//	stale-card  the model always names the first card
+//	leak-key, leak-token  see liveFaults
+var liveTCPFaults = []string{"", "no-tcp", "udp-open", "stale-card", "leak-key", "leak-token"}
+
+// videoScenarios is one call: a first tenure, a planned move to worker 1 and,
+// but not in the TCP check, that worker's crash.
 func (r *liveRun) videoScenarios(ctx context.Context) (err error) {
 	r.guard.setScenario("tenure")
 	defer workerprobe.Enable()()
@@ -204,7 +219,7 @@ func (r *liveRun) videoScenarios(ctx context.Context) (err error) {
 	}
 	step := r.cardStep(moved)
 	step.Move = timing
-	if err := r.askCard(ctx, call, mic, step); err != nil {
+	if err := r.askCard(ctx, call, mic, step); err != nil || r.tcp {
 		return err
 	}
 
@@ -298,6 +313,7 @@ func (r *liveRun) askCard(ctx context.Context, call *Call, mic *liveMic, step *l
 	if err == nil && r.guard.current(step.Scenario) != step.create {
 		return errors.New("live check: the model session ended during the question")
 	}
+	step.create.session.(*liveSession).sawPath() // again: ICE can change its pair
 	return err
 }
 
@@ -360,13 +376,57 @@ const (
 
 func (r *liveRun) videoPlan() []livePlan {
 	plan := []livePlan{{name: "create contract"}}
-	for _, s := range []struct{ name, scenario string }{{"first tenure", "tenure"}, {"planned move", "move"}, {"crash takeover", "takeover"}, {"video off", "video_off"}} {
+	steps := []struct{ name, scenario string }{{"first tenure", "tenure"}, {"planned move", "move"}, {"crash takeover", "takeover"}, {"video off", "video_off"}}
+	if r.tcp {
+		steps = steps[:2]
+	}
+	for _, s := range steps {
 		plan = append(plan, livePlan{s.name, []string{s.scenario}, func() (string, string) {
 			step := r.rep.Video[slices.IndexFunc(r.rep.Video, func(v *liveCardStep) bool { return v.Scenario == s.scenario })]
-			return judgeCard(step, r.cardNumbers())
+			result, detail := judgeCard(step, r.cardNumbers())
+			if r.tcp {
+				if path, why := judgePath(step.TCP.Paths, r.fake == nil); path != stepOK {
+					return path, why
+				}
+				detail += fmt.Sprintf("; model paths %q", step.TCP.Paths)
+			}
+			return result, detail
 		}})
 	}
 	return plan
+}
+
+// judgePath: every path that the model session used is TCP and, with the real
+// vendor, to port 443, the only one that a restricted worker may open. The
+// fake listens on a random port.
+func judgePath(paths []string, live bool) (result, detail string) {
+	refused := func(p string) bool {
+		return !strings.HasPrefix(p, "tcp,") || live && !strings.HasSuffix(p, ", port 443")
+	}
+	if len(paths) == 0 || slices.ContainsFunc(paths, refused) {
+		return stepBridge, fmt.Sprintf("the model session used paths %q, not only TCP to the port that a worker may open", paths)
+	}
+	return stepOK, ""
+}
+
+func pathVerdicts(t *testing.T) {
+	const tcp, udp, high = "tcp, host active to host passive, port 443", "udp, host to host, port other", "tcp, host active to host passive, port other"
+	for _, tc := range []struct {
+		paths []string
+		live  bool
+		want  string
+	}{
+		{[]string{tcp}, true, stepOK},
+		{[]string{high}, false, stepOK},
+		{[]string{high}, true, stepBridge},
+		{[]string{udp}, true, stepBridge},
+		{[]string{tcp, udp}, true, stepBridge},
+		{[]string{"none"}, true, stepBridge},
+		{nil, true, stepBridge},
+	} {
+		got, _ := judgePath(tc.paths, tc.live)
+		require.Equal(t, tc.want, got, "%q live=%v", tc.paths, tc.live)
+	}
 }
 
 func (r *liveRun) cardNumbers() (numbers []string) {
@@ -549,8 +609,12 @@ func (r *liveRun) checkFakeVideo(t *testing.T) {
 	rep := r.rep
 	r.checkHeld(t)
 	require.True(t, rep.CreateContract.SessionStarted)
-	require.Equal(t, []string{"host udp port other"}, rep.CreateContract.AnswerPaths)
-	require.Len(t, rep.Video, 4)
+	offered, creates := []string{"host udp port other"}, 4
+	if r.tcp {
+		offered, creates = []string{"host tcp passive port other", "host udp port other"}, 2
+	}
+	require.Equal(t, offered, rep.CreateContract.AnswerPaths)
+	require.Len(t, rep.Video, creates)
 	for i, s := range rep.Video {
 		require.NotNil(t, s.Turn.ToFirstModelSpeechMS, s.Scenario)
 		require.NotNil(t, s.Turn.ToFirstAudioAtCallerMS, s.Scenario)
@@ -558,6 +622,12 @@ func (r *liveRun) checkFakeVideo(t *testing.T) {
 		require.True(t, s.Video.H264Accepted, s.Scenario)
 		require.False(t, s.Video.Rejected, s.Scenario)
 		require.Equal(t, "recvonly; H264 mode 1 profile 42e0 level 1f", s.Video.VendorAnswer, s.Scenario)
+		if r.tcp {
+			require.Equal(t, []string{"tcp, host active to host passive, port other"}, s.TCP.Paths, s.Scenario)
+			require.Equal(t, "prflx tcp", r.fake.Path(i+1), "the fake sees the same path")
+			require.Positive(t, s.TCP.CreateToReadyMS, s.Scenario)
+			require.Greater(t, s.TCP.CreateToReadyMS, s.TCP.ReplyToReadyMS, s.Scenario)
+		}
 		received := r.fake.Video(i + 1)
 		if s.Card == "" {
 			require.Empty(t, received, "video off")
@@ -574,13 +644,15 @@ func (r *liveRun) checkFakeVideo(t *testing.T) {
 		require.Equal(t, r.cardNumbers()[:i], s.HistoryCards, "an answer from the history names an older card")
 	}
 	require.Positive(t, rep.Video[1].Move.MoveToCreateMS)
-	require.Equal(t, "takeover", rep.Video[2].Takeover.ResumeKind)
-	require.Positive(t, rep.Video[2].Takeover.ResumedToCreateMS)
-	require.NotNil(t, rep.Video[2].Takeover.OldLeg.EndedAfterKillMS)
-	require.Equal(t, 4, rep.Cost.Creates)
-	require.Equal(t, 4, r.fake.Requests())
-	require.Equal(t, 4, r.fake.CloseRequests(), "every model session got session.close")
-	require.Equal(t, 4, rep.Cost.UsageConfirmed)
+	if !r.tcp {
+		require.Equal(t, "takeover", rep.Video[2].Takeover.ResumeKind)
+		require.Positive(t, rep.Video[2].Takeover.ResumedToCreateMS)
+		require.NotNil(t, rep.Video[2].Takeover.OldLeg.EndedAfterKillMS)
+	}
+	require.Equal(t, creates, rep.Cost.Creates)
+	require.Equal(t, creates, r.fake.Requests())
+	require.Equal(t, creates, r.fake.CloseRequests(), "every model session got session.close")
+	require.Equal(t, creates, rep.Cost.UsageConfirmed)
 }
 
 // liveCardStep is one question about the picture.
@@ -590,11 +662,21 @@ type liveCardStep struct {
 	HistoryCards           []string            `json:"history_cards"` // cards that the history sent to this session names
 	Move                   *liveMoveTiming     `json:"planned_move,omitempty"`
 	Takeover               *liveTakeoverTiming `json:"crash_takeover,omitempty"`
+	TCP                    *liveTCPLeg         `json:"tcp,omitempty"`
 	Video                  liveVideoLeg        `json:"video"`
 	CallerKeyframeRequests int                 `json:"keyframe_requests_at_caller"` // since the previous step's answer
 	Turn                   *liveTurn           `json:"ask"`
 
 	create *liveCreate
+}
+
+// liveTCPLeg is one model session of the TCP check.
+type liveTCPLeg struct {
+	Paths           []string `json:"paths"` // in words, never an address
+	CreateToReadyMS int64    `json:"create_to_ready_ms"`
+	// ReplyToReadyMS is what the network path is part of: ICE, DTLS, the data
+	// channel and session.started.
+	ReplyToReadyMS int64 `json:"create_reply_to_ready_ms"`
 }
 
 // liveVideoLeg is the video of one whole model session.
@@ -619,6 +701,10 @@ func (r *liveRun) finishVideo() {
 		if c.reply != nil {
 			s.Video.VendorAnswer = c.reply.VideoAnswer
 		}
+		if r.tcp {
+			ready := c.readyAt.Sub(c.openAt)
+			s.TCP = &liveTCPLeg{Paths: c.paths, CreateToReadyMS: liveMS(ready), ReplyToReadyMS: liveMS(ready - c.reply.Elapsed)}
+		}
 		s.HistoryCards = []string{}
 		for _, number := range r.cardNumbers() {
 			if slices.ContainsFunc(c.history, func(item realtime.HistoryItem) bool { return slices.Contains(numbersIn(item.Text), number) }) {
@@ -632,6 +718,9 @@ func (s *liveCardStep) text() string {
 	v := s.Video
 	out := fmt.Sprintf("%s: card %s; h264 accepted=%v, video_rejected=%v, vendor answer %q; ready->first keyframe %s; video packets sent %d, not sent %d; cards sent %q; keyframe requests from the model %d, at the caller %d; history names cards %q",
 		s.Scenario, or(s.Card, "none (video off)"), v.H264Accepted, v.Rejected, v.VendorAnswer, msText(v.ReadyToKeyframeMS), v.PacketsSent, v.PacketsNotSent, v.CardsSent, v.KeyframeRequests, s.CallerKeyframeRequests, s.HistoryCards)
+	if l := s.TCP; l != nil {
+		out += fmt.Sprintf("; model paths %q; create->ready %d ms, of which after the create's reply %d ms", l.Paths, l.CreateToReadyMS, l.ReplyToReadyMS)
+	}
 	if m := s.Move; m != nil {
 		out += fmt.Sprintf("; move->create %d ms, create->ready %d ms", m.MoveToCreateMS, m.CreateToReadyMS)
 	}
