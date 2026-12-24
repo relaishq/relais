@@ -510,7 +510,7 @@ func (m *moveRecovery) transfer(ctx context.Context, from sessionstore.Lease, to
 			// before this candidate can replace the previous session-slot token.
 			next := *c.intent
 			next.TransferSource = &from
-			if err := p.restart.store.PutControlIntent(ctx, next); err != nil {
+			if err := p.putIntent(ctx, next); err != nil {
 				return sessionstore.Lease{}, err
 			}
 			c.intent = &next
@@ -533,7 +533,11 @@ func (m *moveRecovery) transfer(ctx context.Context, from sessionstore.Lease, to
 		}
 		p.mu.Unlock()
 	}()
-	lease, err := p.store.Transfer(ctx, from, to, p.ttl)
+	var lease sessionstore.Lease
+	err := p.whileAuthorized(ctx, func(ctx context.Context) (err error) {
+		lease, err = p.store.Transfer(ctx, from, to, p.ttl)
+		return err
+	})
 	var transient *sessionstore.TransientError
 	if errors.As(err, &transient) && transient.Candidate != nil {
 		lease, err = m.resolveCandidate(ctx, *transient.Candidate, err)

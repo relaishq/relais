@@ -192,6 +192,56 @@ func (p *Plane) controlLease() (sessionstore.ControlLease, error) {
 	}
 	return guard.lease, nil
 }
+
+// whileAuthorized runs one session-slot store write that has no control fence
+// of its own: Redis Cluster cannot check the control lease in another slot.
+// The write's context ends when the acknowledged lease ends, so no attempt
+// starts later. Renewals of the same tenure extend it, so a slow store that
+// still renews keeps the write's own limit. A command already sent can still
+// commit; its error stays uncertain, never a refusal.
+func (p *Plane) whileAuthorized(ctx context.Context, write func(context.Context) error) error {
+	if p.restart == nil {
+		return write(ctx)
+	}
+	lease, err := p.controlLease()
+	if err != nil {
+		return err
+	}
+	bounded, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		defer cancel()
+		for {
+			guard := p.restart.guard.Load()
+			if guard == nil || guard.lease.Epoch != lease.Epoch || !restartWait(bounded, time.Until(guard.deadline)) {
+				return
+			}
+			if p.restart.guard.Load() == guard {
+				return // no renewal was acknowledged before the deadline
+			}
+		}
+	}()
+	err = write(bounded)
+	if err != nil && bounded.Err() != nil && ctx.Err() == nil {
+		return fmt.Errorf("controlplane: control lease ended during a store write: %w", err)
+	}
+	return err
+}
+
+// putIntent and deleteIntent write a call's operation intent. A successor
+// recovers under the same token, so a late write would change the intent it
+// depends on. Relay proposals do not use them: the session record decides for
+// those (ADR 0016 section 7), and a loss is journaled during an authority gap.
+func (p *Plane) putIntent(ctx context.Context, intent sessionstore.ControlIntent) error {
+	return p.whileAuthorized(ctx, func(ctx context.Context) error {
+		return p.restart.store.PutControlIntent(ctx, intent)
+	})
+}
+func (p *Plane) deleteIntent(ctx context.Context, intent sessionstore.ControlIntent) error {
+	return p.whileAuthorized(ctx, func(ctx context.Context) error {
+		return p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token)
+	})
+}
 func (p *Plane) RebuildStatus() *RebuildStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1192,7 +1242,7 @@ func (p *Plane) beginIntent(ctx context.Context, c *call, kind string, lease ses
 			updated := *c.intent
 			updated.Kind = kind
 			updated.Lease = lease
-			if err := p.restart.store.PutControlIntent(ctx, updated); err != nil {
+			if err := p.putIntent(ctx, updated); err != nil {
 				return err
 			}
 			c.intent = &updated
@@ -1200,7 +1250,7 @@ func (p *Plane) beginIntent(ctx context.Context, c *call, kind string, lease ses
 		return nil
 	}
 	intent := sessionstore.ControlIntent{ID: c.id, Token: randomToken(), Kind: kind, Started: time.Now(), Lease: lease, CreateReservation: lease.CreateReservation}
-	if err := p.restart.store.PutControlIntent(ctx, intent); err != nil {
+	if err := p.putIntent(ctx, intent); err != nil {
 		return err
 	}
 	c.intent = &intent
@@ -1220,7 +1270,7 @@ func (p *Plane) finishIntent(c *call) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if p.restart.store.DeleteControlIntent(ctx, c.id, c.intent.Token) == nil {
+	if p.deleteIntent(ctx, *c.intent) == nil {
 		c.intent = nil
 	}
 }

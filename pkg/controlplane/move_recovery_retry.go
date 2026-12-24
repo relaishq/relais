@@ -1081,7 +1081,7 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 				return err
 			}
 		}
-		if err := p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token); err != nil {
+		if err := p.deleteIntent(ctx, intent); err != nil {
 			return err
 		}
 		p.restartOutcome(intent.Kind, intent.ID, "ended", "interrupted")
@@ -1105,7 +1105,7 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 			}
 		}
 		if handedOff {
-			return p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token)
+			return p.deleteIntent(ctx, intent)
 		}
 		// A legacy operation without managed membership can still reconcile
 		// its installed target through the original recovery inventory.
@@ -1144,7 +1144,7 @@ func (m *moveRecovery) rebuild(ctx context.Context, intent sessionstore.ControlI
 					return err
 				}
 			}
-			if err := p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token); err != nil {
+			if err := p.deleteIntent(ctx, intent); err != nil {
 				return err
 			}
 			p.mu.Lock()

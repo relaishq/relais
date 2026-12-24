@@ -86,7 +86,7 @@ func (p *Plane) rebuildEnd(ctx context.Context, intent sessionstore.ControlInten
 			}
 		}
 	}
-	if err := p.restart.store.DeleteControlIntent(ctx, intent.ID, intent.Token); err != nil {
+	if err := p.deleteIntent(ctx, intent); err != nil {
 		return err
 	}
 	if c != nil && c.intent != nil && c.intent.Token == intent.Token {

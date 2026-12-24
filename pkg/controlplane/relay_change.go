@@ -542,7 +542,10 @@ func (p *Plane) configuredRelay(slot string) (Relay, error) {
 
 func (p *Plane) setRelay(ctx context.Context, lease sessionstore.Lease, from, to sessionstore.RelayAssignment) error {
 	a := p.store.(sessionstore.RelayAssignments)
-	err := a.CASRelay(ctx, lease, from, to)
+	write := func() error {
+		return p.whileAuthorized(ctx, func(ctx context.Context) error { return a.CASRelay(ctx, lease, from, to) })
+	}
+	err := write()
 	for err != nil {
 		current, got, readErr := a.RelayOwner(ctx, lease.SessionID)
 		if errors.Is(readErr, sessionstore.ErrNotFound) || errors.Is(readErr, sessionstore.ErrEnded) {
@@ -559,7 +562,7 @@ func (p *Plane) setRelay(ctx context.Context, lease sessionstore.Lease, from, to
 				return err
 			}
 		}
-		if errors.Is(err, sessionstore.ErrLeaseLost) || errors.Is(err, sessionstore.ErrRelayTransition) {
+		if errors.Is(err, sessionstore.ErrLeaseLost) || errors.Is(err, sessionstore.ErrRelayTransition) || errors.Is(err, ErrNotReady) {
 			return err
 		}
 		select {
@@ -570,7 +573,7 @@ func (p *Plane) setRelay(ctx context.Context, lease sessionstore.Lease, from, to
 		// A lost reply followed by an unavailable read is still unknown.
 		// Only an observation of the original assignment permits a second CAS.
 		if readErr == nil {
-			err = a.CASRelay(ctx, lease, from, to)
+			err = write()
 		}
 	}
 	return nil

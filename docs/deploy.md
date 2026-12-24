@@ -495,6 +495,11 @@ does not revoke readiness.
 Crash detection pauses when the local lease deadline passes. Control keeps
 renewing the same tenure through transient failures. A successful renewal
 restores readiness; a definitive lost lease requires a new claim and rebuild.
+Session-slot writes for an operation (its journal intent, the ownership transfer
+and the relay assignment) stop retrying when the acknowledged lease ends; each
+renewal extends them, up to the two-second command limit. A command already sent
+can still commit. Recovery then settles the journaled candidate, and the session
+tenure fences the previous worker.
 Only an unrecoverable lease error stops control, with a logged reason and
 nonzero exit status. This is not active/passive failover or protection against
 a suspended predecessor resuming. Do not erase the lease to accelerate a restart.
