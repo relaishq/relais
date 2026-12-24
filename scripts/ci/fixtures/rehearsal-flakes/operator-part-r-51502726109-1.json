@@ -85,6 +85,9 @@
           "generator": {
             "samples": 45,
             "inlineSamples": 45,
+            "mediaNs": 43763429229,
+            "flaggedNs": 731034228,
+            "flaggedPercent": 1.6704226357005343,
             "checks": [
               {
                 "rule": "generator-skipped-percent-max",

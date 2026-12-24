@@ -353,6 +353,10 @@ class FlakeClassification(unittest.TestCase):
             (loss + ('calls', 1, 'iceRestarts'), 0), (loss + ('calls', 0, 'iceRestarts'), 1),
             (loss + ('calls', 0, 'episodeCount'), 1),
             (loss + ('calls', 1), {**part_r_fixture()['gates'][0]['process']['relayLoss']['calls'][0], 'ordinal': 1}),
+            (loss + ('generator',), {**part_r_fixture()['gates'][0]['process']['relayLoss']['generator'],
+                                     'samples': 0, 'inlineSamples': 0}),
+            (loss + ('generator', 'flaggedNs'), 0), (loss + ('generator', 'flaggedPercent'), 0),
+            (loss + ('generator', 'flaggedNs'), 1), (loss + ('generator', 'mediaNs'), 0),
             (loss + ('generator', 'samples'), 0), (loss + ('generator', 'inlineSamples'), 44),
             (loss + ('generator', 'checks'), []), (loss + ('generator', 'checks'), checks[:1]),
             (loss + ('generator', 'checks'), checks[1:]),
@@ -403,6 +407,8 @@ class FlakeClassification(unittest.TestCase):
                 (['part-r'], None, lease, 'not-known'),
                 (['rehearsal'], stall, None, 'not-known'),
                 (['template-boot', 'part-r'], None, stall, 'not-known'),
+                (['part-r', 'template-boot'], None, stall, 'not-known'),
+                (['part-r', 'part-r'], None, stall, 'not-known'),
                 ([], lease, stall, 'not-known'), ('part-r', lease, stall, 'not-known'),
                 ([['part-r']], lease, stall, 'not-known')):
             with self.subTest(failed=failed, want=want), tempfile.TemporaryDirectory() as directory:

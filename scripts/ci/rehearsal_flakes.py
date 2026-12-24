@@ -6,6 +6,7 @@ Load that sibling by its trusted path so the CLI also works with Python -I.
 """
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -274,6 +275,12 @@ def classify_part_r(report):
                 type(check.get('count')) is not int or check['count'] != 1 or
                 type(check.get('eventOverlaps')) is not int or check['eventOverlaps'] != 0):
             return NOT_KNOWN, 'generator-evidence-not-clean'
+    # The judge computes the flagged share from these counters.
+    flagged, media_ns = generator.get('flaggedNs'), generator.get('mediaNs')
+    if (not count(flagged) or not count(media_ns) or not 0 < flagged <= media_ns or
+            generator.get('flaggedPercent') != checks[1]['observed'] or
+            not math.isclose(100 * flagged / media_ns, checks[1]['observed'], rel_tol=1e-9)):
+        return NOT_KNOWN, 'generator-evidence-not-clean'
     return 'relay-loss-generator-flake', 'one-generator-stall-outside-relay-loss-events'
 
 
@@ -292,9 +299,13 @@ def classify_directory(directory, rule=classify):
 
 
 def classify_run(root, failed_jobs):
-    """Every failed job needs its own known signature; each report is in root/<job>."""
+    """Every failed job needs its own known signature; each report is in root/<job>.
+
+    Two failed jobs with one name share a report, which cannot explain both.
+    """
     if (not isinstance(failed_jobs, list) or not failed_jobs or
-            any(not isinstance(job, str) or job not in JOBS for job in failed_jobs)):
+            any(not isinstance(job, str) or job not in JOBS for job in failed_jobs) or
+            len(set(failed_jobs)) != len(failed_jobs)):
         return NOT_KNOWN, 'unexplained-failed-job'
     found = []
     for job in failed_jobs:
