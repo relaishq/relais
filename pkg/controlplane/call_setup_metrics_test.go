@@ -2,8 +2,12 @@ package controlplane
 
 import (
 	"context"
+	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/relaishq/relais/internal/supportbundle"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 )
@@ -127,6 +132,7 @@ func TestSetupCountersWaitForCarrierHandoff(t *testing.T) {
 // created. The setup counters count that ended call as failed, the answer as
 // answered, and a retryable refusal not at all.
 func TestSetupCountersCountWarmResults(t *testing.T) {
+	logged := captureLog(t)
 	p, a, _, _ := relayFailurePlane(t, sessionstore.NewMemory())
 	p.workers["a"].worker = &oldRelayWorker{fakeWorker: a.fakeWorker, inner: a}
 	server := httptest.NewServer(p.Handler())
@@ -136,6 +142,7 @@ func TestSetupCountersCountWarmResults(t *testing.T) {
 	require.Equal(t, calls+1, p.metrics.calls.Load(), "the internal counter still credits a success")
 	require.Equal(t, errs, p.metrics.callErrors.Load())
 	require.Equal(t, uint64(1), p.metrics.setupFailed.Load())
+	require.Equal(t, `warning: call setup failed reason=relay_unsupported worker="a"`, setupLines(logged))
 	require.Equal(t, http.StatusCreated, postOffer(t, server.URL+"/calls?worker=a", false))
 	require.Equal(t, uint64(1), p.metrics.setupAnswered.Load())
 	require.Equal(t, http.StatusConflict, postOffer(t, server.URL+"/calls?worker=missing", false), "an unknown worker is refused before create")
@@ -172,4 +179,117 @@ func TestSetupCountersAndStartTimeAreScraped(t *testing.T) {
 		return value
 	}
 	require.Equal(t, start(body), start(planeMetricsBody(p)), "the start time is fixed for the process")
+}
+
+func captureLog(t *testing.T) *syncBuffer {
+	out, saved, flags := &syncBuffer{}, log.Writer(), log.Flags()
+	log.SetOutput(out)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(saved); log.SetFlags(flags) })
+	return out
+}
+
+// setupLines returns the logged lines about failed setups and session creates.
+func setupLines(out *syncBuffer) string {
+	var lines []string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.Contains(line, "call setup failed") || strings.Contains(line, "session create failed") {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// claimRefusedStore is a worker's view of a store that refuses its writes.
+type claimRefusedStore struct{ sessionstore.Store }
+
+func (claimRefusedStore) Claim(_ context.Context, id string, _ sessionstore.OwnerID, _ time.Duration) (sessionstore.Lease, error) {
+	return sessionstore.Lease{}, errors.New("store at 10.0.0.9 refused session " + id)
+}
+
+// Each counted failure leaves one line with a fixed reason and the worker's
+// name. A replay leaves none; a control that starts later counts the stored
+// outcome again and names it again.
+func TestCountedSetupFailureNamesItsCause(t *testing.T) {
+	for name, tc := range map[string]struct {
+		offer       string
+		workerStore func(sessionstore.Store) sessionstore.Store
+		oversized   bool
+		first       string
+		later       string
+	}{
+		"refused offer": {offer: "unsupported",
+			first: `warning: call setup failed reason=unsupported worker="a"`,
+			later: `warning: call setup failed reason=unsupported worker="a"`},
+		"worker cannot use the store": {workerStore: func(s sessionstore.Store) sessionstore.Store { return claimRefusedStore{s} },
+			first: "warning: session create failed reason=store\n" + `warning: call setup failed reason=create_failed worker="a"`,
+			later: `warning: call setup failed reason=create_failed worker="a"`},
+		"answer cannot be published": {oversized: true,
+			first: `warning: call setup failed reason=answer_size worker="a"`,
+			later: `warning: call setup failed reason=ended_by_control worker="a"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := sessionstore.NewMemory()
+			var workerStore sessionstore.Store = store
+			if tc.workerStore != nil {
+				workerStore = tc.workerStore(store)
+			}
+			w, in := newWakeCreateWorker(t, workerStore)
+			p := controlForWakeTest(t, store, w)
+			if tc.oversized {
+				p.workers["a"].worker = oversizedAnswerWorker{w}
+			}
+			if tc.offer != "" {
+				in.Offer = tc.offer
+			}
+			key := mediaworker.NewCreateKey()
+			logged := captureLog(t)
+			for range 3 {
+				_, err := p.publicCreate(t.Context(), key, in)
+				require.Error(t, err)
+			}
+			require.Equal(t, uint64(1), p.metrics.setupFailed.Load())
+			require.Equal(t, tc.first, setupLines(logged))
+			require.NoError(t, store.ReleaseControl(t.Context(), p.restart.guard.Load().lease))
+			successor := controlForWakeTest(t, store, w)
+			logged = captureLog(t)
+			_, err := successor.publicCreate(t.Context(), key, in)
+			require.Error(t, err)
+			require.Equal(t, tc.later, setupLines(logged))
+		})
+	}
+}
+
+// The reader of a support bundle finds why calls do not start.
+func TestSupportBundleNamesTheSetupFailure(t *testing.T) {
+	store := sessionstore.NewMemory()
+	w, in := newWakeCreateWorker(t, claimRefusedStore{store})
+	p := controlForWakeTest(t, store, w)
+	logged := captureLog(t)
+	_, err := p.publicCreate(t.Context(), mediaworker.NewCreateKey(), in)
+	require.ErrorIs(t, err, mediaworker.ErrCreateFailed)
+
+	state := t.TempDir()
+	for path, content := range map[string]string{
+		"config": "bin=" + state + "\n", "logs/control.log": logged.String(),
+		"secrets/sessionstore.key": "key-value", "secrets/worker.credential": "credential-value", "secrets/signal.token": "token-value",
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(state, path)), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(state, path), []byte(content), 0o600))
+	}
+	out := filepath.Join(state, "bundle.txt")
+	_, err = supportbundle.Write(t.Context(), supportbundle.Config{Role: "control", State: state, Control: "http://127.0.0.1:1", Since: time.Hour, Output: out})
+	require.NoError(t, err)
+	bundle, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Contains(t, string(bundle), "\nwarning: session create failed reason=store\n")
+	require.Contains(t, string(bundle), "\n"+`warning: call setup failed reason=create_failed worker="a"`+"\n")
+	require.NotContains(t, string(bundle), "10.0.0.9", "the line holds a fixed word, not the error text")
+	require.NotContains(t, string(bundle), "v=0", "no offer")
+}
+
+func TestCreateEndReason(t *testing.T) {
+	require.Equal(t, "call_ended", createEndReason(mediaworker.ErrCreateFailed))
+	require.Equal(t, "relay_confirmation", createEndReason(errors.New("store write refused")))
+	require.Equal(t, "relay_unsupported", storedEndReason(createIntent{Public: &publicCreateState{Failure: "relay_unsupported"}}))
 }

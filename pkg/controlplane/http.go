@@ -81,8 +81,11 @@ func (p *Plane) Handler() http.Handler {
 			mode, err := p.acceptCapabilities(r.Context(), c, relayChange, mediaProgress)
 			if err != nil {
 				// Never echo a mode that is not durable or not supported.
+				c.stateMu.Lock()
+				worker := c.lease.Worker.Name
+				c.stateMu.Unlock()
 				_ = p.End(context.WithoutCancel(r.Context()), id)
-				p.countSetup("", false) // control ended the created call: terminal
+				p.failSetup("", worker, createEndReason(err)) // control ended the created call: terminal
 				if errors.Is(err, mediaworker.ErrRelayUnsupported) {
 					privateapi.Error(w, err, RemoteErrors)
 					return

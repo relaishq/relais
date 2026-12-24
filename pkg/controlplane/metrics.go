@@ -1,6 +1,8 @@
 package controlplane
 
 import (
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -8,6 +10,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/relaishq/relais/internal/failurereport"
+	"github.com/relaishq/relais/internal/loglimit"
+	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/metrics"
 )
@@ -22,20 +26,22 @@ type planeMetrics struct {
 	setupMu                    sync.Mutex
 	setupKeys                  map[string]time.Time // counted request keys, kept while a replay can arrive
 	started                    time.Time            // identifies this control process to scrapers
+	setupLog                   loglimit.Lines
 }
 
 // countSetup records one public call setup at its terminal outcome: a
 // delivered answer, or a refusal stored as the call's outcome. Retryable
 // refusals and pending results are not outcomes. A replay of a counted key
-// (same request ID) is not counted again; key "" is never a replay.
-func (p *Plane) countSetup(key string, answered bool) {
+// (same request ID) is not counted again; key "" is never a replay. It
+// reports whether it counted this result.
+func (p *Plane) countSetup(key string, answered bool) bool {
 	if key != "" {
 		m := &p.metrics
 		now := time.Now()
 		m.setupMu.Lock()
 		if _, counted := m.setupKeys[key]; counted {
 			m.setupMu.Unlock()
-			return
+			return false
 		}
 		for k, until := range m.setupKeys {
 			if now.After(until) {
@@ -54,6 +60,50 @@ func (p *Plane) countSetup(key string, answered bool) {
 	} else {
 		p.metrics.setupFailed.Add(1)
 	}
+	return true
+}
+
+// failSetup counts one failed public call setup and names its cause in the
+// log. The reason is a fixed word; deploy/aws/README.md explains each one.
+func (p *Plane) failSetup(key, worker, reason string) {
+	if p.countSetup(key, false) {
+		p.metrics.setupLog.Print(fmt.Sprintf("warning: call setup failed reason=%s worker=%s", reason, privateapi.LogValue(worker)))
+	}
+}
+
+// workerRefusalReason is the reason word for a worker refusal stored as the
+// call's outcome. create_failed means that the worker could not finish: its
+// own log line names the step (mediaworker.Worker.CreateKeyed).
+func workerRefusalReason(disposition string) string {
+	if disposition == "failed" {
+		return "create_failed"
+	}
+	return disposition
+}
+
+// createEndReason is the reason word when control ends a call that the worker
+// created: err is what stopped it, nil for an answer that cannot be published.
+func createEndReason(err error) string {
+	switch {
+	case err == nil:
+		return "answer_size"
+	case errors.Is(err, mediaworker.ErrRelayUnsupported):
+		return "relay_unsupported"
+	case errors.Is(err, mediaworker.ErrCreateFailed):
+		return "call_ended"
+	}
+	return "relay_confirmation"
+}
+
+// storedEndReason is the reason word when an earlier request, or an earlier
+// control process, decided to end the call: only the public failure is stored.
+// A new stored field would stop v0.5.0 from finishing the create after a
+// rollback, because it writes the record back without fields it does not know.
+func storedEndReason(intent createIntent) string {
+	if intent.Public.Failure == "relay_unsupported" {
+		return "relay_unsupported"
+	}
+	return "ended_by_control"
 }
 
 // countLossLocked records one definitive call loss by its terminal cause.

@@ -597,9 +597,9 @@ call IDs.
 | `NoReadyWorkerAlarm` | No worker is ready. This is worker readiness, not free capacity | `PlaceableWorkers` is 0 in the last 6 samples | 6–8 min | Look at the worker Auto Scaling group's activity and instance health. If instances keep being replaced, check the worker artifact and `relais-worker` journal |
 | `StoreRequirementAlarm` | The session store does not acknowledge control's lease | `StoreLeaseHealthy` is 0 in the last 6 samples | 6–8 min | Look at the Valkey replication group's status and events. Do not delete or recreate it: it holds the state of live calls |
 | `RelayRedundancyMissingAlarm` | Calls work, but at least one ready worker has only one usable relay, so its calls cannot survive losing that relay. Other workers may still have both | `RelayRedundancy` is 0 in the last 15 samples | 15–17 min | Look at both relay hosts in EC2 and their `relais-relay` journals, then at the worker journals. If you drained a relay on purpose, end the drain. With a custom worker this alarm does not exist, because there is one relay |
-| `CallSetupFailuresAlarm` | Callers reach Relais, but their calls do not start | `CallSetupFailures15m` is 5 or more | 1–3 min after the fifth failure | Read the `relais-control` and `relais-worker` journals. After a worker change, suspect the new worker first |
+| `CallSetupFailuresAlarm` | Callers reach Relais, but their calls do not start | `CallSetupFailures15m` is 5 or more | 1–3 min after the fifth failure | On the control host, look for `call setup failed` in the `relais-control` journal or the support bundle, and read the line's `reason` in [the table below](#why-a-call-setup-failed). After a worker change, suspect the new worker first |
 | `CapacityRefusalsAlarm` | New calls are refused with 503 `at_capacity`, because no worker that they may use has room below `WorkerCallCap`. Calls in progress continue | `CapacityRefusalMinutes` is 15 or more | 15–18 min after the first refusal; later when callers try rarely | In control's `/status`, compare `pool.demand` with `pool.worker_call_cap` and `pool.ready_workers`. If a worker is missing or draining, bring it back first. If long or forgotten calls hold the slots, end them. Otherwise you need more room: a higher `WorkerCallCap` needs a load test first, and this template has a fixed number of workers. If there is free room, your backend may ask for one full worker (`POST /calls?worker=`): stop doing that. Or control's create journal is full: read the `relais-control` journal |
-| `AlertSignalMissingAlarm` | The probe or the control host is gone, so the other alarms see nothing | No `ProbeHeartbeat` for 6 minutes | about 7–11 min | Look at the control host's EC2 status. If it runs, read the `relais-alerts` journal: a refused or failed publish leaves one line there. No lines at all means that the timer did not start: run `sudo systemctl enable --now relais-alerts.timer` |
+| `AlertSignalMissingAlarm` | The probe or the control host is gone, so the other alarms see nothing | No `ProbeHeartbeat` for 6 minutes | about 7–11 min | Look at the control host's EC2 status. If it runs, read its support bundle, or run `systemctl status relais-alerts.timer` and `journalctl -u relais-alerts.service`. In the bundle's `processes` section `relais-alerts.timer` must show `ActiveState=active`; if it does not, run `sudo systemctl enable --now relais-alerts.timer`. `not installed` means that this host was created without alerts: see [Turn alerts on or off](#turn-alerts-on-or-off). If it does, look for lines with `relais-alerts:` in the `alerts` log: `publish failed`, `publish timed out` or `publish command unavailable` names the cause |
 
 Reading a journal or restarting a service needs a shell on the host. The hosts have none by
 default: create the stack with `EnableSessionManager=true` if you want one.
@@ -681,6 +681,34 @@ they can stay in the count longer than 17 minutes.
 **Cost.** Two relays give 7 alarms, 9 custom metrics and one `PutMetricData` request
 per minute; one relay gives 6 alarms and 8 metrics. Release 0.5.0 publishes three
 metrics fewer. See the [CloudWatch prices](https://aws.amazon.com/cloudwatch/pricing/).
+
+### Why a call setup failed
+
+Control writes one line for each failed setup that it counts,
+with a fixed reason and the worker's name:
+`warning: call setup failed reason=create_failed worker="…"`. Equal lines appear at most
+once per second; `left_out=N` at the end counts the ones that the last second left out.
+The lines hold no offer, key, call ID or error text.
+
+| Reason in the `relais-control` journal | Meaning |
+| --- | --- |
+| `create_failed` | The worker could not start the call. Read that worker's journal or support bundle: `session create failed` gives its own reason, below |
+| `unsupported` | The worker refused the offer. Signaling refuses offers that no worker supports before control counts them, so look at this worker's own limits: for example, a model bridge needs Opus audio |
+| `draining`, `capacity` | The worker was draining, or its table of recent creates was full |
+| `not_sent` | Control could not hand the call to the worker, or the worker refused control's authority |
+| `expired`, `conflict` | The attempt or its answer was too late, or it was for another worker process or offer |
+| `relay_unsupported`, `relay_confirmation` | The worker does not support the relay change that the caller asked for, or control could not confirm it |
+| `ended_by_control` | An earlier request or control process decided to end the call. If it was cut off before it wrote its own line, the cause is not known |
+| `call_ended`, `answer_size` | The new call ended or changed owner before the answer, or the answer was empty or too large |
+
+| Reason in the `relais-worker` journal | Meaning |
+| --- | --- |
+| `store` | The worker could not write to the session store: check its network path and store credentials |
+| `agent` | The agent could not start or save its first state |
+| `carrier`, `no_carrier_candidate` | The TURN allocation or its permission failed, or the offer had no address that TURN can reach |
+| `relay_unsupported` | The worker does not have the relay slot that control chose, or its store cannot record it |
+| `not_ready`, `closed` | The worker had no link to control, or was stopping |
+| `internal` | Another failure inside the worker |
 
 ### Connect or change a destination
 
