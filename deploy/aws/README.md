@@ -164,7 +164,7 @@ and reviewed from the same release:
 
 ```sh
 cat > params.json <<'JSON'
-[{"ParameterKey": "ReleaseVersion", "ParameterValue": "0.5.0"},
+[{"ParameterKey": "ReleaseVersion", "ParameterValue": "0.6.0"},
  {"ParameterKey": "ArchiveSHA256", "ParameterValue": "<64 hex digits>"},
  {"ParameterKey": "ImageId", "ParameterValue": "ami-..."},
  {"ParameterKey": "CertificateArn", "ParameterValue": "arn:aws:acm:..."}]
@@ -1184,8 +1184,8 @@ never authorizes an unlisted version; semver proximity supplies no evidence.
 `0.0.0-dev` templates/manual CI artifacts can carry that policy but cannot
 authorize a live rollout. Stamp each build with its own real release version, no
 older than the floors. For example, main nominates `0.5.0` in
-`tested_peers: ["0.5.0", "self"]` with both floors at `0.5.0`, so the next
-release (say `0.5.1`) may run beside and roll back to v0.5.0 and nothing older.
+`tested_peers: ["0.5.0", "self"]` with both floors at `0.5.0`, so v0.6.0
+may run beside and roll back to v0.5.0 and nothing older.
 Regenerate the template, then build and test that candidate
 pair in both directions before publishing or using its allowed verdict, with the
 [release pair drill](../../scripts/release/README.md#release-pair-drill) as the required evidence. Without
