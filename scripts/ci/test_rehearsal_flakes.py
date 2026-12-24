@@ -10,7 +10,7 @@ import sys
 import unittest
 
 from rehearsal_summary import load
-from rehearsal_flakes import classify, classify_directory
+from rehearsal_flakes import classify, classify_directory, classify_part_r, classify_run
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).with_name('fixtures') / 'rehearsal-flakes'
@@ -18,6 +18,10 @@ FIXTURES = Path(__file__).with_name('fixtures') / 'rehearsal-flakes'
 
 def fixture(run):
     return json.loads((FIXTURES / f'operator-rehearsal-{run}.json').read_text())
+
+
+def part_r_fixture(run='51464356121-1'):
+    return json.loads((FIXTURES / f'operator-part-r-{run}.json').read_text())
 
 
 def lease_fixture():
@@ -310,14 +314,119 @@ class FlakeClassification(unittest.TestCase):
                             rows[0]['gate'] = 'unknown-gate'
                         self.assertEqual(classify(report)[0], 'not-known')
 
+    def test_part_r_generator_stall_outside_every_event(self):
+        for run in ('51464356121-1', '51502726109-1'):
+            with self.subTest(run=run):
+                report = part_r_fixture(run)
+                # The four-gate rules do not explain a part R report.
+                self.assertEqual(classify(report), ('not-known', 'gate-count-or-order-differs'))
+                self.assertEqual(classify_part_r(report), (
+                    'relay-loss-generator-flake', 'one-generator-stall-outside-relay-loss-events'))
+
+    def test_part_r_one_changed_field_is_not_known(self):
+        loss = ('gates', 0, 'process', 'relayLoss')
+        checks = part_r_fixture()['gates'][0]['process']['relayLoss']['generator']['checks']
+        call_cause = ['relay-loss-generator', 'relay-loss-slow']
+        changes = [
+            (('schemaVersion',), True), (('partR',), False), (('verdict',), 'passed'),
+            (('latched',), True), (('cleanup',), False), (('errors',), ['unclassified']),
+            (('uncertainties',), ['unknown']), (('exemptions',), ['unknown']),
+            (('timingUndecided',), [{}]), (('pooledMedia',), {}),
+            (('failures',), part_r_fixture()['failures'] + ['relay-host-loss:call-not-passed']),
+            (('failures',), part_r_fixture()['failures'][:-1]),
+            (('clockSelection', 'cause'), 'clock-select-ceiling'),
+            (('gates',), []), (('gates',), part_r_fixture()['gates'] * 2), (('gates', 0), None),
+            (('gates', 0, 'gate'), 'relay-deploy'), (('gates', 0, 'status'), 'failed'),
+            (('gates', 0, 'reason'), 'command-result-unknown'), (('gates', 0, 'category'), 'unclassified'),
+            (('gates', 0, 'procedureCompleted'), False), (('gates', 0, 'callerStopped'), False),
+            (('gates', 0, 'media', 'status'), 'failed'), (('gates', 0, 'media', 'failedMetrics'), 1),
+            (('gates', 0, 'media', 'decryptionFailures'), 1),
+            (('gates', 0, 'process', 'completedSteps'), 0),
+            (loss + ('outcome',), 'fail'), (loss + ('causes',), []),
+            (loss + ('causes',), ['relay-loss-generator', 'relay-loss-missing']),
+            (loss + ('calls',), part_r_fixture()['gates'][0]['process']['relayLoss']['calls'][:3]),
+            # Call 0 is unaffected; call 1 is one of two affected calls.
+            (loss + ('calls', 1, 'ordinal'), 0), (loss + ('calls', 1, 'outcome'), 'fail'),
+            (loss + ('calls', 1, 'causes'), call_cause), (loss + ('calls', 1, 'role'), 'unknown'),
+            (loss + ('calls', 1, 'gapNs'), 0), (loss + ('calls', 1, 'gapNs'), 5_000_000_001),
+            (loss + ('calls', 1, 'episodeCount'), 0), (loss + ('calls', 1, 'episodeCount'), 2),
+            (loss + ('calls', 1, 'iceRestarts'), 0), (loss + ('calls', 0, 'iceRestarts'), 1),
+            (loss + ('calls', 0, 'episodeCount'), 1),
+            (loss + ('calls', 1), {**part_r_fixture()['gates'][0]['process']['relayLoss']['calls'][0], 'ordinal': 1}),
+            (loss + ('generator',), {**part_r_fixture()['gates'][0]['process']['relayLoss']['generator'],
+                                     'samples': 0, 'inlineSamples': 0}),
+            (loss + ('generator', 'flaggedNs'), 0), (loss + ('generator', 'flaggedPercent'), 0),
+            (loss + ('generator', 'flaggedNs'), 1), (loss + ('generator', 'mediaNs'), 0),
+            (loss + ('generator', 'samples'), 0), (loss + ('generator', 'inlineSamples'), 44),
+            (loss + ('generator', 'checks'), []), (loss + ('generator', 'checks'), checks[:1]),
+            (loss + ('generator', 'checks'), checks[1:]),
+            (loss + ('generator', 'checks'), checks + [{**checks[0], 'rule': 'generator-event-overlaps-max'}]),
+            (loss + ('generator', 'checks', 0, 'rule'), 'generator-max-ns-max'),
+            (loss + ('generator', 'checks', 0, 'observed'), 1),
+            (loss + ('generator', 'checks', 0, 'observed'), float('nan')),
+            (loss + ('generator', 'checks', 0, 'limit'), 0.5),
+            (loss + ('generator', 'checks', 0, 'count'), 2),
+            (loss + ('generator', 'checks', 0, 'eventOverlaps'), 1),
+        ]
+        for path, value in changes:
+            with self.subTest(path=path, value=value):
+                report = part_r_fixture()
+                owner = report
+                for key in path[:-1]:
+                    owner = owner[key]
+                owner[path[-1]] = value
+                self.assertEqual(classify_part_r(report)[0], 'not-known')
+
+    def test_part_r_requires_every_fixture_field(self):
+        def paths(row, prefix=()):
+            for key, value in (row.items() if isinstance(row, dict) else enumerate(row)):
+                yield prefix + (key,)
+                if isinstance(value, (dict, list)):
+                    yield from paths(value, prefix + (key,))
+        for path in paths(part_r_fixture()):
+            with self.subTest(missing=path):
+                report = part_r_fixture()
+                owner = report
+                for key in path[:-1]:
+                    owner = owner[key]
+                del owner[path[-1]]
+                self.assertEqual(classify_part_r(report)[0], 'not-known')
+
+    def test_every_failed_job_needs_its_own_signature(self):
+        stall, lease = part_r_fixture(), lease_fixture()
+        both = 'lease-expired-flake relay-loss-generator-flake'
+        for failed, rehearsal, part_r, want in (
+                (['part-r'], None, stall, 'relay-loss-generator-flake'),
+                (['rehearsal'], lease, None, 'lease-expired-flake'),
+                (['rehearsal', 'part-r'], lease, stall, both),
+                (['rehearsal', 'part-r'], lease, None, 'not-known'),
+                (['rehearsal', 'part-r'], None, stall, 'not-known'),
+                (['rehearsal', 'part-r'], fixture('43779279943-1'), stall, 'not-known'),
+                (['rehearsal', 'part-r'], lease, {**stall, 'latched': True}, 'not-known'),
+                # A report proves only its own job.
+                (['part-r'], None, lease, 'not-known'),
+                (['rehearsal'], stall, None, 'not-known'),
+                (['template-boot', 'part-r'], None, stall, 'not-known'),
+                (['part-r', 'template-boot'], None, stall, 'not-known'),
+                (['part-r', 'part-r'], None, stall, 'not-known'),
+                ([], lease, stall, 'not-known'), ('part-r', lease, stall, 'not-known'),
+                ([['part-r']], lease, stall, 'not-known')):
+            with self.subTest(failed=failed, want=want), tempfile.TemporaryDirectory() as directory:
+                for job, report in (('rehearsal', rehearsal), ('part-r', part_r)):
+                    if report is not None:
+                        (Path(directory) / job).mkdir()
+                        (Path(directory) / job / 'report.json').write_text(json.dumps(report))
+                self.assertEqual(classify_run(Path(directory), failed)[0], want)
+
     def test_isolated_cli_emits_no_untrusted_text(self):
         report = fixture('43683756709-1')
         report['failures'].append('untrusted\nsignature=lease-expired-flake\n$(false)')
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
-            (path / 'report.json').write_text(json.dumps(report))
+            (path / 'rehearsal').mkdir()
+            (path / 'rehearsal/report.json').write_text(json.dumps(report))
             result = subprocess.run([sys.executable, '-I', str(ROOT / 'scripts/ci/rehearsal_flakes.py'),
-                                     directory], env={**os.environ, 'GITHUB_STEP_SUMMARY': str(path / 'summary')},
+                                     directory, '["rehearsal"]'], env={**os.environ, 'GITHUB_STEP_SUMMARY': str(path / 'summary')},
                                     capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout, 'signature=not-known\nreason=unexplained-failure-code\n')
             self.assertNotIn('untrusted', (path / 'summary').read_text())
@@ -359,6 +468,19 @@ class WorkflowGuard(unittest.TestCase):
         self.assertIn('python3 -I trusted/scripts/ci/rehearsal_flakes.py', source)
         self.assertIn('gh run rerun "$RUN_ID" --repo "$GH_REPO" --failed', source)
 
+    def test_both_reports_and_the_failed_jobs_reach_the_classifier(self):
+        source = (ROOT / '.github/workflows/operator-rehearsal-flake-rerun.yml').read_text()
+        rehearsal = (ROOT / '.github/workflows/operator-rehearsal.yml').read_text()
+        for job in ('rehearsal', 'part-r'):
+            self.assertIn(f'\n  {job}:\n', rehearsal)
+            self.assertIn(f'name: operator-{job}-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}', rehearsal)
+            self.assertIn(f'name: operator-{job}-${{{{ github.event.workflow_run.id }}}}-1\n'
+                          f'          path: ${{{{ runner.temp }}}}/flake-reports/{job}\n', source)
+        self.assertIn('actions/runs/$RUN_ID/attempts/1/jobs', source)
+        self.assertIn('select(.conclusion != "success" and .conclusion != "skipped")', source)
+        self.assertIn('FAILED_JOBS: ${{ steps.jobs.outputs.failed }}', source)
+        self.assertIn('rehearsal_flakes.py "$RUNNER_TEMP/flake-reports" "$FAILED_JOBS"', source)
+
     def test_privileged_step_with_offline_api_stub(self):
         source = (ROOT / '.github/workflows/operator-rehearsal-flake-rerun.yml').read_text()
         script = source.rsplit('        run: |\n', 1)[1]
@@ -382,6 +504,10 @@ if sys.argv[1:3] == ['run', 'rerun']:
                     ('lease-expired-flake', 'true', '0', 3),
                     ('clock-select-flake', 'true', '0', 3),
                     ('registry-rate-limit-flake', 'true', '0', 3),
+                    ('relay-loss-generator-flake', 'true', '0', 3),
+                    ('lease-expired-flake relay-loss-generator-flake', 'true', '0', 3),
+                    ('lease-expired-flake not-known', 'true', '0', 0),
+                    ('', 'true', '0', 0),
                     ('generator-saturation-flake', 'false', '0', 1),
                     ('generator-saturation-flake', 'true', '1', 2),
                     ('not-known', 'true', '0', 0)):
@@ -398,7 +524,7 @@ if sys.argv[1:3] == ['run', 'rerun']:
                                                  'GITHUB_STEP_SUMMARY': str(path / 'summary')})
                     calls = [json.loads(line) for line in log.read_text().splitlines()]
                     self.assertEqual(len(calls), expected_count, result.stderr)
-                    self.assertEqual(result.returncode, int(rerun_exit) if signature != 'not-known' else 1)
+                    self.assertEqual(result.returncode, int(rerun_exit) if expected_count else 1)
                     if expected_count == 3:
                         self.assertEqual(calls[1], ['run', 'rerun', '123', '--repo', 'relaishq/relais', '--failed'])
                         self.assertEqual(calls[2], ['api', f'repos/relaishq/relais/issues/{issue}/comments', '-f',

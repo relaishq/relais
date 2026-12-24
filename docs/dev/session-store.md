@@ -61,7 +61,8 @@ so no command bytes were sent) are classified as definite-not-run. That includes
 a dial that times out, although Go's dial timeout also matches
 `context.DeadlineExceeded`; each dial attempt is bounded at 500 ms, so it fails
 inside the command limit. Writes retry
-the cluster kinds at most three times. A failed dial instead retries with delays
+the cluster kinds at most three times. For MOVED, each of these attempts already
+includes one slot-map reload (at most 250 ms) and one repeat. A failed dial instead retries with delays
 of 20, 40, 80, 160 and then 200 ms while the two-second command limit leaves
 time for the next wait, because the slot-map reload it requests runs in the
 background and can outlast three quick refusals. Either may still surface as
@@ -876,9 +877,10 @@ without another caller. An empty read puts supervision to sleep. A local wake
 request resumes it after the reservation attempt, including when the store reply
 was lost. An idle activation service sends no periodic store commands.
 
-On a failed dial or a Redis Cluster `MOVED` reply, wake ingress retries the
-script once within its original deadline. In cluster mode it refreshes the slot
-map first.
+On a failed dial, wake ingress retries the script once within its original
+deadline. In cluster mode it refreshes the slot map first. On a Redis Cluster
+`MOVED` reply, the store client itself refreshes the map and repeats the refused
+command once.
 During slot migration, an `ASK` reply returns retryable `startup_unavailable` to the caller.
 If the connection loses the script reply, the caller receives an error.
 

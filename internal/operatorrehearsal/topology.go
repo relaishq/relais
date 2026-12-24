@@ -202,6 +202,34 @@ func pullFailed(result CommandResult) bool {
 	return result.Err == nil && result.Code != nil && !result.Truncated
 }
 
+// provideImages gives every image in assets/images.txt a local tag. It contacts
+// the registry only for a missing tag, and then pulls by digest. The host build
+// and the store use the tag, because docker load does not restore a registry
+// digest: a digest reference would contact the registry again.
+func (d *Deployment) provideImages(ctx context.Context) error {
+	pins, err := assets.ReadFile("assets/images.txt")
+	if err != nil {
+		return err
+	}
+	for line := range strings.Lines(string(pins)) {
+		name, image, _ := strings.Cut(strings.TrimSpace(line), " ")
+		tag, _, _ := strings.Cut(image, "@")
+		local := d.Runner.Run(ctx, Command{Label: name + "-local", Args: []string{"docker", "inspect", "--type", "image", "--format", "{{.Id}}", tag}})
+		if local.Err == nil && local.Code != nil && *local.Code == 0 {
+			continue
+		}
+		// Pull separately: docker run reports a failed pull as exit 125, whose
+		// output stays suppressed. A failed pull prints its redacted output.
+		if err = d.registryStep(ctx, name+"-pull", []string{"docker", "pull", image}, nil, pullFailed, pullThrottled); err != nil {
+			return err
+		}
+		if _, err = d.command(ctx, name+"-tag", []string{"docker", "tag", image, tag}, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Boot consumes a pre-fetched digest-bound archive. All downloads/builds finish
 // before media. Template download.sh still validates and installs that archive.
 func (d *Deployment) Boot(ctx context.Context) error {
@@ -235,6 +263,9 @@ func (d *Deployment) Boot(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err = d.provideImages(ctx); err != nil {
+		return err
+	}
 	image := d.Topology.Config.Name + "-host"
 	if err = d.buildImage(ctx, image, dockerfile); err != nil {
 		return err
@@ -248,11 +279,6 @@ func (d *Deployment) Boot(ctx context.Context) error {
 		return errors.New("network-creation-unconfirmed")
 	}
 	d.networkID = id
-	// Pull separately: docker run reports a failed pull as exit 125, whose
-	// output stays suppressed. A failed pull prints its redacted output.
-	if err = d.registryStep(ctx, "store-pull", []string{"docker", "pull", storeImage}, nil, pullFailed, pullThrottled); err != nil {
-		return err
-	}
 	store := d.runArgs("store", StoreIP, storeImage, false)
 	store = insertBeforeImage(store, []string{"--tmpfs", "/data:rw", "-v", filepath.Join(d.Work, "tls/store") + ":/tls:ro"})
 	store = append(store, "valkey-server", "--port", "0", "--tls-port", fmt.Sprint(d.Topology.Config.StorePort), "--tls-cert-file", "/tls/server.crt", "--tls-key-file", "/tls/server.key", "--tls-ca-cert-file", "/tls/ca.crt", "--tls-auth-clients", "no", "--tls-cluster", "yes", "--cluster-enabled", "yes", "--cluster-announce-hostname", StoreNode, "--cluster-preferred-endpoint-type", "hostname", "--cluster-require-full-coverage", "yes", "--save", "", "--appendonly", "no")

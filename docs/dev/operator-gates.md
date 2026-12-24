@@ -2145,8 +2145,8 @@ opts into both relay hosts. This preserves systemd/template boot evidence for
 head server binaries. The separate part R job supplies published v0.4.1 evidence.
 A proof failure fails that job. The existing manual target remains available.
 
-The job budget remains 20 minutes: archive build 5 minutes, proof step 14
-minutes and Go test 12 minutes. The test reserves two minutes for cleanup.
+The job budget is 25 minutes: cached images 5 minutes, archive build 5 minutes,
+proof step 14 minutes and Go test 12 minutes. The test reserves two minutes for cleanup.
 The existing measured 8 min 20 s setup reference above remains the initial
 basis. Five-host execution has not yet shown a need to extend these limits;
 CI must confirm them. Local macOS checks are NOT-RUN for container execution

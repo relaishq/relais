@@ -35,6 +35,7 @@ on:
       - 'go.mod'
       - 'go.sum'
       - 'Makefile'
+      - '.github/actions/rehearsal-images/**'
       - '.github/actions/ubuntu-packages/**'
       - '.github/workflows/operator-rehearsal.yml'
   push:
@@ -76,7 +77,7 @@ env:
 jobs:
   template-boot:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
         with:
@@ -84,6 +85,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - uses: ./.github/actions/rehearsal-images
+        timeout-minutes: 5
+        continue-on-error: true
       - name: Build native container proof archive
         timeout-minutes: 5
         run: bash scripts/ci/build-rehearsal-archive.sh "$RUNNER_TEMP/template-boot"
@@ -104,7 +108,7 @@ jobs:
   partner-agent:
     if: github.event_name == 'workflow_dispatch' && inputs.partner_agent
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
         with:
@@ -112,6 +116,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - uses: ./.github/actions/rehearsal-images
+        timeout-minutes: 5
+        continue-on-error: true
       - name: Build the native release-candidate archive
         if: ${{ !inputs.partner_published }}
         timeout-minutes: 5
@@ -201,6 +208,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - uses: ./.github/actions/rehearsal-images
+        timeout-minutes: 5
+        continue-on-error: true
       - name: Install caller prerequisites
         timeout-minutes: 10
         uses: ./.github/actions/ubuntu-packages
@@ -285,6 +295,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - uses: ./.github/actions/rehearsal-images
+        timeout-minutes: 5
+        continue-on-error: true
       - name: Install caller prerequisites
         timeout-minutes: 10
         uses: ./.github/actions/ubuntu-packages
@@ -356,6 +369,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - uses: ./.github/actions/rehearsal-images
+        timeout-minutes: 5
+        continue-on-error: true
       - uses: ./.github/actions/ubuntu-packages
         timeout-minutes: 10
         with:

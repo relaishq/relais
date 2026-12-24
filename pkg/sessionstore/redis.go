@@ -443,6 +443,12 @@ func (r *Redis) retryRead(ctx context.Context, op string, fn func() error) error
 // kinds get three attempts. A failed dial keeps retrying with growing delays
 // while the command limit leaves time for the next wait: the slot-map reload
 // it triggers is asynchronous and can take longer than three quick refusals.
+// redisMovedHook repeats inside each attempt. MOVED still keeps its attempts
+// here: after a promotion a discovery source can report the old map until the
+// change reaches it, and a later attempt reloads again. If MOVED is the only
+// failure, that is at most six sends and three reloads; a failed dial or a
+// script cache miss adds sends. The command limit bounds them all. retryRead
+// does the same.
 func (r *Redis) retryWrite(ctx context.Context, op string, fn func() error) error {
 	delay := 20 * time.Millisecond
 	// Dial retries do not count toward the other kinds' three attempts.
@@ -1054,7 +1060,48 @@ func connectRedis(cfg storage.RedisConfig, label string) (redis.UniversalClient,
 		client = metrics.RedisClient(options.Simple(), label)
 	}
 	client.AddHook(metrics.StoreHook(label))
+	if cluster, ok := client.(*redis.ClusterClient); ok {
+		client.AddHook(redisMovedHook{client: cluster})
+	}
 	return client, stop, nil
+}
+
+// movedReloadLimit bounds the slot-map reload after MOVED. A control write
+// checks its authority once, before the command, and the shortest authority is
+// the 600 ms relay lease, then the one-second control lease. The limit is under
+// half of the shorter one; a healthy local cluster answers in a few milliseconds.
+const movedReloadLimit = 250 * time.Millisecond
+
+// redisMovedHook reloads the slot map and repeats a command once after MOVED.
+// MOVED proves that the command did not run, so the same arguments and fencing
+// stay valid; every other error returns unchanged. If the reload fails or runs
+// out of time, nothing is sent again and the caller gets the MOVED refusal.
+// The hook adds at most movedReloadLimit and one more send to a command, also
+// for a caller without a deadline; the driver's socket timeouts bound each send.
+//
+// The driver alone only schedules a reload after MOVED and spaces reloads by
+// 200 ms, longer than the write and read loops' three attempts last.
+// MaxRedirects stays off because the driver's redirect loop also repeats
+// commands whose reply was lost.
+type redisMovedHook struct{ client *redis.ClusterClient }
+
+func (redisMovedHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h redisMovedHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if !redis.HasErrorPrefix(err, "MOVED ") {
+			return err
+		}
+		reload, cancel := context.WithTimeout(ctx, movedReloadLimit)
+		defer cancel()
+		if storage.ReloadRedisClusterState(reload, h.client) != nil {
+			return err // still the definite refusal, not an uncertain timeout
+		}
+		return next(ctx, cmd)
+	}
+}
+func (redisMovedHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
 }
 
 const storeClockLua = `return redis.call('TIME')`

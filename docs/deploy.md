@@ -292,8 +292,17 @@ before constructing the Cluster client. The standalone builder applies the same
 settings to a private copy when constructing its client. Restricted ACLs need no `CLIENT SETINFO`
 permission. The driver sends `HELLO 2` and falls back to `AUTH` when HELLO is refused.
 Context deadlines remain enabled; fenced/session/frame clients disable both
-network mutation retries and redirect retries. NOSCRIPT remains a definite
-not-run result and can reload the script on its primary.
+the driver's network mutation retries and its redirect loop, because that loop
+also repeats commands whose reply was lost. NOSCRIPT remains a definite
+not-run result and can reload the script on its primary. MOVED is also a definite
+not-run result: the session, owner and wake clients reload the slot map and repeat
+that one command once, inside its own deadline. The reload may take at most
+**250 ms**, below the 600 ms relay lease and the one-second control lease. If it
+fails or takes longer, that attempt ends with MOVED and no repeat.
+Session reads and fenced session writes keep their three attempts around this,
+because a discovery source can still report the old map. If MOVED is the only
+failure, one command makes at most six sends and three reloads; a failed dial or a
+script-cache miss adds sends. The two-second command limit bounds them all. ASK, pipelines and the frame cache do not get this repeat.
 
 Native discovery tries sources in random order and continues after a source's
 command or decode error, including an empty `CLUSTER SLOTS` reply. A failed

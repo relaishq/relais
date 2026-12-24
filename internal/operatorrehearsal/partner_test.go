@@ -397,7 +397,7 @@ func TestPartnerWorkflowDispatchesBoundedLane(t *testing.T) {
 		}
 	}
 	job, ok := w.Jobs["partner-agent"]
-	if !ok || job.If != "github.event_name == 'workflow_dispatch' && inputs.partner_agent" || job.RunsOn != "ubuntu-24.04" || job.TimeoutMinutes != 35 {
+	if !ok || job.If != "github.event_name == 'workflow_dispatch' && inputs.partner_agent" || job.RunsOn != "ubuntu-24.04" || job.TimeoutMinutes != 40 {
 		t.Fatal("partner lane must be a bounded dispatch-only hosted job")
 	}
 	const built, published = "${{ !inputs.partner_published }}", "${{ inputs.partner_published }}"
@@ -405,7 +405,9 @@ func TestPartnerWorkflowDispatchesBoundedLane(t *testing.T) {
 	for _, s := range job.Steps {
 		for _, text := range []string{s.Run, fmt.Sprint(s.Env)} {
 			for _, banned := range []string{"secrets.", "github.token", "gh release", "git tag", "git push"} {
-				if strings.Contains(text, banned) || s.ContinueOnError {
+				// Boot still pulls and checks each image that the cache step missed.
+				failsOpen := s.ContinueOnError && s.Uses != "./.github/actions/rehearsal-images"
+				if strings.Contains(text, banned) || failsOpen {
 					t.Fatal("partner lane uses a token, writes a release or fails open", s.Name)
 				}
 			}

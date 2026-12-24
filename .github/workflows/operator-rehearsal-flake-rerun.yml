@@ -44,10 +44,34 @@ jobs:
           repository: ${{ github.repository }}
           run-id: ${{ github.event.workflow_run.id }}
           name: operator-rehearsal-${{ github.event.workflow_run.id }}-1
-          path: ${{ runner.temp }}/rehearsal-flake-report
+          path: ${{ runner.temp }}/flake-reports/rehearsal
+      - name: Download untrusted part R report data
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.workflow_run.id }}
+          name: operator-part-r-${{ github.event.workflow_run.id }}-1
+          path: ${{ runner.temp }}/flake-reports/part-r
+      # Job names are data: one compact JSON line, compared with fixed names.
+      - name: List the jobs that failed in attempt 1
+        id: jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100" --jq \
+            '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .name]')
+          printf 'failed=%s\n' "$failed" >> "$GITHUB_OUTPUT"
       - name: Classify JSON with trusted code
         id: classify
-        run: python3 -I trusted/scripts/ci/rehearsal_flakes.py "$RUNNER_TEMP/rehearsal-flake-report" >> "$GITHUB_OUTPUT"
+        env:
+          FAILED_JOBS: ${{ steps.jobs.outputs.failed }}
+        run: python3 -I trusted/scripts/ci/rehearsal_flakes.py "$RUNNER_TEMP/flake-reports" "$FAILED_JOBS" >> "$GITHUB_OUTPUT"
       - name: Rerun failed jobs once and record the signature
         if: steps.classify.outputs.signature != 'not-known'
         env:
@@ -58,10 +82,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          case "$SIGNATURE" in
-            lease-expired-flake|generator-saturation-flake|clock-select-flake|registry-rate-limit-flake) ;;
-            *) exit 1 ;;
-          esac
+          # One signature for each failed job, separated by a space.
+          [ -n "$SIGNATURE" ]
+          for signature in $SIGNATURE; do
+            case "$signature" in
+              lease-expired-flake|generator-saturation-flake|clock-select-flake|registry-rate-limit-flake|relay-loss-generator-flake) ;;
+              *) exit 1 ;;
+            esac
+          done
           # A queued handler must not rerun an attempt that has since changed.
           eligible=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq \
             '.run_attempt == 1 and .status == "completed" and .conclusion == "failure" and (.event == "pull_request" or .event == "push")')
@@ -70,6 +98,6 @@ jobs:
             exit 0
           fi
           gh run rerun "$RUN_ID" --repo "$GH_REPO" --failed
-          # Only fixed text, an allow-listed signature and trusted run metadata.
+          # Only fixed text, allow-listed signatures and trusted run metadata.
           body="Automatic rerun: $SIGNATURE; $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$RUN_ID (attempt 1 -> 2)."
           gh api "repos/$GH_REPO/issues/$RERUN_TRACKING_ISSUE/comments" -f body="$body" --silent
