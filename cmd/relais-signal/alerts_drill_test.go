@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/supportbundle"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 )
@@ -186,6 +187,25 @@ func awaitProbe(t *testing.T, ctx context.Context, controlURL, state, class stri
 	return last
 }
 
+// controlBundle writes a support bundle from control's real log and returns it.
+func controlBundle(t *testing.T, ctx context.Context, s signalTestCluster) string {
+	t.Helper()
+	logged, err := os.ReadFile(filepath.Join(s.dir, "control.log"))
+	require.NoError(t, err)
+	state := t.TempDir()
+	for path, content := range map[string]string{"config": "bin=" + s.dir + "\n", "logs/control.log": string(logged),
+		"secrets/sessionstore.key": "key-value", "secrets/worker.credential": "credential-value", "secrets/signal.token": testToken} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(state, path)), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(state, path), []byte(content), 0o600))
+	}
+	out := filepath.Join(state, "bundle.txt")
+	_, err = supportbundle.Write(ctx, supportbundle.Config{Role: "control", State: state, Control: s.controlURL, Since: time.Hour, Output: out})
+	require.NoError(t, err)
+	bundle, err := os.ReadFile(out)
+	require.NoError(t, err)
+	return string(bundle)
+}
+
 // The drill's checks fail on a missing number and on a late match.
 func TestAlertProbeChecksNeedPresenceAndTime(t *testing.T) {
 	require.False(t, probeOutput{}.is("RelayRedundancy", 0), "missing is not zero")
@@ -269,6 +289,7 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	awaitProbe(t, ctx, s.controlURL, state, "call setup failures", fault, func(o probeOutput) bool {
 		return o.is("CallSetupFailures15m", 5)
 	})
+	require.Contains(t, controlBundle(t, ctx, s), "warning: call setup failed reason=unsupported worker=", "the support bundle names the cause")
 
 	// Relay redundancy missing: one of the two relay slots stops taking calls.
 	fault = time.Now()
