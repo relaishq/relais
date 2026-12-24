@@ -3,7 +3,8 @@
 [Install](install.md) a release archive, or [build from source](../README.md#five-minute-quick-start).
 The live topology needs
 `relais-relay`, `relais-worker`, `relais-control`, `relais-signal`, and Redis.
-`relais-demo`, `relais-load`, and `crash-run` are test tools.
+`relais-demo`, `relais-load`, and `crash-run` are test tools. To check a running
+deployment from outside on a schedule, use [`relais-load check`](check-calls.md).
 
 A reviewable [AWS preview template](../deploy/aws/README.md) defines the fixed
 lean and resilience profiles in native CloudFormation. It is tested without an

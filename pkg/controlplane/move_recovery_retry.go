@@ -898,7 +898,9 @@ func (m *moveRecovery) complete(source *registration, c *call, lease sessionstor
 		res.CheckpointAge, res.Checkpoint = pending.checkpointAge, pending.checkpoint
 		res.SnapshotAge, res.CheckpointStoredAt = pending.snapshotAge, pending.checkpointStoredAt
 		res.SequenceMargin, res.SRTCPIndexMargin = pending.resume.margin, pending.resume.rtcpMargin
-		if pending.envelope && (!lost || checkpointEnvelopeLoss(cause)) {
+		// A hangup resolved this transfer without a resume, so no policy applied.
+		resumed := !lost && !c.hungUp.Load()
+		if pending.envelope && (resumed || lost && checkpointEnvelopeLoss(cause)) {
 			res.CheckpointPolicy = "scaled"
 			if lost {
 				res.CheckpointPolicy = "definitive-loss"

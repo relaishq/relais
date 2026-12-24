@@ -452,4 +452,5 @@ cannot be older than the policy's floors in
 ## Flag reference
 
 See [Deploy Relais](deploy.md) for the full process flag reference and deployment
-limits. The scripts above are a loopback test topology for one machine.
+limits, and [Check calls](check-calls.md) for `relais-load check`. The scripts
+above are a loopback test topology for one machine.
