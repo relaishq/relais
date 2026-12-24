@@ -16,9 +16,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRebindFlapBackPreservesOperatorDrain(t *testing.T) {
-	for _, operator := range []bool{false, true} {
-		t.Run(map[bool]string{false: "automatic", true: "operator"}[operator], func(t *testing.T) {
+func TestRebindFlapBackEndsOnlyItsOwnDrain(t *testing.T) {
+	for _, cause := range []string{"automatic", "operator", "own stop"} {
+		t.Run(cause, func(t *testing.T) {
+			operator := cause == "operator"
 			r := newAdmissionRig(t, nil)
 			authorizeLongControl(t, r.p)
 			stream, err := r.open(t, "A", 1, 0, r.addr)
@@ -34,12 +35,15 @@ func TestRebindFlapBackPreservesOperatorDrain(t *testing.T) {
 			if operator {
 				require.NoError(t, r.p.MarkDraining("a"))
 			}
+			if cause == "own stop" {
+				require.NoError(t, privateapi.Do(t.Context(), fixtureCredential.WorkerClient(&http.Client{}, "a"), r.server.URL, http.MethodPost, "/private/workers/a/mark-draining", nil, nil, nil))
+			}
 			stream, err = r.open(t, "A", 2, 0, r.addr)
 			require.NoError(t, err)
 			stream.run(statusHandler())
 			status, err := r.p.Status(context.Background())
 			require.NoError(t, err)
-			require.Equal(t, operator, status.Workers[0].Draining, "only the rebind-induced drain should be cancelled")
+			require.Equal(t, cause != "automatic", status.Workers[0].Draining, "only the rebind-induced drain should be cancelled")
 			records, err := r.p.restart.store.ControlRecords(context.Background(), r.p.restart.guard.Load().lease)
 			require.NoError(t, err)
 			_, saved := records["drain:a"]

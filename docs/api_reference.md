@@ -338,8 +338,19 @@ the call's outcome, such as `create_failed`, `relay_unsupported` or a stored
 worker refusal, or a warm call that control ends before answering. Retryable
 refusals are not setup failures: `startup_unavailable`, no target and capacity
 refusals ask the caller to retry with the same ID, and the placeable-worker and
-control health signals cover them. Pending results are not counted, and a
-replay of the same request ID is not counted again.
+control health signals cover them. A pending result is not counted until it is
+known. Control learns it from the worker without a retry by the caller, usually
+within a second, and counts a failure then. A replay of the same request ID is not
+counted again, also not by a restarted control. Control rather misses a failure than
+counts it twice; only a change of the control lease during the setup or its
+replay can make two controls count the same one. It does not count a setup when it stopped between storing the
+failure and counting it, when it could not confirm the create in the store, or
+when a restarted control finds that no worker got the create. A create whose reply
+was lost and that no worker got is counted only after its key expires and the worker lease time plus
+the store index grace pass (more than six minutes by default), and not at all if
+the caller hung up first. A caller that hangs up before control sends its create
+to the worker is not counted either, unless it comes back with the same request
+ID and gets the failure; nor is an answer that no caller came back for.
 `relais_control_calls_total` and `relais_control_call_errors_total` count
 internal creates instead; a create that the public path then ends is a created
 call there. `relais_control_start_time_seconds` is the Unix time the control
@@ -388,10 +399,13 @@ POST /private/workers/{name}/mark-draining
 This control-process endpoint marks only the named registration draining.
 Placement excludes it and `/status` reports `draining`; heartbeats do not clear
 it. It moves no calls, waits for no incoming reservations, and acquires no call
-lock or drain slot. Authentication is the same as private worker heartbeats:
-**none beyond the existing private listener/network restrictions**. Do not expose
-it through the public signal frontend. It grants no new public control authority.
-`POST /workers/{name}/drain` shares the mark and then runs existing planned moves.
+lock or drain slot. The request needs the same worker signature as a heartbeat
+(403 without it). Do not expose it through the public signal frontend. It grants
+no new public control authority.
+`POST /workers/{name}/drain` also marks the worker and then runs planned moves. It
+needs no signature: with a valid worker signature the mark is the worker's own
+and ends when another process of that worker joins; without one it is an
+operator's and stays. See [how a draining mark ends](deploy.md#how-a-draining-mark-ends).
 
 After the worker acknowledges the mark, it refuses raced `POST /sessions`
 creates with HTTP **409** and typed `worker_draining`. This private refusal is

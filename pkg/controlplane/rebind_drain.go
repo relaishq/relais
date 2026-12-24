@@ -68,7 +68,7 @@ func (p *Plane) clearRebind(ctx context.Context, w *registration, activate bool)
 		w.previousAddr = netip.AddrPort{}
 	}
 	w.operatorDraining = w.operatorDraining || operator
-	w.observation.draining = w.operatorDraining
+	w.observation.draining = w.operatorDraining || w.observation.stopping != ""
 	p.loadVersion++
 	p.observationChangedLocked()
 	return nil
@@ -116,7 +116,7 @@ func (l *WorkerLinks) startRebindDrain(e *linkEntry, w *registration, target net
 			}
 			l.jobsMu.Unlock()
 		}()
-		if _, err := l.plane.drain(ctx, w.name, w); err != nil {
+		if _, err := l.plane.drain(ctx, w.name, w, false); err != nil {
 			return
 		}
 		select {

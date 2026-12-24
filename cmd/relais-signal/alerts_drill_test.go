@@ -258,18 +258,8 @@ func TestAlertProbeChecksNeedPresenceAndTime(t *testing.T) {
 func placeCall(t *testing.T, client *http.Client, s signalTestCluster, offer, id string) (*http.Response, string) {
 	t.Helper()
 	for range 20 {
-		req, err := http.NewRequest(http.MethodPost, s.signalURL+"/calls", strings.NewReader(offer))
-		require.NoError(t, err)
-		req.Header.Set("Content-Type", "application/sdp")
-		if id != "" {
-			req.Header.Set(requestIDHeader, id)
-		}
-		resp, err := client.Do(req)
-		require.NoError(t, err)
-		data, err := io.ReadAll(resp.Body)
-		require.NoError(t, err)
-		require.NoError(t, resp.Body.Close())
-		if body := string(data); !strings.Contains(body, `"pending"`) {
+		resp, body := postOffer(t, client, s, offer, id)
+		if !strings.Contains(body, `"pending"`) {
 			return resp, body
 		}
 		id = resp.Header.Get(requestIDHeader)
@@ -277,6 +267,23 @@ func placeCall(t *testing.T, client *http.Client, s signalTestCluster, offer, id
 	}
 	require.Fail(t, "the call never settled")
 	return nil, ""
+}
+
+// postOffer sends one create and does not come back for a pending result.
+func postOffer(t *testing.T, client *http.Client, s signalTestCluster, offer, id string) (*http.Response, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, s.signalURL+"/calls", strings.NewReader(offer))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/sdp")
+	if id != "" {
+		req.Header.Set(requestIDHeader, id)
+	}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	return resp, string(body)
 }
 
 // TestDefaultAlertSignalDrills drives one real fault per default-alert class
@@ -326,18 +333,19 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 
 	// Repeated call setup failures: the workers alone lose the store. In the
 	// first call its packets are dropped: control's request to the worker times
-	// out as the worker's own store timeout ends, so the caller can first get
-	// pending, and then only its retry settles and counts the failure. In the
-	// others the connections are closed and the first answer is final. A replay
-	// is not counted again.
+	// out as the worker's own store timeout ends, so the caller can get pending.
+	// It never comes back, and its failure counts all the same. In the others the
+	// connections are closed and the first answer is final. A replay is not
+	// counted again.
 	fault := time.Now()
 	resumeWorkers := workersStore.Stall()
 	defer resumeWorkers()
-	for i := range 5 {
-		if i == 1 {
-			resumeWorkers()
-			workersStore.Cut()
-		}
+	resp, body := postOffer(t, caller, s, offer, "")
+	t.Logf("the caller that never comes back got %d: %s", resp.StatusCode, body)
+	require.Regexp(t, `"(pending|create_failed)"`, body)
+	resumeWorkers()
+	workersStore.Cut()
+	for range 4 {
 		resp, body := placeCall(t, caller, s, offer, "")
 		require.Equal(t, http.StatusConflict, resp.StatusCode, body)
 		require.Contains(t, body, `"create_failed"`)
@@ -368,7 +376,7 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 		`{"at": %d, "start": 0, "refused": 0, "placed": 2, "active": 1, "since_first": 900, "since_last": 60, "room": 0}`, time.Now().Unix()), 0o600))
 	require.True(t, runAlertProbe(t, ctx, s.controlURL, state).is("CapacityRefusalMinutes", 14))
 	fault = time.Now()
-	resp, body := placeCall(t, caller, s, offer, "")
+	resp, body = placeCall(t, caller, s, offer, "")
 	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, body)
 	require.Contains(t, body, `"at_capacity"`)
 	numbers["CapacityRefusalMinutes"] = 15

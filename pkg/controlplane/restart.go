@@ -49,6 +49,9 @@ const controlRenewInterval = 250 * time.Millisecond
 const controlRequestTimeout = 750 * time.Millisecond
 const rebuildStatusTimeout = 250 * time.Millisecond
 
+// discoveryStatusTimeout bounds one status request outside a rebuild.
+const discoveryStatusTimeout = time.Second
+
 // FixedWorker names an operator-configured private HTTP endpoint. Saved relay
 // addresses let a restart recover calls even when that worker is unreachable.
 type FixedWorker struct {
@@ -700,11 +703,17 @@ func (p *Plane) runManagedWork(ctx context.Context, workers []FixedWorker) error
 				if !p.controlAuthority() || p.restart.stopping.Load() {
 					continue
 				}
+				// One silent worker must not delay the status of another, which
+				// can be the only target of a waiting takeover.
+				var wg sync.WaitGroup
 				for _, worker := range workers {
-					if err := p.discoverWorker(ctx, worker, nil); err != nil {
-						p.restartLog("worker:"+worker.Name, "worker discovery name=%s error=%v", worker.Name, err)
-					}
+					wg.Go(func() {
+						if err := p.discoverWorker(ctx, worker, nil); err != nil {
+							p.restartLog("worker:"+worker.Name, "worker discovery name=%s error=%v", worker.Name, err)
+						}
+					})
 				}
+				wg.Wait()
 				p.reconcileCarriers(ctx)
 				if err := p.reconcileCreates(ctx); err != nil {
 					p.restartLog("creates", "create reconciliation error=%v", err)
@@ -747,7 +756,7 @@ func (p *Plane) discoverWorker(ctx context.Context, fixed FixedWorker, saved *Fi
 	} // Registration arrives on the pushed link.
 
 	worker := p.remoteWorker(fixed)
-	bounded, cancel := context.WithTimeout(ctx, time.Second)
+	bounded, cancel := context.WithTimeout(ctx, discoveryStatusTimeout)
 	status, err := worker.Status(bounded)
 	cancel()
 	if err != nil {
@@ -790,6 +799,15 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 		return nil
 	}
 	if old != nil {
+		if err == nil {
+			// Its status may have been unavailable when control restarted.
+			p.mu.Lock()
+			if old.observation.observeStatus(status, false, false) {
+				p.loadVersion++
+				p.observationChangedLocked()
+			}
+			p.mu.Unlock()
+		}
 		if err == nil && fixed.URL != "dial-out" && status.Address == old.addr {
 			if e := p.observeHTTPInstance(ctx, fixed.Name, status.Address, status.Instance, ""); e != nil {
 				return e
@@ -838,7 +856,10 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 	if registration.observation.observeStatus(status, down, true) {
 		p.loadVersion++
 	}
-	registration.operatorDraining = registration.observation.idle == nil && status.Draining
+	if err != nil && fixed.URL != "dial-out" {
+		// A dial-out worker says it in the hello that restores its link.
+		registration.observation.awaitStatus()
+	}
 	if fixed.URL == "dial-out" && saved != nil {
 		if saved.RebindTarget != nil {
 			registration.rebindTarget = *saved.RebindTarget
@@ -997,14 +1018,7 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 			}
 			p.mu.Lock()
 			worker.observation.observeStatus(status, false, false)
-			draining := worker.observation.idle == nil && status.Draining
-			worker.operatorDraining = worker.operatorDraining || draining
 			p.mu.Unlock()
-			if draining {
-				if err := p.controlRecord(ctx, "drain:"+worker.name, true); err != nil {
-					return err
-				}
-			}
 			for _, installed := range status.Inventory {
 				if installed.Owner != p.ownerID(worker) {
 					continue
@@ -1342,6 +1356,8 @@ type pendingCreate struct {
 	reserved  bool
 	unmatched bool // last index observation had no matching claim
 	settled   bool // a definite reply only needs a background journal clear
+	lost      bool // the worker's reply was lost while the caller still waited
+	hungUp    bool // the caller itself ended the request
 }
 
 func (p *Plane) unknownCreateReservations(worker *registration) int {
@@ -1381,6 +1397,7 @@ func (p *Plane) finishDispatchedCreate(key string, worker *registration, placed 
 	if intent.Disposition == "" {
 		if local != nil {
 			local.active = false
+			local.lost = !errors.Is(cause, context.Canceled)
 		}
 		p.restart.mu.Unlock()
 		if intent.Binding != "" {
@@ -1392,6 +1409,7 @@ func (p *Plane) finishDispatchedCreate(key string, worker *registration, placed 
 	// worker reply, even if the journal acknowledgement is lost.
 	if local != nil {
 		local.reserved = false
+		local.hungUp = errors.Is(cause, context.Canceled)
 	}
 	p.restart.mu.Unlock()
 	_ = p.saveCreateDisposition(key, intent)
