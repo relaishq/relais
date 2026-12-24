@@ -273,6 +273,10 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 		"node.env secret-named":      "extratokenCANARY",
 		"node.json secret ARN":       "secretarnCANARY",
 		"node.json worker URL":       "workerurlCANARY",
+		"node.json owner secret ARN": "ownersecretarnCANARY",
+		"worker.env model key":       "modelkeyCANARY01",
+		"worker.env TURN username":   "turnuserCANARY01",
+		"worker.env TURN credential": "turncredCANARY01",
 		"argv bridge token":          "procbridgeCANARY",
 		"status field outside view":  "systemdoutsideCANARY",
 		"failure endpoint in node":   "endpointCANARY.example",
@@ -294,11 +298,14 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 	}, "\n")+"\n", 0o644)
 	writeFile(t, filepath.Join(root, "etc/relais/node.json"), `{"region":"us-west-2","version":"0.6.0","architecture":"arm64","sha256":"`+
 		strings.Repeat("a", 64)+`","ssm":"true","components":["control","signal"],"secrets":{"control":"arn:aws:secretsmanager:us-west-2:1:secret:`+
-		canaries["node.json secret ARN"]+`"},"workerURL":"https://example.invalid/`+canaries["node.json worker URL"]+`"}`, 0o600)
+		canaries["node.json secret ARN"]+`"},"workerSecret":"arn:aws:secretsmanager:us-west-2:1:secret:`+canaries["node.json owner secret ARN"]+`","workerURL":"https://example.invalid/`+canaries["node.json worker URL"]+`"}`, 0o600)
 	writeFile(t, filepath.Join(root, "run/relais/control.env"), "RELAIS_REDIS_USERNAME=control\nRELAIS_REDIS_PASSWORD="+password+
 		"\nRELAIS_WORKER_CREDENTIAL="+credential+"\nRELAIS_SESSIONSTORE_KEY="+canaries["session key base64"]+
 		"\nRELAIS_SESSIONSTORE_OLD_KEYS="+fmt.Sprintf(`{"1":%q,"2":%q}`, canaries["old key hex form"], canaries["old key base64 form"])+"\n", 0o600)
 	writeFile(t, filepath.Join(root, "run/relais/signal.token"), token, 0o600)
+	// prepare.py adds the owner's model settings to the worker's own values.
+	writeFile(t, filepath.Join(root, "run/relais/worker.env"), "RELAIS_REDIS_USERNAME=worker\nRELAIS_MODEL_API_KEY="+canaries["worker.env model key"]+
+		"\nRELAIS_MODEL_TURN_USERNAME="+canaries["worker.env TURN username"]+"\nRELAIS_MODEL_TURN_CREDENTIAL="+canaries["worker.env TURN credential"]+"\n", 0o600)
 	// Files a custom unit adds next to prepare.py's are secret sources too.
 	writeFile(t, filepath.Join(root, "run/relais/agent.env"), "OPENAI_API_KEY="+canaries["extra runtime env file"]+"\n", 0o600)
 	writeFile(t, filepath.Join(root, "run/relais/agent.secret"), canaries["extra runtime plain file"]+"\n", 0o600)
@@ -334,7 +341,8 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 			" cf " + canaries["environment cf token"] + " keep-8\n",
 		"journalctl --no-pager -o short-iso-precise -u relais-signal.service *": "2026-12-18T09:00:00+00:00 host relais-signal[1]: Authorization: Bearer " +
 			canaries["journal bearer"] + " token " + token + " reply {\"secret\": \"" + canaries["journal json secret"] + "\"}\nkeep-9 signal " + token + " keep-10\n" +
-			"keep-11 agent " + canaries["extra runtime env file"] + " and " + canaries["extra runtime plain file"] + " keep-12\n",
+			"keep-11 agent " + canaries["extra runtime env file"] + " and " + canaries["extra runtime plain file"] + " keep-12\n" +
+			"keep-13 model " + canaries["worker.env model key"] + " " + canaries["worker.env TURN username"] + " " + canaries["worker.env TURN credential"] + " keep-14\n",
 		"journalctl --no-pager -o short-iso-precise -u relais-prepare.service *": "2026-12-18T08:00:00+00:00 host python3[1]: role secrets prepared\n",
 	})
 	output := filepath.Join(root, "bundle.txt")
@@ -359,7 +367,8 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 	for _, kept := range []string{"Description=Relais control", "After=relais-prepare.service", "User=relais", "Restart=on-failure",
 		"LoadCredential=", "EnvironmentFile=[omitted]", "Environment=[omitted]", "ExecStart=[omitted]\n[omitted]",
 		"keep-1 store refused [redacted] keep-2", "keep-3 decrypt with [redacted] keep-4", "keep-5 old [redacted] keep-6",
-		"keep-7 turn [redacted] cf [redacted] keep-8", "keep-9 signal [redacted] keep-10", "keep-11 agent [redacted] and [redacted] keep-12"} {
+		"keep-7 turn [redacted] cf [redacted] keep-8", "keep-9 signal [redacted] keep-10", "keep-11 agent [redacted] and [redacted] keep-12",
+		"keep-13 model [redacted] [redacted] [redacted] keep-14"} {
 		require.Contains(t, text, kept)
 	}
 	require.Contains(t, text, `version="0.6.0"`)
@@ -372,6 +381,7 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 	require.Contains(t, text, "control_store_recovered=1")
 	require.Contains(t, text, "RELAIS_REDIS_ADDR=clustercfg.example.invalid:6379")
 	require.Contains(t, text, "compatibility.json version=0.6.0 commit=abc1234")
+	requireNoAlertProbe(t, text) // a control host with alarms off
 }
 
 func TestSystemdBundleNeedsReadableSecretDirectory(t *testing.T) {
@@ -408,6 +418,63 @@ func TestRelayHostBundleNamesWhereControlEvidenceLives(t *testing.T) {
 	require.Contains(t, text, "not collected: control does not run on this host")
 	require.Contains(t, text, "control_store_unavailable=unavailable (not collected: control does not run on this host)")
 	require.NotContains(t, text, "control_store_unavailable=0")
+	requireNoAlertProbe(t, text)
+}
+
+// requireNoAlertProbe checks a host without the alert probe's units: the
+// bundle says so in each section and shows no systemd error.
+func requireNoAlertProbe(t *testing.T, text string) {
+	t.Helper()
+	for _, name := range []string{"alerts-timer", "alerts"} {
+		require.Contains(t, text, "section=config component="+name+" source=systemd redaction=allowlist truncated=false\nnot installed on this host")
+		require.Contains(t, text, "section=log component="+name+" source=journald redaction=scrubbed truncated=false\nnot installed on this host")
+	}
+	require.Contains(t, text, "\nrelais-alerts.timer: not installed on this host")
+	require.Contains(t, text, "\nrelais-alerts.service: not installed on this host")
+}
+
+// AlertSignalMissingAlarm says that the probe stopped. The bundle names which
+// cause it was: a stopped timer, or a probe whose publication is refused.
+func TestControlBundleShowsTheAlertProbe(t *testing.T) {
+	root := t.TempDir()
+	const credential = "registrationCANARY0123456789"
+	writeFile(t, filepath.Join(root, "etc/relais/node.env"), "RELAIS_REDIS_TLS=1\n", 0o644)
+	writeFile(t, filepath.Join(root, "etc/relais/node.json"), `{"components":["control"],"alerts":"true"}`, 0o600)
+	writeFile(t, filepath.Join(root, "run/relais/control.env"), "RELAIS_REDIS_USERNAME=control\nRELAIS_REDIS_PASSWORD=controlpassword123\nRELAIS_WORKER_CREDENTIAL="+
+		credential+"\nRELAIS_SESSIONSTORE_KEY=c2Vzc2lvbi1rZXk=\n", 0o600)
+	answers := map[string]string{"systemctl *": "MainPID=0\n", "journalctl *": "",
+		"systemctl show relais-alerts.timer *": "ActiveState=inactive\nSubState=dead\nUnitFileState=disabled\nResult=success\nLastTriggerUSec=Fri 2026-12-18 08:59:30 UTC\nNextElapseUSecRealtime=\n",
+		"systemctl show relais-alerts.service *": "ActiveState=inactive\nSubState=dead\nNRestarts=0\nExecMainStatus=0\n" +
+			"ExecMainStartTimestamp=Fri 2026-12-18 08:59:30 UTC\nMainPID=0\nUnitFileState=static\nResult=success\n",
+		"journalctl --no-pager -o short-iso-precise -u relais-alerts.timer *": "2026-12-18T09:00:01+00:00 host systemd[1]: Stopped relais-alerts.timer.\n",
+		"journalctl --no-pager -o short-iso-precise -u relais-alerts.service *": "2026-12-18T08:59:31+00:00 host python3[7]: relais-alerts: publish failed: exit status 255\n" +
+			"2026-12-18T08:59:32+00:00 host python3[7]: keep-1 " + credential + " keep-2\n",
+	}
+	for _, name := range []string{"relais-alerts.timer", "relais-alerts.service"} {
+		shipped, err := os.ReadFile(filepath.Join("../../deploy/aws/units", name))
+		require.NoError(t, err)
+		writeFile(t, filepath.Join(root, "etc/systemd/system", name), string(shipped), 0o644)
+		answers["systemctl cat --no-pager "+name] = "# /etc/systemd/system/" + name + "\n" + string(shipped)
+	}
+	run := fakeRunner(t, answers)
+	output := filepath.Join(root, "control.txt")
+	_, err := Write(context.Background(), Config{Role: "control", Since: time.Hour, Output: output, Root: root,
+		Now: func() time.Time { return bundleNow }, Run: run, Stream: streamFrom(run), Environ: func() []string { return nil }})
+	require.NoError(t, err)
+	data, err := os.ReadFile(output)
+	require.NoError(t, err)
+	text := string(data)
+	requireSections(t, text)
+	require.NotContains(t, text, credential)
+	for _, want := range []string{
+		`alerts="true"`, "relais-alerts.timer: ActiveState=inactive SubState=dead UnitFileState=disabled Result=success LastTriggerUSec=Fri 2026-12-18 08:59:30 UTC",
+		"relais-alerts.service: ActiveState=inactive", "Stopped relais-alerts.timer.",
+		"relais-alerts: publish failed: exit status 255", "keep-1 [redacted] keep-2",
+		"OnCalendar=*-*-* *:*:30", "AccuracySec=1s", "DynamicUser=yes", "StateDirectory=relais-alerts", "Environment=[omitted]", "ExecStart=[omitted]",
+	} {
+		require.Contains(t, text, want)
+	}
+	require.NotContains(t, text, "not installed on this host")
 }
 
 // Without a secret file the bundle cannot remove that value from the logs,

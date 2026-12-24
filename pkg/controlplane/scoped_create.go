@@ -622,7 +622,7 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		intent = *stored
 	}
 	if intent.Disposition == "ending" {
-		_, _ = p.finishPublicEnd(ctx, intent)
+		_, _ = p.finishPublicEnd(ctx, intent, storedEndReason(intent))
 		return nil
 	}
 	if intent.Disposition == "answered" && intent.Carrier && !expired {

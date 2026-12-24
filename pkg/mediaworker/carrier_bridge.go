@@ -84,10 +84,10 @@ func (w *Worker) createAuthorizedCarrier(ctx context.Context, raw string, cfg Ca
 	}
 	b, err := allocateCarrier(ctx, cfg, netip.IPv4Unspecified(), local)
 	if err != nil {
-		return "", "", lease, err
+		return "", "", lease, &createStepError{err, "carrier"}
 	}
 	if err = b.permit(ctx, candidates); err != nil {
-		return "", "", lease, errors.Join(err, b.close())
+		return "", "", lease, &createStepError{errors.Join(err, b.close()), "carrier"}
 	}
 	c := &carrierICE{allocation: sessionstore.CarrierAllocation{Nonce: rand.Text(), Public: b.public, Private: udpAddrPort(b.local.LocalAddr()), SlotEpoch: 1}, eligible: eligible, mapped: b.mapped, leg: udpAddrPort(b.local.LocalAddr()), bridge: b}
 	leg.peersMu.Lock()

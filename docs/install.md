@@ -329,11 +329,11 @@ The first section is a JSON summary that lists the others.
 | `summary` | Bundle schema, host layout, time window, what was removed and kept, and the section list |
 | `versions` | `-version` of each Relais program on this host |
 | `config` | Allowlisted settings: the state directory's `config`, or `/etc/relais/node.env`, `node.json` and the systemd units |
-| `processes` | Each running process with allowlisted arguments |
+| `processes` | Each running process with allowlisted arguments. On AWS, also the state of each systemd unit |
 | `status` | Control `GET /status` through a field allowlist |
 | `failures` | Reporter mode, whether the off file exists, `failure-report` lines in the window, and `relais_control_*`/`relais_store_*` metrics |
 | `store` | Store settings without credentials, control's view of the store and store outage events. Durability and eviction are `NOT-CHECKED`: check them with `make qualify-store` or `ready.py --store-policy` |
-| `log` | Each process log, newest lines last |
+| `log` | Each process log, newest lines last. On AWS also the alert probe's timer and service (`alerts-timer`, `alerts`); a host without them says `not installed` |
 
 If a secret file in the state directory is missing or empty, the command
 writes nothing: it could not remove that value from the logs. Failure and

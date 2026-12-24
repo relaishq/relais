@@ -597,7 +597,7 @@ func (w *Worker) admitSession(ctx context.Context, offerSDP, slotID string, plac
 		candidates = carrierCandidates(offer, carrier.eligible)
 		if carrier.bridge != nil {
 			if err := carrier.bridge.permit(ctx, candidates); err != nil {
-				return "", "", err
+				return "", "", &createStepError{err, "carrier"}
 			}
 		}
 	}
@@ -642,7 +642,7 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 	if err := w.claim(ctx, sess); err != nil {
 		sess.close()
 
-		return "", "", err
+		return "", "", &createStepError{err, "store"}
 	}
 
 	if sess.state.ICE.Relay != nil && (carrier == nil || sess.unit.carrierGuard.Holder == "") {
@@ -655,7 +655,7 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 		if err := a.CASRelay(ctx, sess.unit.lease, sessionstore.RelayAssignment{}, sessionstore.RelayAssignment{Slot: sess.state.ICE.Relay.ID}); err != nil {
 			sess.close()
 			w.release(sess)
-			return "", "", err
+			return "", "", &createStepError{err, "store"}
 		}
 	}
 
@@ -671,7 +671,7 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 			// A definite draining refusal is retry permission. A failed release
 			// cannot grant that permission while the unregistered claim may remain.
 			if err := w.releaseLease(sess); err != nil {
-				return "", "", privateapi.Uncertain(fmt.Errorf("mediaworker: unregistered claim cleanup: %w", err))
+				return "", "", privateapi.Uncertain(fmt.Errorf("mediaworker: unregistered claim cleanup: %w", &createStepError{err, "store"}))
 			}
 		} else {
 			w.release(sess)

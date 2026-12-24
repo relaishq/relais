@@ -789,6 +789,20 @@ Pion network, not with a real firewall.
   model media shares one TCP connection, so a lost packet delays the packets
   behind it; the loopback tests do not measure this.
 
+**Slice 5 part 2: the AWS template (2026-12-24).** A real AWS worker is NOT-RUN.
+
+- **One optional parameter**, `WorkerSecretArn`, names the owner's own secret: a
+  JSON object of the `RELAIS_MODEL_*` settings of `examples/model-bridge`. Only
+  the worker role can read it, and `prepare.py` writes it only to `worker.env`.
+- **A fixed list of names.** `prepare.py` refuses every other name, including
+  `RELAIS_MODEL_LOOPBACK_TEST`. So a wrong name fails the boot, and the secret
+  cannot replace a Relais setting or credential.
+- **Alternative: the key alone in the secret and one parameter per setting.** The
+  settings would show in the stack. But the endpoint, the adapter, ICE over TCP
+  and TURN each need a parameter, and each new setting changes the template.
+- **Split checkpoints.** The launcher adds `-agent-split-checkpoints` when the
+  worker has a model key. Without the flag, a model bridge does not start.
+
 ## Testing
 
 **Fakes (CI, loopback only, injected endpoints).**

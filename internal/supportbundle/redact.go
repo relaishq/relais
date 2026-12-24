@@ -258,6 +258,8 @@ var unitValues = map[string]bool{
 	"LockPersonality": true, "RestrictAddressFamilies": true, "CapabilityBoundingSet": true,
 	"AmbientCapabilities": true, "IPAddressDeny": true, "IPAddressAllow": true, "StandardOutput": true,
 	"StandardError": true, "LimitNOFILE": true, "MemoryMax": true, "CPUQuota": true,
+	"OnCalendar": true, "AccuracySec": true, "Persistent": true, "DynamicUser": true,
+	"StateDirectory": true, "StateDirectoryMode": true, "Nice": true,
 }
 
 // unitPath is the "# /path" line systemctl cat prints before each file.

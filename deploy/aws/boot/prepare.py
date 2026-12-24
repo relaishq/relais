@@ -7,6 +7,33 @@ import re
 import sys
 import subprocess
 
+# The names that the owner's worker secret may set: the settings of
+# examples/model-bridge, without its loopback test switch. Every other name is
+# refused, so the secret cannot replace a Relais setting or credential.
+MODEL_SETTINGS = {'RELAIS_MODEL_' + name for name in (
+    'API_KEY', 'ADAPTER', 'ENDPOINT', 'ICE_TCP', 'TURN_URL', 'TURN_USERNAME', 'TURN_CREDENTIAL')}
+# Without these two the worker cannot start, and systemd would retry it forever.
+MODEL_REQUIRED = {'RELAIS_MODEL_API_KEY', 'RELAIS_MODEL_ENDPOINT'}
+
+
+def model_settings(text):
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError('duplicate name')
+        return dict(pairs)
+
+    try:
+        settings = json.loads(text, object_pairs_hook=unique)
+        # systemd reads quotes, backslashes and spaces in an EnvironmentFile itself.
+        valid = MODEL_REQUIRED <= settings.keys() <= MODEL_SETTINGS and all(
+            re.fullmatch(r'[!#-&(-\[\]-~]+', value) for value in settings.values())
+    except (AttributeError, TypeError, ValueError):
+        valid = False
+    if not valid:
+        print('worker secret refused: want a JSON object of the model settings in deploy/aws/README.md', file=sys.stderr)
+        raise ValueError('invalid worker secret')
+    return settings
+
 
 def prepare(config_path, runtime):
     config = json.loads(Path(config_path).read_text())
@@ -56,6 +83,8 @@ def prepare(config_path, runtime):
         if role in ('worker', 'control'):
             entries['RELAIS_WORKER_CREDENTIAL'] = secret(config['secrets']['registration'], r'[A-Za-z0-9]{64}')
             entries['RELAIS_SESSIONSTORE_KEY'] = secret(config['secrets']['snapshot'], r'[0-9a-f]{64}')
+        if role == 'worker' and config.get('workerSecret'):
+            entries.update(model_settings(fetch(config['workerSecret'])))
         write(role + '.env', ''.join(f'{key}={value}\n' for key, value in entries.items()))
 
 

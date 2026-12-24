@@ -19,6 +19,7 @@ RELEASE_PATTERN = r'0\.([5-9]|[1-9][0-9]+)\.[0-9]+|[1-9][0-9]*\.[0-9]+\.[0-9]+'
 CERTIFICATE_PATTERN = r'arn:[a-z-]+:acm:[a-z0-9-]+:[0-9]{12}:certificate/[a-f0-9-]+'
 DEFAULTS = {
     'Profile': 'lean', 'WorkerArtifactURL': '', 'WorkerArtifactSHA256': '', 'WorkerAgent': 'echo',
+    'WorkerSecretArn': '',
     'Architecture': 'arm64', 'ArmInstanceType': 'm7g.large', 'X86InstanceType': 'm7i.large',
     'EnableSessionManager': 'false', 'EnableDefaultAlarms': 'true', 'AlertEmail': '', 'AlertTopicArn': '',
     'WorkerCallCap': '2', 'SignalRateLimit': '100',
