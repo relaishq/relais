@@ -2049,6 +2049,10 @@ Resources:
             CallSetupCountKnown is 0 and the counts are left out, never zero. Failures that
             reach the alarm's threshold by themselves are still published. A dry run never
             writes the state.
+
+            CapacityRefusalMinutes is how long control has been refusing new calls because
+            no worker had room: the time from the first refusal to the latest one, or 0
+            after calls found room again. STATE_DIRECTORY holds this too.
             """
             import http.client
             import ipaddress
@@ -2078,14 +2082,24 @@ Resources:
             READY_WORKERS = 'relais_control_pool_workers{state="ready"}'
             POOL_STALE = 'relais_control_pool_sample_stale'
             STORE_LEASE = 'relais_control_store_lease_healthy'
+            REFUSED = 'relais_control_refusals_total{reason="at_capacity"}'
+            PLACED = 'relais_control_calls_total'
             # Only these families are read; a malformed or repeated sample of one of them
             # makes the whole scrape unknown. Other families are not parsed.
-            FAMILIES = {SETUPS, START, 'relais_control_pool_workers', POOL_STALE, STORE_LEASE}
+            FAMILIES = {SETUPS, START, 'relais_control_pool_workers', POOL_STALE, STORE_LEASE, 'relais_control_refusals_total', PLACED}
             WINDOW = 15  # minutes
             # 15 minutes can touch 16 clock minutes. One more keeps a count that reaches the
             # threshold in at least two samples, so one lost publication does not hide it.
             KEPT = WINDOW + 2
             ALARM_FAILURES = 5  # CallSetupFailuresAlarm's threshold in preview.yaml
+            # Refusals are over when more than this many minutes passed without one: 5 if a
+            # call was placed since, because a busy full pool also places a call whenever one
+            # ends. Without a placed call nothing shows that there is room, so callers who
+            # try rarely still count as one period.
+            ROOM_FOUND, NOBODY_CALLED = 5, 15
+            # The most one scrape adds to a period, so that a clock step or lost scrapes
+            # cannot make a short burst look long.
+            MAX_STEP = 120  # seconds
 
 
             def log(message):
@@ -2137,7 +2151,7 @@ Resources:
 
             # Each value read must be in its domain, or the scrape is unknown.
             DOMAINS = {COUNTERS[FAILURES]: whole, COUNTERS[SUCCESSES]: whole,
-                       START: lambda v: math.isfinite(v) and v > 0, READY_WORKERS: whole,
+                       REFUSED: whole, PLACED: whole, START: lambda v: math.isfinite(v) and v > 0, READY_WORKERS: whole,
                        POOL_STALE: flag, STORE_LEASE: flag}
 
 
@@ -2252,6 +2266,53 @@ Resources:
                 return {'CallSetupCountKnown': 0}
 
 
+            def load_refusals(path):
+                """Return the saved refusal period, or None when it is absent or malformed."""
+                keys = {'at', 'start', 'refused', 'placed', 'active', 'since_first', 'since_last', 'room'}
+                try:
+                    data = json.loads(path.read_text())
+                    if set(data) != keys or not all(whole(v) for k, v in data.items() if k != 'start') or not math.isfinite(data['start']):
+                        return None
+                except (OSError, ValueError, TypeError, OverflowError):
+                    return None
+                return data
+
+
+            def observe_refusals(previous, metrics, now):
+                """Return the refusal period after one scrape, or None without both counters.
+
+                `since_first` and `since_last` are the observed seconds since the first and
+                the latest refusal of an active period; `room` is 1 when a call was placed
+                after the latest one. A new control start, or a lower counter where control
+                does not report its start, means that all it counts is new.
+                """
+                if metrics is None or REFUSED not in metrics or PLACED not in metrics:
+                    return None
+                state = {'at': round(now), 'start': metrics.get(START, 0), 'refused': int(metrics[REFUSED]),
+                         'placed': int(metrics[PLACED]), 'active': 0, 'since_first': 0, 'since_last': 0, 'room': 0}
+                if previous is None:
+                    return state
+                step = min(max(state['at'] - previous['at'], 0), MAX_STEP)
+                since_first, since_last = previous['since_first'] + step, previous['since_last'] + step
+                restarted = state['start'] != previous['start'] or any(state[k] < previous[k] for k in ('refused', 'placed'))
+                refused, placed = (0, 0) if restarted else (previous['refused'], previous['placed'])
+                room = int(previous['room'] or state['placed'] > placed)
+                # Whole minutes: the samples are a minute apart, give or take a second.
+                active = previous['active'] and round(since_last / 60) <= (ROOM_FOUND if room else NOBODY_CALLED)
+                if state['refused'] > refused:
+                    since_first, since_last, room, active = since_first if active else 0, 0, 0, 1
+                if active:
+                    state.update(active=1, since_first=since_first, since_last=since_last, room=room)
+                return state
+
+
+            def refusal_gauge(previous, refusals):
+                # The first scrape cannot tell when its refusals happened.
+                if previous is None:
+                    return {}
+                return {'CapacityRefusalMinutes': round((refusals['since_first'] - refusals['since_last']) / 60)}
+
+
             def sample(state, metrics, relay_pair):
                 """Return metric name -> number; an unknown value is left out."""
                 values = {'ProbeHeartbeat': 1}
@@ -2342,6 +2403,13 @@ Resources:
                     if not dry_run and path is not None:
                         save_history(path, history)
                 values.update(setup_gauges(history, current is not None, now))
+                refusals_path = Path(state_dir) / 'refusals.json' if state_dir else None
+                previous = load_refusals(refusals_path) if refusals_path is not None else None
+                refusals = observe_refusals(previous, metrics, now)
+                if refusals is not None:
+                    values.update(refusal_gauge(previous, refusals))
+                    if not dry_run and refusals_path is not None:
+                        save_history(refusals_path, refusals)
                 data = metric_data(stack, values)
                 if dry_run:
                     print(json.dumps({'Namespace': NAMESPACE, 'MetricData': data}, sort_keys=True))
@@ -3621,6 +3689,41 @@ Resources:
       Statistic: Maximum
       ComparisonOperator: GreaterThanOrEqualToThreshold
       Threshold: 5
+      Period: 60
+      EvaluationPeriods: 1
+      TreatMissingData: ignore
+      AlarmActions:
+        Fn::If:
+        - EmailAlerts
+        - - Ref: AlertTopic
+        - Fn::If:
+          - ExistingAlertTopic
+          - - Ref: AlertTopicArn
+          - Ref: AWS::NoValue
+      OKActions:
+        Fn::If:
+        - EmailAlerts
+        - - Ref: AlertTopic
+        - Fn::If:
+          - ExistingAlertTopic
+          - - Ref: AlertTopicArn
+          - Ref: AWS::NoValue
+  CapacityRefusalsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: DefaultAlarms
+    DependsOn: WorkerPool
+    Properties:
+      AlarmDescription: 'Relais: new calls were refused for 15 minutes because no worker that they may use had room. Calls in progress continue.
+        What to do: https://github.com/relaishq/relais/blob/main/deploy/aws/README.md#default-alerts'
+      Namespace: Relais
+      MetricName: CapacityRefusalMinutes
+      Dimensions:
+      - Name: Stack
+        Value:
+          Ref: AWS::StackName
+      Statistic: Maximum
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 15
       Period: 60
       EvaluationPeriods: 1
       TreatMissingData: ignore

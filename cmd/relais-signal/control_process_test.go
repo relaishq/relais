@@ -81,7 +81,7 @@ func startSignalTestCluster(t *testing.T, ctx context.Context, relaySet bool) si
 
 // startSignalTestClusterStore lets a test place a proxy between every process
 // and the dedicated Redis; store maps the Redis address to the one processes use.
-func startSignalTestClusterStore(t *testing.T, ctx context.Context, relaySet bool, store func(string) string) signalTestCluster {
+func startSignalTestClusterStore(t *testing.T, ctx context.Context, relaySet bool, store func(string) string, controlArgs ...string) signalTestCluster {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("standalone signal/control/worker process gate")
@@ -137,7 +137,7 @@ func startSignalTestClusterStore(t *testing.T, ctx context.Context, relaySet boo
 	env = append(env, "RELAIS_CONTROL_WORKER_HELPER=1")
 	sourceChild, source := start("source", executable, "-test.run=^TestControlWorkerProcess$", "--", "-name", "0", "-control", controlURL, "-media", "127.0.0.1:0", "-http", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off")
 	targetChild, target := start("target", executable, "-test.run=^TestControlWorkerProcess$", "--", "-name", "1", "-control", controlURL, "-media", "127.0.0.1:0", "-http", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off")
-	control, _ := start("control", append([]string{filepath.Join(dir, "relais-control"), "-http", controlAddr, "-worker", "0=" + source.HTTP, "-worker", "1=" + target.HTTP}, controlRelays...)...)
+	control, _ := start("control", append([]string{filepath.Join(dir, "relais-control"), "-http", controlAddr, "-worker", "0=" + source.HTTP, "-worker", "1=" + target.HTTP}, append(controlRelays, controlArgs...)...)...)
 	signalAddr, err := clusterprocess.FreeTCP()
 	require.NoError(t, err)
 	certFile := filepath.Join(dir, "signal.pem")

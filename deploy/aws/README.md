@@ -39,7 +39,7 @@ These resources exist with **zero calls**:
 | Explicit subnet address reservations / metadata handle | 4 / 1 | 4 / 1 | No interfaces or running compute |
 | Worker launch template / fixed-size group | 1 / 1 | 1 / 1 | Replaces lost worker instances |
 | IAM instance roles / instance profiles | 5 / 5 | 5 / 5 | Only the profile's hosts use them |
-| CloudWatch alarms / custom metrics | 6 / 8 | 6 / 8 | [Default alerts](#default-alerts); 5 / 7 with a custom worker, none with `EnableDefaultAlarms=false` |
+| CloudWatch alarms / custom metrics | 7 / 9 | 7 / 9 | [Default alerts](#default-alerts); 6 / 8 with a custom worker, none with `EnableDefaultAlarms=false` |
 | SNS topic / email subscription | 0 or 1 / 0 or 1 | 0 or 1 / 0 or 1 | Only with `AlertEmail` |
 
 The second relay adds one more always-on relay instance, one encrypted root
@@ -579,15 +579,17 @@ customer managed key that also allows CloudWatch
 read 2026-12-23).
 
 You receive one message when an alarm fires and one when it clears. A new stack also
-sends up to six healthy (`OK`) messages, one as each alarm gets its first data. The
+sends up to seven healthy (`OK`) messages, one as each alarm gets its first data. The
 one for call setups comes about 15 minutes after control starts. They need no action.
 
 Once a minute, a probe on the control host reads control's private health and
 metrics and publishes numbers to the CloudWatch namespace `Relais`, with the stack
 name as the only dimension. `CallSetupFailures15m` and `CallSetupSuccesses15m` are the
-counts of the last 15 to 17 minutes, not of the last minute: do not add them up. An alert holds the alarm's text, state, threshold and numbers, plus
-the account, region and resource names that AWS adds. It holds no media,
-transcripts, IP addresses, keys or call IDs.
+counts of the last 15 to 17 minutes, not of the last minute: do not add them up.
+`CapacityRefusalMinutes` is the time from the first capacity refusal to the latest one.
+An alert holds the alarm's text, state, threshold and numbers, plus the account, region
+and resource names that AWS adds. It holds no media, transcripts, IP addresses, keys or
+call IDs.
 
 | Alarm | Meaning | Fires when | Time until it fires | What to do |
 | --- | --- | --- | --- | --- |
@@ -596,6 +598,7 @@ transcripts, IP addresses, keys or call IDs.
 | `StoreRequirementAlarm` | The session store does not acknowledge control's lease | `StoreLeaseHealthy` is 0 in the last 6 samples | 6–8 min | Look at the Valkey replication group's status and events. Do not delete or recreate it: it holds the state of live calls |
 | `RelayRedundancyMissingAlarm` | Calls work, but at least one ready worker has only one usable relay, so its calls cannot survive losing that relay. Other workers may still have both | `RelayRedundancy` is 0 in the last 15 samples | 15–17 min | Look at both relay hosts in EC2 and their `relais-relay` journals, then at the worker journals. If you drained a relay on purpose, end the drain. With a custom worker this alarm does not exist, because there is one relay |
 | `CallSetupFailuresAlarm` | Callers reach Relais, but their calls do not start | `CallSetupFailures15m` is 5 or more | 1–3 min after the fifth failure | Read the `relais-control` and `relais-worker` journals. After a worker change, suspect the new worker first |
+| `CapacityRefusalsAlarm` | New calls are refused with 503 `at_capacity`, because no worker that they may use has room below `WorkerCallCap`. Calls in progress continue | `CapacityRefusalMinutes` is 15 or more | 15–18 min after the first refusal; later when callers try rarely | In control's `/status`, compare `pool.demand` with `pool.worker_call_cap` and `pool.ready_workers`. If a worker is missing or draining, bring it back first. If long or forgotten calls hold the slots, end them. Otherwise you need more room: a higher `WorkerCallCap` needs a load test first, and this template has a fixed number of workers. If there is free room, your backend may ask for one full worker (`POST /calls?worker=`): stop doing that. Or control's create journal is full: read the `relais-control` journal |
 | `AlertSignalMissingAlarm` | The probe or the control host is gone, so the other alarms see nothing | No `ProbeHeartbeat` for 6 minutes | about 7–11 min | Look at the control host's EC2 status. If it runs, read the `relais-alerts` journal: a refused or failed publish leaves one line there. No lines at all means that the timer did not start: run `sudo systemctl enable --now relais-alerts.timer` |
 
 Reading a journal or restarting a service needs a shell on the host. The hosts have none by
@@ -619,12 +622,26 @@ read 2026-12-23).
 - **5 failures** is more than one worker replacement can cause twice in 15
   minutes: with the default `WorkerCallCap` of 2, a lost worker has at most two
   setups in progress. With a higher cap, one lost worker can reach 5.
+- **15 minutes** of refusals is 2.5 times the 6 minutes that a replacement worker's
+  boot can wait (180 s for readiness, 180 s for its test call). The rest covers the
+  time that AWS needs to notice the loss and start the instance; that time is not
+  measured yet. A planned drain with a restart is shorter: the worker unit stops
+  within 15 s, and the same 180 s limit is used for readiness. A worker that you keep
+  drained for longer, while callers are refused, does fire the alarm.
+
+**When refusals count as one period.** The time runs from the first refusal to the
+latest one. It returns to 0 when more than 5 minutes pass without a refusal and a call
+was placed in that time: there was room. When no call is placed at all, that limit is
+15 minutes. So a short burst does not fire the alarm, and a few callers who are all
+refused do. The probe counts only time that it observed: one sample adds at most 2
+minutes, so lost samples can delay the alarm. A control restart does not reset the
+time; a replaced control host starts it again.
 
 **What missing data means for each alarm.** `AlertSignalMissingAlarm` treats it as a
-failure, because silence is the thing it looks for. The other five keep
+failure, because silence is the thing it looks for. The other six keep
 their last state (`ignore`): silence does not show that control, a worker,
 a relay or the store failed, and it must not clear an alarm that is on. So a lost
-control host gives one alert, not six. For the first 15 minutes after creation, a
+control host gives one alert, not seven. For the first 15 minutes after creation, a
 [warm-up](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarm-warm-up.html)
 keeps the missing-signal alarm quiet until its first six minutes of data exist.
 
@@ -642,18 +659,16 @@ they can stay in the count longer than 17 minutes.
 
 **What these alarms do not tell you:**
 
-- **A full deployment raises no alarm.** Workers that are at `WorkerCallCap` are still
-  ready, and a capacity refusal asks the caller to retry, so it is not a failed
-  setup. In `lean` with the default cap, four long calls fill both workers and every
-  new call is refused while all alarms are healthy. Watch your own callers' 503
-  `at_capacity` responses.
+- `CapacityRefusalsAlarm` does not fire when refusals are more than 5 minutes apart
+  while other calls are placed between them, or more than 15 minutes apart when no
+  call is placed. Workers that are full while nobody is refused raise no alarm.
 - One good sample resets the count of bad ones. A control that fails and recovers
   every few minutes may not fire an alarm.
 - With few callers, five failures in 15 minutes may never happen.
 - No worker or no store also makes control unavailable, so two alerts can arrive
   for one cause. Start with the more specific one.
-- If control's metrics are unreadable while its health answers, the worker, store and
-  setup alarms keep their last state. Only `CallSetupCountKnown` shows it.
+- If control's metrics are unreadable while its health answers, the worker, store,
+  setup and capacity alarms keep their last state. Only `CallSetupCountKnown` shows it.
 - Release 0.5.0 does not publish `StoreLeaseHealthy` or `CallSetupFailures15m`. With
   that release those two alarms stay in `INSUFFICIENT_DATA`, and a store outage
   shows as `ControlUnavailableAlarm` alone.
@@ -662,8 +677,8 @@ they can stay in the count longer than 17 minutes.
 - The probe is on the control host. It does not test the load balancer, DNS, your
   certificate or media from outside.
 
-**Cost.** Two relays give 6 alarms, 8 custom metrics and one `PutMetricData` request
-per minute; one relay gives 5 alarms and 7 metrics. Release 0.5.0 publishes three
+**Cost.** Two relays give 7 alarms, 9 custom metrics and one `PutMetricData` request
+per minute; one relay gives 6 alarms and 8 metrics. Release 0.5.0 publishes three
 metrics fewer. See the [CloudWatch prices](https://aws.amazon.com/cloudwatch/pricing/).
 
 ### Connect or change a destination
