@@ -756,9 +756,11 @@ func run() (err error) {
 		if err := validateModelBridgeFlags(flag.CommandLine); err != nil {
 			return err
 		}
-		// No child process may inherit a real model key (ADR 0021).
-		if err := os.Unsetenv("RELAIS_MODEL_API_KEY"); err != nil {
-			return err
+		// No child process may inherit a real model key or TURN server (ADR 0021).
+		for _, name := range []string{"API_KEY", "TURN_URL", "TURN_USERNAME", "TURN_CREDENTIAL"} {
+			if err := os.Unsetenv("RELAIS_MODEL_" + name); err != nil {
+				return err
+			}
 		}
 	}
 	if *relayDrain && (*workerRestart || *relayLoss || *relayLossProcesses || *relayLossNetns || *relayStandby || *relayRestart || *terminate || *pauseWorker || *bufferOn || *compareBuffer || *storeStall != "" || *scenario != "" || *releasePair || *topologyOption != "loopback" || workerdriver.IsCustom(selectedWorker.Agent)) {

@@ -195,11 +195,15 @@ func startModelRig(t *testing.T, adapter realtime.Adapter, cfg modelRigConfig) m
 	return modelRig{h: h, store: store}
 }
 
-func gptAdapter(t *testing.T, url string) *gptlive.Adapter {
+func gptAdapter(t *testing.T, url string, options ...func(*gptlive.Config)) *gptlive.Adapter {
 	t.Helper()
 	endpoint, err := realtime.LoopbackTestEndpoint(url)
 	require.NoError(t, err)
-	a, err := gptlive.New(gptlive.Config{Endpoint: endpoint, Key: realtime.NewKey(modelTestKey), CloseTimeout: 2 * time.Second})
+	cfg := gptlive.Config{Endpoint: endpoint, Key: realtime.NewKey(modelTestKey), CloseTimeout: 2 * time.Second}
+	for _, option := range options {
+		option(&cfg)
+	}
+	a, err := gptlive.New(cfg)
 	require.NoError(t, err)
 	return a
 }

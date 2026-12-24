@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
@@ -93,6 +94,9 @@ type Options struct {
 	// AnswerCandidates, when set, replace every candidate in the answer, so
 	// the only way to reach the fake is a peer-reflexive candidate.
 	AnswerCandidates []string
+	// ICETCP also offers a passive ICE-TCP host candidate (RFC 6544), as
+	// GPT-Live does; NoUDP then leaves only that one.
+	ICETCP, NoUDP bool
 	// Generation, when set, is read at the moment each create arrives, so a
 	// test can compare the durable generation with the request.
 	Generation func() uint64
@@ -142,6 +146,7 @@ type Server struct {
 	opts Options
 	http *httptest.Server
 	api  *webrtc.API
+	tcp  ice.TCPMux // nil without Options.ICETCP
 
 	mu                    sync.Mutex
 	requests              int
@@ -204,7 +209,21 @@ func New(opts Options) (*Server, error) {
 	se.SetIncludeLoopbackCandidate(true)
 	se.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-	s := &Server{opts: opts, audio: map[int][]AudioPacket{}, spoken: map[int][]time.Time{}, video: map[int][]VideoPacket{}, videoSSRC: map[int]uint32{}, closed: make(chan struct{}), api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))}
+	var tcp ice.TCPMux
+	if opts.ICETCP {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		tcp = webrtc.NewICETCPMux(logging.NewDefaultLoggerFactory().NewLogger("ice"), listener, 64)
+		se.SetICETCPMux(tcp)
+		types := []webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeTCP4}
+		if opts.NoUDP {
+			types = types[1:]
+		}
+		se.SetNetworkTypes(types)
+	}
+	s := &Server{opts: opts, tcp: tcp, audio: map[int][]AudioPacket{}, spoken: map[int][]time.Time{}, video: map[int][]VideoPacket{}, videoSSRC: map[int]uint32{}, closed: make(chan struct{}), api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))}
 	s.http = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
 	s.http.Config.ConnState = func(_ net.Conn, st http.ConnState) {
 		if st == http.StateNew {
@@ -229,6 +248,9 @@ func (s *Server) Close() {
 	s.mu.Unlock()
 	for _, pc := range peers {
 		_ = pc.Close()
+	}
+	if s.tcp != nil {
+		_ = s.tcp.Close()
 	}
 	s.speaking.Wait()
 }
@@ -300,6 +322,19 @@ func (s *Server) Video(create int) []VideoPacket {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]VideoPacket(nil), s.video[create]...)
+}
+
+// Path is the caller-side end of the network path that a create's session
+// uses, as "relay udp" or "prflx tcp"; "" before ICE selects one.
+func (s *Server) Path(create int) string {
+	s.mu.Lock()
+	pc := s.peers[create-1]
+	s.mu.Unlock()
+	pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil {
+		return ""
+	}
+	return pair.Remote.Typ.String() + " " + pair.Remote.Protocol.String()
 }
 
 // SendRTCP sends the adapter one compound packet from the create'th session

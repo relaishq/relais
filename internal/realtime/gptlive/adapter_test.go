@@ -576,10 +576,10 @@ func TestPeerReflexiveCandidatesAreFiltered(t *testing.T) {
 	})
 	t.Run("public-only filter refuses the loopback source", func(t *testing.T) {
 		h := newHarness(t, gptlivefake.Options{AnswerCandidates: answer}, Config{OpenTimeout: 2 * time.Second})
-		api, err := newAPI(true, func(ip net.IP) bool {
+		api, err := newAPI(h.adapter.cfg, func(ip net.IP) bool {
 			a, ok := netip.AddrFromSlice(ip)
 			return ok && realtime.PublicUnicast(a)
-		}, nil)
+		}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

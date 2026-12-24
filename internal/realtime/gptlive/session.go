@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +26,7 @@ type session struct {
 	providerID   string
 	errorCode    func(errorBody) string
 
+	turn   *turnDialer // nil without a TURN server
 	pc     *webrtc.PeerConnection
 	dc     *webrtc.DataChannel
 	track  *webrtc.TrackLocalStaticRTP
@@ -74,23 +76,32 @@ func (o offset) header(p realtime.Packet) rtp.Header {
 	return rtp.Header{Version: 2, SequenceNumber: uint16(p.Seq) + o.seq, Timestamp: p.RTPTime + o.ts, Marker: p.Marker}
 }
 
-func (a *Adapter) newSession(req realtime.OpenRequest, sink realtime.Sink) (*session, error) {
+func (a *Adapter) newSession(ctx context.Context, req realtime.OpenRequest, sink realtime.Sink) (*session, error) {
 	api := a.api
-	if req.Video != nil {
+	var turn *turnDialer
+	var peer webrtc.Configuration
+	if a.cfg.TURN.Enabled() {
+		turn = newTURNDialer(ctx, a.cfg.TURN)
+		peer = turn.configuration()
+	}
+	if req.Video != nil || turn != nil {
 		var err error
-		if api, err = newAPI(a.cfg.Endpoint.Loopback(), a.cfg.Endpoint.AllowedRemote, req.Video); err != nil {
+		if api, err = newAPI(a.cfg, a.cfg.Endpoint.AllowedRemote, req.Video, turn); err != nil {
 			return nil, err
 		}
 	}
-	pc, err := api.NewPeerConnection(webrtc.Configuration{})
+	pc, err := api.NewPeerConnection(peer)
 	if err != nil {
 		return nil, err
 	}
 	s := &session{
-		scope: req.Scope, video: req.Video, sink: sink, logger: a.cfg.Logger, closeTimeout: a.cfg.CloseTimeout, errorCode: a.errorCode, pc: pc,
+		scope: req.Scope, video: req.Video, sink: sink, logger: a.cfg.Logger, closeTimeout: a.cfg.CloseTimeout, errorCode: a.errorCode, turn: turn, pc: pc,
 		audio: make(chan realtime.Packet, audioQueuePackets), opened: make(chan struct{}), ready: make(chan struct{}),
 		failed: make(chan *realtime.Failure, 1), closed: make(chan struct{}), dcDone: make(chan struct{}), done: make(chan struct{}),
 		audioOffset: newOffset(), videoOffset: newOffset(),
+	}
+	if turn != nil {
+		turn.ended = func() { go s.peerEnded() }
 	}
 	if s.track, err = webrtc.NewTrackLocalStaticRTP(opusCapability, "audio", "relais-model"); err == nil {
 		var sender *webrtc.RTPSender
@@ -199,7 +210,8 @@ func drainReceiverRTCP(r *webrtc.RTPReceiver) {
 }
 
 // offer returns a fully gathered offer: Pion then writes every candidate and
-// a=end-of-candidates.
+// a=end-of-candidates. An offer without a candidate can reach no model, so it
+// fails here, before a create that the vendor bills.
 func (s *session) offer(ctx context.Context, ungathered bool) (string, *realtime.Failure) {
 	offer, err := s.pc.CreateOffer(nil)
 	if err != nil {
@@ -218,9 +230,22 @@ func (s *session) offer(ctx context.Context, ungathered bool) (string, *realtime
 	select {
 	case <-gathered:
 	case <-ctx.Done():
-		return "", realtime.NewFailure(realtime.ReasonNetwork, "ice_gathering")
+		return "", s.noCandidate("ice_gathering")
 	}
-	return s.pc.LocalDescription().SDP, nil
+	sdp := s.pc.LocalDescription().SDP
+	if !strings.Contains(sdp, "a=candidate:") {
+		return "", s.noCandidate("no_local_candidate")
+	}
+	return sdp, nil
+}
+
+// noCandidate is the failure of a leg without a local candidate: with a TURN
+// server, the step at which that server failed.
+func (s *session) noCandidate(code string) *realtime.Failure {
+	if s.turn != nil {
+		code = s.turn.code.Load().(string)
+	}
+	return realtime.NewFailure(realtime.ReasonNetwork, code)
 }
 
 // connect applies the answer and waits, under the open deadline, for the data
@@ -239,6 +264,9 @@ func (s *session) connect(ctx context.Context, raw string, endpoint realtime.End
 	case f := <-s.failed:
 		return f
 	case <-ctx.Done():
+		if st := s.pc.ICEConnectionState(); st == webrtc.ICEConnectionStateNew || st == webrtc.ICEConnectionStateChecking {
+			return realtime.NewFailure(realtime.ReasonNetwork, "ice_timeout") // no network path to the model
+		}
 		return realtime.NewFailure(realtime.ReasonNetwork, "datachannel_timeout")
 	}
 	if commandBeforeStarted {
@@ -431,6 +459,15 @@ func (s *session) abort() {
 	s.finished = true
 	s.mu.Unlock()
 	s.doneOnce.Do(func() { close(s.done) })
+	if s.turn != nil {
+		// Pion's close waits for an open TURN request. Only a gathered leg can
+		// have reached the vendor, which then learns of the end through it.
+		if s.pc.ICEGatheringState() != webrtc.ICEGatheringStateComplete {
+			s.turn.close()
+		}
+		go s.closePeer()
+		return
+	}
 	s.closePeer()
 }
 

@@ -581,6 +581,8 @@ func TestScanCommandWaitsForACompleteRead(t *testing.T) {
 func TestCommandsRunWithoutSecretEnvironment(t *testing.T) {
 	secrets := map[string]string{
 		"RELAIS_MODEL_API_KEY":         "modelKEYCANARY",
+		"RELAIS_MODEL_TURN_CREDENTIAL": "turnCREDENTIALCANARY",
+		"RELAIS_MODEL_TURN_USERNAME":   "turnUSERNAMECANARY",
 		"RELAIS_SESSIONSTORE_KEY":      "storeKEYCANARY",
 		"RELAIS_SESSIONSTORE_OLD_KEYS": "oldKEYSCANARY",
 		"RELAIS_WORKER_CREDENTIAL":     "credentialCANARY",

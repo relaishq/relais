@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/sdp/v3"
+	"github.com/pion/transport/v4"
 	"github.com/pion/webrtc/v4"
 	"github.com/relaishq/relais/internal/realtime"
 )
@@ -88,7 +90,17 @@ type Config struct {
 	OpenTimeout time.Duration
 	// CloseTimeout bounds the wait for session.closed and its final usage.
 	CloseTimeout time.Duration
-	Logger       *slog.Logger
+	// TURN, when set, carries every model leg through the operator's TURN
+	// server and nothing else.
+	TURN realtime.TURN
+	// ICETCP lets a leg also connect to a passive TCP candidate in the
+	// vendor's answer; the offer stays the same. New refuses it together with
+	// TURN, which it would go around.
+	ICETCP bool
+	// Net, when set, replaces the host's network for ICE sockets; a test
+	// blocks UDP with it. Active TCP and the TURN connection do not use it.
+	Net    transport.Net
+	Logger *slog.Logger
 }
 
 // testVariant breaks one part of the documented contract, so tests can show
@@ -114,7 +126,7 @@ type Adapter struct {
 var errConfig = errors.New("gptlive: invalid configuration")
 
 func New(cfg Config) (*Adapter, error) {
-	if !cfg.Endpoint.Valid() || cfg.Key.Empty() {
+	if !cfg.Endpoint.Valid() || cfg.Key.Empty() || cfg.TURN.Enabled() && cfg.ICETCP {
 		return nil, errConfig
 	}
 	if cfg.Model == "" {
@@ -129,7 +141,7 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	api, err := newAPI(cfg.Endpoint.Loopback(), cfg.Endpoint.AllowedRemote, nil)
+	api, err := newAPI(cfg, cfg.Endpoint.AllowedRemote, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -138,8 +150,9 @@ func New(cfg Config) (*Adapter, error) {
 
 // newAPI builds the model leg's WebRTC stack. remote filters every remote
 // candidate the ICE agent learns, from the answer or from inbound checks.
-// video, when set, is the one H.264 format the leg offers.
-func newAPI(loopback bool, remote func(net.IP) bool, video *realtime.VideoFormat) (*webrtc.API, error) {
+// video, when set, is the one H.264 format the leg offers; turn, when set,
+// is the session's TURN connection.
+func newAPI(cfg Config, remote func(net.IP) bool, video *realtime.VideoFormat, turn *turnDialer) (*webrtc.API, error) {
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: opusCapability, PayloadType: 111}, webrtc.RTPCodecTypeAudio); err != nil {
 		return nil, err
@@ -157,12 +170,25 @@ func newAPI(loopback bool, remote func(net.IP) bool, video *realtime.VideoFormat
 	}
 	se := webrtc.SettingEngine{}
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
 	se.SetRemoteIPFilter(remote)
-	if loopback {
+	types := []webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6}
+	if cfg.ICETCP {
+		types = append(types, webrtc.NetworkTypeTCP4, webrtc.NetworkTypeTCP6)
+	}
+	if cfg.Endpoint.Loopback() {
 		se.SetIncludeLoopbackCandidate(true)
 		se.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
-		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+		types = slices.DeleteFunc(types, func(t webrtc.NetworkType) bool {
+			return t == webrtc.NetworkTypeUDP6 || t == webrtc.NetworkTypeTCP6
+		})
+	}
+	se.SetNetworkTypes(types)
+	if cfg.Net != nil {
+		se.SetNet(cfg.Net)
+	}
+	if turn != nil {
+		se.SetICEProxyDialer(turn)
+		se.SetRelayAcceptanceMinWait(0) // no other path is coming; Pion's default is 2 s
 	}
 	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(registry), webrtc.WithSettingEngine(se)), nil
 }
@@ -205,7 +231,7 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	ctx, cancel := context.WithTimeout(ctx, a.cfg.OpenTimeout)
 	defer cancel()
 
-	s, err := a.newSession(req, sink)
+	s, err := a.newSession(ctx, req, sink)
 	if err != nil {
 		return nil, a.refuse(req.Scope, realtime.NewFailure(realtime.ReasonNetwork, "peer_setup"))
 	}
@@ -213,6 +239,27 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	if f != nil {
 		s.abort()
 		return nil, a.refuse(req.Scope, f)
+	}
+	if s.turn != nil {
+		// The offer's only candidate lives on the TURN connection: without it
+		// the create would start a billed session that nothing can reach.
+		host := req.Authorize
+		req.Authorize = func() error {
+			if s.turn.lost.Load() {
+				return errTURNLost
+			}
+			if host != nil {
+				if err := host(); err != nil {
+					return err
+				}
+			}
+			// The host can wait for its own lock. It has then counted a create
+			// that is not sent, which errs on the side of spending less.
+			if s.turn.lost.Load() {
+				return errTURNLost
+			}
+			return nil
+		}
 	}
 	id, answer, f := a.create(ctx, req, vendor, offer)
 	if f != nil {
@@ -366,8 +413,8 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 	gated.seal()
 	if err != nil {
 		switch {
-		case gated.refused.Load():
-			return "", "", realtime.NewFailure(realtime.ReasonNetwork, "not_authorized")
+		case gated.refused.Load() != nil:
+			return "", "", realtime.NewFailure(realtime.ReasonNetwork, *gated.refused.Load())
 		case errors.Is(err, realtime.ErrRedirect):
 			return "", "", realtime.NewFailure(realtime.ReasonRejected, "redirect_refused")
 		case wrote.Load():
@@ -409,19 +456,29 @@ type authorizedBody struct {
 	r         io.Reader
 	authorize func() error
 	once      sync.Once
-	refused   atomic.Bool
+	refused   atomic.Pointer[string] // the internal code
 	sealed    atomic.Bool
 }
 
-var errNotAuthorized = errors.New("gptlive: create not authorized")
+var (
+	errNotAuthorized = errors.New("gptlive: create not authorized")
+	errTURNLost      = errors.New("gptlive: the TURN connection ended before the create")
+)
 
 func (b *authorizedBody) Read(p []byte) (int, error) {
 	b.once.Do(func() {
-		if b.authorize != nil && b.authorize() != nil {
-			b.refused.Store(true)
+		if b.authorize == nil {
+			return
+		}
+		if err := b.authorize(); err != nil {
+			code := "not_authorized"
+			if errors.Is(err, errTURNLost) {
+				code = "turn_lost"
+			}
+			b.refused.Store(&code)
 		}
 	})
-	if b.refused.Load() || b.sealed.Load() {
+	if b.refused.Load() != nil || b.sealed.Load() {
 		return 0, errNotAuthorized
 	}
 	return b.r.Read(p)

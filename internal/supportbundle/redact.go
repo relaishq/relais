@@ -18,7 +18,7 @@ const (
 
 // secretName matches a setting, flag, header or JSON field that holds a
 // secret. It is deliberately broad: removing a harmless value costs little.
-var secretName = `[a-z0-9_.-]*(?:password|passwd|secret|token|credential|signature|authorization|api[_-]?key|apikey|access[_-]?key|private[_-]?key|sessionstore[_-]?(?:old[_-]?)?keys?)[a-z0-9_.-]*`
+var secretName = `[a-z0-9_.-]*(?:password|passwd|secret|token|credential|turn[_-]?username|signature|authorization|api[_-]?key|apikey|access[_-]?key|private[_-]?key|sessionstore[_-]?(?:old[_-]?)?keys?)[a-z0-9_.-]*`
 
 var (
 	secretNamePattern = regexp.MustCompile(`(?i)^` + secretName + `$`)
