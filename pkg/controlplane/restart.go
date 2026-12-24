@@ -1356,6 +1356,8 @@ type pendingCreate struct {
 	reserved  bool
 	unmatched bool // last index observation had no matching claim
 	settled   bool // a definite reply only needs a background journal clear
+	lost      bool // the worker's reply was lost while the caller still waited
+	hungUp    bool // the caller itself ended the request
 }
 
 func (p *Plane) unknownCreateReservations(worker *registration) int {
@@ -1395,6 +1397,7 @@ func (p *Plane) finishDispatchedCreate(key string, worker *registration, placed 
 	if intent.Disposition == "" {
 		if local != nil {
 			local.active = false
+			local.lost = !errors.Is(cause, context.Canceled)
 		}
 		p.restart.mu.Unlock()
 		if intent.Binding != "" {
@@ -1406,6 +1409,7 @@ func (p *Plane) finishDispatchedCreate(key string, worker *registration, placed 
 	// worker reply, even if the journal acknowledgement is lost.
 	if local != nil {
 		local.reserved = false
+		local.hungUp = errors.Is(cause, context.Canceled)
 	}
 	p.restart.mu.Unlock()
 	_ = p.saveCreateDisposition(key, intent)
