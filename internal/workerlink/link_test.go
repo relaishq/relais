@@ -251,9 +251,19 @@ func TestCanceledCommandKeepsLink(t *testing.T) {
 	}
 	cancel()
 	err := <-result
+	slots := func() int { peer.mu.Lock(); defer peer.mu.Unlock(); return len(peer.pending) }
+	held := slots()
 	peer.writeMu.Unlock()
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled command: %v", err)
+	}
+	if held != 1 {
+		t.Fatalf("a command that still waits for the writer holds %d slots, want 1", held)
+	}
+	for deadline := time.Now().Add(5 * time.Second); slots() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the written command did not give its slot back")
+		}
 	}
 	req, _ := http.NewRequest(http.MethodGet, "http://worker/status", nil)
 	resp, err := peer.RoundTrip(req)
