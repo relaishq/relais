@@ -282,8 +282,9 @@ func placeCall(t *testing.T, client *http.Client, s signalTestCluster, offer, id
 // TestDefaultAlertSignalDrills drives one real fault per default-alert class
 // through relay, worker, control and signal processes. For each fault the
 // shipped probe's numbers must reach exactly the expected set within
-// probeBound, so no other alarm sees it, and the support bundle must name the
-// cause. Two classes have no drill here: a stopped probe needs systemd, so
+// probeBound, and the support bundle must name the cause. Some faults also
+// belong to the control alarm, because calls cannot start: a lost store and no
+// placeable worker. Two classes have no drill here: a stopped probe needs systemd, so
 // deploy/aws/tests/boot-test.py stops the shipped timer, and failed activation
 // is not part of the preview template.
 func TestDefaultAlertSignalDrills(t *testing.T) {
@@ -404,7 +405,7 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	numbers["PlaceableWorkers"], numbers["RelayRedundancy"] = 2, 0
 	await("store recovered", fault)
 
-	// One of two workers dies: no alarm's number reaches its threshold.
+	// One of two workers dies: this adds no number that reaches a threshold.
 	fault = time.Now()
 	require.NoError(t, s.workers[0].SignalGroup(syscall.SIGKILL))
 	<-s.workers[0].Done()

@@ -591,29 +591,31 @@ masterauth {self.passwords['admin']}
         status = json.loads(self.control_get('/status'))
         placeable = {w['name'] for w in status['workers'] or [] if not (w['draining'] or w['recovering'] or w['dead'])}
         return (self.control_state() == 'serving' and self.lease() == ['1']
-                and placeable == {'w1', 'w2'} and status['pool']['ready_workers'] == 2)
+                and placeable == {'w1', 'w2'} and status['pool']['ready_workers'] == 2 and not status['pool']['stale'])
 
     def shown(self, unit):
         """The unit's state in systemd. Its start times and Python's monotonic clock are the same clock."""
         text = subprocess.check_output(['systemctl', 'show', unit, '-p', 'ActiveState,SubState,Result,InactiveExitTimestampMonotonic'], text=True)
         return dict(line.split('=', 1) for line in text.splitlines())
 
-    def fault(self, name, action, undo, state, units=(), during=lambda: None):
+    def fault(self, name, action, undo, state, units=(), during=lambda: True):
         """Arm a host timer that undoes the fault, cause it, and then only watch."""
         self.wait(self.whole, 'healthy before: ' + name, seconds=45)
+        for unit in units:
+            assert self.shown(unit)['ActiveState'] == 'active', unit + ' is not active before ' + name
         undo_unit = 'relais-test-undo-' + name
         self.undos.append(undo_unit)
         start = time.monotonic()
         # The default timer accuracy is one minute, so a drill must set it. The
         # service stays after it exits, so that its result can be read.
-        subprocess.run(['systemd-run', '--unit=' + undo_unit, '--remain-after-exit', '--on-active=12s',
+        subprocess.run(['systemd-run', '--unit=' + undo_unit, '--remain-after-exit', '--on-active=20s',
                         '--timer-property=AccuracySec=100ms', *undo], check=True)
         subprocess.run(action, check=True)
         self.wait(lambda: self.control_state() == state, name + ' shows ' + state)
         # A stopped unit stays stopped: Restart=on-failure would act after 5 s.
         time.sleep(max(0, start + 8 - time.monotonic()))
         assert self.control_state() == state, name + ' ended before its undo'
-        during()
+        self.wait(during, name + ' has its effect', seconds=8)
         for unit in units:
             active = self.shown(unit)['ActiveState']
             # A waiting standby exits 1 on a stop, which systemd shows as failed.
@@ -622,7 +624,7 @@ masterauth {self.passwords['admin']}
         self.wait(lambda: self.shown(undo_unit)['SubState'] == 'exited', 'host timer ran the undo: ' + name, seconds=45)
         undone = self.shown(undo_unit)
         ran = int(undone['InactiveExitTimestampMonotonic'])
-        assert undone['Result'] == 'success' and ran >= (start + 12) * 1e6, name + ' ended before its undo'
+        assert undone['Result'] == 'success' and ran >= (start + 20) * 1e6, name + ' ended before its undo'
         self.wait(self.whole, 'control and both workers are back: ' + name, seconds=45)
         for unit in units:
             back = self.shown(unit)
@@ -664,7 +666,7 @@ masterauth {self.passwords['admin']}
         after = self.bundle('probe-stopped')
         states = [re.findall(r'^relais-alerts\.timer: .*\bActiveState=(\w+)', text, re.M) for text in (before, after)]
         assert states == [['active'], ['inactive']], 'the bundle shows the alert timer as ' + str(states)
-        assert '"ProbeHeartbeat"' in before, 'the bundle has no output of the alert probe'
+        assert all('"ProbeHeartbeat"' in text for text in (before, after)), 'the bundle has no output of the alert probe'
         print('PASS: fault alert-timer: the support bundle shows the stopped timer and the last probe output')
 
     def faults(self):
@@ -687,8 +689,7 @@ masterauth {self.passwords['admin']}
                          'meta skuid "relais-control" tcp dport { ' + ports + ' } counter drop\n}\n}\n')
         def dropped():
             table = subprocess.check_output(['nft', 'list', 'table', 'inet', 'relais_drill'], text=True)
-            assert int(re.search(r'counter packets (\d+)', table)[1]) > 0, 'the filter dropped no packet'
-            assert self.lease() == ['0'], 'control still has its store lease'
+            return int(re.search(r'counter packets (\d+)', table)[1]) > 0 and self.lease() == ['0']
         self.fault('store-drop', ['nft', '-f', str(rules)], ['nft', 'delete', 'table', 'inet', 'relais_drill'],
                    'control_unavailable', during=dropped)
         self.stopped_probe()
@@ -823,8 +824,13 @@ masterauth {self.passwords['admin']}
         print('Redacted failure report: ' + str(path), flush=True)
 
     def close(self):
-        # First: an armed undo would start the units that this stops.
-        self.end_undos()
+        try:
+            # First: an armed undo would start the units that teardown stops.
+            self.end_undos()
+        finally:
+            self.teardown()
+
+    def teardown(self):
         unit_order = ['relais-test-' + n + '.service' for n in
                       ('signal', 'worker-two', 'worker', 'control', 'relay-two-standby', 'relay-two', 'relay-standby', 'relay')]
         for unit in unit_order + ['relais-alerts.timer', 'relais-alerts.service', 'relais-prepare.service']:
