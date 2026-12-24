@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/netip"
 	"strings"
 	"sync"
@@ -138,6 +139,9 @@ type restartState struct {
 	// worker with no registration. Guarded by mu.
 	unlinkedSince map[string]time.Time
 	cleanups      map[string]*call // guarded by the plane registry lock, independent of live calls
+	// staleIntents maps the token of each finished operation whose call left
+	// before its intent was deleted to the session ID. Registry lock.
+	staleIntents map[string]string
 }
 
 func randomToken() string {
@@ -1218,25 +1222,48 @@ func (p *Plane) finishIntent(c *call) {
 	if pending {
 		return
 	}
-	if p.controlAuthority() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if p.restart.store.DeleteControlIntent(ctx, c.id, c.intent.Token) == nil {
-			c.intent = nil
-			return
-		}
+	if p.controlAuthority() && p.deleteIntent(context.Background(), c.id, c.intent.Token) == nil {
+		c.intent = nil
+		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.calls[c.id] == nil || c.forgottenDuringCleanup {
-		// The call has ended and nothing else reaches it. Keep it for the
-		// terminal cleanup, which retries until the intent is cleared.
-		c.stateMu.Lock()
-		c.lossLease = c.lease
-		c.stateMu.Unlock()
-		c.hungUp.Store(true)
-		c.cleanupPending = true
-		p.calls[c.id] = c
+	if p.calls[c.id] != c || c.forgottenDuringCleanup {
+		// Nothing reaches this call any more. A successor can own its ID, so
+		// only the delete is retried, by token.
+		if p.restart.staleIntents == nil {
+			p.restart.staleIntents = make(map[string]string)
+		}
+		p.restart.staleIntents[c.intent.Token] = c.id
+		c.intent = nil
+	}
+}
+
+func (p *Plane) deleteIntent(ctx context.Context, id, token string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return p.restart.store.DeleteControlIntent(ctx, id, token)
+}
+
+// retryStaleIntents stops at the first store failure until the next pass. A
+// token that a newer operation replaced is already gone.
+func (p *Plane) retryStaleIntents(ctx context.Context) {
+	if p.restart == nil {
+		return
+	}
+	p.mu.Lock()
+	stale := maps.Clone(p.restart.staleIntents)
+	p.mu.Unlock()
+	for token, id := range stale {
+		if !p.controlAuthority() {
+			return
+		}
+		if err := p.deleteIntent(ctx, id, token); err != nil && !errors.Is(err, sessionstore.ErrLeaseLost) {
+			return
+		}
+		p.mu.Lock()
+		delete(p.restart.staleIntents, token)
+		p.mu.Unlock()
 	}
 }
 

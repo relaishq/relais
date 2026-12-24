@@ -300,7 +300,7 @@ func (f *intentDeleteFault) DeleteControlIntent(ctx context.Context, id, token s
 }
 
 // The hangup ended the call, but the store did not delete its intent. Control
-// retries the delete. The call counts as ended while it waits.
+// retries the delete. The call itself has left while it waits.
 func TestHangupRetriesIntentDelete(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -360,18 +360,12 @@ func TestHangupRetriesIntentDelete(t *testing.T) {
 				moves, err := p.Drain(t.Context(), "a")
 				require.NoError(t, err)
 				require.Empty(t, moves)
-				err = p.End(t.Context(), id)
-				fault.armed = false
-				if tc.pending == "attached" {
-					require.ErrorIs(t, err, ErrUnknownCall)
-					p.reconcileOwnership(t.Context()) // settles the older cleanup
-				} else {
-					require.NoError(t, err, "the call has already ended")
-				}
-				c.cleanupAfter = time.Time{}
+				require.ErrorIs(t, p.End(t.Context(), id), ErrUnknownCall, "the call has already ended")
 				p.reconcileOwnership(t.Context())
-				_, err = p.lookup(id)
-				require.ErrorIs(t, err, ErrUnknownCall, "one retry is enough")
+				require.Len(t, p.restart.staleIntents, 1, "a failed retry is kept")
+				fault.armed = false
+				p.reconcileOwnership(t.Context())
+				require.Empty(t, p.restart.staleIntents)
 				requireSettled(t, p, id, 0)
 			})
 		})
@@ -416,10 +410,63 @@ func TestMoveOfEndedCallRetriesIntentDelete(t *testing.T) {
 				intents, err := fault.ControlIntents(t.Context())
 				require.NoError(t, err)
 				require.Len(t, intents, 1)
-				require.Contains(t, planeMetricsBody(p), "relais_control_active_calls 0\n")
+				if !paused {
+					// Without its lease, control cannot settle the call yet.
+					require.Contains(t, planeMetricsBody(p), "relais_control_active_calls 0\n")
+				}
 				fault.armed = false
 				requireSettled(t, p, id, 0)
 			})
 		})
 	}
+}
+
+// Another worker owns the session when the move finds that its source has lost
+// it. The retry must touch only the old intent, never the successor.
+func TestIntentRetryKeepsSuccessor(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		p, a, _, _ := setup(t)
+		p.store, a.store = store, store
+		authorizeLongControl(t, p)
+		id, _, err := p.Create(t.Context(), "offer", "a")
+		require.NoError(t, err)
+		c, err := p.lookup(id)
+		require.NoError(t, err)
+		fault := &intentDeleteFault{ControlStore: p.restart.store, armed: true}
+		p.restart.store = fault
+		var successor sessionstore.Lease
+		p.workers["a"].worker = &endedExportWorker{a, func(string) {
+			successor, err = store.Transfer(t.Context(), c.lease, p.ownerID(p.workers["b"]), time.Minute)
+			require.NoError(t, err)
+			c.rememberLease(successor) // as a status read does
+		}}
+		_, err = p.Move(t.Context(), id, "b")
+		require.ErrorIs(t, err, mediaworker.ErrUnknownSession)
+		require.Len(t, p.restart.staleIntents, 1)
+
+		// The successor comes back to the registry and starts an operation of
+		// its own before the retry.
+		p.adoptCreatedCall(successor, "")
+		live, err := p.lookup(id)
+		require.NoError(t, err)
+		require.False(t, live.hungUp.Load())
+		fault.armed = false
+		p.reconcileOwnership(t.Context())
+		require.Empty(t, p.restart.staleIntents)
+		live.mu.Lock()
+		err = p.beginIntent(t.Context(), live, "move", successor)
+		live.mu.Unlock()
+		require.NoError(t, err, "the old intent no longer blocks the successor")
+		p.mu.Lock()
+		p.restart.staleIntents["replaced"] = id
+		p.mu.Unlock()
+		p.reconcileOwnership(t.Context())
+		require.Empty(t, p.restart.staleIntents, "a replaced token is settled")
+		intents, err := fault.ControlIntents(t.Context())
+		require.NoError(t, err)
+		require.Len(t, intents, 1, "the successor keeps its own intent")
+		current, err := store.Get(t.Context(), id)
+		require.NoError(t, err)
+		require.True(t, sameTenure(current, successor), "the successor keeps its lease")
+	})
 }
