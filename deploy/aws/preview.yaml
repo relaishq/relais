@@ -2092,11 +2092,14 @@ Resources:
             # threshold in at least two samples, so one lost publication does not hide it.
             KEPT = WINDOW + 2
             ALARM_FAILURES = 5  # CallSetupFailuresAlarm's threshold in preview.yaml
-            # Refusals are over when this long passed without one: 5 minutes if a call was
-            # placed since, because a busy full pool also places a call whenever one ends.
-            # Without a placed call nothing shows that there is room, so callers who try
-            # rarely still count as one period.
-            ROOM_FOUND, NOBODY_CALLED = 5 * 60, 15 * 60  # seconds
+            # Refusals are over when more than this many minutes passed without one: 5 if a
+            # call was placed since, because a busy full pool also places a call whenever one
+            # ends. Without a placed call nothing shows that there is room, so callers who
+            # try rarely still count as one period.
+            ROOM_FOUND, NOBODY_CALLED = 5, 15
+            # The most one scrape adds to a period, so that a clock step or lost scrapes
+            # cannot make a short burst look long.
+            MAX_STEP = 120  # seconds
 
 
             def log(message):
@@ -2265,9 +2268,10 @@ Resources:
 
             def load_refusals(path):
                 """Return the saved refusal period, or None when it is absent or malformed."""
+                keys = {'at', 'start', 'refused', 'placed', 'active', 'since_first', 'since_last', 'room'}
                 try:
                     data = json.loads(path.read_text())
-                    if set(data) != {'refused', 'placed', 'first', 'last', 'room'} or not all(map(whole, data.values())):
+                    if set(data) != keys or not all(whole(v) for k, v in data.items() if k != 'start') or not math.isfinite(data['start']):
                         return None
                 except (OSError, ValueError, TypeError, OverflowError):
                     return None
@@ -2277,33 +2281,36 @@ Resources:
             def observe_refusals(previous, metrics, now):
                 """Return the refusal period after one scrape, or None without both counters.
 
-                `first` and `last` are when refusals were seen, 0 for none; `room` is 1
-                when a call was placed after `last`. A counter below its saved value
-                restarted with control: all it counts is new.
+                `since_first` and `since_last` are the observed seconds since the first and
+                the latest refusal of an active period; `room` is 1 when a call was placed
+                after the latest one. A new control start, or a lower counter where control
+                does not report its start, means that all it counts is new.
                 """
                 if metrics is None or REFUSED not in metrics or PLACED not in metrics:
                     return None
-                now, refused, placed = round(now), int(metrics[REFUSED]), int(metrics[PLACED])
-                first = last = room = 0
-                if previous is not None:
-                    # A clock that stepped back must not leave a period in the future.
-                    first, last, room = min(previous['first'], now), min(previous['last'], now), previous['room']
-                    if now - last >= (ROOM_FOUND if room else NOBODY_CALLED):
-                        first = last = room = 0
-                    if refused < previous['refused'] or placed < previous['placed']:
-                        previous = {'refused': 0, 'placed': 0}
-                    if refused > previous['refused']:
-                        first, last, room = first or now, now, 0
-                    elif last and placed > previous['placed']:
-                        room = 1
-                return {'refused': refused, 'placed': placed, 'first': first, 'last': last, 'room': room}
+                state = {'at': round(now), 'start': metrics.get(START, 0), 'refused': int(metrics[REFUSED]),
+                         'placed': int(metrics[PLACED]), 'active': 0, 'since_first': 0, 'since_last': 0, 'room': 0}
+                if previous is None:
+                    return state
+                step = min(max(state['at'] - previous['at'], 0), MAX_STEP)
+                since_first, since_last = previous['since_first'] + step, previous['since_last'] + step
+                restarted = state['start'] != previous['start'] or any(state[k] < previous[k] for k in ('refused', 'placed'))
+                refused, placed = (0, 0) if restarted else (previous['refused'], previous['placed'])
+                room = int(previous['room'] or state['placed'] > placed)
+                # Whole minutes: the samples are a minute apart, give or take a second.
+                active = previous['active'] and round(since_last / 60) <= (ROOM_FOUND if room else NOBODY_CALLED)
+                if state['refused'] > refused:
+                    since_first, since_last, room, active = since_first if active else 0, 0, 0, 1
+                if active:
+                    state.update(active=1, since_first=since_first, since_last=since_last, room=room)
+                return state
 
 
             def refusal_gauge(previous, refusals):
                 # The first scrape cannot tell when its refusals happened.
                 if previous is None:
                     return {}
-                return {'CapacityRefusalMinutes': round((refusals['last'] - refusals['first']) / 60)}
+                return {'CapacityRefusalMinutes': round((refusals['since_first'] - refusals['since_last']) / 60)}
 
 
             def sample(state, metrics, relay_pair):
@@ -3706,7 +3713,7 @@ Resources:
     Condition: DefaultAlarms
     DependsOn: WorkerPool
     Properties:
-      AlarmDescription: 'Relais: new calls were refused for 15 minutes because no worker had room. Calls in progress continue.
+      AlarmDescription: 'Relais: new calls were refused for 15 minutes because no worker that they may use had room. Calls in progress continue.
         What to do: https://github.com/relaishq/relais/blob/main/deploy/aws/README.md#default-alerts'
       Namespace: Relais
       MetricName: CapacityRefusalMinutes

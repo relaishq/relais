@@ -598,7 +598,7 @@ call IDs.
 | `StoreRequirementAlarm` | The session store does not acknowledge control's lease | `StoreLeaseHealthy` is 0 in the last 6 samples | 6–8 min | Look at the Valkey replication group's status and events. Do not delete or recreate it: it holds the state of live calls |
 | `RelayRedundancyMissingAlarm` | Calls work, but at least one ready worker has only one usable relay, so its calls cannot survive losing that relay. Other workers may still have both | `RelayRedundancy` is 0 in the last 15 samples | 15–17 min | Look at both relay hosts in EC2 and their `relais-relay` journals, then at the worker journals. If you drained a relay on purpose, end the drain. With a custom worker this alarm does not exist, because there is one relay |
 | `CallSetupFailuresAlarm` | Callers reach Relais, but their calls do not start | `CallSetupFailures15m` is 5 or more | 1–3 min after the fifth failure | Read the `relais-control` and `relais-worker` journals. After a worker change, suspect the new worker first |
-| `CapacityRefusalsAlarm` | Every ready worker is at `WorkerCallCap`, so new calls are refused with 503 `at_capacity`. Calls in progress continue | `CapacityRefusalMinutes` is 15 or more | 15–18 min after the first refusal; later when callers try rarely | In control's `/status`, compare `pool.demand` with `pool.worker_call_cap` and `pool.ready_workers`. If a worker is missing or draining, bring it back first. If long or forgotten calls hold the slots, end them. Otherwise you need more room: a higher `WorkerCallCap` needs a load test first, and this template has a fixed number of workers. If there is free room, control's create journal can be full: read the `relais-control` journal |
+| `CapacityRefusalsAlarm` | New calls are refused with 503 `at_capacity`, because no worker that they may use has room below `WorkerCallCap`. Calls in progress continue | `CapacityRefusalMinutes` is 15 or more | 15–18 min after the first refusal; later when callers try rarely | In control's `/status`, compare `pool.demand` with `pool.worker_call_cap` and `pool.ready_workers`. If a worker is missing or draining, bring it back first. If long or forgotten calls hold the slots, end them. Otherwise you need more room: a higher `WorkerCallCap` needs a load test first, and this template has a fixed number of workers. If there is free room, your backend may ask for one full worker (`POST /calls?worker=`): stop doing that. Or control's create journal is full: read the `relais-control` journal |
 | `AlertSignalMissingAlarm` | The probe or the control host is gone, so the other alarms see nothing | No `ProbeHeartbeat` for 6 minutes | about 7–11 min | Look at the control host's EC2 status. If it runs, read the `relais-alerts` journal: a refused or failed publish leaves one line there. No lines at all means that the timer did not start: run `sudo systemctl enable --now relais-alerts.timer` |
 
 Reading a journal or restarting a service needs a shell on the host. The hosts have none by
@@ -630,12 +630,12 @@ read 2026-12-23).
   drained for longer, while callers are refused, does fire the alarm.
 
 **When refusals count as one period.** The time runs from the first refusal to the
-latest one. It returns to 0 after 5 minutes without a refusal if a call was placed in
-that time: there was room. A call that takes the place of an ended one does not reset
-it while others are still refused. When no call is placed at all, the period lasts
-until 15 minutes pass without a refusal. So a short burst does not fire the alarm, and
-a few callers who are all refused do. A control restart does not reset the time; a
-replaced control host starts it again.
+latest one. It returns to 0 when more than 5 minutes pass without a refusal and a call
+was placed in that time: there was room. When no call is placed at all, that limit is
+15 minutes. So a short burst does not fire the alarm, and a few callers who are all
+refused do. The probe counts only time that it observed: one sample adds at most 2
+minutes, so lost samples can delay the alarm. A control restart does not reset the
+time; a replaced control host starts it again.
 
 **What missing data means for each alarm.** `AlertSignalMissingAlarm` treats it as a
 failure, because silence is the thing it looks for. The other six keep
@@ -659,8 +659,9 @@ they can stay in the count longer than 17 minutes.
 
 **What these alarms do not tell you:**
 
-- Workers that are full while nobody is refused raise no alarm. Also, when refused
-  callers try more than 15 minutes apart, `CapacityRefusalsAlarm` does not fire.
+- `CapacityRefusalsAlarm` does not fire when refusals are more than 5 minutes apart
+  while other calls are placed between them, or more than 15 minutes apart when no
+  call is placed. Workers that are full while nobody is refused raise no alarm.
 - One good sample resets the count of bad ones. A control that fails and recovers
   every few minutes may not fire an alarm.
 - With few callers, five failures in 15 minutes may never happen.

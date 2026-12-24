@@ -89,7 +89,6 @@ HOST_GONE = {'host': False}
 SETUP_FAILED = {'failed': 1}
 FULL = {'refused': 3, 'placed': 0}  # every worker is ready and at its cap
 FULL_UNSEEN = {'placed': 0}  # the same, while nobody calls
-CHURN = {'refused': 3}  # a call ends, another takes its place, the rest are refused
 
 # Every setting that decides when an alarm fires: metric, statistic, comparison,
 # threshold, period, evaluated periods, breaching periods, missing data, warm-up.
@@ -241,13 +240,6 @@ class AlarmTest(unittest.TestCase):
         # One lost publication delays the alarm but does not hide it.
         minutes = [{'failed': 4}] + [HEALTHY] * 13 + [{'failed': 1, 'delivered': False}] + [HEALTHY] * 10
         self.assertEqual(fired(minutes), {'CallSetupFailuresAlarm': 16})
-
-    def test_a_full_pool_fires_with_churn_or_few_callers(self):
-        self.assertEqual(fired([CHURN] * 40), {'CapacityRefusalsAlarm': 16})
-        # Refusals up to 5 minutes apart are one period, even while calls get in.
-        self.assertEqual(fired(([CHURN] + [HEALTHY] * 3) * 10), {'CapacityRefusalsAlarm': 17})
-        # When nobody gets in, one refused caller every 8 minutes is enough.
-        self.assertEqual(fired(([FULL] + [FULL_UNSEEN] * 7) * 5), {'CapacityRefusalsAlarm': 17})
 
     def test_a_full_pool_fires_once_and_clears_once(self):
         properties = alarms()['CapacityRefusalsAlarm']

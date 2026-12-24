@@ -237,9 +237,8 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 		calls = append(calls, resp.Header.Get("Location"))
 	}
 	full := t.TempDir()
-	now := time.Now().Unix()
 	require.NoError(t, os.WriteFile(filepath.Join(full, "refusals.json"), fmt.Appendf(nil,
-		`{"refused": 0, "placed": 2, "first": %d, "last": %d, "room": 0}`, now-900, now-60), 0o600))
+		`{"at": %d, "start": 0, "refused": 0, "placed": 2, "active": 1, "since_first": 900, "since_last": 60, "room": 0}`, time.Now().Unix()), 0o600))
 	require.True(t, runAlertProbe(t, ctx, s.controlURL, full).is("CapacityRefusalMinutes", 14))
 	fault := time.Now()
 	resp, body := request(t, caller, http.MethodPost, s.signalURL+"/calls", string(offer), "")

@@ -189,13 +189,15 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(set(history), {'start', 'at', 'since', 'minutes', FAILURES, SUCCESSES})
         self.assertRegex(json.dumps([*history.values()]), r'^[-0-9.e+, \[\]]+$')
         self.assertEqual((history['start'], history[FAILURES], history[SUCCESSES]), (OLD_START, 5, 9))
-        self.assertEqual(json.loads((self.state / 'refusals.json').read_text()),
-                         {'refused': 4, 'placed': 99, 'first': 0, 'last': 0, 'room': 0})
+        refusals = json.loads((self.state / 'refusals.json').read_text())
+        self.assertAlmostEqual(refusals.pop('at'), time.time(), delta=60)
+        self.assertEqual(refusals, {'start': OLD_START, 'refused': 4, 'placed': 99, 'active': 0, 'since_first': 0, 'since_last': 0, 'room': 0})
 
     def test_refusals_are_published_as_minutes(self):
         now = round(time.time())
         path = self.state / 'refusals.json'
-        path.write_text(json.dumps({'refused': 4, 'placed': 99, 'first': now - 900, 'last': now - 60, 'room': 0}))
+        path.write_text(json.dumps({'at': now, 'start': OLD_START, 'refused': 4, 'placed': 99, 'active': 1,
+                                    'since_first': 900, 'since_last': 60, 'room': 0}))
         self.probe()
         self.assertEqual(self.last()[REFUSAL_MINUTES], 14)
         self.control.metrics = metrics_text(refused=5).encode()
@@ -498,62 +500,84 @@ class SetupCountTest(unittest.TestCase):
 
 
 class RefusalTest(unittest.TestCase):
-    """The refusal period over a simulated clock."""
+    """The refusal period, minute by minute."""
 
-    def setUp(self):
-        self.now, self.refused, self.placed, self.state = 1.8e9, 40, 900, None
-        self.assertEqual(self.later(0), {}, 'old refusals have no known time')
-        self.assertEqual(self.minutes(1), 0)
+    # One mark per minute, from minute 0. R: a call was refused. P: a call was
+    # placed. B: both. .: neither. Lower case or a comma: the scrape was lost.
+    # Before a minute, |: control restarted. >: the clock steps 13 minutes
+    # forward. <: it steps an hour back.
+    # Then: the first minute that shows 15 or more, and the last number shown.
+    SEQUENCES = {
+        'refused every minute': ('R' * 16, 15, 15),
+        'one minute less': ('R' * 15, None, 14),
+        'full with churn': ('B' * 16, 15, 15),
+        'every 5 minutes, ended calls replaced between': ('RP...' * 3 + 'R', 15, 15),
+        'every 5 minutes, one call placed in the same minute': ('B....' * 3 + 'B', 15, 15),
+        'every 6 minutes, calls placed between: the documented limit': ('RP....' * 6, None, 0),
+        'every 8 minutes, nobody gets in': ('R.......' * 2 + 'R', 16, 16),
+        'every 15 minutes, nobody gets in': ('R' + '.' * 14 + 'R', 15, 15),
+        'every 16 minutes, nobody gets in': ('R' + '.' * 15 + 'R', None, 0),
+        'room for 5 minutes': ('RRR' + 'P' * 5, None, 2),
+        'room for 6 minutes': ('RRR' + 'P' * 6, None, 0),
+        'nobody called for 15 minutes': ('RRR' + '.' * 15, None, 2),
+        'nobody called for 16 minutes': ('RRR' + '.' * 16, None, 0),
+        'recovery seen before a drain': ('RRRR........PRRRR', None, 3),
+        'recovery in a lost scrape before a drain': ('RRRR........pRRRR', None, 3),
+        'forward clock step in a burst': ('RR>R', None, 3),
+        'the end of a burst and the recovery in lost scrapes': ('RRr' + 'p' * 12 + 'P', None, 3),
+        'backward clock step': ('RRRRR<RR', None, 5),
+        'control restarts': ('RRRRR|.R', None, 6),
+        'control restarts and its counters match the old ones': ('R.......|R.......R', 16, 16),
+    }
 
-    def later(self, minutes, refused=0, placed=0):
-        self.now, self.refused, self.placed = self.now + minutes * 60, self.refused + refused, self.placed + placed
-        previous = self.state
-        self.state = alerts.observe_refusals(previous, {alerts.REFUSED: self.refused, alerts.PLACED: self.placed}, self.now)
-        return alerts.refusal_gauge(previous, self.state)
+    def play(self, sequence, interval):
+        """Return the number each minute shows, None for a lost scrape."""
+        now, start, refused, placed, shown = 1.8e9, OLD_START, 0, 0, []
+        state = alerts.observe_refusals(None, {alerts.REFUSED: 0, alerts.PLACED: 0, alerts.START: start}, now)
+        for mark in sequence:
+            if mark == '|':
+                start, refused, placed = start + 1, 0, 0
+            elif mark in '<>':
+                now += {'<': -3600, '>': 780}[mark]
+            else:
+                now += interval
+                refused, placed = refused + (mark in 'RrB'), placed + (mark in 'PpB')
+                if mark in 'rp,':
+                    shown.append(None)
+                    continue
+                previous, metrics = state, {alerts.REFUSED: refused, alerts.PLACED: placed, alerts.START: start}
+                state = alerts.observe_refusals(previous, metrics, now)
+                shown.append(alerts.refusal_gauge(previous, state)[REFUSAL_MINUTES])
+        return shown
 
-    def minutes(self, minutes, **counts):
-        return self.later(minutes, **counts)[REFUSAL_MINUTES]
+    def test_sequences(self):
+        for name, (sequence, fires, last) in self.SEQUENCES.items():
+            for interval in (59, 60, 61):  # the timer is a second off at most
+                with self.subTest(name, interval=interval):
+                    shown = self.play(sequence, interval)
+                    fired = [minute for minute, value in enumerate(shown) if value is not None and value >= 15]
+                    self.assertEqual((fired[0] if fired else None, shown[-1]), (fires, last), shown)
 
-    def test_the_time_runs_from_the_first_refusal_to_the_latest(self):
-        self.assertEqual([self.minutes(1, refused=r) for r in (9, 0, 1, 0)], [0, 0, 2, 2])
-
-    def test_room_ends_the_period_after_five_minutes(self):
-        self.minutes(1, refused=1)
-        self.assertEqual(self.minutes(3, refused=1), 3)
-        self.assertEqual([self.minutes(1, placed=1) for _ in range(5)], [3, 3, 3, 3, 0])
-        self.assertEqual(self.minutes(1, refused=1), 0, 'a new period')
-
-    def test_without_a_placed_call_the_period_lasts_fifteen_minutes(self):
-        self.minutes(1, refused=1)
-        self.assertEqual(self.minutes(14, refused=1), 14)
-        self.assertEqual((self.minutes(14), self.minutes(1)), (14, 0))
-
-    def test_control_restart_continues_the_period(self):
-        self.minutes(1, refused=1)
-        self.minutes(4, refused=1)
-        self.refused = self.placed = 0
-        self.assertEqual(self.minutes(1), 4)
-        self.refused = self.placed = 0
-        self.assertEqual(self.minutes(1, refused=2), 6)
-
-    def test_clock_step_back_leaves_no_period_in_the_future(self):
-        self.minutes(1, refused=1)
-        self.minutes(4, refused=1)
-        self.assertEqual(self.minutes(-60, refused=1), 0)
-        self.assertEqual(self.minutes(2, refused=1), 2)
+    def test_first_scrape_and_a_release_without_a_start_time(self):
+        first = alerts.observe_refusals(None, {alerts.REFUSED: 40, alerts.PLACED: 900}, 1.8e9)
+        self.assertEqual((alerts.refusal_gauge(None, first), first['active']), ({}, 0), 'old refusals have no known time')
+        restarted = alerts.observe_refusals(first, {alerts.REFUSED: 1, alerts.PLACED: 0}, 1.8e9 + 60)
+        self.assertEqual(restarted['active'], 1, 'a lower counter restarted')
 
     def test_missing_counters_are_unknown(self):
         for metrics in (None, {alerts.REFUSED: 1}, {alerts.PLACED: 1}):
-            self.assertIsNone(alerts.observe_refusals(self.state, metrics, self.now))
+            self.assertIsNone(alerts.observe_refusals(None, metrics, 1.8e9))
 
     def test_corrupt_state_is_no_period(self):
-        good = {'refused': 4, 'placed': 99, 'first': 1, 'last': 2, 'room': 1}
+        good = {'at': 9, 'start': OLD_START + .5, 'refused': 4, 'placed': 99, 'active': 1, 'since_first': 2, 'since_last': 1, 'room': 1}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'refusals.json'
             self.assertIsNone(alerts.load_refusals(path))
             path.write_text(json.dumps(good))
             self.assertEqual(alerts.load_refusals(path), good)
-            bad = [{**good, **change} for change in ({'extra': 1}, {'first': None}, {'last': -1}, {'refused': 1.5}, {'placed': 10 ** 350})]
+            bad = [{**good, **change} for change in (
+                {'extra': 1}, {'since_first': None}, {'since_last': -1}, {'refused': 1.5}, {'placed': 10 ** 350},
+                {'start': 'x'}, {'start': float('nan')})]
             for text in ('', '[]', '7', *map(json.dumps, bad)):
                 with self.subTest(text[:80]):
                     path.write_text(text)
