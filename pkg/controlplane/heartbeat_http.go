@@ -67,7 +67,7 @@ func (p *Plane) remoteHeartbeat(ctx context.Context, name string, req HeartbeatR
 	if changed {
 		p.loadVersion++
 	}
-	if before.eligible != w.observation.knowledge().eligible || !returned && w.observation.deathReturned {
+	if after := w.observation.knowledge(); before.eligible != after.eligible || before.recoveryTarget != after.recoveryTarget || !returned && w.observation.deathReturned {
 		p.observationChangedLocked()
 	}
 	return reply, err
@@ -83,7 +83,11 @@ func (p *Plane) ProcessHandler() http.Handler {
 		if !p.authorizeWorker(w, r) {
 			return
 		}
-		if err := p.MarkDraining(r.PathValue("name")); err != nil {
+		err := p.requireMutationReady()
+		if err == nil {
+			_, err = p.markDraining(r.PathValue("name"), true)
+		}
+		if err != nil {
 			if errors.Is(err, ErrNotReady) {
 				writeError(w, err)
 				return

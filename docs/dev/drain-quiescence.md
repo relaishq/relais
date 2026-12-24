@@ -21,7 +21,7 @@ concurrently. The driver waited until every source session was playing a reply
 with at least two task chunks accepted, then called **control drain directly**.
 That isolates the move reserve from the preceding local handler wait. It uses
 the same urgent move path that follows SIGTERM quiescence. Each trial used a
-fresh topology, because the drain mark is sticky.
+fresh topology, because the mark of a direct control drain stays.
 
 Twenty trials per count (60 total), nearest-rank percentiles.
 [Raw samples](drain-quiescence-samples.csv) contain all 60 observations:

@@ -164,7 +164,5 @@ func (p *Plane) readdress(ctx context.Context, name string, old *registration, t
 // Addresses remain immutable to concurrent move/recovery readers. Replacing a
 // registration is safe only after all work keyed by the old pointer has settled.
 func (p *Plane) canReaddressLocked(name string, w *registration) bool {
-	return p.workers[name] == w && w.observation.draining && !w.observation.dead && !w.observation.recovering &&
-		w.reserved == 0 && w.transfers == 0 && w.outgoingMoves == 0 && w.rollbackSlots == 0 && !w.retryingMoves &&
-		len(w.preservedIntents) == 0 && !p.recovery.hasWorkLocked(w, recoveryAll)
+	return p.workers[name] == w && w.observation.draining && !w.observation.dead && !w.observation.recovering && p.settledLocked(w)
 }

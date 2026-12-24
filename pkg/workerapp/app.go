@@ -297,8 +297,9 @@ func Run(ctx context.Context, args []string, options Options) error {
 		}
 	}
 	drainCtx, stopDrain := context.WithTimeout(context.Background(), remainingDrain)
-	quiesceWorker(drainCtx, *control, *name, credential.WorkerClient(&http.Client{}, *name), worker, *taskBudget, *moveReserve)
-	if err := drainWorker(drainCtx, *control, *name, worker.SessionCount); err != nil {
+	drainClient := credential.WorkerClient(&http.Client{}, *name)
+	quiesceWorker(drainCtx, *control, *name, drainClient, worker, *taskBudget, *moveReserve)
+	if err := drainWorker(drainCtx, *control, *name, drainClient, worker.BeginDrain, worker.SessionCount); err != nil {
 		log.Printf("worker %s: drain failed; closing remaining sessions: %v", *name, err)
 	}
 	stopDrain()

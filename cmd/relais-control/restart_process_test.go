@@ -42,6 +42,7 @@ type restartProcesses struct {
 	workers                    [2]string
 	workerURLs                 [2]string
 	workerChildren             [2]*clusterprocess.Child
+	workerArgs                 [2][]string
 	controlChild               *clusterprocess.Child
 	generation                 int
 }
@@ -92,10 +93,11 @@ func newRestartProcesses(t *testing.T, ctx context.Context, bin, redisAddr strin
 	sys.env = append(os.Environ(), "RELAIS_REDIS_ADDR="+redisAddr, "RELAIS_REDIS_CLUSTER="+map[bool]string{true: "1", false: "0"}[cluster], fmt.Sprintf("RELAIS_REDIS_PREFIX=restart:%d:", time.Now().UnixNano()), "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
 	sys.start("relay", filepath.Join(bin, "relais-relay"), "-http", sys.relay, "-leg", sys.leg, "-media", sys.media)
 	for i := range 2 {
-		args := []string{filepath.Join(bin, "relais-worker"), "-name", strconv.Itoa(i), "-http", sys.workers[i], "-media", "127.0.0.1:0", "-relay-leg", sys.leg, "-relay-media", sys.media, "-control", "http://" + sys.control, "-frame-cache-off"}
+		args := []string{filepath.Join(bin, "relais-worker"), "-name", strconv.Itoa(i), "-http", sys.workers[i], "-media", udp(), "-relay-leg", sys.leg, "-relay-media", sys.media, "-control", "http://" + sys.control, "-frame-cache-off"}
 		if os.Getenv("RELAIS_TEST_RESTART_SPLIT") == "1" {
 			args = append(args, "-agent-split-checkpoints")
 		}
+		sys.workerArgs[i] = args
 		sys.workerChildren[i] = sys.start(fmt.Sprintf("worker-%d", i), args...)
 		sys.workerURLs[i] = "http://" + sys.workers[i]
 	}

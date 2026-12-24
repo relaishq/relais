@@ -23,7 +23,9 @@ type workerObservation struct {
 	linkDownTotal       time.Duration
 	relayPending        bool
 	livenessUnknown     bool
+	statusUnread        bool // rebuild could not ask whether it is stopping
 	draining            bool
+	stopping            string // process that set draining for its own shutdown
 	lastHeartbeat       time.Time
 	deathHeartbeat      time.Time
 	deathDetected       time.Time
@@ -63,6 +65,7 @@ const (
 type workerKnowledge struct {
 	resumeRetry       bool
 	eligible          bool
+	recoveryTarget    bool // also a live worker whose status is still unread
 	poolClass         workerPoolClass
 	relayEligible     bool
 	relayRequired     bool
@@ -92,19 +95,31 @@ func newWorkerObservation(now time.Time, relayPending bool) workerObservation {
 }
 
 // observeStatus distinguishes initial restoration from the later rebuild merge.
-// Its result requests exactly the load-version increment of initial failure.
+// Its result requests the load-version increment of an initial failure, and of
+// the first answer after one when a heartbeat had already come.
 func (o *workerObservation) observeStatus(status mediaworker.WorkerStatus, failed, initial bool) bool {
 	if initial {
 		if failed {
 			o.livenessUnknown = !o.heartbeatObserved
 			return true
 		}
-		o.draining = status.Draining
-	} else if !failed {
-		o.draining = o.draining || status.Draining
+		o.draining = false
+	}
+	if !failed {
+		if status.Draining {
+			o.markStopping(status.Instance)
+		}
+		if o.statusUnread {
+			o.statusUnread, o.livenessUnknown = false, !o.heartbeatObserved
+			return o.heartbeatObserved
+		}
 	}
 	return false
 }
+
+// awaitStatus keeps liveness unknown until the worker's status has been read.
+// A heartbeat does not say that its process is stopping.
+func (o *workerObservation) awaitStatus() { o.livenessUnknown, o.statusUnread = true, true }
 
 // heartbeat preserves the two existing rejoin protocols. The bool requests the
 // existing load-version increment when unknown liveness becomes known. A zero
@@ -144,7 +159,7 @@ func (o *workerObservation) heartbeat(input workerHeartbeat, now time.Time) (Hea
 			return HeartbeatReply{}, false, errors.New("controlplane: stale rejoin token")
 		}
 		changed := false
-		if o.livenessUnknown {
+		if o.livenessUnknown && !o.statusUnread {
 			o.livenessUnknown = false
 			changed = true
 		}
@@ -206,6 +221,9 @@ func (o *workerObservation) recoveryFinished(settled bool) {
 
 func (o *workerObservation) markDraining() { o.draining = true }
 
+// markStopping is the mark of a worker process that is shutting down.
+func (o *workerObservation) markStopping(instance string) { o.stopping, o.draining = instance, true }
+
 // relayRegistered returns whether the old relay-pending branch changed state.
 func (o *workerObservation) relayRegistered() bool {
 	if o.relayPending {
@@ -224,7 +242,7 @@ func (o *workerObservation) canReplaceInstance(reserved int) bool {
 }
 
 // resetDrain follows the caller's durable deletion and identity/lease recheck.
-func (o *workerObservation) resetDrain() { o.draining = false }
+func (o *workerObservation) resetDrain() { o.stopping, o.draining = "", false }
 
 func (o *workerObservation) knowledge() workerKnowledge {
 	// Only its own hello can enroll a dial-out worker whose link is down, so
@@ -239,13 +257,16 @@ func (o *workerObservation) knowledge() workerKnowledge {
 		dead:             o.dead, draining: o.draining, livenessUnknown: o.livenessUnknown,
 		recovering: o.recovering, lastHeartbeat: o.lastHeartbeat,
 	}
+	// A stopping worker refuses a new call itself. For a call that has already
+	// lost its worker, a worker that may be stopping is better than none.
+	k.recoveryTarget = k.eligible || o.statusUnread && o.heartbeatObserved && !o.dead && !o.draining && !o.recovering && !o.relayPending && o.rejoinedIdle == nil && !o.linkDown
 	if o.dead {
 		k.createDisposition = workerCreateRecover
 	} else if o.livenessUnknown {
 		k.createDisposition = workerCreateWait
 	}
 	if o.idle != nil {
-		k.eligible, k.relayEligible, k.relayRequired = false, false, false
+		k.eligible, k.recoveryTarget, k.relayEligible, k.relayRequired = false, false, false, false
 		k.retryPlanned, k.resumeRetry = false, false
 		k.poolClass = workerPoolPending
 		return k
