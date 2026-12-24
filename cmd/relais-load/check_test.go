@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -317,6 +318,7 @@ func TestCheckCreateRefusals(t *testing.T) {
 		{"nothing ready", `{"code":"startup_unavailable","message":"secret 192.0.2.7"}`, "startup_unavailable", "not_needed", http.StatusServiceUnavailable},
 		{"outcome unknown", `{"code":"pending"}`, "http_error", "unknown_call", http.StatusServiceUnavailable},
 		{"gateway error", "<html>192.0.2.7</html>", "http_error", "unknown_call", http.StatusBadGateway},
+		{"full with another status", `{"code":"at_capacity"}`, "http_error", "unknown_call", http.StatusBadGateway},
 		{"not a call", "ok", "http_error", "not_needed", http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -385,40 +387,44 @@ func TestCheckNamesStepBeforeCreate(t *testing.T) {
 	require.Zero(t, requests.Load(), "no request, and so no token, reaches a server whose certificate failed")
 }
 
-// A load balancer has several addresses. One dead node must not fail the
-// check, because it does not fail a browser.
+// One unusable address of a load balancer must not fail the check, because it
+// does not fail a browser. This host has no IPv4 route to the first one.
 func TestCheckTriesEveryAddress(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = listener.Close() })
-	c := &checker{env: systemCheckEnv(), addrs: []netip.Addr{netip.MustParseAddr("127.0.0.255"), netip.MustParseAddr("127.0.0.1")}}
-	c.env.limits.connect = 2 * time.Second
-	_, port, err := net.SplitHostPort(listener.Addr().String())
-	require.NoError(t, err)
-	conn, err := c.dialSignaling(t.Context(), "tcp", net.JoinHostPort("calls.invalid", port))
-	require.NoError(t, err)
-	require.NoError(t, conn.Close())
+	f := startCheckFront(t, callharness.Options{}, nil)
+	f.env.resolve = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	result, code := f.check(t, expectConnected)
+	require.Equal(t, 0, code, "%+v", result)
 }
 
 // checkSocket is the check's media socket. With stunOnly it loses every packet
-// that is not STUN, so ICE connects and DTLS never finishes. It closes closed
-// when the caller gives up.
+// that is not STUN, so ICE connects and DTLS never finishes. With mediaLimit
+// it closes after that many media packets. onClose runs when the caller gives
+// up.
 type checkSocket struct {
 	net.PacketConn
-	stunOnly bool
-	once     sync.Once
-	closed   chan struct{}
+	stunOnly   bool
+	mediaLimit int64
+	media      atomic.Int64
+	once       sync.Once
+	onClose    func()
 }
 
 func (s *checkSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if s.stunOnly && (len(p) < 20 || p[0] > 3) {
 		return len(p), nil
 	}
+	if s.mediaLimit > 0 && p[0]>>6 == 2 && s.media.Add(1) > s.mediaLimit {
+		return 0, io.ErrClosedPipe
+	}
 	return s.PacketConn.WriteTo(p, addr)
 }
 
 func (s *checkSocket) Close() error {
-	s.once.Do(func() { close(s.closed) })
+	if s.onClose != nil {
+		s.once.Do(s.onClose)
+	}
 	return s.PacketConn.Close()
 }
 
@@ -456,7 +462,7 @@ func TestCheckNamesStepAfterCreate(t *testing.T) {
 		f := startCheckFront(t, callharness.Options{}, nil)
 		f.env.limits.path = 5 * time.Second
 		f.env.socket = func(conn net.PacketConn) net.PacketConn {
-			return &checkSocket{PacketConn: conn, stunOnly: true, closed: make(chan struct{})}
+			return &checkSocket{PacketConn: conn, stunOnly: true}
 		}
 		result, code := f.check(t, expectEcho)
 		require.Equal(t, 1, code)
@@ -465,22 +471,38 @@ func TestCheckNamesStepAfterCreate(t *testing.T) {
 		require.Equal(t, "done", result.Hangup)
 		requireNoCalls(t, f.system)
 	})
-	t.Run("refused hang-up", func(t *testing.T) {
-		f := startCheckFront(t, callharness.Options{}, func(_ *checkFront, _ http.Handler, w http.ResponseWriter, r *http.Request) bool {
-			if r.Method == http.MethodDelete {
-				http.Error(w, "refused 192.0.2.7", http.StatusBadGateway)
-				return true
-			}
-			return false
+	// Signaling confirms a hang-up with 200 only.
+	for _, status := range []int{http.StatusBadGateway, http.StatusAccepted} {
+		t.Run("hang-up answered "+strconv.Itoa(status), func(t *testing.T) {
+			f := startCheckFront(t, callharness.Options{}, func(_ *checkFront, _ http.Handler, w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodDelete {
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, "refused 192.0.2.7")
+					return true
+				}
+				return false
+			})
+			result, code := f.check(t, expectConnected)
+			require.Equal(t, 1, code)
+			require.Equal(t, stepHangup, result.Step, "%+v", result)
+			require.Equal(t, "http_error", result.Reason)
+			require.Equal(t, status, result.HTTPStatus)
+			require.Equal(t, "failed", result.Hangup)
+			require.Equal(t, 1, f.deletes)
 		})
+	}
+	// The media that did come back must not hide that sending stopped.
+	t.Run("failed send", func(t *testing.T) {
+		f := startCheckFront(t, callharness.Options{}, nil)
+		f.env.socket = func(conn net.PacketConn) net.PacketConn {
+			return &checkSocket{PacketConn: conn, mediaLimit: 10}
+		}
 		result, code := f.check(t, expectEcho)
-		require.Equal(t, 1, code)
-		require.Equal(t, stepHangup, result.Step, "%+v", result)
-		require.Equal(t, "http_error", result.Reason)
-		require.Equal(t, http.StatusBadGateway, result.HTTPStatus)
-		require.Equal(t, "failed", result.Hangup)
-		require.Equal(t, "ok", result.Media)
-		require.Equal(t, 1, f.deletes)
+		require.Equal(t, 2, code, "%+v", result)
+		require.Equal(t, stepMedia, result.Step)
+		require.Equal(t, "local_network", result.Reason)
+		require.Equal(t, "done", result.Hangup)
+		requireNoCalls(t, f.system)
 	})
 	t.Run("unusable answer", func(t *testing.T) {
 		f := startCheckFront(t, callharness.Options{}, func(_ *checkFront, proxy http.Handler, w http.ResponseWriter, r *http.Request) bool {
@@ -521,7 +543,7 @@ func TestCheckHangsUpAfterCreateFailure(t *testing.T) {
 		})
 		f.env.limits.create = 500 * time.Millisecond
 		f.env.socket = func(conn net.PacketConn) net.PacketConn {
-			return &checkSocket{PacketConn: conn, closed: gaveUp}
+			return &checkSocket{PacketConn: conn, onClose: func() { close(gaveUp) }}
 		}
 		result, code := f.check(t, expectEcho)
 		require.Equal(t, 1, code)
@@ -548,7 +570,7 @@ func TestCheckHangsUpAfterCreateFailure(t *testing.T) {
 			return true
 		})
 		f.env.socket = func(conn net.PacketConn) net.PacketConn {
-			return &checkSocket{PacketConn: conn, closed: gaveUp}
+			return &checkSocket{PacketConn: conn, onClose: func() { close(gaveUp) }}
 		}
 		c := &checker{env: f.env, result: checkResult{MS: map[string]int64{}}}
 		require.NoError(t, c.configure([]string{"-signaling=" + f.url, "-bearer-token-file=" + checkTokenFile(t)}, io.Discard))
@@ -558,6 +580,61 @@ func TestCheckHangsUpAfterCreateFailure(t *testing.T) {
 		require.Equal(t, "interrupted", c.result.Reason)
 		require.Equal(t, "done", c.result.Hangup)
 		requireNoCalls(t, f.system)
+	})
+	t.Run("reply stops after its headers", func(t *testing.T) {
+		deleted := make(chan struct{})
+		f := startCheckFront(t, callharness.Options{}, func(_ *checkFront, proxy http.Handler, w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPost {
+				defer close(deleted)
+				proxy.ServeHTTP(w, r)
+				return true
+			}
+			recorded := httptest.NewRecorder()
+			proxy.ServeHTTP(recorded, r)
+			w.Header().Set("Location", recorded.Header().Get("Location"))
+			w.WriteHeader(recorded.Code)
+			_, _ = io.WriteString(w, "v=0\r\n")
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-deleted:
+			case <-r.Context().Done():
+			}
+			return true
+		})
+		f.env.limits.create, f.env.limits.hangup = 500*time.Millisecond, 5*time.Second
+		result, code := f.check(t, expectEcho)
+		require.Equal(t, 1, code)
+		require.Equal(t, stepCreate, result.Step, "%+v", result)
+		require.Equal(t, "timeout", result.Reason)
+		require.Equal(t, "done", result.Hangup)
+		requireNoCalls(t, f.system)
+	})
+	// Exit code 3 is often ignored, so a late refusal must not hide a timeout.
+	t.Run("late refusal", func(t *testing.T) {
+		gaveUp := make(chan struct{})
+		cert, _ := testCallerCertificate(t, "127.0.0.1")
+		address, env := startCheckServer(t, cert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-gaveUp
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"code":"at_capacity"}`)
+		}))
+		env.limits.create = 200 * time.Millisecond
+		c := &checker{result: checkResult{MS: map[string]int64{}}}
+		env.socket = func(conn net.PacketConn) net.PacketConn {
+			return &checkSocket{PacketConn: conn, onClose: func() {
+				close(gaveUp)
+				<-c.exchange.known // the refusal is here before the verdict
+			}}
+		}
+		c.env = env
+		require.NoError(t, c.configure([]string{"-signaling=" + address, "-bearer-token-file=" + checkTokenFile(t)}, io.Discard))
+		c.run(t.Context())
+		require.Equal(t, checkFail, c.result.Result)
+		require.Equal(t, stepCreate, c.result.Step)
+		require.Equal(t, "timeout", c.result.Reason)
+		require.Zero(t, c.result.HTTPStatus)
+		require.Empty(t, c.result.Hangup, "the late reply proves that no call exists")
 	})
 	t.Run("lost reply", func(t *testing.T) {
 		f := startCheckFront(t, callharness.Options{}, func(_ *checkFront, proxy http.Handler, w http.ResponseWriter, r *http.Request) bool {
@@ -597,8 +674,108 @@ func TestCheckHangsUpAfterCreateFailure(t *testing.T) {
 		c.judgeHangup()
 		require.Equal(t, "failed", c.result.Hangup, "only a confirmed DELETE counts as done")
 	})
-	l := defaultCheckLimits
-	require.LessOrEqual(t, l.dns+l.connect+l.certificate+l.create+l.path+l.media+l.hangup, 60*time.Second)
+}
+
+// blockedTransport stands for work of the caller that has no limit of its own.
+type blockedTransport struct{}
+
+func (blockedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestCheckHasOneDeadline(t *testing.T) {
+	require.LessOrEqual(t, defaultCheckLimits.work()+defaultCheckLimits.hangup, time.Minute)
+	c := &checker{env: systemCheckEnv(), result: checkResult{MS: map[string]int64{}}}
+	c.env.limits = checkLimits{dns: 100 * time.Millisecond, connect: 100 * time.Millisecond, hangup: 100 * time.Millisecond}
+	c.env.resolve = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	require.NoError(t, c.configure([]string{"-signaling=https://calls.invalid/calls"}, io.Discard))
+	c.client.Transport = blockedTransport{}
+	finished := make(chan struct{})
+	go func() { defer close(finished); c.run(t.Context()) }()
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the check has no deadline of its own")
+	}
+	require.Equal(t, checkFail, c.result.Result)
+	require.Equal(t, "timeout", c.result.Reason)
+}
+
+// Go sends the create again on a new connection when an HTTP/2 server refuses
+// it with GOAWAY. The answer then belongs to create, not to the second TLS
+// handshake.
+func TestCheckCreateRetriedOnNewConnection(t *testing.T) {
+	cert, _ := testCallerCertificate(t, "127.0.0.1")
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	served := make(chan error, 1)
+	go func() {
+		served <- func() error {
+			accept := func(protocol string) (net.Conn, error) {
+				conn, err := listener.Accept()
+				if err != nil {
+					return nil, err
+				}
+				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+				return tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{protocol}}), nil
+			}
+			first, err := accept("h2")
+			if err != nil {
+				return err
+			}
+			defer func() { _ = first.Close() }()
+			if _, err := io.ReadFull(first, make([]byte, len("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))); err != nil {
+				return err
+			}
+			// A frame starts with its length (3 bytes), type, flags and
+			// stream (4 bytes): an empty SETTINGS frame.
+			if _, err := first.Write([]byte{0, 0, 0, 4, 0, 0, 0, 0, 0}); err != nil {
+				return err
+			}
+			for header := make([]byte, 9); header[3] != 1; { // until HEADERS
+				if _, err := io.ReadFull(first, header); err != nil {
+					return err
+				}
+				length := int64(header[0])<<16 | int64(header[1])<<8 | int64(header[2])
+				if _, err := io.CopyN(io.Discard, first, length); err != nil {
+					return err
+				}
+			}
+			// GOAWAY: no stream was processed, no error.
+			if _, err := first.Write([]byte{0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}); err != nil {
+				return err
+			}
+			second, err := accept("http/1.1")
+			if err != nil {
+				return err
+			}
+			defer func() { _ = second.Close() }()
+			request, err := http.ReadRequest(bufio.NewReader(second))
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(io.Discard, request.Body); err != nil {
+				return err
+			}
+			_, err = io.WriteString(second, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+			return err
+		}()
+	}()
+	env := systemCheckEnv()
+	env.roots = x509.NewCertPool()
+	env.roots.AddCert(leaf)
+	result, code := (&checkFront{url: "https://" + listener.Addr().String() + "/calls", env: env}).check(t, expectEcho)
+	require.NoError(t, <-served)
+	require.Equal(t, 1, code)
+	require.Equal(t, stepCreate, result.Step, "%+v", result)
+	require.Equal(t, "http_error", result.Reason)
+	require.Equal(t, http.StatusBadGateway, result.HTTPStatus)
 }
 
 func TestCheckTokenStaysAtSignaling(t *testing.T) {
@@ -636,13 +813,18 @@ func TestCheckTokenStaysAtSignaling(t *testing.T) {
 	require.Zero(t, received.Load())
 }
 
-// checkAgent answers every caller packet with reply; nil stays silent.
+// checkAgent answers every caller packet with reply; nil stays silent. With
+// repeat it answers with the first packet it heard, again and again.
 type checkAgent struct {
 	agent.Echo
-	reply []byte
+	reply  []byte
+	repeat bool
 }
 
-func (a *checkAgent) Process(context.Context, agent.Input) (agent.Output, error) {
+func (a *checkAgent) Process(_ context.Context, in agent.Input) (agent.Output, error) {
+	if a.repeat && a.reply == nil {
+		a.reply = in.Payload
+	}
 	return agent.Output{Audio: a.reply}, nil
 }
 
@@ -653,6 +835,9 @@ func TestCheckExpectations(t *testing.T) {
 		}
 	}
 	silent, speaking := custom(nil), custom([]byte{0xf8, 0xff, 0xfe})
+	repeating := func(string) mediaworker.AgentConfig {
+		return mediaworker.AgentConfig{Factory: func(string) agent.Agent { return &checkAgent{repeat: true} }}
+	}
 	for _, tc := range []struct {
 		name, expect, reason, media string
 		agent                       func(string) mediaworker.AgentConfig
@@ -661,6 +846,7 @@ func TestCheckExpectations(t *testing.T) {
 		{"silent as audio", expectAudio, "no_media", "failed", silent},
 		{"silent as connected", expectConnected, "", "not_checked", silent},
 		{"speaking as echo", expectEcho, "not_echo", "failed", speaking},
+		{"repeating as echo", expectEcho, "not_echo", "failed", repeating},
 		{"speaking as audio", expectAudio, "", "ok", speaking},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -699,6 +885,7 @@ func TestCheckRefusesBadConfiguration(t *testing.T) {
 		{"unknown expectation", "flags", []string{"-signaling=https://calls.invalid/calls", "-expect=" + typed}},
 		{"extra argument", "flags", []string{"-signaling=https://calls.invalid/calls", typed}},
 		{"unknown flag", "flags", []string{"-callers=1"}},
+		{"malformed flag", "flags", []string{"---signaling=https://calls.invalid/" + typed}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := systemCheckEnv()
@@ -712,6 +899,11 @@ func TestCheckRefusesBadConfiguration(t *testing.T) {
 			require.Equal(t, checkError, result.Result)
 			require.Equal(t, tc.reason, result.Reason)
 			require.Equal(t, "not_needed", result.Hangup)
+			if tc.reason == "flags" {
+				require.Equal(t, "relais-load check: wrong flags; -h lists them\n", stderr.String())
+			} else {
+				require.Empty(t, stderr.String())
+			}
 		})
 	}
 	var stdout, stderr bytes.Buffer

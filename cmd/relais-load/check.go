@@ -57,8 +57,8 @@ const (
 )
 
 const (
-	// checkMinAudio is how many returned packets show that an agent speaks:
-	// 0.2 s of audio.
+	// checkMinAudio is how many returned packets show that an agent speaks.
+	// It is no duration: a packet can hold 2.5 to 120 ms of audio.
 	checkMinAudio = 10
 	maxCheckReply = 64 << 10 // the signaling frontend's own response limit
 )
@@ -93,6 +93,11 @@ var defaultCheckLimits = checkLimits{
 	create: 12 * time.Second, path: 17 * time.Second, media: 5 * time.Second, hangup: 10 * time.Second,
 }
 
+// work is all the time before the hang-up.
+func (l checkLimits) work() time.Duration {
+	return l.dns + l.connect + l.certificate + l.create + l.path + l.media
+}
+
 // checkEnv is what a test replaces: name lookup, trusted roots, the media
 // socket and the time limits.
 type checkEnv struct {
@@ -112,13 +117,16 @@ func systemCheckEnv() checkEnv {
 }
 
 // runCheck places one short call, writes one JSON line and returns the exit
-// code. Only flag usage goes to stderr.
+// code. Only -h and a fixed line for wrong flags go to stderr.
 func runCheck(args []string, stdout, stderr io.Writer, env checkEnv) int {
 	ctx, stop := processrun.Context()
 	defer stop()
 	c := &checker{env: env, result: checkResult{Version: checkVersion, Media: "not_checked", Hangup: "not_needed", MS: map[string]int64{}}}
 	if err := c.configure(args, stderr); errors.Is(err, flag.ErrHelp) {
 		return 0
+	}
+	if c.result.Reason == "flags" {
+		_, _ = io.WriteString(stderr, "relais-load check: wrong flags; -h lists them\n")
 	}
 	if c.result.Result == "" {
 		c.run(ctx)
@@ -147,12 +155,16 @@ func (c *checker) finish(result, step, reason string, status int) {
 
 func (c *checker) configure(args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("relais-load check", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(io.Discard) // its errors repeat what the operator typed
 	signaling := fs.String("signaling", "", "HTTPS calls URL, for example https://calls.example.org/calls (plain HTTP only on loopback, without a token)")
 	tokenFile := fs.String("bearer-token-file", "", "file containing the signaling bearer token")
 	certFile := fs.String("signaling-cert", "", "PEM file containing the pinned HTTPS server certificate; default: the system's trusted roots")
 	fs.StringVar(&c.result.Expect, "expect", expectEcho, "what the agent returns: echo, audio (it speaks first) or connected (media is not checked)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(stderr)
+			fs.Usage()
+		}
 		c.result.Expect = ""
 		c.finish(checkError, "", "flags", 0)
 		return err
@@ -227,8 +239,12 @@ func (c *checker) dialSignaling(ctx context.Context, _, address string) (conn ne
 
 func (c *checker) run(ctx context.Context) {
 	defer c.client.CloseIdleConnections()
+	// Bounds local work too, which has no step of its own. ctx itself ends
+	// only on a stop signal.
+	work, done := context.WithTimeout(ctx, c.env.limits.work())
+	defer done()
 	c.exchange.enter(stepDNS)
-	lookup, cancel := context.WithTimeout(ctx, c.env.limits.dns)
+	lookup, cancel := context.WithTimeout(work, c.env.limits.dns)
 	addrs, err := c.env.resolve(lookup, c.origin.Hostname())
 	cancel()
 	if err != nil || len(addrs) == 0 {
@@ -244,7 +260,7 @@ func (c *checker) run(ctx context.Context) {
 	for _, addr := range addrs {
 		c.addrs = append(c.addrs, addr.Unmap())
 	}
-	local, err := localAddress(c.addrs[0])
+	local, err := localAddress(c.addrs)
 	if err != nil {
 		c.finish(checkError, "", "local_network", 0)
 		return
@@ -271,26 +287,29 @@ func (c *checker) run(ctx context.Context) {
 		return
 	}
 	defer func() { _ = harness.Close() }()
-	c.call(ctx, harness)
+	c.call(ctx, work, harness)
 	times := c.exchange.times()
 	maps.Copy(times, c.result.MS)
 	c.result.MS = times
 	c.finish(checkPass, "", "", 0)
 }
 
-// localAddress is the address this host uses to reach remote. Connecting a
-// UDP socket sends nothing.
-func localAddress(remote netip.Addr) (netip.Addr, error) {
-	conn, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(remote, 443)))
-	if err != nil {
-		return netip.Addr{}, err
+// localAddress is the address this host uses to reach the first of addrs that
+// it has a route to. Connecting a UDP socket sends nothing.
+func localAddress(addrs []netip.Addr) (local netip.Addr, err error) {
+	for _, addr := range addrs {
+		var conn *net.UDPConn
+		if conn, err = net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, 443))); err == nil {
+			defer func() { _ = conn.Close() }()
+			return conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap(), nil
+		}
 	}
-	defer func() { _ = conn.Close() }()
-	return conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap(), nil
+	return netip.Addr{}, err
 }
 
-func (c *checker) call(ctx context.Context, harness *callharness.Harness) {
-	dial, cancel := context.WithCancel(ctx)
+// call works until work ends. ctx tells a stop signal from that deadline.
+func (c *checker) call(ctx, work context.Context, harness *callharness.Harness) {
+	dial, cancel := context.WithCancel(work)
 	defer cancel()
 	c.exchange.created = func() { time.AfterFunc(c.env.limits.path, cancel) }
 	started := time.Now()
@@ -306,13 +325,16 @@ func (c *checker) call(ctx context.Context, harness *callharness.Harness) {
 	mediaStart := time.Now()
 	if c.result.Expect != expectConnected {
 		c.exchange.enter(stepMedia)
-		media, stop := context.WithTimeout(ctx, c.env.limits.media)
+		media, stop := context.WithTimeout(work, c.env.limits.media)
 		// The last second is for a late start, so a slow host still sends
 		// for the same time. The judgment uses what was sent and returned.
-		_ = call.SendMedia(media, c.env.limits.media-time.Second)
+		err := call.SendMedia(media, c.env.limits.media-time.Second)
 		stop()
-		if ctx.Err() != nil {
+		switch {
+		case ctx.Err() != nil:
 			c.finish(checkError, stepMedia, "interrupted", 0)
+		case err != nil:
+			c.finish(checkError, stepMedia, "local_network", 0)
 		}
 	}
 	c.exchange.enter(stepHangup)
@@ -346,7 +368,7 @@ func (c *checker) dialFailed(ctx context.Context, err error) {
 	case callharness.DialFailureSignaling:
 		refusal := c.exchange.refused()
 		switch {
-		case refusal.full:
+		case refusal.reason == "at_capacity":
 			c.finish(checkFull, stepCreate, "at_capacity", refusal.status)
 		case step == stepUDPPath:
 			c.finish(checkFail, stepCreate, "bad_answer", 0) // the reply arrived; its SDP was not usable
@@ -368,14 +390,11 @@ func (c *checker) dialFailed(ctx context.Context, err error) {
 func (c *checker) hangupAfterFailedDial(ctx context.Context) {
 	hangup, stop := context.WithTimeout(context.WithoutCancel(ctx), c.env.limits.hangup)
 	defer stop()
-	if !c.exchange.pending() {
-		return
-	}
 	c.exchange.enter(stepHangup)
 	defer c.exchange.enter("")
-	location := c.exchange.location(hangup)
+	location, possible := c.exchange.location(hangup)
 	if location == "" {
-		if !c.exchange.refused().definite {
+		if possible {
 			c.result.Hangup = "unknown_call"
 		}
 		return
@@ -401,28 +420,29 @@ func (c *checker) judgeHangup() {
 
 func (c *checker) judgeMedia(report *callharness.Report, mediaStart time.Duration) {
 	c.result.SentPackets = report.SentAudio.Frames
-	received, matched, first := 0, 0, time.Duration(0)
+	received, first := 0, time.Duration(0)
 	for _, track := range report.Tracks {
 		if track.Kind == "audio" && track.Packets > 0 {
 			received += track.Packets
-			matched += track.Packets - track.UnmatchedPayloads
 			first = track.FirstArrival
 		}
 	}
 	if received > 0 {
 		c.result.MS["first_audio"] = max(first-mediaStart, 0).Milliseconds()
 	}
+	// Different frames that came back: a repeated frame is no echo.
+	returned := report.Recording.Delivery.Audio.Returned
 	c.result.Media = "failed"
 	c.result.ReturnedPackets = received
 	if c.result.Expect == expectEcho {
-		c.result.ReturnedPackets = matched
+		c.result.ReturnedPackets = returned
 	}
 	switch {
 	case received == 0:
 		c.finish(checkFail, stepMedia, "no_media", 0)
-	case c.result.Expect == expectEcho && matched < received-matched:
+	case c.result.Expect == expectEcho && returned < received-returned:
 		c.finish(checkFail, stepMedia, "not_echo", 0)
-	case c.result.Expect == expectEcho && 2*matched < c.result.SentPackets,
+	case c.result.Expect == expectEcho && 2*returned < c.result.SentPackets,
 		c.result.Expect == expectAudio && received < checkMinAudio:
 		c.finish(checkFail, stepMedia, "too_little", 0)
 	default:
@@ -473,9 +493,6 @@ func failureReason(err error, fallback string) string {
 type checkRefusal struct {
 	status int
 	reason string
-	full   bool
-	// definite: the server answered that it made no call.
-	definite bool
 }
 
 // checkExchange carries the create and the hang-up. It names the step that a
@@ -490,12 +507,13 @@ type checkExchange struct {
 	step     string
 	entered  time.Time
 	ms       map[string]int64
-	sent     bool          // the server may have the create request
-	replied  chan struct{} // closed when the create's exchange ended
-	cancel   context.CancelFunc
-	resource string // the call's URL, once a reply named it
-	refusal  checkRefusal
-	deletion checkRefusal // why the call is not known to have ended; empty after a confirmed DELETE
+	cancel   context.CancelFunc // of the create; nil before it starts
+	known    chan struct{}      // closed when the three fields below are final
+	sent     bool               // the server may have the create request
+	noCall   bool               // a reply proved that it made no call
+	resource string             // the call's URL, once a reply named it
+	refusal  checkRefusal       // of a create whose reply came in time
+	deletion checkRefusal       // why the call is not known to have ended; empty after a confirmed DELETE
 }
 
 // enter starts a step, closes the time of the step before it and returns
@@ -505,7 +523,7 @@ func (x *checkExchange) enter(step string) string {
 	defer x.mu.Unlock()
 	now, previous := time.Now(), x.step
 	if previous != "" {
-		x.ms[previous] = now.Sub(x.entered).Milliseconds()
+		x.ms[previous] += now.Sub(x.entered).Milliseconds() // a retried create connects again
 	}
 	x.step, x.entered = step, now
 	return previous
@@ -525,7 +543,7 @@ func (x *checkExchange) RoundTrip(req *http.Request) (*http.Response, error) {
 	failed := checkRefusal{}
 	if err != nil {
 		failed.reason = failureReason(err, "no_reply")
-	} else if resp.StatusCode/100 != 2 {
+	} else if resp.StatusCode != http.StatusOK { // a 202 confirms nothing
 		failed = checkRefusal{status: resp.StatusCode, reason: "http_error"}
 	}
 	x.mu.Lock()
@@ -535,43 +553,60 @@ func (x *checkExchange) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (x *checkExchange) create(req *http.Request) (*http.Response, error) {
-	connected := make(chan struct{})
-	var once sync.Once
+	// The loop below takes each step before the request goes on, and none
+	// after it returned: later events cannot change the outcome.
+	steps, over := make(chan string), make(chan struct{})
+	defer close(over)
+	reached := func(step string) {
+		select {
+		case steps <- step:
+		case <-over:
+		}
+	}
 	trace := &httptrace.ClientTrace{
-		TLSHandshakeStart: func() { x.enter(stepCertificate) },
+		TLSHandshakeStart: func() { reached(stepCertificate) },
 		GotConn: func(httptrace.GotConnInfo) {
-			once.Do(func() {
-				x.enter(stepCreate)
-				x.mu.Lock()
-				x.sent = true
-				x.mu.Unlock()
-				close(connected)
-			})
+			x.mu.Lock()
+			x.sent = true
+			x.mu.Unlock()
+			reached(stepCreate)
 		},
 	}
 	detached, cancel := context.WithCancel(httptrace.WithClientTrace(context.WithoutCancel(req.Context()), trace))
-	replied := make(chan struct{})
+	known := make(chan struct{})
 	x.mu.Lock()
-	x.cancel, x.replied = cancel, replied
+	x.cancel, x.known = cancel, known
 	x.mu.Unlock()
-	var resp *http.Response
-	var err error
+	type outcome struct {
+		resp    *http.Response
+		refusal checkRefusal
+		err     error
+	}
+	replied := make(chan outcome, 1)
 	go func() {
-		defer close(replied)
 		defer cancel() // reply read the whole body
-		resp, err = x.reply(req.WithContext(detached))
+		once := sync.OnceFunc(func() { close(known) })
+		defer once()
+		resp, refusal, err := x.reply(req.WithContext(detached), once)
+		replied <- outcome{resp, refusal, err}
 	}()
 	var limit <-chan time.Time
 	for {
 		select {
-		case <-connected:
-			connected, limit = nil, time.After(x.limit)
-		case <-replied:
-			if err == nil && resp.StatusCode == http.StatusCreated {
+		case step := <-steps:
+			x.enter(step)
+			if step == stepCreate && limit == nil {
+				limit = time.After(x.limit)
+			}
+		case o := <-replied:
+			x.mu.Lock()
+			x.refusal = o.refusal
+			x.mu.Unlock()
+			if o.err == nil && o.resp.StatusCode == http.StatusCreated {
 				x.enter(stepUDPPath)
 				x.created()
 			}
-			return resp, err
+			return o.resp, o.err
 		case <-limit:
 			return nil, context.DeadlineExceeded
 		case <-req.Context().Done():
@@ -580,51 +615,47 @@ func (x *checkExchange) create(req *http.Request) (*http.Response, error) {
 	}
 }
 
-// reply reads the whole answer, so that the create step ends with it.
-func (x *checkExchange) reply(req *http.Request) (*http.Response, error) {
+// reply reads the whole answer, so that the create step ends with it. It
+// calls known as soon as the headers name the call.
+func (x *checkExchange) reply(req *http.Request, known func()) (*http.Response, checkRefusal, error) {
 	resp, err := x.base.RoundTrip(req)
 	if err != nil {
-		return nil, err
+		return nil, checkRefusal{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusCreated {
 		location, err := req.URL.Parse(resp.Header.Get("Location"))
 		if resp.Header.Get("Location") == "" || err != nil {
-			x.refuse(checkRefusal{reason: "bad_answer"})
-			return nil, errors.New("create reply names no call")
+			return nil, checkRefusal{reason: "bad_answer"}, errors.New("create reply names no call")
 		}
 		x.mu.Lock()
 		x.resource = location.String()
 		x.mu.Unlock()
+		known()
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCheckReply))
 	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusCreated {
-		var failure struct {
-			Code string `json:"code"`
-		}
-		_ = json.Unmarshal(body, &failure)
-		refusal := checkRefusal{status: resp.StatusCode, reason: "http_error", definite: resp.StatusCode < 500}
-		switch {
-		case resp.StatusCode == http.StatusUnauthorized:
-			refusal.reason = "unauthorized"
-		case failure.Code == "at_capacity":
-			refusal.full, refusal.definite = true, true
-		case failure.Code == "startup_unavailable": // no worker or relay took the call
-			refusal.reason, refusal.definite = failure.Code, true
-		}
-		x.refuse(refusal)
+		return nil, checkRefusal{}, err
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
-	return resp, nil
-}
-
-func (x *checkExchange) refuse(refusal checkRefusal) {
+	if resp.StatusCode == http.StatusCreated {
+		return resp, checkRefusal{}, nil
+	}
+	var failure struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(body, &failure)
+	refusal, noCall := checkRefusal{status: resp.StatusCode, reason: "http_error"}, resp.StatusCode < 500
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		refusal.reason = "unauthorized"
+	case resp.StatusCode == http.StatusServiceUnavailable && (failure.Code == "at_capacity" || failure.Code == "startup_unavailable"):
+		refusal.reason, noCall = failure.Code, true
+	}
 	x.mu.Lock()
-	defer x.mu.Unlock()
-	x.refusal = refusal
+	x.noCall = noCall
+	x.mu.Unlock()
+	return resp, refusal, nil
 }
 
 func (x *checkExchange) refused() checkRefusal {
@@ -633,27 +664,27 @@ func (x *checkExchange) refused() checkRefusal {
 	return x.refusal
 }
 
-// pending reports whether the server may have the create request. It stops
-// one that never left.
-func (x *checkExchange) pending() bool {
+// location waits until it is known whether the create made a call. It returns
+// the call's URL, or whether a call without a known URL is possible.
+func (x *checkExchange) location(ctx context.Context) (resource string, possible bool) {
 	x.mu.Lock()
-	defer x.mu.Unlock()
-	if !x.sent && x.cancel != nil {
-		x.cancel()
+	cancel, known := x.cancel, x.known
+	if cancel == nil {
+		x.mu.Unlock()
+		return "", false
 	}
-	return x.sent
-}
-
-// location waits for the create's reply and returns the call it named.
-func (x *checkExchange) location(ctx context.Context) string {
+	if !x.sent {
+		cancel()
+	}
+	x.mu.Unlock()
 	select {
-	case <-x.replied:
+	case <-known:
 	case <-ctx.Done():
 	}
-	x.cancel()
+	cancel()
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return x.resource
+	return x.resource, x.sent && !x.noCall
 }
 
 func (x *checkExchange) hangupOutcome() checkRefusal {

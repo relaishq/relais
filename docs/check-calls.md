@@ -29,8 +29,8 @@ redirect and uses no HTTP proxy. It uses IPv4 only.
 
 | `-expect` | Use it for | A pass means |
 | --- | --- | --- |
-| `echo` (default) | The default echo agent | At least half of the audio that the check sent came back, decrypted and unchanged |
-| `audio` | An agent that speaks first | At least 0.2 s of decrypted audio arrived. The check does not judge the words |
+| `echo` (default) | The default echo agent | At least half of the audio that the check sent came back, decrypted and unchanged. A repeated packet counts once |
+| `audio` | An agent that speaks first | At least 10 decrypted audio packets arrived. The check does not judge the length, the sound or the words |
 | `connected` | A silent agent, or one that waits for speech | UDP works both ways and encryption is set up with the worker. Media is `not_checked` |
 
 The check sends audio for 4 s. An agent that echoes 2 s late or later needs
@@ -40,7 +40,8 @@ The check sends audio for 4 s. An agent that echoes 2 s late or later needs
 
 The check prints one line of JSON and exits. The line has no address, token, call
 ID or raw error text, so you can keep it in a public log. Do not parse anything
-else: usage text goes to standard error, and `-h` prints no result line.
+else: `-h` prints usage and no result line, and wrong flags add a fixed line on
+standard error. That line never repeats what you typed.
 
 ```json
 {"version":1,"result":"fail","step":"udp_path","reason":"no_answer","expect":"echo","media":"not_checked","hangup":"done","sent_packets":0,"returned_packets":0,"ms":{"certificate":21,"connect":12,"create":48,"dns":9,"hangup":14,"udp_path":17000}}
@@ -62,7 +63,7 @@ else: usage text goes to standard error, and `-h` prints no result line.
 | `expect` | The `-expect` value. Absent when the flags are wrong |
 | `media` | `ok`, `failed` or `not_checked` |
 | `hangup` | `done`, `failed`, `not_needed` (no call was made) or `unknown_call`; see [Hang-up](#hang-up) |
-| `sent_packets`, `returned_packets` | Audio packets, 50 for each second. With `echo`, only returned packets that match a sent one count |
+| `sent_packets`, `returned_packets` | Audio packets. The check sends 50 each second. With `echo`, `returned_packets` counts each sent packet that came back, once |
 | `ms` | Time in each step that ran, in milliseconds. `first_audio` is the time from the start of sending to the first returned packet |
 
 | `step` | Limit | What it does | `reason` |
@@ -76,9 +77,10 @@ else: usage text goes to standard error, and `-h` prints no result line.
 | `media` | 5 s | Sends audio and compares what returns | `no_media`, `not_echo`, `too_little` |
 | `hangup` | 10 s | Ends the call | `http_error`, `timeout`, `no_reply`, or a `connect` or `certificate` reason |
 
-The limits add up to 59 s. With exit code 2, `reason` is `flags`,
-`signaling_url`, `token_file`, `certificate_file`, `local_network` or
-`interrupted`.
+The limits add up to 59 s, and one deadline covers all the work before the hang-up.
+With exit code 2, `reason` is `flags`,
+`signaling_url`, `token_file`, `certificate_file`, `local_network` (this
+host has no route or cannot send) or `interrupted`.
 
 One call uses one worker and one relay. A pass says nothing about the others, and
 nothing about video, moves or takeover.
@@ -90,7 +92,7 @@ after a failed step, a lost reply, a time limit or a stop signal (`SIGINT`,
 `SIGTERM`). The hang-up has its own 10 s. When the create reply is late, the check
 waits for it inside those 10 s, because only the reply names the call.
 
-`failed` means that the server did not confirm the hang-up. `unknown_call` means
+`failed` means that signaling did not confirm the hang-up with status 200. `unknown_call` means
 that a call may exist, but no reply named it. In both cases the worker ends the
 call by itself: it stops a call after 30 s without a connectivity check from the
 caller (`defaultConsentTimeout` in
@@ -130,8 +132,10 @@ To let the capacity alarm own a full pool, replace `|| echo "$out"` with
 
 ### GitHub Actions
 
-Store the token as the repository secret `RELAIS_CHECK_TOKEN`. GitHub mails a
-failed scheduled run to the person who last changed the schedule. GitHub can
+Store the token as the repository secret `RELAIS_CHECK_TOKEN`. GitHub can mail
+a failed scheduled run to the person who last changed the schedule, but only if
+that person's notification settings allow mail for Actions. Someone who disables
+and enables the workflow again can become that person. GitHub can also
 delay or drop scheduled runs, and it disables them in a public repository after
 60 days without activity, so do not make this your only alert.
 
