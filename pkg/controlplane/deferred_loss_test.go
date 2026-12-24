@@ -410,12 +410,13 @@ func TestMoveOfEndedCallRetriesIntentDelete(t *testing.T) {
 				intents, err := fault.ControlIntents(t.Context())
 				require.NoError(t, err)
 				require.Len(t, intents, 1)
-				if !paused {
-					// Without its lease, control cannot settle the call yet.
-					require.Contains(t, planeMetricsBody(p), "relais_control_active_calls 0\n")
-				}
+				require.Contains(t, planeMetricsBody(p), "relais_control_active_calls 0\n")
 				fault.armed = false
-				requireSettled(t, p, id, 0)
+				p.reconcileOwnership(t.Context())
+				intents, err = fault.ControlIntents(t.Context())
+				require.NoError(t, err)
+				require.Empty(t, intents)
+				require.Zero(t, p.lostCount)
 			})
 		})
 	}
@@ -468,5 +469,19 @@ func TestIntentRetryKeepsSuccessor(t *testing.T) {
 		current, err := store.Get(t.Context(), id)
 		require.NoError(t, err)
 		require.True(t, sameTenure(current, successor), "the successor keeps its lease")
+	})
+}
+
+// A rebuild restores calls with the token of their stored intent, and a later
+// operation of the call can keep that token. An old retry must not delete it.
+func TestRebuildDropsIntentRetries(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		p, a, _, _ := setup(t)
+		p.store, a.store = store, store
+		authorizeLongControl(t, p)
+		p.SetRelayReady(true)
+		p.restart.staleIntents = map[string]string{"token": "session"}
+		require.NoError(t, p.rebuild(t.Context(), nil))
+		require.Empty(t, p.restart.staleIntents)
 	})
 }

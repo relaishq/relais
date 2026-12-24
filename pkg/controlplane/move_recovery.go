@@ -306,9 +306,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 			// lease and snapshot. Preserve that record for crash recovery.
 			current, getErr := p.store.Get(ctx, c.id)
 			if errors.Is(getErr, sessionstore.ErrEnded) {
-				// The caller hung up. The terminal cleanup ends the call, and it
-				// retries until nothing is left in the store.
-				p.expiredLocked(ctx, c)
+				p.forget(c)
 			} else if errors.Is(getErr, sessionstore.ErrNotFound) {
 				c.rememberLease(lease)
 				p.expiredLocked(ctx, c)

@@ -10,6 +10,7 @@ import (
 	"log"
 	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1037,6 +1038,11 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 			p.rebuildCall(lease)
 		}
 	}
+	// This rebuild settles every stored intent, and a restored call can go on
+	// using its token. No earlier retry may delete it.
+	p.mu.Lock()
+	clear(p.restart.staleIntents)
+	p.mu.Unlock()
 	intents, err := p.restart.store.ControlIntents(ctx)
 	if err != nil {
 		return err
@@ -1230,11 +1236,14 @@ func (p *Plane) finishIntent(c *call) {
 	defer p.mu.Unlock()
 	if p.calls[c.id] != c || c.forgottenDuringCleanup {
 		// Nothing reaches this call any more. A successor can own its ID, so
-		// only the delete is retried, by token.
+		// only the delete is retried, by token. Past the limit, the intent waits
+		// for the next rebuild.
 		if p.restart.staleIntents == nil {
 			p.restart.staleIntents = make(map[string]string)
 		}
-		p.restart.staleIntents[c.intent.Token] = c.id
+		if len(p.restart.staleIntents) < sessionstore.MaxCleanupRecords {
+			p.restart.staleIntents[c.intent.Token] = c.id
+		}
 		c.intent = nil
 	}
 }
@@ -1252,11 +1261,14 @@ func (p *Plane) retryStaleIntents(ctx context.Context) {
 		return
 	}
 	p.mu.Lock()
-	stale := maps.Clone(p.restart.staleIntents)
+	stale := slices.Collect(maps.Keys(p.restart.staleIntents))
 	p.mu.Unlock()
-	for token, id := range stale {
-		if !p.controlAuthority() {
-			return
+	for _, token := range stale {
+		p.mu.Lock()
+		id, ok := p.restart.staleIntents[token]
+		p.mu.Unlock()
+		if !ok || !p.controlAuthority() {
+			return // a rebuild took over
 		}
 		if err := p.deleteIntent(ctx, id, token); err != nil && !errors.Is(err, sessionstore.ErrLeaseLost) {
 			return
