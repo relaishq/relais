@@ -117,6 +117,28 @@ func (c *supersededCall) requireReplaced(t *testing.T, lease sessionstore.Lease)
 	return current
 }
 
+// holdReads holds each resume at its store read: there it has found the old
+// session, and has not dropped it. The function lets the held reads continue.
+func (c *supersededCall) holdReads(t *testing.T) (found chan struct{}, proceed func()) {
+	t.Helper()
+	found, gate := make(chan struct{}, 2), make(chan struct{})
+	c.store.mu.Lock()
+	c.store.beforeGet = func(context.Context) error {
+		found <- struct{}{}
+		<-gate
+		return nil
+	}
+	c.store.mu.Unlock()
+	proceed = sync.OnceFunc(func() {
+		c.store.mu.Lock()
+		c.store.beforeGet = nil
+		c.store.mu.Unlock()
+		close(gate)
+	})
+	t.Cleanup(proceed)
+	return found, proceed
+}
+
 func echoAgent(string) agent.Agent { return &agent.Echo{} }
 
 // Issue #840: a worker that was cut off can still run a session whose lease
@@ -156,8 +178,9 @@ func TestResumeKeepsSessionWithoutProof(t *testing.T) {
 	c.requireOldRuns(t)
 }
 
-// Two requests at the same lease both drop the old session. The hook holds
-// both before they install, so neither can see the other's session earlier.
+// Two requests at the same lease both find the old session, and both wait for
+// its close. The second hook holds both before they install, so neither can see
+// the other's session earlier.
 func TestConcurrentResumesInstallOneSession(t *testing.T) {
 	c := newSupersededCall(t, echoAgent)
 	lease := c.moveAwayAndBack(t)
@@ -172,19 +195,31 @@ func TestConcurrentResumesInstallOneSession(t *testing.T) {
 		}
 	}
 	c.store.mu.Unlock()
+	found, proceed := c.holdReads(t)
+	c.old.unit.moveMu.Lock() // close needs it
+	unlock := sync.OnceFunc(c.old.unit.moveMu.Unlock)
+	t.Cleanup(unlock)
 	results := make(chan error, 2)
 	for range 2 {
 		go func() { results <- c.resume(context.Background(), lease) }()
 	}
-	for range 2 {
-		select {
-		case <-arrived:
-		case err := <-results:
-			t.Fatalf("a resume ended before it could install: %v", err)
-		case <-time.After(testWait):
-			t.Fatal("a resume did not reach its installation")
+	bothReach := func(point <-chan struct{}, name string) {
+		t.Helper()
+		for range 2 {
+			select {
+			case <-point:
+			case err := <-results:
+				t.Fatalf("a resume ended before %s: %v", name, err)
+			case <-time.After(testWait):
+				t.Fatalf("a resume did not reach %s", name)
+			}
 		}
 	}
+	bothReach(found, "it found the old session")
+	proceed()
+	awaitTest(t, c.old.ctx.Done(), "the close did not start")
+	unlock()
+	bothReach(arrived, "its installation")
 	c.store.mu.Lock()
 	c.store.beforePut = nil
 	c.store.mu.Unlock()
@@ -265,8 +300,15 @@ func TestResumeRefusesSlowDrop(t *testing.T) {
 	t.Cleanup(unlock)
 	requireRefused()
 	require.True(t, c.old.fenced.Load())
+	requireRefused() // this one finds a session that is already closing
+
+	found, proceed := c.holdReads(t)
+	result := make(chan error, 1)
+	go func() { result <- c.resume(context.Background(), lease) }()
+	awaitTest(t, found, "the retry did not find the closing session")
 	unlock()
-	require.NoError(t, c.resume(t.Context(), lease))
+	proceed()
+	require.NoError(t, awaitTest(t, result, "the retry did not end"))
 	c.requireReplaced(t, lease)
 }
 
@@ -274,17 +316,48 @@ func TestResumeRefusesSlowDrop(t *testing.T) {
 // call continues on a new one.
 func TestResumeReplacesSupersededModelCall(t *testing.T) {
 	rig := startModelMoveRig(t, ModelBridgeConfig{})
+	old := liveModel(t, rig.adapters[0], rig.source)
 	settled(t, rig.source)
+	frozenClock(rig.source) // its permit does not end the old model session
 	rig.workers[0].paused.Store(true)
 	rig.source.unit.checkpoint.wait()
+
+	// openNext passes the wait for the predecessor's permit.
+	openNext := func(worker int, s *session) scriptOpen {
+		t.Helper()
+		clock := frozenClock(s)
+		_, _, _, replaceAfter := takeoverView(s)
+		clock.set(replaceAfter)
+		return liveModel(t, rig.adapters[worker], s)
+	}
 	other, _ := rig.takeover(t, 1)
-	settled(t, other)
+	between := openNext(1, other)
+	require.Greater(t, between.req.Scope.Generation, old.req.Scope.Generation)
+	require.Eventually(t, func() bool {
+		other.mu.Lock()
+		defer other.mu.Unlock()
+		d := other.unit.checkpoint.durableAgent.V2
+		return d != nil && d.Model != nil && d.Model.Generation == between.req.Scope.Generation && d.Model.NotBefore.IsZero()
+	}, testWait, 5*time.Millisecond)
 	require.Same(t, rig.source, rig.workers[0].session(rig.source.id))
+	select {
+	case <-old.session.Done():
+		t.Fatal("precondition: the old model session is still live")
+	default:
+	}
+
 	current, _ := rig.takeover(t, 0)
 	require.NotSame(t, rig.source, current)
-	require.Error(t, rig.source.ctx.Err())
 	require.Equal(t, 1, rig.workers[0].SessionCount())
+	awaitTest(t, old.session.Done(), "the old model session did not end")
 	rig.workers[0].paused.Store(false)
-	settled(t, current)
+	next := openNext(0, current)
+	require.Greater(t, next.req.Scope.Generation, between.req.Scope.Generation)
+	require.Greater(t, next.req.Scope.Epoch, between.req.Scope.Epoch)
+	select {
+	case <-next.session.Done():
+		t.Fatal("the new model session ended")
+	default:
+	}
 	require.False(t, current.fenced.Load())
 }
