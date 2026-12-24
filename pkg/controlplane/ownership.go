@@ -91,6 +91,11 @@ func (p *Plane) expiredLocked(ctx context.Context, c *call) {
 	if !errors.Is(err, sessionstore.ErrNotFound) && !errors.Is(err, sessionstore.ErrEnded) {
 		return
 	}
+	if c.deferredLoss != nil || c.pendingRelayLoss != "" {
+		// Control's own unanswered release can be what ended this tenure. The
+		// loss that waits counts it and finishes the cleanup on its next retry.
+		return
+	}
 	if store, ok := p.store.(sessionstore.CarrierStore); ok && sessionstore.IsCarrierCall(c.id) {
 		if err := p.reconcileCarrier(ctx, c.id); err != nil && !errors.Is(err, sessionstore.ErrNotFound) {
 			return
@@ -250,7 +255,7 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 		p.finishLostCall(c)
 		return
 	}
-	if err := p.store.Release(cleanupCtx, lost); err != nil {
+	if err := p.releaseLost(cleanupCtx, lost); err != nil {
 		return
 	}
 	r := c.cleanupRelay
