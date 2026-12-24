@@ -441,8 +441,9 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	w.linkInstance, w.linkSequence = hello.Instance, hello.Sequence
 	w.lastContact = time.Now()
 	w.observation.deathCycle = max(w.observation.deathCycle, cycle)
-	w.observation.draining = w.observation.draining || hello.Status.Draining
-	w.operatorDraining = w.operatorDraining || w.observation.idle == nil && hello.Status.Draining
+	if hello.Status.Draining {
+		w.observation.markStopping(hello.Instance)
+	}
 	if token != "" {
 		w.observation.relayRegistered()
 		entry.legRelay, entry.legToken = target, token
