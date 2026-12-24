@@ -53,7 +53,7 @@ names one authorized model session (see "Model sessions").
 - **Deployment.** The AWS template allows workers only HTTPS egress. Slice 5
   part 1 showed on loopback that a worker without UDP reaches the model over
   TCP: directly, or through an operator's TURN server over TLS. GPT-Live offers
-  a TCP candidate on port 443, but no real session has used it yet. So the
+  a TCP candidate on port 443, and real sessions have used it. So the
   worker needs no wider egress; a TURN server, if used, needs UDP out.
 - **Awaiting owner confirmation:** when the model is gone for good, the
   recommended default keeps the caller connected, sends the application a
@@ -722,8 +722,8 @@ SDK decision.
 - Only if both fail does the project ask for a UDP egress rule. Serverless
   worker hosts are not checked.
 
-**Slice 5 part 1 results (2026-12-23, loopback fakes only).** Real GPT-Live
-sessions over TCP or TURN are NOT-RUN. The tests are
+**Slice 5 part 1 results (2026-12-23, loopback fakes only).** A real
+GPT-Live session through TURN is NOT-RUN. The tests are
 `internal/realtime/gptlive/restricted_test.go` and
 `pkg/callharness/model_bridge_turn_test.go`. They block UDP with an injected
 Pion network, not with a real firewall.
@@ -736,8 +736,11 @@ Pion network, not with a real firewall.
   the model, with one planned move and one takeover on the memory store.
 - **ICE over TCP** needs a passive TCP candidate in the answer. GPT-Live offers
   one on port 443. Pion adds no TCP candidate to the offer: it dials out, and
-  the vendor learns the worker's address from the ICE check. That a real
-  session works this way is not proven, so the setting is off by default. On
+  the vendor learns the worker's address from the ICE check. One live check (2026-12-23) had
+  UDP blocked in the process: two real sessions, before and after a planned
+  move, carried audio and H.264 over TCP 443, ready about 540 ms after the
+  create's reply. A real firewall, a takeover over TCP with the real vendor and
+  packet loss are NOT-RUN, so the setting stays off by default. On
   loopback, setup took about 200 ms longer than with UDP.
 - **TURN over TLS.** The model leg uses only the relayed address, and the worker
   opens no UDP socket for it.
@@ -954,8 +957,8 @@ its gate fail; a control that does not reach its precondition fails the run.
   Permits and the spend budget bound the cost; remote overlap after crashes is
   measured, not promised.
 - Application Go code cannot see H.264 video in v1.
-- AWS workers need no egress change if a real session works over the vendor's
-  TCP candidate on port 443 (NOT-RUN), or if the operator has a TURN server that
+- AWS workers need no egress change with ICE over TCP to the vendor's port 443
+  (proven live from a developer machine, NOT-RUN on AWS), or if the operator has a TURN server that
   they reach on TCP 443; that server needs UDP out to the vendor.
 - `GLOSSARY.md` gains "model adapter", "model session", "model leg", "model
   bridge" and "model generation" when this ADR is accepted.

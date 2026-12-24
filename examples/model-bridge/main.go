@@ -19,7 +19,7 @@
 // The media of openai-gpt-live/v1 is WebRTC, over UDP by default. For a worker
 // that may open only TCP 443 there are two settings, of which it takes one;
 // raw-opus-ws/v1 needs neither and refuses both. ICE over TCP needs no server,
-// but no session with the real vendor has used it yet:
+// and a live check used it with the real vendor:
 //
 //	RELAIS_MODEL_ICE_TCP=1       also try the TCP candidates of the vendor
 //
