@@ -57,7 +57,9 @@ names one authorized model session (see "Model sessions").
   worker needs no wider egress; a TURN server, if used, needs UDP out.
 - **Model gone for good (owner decision, 2026-12-19).** Relais keeps the caller
   connected and sends the application a typed event. The application decides
-  what to do with the call.
+  what to do with the call. Today the caller stays connected, and the worker
+  writes a log line and shows the reason in its private status. The event is not
+  built yet ([#858](https://github.com/relaishq/relais/issues/858)).
 
 ## Context
 

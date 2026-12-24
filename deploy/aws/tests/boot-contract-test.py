@@ -339,15 +339,21 @@ class BootContracts(unittest.TestCase):
             result, runtime = self.prepare(directory, '')
             self.assertEqual(result.returncode, 1)
             self.assertFalse((runtime / 'worker.env').exists())
+            # The key and the endpoint are enough; the README covers the network settings.
+            enough = {name: owner[name] for name in ('RELAIS_MODEL_API_KEY', 'RELAIS_MODEL_ENDPOINT')}
+            self.assertEqual(self.prepare(directory, json.dumps(enough))[0].returncode, 0)
 
     def test_owner_secret_cannot_set_other_names_or_break_a_line(self):
-        key = 'RELAIS_MODEL_API_KEY'
-        for secret in ['', 'sk-canary-plain', '[]', '["RELAIS_MODEL_API_KEY"]', '"RELAIS_MODEL_API_KEY"',
-                       *(json.dumps({key: 'sk-canary', name: 'sk-canary'}) for name in (
+        key, endpoint = 'RELAIS_MODEL_API_KEY', 'RELAIS_MODEL_ENDPOINT'
+        good = {key: 'sk-canary', endpoint: 'https://model.example.org'}
+        for secret in ['', 'sk-canary-plain', '[]', '["RELAIS_MODEL_API_KEY"]', '"RELAIS_MODEL_API_KEY"', '{}',
+                       json.dumps({key: good[key]}), json.dumps({endpoint: good[endpoint]}),
+                       '{"RELAIS_MODEL_API_KEY":"sk-canary","RELAIS_MODEL_ENDPOINT":"https://model.example.org","RELAIS_MODEL_API_KEY":"sk-other"}',
+                       *(json.dumps({**good, name: 'sk-canary'}) for name in (
                            'RELAIS_SESSIONSTORE_KEY', 'RELAIS_REDIS_PASSWORD', 'RELAIS_WORKER_CREDENTIAL', 'RELAIS_PRIVATE_NETS',
                            'CONTROL_PRIVATE', 'WORKER_AGENT', 'RELAIS_BIN_DIR', 'PATH', 'LD_PRELOAD', 'BASH_ENV', 'SSL_CERT_FILE',
                            'RELAIS_MODEL_LOOPBACK_TEST', 'RELAIS_MODEL_ICE_TPC', 'relais_model_api_key', key + '=x\nPATH')),
-                       *(json.dumps({key: value}) for value in (
+                       *(json.dumps({**good, key: value}) for value in (
                            '', 1, None, ['sk-canary'], 'sk-canary\nPATH=/x', 'sk-canary\r', 'sk canary', '"sk-canary"', "'sk-canary'", 'sk-canary\\', 'sk-canary\u00e9'))]:
             with self.subTest(secret=secret), tempfile.TemporaryDirectory() as directory:
                 result, runtime = self.prepare(directory, secret)

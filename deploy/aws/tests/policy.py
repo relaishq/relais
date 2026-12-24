@@ -159,15 +159,17 @@ def check_worker_secret(template):
     # A wildcard would widen the grant past the owner's one secret.
     assert not any(re.fullmatch(pattern, s) for s in (arn[:-6] + '*', arn[:-6] + '??????', '*', arn[:-7],
         arn.replace('secretsmanager', 'ssm'), arn + '"', arn + '\n', arn + ',' + arn))
-    for profile in ('lean', 'resilience'):
-        base, given = resolve(template, profile), resolve(template, profile, WorkerSecretArn=arn)
+    model = {'WorkerArtifactURL': 'https://artifacts.example.org/model-bridge', 'WorkerArtifactSHA256': 'a' * 64, 'WorkerAgent': 'model'}
+    for profile, worker in [(p, w) for p in ('lean', 'resilience') for w in (model, {})]:
+        base, given = resolve(template, profile, **worker), resolve(template, profile, **worker, WorkerSecretArn=arn)
         assert 'secret:' not in json.dumps(base), 'no owner secret by default'
         statements = given['WorkerRole']['Properties']['Policies'][0]['PolicyDocument']['Statement']
         grant = {'Effect': 'Allow', 'Action': ['secretsmanager:GetSecretValue'], 'Resource': [arn]}
         assert statements.count(grant) == 1, 'the worker role reads exactly the owner secret'
         statements[statements.index(grant)] = None
         files = given['WorkerPool']['Metadata']['RelaisFiles']['/etc/relais/node.json']
-        assert json.loads(files['content'])['workerSecret'] == arn
+        node = json.loads(files['content'])
+        assert node['workerSecret'] == arn and node['workerURL'] == worker.get('WorkerArtifactURL', '')
         files['content'] = files['content'].replace(arn, '')
         # No other role, host or network rule may change with the secret.
         assert given == base, 'the owner secret belongs only to worker hosts'
@@ -447,6 +449,14 @@ def owner_secret_grant(template):
     return statement['Fn::If'][1]
 
 
+def drop_worker_secret(template, unless):
+    file = template['Resources']['WorkerPool']['Metadata']['RelaisFiles']['/etc/relais/node.json']
+    text, bindings = file['content']['Fn::Sub']
+    without = text.replace('"workerSecret": "${WorkerSecretArn}", ', '')
+    assert without != text
+    file['content'] = {'Fn::If': [unless, {'Fn::Sub': [text, bindings]}, {'Fn::Sub': [without, bindings]}]}
+
+
 def regression_tests(template):
     # Each mutation targets a required boundary. A green test that misses one fails here.
     mutations = [
@@ -497,6 +507,8 @@ def regression_tests(template):
         ('worker_secret_no_other_role', lambda t: t['Resources']['ControlRole']['Properties']['Policies'][0]['PolicyDocument']['Statement'].append(owner_secret_grant(t))),
         ('worker_secret_not_on_other_hosts', lambda t: t['Resources']['RelayHost']['Metadata'].update(Contact={'Ref': 'WorkerSecretArn'})),
         ('worker_secret_granted', lambda t: owner_secret_grant(t).update(Resource=[{'Ref': 'WorkerPassword'}])),
+        ('worker_secret_in_model_worker_config', lambda t: drop_worker_secret(t, unless='RelaySet')),
+        ('worker_secret_in_resilience_config', lambda t: drop_worker_secret(t, unless='Lean')),
         ('worker_secret_optional', lambda t: t['Resources']['WorkerRole']['Properties']['Policies'][0]['PolicyDocument']['Statement'].append(owner_secret_grant(t))),
         ('worker_secret_exact_arn', lambda t: t['Parameters']['WorkerSecretArn'].update(AllowedPattern='(arn:.*)?')),
         ('worker_secret_no_wider_egress', lambda t: t['Resources']['WorkerInternetEgress']['Properties'].update(

@@ -347,7 +347,8 @@ than `0.5.0`: the source of `0.5.0` has no model bridge.
 the vendor can bill each attempt.
 
 - **Other names are refused.** So is a value that is empty, or has a space, a
-  quote, a backslash or a character outside ASCII. The host then starts no
+  quote, a backslash or a character outside ASCII, a name that appears twice, and
+  a secret without the key or the endpoint. The host then starts no
   worker, and stack creation fails. The cloud-init output log says
   `worker secret refused`, and never shows the secret. This check stops a wrong
   name and keeps the secret from replacing a Relais setting or credential.
@@ -359,12 +360,16 @@ the vendor can bill each attempt.
   launcher adds the flag when the secret holds `RELAIS_MODEL_API_KEY`.
 - **The boot smoke call** opens no model session, so a wrong key does not stop
   the boot. Place a test call to check the key.
-- **Rotation.** A host reads the secret when it boots. Keep the old key valid until
-  every worker host has started with the new one. If the secret is missing or
-  refused when a host boots, that host starts no worker.
+- **Rotation.** `relais-prepare.service` reads the secret when a host boots, and
+  writes `/run/relais/worker.env`. **A restart of the worker service reuses that
+  file, so it does not read the new key.** Only a host boot or a restart of
+  `relais-prepare.service` does. Keep the old key valid until every worker host
+  has read the new one. If the secret is missing or refused then, that host starts
+  no worker.
 - **Template without this parameter.** An update to such a template removes the
-  worker role's access. Running workers keep the key until they stop. A host that
-  boots later starts no model-bridge worker.
+  worker role's access. A host that already runs keeps the key in its prepared
+  file, also when the worker service restarts. After its next boot, and on every
+  new host, no model-bridge worker starts.
 
 `TestAWSTemplateStartsModelBridge` runs the real boot scripts and the example
 against a fake model on loopback. The live TCP 443 check ran on a developer

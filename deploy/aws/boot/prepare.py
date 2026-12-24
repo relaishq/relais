@@ -12,13 +12,20 @@ import subprocess
 # refused, so the secret cannot replace a Relais setting or credential.
 MODEL_SETTINGS = {'RELAIS_MODEL_' + name for name in (
     'API_KEY', 'ADAPTER', 'ENDPOINT', 'ICE_TCP', 'TURN_URL', 'TURN_USERNAME', 'TURN_CREDENTIAL')}
+# Without these two the worker cannot start, and systemd would retry it forever.
+MODEL_REQUIRED = {'RELAIS_MODEL_API_KEY', 'RELAIS_MODEL_ENDPOINT'}
 
 
 def model_settings(text):
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError('duplicate name')
+        return dict(pairs)
+
     try:
-        settings = json.loads(text)
+        settings = json.loads(text, object_pairs_hook=unique)
         # systemd reads quotes, backslashes and spaces in an EnvironmentFile itself.
-        valid = settings.keys() <= MODEL_SETTINGS and all(
+        valid = MODEL_REQUIRED <= settings.keys() <= MODEL_SETTINGS and all(
             re.fullmatch(r'[!#-&(-\[\]-~]+', value) for value in settings.values())
     except (AttributeError, TypeError, ValueError):
         valid = False

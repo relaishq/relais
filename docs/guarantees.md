@@ -754,8 +754,10 @@ need a new wire-budget admission design before they can be enabled safely.
 ### Model bridge
 
 A [model bridge](adr/0021-realtime-model-bridge.md) connects a call to a hosted
-realtime model. When the model is gone for good, the caller stays connected and
-the application gets a typed event. These rows are single runs, not a service level.
+realtime model. When the model is gone for good, the caller stays connected. The
+worker writes a log line and shows the reason in its private status. **The
+application gets no event yet** ([#858][model-gone]). The rows below are single
+runs, not a service level.
 
 | Case | Status | Evidence |
 | --- | --- | --- |
@@ -1184,6 +1186,7 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 
 [spec]: https://github.com/relaishq/relais/issues/31
 [model-bridge]: https://github.com/relaishq/relais/issues/798
+[model-gone]: https://github.com/relaishq/relais/issues/858
 [model-bridge-tcp]: https://github.com/relaishq/relais/issues/798#issuecomment-8019414661
 [partner-acceptance]: https://github.com/relaishq/relais/issues/665
 [ticket]: https://github.com/relaishq/relais/issues/49
