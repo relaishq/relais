@@ -701,7 +701,7 @@ func (p *Plane) relayHandlers(mux *http.ServeMux) {
 			return
 		}
 		c.stateMu.Lock()
-		if !c.relayCapable || c.eventOpen {
+		if c.eventOpen {
 			c.stateMu.Unlock()
 			http.Error(w, "event stream unavailable", http.StatusConflict)
 			return
@@ -714,6 +714,10 @@ func (p *Plane) relayHandlers(mux *http.ServeMux) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		flush := http.NewResponseController(w)
+		watch, stop := context.WithCancel(r.Context())
+		defer stop()
+		gone := make(chan string, 1)
+		go p.watchModelGone(watch, id, gone)
 		tick := time.NewTicker(100 * time.Millisecond)
 		defer tick.Stop()
 		var sent uint64
@@ -770,6 +774,11 @@ func (p *Plane) relayHandlers(mux *http.ServeMux) {
 			select {
 			case <-r.Context().Done():
 				return
+			case class := <-gone:
+				data, _ := json.Marshal(ModelUnavailableEvent{FailureClass: class})
+				if _, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", mediaworker.ReasonModelUnavailable, data); err != nil {
+					return
+				}
 			case <-tick.C:
 			case <-wake:
 			}

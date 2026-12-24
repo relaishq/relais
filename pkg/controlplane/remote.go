@@ -100,6 +100,17 @@ func (w *RemoteWorker) Status(ctx context.Context) (mediaworker.WorkerStatus, er
 	return reply, err
 }
 
+func (w *RemoteWorker) ModelBridgeStatus(id string) (mediaworker.ModelBridgeStatus, error) {
+	var reply mediaworker.WorkerStatus
+	if err := privateapi.Do(context.Background(), remoteClient(w.Client), w.URL, http.MethodGet, "/status?agent-session="+url.QueryEscape(id), nil, &reply, mediaworker.RemoteErrors); err != nil {
+		return mediaworker.ModelBridgeStatus{}, err
+	}
+	if reply.AgentSession == nil || reply.AgentSession.Model == nil {
+		return mediaworker.ModelBridgeStatus{}, mediaworker.ErrNoModelBridge
+	}
+	return *reply.AgentSession.Model, nil
+}
+
 // Capture the source and recipient from the operation's lease and worker
 // registration. Each relay resolves them to its own enrolled UDP endpoints.
 func handoffOwners(r Relay, from, to sessionstore.OwnerID) Relay {

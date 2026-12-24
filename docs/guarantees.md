@@ -751,6 +751,21 @@ worker-local drain flags above bound the optional handler wait. The raw move
 memory flag can tighten the supported 1 MiB per-session ceiling; larger payloads
 need a new wire-budget admission design before they can be enabled safely.
 
+### Model bridge
+
+**Model gone for good:** the caller stays connected, and the application gets a
+typed `model_unavailable` event with the failure class, **at least once**: once
+on each [event stream](api_reference.md) it opens while the call lives. The
+event follows a stored checkpoint, so it survives a planned move and a crash
+takeover, and the new owner starts no model. Without an open stream the
+application hears nothing. A store outage delays the event.
+
+| Case | Status | Evidence |
+| --- | --- | --- |
+| Each failure class; a later stream; the application ends the call | **Pass**, in-process, fake model | `TestModelGoneEventClasses`, `TestModelGoneEventApplicationDecides` |
+| Planned move; crash before and after the stored class; control restart | **Pass**, in-process, memory store | `TestModelGoneEventPlannedMove`, `TestModelGoneEventTakeover`, `TestModelGoneAfterControlRestart` |
+| `relais-signal` in the path; separate processes; the real vendor | **NOT-RUN** | None |
+
 ## Capacity and soak
 
 **Capacity guarantee:** The cited short LAN sample recovered after one worker

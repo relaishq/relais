@@ -55,9 +55,9 @@ names one authorized model session (see "Model sessions").
   TCP: directly, or through an operator's TURN server over TLS. GPT-Live offers
   a TCP candidate on port 443, and real sessions have used it. So the
   worker needs no wider egress; a TURN server, if used, needs UDP out.
-- **Awaiting owner confirmation:** when the model is gone for good, the
-  recommended default keeps the caller connected, sends the application a
-  typed event and lets the application end the call.
+- **Model gone for good (owner decision, 2026-12-19).** Relais keeps the caller
+  connected and sends the application a typed event on the call's event stream.
+  The application decides what to do with the call.
 
 ## Context
 
@@ -419,6 +419,30 @@ connected, emit a typed `model_unavailable` event (with the
 failure class) to the application through the call's event stream and agent
 status, and let the application decide to end the call. Relais does not end
 the call by itself.
+
+*Delivery ([#858](https://github.com/relaishq/relais/issues/858), 2026-12-24).*
+`GET /calls/{id}/events` sends
+`model_unavailable` with `{"failure_class": "<class>"}`: a class above that is
+not retryable, or `spend_budget`.
+
+- **At least once.** Each stream sends the event once. A stream opened later
+  sends it again, also after a move, a crash takeover or a control restart. No
+  event goes to a call that ended before a stream was open.
+- **Only a stored class.** The worker reports the class when its checkpoint
+  holds it. The next owner restores the class, starts no model and reports the
+  same class. After a crash before that checkpoint, the application has heard
+  nothing, and the next owner tries the model again.
+- **Control keeps no copy.** While a stream is open, control reads the owner's
+  private status once per second. So no control record changes. A call without a
+  model bridge costs one read per stream.
+- **Any call can open the stream**, also without `Relais-Relay-Change`. Before,
+  such a call got `409`.
+- **The field is not `reason`.** A caller that reads only the event data takes a
+  `reason` as the end of the call.
+
+Alternatives: a callback in the worker needs new public SDK surface, and the
+application would still end the call through signaling. A push from the worker in
+its heartbeat needs a new field, which an older control refuses.
 
 ## Text history
 
