@@ -139,3 +139,30 @@ func TestRelayLossReplacesDeferredLoss(t *testing.T) {
 		require.EqualValues(t, 1, p.lossesByCause["relay_lost"])
 	})
 }
+
+// Only the relay is lost, so no other loss is deferred. Its release committed
+// but the reply was lost, and a status read sees the ended session first.
+func TestStatusKeepsPendingRelayLoss(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		p, a, _, _ := setup(t)
+		fault := &releaseFault{armed: true, committed: true}
+		p.store, a.store = fault.wrap(store), store
+		authorizeLongControl(t, p)
+		id, _, err := p.Create(t.Context(), "offer", "a")
+		require.NoError(t, err)
+		c, err := p.lookup(id)
+		require.NoError(t, err)
+		c.stateMu.Lock()
+		lease := c.lease
+		c.stateMu.Unlock()
+		c.mu.Lock()
+		ended := p.endRelayFailure(c, lease, "relay_lost")
+		c.mu.Unlock()
+		require.False(t, ended, "the lost reply must leave the relay loss pending")
+		require.Zero(t, p.lostCount)
+		_, err = p.Status(t.Context())
+		require.NoError(t, err)
+		requireSettled(t, p, id, 1)
+		require.EqualValues(t, 1, p.lossesByCause["relay_lost"])
+	})
+}
