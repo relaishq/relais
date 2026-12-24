@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
@@ -140,29 +141,143 @@ func TestRelayLossReplacesDeferredLoss(t *testing.T) {
 	})
 }
 
-// Only the relay is lost, so no other loss is deferred. Its release committed
-// but the reply was lost, and a status read sees the ended session first.
+// pendRelayLoss fails the reply to the release that ends a call whose relay is
+// lost. No other loss is deferred.
+func pendRelayLoss(t *testing.T, store sessionstore.Store, committed bool) (*Plane, string) {
+	t.Helper()
+	p, a, _, _ := setup(t)
+	fault := &releaseFault{armed: true, committed: committed}
+	p.store, a.store = fault.wrap(store), store
+	authorizeLongControl(t, p)
+	id, _, err := p.Create(t.Context(), "offer", "a")
+	require.NoError(t, err)
+	c, err := p.lookup(id)
+	require.NoError(t, err)
+	p.workers["a"].worker = &failedEndWorker{fakeWorker: a, err: mediaworker.ErrUnknownSession}
+	c.stateMu.Lock()
+	lease := c.lease
+	c.stateMu.Unlock()
+	c.mu.Lock()
+	ended := p.endRelayFailure(c, lease, "relay_lost")
+	c.mu.Unlock()
+	require.False(t, ended, "the lost reply must leave the relay loss pending")
+	require.Zero(t, p.lostCount)
+	return p, id
+}
+
+// The release committed but its reply was lost, and a status read sees the
+// ended session first.
 func TestStatusKeepsPendingRelayLoss(t *testing.T) {
 	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
-		p, a, _, _ := setup(t)
-		fault := &releaseFault{armed: true, committed: true}
-		p.store, a.store = fault.wrap(store), store
-		authorizeLongControl(t, p)
-		id, _, err := p.Create(t.Context(), "offer", "a")
-		require.NoError(t, err)
-		c, err := p.lookup(id)
-		require.NoError(t, err)
-		c.stateMu.Lock()
-		lease := c.lease
-		c.stateMu.Unlock()
-		c.mu.Lock()
-		ended := p.endRelayFailure(c, lease, "relay_lost")
-		c.mu.Unlock()
-		require.False(t, ended, "the lost reply must leave the relay loss pending")
-		require.Zero(t, p.lostCount)
-		_, err = p.Status(t.Context())
+		p, id := pendRelayLoss(t, store, true)
+		_, err := p.Status(t.Context())
 		require.NoError(t, err)
 		requireSettled(t, p, id, 1)
 		require.EqualValues(t, 1, p.lossesByCause["relay_lost"])
 	})
+}
+
+// The release did not commit and the caller hangs up before the retry. The
+// hangup ended the call, so there is no loss to count.
+func TestHangupReplacesDeferredLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		end     error // the worker's answer
+		backoff bool  // an earlier retry failed, so the cleanup must wait
+	}{
+		{"worker ends the session", nil, false},
+		{"no worker runs the session", mediaworker.ErrUnknownSession, false},
+		{"cleanup waits for its retry", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+				p, id := deferLoss(t, store, false)
+				c, err := p.lookup(id)
+				require.NoError(t, err)
+				if tc.backoff {
+					c.cleanupAfter = time.Now().Add(time.Minute)
+				}
+				p.workers["a"].worker = &failedEndWorker{fakeWorker: p.workers["a"].worker.(*fakeWorker), err: tc.end}
+				require.ErrorIs(t, p.End(t.Context(), id), tc.end)
+				require.True(t, c.hungUp.Load())
+				if tc.backoff {
+					require.NoError(t, p.End(t.Context(), id), "the call has already ended")
+				} else {
+					require.ErrorIs(t, p.End(t.Context(), id), ErrUnknownCall, "nothing is left to retry")
+				}
+				requireSettled(t, p, id, 0)
+			})
+		})
+	}
+}
+
+// The same, while recovery still holds a transfer whose older tenure can own a
+// relay route. The hangup must not drop that cleanup.
+func TestHangupReplacesDeferredTakeoverLoss(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		p, id := deferLoss(t, store, false)
+		relay := &terminalTenureRelay{fakeRelay: p.relay.(*fakeRelay)}
+		p.SetRelay(relay)
+		c, err := p.lookup(id)
+		require.NoError(t, err)
+		source := p.workers["a"]
+		older := c.lossLease
+		older.Epoch--
+		require.NotZero(t, older.Epoch)
+		p.mu.Lock()
+		p.recovery.pending[source] = map[string]*moveTransfer{id: {call: c, lease: c.lossLease, routed: source.addr, routedLease: older}}
+		p.mu.Unlock()
+		source.worker = &failedEndWorker{fakeWorker: source.worker.(*fakeWorker)}
+		require.NoError(t, p.End(t.Context(), id))
+		p.recovery.recover(t.Context(), source, c.lossLease, time.Now())
+		requireSettled(t, p, id, 0)
+		epochs := map[uint64]bool{}
+		for _, lease := range relay.forgottenTenures {
+			epochs[lease.Epoch] = true
+		}
+		require.Equal(t, map[uint64]bool{older.Epoch: true, c.lossLease.Epoch: true}, epochs)
+	})
+}
+
+// Only the relay is lost, and its release fails. The hangup then ends the call.
+func TestHangupReplacesPendingRelayLoss(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		p, id := pendRelayLoss(t, store, false)
+		require.ErrorIs(t, p.End(t.Context(), id), mediaworker.ErrUnknownSession)
+		requireSettled(t, p, id, 0)
+	})
+}
+
+// The worker lost the session of a healthy call. The hangup ends the call.
+func TestHangupWithoutSessionClearsIntent(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		p, a, _, _ := setup(t)
+		p.store, a.store = store, store
+		authorizeLongControl(t, p)
+		id, _, err := p.Create(t.Context(), "offer", "a")
+		require.NoError(t, err)
+		delete(a.running, id)
+		require.ErrorIs(t, p.End(t.Context(), id), mediaworker.ErrUnknownSession)
+		requireSettled(t, p, id, 0)
+	})
+}
+
+// The loss ended the call before the caller hangs up, so it stays one loss,
+// also when control has not seen the reply to its release.
+func TestHangupAfterLossKeepsLoss(t *testing.T) {
+	for _, retried := range []bool{false, true} {
+		t.Run(map[bool]string{false: "reply lost", true: "loss counted"}[retried], func(t *testing.T) {
+			forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+				p, id := deferLoss(t, store, true)
+				if retried {
+					p.reconcileOwnership(t.Context())
+					require.EqualValues(t, 1, p.lostCount)
+					require.ErrorIs(t, p.End(t.Context(), id), sessionstore.ErrNotFound)
+				} else {
+					require.NoError(t, p.End(t.Context(), id))
+				}
+				requireSettled(t, p, id, 1)
+			})
+		})
+	}
 }
