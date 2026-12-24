@@ -246,17 +246,34 @@ func (p *Plane) saveCreateDisposition(key string, intent createIntent) error {
 		p.restartLog("create-clear", "create journal settlement pending: %v", err)
 	}
 	p.restart.mu.Lock()
-	defer p.restart.mu.Unlock()
+	local := p.restart.creates[key]
 	if err == nil {
 		if intent.Disposition == createNotAdmitted && p.restart.creates[key] != nil {
 			p.restart.status.SettledReservations++
 			p.restartOutcomeLocked("create", key, createNotAdmitted, "reservation_expired")
 		}
 		delete(p.restart.creates, key)
-	} else if local := p.restart.creates[key]; local != nil {
+	} else if local != nil {
 		local.active = false
 		local.settled = true
 		local.intent = intent
+	}
+	p.restart.mu.Unlock()
+	// The stored result is final for this key, whether or not its caller comes
+	// back. A create that no worker got can be the caller's own hang-up, which
+	// is no failure; a late one counts only when this process saw the reply get
+	// lost.
+	counts := err == nil && intent.Public != nil
+	switch intent.Disposition {
+	case "created":
+		counts = false
+	case createNotAdmitted:
+		counts = counts && local != nil && local.lost
+	case "not_sent":
+		counts = counts && (local == nil || !local.hungUp)
+	}
+	if counts {
+		p.failSetup(key, intent.Worker, workerRefusalReason(intent.Disposition))
 	}
 	return err
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/supportbundle"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -181,6 +182,138 @@ func TestSetupCountersAndStartTimeAreScraped(t *testing.T) {
 	require.Equal(t, start(body), start(planeMetricsBody(p)), "the start time is fixed for the process")
 }
 
+// lostReplyWorker is a worker whose create replies never arrive. Its receipts
+// still tell control the result later. A command for which unsent returns an
+// error does not even reach it.
+type lostReplyWorker struct {
+	*droppedCreateReply
+	unsent func() error
+}
+
+func (w lostReplyWorker) CreateKeyed(ctx context.Context, req mediaworker.CreateRequest) (mediaworker.CreateReply, error) {
+	if w.unsent != nil {
+		return mediaworker.CreateReply{}, w.unsent()
+	}
+	_, _ = w.Worker.CreateKeyed(ctx, req)
+	return mediaworker.CreateReply{}, context.DeadlineExceeded
+}
+
+// A caller that gives up on a pending answer never comes back. Control learns
+// the worker's result by itself and counts the failure, once: also when the
+// caller does retry, and when a restarted control answers that retry.
+func TestSetupCountersCountFailureWithoutRetry(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		w, in := newWakeCreateWorker(t, store)
+		in.Offer = "unsupported"
+		start := func() *Plane {
+			p := controlForWakeTest(t, store, w)
+			p.workers["a"].worker = lostReplyWorker{droppedCreateReply: w}
+			return p
+		}
+		first := start()
+		settled, pending := mediaworker.NewCreateKey(), mediaworker.NewCreateKey()
+		_, err := first.publicCreate(t.Context(), settled, in)
+		require.ErrorIs(t, err, mediaworker.ErrCreatePending)
+		require.Zero(t, first.metrics.setupFailed.Load(), "the result is not known yet")
+		for range 2 {
+			require.NoError(t, first.reconcileCreates(t.Context()))
+			require.Equal(t, uint64(1), first.metrics.setupFailed.Load())
+		}
+		_, err = first.publicCreate(t.Context(), settled, in)
+		require.ErrorIs(t, err, mediaworker.ErrUnsupportedOffer)
+		require.Equal(t, uint64(1), first.metrics.setupFailed.Load(), "a late retry is the same setup")
+		_, err = first.publicCreate(t.Context(), pending, in)
+		require.ErrorIs(t, err, mediaworker.ErrCreatePending)
+
+		first.BeginShutdown()
+		require.NoError(t, first.restart.store.ReleaseControl(t.Context(), first.restart.guard.Load().lease))
+		second := start()
+		_, err = second.publicCreate(t.Context(), settled, in)
+		require.ErrorIs(t, err, mediaworker.ErrUnsupportedOffer)
+		require.Zero(t, second.metrics.setupFailed.Load(), "the first control counted this setup")
+		require.NoError(t, second.reconcileCreates(t.Context()))
+		require.Equal(t, uint64(1), second.metrics.setupFailed.Load(), "the first control never knew this result")
+	})
+}
+
+// An answer that control finds by itself reached no caller, so it is neither
+// answered nor failed until the caller comes back for it.
+func TestSetupCountersSkipUndeliveredAnswer(t *testing.T) {
+	store := sessionstore.NewMemory()
+	w, in := newWakeCreateWorker(t, store)
+	p := controlForWakeTest(t, store, w)
+	key := mediaworker.NewCreateKey()
+	_, err := p.publicCreate(t.Context(), key, in)
+	require.ErrorIs(t, err, mediaworker.ErrCreatePending)
+	require.NoError(t, p.reconcileCreates(t.Context()))
+	intent, err := p.loadCreateIntent(t.Context(), p.restart.guard.Load().lease, key)
+	require.NoError(t, err)
+	require.Equal(t, "answered", intent.Disposition)
+	require.Zero(t, p.metrics.setupAnswered.Load()+p.metrics.setupFailed.Load())
+	_, err = p.publicCreate(t.Context(), key, in)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), p.metrics.setupAnswered.Load())
+	require.Zero(t, p.metrics.setupFailed.Load())
+}
+
+// A create that no worker ever got settles long after its key expired. It is a
+// failed setup, unless the caller itself hung up before the worker got it.
+func TestSetupCountersCountCreateThatReachedNoWorker(t *testing.T) {
+	for _, hungUp := range []bool{false, true} {
+		t.Run(map[bool]string{false: "caller waited", true: "caller hung up"}[hungUp], func(t *testing.T) {
+			store := sessionstore.NewMemory()
+			w, in := newWakeCreateWorker(t, store)
+			p := controlForWakeTest(t, store, w)
+			ctx, hangUp := context.WithCancel(t.Context())
+			defer hangUp()
+			p.workers["a"].worker = lostReplyWorker{w, func() error {
+				if hungUp {
+					hangUp()
+					return privateapi.Uncertain(ctx.Err())
+				}
+				return privateapi.Uncertain(context.DeadlineExceeded)
+			}}
+			key := mediaworker.NewCreateKey()
+			_, err := p.publicCreate(ctx, key, in)
+			require.ErrorIs(t, err, mediaworker.ErrCreatePending)
+			intent := p.restart.creates[key].intent
+			// The key's real expiry plus the grace is minutes away.
+			longAgo := time.Now().Add(-time.Hour)
+			require.NoError(t, p.settleUnmatchedCreate(t.Context(), key, intent, p.workers["a"], longAgo, true, false, make(createAbsenceScan)))
+			require.NotContains(t, p.restart.creates, key)
+			require.Equal(t, map[bool]uint64{false: 1, true: 0}[hungUp], p.metrics.setupFailed.Load())
+		})
+	}
+}
+
+// The worker client reports a create that it did not send. That is a failed
+// setup, unless it did not send it because the caller had just hung up.
+func TestSetupCountersSkipHangupBeforeTheSend(t *testing.T) {
+	for _, hungUp := range []bool{false, true} {
+		t.Run(map[bool]string{false: "caller waited", true: "caller hung up"}[hungUp], func(t *testing.T) {
+			store := sessionstore.NewMemory()
+			w, in := newWakeCreateWorker(t, store)
+			p := controlForWakeTest(t, store, w)
+			ctx, hangUp := context.WithCancel(t.Context())
+			defer hangUp()
+			p.workers["a"].worker = lostReplyWorker{w, func() error {
+				if hungUp {
+					hangUp()
+				}
+				return errors.Join(ErrCreateNotSent, ctx.Err())
+			}}
+			key := mediaworker.NewCreateKey()
+			_, err := p.publicCreate(ctx, key, in)
+			require.Error(t, err)
+			require.NoError(t, p.reconcileCreates(t.Context()))
+			intent, err := p.loadCreateIntent(t.Context(), p.restart.guard.Load().lease, key)
+			require.NoError(t, err)
+			require.Equal(t, "not_sent", intent.Disposition)
+			require.Equal(t, map[bool]uint64{false: 1, true: 0}[hungUp], p.metrics.setupFailed.Load())
+		})
+	}
+}
+
 func captureLog(t *testing.T) *syncBuffer {
 	out, saved, flags := &syncBuffer{}, log.Writer(), log.Flags()
 	log.SetOutput(out)
@@ -208,25 +341,20 @@ func (claimRefusedStore) Claim(_ context.Context, id string, _ sessionstore.Owne
 }
 
 // Each counted failure leaves one line with a fixed reason and the worker's
-// name. A replay leaves none; a control that starts later counts the stored
-// outcome again and names it again.
+// name. A replay leaves none, also at a control that starts later.
 func TestCountedSetupFailureNamesItsCause(t *testing.T) {
 	for name, tc := range map[string]struct {
 		offer       string
 		workerStore func(sessionstore.Store) sessionstore.Store
 		oversized   bool
 		first       string
-		later       string
 	}{
 		"refused offer": {offer: "unsupported",
-			first: `warning: call setup failed reason=unsupported worker="a"`,
-			later: `warning: call setup failed reason=unsupported worker="a"`},
+			first: `warning: call setup failed reason=unsupported worker="a"`},
 		"worker cannot use the store": {workerStore: func(s sessionstore.Store) sessionstore.Store { return claimRefusedStore{s} },
-			first: "warning: session create failed reason=store\n" + `warning: call setup failed reason=create_failed worker="a"`,
-			later: `warning: call setup failed reason=create_failed worker="a"`},
+			first: "warning: session create failed reason=store\n" + `warning: call setup failed reason=create_failed worker="a"`},
 		"answer cannot be published": {oversized: true,
-			first: `warning: call setup failed reason=answer_size worker="a"`,
-			later: `warning: call setup failed reason=ended_by_control worker="a"`},
+			first: `warning: call setup failed reason=answer_size worker="a"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := sessionstore.NewMemory()
@@ -255,7 +383,8 @@ func TestCountedSetupFailureNamesItsCause(t *testing.T) {
 			logged = captureLog(t)
 			_, err := successor.publicCreate(t.Context(), key, in)
 			require.Error(t, err)
-			require.Equal(t, tc.later, setupLines(logged))
+			require.Empty(t, setupLines(logged))
+			require.Zero(t, successor.metrics.setupFailed.Load())
 		})
 	}
 }
