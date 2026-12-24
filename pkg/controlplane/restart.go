@@ -133,8 +133,10 @@ type restartState struct {
 	authority chan struct{}
 	logs      map[string]time.Time
 	busyKeys  map[string]bool
-	tenure    uint64 // last control epoch whose rebuild started; used only by rebuild
-	creates   map[string]*pendingCreate
+	// superseded is nonzero from the moment when another control is known to
+	// have held the lease until a rebuild dropped our earlier decisions.
+	superseded atomic.Uint64
+	creates    map[string]*pendingCreate
 	// unlinkedSince records when this tenure first saw a saved dynamic
 	// worker with no registration. Guarded by mu.
 	unlinkedSince map[string]time.Time
@@ -185,6 +187,39 @@ func (p *Plane) requireMutationReady() error {
 		return ErrNotReady
 	}
 	return nil
+}
+
+// leaseHeldElsewhere marks a tenure of another control that is still live.
+const leaseHeldElsewhere = ^uint64(0)
+
+// claimed compares a new tenure with this process's last one. Every claim of a
+// free lease raises the epoch by one, so a larger step means that another
+// control held it. A claim of our own looks the same if its reply was lost and
+// its lease ended before the next claim; that only costs the slower path.
+func (s *restartState) claimed(last, epoch uint64) {
+	switch {
+	case last == 0:
+		s.superseded.Store(0) // nothing was decided yet
+	case epoch != last+1:
+		s.superseded.Store(epoch)
+	}
+}
+
+// mustNotAskRejoin runs under the registry lock. An acknowledged rejoin makes a
+// worker drop its sessions, and another control can have placed them.
+func (p *Plane) mustNotAskRejoin(w *registration) bool {
+	return p.restart != nil && p.restart.superseded.Load() != 0 && w.observation.dead && w.observation.recovered
+}
+
+// controlEpoch names the tenure under which a decision starts.
+func (p *Plane) controlEpoch() uint64 {
+	if p.restart == nil {
+		return 0
+	}
+	if guard := p.restart.guard.Load(); guard != nil {
+		return guard.lease.Epoch
+	}
+	return 0
 }
 func (p *Plane) controlLease() (sessionstore.ControlLease, error) {
 	guard := p.restart.guard.Load()
@@ -424,6 +459,7 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 	defer timer.Stop()
 	holder := randomToken()
 	var lease sessionstore.ControlLease
+	var lastEpoch uint64
 	var lastSuccess time.Time
 	var outage storeOutage
 	var generation, issued uint64
@@ -487,6 +523,10 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 				}
 				lastSuccess = reply.started
 				lease = reply.lease
+				if reply.claiming {
+					p.restart.claimed(lastEpoch, lease.Epoch)
+				}
+				lastEpoch = lease.Epoch
 				if down, closed := outage.succeeded(reply.seq); closed {
 					p.config.Failures.ReportTimed(failurereport.ControlStoreRecovered, down)
 				}
@@ -538,6 +578,9 @@ func (p *Plane) maintainControl(ctx context.Context, fatal chan<- error) {
 					p.restart.storeLease.Store(storeLeaseUnavailable)
 				}
 				if reply.claiming {
+					if errors.Is(reply.err, sessionstore.ErrLeaseHeld) {
+						p.restart.superseded.Store(leaseHeldElsewhere)
+					}
 					p.rebuildPhase("waiting_lease", reply.err)
 					timer.Reset(50 * time.Millisecond)
 				} else {
@@ -858,7 +901,7 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	if err != nil {
 		return err
 	}
-	if err := p.dropEarlierTenure(ctx, lease.Epoch); err != nil {
+	if err := p.dropEarlierTenure(ctx); err != nil {
 		return err
 	}
 	// Disabling new idle proposals does not retire stop intents inherited
@@ -1131,16 +1174,15 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	return nil
 }
 
-// dropEarlierTenure forgets, once per tenure, what this process observed and
-// decided under an earlier one. Another control can have acted in between: a
-// worker that was declared dead here can run live calls. Deaths, recovery
-// deadlines and uncommitted losses are decided again from new observations.
+// dropEarlierTenure forgets what this process observed and decided before
+// another control held the lease: a worker that was declared dead here can run
+// calls that the other control confirmed. Deaths, recovery deadlines and
+// uncommitted losses are decided again from new observations. If nobody else
+// held the lease, the old observations are still the best ones and stay.
 // RunManaged has stopped the earlier tenure's detection and recovery.
-func (p *Plane) dropEarlierTenure(ctx context.Context, epoch uint64) error {
-	if p.restart.tenure == 0 {
-		p.restart.tenure = epoch
-	}
-	if p.restart.tenure == epoch {
+func (p *Plane) dropEarlierTenure(ctx context.Context) error {
+	mark := p.restart.superseded.Load()
+	if mark == 0 {
 		return nil
 	}
 	p.mu.Lock()
@@ -1169,7 +1211,7 @@ func (p *Plane) dropEarlierTenure(ctx context.Context, epoch uint64) error {
 			return err
 		}
 	}
-	p.restart.tenure = epoch
+	p.restart.superseded.CompareAndSwap(mark, 0) // a newer mark stays
 	return nil
 }
 
@@ -1180,26 +1222,34 @@ func (p *Plane) dropEarlierDecision(ctx context.Context, c *call) error {
 	if c.terminal || c.hungUp.Load() || c.observedCleanup != nil || c.pendingRelayLoss != "" {
 		return nil
 	}
+	committed := false
 	if c.deferredLoss != nil {
 		current, err := p.store.Get(ctx, c.id)
-		if errors.Is(err, sessionstore.ErrEnded) || errors.Is(err, sessionstore.ErrNotFound) {
-			return nil // the tenure is gone: the loss still has to be counted
-		}
-		if err != nil {
+		committed = errors.Is(err, sessionstore.ErrEnded) || errors.Is(err, sessionstore.ErrNotFound)
+		if err != nil && !committed {
 			return err
 		}
-		c.rememberLease(current)
-		c.deferredLoss, c.retiringMembership = nil, false
-		c.lossLease, c.cleanupLeases, c.cleanupRelay = sessionstore.Lease{}, nil, nil
-		c.cleanupLegacy, c.cleanupPlanned = false, false
-		c.cleanupAfter, c.cleanupDelay = time.Time{}, 0
+		if !committed {
+			c.rememberLease(current)
+			c.deferredLoss, c.retiringMembership = nil, false
+			c.lossLease, c.cleanupLeases, c.cleanupRelay = sessionstore.Lease{}, nil, nil
+			c.cleanupLegacy, c.cleanupPlanned = false, false
+			c.cleanupAfter, c.cleanupDelay = time.Time{}, 0
+		}
 	}
-	c.intent = nil // the rebuild restores an intent that is still stored
+	if !committed {
+		c.intent = nil // the rebuild restores an intent that is still stored
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	c.cleanupPending = false
+	c.cleanupPending = committed
 	for source, entries := range p.recovery.pending {
 		if transfer := entries[c.id]; transfer != nil && transfer.call == c {
+			if committed {
+				// The loss still has to be counted. Leave it to the cleanup: the
+				// takeover gets no retry if its worker is alive again.
+				p.recovery.retainCleanupLocked(c, transfer)
+			}
 			delete(entries, c.id)
 		}
 		if len(entries) == 0 {

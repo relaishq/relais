@@ -187,14 +187,16 @@ func (p *Plane) retireIntentMembers(ctx context.Context, intent sessionstore.Con
 
 // releaseLost ends the tenure of a call that control declared lost. A successor
 // can confirm that the worker still runs that same tenure, so nothing is sent
-// after the acknowledged control lease ends. The loss stays deferred: a renewed
-// tenure retries it, and a successor makes its own decision.
-func (p *Plane) releaseLost(ctx context.Context, lost sessionstore.Lease) error {
+// after the acknowledged control lease ends, nor under a later tenure than the
+// one that decided, nor before the rebuild reviewed decisions that are older than
+// another control's tenure. The loss stays deferred: a renewed tenure retries it,
+// and a successor makes its own decision.
+func (p *Plane) releaseLost(ctx context.Context, lost sessionstore.Lease, tenure uint64) error {
 	if p.restart == nil {
 		return p.store.Release(ctx, lost)
 	}
 	guard := p.restart.guard.Load()
-	if guard == nil {
+	if guard == nil || guard.lease.Epoch != tenure || p.restart.superseded.Load() != 0 {
 		return ErrNotReady
 	}
 	ctx, cancel := context.WithDeadline(ctx, guard.deadline)
@@ -205,7 +207,7 @@ func (p *Plane) releaseLost(ctx context.Context, lost sessionstore.Lease) error 
 // Release is fenced in the session slot. If control stops before the next
 // write, the live field still identifies exactly which cleanup to publish.
 // Only acknowledge the terminal decision after the deployment handoff.
-func (p *Plane) commitTerminalLoss(ctx context.Context, c *call, lost, routed sessionstore.Lease) (bool, error) {
+func (p *Plane) commitTerminalLoss(ctx context.Context, c *call, lost, routed sessionstore.Lease, tenure uint64) (bool, error) {
 	if lost.Epoch == 0 {
 		return false, nil
 	}
@@ -222,7 +224,7 @@ func (p *Plane) commitTerminalLoss(ctx context.Context, c *call, lost, routed se
 		}
 		c.retiringMembership = true
 	}
-	if err := p.releaseLost(ctx, lost); err != nil {
+	if err := p.releaseLost(ctx, lost, tenure); err != nil {
 		return true, err
 	}
 	var previous *sessionstore.Lease

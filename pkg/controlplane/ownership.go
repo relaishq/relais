@@ -231,6 +231,7 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 		c.cleanupDelay = min(2*c.cleanupDelay, 30*time.Second)
 	}
 	c.cleanupAfter = time.Now().Add(c.cleanupDelay)
+	tenure := p.controlEpoch()
 	cleanupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if c.observedCleanup != nil {
@@ -247,7 +248,7 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 		p.recovery.retryLoss(c)
 		return
 	}
-	managed, err := p.commitTerminalLoss(cleanupCtx, c, lost, c.previousLossLease())
+	managed, err := p.commitTerminalLoss(cleanupCtx, c, lost, c.previousLossLease(), tenure)
 	if err != nil {
 		return
 	}
@@ -255,7 +256,7 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 		p.finishLostCall(c)
 		return
 	}
-	if err := p.releaseLost(cleanupCtx, lost); err != nil {
+	if err := p.releaseLost(cleanupCtx, lost, tenure); err != nil {
 		return
 	}
 	r := c.cleanupRelay

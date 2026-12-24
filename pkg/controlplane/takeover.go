@@ -123,7 +123,7 @@ func (p *Plane) Heartbeat(addr netip.AddrPort) error {
 	if w == nil || w.retiring {
 		return errors.New("controlplane: unknown worker heartbeat")
 	}
-	if w.observation.asksRejoin() && !p.mutationReady() {
+	if p.mustNotAskRejoin(w) {
 		return ErrNotReady
 	}
 	before := w.observation.knowledge()

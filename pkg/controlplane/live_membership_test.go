@@ -517,7 +517,7 @@ func TestTerminalLossPublishesRetirementBeforeCounting(t *testing.T) {
 					p.endRelayFailure(c, lease, "relay_lost")
 					p.cleanupExpired(ctx, c)
 				} else {
-					p.recovery.complete(p.workers["a"], c, lease, &MoveResult{ID: id, Kind: "takeover"}, true, sessionstore.ErrNotFound)
+					p.recovery.complete(p.workers["a"], c, lease, &MoveResult{ID: id, Kind: "takeover"}, true, sessionstore.ErrNotFound, p.controlEpoch())
 				}
 			}()
 			<-s.entered
@@ -557,7 +557,7 @@ func TestLostRetirementWriteRemainsRecoverable(t *testing.T) {
 			require.NoError(t, first.beginIntent(ctx, c, "takeover", old))
 			store.failWrite = true
 			c.mu.Lock()
-			done := first.recovery.complete(first.workers["a"], c, old, &MoveResult{ID: id, Kind: "takeover"}, true, sessionstore.ErrNotFound)
+			done := first.recovery.complete(first.workers["a"], c, old, &MoveResult{ID: id, Kind: "takeover"}, true, sessionstore.ErrNotFound, first.controlEpoch())
 			c.mu.Unlock()
 			require.False(t, done)
 			require.Zero(t, first.lostCount)
@@ -611,12 +611,12 @@ func TestDeferredLossReleaseWaitsForControlLease(t *testing.T) {
 		lapsed := *renewed
 		lapsed.deadline = time.Now()
 		p.restart.guard.Store(&lapsed)
-		_, err = p.commitTerminalLoss(t.Context(), c, lost, lost)
+		_, err = p.commitTerminalLoss(t.Context(), c, lost, lost, p.controlEpoch())
 		require.Error(t, err)
 		_, err = store.Get(t.Context(), lost.SessionID)
 		require.NoError(t, err, "a control without its lease must not end the call")
 		p.restart.guard.Store(renewed)
-		_, err = p.commitTerminalLoss(t.Context(), c, lost, lost)
+		_, err = p.commitTerminalLoss(t.Context(), c, lost, lost, p.controlEpoch())
 		require.NoError(t, err)
 		require.Equal(t, renewed.deadline, releases.deadline, "the store must stop retrying the release when the lease ends")
 		_, err = store.Get(t.Context(), lost.SessionID)

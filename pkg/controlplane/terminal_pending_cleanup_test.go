@@ -28,7 +28,7 @@ func finishTerminalPending(t *testing.T, p *Plane, source *registration, c *call
 		require.Nil(t, p.recovery.continueLocked(context.Background(), source, c, lease, time.Now()))
 	} else {
 		res := MoveResult{Kind: "takeover", ID: c.id, Start: time.Now()}
-		p.recovery.complete(source, c, lease, &res, true, sessionstore.ErrNotFound)
+		p.recovery.complete(source, c, lease, &res, true, sessionstore.ErrNotFound, p.controlEpoch())
 	}
 	require.Empty(t, recoveryWork(p, source))
 	require.EqualValues(t, 1, p.lostCount, "pending completion must not count a second loss")

@@ -262,6 +262,7 @@ func (p *Plane) loseRelay(ctx context.Context, slot string, observed uint64) err
 }
 
 func (p *Plane) endRelayFailure(c *call, lease sessionstore.Lease, reason string) bool {
+	tenure := p.controlEpoch()
 	c.stateMu.Lock()
 	c.relayEndReason = reason
 	c.stateMu.Unlock()
@@ -288,7 +289,7 @@ func (p *Plane) endRelayFailure(c *call, lease sessionstore.Lease, reason string
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := p.commitTerminalLoss(ctx, c, c.lossLease, c.previousLossLease()); err != nil {
+	if _, err := p.commitTerminalLoss(ctx, c, c.lossLease, c.previousLossLease(), tenure); err != nil {
 		return false
 	}
 	p.mu.Lock()

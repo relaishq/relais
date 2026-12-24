@@ -380,6 +380,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 
 func (m *moveRecovery) rollback(move *moveTransfer, result *mediaworker.HandoverResult, cause error) error {
 	p := m.plane
+	tenure := p.controlEpoch()
 	c, source, target, r := move.call, move.source, move.target, move.relay
 	state, lease, moveStarted := move.plannedState, move.lease, move.outageStarted
 	transferred, rerouted := move.transferred, move.route == routeAttempted
@@ -468,7 +469,7 @@ func (m *moveRecovery) rollback(move *moveTransfer, result *mediaworker.Handover
 	}
 	if err != nil {
 		loss := fmt.Errorf("controlplane: call lost: move failed (%v), rollback failed: %w", cause, err)
-		if !m.complete(source, c, lease, &res, true, loss) {
+		if !m.complete(source, c, lease, &res, true, loss, tenure) {
 			return sessionstore.ErrTransient
 		}
 		return loss

@@ -495,8 +495,8 @@ does not revoke readiness.
 Crash detection pauses when the local lease deadline passes. Control keeps
 renewing the same tenure through transient failures. A successful renewal
 restores readiness; a definitive lost lease requires a new claim and rebuild.
-That rebuild measures every worker's silence again and drops recovery and loss
-decisions that did not commit, because another control can have acted meanwhile.
+If another control held the lease meanwhile, that rebuild measures every
+worker's silence again and drops recovery and loss decisions that did not commit.
 Only an unrecoverable lease error stops control, with a logged reason and
 nonzero exit status. This is not active/passive failover or protection against
 a suspended predecessor resuming. Do not erase the lease to accelerate a restart.

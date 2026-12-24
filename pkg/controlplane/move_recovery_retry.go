@@ -121,6 +121,7 @@ func (m *moveRecovery) recover(ctx context.Context, source *registration, listed
 // the call was already terminal (its pending work is then cleared).
 func (m *moveRecovery) continueLocked(ctx context.Context, source *registration, c *call, listed sessionstore.Lease, detected time.Time) (outcome *MoveResult) {
 	p := m.plane
+	tenure := p.controlEpoch()
 	// The listed worker can be the unconfirmed target of another source's
 	// retained transfer. Its recovery must settle that original operation.
 	p.mu.Lock()
@@ -250,7 +251,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 					}
 				}
 				if m.complete(source, c, pending.lease, &res, lost,
-					fmt.Errorf("controlplane: pending takeover lease vanished: %w", err)) {
+					fmt.Errorf("controlplane: pending takeover lease vanished: %w", err), tenure) {
 					outcome = &res
 				}
 			}
@@ -333,7 +334,7 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 		if errors.Is(cause, ErrTargetWaitExpired) && pending.agentFailure != nil {
 			cause = fmt.Errorf("controlplane: no compatible agent target: %w", errors.Join(cause, pending.agentFailure))
 		}
-		if m.complete(source, c, pending.lease, &res, lost, cause) {
+		if m.complete(source, c, pending.lease, &res, lost, cause, tenure) {
 			outcome = &res
 		}
 	}
@@ -828,7 +829,7 @@ type deferredLoss struct {
 
 func (m *moveRecovery) retryLoss(c *call) *MoveResult {
 	d := c.deferredLoss
-	if m.complete(d.source, c, c.lossLease, &d.report, true, d.cause) {
+	if m.complete(d.source, c, c.lossLease, &d.report, true, d.cause, m.plane.controlEpoch()) {
 		return &d.report
 	}
 	return nil
@@ -836,8 +837,9 @@ func (m *moveRecovery) retryLoss(c *call) *MoveResult {
 
 // completeTakeover runs under the call lock; loss cleanup outlives detector
 // cancellation. Expired pending leases are terminal too, never silent exits.
+// tenure is the control epoch under which the decision started.
 func (m *moveRecovery) complete(source *registration, c *call, lease sessionstore.Lease,
-	res *MoveResult, lost bool, cause error) bool {
+	res *MoveResult, lost bool, cause error, tenure uint64) bool {
 	p := m.plane
 	if c.terminal {
 		m.finishPending(source, c.id)
@@ -856,7 +858,7 @@ func (m *moveRecovery) complete(source *registration, c *call, lease sessionstor
 			err = p.coverIntentCreate(ctx, *c.intent)
 		}
 		if err == nil {
-			_, err = p.commitTerminalLoss(ctx, c, lease, routed)
+			_, err = p.commitTerminalLoss(ctx, c, lease, routed, tenure)
 		}
 		cancel()
 		if err != nil {

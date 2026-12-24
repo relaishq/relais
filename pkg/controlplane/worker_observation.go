@@ -215,10 +215,6 @@ func (o *workerObservation) newTenure(now time.Time) {
 	o.deathToken, o.rejoinToken, o.acceptedToken = "", "", ""
 }
 
-// asksRejoin reports that the next heartbeat can make the worker drop its
-// sessions. Only a ready control may ask for that.
-func (o *workerObservation) asksRejoin() bool { return o.dead && o.recovered }
-
 func (o *workerObservation) markDraining() { o.draining = true }
 
 // relayRegistered returns whether the old relay-pending branch changed state.
