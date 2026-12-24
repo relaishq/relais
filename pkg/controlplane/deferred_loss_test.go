@@ -225,12 +225,16 @@ func TestHangupReplacesDeferredTakeoverLoss(t *testing.T) {
 		older.Epoch--
 		require.NotZero(t, older.Epoch)
 		p.mu.Lock()
-		p.recovery.pending[source] = map[string]*moveTransfer{id: {call: c, lease: c.lossLease, routed: source.addr, routedLease: older}}
+		p.recovery.pending[source] = map[string]*moveTransfer{id: {call: c, lease: c.lossLease, routed: source.addr, routedLease: older, envelope: true}}
 		p.mu.Unlock()
 		source.worker = &failedEndWorker{fakeWorker: source.worker.(*fakeWorker)}
 		require.NoError(t, p.End(t.Context(), id))
 		p.recovery.recover(t.Context(), source, c.lossLease, time.Now())
 		requireSettled(t, p, id, 0)
+		status, err := p.Status(t.Context())
+		require.NoError(t, err)
+		require.Len(t, status.Takeovers, 1)
+		require.Empty(t, status.Takeovers[0].CheckpointPolicy, "nothing resumed from the checkpoint")
 		epochs := map[uint64]bool{}
 		for _, lease := range relay.forgottenTenures {
 			epochs[lease.Epoch] = true
