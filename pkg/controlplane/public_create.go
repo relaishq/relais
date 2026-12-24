@@ -63,10 +63,10 @@ func (p *Plane) runPublicCreate(ctx context.Context, key string, in CreateInput)
 			}
 			return intent.Public.answer(sdp), nil
 		case "ending":
-			return p.finishPublicEnd(ctx, intent)
+			return p.finishPublicEnd(ctx, intent, storedEndReason(intent))
 		case "ended":
 			if startedHere {
-				p.countSetup(key, false)
+				p.failSetup(key, intent.Worker, storedEndReason(intent))
 			}
 			return empty, RemoteErrors[intent.Public.Failure]
 		}
@@ -74,7 +74,7 @@ func (p *Plane) runPublicCreate(ctx context.Context, key string, in CreateInput)
 		if err != nil {
 			if intent.Disposition != "" {
 				if startedHere && createDisposition(err) == intent.Disposition {
-					p.countSetup(key, false) // the stored worker refusal
+					p.failSetup(key, intent.Worker, workerRefusalReason(intent.Disposition)) // the stored worker refusal
 				}
 				return empty, err
 			}
@@ -122,7 +122,7 @@ func (p *Plane) publicWorkerError(ctx context.Context, lease sessionstore.Contro
 	if err != nil || json.Unmarshal(data, &intent) != nil || intent.Disposition != disposition {
 		return mediaworker.ErrCreatePending
 	}
-	p.countSetup(key, false) // stored as the call's outcome
+	p.failSetup(key, intent.Worker, workerRefusalReason(disposition)) // stored as the call's outcome
 	return cause
 }
 
@@ -180,10 +180,11 @@ func (p *Plane) finishPublicCreate(ctx context.Context, intent createIntent, rep
 		if errors.Is(err, mediaworker.ErrRelayUnsupported) {
 			state.Failure = "relay_unsupported"
 		}
+		reason := createEndReason(err)
 		if err := p.advancePublic(sessionstore.WithMembershipAdmission(ctx, reply.Lease), intent, next, false, ""); err != nil {
 			return empty, err
 		}
-		return p.finishPublicEnd(ctx, next)
+		return p.finishPublicEnd(ctx, next, reason)
 	}
 	next.Disposition = "answered"
 	if err := p.advancePublic(sessionstore.WithMembershipAdmission(ctx, reply.Lease), intent, next, true, reply.Answer); err != nil {
@@ -197,7 +198,7 @@ func (p *Plane) finishPublicCreate(ctx context.Context, intent createIntent, rep
 	return state.answer(reply.Answer), nil
 }
 
-func (p *Plane) finishPublicEnd(ctx context.Context, intent createIntent) (ReservedAnswer, error) {
+func (p *Plane) finishPublicEnd(ctx context.Context, intent createIntent, reason string) (ReservedAnswer, error) {
 	var empty ReservedAnswer
 	id := intent.Public.ID
 	expected := intent.Public.Lease
@@ -236,7 +237,7 @@ func (p *Plane) finishPublicEnd(ctx context.Context, intent createIntent) (Reser
 		return empty, err
 	}
 	if intent.Wake != nil {
-		p.countSetup(intent.Wake.RequestID, false)
+		p.failSetup(intent.Wake.RequestID, intent.Worker, reason)
 	}
 	return empty, RemoteErrors[intent.Public.Failure]
 }

@@ -264,7 +264,7 @@ func (p *Plane) saveCreateDisposition(key string, intent createIntent) error {
 	// it only when this process saw the reply get lost.
 	if err == nil && intent.Public != nil && intent.Disposition != "created" &&
 		(intent.Disposition != createNotAdmitted || local != nil && local.lost) {
-		p.countSetup(key, false)
+		p.failSetup(key, intent.Worker, workerRefusalReason(intent.Disposition))
 	}
 	return err
 }
@@ -630,7 +630,7 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		intent = *stored
 	}
 	if intent.Disposition == "ending" {
-		_, _ = p.finishPublicEnd(ctx, intent)
+		_, _ = p.finishPublicEnd(ctx, intent, storedEndReason(intent))
 		return nil
 	}
 	if intent.Disposition == "answered" && intent.Carrier && !expired {

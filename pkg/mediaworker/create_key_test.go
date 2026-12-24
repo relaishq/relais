@@ -1,8 +1,10 @@
 package mediaworker
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -241,3 +243,79 @@ func TestExpiredReceiptCanRecoverExactTenureWithoutAnswer(t *testing.T) {
 		require.Equal(t, CreateReply{ID: "ended", Lease: lease}, reply)
 	})
 }
+
+type refusedClaimStore struct {
+	sessionstore.Store
+	err error
+}
+
+func (s refusedClaimStore) Claim(context.Context, string, sessionstore.OwnerID, time.Duration) (sessionstore.Lease, error) {
+	return sessionstore.Lease{}, s.err
+}
+
+// Control learns only create_failed: the worker's own line names the step
+// with a fixed word. A replay of the stored result adds no line, and the
+// refusals that control names itself add none here.
+func TestFailedCreateLogsItsReason(t *testing.T) {
+	var out bytes.Buffer
+	var mu sync.Mutex
+	saved, flags := log.Writer(), log.Flags()
+	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return out.Write(p) }))
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(saved); log.SetFlags(flags) })
+	relayed := func(err error) Config {
+		addr := netip.MustParseAddrPort("127.0.0.1:1")
+		return Config{Name: "worker", Relay: &RelayConfig{Addr: addr, PublicAddr: addr, Owners: refusedClaimStore{sessionstore.NewMemory(), err}}}
+	}
+	badAgent := Config{Name: "worker"}
+	v2UnitRegistration(&v2UnitAgent{state: agent.State{Version: 1, Bytes: make([]byte, 1<<20)}}, agent.Limits{}, nil)(&badAgent.Agent)
+	for name, tc := range map[string]struct {
+		cfg   Config
+		slot  string
+		offer string
+		drain bool
+		want  string
+	}{
+		"store timeout": {cfg: relayed(&sessionstore.TransientError{Op: "claim", Err: context.DeadlineExceeded}), want: "warning: session create failed reason=store\n"},
+		"store refusal": {cfg: relayed(errors.New("NOPERM claim turn at 10.0.0.9")), want: "warning: session create failed reason=store\n"},
+		"relay slot":    {cfg: Config{Name: "worker"}, slot: "unconfigured", want: "warning: session create failed reason=relay_unsupported\n"},
+		"agent start":   {cfg: badAgent, want: "warning: session create failed reason=agent\n"},
+		"bad offer":     {cfg: Config{Name: "worker"}, offer: "v=0\r\n"},
+		"draining":      {cfg: Config{Name: "worker"}, drain: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, err := New(tc.cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, w.Close()) })
+			if tc.drain {
+				w.mu.Lock()
+				w.draining = true
+				w.mu.Unlock()
+			}
+			if tc.offer == "" {
+				tc.offer = testOffer(testOfferAttrs{})
+			}
+			mu.Lock()
+			out.Reset()
+			mu.Unlock()
+			req := CreateRequest{Instance: w.instance, Target: w.LocalAddr(), Offer: tc.offer, RelaySlot: tc.slot, Reservation: NewCreateKey(), Binding: strings.Repeat("a", 64)}
+			for range 2 {
+				_, err = w.CreateKeyed(t.Context(), req)
+				require.Error(t, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, tc.want, out.String())
+		})
+	}
+	for err, want := range map[error]string{
+		ErrClosed: "closed", ErrNotEstablished: "not_ready", ErrNoCarrierCandidate: "no_carrier_candidate",
+		errors.Join(&createStepError{errors.New("allocate at 10.0.0.9"), "carrier"}): "carrier", errors.New("session abc"): "internal",
+	} {
+		require.Equal(t, want, createFailureReason(err))
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

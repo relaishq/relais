@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/relaishq/relais/internal/loglimit"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/sessionstore"
 )
@@ -88,9 +89,10 @@ type workerCreate struct {
 }
 
 type createResults struct {
-	latest  time.Time
-	mu      sync.Mutex
-	entries map[string]*workerCreate
+	latest   time.Time
+	mu       sync.Mutex
+	entries  map[string]*workerCreate
+	failures loglimit.Lines
 }
 
 // The worker must continue refusing expired commands after a backward clock
@@ -195,6 +197,35 @@ func (w *Worker) checkReservedCreate(ctx context.Context, req CreateRequest, off
 	return err
 }
 
+// createStepError names the create step that failed, for the log line only.
+type createStepError struct {
+	err  error
+	step string
+}
+
+func (e *createStepError) Error() string { return e.err.Error() }
+func (e *createStepError) Unwrap() error { return e.err }
+
+// createFailureReason returns a fixed word: the error text can hold session
+// IDs and addresses. deploy/aws/README.md explains each word.
+func createFailureReason(err error) string {
+	switch {
+	case errors.Is(err, ErrClosed):
+		return "closed"
+	case errors.Is(err, ErrNotEstablished):
+		return "not_ready"
+	case errors.Is(err, ErrRelayUnsupported):
+		return "relay_unsupported"
+	case errors.Is(err, ErrNoCarrierCandidate):
+		return "no_carrier_candidate"
+	}
+	var failed *createStepError
+	if errors.As(err, &failed) {
+		return failed.step
+	}
+	return "internal"
+}
+
 func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateReply, error) {
 	q := CreateLookup{Instance: req.Instance, Reservation: req.Reservation, Binding: req.Binding}
 	offer := sha256.Sum256([]byte(req.Offer))
@@ -273,6 +304,9 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 	// lost HTTP reply or a transport deadline.
 	refused := errors.Is(err, ErrDraining) || errors.Is(err, ErrUnsupportedOffer)
 	if err != nil && (errors.Is(err, privateapi.ErrUncertain) || !refused) {
+		// Control learns only create_failed, so the cause is named here.
+		cause := createFailureReason(err)
+		defer func() { c.failures.Print("warning: session create failed reason=" + cause) }() // after the reply is stored
 		err = fmt.Errorf("%w: %v", ErrCreateFailed, err)
 	}
 	reply := CreateReply{ID: id, Answer: answer, Lease: lease}
