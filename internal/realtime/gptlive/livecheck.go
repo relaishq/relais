@@ -31,6 +31,7 @@ import (
 type CreateReply struct {
 	Status  int
 	Elapsed time.Duration
+	At      time.Time // when the headers arrived
 	Type    string
 	Code    string
 	Param   string
@@ -157,7 +158,8 @@ func (t captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return resp, err
 	}
-	reply := CreateReply{Status: resp.StatusCode, Elapsed: time.Since(start)}
+	at := time.Now()
+	reply := CreateReply{Status: resp.StatusCode, Elapsed: at.Sub(start), At: at}
 	if resp.StatusCode == http.StatusCreated {
 		// Open reads this body to its end or its error, then closes it.
 		resp.Body = &notedBody{ReadCloser: resp.Body, done: func(body []byte) {

@@ -144,6 +144,8 @@ trap forward INT TERM HUP
 (
   cd "$repo/pkg/callharness"
   unset RELAIS_MODEL_API_KEY
+  # Pion's log names addresses, and test.log keeps it.
+  for name in "${!PION@}"; do unset "$name"; done
   export RELAIS_LIVE_CHECK_MODE=$mode RELAIS_LIVE_CHECK_REPORT=$report RELAIS_LIVE_CHECK_SECRETS=1 RELAIS_LIVE_CHECK_SCENARIOS=$check
   tests='^TestModelLiveCheck$|^TestModelLiveGuards$'
   if [[ $mode == live ]]; then

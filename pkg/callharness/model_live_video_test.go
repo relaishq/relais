@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/realtime"
+	"github.com/relaishq/relais/internal/realtime/gptlive"
 	"github.com/relaishq/relais/internal/realtime/gptlive/gptlivefake"
 	"github.com/relaishq/relais/internal/realtime/realtimetest"
 	"github.com/relaishq/relais/internal/workerprobe"
@@ -385,7 +386,7 @@ func (r *liveRun) videoPlan() []livePlan {
 			step := r.rep.Video[slices.IndexFunc(r.rep.Video, func(v *liveCardStep) bool { return v.Scenario == s.scenario })]
 			result, detail := judgeCard(step, r.cardNumbers())
 			if r.tcp {
-				if path, why := judgePath(step.TCP.Paths, r.fake == nil); path != stepOK {
+				if path, why := judgePath(step.TCP, r.fake == nil); path != stepOK {
 					return path, why
 				}
 				detail += fmt.Sprintf("; model paths %q", step.TCP.Paths)
@@ -396,37 +397,53 @@ func (r *liveRun) videoPlan() []livePlan {
 	return plan
 }
 
-// judgePath: every path that the model session used is TCP and, with the real
-// vendor, to port 443, the only one that a restricted worker may open. The
-// fake listens on a random port.
-func judgePath(paths []string, live bool) (result, detail string) {
+// judgePath: every path that the step's model sessions used is TCP and, with
+// the real vendor, to port 443, the only one that a restricted worker may
+// open. A vendor that also offers TCP on another port fails: Pion dials every
+// candidate and takes media from each, whatever pair it selects. The fake
+// listens on a random port.
+func judgePath(leg *liveTCPLeg, live bool) (result, detail string) {
 	refused := func(p string) bool {
 		return !strings.HasPrefix(p, "tcp,") || live && !strings.HasSuffix(p, ", port 443")
 	}
-	if len(paths) == 0 || slices.ContainsFunc(paths, refused) {
-		return stepBridge, fmt.Sprintf("the model session used paths %q, not only TCP to the port that a worker may open", paths)
+	if len(leg.Paths) == 0 || slices.ContainsFunc(leg.Paths, refused) {
+		return stepBridge, fmt.Sprintf("the model sessions used paths %q, not only TCP to the port that a worker may open", leg.Paths)
+	}
+	if live && slices.ContainsFunc(leg.Offered, func(p string) bool { return strings.Contains(p, " tcp ") && !strings.HasSuffix(p, " port 443") }) {
+		return stepBridge, fmt.Sprintf("the vendor offered %q: media may have used a TCP port that a worker may not open", leg.Offered)
 	}
 	return stepOK, ""
 }
 
 func pathVerdicts(t *testing.T) {
 	const tcp, udp, high = "tcp, host active to host passive, port 443", "udp, host to host, port other", "tcp, host active to host passive, port other"
+	const offered443, offeredHigh, offeredUDP = "host tcp passive port 443", "host tcp passive port other", "host udp port other"
 	for _, tc := range []struct {
-		paths []string
-		live  bool
-		want  string
+		paths, offered []string
+		live           bool
+		want           string
 	}{
-		{[]string{tcp}, true, stepOK},
-		{[]string{high}, false, stepOK},
-		{[]string{high}, true, stepBridge},
-		{[]string{udp}, true, stepBridge},
-		{[]string{tcp, udp}, true, stepBridge},
-		{[]string{"none"}, true, stepBridge},
-		{nil, true, stepBridge},
+		{[]string{tcp}, []string{offered443, offeredUDP}, true, stepOK},
+		{[]string{tcp}, []string{offered443, offeredHigh}, true, stepBridge},
+		{[]string{high}, []string{offeredHigh}, false, stepOK},
+		{[]string{high}, nil, true, stepBridge},
+		{[]string{udp}, nil, true, stepBridge},
+		{[]string{tcp, udp}, nil, true, stepBridge},
+		{[]string{tcp, "none"}, nil, true, stepBridge},
+		{nil, nil, true, stepBridge},
 	} {
-		got, _ := judgePath(tc.paths, tc.live)
-		require.Equal(t, tc.want, got, "%q live=%v", tc.paths, tc.live)
+		got, _ := judgePath(&liveTCPLeg{Paths: tc.paths, Offered: tc.offered}, tc.live)
+		require.Equal(t, tc.want, got, "%+v", tc)
 	}
+	// The step's first session used a port that is not allowed, ended, and was
+	// replaced by one on port 443.
+	reply := &gptlive.CreateReply{Paths: []string{offered443}}
+	replaced, last := &liveCreate{scenario: "tenure", paths: []string{high}, reply: reply}, &liveCreate{scenario: "tenure", paths: []string{tcp}, reply: reply}
+	r := &liveRun{tcp: true, guard: &liveGuard{creates: []*liveCreate{replaced, last}}}
+	r.rep.Video = []*liveCardStep{{Scenario: "tenure", create: last}}
+	r.finishVideo()
+	got, _ := judgePath(r.rep.Video[0].TCP, true)
+	require.Equal(t, stepBridge, got)
 }
 
 func (r *liveRun) cardNumbers() (numbers []string) {
@@ -672,7 +689,10 @@ type liveCardStep struct {
 
 // liveTCPLeg is one model session of the TCP check.
 type liveTCPLeg struct {
-	Paths           []string `json:"paths"` // in words, never an address
+	// Paths are those of every session of the step, a replaced one included,
+	// and Offered is what the vendor's answers held; in words, never an address.
+	Paths           []string `json:"paths"`
+	Offered         []string `json:"offered"`
 	CreateToReadyMS int64    `json:"create_to_ready_ms"`
 	// ReplyToReadyMS is what the network path is part of: ICE, DTLS, the data
 	// channel and session.started.
@@ -702,8 +722,23 @@ func (r *liveRun) finishVideo() {
 			s.Video.VendorAnswer = c.reply.VideoAnswer
 		}
 		if r.tcp {
-			ready := c.readyAt.Sub(c.openAt)
-			s.TCP = &liveTCPLeg{Paths: c.paths, CreateToReadyMS: liveMS(ready), ReplyToReadyMS: liveMS(ready - c.reply.Elapsed)}
+			s.TCP = &liveTCPLeg{CreateToReadyMS: liveMS(c.readyAt.Sub(c.openAt)), ReplyToReadyMS: liveMS(c.readyAt.Sub(c.reply.At))}
+			// A session that ended early and was replaced counts too.
+			for _, other := range r.guard.snapshot() {
+				if other.scenario != s.Scenario {
+					continue
+				}
+				if len(other.paths) == 0 {
+					other.paths = []string{"none"}
+				}
+				s.TCP.Paths = append(s.TCP.Paths, other.paths...)
+				if other.reply != nil {
+					s.TCP.Offered = append(s.TCP.Offered, other.reply.Paths...)
+				}
+			}
+			slices.Sort(s.TCP.Paths)
+			slices.Sort(s.TCP.Offered)
+			s.TCP.Paths, s.TCP.Offered = slices.Compact(s.TCP.Paths), slices.Compact(s.TCP.Offered)
 		}
 		s.HistoryCards = []string{}
 		for _, number := range r.cardNumbers() {
