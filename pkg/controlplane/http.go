@@ -150,7 +150,9 @@ func (p *Plane) Handler() http.Handler {
 		writeJSON(w, result)
 	})
 	mux.HandleFunc("POST /workers/{name}/drain", func(w http.ResponseWriter, r *http.Request) {
-		result, err := p.Drain(r.Context(), r.PathValue("name"))
+		// A worker signs the drain of its own shutdown. Any other drain, or
+		// one whose signature fails, is an operator's.
+		result, err := p.drain(r.Context(), r.PathValue("name"), nil, p.signedByWorker(r))
 		if err != nil && len(result) == 0 {
 			writeError(w, err)
 			return
