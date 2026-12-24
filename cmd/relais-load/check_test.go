@@ -1,0 +1,748 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/relaishq/relais/internal/clusterprocess"
+	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/redistestenv"
+	"github.com/relaishq/relais/internal/workerdriver"
+	"github.com/relaishq/relais/pkg/agent"
+	"github.com/relaishq/relais/pkg/callharness"
+	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/stretchr/testify/require"
+)
+
+const checkToken = "check-test-token-0123456789abcdef"
+
+var (
+	checkAddress = regexp.MustCompile(`\d+\.\d+\.\d+\.\d+|\[?::1`)
+	checkWord    = regexp.MustCompile(`^[a-z_]*$`)
+)
+
+// readCheck decodes the one result line and refuses any output that could
+// carry an address, a token, a call ID or an error's text.
+func readCheck(t *testing.T, stdout, stderr string, calls ...string) checkResult {
+	t.Helper()
+	require.Equal(t, 1, strings.Count(stdout, "\n"), "one line: %q", stdout)
+	decoder := json.NewDecoder(strings.NewReader(stdout))
+	decoder.DisallowUnknownFields()
+	var result checkResult
+	require.NoError(t, decoder.Decode(&result), stdout)
+	require.Equal(t, 1, result.Version)
+	for _, word := range []string{result.Result, result.Step, result.Reason, result.Expect, result.Media, result.Hangup} {
+		require.Regexp(t, checkWord, word)
+	}
+	for step := range result.MS {
+		require.Regexp(t, checkWord, step)
+	}
+	for _, output := range []string{stdout, stderr} {
+		require.NotRegexp(t, checkAddress, output)
+		require.NotContains(t, output, checkToken)
+		for _, call := range calls {
+			require.NotContains(t, output, strings.TrimPrefix(call, "/calls/"))
+		}
+	}
+	return result
+}
+
+// checkFront is an HTTPS signaling address in front of an in-process system.
+type checkFront struct {
+	system *callharness.Harness
+	url    string
+	env    checkEnv
+
+	mu      sync.Mutex
+	calls   []string // every Location the system answered
+	deletes int
+}
+
+func checkTestLimits() checkLimits {
+	limits := defaultCheckLimits
+	limits.media = 2 * time.Second // sends for one second
+	return limits
+}
+
+// startCheckFront proxies to a new system. intercept, if set, answers a
+// request itself by returning true; it gets the proxy to reach the system.
+func startCheckFront(t *testing.T, opts callharness.Options, intercept func(f *checkFront, proxy http.Handler, w http.ResponseWriter, r *http.Request) bool) *checkFront {
+	t.Helper()
+	opts.Relay = true
+	system, err := callharness.Start(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = system.Close() })
+	target, err := url.Parse(strings.TrimSuffix(system.SignalingURL(), "/calls"))
+	require.NoError(t, err)
+	f := &checkFront{system: system}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ModifyResponse = func(r *http.Response) error {
+		if location := r.Header.Get("Location"); location != "" {
+			f.mu.Lock()
+			f.calls = append(f.calls, location)
+			f.mu.Unlock()
+		}
+		return nil
+	}
+	cert, _ := testCallerCertificate(t, "127.0.0.1")
+	f.url, f.env = startCheckServer(t, cert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+checkToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			f.mu.Lock()
+			f.deletes++
+			f.mu.Unlock()
+		}
+		if intercept == nil || !intercept(f, proxy, w, r) {
+			proxy.ServeHTTP(w, r)
+		}
+	}))
+	return f
+}
+
+// startCheckServer serves HTTPS and returns its calls URL and an environment
+// that trusts its certificate.
+func startCheckServer(t *testing.T, cert tls.Certificate, handler http.Handler) (string, checkEnv) {
+	t.Helper()
+	server := httptest.NewUnstartedServer(handler)
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	server.Config.ErrorLog = log.New(io.Discard, "", 0) // refused handshakes
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	require.NoError(t, err)
+	env := systemCheckEnv()
+	env.limits = checkTestLimits()
+	env.roots = x509.NewCertPool()
+	env.roots.AddCert(leaf)
+	return server.URL + "/calls", env
+}
+
+func checkTokenFile(t *testing.T) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(file, []byte(checkToken+"\n"), 0600))
+	return file
+}
+
+func (f *checkFront) check(t *testing.T, expect string) (checkResult, int) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := runCheck([]string{"-signaling=" + f.url, "-bearer-token-file=" + checkTokenFile(t), "-expect=" + expect}, &stdout, &stderr, f.env)
+	require.Empty(t, stderr.String())
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return readCheck(t, stdout.String(), stderr.String(), f.calls...), code
+}
+
+func requireNoCalls(t *testing.T, system *callharness.Harness) {
+	t.Helper()
+	status, err := system.Status(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, status.Calls)
+}
+
+// TestCheckProcess is the released command: main, its exit code and its
+// real standard output.
+func TestCheckProcess(_ *testing.T) {
+	if os.Getenv("RELAIS_CHECK_TEST") != "1" {
+		return
+	}
+	for i, arg := range os.Args {
+		if arg == "--" {
+			os.Args = append([]string{"relais-load"}, os.Args[i+1:]...)
+			main()
+			os.Exit(0)
+		}
+	}
+	os.Exit(99)
+}
+
+func checkCommand(t *testing.T, stdout, stderr io.Writer, args ...string) *exec.Cmd {
+	t.Helper()
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, executable, append([]string{"-test.run=^TestCheckProcess$", "--", "check"}, args...)...)
+	cmd.Env = append(os.Environ(), "RELAIS_CHECK_TEST=1")
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	return cmd
+}
+
+// TestCheckThroughSignalProcess runs the command against the released
+// processes: signal, control, relay and worker.
+func TestCheckThroughSignalProcess(t *testing.T) {
+	if testing.Short() {
+		t.Skip("separate process topology")
+	}
+	addr := redistestenv.Address(t)
+	if addr == "" {
+		if os.Getenv("RELAIS_TEST_REDIS_REQUIRE") == "1" {
+			t.Fatal("dedicated Redis required")
+		}
+		t.Skip("dedicated Redis not configured")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	dir := t.TempDir()
+	build := exec.CommandContext(ctx, "go", "build", "-o", dir+string(os.PathSeparator),
+		"./cmd/relais-control", "./cmd/relais-relay", "./cmd/relais-signal", "./cmd/relais-worker")
+	build.Dir = "../.."
+	out, err := build.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	manager := &clusterprocess.Manager{}
+	t.Cleanup(func() { manager.Stop(false) })
+	system, err := startConfiguredTopology(ctx, manager, dir, dir, 1, "", workerdriver.Options{}, false, addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, system.close()) })
+	control := strings.TrimSuffix(system.External.SignalingURL, "/calls")
+	calls := func() int {
+		var status controlplane.Status
+		if err := privateapi.Do(ctx, http.DefaultClient, control, http.MethodGet, "/status", nil, &status, controlplane.RemoteErrors); err != nil {
+			return -1
+		}
+		return len(status.Calls)
+	}
+	address, err := clusterprocess.FreeTCP()
+	require.NoError(t, err)
+	certFile := filepath.Join(dir, "signal.pem")
+	signal, err := manager.Start(dir, "signal", os.Environ(), filepath.Join(dir, "relais-signal"), "-listen", address,
+		"-control", control, "-advertise-ips", "127.0.0.1", "-cert-out", certFile, "-token-file", checkTokenFile(t))
+	require.NoError(t, err)
+	ready, stop := context.WithTimeout(ctx, 20*time.Second)
+	defer stop()
+	require.NoError(t, signal.WaitLog(ready, "certificate_sha256="))
+	command := func(t *testing.T, tokenFile string) (*exec.Cmd, func() (checkResult, int)) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		cmd := checkCommand(t, &stdout, &stderr, "-signaling=https://"+address+"/calls", "-signaling-cert="+certFile, "-bearer-token-file="+tokenFile)
+		require.NoError(t, cmd.Start())
+		return cmd, func() (checkResult, int) {
+			_ = cmd.Wait()
+			require.Empty(t, stderr.String())
+			return readCheck(t, stdout.String(), stderr.String()), cmd.ProcessState.ExitCode()
+		}
+	}
+
+	t.Run("healthy", func(t *testing.T) {
+		_, wait := command(t, checkTokenFile(t))
+		result, code := wait()
+		require.Equal(t, 0, code, "%+v", result)
+		require.Equal(t, checkPass, result.Result)
+		require.Empty(t, result.Step)
+		require.Equal(t, "ok", result.Media)
+		require.Equal(t, "done", result.Hangup)
+		require.Positive(t, result.SentPackets)
+		require.GreaterOrEqual(t, 2*result.ReturnedPackets, result.SentPackets)
+		for _, step := range []string{stepDNS, stepConnect, stepCertificate, stepCreate, stepUDPPath, stepEncryption, stepMedia, stepHangup, "first_audio"} {
+			require.Contains(t, result.MS, step)
+		}
+		require.Zero(t, calls())
+	})
+	t.Run("wrong token", func(t *testing.T) {
+		wrong := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(wrong, []byte("another-token-0123456789abcdef0123"), 0600))
+		_, wait := command(t, wrong)
+		result, code := wait()
+		require.Equal(t, 1, code)
+		require.Equal(t, checkFail, result.Result)
+		require.Equal(t, stepCreate, result.Step)
+		require.Equal(t, "unauthorized", result.Reason)
+		require.Equal(t, http.StatusUnauthorized, result.HTTPStatus)
+		require.Equal(t, "not_needed", result.Hangup)
+	})
+	t.Run("interrupted", func(t *testing.T) {
+		cmd, wait := command(t, checkTokenFile(t))
+		require.Eventually(t, func() bool { return calls() == 1 }, 30*time.Second, 10*time.Millisecond)
+		require.NoError(t, cmd.Process.Signal(syscall.SIGTERM))
+		result, code := wait()
+		require.Equal(t, 2, code, "%+v", result)
+		require.Equal(t, "interrupted", result.Reason)
+		require.Equal(t, "done", result.Hangup, "a scheduler's stop still ends the call")
+		require.Zero(t, calls())
+	})
+}
+
+func TestCheckFullPool(t *testing.T) {
+	f := startCheckFront(t, callharness.Options{TakeoverConfig: controlplane.Config{WorkerCallCap: 1}}, nil)
+	caller, err := f.system.Dial(t.Context(), callharness.CallOptions{Worker: -1})
+	require.NoError(t, err)
+	result, code := f.check(t, expectEcho)
+	require.Equal(t, 3, code, "%+v", result)
+	require.Equal(t, checkFull, result.Result)
+	require.Equal(t, stepCreate, result.Step)
+	require.Equal(t, "at_capacity", result.Reason)
+	require.Equal(t, http.StatusServiceUnavailable, result.HTTPStatus)
+	require.Equal(t, "not_needed", result.Hangup)
+	_, err = caller.Hangup(t.Context())
+	require.NoError(t, err)
+	result, code = f.check(t, expectEcho)
+	require.Equal(t, 0, code, "the refused check took no room: %+v", result)
+}
+
+// Only a reply that proves no call exists may say that no hang-up is needed.
+func TestCheckCreateRefusals(t *testing.T) {
+	cert, _ := testCallerCertificate(t, "127.0.0.1")
+	for _, tc := range []struct {
+		name, body, reason, hangup string
+		status                     int
+	}{
+		{"nothing ready", `{"code":"startup_unavailable","message":"secret 192.0.2.7"}`, "startup_unavailable", "not_needed", http.StatusServiceUnavailable},
+		{"outcome unknown", `{"code":"pending"}`, "http_error", "unknown_call", http.StatusServiceUnavailable},
+		{"gateway error", "<html>192.0.2.7</html>", "http_error", "unknown_call", http.StatusBadGateway},
+		{"not a call", "ok", "http_error", "not_needed", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			address, env := startCheckServer(t, cert, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			result, code := (&checkFront{url: address, env: env}).check(t, expectEcho)
+			require.Equal(t, 1, code)
+			require.Equal(t, stepCreate, result.Step)
+			require.Equal(t, tc.reason, result.Reason)
+			require.Equal(t, tc.status, result.HTTPStatus)
+			require.Equal(t, tc.hangup, result.Hangup)
+		})
+	}
+}
+
+func TestCheckNamesStepBeforeCreate(t *testing.T) {
+	expired, _ := testSignedCallerCertificate(t, &x509.Certificate{
+		NotBefore: time.Now().Add(-2 * time.Hour), NotAfter: time.Now().Add(-time.Hour),
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true,
+	}, nil, nil)
+	otherName, _ := testCallerCertificate(t, "127.0.0.2")
+	var requests atomic.Int64
+	count := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) })
+	expiredURL, expiredEnv := startCheckServer(t, expired, count)
+	nameURL, nameEnv := startCheckServer(t, otherName, count)
+	// Accepts connections in its backlog and never answers a handshake.
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = silent.Close() })
+	noName, slowName, plain, slowTLS := systemCheckEnv(), systemCheckEnv(), systemCheckEnv(), systemCheckEnv()
+	noName.resolve = func(context.Context, string) ([]netip.Addr, error) {
+		return nil, &net.DNSError{Err: "no such host", Name: "calls.invalid", Server: "192.0.2.1:53", IsNotFound: true}
+	}
+	slowName.limits.dns = 50 * time.Millisecond
+	slowName.resolve = func(ctx context.Context, _ string) ([]netip.Addr, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	slowTLS.limits.certificate = 100 * time.Millisecond
+
+	for _, tc := range []struct {
+		name, url, step, reason string
+		env                     checkEnv
+	}{
+		{"unknown name", "https://calls.invalid/calls", stepDNS, "not_found", noName},
+		{"name server silent", "https://calls.invalid/calls", stepDNS, "timeout", slowName},
+		{"closed port", "https://127.0.0.1:1/calls", stepConnect, "refused", plain},
+		{"expired certificate", expiredURL, stepCertificate, "expired", expiredEnv},
+		{"certificate for another name", nameURL, stepCertificate, "name_mismatch", nameEnv},
+		{"no handshake", "https://" + silent.Addr().String() + "/calls", stepCertificate, "timeout", slowTLS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &checkFront{url: tc.url, env: tc.env}
+			result, code := f.check(t, expectEcho)
+			require.Equal(t, 1, code)
+			require.Equal(t, checkFail, result.Result)
+			require.Equal(t, tc.step, result.Step)
+			require.Equal(t, tc.reason, result.Reason)
+			require.Equal(t, "not_needed", result.Hangup, "no create was sent")
+			require.Contains(t, result.MS, tc.step)
+		})
+	}
+	require.Zero(t, requests.Load(), "no request, and so no token, reaches a server whose certificate failed")
+}
+
+// A load balancer has several addresses. One dead node must not fail the
+// check, because it does not fail a browser.
+func TestCheckTriesEveryAddress(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	c := &checker{env: systemCheckEnv(), addrs: []netip.Addr{netip.MustParseAddr("127.0.0.255"), netip.MustParseAddr("127.0.0.1")}}
+	c.env.limits.connect = 2 * time.Second
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+	conn, err := c.dialSignaling(t.Context(), "tcp", net.JoinHostPort("calls.invalid", port))
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+}
+
+// checkSocket is the check's media socket. With stunOnly it loses every packet
+// that is not STUN, so ICE connects and DTLS never finishes. It closes closed
+// when the caller gives up.
+type checkSocket struct {
+	net.PacketConn
+	stunOnly bool
+	once     sync.Once
+	closed   chan struct{}
+}
+
+func (s *checkSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if s.stunOnly && (len(p) < 20 || p[0] > 3) {
+		return len(p), nil
+	}
+	return s.PacketConn.WriteTo(p, addr)
+}
+
+func (s *checkSocket) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return s.PacketConn.Close()
+}
+
+func TestCheckNamesStepAfterCreate(t *testing.T) {
+	t.Run("dropped UDP", func(t *testing.T) {
+		silent, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = silent.Close() })
+		_, port, err := net.SplitHostPort(silent.LocalAddr().String())
+		require.NoError(t, err)
+		f := startCheckFront(t, callharness.Options{}, func(f *checkFront, proxy http.Handler, w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPost {
+				return false
+			}
+			recorded := httptest.NewRecorder()
+			proxy.ServeHTTP(recorded, r)
+			relayPort := strconv.Itoa(int(f.system.RelayAddr().Port()))
+			answer := strings.ReplaceAll(recorded.Body.String(), " "+relayPort+" typ", " "+port+" typ")
+			w.Header().Set("Location", recorded.Header().Get("Location"))
+			w.Header().Set("Content-Type", "application/sdp")
+			w.WriteHeader(recorded.Code)
+			_, _ = io.WriteString(w, answer)
+			return true
+		})
+		f.env.limits.path = time.Second
+		result, code := f.check(t, expectEcho)
+		require.Equal(t, 1, code)
+		require.Equal(t, stepUDPPath, result.Step, "%+v", result)
+		require.Equal(t, "no_answer", result.Reason)
+		require.Equal(t, "done", result.Hangup)
+		require.Equal(t, "not_checked", result.Media)
+		requireNoCalls(t, f.system)
+	})
+	t.Run("stalled DTLS", func(t *testing.T) {
+		f := startCheckFront(t, callharness.Options{}, nil)
+		f.env.limits.path = 5 * time.Second
+		f.env.socket = func(conn net.PacketConn) net.PacketConn {
+			return &checkSocket{PacketConn: conn, stunOnly: true, closed: make(chan struct{})}
+		}
+		result, code := f.check(t, expectEcho)
+		require.Equal(t, 1, code)
+		require.Equal(t, stepEncryption, result.Step, "%+v", result)
+		require.Equal(t, "stalled", result.Reason)
+		require.Equal(t, "done", result.Hangup)
+		requireNoCalls(t, f.system)
+	})
+	t.Run("refused hang-up", func(t *testing.T) {
+		f := startCheckFront(t, callharness.Options{}, func(_ *checkFront, _ http.Handler, w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == http.MethodDelete {
+				http.Error(w, "refused 192.0.2.7", http.StatusBadGateway)
+				return true
+			}
+			return false
+		})
+		result, code := f.check(t, expectEcho)
+		require.Equal(t, 1, code)
+		require.Equal(t, stepHangup, result.Step, "%+v", result)
+		require.Equal(t, "http_error", result.Reason)
+		require.Equal(t, http.StatusBadGateway, result.HTTPStatus)
+		require.Equal(t, "failed", result.Hangup)
+		require.Equal(t, "ok", result.Media)
+		require.Equal(t, 1, f.deletes)
+	})
+	t.Run("unusable answer", func(t *testing.T) {
+		f := startCheckFront(t, callharness.Options{}, func(_ *checkFront, proxy http.Handler, w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPost {
+				return false
+			}
+			recorded := httptest.NewRecorder()
+			proxy.ServeHTTP(recorded, r)
+			w.Header().Set("Location", recorded.Header().Get("Location"))
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusCreated)
+			return true
+		})
+		result, code := f.check(t, expectEcho)
+		require.Equal(t, 1, code)
+		require.Equal(t, stepCreate, result.Step, "%+v", result)
+		require.Equal(t, "bad_answer", result.Reason)
+		require.Equal(t, "done", result.Hangup)
+		requireNoCalls(t, f.system)
+	})
+}
+
+// The create's reply decides whether a call can be ended. A late one still
+// does; a lost one leaves the call to the worker's 30 s consent limit.
+func TestCheckHangsUpAfterCreateFailure(t *testing.T) {
+	t.Run("late reply", func(t *testing.T) {
+		gaveUp := make(chan struct{})
+		f := startCheckFront(t, callharness.Options{}, func(_ *checkFront, proxy http.Handler, w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPost {
+				return false
+			}
+			recorded := httptest.NewRecorder()
+			proxy.ServeHTTP(recorded, r)
+			<-gaveUp
+			w.Header().Set("Location", recorded.Header().Get("Location"))
+			w.WriteHeader(recorded.Code)
+			return true
+		})
+		f.env.limits.create = 500 * time.Millisecond
+		f.env.socket = func(conn net.PacketConn) net.PacketConn {
+			return &checkSocket{PacketConn: conn, closed: gaveUp}
+		}
+		result, code := f.check(t, expectEcho)
+		require.Equal(t, 1, code)
+		require.Equal(t, stepCreate, result.Step, "%+v", result)
+		require.Equal(t, "timeout", result.Reason)
+		require.Equal(t, "done", result.Hangup)
+		require.Equal(t, 1, f.deletes)
+		requireNoCalls(t, f.system)
+	})
+	t.Run("interrupted before the reply", func(t *testing.T) {
+		ctx, interrupt := context.WithCancel(t.Context())
+		defer interrupt()
+		gaveUp := make(chan struct{})
+		f := startCheckFront(t, callharness.Options{}, func(_ *checkFront, proxy http.Handler, w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPost {
+				return false
+			}
+			recorded := httptest.NewRecorder()
+			proxy.ServeHTTP(recorded, r)
+			interrupt()
+			<-gaveUp
+			w.Header().Set("Location", recorded.Header().Get("Location"))
+			w.WriteHeader(recorded.Code)
+			return true
+		})
+		f.env.socket = func(conn net.PacketConn) net.PacketConn {
+			return &checkSocket{PacketConn: conn, closed: gaveUp}
+		}
+		c := &checker{env: f.env, result: checkResult{MS: map[string]int64{}}}
+		require.NoError(t, c.configure([]string{"-signaling=" + f.url, "-bearer-token-file=" + checkTokenFile(t)}, io.Discard))
+		c.run(ctx)
+		require.Equal(t, checkError, c.result.Result)
+		require.Equal(t, stepCreate, c.result.Step)
+		require.Equal(t, "interrupted", c.result.Reason)
+		require.Equal(t, "done", c.result.Hangup)
+		requireNoCalls(t, f.system)
+	})
+	t.Run("lost reply", func(t *testing.T) {
+		f := startCheckFront(t, callharness.Options{}, func(_ *checkFront, proxy http.Handler, w http.ResponseWriter, r *http.Request) bool {
+			proxy.ServeHTTP(httptest.NewRecorder(), r)
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return true
+		})
+		result, code := f.check(t, expectEcho)
+		require.Equal(t, 1, code)
+		require.Equal(t, stepCreate, result.Step, "%+v", result)
+		require.Equal(t, "no_reply", result.Reason)
+		require.Equal(t, "unknown_call", result.Hangup)
+	})
+	t.Run("never replies", func(t *testing.T) {
+		release := make(chan struct{})
+		cert, _ := testCallerCertificate(t, "127.0.0.1")
+		address, env := startCheckServer(t, cert, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-release
+		}))
+		t.Cleanup(func() { close(release) }) // before the server waits for its handlers
+		env.limits.create, env.limits.hangup = 200*time.Millisecond, 200*time.Millisecond
+		started := time.Now()
+		result, code := (&checkFront{url: address, env: env}).check(t, expectEcho)
+		require.Less(t, time.Since(started), 10*time.Second)
+		require.Equal(t, 1, code)
+		require.Equal(t, stepCreate, result.Step)
+		require.Equal(t, "timeout", result.Reason)
+		require.Equal(t, "unknown_call", result.Hangup)
+	})
+	t.Run("hang-up never sent", func(t *testing.T) {
+		c := &checker{env: systemCheckEnv(), result: checkResult{MS: map[string]int64{}}}
+		require.NoError(t, c.configure([]string{"-signaling=https://calls.invalid/calls"}, io.Discard))
+		c.judgeHangup()
+		require.Equal(t, "failed", c.result.Hangup, "only a confirmed DELETE counts as done")
+	})
+	l := defaultCheckLimits
+	require.LessOrEqual(t, l.dns+l.connect+l.certificate+l.create+l.path+l.media+l.hangup, 60*time.Second)
+}
+
+func TestCheckTokenStaysAtSignaling(t *testing.T) {
+	var received atomic.Int64
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { received.Add(1) }))
+	defer other.Close()
+	cert, _ := testCallerCertificate(t, "127.0.0.1")
+	for name, target := range map[string]string{"redirect": other.URL + "/calls", "redirect at the same origin": "/elsewhere"} {
+		t.Run(name, func(t *testing.T) {
+			var requests atomic.Int64
+			address, env := startCheckServer(t, cert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				http.Redirect(w, r, target, http.StatusFound)
+			}))
+			result, code := (&checkFront{url: address, env: env}).check(t, expectEcho)
+			require.Equal(t, 1, code)
+			require.Equal(t, stepCreate, result.Step)
+			require.Equal(t, "http_error", result.Reason)
+			require.Equal(t, http.StatusFound, result.HTTPStatus)
+			require.Equal(t, "not_needed", result.Hangup)
+			require.EqualValues(t, 1, requests.Load())
+		})
+	}
+	t.Run("call at another origin", func(t *testing.T) {
+		address, env := startCheckServer(t, cert, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", other.URL+"/calls/elsewhere")
+			w.Header().Set("Content-Type", "application/sdp")
+			w.WriteHeader(http.StatusCreated)
+		}))
+		result, code := (&checkFront{url: address, env: env, calls: []string{"elsewhere"}}).check(t, expectEcho)
+		require.Equal(t, 1, code)
+		require.Equal(t, "bad_answer", result.Reason)
+		require.Equal(t, "failed", result.Hangup)
+	})
+	require.Zero(t, received.Load())
+}
+
+// checkAgent answers every caller packet with reply; nil stays silent.
+type checkAgent struct {
+	agent.Echo
+	reply []byte
+}
+
+func (a *checkAgent) Process(context.Context, agent.Input) (agent.Output, error) {
+	return agent.Output{Audio: a.reply}, nil
+}
+
+func TestCheckExpectations(t *testing.T) {
+	custom := func(reply []byte) func(string) mediaworker.AgentConfig {
+		return func(string) mediaworker.AgentConfig {
+			return mediaworker.AgentConfig{Factory: func(string) agent.Agent { return &checkAgent{reply: reply} }}
+		}
+	}
+	silent, speaking := custom(nil), custom([]byte{0xf8, 0xff, 0xfe})
+	for _, tc := range []struct {
+		name, expect, reason, media string
+		agent                       func(string) mediaworker.AgentConfig
+	}{
+		{"silent as echo", expectEcho, "no_media", "failed", silent},
+		{"silent as audio", expectAudio, "no_media", "failed", silent},
+		{"silent as connected", expectConnected, "", "not_checked", silent},
+		{"speaking as echo", expectEcho, "not_echo", "failed", speaking},
+		{"speaking as audio", expectAudio, "", "ok", speaking},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := startCheckFront(t, callharness.Options{Agent: tc.agent}, nil)
+			result, code := f.check(t, tc.expect)
+			require.Equal(t, tc.reason, result.Reason, "%+v", result)
+			require.Equal(t, tc.media, result.Media)
+			require.Equal(t, "done", result.Hangup)
+			require.Equal(t, 1, f.deletes)
+			if tc.reason == "" {
+				require.Equal(t, 0, code)
+				require.Equal(t, checkPass, result.Result)
+			} else {
+				require.Equal(t, 1, code)
+				require.Equal(t, stepMedia, result.Step)
+			}
+			requireNoCalls(t, f.system)
+		})
+	}
+}
+
+func TestCheckRefusesBadConfiguration(t *testing.T) {
+	token, absent := checkTokenFile(t), filepath.Join(t.TempDir(), "absent")
+	const typed = "typed-by-operator"
+	for _, tc := range []struct {
+		name, reason string
+		args         []string
+	}{
+		{"nothing", "signaling_url", nil},
+		{"plain HTTP", "signaling_url", []string{"-signaling=http://192.0.2.1/calls"}},
+		{"token over loopback HTTP", "signaling_url", []string{"-signaling=http://127.0.0.1:1/calls", "-bearer-token-file=" + token}},
+		{"credentials in the URL", "signaling_url", []string{"-signaling=https://" + typed + "@calls.invalid/calls"}},
+		{"not the calls path", "signaling_url", []string{"-signaling=https://calls.invalid/" + typed}},
+		{"unreadable token file", "token_file", []string{"-signaling=https://calls.invalid/calls", "-bearer-token-file=" + absent}},
+		{"unreadable certificate", "certificate_file", []string{"-signaling=https://calls.invalid/calls", "-signaling-cert=" + absent}},
+		{"unknown expectation", "flags", []string{"-signaling=https://calls.invalid/calls", "-expect=" + typed}},
+		{"extra argument", "flags", []string{"-signaling=https://calls.invalid/calls", typed}},
+		{"unknown flag", "flags", []string{"-callers=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := systemCheckEnv()
+			env.resolve = func(context.Context, string) ([]netip.Addr, error) {
+				t.Error("looked up a name with a bad configuration")
+				return nil, context.Canceled
+			}
+			var stdout, stderr bytes.Buffer
+			require.Equal(t, 2, runCheck(tc.args, &stdout, &stderr, env))
+			result := readCheck(t, stdout.String(), stderr.String(), typed, absent)
+			require.Equal(t, checkError, result.Result)
+			require.Equal(t, tc.reason, result.Reason)
+			require.Equal(t, "not_needed", result.Hangup)
+		})
+	}
+	var stdout, stderr bytes.Buffer
+	require.Zero(t, runCheck([]string{"-h"}, &stdout, &stderr, systemCheckEnv()))
+	require.Empty(t, stdout.String())
+	require.Contains(t, stderr.String(), "-expect")
+}
+
+// Scripts depend on the documented words, so the page must name them all.
+func TestCheckContractIsDocumented(t *testing.T) {
+	data, err := os.ReadFile("../../docs/check-calls.md")
+	require.NoError(t, err)
+	page := string(data)
+	_, example, found := strings.Cut(page, "```json\n")
+	require.True(t, found)
+	example, _, _ = strings.Cut(example, "```")
+	require.Equal(t, stepUDPPath, readCheck(t, example, "").Step)
+	for result, code := range checkExitCodes {
+		require.Contains(t, page, "| "+strconv.Itoa(code)+" | `"+result+"` |")
+	}
+	for _, step := range []string{stepDNS, stepConnect, stepCertificate, stepCreate, stepUDPPath, stepEncryption, stepMedia, stepHangup} {
+		require.Contains(t, page, "\n| `"+step+"` |")
+	}
+	for i := range reflect.TypeFor[checkResult]().NumField() {
+		name, _, _ := strings.Cut(reflect.TypeFor[checkResult]().Field(i).Tag.Get("json"), ",")
+		require.Contains(t, page, "`"+name+"`")
+	}
+	// Every fixed word in the code is a reason, step or state on the page.
+	source, err := os.ReadFile("check.go")
+	require.NoError(t, err)
+	for _, match := range regexp.MustCompile(`(?:finish\(check\w+, [^,]+, |failureReason\(err, |reason(?:: | = )|return )"([a-z_]+)"`).FindAllStringSubmatch(string(source), -1) {
+		require.Contains(t, page, "`"+match[1]+"`")
+	}
+}

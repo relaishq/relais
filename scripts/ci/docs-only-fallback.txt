@@ -11,6 +11,8 @@ docs/build-an-agent.md
 docs/adr/0010-pluggable-agents.md
 # Read by internal/failurereport/failurereport_test.go (report field and class tables).
 docs/install.md
+# Read by cmd/relais-load/check_test.go (result line and exit codes).
+docs/check-calls.md
 # Read by scripts/ci/test_rehearsal_flakes.py to verify the tracking issue.
 docs/dev/ci.md
 # Ships in release archives (scripts/release/build-archives.sh).

@@ -675,7 +675,8 @@ they can stay in the count longer than 17 minutes.
 - A failed activation has no alarm. This template has fixed hosts and activates
   nothing.
 - The probe is on the control host. It does not test the load balancer, DNS, your
-  certificate or media from outside.
+  certificate or media from outside. [`relais-load check`](../../docs/check-calls.md)
+  does, on a schedule that you run.
 
 **Cost.** Two relays give 7 alarms, 9 custom metrics and one `PutMetricData` request
 per minute; one relay gives 6 alarms and 8 metrics. Release 0.5.0 publishes three
