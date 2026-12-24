@@ -152,8 +152,30 @@ def check_alert_email(template):
     assert '${AlertEmail}' not in json.dumps(template)
 
 
+def check_worker_secret(template):
+    pattern = template['Parameters']['WorkerSecretArn']['AllowedPattern']
+    arn = 'arn:aws:secretsmanager:us-east-1:%s:secret:team/model+worker-aB3dE9' % ('1' * 12)
+    assert all(re.fullmatch(pattern, s) for s in ('', arn))
+    # A wildcard would widen the grant past the owner's one secret.
+    assert not any(re.fullmatch(pattern, s) for s in (arn[:-6] + '*', arn[:-6] + '??????', '*', arn[:-7],
+        arn.replace('secretsmanager', 'ssm'), arn + '"', arn + '\n', arn + ',' + arn))
+    for profile in ('lean', 'resilience'):
+        base, given = resolve(template, profile), resolve(template, profile, WorkerSecretArn=arn)
+        assert 'secret:' not in json.dumps(base), 'no owner secret by default'
+        statements = given['WorkerRole']['Properties']['Policies'][0]['PolicyDocument']['Statement']
+        grant = {'Effect': 'Allow', 'Action': ['secretsmanager:GetSecretValue'], 'Resource': [arn]}
+        assert statements.count(grant) == 1, 'the worker role reads exactly the owner secret'
+        statements[statements.index(grant)] = None
+        files = given['WorkerPool']['Metadata']['RelaisFiles']['/etc/relais/node.json']
+        assert json.loads(files['content'])['workerSecret'] == arn
+        files['content'] = files['content'].replace(arn, '')
+        # No other role, host or network rule may change with the secret.
+        assert given == base, 'the owner secret belongs only to worker hosts'
+
+
 def check(template):
     check_worker_profile(template)
+    check_worker_secret(template)
     check_alert_access(template)
     check_alert_email(template)
     for role in ('relay', 'relay-standby', 'worker', 'control', 'signal'):
@@ -420,6 +442,11 @@ def alert_grant(template, role):
     return statement['Fn::If'][1]['Fn::If'][1]
 
 
+def owner_secret_grant(template):
+    statement = template['Resources']['WorkerRole']['Properties']['Policies'][0]['PolicyDocument']['Statement'][1]
+    return statement['Fn::If'][1]
+
+
 def regression_tests(template):
     # Each mutation targets a required boundary. A green test that misses one fails here.
     mutations = [
@@ -467,6 +494,13 @@ def regression_tests(template):
         ('second_relay_always_on', lambda t: t['Resources']['RelayTwoHost'].update(Condition='Resilience')),
         ('custom_worker_single_relay', lambda t: t['Resources']['RelayTwoHost'].pop('Condition')),
         ('pinned_custom_worker', lambda t: t['Rules'].pop('WorkerArtifactPair')),
+        ('worker_secret_no_other_role', lambda t: t['Resources']['ControlRole']['Properties']['Policies'][0]['PolicyDocument']['Statement'].append(owner_secret_grant(t))),
+        ('worker_secret_not_on_other_hosts', lambda t: t['Resources']['RelayHost']['Metadata'].update(Contact={'Ref': 'WorkerSecretArn'})),
+        ('worker_secret_granted', lambda t: owner_secret_grant(t).update(Resource=[{'Ref': 'WorkerPassword'}])),
+        ('worker_secret_optional', lambda t: t['Resources']['WorkerRole']['Properties']['Policies'][0]['PolicyDocument']['Statement'].append(owner_secret_grant(t))),
+        ('worker_secret_exact_arn', lambda t: t['Parameters']['WorkerSecretArn'].update(AllowedPattern='(arn:.*)?')),
+        ('worker_secret_no_wider_egress', lambda t: t['Resources']['WorkerInternetEgress']['Properties'].update(
+            IpProtocol={'Fn::If': ['WorkerSecret', 'udp', 'tcp']})),
         ('second_relay_private_paths', lambda t: t['Resources']['RelayTwoInterface']['Properties'].update(GroupSet=[{'Ref': 'HostGroup'}])),
         ('second_relay_distinct_address', lambda t: t['Resources']['RelayTwoInterface']['Properties'].update(PrivateIpAddress='10.42.0.10')),
         ('second_relay_public_address', lambda t: t['Resources']['RelayTwoAssociation']['Properties'].update(NetworkInterfaceId={'Ref': 'RelayInterface'})),

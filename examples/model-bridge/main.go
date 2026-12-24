@@ -40,6 +40,7 @@ import (
 	"github.com/relaishq/relais/internal/realtime"
 	"github.com/relaishq/relais/internal/realtime/gptlive"
 	"github.com/relaishq/relais/internal/realtime/opusws"
+	"github.com/relaishq/relais/internal/redisendpoint"
 	"github.com/relaishq/relais/pkg/workerapp"
 )
 
@@ -65,8 +66,9 @@ func main() {
 		workerapp.Main(workerapp.Options{DefaultAgent: Name})
 		return
 	}
-	adapter, err := newAdapter(key, turn, os.Getenv(iceTCPEnv) == "1", os.Getenv("RELAIS_MODEL_ADAPTER"), os.Getenv("RELAIS_MODEL_ENDPOINT"), loopback)
-	if err = errors.Join(turnErr, err); err != nil {
+	iceTCP, iceErr := redisendpoint.EnvSwitch(iceTCPEnv)
+	adapter, err := newAdapter(key, turn, iceTCP, os.Getenv("RELAIS_MODEL_ADAPTER"), os.Getenv("RELAIS_MODEL_ENDPOINT"), loopback)
+	if err = errors.Join(turnErr, iceErr, err); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "model-bridge:", err)
 		os.Exit(2)
 	}

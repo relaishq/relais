@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -310,6 +311,63 @@ class BootContracts(unittest.TestCase):
             self.assertEqual(args[args.index('-leg')+1], '10.42.1.10:24781')
             self.assertEqual(args[args.index('-advertise-media')+1], '192.0.2.10:24780')
             self.assertEqual(args[args.index('-relay-slot')+1], 'preview-two')
+
+    def prepare(self, directory, owner_secret, components=('worker',)):
+        # Every host secret and the owner's secret, through the real script.
+        generated = {name: 'a' * 64 for name in ('relay', 'worker', 'control', 'token', 'snapshot', 'registration')}
+        config, source, runtime = (Path(directory) / name for name in ('node.json', 'secrets.json', 'run'))
+        config.write_text(json.dumps({'components': components, 'secrets': {name: name for name in generated},
+                                      'workerSecret': 'owner'}))
+        source.write_text(json.dumps({**generated, 'owner': owner_secret}))
+        result = subprocess.run([sys.executable, str(ROOT / 'boot/prepare.py'), str(config), str(runtime)],
+                                env={'PATH': '/usr/bin:/bin', 'RELAIS_TEST_SECRET_FILE': str(source)},
+                                capture_output=True, text=True)
+        return result, runtime
+
+    def test_owner_secret_reaches_only_the_worker_file(self):
+        owner = {'RELAIS_MODEL_API_KEY': 'sk-canary_model-key.1', 'RELAIS_MODEL_ENDPOINT': 'https://model.example.org',
+                 'RELAIS_MODEL_ICE_TCP': '1', 'RELAIS_MODEL_TURN_URL': 'turns:turn.example.org:443?transport=tcp'}
+        with tempfile.TemporaryDirectory() as directory:
+            result, runtime = self.prepare(directory, json.dumps(owner), ('relay', 'worker', 'control', 'signal'))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, 'role secrets prepared\n', ''))
+            self.assertEqual((runtime / 'worker.env').stat().st_mode & 0o777, 0o600)
+            for path in runtime.iterdir():
+                self.assertEqual('RELAIS_MODEL_' in path.read_text(), path.name == 'worker.env', path.name)
+            lines = (runtime / 'worker.env').read_text().splitlines()
+            self.assertEqual(lines[4:], [f'{name}={value}' for name, value in owner.items()])
+            # A rotated secret that is not valid must not leave the old key in use.
+            result, runtime = self.prepare(directory, '')
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse((runtime / 'worker.env').exists())
+
+    def test_owner_secret_cannot_set_other_names_or_break_a_line(self):
+        key = 'RELAIS_MODEL_API_KEY'
+        for secret in ['', 'sk-canary-plain', '[]', '["RELAIS_MODEL_API_KEY"]', '"RELAIS_MODEL_API_KEY"',
+                       *(json.dumps({key: 'sk-canary', name: 'sk-canary'}) for name in (
+                           'RELAIS_SESSIONSTORE_KEY', 'RELAIS_REDIS_PASSWORD', 'RELAIS_WORKER_CREDENTIAL', 'RELAIS_PRIVATE_NETS',
+                           'CONTROL_PRIVATE', 'WORKER_AGENT', 'RELAIS_BIN_DIR', 'PATH', 'LD_PRELOAD', 'BASH_ENV', 'SSL_CERT_FILE',
+                           'RELAIS_MODEL_LOOPBACK_TEST', 'RELAIS_MODEL_ICE_TPC', 'relais_model_api_key', key + '=x\nPATH')),
+                       *(json.dumps({key: value}) for value in (
+                           '', 1, None, ['sk-canary'], 'sk-canary\nPATH=/x', 'sk-canary\r', 'sk canary', '"sk-canary"', "'sk-canary'", 'sk-canary\\', 'sk-canary\u00e9'))]:
+            with self.subTest(secret=secret), tempfile.TemporaryDirectory() as directory:
+                result, runtime = self.prepare(directory, secret)
+                self.assertEqual((result.returncode, result.stdout), (1, ''))
+                self.assertEqual(result.stderr, 'worker secret refused: want a JSON object of the model settings in '
+                                 'deploy/aws/README.md\nsecret preparation failed; start refused\n')
+                self.assertFalse((runtime / 'worker.env').exists())
+
+    def test_owner_secret_names_are_the_model_bridge_settings(self):
+        names = runpy.run_path(str(ROOT / 'boot/prepare.py'))['MODEL_SETTINGS']
+        documented = (ROOT.parents[1] / 'examples/model-bridge/main.go').read_text().split('package main')[0]
+        self.assertEqual(names | {'RELAIS_MODEL_LOOPBACK_TEST'},
+                         {name for name in re.findall(r'RELAIS_MODEL_[A-Z_]+', documented)})
+
+    def test_model_worker_gets_split_checkpoints_and_no_key_argument(self):
+        settings = {'WORKER_NAME': 'w1', 'NODE_PRIVATE': '10.42.10.11', 'WORKER_AGENT': 'model'}
+        plain = self.launcher('worker', settings)
+        self.assertEqual(plain[-2:], ['-agent', 'model'])
+        self.assertEqual(self.launcher('worker', {**settings, 'RELAIS_MODEL_API_KEY': 'sk-canary'}),
+                         [*plain, '-agent-split-checkpoints'])
 
     def test_unknown_component_is_a_permanent_launcher_refusal(self):
         result = subprocess.run(['bash', str(ROOT / 'boot/run.sh'), 'unknown-component'], capture_output=True, text=True)
