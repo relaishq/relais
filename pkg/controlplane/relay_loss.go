@@ -295,6 +295,7 @@ func (p *Plane) endRelayFailure(c *call, lease sessionstore.Lease, reason string
 	c.terminal = true
 	p.countLossLocked(c.pendingRelayLoss)
 	p.mu.Unlock()
-	c.pendingRelayLoss = ""
+	// This loss settles the call, also when an earlier one still waited to retry.
+	c.pendingRelayLoss, c.deferredLoss = "", nil
 	return true
 }

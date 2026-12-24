@@ -140,6 +140,10 @@ func (h *movedHeartbeats) Heartbeat(addr netip.AddrPort) error {
 // second control decides about the call: it keeps a call that the worker still
 // runs, and releases one whose worker is gone. The first control's retry must
 // not end the call that the second one kept.
+//
+// This test can miss an unbounded release: if the second control needs longer
+// than the store's own 2 s retry limit to start, that release has already given
+// up. TestDeferredLossReleaseWaitsForControlLease asserts the deadline itself.
 func TestSuccessorDecidesUnfinishedRelease(t *testing.T) {
 	t.Run("worker runs the call", func(t *testing.T) { testUnfinishedRelease(t, true) })
 	t.Run("worker is gone", func(t *testing.T) { testUnfinishedRelease(t, false) })

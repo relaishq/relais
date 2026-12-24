@@ -600,7 +600,8 @@ func TestLostRetirementWriteRemainsRecoverable(t *testing.T) {
 func TestDeferredLossReleaseWaitsForControlLease(t *testing.T) {
 	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
 		p, a, _, _ := setup(t)
-		p.store, a.store = store, store
+		releases := &releaseFault{}
+		p.store, a.store = releases.wrap(store), store
 		authorizeLongControl(t, p)
 		lost, err := store.Claim(t.Context(), "call", a.OwnerID(), time.Minute)
 		require.NoError(t, err)
@@ -617,6 +618,7 @@ func TestDeferredLossReleaseWaitsForControlLease(t *testing.T) {
 		p.restart.guard.Store(renewed)
 		_, err = p.commitTerminalLoss(t.Context(), c, lost, lost)
 		require.NoError(t, err)
+		require.Equal(t, renewed.deadline, releases.deadline, "the store must stop retrying the release when the lease ends")
 		_, err = store.Get(t.Context(), lost.SessionID)
 		require.ErrorIs(t, err, sessionstore.ErrEnded)
 	})
