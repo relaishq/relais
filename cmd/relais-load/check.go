@@ -204,6 +204,10 @@ func (c *checker) configure(args []string, stderr io.Writer) error {
 	}
 	// A proxy would hide the path that callers use.
 	caller.base.Proxy = nil
+	// HTTP/2 can send a refused create again by itself, also after the check
+	// gave up on it, and nothing would end that call.
+	caller.base.Protocols = new(http.Protocols)
+	caller.base.Protocols.SetHTTP1(true)
 	caller.base.DialContext = c.dialSignaling
 	caller.base.TLSHandshakeTimeout = c.env.limits.certificate
 	if c.env.roots != nil {
@@ -272,10 +276,14 @@ func (c *checker) run(ctx context.Context) {
 		HTTPClient:   c.client,
 		CallerSocket: func() (net.PacketConn, error) {
 			conn, err := net.ListenPacket("udp4", net.JoinHostPort(local.String(), "0"))
-			if err == nil && c.env.socket != nil {
+			if err != nil {
+				return nil, err
+			}
+			if c.env.socket != nil {
 				conn = c.env.socket(conn)
 			}
-			return conn, err
+			end, _ := work.Deadline()
+			return conn, conn.SetWriteDeadline(end) // a blocked write must not outlast the work
 		},
 		// Pion's messages contain addresses.
 		CallerLoggerFactory: &logging.DefaultLoggerFactory{Writer: io.Discard, DefaultLogLevel: logging.LogLevelDisabled},
@@ -523,7 +531,7 @@ func (x *checkExchange) enter(step string) string {
 	defer x.mu.Unlock()
 	now, previous := time.Now(), x.step
 	if previous != "" {
-		x.ms[previous] += now.Sub(x.entered).Milliseconds() // a retried create connects again
+		x.ms[previous] = now.Sub(x.entered).Milliseconds()
 	}
 	x.step, x.entered = step, now
 	return previous
@@ -595,7 +603,7 @@ func (x *checkExchange) create(req *http.Request) (*http.Response, error) {
 		select {
 		case step := <-steps:
 			x.enter(step)
-			if step == stepCreate && limit == nil {
+			if step == stepCreate {
 				limit = time.After(x.limit)
 			}
 		case o := <-replied:

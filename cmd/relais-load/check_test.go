@@ -1,12 +1,12 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"log"
 	"net"
@@ -704,78 +704,52 @@ func TestCheckHasOneDeadline(t *testing.T) {
 	require.Equal(t, "timeout", c.result.Reason)
 }
 
-// Go sends the create again on a new connection when an HTTP/2 server refuses
-// it with GOAWAY. The answer then belongs to create, not to the second TLS
-// handshake.
-func TestCheckCreateRetriedOnNewConnection(t *testing.T) {
+type deadlineSocket struct {
+	net.PacketConn
+	writes *atomic.Value
+}
+
+func (s deadlineSocket) SetWriteDeadline(at time.Time) error {
+	s.writes.Store(at)
+	return s.PacketConn.SetWriteDeadline(at)
+}
+
+// Go sends a create again by itself when an HTTP/2 server refuses it with
+// GOAWAY. HTTP/1.1 sends it once, so no call can start behind the check's back.
+func TestCheckSendsCreateOnce(t *testing.T) {
 	cert, _ := testCallerCertificate(t, "127.0.0.1")
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	require.NoError(t, err)
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = listener.Close() })
-	served := make(chan error, 1)
-	go func() {
-		served <- func() error {
-			accept := func(protocol string) (net.Conn, error) {
-				conn, err := listener.Accept()
-				if err != nil {
-					return nil, err
-				}
-				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-				return tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{protocol}}), nil
+	var protocol atomic.Value
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protocol.Store(r.Proto)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	server.EnableHTTP2 = true
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	server.StartTLS()
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	pinned := filepath.Join(t.TempDir(), "cert.pem")
+	require.NoError(t, os.WriteFile(pinned, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}), 0600))
+	var writesEnd atomic.Value
+	for name, args := range map[string][]string{"trusted roots": nil, "pinned certificate": {"-signaling-cert=" + pinned}} {
+		t.Run(name, func(t *testing.T) {
+			env := systemCheckEnv()
+			env.socket = func(conn net.PacketConn) net.PacketConn { return deadlineSocket{conn, &writesEnd} }
+			if args == nil {
+				env.roots = roots
 			}
-			first, err := accept("h2")
-			if err != nil {
-				return err
-			}
-			defer func() { _ = first.Close() }()
-			if _, err := io.ReadFull(first, make([]byte, len("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))); err != nil {
-				return err
-			}
-			// A frame starts with its length (3 bytes), type, flags and
-			// stream (4 bytes): an empty SETTINGS frame.
-			if _, err := first.Write([]byte{0, 0, 0, 4, 0, 0, 0, 0, 0}); err != nil {
-				return err
-			}
-			for header := make([]byte, 9); header[3] != 1; { // until HEADERS
-				if _, err := io.ReadFull(first, header); err != nil {
-					return err
-				}
-				length := int64(header[0])<<16 | int64(header[1])<<8 | int64(header[2])
-				if _, err := io.CopyN(io.Discard, first, length); err != nil {
-					return err
-				}
-			}
-			// GOAWAY: no stream was processed, no error.
-			if _, err := first.Write([]byte{0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}); err != nil {
-				return err
-			}
-			second, err := accept("http/1.1")
-			if err != nil {
-				return err
-			}
-			defer func() { _ = second.Close() }()
-			request, err := http.ReadRequest(bufio.NewReader(second))
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(io.Discard, request.Body); err != nil {
-				return err
-			}
-			_, err = io.WriteString(second, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-			return err
-		}()
-	}()
-	env := systemCheckEnv()
-	env.roots = x509.NewCertPool()
-	env.roots.AddCert(leaf)
-	result, code := (&checkFront{url: "https://" + listener.Addr().String() + "/calls", env: env}).check(t, expectEcho)
-	require.NoError(t, <-served)
-	require.Equal(t, 1, code)
-	require.Equal(t, stepCreate, result.Step, "%+v", result)
-	require.Equal(t, "http_error", result.Reason)
-	require.Equal(t, http.StatusBadGateway, result.HTTPStatus)
+			var out bytes.Buffer
+			code := runCheck(append(args, "-signaling="+server.URL+"/calls"), &out, io.Discard, env)
+			require.Equal(t, 1, code, out.String())
+			require.Contains(t, out.String(), `"step":"create","reason":"http_error","http_status":502`)
+			require.Equal(t, "HTTP/1.1", protocol.Swap(""))
+			// A blocked media write ends with the work, so the hang-up still runs.
+			require.WithinDuration(t, time.Now(), writesEnd.Swap(time.Time{}).(time.Time), env.limits.work())
+		})
+	}
 }
 
 func TestCheckTokenStaysAtSignaling(t *testing.T) {

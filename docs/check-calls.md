@@ -23,7 +23,7 @@ relais-load check \
 | `-expect` | What your agent returns; see below |
 
 The token goes only to the host and port in `-signaling`. The check follows no
-redirect and uses no HTTP proxy. It uses IPv4 only.
+redirect and uses no HTTP proxy. It uses IPv4 and HTTP/1.1 only.
 
 ## What your agent returns
 
@@ -52,7 +52,7 @@ standard error. That line never repeats what you typed.
 | 0 | `pass` | The call worked and was ended |
 | 1 | `fail` | The call failed at `step` |
 | 2 | `error` | The check itself could not work: a flag, a file, this host's network, or a stop signal |
-| 3 | `full` | No worker has room (503 `at_capacity`). Calls in progress continue |
+| 3 | `full` | The deployment refuses new calls because it is full (503 `at_capacity`): usually no worker has room, more rarely [another admission limit](api_reference.md) is reached. Calls in progress continue |
 
 | Field | Meaning |
 | --- | --- |
@@ -128,7 +128,8 @@ MAILTO=ops@example.org
 ```
 
 To let the capacity alarm own a full pool, replace `|| echo "$out"` with
-`|| [ $? -eq 3 ] || echo "$out"`.
+`|| [ $? -eq 3 ] || echo "$out"`. This also silences the other
+admission limits.
 
 ### GitHub Actions
 
