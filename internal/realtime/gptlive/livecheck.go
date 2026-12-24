@@ -20,6 +20,7 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/sdp/v3"
+	"github.com/pion/webrtc/v4"
 	"github.com/relaishq/relais/internal/realtime"
 )
 
@@ -30,6 +31,7 @@ import (
 type CreateReply struct {
 	Status  int
 	Elapsed time.Duration
+	At      time.Time // when the headers arrived
 	Type    string
 	Code    string
 	Param   string
@@ -156,7 +158,8 @@ func (t captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return resp, err
 	}
-	reply := CreateReply{Status: resp.StatusCode, Elapsed: time.Since(start)}
+	at := time.Now()
+	reply := CreateReply{Status: resp.StatusCode, Elapsed: at.Sub(start), At: at}
 	if resp.StatusCode == http.StatusCreated {
 		// Open reads this body to its end or its error, then closes it.
 		resp.Body = &notedBody{ReadCloser: resp.Body, done: func(body []byte) {
@@ -258,14 +261,30 @@ func candidatePaths(raw string) []string {
 		if c.TCPType() != ice.TCPTypeUnspecified {
 			path += " " + c.TCPType().String()
 		}
-		port := "other"
-		if c.Port() == 443 {
-			port = "443"
-		}
-		paths = append(paths, path+" port "+port)
+		paths = append(paths, path+" port "+portWord(c.Port()))
 	}
 	slices.Sort(paths)
 	return slices.Compact(paths)
+}
+
+func portWord(port int) string {
+	if port == 443 {
+		return "443"
+	}
+	return "other"
+}
+
+// SelectedPath names the ICE pair that carries an open session of this
+// adapter, such as "tcp, host active to host passive, port 443", and never an
+// address: the protocol, the local and the vendor's kind of candidate and the
+// vendor's port. It is "none" without a selected pair.
+func SelectedPath(s realtime.Session) string {
+	pair, err := s.(*session).pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil {
+		return "none"
+	}
+	kind := func(c *webrtc.ICECandidate) string { return strings.TrimSpace(c.Typ.String() + " " + c.TCPType) }
+	return fmt.Sprintf("%s, %s to %s, port %s", pair.Remote.Protocol, kind(pair.Local), kind(pair.Remote), portWord(int(pair.Remote.Port)))
 }
 
 // notedBody hands on what Open read of a create reply when Open closes it.
