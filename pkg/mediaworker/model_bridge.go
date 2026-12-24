@@ -1465,7 +1465,7 @@ type ModelBridgeStatus struct {
 	Creates           uint64                   `json:"creates"`
 	DurableGeneration uint64                   `json:"durable_generation"`
 	Live              bool                     `json:"live"`
-	Unavailable       string                   `json:"unavailable,omitempty"`
+	Unavailable       string                   `json:"unavailable,omitempty"` // the failure class, once a stored checkpoint holds it
 	StaleCallbacks    uint64                   `json:"stale_callbacks"`
 	OversizedPackets  uint64                   `json:"oversized_packets"`
 	Warning           string                   `json:"warning,omitempty"` // the last vendor warning or a caller video warning, as an internal code
@@ -1479,12 +1479,17 @@ func (s *session) modelStatusLocked() *ModelBridgeStatus {
 		return nil
 	}
 	status := &ModelBridgeStatus{Adapter: m.state.Adapter, Generation: m.state.Generation, Epoch: m.state.Epoch, Creates: m.state.Creates, Live: m.live != nil,
-		Unavailable: m.state.Unavailable, StaleCallbacks: m.stale, OversizedPackets: m.oversize, Warning: m.warning, InputDrops: m.dropped, Playout: m.playout.Counters()}
+		StaleCallbacks: m.stale, OversizedPackets: m.oversize, Warning: m.warning, InputDrops: m.dropped, Playout: m.playout.Counters()}
 	if d := s.unit.checkpoint.durableAgent.V2; d != nil && d.Model != nil {
-		status.DurableGeneration = d.Model.Generation
+		// Before the class is stored, a crash loses it, and the next owner
+		// tries the model again.
+		status.DurableGeneration, status.Unavailable = d.Model.Generation, d.Model.Unavailable
 	}
 	return status
 }
+
+// ErrNoModelBridge: the call's agent is not a model bridge, and never will be.
+var ErrNoModelBridge = errors.New("mediaworker: not a model-bridge call")
 
 // ModelBridgeStatus reports a model-bridge call's host state.
 func (w *Worker) ModelBridgeStatus(id string) (ModelBridgeStatus, error) {
@@ -1496,9 +1501,16 @@ func (w *Worker) ModelBridgeStatus(id string) (ModelBridgeStatus, error) {
 	defer s.mu.Unlock()
 	status := s.modelStatusLocked()
 	if status == nil {
-		return ModelBridgeStatus{}, fmt.Errorf("%w: not a model-bridge call", ErrUnknownSession)
+		return ModelBridgeStatus{}, ErrNoModelBridge
 	}
 	return *status, nil
+}
+
+// ModelUnavailable is the failure class of a call whose model is gone for
+// good, once a stored checkpoint holds it, or empty.
+func (w *Worker) ModelUnavailable(_ context.Context, id string) (string, error) {
+	status, err := w.ModelBridgeStatus(id)
+	return status.Unavailable, err
 }
 
 var _ realtime.Sink = modelSink{}
