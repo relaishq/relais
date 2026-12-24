@@ -400,8 +400,8 @@ func (r *liveRun) videoPlan() []livePlan {
 // judgePath: every path that the step's model sessions used is TCP and, with
 // the real vendor, to port 443, the only one that a restricted worker may
 // open. A vendor that also offers TCP on another port fails: Pion dials every
-// candidate and takes media from each, whatever pair it selects. The fake
-// listens on a random port.
+// passive candidate, even one marked UDP, and takes media from each, whatever
+// pair it selects. The fake listens on a random port.
 func judgePath(leg *liveTCPLeg, live bool) (result, detail string) {
 	refused := func(p string) bool {
 		return !strings.HasPrefix(p, "tcp,") || live && !strings.HasSuffix(p, ", port 443")
@@ -409,7 +409,7 @@ func judgePath(leg *liveTCPLeg, live bool) (result, detail string) {
 	if len(leg.Paths) == 0 || slices.ContainsFunc(leg.Paths, refused) {
 		return stepBridge, fmt.Sprintf("the model sessions used paths %q, not only TCP to the port that a worker may open", leg.Paths)
 	}
-	if live && slices.ContainsFunc(leg.Offered, func(p string) bool { return strings.Contains(p, " tcp ") && !strings.HasSuffix(p, " port 443") }) {
+	if live && slices.ContainsFunc(leg.Offered, func(p string) bool { return strings.Contains(p, " passive ") && !strings.HasSuffix(p, " port 443") }) {
 		return stepBridge, fmt.Sprintf("the vendor offered %q: media may have used a TCP port that a worker may not open", leg.Offered)
 	}
 	return stepOK, ""
@@ -425,6 +425,7 @@ func pathVerdicts(t *testing.T) {
 	}{
 		{[]string{tcp}, []string{offered443, offeredUDP}, true, stepOK},
 		{[]string{tcp}, []string{offered443, offeredHigh}, true, stepBridge},
+		{[]string{tcp}, []string{offered443, "host udp passive port other"}, true, stepBridge},
 		{[]string{high}, []string{offeredHigh}, false, stepOK},
 		{[]string{high}, nil, true, stepBridge},
 		{[]string{udp}, nil, true, stepBridge},
