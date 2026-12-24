@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,10 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/supportbundle"
-	"github.com/relaishq/relais/pkg/controlplane"
-	"github.com/relaishq/relais/pkg/mediaworker"
 )
 
 // probeBound is how long each class's number may take to move in the probe's
@@ -39,6 +40,7 @@ type storeProxy struct {
 	cut      atomic.Bool
 	mu       sync.Mutex
 	conns    map[net.Conn]struct{}
+	flow     sync.RWMutex // held for writing while the proxy forwards nothing
 }
 
 func newStoreProxy(t *testing.T, target string) *storeProxy {
@@ -72,9 +74,34 @@ func (p *storeProxy) serve() {
 			}
 			continue
 		}
-		go func() { _, _ = io.Copy(server, client); _ = server.Close() }()
-		go func() { _, _ = io.Copy(client, server); _ = client.Close() }()
+		go p.forward(server, client)
+		go p.forward(client, server)
 	}
+}
+
+func (p *storeProxy) forward(dst, src net.Conn) {
+	defer func() { _ = dst.Close() }()
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			p.flow.RLock()
+			_, writeErr := dst.Write(buf[:n])
+			p.flow.RUnlock()
+			err = errors.Join(err, writeErr)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// Stall keeps every connection open and forwards nothing until resume, as a
+// firewall that drops packets does: held bytes arrive later, like retransmits.
+// Only the first call of resume acts, so a test can also defer it.
+func (p *storeProxy) Stall() (resume func()) {
+	p.flow.Lock()
+	return sync.OnceFunc(p.flow.Unlock)
 }
 
 // admit tracks a dialed pair unless a cut began during the dial. The check is
@@ -187,19 +214,24 @@ func awaitProbe(t *testing.T, ctx context.Context, controlURL, state, class stri
 	return last
 }
 
-// controlBundle writes a support bundle from control's real log and returns it.
-func controlBundle(t *testing.T, ctx context.Context, s signalTestCluster) string {
+// drillBundle writes a support bundle from the processes' real logs, their
+// recorded process IDs and control's live status, and returns it.
+func drillBundle(t *testing.T, ctx context.Context, s signalTestCluster) string {
 	t.Helper()
-	logged, err := os.ReadFile(filepath.Join(s.dir, "control.log"))
-	require.NoError(t, err)
 	state := t.TempDir()
-	for path, content := range map[string]string{"config": "bin=" + s.dir + "\n", "logs/control.log": string(logged),
-		"secrets/sessionstore.key": "key-value", "secrets/worker.credential": "credential-value", "secrets/signal.token": testToken} {
+	files := map[string]string{"config": "bin=" + s.dir + "\n", "pids": fmt.Sprintf("control|%d|\n", s.control.PID()),
+		"secrets/sessionstore.key": "key-value", "secrets/worker.credential": "credential-value", "secrets/signal.token": testToken}
+	for _, name := range []string{"control.log", "source.log", "target.log"} {
+		logged, err := os.ReadFile(filepath.Join(s.dir, name))
+		require.NoError(t, err)
+		files["logs/"+name] = string(logged)
+	}
+	for path, content := range files {
 		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(state, path)), 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(state, path), []byte(content), 0o600))
 	}
 	out := filepath.Join(state, "bundle.txt")
-	_, err = supportbundle.Write(ctx, supportbundle.Config{Role: "control", State: state, Control: s.controlURL, Since: time.Hour, Output: out})
+	_, err := supportbundle.Write(ctx, supportbundle.Config{Role: "control", State: state, Control: s.controlURL, Since: time.Hour, Output: out})
 	require.NoError(t, err)
 	bundle, err := os.ReadFile(out)
 	require.NoError(t, err)
@@ -221,123 +253,191 @@ func TestAlertProbeChecksNeedPresenceAndTime(t *testing.T) {
 	require.True(t, ok)
 }
 
-// TestDefaultAlertSignalDrills drives one fault per default-alert class
-// through real relay, worker, control and signal processes, and checks that
-// the shipped probe's numbers move within probeBound. Failed activation is
-// not part of the preview template and has no drill here.
+// placeCall posts offer as a caller that follows the API: on pending it sends
+// the identical message again with the same request ID.
+func placeCall(t *testing.T, client *http.Client, s signalTestCluster, offer, id string) (*http.Response, string) {
+	t.Helper()
+	for range 20 {
+		req, err := http.NewRequest(http.MethodPost, s.signalURL+"/calls", strings.NewReader(offer))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/sdp")
+		if id != "" {
+			req.Header.Set(requestIDHeader, id)
+		}
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		data, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		if body := string(data); !strings.Contains(body, `"pending"`) {
+			return resp, body
+		}
+		id = resp.Header.Get(requestIDHeader)
+		time.Sleep(100 * time.Millisecond)
+	}
+	require.Fail(t, "the call never settled")
+	return nil, ""
+}
+
+// TestDefaultAlertSignalDrills drives one real fault per default-alert class
+// through relay, worker, control and signal processes. For each fault the
+// shipped probe's numbers must reach exactly the expected set within
+// probeBound, and the support bundle must name the cause. Some faults also
+// belong to the control alarm, because calls cannot start: a lost store and no
+// placeable worker. Two classes have no drill here: a stopped probe needs systemd, so
+// deploy/aws/tests/boot-test.py stops the shipped timer, and failed activation
+// is not part of the preview template.
 func TestDefaultAlertSignalDrills(t *testing.T) {
 	_, err := exec.LookPath("python3")
 	require.NoError(t, err, "the probe drill runs the shipped Python probe")
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
-	var proxy *storeProxy
-	s := startSignalTestClusterStore(t, ctx, true, func(addr string) string {
-		proxy = newStoreProxy(t, addr)
-		return proxy.listener.Addr().String()
+	var workersStore, controlStore *storeProxy
+	s := startSignalTestClusterStore(t, ctx, true, func(addr string) (workers, control string) {
+		workersStore, controlStore = newStoreProxy(t, addr), newStoreProxy(t, addr)
+		return workersStore.listener.Addr().String(), controlStore.listener.Addr().String()
 	}, "-worker-call-cap", "1")
 	state := t.TempDir()
-	start := time.Now()
-	baseline := awaitProbe(t, ctx, s.controlURL, state, "baseline", start, func(o probeOutput) bool {
-		return o.is("ControlServing", 1) && o.is("RelayRedundancy", 1) && o.is("PlaceableWorkers", 2) && o.is("StoreLeaseHealthy", 1) &&
-			o.is("CallSetupCountKnown", 0)
-	})
-	require.Len(t, baseline, 6, "every state is known, and an incomplete setup count is left out: %v", baseline)
+	// numbers is what the probe must publish now. Each fault changes only its
+	// own numbers in it.
+	numbers := probeOutput{"ProbeHeartbeat": 1, "ControlServing": 1, "RelayRedundancy": 1, "PlaceableWorkers": 2, "StoreLeaseHealthy": 1, "CallSetupCountKnown": 0}
+	await := func(class string, fault time.Time) {
+		t.Helper()
+		awaitProbe(t, ctx, s.controlURL, state, class, fault, func(o probeOutput) bool { return maps.Equal(o, numbers) })
+	}
+	// named waits, because control writes its failure reports after the fact.
+	named := func(lines ...string) {
+		t.Helper()
+		for deadline := time.Now().Add(probeBound); ; time.Sleep(100 * time.Millisecond) {
+			bundle := drillBundle(t, ctx, s)
+			missing := slices.DeleteFunc(slices.Clone(lines), func(line string) bool { return strings.Contains(bundle, line) })
+			if len(missing) == 0 {
+				return
+			}
+			require.True(t, time.Now().Before(deadline), "the support bundle does not have %q", missing)
+		}
+	}
+	await("baseline", time.Now())
+
+	offerSDP, err := os.ReadFile("../../pkg/callharness/testdata/chrome-offer.sdp")
+	require.NoError(t, err)
+	offer := string(offerSDP)
+	caller := &http.Client{Transport: authenticatedTransport{base: s.transport}, Timeout: 10 * time.Second}
+
+	// Repeated call setup failures: the workers alone lose the store. In the
+	// first call its packets are dropped: control's request to the worker times
+	// out as the worker's own store timeout ends, so the caller can first get
+	// pending, and then only its retry settles and counts the failure. In the
+	// others the connections are closed and the first answer is final. A replay
+	// is not counted again.
+	fault := time.Now()
+	resumeWorkers := workersStore.Stall()
+	defer resumeWorkers()
+	for i := range 5 {
+		if i == 1 {
+			resumeWorkers()
+			workersStore.Cut()
+		}
+		resp, body := placeCall(t, caller, s, offer, "")
+		require.Equal(t, http.StatusConflict, resp.StatusCode, body)
+		require.Contains(t, body, `"create_failed"`)
+		id := resp.Header.Get(requestIDHeader)
+		require.NotEmpty(t, id)
+		resp, body = placeCall(t, caller, s, offer, id)
+		require.Equal(t, http.StatusConflict, resp.StatusCode, body)
+		require.Contains(t, body, `"create_failed"`, "a replay gets the first answer")
+		require.Equal(t, id, resp.Header.Get(requestIDHeader))
+	}
+	numbers["CallSetupFailures15m"] = 5
+	await("call setup failures", fault)
+	named("warning: call setup failed reason=create_failed worker=", "warning: session create failed reason=store")
+	workersStore.Restore()
 
 	// Every worker full: two calls through the public signal path take both
 	// slots and the third is refused. The saved refusal period is 15 minutes
-	// old, so the real refusal takes the number to the alarm's threshold. No
-	// other class's number moves.
-	offer, err := os.ReadFile("../../pkg/callharness/testdata/chrome-offer.sdp")
-	require.NoError(t, err)
-	caller := &http.Client{Transport: authenticatedTransport{base: s.transport}, Timeout: 10 * time.Second}
+	// old, so the real refusal takes the number to the alarm's threshold.
 	var calls []string
 	for range 2 {
-		resp, body := request(t, caller, http.MethodPost, s.signalURL+"/calls", string(offer), "")
+		resp, body := placeCall(t, caller, s, offer, "")
 		require.Equal(t, http.StatusCreated, resp.StatusCode, body)
 		calls = append(calls, resp.Header.Get("Location"))
 	}
-	full := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(full, "refusals.json"), fmt.Appendf(nil,
+	healthy := state
+	state = t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(state, "refusals.json"), fmt.Appendf(nil,
 		`{"at": %d, "start": 0, "refused": 0, "placed": 2, "active": 1, "since_first": 900, "since_last": 60, "room": 0}`, time.Now().Unix()), 0o600))
-	require.True(t, runAlertProbe(t, ctx, s.controlURL, full).is("CapacityRefusalMinutes", 14))
-	fault := time.Now()
-	resp, body := request(t, caller, http.MethodPost, s.signalURL+"/calls", string(offer), "")
+	require.True(t, runAlertProbe(t, ctx, s.controlURL, state).is("CapacityRefusalMinutes", 14))
+	fault = time.Now()
+	resp, body := placeCall(t, caller, s, offer, "")
 	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, body)
 	require.Contains(t, body, `"at_capacity"`)
-	refused := awaitProbe(t, ctx, s.controlURL, full, "every worker full", fault, func(o probeOutput) bool {
-		return o.is("CapacityRefusalMinutes", 15)
-	})
-	delete(refused, "CapacityRefusalMinutes")
-	require.Equal(t, baseline, refused, "no other alarm sees a full deployment")
+	numbers["CapacityRefusalMinutes"] = 15
+	await("every worker full", fault)
+	named(`"class":"call_refused_at_capacity"`, `"demand": 2`, `"worker_call_cap": 1`)
+	state = healthy
+	delete(numbers, "CapacityRefusalMinutes")
 	for _, call := range calls {
 		resp, body := request(t, caller, http.MethodDelete, s.signalURL+call, "", "")
 		require.Less(t, resp.StatusCode, 300, body)
 	}
 
-	// Repeated call setup failures: refusals stored as each call's outcome.
-	// Signal rejects an offer no worker supports before control sees it, so
-	// these go to control's reserved-call API, the hop signal itself uses. A
-	// same-ID retry replays the stored refusal and is not counted again.
+	// Relay redundancy missing: one of the two relays stops.
 	fault = time.Now()
-	for range 5 {
-		call := controlplane.ReservedCall{Key: mediaworker.NewCreateKey(), Input: controlplane.CreateInput{Caller: "drill", Offer: "v=0\r\n"}, Deadline: time.Now().Add(10 * time.Second)}
-		for range 2 {
-			err := privateapi.Do(ctx, http.DefaultClient, s.controlURL, http.MethodPost, "/private/reserved-calls", call, nil, controlplane.RemoteErrors)
-			require.ErrorIs(t, err, mediaworker.ErrUnsupportedOffer)
-		}
-	}
-	awaitProbe(t, ctx, s.controlURL, state, "call setup failures", fault, func(o probeOutput) bool {
-		return o.is("CallSetupFailures15m", 5)
-	})
-	require.Contains(t, controlBundle(t, ctx, s), "warning: call setup failed reason=unsupported worker=", "the support bundle names the cause")
+	s.relayTwo.Stop()
+	numbers["RelayRedundancy"] = 0
+	await("relay redundancy missing", fault)
+	named(`"class":"relay_lost"`, `"lost": true`)
 
-	// Relay redundancy missing: one of the two relay slots stops taking calls.
+	// Store requirement not met: control alone loses the store, with dropped
+	// packets. It also stops serving, and what it knows of workers and relays
+	// is stale: those numbers are left out, which their alarms ignore.
 	fault = time.Now()
-	require.NoError(t, privateapi.Do(ctx, http.DefaultClient, s.controlURL, "POST", "/relays/second/drain", nil, nil, controlplane.RemoteErrors))
-	awaitProbe(t, ctx, s.controlURL, state, "relay redundancy missing", fault, func(o probeOutput) bool {
-		return o.is("RelayRedundancy", 0) && o.is("ControlServing", 1)
-	})
+	resumeControl := controlStore.Stall()
+	defer resumeControl()
+	numbers["StoreLeaseHealthy"], numbers["ControlServing"] = 0, 0
+	delete(numbers, "PlaceableWorkers")
+	delete(numbers, "RelayRedundancy")
+	await("store unavailable", fault)
+	named(`"class":"control_store_unavailable"`)
+	fault = time.Now()
+	resumeControl()
+	numbers["StoreLeaseHealthy"], numbers["ControlServing"] = 1, 1
+	numbers["PlaceableWorkers"], numbers["RelayRedundancy"] = 2, 0
+	await("store recovered", fault)
 
-	// No placeable worker: both workers die.
+	// One of two workers dies: this adds no number that reaches a threshold.
 	fault = time.Now()
-	for _, worker := range s.workers {
-		require.NoError(t, worker.SignalGroup(syscall.SIGKILL))
-		<-worker.Done()
-	}
-	awaitProbe(t, ctx, s.controlURL, state, "no placeable worker", fault, func(o probeOutput) bool {
-		return o.is("PlaceableWorkers", 0) && o.is("ControlServing", 0)
-	})
+	require.NoError(t, s.workers[0].SignalGroup(syscall.SIGKILL))
+	<-s.workers[0].Done()
+	numbers["PlaceableWorkers"] = 1
+	await("one worker lost", fault)
+	named(`"class":"worker_declared_dead"`, `"dead": true`)
+
+	// No placeable worker: the last one is stopped, as systemctl stop does.
+	// Control reports only this, so relay redundancy is left out.
+	fault = time.Now()
+	s.workers[1].Stop()
+	numbers["PlaceableWorkers"], numbers["ControlServing"] = 0, 0
+	delete(numbers, "RelayRedundancy")
+	await("no placeable worker", fault)
+	named(`"ready_workers": 0`)
 
 	// Retryable refusals are not setup failures: three valid offers through
 	// the public signal path find no worker, and the count stays at 5.
 	for range 3 {
-		resp, body := request(t, caller, http.MethodPost, s.signalURL+"/calls", string(offer), "")
+		resp, body := request(t, caller, http.MethodPost, s.signalURL+"/calls", offer, "")
 		require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "a refused call setup: %s", body)
 		require.Contains(t, body, "startup_unavailable")
 	}
 	require.True(t, runAlertProbe(t, ctx, s.controlURL, state).is("CallSetupFailures15m", 5))
 
-	// Store requirement not met: the store stops answering control.
-	fault = time.Now()
-	proxy.Cut()
-	awaitProbe(t, ctx, s.controlURL, state, "store unavailable", fault, func(o probeOutput) bool {
-		return o.is("StoreLeaseHealthy", 0)
-	})
-	fault = time.Now()
-	proxy.Restore()
-	awaitProbe(t, ctx, s.controlURL, state, "store recovered", fault, func(o probeOutput) bool {
-		return o.is("StoreLeaseHealthy", 1)
-	})
-
 	// Control unavailable: only the heartbeat, ControlServing=0 and the unknown
 	// setup count remain.
 	fault = time.Now()
-	require.NoError(t, s.control.SignalGroup(syscall.SIGKILL))
-	<-s.control.Done()
-	gone := awaitProbe(t, ctx, s.controlURL, state, "control unavailable", fault, func(o probeOutput) bool {
-		return o.is("ControlServing", 0)
-	})
-	require.Equal(t, probeOutput{"ProbeHeartbeat": 1, "ControlServing": 0, "CallSetupCountKnown": 0}, gone, "nothing else is known without control")
+	s.control.Stop()
+	numbers = probeOutput{"ProbeHeartbeat": 1, "ControlServing": 0, "CallSetupCountKnown": 0}
+	await("control unavailable", fault)
+	named(fmt.Sprintf("control pid=%d: not running", s.control.PID()))
 	client := &http.Client{Transport: s.transport, Timeout: 5 * time.Second}
 	resp, body = request(t, client, "GET", s.signalURL+"/health", "", "")
 	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "the load-balancer alarm sees the same fault")

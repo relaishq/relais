@@ -27,6 +27,7 @@ func (c *call) rememberLease(lease sessionstore.Lease) {
 // Run drives this independently of HTTP polling and worker heartbeats. Store
 // errors retain the registry; only authoritative ErrNotFound proves a loss.
 func (p *Plane) reconcileOwnership(ctx context.Context) {
+	p.retryStaleIntents(ctx)
 	p.mu.Lock()
 	pending := make(map[string]bool)
 	for _, w := range p.workers {

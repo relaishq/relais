@@ -82,6 +82,11 @@ jobs:
           python -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --disable-pip-version-check -r deploy/aws/tests/requirements.txt
           systemd-analyze --version
+      - name: Install the packet filter that the store fault uses
+        uses: ./.github/actions/ubuntu-packages
+        timeout-minutes: 10
+        with:
+          packages: nftables
       - name: Build the existing real components and caller
         run: |
           flags="-X github.com/relaishq/relais/pkg/buildinfo.Version=0.5.0 -X github.com/relaishq/relais/pkg/buildinfo.Commit=$(git rev-parse HEAD) -X github.com/relaishq/relais/pkg/buildinfo.Date=offline-test"

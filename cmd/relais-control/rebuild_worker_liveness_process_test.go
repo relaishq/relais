@@ -85,7 +85,7 @@ func TestControlRestartWorkerStatusLivenessProcesses(t *testing.T) {
 			started := time.Now()
 			ready := sys.startControl()
 			if tc.blackHole {
-				var completed time.Duration
+				var completed, work time.Duration
 				recovered := restartEventually(3*time.Second, func() bool {
 					status, err := sys.status()
 					if err != nil || len(status.Calls) != count || status.LostCount != 0 || len(status.Takeovers) != count {
@@ -98,14 +98,20 @@ func TestControlRestartWorkerStatusLivenessProcesses(t *testing.T) {
 					}
 					for _, takeover := range status.Takeovers {
 						completed = max(completed, takeover.End.Sub(started))
+						work = max(work, takeover.End.Sub(takeover.Start))
 					}
 					return true
 				})
 				observed := time.Since(started)
-				t.Logf("BLACK_HOLE process_to_ready=%s process_to_takeover=%s observed_takeover=%s default_rate_limit=%s headroom=%s calls=%d", ready, completed, observed, defaultFreshSnapshotAgeBound, defaultFreshSnapshotAgeBound-completed, count)
+				t.Logf("BLACK_HOLE process_to_ready=%s process_to_takeover=%s takeover_work=%s observed_takeover=%s default_rate_limit=%s headroom=%s calls=%d", ready, completed, work, observed, defaultFreshSnapshotAgeBound, defaultFreshSnapshotAgeBound-completed, count)
 				require.True(t, recovered, "every call must recover after heartbeat detection")
 				require.Positive(t, completed, "must observe all completed takeovers")
-				require.Less(t, completed, defaultFreshSnapshotAgeBound-250*time.Millisecond, "lease wait, unknown-worker grace and takeover must fit with headroom")
+				// Control checks the snapshot age before the resume, so zero losses do
+				// not limit the completion time. This bound covers only the work from
+				// detection to completion. It is loose, because that depends on how busy
+				// the host is: about 0.1 s on a quiet host, below 0.5 s in CI.
+				// TestControlRestartWaitsLeaveTakeoverHeadroom checks the waits before it.
+				require.Less(t, work, 600*time.Millisecond, "a takeover must complete soon after detection")
 			} else {
 				require.Never(t, func() bool {
 					status, err := sys.status()
