@@ -1,16 +1,29 @@
 #!/usr/bin/env python3
-"""Default alarms: what fires each one, what must not, and every parameter choice.
+"""Default alarms and the scheduled test call: what fires each one, what must not, and every parameter choice.
 
 Offline. The real probe code makes the samples over a simulated clock, the
 resolved template supplies the alarms, and evaluate() applies CloudWatch's
 documented missing-data rules:
 https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html
 """
+import contextlib
 import copy
+from datetime import datetime, timedelta, timezone
+import hashlib
+import http.server
 import importlib.util
+import io
 import json
+from pathlib import Path
 import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import types
 import unittest
+from unittest import mock
 
 from template import ROOT, load, resolve
 
@@ -428,6 +441,231 @@ class ParameterTest(unittest.TestCase):
         template = copy.deepcopy(load())
         del template['Rules']['OneAlertDestination']
         resolve(template, AlertEmail=EMAIL, AlertTopicArn=TOPIC)  # nothing else refuses it
+
+
+CHECK = {'CheckCallURL': 'https://calls.example.org/calls'}
+PASS, FULL_POOL, FAILED, SILENT = 0, -1, 5, None
+
+
+def check_alarm(**parameters):
+    return alarms(**CHECK, **parameters)['CheckCallAlarm']
+
+
+def m_of_n(points, m, n):
+    """The breaching column of AWS's tables: real points first, then missing ones as failures."""
+    real = [p for p in points if p is not None][-n:]
+    return ALARM if sum(p >= 1 for p in real) + n - len(real) >= m else OK
+
+
+def watch(runs, properties, created=0, late=1, stamps=None):
+    """The alarm's state after each minute. runs start at minutes 2, 7, 12...; each reports late minutes after its start.
+    stamps are the minutes that their samples carry."""
+    stamps = stamps or [5 * i + 2 for i in range(len(runs))]
+    period, n, m = properties['Period'] // 60, properties['EvaluationPeriods'], properties['DatapointsToAlarm']
+    warm_up = properties.get('WarmUpConfiguration', {}).get('WarmUpPeriodDurationInMinutes', 0)
+    assert (properties['TreatMissingData'], properties['Statistic'], properties['Threshold']) == ('breaching', 'Maximum', 1)
+    states = {}
+    for now in range(created + 1, 5 * len(runs)):
+        points = []
+        for back in range(n + EXTRA_RANGE, 0, -1):  # a window of whole periods that slides by one minute
+            begin = now - back * period
+            seen = [v for i, v in enumerate(runs) if v is not None and begin <= stamps[i] < begin + period and 5 * i + 2 >= created
+                    and 5 * i + 2 + late <= now]
+            points.append(max(seen) if seen else None)
+        if now - created <= warm_up and (now - created < n * period or points[-1] is None):
+            states[now] = UNKNOWN
+            continue
+        warm_up = 0
+        states[now] = m_of_n(points, m, n)
+    return states
+
+
+class CheckCallAlarmTest(unittest.TestCase):
+    def test_evaluation_matches_the_aws_table(self):
+        for text, m, expected in (('0-X-X', 2, ALARM), ('00X0X', 2, ALARM), ('0-X--', 2, ALARM), ('----0', 2, ALARM), ('---X-', 2, ALARM),
+                                  ('0-X-X', 3, OK), ('0----', 3, OK), ('-----', 3, ALARM), ('0XX-X', 3, ALARM), ('--X--', 3, ALARM)):
+            self.assertEqual(m_of_n([{'0': 0, 'X': 1, '-': None}[c] for c in text], m, 3), expected, text)
+
+    def test_only_repeated_failures_fire(self):
+        good, properties = [PASS] * 20, check_alarm()
+        quiet = {'healthy': [], 'full pool': [FULL_POOL] * 20, 'one failure': [FAILED], 'one lost run': [SILENT],
+                 'two lost runs, as the README says': [SILENT] * 2,
+                 'a failure every 20 minutes': [FAILED, PASS, PASS, PASS] * 5}
+        loud = {'two in a row': [FAILED] * 2, 'one broken relay of two': [FAILED, PASS] * 3,
+                'two of four': [FAILED, PASS, PASS, FAILED], 'no run reports': [SILENT] * 8}
+        for created in range(5):
+            for late in range(5):  # the function may take up to 4 minutes
+                for name, runs in {**quiet, **loud}.items():
+                    with self.subTest(name, created=created, late=late):
+                        states = list(watch(good + runs + good, properties, created, late).values())
+                        self.assertEqual(changes(states), [UNKNOWN, OK, ALARM, OK] if name in loud else [UNKNOWN, OK])
+
+    def test_time_to_fire(self):
+        def minutes(value, late):
+            return next(m for m, s in watch([PASS] * 20 + [value] * 20, check_alarm(), late=late).items() if s == ALARM) - 5 * 20 - 2
+        # From the first failed run. The fault itself can be up to 5 minutes older.
+        self.assertEqual((minutes(FAILED, 1), minutes(FAILED, 2)), (6, 7))
+
+    def test_warm_up_covers_the_first_runs(self):
+        properties = check_alarm()
+        for created in range(5):
+            states = watch([SILENT] * 30, properties, created)
+            self.assertEqual(next(m for m, s in states.items() if s == ALARM) - created, 31, 'a check that never runs is reported')
+        for minutes in (0, 10):
+            short = {**properties, 'WarmUpConfiguration': {'WarmUpPeriodDurationInMinutes': minutes}}
+            self.assertIn(ALARM, watch([PASS] * 30, short).values())
+
+    def test_settings_and_destination(self):
+        p = check_alarm(AlertEmail=EMAIL)
+        self.assertEqual((p['Namespace'], p['MetricName'], p['Dimensions'], p['ComparisonOperator']),
+                         ('Relais', 'CheckCallFailedStep', [{'Name': 'Stack', 'Value': STACK}], AT_LEAST))
+        self.assertLessEqual(set(p), KNOWN_PROPERTIES)
+        self.assertEqual((p['AlarmActions'], p['OKActions']), (['AlertTopic'], ['AlertTopic']))
+        self.assertEqual(check_alarm(AlertTopicArn=TOPIC)['AlarmActions'], [TOPIC])
+        self.assertIsNone(check_alarm()['AlarmActions'])
+        self.assertLessEqual(len(p['AlarmDescription']), 1024)
+        self.assertIsNone(re.search(r'\d+\.\d+\.\d+\.\d+|\d{12}|@|arn:', p['AlarmDescription']))
+
+
+class CheckCallFunctionTest(unittest.TestCase):
+    """The template's own function code, against a local archive and a stand-in relais-load."""
+    TOKEN = 'the-signaling-token'
+    BASE = 'relais_0.6.0_linux_arm64'
+    # Records what it gets, then answers with the file that the test wrote.
+    PROGRAM = """#!/bin/sh
+here=$(dirname "$0")
+ls "$here" > "$here/../files"; printf '%s\n' "$@" > "$here/args"; env > "$here/env"; cat "$7" > "$here/token"
+cat "$here/answer"
+exit "$(cat "$here/code")"
+"""
+
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'tmp'
+        self.directory.mkdir()
+        self.enterContext(mock.patch.object(tempfile, 'tempdir', str(self.directory)))
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+            for name, content in (('relais-relay', b'other'), ('relais-load', self.PROGRAM.encode())):
+                member = tarfile.TarInfo(self.BASE + '/' + name)
+                member.size = len(content)
+                tar.addfile(member, io.BytesIO(content))
+        self.downloads, content = [], archive.getvalue()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(request):
+                self.downloads.append(request.path)
+                request.send_response(200)
+                request.end_headers()
+                request.wfile.write(content)
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.function = resolve(load(), **CHECK)['CheckCallFunction']['Properties']
+        self.environment = {**self.function['Environment']['Variables'], 'AWS_SECRET_ACCESS_KEY': 'function-credential',
+                            'ARCHIVE_URL': 'http://127.0.0.1:%d/%s.tar.gz' % (server.server_port, self.BASE),
+                            'ARCHIVE_SHA256': hashlib.sha256(content).hexdigest()}
+        self.secrets, self.cloudwatch = mock.Mock(), mock.Mock()
+        self.secrets.get_secret_value.return_value = {'SecretString': self.TOKEN}
+        boto3 = types.SimpleNamespace(client={'secretsmanager': self.secrets, 'cloudwatch': self.cloudwatch}.get)
+        self.code = {}
+        with mock.patch.dict('sys.modules', boto3=boto3):
+            exec(self.function['Code']['ZipFile'], self.code)
+
+    def run_check(self, answer=None, code=0, event={}):
+        """Run the handler once; return the published step and everything it logged."""
+        (self.directory / 'answer').write_text(json.dumps(answer) + '\n' if answer else '')
+        (self.directory / 'code').write_text(str(code))
+        self.cloudwatch.reset_mock()
+        with mock.patch.dict('os.environ', self.environment), contextlib.redirect_stdout(io.StringIO()) as log:
+            self.code['handler'](event, None)
+        published = self.cloudwatch.put_metric_data.call_args.kwargs
+        entry, = published['MetricData']
+        alarm = check_alarm()
+        self.assertEqual((published['Namespace'], entry['MetricName'], entry['Dimensions']),
+                         (alarm['Namespace'], alarm['MetricName'], alarm['Dimensions']))
+        self.assertNotIn(self.TOKEN, log.getvalue() + str(published))
+        return entry['Value'], log.getvalue()
+
+    def test_each_result_has_its_number(self):
+        source = (ROOT.parents[1] / 'cmd/relais-load/check.go').read_text()
+        steps = re.findall(r'^\tstep\w+ += "(\w+)"$', source, re.M)
+        self.assertEqual(len(steps), 8)
+        for number, step in enumerate(steps, 1):
+            result = {'result': 'fail', 'step': step, 'reason': 'timeout'}
+            published, log = self.run_check(result, 1)
+            self.assertEqual((published, json.loads(log)), (number, result))
+            self.assertIn(' %d %s' % (number, step), check_alarm()['AlarmDescription'])
+        self.assertEqual(self.run_check({'result': 'pass'})[0], 0)
+        self.assertEqual(self.run_check({'result': 'full', 'step': 'create'}, 3)[0], -1)
+        self.assertEqual(self.run_check({'result': 'error', 'step': 'dns', 'reason': 'interrupted'}, 2)[0], 9)
+        self.assertIn(' 9 means that the check itself did not work', check_alarm()['AlarmDescription'])
+
+    def test_a_release_without_check_is_no_outage(self):
+        # Release 0.5.0: exit code 1, as for a failed call, and nothing on standard output.
+        step, log = self.run_check(None, 1)
+        self.assertEqual(step, 9)
+        self.assertIn('releases up to 0.5.0 have no check', log)
+
+    def test_a_broken_checker_is_reported_as_itself(self):
+        cases = {
+            'TimeoutExpired': mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('relais-load', 75)),
+            'PermissionError': mock.patch.object(self.secrets, 'get_secret_value', side_effect=PermissionError(self.TOKEN)),
+            'the archive does not match ArchiveSHA256': mock.patch.dict(self.environment, ARCHIVE_SHA256='0' * 64),
+            'URLError': mock.patch.dict(self.environment, ARCHIVE_URL='http://127.0.0.1:1/' + self.BASE + '.tar.gz', ARCHIVE_SHA256='1' * 64),
+        }
+        for reason, fault in cases.items():
+            with self.subTest(reason), fault:
+                step, log = self.run_check({'result': 'pass'})
+                self.assertEqual((step, log), (9, 'not checked: %s\n' % reason))
+        self.assertFalse((self.directory / 'args').exists(), 'nothing may run from a wrong archive')
+
+    def test_the_program_gets_the_token_only_through_an_unnamed_file(self):
+        self.run_check({'result': 'pass'})
+        seen = {name: (self.directory / name).read_text() for name in ('args', 'env', 'token', '../files')}
+        *arguments, token_file = seen['args'].split()
+        self.assertEqual(arguments, ['check', '-signaling', CHECK['CheckCallURL'], '-expect', 'echo', '-bearer-token-file'])
+        self.assertRegex(token_file, r'^/proc/self/fd/\d+$' if sys.platform == 'linux' else r'^/dev/fd/\d+$')
+        self.assertEqual(seen['token'], self.TOKEN)
+        # A crash during the run leaves only these; the next run could read them.
+        self.assertEqual(seen['../files'].split(), ['answer', 'code', 'relais-load-' + self.environment['ARCHIVE_SHA256']])
+        self.assertNotIn(self.TOKEN, seen['args'] + seen['env'])
+        self.assertNotIn('function-credential', seen['env'])
+        self.secrets.get_secret_value.assert_called_once_with(SecretId='SignalToken')
+
+    def test_a_delayed_or_repeated_run_stays_in_its_own_period(self):
+        noon = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+        failed = {'result': 'fail', 'step': 'udp_path'}
+        runs, stamps = [PASS] * 20 + [FAILED, PASS, PASS, PASS, FAILED] + [PASS] * 5, []
+        for i, step in enumerate(runs):
+            # The handler never sees how late it starts: only the event tells it its minute.
+            event = {'time': (noon + timedelta(minutes=5 * i + 2)).isoformat().replace('+00:00', 'Z')}
+            self.assertEqual(self.run_check(failed if step else {'result': 'pass'}, event=event)[0], step)
+            entry, = self.cloudwatch.put_metric_data.call_args.kwargs['MetricData']
+            stamps.append((entry['Timestamp'] - noon) / timedelta(minutes=1))
+        self.assertEqual(changes(watch(runs, check_alarm(), stamps=stamps).values()), [UNKNOWN, OK])
+        # With its real start, one minute late, the first failure would count with only one in the last four runs.
+        stamps[20] += 1
+        self.assertIn(ALARM, watch(runs, check_alarm(), stamps=stamps).values())
+
+    def test_a_run_by_hand_reports_now(self):
+        for event in ({}, None):  # None is the test payload null
+            self.run_check({'result': 'pass'}, event=event)
+            entry, = self.cloudwatch.put_metric_data.call_args.kwargs['MetricData']
+            self.assertLess(abs(datetime.now(timezone.utc) - entry['Timestamp']), timedelta(minutes=1))
+
+    def test_a_warm_function_keeps_one_verified_program(self):
+        for _ in range(3):
+            self.run_check({'result': 'pass'})
+        self.assertEqual(len(self.downloads), 1)
+        # Another pin never uses the program of the old one.
+        with mock.patch.dict(self.environment, ARCHIVE_SHA256='0' * 64):
+            self.assertEqual(self.run_check({'result': 'pass'})[0], 9)
+        self.assertEqual(len(self.downloads), 2)
 
 
 if __name__ == '__main__':

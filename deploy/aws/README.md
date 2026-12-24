@@ -41,6 +41,7 @@ These resources exist with **zero calls**:
 | IAM instance roles / instance profiles | 5 / 5 | 5 / 5 | Only the profile's hosts use them |
 | CloudWatch alarms / custom metrics | 7 / 9 | 7 / 9 | [Default alerts](#default-alerts); 6 / 8 with a custom worker, none with `EnableDefaultAlarms=false` |
 | SNS topic / email subscription | 0 or 1 / 0 or 1 | 0 or 1 / 0 or 1 | Only with `AlertEmail` |
+| Lambda function with its retry setting and invoke permission / schedule / log group / IAM role / alarm / metric | 0 or 1 each | 0 or 1 each | Only with `CheckCallURL`: the [scheduled test call](#scheduled-test-call). Outside the VPC, no inbound path |
 
 The second relay adds one more always-on relay instance, one encrypted root
 volume, one network interface and one more public address. Both relays stay
@@ -74,6 +75,7 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | `EnableDefaultAlarms` | `true` by default. `false` creates no alarms, topic, publish permission or alert probe. Choose at creation: see [turn alerts on or off](#turn-alerts-on-or-off) |
 | `AlertEmail` | Optional. Creates an SNS topic that sends every alert to this address. Masked in stack descriptions; [every update must pass it again](#connect-or-change-a-destination) |
 | `AlertTopicArn` | Optional ARN of your own standard SNS topic in the stack's region. The template refuses it together with `AlertEmail` |
+| `CheckCallURL` | Empty by default, which means off. Your public calls URL, such as `https://calls.example.org/calls`, turns on the [scheduled test call](#scheduled-test-call). Set it by a stack update after your DNS name works |
 | `WorkerCallCap` | Default 2, accepted range 1–8; a refusal boundary, **not** measured EC2 capacity |
 | `SignalRateLimit` | Default 100 requests per source IP per five-minute window; minimum 10 |
 
@@ -186,6 +188,7 @@ argument each.
 | --- | --- | --- |
 | `stack.name` | The name | 1–24 lowercase letters, digits and single hyphens, starting with a letter |
 | `alerts.destination` | `EnableDefaultAlarms`, `AlertEmail`, `AlertTopicArn` | `WARN` when alarms are on and would notify nobody |
+| `alerts.test-call` | `CheckCallURL`, `EnableDefaultAlarms`, `ReleaseVersion` | The [scheduled test call](#scheduled-test-call) is off, or its alarms are on and the release is newer than 0.5.0 |
 | `region.tested` | The region | `WARN` outside the tested regions (now only `us-east-1`); the checks below still decide |
 | `region.zones` | Zones and default subnets | At least two zones for `Fn::GetAZs` to select |
 | `region.instance-type` | The selected instance type and its zone offerings | Matches `Architecture`, supports automatic recovery and is offered in the expected zones |
@@ -528,15 +531,17 @@ were read 2026-10-19.
 | Control | Control store password, snapshot key and worker credential |
 | Signaling | Signaling token |
 | Shared lean host | Control password, snapshot key, worker credential and signaling token |
+| Scheduled test call function, only with `CheckCallURL` | Signaling token |
 
-All identities may describe resources for boot metadata and signal outcomes only
+All host identities may describe resources for boot metadata and signal outcomes only
 within their own stack. The stack ARN ends with `/*` because CloudFormation allocates the stack
 ID. This grant exposes public configuration and secret ARNs throughout that
 stack, not secret values. No runtime role has `iam:PassRole`, EC2 mutation,
 secret enumeration, secret writes or wildcard actions. Two kinds of statement use
 `Resource: '*'`: the optional SSM channel actions, which have no resource-ARN
 scope, and `cloudwatch:PutMetricData`. That one action is granted only to the
-control host's role (`STACK-shared` in lean, `STACK-control` in resilience), only
+control host's role (`STACK-shared` in lean, `STACK-control` in resilience) and to
+the scheduled test call's role (`STACK-check`), only
 with `EnableDefaultAlarms=true`, and only for the `Relais` namespace. The
 namespace condition is AWS's documented way to
 [limit PutMetricData](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/iam-cw-condition-keys-namespace.html)
@@ -555,7 +560,9 @@ and [message channel authorization](https://docs.aws.amazon.com/service-authoriz
 Use a separate, customer-controlled CloudFormation execution role. Its
 `iam:PassRole` permission for EC2 must list only these five exact role ARNs:
 `STACK-relay`, `STACK-worker`, `STACK-control`, `STACK-signal`, `STACK-shared`.
-Require `iam:PassedToService: ec2.amazonaws.com`. The principal passing the
+Require `iam:PassedToService: ec2.amazonaws.com`. For `CheckCallURL` it also needs
+`iam:PassRole` for `STACK-check` with `iam:PassedToService: lambda.amazonaws.com`, and
+permission to manage this stack's Lambda function, EventBridge rule and log group. The principal passing the
 CloudFormation execution role must separately name only that execution role and
 require `cloudformation.amazonaws.com`. Never grant account-wide PassRole.
 The template does not create or broaden your deployment principal. See
@@ -745,12 +752,97 @@ they can stay in the count longer than 17 minutes.
 - A failed activation has no alarm. This template has fixed hosts and activates
   nothing.
 - The probe is on the control host. It does not test the load balancer, DNS, your
-  certificate or media from outside. [`relais-load check`](../../docs/check-calls.md)
-  does, on a schedule that you run.
+  certificate or media from outside. The [scheduled test call](#scheduled-test-call)
+  does, when you turn it on. [`relais-load check`](../../docs/check-calls.md) on your
+  own scheduler does it from another network.
 
 **Cost.** Two relays give 7 alarms, 9 custom metrics and one `PutMetricData` request
 per minute; one relay gives 6 alarms and 8 metrics. Release 0.5.0 publishes three
-metrics fewer. See the [CloudWatch prices](https://aws.amazon.com/cloudwatch/pricing/).
+metrics fewer. `CheckCallURL` adds one alarm, one metric, a log group and about 8,640
+function runs in 30 days. See the [CloudWatch prices](https://aws.amazon.com/cloudwatch/pricing/).
+
+### Scheduled test call
+
+**Off by default. Not yet run on real AWS.** The tests are offline. AWS documents
+[internet access for functions outside a VPC](https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc.html#configuration-vpc-internet-access)
+(read 2026-12-24), but we found no AWS page that confirms UDP to a public address and
+back. If AWS blocks it, every run fails at step 5.
+
+With `CheckCallURL` set, a small Lambda function places one real audio call to your
+public URL every 5 minutes. It runs [`relais-load check`](../../docs/check-calls.md)
+from the release archive that `ArchiveSHA256` pins, and publishes the metric
+`CheckCallFailedStep`. `CheckCallAlarm` uses the same destination as the other alarms.
+
+**Turn it on.** First make your DNS name work. Then update the stack with
+`CheckCallURL=https://calls.example.org/calls`, and pass
+[every other parameter again](#connect-or-change-a-destination). **The function sends
+the signaling token to this host**, so check the name. With an unchanged template, no
+host and no other resource changes. The alarm is quiet at first: for about 20 minutes
+when the runs report, and for about 30 minutes when they do not. Its first message can
+be healthy (`OK`) or a failure (`ALARM`). **Without `AlertEmail` or `AlertTopicArn` no
+message arrives**: look at the alarm in the CloudWatch console.
+
+**Turn it off.** Update the stack with an empty `CheckCallURL`. This removes the
+function, its role, schedule, alarm and log.
+
+It needs all of these:
+
+- **A `ReleaseVersion` newer than 0.5.0.** Release 0.5.0 has no `check` command, so the
+  template refuses it together with `CheckCallURL`. **Before a rollback to 0.5.0, first
+  turn the test call off**, with an empty `CheckCallURL`.
+- **`EnableDefaultAlarms=true`.** The template refuses `CheckCallURL` without it. For a stack
+  [created with `false`](#turn-alerts-on-or-off), run the command yourself.
+- **A certificate that public clients trust.** A self-signed certificate that you
+  imported into ACM always fails at step 3. For that, run the command yourself with
+  `-signaling-cert`.
+
+The alarm fires when 2 of the last 4 runs report a failure. The message shows the numbers
+of the failed runs:
+
+| Number | Step | Look at |
+| --- | --- | --- |
+| 1 | `dns` | Your DNS record |
+| 2 | `connect` | The load balancer and its security group |
+| 3 | `certificate` | The certificate's dates, names and issuer |
+| 4 | `create` | The other alarms, the token, and the `relais-signal` journal |
+| 5 | `udp_path` | Both relay hosts and UDP 24780 |
+| 6 | `encryption` | The `relais-worker` journals |
+| 7 | `media` | The agent |
+| 8 | `hangup` | The `relais-signal` and `relais-control` journals |
+| 9 | none | **The check itself did not work. This is no proof of an outage.** For example, GitHub did not serve the archive |
+
+0 is a pass. -1 means that the deployment was full: `CapacityRefusalsAlarm` reports that,
+and this alarm does not count it. A message without a number means that no run reported.
+The cause of a failed run is in the log group: see the stack's `CheckCallLog` resource,
+which keeps 14 days. The log has the check's [result line](../../docs/check-calls.md#result)
+with its `reason`, or for number 9 often only a line that starts with `not checked:`. It
+never has the token. A run that crashes, or that AWS stops at its 240-second limit, can
+leave no line and no metric.
+
+The alarm fires about 6 to 12 minutes after a fault starts. This is calculated, not
+measured. One failed run does not fire it.
+
+**Runs that do not report are different.** The 2 of 4 rule does not hold for them. When all
+runs stop, the alarm fires, but later. When a few runs are missing and the next ones pass,
+it may not fire at all, because CloudWatch
+[uses older samples first](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html).
+
+**What a pass means.** With the default `echo` worker, the call's own audio came back.
+With a custom worker or another agent, the check uses `-expect connected`: UDP and
+encryption work, and **media is not checked**. To check an agent that speaks first, run
+the command yourself with `-expect audio`.
+
+**Know these limits:**
+
+- **It looks from inside AWS.** It uses your public name and addresses, but it does not
+  see internet routing faults, and an outage of the region can stop the check too.
+- **It is a normal call.** It counts in usage and call metrics. It needs a free call slot
+  for a few seconds. On a full pool, its refused calls alone can fire `CapacityRefusalsAlarm`.
+- **It wakes an idle deployment** and prevents an idle stop while the call lives. This
+  template has fixed hosts, so it matters only if you add scale to zero.
+- **A paid model costs model time on each check:** about 8,640 calls in 30 days.
+  AWS can deliver a run twice, which places a second call.
+- One call uses one worker and one relay. A pass says nothing about the others.
 
 ### Why a call setup failed
 
@@ -1217,7 +1309,9 @@ reads have a 10-second deadline per binary before installation can proceed.
 
 Rollback applies the same check to a fresh running inventory. It conservatively
 retains formats that running builds can continue, even with new admission off.
-It refuses a rollback across an unreadable state format or incomplete lifecycle;
+If the [scheduled test call](#scheduled-test-call) is on, set `CheckCallURL` to empty
+before a rollback to 0.5.0: the template refuses the two together.
+The checker refuses a rollback across an unreadable state format or incomplete lifecycle;
 CloudFormation rollback cannot undo agent working/history writes. There is no
 downconversion, truncation, stale legacy checkpoint fallback or force flag. Going
 farther back requires a separately verified empty incompatible pool and its own
@@ -1292,7 +1386,8 @@ The template job lints both regional schemas, checks public/private paths,
 IAM scope, secrets, IMDSv2, disks, retention, synchronous durability and the no-eviction
 parameter group. It resolves both profiles, both architectures and SSM off/on. Each
 default alarm runs against probe samples of its failure and of normal operation, through an
-offline copy of CloudWatch's documented evaluation rules. Named unsafe template
+offline copy of CloudWatch's documented evaluation rules. The scheduled test call's function
+runs with a local archive, a stand-in `relais-load` and fake AWS clients. Named unsafe template
 and restart-policy mutations must fail. Embedded boot-file parity, shell lint
 and unit verification are separate checks.
 

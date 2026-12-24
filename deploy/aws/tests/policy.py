@@ -47,6 +47,10 @@ SSM_ACTIONS = {'ssmmessages:CreateControlChannel', 'ssmmessages:CreateDataChanne
 SECRET_SCOPE = {'Relay': {'RelayPassword'}, 'Worker': {'WorkerPassword', 'SnapshotKey', 'WorkerCredential'},
                 'Control': {'ControlPassword', 'SnapshotKey', 'WorkerCredential'}, 'Signal': {'SignalToken'},
                 'Shared': {'ControlPassword', 'SnapshotKey', 'WorkerCredential', 'SignalToken'}}
+CHECK_CALL = {'CheckCallLog': 'AWS::Logs::LogGroup', 'CheckCallRole': 'AWS::IAM::Role',
+              'CheckCallFunction': 'AWS::Lambda::Function', 'CheckCallInvokes': 'AWS::Lambda::EventInvokeConfig',
+              'CheckCallSchedule': 'AWS::Events::Rule', 'CheckCallPermission': 'AWS::Lambda::Permission',
+              'CheckCallAlarm': 'AWS::CloudWatch::Alarm'}
 PUBLISH_ALERTS = {'Effect': 'Allow', 'Action': ['cloudwatch:PutMetricData'], 'Resource': '*',
                   'Condition': {'StringEquals': {'cloudwatch:namespace': 'Relais'}}}
 
@@ -175,8 +179,59 @@ def check_worker_secret(template):
         assert given == base, 'the owner secret belongs only to worker hosts'
 
 
+def check_test_call(template):
+    parameter, url = template['Parameters']['CheckCallURL'], 'https://calls.example.org/calls'
+    assert parameter['Default'] == '' and all(re.fullmatch(parameter['AllowedPattern'], s) for s in ('', url))
+    # The function sends the signaling token to this URL.
+    assert not any(re.fullmatch(parameter['AllowedPattern'], s) for s in (
+        'http://calls.example.org/calls', 'https://calls.example.org', 'https://user@calls.example.org/calls',
+        'https://localhost/calls', url + '?a=b', url + '/', url + '\n', 'https://calls.example.org:8443/calls'))
+    for refused in ({'EnableDefaultAlarms': 'false'}, {'ReleaseVersion': '0.5.0'}):
+        resolve(template, **refused)
+        try:
+            resolve(template, CheckCallURL=url, **refused)
+        except ValueError:
+            continue
+        raise AssertionError('the scheduled test call must refuse ' + str(refused))
+    custom = {'WorkerArtifactURL': 'https://artifacts.example.org/worker', 'WorkerArtifactSHA256': 'a' * 64}
+    for profile, arch, worker, expect in [(p, *rest) for p in ('lean', 'resilience') for rest in (
+            ('arm64', {}, 'echo'), ('x86_64', custom, 'connected'), ('arm64', {'WorkerAgent': 'demo'}, 'connected'))]:
+        chosen = {'ReleaseVersion': '0.6.0', 'ArchiveSHA256': 'b' * 64, 'AlertEmail': 'ops@example.org', **worker}
+        base = resolve(template, profile, arch, **chosen)
+        given = resolve(template, profile, arch, CheckCallURL=url, **chosen)
+        assert {n: r['Type'] for n, r in given.items() if n not in base} == CHECK_CALL
+        assert {n: r for n, r in given.items() if n in base} == base, 'the test call may change no other resource'
+        p = {n: given[n]['Properties'] for n in CHECK_CALL}
+        assert p['CheckCallRole']['RoleName'] == 'relais-offline-check'
+        assert p['CheckCallRole']['Policies'][0]['PolicyDocument']['Statement'] == [
+            {'Effect': 'Allow', 'Action': ['secretsmanager:GetSecretValue'], 'Resource': ['SignalToken']},
+            {'Effect': 'Allow', 'Action': ['logs:CreateLogStream', 'logs:PutLogEvents'], 'Resource': ['CheckCallLog.Arn']},
+            PUBLISH_ALERTS], 'the test call reads one secret and writes its log and metric'
+        function = p['CheckCallFunction']
+        assert 'VpcConfig' not in function, 'a function inside the VPC would not use the public path'
+        assert function['Role'] == 'CheckCallRole.Arn' and function['LoggingConfig'] == {'LogGroup': 'CheckCallLog'}
+        assert function['Architectures'] == [arch] and function['Handler'] == 'index.handler'
+        archive = 'relais_0.6.0_linux_%s.tar.gz' % ('arm64' if arch == 'arm64' else 'amd64')
+        # Ref of a secret is its ARN, not its value.
+        assert function['Environment']['Variables'] == {
+            'ARCHIVE_URL': 'https://github.com/relaishq/relais/releases/download/v0.6.0/' + archive,
+            'ARCHIVE_SHA256': 'b' * 64, 'CHECK_URL': url, 'EXPECT': expect, 'STACK': 'relais-offline', 'TOKEN_SECRET': 'SignalToken'}
+        assert '{{resolve:' not in json.dumps(p)
+        # Two runs never overlap, and a failed run is not repeated: each run is a real call.
+        assert 75 < function['Timeout'] < 300
+        assert p['CheckCallSchedule'] == {'ScheduleExpression': 'cron(2/5 * * * ? *)', 'Targets': [
+            {'Id': 'check', 'Arn': 'CheckCallFunction.Arn',
+             'RetryPolicy': {'MaximumRetryAttempts': 0, 'MaximumEventAgeInSeconds': 60}}]}
+        assert p['CheckCallAlarm'].get('ActionsEnabled', True) is True, 'the alarm must send its messages'
+        assert p['CheckCallInvokes'] == {'FunctionName': 'CheckCallFunction', 'Qualifier': '$LATEST',
+                                         'MaximumRetryAttempts': 0, 'MaximumEventAgeInSeconds': 60}
+        assert p['CheckCallPermission'] == {'Action': 'lambda:InvokeFunction', 'FunctionName': 'CheckCallFunction',
+                                            'Principal': 'events.amazonaws.com', 'SourceArn': 'CheckCallSchedule.Arn'}
+
+
 def check(template):
     check_worker_profile(template)
+    check_test_call(template)
     check_worker_secret(template)
     check_alert_access(template)
     check_alert_email(template)
@@ -230,7 +285,7 @@ def check(template):
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
     module.check(template)
     check_time_sync(resources['BootFiles']['Metadata']['RelaisFiles']['/opt/relais/boot/install.sh']['content'])
-    expected_roles = {name + 'Role' for name in SECRET_SCOPE}
+    expected_roles = {name + 'Role' for name in SECRET_SCOPE} | {'CheckCallRole'}
     assert {n for n, r in resources.items() if r['Type'] == 'AWS::IAM::Role'} == expected_roles
     for name, resource in resources.items():
         kind = resource['Type']
@@ -247,7 +302,8 @@ def check(template):
             assert set(properties) == {'AssumeRolePolicyDocument', 'Policies', 'RoleName'}, 'role properties not allowed'
             assert len(properties['Policies']) == 1
             assert properties['AssumeRolePolicyDocument'] == {'Version': '2012-10-17', 'Statement': [
-                {'Effect': 'Allow', 'Principal': {'Service': 'ec2.amazonaws.com'}, 'Action': 'sts:AssumeRole'}]}
+                {'Effect': 'Allow', 'Principal': {'Service': 'lambda.amazonaws.com' if name == 'CheckCallRole' else 'ec2.amazonaws.com'},
+                 'Action': 'sts:AssumeRole'}]}
         if kind == 'AWS::EC2::SecurityGroup':
             assert properties.get('SecurityGroupIngress', []) == [], 'use asserted component rules'
             assert properties['SecurityGroupEgress'] == [{'IpProtocol': 'icmp', 'FromPort': 252, 'ToPort': 86,
@@ -449,6 +505,10 @@ def owner_secret_grant(template):
     return statement['Fn::If'][1]
 
 
+def check_statements(template):
+    return template['Resources']['CheckCallRole']['Properties']['Policies'][0]['PolicyDocument']['Statement']
+
+
 def drop_worker_secret(template, unless):
     file = template['Resources']['WorkerPool']['Metadata']['RelaisFiles']['/etc/relais/node.json']
     text, bindings = file['content']['Fn::Sub']
@@ -497,6 +557,28 @@ def regression_tests(template):
         ('alert_email_masked', lambda t: t['Parameters']['AlertEmail'].pop('NoEcho')),
         ('alert_email_not_in_metadata', lambda t: t['Resources']['SharedHost']['Metadata'].update(Contact={'Ref': 'AlertEmail'})),
         ('alert_email_not_in_alarm_text', lambda t: t['Resources']['AlertTopic']['Properties'].update(DisplayName={'Ref': 'AlertEmail'})),
+        ('test_call_off_by_default', lambda t: t['Parameters']['CheckCallURL'].update(Default='https://calls.example.org/calls')),
+        ('test_call_url_https_only', lambda t: t['Parameters']['CheckCallURL'].update(AllowedPattern='(https?://.*/calls)?')),
+        ('test_call_needs_support', lambda t: t['Rules'].pop('CheckCallSupport')),
+        ('test_call_needs_alarms', lambda t: t['Rules']['CheckCallSupport']['Assertions'][0]['Assert']['Fn::Or'][1]['Fn::And'].__setitem__(0, {'Fn::Equals': ['', '']})),
+        ('test_call_needs_newer_release', lambda t: t['Rules']['CheckCallSupport']['Assertions'][0]['Assert']['Fn::Or'][1]['Fn::And'].__setitem__(1, {'Fn::Equals': ['', '']})),
+        *(('no_' + name + '_by_default', lambda t, name=name: t['Resources'][name].pop('Condition')) for name in CHECK_CALL),
+        ('test_call_one_secret', lambda t: check_statements(t)[0]['Resource'].append({'Ref': 'SnapshotKey'})),
+        ('test_call_own_log', lambda t: check_statements(t)[1].update(Resource='*')),
+        ('test_call_namespace', lambda t: check_statements(t)[2].pop('Condition')),
+        ('test_call_role_for_lambda_only', lambda t: t['Resources']['CheckCallRole']['Properties']['AssumeRolePolicyDocument']['Statement'][0]['Principal'].update(Service='ec2.amazonaws.com')),
+        ('test_call_outside_vpc', lambda t: t['Resources']['CheckCallFunction']['Properties'].update(VpcConfig={'SubnetIds': [{'Ref': 'PrivateA'}]})),
+        ('test_call_token_not_in_environment', lambda t: t['Resources']['CheckCallFunction']['Properties']['Environment']['Variables'].update(
+            TOKEN_SECRET={'Fn::Sub': '{{resolve:secretsmanager:${SignalToken}:SecretString}}'})),
+        ('test_call_pinned_archive', lambda t: t['Resources']['CheckCallFunction']['Properties']['Environment']['Variables'].pop('ARCHIVE_SHA256')),
+        ('test_call_custom_worker', lambda t: t['Resources']['CheckCallFunction']['Properties']['Environment']['Variables'].update(EXPECT='echo')),
+        ('test_call_no_retry', lambda t: t['Resources']['CheckCallInvokes']['Properties'].pop('MaximumRetryAttempts')),
+        ('test_call_no_delivery_retry', lambda t: t['Resources']['CheckCallSchedule']['Properties']['Targets'][0].pop('RetryPolicy')),
+        ('test_call_schedule_enabled', lambda t: t['Resources']['CheckCallSchedule']['Properties'].update(State='DISABLED')),
+        ('test_call_alarm_enabled', lambda t: t['Resources']['CheckCallAlarm']['Properties'].update(ActionsEnabled=False)),
+        ('test_call_no_overlap', lambda t: t['Resources']['CheckCallFunction']['Properties'].update(Timeout=600)),
+        ('test_call_one_invoker', lambda t: t['Resources']['CheckCallPermission']['Properties'].pop('SourceArn')),
+        ('test_call_changes_no_host', lambda t: t['Resources']['SignalHost']['Metadata'].update(Check={'Ref': 'CheckCallURL'})),
         ('health_path', lambda t: t['Resources']['SignalTargets']['Properties'].update(HealthCheckPath='/status')),
         ('health_rejects_401', lambda t: t['Resources']['SignalTargets']['Properties'].update(Matcher={'HttpCode': '200,401'})),
         ('health_public_route', lambda t: t['Resources']['SignalRoutes']['Properties']['Conditions'][0]['Values'].append('/health')),
