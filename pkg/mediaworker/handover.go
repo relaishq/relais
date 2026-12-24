@@ -326,18 +326,28 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 	// A retry after a lost reply must acknowledge the already adopted tenure,
 	// without restoring counters or reapplying margins. Expiry time may have
 	// advanced through renewal; identity is session, worker and epoch only.
-	if existing := w.session(snap.State.ID); existing != nil {
+	existing := w.session(snap.State.ID)
+	if existing != nil {
 		existing.mu.Lock()
 		sameLease := opts.Lease.SessionID != "" && existing.unit.lease.SessionID == opts.Lease.SessionID &&
 			existing.unit.lease.Worker == opts.Lease.Worker && existing.unit.lease.Epoch == opts.Lease.Epoch && !existing.fenced.Load()
+		superseded := w.cfg.Relay != nil && opts.Lease.SessionID == snap.State.ID && opts.Lease.Worker == w.OwnerID() &&
+			opts.Lease.Epoch > existing.unit.lease.Epoch
 		existing.mu.Unlock()
 		if sameLease {
 			return snap.State.ID, nil
 		}
-		return "", errSessionExists
+		if !superseded {
+			return "", errSessionExists
+		}
 	}
 	if opts.SequenceMargin > 0 {
 		if _, err := snap.State.sequenceResumeAttemptsWithReserve(opts.SequenceMargin, opts.CallerSequenceReserve); err != nil {
+			return "", err
+		}
+	}
+	if existing != nil {
+		if err := w.dropSuperseded(parent, existing, opts.Lease); err != nil {
 			return "", err
 		}
 	}
@@ -548,6 +558,36 @@ func (w *Worker) SessionReplayRejections(sessionID string) (uint64, error) {
 	}
 
 	return sess.replayRejections.Load(), nil
+}
+
+// dropSuperseded ends a session whose lease moved on while this worker was cut
+// off, before its own renewal noticed. The store must confirm the newer lease.
+// It returns once the old session left the registry and its routes. The store
+// refuses later writes at the old epoch, and a late agent callback of a fenced
+// session publishes nothing. A close that outlasts the resume's own deadline
+// continues; the retried resume waits for the rest of it.
+func (w *Worker) dropSuperseded(parent context.Context, old *session, lease sessionstore.Lease) error {
+	ctx, cancel := context.WithTimeout(parent, ownershipTimeout)
+	defer cancel()
+	current, err := w.cfg.Relay.Owners.Get(ctx, lease.SessionID)
+	if err != nil {
+		return err
+	}
+	if current.Worker != lease.Worker || current.Epoch != lease.Epoch {
+		return sessionstore.ErrLeaseLost
+	}
+	old.mu.Lock()
+	old.fenced.Store(true)
+	old.mu.Unlock()
+	w.log.Warnf("session %s: superseded by epoch %d; dropped", old.id, lease.Epoch)
+	closed := make(chan struct{})
+	go func() { defer close(closed); old.close() }()
+	select {
+	case <-closed:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // adopt registers a resumed session and serves it.
