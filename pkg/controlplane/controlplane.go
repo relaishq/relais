@@ -868,6 +868,14 @@ func (p *Plane) finishEndedCall(ctx context.Context, c *call, lease sessionstore
 	if err := p.finishCarrierHangup(ctx, lease); err != nil {
 		return err
 	}
+	if (c.deferredLoss != nil || c.pendingRelayLoss != "") && sameTenure(c.lossLease, lease) {
+		// The hangup ended the call before its loss could. Only the cleanup of
+		// that loss is still owed. It clears the intent, and it can retry.
+		c.deferredLoss, c.pendingRelayLoss = nil, ""
+		c.hungUp.Store(true)
+		p.cleanupExpired(ctx, c)
+		return nil
+	}
 	if p.restart != nil && p.restart.cleanupJournal != nil {
 		if err := p.retireMember(ctx, lease, nil); err != nil {
 			return err
@@ -883,6 +891,7 @@ func (p *Plane) finishEndedCall(ctx context.Context, c *call, lease sessionstore
 	}
 	c.stateMu.Unlock()
 	p.mu.Unlock()
+	p.finishIntent(c)
 	return nil
 }
 
