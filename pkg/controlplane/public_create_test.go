@@ -149,8 +149,8 @@ func TestPublicCreatePersistenceFailureReplaysAfterEnd(t *testing.T) {
 	require.ErrorIs(t, err, sessionstore.ErrEnded)
 	require.Equal(t, 1, w.calls)
 	require.Equal(t, 1, store.writes)
-	require.Equal(t, `warning: call setup failed reason=relay_confirmation worker="a"`, setupLines(logged),
-		"the next control names the first one's reason")
+	require.Equal(t, `warning: call setup failed reason=ended_by_control worker="a"`, setupLines(logged),
+		"the store keeps no cause for the next control")
 }
 
 type refusePublicSettlement struct {

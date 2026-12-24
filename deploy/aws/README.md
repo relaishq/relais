@@ -695,8 +695,9 @@ The lines hold no offer, key, call ID or error text.
 | `unsupported` | The worker refused the offer. Signaling refuses offers that no worker supports before control counts them, so look at this worker's own limits: for example, a model bridge needs Opus audio |
 | `draining`, `capacity` | The worker was draining, or its table of recent creates was full |
 | `not_sent` | Control could not hand the call to the worker, or the worker refused control's authority |
-| `expired`, `conflict` | The attempt was too old before the worker could take it, or it was for another worker process or offer |
+| `expired`, `conflict` | The attempt or its answer was too late, or it was for another worker process or offer |
 | `relay_unsupported`, `relay_confirmation` | The worker does not support the relay change that the caller asked for, or control could not confirm it |
+| `ended_by_control` | An earlier request or control process decided to end the call. If it was cut off before it wrote its own line, the cause is not known |
 | `call_ended`, `answer_size` | The new call ended or changed owner before the answer, or the answer was empty or too large |
 
 | Reason in the `relais-worker` journal | Meaning |

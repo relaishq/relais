@@ -226,7 +226,7 @@ func TestCountedSetupFailureNamesItsCause(t *testing.T) {
 			later: `warning: call setup failed reason=create_failed worker="a"`},
 		"answer cannot be published": {oversized: true,
 			first: `warning: call setup failed reason=answer_size worker="a"`,
-			later: `warning: call setup failed reason=answer_size worker="a"`},
+			later: `warning: call setup failed reason=ended_by_control worker="a"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := sessionstore.NewMemory()
@@ -291,4 +291,5 @@ func TestSupportBundleNamesTheSetupFailure(t *testing.T) {
 func TestCreateEndReason(t *testing.T) {
 	require.Equal(t, "call_ended", createEndReason(mediaworker.ErrCreateFailed))
 	require.Equal(t, "relay_confirmation", createEndReason(errors.New("store write refused")))
+	require.Equal(t, "relay_unsupported", storedEndReason(createIntent{Public: &publicCreateState{Failure: "relay_unsupported"}}))
 }
