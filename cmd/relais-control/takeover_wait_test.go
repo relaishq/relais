@@ -3,10 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/netip"
+	"runtime"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -43,18 +44,12 @@ func (s *firstTransferStore) Transfer(ctx context.Context, from sessionstore.Lea
 //
 // The clock is virtual, so only waits count and a busy host changes nothing. It
 // stands still while a socket is open. Replies therefore close their connection,
-// and the silent worker is a host whose name lookup gets no answer.
+// and a connection to the silent worker stops before its name lookup.
+//
+// The relay can register just before or just after the first rebuild round
+// checks for it. The test forces the slower order: that round fails, and a
+// second one waits for the silent worker again.
 func TestControlRestartWaitsLeaveTakeoverHeadroom(t *testing.T) {
-	resolver := net.DefaultResolver
-	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}}
-	defer func() { net.DefaultResolver = resolver }()
-	// The process keeps the resolver configuration of the first lookup, with a
-	// channel. Load it outside the bubble.
-	_, err := net.DefaultResolver.LookupHost(t.Context(), "localhost")
-	require.NoError(t, err)
 	live, dead := netip.MustParseAddrPort("127.0.0.1:23601"), netip.MustParseAddrPort("127.0.0.1:23602")
 	reply := func(status any) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -73,6 +68,13 @@ func TestControlRestartWaitsLeaveTakeoverHeadroom(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		// Each status request to the silent worker opens a new connection.
+		asked, finished := make(chan time.Time, 100), make(chan struct{})
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{DNSStart: func(httptrace.DNSStartInfo) {
+			asked <- time.Now()
+			<-finished
+			runtime.Goexit() // no lookup, so the resolver of the host does not matter
+		}})
 		store := &firstTransferStore{Memory: sessionstore.NewMemory(), started: make(chan time.Time, 1)}
 		// Both processes stop right after a lease renewal, so the whole lease is left.
 		crashed := time.Now()
@@ -96,27 +98,36 @@ func TestControlRestartWaitsLeaveTakeoverHeadroom(t *testing.T) {
 		var jobs sync.WaitGroup
 		defer func() {
 			cancel()
+			close(finished)
 			jobs.Wait()
-			// Abandoned dials outlive their requests: close the connections that
-			// they made, and let the others time out.
 			worker.Close()
 			relayServer.Close()
-			time.Sleep(time.Minute)
 		}()
 		jobs.Go(func() { assert.NoError(t, plane.RunManaged(ctx, fixed)) })
-		jobs.Go(func() { registerRestartedRelay(ctx, plane, "", remote, nil) })
 		jobs.Go(func() {
 			for restartProcessWait(ctx, 100*time.Millisecond) {
 				_ = plane.Heartbeat(live)
 			}
 		})
-		select {
-		case started := <-store.started:
-			wait, limit := started.Sub(crashed), defaultFreshSnapshotAgeBound-400*time.Millisecond
-			t.Logf("CONTROL_WAIT wait=%s limit=%s", wait, limit)
-			require.Less(t, wait, limit, "lease wait, unknown-worker grace and detection must leave takeover headroom")
-		case <-time.After(10 * time.Second):
-			t.Fatal("the takeover did not start")
+		next := func(events <-chan time.Time, missing string) (at time.Time) {
+			select {
+			case at = <-events:
+			case <-time.After(10 * time.Second):
+				t.Fatal(missing)
+			}
+			return at
 		}
+		first := next(asked, "no rebuild round")
+		second := next(asked, "no second rebuild round")
+		// 250 ms is rebuildStatusTimeout. A worker that fails at once is not silent.
+		require.GreaterOrEqual(t, second.Sub(first), 250*time.Millisecond, "the first round must wait for the status timeout")
+		jobs.Go(func() { registerRestartedRelay(ctx, plane, "", remote, nil) })
+		// The old lease ends at the same instant as a 25 ms poll of the rebuild
+		// loop. Always count the later poll.
+		lease := max(first.Sub(crashed), controlplane.ControlLeaseTTL+25*time.Millisecond)
+		wait := lease + next(store.started, "the takeover did not start").Sub(first)
+		limit := defaultFreshSnapshotAgeBound - 400*time.Millisecond
+		t.Logf("CONTROL_WAIT lease=%s rebuild_round=%s wait=%s limit=%s", lease, second.Sub(first), wait, limit)
+		require.Less(t, wait, limit, "lease wait, unknown-worker grace and detection must leave takeover headroom")
 	})
 }
