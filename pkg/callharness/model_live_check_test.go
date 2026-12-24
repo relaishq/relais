@@ -928,6 +928,7 @@ func (r *liveRun) contract() liveContract {
 	if c.reply != nil {
 		k.HTTPStatus = c.reply.Status
 		k.CreateMS = liveMS(c.reply.Elapsed)
+		k.AnswerPaths = c.reply.Paths
 	}
 	k.VendorError = c.vendorError()
 	if c.failure != nil {
@@ -1102,6 +1103,7 @@ func (r *liveRun) checkFake(t *testing.T) {
 	rep := r.rep
 	r.checkHeld(t)
 	require.Equal(t, 201, rep.CreateContract.HTTPStatus)
+	require.Equal(t, []string{"host udp port other"}, rep.CreateContract.AnswerPaths)
 	require.True(t, rep.CreateContract.SessionStarted)
 	require.Equal(t, "responses", rep.CreateContract.FakeSawDelegation)
 	require.NotEmpty(t, rep.CreateContract.ProviderSessionID)
@@ -2089,6 +2091,7 @@ type liveContract struct {
 	CreateMS          int64            `json:"create_ms"`
 	SessionStarted    bool             `json:"session_started"`
 	ProviderSessionID string           `json:"provider_session_id,omitempty"`
+	AnswerPaths       []string         `json:"answer_paths"` // kinds of ICE candidate, never an address
 	FailureReason     string           `json:"failure_reason,omitempty"`
 	FailureCode       string           `json:"failure_code,omitempty"`
 	VendorError       *liveVendorError `json:"vendor_error,omitempty"`
@@ -2220,7 +2223,7 @@ func (r liveReport) text() string {
 		p("step %s: %s%s", s.Name, s.Result, strings.TrimSuffix(": "+s.Detail, ": "))
 	}
 	k := r.CreateContract
-	p("1 create contract: delegation=%s http=%d create=%d ms started=%v session=%s", k.DelegationSent, k.HTTPStatus, k.CreateMS, k.SessionStarted, k.ProviderSessionID)
+	p("1 create contract: delegation=%s http=%d create=%d ms started=%v session=%s; answer offers paths %q", k.DelegationSent, k.HTTPStatus, k.CreateMS, k.SessionStarted, k.ProviderSessionID, k.AnswerPaths)
 	if k.FailureReason != "" {
 		p("  failure: %s/%s", k.FailureReason, k.FailureCode)
 	}

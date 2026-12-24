@@ -579,6 +579,7 @@ func (r *liveRun) checkFakeVideo(t *testing.T) {
 	rep := r.rep
 	r.checkHeld(t)
 	require.True(t, rep.CreateContract.SessionStarted)
+	require.Equal(t, []string{"host udp port other"}, rep.CreateContract.AnswerPaths)
 	require.Len(t, rep.Video, 4)
 	for i, s := range rep.Video {
 		require.NotNil(t, s.Turn.ToFirstModelSpeechMS, s.Scenario)

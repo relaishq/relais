@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pion/ice/v4"
 	"github.com/pion/sdp/v3"
 	"github.com/relaishq/relais/internal/realtime"
 )
@@ -37,6 +38,8 @@ type CreateReply struct {
 	SessionID string
 	// VideoAnswer is what a 201's answer says about video, in words.
 	VideoAnswer string
+	// Paths are the kinds of ICE candidate in a 201's answer, in words.
+	Paths []string
 }
 
 // CaptureCreateReplies reports every create reply to f, with the context
@@ -162,6 +165,7 @@ func (t captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			if json.Unmarshal(body, &created) == nil && created.Session.ID != "" {
 				reply.SessionID = t.secrets.Mask(created.Session.ID)
 				reply.VideoAnswer = t.secrets.Mask(videoAnswer(created.Transport.SDP))
+				reply.Paths = candidatePaths(created.Transport.SDP)
 				t.report(r.Context(), reply)
 			}
 		}}
@@ -233,6 +237,35 @@ func videoAnswer(raw string) string {
 		return out
 	}
 	return "no video section"
+}
+
+// candidatePaths names the kinds of path an answer offers, such as
+// "host tcp passive port 443", and never an address. A worker that may open
+// only TCP 443 can use such a path, and no other, without a TURN server.
+func candidatePaths(raw string) []string {
+	var paths []string
+	for line := range strings.Lines(raw) {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "a=candidate:")
+		if !ok {
+			continue
+		}
+		c, err := ice.UnmarshalCandidate(value)
+		if err != nil {
+			paths = append(paths, "unreadable")
+			continue
+		}
+		path := c.Type().String() + " " + c.NetworkType().NetworkShort()
+		if c.TCPType() != ice.TCPTypeUnspecified {
+			path += " " + c.TCPType().String()
+		}
+		port := "other"
+		if c.Port() == 443 {
+			port = "443"
+		}
+		paths = append(paths, path+" port "+port)
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths)
 }
 
 // notedBody hands on what Open read of a create reply when Open closes it.
