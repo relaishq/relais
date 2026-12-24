@@ -248,10 +248,17 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 			if s.turn.lost.Load() {
 				return errTURNLost
 			}
-			if host == nil {
-				return nil
+			if host != nil {
+				if err := host(); err != nil {
+					return err
+				}
 			}
-			return host()
+			// The host can wait for its own lock. It has then counted a create
+			// that is not sent, which errs on the side of spending less.
+			if s.turn.lost.Load() {
+				return errTURNLost
+			}
+			return nil
 		}
 	}
 	id, answer, f := a.create(ctx, req, vendor, offer)

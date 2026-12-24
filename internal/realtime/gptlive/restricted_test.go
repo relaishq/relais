@@ -298,6 +298,23 @@ func (b beforeCreate) RoundTrip(r *http.Request) (*http.Response, error) {
 	return b.RoundTripper.RoundTrip(r)
 }
 
+// The same while the host decides on the create.
+func TestTURNLostDuringAuthorizationSendsNoCreate(t *testing.T) {
+	t.Parallel()
+	server := turnServer(t)
+	proxy := newTURNProxy(t, server)
+	h := newHarness(t, gptlivefake.Options{}, Config{Net: blockedUDP(t), TURN: turnConfig(t, proxy.url(), canaryCredential, server.Roots)})
+	_, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error {
+		proxy.cut()
+		time.Sleep(300 * time.Millisecond) // the worker's side reads the end
+		return nil
+	}}, h.sink)
+	var f *realtime.Failure
+	if !errors.As(err, &f) || f.Code != "turn_lost" || len(h.fake.Creates()) != 0 {
+		t.Fatalf("Open = %v with %d creates, want turn_lost and none", err, len(h.fake.Creates()))
+	}
+}
+
 // A TURN connection that ends between the offer and the create leaves an offer
 // that reaches nothing: no create is sent, and the host counts none.
 func TestTURNLostBeforeTheCreateSendsNone(t *testing.T) {
