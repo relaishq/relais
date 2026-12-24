@@ -51,8 +51,9 @@ names one authorized model session (see "Model sessions").
   The adapter is not used for any paid test until the slice 2 recovery gates
   pass.
 - **Deployment.** The AWS template allows workers only HTTPS egress. Slice 5
-  first tests ICE over TCP and TURN over TLS on port 443; wider egress is asked
-  for only if both fail.
+  part 1 showed on loopback that a worker without UDP reaches the model through
+  an operator's TURN server over TLS, so the worker needs no wider egress. The
+  TURN server needs it.
 - **Awaiting owner confirmation:** when the model is gone for good, the
   recommended default keeps the caller connected, sends the application a
   typed event and lets the application end the call.
@@ -720,6 +721,39 @@ SDK decision.
 - Only if both fail does the project ask for a UDP egress rule. Serverless
   worker hosts are not checked.
 
+**Slice 5 part 1 results (2026-12-23, loopback fakes only).** The tests are
+`internal/realtime/gptlive/restricted_test.go` and
+`pkg/callharness/model_bridge_turn_test.go`. They block UDP with an injected
+Pion network, not with a real firewall.
+
+- **Before.** With UDP dropped, an open sent its create, which the vendor bills,
+  and failed with `datachannel_timeout` at the end of the open deadline. This
+  failure is now `ice_timeout`; the create is still sent. Without any local
+  candidate, the open now fails with `no_local_candidate` and sends no create.
+- **ICE over TCP works with the fake** when its answer has a passive TCP
+  candidate. Whether GPT-Live offers one is still unknown, so the adapter's
+  `ICETCP` setting is off and has no operator variable. On loopback, setup took
+  about 200 ms longer than with UDP.
+- **TURN over TLS works** for audio and H.264 in both directions, with one
+  planned move and one takeover on the memory store. With a TURN server set, the
+  model leg uses only the relayed address and the worker opens no UDP socket for
+  it. The caller leg does not change.
+- **Configuration** of `examples/model-bridge`: `RELAIS_MODEL_TURN_URL`
+  (`turns:`, TCP), `RELAIS_MODEL_TURN_USERNAME` and
+  `RELAIS_MODEL_TURN_CREDENTIAL`. The default is no TURN server. The credential
+  follows the key rules in "Secrets". It is read once, so a credential that
+  expires stops new model sessions until the worker restarts. The host's own
+  authorities must trust the server's certificate.
+- **Failures** have reason `network`, are retried, and leave the caller
+  connected: `turn_connect`, `turn_certificate` and `turn_allocation` (a wrong
+  credential or a refused allocation). They come before the create, so they
+  spend no billed session.
+- **Lost TURN connection.** The model session ends at once and the bridge opens
+  the next one. A connection that takes no data for 5 s counts as lost.
+- **Limits.** Pion connects to a TURN server over IPv4 only. All model media
+  shares one TCP connection, so a lost packet delays the packets behind it; the
+  loopback tests do not measure this.
+
 ## Testing
 
 **Fakes (CI, loopback only, injected endpoints).**
@@ -912,7 +946,8 @@ its gate fail; a control that does not reach its precondition fails the run.
   Permits and the spend budget bound the cost; remote overlap after crashes is
   measured, not promised.
 - Application Go code cannot see H.264 video in v1.
-- AWS deployments may need an egress change; slice 5 tries to avoid it.
+- AWS workers need no egress change if the operator has a TURN server that they
+  reach on TCP 443; that server needs UDP out to the vendor.
 - `GLOSSARY.md` gains "model adapter", "model session", "model leg", "model
   bridge" and "model generation" when this ADR is accepted.
 

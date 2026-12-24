@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
@@ -43,18 +44,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Gate 9 canaries: a planted key, and a vendor error whose type and code are
+// Gate 9 canaries: a planted key and TURN credential, and a vendor error whose type and code are
 // each shaped like a plausible code (lowercase letters, digits, underscores).
 const (
-	canaryModelKey  = "sk-canary-model-key-7f3a9c41e2b8"
-	canaryErrorType = "canary_type_9a2c4f71"
-	canaryErrorCode = "canary_code_5e1d7b03"
+	canaryModelKey       = "sk-canary-model-key-7f3a9c41e2b8"
+	canaryTURNCredential = "canary-turn-credential-c07d5be1"
+	canaryErrorType      = "canary_type_9a2c4f71"
+	canaryErrorCode      = "canary_code_5e1d7b03"
 )
 
 // gate9Canaries names each canary; a failure reports the name and the sink,
 // never the sink's content.
 var gate9Canaries = []struct{ id, value string }{
-	{"model key", canaryModelKey}, {"vendor error type", canaryErrorType}, {"vendor error code", canaryErrorCode},
+	{"model key", canaryModelKey}, {"TURN credential", canaryTURNCredential}, {"vendor error type", canaryErrorType}, {"vendor error code", canaryErrorCode},
 }
 
 func checkCanaries(t *testing.T, sink string, data []byte) {
@@ -114,6 +116,10 @@ func TestModelBridgeProcess(t *testing.T) {
 		// Gate 10: a model bridge without split checkpoints fails at startup.
 		refused(example, nil, []string{"RELAIS_MODEL_API_KEY=" + canaryModelKey, "RELAIS_MODEL_ENDPOINT=http://127.0.0.1:9", "RELAIS_MODEL_LOOPBACK_TEST=1"},
 			"model bridge requires split checkpoints")
+		// A TURN server that the adapter's media would not use fails at startup.
+		refused(example, []string{"-agent-split-checkpoints"}, []string{"RELAIS_MODEL_API_KEY=" + canaryModelKey, "RELAIS_MODEL_ADAPTER=raw-opus-ws/v1",
+			"RELAIS_MODEL_ENDPOINT=http://127.0.0.1:9", "RELAIS_MODEL_LOOPBACK_TEST=1", "RELAIS_MODEL_TURN_URL=turns:127.0.0.1:9?transport=tcp",
+			"RELAIS_MODEL_TURN_USERNAME=worker", "RELAIS_MODEL_TURN_CREDENTIAL=" + canaryTURNCredential}, "needs no TURN server")
 	})
 	// -version and -help need no key: the support bundle runs -version with
 	// every secret-named variable removed.
@@ -149,7 +155,16 @@ func TestModelBridgeProcess(t *testing.T) {
 			ErrorType: canaryErrorType, ErrorCode: canaryErrorCode})
 		require.NoError(t, err)
 		t.Cleanup(fake.Close)
-		runModelProcess(t, example, addr, "openai-gpt-live/v1", fake.URL, fake.Received, c, m)
+		// The model leg goes through a TURN server, configured as an operator
+		// does; the process trusts the server's authority as a host's own.
+		server, err := realtimetest.NewTURNServer("worker", canaryTURNCredential)
+		require.NoError(t, err)
+		t.Cleanup(server.Close)
+		authority := filepath.Join(t.TempDir(), "authority.pem")
+		require.NoError(t, os.WriteFile(authority, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.TLSConfig.Certificates[0].Certificate[0]}), 0o600))
+		runModelProcess(t, example, addr, "openai-gpt-live/v1", fake.URL, fake.Received, c, m, "SSL_CERT_FILE="+authority,
+			"RELAIS_MODEL_TURN_URL="+server.URL, "RELAIS_MODEL_TURN_USERNAME=worker", "RELAIS_MODEL_TURN_CREDENTIAL="+canaryTURNCredential)
+		require.EqualValues(t, 1, server.Allocations.Load(), "precondition: the model leg used the TURN server")
 	})
 	t.Run("opusws", func(t *testing.T) {
 		m := realtimetest.FixtureM(30, realtimetest.TOC10ms)
@@ -180,7 +195,7 @@ func (l *lockedBuffer) String() string {
 
 // runModelProcess runs gate 10 (gate 1 through the process) and then
 // collects every gate 9 sink and checks it for the canaries.
-func runModelProcess(t *testing.T, example, addr, adapter, fakeURL string, received func() [][32]byte, c, m [][]byte) {
+func runModelProcess(t *testing.T, example, addr, adapter, fakeURL string, received func() [][32]byte, c, m [][]byte, env ...string) {
 	token := make([]byte, 16)
 	_, err := rand.Read(token)
 	require.NoError(t, err)
@@ -216,6 +231,7 @@ func runModelProcess(t *testing.T, example, addr, adapter, fakeURL string, recei
 		"-redis", addr, "-redis-prefix", prefix, "-frame-cache-off", "-agent-split-checkpoints")
 	cmd.Env = processEnv(t, "RELAIS_SESSIONSTORE_KEY="+storeKey, "RELAIS_WORKER_CREDENTIAL="+os.Getenv("RELAIS_WORKER_CREDENTIAL"),
 		"RELAIS_MODEL_API_KEY="+canaryModelKey, "RELAIS_MODEL_ADAPTER="+adapter, "RELAIS_MODEL_ENDPOINT="+fakeURL, "RELAIS_MODEL_LOOPBACK_TEST=1")
+	cmd.Env = append(cmd.Env, env...)
 	stdout, err := cmd.StdoutPipe()
 	require.NoError(t, err)
 	cmd.Stderr = logFile
@@ -394,9 +410,9 @@ func rawStore(t *testing.T, ctx context.Context, addr, prefix string) []byte {
 
 // supportBundle lays out a local topology state directory around the
 // running worker and collects a bundle with the example binary in another
-// process. Its environment carries the model key, as an operator shell
-// might, and an operator log holds the key with no label: only exact-value
-// redaction removes it. worker_bin is the real example, which the bundle
+// process. Its environment carries the model key and the TURN
+// credential, as an operator shell might, and an operator log holds both with
+// no label: only exact-value redaction removes them. worker_bin is the real example, which the bundle
 // runs with -version; a probe in the bin directory records the environment
 // the bundle gives its children.
 func supportBundle(t *testing.T, ctx context.Context, example, state, controlURL, storeKey string, pid int) (bundle, probeEnv []byte) {
@@ -409,13 +425,13 @@ func supportBundle(t *testing.T, ctx context.Context, example, state, controlURL
 	for name, value := range map[string]string{"sessionstore.key": storeKey, "worker.credential": os.Getenv("RELAIS_WORKER_CREDENTIAL"), "signal.token": "gate9-signal-token"} {
 		require.NoError(t, os.WriteFile(filepath.Join(state, "secrets", name), []byte(value), 0o600))
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(state, "logs", "operator.log"), []byte("pasted while debugging: "+canaryModelKey+"\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(state, "logs", "operator.log"), []byte("pasted while debugging: "+canaryModelKey+" "+canaryTURNCredential+"\n"), 0o600))
 	started, err := exec.CommandContext(ctx, "ps", "-p", fmt.Sprint(pid), "-o", "lstart=").Output()
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(state, "pids"), []byte(fmt.Sprintf("worker|%d|%s|%s\n", pid, strings.TrimSpace(string(started)), example)), 0o600))
 	out := filepath.Join(state, "bundle.txt")
 	cmd := exec.CommandContext(ctx, example, "support-bundle", "-state", state, "-control", controlURL, "-o", out)
-	cmd.Env = processEnv(t, "RELAIS_MODEL_API_KEY="+canaryModelKey)
+	cmd.Env = processEnv(t, "RELAIS_MODEL_API_KEY="+canaryModelKey, "RELAIS_MODEL_TURN_CREDENTIAL="+canaryTURNCredential)
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "support-bundle failed")
 	bundle, err = os.ReadFile(out)

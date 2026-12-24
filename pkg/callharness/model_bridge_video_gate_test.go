@@ -19,6 +19,7 @@ import (
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/relaishq/relais/internal/agenthost"
 	"github.com/relaishq/relais/internal/realtime"
+	"github.com/relaishq/relais/internal/realtime/gptlive"
 	"github.com/relaishq/relais/internal/realtime/gptlive/gptlivefake"
 	"github.com/relaishq/relais/internal/realtime/realtimetest"
 	legacy "github.com/relaishq/relais/pkg/agent"
@@ -63,12 +64,12 @@ func modelGateOutput(create int) [][]byte {
 	return modelGateSpeech()[(create-1)*modelGatePackets : create*modelGatePackets]
 }
 
-func startModelCall(t *testing.T, ctx context.Context, store sessionstore.Store, wrap func(realtime.Adapter) realtime.Adapter, logs logging.LoggerFactory) *modelCall {
+func startModelCall(t *testing.T, ctx context.Context, store sessionstore.Store, wrap func(realtime.Adapter) realtime.Adapter, logs logging.LoggerFactory, options ...func(*gptlive.Config)) *modelCall {
 	t.Helper()
 	fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey, OutputFor: modelGateOutput, OutputInterval: 20 * time.Millisecond})
 	require.NoError(t, err)
 	t.Cleanup(fake.Close)
-	var adapter realtime.Adapter = gptAdapter(t, fake.URL)
+	var adapter realtime.Adapter = gptAdapter(t, fake.URL, options...)
 	if wrap != nil {
 		adapter = wrap(adapter)
 	}
@@ -431,20 +432,20 @@ func TestModelBridgeVideoOwnerChangeGate(t *testing.T) {
 			t.Parallel()
 			relayBufferStores(t, func(t *testing.T, store sessionstore.Store) {
 				t.Parallel()
-				ownerChanges(t, store, kind)
+				events := modelGateEvents
+				if testing.Short() {
+					events = 2
+				}
+				ownerChanges(t, store, kind, events)
 			})
 		})
 	}
 }
 
-func ownerChanges(t *testing.T, store sessionstore.Store, kind string) {
-	events := modelGateEvents
-	if testing.Short() {
-		events = 2
-	}
+func ownerChanges(t *testing.T, store sessionstore.Store, kind string, events int, options ...func(*gptlive.Config)) {
 	ctx, cancel := context.WithTimeout(context.Background(), modelGateDeadline)
 	defer cancel()
-	g := startModelCall(t, ctx, store, nil, nil)
+	g := startModelCall(t, ctx, store, nil, nil, options...)
 	g.settled(t, 1)
 	var creates, keyframes []time.Duration // from the event to the new session's create and first video
 	for event := range events {
