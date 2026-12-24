@@ -85,6 +85,7 @@ func TestPartialDrainWaitsForRemainingSessions(t *testing.T) {
 func TestDrainIsSignedAndFencesCreates(t *testing.T) {
 	credential := workerauth.New()
 	var requests []string
+	fenced := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var verifier workerauth.Verifier
 		signed := verifier.Accepts(credential, r, "0")
@@ -95,10 +96,10 @@ func TestDrainIsSignedAndFencesCreates(t *testing.T) {
 		request, err := httputil.DumpRequest(r, true)
 		require.NoError(t, err)
 		requests = append(requests, fmt.Sprintf("signed=%t", signed), string(request))
+		require.True(t, fenced, "control heard of the stop before the worker's status said it")
 		privateapi.Write(w, controlplane.DrainResult{})
 	}))
 	defer server.Close()
-	fenced := false
 	remaining := func() int {
 		require.True(t, fenced, "the worker still admits calls while it waits")
 		return 0

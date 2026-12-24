@@ -67,7 +67,7 @@ func (p *Plane) remoteHeartbeat(ctx context.Context, name string, req HeartbeatR
 	if changed {
 		p.loadVersion++
 	}
-	if before.eligible != w.observation.knowledge().eligible || !returned && w.observation.deathReturned {
+	if after := w.observation.knowledge(); before.eligible != after.eligible || before.recoveryTarget != after.recoveryTarget || !returned && w.observation.deathReturned {
 		p.observationChangedLocked()
 	}
 	return reply, err

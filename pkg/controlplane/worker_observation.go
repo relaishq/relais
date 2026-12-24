@@ -65,6 +65,7 @@ const (
 type workerKnowledge struct {
 	resumeRetry       bool
 	eligible          bool
+	recoveryTarget    bool // also a live worker whose status is still unread
 	poolClass         workerPoolClass
 	relayEligible     bool
 	relayRequired     bool
@@ -256,13 +257,16 @@ func (o *workerObservation) knowledge() workerKnowledge {
 		dead:             o.dead, draining: o.draining, livenessUnknown: o.livenessUnknown,
 		recovering: o.recovering, lastHeartbeat: o.lastHeartbeat,
 	}
+	// A stopping worker refuses a new call itself. For a call that has already
+	// lost its worker, a worker that may be stopping is better than none.
+	k.recoveryTarget = k.eligible || o.statusUnread && o.heartbeatObserved && !o.dead && !o.draining && !o.recovering && !o.relayPending && o.rejoinedIdle == nil && !o.linkDown
 	if o.dead {
 		k.createDisposition = workerCreateRecover
 	} else if o.livenessUnknown {
 		k.createDisposition = workerCreateWait
 	}
 	if o.idle != nil {
-		k.eligible, k.relayEligible, k.relayRequired = false, false, false
+		k.eligible, k.recoveryTarget, k.relayEligible, k.relayRequired = false, false, false, false
 		k.retryPlanned, k.resumeRetry = false, false
 		k.poolClass = workerPoolPending
 		return k

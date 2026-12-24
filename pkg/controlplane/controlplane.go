@@ -415,6 +415,8 @@ func (p *Plane) pickCapacityAtRelay(ctx context.Context, name string, excluded m
 }
 
 // atRelay is checked under the registry lock, before and after store sampling.
+// overflow marks a recovery: it also ignores the call cap, and takes a worker
+// whose status is unread when no other is left.
 func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded map[netip.AddrPort]bool, overflow bool, existingID string, atRelay func(*registration) bool) (*registration, error) {
 	// A capped recovery can reserve the tenure it already owns.
 	if p.config.WorkerCallCap == 0 {
@@ -426,9 +428,13 @@ func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded 
 		}
 		p.mu.Lock()
 		version := p.loadVersion
+		fits := func(w *registration) bool {
+			k := w.observation.knowledge()
+			return (k.eligible || overflow && k.recoveryTarget) && p.hostPlacementLocked(w) && atRelay(w)
+		}
 		candidates := make([]*registration, 0, len(p.workers))
 		for _, w := range p.workers {
-			if (name == "" || w.name == name) && w.observation.knowledge().eligible && p.hostPlacementLocked(w) && atRelay(w) && !excluded[w.addr] {
+			if (name == "" || w.name == name) && fits(w) && !excluded[w.addr] {
 				candidates = append(candidates, w)
 			}
 		}
@@ -451,9 +457,9 @@ func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded 
 			continue
 		}
 		var best *registration
-		load, ready := int(^uint(0)>>1), false
+		load, ready, unread := int(^uint(0)>>1), false, false
 		for _, w := range candidates {
-			if p.workers[w.name] != w || !w.observation.knowledge().eligible || !p.hostPlacementLocked(w) || !atRelay(w) {
+			if p.workers[w.name] != w || !fits(w) {
 				continue
 			}
 			ready = true
@@ -461,8 +467,15 @@ func (p *Plane) pickCapacityMatching(ctx context.Context, name string, excluded 
 			if !overflow && p.config.WorkerCallCap > 0 && n >= p.config.WorkerCallCap {
 				continue
 			}
+			known := w.observation.knowledge().eligible
+			if best != nil && unread == known {
+				if known {
+					best, load, unread = w, n, false
+				}
+				continue
+			}
 			if n < load || n == load && (best == nil || w.name < best.name) {
-				best, load = w, n
+				best, load, unread = w, n, !known
 			}
 		}
 		if best == nil {

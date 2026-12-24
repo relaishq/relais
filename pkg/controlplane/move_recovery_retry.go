@@ -408,10 +408,9 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 				// budget, without changing ordinary planned/no-target recovery.
 				if pending.rebuilding && m.observationTime().Before(pending.targetDeadline) {
 					p.mu.Lock()
-					returning, unread := false, false
+					returning := false
 					for _, w := range p.workers {
 						o := &w.observation
-						unread = unread || o.statusUnread && o.heartbeatObserved && !excluded[w.addr] && !o.dead && !o.draining && !o.recovering
 						// Before the first heartbeat, lastHeartbeat dates registration,
 						// not liveness. Only the rebuild deadline bounds that wait.
 						if p.links != nil && p.links.entry(w.name) != nil && !excluded[w.addr] &&
@@ -421,9 +420,6 @@ func (m *moveRecovery) continueLocked(ctx context.Context, source *registration,
 						}
 					}
 					p.mu.Unlock()
-					if unread {
-						return // The next rebuild attempt asks that live worker again.
-					}
 					if returning {
 						if waitErr := m.waitForTarget(ctx, pending); waitErr != nil && !errors.Is(waitErr, ErrTargetWaitExpired) {
 							return

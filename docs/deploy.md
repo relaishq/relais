@@ -456,8 +456,10 @@ driver strips the key from the relay environment. Run each with `-h` for flags:
   250 ms deadline and run in parallel, once per
   worker per attempt. A saved worker that misses that deadline has unknown
   liveness (`liveness_unknown: true` in control status), rather than being
-  declared dead. Placement stays pending until it heartbeats and answers a status
-  request, because only the worker knows that it is stopping. The normal
+  declared dead. New calls wait until it heartbeats and answers a status
+  request, because only the worker knows that it is stopping. A call that has
+  lost its worker does not wait: it can move to such a worker after a heartbeat,
+  if no other worker is left. The normal
   heartbeat detector declares death after `DeadAfter` (400 ms by default)
   without a heartbeat, measured from registration; rebuild retries do not
   restart that window. Background status requests have a one-second deadline and
@@ -663,7 +665,7 @@ it ends:
   left, and the new process says that it is not stopping. Control checks this at
   most every 1.5 s, so a host reboot or a service restart needs no other step.
   The mark is not stored. A restarted control learns from a worker's status that
-  it is still stopping, and gives a worker no calls before it has read that status.
+  it is still stopping, and gives a worker no new calls before it has read that status.
 - **An operator's drain**, which is any `POST /workers/{name}/drain` without a
   valid worker signature. The mark is stored and stays when the worker or
   control restarts. To end it, stop the worker, wait until private `/status`

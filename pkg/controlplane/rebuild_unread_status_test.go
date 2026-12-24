@@ -19,10 +19,15 @@ import (
 
 // Control restarts while one worker misses the rebuild's status request and
 // two others hang, one of them with a call. The first worker sends heartbeats
-// all the time. The call must move to it soon enough when it is healthy, also
-// when the old control was moving that call, and never when it is stopping.
+// all the time, so the call must move to it soon enough, also when the old
+// control was moving that call, unless its status says that it is stopping. New
+// calls wait for that status.
 func TestTakeoverToAWorkerThatMissedTheRebuildStatus(t *testing.T) {
-	for name, test := range map[string]struct{ stopping, moving bool }{"healthy": {}, "healthy, interrupted move": {moving: true}, "stopping": {stopping: true}} {
+	for name, test := range map[string]struct{ stopping, silent, moving bool }{
+		"healthy": {}, "healthy, interrupted move": {moving: true},
+		"never answers": {silent: true}, "never answers, interrupted move": {silent: true, moving: true},
+		"stopping": {stopping: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			store := sessionstore.NewMemory()
@@ -39,17 +44,19 @@ func TestTakeoverToAWorkerThatMissedTheRebuildStatus(t *testing.T) {
 			defer close(released)
 
 			target := &takeoverWorker{fakeWorker: &fakeWorker{name: "target", store: store, addr: netip.MustParseAddrPort("127.0.0.1:23541"), running: map[string]bool{}}}
-			var reads, resumes atomic.Int32
+			var reads atomic.Int32
 			server := fixtureServer("target", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/status":
-					if reads.Add(1) == 1 {
-						<-r.Context().Done() // the rebuild's 250 ms end
+					if reads.Add(1) == 1 || test.silent {
+						select {
+						case <-released:
+						case <-r.Context().Done(): // the rebuild's 250 ms end
+						}
 						return
 					}
 					privateapi.Write(w, mediaworker.WorkerStatus{Address: target.addr, Instance: target.OwnerID().Instance, InventoryKnown: true, Draining: test.stopping})
 				case "/resume":
-					resumes.Add(1)
 					var req mediaworker.ResumeRequest
 					if json.NewDecoder(r.Body).Decode(&req) != nil {
 						w.WriteHeader(http.StatusBadRequest)
@@ -95,7 +102,7 @@ func TestTakeoverToAWorkerThatMissedTheRebuildStatus(t *testing.T) {
 			go func() { done <- p.RunManaged(ctx, fixed) }()
 			go func() {
 				defer close(beats)
-				for restartWait(ctx, 100*time.Millisecond) {
+				for restartWait(ctx, 5*time.Millisecond) {
 					_, _ = p.remoteHeartbeat(ctx, "target", HeartbeatRequest{Address: target.addr, Instance: target.OwnerID().Instance})
 				}
 			}()
@@ -106,14 +113,22 @@ func TestTakeoverToAWorkerThatMissedTheRebuildStatus(t *testing.T) {
 			}()
 			require.Eventually(t, p.mutationReady, 3*time.Second, 5*time.Millisecond)
 			ready := time.Now()
-			if test.stopping {
+			if !test.stopping {
+				require.Eventually(t, func() bool { return target.runs("call") }, 3*time.Second, 5*time.Millisecond)
+				t.Logf("the call ran again %v after control was ready", time.Since(ready).Round(time.Millisecond))
+				p.mu.Lock()
+				lostCount := p.lostCount
+				p.mu.Unlock()
+				require.Zero(t, lostCount)
+			}
+			if test.stopping || test.silent {
 				require.Never(t, func() bool {
 					w, err := p.pick(ctx, "target", netip.AddrPort{})
 					if err == nil {
 						p.unreserve(w)
 					}
-					return err == nil || resumes.Load() != 0
-				}, 2500*time.Millisecond, 5*time.Millisecond, "a stopping worker got a call")
+					return err == nil
+				}, 1500*time.Millisecond, 5*time.Millisecond, "a worker that may be stopping got a new call")
 				return
 			}
 			require.Eventually(t, func() bool {
@@ -124,10 +139,39 @@ func TestTakeoverToAWorkerThatMissedTheRebuildStatus(t *testing.T) {
 				return err == nil
 			}, 3*time.Second, 5*time.Millisecond)
 			t.Logf("out of placement for %v after control was ready", time.Since(ready).Round(time.Millisecond))
-			require.Eventually(t, func() bool { return target.runs("call") }, 3*time.Second, 5*time.Millisecond)
+		})
+	}
+}
+
+// A recovery takes a worker with an unread status only when no other is left,
+// whatever their loads and names are.
+func TestRecoveryPrefersAWorkerWhoseStatusIsKnown(t *testing.T) {
+	for _, unread := range []string{"a", "b"} {
+		t.Run(unread, func(t *testing.T) {
+			known := map[string]string{"a": "b", "b": "a"}[unread]
+			p := New(&fakeRelay{}, sessionstore.NewMemory())
+			addrs := map[string]netip.AddrPort{"a": netip.MustParseAddrPort("127.0.0.1:23551"), "b": netip.MustParseAddrPort("127.0.0.1:23552")}
+			for name, addr := range addrs {
+				require.NoError(t, p.Register(name, addr, &fakeWorker{name: name, addr: addr, running: map[string]bool{}}))
+			}
 			p.mu.Lock()
-			defer p.mu.Unlock()
-			require.Zero(t, p.lostCount)
+			p.workers[unread].observation.awaitStatus()
+			p.workers[known].rollbackSlots = 3
+			p.mu.Unlock()
+			only := map[netip.AddrPort]bool{addrs[known]: true}
+			_, err := p.pickCapacity(t.Context(), "", only, true, "")
+			require.ErrorIs(t, err, ErrNoTarget, "it has not sent a heartbeat")
+			p.mu.Lock()
+			p.workers[unread].observation.heartbeatObserved = true
+			p.mu.Unlock()
+			w, err := p.pickCapacity(t.Context(), "", nil, true, "")
+			require.NoError(t, err)
+			require.Equal(t, known, w.name)
+			w, err = p.pickCapacity(t.Context(), "", only, true, "")
+			require.NoError(t, err)
+			require.Equal(t, unread, w.name)
+			_, err = p.pickCapacity(t.Context(), "", only, false, "")
+			require.ErrorIs(t, err, ErrNoTarget, "new calls and planned moves wait for its status")
 		})
 	}
 }
