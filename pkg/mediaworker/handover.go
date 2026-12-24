@@ -326,20 +326,28 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 	// A retry after a lost reply must acknowledge the already adopted tenure,
 	// without restoring counters or reapplying margins. Expiry time may have
 	// advanced through renewal; identity is session, worker and epoch only.
-	if existing := w.session(snap.State.ID); existing != nil {
+	existing := w.session(snap.State.ID)
+	if existing != nil {
 		existing.mu.Lock()
 		sameLease := opts.Lease.SessionID != "" && existing.unit.lease.SessionID == opts.Lease.SessionID &&
 			existing.unit.lease.Worker == opts.Lease.Worker && existing.unit.lease.Epoch == opts.Lease.Epoch && !existing.fenced.Load()
+		superseded := w.cfg.Relay != nil && opts.Lease.SessionID == snap.State.ID && opts.Lease.Worker == w.OwnerID() &&
+			opts.Lease.Epoch > existing.unit.lease.Epoch
 		existing.mu.Unlock()
 		if sameLease {
 			return snap.State.ID, nil
 		}
-		return "", errSessionExists
+		if !superseded {
+			return "", errSessionExists
+		}
 	}
 	if opts.SequenceMargin > 0 {
 		if _, err := snap.State.sequenceResumeAttemptsWithReserve(opts.SequenceMargin, opts.CallerSequenceReserve); err != nil {
 			return "", err
 		}
+	}
+	if existing != nil && !w.dropSuperseded(parent, existing, opts.Lease) {
+		return "", errSessionExists // always definite: nothing was installed
 	}
 
 	var sess *session
@@ -548,6 +556,38 @@ func (w *Worker) SessionReplayRejections(sessionID string) (uint64, error) {
 	}
 
 	return sess.replayRejections.Load(), nil
+}
+
+// supersededDropTimeout bounds the store read and the close together. It stays
+// well below control's request timeout: a late answer looks like a possible
+// adoption, and control could then no longer roll back exactly.
+const supersededDropTimeout = 500 * time.Millisecond
+
+// dropSuperseded ends a session whose lease moved on while this worker was cut
+// off, before its own renewal noticed. It reports whether the store confirmed
+// the newer lease and the old session left the registry and its routes in time.
+// The store refuses later writes at the old epoch, and a late agent callback of
+// a fenced session publishes nothing. A close that needs longer continues.
+func (w *Worker) dropSuperseded(parent context.Context, old *session, lease sessionstore.Lease) bool {
+	ctx, cancel := context.WithTimeout(parent, supersededDropTimeout)
+	defer cancel()
+	current, err := w.cfg.Relay.Owners.Get(ctx, lease.SessionID)
+	if err != nil || current.Worker != lease.Worker || current.Epoch != lease.Epoch {
+		w.log.Warnf("session %s: epoch %d not confirmed: %v", old.id, lease.Epoch, err)
+		return false
+	}
+	old.mu.Lock()
+	old.fenced.Store(true)
+	old.mu.Unlock()
+	w.log.Warnf("session %s: superseded by epoch %d; dropped", old.id, lease.Epoch)
+	closed := make(chan struct{})
+	go func() { defer close(closed); old.close() }()
+	select {
+	case <-closed:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // adopt registers a resumed session and serves it.
