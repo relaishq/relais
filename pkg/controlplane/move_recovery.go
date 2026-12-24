@@ -236,11 +236,13 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 		p.mu.Lock()
 		pending := m.pending[source][c.id]
 		retained := pending != nil
-		lost := p.calls[c.id] != c
+		forgotten, terminal := p.calls[c.id] != c, c.terminal
 		p.mu.Unlock()
-		if lost {
-			// Terminal cleanup already move.released the hold and forgot the call.
-			res.Lost = true
+		if forgotten {
+			// The hold goes with the route cleanup, or at the relay's hold limit.
+			// Only a lost call is terminal. It can also have ended, or a successor
+			// can own it.
+			res.Lost = res.Lost || terminal
 			return
 		}
 		if retained {
@@ -308,10 +310,16 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 			if errors.Is(getErr, sessionstore.ErrEnded) {
 				c.hungUp.Store(true)
 				p.forget(c)
+				p.retireForgotten(lease)
 			} else if errors.Is(getErr, sessionstore.ErrNotFound) {
 				c.rememberLease(lease)
 				p.expiredLocked(ctx, c)
-				res.Lost, res.LossCause = true, "ownership_expired"
+				p.mu.Lock()
+				counted := c.terminal
+				p.mu.Unlock()
+				if counted { // else the ownership check still has to count it
+					res.Lost, res.LossCause = true, "ownership_expired"
+				}
 			} else if getErr == nil &&
 				(current.Worker != lease.Worker || current.Epoch != lease.Epoch) {
 				p.forget(c)

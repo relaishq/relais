@@ -127,6 +127,8 @@ func TestMoveUnknownExportClassifiesExpiredAndEnded(t *testing.T) {
 				if outcome != "ended" {
 					require.True(t, moved.Lost, "the move result reports the counted loss")
 					require.Equal(t, "ownership_expired", moved.LossCause)
+				} else {
+					require.False(t, moved.Lost, "a hangup is not a loss")
 				}
 				require.True(t, exported.Load(), "expire/end only after Move reaches export")
 				status, err := s.plane.Status(ctx)
