@@ -22,27 +22,25 @@ import (
 type modelStatusWorker struct {
 	*relayProtocolWorker
 	reads atomic.Int32
-	read  func(n int32) (mediaworker.ModelBridgeStatus, error)
+	read  func(ctx context.Context, n int32) (string, error)
 }
 
-func (w *modelStatusWorker) ModelBridgeStatus(string) (mediaworker.ModelBridgeStatus, error) {
-	return w.read(w.reads.Add(1))
+func (w *modelStatusWorker) ModelUnavailable(ctx context.Context, _ string) (string, error) {
+	return w.read(ctx, w.reads.Add(1))
 }
 
-func modelEventLines(t *testing.T, read func(n int32) (mediaworker.ModelBridgeStatus, error)) (*Plane, *modelStatusWorker, string, <-chan string) {
+func modelEventLines(t *testing.T, read func(ctx context.Context, n int32) (string, error)) (*Plane, *modelStatusWorker, string, <-chan string) {
 	t.Helper()
 	p, a, _, id := relayFailurePlane(t, sessionstore.NewMemory())
 	w := &modelStatusWorker{relayProtocolWorker: a, read: read}
 	p.workers["a"].worker = w
-	return p, w, id, eventLines(t, p, id)
+	return p, w, id, eventLines(t, t.Context(), p, id)
 }
 
-func eventLines(t *testing.T, p *Plane, id string) <-chan string {
+func eventLines(t *testing.T, ctx context.Context, p *Plane, id string) <-chan string {
 	t.Helper()
 	server := httptest.NewServer(p.Handler())
 	t.Cleanup(server.Close)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/calls/"+id+"/events", nil)
 	require.NoError(t, err)
 	resp, err := server.Client().Do(req)
@@ -50,6 +48,7 @@ func eventLines(t *testing.T, p *Plane, id string) <-chan string {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	lines := make(chan string, 64)
 	go func() {
+		defer close(lines)
 		defer func() { _ = resp.Body.Close() }()
 		for scan := bufio.NewScanner(resp.Body); scan.Scan(); {
 			if line := scan.Text(); line != "" && line[0] != ':' {
@@ -74,14 +73,14 @@ func eventLine(t *testing.T, lines <-chan string) string {
 // Control reads again while the model works and while a move leaves the owner
 // without the session, and stops at the class.
 func TestModelGoneReadsUntilTheClass(t *testing.T) {
-	_, w, _, lines := modelEventLines(t, func(n int32) (mediaworker.ModelBridgeStatus, error) {
+	_, w, _, lines := modelEventLines(t, func(ctx context.Context, n int32) (string, error) {
 		switch n {
 		case 1:
-			return mediaworker.ModelBridgeStatus{Live: true}, nil
+			return "", nil
 		case 2:
-			return mediaworker.ModelBridgeStatus{}, mediaworker.ErrUnknownSession
+			return "", mediaworker.ErrUnknownSession
 		}
-		return mediaworker.ModelBridgeStatus{Unavailable: "content"}, nil
+		return "content", nil
 	})
 	require.Equal(t, "event: model_unavailable", eventLine(t, lines))
 	require.Equal(t, `data: {"failure_class":"content"}`, eventLine(t, lines))
@@ -92,8 +91,8 @@ func TestModelGoneReadsUntilTheClass(t *testing.T) {
 
 // A call without a model bridge costs one read per stream.
 func TestModelGoneStopsWithoutModelBridge(t *testing.T) {
-	_, w, _, _ := modelEventLines(t, func(int32) (mediaworker.ModelBridgeStatus, error) {
-		return mediaworker.ModelBridgeStatus{}, mediaworker.ErrNoModelBridge
+	_, w, _, _ := modelEventLines(t, func(context.Context, int32) (string, error) {
+		return "", mediaworker.ErrNoModelBridge
 	})
 	time.Sleep(modelGoneInterval * 3 / 2)
 	require.EqualValues(t, 1, w.reads.Load())
@@ -125,9 +124,38 @@ func TestModelGoneAfterControlRestart(t *testing.T) {
 	t.Cleanup(worker.Close)
 	require.NoError(t, p.rebuild(t.Context(), []FixedWorker{{Name: "w", URL: worker.URL}}))
 	require.Contains(t, p.calls, lease.SessionID)
-	lines := eventLines(t, p, lease.SessionID)
+	lines := eventLines(t, t.Context(), p, lease.SessionID)
 	require.Equal(t, "event: model_unavailable", eventLine(t, lines))
 	require.Equal(t, `data: {"failure_class":"auth"}`, eventLine(t, lines))
+}
+
+// Control forgets a call that another tenure now has. The stream ends without
+// an ended event, because the call can live. The read that was under way sees
+// the later call's class, and the stream does not report it.
+func TestModelGoneForgottenCall(t *testing.T) {
+	reading, release := make(chan struct{}), make(chan struct{})
+	p, w, id, lines := modelEventLines(t, func(ctx context.Context, n int32) (string, error) {
+		if n == 1 {
+			close(reading)
+			<-release
+		}
+		return "auth", nil
+	})
+	<-reading
+	c, err := p.lookup(id)
+	require.NoError(t, err)
+	p.mu.Lock()
+	p.calls[id] = &call{id: id, lease: c.lease}
+	p.mu.Unlock()
+	close(release)
+	select {
+	case line, open := <-lines:
+		require.False(t, open, "the stream reported %q", line)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream stays open")
+	}
+	time.Sleep(modelGoneInterval * 3 / 2)
+	require.EqualValues(t, 1, w.reads.Load(), "the watcher stops")
 }
 
 func TestRemoteWorkerWithoutModelBridge(t *testing.T) {
@@ -136,8 +164,37 @@ func TestRemoteWorkerWithoutModelBridge(t *testing.T) {
 		_, _ = io.WriteString(w, `{"agent_session":{"id":"call","name":"echo"}}`)
 	}))
 	defer server.Close()
-	_, err := (&RemoteWorker{URL: server.URL}).ModelBridgeStatus("call")
+	_, err := (&RemoteWorker{URL: server.URL}).ModelUnavailable(t.Context(), "call")
 	require.ErrorIs(t, err, mediaworker.ErrNoModelBridge)
+}
+
+// A closed stream cancels the read that is under way.
+func TestModelGoneClosedStreamCancelsRead(t *testing.T) {
+	reading, canceled, stop := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	worker := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(reading)
+		select {
+		case <-r.Context().Done():
+			close(canceled)
+		case <-stop:
+		}
+	}))
+	defer worker.Close()
+	defer close(stop)
+	p, a, _, id := relayFailurePlane(t, sessionstore.NewMemory())
+	p.workers["a"].worker = &modelStatusWorker{relayProtocolWorker: a, read: func(ctx context.Context, _ int32) (string, error) {
+		return (&RemoteWorker{URL: worker.URL, Client: &http.Client{}}).ModelUnavailable(ctx, "call")
+	}}
+	ctx, closeStream := context.WithCancel(t.Context())
+	defer closeStream()
+	eventLines(t, ctx, p, id)
+	<-reading
+	closeStream()
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read outlived its stream")
+	}
 }
 
 // A worker that does not answer does not delay a relay-change event.
@@ -145,10 +202,10 @@ func TestModelGoneReadDoesNotDelayRelayChange(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	reading := make(chan struct{})
-	p, _, id, lines := modelEventLines(t, func(int32) (mediaworker.ModelBridgeStatus, error) {
+	p, _, id, lines := modelEventLines(t, func(context.Context, int32) (string, error) {
 		close(reading)
 		<-release
-		return mediaworker.ModelBridgeStatus{}, mediaworker.ErrNoModelBridge
+		return "", mediaworker.ErrNoModelBridge
 	})
 	<-reading
 	c, err := p.lookup(id)

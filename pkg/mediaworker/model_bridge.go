@@ -1506,4 +1506,11 @@ func (w *Worker) ModelBridgeStatus(id string) (ModelBridgeStatus, error) {
 	return *status, nil
 }
 
+// ModelUnavailable is the failure class of a call whose model is gone for
+// good, once a stored checkpoint holds it, or empty.
+func (w *Worker) ModelUnavailable(_ context.Context, id string) (string, error) {
+	status, err := w.ModelBridgeStatus(id)
+	return status.Unavailable, err
+}
+
 var _ realtime.Sink = modelSink{}

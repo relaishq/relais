@@ -340,7 +340,11 @@ func (p *Peer) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, privateapi.Uncertain(err)
 		}
 	case <-ctx.Done():
-		p.Close()
+		// A caller that gave up leaves its command to the writer. The loss
+		// detector closes a writer that is stuck.
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			p.Close()
+		}
 		return nil, privateapi.Uncertain(ctx.Err())
 	case <-p.done:
 		return nil, privateapi.Uncertain(ErrAfterSend)

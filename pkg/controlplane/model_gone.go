@@ -17,7 +17,7 @@ type ModelUnavailableEvent struct {
 }
 
 type modelBridgeWorker interface {
-	ModelBridgeStatus(id string) (mediaworker.ModelBridgeStatus, error)
+	ModelUnavailable(ctx context.Context, id string) (string, error)
 }
 
 const modelGoneInterval = time.Second
@@ -25,12 +25,19 @@ const modelGoneInterval = time.Second
 // watchModelGone sends the failure class once the call's owner reports it. The
 // owner reports only a class that its checkpoint holds, so a later owner
 // reports the same one, and control keeps no copy. It runs beside the event
-// stream: a slow worker must not delay a relay-change event.
-func (p *Plane) watchModelGone(ctx context.Context, id string, gone chan<- string) {
+// stream: a slow worker must not delay a relay-change event. It stops with the
+// stream, which ends when control forgets the call.
+func (p *Plane) watchModelGone(ctx context.Context, c *call, gone chan<- string) {
 	tick := time.NewTicker(modelGoneInterval)
 	defer tick.Stop()
 	for {
-		class, err := p.modelGone(ctx, id)
+		class, err := p.modelGone(ctx, c.id)
+		p.mu.Lock()
+		tracked := p.trackedLocked(c)
+		p.mu.Unlock()
+		if !tracked {
+			return // the class can be a later call's
+		}
 		if class != "" {
 			gone <- class
 			return
@@ -61,6 +68,5 @@ func (p *Plane) modelGone(ctx context.Context, id string) (string, error) {
 	if !ok {
 		return "", mediaworker.ErrNoModelBridge
 	}
-	status, err := worker.ModelBridgeStatus(id)
-	return status.Unavailable, err
+	return worker.ModelUnavailable(ctx, id)
 }

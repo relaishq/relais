@@ -717,7 +717,7 @@ func (p *Plane) relayHandlers(mux *http.ServeMux) {
 		watch, stop := context.WithCancel(r.Context())
 		defer stop()
 		gone := make(chan string, 1)
-		go p.watchModelGone(watch, id, gone)
+		go p.watchModelGone(watch, c, gone)
 		tick := time.NewTicker(100 * time.Millisecond)
 		defer tick.Stop()
 		var sent uint64
@@ -736,7 +736,7 @@ func (p *Plane) relayHandlers(mux *http.ServeMux) {
 				sent = e.Generation
 			}
 			p.mu.Lock()
-			terminal := c.terminal
+			terminal, tracked := c.terminal, p.trackedLocked(c)
 			p.mu.Unlock()
 			c.stateMu.Lock()
 			endedReason := c.relayEndReason
@@ -757,6 +757,9 @@ func (p *Plane) relayHandlers(mux *http.ServeMux) {
 				_, _ = fmt.Fprintf(w, "event: ended\ndata: %s\n\n", data)
 				_ = flush.Flush()
 				return
+			}
+			if !tracked {
+				return // another tenure has the call, which can live: no ended event
 			}
 			if time.Since(keepalive) >= 5*time.Second || first {
 				if _, err = io.WriteString(w, ": keepalive\n\n"); err != nil {

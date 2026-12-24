@@ -306,6 +306,7 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 			// lease and snapshot. Preserve that record for crash recovery.
 			current, getErr := p.store.Get(ctx, c.id)
 			if errors.Is(getErr, sessionstore.ErrEnded) {
+				c.hungUp.Store(true)
 				p.forget(c)
 			} else if errors.Is(getErr, sessionstore.ErrNotFound) {
 				c.rememberLease(lease)

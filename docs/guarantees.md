@@ -758,11 +758,13 @@ realtime model. The rows below are single runs or tests with a fake model, not a
 service level.
 
 **Model gone for good:** the caller stays connected, and the application gets a
-typed `model_unavailable` event with the failure class, **at least once**: once
-on each [event stream](api_reference.md) it opens while the call lives. The
-event follows a stored checkpoint, so it survives a planned move and a crash
-takeover, and the new owner starts no model. Without an open stream the
-application hears nothing. A store outage delays the event.
+typed `model_unavailable` event with the failure class, **at least once while the
+call lives**: once on each [event stream](api_reference.md) it opens. A call
+that ends within about one second after the class is stored can end without the
+event; the caller is gone then. The event follows a stored checkpoint, so it
+survives a planned move and a crash takeover, and the new owner starts no model.
+Without an open stream the application hears nothing. A store outage delays the
+event.
 
 | Case | Status | Evidence |
 | --- | --- | --- |

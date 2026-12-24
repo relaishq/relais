@@ -58,6 +58,7 @@ bearer authorization as call deletion. It returns `text/event-stream` with
 `deadline`. A reconnect receives the current pending event again; callers
 should deduplicate by generation. Comment keepalives arrive every five seconds.
 An `ended` event with a `reason` closes the stream on any terminal call outcome.
+A stream that closes without `ended` does not mean that the call ended.
 Any call can open the stream; a call without relay change gets no `relay-change`
 event. A call has one stream at a time; a second one gets `409`.
 
@@ -70,11 +71,12 @@ data: {"failure_class":"spend_budget"}
 ```
 
 `failure_class` is `auth`, `codec_unsupported`, `content`, `rejected` or
-`spend_budget` (the model failed and was retried until the call's budget was
-used). The caller stays connected in a silent call. End it with
-`DELETE /calls/{id}`, or keep it. Each stream sends the event once, and a new
-stream sends it again, so act on the first one. The stream's client must pass
-the event on if another part of the application ends calls.
+`spend_budget` (the call needed a new model session, and its budget was used: by
+retries, or already when a healthy call moved to another worker). The caller
+stays connected in a silent call. End it with `DELETE /calls/{id}`, or keep it.
+Each stream sends the event once, and a new stream sends it again, so act on the
+first one. The stream's client must pass the event on if another part of the
+application ends calls.
 
 A capable caller also posts a full restart offer to `POST /calls/{id}/ice-restart`
 without a `generation` query when ICE disconnects/fails, or inbound RTP/RTCP

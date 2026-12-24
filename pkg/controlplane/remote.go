@@ -100,15 +100,15 @@ func (w *RemoteWorker) Status(ctx context.Context) (mediaworker.WorkerStatus, er
 	return reply, err
 }
 
-func (w *RemoteWorker) ModelBridgeStatus(id string) (mediaworker.ModelBridgeStatus, error) {
+func (w *RemoteWorker) ModelUnavailable(ctx context.Context, id string) (string, error) {
 	var reply mediaworker.WorkerStatus
-	if err := privateapi.Do(context.Background(), remoteClient(w.Client), w.URL, http.MethodGet, "/status?agent-session="+url.QueryEscape(id), nil, &reply, mediaworker.RemoteErrors); err != nil {
-		return mediaworker.ModelBridgeStatus{}, err
+	if err := privateapi.Do(ctx, remoteClient(w.Client), w.URL, http.MethodGet, "/status?agent-session="+url.QueryEscape(id), nil, &reply, mediaworker.RemoteErrors); err != nil {
+		return "", err
 	}
 	if reply.AgentSession == nil || reply.AgentSession.Model == nil {
-		return mediaworker.ModelBridgeStatus{}, mediaworker.ErrNoModelBridge
+		return "", mediaworker.ErrNoModelBridge
 	}
-	return *reply.AgentSession.Model, nil
+	return reply.AgentSession.Model.Unavailable, nil
 }
 
 // Capture the source and recipient from the operation's lease and worker

@@ -425,9 +425,10 @@ the call by itself.
 `model_unavailable` with `{"failure_class": "<class>"}`: a class above that is
 not retryable, or `spend_budget`.
 
-- **At least once.** Each stream sends the event once. A stream opened later
-  sends it again, also after a move, a crash takeover or a control restart. No
-  event goes to a call that ended before a stream was open.
+- **At least once while the call lives.** Each stream sends the event once. A
+  stream opened later sends it again, also after a move, a crash takeover or a
+  control restart. A call that ends within about one second after the class is
+  stored can end without the event; the caller is gone then.
 - **Only a stored class.** The worker reports the class when its checkpoint
   holds it. The next owner restores the class, starts no model and reports the
   same class. After a crash before that checkpoint, the application has heard
