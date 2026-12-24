@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -95,10 +96,13 @@ func (p *storeProxy) forward(dst, src net.Conn) {
 	}
 }
 
-// Stall keeps every connection open and forwards nothing until Resume, as a
+// Stall keeps every connection open and forwards nothing until resume, as a
 // firewall that drops packets does: held bytes arrive later, like retransmits.
-func (p *storeProxy) Stall()  { p.flow.Lock() }
-func (p *storeProxy) Resume() { p.flow.Unlock() }
+// Only the first call of resume acts, so a test can also defer it.
+func (p *storeProxy) Stall() (resume func()) {
+	p.flow.Lock()
+	return sync.OnceFunc(p.flow.Unlock)
+}
 
 // admit tracks a dialed pair unless a cut began during the dial. The check is
 // under the same lock as Cut's close, so no pair outlives a cut.
@@ -279,8 +283,9 @@ func placeCall(t *testing.T, client *http.Client, s signalTestCluster, offer, id
 // through relay, worker, control and signal processes. For each fault the
 // shipped probe's numbers must reach exactly the expected set within
 // probeBound, so no other alarm sees it, and the support bundle must name the
-// cause. Failed activation is not part of the preview template and has no
-// drill here; TestControlBundleShowsTheAlertProbe covers a stopped probe.
+// cause. Two classes have no drill here: a stopped probe needs systemd, so
+// deploy/aws/tests/boot-test.py stops the shipped timer, and failed activation
+// is not part of the preview template.
 func TestDefaultAlertSignalDrills(t *testing.T) {
 	_, err := exec.LookPath("python3")
 	require.NoError(t, err, "the probe drill runs the shipped Python probe")
@@ -299,11 +304,16 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 		t.Helper()
 		awaitProbe(t, ctx, s.controlURL, state, class, fault, func(o probeOutput) bool { return maps.Equal(o, numbers) })
 	}
+	// named waits, because control writes its failure reports after the fact.
 	named := func(lines ...string) {
 		t.Helper()
-		bundle := drillBundle(t, ctx, s)
-		for _, line := range lines {
-			require.True(t, strings.Contains(bundle, line), "the support bundle does not have %q", line)
+		for deadline := time.Now().Add(probeBound); ; time.Sleep(100 * time.Millisecond) {
+			bundle := drillBundle(t, ctx, s)
+			missing := slices.DeleteFunc(slices.Clone(lines), func(line string) bool { return strings.Contains(bundle, line) })
+			if len(missing) == 0 {
+				return
+			}
+			require.True(t, time.Now().Before(deadline), "the support bundle does not have %q", missing)
 		}
 	}
 	await("baseline", time.Now())
@@ -320,34 +330,31 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	// others the connections are closed and the first answer is final. A replay
 	// is not counted again.
 	fault := time.Now()
-	workersStore.Stall()
+	resumeWorkers := workersStore.Stall()
+	defer resumeWorkers()
 	for i := range 5 {
 		if i == 1 {
-			workersStore.Resume()
+			resumeWorkers()
 			workersStore.Cut()
 		}
 		resp, body := placeCall(t, caller, s, offer, "")
 		require.Equal(t, http.StatusConflict, resp.StatusCode, body)
 		require.Contains(t, body, `"create_failed"`)
-		resp, body = placeCall(t, caller, s, offer, resp.Header.Get(requestIDHeader))
+		id := resp.Header.Get(requestIDHeader)
+		require.NotEmpty(t, id)
+		resp, body = placeCall(t, caller, s, offer, id)
 		require.Equal(t, http.StatusConflict, resp.StatusCode, body)
+		require.Contains(t, body, `"create_failed"`, "a replay gets the first answer")
+		require.Equal(t, id, resp.Header.Get(requestIDHeader))
 	}
 	numbers["CallSetupFailures15m"] = 5
 	await("call setup failures", fault)
 	named("warning: call setup failed reason=create_failed worker=", "warning: session create failed reason=store")
 	workersStore.Restore()
 
-	// Relay redundancy missing: one of the two relays stops.
-	fault = time.Now()
-	s.relayTwo.Stop()
-	numbers["RelayRedundancy"] = 0
-	await("relay redundancy missing", fault)
-	named(`"class":"relay_lost"`, `"lost": true`)
-
-	// Every worker full, while the relay is still missing: two calls through
-	// the public signal path take both slots and the third is refused. The
-	// saved refusal period is 15 minutes old, so the real refusal takes the
-	// number to the alarm's threshold.
+	// Every worker full: two calls through the public signal path take both
+	// slots and the third is refused. The saved refusal period is 15 minutes
+	// old, so the real refusal takes the number to the alarm's threshold.
 	var calls []string
 	for range 2 {
 		resp, body := placeCall(t, caller, s, offer, "")
@@ -364,7 +371,7 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, body)
 	require.Contains(t, body, `"at_capacity"`)
 	numbers["CapacityRefusalMinutes"] = 15
-	await("every worker full with one relay lost", fault)
+	await("every worker full", fault)
 	named(`"class":"call_refused_at_capacity"`, `"demand": 2`, `"worker_call_cap": 1`)
 	state = healthy
 	delete(numbers, "CapacityRefusalMinutes")
@@ -373,18 +380,26 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 		require.Less(t, resp.StatusCode, 300, body)
 	}
 
+	// Relay redundancy missing: one of the two relays stops.
+	fault = time.Now()
+	s.relayTwo.Stop()
+	numbers["RelayRedundancy"] = 0
+	await("relay redundancy missing", fault)
+	named(`"class":"relay_lost"`, `"lost": true`)
+
 	// Store requirement not met: control alone loses the store, with dropped
 	// packets. It also stops serving, and what it knows of workers and relays
 	// is stale: those numbers are left out, which their alarms ignore.
 	fault = time.Now()
-	controlStore.Stall()
+	resumeControl := controlStore.Stall()
+	defer resumeControl()
 	numbers["StoreLeaseHealthy"], numbers["ControlServing"] = 0, 0
 	delete(numbers, "PlaceableWorkers")
 	delete(numbers, "RelayRedundancy")
 	await("store unavailable", fault)
 	named(`"class":"control_store_unavailable"`)
 	fault = time.Now()
-	controlStore.Resume()
+	resumeControl()
 	numbers["StoreLeaseHealthy"], numbers["ControlServing"] = 1, 1
 	numbers["PlaceableWorkers"], numbers["RelayRedundancy"] = 2, 0
 	await("store recovered", fault)

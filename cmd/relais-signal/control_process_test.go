@@ -112,7 +112,9 @@ func startSignalTestClusterStore(t *testing.T, ctx context.Context, relaySet boo
 	manager := &clusterprocess.Manager{}
 	t.Cleanup(func() { manager.Stop(false) })
 	// Fresh namespace and synthetic encryption key belong to this test only.
-	env := append(os.Environ(), "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX=control-process:"+filepath.Base(filepath.Dir(dir))+":", "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
+	// Its failures are reported to the log, whatever this machine's settings are.
+	env := append(os.Environ(), "RELAIS_FAILURE_REPORT=log", "RELAIS_FAILURE_REPORT_OFF_FILE="+filepath.Join(dir, "failure-report-off"),
+		"RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX=control-process:"+filepath.Base(filepath.Dir(dir))+":", "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+strings.Repeat("00", 32))
 	var extra []string // settings for the processes started next
 	start := func(name string, args ...string) (*clusterprocess.Child, clusterprocess.Ready) {
 		child, err := manager.Start(dir, name, append(env, extra...), args...)
