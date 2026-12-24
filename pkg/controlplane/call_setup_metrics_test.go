@@ -286,6 +286,34 @@ func TestSetupCountersCountCreateThatReachedNoWorker(t *testing.T) {
 	}
 }
 
+// The worker client reports a create that it did not send. That is a failed
+// setup, unless it did not send it because the caller had just hung up.
+func TestSetupCountersSkipHangupBeforeTheSend(t *testing.T) {
+	for _, hungUp := range []bool{false, true} {
+		t.Run(map[bool]string{false: "caller waited", true: "caller hung up"}[hungUp], func(t *testing.T) {
+			store := sessionstore.NewMemory()
+			w, in := newWakeCreateWorker(t, store)
+			p := controlForWakeTest(t, store, w)
+			ctx, hangUp := context.WithCancel(t.Context())
+			defer hangUp()
+			p.workers["a"].worker = lostReplyWorker{w, func() error {
+				if hungUp {
+					hangUp()
+				}
+				return errors.Join(ErrCreateNotSent, ctx.Err())
+			}}
+			key := mediaworker.NewCreateKey()
+			_, err := p.publicCreate(ctx, key, in)
+			require.Error(t, err)
+			require.NoError(t, p.reconcileCreates(t.Context()))
+			intent, err := p.loadCreateIntent(t.Context(), p.restart.guard.Load().lease, key)
+			require.NoError(t, err)
+			require.Equal(t, "not_sent", intent.Disposition)
+			require.Equal(t, map[bool]uint64{false: 1, true: 0}[hungUp], p.metrics.setupFailed.Load())
+		})
+	}
+}
+
 func captureLog(t *testing.T) *syncBuffer {
 	out, saved, flags := &syncBuffer{}, log.Writer(), log.Flags()
 	log.SetOutput(out)

@@ -697,7 +697,7 @@ The lines hold no offer, key, call ID or error text.
 | `draining`, `capacity` | The worker was draining, or its table of recent creates was full |
 | `not_sent` | Control could not hand the call to the worker, or the worker refused control's authority |
 | `expired`, `conflict` | The attempt or its answer was too late, or it was for another worker process or offer |
-| `recovered` | The worker died before it answered, and control ended what it had started |
+| `recovered` | The worker died before it answered, so the caller got no answer from this attempt |
 | `not_admitted` | No worker ever got the call. Control knows this only after the attempt has expired, so the line can come more than six minutes late |
 | `relay_unsupported`, `relay_confirmation` | The worker does not support the relay change that the caller asked for, or control could not confirm it |
 | `ended_by_control` | An earlier request or control process decided to end the call. If it was cut off before it wrote its own line, the cause is not known |
