@@ -23,7 +23,7 @@ STACK = 'relais-offline'  # the name resolve() uses
 EMAIL, TOPIC = 'ops@example.org', 'arn:aws:sns:us-east-1:' + '0' * 12 + ':ops'
 CUSTOM_WORKER = {'WorkerArtifactURL': 'https://artifacts.example.org/worker', 'WorkerArtifactSHA256': 'a' * 64}
 ALARMS = {'ControlUnavailableAlarm', 'NoReadyWorkerAlarm', 'RelayRedundancyMissingAlarm',
-          'StoreRequirementAlarm', 'CallSetupFailuresAlarm', 'AlertSignalMissingAlarm'}
+          'StoreRequirementAlarm', 'CallSetupFailuresAlarm', 'CapacityRefusalsAlarm', 'AlertSignalMissingAlarm'}
 # AWS gives one example of how far back it looks past missing points: 5 for 3
 # evaluation periods. It publishes no rule for other lengths.
 EXTRA_RANGE = 2
@@ -46,21 +46,25 @@ class Deployment:
 
     def __init__(self):
         self.now, self.start, self.totals, self.history = 1.8e9 + 30, 1.8e9 - 7200, [0, 0], None
+        self.refused, self.placed, self.refusals = 0, 0, None
 
     def minute(self, state='serving', workers=2, store=1, stale=0, failed=0, scrape=True,
-               host=True, delivered=True, restart=False, replaced=False, old_release=False):
+               host=True, delivered=True, restart=False, replaced=False, old_release=False, refused=0, placed=1):
         """Return the data CloudWatch receives in this minute."""
         self.now += 60
         if restart or replaced:
             self.start, self.totals = self.now - 20, [0, 0]
+            self.refused = self.placed = 0
         if replaced:
-            self.history = None
-        self.totals = [self.totals[0] + failed, self.totals[1] + 1]
+            self.history = self.refusals = None
+        self.totals = [self.totals[0] + failed, self.totals[1] + placed]
+        self.refused, self.placed = self.refused + refused, self.placed + placed
         if not host:
             return []
         metrics = None
         if state is not None and scrape:
-            metrics = {alerts.POOL_STALE: stale, alerts.READY_WORKERS: workers}
+            metrics = {alerts.POOL_STALE: stale, alerts.READY_WORKERS: workers,
+                       alerts.REFUSED: self.refused, alerts.PLACED: self.placed}
             if not old_release:
                 metrics |= {alerts.STORE_LEASE: store, alerts.START: self.start,
                             **dict(zip(alerts.COUNTERS.values(), self.totals))}
@@ -68,6 +72,10 @@ class Deployment:
         if current is not None:
             self.history = alerts.observe(self.history, current, self.now)
         values = {**alerts.sample(state, metrics, True), **alerts.setup_gauges(self.history, current is not None, self.now)}
+        refusals = alerts.observe_refusals(self.refusals, metrics, self.now)
+        if refusals is not None:
+            values |= alerts.refusal_gauge(self.refusals, refusals)
+            self.refusals = refusals
         return alerts.metric_data(STACK, values) if delivered else []
 
 
@@ -79,6 +87,9 @@ ONE_RELAY = {'state': 'relay_redundancy_missing'}
 STORE_DOWN = {'state': 'control_unavailable', 'store': 0, 'stale': 1}
 HOST_GONE = {'host': False}
 SETUP_FAILED = {'failed': 1}
+FULL = {'refused': 3, 'placed': 0}  # every worker is ready and at its cap
+FULL_UNSEEN = {'placed': 0}  # the same, while nobody calls
+CHURN = {'refused': 3}  # a call ends, another takes its place, the rest are refused
 
 # Every setting that decides when an alarm fires: metric, statistic, comparison,
 # threshold, period, evaluated periods, breaching periods, missing data, warm-up.
@@ -89,6 +100,7 @@ SETTINGS = {
     'RelayRedundancyMissingAlarm': ('RelayRedundancy', 'Maximum', BELOW, 1, 60, 15, 15, 'ignore', None),
     'StoreRequirementAlarm': ('StoreLeaseHealthy', 'Maximum', BELOW, 1, 60, 6, 6, 'ignore', None),
     'CallSetupFailuresAlarm': ('CallSetupFailures15m', 'Maximum', AT_LEAST, 5, 60, 1, 1, 'ignore', None),
+    'CapacityRefusalsAlarm': ('CapacityRefusalMinutes', 'Maximum', AT_LEAST, 15, 60, 1, 1, 'ignore', None),
     'AlertSignalMissingAlarm': ('ProbeHeartbeat', 'Sum', BELOW, 1, 60, 6, 6, 'breaching', 15),
 }
 KNOWN_PROPERTIES = {'AlarmDescription', 'Namespace', 'MetricName', 'Dimensions', 'Statistic', 'ComparisonOperator',
@@ -178,6 +190,7 @@ class AlarmTest(unittest.TestCase):
             'relay redundancy missing': (ONE_RELAY, {'RelayRedundancyMissingAlarm': 15}),
             'store requirement not met': (STORE_DOWN, {'StoreRequirementAlarm': 6, 'ControlUnavailableAlarm': 6}),
             'repeated call setup failures': (SETUP_FAILED, {'CallSetupFailuresAlarm': 5}),
+            'every worker full': (FULL, {'CapacityRefusalsAlarm': 16}),
             'control host or probe gone': (HOST_GONE, {'AlertSignalMissingAlarm': 6 + EXTRA_RANGE}),
         }
         self.assertEqual({n for _, names in cases.values() for n in names}, ALARMS)
@@ -187,7 +200,7 @@ class AlarmTest(unittest.TestCase):
 
     def test_a_fault_one_minute_too_short_does_not_fire(self):
         for fault, minutes in ((CONTROL_DOWN, 5), (NO_WORKER, 5), (STORE_DOWN, 5), (ONE_RELAY, 14),
-                               (HOST_GONE, 5), (SETUP_FAILED, 4)):
+                               (HOST_GONE, 5), (SETUP_FAILED, 4), (FULL, 15)):
             self.assertEqual(fired([fault] * minutes + [HEALTHY] * 30), {})
 
     def test_normal_operations_do_not_fire(self):
@@ -201,6 +214,14 @@ class AlarmTest(unittest.TestCase):
             'the probe misses single minutes': [HOST_GONE, HEALTHY] * 20,
             # Two workers with the default cap of two calls, each lost once in 15 minutes.
             'a failure every five minutes': ([SETUP_FAILED] + [HEALTHY] * 4) * 16,
+            'a burst that finds room': [FULL] * 3,
+            'a burst every ten minutes, with room between': ([FULL] * 2 + [HEALTHY] * 8) * 6,
+            'full workers while nobody is refused': [FULL_UNSEEN] * 60,
+            # The worker unit stops within 15 s; readiness of the restarted one may take 180 s.
+            'planned drain with the other worker full': [{**FULL, 'workers': 1}] * 4,
+            # Boot waits up to 180 s for readiness and 180 s for a test call.
+            'one worker replaced with the other full': [{**FULL, 'workers': 1}] * 6,
+            'the same with twice the time': [{**FULL, 'workers': 1}] * 12,
             'setups in flight on two replaced workers': [{'failed': 2}] + [HEALTHY] * 5 + [{'failed': 2}],
         }
         for name, minutes in cases.items():
@@ -220,6 +241,27 @@ class AlarmTest(unittest.TestCase):
         # One lost publication delays the alarm but does not hide it.
         minutes = [{'failed': 4}] + [HEALTHY] * 13 + [{'failed': 1, 'delivered': False}] + [HEALTHY] * 10
         self.assertEqual(fired(minutes), {'CallSetupFailuresAlarm': 16})
+
+    def test_a_full_pool_fires_with_churn_or_few_callers(self):
+        self.assertEqual(fired([CHURN] * 40), {'CapacityRefusalsAlarm': 16})
+        # Refusals up to 5 minutes apart are one period, even while calls get in.
+        self.assertEqual(fired(([CHURN] + [HEALTHY] * 3) * 10), {'CapacityRefusalsAlarm': 17})
+        # When nobody gets in, one refused caller every 8 minutes is enough.
+        self.assertEqual(fired(([FULL] + [FULL_UNSEEN] * 7) * 5), {'CapacityRefusalsAlarm': 17})
+
+    def test_a_full_pool_fires_once_and_clears_once(self):
+        properties = alarms()['CapacityRefusalsAlarm']
+        interruptions = {'none': {}, 'publish refused': {'delivered': False}, 'control unreadable': {'scrape': False},
+                         'control restarted': {'restart': True}, 'host gone': HOST_GONE}
+        for name, minute in interruptions.items():
+            for start in range(0, 50, 7):
+                minutes = [HEALTHY] * 10 + [FULL] * 30 + [HEALTHY] * 30
+                minutes[start + 10:start + 14] = [{**m, **minute} for m in minutes[start + 10:start + 14]]
+                with self.subTest(name, start=start):
+                    self.assertEqual(changes(run(properties, play(minutes))), [UNKNOWN, OK, ALARM, OK])
+        # Silence neither clears nor raises it.
+        self.assertEqual(changes(run(properties, play([HEALTHY] * 10 + [FULL] * 20 + [HOST_GONE] * 60))), [UNKNOWN, OK, ALARM])
+        self.assertEqual(changes(run(properties, play([HEALTHY] * 10 + [FULL] * 10 + [HOST_GONE] * 60))), [UNKNOWN, OK])
 
     def test_a_missed_minute_does_not_reset_a_fault(self):
         self.assertEqual(fired([CONTROL_DOWN] * 3 + [HOST_GONE] + [CONTROL_DOWN] * 3 + [HEALTHY] * 20), {'ControlUnavailableAlarm': 7})

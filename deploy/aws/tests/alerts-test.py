@@ -30,15 +30,17 @@ CALL_ID = 'c0ffee00-call-id'
 OLD_START = 1.7e9  # a control that started long before any baseline
 
 
-def metrics_text(failed=2, answered=7, start=OLD_START, extra=''):
+def metrics_text(failed=2, answered=7, start=OLD_START, refused=4, placed=99, extra=''):
     return f"""# HELP relais_control_call_setups_total Public call setups by final result.
 # TYPE relais_control_call_setups_total counter
 relais_control_call_setups_total{{outcome="answered"}} {answered}
 relais_control_call_setups_total{{outcome="failed"}} {failed}
-relais_control_calls_total 99
+relais_control_calls_total {placed}
 relais_control_pool_sample_stale 0
 relais_control_pool_workers{{state="draining"}} 0
 relais_control_pool_workers{{state="ready"}} 2
+relais_control_refusals_total{{reason="at_capacity"}} {refused}
+relais_control_refusals_total{{reason="no_target"}} 6
 relais_control_start_time_seconds {start!r}
 relais_control_store_lease_healthy 1
 relais_test_private_labels{{address="10.42.0.10:24780",call="{CALL_ID}"}} 1
@@ -46,8 +48,10 @@ relais_test_private_labels{{address="10.42.0.10:24780",call="{CALL_ID}"}} 1
 
 
 ALLOWED = {'ProbeHeartbeat', 'ControlServing', 'RelayRedundancy', 'PlaceableWorkers',
-           'StoreLeaseHealthy', 'CallSetupFailures15m', 'CallSetupSuccesses15m', 'CallSetupCountKnown'}
+           'StoreLeaseHealthy', 'CallSetupFailures15m', 'CallSetupSuccesses15m', 'CallSetupCountKnown',
+           'CapacityRefusalMinutes'}
 FAILURES, SUCCESSES, KNOWN = 'CallSetupFailures15m', 'CallSetupSuccesses15m', 'CallSetupCountKnown'
+REFUSAL_MINUTES = 'CapacityRefusalMinutes'
 RESTARTED = 'relais-alerts: call setup count incomplete: observation restarted\n'
 HEALTHY = {'ProbeHeartbeat': 1, 'ControlServing': 1, 'RelayRedundancy': 1, 'PlaceableWorkers': 2, 'StoreLeaseHealthy': 1}
 FAKE_AWS = """#!{python}
@@ -179,12 +183,31 @@ class ProbeTest(unittest.TestCase):
         for argv in calls:
             self.assert_numbers_only(json.dumps(argv))
         self.assertEqual(self.published(calls[0]), {**HEALTHY, KNOWN: 0}, 'an old control seen for the first time: unknown, not zero')
-        self.assertEqual(self.published(calls[1]), {**HEALTHY, KNOWN: 1, FAILURES: 3, SUCCESSES: 2})
+        self.assertEqual(self.published(calls[1]), {**HEALTHY, KNOWN: 1, FAILURES: 3, SUCCESSES: 2, REFUSAL_MINUTES: 0})
         # The saved history holds numbers and nothing else.
         history = self.history()
         self.assertEqual(set(history), {'start', 'at', 'since', 'minutes', FAILURES, SUCCESSES})
         self.assertRegex(json.dumps([*history.values()]), r'^[-0-9.e+, \[\]]+$')
         self.assertEqual((history['start'], history[FAILURES], history[SUCCESSES]), (OLD_START, 5, 9))
+        self.assertEqual(json.loads((self.state / 'refusals.json').read_text()),
+                         {'refused': 4, 'placed': 99, 'first': 0, 'last': 0, 'room': 0})
+
+    def test_refusals_are_published_as_minutes(self):
+        now = round(time.time())
+        path = self.state / 'refusals.json'
+        path.write_text(json.dumps({'refused': 4, 'placed': 99, 'first': now - 900, 'last': now - 60, 'room': 0}))
+        self.probe()
+        self.assertEqual(self.last()[REFUSAL_MINUTES], 14)
+        self.control.metrics = metrics_text(refused=5).encode()
+        before = path.read_text()
+        dry = {e['MetricName']: e['Value'] for e in json.loads(self.probe('--dry-run').stdout)['MetricData']}
+        self.assertEqual((dry[REFUSAL_MINUTES], path.read_text()), (15, before))
+        self.probe()
+        self.assertEqual(self.last()[REFUSAL_MINUTES], 15)
+        self.assert_numbers_only(json.dumps(self.calls()))
+        self.control.truncated.add('/metrics')
+        self.probe()
+        self.assertNotIn(REFUSAL_MINUTES, self.last(), 'unknown is not zero')
 
     def test_single_relay_deployment_publishes_no_redundancy(self):
         self.probe(RELAY_TWO_PRIVATE='')
@@ -240,7 +263,7 @@ class ProbeTest(unittest.TestCase):
         finally:
             self.state.chmod(0o700)
         for result, argv in zip(results, self.calls()):
-            self.assertEqual(result.stderr, 'relais-alerts: counter state not saved\n')
+            self.assertEqual(result.stderr, 'relais-alerts: counter state not saved\n' * 2, 'one line per file')
             self.assertEqual(self.published(argv)[FAILURES], 3)
         self.probe()
         self.assertEqual(self.last()[FAILURES], 3)
@@ -472,6 +495,69 @@ class SetupCountTest(unittest.TestCase):
         self.later(60, failed=3)
         self.total[0] -= 2
         self.assertEqual(self.later(60), {KNOWN: 0})
+
+
+class RefusalTest(unittest.TestCase):
+    """The refusal period over a simulated clock."""
+
+    def setUp(self):
+        self.now, self.refused, self.placed, self.state = 1.8e9, 40, 900, None
+        self.assertEqual(self.later(0), {}, 'old refusals have no known time')
+        self.assertEqual(self.minutes(1), 0)
+
+    def later(self, minutes, refused=0, placed=0):
+        self.now, self.refused, self.placed = self.now + minutes * 60, self.refused + refused, self.placed + placed
+        previous = self.state
+        self.state = alerts.observe_refusals(previous, {alerts.REFUSED: self.refused, alerts.PLACED: self.placed}, self.now)
+        return alerts.refusal_gauge(previous, self.state)
+
+    def minutes(self, minutes, **counts):
+        return self.later(minutes, **counts)[REFUSAL_MINUTES]
+
+    def test_the_time_runs_from_the_first_refusal_to_the_latest(self):
+        self.assertEqual([self.minutes(1, refused=r) for r in (9, 0, 1, 0)], [0, 0, 2, 2])
+
+    def test_room_ends_the_period_after_five_minutes(self):
+        self.minutes(1, refused=1)
+        self.assertEqual(self.minutes(3, refused=1), 3)
+        self.assertEqual([self.minutes(1, placed=1) for _ in range(5)], [3, 3, 3, 3, 0])
+        self.assertEqual(self.minutes(1, refused=1), 0, 'a new period')
+
+    def test_without_a_placed_call_the_period_lasts_fifteen_minutes(self):
+        self.minutes(1, refused=1)
+        self.assertEqual(self.minutes(14, refused=1), 14)
+        self.assertEqual((self.minutes(14), self.minutes(1)), (14, 0))
+
+    def test_control_restart_continues_the_period(self):
+        self.minutes(1, refused=1)
+        self.minutes(4, refused=1)
+        self.refused = self.placed = 0
+        self.assertEqual(self.minutes(1), 4)
+        self.refused = self.placed = 0
+        self.assertEqual(self.minutes(1, refused=2), 6)
+
+    def test_clock_step_back_leaves_no_period_in_the_future(self):
+        self.minutes(1, refused=1)
+        self.minutes(4, refused=1)
+        self.assertEqual(self.minutes(-60, refused=1), 0)
+        self.assertEqual(self.minutes(2, refused=1), 2)
+
+    def test_missing_counters_are_unknown(self):
+        for metrics in (None, {alerts.REFUSED: 1}, {alerts.PLACED: 1}):
+            self.assertIsNone(alerts.observe_refusals(self.state, metrics, self.now))
+
+    def test_corrupt_state_is_no_period(self):
+        good = {'refused': 4, 'placed': 99, 'first': 1, 'last': 2, 'room': 1}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'refusals.json'
+            self.assertIsNone(alerts.load_refusals(path))
+            path.write_text(json.dumps(good))
+            self.assertEqual(alerts.load_refusals(path), good)
+            bad = [{**good, **change} for change in ({'extra': 1}, {'first': None}, {'last': -1}, {'refused': 1.5}, {'placed': 10 ** 350})]
+            for text in ('', '[]', '7', *map(json.dumps, bad)):
+                with self.subTest(text[:80]):
+                    path.write_text(text)
+                    self.assertIsNone(alerts.load_refusals(path))
 
 
 class UnitTest(unittest.TestCase):

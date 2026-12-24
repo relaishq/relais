@@ -14,6 +14,10 @@ part of the window was not observed (control restarted, or could not be read),
 CallSetupCountKnown is 0 and the counts are left out, never zero. Failures that
 reach the alarm's threshold by themselves are still published. A dry run never
 writes the state.
+
+CapacityRefusalMinutes is how long control has been refusing new calls because
+no worker had room: the time from the first refusal to the latest one, or 0
+after calls found room again. STATE_DIRECTORY holds this too.
 """
 import http.client
 import ipaddress
@@ -43,14 +47,21 @@ START = 'relais_control_start_time_seconds'
 READY_WORKERS = 'relais_control_pool_workers{state="ready"}'
 POOL_STALE = 'relais_control_pool_sample_stale'
 STORE_LEASE = 'relais_control_store_lease_healthy'
+REFUSED = 'relais_control_refusals_total{reason="at_capacity"}'
+PLACED = 'relais_control_calls_total'
 # Only these families are read; a malformed or repeated sample of one of them
 # makes the whole scrape unknown. Other families are not parsed.
-FAMILIES = {SETUPS, START, 'relais_control_pool_workers', POOL_STALE, STORE_LEASE}
+FAMILIES = {SETUPS, START, 'relais_control_pool_workers', POOL_STALE, STORE_LEASE, 'relais_control_refusals_total', PLACED}
 WINDOW = 15  # minutes
 # 15 minutes can touch 16 clock minutes. One more keeps a count that reaches the
 # threshold in at least two samples, so one lost publication does not hide it.
 KEPT = WINDOW + 2
 ALARM_FAILURES = 5  # CallSetupFailuresAlarm's threshold in preview.yaml
+# Refusals are over when this long passed without one: 5 minutes if a call was
+# placed since, because a busy full pool also places a call whenever one ends.
+# Without a placed call nothing shows that there is room, so callers who try
+# rarely still count as one period.
+ROOM_FOUND, NOBODY_CALLED = 5 * 60, 15 * 60  # seconds
 
 
 def log(message):
@@ -102,7 +113,7 @@ def flag(value):
 
 # Each value read must be in its domain, or the scrape is unknown.
 DOMAINS = {COUNTERS[FAILURES]: whole, COUNTERS[SUCCESSES]: whole,
-           START: lambda v: math.isfinite(v) and v > 0, READY_WORKERS: whole,
+           REFUSED: whole, PLACED: whole, START: lambda v: math.isfinite(v) and v > 0, READY_WORKERS: whole,
            POOL_STALE: flag, STORE_LEASE: flag}
 
 
@@ -217,6 +228,49 @@ def setup_gauges(history, scraped, now):
     return {'CallSetupCountKnown': 0}
 
 
+def load_refusals(path):
+    """Return the saved refusal period, or None when it is absent or malformed."""
+    try:
+        data = json.loads(path.read_text())
+        if set(data) != {'refused', 'placed', 'first', 'last', 'room'} or not all(map(whole, data.values())):
+            return None
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
+    return data
+
+
+def observe_refusals(previous, metrics, now):
+    """Return the refusal period after one scrape, or None without both counters.
+
+    `first` and `last` are when refusals were seen, 0 for none; `room` is 1
+    when a call was placed after `last`. A counter below its saved value
+    restarted with control: all it counts is new.
+    """
+    if metrics is None or REFUSED not in metrics or PLACED not in metrics:
+        return None
+    now, refused, placed = round(now), int(metrics[REFUSED]), int(metrics[PLACED])
+    first = last = room = 0
+    if previous is not None:
+        # A clock that stepped back must not leave a period in the future.
+        first, last, room = min(previous['first'], now), min(previous['last'], now), previous['room']
+        if now - last >= (ROOM_FOUND if room else NOBODY_CALLED):
+            first = last = room = 0
+        if refused < previous['refused'] or placed < previous['placed']:
+            previous = {'refused': 0, 'placed': 0}
+        if refused > previous['refused']:
+            first, last, room = first or now, now, 0
+        elif last and placed > previous['placed']:
+            room = 1
+    return {'refused': refused, 'placed': placed, 'first': first, 'last': last, 'room': room}
+
+
+def refusal_gauge(previous, refusals):
+    # The first scrape cannot tell when its refusals happened.
+    if previous is None:
+        return {}
+    return {'CapacityRefusalMinutes': round((refusals['last'] - refusals['first']) / 60)}
+
+
 def sample(state, metrics, relay_pair):
     """Return metric name -> number; an unknown value is left out."""
     values = {'ProbeHeartbeat': 1}
@@ -307,6 +361,13 @@ def run(argv, environ):
         if not dry_run and path is not None:
             save_history(path, history)
     values.update(setup_gauges(history, current is not None, now))
+    refusals_path = Path(state_dir) / 'refusals.json' if state_dir else None
+    previous = load_refusals(refusals_path) if refusals_path is not None else None
+    refusals = observe_refusals(previous, metrics, now)
+    if refusals is not None:
+        values.update(refusal_gauge(previous, refusals))
+        if not dry_run and refusals_path is not None:
+            save_history(refusals_path, refusals)
     data = metric_data(stack, values)
     if dry_run:
         print(json.dumps({'Namespace': NAMESPACE, 'MetricData': data}, sort_keys=True))

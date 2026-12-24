@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
@@ -451,4 +453,44 @@ func TestWorkerCapRetainedMoveAtBudget(t *testing.T) {
 	leases, err := p.store.ListByWorker(ctx, b.OwnerID())
 	require.NoError(t, err)
 	require.Len(t, leases, 1)
+}
+
+// What a full pool shows to the default alerts: only the refusal counter and
+// the failure report move. Health, ready workers and setup outcomes do not.
+// Drain moves that find no room are not refused calls.
+func TestFullPoolRefusalSignals(t *testing.T) {
+	p, _, _, _ := setup(t)
+	p.config.WorkerCallCap = 1
+	reports := &syncBuffer{}
+	p.config.Failures = failurereport.New(failurereport.Config{Log: log.New(reports, "", 0)})
+	go p.config.Failures.Run(t.Context())
+	server := httptest.NewServer(p.Handler())
+	defer server.Close()
+	for range 2 {
+		require.Equal(t, http.StatusCreated, postOffer(t, server.URL+"/calls", false))
+	}
+	resp, err := http.Post(server.URL+"/calls", "application/sdp", strings.NewReader("offer"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, resp.Body.Close()) }()
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	require.Equal(t, "1", resp.Header.Get("Retry-After"))
+	var refusal struct{ Code string }
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&refusal))
+	require.Equal(t, "at_capacity", refusal.Code)
+	_, err = p.Drain(t.Context(), "a")
+	require.ErrorIs(t, err, ErrAtCapacity)
+
+	require.Equal(t, Serving, p.health(t.Context()).State)
+	require.NoError(t, p.SamplePool(t.Context()))
+	body := planeMetricsBody(p)
+	for _, line := range []string{
+		`relais_control_refusals_total{reason="at_capacity"} 1`,
+		"relais_control_calls_total 2",
+		`relais_control_pool_workers{state="ready"} 1`, // b; a is draining
+		`relais_control_call_setups_total{outcome="failed"} 0`,
+	} {
+		require.Contains(t, body, "\n"+line+"\n")
+	}
+	refused := `"class":"` + string(failurereport.CallRefusedAtCapacity) + `"`
+	require.Eventually(t, func() bool { return strings.Contains(reports.String(), refused) }, 5*time.Second, 10*time.Millisecond)
 }

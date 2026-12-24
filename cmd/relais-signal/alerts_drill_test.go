@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -212,7 +214,7 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	s := startSignalTestClusterStore(t, ctx, true, func(addr string) string {
 		proxy = newStoreProxy(t, addr)
 		return proxy.listener.Addr().String()
-	})
+	}, "-worker-call-cap", "1")
 	state := t.TempDir()
 	start := time.Now()
 	baseline := awaitProbe(t, ctx, s.controlURL, state, "baseline", start, func(o probeOutput) bool {
@@ -221,11 +223,43 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	})
 	require.Len(t, baseline, 6, "every state is known, and an incomplete setup count is left out: %v", baseline)
 
+	// Every worker full: two calls through the public signal path take both
+	// slots and the third is refused. The saved refusal period is 15 minutes
+	// old, so the real refusal takes the number to the alarm's threshold. No
+	// other class's number moves.
+	offer, err := os.ReadFile("../../pkg/callharness/testdata/chrome-offer.sdp")
+	require.NoError(t, err)
+	caller := &http.Client{Transport: authenticatedTransport{base: s.transport}, Timeout: 10 * time.Second}
+	var calls []string
+	for range 2 {
+		resp, body := request(t, caller, http.MethodPost, s.signalURL+"/calls", string(offer), "")
+		require.Equal(t, http.StatusCreated, resp.StatusCode, body)
+		calls = append(calls, resp.Header.Get("Location"))
+	}
+	full := t.TempDir()
+	now := time.Now().Unix()
+	require.NoError(t, os.WriteFile(filepath.Join(full, "refusals.json"), fmt.Appendf(nil,
+		`{"refused": 0, "placed": 2, "first": %d, "last": %d, "room": 0}`, now-900, now-60), 0o600))
+	require.True(t, runAlertProbe(t, ctx, s.controlURL, full).is("CapacityRefusalMinutes", 14))
+	fault := time.Now()
+	resp, body := request(t, caller, http.MethodPost, s.signalURL+"/calls", string(offer), "")
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, body)
+	require.Contains(t, body, `"at_capacity"`)
+	refused := awaitProbe(t, ctx, s.controlURL, full, "every worker full", fault, func(o probeOutput) bool {
+		return o.is("CapacityRefusalMinutes", 15)
+	})
+	delete(refused, "CapacityRefusalMinutes")
+	require.Equal(t, baseline, refused, "no other alarm sees a full deployment")
+	for _, call := range calls {
+		resp, body := request(t, caller, http.MethodDelete, s.signalURL+call, "", "")
+		require.Less(t, resp.StatusCode, 300, body)
+	}
+
 	// Repeated call setup failures: refusals stored as each call's outcome.
 	// Signal rejects an offer no worker supports before control sees it, so
 	// these go to control's reserved-call API, the hop signal itself uses. A
 	// same-ID retry replays the stored refusal and is not counted again.
-	fault := time.Now()
+	fault = time.Now()
 	for range 5 {
 		call := controlplane.ReservedCall{Key: mediaworker.NewCreateKey(), Input: controlplane.CreateInput{Caller: "drill", Offer: "v=0\r\n"}, Deadline: time.Now().Add(10 * time.Second)}
 		for range 2 {
@@ -256,9 +290,6 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 
 	// Retryable refusals are not setup failures: three valid offers through
 	// the public signal path find no worker, and the count stays at 5.
-	offer, err := os.ReadFile("../../pkg/callharness/testdata/chrome-offer.sdp")
-	require.NoError(t, err)
-	caller := &http.Client{Transport: authenticatedTransport{base: s.transport}, Timeout: 10 * time.Second}
 	for range 3 {
 		resp, body := request(t, caller, http.MethodPost, s.signalURL+"/calls", string(offer), "")
 		require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "a refused call setup: %s", body)
@@ -288,7 +319,7 @@ func TestDefaultAlertSignalDrills(t *testing.T) {
 	})
 	require.Equal(t, probeOutput{"ProbeHeartbeat": 1, "ControlServing": 0, "CallSetupCountKnown": 0}, gone, "nothing else is known without control")
 	client := &http.Client{Transport: s.transport, Timeout: 5 * time.Second}
-	resp, body := request(t, client, "GET", s.signalURL+"/health", "", "")
+	resp, body = request(t, client, "GET", s.signalURL+"/health", "", "")
 	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "the load-balancer alarm sees the same fault")
 	require.JSONEq(t, `{"state":"control_unavailable"}`, body)
 }
