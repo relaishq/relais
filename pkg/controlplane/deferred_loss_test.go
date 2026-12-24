@@ -285,3 +285,141 @@ func TestHangupAfterLossKeepsLoss(t *testing.T) {
 		})
 	}
 }
+
+// intentDeleteFault fails each delete of an operation intent while it is armed.
+type intentDeleteFault struct {
+	sessionstore.ControlStore
+	armed bool
+}
+
+func (f *intentDeleteFault) DeleteControlIntent(ctx context.Context, id, token string) error {
+	if f.armed {
+		return sessionstore.ErrTransient
+	}
+	return f.ControlStore.DeleteControlIntent(ctx, id, token)
+}
+
+// The hangup ended the call, but the store did not delete its intent. Control
+// retries the delete. The call counts as ended while it waits.
+func TestHangupRetriesIntentDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		end     error // the worker's answer
+		pending string
+	}{
+		{name: "worker ends the session"},
+		{name: "no worker runs the session", end: mediaworker.ErrUnknownSession},
+		{name: "recovery holds a transfer", pending: "recovered"},
+		{name: "recovery drops its transfer", pending: "preserved"},
+		{name: "an older cleanup is attached", pending: "attached"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+				p, a, b, _ := setup(t)
+				p.store, a.store, b.store = store, store, store
+				authorizeLongControl(t, p)
+				id, _, err := p.Create(t.Context(), "offer", "a")
+				require.NoError(t, err)
+				c, err := p.lookup(id)
+				require.NoError(t, err)
+				source := p.workers["a"]
+				switch tc.pending {
+				case "attached":
+					// As when the list of detached cleanups is full.
+					p.SetRelay(&terminalTenureRelay{fakeRelay: p.relay.(*fakeRelay)})
+					older := c.lease
+					older.Epoch--
+					c.observedCleanup = &observedCleanup{Lease: older, Slots: []string{""}}
+					c.lossLease, c.cleanupPending, c.cleanupWithoutJournal = older, true, true
+				case "recovered", "preserved":
+					p.mu.Lock()
+					p.recovery.pending[source] = map[string]*moveTransfer{id: {call: c, lease: c.lease, routed: source.addr, routedLease: c.lease}}
+					p.mu.Unlock()
+				}
+				fault := &intentDeleteFault{ControlStore: p.restart.store, armed: true}
+				p.restart.store = fault
+				source.worker = &failedEndWorker{fakeWorker: a, err: tc.end}
+				require.ErrorIs(t, p.End(t.Context(), id), tc.end)
+				switch tc.pending {
+				case "recovered":
+					p.recovery.recover(t.Context(), source, c.lease, time.Now())
+				case "preserved":
+					// As preserveSource does when the worker returns.
+					p.recovery.finishPending(source, id)
+					source.preservedIntents = []*call{c}
+					p.recovery.finishPreservedIntents(t.Context(), source)
+				}
+				intents, err := fault.ControlIntents(t.Context())
+				require.NoError(t, err)
+				require.Len(t, intents, 1)
+
+				status, err := p.Status(t.Context())
+				require.NoError(t, err)
+				require.Empty(t, status.Calls)
+				require.Contains(t, planeMetricsBody(p), "relais_control_active_calls 0\n")
+				moves, err := p.Drain(t.Context(), "a")
+				require.NoError(t, err)
+				require.Empty(t, moves)
+				err = p.End(t.Context(), id)
+				fault.armed = false
+				if tc.pending == "attached" {
+					require.ErrorIs(t, err, ErrUnknownCall)
+					p.reconcileOwnership(t.Context()) // settles the older cleanup
+				} else {
+					require.NoError(t, err, "the call has already ended")
+				}
+				c.cleanupAfter = time.Time{}
+				p.reconcileOwnership(t.Context())
+				_, err = p.lookup(id)
+				require.ErrorIs(t, err, ErrUnknownCall, "one retry is enough")
+				requireSettled(t, p, id, 0)
+			})
+		})
+	}
+}
+
+type endedExportWorker struct {
+	*fakeWorker
+	ended func(id string)
+}
+
+func (w *endedExportWorker) ExportSession(id string) ([]byte, error) {
+	w.ended(id)
+	return nil, mediaworker.ErrUnknownSession
+}
+
+// The caller hangs up on the worker while a move starts, and the intent of the
+// move stays in the store. Control retries that delete too.
+func TestMoveOfEndedCallRetriesIntentDelete(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(map[bool]string{false: "delete fails", true: "control lease lapses"}[paused], func(t *testing.T) {
+			forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+				p, a, _, _ := setup(t)
+				p.store, a.store = store, store
+				authorizeLongControl(t, p)
+				id, _, err := p.Create(t.Context(), "offer", "a")
+				require.NoError(t, err)
+				c, err := p.lookup(id)
+				require.NoError(t, err)
+				fault := &intentDeleteFault{ControlStore: p.restart.store, armed: !paused}
+				p.restart.store = fault
+				guard := p.restart.guard.Load()
+				p.workers["a"].worker = &endedExportWorker{a, func(string) {
+					require.NoError(t, store.Release(t.Context(), c.lease))
+					if paused {
+						p.restart.guard.Store(&controlGuard{lease: guard.lease})
+					}
+				}}
+				_, err = p.Move(t.Context(), id, "b")
+				require.ErrorIs(t, err, mediaworker.ErrUnknownSession)
+				p.restart.guard.Store(guard)
+				intents, err := fault.ControlIntents(t.Context())
+				require.NoError(t, err)
+				require.Len(t, intents, 1)
+				require.Contains(t, planeMetricsBody(p), "relais_control_active_calls 0\n")
+				fault.armed = false
+				requireSettled(t, p, id, 0)
+			})
+		})
+	}
+}

@@ -1207,7 +1207,7 @@ func (p *Plane) beginIntent(ctx context.Context, c *call, kind string, lease ses
 	return nil
 }
 func (p *Plane) finishIntent(c *call) {
-	if p.restart == nil || c.intent == nil || !p.controlAuthority() {
+	if p.restart == nil || c.intent == nil {
 		return
 	}
 	p.mu.Lock()
@@ -1218,10 +1218,25 @@ func (p *Plane) finishIntent(c *call) {
 	if pending {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if p.restart.store.DeleteControlIntent(ctx, c.id, c.intent.Token) == nil {
-		c.intent = nil
+	if p.controlAuthority() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if p.restart.store.DeleteControlIntent(ctx, c.id, c.intent.Token) == nil {
+			c.intent = nil
+			return
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.calls[c.id] == nil || c.forgottenDuringCleanup {
+		// The call has ended and nothing else reaches it. Keep it for the
+		// terminal cleanup, which retries until the intent is cleared.
+		c.stateMu.Lock()
+		c.lossLease = c.lease
+		c.stateMu.Unlock()
+		c.hungUp.Store(true)
+		c.cleanupPending = true
+		p.calls[c.id] = c
 	}
 }
 
