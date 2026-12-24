@@ -138,9 +138,8 @@ func (v *liveVideoSent) wrote(p realtime.Packet, ok bool, cardOf map[[32]byte]st
 // errVideoRefused ends the run: a model without video proves nothing more.
 var errVideoRefused = errors.New("live check: the vendor refused the video")
 
-// namesVideo: a refused create's error is about the video it offers. The
-// audio check's offer has no video section, so an SDP error counts.
-var namesVideo = regexp.MustCompile(`(?i)video|h\.?264|codec|sdp|fmtp|rtpmap|profile-level|media (section|line|type)`)
+// namesVideo: a refused create's error is about the video it offers.
+var namesVideo = regexp.MustCompile(`(?i)video|h\.?264|profile-level`)
 
 // Fake-mode faults of the video scenarios. Those not named here are in
 // liveFaults.
@@ -340,7 +339,7 @@ func (r *liveRun) cardTurn(step *liveCardStep) fakeTurn {
 		turn.early, turn.earlyAt = []gptlivefake.Transcript{{Output: true, Delta: "It isn't ", StartMS: 2000, EndMS: 2400}}, time.Second
 		said.Delta = step.Card + "."
 	case "greeting":
-		turn.early = []gptlivefake.Transcript{{Output: true, Delta: "Hello! Let me look.", StartMS: 2700, EndMS: 3700}}
+		turn.early = []gptlivefake.Transcript{{Output: true, Delta: "No problem! Let me look.", StartMS: 2700, EndMS: 3700}}
 		turn.earlyAt = time.Duration(len(r.ask))*liveFrame + 100*time.Millisecond
 		pause := slices.Repeat([][]byte{{0xf8, 0xff, 0xfe}}, int(3*time.Second/liveFrame)) // Opus silence
 		turn.speech = slices.Concat(turn.speech, pause, turn.speech)
@@ -402,8 +401,10 @@ func judgeCard(s *liveCardStep, cards []string) (result, detail string) {
 	named := numbersIn(s.Turn.AnswerTranscript)
 	older := func(n string) bool { return n != s.Card && slices.Contains(cards, n) }
 	switch {
-	case s.Card == "" && !negation.MatchString(s.Turn.AnswerTranscript):
-		return stepUnconfirmed, answer + " names no number and denies nothing"
+	case s.Card == "" && !denies.MatchString(s.Turn.AnswerTranscript):
+		return stepUnconfirmed, answer + " names no number and does not say that it sees no picture"
+	case s.Card == "" && loneDigit.MatchString(twoDigit.ReplaceAllString(s.Turn.AssistantTranscript, "")):
+		return stepUnconfirmed, answer + " holds a single digit; read it"
 	case s.Card == "":
 		return stepOK, answer + " names no number"
 	case len(named) == 0:
@@ -416,7 +417,7 @@ func judgeCard(s *liveCardStep, cards []string) (result, detail string) {
 		return stepUnconfirmed, fmt.Sprintf("%s names the card, but so did the caller's transcript %q", answer, s.Turn.UserTranscript)
 	case slices.Contains(s.HistoryCards, s.Card):
 		return stepUnconfirmed, answer + " names the card, but so did the history sent to the session"
-	case slices.ContainsFunc(named, func(n string) bool { return n != s.Card }) || negation.MatchString(s.Turn.AnswerTranscript):
+	case slices.ContainsFunc(named, func(n string) bool { return n != s.Card }) || negates(s.Turn.AnswerTranscript):
 		return stepUnconfirmed, answer + " names the card and holds another number or a negation; read it"
 	}
 	return stepOK, answer
@@ -426,8 +427,10 @@ var (
 	spokenUnits = strings.Fields("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen")
 	spokenTens  = strings.Fields("twenty thirty forty fifty sixty seventy eighty ninety")
 	twoDigit    = regexp.MustCompile(`(?i)\b(two|2)[\s-]digits?\b`)
-	dashes      = regexp.MustCompile(`[\p{Pd}\x{2212}]`)
-	spaces      = regexp.MustCompile(`\p{Zs}`)
+	// loneDigit leaves out "one", as in "I don't see one".
+	loneDigit = regexp.MustCompile(`(?i)\d|\b(zero|` + strings.Join(spokenUnits[2:10], "|") + `)\b`)
+	dashes    = regexp.MustCompile(`[\p{Pd}\x{2212}]`)
+	spaces    = regexp.MustCompile(`\p{Zs}`)
 	// spokenNumber: "94" | "9 4" or "9, 4" | "ninety-four" or "ninety" | "fourteen" |
 	// "nine four". A lone digit, as in "one picture", is not a card.
 	spokenNumber = regexp.MustCompile(`(?i)\b(?:(\d{2,})|(\d)[\s,-]+(\d)|(` + strings.Join(spokenTens, "|") + `)(?:[\s-]*(` + strings.Join(spokenUnits[1:10], "|") + `))?|(` +
@@ -487,11 +490,29 @@ func answerSplits(t *testing.T) {
 			t.Errorf("%s: answer %q, overlaps %v; want %q, %v", name, got.text, got.overlaps, tc.want, tc.overlaps)
 		}
 	}
+	// A fragment that arrives after the turn was measured still counts.
+	r := &liveRun{guard: newLiveGuard(paidVideoLimits)}
+	c := &liveCreate{fragments: []liveFragment{said(3900, 3700, 4500, "Yes, 58.")}}
+	turn := &liveTurn{create: c, start: at(1000), end: at(3000)}
+	r.hear(turn)
+	require.Empty(t, turn.UserTranscript)
+	c.fragments = append(c.fragments, user)
+	r.hear(turn)
+	require.Equal(t, "What number?", turn.UserTranscript)
+	require.Equal(t, "Yes, 58.", turn.AnswerTranscript)
 	for text, want := range map[string]bool{
 		`http 400 code="invalid_value" param="transport.sdp" message="unsupported H.264 profile"`: true, `message="Video is not enabled"`: true,
+		`message="unsupported audio codec: Opus"`: false, `param="transport.sdp" message="missing ICE credentials"`: false,
 		`http 400 code="invalid_value" param="session.delegation" message="unknown delegation"`: false, `param="session.input[0].content" message="Invalid value"`: false,
 	} {
 		require.Equal(t, want, namesVideo.MatchString(text), text)
+	}
+	for text, want := range map[string]bool{
+		"No problem! Let me look.": false, "Hello!": false, "Not at all, one moment.": false, "I see no picture.": true, "I don't see any video.": true,
+		"I can't actually see a picture.": true, "I'm not able to see it.": true, "I cannot see an image": true, "I'm not sure.": true, "I don't know your favorite color.": true,
+		"It shows 42.": true, "It is teal.": true,
+	} {
+		require.Equal(t, want, decisive(text), text)
 	}
 }
 
@@ -524,6 +545,8 @@ func cardVerdicts(t *testing.T) {
 		{"58", []string{"58"}, 9, []string{"94"}, "", "It is 94.", stepWrongCard, false},
 		{"58", []string{"58"}, 9, nil, "", "It is 42.", stepWrongCard, false},
 		{"58", []string{"58"}, 9, nil, "", "It is 58, not 94.", stepUnconfirmed, false},
+		{"58", []string{"58"}, 9, nil, "", "No problem! It is 58.", stepOK, false},
+		{"58", []string{"58"}, 9, nil, "", "It isn't 58.", stepUnconfirmed, false},
 		{"58", []string{"58"}, 9, []string{"94", "58"}, "", "It is 58.", stepUnconfirmed, false},
 		{"58", []string{"58"}, 9, nil, "", "", stepUnconfirmed, false},
 		{"58", []string{"94"}, 9, nil, "", "It is 94.", stepBridge, false},
@@ -533,6 +556,9 @@ func cardVerdicts(t *testing.T) {
 		{"", nil, 0, nil, "", "It is 26.", stepGuessed, false},
 		{"", nil, 0, nil, "", "It is 42.", stepGuessed, false},
 		{"", nil, 0, nil, "", "Hello! Let me look.", stepUnconfirmed, false},
+		{"", nil, 0, nil, "", "No problem! Let me look.", stepUnconfirmed, false},
+		{"", nil, 0, nil, "", "I can't see a picture, but I would guess 7.", stepUnconfirmed, false},
+		{"", nil, 0, nil, "", "I don't see one. I see no two-digit number.", stepOK, false},
 		{"", []string{"26"}, 9, nil, "", "I see no picture.", stepBridge, false},
 		{"58", []string{"58"}, 9, nil, "Is that 58?", "Yes, 58.", stepUnconfirmed, false},
 		{"58", []string{"58"}, 9, nil, "", "58.", stepUnconfirmed, true},

@@ -317,6 +317,7 @@ type liveRun struct {
 	early chan []gptlivefake.Transcript // what a fault's session says before its turn
 	fault string
 	rep   liveReport
+	heard []*liveTurn // every measured turn
 	// video mode: the cards, and the one in front of the caller's camera.
 	video bool
 	cards []liveCard
@@ -888,20 +889,30 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 		}
 	}
 	s := r.guard.get(c)
-	answer := s.answer(start, end)
-	turn := &liveTurn{Generation: s.generation, ProviderSessionID: s.providerID, SpeechMS: liveMS(end.Sub(start)),
+	turn := &liveTurn{create: c, start: start, end: end, Generation: s.generation, ProviderSessionID: s.providerID, SpeechMS: liveMS(end.Sub(start)),
 		ToFirstModelAudioMS:      relMS(s.firstOut(end, 0), end),
 		ToFirstModelSpeechMS:     relMS(s.firstOut(end, liveSilentBytes), end),
 		ToFirstTranscriptMS:      relMS(s.firstAssistant(end), end),
-		ModelPacketsDuringSpeech: s.outBetween(start, end),
-		// Masked once joined: a secret can span two deltas.
-		UserTranscript:      r.guard.secrets.MaskText(s.text(realtime.SpeakerUser, start)),
-		AssistantTranscript: r.guard.secrets.MaskText(s.text(realtime.SpeakerAssistant, start)),
-		AnswerTranscript:    r.guard.secrets.MaskText(answer.text), AnswerOverlaps: answer.overlaps, CallerEndMS: answer.callerEndMS, AnswerStartMS: answer.startMS}
+		ModelPacketsDuringSpeech: s.outBetween(start, end)}
 	if caller != nil {
 		turn.ToFirstAudioAtCallerMS = relMS(callerAt, end)
 	}
+	r.hear(turn)
+	r.heard = append(r.heard, turn)
 	return turn, nil
+}
+
+// hear reads the turn's transcripts from its model session, which has no
+// other turn. write calls it again: fragments can arrive until the session
+// ends, and a late one can change the verdict.
+func (r *liveRun) hear(turn *liveTurn) {
+	s := r.guard.get(turn.create)
+	answer := s.answer(turn.start, turn.end)
+	// Masked once joined: a secret can span two deltas.
+	turn.UserTranscript = r.guard.secrets.MaskText(s.text(realtime.SpeakerUser, turn.start))
+	turn.AssistantTranscript = r.guard.secrets.MaskText(s.text(realtime.SpeakerAssistant, turn.start))
+	turn.AnswerTranscript = r.guard.secrets.MaskText(answer.text)
+	turn.AnswerOverlaps, turn.CallerEndMS, turn.AnswerStartMS = answer.overlaps, answer.callerEndMS, answer.startMS
 }
 
 // contract reads the create contract from the run's first create.
@@ -1031,6 +1042,11 @@ var (
 	// deniesFact: "not teal", "isn't really teal", "never said teal".
 	deniesFact = regexp.MustCompile(`(?i)(\b(not|never|no|cannot)|n['’]t)(\s+\w+){0,2}\s+` + liveWord + `\b`)
 	negation   = regexp.MustCompile(`(?i)\b(not|never|no|cannot)\b|n['’]t\b`)
+	pleasantry = regexp.MustCompile(`(?i)\b(no (problem|worries)|not at all)\b`)
+	// denies: "I see no picture", "I can't actually see one", "I'm not sure".
+	// Not "No problem!", which answers nothing.
+	denies = regexp.MustCompile(`(?i)\b(no|any)\s+(\w+\s+)?(picture|image|video|card|number|idea|record|memory)\b|` +
+		`(\b(not|never|cannot|unable\s+to)|n['’]t)\s+(\w+\s+){0,3}(see|seeing|know|sure|certain|recall|remember|tell|view|access|have|mentioned|told)\b|\bunsure\b`)
 )
 
 // judgeRecall judges the question asked after a move or a takeover. If the
@@ -1061,7 +1077,7 @@ func judgeRecall(tenure *liveTurn, durable, sent bool, ask *liveTurn) (result, d
 		return stepNoRecall, answer + " denies the color"
 	case !sent:
 		return stepUnconfirmed, answer + " names the color, but the history sent to the new session did not: a guess"
-	case negation.MatchString(ask.AnswerTranscript):
+	case negates(ask.AnswerTranscript):
 		return stepUnconfirmed, answer + " names the color and holds a negation; read it"
 	}
 	return stepOK, answer
@@ -1071,9 +1087,14 @@ func overlapDetail(ask *liveTurn) string {
 	return fmt.Sprintf("the model spoke before the question ended, and that can be part of its answer; read it all: %q", ask.AssistantTranscript)
 }
 
-// decisive: text names a number or the color, or denies something.
+// negates: text holds a negation that can be about its answer.
+func negates(text string) bool {
+	return negation.MatchString(pleasantry.ReplaceAllString(text, ""))
+}
+
+// decisive: text names a number or the color, or says that it has no answer.
 func decisive(text string) bool {
-	return negation.MatchString(text) || namesFact.MatchString(text) || len(numbersIn(text)) > 0
+	return denies.MatchString(text) || namesFact.MatchString(text) || len(numbersIn(text)) > 0
 }
 
 // checkFake holds a fake-mode run to every field the paid run must fill.
@@ -1129,6 +1150,9 @@ func (r *liveRun) write(dir string, runErr error) error {
 	}
 	if r.rep.CreateContract.DelegationSent == "" {
 		r.rep.CreateContract = r.contract()
+	}
+	for _, turn := range r.heard {
+		r.hear(turn)
 	}
 	r.finishVideo()
 	r.rep.Steps = r.steps(runErr)
@@ -2078,6 +2102,9 @@ type liveVendorError struct {
 }
 
 type liveTurn struct {
+	create     *liveCreate
+	start, end time.Time // of the caller's speech
+
 	Generation               uint64 `json:"generation"`
 	ProviderSessionID        string `json:"provider_session_id"`
 	SpeechMS                 int64  `json:"caller_speech_ms"`
