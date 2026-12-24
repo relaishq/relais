@@ -136,6 +136,7 @@ func TestPublicCreatePersistenceFailureReplaysAfterEnd(t *testing.T) {
 	lease := p.restart.guard.Load().lease
 	p.BeginShutdown()
 	require.NoError(t, store.ReleaseControl(ctx, lease))
+	logged := captureLog(t)
 	next := controlForWakeTest(t, store, w)
 	require.NoError(t, next.reconcileCreates(ctx))
 	require.Zero(t, w.SessionCount())
@@ -148,6 +149,8 @@ func TestPublicCreatePersistenceFailureReplaysAfterEnd(t *testing.T) {
 	require.ErrorIs(t, err, sessionstore.ErrEnded)
 	require.Equal(t, 1, w.calls)
 	require.Equal(t, 1, store.writes)
+	require.Equal(t, `warning: call setup failed reason=ended_by_control worker="a"`, setupLines(logged),
+		"the store keeps no cause for the next control")
 }
 
 type refusePublicSettlement struct {

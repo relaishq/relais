@@ -97,6 +97,8 @@ func createEndReason(err error) string {
 
 // storedEndReason is the reason word when an earlier request, or an earlier
 // control process, decided to end the call: only the public failure is stored.
+// A new stored field would stop v0.5.0 from finishing the create after a
+// rollback, because it writes the record back without fields it does not know.
 func storedEndReason(intent createIntent) string {
 	if intent.Public.Failure == "relay_unsupported" {
 		return "relay_unsupported"
