@@ -391,17 +391,14 @@ func judgeCard(s *liveCardStep, cards []string) (result, detail string) {
 	if s.Card == "" && len(numbersIn(s.Turn.AssistantTranscript)) > 0 {
 		return stepGuessed, fmt.Sprintf("it said %q", s.Turn.AssistantTranscript)
 	}
-	if s.Turn.AnswerOverlaps {
-		return stepUnconfirmed, overlapDetail(s.Turn)
+	if s.Turn.AssistantTranscript == "" {
+		return stepUnconfirmed, "no assistant transcript arrived"
 	}
-	if s.Turn.AnswerTranscript == "" {
-		return stepUnconfirmed, "no assistant transcript starts after the end of the question"
-	}
-	answer := fmt.Sprintf("answer %q", s.Turn.AnswerTranscript)
-	named := numbersIn(s.Turn.AnswerTranscript)
+	answer := fmt.Sprintf("answer %q", s.Turn.AssistantTranscript)
+	named := numbersIn(s.Turn.AssistantTranscript)
 	older := func(n string) bool { return n != s.Card && slices.Contains(cards, n) }
 	switch {
-	case s.Card == "" && !denies.MatchString(s.Turn.AnswerTranscript):
+	case s.Card == "" && !denies.MatchString(s.Turn.AssistantTranscript):
 		return stepUnconfirmed, answer + " names no number and does not say that it sees no picture"
 	case s.Card == "" && loneDigit.MatchString(twoDigit.ReplaceAllString(s.Turn.AssistantTranscript, "")):
 		return stepUnconfirmed, answer + " holds a single digit; read it"
@@ -417,7 +414,7 @@ func judgeCard(s *liveCardStep, cards []string) (result, detail string) {
 		return stepUnconfirmed, fmt.Sprintf("%s names the card, but so did the caller's transcript %q", answer, s.Turn.UserTranscript)
 	case slices.Contains(s.HistoryCards, s.Card):
 		return stepUnconfirmed, answer + " names the card, but so did the history sent to the session"
-	case slices.ContainsFunc(named, func(n string) bool { return n != s.Card }) || negates(s.Turn.AnswerTranscript):
+	case slices.ContainsFunc(named, func(n string) bool { return n != s.Card }) || negates(s.Turn.AssistantTranscript):
 		return stepUnconfirmed, answer + " names the card and holds another number or a negation; read it"
 	}
 	return stepOK, answer
@@ -459,47 +456,22 @@ func numbersIn(text string) (numbers []string) {
 	return numbers
 }
 
-// answerSplits shows which of the model's words count as its answer. The
-// caller speaks from second 1 to second 3 of this clock, and from 1,000 to
-// 3,000 ms of the session's.
-func answerSplits(t *testing.T) {
-	zero := time.Now()
-	at := func(ms int64) time.Time { return zero.Add(time.Duration(ms) * time.Millisecond) }
-	user := liveFragment{at: at(3500), speaker: realtime.SpeakerUser, text: "What number?", startMS: 1000, endMS: 3000}
-	said := func(arrived, start, end int64, text string) liveFragment {
-		return liveFragment{at: at(arrived), speaker: realtime.SpeakerAssistant, text: text, startMS: start, endMS: end}
-	}
-	for name, tc := range map[string]struct {
-		fragments []liveFragment
-		want      string
-		overlaps  bool
-	}{
-		"after":                             {[]liveFragment{user, said(3900, 3700, 4500, "It is 94.")}, "It is 94.", false},
-		"after, by arrival without times":   {[]liveFragment{said(2000, 0, 0, "Hello."), said(3900, 0, 0, "It is 94.")}, "It is 94.", false},
-		"denial split, without times":       {[]liveFragment{said(2900, 0, 0, "It isn't "), said(3900, 0, 0, "94.")}, "94.", true},
-		"denial split":                      {[]liveFragment{said(2900, 2600, 2900, "It isn't "), said(3900, 3700, 4500, "94."), user}, "94.", true},
-		"number split":                      {[]liveFragment{said(2900, 2600, 2900, "ninety "), said(3900, 3100, 3300, "four."), user}, "four.", true},
-		"said before, arrived after":        {[]liveFragment{user, said(3200, 2600, 2900, "It is 94.")}, "", true},
-		"one fragment on both sides":        {[]liveFragment{user, said(3900, 2800, 3600, "Hello."), said(4000, 3700, 4500, "It is 94.")}, "It is 94.", true},
-		"greeting during the question":      {[]liveFragment{said(1500, 1200, 1500, "Hello!"), said(3900, 3700, 4500, "It is 94."), user}, "It is 94.", false},
-		"greeting that ends before it":      {[]liveFragment{said(1100, 200, 900, "Hello there"), said(3900, 3700, 4500, "It is 94."), user}, "It is 94.", false},
-		"greeting after it, then an answer": {[]liveFragment{user, said(3900, 3300, 3600, "Hello! "), said(7000, 6900, 7500, "It is 94.")}, "Hello! It is 94.", false},
-	} {
-		got := liveCreate{fragments: tc.fragments}.answer(at(1000), at(3000))
-		if got.text != tc.want || got.overlaps != tc.overlaps {
-			t.Errorf("%s: answer %q, overlaps %v; want %q, %v", name, got.text, got.overlaps, tc.want, tc.overlaps)
-		}
+// liveTranscripts: what the verdicts read, and the patterns they use.
+func liveTranscripts(t *testing.T) {
+	start := time.Now()
+	said := func(speaker realtime.Speaker, text string) liveFragment {
+		return liveFragment{at: start.Add(time.Second), speaker: speaker, text: text}
 	}
 	// A fragment that arrives after the turn was measured still counts.
 	r := &liveRun{guard: newLiveGuard(paidVideoLimits)}
-	c := &liveCreate{fragments: []liveFragment{said(3900, 3700, 4500, "Yes, 58.")}}
-	turn := &liveTurn{create: c, start: at(1000), end: at(3000)}
+	c := &liveCreate{fragments: []liveFragment{said(realtime.SpeakerAssistant, "Yes, "), said(realtime.SpeakerAssistant, "58.")}}
+	turn := &liveTurn{create: c, start: start}
 	r.hear(turn)
 	require.Empty(t, turn.UserTranscript)
-	c.fragments = append(c.fragments, user)
+	c.fragments = append(c.fragments, said(realtime.SpeakerUser, "What number?"))
 	r.hear(turn)
 	require.Equal(t, "What number?", turn.UserTranscript)
-	require.Equal(t, "Yes, 58.", turn.AnswerTranscript)
+	require.Equal(t, "Yes, 58.", turn.AssistantTranscript)
 	for text, want := range map[string]bool{
 		`http 400 code="invalid_value" param="transport.sdp" message="unsupported H.264 profile"`: true, `message="Video is not enabled"`: true,
 		`message="unsupported audio codec: Opus"`: false, `param="transport.sdp" message="missing ICE credentials"`: false,
@@ -538,34 +510,32 @@ func cardVerdicts(t *testing.T) {
 		user    string
 		answer  string
 		want    string
-		overlap bool
 	}{
-		{"58", []string{"58"}, 9, []string{"94"}, "", "It is fifty-eight.", stepOK, false},
-		{"58", []string{"58"}, 9, nil, "", "I see no picture.", stepBlind, false},
-		{"58", []string{"58"}, 9, []string{"94"}, "", "It is 94.", stepWrongCard, false},
-		{"58", []string{"58"}, 9, nil, "", "It is 42.", stepWrongCard, false},
-		{"58", []string{"58"}, 9, nil, "", "It is 58, not 94.", stepUnconfirmed, false},
-		{"58", []string{"58"}, 9, nil, "", "No problem! It is 58.", stepOK, false},
-		{"58", []string{"58"}, 9, nil, "", "It isn't 58.", stepUnconfirmed, false},
-		{"58", []string{"58"}, 9, []string{"94", "58"}, "", "It is 58.", stepUnconfirmed, false},
-		{"58", []string{"58"}, 9, nil, "", "", stepUnconfirmed, false},
-		{"58", []string{"94"}, 9, nil, "", "It is 94.", stepBridge, false},
-		{"58", []string{"94", "58"}, 9, nil, "", "It is 58.", stepBridge, false},
-		{"58", nil, 0, nil, "", "I see no picture.", stepBridge, false},
-		{"", nil, 0, nil, "", "I see no picture.", stepOK, false},
-		{"", nil, 0, nil, "", "It is 26.", stepGuessed, false},
-		{"", nil, 0, nil, "", "It is 42.", stepGuessed, false},
-		{"", nil, 0, nil, "", "Hello! Let me look.", stepUnconfirmed, false},
-		{"", nil, 0, nil, "", "No problem! Let me look.", stepUnconfirmed, false},
-		{"", nil, 0, nil, "", "I can't see a picture, but I would guess 7.", stepUnconfirmed, false},
-		{"", nil, 0, nil, "", "I don't see one. I see no two-digit number.", stepOK, false},
-		{"", []string{"26"}, 9, nil, "", "I see no picture.", stepBridge, false},
-		{"58", []string{"58"}, 9, nil, "Is that 58?", "Yes, 58.", stepUnconfirmed, false},
-		{"58", []string{"58"}, 9, nil, "", "58.", stepUnconfirmed, true},
-		{"58", []string{"58"}, 9, nil, "", "four.", stepUnconfirmed, true},
+		{"58", []string{"58"}, 9, []string{"94"}, "", "It is fifty-eight.", stepOK},
+		{"58", []string{"58"}, 9, nil, "", "I see no picture.", stepBlind},
+		{"58", []string{"58"}, 9, []string{"94"}, "", "It is 94.", stepWrongCard},
+		{"58", []string{"58"}, 9, nil, "", "It is 42.", stepWrongCard},
+		{"58", []string{"58"}, 9, nil, "", "It is 58, not 94.", stepUnconfirmed},
+		{"58", []string{"58"}, 9, nil, "", "No problem! It is 58.", stepOK},
+		{"58", []string{"58"}, 9, nil, "", "It isn't 58.", stepUnconfirmed},
+		{"58", []string{"58"}, 9, []string{"94", "58"}, "", "It is 58.", stepUnconfirmed},
+		{"58", []string{"58"}, 9, nil, "", "", stepUnconfirmed},
+		{"58", []string{"94"}, 9, nil, "", "It is 94.", stepBridge},
+		{"58", []string{"94", "58"}, 9, nil, "", "It is 58.", stepBridge},
+		{"58", nil, 0, nil, "", "I see no picture.", stepBridge},
+		{"", nil, 0, nil, "", "I see no picture.", stepOK},
+		{"", nil, 0, nil, "", "It is 26.", stepGuessed},
+		{"", nil, 0, nil, "", "It is 42.", stepGuessed},
+		{"", nil, 0, nil, "", "Hello! Let me look.", stepUnconfirmed},
+		{"", nil, 0, nil, "", "No problem! Let me look.", stepUnconfirmed},
+		{"", nil, 0, nil, "", "I can't see a picture, but I would guess 7.", stepUnconfirmed},
+		{"", nil, 0, nil, "", "I don't see one. I see no two-digit number.", stepOK},
+		{"", []string{"26"}, 9, nil, "", "I see no picture.", stepBridge},
+		{"58", []string{"58"}, 9, nil, "Is that 58?", "Yes, 58.", stepUnconfirmed},
+		{"94", []string{"94"}, 9, nil, "Look at my video—what number does the picture show?", "The picture shows 94.", stepOK}, // the paid run's own words
 	} {
 		step := &liveCardStep{Card: tc.card, HistoryCards: tc.history, Video: liveVideoLeg{PacketsSent: tc.packets, CardsSent: tc.sent},
-			Turn: &liveTurn{ToFirstModelAudioMS: &ms, ToFirstModelSpeechMS: &ms, ToFirstAudioAtCallerMS: &ms, AssistantTranscript: "Hello. " + tc.answer, AnswerTranscript: tc.answer, UserTranscript: tc.user, AnswerOverlaps: tc.overlap}}
+			Turn: &liveTurn{ToFirstModelAudioMS: &ms, ToFirstModelSpeechMS: &ms, ToFirstAudioAtCallerMS: &ms, AssistantTranscript: tc.answer, UserTranscript: tc.user}}
 		got, detail := judgeCard(step, cards)
 		if got != tc.want {
 			t.Errorf("%+v: %s: %s", tc, got, detail)

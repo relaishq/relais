@@ -172,26 +172,24 @@ func TestModelLiveGuards(t *testing.T) {
 	t.Run("recall verdicts", func(t *testing.T) {
 		ms := int64(1)
 		for _, tc := range []struct {
-			before, answer string // before was said while the caller still spoke
-			overlaps, sent bool
-			want           string
+			answer string
+			sent   bool
+			want   string
 		}{
-			{"", "Your favorite color is teal.", false, true, stepOK},
-			{"Got it, teal.", "", false, true, stepUnconfirmed},
-			{"Got it.", "I am unsure.", false, true, stepNoRecall},
-			{"It isn't ", "teal.", true, true, stepUnconfirmed},
-			{"", "It is red, not teal.", false, true, stepNoRecall},
-			{"", "It isn't really teal.", false, true, stepNoRecall},
-			{"", "It is teal, not red.", false, true, stepUnconfirmed},
-			{"", "Your favorite color is teal.", false, false, stepUnconfirmed},
+			{"Your favorite color is teal.", true, stepOK},
+			{"", true, stepUnconfirmed},
+			{"Got it. I am unsure.", true, stepNoRecall},
+			{"It is red, not teal.", true, stepNoRecall},
+			{"It isn't really teal.", true, stepNoRecall},
+			{"It is teal, not red.", true, stepUnconfirmed},
+			{"Your favorite color is teal.", false, stepUnconfirmed},
 		} {
-			ask := &liveTurn{ToFirstModelAudioMS: &ms, ToFirstModelSpeechMS: &ms, ToFirstAudioAtCallerMS: &ms,
-				AssistantTranscript: tc.before + tc.answer, AnswerTranscript: tc.answer, AnswerOverlaps: tc.overlaps}
+			ask := &liveTurn{ToFirstModelAudioMS: &ms, ToFirstModelSpeechMS: &ms, ToFirstAudioAtCallerMS: &ms, AssistantTranscript: tc.answer}
 			got, detail := judgeRecall(&liveTurn{}, true, tc.sent, ask)
 			require.Equal(t, tc.want, got, "%+v: %s", tc, detail)
 		}
 	})
-	t.Run("answer after the caller", answerSplits)
+	t.Run("transcripts", liveTranscripts)
 	t.Run("card verdicts", cardVerdicts)
 	// The session and run caps trip 3 s and 5 s after their start.
 	shortSession, shortRun := liveSessionTeardown+3*time.Second, liveRunTeardown+5*time.Second
@@ -889,7 +887,7 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 		}
 	}
 	s := r.guard.get(c)
-	turn := &liveTurn{create: c, start: start, end: end, Generation: s.generation, ProviderSessionID: s.providerID, SpeechMS: liveMS(end.Sub(start)),
+	turn := &liveTurn{create: c, start: start, Generation: s.generation, ProviderSessionID: s.providerID, SpeechMS: liveMS(end.Sub(start)),
 		ToFirstModelAudioMS:      relMS(s.firstOut(end, 0), end),
 		ToFirstModelSpeechMS:     relMS(s.firstOut(end, liveSilentBytes), end),
 		ToFirstTranscriptMS:      relMS(s.firstAssistant(end), end),
@@ -907,12 +905,9 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 // ends, and a late one can change the verdict.
 func (r *liveRun) hear(turn *liveTurn) {
 	s := r.guard.get(turn.create)
-	answer := s.answer(turn.start, turn.end)
 	// Masked once joined: a secret can span two deltas.
 	turn.UserTranscript = r.guard.secrets.MaskText(s.text(realtime.SpeakerUser, turn.start))
 	turn.AssistantTranscript = r.guard.secrets.MaskText(s.text(realtime.SpeakerAssistant, turn.start))
-	turn.AnswerTranscript = r.guard.secrets.MaskText(answer.text)
-	turn.AnswerOverlaps, turn.CallerEndMS, turn.AnswerStartMS = answer.overlaps, answer.callerEndMS, answer.startMS
 }
 
 // contract reads the create contract from the run's first create.
@@ -1066,26 +1061,20 @@ func judgeRecall(tenure *liveTurn, durable, sent bool, ask *liveTurn) (result, d
 	if result, detail = judgeTurn(ask, true); result != stepOK {
 		return result, detail
 	}
-	answer := fmt.Sprintf("answer %q", ask.AnswerTranscript)
+	answer := fmt.Sprintf("answer %q", ask.AssistantTranscript)
 	switch {
-	case ask.AnswerOverlaps:
-		return stepUnconfirmed, overlapDetail(ask)
-	case ask.AnswerTranscript == "":
-		return stepUnconfirmed, "no assistant transcript arrived after the question ended"
-	case !namesFact.MatchString(ask.AnswerTranscript):
+	case ask.AssistantTranscript == "":
+		return stepUnconfirmed, "no assistant transcript arrived"
+	case !namesFact.MatchString(ask.AssistantTranscript):
 		return stepNoRecall, answer + " does not name the color"
-	case deniesFact.MatchString(ask.AnswerTranscript):
+	case deniesFact.MatchString(ask.AssistantTranscript):
 		return stepNoRecall, answer + " denies the color"
 	case !sent:
 		return stepUnconfirmed, answer + " names the color, but the history sent to the new session did not: a guess"
-	case negates(ask.AnswerTranscript):
+	case negates(ask.AssistantTranscript):
 		return stepUnconfirmed, answer + " names the color and holds a negation; read it"
 	}
 	return stepOK, answer
-}
-
-func overlapDetail(ask *liveTurn) string {
-	return fmt.Sprintf("the model spoke before the question ended, and that can be part of its answer; read it all: %q", ask.AssistantTranscript)
 }
 
 // negates: text holds a negation that can be about its answer.
@@ -1414,10 +1403,9 @@ type liveOut struct {
 }
 
 type liveFragment struct {
-	at             time.Time
-	speaker        realtime.Speaker
-	text           string
-	startMS, endMS int64 // on the session's clock; both zero without vendor times
+	at      time.Time
+	speaker realtime.Speaker
+	text    string
 }
 
 type liveCreateKey struct{}
@@ -1798,59 +1786,6 @@ func (c liveCreate) text(speaker realtime.Speaker, t time.Time) string {
 	return strings.TrimSpace(b.String())
 }
 
-// liveAnswer is what the model said after the caller's utterance ended.
-type liveAnswer struct {
-	text string
-	// overlaps: speech from before that end is, or can be, part of the answer.
-	overlaps             bool
-	callerEndMS, startMS *int64 // vendor times; nil without them
-}
-
-var sentenceEnd = regexp.MustCompile(`[.!?…]["'”’)]*$`)
-
-// answer splits the assistant's fragments at the end of the caller's
-// utterance, which the caller sent from start to end: by the vendor's times,
-// or by arrival for fragments without them. Speech from before the end is
-// left out only if it is whole sentences that decide nothing, such as a
-// greeting.
-func (c liveCreate) answer(start, end time.Time) (a liveAnswer) {
-	var from, to int64
-	for _, f := range c.fragments {
-		if f.speaker == realtime.SpeakerUser && f.at.After(start) && f.endMS > 0 {
-			if to == 0 {
-				from = f.startMS
-			}
-			from, to = min(from, f.startMS), max(to, f.endMS)
-		}
-	}
-	if to > 0 {
-		a.callerEndMS = &to
-	}
-	var before, after strings.Builder
-	straddles := false
-	for _, f := range c.fragments {
-		if f.speaker != realtime.SpeakerAssistant || !f.at.After(start) {
-			continue
-		}
-		timed := to > 0 && f.endMS > 0
-		switch {
-		case timed && f.startMS >= to || !timed && f.at.After(end):
-			after.WriteString(f.text)
-			if timed && a.startMS == nil {
-				a.startMS = &f.startMS
-			}
-		case timed && f.endMS <= from: // it only arrived late
-		default:
-			before.WriteString(f.text)
-			straddles = straddles || timed && f.endMS > to
-		}
-	}
-	a.text = strings.TrimSpace(after.String())
-	early := strings.TrimSpace(before.String())
-	a.overlaps = early != "" && (straddles || !sentenceEnd.MatchString(early) || decisive(early))
-	return a
-}
-
 // vendorError is a refused create's reply, or nil.
 func (c liveCreate) vendorError() *liveVendorError {
 	if c.reply == nil || c.reply.Status == http.StatusCreated {
@@ -1988,8 +1923,7 @@ func (s liveSink) Event(scope realtime.Scope, e realtime.Event) {
 	case realtime.EventReady:
 		s.c.providerID = e.ProviderSessionID
 	case realtime.EventTranscript:
-		s.c.fragments = append(s.c.fragments, liveFragment{at: time.Now(), speaker: e.Transcript.Speaker, text: e.Transcript.Text,
-			startMS: e.Transcript.StartMS, endMS: e.Transcript.EndMS})
+		s.c.fragments = append(s.c.fragments, liveFragment{at: time.Now(), speaker: e.Transcript.Speaker, text: e.Transcript.Text})
 	case realtime.EventUsage:
 		if e.Usage != nil {
 			s.c.usage = *e.Usage
@@ -2105,8 +2039,8 @@ type liveVendorError struct {
 }
 
 type liveTurn struct {
-	create     *liveCreate
-	start, end time.Time // of the caller's speech
+	create *liveCreate
+	start  time.Time // of the caller's speech
 
 	Generation               uint64 `json:"generation"`
 	ProviderSessionID        string `json:"provider_session_id"`
@@ -2117,12 +2051,10 @@ type liveTurn struct {
 	ToFirstTranscriptMS      *int64 `json:"to_first_assistant_transcript_ms"`
 	ModelPacketsDuringSpeech int    `json:"model_packets_during_caller_speech"`
 	UserTranscript           string `json:"user_transcript"`
-	AssistantTranscript      string `json:"assistant_transcript"`
-	// AnswerTranscript is the part that starts after the caller stopped.
-	AnswerTranscript string `json:"assistant_transcript_after_caller"`
-	AnswerOverlaps   bool   `json:"answer_overlaps_caller"`
-	CallerEndMS      *int64 `json:"vendor_caller_end_ms"` // on the session's clock, as AnswerStartMS
-	AnswerStartMS    *int64 `json:"vendor_answer_start_ms"`
+	// AssistantTranscript is all that the model said since the caller began
+	// to speak. The verdicts read it whole: in the first paid video run, the
+	// vendor's times cut "The picture shows 94." at the question's end.
+	AssistantTranscript string `json:"assistant_transcript"`
 }
 
 type liveMoveReport struct {
