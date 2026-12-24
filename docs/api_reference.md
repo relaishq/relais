@@ -319,8 +319,16 @@ the call's outcome, such as `create_failed`, `relay_unsupported` or a stored
 worker refusal, or a warm call that control ends before answering. Retryable
 refusals are not setup failures: `startup_unavailable`, no target and capacity
 refusals ask the caller to retry with the same ID, and the placeable-worker and
-control health signals cover them. Pending results are not counted, and a
-replay of the same request ID is not counted again.
+control health signals cover them. A pending result is not counted until it is
+known. Control learns it from the worker without a retry by the caller, usually
+within a second, and counts a failure then. A replay of the same request ID is not
+counted again, also not by a restarted control. Control rather misses a failure than
+counts it twice. It does not count a setup when it stopped between storing the
+failure and counting it, when it could not confirm the create in the store, or
+when a restarted control finds that no worker got the create. A create that no
+worker got is counted only after its key expires and the worker lease time plus
+the store index grace pass (more than six minutes by default), and not at all if
+the caller hung up first. An answer that no caller came back for is not counted.
 `relais_control_calls_total` and `relais_control_call_errors_total` count
 internal creates instead; a create that the public path then ends is a created
 call there. `relais_control_start_time_seconds` is the Unix time the control

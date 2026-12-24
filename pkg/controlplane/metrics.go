@@ -25,9 +25,10 @@ type planeMetrics struct {
 }
 
 // countSetup records one public call setup at its terminal outcome: a
-// delivered answer, or a refusal stored as the call's outcome. Retryable
-// refusals and pending results are not outcomes. A replay of a counted key
-// (same request ID) is not counted again; key "" is never a replay.
+// delivered answer, or a refusal stored as the call's outcome, with or without
+// a retry by the caller. Retryable refusals and pending results are not
+// outcomes. A replay of a counted key (same request ID) is not counted again;
+// key "" is never a replay.
 func (p *Plane) countSetup(key string, answered bool) {
 	if key != "" {
 		m := &p.metrics
@@ -94,7 +95,7 @@ func (p *Plane) metricSamples() []metrics.Sample {
 	p.mu.Unlock()
 	losses = append(losses, poolMetrics(pool)...)
 	for outcome, n := range map[string]uint64{"answered": p.metrics.setupAnswered.Load(), "failed": p.metrics.setupFailed.Load()} {
-		sample := metrics.Counter("relais_control_call_setups_total", "Public call setups by final result, counted once per call: answered, or failed (refused, or ended before an answer). Pending results are not counted.", n)
+		sample := metrics.Counter("relais_control_call_setups_total", "Public call setups by final result, counted once per call: answered, or failed (refused, or ended before an answer). Pending results are counted once known; an answer that no caller got is not counted.", n)
 		sample.Labels = prometheus.Labels{"outcome": outcome}
 		losses = append(losses, sample)
 	}

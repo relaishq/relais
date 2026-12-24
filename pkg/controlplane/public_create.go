@@ -48,6 +48,8 @@ func (p *Plane) runPublicCreate(ctx context.Context, key string, in CreateInput)
 	store := p.store.(sessionstore.PublicCreateStore)
 	if prior != nil {
 		intent := *prior
+		// An earlier control process counted the failures that it stored.
+		startedHere := intent.Started.After(p.metrics.started)
 		switch intent.Disposition {
 		case "answered":
 			sdp, err := store.PublicCreateAnswer(ctx, lease, key)
@@ -63,13 +65,15 @@ func (p *Plane) runPublicCreate(ctx context.Context, key string, in CreateInput)
 		case "ending":
 			return p.finishPublicEnd(ctx, intent)
 		case "ended":
-			p.countSetup(key, false)
+			if startedHere {
+				p.countSetup(key, false)
+			}
 			return empty, RemoteErrors[intent.Public.Failure]
 		}
 		reply, err := p.observeCreateReceipt(ctx, key, intent)
 		if err != nil {
 			if intent.Disposition != "" {
-				if createDisposition(err) == intent.Disposition {
+				if startedHere && createDisposition(err) == intent.Disposition {
 					p.countSetup(key, false) // the stored worker refusal
 				}
 				return empty, err
