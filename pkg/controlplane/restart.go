@@ -133,6 +133,7 @@ type restartState struct {
 	authority chan struct{}
 	logs      map[string]time.Time
 	busyKeys  map[string]bool
+	tenure    uint64 // last control epoch whose rebuild started; used only by rebuild
 	creates   map[string]*pendingCreate
 	// unlinkedSince records when this tenure first saw a saved dynamic
 	// worker with no registration. Guarded by mu.
@@ -857,6 +858,9 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	if err != nil {
 		return err
 	}
+	if err := p.dropEarlierTenure(ctx, lease.Epoch); err != nil {
+		return err
+	}
 	// Disabling new idle proposals does not retire stop intents inherited
 	// from the previous control. Ordinary deployments keep their local probes.
 	if p.config.IdleQuietInterval == 0 {
@@ -1124,6 +1128,84 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 	p.mu.Lock()
 	p.relayControlEpoch = lease.Epoch
 	p.mu.Unlock()
+	return nil
+}
+
+// dropEarlierTenure forgets, once per tenure, what this process observed and
+// decided under an earlier one. Another control can have acted in between: a
+// worker that was declared dead here can run live calls. Deaths, recovery
+// deadlines and uncommitted losses are decided again from new observations.
+// RunManaged has stopped the earlier tenure's detection and recovery.
+func (p *Plane) dropEarlierTenure(ctx context.Context, epoch uint64) error {
+	if p.restart.tenure == 0 {
+		p.restart.tenure = epoch
+	}
+	if p.restart.tenure == epoch {
+		return nil
+	}
+	p.mu.Lock()
+	for _, w := range p.workers {
+		w.observation.newTenure(time.Now())
+	}
+	calls := make(map[*call]bool, len(p.calls)) // true: holds a recovery or a loss
+	for _, c := range p.calls {
+		calls[c] = c.cleanupPending
+	}
+	for _, entries := range p.recovery.pending {
+		for _, transfer := range entries {
+			calls[transfer.call] = true
+		}
+	}
+	p.mu.Unlock()
+	for c, holds := range calls {
+		if holds {
+			c.mu.Lock()
+		} else if !c.mu.TryLock() {
+			continue // do not wait for a running operation; it owns its intent
+		}
+		err := p.dropEarlierDecision(ctx, c)
+		c.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	p.restart.tenure = epoch
+	return nil
+}
+
+// dropEarlierDecision runs under the call lock. It keeps committed results and
+// the cleanup that they owe. A relay loss also stays: its cutoff is durable and
+// the worker was already told to end the session.
+func (p *Plane) dropEarlierDecision(ctx context.Context, c *call) error {
+	if c.terminal || c.hungUp.Load() || c.observedCleanup != nil || c.pendingRelayLoss != "" {
+		return nil
+	}
+	if c.deferredLoss != nil {
+		current, err := p.store.Get(ctx, c.id)
+		if errors.Is(err, sessionstore.ErrEnded) || errors.Is(err, sessionstore.ErrNotFound) {
+			return nil // the tenure is gone: the loss still has to be counted
+		}
+		if err != nil {
+			return err
+		}
+		c.rememberLease(current)
+		c.deferredLoss, c.retiringMembership = nil, false
+		c.lossLease, c.cleanupLeases, c.cleanupRelay = sessionstore.Lease{}, nil, nil
+		c.cleanupLegacy, c.cleanupPlanned = false, false
+		c.cleanupAfter, c.cleanupDelay = time.Time{}, 0
+	}
+	c.intent = nil // the rebuild restores an intent that is still stored
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c.cleanupPending = false
+	for source, entries := range p.recovery.pending {
+		if transfer := entries[c.id]; transfer != nil && transfer.call == c {
+			delete(entries, c.id)
+		}
+		if len(entries) == 0 {
+			delete(p.recovery.pending, source)
+		}
+	}
 	return nil
 }
 

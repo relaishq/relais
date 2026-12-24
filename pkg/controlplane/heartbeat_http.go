@@ -60,6 +60,9 @@ func (p *Plane) remoteHeartbeat(ctx context.Context, name string, req HeartbeatR
 	if w.observation.dead {
 		w.lastContact = time.Now()
 	}
+	if w.observation.asksRejoin() && !p.mutationReady() {
+		return HeartbeatReply{}, ErrNotReady
+	}
 	before := w.observation.knowledge()
 	returned := w.observation.deathReturned
 	reply, changed, err := w.observation.heartbeat(workerHeartbeat{remote: true, restart: p.restart != nil, token: req.Token}, time.Time{})

@@ -180,7 +180,7 @@ func testUnfinishedRelease(t *testing.T, workerRuns bool) {
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
 	private := httptest.NewServer(credential.StatusHandler("0", w.PrivateHandler()))
 	t.Cleanup(private.Close)
-	manage := func(store sessionstore.Store) *controlplane.Plane {
+	manage := func(store sessionstore.Store) (*controlplane.Plane, func()) {
 		remote := &controlplane.RemoteRelay{URL: relayHTTP.URL}
 		p := controlplane.New(remote, store)
 		p.ConfigureWorkerRegistration(credential, false)
@@ -189,14 +189,15 @@ func testUnfinishedRelease(t *testing.T, workerRuns bool) {
 		run, stop := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() { done <- p.RunManaged(run, []controlplane.FixedWorker{{Name: "0", URL: private.URL}}) }()
-		t.Cleanup(func() { stop(); <-done })
+		stopped := sync.OnceFunc(func() { stop(); <-done })
+		t.Cleanup(stopped)
 		registry := controlplane.RelayWorkerRegistry{}
 		require.Eventually(t, func() bool {
 			return registry.Sync(run, p, remote) == nil && registry.Registered() == 1 && p.RebuildStatus().Phase == "ready"
 		}, 5*time.Second, 5*time.Millisecond)
-		return p
+		return p, stopped
 	}
-	first := manage(late)
+	first, _ := manage(late)
 	heartbeats := &movedHeartbeats{}
 	heartbeats.target.Store(first)
 	w.StartHeartbeats(heartbeats)
@@ -233,7 +234,7 @@ func testUnfinishedRelease(t *testing.T, workerRuns bool) {
 		require.NoError(t, workerprobe.Kill(w.LocalAddr()))
 		private.Close()
 	}
-	second := manage(store)
+	second, stopSecond := manage(store)
 	if !workerRuns {
 		require.Eventually(t, func() bool {
 			_, err := store.Get(ctx, tenure.SessionID)
@@ -253,4 +254,20 @@ func testUnfinishedRelease(t *testing.T, workerRuns bool) {
 	require.NoError(t, err, "the late release ended a call that the second control kept")
 	require.Equal(t, tenure.Epoch, current.Epoch)
 	require.Eventually(t, func() bool { return audioAfter(restored.Add(500 * time.Millisecond)) }, 3*time.Second, 5*time.Millisecond, "the caller must still hear the call")
+
+	// Issue #835: the second control stops, and the first one gets the lease
+	// back. The worker reports to it again. What the first control decided
+	// under its earlier lease must not end the call.
+	stopSecond()
+	heartbeats.target.Store(first)
+	require.Eventually(t, func() bool { return first.RebuildStatus().Phase == "ready" }, 5*time.Second, 5*time.Millisecond)
+	regained := time.Now()
+	require.Eventually(t, func() bool { return audioAfter(regained.Add(time.Second)) }, 3*time.Second, 5*time.Millisecond, "the caller must still hear the call after the lease returned")
+	current, err = store.Get(ctx, tenure.SessionID)
+	require.NoError(t, err)
+	require.Equal(t, tenure.Epoch, current.Epoch)
+	status, err := first.Status(ctx)
+	require.NoError(t, err)
+	require.Len(t, status.Calls, 1)
+	require.Zero(t, status.LostCount)
 }

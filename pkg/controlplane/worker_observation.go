@@ -204,6 +204,21 @@ func (o *workerObservation) recoveryFinished(settled bool) {
 	o.recovering = false
 }
 
+// newTenure measures the worker again. The control that held the lease in
+// between can have accepted it, so an old death must not ask it to rejoin.
+func (o *workerObservation) newTenure(now time.Time) {
+	o.livenessUnknown = o.livenessUnknown || o.dead
+	o.lastHeartbeat, o.heartbeatObserved = now, false
+	o.dead, o.recovering, o.recovered, o.rejoinReady = false, false, false, false
+	o.deathPreserved, o.deathReturned, o.deathTransferIssued = false, false, false
+	o.deathHeartbeat, o.deathDetected = time.Time{}, time.Time{}
+	o.deathToken, o.rejoinToken, o.acceptedToken = "", "", ""
+}
+
+// asksRejoin reports that the next heartbeat can make the worker drop its
+// sessions. Only a ready control may ask for that.
+func (o *workerObservation) asksRejoin() bool { return o.dead && o.recovered }
+
 func (o *workerObservation) markDraining() { o.draining = true }
 
 // relayRegistered returns whether the old relay-pending branch changed state.
