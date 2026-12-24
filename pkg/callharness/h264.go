@@ -39,11 +39,19 @@ var h264Capability = webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, Cl
 // is answered on the next tick, by starting the file again.
 func (c *Call) sendH264(ctx context.Context, end time.Time) error {
 	units := realtimetest.H264Units(callerH264)
+	return c.playH264(ctx, end, func() [][]byte { return units })
+}
+
+// playH264 is sendH264 for the access units clip returns on each tick. A new
+// clip starts from its first unit, a keyframe.
+func (c *Call) playH264(ctx context.Context, end time.Time, clip func() [][]byte) error {
+	units := clip()
 	ticker := time.NewTicker(h264FrameDuration)
 	defer ticker.Stop()
 	for next := 0; time.Now().Before(end); next++ {
-		if c.keyframeWanted.Swap(nil) != nil {
-			next = 0
+		current := clip()
+		if c.keyframeWanted.Swap(nil) != nil || &current[0] != &units[0] {
+			units, next = current, 0
 		}
 		position := next % len(units)
 		restarts := c.iceRestarts.Load()

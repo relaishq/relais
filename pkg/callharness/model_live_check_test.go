@@ -12,6 +12,7 @@ package callharness
 // SIGTERM closes every model session and fails the run, and so does a session
 // that may still be open at the vendor. The run also fails for a model that
 // never answers or does not recall the fact, once everything is measured.
+// The --video mode has its own scenarios, in model_live_video_test.go.
 
 import (
 	"bytes"
@@ -58,6 +59,7 @@ const (
 	liveReportEnv = "RELAIS_LIVE_CHECK_REPORT" // the report directory
 	liveKeyEnv    = "RELAIS_MODEL_API_KEY"     // live mode only; unset once read
 	liveFaultEnv  = "RELAIS_LIVE_CHECK_FAULT"  // fake mode only: a negative control, see liveFaults
+	liveVideoEnv  = "RELAIS_LIVE_CHECK_VIDEO"  // set: the video scenarios instead of the audio ones
 	liveOrigin    = "https://api.openai.com"
 	// liveSecretsFD, when liveSecretsEnv is set, is a pipe to the script. It
 	// gets every secret the run saw, one per line, for the leak scan.
@@ -81,6 +83,10 @@ const (
 
 	liveOpenTimeout  = 10 * time.Second
 	liveCloseTimeout = 15 * time.Second
+	// liveAdmitWait is the most an open may wait for the previous session's
+	// close. The bridge's open deadline, liveOpenTimeout, runs meanwhile: a
+	// create sent near its end would be canceled in flight.
+	liveAdmitWait = liveOpenTimeout / 2
 	// Teardown starts this long before a cap, so the cap holds with it: a
 	// session needs its close timeout, and the run may first have to wait
 	// for an open in flight. Each has 5 s to spare.
@@ -111,8 +117,9 @@ var (
 	errGuardWait  = realtime.NewFailure(realtime.ReasonNetwork, "live_check_previous_session_open")
 )
 
-// TestModelLiveCheck runs the five scenarios in the mode the wrapper script
-// chose and writes the report. It skips unless the script set the mode.
+// TestModelLiveCheck runs the audio or the video scenarios in the mode the
+// wrapper script chose and writes the report. It skips unless the script set
+// the mode.
 func TestModelLiveCheck(t *testing.T) {
 	mode := os.Getenv(liveModeEnv)
 	if mode == "" {
@@ -120,6 +127,10 @@ func TestModelLiveCheck(t *testing.T) {
 	}
 	dir := os.Getenv(liveReportEnv)
 	require.NotEmpty(t, dir, liveReportEnv)
+	video, limits := os.Getenv(liveVideoEnv) != "", paidLimits
+	if video {
+		limits = paidVideoLimits
+	}
 	var r *liveRun
 	switch mode {
 	case "live":
@@ -128,10 +139,10 @@ func TestModelLiveCheck(t *testing.T) {
 		require.NotZero(t, len(key), liveKeyEnv+" is required in live mode") // the length: a failure must not print the key
 		endpoint, err := realtime.ParseEndpoint(liveOrigin)
 		require.NoError(t, err)
-		r = newLiveRun(t, endpoint, key, paidLimits, nil)
+		r = newLiveRun(t, video, endpoint, key, limits, nil)
 	case "fake":
 		require.Zero(t, len(os.Getenv(liveKeyEnv)), "fake mode never holds a vendor key")
-		r = newFakeLiveRun(t, paidLimits, os.Getenv(liveFaultEnv))
+		r = newFakeLiveRun(t, video, limits, os.Getenv(liveFaultEnv))
 	default:
 		t.Fatalf("%s=%q: want fake or live", liveModeEnv, mode)
 	}
@@ -147,7 +158,11 @@ func TestModelLiveCheck(t *testing.T) {
 	}
 	require.NoError(t, err)
 	if r.fake != nil && !t.Failed() {
-		r.checkFake(t)
+		if video {
+			r.checkFakeVideo(t)
+		} else {
+			r.checkFake(t)
+		}
 	}
 }
 
@@ -157,24 +172,25 @@ func TestModelLiveGuards(t *testing.T) {
 	t.Run("recall verdicts", func(t *testing.T) {
 		ms := int64(1)
 		for _, tc := range []struct {
-			before, answer string // before arrived while the caller still spoke
-			sent           bool
-			want           string
+			answer string
+			sent   bool
+			want   string
 		}{
-			{"", "Your favorite color is teal.", true, stepOK},
-			{"Got it, teal.", "", true, stepUnconfirmed},
-			{"Got it, teal.", "I am unsure.", true, stepNoRecall},
-			{"", "It is red, not teal.", true, stepNoRecall},
-			{"", "It isn't really teal.", true, stepNoRecall},
-			{"", "It is teal, not red.", true, stepUnconfirmed},
-			{"", "Your favorite color is teal.", false, stepUnconfirmed},
+			{"Your favorite color is teal.", true, stepOK},
+			{"", true, stepUnconfirmed},
+			{"Got it. I am unsure.", true, stepNoRecall},
+			{"It is red, not teal.", true, stepNoRecall},
+			{"It isn't really teal.", true, stepNoRecall},
+			{"It is teal, not red.", true, stepUnconfirmed},
+			{"Your favorite color is teal.", false, stepUnconfirmed},
 		} {
-			ask := &liveTurn{ToFirstModelAudioMS: &ms, ToFirstModelSpeechMS: &ms, ToFirstAudioAtCallerMS: &ms,
-				AssistantTranscript: tc.before + tc.answer, AnswerTranscript: tc.answer}
+			ask := &liveTurn{ToFirstModelAudioMS: &ms, ToFirstModelSpeechMS: &ms, ToFirstAudioAtCallerMS: &ms, AssistantTranscript: tc.answer}
 			got, detail := judgeRecall(&liveTurn{}, true, tc.sent, ask)
 			require.Equal(t, tc.want, got, "%+v: %s", tc, detail)
 		}
 	})
+	t.Run("transcripts", liveTranscripts)
+	t.Run("card verdicts", cardVerdicts)
 	// The session and run caps trip 3 s and 5 s after their start.
 	shortSession, shortRun := liveSessionTeardown+3*time.Second, liveRunTeardown+5*time.Second
 	// The cap allows 8 creates; the assertion below holds these runs to one.
@@ -184,17 +200,19 @@ func TestModelLiveGuards(t *testing.T) {
 		limits liveLimits
 		fault  string
 		want   error
+		video  bool
 	}{
-		{"session cap", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "silent", errSessionCap},
-		{"session cap, close unanswered", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "no-closed", errSessionCap},
-		{"create cap", liveLimits{creates: 1, session: 90 * time.Second, run: 2 * time.Minute}, "", errCreateCap},
-		{"run cap", liveLimits{creates: 8, session: 90 * time.Second, run: shortRun}, "silent", errRunCap},
-		{"close never confirmed", oneCreate, "no-closed", errMaybeOpen},
-		{"create reply lost", oneCreate, "reply-lost", errMaybeOpen},
-		{"session never starts", oneCreate, "no-start", errMaybeOpen},
+		{"session cap", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "silent", errSessionCap, false},
+		{"session cap, video", liveLimits{creates: 6, session: shortSession, run: 2 * time.Minute}, "silent", errSessionCap, true},
+		{"session cap, close unanswered", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "no-closed", errSessionCap, false},
+		{"create cap", liveLimits{creates: 1, session: 90 * time.Second, run: 2 * time.Minute}, "", errCreateCap, false},
+		{"run cap", liveLimits{creates: 8, session: 90 * time.Second, run: shortRun}, "silent", errRunCap, false},
+		{"close never confirmed", oneCreate, "no-closed", errMaybeOpen, false},
+		{"create reply lost", oneCreate, "reply-lost", errMaybeOpen, false},
+		{"session never starts", oneCreate, "no-start", errMaybeOpen, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newFakeLiveRun(t, tc.limits, tc.fault)
+			r := newFakeLiveRun(t, tc.video, tc.limits, tc.fault)
 			runErr := r.run()
 			require.ErrorIs(t, runErr, tc.want)
 			dir := t.TempDir()
@@ -219,7 +237,7 @@ func TestModelLiveGuards(t *testing.T) {
 		})
 	}
 	t.Run("signal with several sessions open", func(t *testing.T) {
-		r := newFakeLiveRun(t, paidLimits, "silent")
+		r := newFakeLiveRun(t, false, paidLimits, "silent")
 		ctx := r.guard.start()
 		defer r.guard.stop()
 		for i := range uint64(3) {
@@ -236,7 +254,7 @@ func TestModelLiveGuards(t *testing.T) {
 	// session already started at the vendor, when the scenario ends.
 	for _, kill := range []bool{false, true} {
 		t.Run(fmt.Sprintf("teardown with a retry in flight, kill=%v", kill), func(t *testing.T) {
-			r := newFakeLiveRun(t, paidLimits, "slow-retry")
+			r := newFakeLiveRun(t, false, paidLimits, "slow-retry")
 			ctx := r.guard.start()
 			defer r.guard.stop()
 			r.guard.setScenario("tenure")
@@ -294,25 +312,42 @@ type liveRun struct {
 	// fake mode: the fake, and the turns it speaks, one per caller turn.
 	fake  *gptlivefake.Server
 	turns chan fakeTurn
+	early chan []gptlivefake.Transcript // what a fault's session says before its turn
 	fault string
 	rep   liveReport
+	heard []*liveTurn // every measured turn
+	// video mode: the cards, and the one in front of the caller's camera.
+	video bool
+	cards []liveCard
+	shown atomic.Pointer[liveCard]
+	// callerRequests is the keyframe requests the call's caller had after
+	// the last step.
+	callerRequests int
 }
 
 type fakeTurn struct {
+	// early goes out earlyAt after the caller starts to speak.
+	early       []gptlivefake.Transcript
+	earlyAt     time.Duration
 	speech      [][]byte
 	transcripts []gptlivefake.Transcript
 }
 
-func newLiveRun(t *testing.T, endpoint realtime.Endpoint, key string, limits liveLimits, fake *gptlivefake.Server) *liveRun {
+func newLiveRun(t *testing.T, video bool, endpoint realtime.Endpoint, key string, limits liveLimits, fake *gptlivefake.Server) *liveRun {
 	t.Helper()
 	a, err := gptlive.New(gptlive.Config{Endpoint: endpoint, Key: realtime.NewKey(key), OpenTimeout: liveOpenTimeout, CloseTimeout: liveCloseTimeout})
 	require.NoError(t, err)
-	r := &liveRun{t: t, fake: fake}
+	r := &liveRun{t: t, fake: fake, video: video}
 	r.guard = newLiveGuard(limits)
 	r.guard.secrets.Add(key)
 	a.CaptureCreateReplies(r.guard.secrets, r.guard.reply)
 	r.adapter = liveAdapter{Adapter: a, guard: r.guard}
-	r.fact, r.ask, r.silence = liveClips(t)
+	ask := liveAsk
+	if video {
+		ask = liveCardAsk
+		r.setCards(t)
+	}
+	r.fact, r.ask, r.silence = liveClips(t, ask)
 	mode := "live"
 	if fake != nil {
 		mode = "fake"
@@ -336,7 +371,10 @@ func newLiveRun(t *testing.T, endpoint realtime.Endpoint, key string, limits liv
 //	secret      the model speaks secrets; the run passes with them masked
 //	leak-key    the run writes its key to the log
 //	leak-token  the run writes an ephemeral token of a create reply to the log
-var liveFaults = []string{"", "silent", "forget", "wrong", "guess", "reject", "no-closed", "reply-lost", "no-start", "slow-retry", "secret", "leak-key", "leak-token"}
+//	slow-close  each session.closed comes 10 s after session.close; the run passes
+//
+// The video scenarios have their own list, liveVideoFaults.
+var liveFaults = []string{"", "silent", "forget", "wrong", "guess", "reject", "no-closed", "reply-lost", "no-start", "slow-retry", "secret", "leak-key", "leak-token", "slow-close"}
 
 const (
 	liveTokenCanary  = "ephemeral-canary-0123456789"
@@ -346,9 +384,13 @@ const (
 // newFakeLiveRun starts the loopback fake. A speaking fake answers each
 // caller turn with voiced Opus and transcripts; the recall answer names the
 // fact, so the check's recall path runs.
-func newFakeLiveRun(t *testing.T, limits liveLimits, fault string) *liveRun {
+func newFakeLiveRun(t *testing.T, video bool, limits liveLimits, fault string) *liveRun {
 	t.Helper()
-	require.Contains(t, liveFaults, fault, liveFaultEnv)
+	faults := liveFaults
+	if video {
+		faults = liveVideoFaults
+	}
+	require.Contains(t, faults, fault, liveFaultEnv)
 	speaks := fault != "silent"
 	turns := make(chan fakeTurn, 1)
 	stop := make(chan struct{})
@@ -362,6 +404,14 @@ func newFakeLiveRun(t *testing.T, limits liveLimits, fault string) *liveRun {
 		opts.Fault = gptlivefake.FaultStartupError
 	case "reply-lost":
 		opts.Fault = gptlivefake.FaultLostReplyMidBody
+	case "slow-close":
+		opts.ClosedDelay = 10 * time.Second
+	case "contract-400":
+		opts.Fault, opts.Status, opts.ErrorCode = gptlivefake.FaultStatus, http.StatusBadRequest, "invalid_delegation"
+	case "video-refused":
+		opts.EditAnswer = rejectVideo
+	case "video-400": // no create with constrained baseline is accepted
+		opts.VideoProfiles = []string{"6400"}
 	}
 	if speaks {
 		opts.OutputFor = func(create int) [][]byte {
@@ -381,6 +431,17 @@ func newFakeLiveRun(t *testing.T, limits liveLimits, fault string) *liveRun {
 			return pending[create]
 		}
 	}
+	early := make(chan []gptlivefake.Transcript, 1)
+	if fault == "overlap" || fault == "greeting" {
+		opts.TranscriptsFor = func(int) []gptlivefake.Transcript {
+			select {
+			case transcripts := <-early:
+				return transcripts
+			case <-stop:
+				return nil
+			}
+		}
+	}
 	fake, err := gptlivefake.New(opts)
 	require.NoError(t, err)
 	t.Cleanup(fake.Close)
@@ -391,8 +452,8 @@ func newFakeLiveRun(t *testing.T, limits liveLimits, fault string) *liveRun {
 	}
 	endpoint, err := realtime.LoopbackTestEndpoint(origin)
 	require.NoError(t, err)
-	r := newLiveRun(t, endpoint, modelTestKey, limits, fake)
-	r.fault = fault
+	r := newLiveRun(t, video, endpoint, modelTestKey, limits, fake)
+	r.fault, r.early = fault, early
 	if speaks {
 		r.turns = turns
 	}
@@ -462,7 +523,11 @@ func (r *liveRun) run() (err error) {
 		r.rep.FinishedAt = time.Now().UTC()
 		r.rep.WallSeconds = r.rep.FinishedAt.Sub(r.rep.StartedAt).Seconds()
 	}()
-	for _, scenario := range []func(context.Context) error{r.moveScenarios, r.takeoverScenario, r.directScenario} {
+	scenarios := []func(context.Context) error{r.moveScenarios, r.takeoverScenario, r.directScenario}
+	if r.video {
+		scenarios = []func(context.Context) error{r.videoScenarios, r.videoOffScenario}
+	}
+	for _, scenario := range scenarios {
 		if err := scenario(ctx); err != nil {
 			return err
 		}
@@ -483,10 +548,17 @@ func (r *liveRun) harness(notices chan agent.ResumeNotice, buffer *relay.BufferC
 			return &resumeRecorder{Agent: agenthost.ModelBridgeFactory(args), notices: notices}
 		}
 	}
+	instructions := liveInstructions
+	if r.video {
+		instructions = liveVideoInstructions
+	}
 	factory := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: actor,
-		Model: &agenthost.ModelBridge{Adapter: r.adapter, Instructions: liveInstructions}})
+		Model: &agenthost.ModelBridge{Adapter: r.adapter, Instructions: instructions}})
 	h, err := Start(Options{Relay: true, SplitCheckpoints: true, Workers: 2, SessionStore: store, LeaseRenewInterval: 200 * time.Millisecond, RelayBuffer: buffer,
 		Agent: func(string) mediaworker.AgentConfig {
+			if r.video { // the default agent: offers can answer H.264
+				return mediaworker.AgentConfig{Default: "model/v1", Registrations: map[string]legacy.Factory{"model/v1": factory}, ModelBridge: liveVideoBudget}
+			}
 			return mediaworker.AgentConfig{Factory: factory, Registrations: map[string]legacy.Factory{"model/v1": factory}, ModelBridge: liveBudget}
 		}})
 	return h, store, err
@@ -504,7 +576,7 @@ func (r *liveRun) closeHarness(h *Harness) {
 // dial places a call on worker 0 and starts its microphone: silence until
 // a turn, as a browser would send.
 func (r *liveRun) dial(ctx context.Context, h *Harness) (*Call, string, *liveMic, error) {
-	call, err := h.Dial(ctx, CallOptions{Worker: 0, RecordAudioHashes: true})
+	call, err := h.Dial(ctx, CallOptions{Worker: 0, RecordAudioHashes: true, H264Video: r.video})
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -541,7 +613,7 @@ func (r *liveRun) moveScenarios(ctx context.Context) error {
 	if err := sleepCtx(ctx, time.Second); err != nil {
 		return err
 	}
-	tenure, err := r.turn(ctx, mic, "tenure", r.fact, call, r.factTurn())
+	tenure, err := r.turn(ctx, mic, "tenure", r.fact, false, call, r.factTurn())
 	r.rep.Tenure = tenure
 	if err != nil {
 		return err
@@ -553,32 +625,42 @@ func (r *liveRun) moveScenarios(ctx context.Context) error {
 		return err
 	}
 
-	// A live session means no create in flight, and the bridge's first retry
-	// waits 2 s: the move cannot cancel a create.
-	if r.guard.current("tenure") != old {
-		return errors.New("live check: the model session ended before the move")
-	}
-	r.guard.setScenario("move")
-	moveStart := time.Now()
-	if err := call.Handover(HandoverOptions{To: 1}); err != nil {
-		return fmt.Errorf("planned move: %w", err)
-	}
-	created, err := r.guard.waitReady(ctx, "move")
+	created, err := r.moveCall(ctx, call, old, &move.liveMoveTiming)
 	if err != nil {
-		return fmt.Errorf("planned move: %w", err)
+		return err
 	}
-	c := r.guard.get(created)
-	move.MoveToCreateMS = liveMS(c.openAt.Sub(moveStart))
-	move.CreateToReadyMS = liveMS(c.readyAt.Sub(c.openAt))
-	move.HistoryItemsSent, move.HistoryHasFact = historyFact(c.history)
+	move.HistoryItemsSent, move.HistoryHasFact = historyFact(created.history)
 	if err := sleepCtx(ctx, time.Second); err != nil {
 		return err
 	}
-	move.Turn, err = r.turn(ctx, mic, "move", r.ask, call, r.recallTurn())
+	move.Turn, err = r.turn(ctx, mic, "move", r.ask, true, call, r.recallTurn())
 	if err != nil {
 		return err
 	}
 	return nil
+}
+
+// moveCall moves the call off old's worker, worker 0, to worker 1 and waits
+// for the new model session.
+func (r *liveRun) moveCall(ctx context.Context, call *Call, old *liveCreate, rep *liveMoveTiming) (*liveCreate, error) {
+	// A live session means no create in flight, and the bridge's first retry
+	// waits 2 s: the move cannot cancel a create.
+	if r.guard.current(old.scenario) != old {
+		return nil, errors.New("live check: the model session ended before the move")
+	}
+	r.guard.setScenario("move")
+	moveStart := time.Now()
+	if err := call.Handover(HandoverOptions{To: 1}); err != nil {
+		return nil, fmt.Errorf("planned move: %w", err)
+	}
+	created, err := r.guard.waitReady(ctx, "move")
+	if err != nil {
+		return nil, fmt.Errorf("planned move: %w", err)
+	}
+	c := r.guard.get(created)
+	rep.MoveToCreateMS = liveMS(c.openAt.Sub(moveStart))
+	rep.CreateToReadyMS = liveMS(c.readyAt.Sub(c.openAt))
+	return created, nil
 }
 
 // takeoverScenario: a tenure that makes the fact durable, then the owning
@@ -606,60 +688,82 @@ func (r *liveRun) takeoverScenario(ctx context.Context) error {
 	if err := sleepCtx(ctx, time.Second); err != nil {
 		return err
 	}
-	if rep.Tenure, err = r.turn(ctx, mic, "takeover_tenure", r.fact, call, r.factTurn()); err != nil {
+	if rep.Tenure, err = r.turn(ctx, mic, "takeover_tenure", r.fact, false, call, r.factTurn()); err != nil {
 		return err
 	}
 	if rep.FactDurable, err = durableFact(ctx, store, id); err != nil {
 		return err
 	}
 
+	created, killed, err := r.killOwner(ctx, h, 0, old, notices, &rep.liveTakeoverTiming)
+	if err != nil {
+		return err
+	}
+	rep.HistoryItemsSent, rep.HistoryHasFact = historyFact(created.history)
+	if err := sleepCtx(ctx, time.Second); err != nil {
+		return err
+	}
+	if rep.Turn, err = r.turn(ctx, mic, "takeover", r.ask, true, call, r.recallTurn()); err != nil {
+		return err
+	}
+	rep.OldLeg = r.oldLeg(old, created, killed)
+	return nil
+}
+
+// killOwner kills worker, which holds old's model session, and waits for the
+// takeover and its model session.
+func (r *liveRun) killOwner(ctx context.Context, h *Harness, worker int, old *liveCreate, notices <-chan agent.ResumeNotice, rep *liveTakeoverTiming) (created *liveCreate, killed time.Time, err error) {
 	// The kill must not cancel a create in flight either.
 	r.guard.hold(false)
-	if r.guard.current("takeover_tenure") != old {
-		return errors.New("live check: the model session ended before the kill")
+	if r.guard.current(old.scenario) != old {
+		return nil, time.Time{}, errors.New("live check: the model session ended before the kill")
 	}
 	r.guard.setScenario("takeover")
-	killed := time.Now()
-	if err := h.Kill(0); err != nil {
-		return fmt.Errorf("kill: %w", err)
-	}
-	r.guard.release()
+	killed = time.Now()
+	killing := make(chan error, 1)
+	go func() { killing <- h.Kill(worker) }()
+	defer func() {
+		if killErr := <-killing; killErr != nil {
+			err = errors.Join(err, fmt.Errorf("kill: %w", killErr))
+		}
+	}()
 	var notice agent.ResumeNotice
 	select {
 	case notice = <-notices:
 	case <-time.After(30 * time.Second):
-		return errors.New("live check: no takeover within 30 s")
+		return nil, killed, errors.New("live check: no takeover within 30 s")
 	case <-ctx.Done():
-		return context.Cause(ctx)
+		return nil, killed, context.Cause(ctx)
 	}
+	// The dead worker opens nothing after its takeover. Kill itself may still
+	// wait for the old model session's close, and a create refused by the hold
+	// until then would end the new owner's bridge.
+	r.guard.release()
 	resumed := time.Now()
 	rep.ResumeKind = fmt.Sprint(notice.Kind)
 	rep.KillToResumedMS = liveMS(resumed.Sub(killed))
-	created, err := r.guard.waitReady(ctx, "takeover")
+	created, err = r.guard.waitReady(ctx, "takeover")
 	if err != nil {
-		return fmt.Errorf("takeover: %w", err)
+		return nil, killed, fmt.Errorf("takeover: %w", err)
 	}
 	c := r.guard.get(created)
 	rep.ResumedToCreateMS = liveMS(c.openAt.Sub(resumed))
 	rep.CreateToReadyMS = liveMS(c.readyAt.Sub(c.openAt))
-	rep.HistoryItemsSent, rep.HistoryHasFact = historyFact(c.history)
-	if err := sleepCtx(ctx, time.Second); err != nil {
-		return err
-	}
-	if rep.Turn, err = r.turn(ctx, mic, "takeover", r.ask, call, r.recallTurn()); err != nil {
-		return err
-	}
+	return created, killed, nil
+}
+
+// oldLeg is the killed owner's model session, against the one after it.
+func (r *liveRun) oldLeg(old, next *liveCreate, killed time.Time) liveOldLeg {
 	o := r.guard.get(old)
-	rep.OldLeg = liveOldLeg{
+	return liveOldLeg{
 		LastCallerAudioAfterKillMS: relMS(o.lastIn, killed),
 		LastModelAudioAfterKillMS:  relMS(o.lastOut(), killed),
 		CloseCalledAfterKillMS:     relMS(o.closeAt, killed),
 		EndedAfterKillMS:           relMS(o.doneAt, killed),
-		LocalOverlapMS:             liveMS(o.doneAt.Sub(c.openAt)),
+		LocalOverlapMS:             liveMS(o.doneAt.Sub(next.openAt)),
 		CloseConfirmed:             o.usage.Confirmed,
 		CloseResult:                o.result(),
 	}
-	return nil
 }
 
 // directScenario opens the same adapter with no worker and plays the same
@@ -683,7 +787,7 @@ func (r *liveRun) directScenario(ctx context.Context) error {
 	if err := sleepCtx(ctx, time.Second); err != nil {
 		return err
 	}
-	turn, err := r.turn(ctx, mic, "direct", r.fact, nil, r.factTurn())
+	turn, err := r.turn(ctx, mic, "direct", r.fact, false, nil, r.factTurn())
 	r.rep.DirectBaseline = &liveDirectReport{Turn: turn}
 	if created != nil {
 		c := r.guard.get(created)
@@ -723,8 +827,13 @@ func (r *liveRun) recallTurn() fakeTurn {
 
 // turn plays one caller utterance and measures the model's answer on the
 // scenario's live model session: from the end of caller speech to the
-// first model packet at the worker (and, through Relais, at the caller).
-func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speech [][]byte, caller *Call, fake fakeTurn) (*liveTurn, error) {
+// first model packet at the worker (and, through Relais, at the caller). A
+// question also waits, inside the same limits, for speech that decides it: the
+// model may greet and pause first.
+func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speech [][]byte, question bool, caller *Call, fake fakeTurn) (*liveTurn, error) {
+	if fake.early != nil {
+		time.AfterFunc(fake.earlyAt, func() { r.early <- fake.early })
+	}
 	start, end, err := mic.say(ctx, speech)
 	if err != nil {
 		return nil, err
@@ -762,8 +871,9 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 		// The answer ends after liveQuiet without speech packets.
 		if err := liveWait(ctx, 20*time.Second, func() bool {
 			pollCaller()
-			last := r.guard.get(c).lastSpeech()
-			return last.After(end) && time.Since(last) > liveQuiet
+			s := r.guard.get(c)
+			last := s.lastSpeech()
+			return last.After(end) && time.Since(last) > liveQuiet && (!question || decisive(s.text(realtime.SpeakerAssistant, start)))
 		}); err != nil && !errors.Is(err, errLiveTimeout) {
 			return nil, err
 		}
@@ -777,19 +887,27 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 		}
 	}
 	s := r.guard.get(c)
-	turn := &liveTurn{Generation: s.generation, ProviderSessionID: s.providerID, SpeechMS: liveMS(end.Sub(start)),
+	turn := &liveTurn{create: c, start: start, Generation: s.generation, ProviderSessionID: s.providerID, SpeechMS: liveMS(end.Sub(start)),
 		ToFirstModelAudioMS:      relMS(s.firstOut(end, 0), end),
 		ToFirstModelSpeechMS:     relMS(s.firstOut(end, liveSilentBytes), end),
 		ToFirstTranscriptMS:      relMS(s.firstAssistant(end), end),
-		ModelPacketsDuringSpeech: s.outBetween(start, end),
-		// Masked once joined: a secret can span two deltas.
-		UserTranscript:      r.guard.secrets.MaskText(s.text(realtime.SpeakerUser, start)),
-		AssistantTranscript: r.guard.secrets.MaskText(s.text(realtime.SpeakerAssistant, start)),
-		AnswerTranscript:    r.guard.secrets.MaskText(s.text(realtime.SpeakerAssistant, end))}
+		ModelPacketsDuringSpeech: s.outBetween(start, end)}
 	if caller != nil {
 		turn.ToFirstAudioAtCallerMS = relMS(callerAt, end)
 	}
+	r.hear(turn)
+	r.heard = append(r.heard, turn)
 	return turn, nil
+}
+
+// hear reads the turn's transcripts from its model session, which has no
+// other turn. write calls it again: fragments can arrive until the session
+// ends, and a late one can change the verdict.
+func (r *liveRun) hear(turn *liveTurn) {
+	s := r.guard.get(turn.create)
+	// Masked once joined: a secret can span two deltas.
+	turn.UserTranscript = r.guard.secrets.MaskText(s.text(realtime.SpeakerUser, turn.start))
+	turn.AssistantTranscript = r.guard.secrets.MaskText(s.text(realtime.SpeakerAssistant, turn.start))
 }
 
 // contract reads the create contract from the run's first create.
@@ -805,6 +923,7 @@ func (r *liveRun) contract() liveContract {
 	if c.reply != nil {
 		k.HTTPStatus = c.reply.Status
 		k.CreateMS = liveMS(c.reply.Elapsed)
+		k.AnswerPaths = c.reply.Paths
 	}
 	k.VendorError = c.vendorError()
 	if c.failure != nil {
@@ -831,43 +950,70 @@ const (
 // steps judges the measured run, one result per scenario. runErr ended the
 // run in the guard's current scenario.
 func (r *liveRun) steps(runErr error) []liveStep {
-	steps := []liveStep{{Name: "create contract"}, {Name: "tenure"}, {Name: "planned move"}, {Name: "crash takeover"}, {Name: "direct baseline"}}
+	plan := r.audioPlan()
+	if r.video {
+		plan = r.videoPlan()
+	}
+	steps := make([]liveStep, len(plan))
 	ended := len(steps)
 	if runErr != nil {
-		ended = map[string]int{"tenure": 1, "move": 2, "takeover_tenure": 3, "takeover": 3, "direct": 4}[r.guard.currentScenario()]
+		ended = slices.IndexFunc(plan, func(p livePlan) bool { return slices.Contains(p.scenarios, r.guard.currentScenario()) })
 		if ended == 1 && !r.rep.CreateContract.SessionStarted {
 			ended = 0
 		}
 	}
 	for i := range steps {
 		s := &steps[i]
+		s.Name = plan[i].name
 		switch {
 		case i > ended:
 			s.Result = stepNotRun
 		case i == ended:
 			s.Result, s.Detail = stepBridge, runErr.Error()
+			if errors.Is(runErr, errVideoRefused) {
+				s.Result = stepRefused
+			}
 			if r.guard.err() != nil {
 				s.Result = stepStopped
 			}
 		case i == 0:
 			s.Result = stepOK // the run goes on only from a started session
-		case i == 1:
-			s.Result, s.Detail = judgeTurn(r.rep.Tenure, true)
-		case i == 2:
-			m := r.rep.PlannedMove
-			s.Result, s.Detail = judgeRecall(r.rep.Tenure, m.FactDurable, m.HistoryHasFact, m.Turn)
-			m.RecallTeal = s.Result == stepOK
-		case i == 3:
-			c := r.rep.CrashTakeover
-			if s.Result, s.Detail = judgeTurn(c.Tenure, true); s.Result == stepOK {
-				s.Result, s.Detail = judgeRecall(c.Tenure, c.FactDurable, c.HistoryHasFact, c.Turn)
-			}
-			c.RecallTeal = s.Result == stepOK
-		case i == 4:
-			s.Result, s.Detail = judgeTurn(r.rep.DirectBaseline.Turn, false)
+		default:
+			s.Result, s.Detail = plan[i].judge()
 		}
 	}
 	return steps
+}
+
+// livePlan is one step: the guard scenarios it covers and its verdict once
+// they are measured. The first step is the create contract.
+type livePlan struct {
+	name      string
+	scenarios []string
+	judge     func() (result, detail string)
+}
+
+func (r *liveRun) audioPlan() []livePlan {
+	return []livePlan{
+		{name: "create contract"},
+		{"tenure", []string{"tenure"}, func() (string, string) { return judgeTurn(r.rep.Tenure, true) }},
+		{"planned move", []string{"move"}, func() (string, string) {
+			m := r.rep.PlannedMove
+			result, detail := judgeRecall(r.rep.Tenure, m.FactDurable, m.HistoryHasFact, m.Turn)
+			m.RecallTeal = result == stepOK
+			return result, detail
+		}},
+		{"crash takeover", []string{"takeover_tenure", "takeover"}, func() (string, string) {
+			c := r.rep.CrashTakeover
+			result, detail := judgeTurn(c.Tenure, true)
+			if result == stepOK {
+				result, detail = judgeRecall(c.Tenure, c.FactDurable, c.HistoryHasFact, c.Turn)
+			}
+			c.RecallTeal = result == stepOK
+			return result, detail
+		}},
+		{"direct baseline", []string{"direct"}, func() (string, string) { return judgeTurn(r.rep.DirectBaseline.Turn, false) }},
+	}
 }
 
 // judgeTurn: an answer is speech-sized packets and an assistant transcript.
@@ -892,6 +1038,11 @@ var (
 	// deniesFact: "not teal", "isn't really teal", "never said teal".
 	deniesFact = regexp.MustCompile(`(?i)(\b(not|never|no|cannot)|n['’]t)(\s+\w+){0,2}\s+` + liveWord + `\b`)
 	negation   = regexp.MustCompile(`(?i)\b(not|never|no|cannot)\b|n['’]t\b`)
+	pleasantry = regexp.MustCompile(`(?i)\b(no (problem|worries)|not at all)\b`)
+	// denies: "I see no picture", "I can't actually see one", "I'm not sure".
+	// Not "No problem!", which answers nothing.
+	denies = regexp.MustCompile(`(?i)\b(no|any)\s+(\w+\s+)?(picture|image|video|card|number|idea|record|memory)\b|` +
+		`(\b(not|never|cannot|unable\s+to)|n['’]t)\s+(\w+\s+){0,3}(see|seeing|know|sure|certain|recall|remember|tell|view|access|have|mentioned|told)\b|\bunsure\b`)
 )
 
 // judgeRecall judges the question asked after a move or a takeover. If the
@@ -910,26 +1061,38 @@ func judgeRecall(tenure *liveTurn, durable, sent bool, ask *liveTurn) (result, d
 	if result, detail = judgeTurn(ask, true); result != stepOK {
 		return result, detail
 	}
-	answer := fmt.Sprintf("answer %q", ask.AnswerTranscript)
+	answer := fmt.Sprintf("answer %q", ask.AssistantTranscript)
 	switch {
-	case ask.AnswerTranscript == "":
-		return stepUnconfirmed, "no assistant transcript arrived after the question ended"
-	case !namesFact.MatchString(ask.AnswerTranscript):
+	case ask.AssistantTranscript == "":
+		return stepUnconfirmed, "no assistant transcript arrived"
+	case !namesFact.MatchString(ask.AssistantTranscript):
 		return stepNoRecall, answer + " does not name the color"
-	case deniesFact.MatchString(ask.AnswerTranscript):
+	case deniesFact.MatchString(ask.AssistantTranscript):
 		return stepNoRecall, answer + " denies the color"
 	case !sent:
 		return stepUnconfirmed, answer + " names the color, but the history sent to the new session did not: a guess"
-	case negation.MatchString(ask.AnswerTranscript):
+	case negates(ask.AssistantTranscript):
 		return stepUnconfirmed, answer + " names the color and holds a negation; read it"
 	}
 	return stepOK, answer
 }
 
+// negates: text holds a negation that can be about its answer.
+func negates(text string) bool {
+	return negation.MatchString(pleasantry.ReplaceAllString(text, ""))
+}
+
+// decisive: text names a number or the color, or says that it has no answer.
+func decisive(text string) bool {
+	return denies.MatchString(text) || namesFact.MatchString(text) || len(numbersIn(text)) > 0
+}
+
 // checkFake holds a fake-mode run to every field the paid run must fill.
 func (r *liveRun) checkFake(t *testing.T) {
 	rep := r.rep
+	r.checkHeld(t)
 	require.Equal(t, 201, rep.CreateContract.HTTPStatus)
+	require.Equal(t, []string{"host udp port other"}, rep.CreateContract.AnswerPaths)
 	require.True(t, rep.CreateContract.SessionStarted)
 	require.Equal(t, "responses", rep.CreateContract.FakeSawDelegation)
 	require.NotEmpty(t, rep.CreateContract.ProviderSessionID)
@@ -963,6 +1126,14 @@ func (r *liveRun) checkFake(t *testing.T) {
 	require.Positive(t, rep.Cost.SessionSecondsTotal)
 }
 
+// checkHeld: no create went out with less than half of its open deadline
+// left, also after a slow close.
+func (r *liveRun) checkHeld(t *testing.T) {
+	for _, c := range r.rep.Creates {
+		require.LessOrEqual(t, c.HeldMS, liveMS(liveAdmitWait+100*time.Millisecond), "%s", c.Scenario)
+	}
+}
+
 // write records the report as JSON and short text in dir.
 func (r *liveRun) write(dir string, runErr error) error {
 	if err := r.guard.err(); err != nil {
@@ -971,6 +1142,10 @@ func (r *liveRun) write(dir string, runErr error) error {
 	if r.rep.CreateContract.DelegationSent == "" {
 		r.rep.CreateContract = r.contract()
 	}
+	for _, turn := range r.heard {
+		r.hear(turn)
+	}
+	r.finishVideo()
 	r.rep.Steps = r.steps(runErr)
 	r.rep.Outcome = "ok"
 	if runErr != nil {
@@ -990,6 +1165,9 @@ func (r *liveRun) write(dir string, runErr error) error {
 		"whether the vendor kept the crashed owner's session alive after our side stopped: the in-process kill closes it with session.close, which a real SIGKILL would not send",
 		"time from first model packet at the worker to audible playout in a browser; the Pion caller does not decode",
 	}
+	if r.video {
+		r.rep.NotObservable = append(r.rep.NotObservable, "whether the vendor decoded the video it was sent: a model that did not see the card and a picture the vendor dropped look the same here")
+	}
 	b, err := json.MarshalIndent(r.rep, "", "  ")
 	if err != nil {
 		return err
@@ -1002,7 +1180,7 @@ func (r *liveRun) write(dir string, runErr error) error {
 
 // liveClips speaks the fact and the question with macOS say and encodes
 // them, and one second of silence, as 20 ms mono Opus with ffmpeg.
-func liveClips(t *testing.T) (fact, ask, silence [][]byte) {
+func liveClips(t *testing.T, question string) (fact, ask, silence [][]byte) {
 	t.Helper()
 	dir := t.TempDir()
 	encode := func(name string, input ...string) [][]byte {
@@ -1036,7 +1214,7 @@ func liveClips(t *testing.T) (fact, ask, silence [][]byte) {
 		require.NoError(t, err, "say: %s", b)
 		return encode(name, "-i", aiff)
 	}
-	return say("fact", liveFact), say("ask", liveAsk), encode("silence", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "1")
+	return say("fact", liveFact), say("ask", question), encode("silence", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "1")
 }
 
 // durableFact waits up to 15 s for the stored history to hold the fact.
@@ -1188,6 +1366,11 @@ type liveGuard struct {
 	tripped  error
 	open     int  // sessions open when a guard tripped
 	closed   bool // no create is admitted, and one in flight is closed: see hold
+
+	// Video mode, set before the run: called with the scenario before each
+	// create, and the card of each of the cards' keyframe packets.
+	onCreate func(scenario string)
+	cardOf   map[[32]byte]string
 }
 
 // liveCreate is one model create and its session. Guarded by liveGuard.mu.
@@ -1210,6 +1393,8 @@ type liveCreate struct {
 	fragments         []liveFragment
 	usage             realtime.Usage
 	closeFailure      *realtime.Failure
+	warnings          []string // codes the vendor or the adapter sent on a live session
+	video             liveVideoSent
 }
 
 type liveOut struct {
@@ -1376,9 +1561,12 @@ func (g *liveGuard) release() {
 
 // admit counts a create before it is sent; past the cap it trips. A call has
 // one model session at a time, so a new create first waits until the
-// previous session's close is confirmed. If it is not, there is no create.
+// previous session's close is confirmed. If it is not, there is no create;
+// after liveAdmitWait the bridge may ask again, with a new deadline.
 func (g *liveGuard) admit(ctx context.Context, req realtime.OpenRequest) (*liveCreate, error) {
 	asked := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, liveAdmitWait)
+	defer cancel()
 	g.mu.Lock()
 	for {
 		if g.tripped != nil || g.closed {
@@ -1403,9 +1591,12 @@ func (g *liveGuard) admit(ctx context.Context, req realtime.OpenRequest) (*liveC
 		g.trip(fmt.Errorf("%w (%d)", errCreateCap, g.limits.creates))
 		return nil, errGuardOpen
 	}
+	if g.onCreate != nil {
+		g.onCreate(g.scenario) // the call's previous session ended: it never sees this card
+	}
 	now := time.Now()
 	c := &liveCreate{scenario: g.scenario, call: req.Scope.Call, generation: req.Scope.Generation, epoch: req.Scope.Epoch, history: slices.Clone(req.History),
-		held: now.Sub(asked), openAt: now, ended: make(chan struct{})}
+		held: now.Sub(asked), openAt: now, ended: make(chan struct{}), video: liveVideoSent{requested: req.Video != nil}}
 	c.timer = time.AfterFunc(g.limits.session-liveSessionTeardown, func() {
 		g.trip(fmt.Errorf("%w (%s, %s generation %d)", errSessionCap, g.limits.session, c.scenario, c.generation))
 	})
@@ -1480,6 +1671,7 @@ func (c *liveCreate) copyLocked() liveCreate {
 	cp := *c
 	cp.out = slices.Clone(c.out)
 	cp.fragments = slices.Clone(c.fragments)
+	cp.warnings, cp.video.cards = slices.Clone(c.warnings), slices.Clone(c.video.cards)
 	return cp
 }
 
@@ -1680,6 +1872,14 @@ func (s *liveSession) WriteAudio(p realtime.Packet) bool {
 	return ok
 }
 
+func (s *liveSession) WriteVideo(p realtime.Packet) bool {
+	ok := s.Session.WriteVideo(p)
+	s.guard.mu.Lock()
+	s.c.video.wrote(p, ok, s.guard.cardOf)
+	s.guard.mu.Unlock()
+	return ok
+}
+
 func (s *liveSession) Result() realtime.Result {
 	result := s.Session.Result()
 	result.Failure = maskFailure(s.guard.secrets, result.Failure)
@@ -1708,7 +1908,12 @@ func (s liveSink) Audio(scope realtime.Scope, p realtime.Packet) {
 	s.next.Audio(scope, p)
 }
 
-func (s liveSink) KeyframeRequest(scope realtime.Scope) { s.next.KeyframeRequest(scope) }
+func (s liveSink) KeyframeRequest(scope realtime.Scope) {
+	s.guard.mu.Lock()
+	s.c.video.keyframeRequests++
+	s.guard.mu.Unlock()
+	s.next.KeyframeRequest(scope)
+}
 
 func (s liveSink) Event(scope realtime.Scope, e realtime.Event) {
 	e.Warning, e.Failure = s.guard.secrets.Mask(e.Warning), maskFailure(s.guard.secrets, e.Failure)
@@ -1723,6 +1928,8 @@ func (s liveSink) Event(scope realtime.Scope, e realtime.Event) {
 		if e.Usage != nil {
 			s.c.usage = *e.Usage
 		}
+	case realtime.EventWarning:
+		s.c.warnings = append(s.c.warnings, e.Warning)
 	}
 	s.guard.mu.Unlock()
 	s.next.Event(scope, e)
@@ -1755,7 +1962,7 @@ func (g *liveGuard) cost() (liveCost, []liveCreateReport) {
 		}
 		rep := liveCreateReport{Scenario: c.scenario, Generation: c.generation, Epoch: c.epoch, ProviderSessionID: c.providerID,
 			At: c.openAt.UTC(), HeldMS: liveMS(c.held), SessionSeconds: seconds, VendorUsageSeconds: c.usage.Seconds, UsageConfirmed: c.usage.Confirmed,
-			CallerPacketsToModel: c.in, ModelPacketsOut: len(c.out), Result: c.result()}
+			CallerPacketsToModel: c.in, ModelPacketsOut: len(c.out), Warnings: c.warnings, Result: c.result()}
 		rep.HistoryItems, rep.HistoryHasFact = historyFact(c.history)
 		if c.reply != nil {
 			rep.HTTPStatus, rep.CreateMS = c.reply.Status, liveMS(c.reply.Elapsed)
@@ -1793,6 +2000,7 @@ type liveReport struct {
 	PlannedMove    *liveMoveReport     `json:"planned_move"`
 	CrashTakeover  *liveTakeoverReport `json:"crash_takeover"`
 	DirectBaseline *liveDirectReport   `json:"direct_baseline"`
+	Video          []*liveCardStep     `json:"video,omitempty"` // the video scenarios, which leave the four above null
 	Cost           liveCost            `json:"cost"`
 	Creates        []liveCreateReport  `json:"creates"`
 	NotObservable  []string            `json:"not_observable"`
@@ -1817,6 +2025,7 @@ type liveContract struct {
 	CreateMS          int64            `json:"create_ms"`
 	SessionStarted    bool             `json:"session_started"`
 	ProviderSessionID string           `json:"provider_session_id,omitempty"`
+	AnswerPaths       []string         `json:"answer_paths"` // kinds of ICE candidate, never an address
 	FailureReason     string           `json:"failure_reason,omitempty"`
 	FailureCode       string           `json:"failure_code,omitempty"`
 	VendorError       *liveVendorError `json:"vendor_error,omitempty"`
@@ -1830,6 +2039,9 @@ type liveVendorError struct {
 }
 
 type liveTurn struct {
+	create *liveCreate
+	start  time.Time // of the caller's speech
+
 	Generation               uint64 `json:"generation"`
 	ProviderSessionID        string `json:"provider_session_id"`
 	SpeechMS                 int64  `json:"caller_speech_ms"`
@@ -1839,32 +2051,41 @@ type liveTurn struct {
 	ToFirstTranscriptMS      *int64 `json:"to_first_assistant_transcript_ms"`
 	ModelPacketsDuringSpeech int    `json:"model_packets_during_caller_speech"`
 	UserTranscript           string `json:"user_transcript"`
-	AssistantTranscript      string `json:"assistant_transcript"`
-	// AnswerTranscript is the part that arrived after the caller stopped.
-	AnswerTranscript string `json:"assistant_transcript_after_caller"`
+	// AssistantTranscript is all that the model said since the caller began
+	// to speak. The verdicts read it whole: in the first paid video run, the
+	// vendor's times cut "The picture shows 94." at the question's end.
+	AssistantTranscript string `json:"assistant_transcript"`
 }
 
 type liveMoveReport struct {
-	FactDurable      bool      `json:"fact_durable_before_move"`
-	MoveToCreateMS   int64     `json:"move_start_to_create_ms"`
-	CreateToReadyMS  int64     `json:"create_to_ready_ms"`
+	FactDurable bool `json:"fact_durable_before_move"`
+	liveMoveTiming
 	HistoryItemsSent int       `json:"history_items_sent"`
 	HistoryHasFact   bool      `json:"history_has_fact"`
 	Turn             *liveTurn `json:"ask"`
 	RecallTeal       bool      `json:"recall_teal"`
 }
 
+type liveMoveTiming struct {
+	MoveToCreateMS  int64 `json:"move_start_to_create_ms"`
+	CreateToReadyMS int64 `json:"create_to_ready_ms"`
+}
+
 type liveTakeoverReport struct {
-	Tenure            *liveTurn  `json:"tenure"`
-	FactDurable       bool       `json:"fact_durable_before_kill"`
+	Tenure      *liveTurn `json:"tenure"`
+	FactDurable bool      `json:"fact_durable_before_kill"`
+	liveTakeoverTiming
+	HistoryItemsSent int       `json:"history_items_sent"`
+	HistoryHasFact   bool      `json:"history_has_fact"`
+	Turn             *liveTurn `json:"ask"`
+	RecallTeal       bool      `json:"recall_teal"`
+}
+
+type liveTakeoverTiming struct {
 	ResumeKind        string     `json:"resume_kind"`
 	KillToResumedMS   int64      `json:"kill_to_resumed_ms"`
 	ResumedToCreateMS int64      `json:"takeover_wait_resumed_to_create_ms"`
 	CreateToReadyMS   int64      `json:"create_to_ready_ms"`
-	HistoryItemsSent  int        `json:"history_items_sent"`
-	HistoryHasFact    bool       `json:"history_has_fact"`
-	Turn              *liveTurn  `json:"ask"`
-	RecallTeal        bool       `json:"recall_teal"`
 	OldLeg            liveOldLeg `json:"old_leg"`
 }
 
@@ -1921,6 +2142,7 @@ type liveCreateReport struct {
 	VendorUsageSeconds   float64          `json:"vendor_usage_seconds"`
 	UsageConfirmed       bool             `json:"vendor_usage_confirmed"`
 	MaybeOpenAtVendor    bool             `json:"maybe_open_at_vendor"`
+	Warnings             []string         `json:"warnings,omitempty"`
 	Result               string           `json:"result"`
 }
 
@@ -1933,7 +2155,7 @@ func (r liveReport) text() string {
 		p("step %s: %s%s", s.Name, s.Result, strings.TrimSuffix(": "+s.Detail, ": "))
 	}
 	k := r.CreateContract
-	p("1 create contract: delegation=%s http=%d create=%d ms started=%v session=%s", k.DelegationSent, k.HTTPStatus, k.CreateMS, k.SessionStarted, k.ProviderSessionID)
+	p("1 create contract: delegation=%s http=%d create=%d ms started=%v session=%s; answer offers paths %q", k.DelegationSent, k.HTTPStatus, k.CreateMS, k.SessionStarted, k.ProviderSessionID, k.AnswerPaths)
 	if k.FailureReason != "" {
 		p("  failure: %s/%s", k.FailureReason, k.FailureCode)
 	}
@@ -1952,7 +2174,20 @@ func (r liveReport) text() string {
 		p("  user: %q", t.UserTranscript)
 		p("  assistant: %q", t.AssistantTranscript)
 	}
-	turn("2 tenure", r.Tenure)
+	oldLeg := func(o liveOldLeg) {
+		p("  old leg after kill: last caller packet %s, last model packet %s, close %s, ended %s, local overlap %d ms, result %s, usage confirmed %v",
+			msText(o.LastCallerAudioAfterKillMS), msText(o.LastModelAudioAfterKillMS), msText(o.CloseCalledAfterKillMS), msText(o.EndedAfterKillMS), o.LocalOverlapMS, o.CloseResult, o.CloseConfirmed)
+	}
+	for i, s := range r.Video {
+		p("%d %s", i+2, s.text())
+		if s.Takeover != nil {
+			oldLeg(s.Takeover.OldLeg)
+		}
+		turn("  question", s.Turn)
+	}
+	if r.Video == nil {
+		turn("2 tenure", r.Tenure)
+	}
 	if m := r.PlannedMove; m != nil {
 		p("3 planned move: fact durable=%v; move->create %d ms, create->ready %d ms; history %d items, fact=%v; recall teal=%v",
 			m.FactDurable, m.MoveToCreateMS, m.CreateToReadyMS, m.HistoryItemsSent, m.HistoryHasFact, m.RecallTeal)
@@ -1963,9 +2198,7 @@ func (r liveReport) text() string {
 		p("4 crash takeover: fact durable=%v; kill->resumed %d ms, resumed->create %d ms, create->ready %d ms; history %d items, fact=%v; recall teal=%v",
 			c.FactDurable, c.KillToResumedMS, c.ResumedToCreateMS, c.CreateToReadyMS, c.HistoryItemsSent, c.HistoryHasFact, c.RecallTeal)
 		turn("  ask", c.Turn)
-		o := c.OldLeg
-		p("  old leg after kill: last caller packet %s, last model packet %s, close %s, ended %s, local overlap %d ms, result %s, usage confirmed %v",
-			msText(o.LastCallerAudioAfterKillMS), msText(o.LastModelAudioAfterKillMS), msText(o.CloseCalledAfterKillMS), msText(o.EndedAfterKillMS), o.LocalOverlapMS, o.CloseResult, o.CloseConfirmed)
+		oldLeg(c.OldLeg)
 	}
 	if d := r.DirectBaseline; d != nil {
 		p("5 direct baseline: create->ready %d ms", d.CreateToReadyMS)

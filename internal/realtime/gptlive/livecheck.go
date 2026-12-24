@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -16,6 +17,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pion/ice/v4"
+	"github.com/pion/sdp/v3"
+	"github.com/relaishq/relais/internal/realtime"
 )
 
 // CreateReply is what the live check records of one create reply: the HTTP
@@ -31,10 +36,15 @@ type CreateReply struct {
 	Message string
 	// SessionID names a 201's session, known once its body was read.
 	SessionID string
+	// VideoAnswer is what a 201's answer says about video, in words.
+	VideoAnswer string
+	// Paths are the kinds of ICE candidate in a 201's answer, in words.
+	Paths []string
 }
 
 // CaptureCreateReplies reports every create reply to f, with the context
-// of the Open that sent it, a 201 once more with its session ID, and adds the secrets a reply carries to secrets.
+// of the Open that sent it, a 201 once more with its session ID and
+// video answer, and adds the secrets a reply carries to secrets.
 // It also copies vendor error codes into failures unmapped, so a contract
 // mismatch on the data channel can be read too: the caller must pass every
 // failure and event through LiveSecrets before anything else sees it. Call
@@ -154,6 +164,8 @@ func (t captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			var created createReply
 			if json.Unmarshal(body, &created) == nil && created.Session.ID != "" {
 				reply.SessionID = t.secrets.Mask(created.Session.ID)
+				reply.VideoAnswer = t.secrets.Mask(videoAnswer(created.Transport.SDP))
+				reply.Paths = candidatePaths(created.Transport.SDP)
 				t.report(r.Context(), reply)
 			}
 		}}
@@ -177,6 +189,83 @@ func (t captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	t.report(r.Context(), reply)
 	return resp, nil
+}
+
+// reportableCodecs are the codec names videoAnswer reports. Any other text of
+// the vendor's stays out.
+var reportableCodecs = []string{"H264", "VP8", "VP9", "AV1", "rtx", "red", "ulpfec"}
+
+// videoAnswer describes the answer's video section by its parsed H.264
+// parameters, never by an SDP line. The adapter takes the first format only.
+func videoAnswer(raw string) string {
+	var d sdp.SessionDescription
+	if d.UnmarshalString(raw) != nil {
+		return "answer does not parse"
+	}
+	for _, m := range d.MediaDescriptions {
+		if m.MediaName.Media != "video" {
+			continue
+		}
+		if m.MediaName.Port.Value == 0 {
+			return "video section rejected"
+		}
+		out := "sendrecv"
+		for _, direction := range []string{"recvonly", "sendonly", "inactive"} {
+			if _, ok := m.Attribute(direction); ok {
+				out = direction
+			}
+		}
+		for _, pt := range m.MediaName.Formats {
+			codec, params := "other codec", realtime.H264Params{}
+			for _, attr := range m.Attributes {
+				of, value, _ := strings.Cut(attr.Value, " ")
+				switch {
+				case of == pt && attr.Key == "rtpmap":
+					name, _, _ := strings.Cut(value, "/")
+					if i := slices.IndexFunc(reportableCodecs, func(c string) bool { return strings.EqualFold(c, name) }); i >= 0 {
+						codec = reportableCodecs[i]
+					}
+				case of == pt && attr.Key == "fmtp":
+					params, _ = realtime.ParseH264(value)
+				}
+			}
+			out += "; " + codec
+			if params.Profile != "" {
+				out += fmt.Sprintf(" mode %d profile %s level %s", params.Mode, params.Profile, params.Level)
+			}
+		}
+		return out
+	}
+	return "no video section"
+}
+
+// candidatePaths names the kinds of path an answer offers, such as
+// "host tcp passive port 443", and never an address. A worker that may open
+// only TCP 443 can use such a path, and no other, without a TURN server.
+func candidatePaths(raw string) []string {
+	var paths []string
+	for line := range strings.Lines(raw) {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "a=candidate:")
+		if !ok {
+			continue
+		}
+		c, err := ice.UnmarshalCandidate(value)
+		if err != nil {
+			paths = append(paths, "unreadable")
+			continue
+		}
+		path := c.Type().String() + " " + c.NetworkType().NetworkShort()
+		if c.TCPType() != ice.TCPTypeUnspecified {
+			path += " " + c.TCPType().String()
+		}
+		port := "other"
+		if c.Port() == 443 {
+			port = "443"
+		}
+		paths = append(paths, path+" port "+port)
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths)
 }
 
 // notedBody hands on what Open read of a create reply when Open closes it.

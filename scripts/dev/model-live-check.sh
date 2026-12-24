@@ -6,6 +6,10 @@
 #   scripts/dev/model-live-check.sh --fake   loopback fake, no key (default
 #                                            when the key file is absent)
 #   scripts/dev/model-live-check.sh --live   the paid OpenAI GPT-Live API
+#   ... --video   with either: the video check instead of the audio check.
+#                 The caller shows a card with a number and asks for it: in a
+#                 first tenure, after a planned move, after a crash takeover,
+#                 each with a new card, and on a call with video off.
 #
 # Live mode reads the key from RELAIS_LIVE_KEY_FILE (default
 # .relais-local/openai-live.env), a KEY=value line: OPENAI_API_KEY,
@@ -15,7 +19,9 @@
 # Exit status: 0 when every step passed; 3 when a report file held a secret
 # (that file is deleted); otherwise non-zero, with one "step" line per
 # scenario that tells a bridge failure from a model that did not answer or
-# did not recall.
+# did not recall. With --video it also tells apart: the vendor refused the
+# video, the model did not see the card, it named a wrong card, or it named a
+# number with video off.
 #
 # SPEND. There is no dollar guarantee here. The outer limit is the budget
 # of the vendor project that owns the key; set it before a live run.
@@ -23,6 +29,9 @@
 #   session is closed at most 90 s after its create, closing included, and
 #   the run ends within 10 minutes. Worst case 8 x 90 = 720 session-seconds,
 #   12 minutes. Ctrl-C, TERM and HUP close every open session first.
+#   With --video: at most 6 creates (a clean run needs 4), the same caps for
+#   a session and the run, worst case 6 x 90 = 540 session-seconds, 9
+#   minutes. A session with video can cost more per minute than one without.
 #   What it cannot bound: a session the vendor keeps open after we lose it.
 #   That happens when a create's reply is lost, when a session never starts
 #   after its create, or when the vendor does not confirm a close. Each of
@@ -35,18 +44,22 @@
 #
 # Negative controls, with --fake: RELAIS_LIVE_CHECK_FAULT=silent|forget|
 # wrong|guess|reject|no-closed|reply-lost|no-start|leak-key|leak-token must
-# fail; secret must pass, with the secrets masked in the report.
+# fail; secret must pass, with the secrets masked in the report, and so must
+# slow-close. With --fake --video: video-refused|video-400|contract-400|blind|
+# stale-card|guess-number|overlap|no-picture|silent|no-closed|reply-lost|
+# no-start|leak-key|leak-token must fail; greeting|slow-close must pass.
 # Needs macOS say and ffmpeg with libopus. Uses no Redis.
 set -euo pipefail
 set +x
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 key_file=${RELAIS_LIVE_KEY_FILE:-$repo/.relais-local/openai-live.env}
-mode=''
+mode='' video=''
 for arg in "$@"; do
   case $arg in
     --fake) mode=fake ;;
     --live) mode=live ;;
+    --video) video=1 ;;
     -h|--help) sed -n '2,/^set /{/^#/p;}' "$0"; exit 0 ;;
     *) echo "model-live-check: unknown argument $arg" >&2; exit 2 ;;
   esac
@@ -93,7 +106,7 @@ tags=modellive
 extra=$(printf '%s' "${GOFLAGS:-}" | sed -n 's/.*-tags=\([^ ]*\).*/\1/p')
 [[ -z $extra ]] || tags="$tags,$extra"
 (cd "$repo" && go test -c -tags "$tags" -o "$work/callharness.test" ./pkg/callharness)
-echo "model-live-check: $mode mode; report in $report"
+echo "model-live-check: $mode mode${video:+, video}; report in $report"
 
 # The run writes each secret it saw (the key, and tokens and ICE passwords of
 # create replies) to this pipe, so the scan can look for it and it is never
@@ -112,7 +125,7 @@ trap forward INT TERM HUP
 (
   cd "$repo/pkg/callharness"
   unset RELAIS_MODEL_API_KEY
-  export RELAIS_LIVE_CHECK_MODE=$mode RELAIS_LIVE_CHECK_REPORT=$report RELAIS_LIVE_CHECK_SECRETS=1
+  export RELAIS_LIVE_CHECK_MODE=$mode RELAIS_LIVE_CHECK_REPORT=$report RELAIS_LIVE_CHECK_SECRETS=1 RELAIS_LIVE_CHECK_VIDEO=$video
   tests='^TestModelLiveCheck$|^TestModelLiveGuards$'
   if [[ $mode == live ]]; then
     export RELAIS_MODEL_API_KEY="$key"
