@@ -170,7 +170,7 @@ allowlisted. Private failure bodies, redirects, absolute call locations and
 transport errors never pass through to callers.
 
 The server uses a 5-second header timeout, 15-second read/write timeouts,
-a 30-second idle timeout, and a 32 KiB header limit. Upstream operations have
+a 3-minute idle timeout, and a 32 KiB header limit. Upstream operations have
 a 10-second deadline, a 3-second dial/TLS handshake timeout, and a 32 KiB
 response-header limit. Upstream HTTPS uses normal certificate verification.
 TLS 1.2 is the minimum frontend version. Interrupt or SIGTERM stops accepting

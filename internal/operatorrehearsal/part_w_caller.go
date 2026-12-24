@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pion/logging"
+	"github.com/relaishq/relais/internal/httpidle"
 	"github.com/relaishq/relais/internal/loadgen"
 	j "github.com/relaishq/relais/internal/operatorevidence/workerjudge"
 	"github.com/relaishq/relais/internal/operatorgates/workerloss"
@@ -82,7 +83,7 @@ func (d *Deployment) publicCaller(status func(context.Context) (controlplane.Sta
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, errors.New("invalid-caller-ca")
 	}
-	client := &http.Client{Timeout: 10 * time.Second, Transport: signalAuth{d.Topology.Secrets["SignalToken"], &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: signalAuth{d.Topology.Secrets["SignalToken"], &http.Transport{IdleConnTimeout: httpidle.ClientTimeout, TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}}
 	return callharness.Start(callharness.Options{External: &callharness.ExternalTopology{
 		SignalingURL: SignalingURL + "/calls", RelayAddr: netip.MustParseAddrPort(d.Topology.Hosts["relay"].IP + ":24780"),
 		HTTPClient: client, Status: status, FinalStatus: status,

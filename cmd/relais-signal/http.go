@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/clockprobe"
+	"github.com/relaishq/relais/internal/httpidle"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/controlplane"
 )
@@ -399,7 +400,7 @@ func upstreamTransport() *http.Transport {
 		DialContext:            (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout:    3 * time.Second,
 		ResponseHeaderTimeout:  requestTimeout,
-		IdleConnTimeout:        30 * time.Second,
+		IdleConnTimeout:        httpidle.ClientTimeout,
 		MaxIdleConns:           32,
 		MaxIdleConnsPerHost:    32,
 		MaxResponseHeaderBytes: 32 << 10,

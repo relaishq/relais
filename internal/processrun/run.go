@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/relaishq/relais/internal/httpidle"
 	"github.com/relaishq/relais/internal/movediag"
 	"github.com/relaishq/relais/internal/redisendpoint"
 	"github.com/relaishq/relais/pkg/framecache"
@@ -155,7 +156,7 @@ func Serve(ctx context.Context, listener net.Listener, handler http.Handler) err
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
-	server := &http.Server{Protocols: protocols, HTTP2: &http.HTTP2Config{SendPingTimeout: 500 * time.Millisecond, PingTimeout: time.Second}, Handler: movediag.Handler(handler), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, IdleTimeout: 10 * time.Second}
+	server := &http.Server{Protocols: protocols, HTTP2: &http.HTTP2Config{SendPingTimeout: 500 * time.Millisecond, PingTimeout: time.Second}, Handler: movediag.Handler(handler), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, IdleTimeout: httpidle.ServerTimeout}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	select {

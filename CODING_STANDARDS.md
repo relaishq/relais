@@ -26,6 +26,7 @@ Reviewers apply this checklist to each change. `make check` enforces the mechani
 - Handle the store clock stepping backward ([ADR 0002](docs/adr/0002-checkpoint-age-envelope.md)).
 - Keep Redis I/O and heavy loops out of hot-path locks. Check lock costs against CI runner timings, as in [ADR 0009](docs/adr/0009-planned-move-export-replay.md).
 - Bound memory and work that a caller can grow ([ADR 0010](docs/adr/0010-pluggable-agents.md)).
+- Give each explicit `http.Transport` and `http.Server` the shared idle timeout from `internal/httpidle`, so a client drops an idle connection before its server closes it. `scripts/ci/check_rules.py` checks this.
 - Check timing margins against CI runner timings. A fast local machine is insufficient evidence ([ADR 0009](docs/adr/0009-planned-move-export-replay.md)).
 
 ## Tests

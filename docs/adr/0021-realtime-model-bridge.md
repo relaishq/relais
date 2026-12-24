@@ -51,8 +51,10 @@ names one authorized model session (see "Model sessions").
   The adapter is not used for any paid test until the slice 2 recovery gates
   pass.
 - **Deployment.** The AWS template allows workers only HTTPS egress. Slice 5
-  first tests ICE over TCP and TURN over TLS on port 443; wider egress is asked
-  for only if both fail.
+  part 1 showed on loopback that a worker without UDP reaches the model over
+  TCP: directly, or through an operator's TURN server over TLS. GPT-Live offers
+  a TCP candidate on port 443, but no real session has used it yet. So the
+  worker needs no wider egress; a TURN server, if used, needs UDP out.
 - **Awaiting owner confirmation:** when the model is gone for good, the
   recommended default keeps the caller connected, sends the application a
   typed event and lets the application end the call.
@@ -76,7 +78,8 @@ OpenAI GPT-Live, Live API:
 | Startup rejection: OpenAI tries to send a JSON `error` before closing. Command rejections arrive as `error` with `client_event_id`. | conversations guide |
 | WebRTC init bills 15 s of voice up front, credited once the session runs. Backend and tool costs are separate. | WebRTC guide; [cost guide](https://developers.openai.com/api/docs/guides/voice-latency-cost.md?api=live) |
 | Client delegation: `session.delegation.created` (no task text); the client answers with `session.commentary.append` or `session.thinking.append`. No documented timeout. An omitted or null `delegation` selects this mode. | [delegation guide](https://developers.openai.com/api/docs/guides/live-delegation.md) |
-| Not documented: TURN or TCP candidates, accepted H.264 profiles, session duration and concurrency limits for 1.2. | — |
+| Seen in the approved live check (2026-12-23), not documented: the answer offers `host udp` on another port and `host tcp passive` on port 443. | live check |
+| Not documented: ICE candidate types, accepted H.264 profiles, session duration and concurrency limits for 1.2. | — |
 
 xAI Grok Voice Agent ([docs](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech)):
 WebSocket `wss://api.grok.com/v1/realtime`, bearer key on the server. Audio
@@ -712,13 +715,52 @@ SDK decision.
 - AWS workers have only TCP 443 egress. Before asking for more, slice 5 tests
   locally, with UDP egress blocked:
   1. **ICE over TCP:** Pion's active TCP candidates (TCP network types enabled)
-     reach a passive TCP candidate, if the vendor offers one (unknown for
-     GPT-Live).
+     reach a passive TCP candidate, if the vendor offers one.
   2. **TURN over TLS on 443:** the worker uses an operator TURN server on TCP
      443 (RFC 8656); the TURN server relays UDP to the vendor. This moves the
      UDP egress need to that one server.
 - Only if both fail does the project ask for a UDP egress rule. Serverless
   worker hosts are not checked.
+
+**Slice 5 part 1 results (2026-12-23, loopback fakes only).** Real GPT-Live
+sessions over TCP or TURN are NOT-RUN. The tests are
+`internal/realtime/gptlive/restricted_test.go` and
+`pkg/callharness/model_bridge_turn_test.go`. They block UDP with an injected
+Pion network, not with a real firewall.
+
+- **Before.** With UDP dropped, an open sent its create, which the vendor bills,
+  and failed with `datachannel_timeout` at the end of the open deadline. This
+  failure is now `ice_timeout`; the create is still sent. Without any local
+  candidate, the open now fails with `no_local_candidate` and sends no create.
+- **Both paths work** for audio in both directions and H.264 from the caller to
+  the model, with one planned move and one takeover on the memory store.
+- **ICE over TCP** needs a passive TCP candidate in the answer. GPT-Live offers
+  one on port 443. Pion adds no TCP candidate to the offer: it dials out, and
+  the vendor learns the worker's address from the ICE check. That a real
+  session works this way is not proven, so the setting is off by default. On
+  loopback, setup took about 200 ms longer than with UDP.
+- **TURN over TLS.** The model leg uses only the relayed address, and the worker
+  opens no UDP socket for it.
+- **Configuration** of `examples/model-bridge`, off by default:
+  `RELAIS_MODEL_ICE_TCP=1`; or `RELAIS_MODEL_TURN_URL` (`turns:`, TCP),
+  `RELAIS_MODEL_TURN_USERNAME` and `RELAIS_MODEL_TURN_CREDENTIAL`. The two
+  exclude each other, and `raw-opus-ws/v1` refuses both. The caller leg does not
+  change. The TURN username and credential follow the key rules in "Secrets".
+  They are read once, so when they expire no new model session opens until the
+  worker restarts. The host's own authorities must trust the server's
+  certificate.
+- **Failures** have reason `network`, are retried, and leave the caller
+  connected: `turn_connect`, `turn_certificate` and `turn_allocation` (a wrong
+  credential or a refused allocation). They come before the create, so they
+  spend no billed session. A connection lost between the offer and the create
+  gives `turn_lost` and sends no create; a create in flight is not cancelled.
+- **Lost TURN connection.** When it ends, or a write to it blocks for 5 s, the
+  model session ends and the bridge opens the next one. A TURN server that goes
+  silent without blocking a write is found by ICE, as a silent path without TURN
+  is: after 30 s (Pion's 5 s to disconnected and 25 s to failed).
+- **Limits.** Pion connects to a TURN server over IPv4 only. On both paths all
+  model media shares one TCP connection, so a lost packet delays the packets
+  behind it; the loopback tests do not measure this.
 
 ## Testing
 
@@ -912,7 +954,9 @@ its gate fail; a control that does not reach its precondition fails the run.
   Permits and the spend budget bound the cost; remote overlap after crashes is
   measured, not promised.
 - Application Go code cannot see H.264 video in v1.
-- AWS deployments may need an egress change; slice 5 tries to avoid it.
+- AWS workers need no egress change if a real session works over the vendor's
+  TCP candidate on port 443 (NOT-RUN), or if the operator has a TURN server that
+  they reach on TCP 443; that server needs UDP out to the vendor.
 - `GLOSSARY.md` gains "model adapter", "model session", "model leg", "model
   bridge" and "model generation" when this ADR is accepted.
 
