@@ -161,7 +161,7 @@ in [the fact-checked comparison](docs/comparison.md); it is not a benchmark.
 | Goal | Read |
 | --- | --- |
 | Try moves and crashes | [Demo guide](docs/demo.md) |
-| Install and operate | [Install](docs/install.md) · [Deploy](docs/deploy.md) |
+| Install and operate | [Install](docs/install.md) · [Deploy](docs/deploy.md) · [Check calls](docs/check-calls.md) |
 | Connect a caller | [App guide](docs/connect-an-app.md) |
 | Write an audio agent | [Agent guide](docs/build-an-agent.md) · [Agent contract](docs/adr/0006-agent-interface.md) |
 | Understand proof and limits | [Guarantees](docs/guarantees.md) |
