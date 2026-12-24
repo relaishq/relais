@@ -456,11 +456,12 @@ driver strips the key from the relay environment. Run each with `-h` for flags:
   250 ms deadline and run in parallel, once per
   worker per attempt. A saved worker that misses that deadline has unknown
   liveness (`liveness_unknown: true` in control status), rather than being
-  declared dead. Placement stays pending until it heartbeats. The normal
+  declared dead. Placement stays pending until it heartbeats and answers a status
+  request, because only the worker knows that it is stopping. The normal
   heartbeat detector declares death after `DeadAfter` (400 ms by default)
   without a heartbeat, measured from registration; rebuild retries do not
-  restart that window. Background status requests have a one-second deadline;
-  subsequent discovery checks every 250 ms, with bounded requests. Relay
+  restart that window. Background status requests have a one-second deadline and
+  also run in parallel; discovery repeats them every 250 ms. Relay
   status/registration retries back off from 200 ms to 5 s after failure and
   poll every 100 ms when healthy. Acquiring or recovering the control lease
   immediately wakes relay registration and resets its backoff. Successful worker registration logs
@@ -662,7 +663,7 @@ it ends:
   left, and the new process says that it is not stopping. Control checks this at
   most every 1.5 s, so a host reboot or a service restart needs no other step.
   The mark is not stored. A restarted control learns from a worker's status that
-  it is still stopping.
+  it is still stopping, and gives a worker no calls before it has read that status.
 - **An operator's drain**, which is any `POST /workers/{name}/drain` without a
   valid worker signature. The mark is stored and stays when the worker or
   control restarts. To end it, stop the worker, wait until private `/status`
@@ -676,7 +677,7 @@ at the signature. If either one is v0.5.0, a normal stop counts as an operator's
 drain and needs `/replace`. The same applies to a mark that a v0.5.0 control
 stored before you upgraded it.
 
-In two cases an operator's drain ends by itself:
+In three cases an operator's drain ends by itself:
 
 - With `-worker-registration`, control forgets a registered worker that is away
   for longer than `-worker-retirement-grace` (two minutes by default), and its
@@ -685,6 +686,9 @@ In two cases an operator's drain ends by itself:
   after it joins.
 - A dial-out worker gets a new registration when its new process links, so it
   takes calls after each restart.
+- A worker that comes back at another media or HTTP address also gets a new
+  registration. The default `-media` port is a free port that the system picks,
+  so it can change at each start. To keep the drain, give the worker fixed ports.
 
 See the [process registration API](#process-flags-and-private-apis).
 

@@ -107,10 +107,17 @@ func TestRebuildSlowStatusWorkerKeepsHeartbeats(t *testing.T) {
 	}
 }
 
-func TestRebuildUnknownWorkerWaitsForHeartbeatBeforePlacement(t *testing.T) {
+func TestRebuildUnknownWorkerWaitsForStatusAndHeartbeatBeforePlacement(t *testing.T) {
 	store := sessionstore.NewMemory()
 	source := netip.MustParseAddrPort("127.0.0.1:23523")
-	slow := fixtureServer("slow", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	var answers atomic.Bool
+	slow := fixtureServer("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !answers.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		privateapi.Write(w, mediaworker.WorkerStatus{Address: source, Instance: testowner.ID("a").Instance, InventoryKnown: true})
+	}))
 	defer slow.Close()
 	p := New(&fakeRelay{}, store)
 	p.ConfigureWorkerRegistration(fixtureCredential, false)
@@ -130,6 +137,18 @@ func TestRebuildUnknownWorkerWaitsForHeartbeatBeforePlacement(t *testing.T) {
 	require.True(t, status.Workers[0].LivenessUnknown)
 	_, err = p.remoteHeartbeat(context.Background(), "a", HeartbeatRequest{Address: source, Token: "prior-completed-token"})
 	require.NoError(t, err, "a slow status response must not reject the worker's prior heartbeat token")
+	_, err = p.pick(context.Background(), "a", netip.AddrPort{})
+	require.ErrorIs(t, err, ErrNoTarget, "a heartbeat does not say whether the worker is stopping")
+	answers.Store(true)
+	p.mu.Lock()
+	version := p.loadVersion
+	p.mu.Unlock()
+	require.NoError(t, p.discoverWorker(context.Background(), fixed[0], nil))
+	p.mu.Lock()
+	require.Greater(t, p.loadVersion, version, "a placement in progress must count the new worker")
+	p.mu.Unlock()
+	_, err = p.remoteHeartbeat(context.Background(), "a", HeartbeatRequest{Address: source, Token: "prior-completed-token"})
+	require.NoError(t, err)
 	worker, err := p.pick(context.Background(), "a", netip.AddrPort{})
 	require.NoError(t, err)
 	p.unreserve(worker)

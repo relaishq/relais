@@ -503,12 +503,19 @@ func (p *Plane) resetRecoveredDrain(name string) error {
 	return nil
 }
 
+// settledLocked reports that no assignment, move or recovery still holds w. A
+// planned move that rolls back can give a lease to the process that it left.
+func (p *Plane) settledLocked(w *registration) bool {
+	return w.reserved == 0 && w.transfers == 0 && w.outgoingMoves == 0 && w.rollbackSlots == 0 && !w.retryingMoves &&
+		len(w.preservedIntents) == 0 && !p.recovery.hasWorkLocked(w, recoveryAll)
+}
+
 // stopEndedLocked reports that another process of the worker has joined since
 // the one that marked it for its own shutdown. A join waits for the recovery of
 // its predecessor. An operator's mark never ends here.
-func (w *registration) stopEndedLocked() bool {
+func (p *Plane) stopEndedLocked(w *registration) bool {
 	stopping := w.observation.stopping
-	return stopping != "" && stopping != w.processInstanceLocked() && !w.operatorDraining && w.reserved == 0
+	return stopping != "" && stopping != w.processInstanceLocked() && !w.operatorDraining && p.settledLocked(w)
 }
 
 // returnStoppedWorkers gives calls again to a worker that stopped and came
@@ -517,38 +524,38 @@ func (p *Plane) returnStoppedWorkers(ctx context.Context) {
 	if !p.mutationReady() {
 		return
 	}
+	var wg sync.WaitGroup
 	p.mu.Lock()
-	var returned []*registration
 	for _, w := range p.workers {
-		if w.stopEndedLocked() {
-			returned = append(returned, w)
+		if p.stopEndedLocked(w) {
+			stopped := sessionstore.OwnerID{Name: w.name, Instance: w.observation.stopping}
+			wg.Go(func() { p.returnStoppedWorker(ctx, w, stopped) })
 		}
 	}
 	p.mu.Unlock()
-	for _, w := range returned {
-		p.returnStoppedWorker(ctx, w)
-	}
+	wg.Wait()
 }
 
-func (p *Plane) returnStoppedWorker(ctx context.Context, w *registration) {
-	ctx, cancel := context.WithTimeout(ctx, rebuildStatusTimeout)
-	defer cancel()
-	p.mu.Lock()
-	stopped := sessionstore.OwnerID{Name: w.name, Instance: w.observation.stopping}
-	p.mu.Unlock()
-	leases, err := p.store.ListByWorker(ctx, stopped)
+func (p *Plane) returnStoppedWorker(ctx context.Context, w *registration, stopped sessionstore.OwnerID) {
+	// Nothing held w a moment ago, so no new lease of the stopped process can
+	// follow an empty list.
+	listCtx, cancel := context.WithTimeout(ctx, rebuildStatusTimeout)
+	leases, err := p.store.ListByWorker(listCtx, stopped)
+	cancel()
 	if err != nil || len(leases) != 0 {
 		return
 	}
 	// A process can stop before it has joined. Its mark then names the
 	// predecessor, so ask the current process whether it is stopping too.
-	status, err := w.recoveryInventory(ctx)
+	statusCtx, cancel := context.WithTimeout(ctx, discoveryStatusTimeout)
+	status, err := w.recoveryInventory(statusCtx)
+	cancel()
 	if err != nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.workers[w.name] != w || !w.stopEndedLocked() || w.observation.stopping != stopped.Instance || status.Instance != w.processInstanceLocked() {
+	if p.workers[w.name] != w || !p.stopEndedLocked(w) || w.observation.stopping != stopped.Instance || status.Instance != w.processInstanceLocked() {
 		return
 	}
 	if status.Draining {

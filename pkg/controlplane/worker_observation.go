@@ -23,6 +23,7 @@ type workerObservation struct {
 	linkDownTotal       time.Duration
 	relayPending        bool
 	livenessUnknown     bool
+	statusUnread        bool // rebuild could not ask whether it is stopping
 	draining            bool
 	stopping            string // process that set draining for its own shutdown
 	lastHeartbeat       time.Time
@@ -93,7 +94,8 @@ func newWorkerObservation(now time.Time, relayPending bool) workerObservation {
 }
 
 // observeStatus distinguishes initial restoration from the later rebuild merge.
-// Its result requests exactly the load-version increment of initial failure.
+// Its result requests the load-version increment of an initial failure, and of
+// the first answer after one when a heartbeat had already come.
 func (o *workerObservation) observeStatus(status mediaworker.WorkerStatus, failed, initial bool) bool {
 	if initial {
 		if failed {
@@ -102,11 +104,21 @@ func (o *workerObservation) observeStatus(status mediaworker.WorkerStatus, faile
 		}
 		o.draining = false
 	}
-	if !failed && status.Draining {
-		o.markStopping(status.Instance)
+	if !failed {
+		if status.Draining {
+			o.markStopping(status.Instance)
+		}
+		if o.statusUnread {
+			o.statusUnread, o.livenessUnknown = false, !o.heartbeatObserved
+			return o.heartbeatObserved
+		}
 	}
 	return false
 }
+
+// awaitStatus keeps liveness unknown until the worker's status has been read.
+// A heartbeat does not say that its process is stopping.
+func (o *workerObservation) awaitStatus() { o.livenessUnknown, o.statusUnread = true, true }
 
 // heartbeat preserves the two existing rejoin protocols. The bool requests the
 // existing load-version increment when unknown liveness becomes known. A zero
@@ -146,7 +158,7 @@ func (o *workerObservation) heartbeat(input workerHeartbeat, now time.Time) (Hea
 			return HeartbeatReply{}, false, errors.New("controlplane: stale rejoin token")
 		}
 		changed := false
-		if o.livenessUnknown {
+		if o.livenessUnknown && !o.statusUnread {
 			o.livenessUnknown = false
 			changed = true
 		}

@@ -25,6 +25,7 @@ type stopRig struct {
 	addr    netip.AddrPort
 	status  mediaworker.WorkerStatus
 	silent  bool
+	delay   time.Duration
 }
 
 func newStopRig(t *testing.T) *stopRig {
@@ -38,6 +39,7 @@ func newStopRig(t *testing.T) *stopRig {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
+		time.Sleep(r.delay)
 		privateapi.Write(w, r.status)
 	}))
 	t.Cleanup(server.Close)
@@ -171,6 +173,48 @@ func TestOwnStopWaitsForRecoveryLeasesAndReservations(t *testing.T) {
 	r.silent = true
 	r.requireMark(true, false, "the new process does not answer")
 	r.silent = false
+	r.delay = 300 * time.Millisecond // slower than a rebuild accepts, but discovery does
+	r.requireMark(false, false, "settled")
+}
+
+// A planned move away from the worker stalls at its target while the worker
+// stops and its next process joins. The old process has no lease then, but the
+// move can still roll back and give it one.
+func TestOwnStopWaitsForAnOpenMove(t *testing.T) {
+	r := newStopRig(t)
+	ctx := t.Context()
+	source := r.p.workers["a"]
+	r.p.config.WorkerCallCap = 2
+	old := &fakeWorker{name: "a", store: r.p.store, addr: r.addr, running: map[string]bool{}}
+	remote := source.worker
+	source.worker = old
+	id, _, err := r.p.Create(ctx, "offer", "a")
+	require.NoError(t, err)
+	target := r.p.workers["b"].worker.(*fakeWorker)
+	target.resumeStarted, target.resumeGate, target.resumeError = make(chan struct{}), make(chan struct{}), true
+	moved := make(chan error, 1)
+	go func() { _, err := r.p.Move(ctx, id, "b"); moved <- err }()
+	<-target.resumeStarted
+
+	r.post("/private/workers/a/mark-draining", "a")
+	r.p.mu.Lock()
+	source.worker, old.resumeError = remote, true
+	r.p.mu.Unlock()
+	source.inventoryOnce.Do(func() { source.inventoryReader = recoveryInventoryReader(remote) })
+	r.join("next")
+	leases, err := r.p.store.ListByWorker(ctx, r.owner)
+	require.NoError(t, err)
+	require.Empty(t, leases, "the move already took the lease away")
+	r.requireMark(true, false, "the move is open")
+	close(target.resumeGate)
+	require.Error(t, <-moved)
+	leases, err = r.p.store.ListByWorker(ctx, r.owner)
+	require.NoError(t, err)
+	t.Logf("leases of the old process after the rollback: %d", len(leases))
+	for _, lease := range leases {
+		r.requireMark(true, false, "the rollback gave the old process a lease")
+		require.NoError(t, r.p.store.Release(ctx, lease))
+	}
 	r.requireMark(false, false, "settled")
 }
 
@@ -296,6 +340,12 @@ func TestControlRestartLearnsAnOwnStop(t *testing.T) {
 				require.NoError(t, p.rebuild(ctx, fixed))
 				if !silent {
 					require.Equal(t, test.draining, p.workers["a"].observation.knowledge().draining, "rebuild asks the process")
+				}
+				if silent && !dynamic {
+					// The heartbeat can come before the next status request.
+					_, _ = p.remoteHeartbeat(ctx, "a", HeartbeatRequest{Address: addr, Instance: test.instance})
+					_, err := p.pick(ctx, "a", netip.AddrPort{})
+					require.ErrorIs(t, err, ErrNoTarget)
 				}
 				silent = false
 				heartbeat := func(token string) HeartbeatReply {

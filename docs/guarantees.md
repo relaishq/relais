@@ -229,8 +229,11 @@ process-start-to-ready time includes the wait for the crashed predecessor.
 Rebuild observes workers in parallel with a 250 ms timeout and reuses those
 observations, including failures, rather than issuing a second status request.
 A status timeout restores a saved worker with unknown liveness and pending
-placement, preserving its store-owned calls. Heartbeats clear that state;
-only the normal heartbeat detector can declare it dead after the 400 ms
+placement, preserving its store-owned calls. A heartbeat and a later status
+answer together clear that state, because only its status says that a worker is
+stopping. Control asks every 250 ms. In a local test, a healthy worker that
+missed one answer took calls again 0.25-0.33 s after control was ready.
+Only the normal heartbeat detector can declare it dead after the 400 ms
 (default) registration grace period without a heartbeat. Rebuild retries do
 not extend that period. Unknown-create reconciliation retains its record and
 reservation until inventory observation or heartbeat detection resolves it.

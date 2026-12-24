@@ -75,6 +75,18 @@ func (w *workerReturn) stop(i int) {
 	w.t.Helper()
 	require.NoError(w.t, w.workerChildren[i].SignalGroup(syscall.SIGTERM))
 	<-w.workerChildren[i].Done()
+	require.NoError(w.t, w.workerChildren[i].Err(), "worker %d did not stop cleanly", i)
+}
+
+// replacedAfter waits until control knows of a change since the last heartbeat
+// of the old process, and returns how long the worker had been silent.
+func (w *workerReturn) replacedAfter(i int, old controlplane.WorkerStatus) time.Duration {
+	w.t.Helper()
+	require.Eventually(w.t, func() bool {
+		worker, ok := w.worker(i)
+		return ok && (worker.Dead || worker.LastHeartbeat.After(old.LastHeartbeat))
+	}, 5*time.Second, 2*time.Millisecond)
+	return time.Since(old.LastHeartbeat)
 }
 
 func (w *workerReturn) awaitDead(i int) {
@@ -172,12 +184,22 @@ func TestReturnedWorkerTakesCallsProcesses(t *testing.T) {
 	w.launch(0)
 	w.awaitWorker(0, false)
 
-	// The new process starts before control declares the old one dead.
-	w.stop(0)
-	worker, ok := w.worker(0)
-	require.True(t, ok && worker.Draining && !worker.Dead, "control already declared the worker dead")
-	w.launch(0)
-	w.awaitWorker(0, false)
+	// The new process joins before control misses the old one. Silence makes a
+	// worker dead only 400 ms after its last heartbeat, so a change before that
+	// comes from the join. A slow machine gets more attempts.
+	for attempt := 1; ; attempt++ {
+		w.stop(0)
+		old, ok := w.worker(0)
+		require.True(t, ok && old.Draining)
+		w.launch(0)
+		silence := w.replacedAfter(0, old)
+		t.Logf("attempt %d: control saw the new process %v after the last heartbeat of the old one", attempt, silence)
+		w.awaitWorker(0, false)
+		if !old.Dead && silence < 400*time.Millisecond {
+			break
+		}
+		require.Less(t, attempt, 10, "the worker never came back early")
+	}
 
 	// An operator's drain, before and after the worker's own stop.
 	require.NoError(t, w.post("/workers/0/drain"))
@@ -220,8 +242,9 @@ func TestReturnedWorkerTakesCallsProcesses(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
-// Two returns end even an operator's drain: control forgets a stopped registered worker after the retirement
-// grace, and a dial-out worker is registered anew when it links again.
+// Three returns end even an operator's drain: control forgets a stopped
+// registered worker after the retirement grace, and a worker at another address
+// or a dial-out worker gets a new registration when it joins.
 func TestReturnedWorkerLosesAnOperatorDrainProcesses(t *testing.T) {
 	w := newWorkerReturn(t, "-worker-retirement-grace", "1s")
 	awaitForgotten := func(i int) {
@@ -248,10 +271,25 @@ func TestReturnedWorkerLosesAnOperatorDrainProcesses(t *testing.T) {
 	w.workerArgs[0] = append(append(slices.Clone(args[:3]), "-connect", "dial-out"), args[5:]...)
 	w.launch(0)
 	w.awaitWorker(0, false)
+	// With the default grace of two minutes, control cannot forget the worker
+	// here: the new process replaces the registration.
+	w.kill(w.controlChild)
+	w.startDynamicControl()
+	w.awaitWorker(0, false)
 	require.NoError(t, w.post("/workers/0/drain"))
 	w.stop(0)
+	w.awaitDead(0)
 	require.True(t, w.marked(0))
 	w.launch(0)
 	w.awaitWorker(0, false)
 	require.False(t, w.marked(0))
+
+	require.NoError(t, w.post("/workers/1/drain"))
+	w.stop(1)
+	w.awaitDead(1)
+	require.True(t, w.marked(1))
+	w.workerArgs[1] = append(slices.Clone(w.workerArgs[1]), "-media", "127.0.0.1:0") // the last flag counts
+	w.launch(1)
+	w.awaitWorker(1, false)
+	require.False(t, w.marked(1))
 }

@@ -47,6 +47,9 @@ const controlRenewInterval = 250 * time.Millisecond
 const controlRequestTimeout = 750 * time.Millisecond
 const rebuildStatusTimeout = 250 * time.Millisecond
 
+// discoveryStatusTimeout bounds one status request outside a rebuild.
+const discoveryStatusTimeout = time.Second
+
 // FixedWorker names an operator-configured private HTTP endpoint. Saved relay
 // addresses let a restart recover calls even when that worker is unreachable.
 type FixedWorker struct {
@@ -695,11 +698,17 @@ func (p *Plane) runManagedWork(ctx context.Context, workers []FixedWorker) error
 				if !p.controlAuthority() || p.restart.stopping.Load() {
 					continue
 				}
+				// One silent worker must not delay the status of another, which
+				// can be the only target of a waiting takeover.
+				var wg sync.WaitGroup
 				for _, worker := range workers {
-					if err := p.discoverWorker(ctx, worker, nil); err != nil {
-						p.restartLog("worker:"+worker.Name, "worker discovery name=%s error=%v", worker.Name, err)
-					}
+					wg.Go(func() {
+						if err := p.discoverWorker(ctx, worker, nil); err != nil {
+							p.restartLog("worker:"+worker.Name, "worker discovery name=%s error=%v", worker.Name, err)
+						}
+					})
 				}
+				wg.Wait()
 				p.reconcileCarriers(ctx)
 				if err := p.reconcileCreates(ctx); err != nil {
 					p.restartLog("creates", "create reconciliation error=%v", err)
@@ -742,7 +751,7 @@ func (p *Plane) discoverWorker(ctx context.Context, fixed FixedWorker, saved *Fi
 	} // Registration arrives on the pushed link.
 
 	worker := p.remoteWorker(fixed)
-	bounded, cancel := context.WithTimeout(ctx, time.Second)
+	bounded, cancel := context.WithTimeout(ctx, discoveryStatusTimeout)
 	status, err := worker.Status(bounded)
 	cancel()
 	if err != nil {
@@ -788,7 +797,10 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 		if err == nil {
 			// Its status may have been unavailable when control restarted.
 			p.mu.Lock()
-			old.observation.observeStatus(status, false, false)
+			if old.observation.observeStatus(status, false, false) {
+				p.loadVersion++
+				p.observationChangedLocked()
+			}
 			p.mu.Unlock()
 		}
 		if err == nil && fixed.URL != "dial-out" && status.Address == old.addr {
@@ -838,6 +850,10 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 	registration := p.workers[fixed.Name]
 	if registration.observation.observeStatus(status, down, true) {
 		p.loadVersion++
+	}
+	if err != nil && fixed.URL != "dial-out" {
+		// A dial-out worker says it in the hello that restores its link.
+		registration.observation.awaitStatus()
 	}
 	if fixed.URL == "dial-out" && saved != nil {
 		if saved.RebindTarget != nil {
