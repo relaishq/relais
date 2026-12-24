@@ -187,6 +187,10 @@ func (t captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
+// reportableCodecs are the codec names videoAnswer reports. Any other text of
+// the vendor's stays out.
+var reportableCodecs = []string{"H264", "VP8", "VP9", "AV1", "rtx", "red", "ulpfec"}
+
 // videoAnswer describes the answer's video section by its parsed H.264
 // parameters, never by an SDP line. The adapter takes the first format only.
 func videoAnswer(raw string) string {
@@ -208,12 +212,15 @@ func videoAnswer(raw string) string {
 			}
 		}
 		for _, pt := range m.MediaName.Formats {
-			codec, params := "unknown codec", realtime.H264Params{}
+			codec, params := "other codec", realtime.H264Params{}
 			for _, attr := range m.Attributes {
 				of, value, _ := strings.Cut(attr.Value, " ")
 				switch {
 				case of == pt && attr.Key == "rtpmap":
-					codec = value
+					name, _, _ := strings.Cut(value, "/")
+					if i := slices.IndexFunc(reportableCodecs, func(c string) bool { return strings.EqualFold(c, name) }); i >= 0 {
+						codec = reportableCodecs[i]
+					}
 				case of == pt && attr.Key == "fmtp":
 					params, _ = realtime.ParseH264(value)
 				}

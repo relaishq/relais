@@ -21,7 +21,7 @@
 # scenario that tells a bridge failure from a model that did not answer or
 # did not recall. With --video it also tells apart: the vendor refused the
 # video, the model did not see the card, it named a wrong card, or it named a
-# card with video off.
+# number with video off.
 #
 # SPEND. There is no dollar guarantee here. The outer limit is the budget
 # of the vendor project that owns the key; set it before a live run.
@@ -44,9 +44,10 @@
 #
 # Negative controls, with --fake: RELAIS_LIVE_CHECK_FAULT=silent|forget|
 # wrong|guess|reject|no-closed|reply-lost|no-start|leak-key|leak-token must
-# fail; secret must pass, with the secrets masked in the report. With --fake
-# --video: video-refused|video-400|blind|stale-card|guess-card|no-picture|
-# silent|no-closed|reply-lost|no-start|leak-key|leak-token must fail.
+# fail; secret must pass, with the secrets masked in the report, and so must
+# slow-close. With --fake --video: video-refused|video-400|contract-400|blind|
+# stale-card|guess-number|overlap|no-picture|silent|no-closed|reply-lost|
+# no-start|leak-key|leak-token must fail; greeting|slow-close must pass.
 # Needs macOS say and ffmpeg with libopus. Uses no Redis.
 set -euo pipefail
 set +x

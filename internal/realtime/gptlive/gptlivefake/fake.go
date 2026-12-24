@@ -88,6 +88,8 @@ type Options struct {
 	UsageSeconds         float64
 	// OmitUsage sends session.closed without usage.
 	OmitUsage bool
+	// ClosedDelay is the wait before each session.closed.
+	ClosedDelay time.Duration
 	// AnswerCandidates, when set, replace every candidate in the answer, so
 	// the only way to reach the fake is a peer-reflexive candidate.
 	AnswerCandidates []string
@@ -811,7 +813,10 @@ func (p *peer) command(data []byte) {
 	s.mu.Lock()
 	s.sentClosed++
 	s.mu.Unlock()
-	go p.sendThenClose(closed)
+	go func() {
+		time.Sleep(s.opts.ClosedDelay)
+		p.sendThenClose(closed)
+	}()
 }
 
 func (p *peer) readCaller(t *webrtc.TrackRemote) {

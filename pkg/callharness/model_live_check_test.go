@@ -83,6 +83,10 @@ const (
 
 	liveOpenTimeout  = 10 * time.Second
 	liveCloseTimeout = 15 * time.Second
+	// liveAdmitWait is the most an open may wait for the previous session's
+	// close. The bridge's open deadline, liveOpenTimeout, runs meanwhile: a
+	// create sent near its end would be canceled in flight.
+	liveAdmitWait = liveOpenTimeout / 2
 	// Teardown starts this long before a cap, so the cap holds with it: a
 	// session needs its close timeout, and the run may first have to wait
 	// for an open in flight. Each has 5 s to spare.
@@ -168,24 +172,26 @@ func TestModelLiveGuards(t *testing.T) {
 	t.Run("recall verdicts", func(t *testing.T) {
 		ms := int64(1)
 		for _, tc := range []struct {
-			before, answer string // before arrived while the caller still spoke
-			sent           bool
+			before, answer string // before was said while the caller still spoke
+			overlaps, sent bool
 			want           string
 		}{
-			{"", "Your favorite color is teal.", true, stepOK},
-			{"Got it, teal.", "", true, stepUnconfirmed},
-			{"Got it, teal.", "I am unsure.", true, stepNoRecall},
-			{"", "It is red, not teal.", true, stepNoRecall},
-			{"", "It isn't really teal.", true, stepNoRecall},
-			{"", "It is teal, not red.", true, stepUnconfirmed},
-			{"", "Your favorite color is teal.", false, stepUnconfirmed},
+			{"", "Your favorite color is teal.", false, true, stepOK},
+			{"Got it, teal.", "", false, true, stepUnconfirmed},
+			{"Got it.", "I am unsure.", false, true, stepNoRecall},
+			{"It isn't ", "teal.", true, true, stepUnconfirmed},
+			{"", "It is red, not teal.", false, true, stepNoRecall},
+			{"", "It isn't really teal.", false, true, stepNoRecall},
+			{"", "It is teal, not red.", false, true, stepUnconfirmed},
+			{"", "Your favorite color is teal.", false, false, stepUnconfirmed},
 		} {
 			ask := &liveTurn{ToFirstModelAudioMS: &ms, ToFirstModelSpeechMS: &ms, ToFirstAudioAtCallerMS: &ms,
-				AssistantTranscript: tc.before + tc.answer, AnswerTranscript: tc.answer}
+				AssistantTranscript: tc.before + tc.answer, AnswerTranscript: tc.answer, AnswerOverlaps: tc.overlaps}
 			got, detail := judgeRecall(&liveTurn{}, true, tc.sent, ask)
 			require.Equal(t, tc.want, got, "%+v: %s", tc, detail)
 		}
 	})
+	t.Run("answer after the caller", answerSplits)
 	t.Run("card verdicts", cardVerdicts)
 	// The session and run caps trip 3 s and 5 s after their start.
 	shortSession, shortRun := liveSessionTeardown+3*time.Second, liveRunTeardown+5*time.Second
@@ -308,6 +314,7 @@ type liveRun struct {
 	// fake mode: the fake, and the turns it speaks, one per caller turn.
 	fake  *gptlivefake.Server
 	turns chan fakeTurn
+	early chan []gptlivefake.Transcript // what a fault's session says before its turn
 	fault string
 	rep   liveReport
 	// video mode: the cards, and the one in front of the caller's camera.
@@ -320,6 +327,9 @@ type liveRun struct {
 }
 
 type fakeTurn struct {
+	// early goes out earlyAt after the caller starts to speak.
+	early       []gptlivefake.Transcript
+	earlyAt     time.Duration
 	speech      [][]byte
 	transcripts []gptlivefake.Transcript
 }
@@ -362,9 +372,10 @@ func newLiveRun(t *testing.T, video bool, endpoint realtime.Endpoint, key string
 //	secret      the model speaks secrets; the run passes with them masked
 //	leak-key    the run writes its key to the log
 //	leak-token  the run writes an ephemeral token of a create reply to the log
+//	slow-close  each session.closed comes 10 s after session.close; the run passes
 //
 // The video scenarios have their own list, liveVideoFaults.
-var liveFaults = []string{"", "silent", "forget", "wrong", "guess", "reject", "no-closed", "reply-lost", "no-start", "slow-retry", "secret", "leak-key", "leak-token"}
+var liveFaults = []string{"", "silent", "forget", "wrong", "guess", "reject", "no-closed", "reply-lost", "no-start", "slow-retry", "secret", "leak-key", "leak-token", "slow-close"}
 
 const (
 	liveTokenCanary  = "ephemeral-canary-0123456789"
@@ -394,6 +405,10 @@ func newFakeLiveRun(t *testing.T, video bool, limits liveLimits, fault string) *
 		opts.Fault = gptlivefake.FaultStartupError
 	case "reply-lost":
 		opts.Fault = gptlivefake.FaultLostReplyMidBody
+	case "slow-close":
+		opts.ClosedDelay = 10 * time.Second
+	case "contract-400":
+		opts.Fault, opts.Status, opts.ErrorCode = gptlivefake.FaultStatus, http.StatusBadRequest, "invalid_delegation"
 	case "video-refused":
 		opts.EditAnswer = rejectVideo
 	case "video-400": // no create with constrained baseline is accepted
@@ -417,6 +432,17 @@ func newFakeLiveRun(t *testing.T, video bool, limits liveLimits, fault string) *
 			return pending[create]
 		}
 	}
+	early := make(chan []gptlivefake.Transcript, 1)
+	if fault == "overlap" || fault == "greeting" {
+		opts.TranscriptsFor = func(int) []gptlivefake.Transcript {
+			select {
+			case transcripts := <-early:
+				return transcripts
+			case <-stop:
+				return nil
+			}
+		}
+	}
 	fake, err := gptlivefake.New(opts)
 	require.NoError(t, err)
 	t.Cleanup(fake.Close)
@@ -428,7 +454,7 @@ func newFakeLiveRun(t *testing.T, video bool, limits liveLimits, fault string) *
 	endpoint, err := realtime.LoopbackTestEndpoint(origin)
 	require.NoError(t, err)
 	r := newLiveRun(t, video, endpoint, modelTestKey, limits, fake)
-	r.fault = fault
+	r.fault, r.early = fault, early
 	if speaks {
 		r.turns = turns
 	}
@@ -588,7 +614,7 @@ func (r *liveRun) moveScenarios(ctx context.Context) error {
 	if err := sleepCtx(ctx, time.Second); err != nil {
 		return err
 	}
-	tenure, err := r.turn(ctx, mic, "tenure", r.fact, call, r.factTurn())
+	tenure, err := r.turn(ctx, mic, "tenure", r.fact, false, call, r.factTurn())
 	r.rep.Tenure = tenure
 	if err != nil {
 		return err
@@ -608,7 +634,7 @@ func (r *liveRun) moveScenarios(ctx context.Context) error {
 	if err := sleepCtx(ctx, time.Second); err != nil {
 		return err
 	}
-	move.Turn, err = r.turn(ctx, mic, "move", r.ask, call, r.recallTurn())
+	move.Turn, err = r.turn(ctx, mic, "move", r.ask, true, call, r.recallTurn())
 	if err != nil {
 		return err
 	}
@@ -663,7 +689,7 @@ func (r *liveRun) takeoverScenario(ctx context.Context) error {
 	if err := sleepCtx(ctx, time.Second); err != nil {
 		return err
 	}
-	if rep.Tenure, err = r.turn(ctx, mic, "takeover_tenure", r.fact, call, r.factTurn()); err != nil {
+	if rep.Tenure, err = r.turn(ctx, mic, "takeover_tenure", r.fact, false, call, r.factTurn()); err != nil {
 		return err
 	}
 	if rep.FactDurable, err = durableFact(ctx, store, id); err != nil {
@@ -678,7 +704,7 @@ func (r *liveRun) takeoverScenario(ctx context.Context) error {
 	if err := sleepCtx(ctx, time.Second); err != nil {
 		return err
 	}
-	if rep.Turn, err = r.turn(ctx, mic, "takeover", r.ask, call, r.recallTurn()); err != nil {
+	if rep.Turn, err = r.turn(ctx, mic, "takeover", r.ask, true, call, r.recallTurn()); err != nil {
 		return err
 	}
 	rep.OldLeg = r.oldLeg(old, created, killed)
@@ -687,18 +713,21 @@ func (r *liveRun) takeoverScenario(ctx context.Context) error {
 
 // killOwner kills worker, which holds old's model session, and waits for the
 // takeover and its model session.
-func (r *liveRun) killOwner(ctx context.Context, h *Harness, worker int, old *liveCreate, notices <-chan agent.ResumeNotice, rep *liveTakeoverTiming) (*liveCreate, time.Time, error) {
+func (r *liveRun) killOwner(ctx context.Context, h *Harness, worker int, old *liveCreate, notices <-chan agent.ResumeNotice, rep *liveTakeoverTiming) (created *liveCreate, killed time.Time, err error) {
 	// The kill must not cancel a create in flight either.
 	r.guard.hold(false)
 	if r.guard.current(old.scenario) != old {
 		return nil, time.Time{}, errors.New("live check: the model session ended before the kill")
 	}
 	r.guard.setScenario("takeover")
-	killed := time.Now()
-	if err := h.Kill(worker); err != nil {
-		return nil, killed, fmt.Errorf("kill: %w", err)
-	}
-	r.guard.release()
+	killed = time.Now()
+	killing := make(chan error, 1)
+	go func() { killing <- h.Kill(worker) }()
+	defer func() {
+		if killErr := <-killing; killErr != nil {
+			err = errors.Join(err, fmt.Errorf("kill: %w", killErr))
+		}
+	}()
 	var notice agent.ResumeNotice
 	select {
 	case notice = <-notices:
@@ -707,10 +736,14 @@ func (r *liveRun) killOwner(ctx context.Context, h *Harness, worker int, old *li
 	case <-ctx.Done():
 		return nil, killed, context.Cause(ctx)
 	}
+	// The dead worker opens nothing after its takeover. Kill itself may still
+	// wait for the old model session's close, and a create refused by the hold
+	// until then would end the new owner's bridge.
+	r.guard.release()
 	resumed := time.Now()
 	rep.ResumeKind = fmt.Sprint(notice.Kind)
 	rep.KillToResumedMS = liveMS(resumed.Sub(killed))
-	created, err := r.guard.waitReady(ctx, "takeover")
+	created, err = r.guard.waitReady(ctx, "takeover")
 	if err != nil {
 		return nil, killed, fmt.Errorf("takeover: %w", err)
 	}
@@ -755,7 +788,7 @@ func (r *liveRun) directScenario(ctx context.Context) error {
 	if err := sleepCtx(ctx, time.Second); err != nil {
 		return err
 	}
-	turn, err := r.turn(ctx, mic, "direct", r.fact, nil, r.factTurn())
+	turn, err := r.turn(ctx, mic, "direct", r.fact, false, nil, r.factTurn())
 	r.rep.DirectBaseline = &liveDirectReport{Turn: turn}
 	if created != nil {
 		c := r.guard.get(created)
@@ -795,8 +828,13 @@ func (r *liveRun) recallTurn() fakeTurn {
 
 // turn plays one caller utterance and measures the model's answer on the
 // scenario's live model session: from the end of caller speech to the
-// first model packet at the worker (and, through Relais, at the caller).
-func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speech [][]byte, caller *Call, fake fakeTurn) (*liveTurn, error) {
+// first model packet at the worker (and, through Relais, at the caller). A
+// question also waits, inside the same limits, for speech that decides it: the
+// model may greet and pause first.
+func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speech [][]byte, question bool, caller *Call, fake fakeTurn) (*liveTurn, error) {
+	if fake.early != nil {
+		time.AfterFunc(fake.earlyAt, func() { r.early <- fake.early })
+	}
 	start, end, err := mic.say(ctx, speech)
 	if err != nil {
 		return nil, err
@@ -834,8 +872,9 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 		// The answer ends after liveQuiet without speech packets.
 		if err := liveWait(ctx, 20*time.Second, func() bool {
 			pollCaller()
-			last := r.guard.get(c).lastSpeech()
-			return last.After(end) && time.Since(last) > liveQuiet
+			s := r.guard.get(c)
+			last := s.lastSpeech()
+			return last.After(end) && time.Since(last) > liveQuiet && (!question || decisive(s.text(realtime.SpeakerAssistant, start)))
 		}); err != nil && !errors.Is(err, errLiveTimeout) {
 			return nil, err
 		}
@@ -849,6 +888,7 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 		}
 	}
 	s := r.guard.get(c)
+	answer := s.answer(start, end)
 	turn := &liveTurn{Generation: s.generation, ProviderSessionID: s.providerID, SpeechMS: liveMS(end.Sub(start)),
 		ToFirstModelAudioMS:      relMS(s.firstOut(end, 0), end),
 		ToFirstModelSpeechMS:     relMS(s.firstOut(end, liveSilentBytes), end),
@@ -857,7 +897,7 @@ func (r *liveRun) turn(ctx context.Context, mic *liveMic, scenario string, speec
 		// Masked once joined: a secret can span two deltas.
 		UserTranscript:      r.guard.secrets.MaskText(s.text(realtime.SpeakerUser, start)),
 		AssistantTranscript: r.guard.secrets.MaskText(s.text(realtime.SpeakerAssistant, start)),
-		AnswerTranscript:    r.guard.secrets.MaskText(s.text(realtime.SpeakerAssistant, end))}
+		AnswerTranscript:    r.guard.secrets.MaskText(answer.text), AnswerOverlaps: answer.overlaps, CallerEndMS: answer.callerEndMS, AnswerStartMS: answer.startMS}
 	if caller != nil {
 		turn.ToFirstAudioAtCallerMS = relMS(callerAt, end)
 	}
@@ -1011,6 +1051,8 @@ func judgeRecall(tenure *liveTurn, durable, sent bool, ask *liveTurn) (result, d
 	}
 	answer := fmt.Sprintf("answer %q", ask.AnswerTranscript)
 	switch {
+	case ask.AnswerOverlaps:
+		return stepUnconfirmed, overlapDetail(ask)
 	case ask.AnswerTranscript == "":
 		return stepUnconfirmed, "no assistant transcript arrived after the question ended"
 	case !namesFact.MatchString(ask.AnswerTranscript):
@@ -1025,9 +1067,19 @@ func judgeRecall(tenure *liveTurn, durable, sent bool, ask *liveTurn) (result, d
 	return stepOK, answer
 }
 
+func overlapDetail(ask *liveTurn) string {
+	return fmt.Sprintf("the model spoke before the question ended, and that can be part of its answer; read it all: %q", ask.AssistantTranscript)
+}
+
+// decisive: text names a number or the color, or denies something.
+func decisive(text string) bool {
+	return negation.MatchString(text) || namesFact.MatchString(text) || len(numbersIn(text)) > 0
+}
+
 // checkFake holds a fake-mode run to every field the paid run must fill.
 func (r *liveRun) checkFake(t *testing.T) {
 	rep := r.rep
+	r.checkHeld(t)
 	require.Equal(t, 201, rep.CreateContract.HTTPStatus)
 	require.True(t, rep.CreateContract.SessionStarted)
 	require.Equal(t, "responses", rep.CreateContract.FakeSawDelegation)
@@ -1060,6 +1112,14 @@ func (r *liveRun) checkFake(t *testing.T) {
 	require.Equal(t, 5, rep.Cost.UsageConfirmed)
 	require.InDelta(t, 75, rep.Cost.VendorUsageSecondsTotal, 0.001)
 	require.Positive(t, rep.Cost.SessionSecondsTotal)
+}
+
+// checkHeld: no create went out with less than half of its open deadline
+// left, also after a slow close.
+func (r *liveRun) checkHeld(t *testing.T) {
+	for _, c := range r.rep.Creates {
+		require.LessOrEqual(t, c.HeldMS, liveMS(liveAdmitWait+100*time.Millisecond), "%s", c.Scenario)
+	}
 }
 
 // write records the report as JSON and short text in dir.
@@ -1328,9 +1388,10 @@ type liveOut struct {
 }
 
 type liveFragment struct {
-	at      time.Time
-	speaker realtime.Speaker
-	text    string
+	at             time.Time
+	speaker        realtime.Speaker
+	text           string
+	startMS, endMS int64 // on the session's clock; both zero without vendor times
 }
 
 type liveCreateKey struct{}
@@ -1486,9 +1547,12 @@ func (g *liveGuard) release() {
 
 // admit counts a create before it is sent; past the cap it trips. A call has
 // one model session at a time, so a new create first waits until the
-// previous session's close is confirmed. If it is not, there is no create.
+// previous session's close is confirmed. If it is not, there is no create;
+// after liveAdmitWait the bridge may ask again, with a new deadline.
 func (g *liveGuard) admit(ctx context.Context, req realtime.OpenRequest) (*liveCreate, error) {
 	asked := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, liveAdmitWait)
+	defer cancel()
 	g.mu.Lock()
 	for {
 		if g.tripped != nil || g.closed {
@@ -1708,6 +1772,59 @@ func (c liveCreate) text(speaker realtime.Speaker, t time.Time) string {
 	return strings.TrimSpace(b.String())
 }
 
+// liveAnswer is what the model said after the caller's utterance ended.
+type liveAnswer struct {
+	text string
+	// overlaps: speech from before that end is, or can be, part of the answer.
+	overlaps             bool
+	callerEndMS, startMS *int64 // vendor times; nil without them
+}
+
+var sentenceEnd = regexp.MustCompile(`[.!?…]["'”’)]*$`)
+
+// answer splits the assistant's fragments at the end of the caller's
+// utterance, which the caller sent from start to end: by the vendor's times,
+// or by arrival for fragments without them. Speech from before the end is
+// left out only if it is whole sentences that decide nothing, such as a
+// greeting.
+func (c liveCreate) answer(start, end time.Time) (a liveAnswer) {
+	var from, to int64
+	for _, f := range c.fragments {
+		if f.speaker == realtime.SpeakerUser && f.at.After(start) && f.endMS > 0 {
+			if to == 0 {
+				from = f.startMS
+			}
+			from, to = min(from, f.startMS), max(to, f.endMS)
+		}
+	}
+	if to > 0 {
+		a.callerEndMS = &to
+	}
+	var before, after strings.Builder
+	straddles := false
+	for _, f := range c.fragments {
+		if f.speaker != realtime.SpeakerAssistant || !f.at.After(start) {
+			continue
+		}
+		timed := to > 0 && f.endMS > 0
+		switch {
+		case timed && f.startMS >= to || !timed && f.at.After(end):
+			after.WriteString(f.text)
+			if timed && a.startMS == nil {
+				a.startMS = &f.startMS
+			}
+		case timed && f.endMS <= from: // it only arrived late
+		default:
+			before.WriteString(f.text)
+			straddles = straddles || timed && f.endMS > to
+		}
+	}
+	a.text = strings.TrimSpace(after.String())
+	early := strings.TrimSpace(before.String())
+	a.overlaps = early != "" && (straddles || !sentenceEnd.MatchString(early) || decisive(early))
+	return a
+}
+
 // vendorError is a refused create's reply, or nil.
 func (c liveCreate) vendorError() *liveVendorError {
 	if c.reply == nil || c.reply.Status == http.StatusCreated {
@@ -1845,7 +1962,8 @@ func (s liveSink) Event(scope realtime.Scope, e realtime.Event) {
 	case realtime.EventReady:
 		s.c.providerID = e.ProviderSessionID
 	case realtime.EventTranscript:
-		s.c.fragments = append(s.c.fragments, liveFragment{at: time.Now(), speaker: e.Transcript.Speaker, text: e.Transcript.Text})
+		s.c.fragments = append(s.c.fragments, liveFragment{at: time.Now(), speaker: e.Transcript.Speaker, text: e.Transcript.Text,
+			startMS: e.Transcript.StartMS, endMS: e.Transcript.EndMS})
 	case realtime.EventUsage:
 		if e.Usage != nil {
 			s.c.usage = *e.Usage
@@ -1970,8 +2088,11 @@ type liveTurn struct {
 	ModelPacketsDuringSpeech int    `json:"model_packets_during_caller_speech"`
 	UserTranscript           string `json:"user_transcript"`
 	AssistantTranscript      string `json:"assistant_transcript"`
-	// AnswerTranscript is the part that arrived after the caller stopped.
+	// AnswerTranscript is the part that starts after the caller stopped.
 	AnswerTranscript string `json:"assistant_transcript_after_caller"`
+	AnswerOverlaps   bool   `json:"answer_overlaps_caller"`
+	CallerEndMS      *int64 `json:"vendor_caller_end_ms"` // on the session's clock, as AnswerStartMS
+	AnswerStartMS    *int64 `json:"vendor_answer_start_ms"`
 }
 
 type liveMoveReport struct {

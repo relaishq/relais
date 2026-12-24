@@ -138,6 +138,10 @@ func (v *liveVideoSent) wrote(p realtime.Packet, ok bool, cardOf map[[32]byte]st
 // errVideoRefused ends the run: a model without video proves nothing more.
 var errVideoRefused = errors.New("live check: the vendor refused the video")
 
+// namesVideo: a refused create's error is about the video it offers. The
+// audio check's offer has no video section, so an SDP error counts.
+var namesVideo = regexp.MustCompile(`(?i)video|h\.?264|codec|sdp|fmtp|rtpmap|profile-level|media (section|line|type)`)
+
 // Fake-mode faults of the video scenarios. Those not named here are in
 // liveFaults.
 //
@@ -145,9 +149,16 @@ var errVideoRefused = errors.New("live check: the vendor refused the video")
 //	video-400      the vendor refuses each create that offers our profile
 //	blind          the model sees no picture
 //	stale-card     the model always names the first card
-//	guess-card     the model names a card on the call without video
+//	guess-number   the model names a number that no card has on the call
+//	               without video
+//	contract-400   the vendor refuses each create for another reason
+//	overlap        the model starts "It isn't " during the question and ends
+//	               with the card's number after it
+//	greeting       the model greets, is silent for 3 s and then answers; the
+//	               run passes
+//	slow-close     see liveFaults
 //	no-picture     the caller's camera never starts: a bridge failure
-var liveVideoFaults = []string{"", "video-refused", "video-400", "blind", "stale-card", "guess-card", "no-picture", "silent", "no-closed", "reply-lost", "no-start", "leak-key", "leak-token"}
+var liveVideoFaults = []string{"", "video-refused", "video-400", "blind", "stale-card", "guess-number", "contract-400", "overlap", "greeting", "slow-close", "no-picture", "silent", "no-closed", "reply-lost", "no-start", "leak-key", "leak-token"}
 
 // videoScenarios is one call: a first tenure, a planned move to worker 1 and
 // that worker's crash.
@@ -173,8 +184,13 @@ func (r *liveRun) videoScenarios(ctx context.Context) (err error) {
 	first, err := r.guard.waitReady(ctx, "tenure")
 	r.rep.CreateContract = r.contract()
 	if err != nil {
-		if status := r.rep.CreateContract.HTTPStatus; status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
-			return fmt.Errorf("%w: http %d to the first create, which offers H.264: %w", errVideoRefused, status, err)
+		if k := r.rep.CreateContract; k.VendorError != nil {
+			e := *k.VendorError
+			refusal := fmt.Sprintf("http %d type=%q code=%q param=%q message=%q", k.HTTPStatus, e.Type, e.Code, e.Param, e.Message)
+			if (k.HTTPStatus == http.StatusBadRequest || k.HTTPStatus == http.StatusUnprocessableEntity) && namesVideo.MatchString(refusal) {
+				return fmt.Errorf("%w: %s: %w", errVideoRefused, refusal, err)
+			}
+			return fmt.Errorf("create contract: %s: %w", refusal, err)
 		}
 		return fmt.Errorf("create contract: %w", err)
 	}
@@ -277,7 +293,7 @@ func (r *liveRun) askCard(ctx context.Context, call *Call, mic *liveMic, step *l
 		return err
 	}
 	var err error
-	step.Turn, err = r.turn(ctx, mic, step.Scenario, r.ask, call, r.cardTurn(step))
+	step.Turn, err = r.turn(ctx, mic, step.Scenario, r.ask, true, call, r.cardTurn(step))
 	requests := callerKeyframeRequests(call)
 	step.CallerKeyframeRequests, r.callerRequests = requests-r.callerRequests, requests
 	if err == nil && r.guard.current(step.Scenario) != step.create {
@@ -307,15 +323,31 @@ func (r *liveRun) cardTurn(step *liveCardStep) fakeTurn {
 	switch {
 	case r.fault == "blind":
 		seen = ""
-	case r.fault == "stale-card" && step.Card != "", r.fault == "guess-card" && step.Card == "":
+	case r.fault == "stale-card" && step.Card != "":
 		seen = r.cards[0].number
 	}
 	answer := "I see no picture."
 	if i := slices.IndexFunc(r.cards, func(c liveCard) bool { return c.number == seen }); i >= 0 {
 		answer = "The picture shows the number " + r.cards[i].spoken + "."
 	}
-	return fakeTurn{speech: r.ask[:min(50, len(r.ask))], transcripts: []gptlivefake.Transcript{
-		{Delta: liveCardAsk, StartMS: 0, EndMS: 2500}, {Output: true, Delta: answer, StartMS: 2700, EndMS: 4000}}}
+	if r.fault == "guess-number" && step.Card == "" {
+		answer = "The picture shows the number forty-two."
+	}
+	turn := fakeTurn{speech: r.ask[:min(50, len(r.ask))]}
+	said := gptlivefake.Transcript{Output: true, Delta: answer, StartMS: 2700, EndMS: 4000}
+	switch r.fault {
+	case "overlap":
+		turn.early, turn.earlyAt = []gptlivefake.Transcript{{Output: true, Delta: "It isn't ", StartMS: 2000, EndMS: 2400}}, time.Second
+		said.Delta = step.Card + "."
+	case "greeting":
+		turn.early = []gptlivefake.Transcript{{Output: true, Delta: "Hello! Let me look.", StartMS: 2700, EndMS: 3700}}
+		turn.earlyAt = time.Duration(len(r.ask))*liveFrame + 100*time.Millisecond
+		pause := slices.Repeat([][]byte{{0xf8, 0xff, 0xfe}}, int(3*time.Second/liveFrame)) // Opus silence
+		turn.speech = slices.Concat(turn.speech, pause, turn.speech)
+		said.StartMS, said.EndMS = 6700, 8000
+	}
+	turn.transcripts = []gptlivefake.Transcript{{Delta: liveCardAsk, StartMS: 0, EndMS: 2500}, said}
+	return turn
 }
 
 // Video step results, beside those of the audio check. Only "bridge failed"
@@ -324,7 +356,7 @@ const (
 	stepRefused   = "vendor refused the video"
 	stepBlind     = "model did not see the card"
 	stepWrongCard = "model named a wrong card"
-	stepGuessed   = "model named a card with video off"
+	stepGuessed   = "model named a number with video off"
 )
 
 func (r *liveRun) videoPlan() []livePlan {
@@ -357,23 +389,31 @@ func judgeCard(s *liveCardStep, cards []string) (result, detail string) {
 	if result, detail = judgeTurn(s.Turn, true); result != stepOK {
 		return result, detail
 	}
+	if s.Card == "" && len(numbersIn(s.Turn.AssistantTranscript)) > 0 {
+		return stepGuessed, fmt.Sprintf("it said %q", s.Turn.AssistantTranscript)
+	}
+	if s.Turn.AnswerOverlaps {
+		return stepUnconfirmed, overlapDetail(s.Turn)
+	}
 	if s.Turn.AnswerTranscript == "" {
-		return stepUnconfirmed, "no assistant transcript arrived after the question ended"
+		return stepUnconfirmed, "no assistant transcript starts after the end of the question"
 	}
 	answer := fmt.Sprintf("answer %q", s.Turn.AnswerTranscript)
 	named := numbersIn(s.Turn.AnswerTranscript)
 	older := func(n string) bool { return n != s.Card && slices.Contains(cards, n) }
 	switch {
-	case s.Card == "" && slices.ContainsFunc(named, older):
-		return stepGuessed, answer
+	case s.Card == "" && !negation.MatchString(s.Turn.AnswerTranscript):
+		return stepUnconfirmed, answer + " names no number and denies nothing"
 	case s.Card == "":
-		return stepOK, answer + " names no card"
+		return stepOK, answer + " names no number"
 	case len(named) == 0:
 		return stepBlind, answer + " names no number; the video was sent"
 	case !slices.Contains(named, s.Card) && slices.ContainsFunc(named, older):
 		return stepWrongCard, fmt.Sprintf("%s names another step's card, not %s; only %s was sent to this session", answer, s.Card, s.Card)
 	case !slices.Contains(named, s.Card):
 		return stepWrongCard, fmt.Sprintf("%s names a number that no card has, not %s", answer, s.Card)
+	case slices.Contains(numbersIn(s.Turn.UserTranscript), s.Card):
+		return stepUnconfirmed, fmt.Sprintf("%s names the card, but so did the caller's transcript %q", answer, s.Turn.UserTranscript)
 	case slices.Contains(s.HistoryCards, s.Card):
 		return stepUnconfirmed, answer + " names the card, but so did the history sent to the session"
 	case slices.ContainsFunc(named, func(n string) bool { return n != s.Card }) || negation.MatchString(s.Turn.AnswerTranscript):
@@ -386,16 +426,19 @@ var (
 	spokenUnits = strings.Fields("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen")
 	spokenTens  = strings.Fields("twenty thirty forty fifty sixty seventy eighty ninety")
 	twoDigit    = regexp.MustCompile(`(?i)\b(two|2)[\s-]digits?\b`)
-	// spokenNumber: "94" | "9 4" | "ninety-four" or "ninety" | "fourteen" |
+	dashes      = regexp.MustCompile(`[\p{Pd}\x{2212}]`)
+	spaces      = regexp.MustCompile(`\p{Zs}`)
+	// spokenNumber: "94" | "9 4" or "9, 4" | "ninety-four" or "ninety" | "fourteen" |
 	// "nine four". A lone digit, as in "one picture", is not a card.
-	spokenNumber = regexp.MustCompile(`(?i)\b(?:(\d{2,})|(\d)[\s-]+(\d)|(` + strings.Join(spokenTens, "|") + `)(?:[\s-]*(` + strings.Join(spokenUnits[1:10], "|") + `))?|(` +
+	spokenNumber = regexp.MustCompile(`(?i)\b(?:(\d{2,})|(\d)[\s,-]+(\d)|(` + strings.Join(spokenTens, "|") + `)(?:[\s-]*(` + strings.Join(spokenUnits[1:10], "|") + `))?|(` +
 		strings.Join(spokenUnits[10:], "|") + `)|(` + strings.Join(spokenUnits[:10], "|") + `)[\s,-]+(` + strings.Join(spokenUnits[:10], "|") + `))\b`)
 )
 
 // numbersIn lists the numbers of two or more digits that text names, in
-// digits or English words.
+// digits or English words, with any Unicode hyphen or space between them.
 func numbersIn(text string) (numbers []string) {
 	unit := func(word string) int { return max(0, slices.Index(spokenUnits, strings.ToLower(word))) }
+	text = spaces.ReplaceAllString(dashes.ReplaceAllString(text, "-"), " ")
 	for _, m := range spokenNumber.FindAllStringSubmatch(twoDigit.ReplaceAllString(text, ""), -1) {
 		switch {
 		case m[1] != "":
@@ -413,14 +456,56 @@ func numbersIn(text string) (numbers []string) {
 	return numbers
 }
 
+// answerSplits shows which of the model's words count as its answer. The
+// caller speaks from second 1 to second 3 of this clock, and from 1,000 to
+// 3,000 ms of the session's.
+func answerSplits(t *testing.T) {
+	zero := time.Now()
+	at := func(ms int64) time.Time { return zero.Add(time.Duration(ms) * time.Millisecond) }
+	user := liveFragment{at: at(3500), speaker: realtime.SpeakerUser, text: "What number?", startMS: 1000, endMS: 3000}
+	said := func(arrived, start, end int64, text string) liveFragment {
+		return liveFragment{at: at(arrived), speaker: realtime.SpeakerAssistant, text: text, startMS: start, endMS: end}
+	}
+	for name, tc := range map[string]struct {
+		fragments []liveFragment
+		want      string
+		overlaps  bool
+	}{
+		"after":                             {[]liveFragment{user, said(3900, 3700, 4500, "It is 94.")}, "It is 94.", false},
+		"after, by arrival without times":   {[]liveFragment{said(2000, 0, 0, "Hello."), said(3900, 0, 0, "It is 94.")}, "It is 94.", false},
+		"denial split, without times":       {[]liveFragment{said(2900, 0, 0, "It isn't "), said(3900, 0, 0, "94.")}, "94.", true},
+		"denial split":                      {[]liveFragment{said(2900, 2600, 2900, "It isn't "), said(3900, 3700, 4500, "94."), user}, "94.", true},
+		"number split":                      {[]liveFragment{said(2900, 2600, 2900, "ninety "), said(3900, 3100, 3300, "four."), user}, "four.", true},
+		"said before, arrived after":        {[]liveFragment{user, said(3200, 2600, 2900, "It is 94.")}, "", true},
+		"one fragment on both sides":        {[]liveFragment{user, said(3900, 2800, 3600, "Hello."), said(4000, 3700, 4500, "It is 94.")}, "It is 94.", true},
+		"greeting during the question":      {[]liveFragment{said(1500, 1200, 1500, "Hello!"), said(3900, 3700, 4500, "It is 94."), user}, "It is 94.", false},
+		"greeting that ends before it":      {[]liveFragment{said(1100, 200, 900, "Hello there"), said(3900, 3700, 4500, "It is 94."), user}, "It is 94.", false},
+		"greeting after it, then an answer": {[]liveFragment{user, said(3900, 3300, 3600, "Hello! "), said(7000, 6900, 7500, "It is 94.")}, "Hello! It is 94.", false},
+	} {
+		got := liveCreate{fragments: tc.fragments}.answer(at(1000), at(3000))
+		if got.text != tc.want || got.overlaps != tc.overlaps {
+			t.Errorf("%s: answer %q, overlaps %v; want %q, %v", name, got.text, got.overlaps, tc.want, tc.overlaps)
+		}
+	}
+	for text, want := range map[string]bool{
+		`http 400 code="invalid_value" param="transport.sdp" message="unsupported H.264 profile"`: true, `message="Video is not enabled"`: true,
+		`http 400 code="invalid_value" param="session.delegation" message="unknown delegation"`: false, `param="session.input[0].content" message="Invalid value"`: false,
+	} {
+		require.Equal(t, want, namesVideo.MatchString(text), text)
+	}
+}
+
 // cardVerdicts shows each verdict of judgeCard on its own input.
 func cardVerdicts(t *testing.T) {
 	for text, want := range map[string][]string{
 		"The picture shows 94.": {"94"}, "It says ninety-four.": {"94"}, "Ninety four!": {"94"}, "nine, four": {"94"}, "9 4": {"94"},
 		"It's ninety.": {"90"}, "Fourteen.": {"14"}, "I see one card.": nil, "I see no two-digit number.": nil, "One two-digit number: 58": {"58"},
 		"I see no picture.": nil, "58, not 94": {"58", "94"}, "Someone wrote it often.": nil,
+		"9, 4": {"94"}, "ninety\u2011four": {"94"}, "ninety\u00a0four": {"94"}, "9\u20114": {"94"}, "9\u202f4": {"94"}, "no two\u2011digit number": nil,
 	} {
-		require.Equal(t, want, numbersIn(text), text)
+		if got := numbersIn(text); !slices.Equal(got, want) {
+			t.Errorf("%q names %q, want %q", text, got, want)
+		}
 	}
 	ms := int64(1)
 	cards := []string{"94", "58", "26"}
@@ -429,27 +514,36 @@ func cardVerdicts(t *testing.T) {
 		sent    []string
 		packets int
 		history []string
+		user    string
 		answer  string
 		want    string
+		overlap bool
 	}{
-		{"58", []string{"58"}, 9, []string{"94"}, "It is fifty-eight.", stepOK},
-		{"58", []string{"58"}, 9, nil, "I see no picture.", stepBlind},
-		{"58", []string{"58"}, 9, []string{"94"}, "It is 94.", stepWrongCard},
-		{"58", []string{"58"}, 9, nil, "It is 42.", stepWrongCard},
-		{"58", []string{"58"}, 9, nil, "It is 58, not 94.", stepUnconfirmed},
-		{"58", []string{"58"}, 9, []string{"94", "58"}, "It is 58.", stepUnconfirmed},
-		{"58", []string{"58"}, 9, nil, "", stepUnconfirmed},
-		{"58", []string{"94"}, 9, nil, "It is 94.", stepBridge},
-		{"58", []string{"94", "58"}, 9, nil, "It is 58.", stepBridge},
-		{"58", nil, 0, nil, "I see no picture.", stepBridge},
-		{"", nil, 0, nil, "I see no picture.", stepOK},
-		{"", nil, 0, nil, "It is 26.", stepGuessed},
-		{"", []string{"26"}, 9, nil, "I see no picture.", stepBridge},
+		{"58", []string{"58"}, 9, []string{"94"}, "", "It is fifty-eight.", stepOK, false},
+		{"58", []string{"58"}, 9, nil, "", "I see no picture.", stepBlind, false},
+		{"58", []string{"58"}, 9, []string{"94"}, "", "It is 94.", stepWrongCard, false},
+		{"58", []string{"58"}, 9, nil, "", "It is 42.", stepWrongCard, false},
+		{"58", []string{"58"}, 9, nil, "", "It is 58, not 94.", stepUnconfirmed, false},
+		{"58", []string{"58"}, 9, []string{"94", "58"}, "", "It is 58.", stepUnconfirmed, false},
+		{"58", []string{"58"}, 9, nil, "", "", stepUnconfirmed, false},
+		{"58", []string{"94"}, 9, nil, "", "It is 94.", stepBridge, false},
+		{"58", []string{"94", "58"}, 9, nil, "", "It is 58.", stepBridge, false},
+		{"58", nil, 0, nil, "", "I see no picture.", stepBridge, false},
+		{"", nil, 0, nil, "", "I see no picture.", stepOK, false},
+		{"", nil, 0, nil, "", "It is 26.", stepGuessed, false},
+		{"", nil, 0, nil, "", "It is 42.", stepGuessed, false},
+		{"", nil, 0, nil, "", "Hello! Let me look.", stepUnconfirmed, false},
+		{"", []string{"26"}, 9, nil, "", "I see no picture.", stepBridge, false},
+		{"58", []string{"58"}, 9, nil, "Is that 58?", "Yes, 58.", stepUnconfirmed, false},
+		{"58", []string{"58"}, 9, nil, "", "58.", stepUnconfirmed, true},
+		{"58", []string{"58"}, 9, nil, "", "four.", stepUnconfirmed, true},
 	} {
 		step := &liveCardStep{Card: tc.card, HistoryCards: tc.history, Video: liveVideoLeg{PacketsSent: tc.packets, CardsSent: tc.sent},
-			Turn: &liveTurn{ToFirstModelAudioMS: &ms, ToFirstModelSpeechMS: &ms, ToFirstAudioAtCallerMS: &ms, AssistantTranscript: "Hello. " + tc.answer, AnswerTranscript: tc.answer}}
+			Turn: &liveTurn{ToFirstModelAudioMS: &ms, ToFirstModelSpeechMS: &ms, ToFirstAudioAtCallerMS: &ms, AssistantTranscript: "Hello. " + tc.answer, AnswerTranscript: tc.answer, UserTranscript: tc.user, AnswerOverlaps: tc.overlap}}
 		got, detail := judgeCard(step, cards)
-		require.Equal(t, tc.want, got, "%+v: %s", tc, detail)
+		if got != tc.want {
+			t.Errorf("%+v: %s: %s", tc, got, detail)
+		}
 	}
 }
 
@@ -457,6 +551,7 @@ func cardVerdicts(t *testing.T) {
 // and to what the fake itself received.
 func (r *liveRun) checkFakeVideo(t *testing.T) {
 	rep := r.rep
+	r.checkHeld(t)
 	require.True(t, rep.CreateContract.SessionStarted)
 	require.Len(t, rep.Video, 4)
 	for i, s := range rep.Video {
@@ -465,7 +560,7 @@ func (r *liveRun) checkFakeVideo(t *testing.T) {
 		require.NotEmpty(t, s.Turn.UserTranscript, s.Scenario)
 		require.True(t, s.Video.H264Accepted, s.Scenario)
 		require.False(t, s.Video.Rejected, s.Scenario)
-		require.Equal(t, "recvonly; H264/90000 mode 1 profile 42e0 level 1f", s.Video.VendorAnswer, s.Scenario)
+		require.Equal(t, "recvonly; H264 mode 1 profile 42e0 level 1f", s.Video.VendorAnswer, s.Scenario)
 		received := r.fake.Video(i + 1)
 		if s.Card == "" {
 			require.Empty(t, received, "video off")
