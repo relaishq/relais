@@ -12,7 +12,8 @@ package callharness
 // SIGTERM closes every model session and fails the run, and so does a session
 // that may still be open at the vendor. The run also fails for a model that
 // never answers or does not recall the fact, once everything is measured.
-// The --video mode has its own scenarios, in model_live_video_test.go.
+// The --video and --tcp checks have their own scenarios, in
+// model_live_video_test.go.
 
 import (
 	"bytes"
@@ -44,6 +45,7 @@ import (
 	"github.com/relaishq/relais/internal/realtime"
 	"github.com/relaishq/relais/internal/realtime/gptlive"
 	"github.com/relaishq/relais/internal/realtime/gptlive/gptlivefake"
+	"github.com/relaishq/relais/internal/realtime/realtimetest"
 	"github.com/relaishq/relais/internal/workerprobe"
 	legacy "github.com/relaishq/relais/pkg/agent"
 	"github.com/relaishq/relais/pkg/agent/opusio"
@@ -55,11 +57,11 @@ import (
 )
 
 const (
-	liveModeEnv   = "RELAIS_LIVE_CHECK_MODE"   // fake or live
-	liveReportEnv = "RELAIS_LIVE_CHECK_REPORT" // the report directory
-	liveKeyEnv    = "RELAIS_MODEL_API_KEY"     // live mode only; unset once read
-	liveFaultEnv  = "RELAIS_LIVE_CHECK_FAULT"  // fake mode only: a negative control, see liveFaults
-	liveVideoEnv  = "RELAIS_LIVE_CHECK_VIDEO"  // set: the video scenarios instead of the audio ones
+	liveModeEnv   = "RELAIS_LIVE_CHECK_MODE"      // fake or live
+	liveReportEnv = "RELAIS_LIVE_CHECK_REPORT"    // the report directory
+	liveKeyEnv    = "RELAIS_MODEL_API_KEY"        // live mode only; unset once read
+	liveFaultEnv  = "RELAIS_LIVE_CHECK_FAULT"     // fake mode only: a negative control, see liveFaults
+	liveCheckEnv  = "RELAIS_LIVE_CHECK_SCENARIOS" // audio, video or tcp: the scenarios
 	liveOrigin    = "https://api.openai.com"
 	// liveSecretsFD, when liveSecretsEnv is set, is a pipe to the script. It
 	// gets every secret the run saw, one per line, for the leak scan.
@@ -102,6 +104,13 @@ type liveLimits struct {
 
 var paidLimits = liveLimits{creates: 8, session: 90 * time.Second, run: 10 * time.Minute}
 
+// The checks. The TCP check is a short video check whose model leg has no UDP.
+const (
+	liveAudioCheck = "audio"
+	liveVideoCheck = "video"
+	liveTCPCheck   = "tcp"
+)
+
 // liveBudget is the bridge's own spend budget per call: two generations and
 // one retry.
 var liveBudget = mediaworker.ModelBridgeConfig{CreatesPerCall: 3, CreatesPerWindow: 3, Window: time.Minute, Backoff: []time.Duration{2 * time.Second}}
@@ -117,9 +126,8 @@ var (
 	errGuardWait  = realtime.NewFailure(realtime.ReasonNetwork, "live_check_previous_session_open")
 )
 
-// TestModelLiveCheck runs the audio or the video scenarios in the mode the
-// wrapper script chose and writes the report. It skips unless the script set
-// the mode.
+// TestModelLiveCheck runs the check and the mode that the wrapper script chose
+// and writes the report. It skips unless the script set the mode.
 func TestModelLiveCheck(t *testing.T) {
 	mode := os.Getenv(liveModeEnv)
 	if mode == "" {
@@ -127,10 +135,9 @@ func TestModelLiveCheck(t *testing.T) {
 	}
 	dir := os.Getenv(liveReportEnv)
 	require.NotEmpty(t, dir, liveReportEnv)
-	video, limits := os.Getenv(liveVideoEnv) != "", paidLimits
-	if video {
-		limits = paidVideoLimits
-	}
+	check := os.Getenv(liveCheckEnv)
+	limits, ok := map[string]liveLimits{liveAudioCheck: paidLimits, liveVideoCheck: paidVideoLimits, liveTCPCheck: paidTCPLimits}[check]
+	require.True(t, ok, "%s=%q", liveCheckEnv, check)
 	var r *liveRun
 	switch mode {
 	case "live":
@@ -139,10 +146,10 @@ func TestModelLiveCheck(t *testing.T) {
 		require.NotZero(t, len(key), liveKeyEnv+" is required in live mode") // the length: a failure must not print the key
 		endpoint, err := realtime.ParseEndpoint(liveOrigin)
 		require.NoError(t, err)
-		r = newLiveRun(t, video, endpoint, key, limits, nil)
+		r = newLiveRun(t, check, endpoint, key, limits, "", nil)
 	case "fake":
 		require.Zero(t, len(os.Getenv(liveKeyEnv)), "fake mode never holds a vendor key")
-		r = newFakeLiveRun(t, video, limits, os.Getenv(liveFaultEnv))
+		r = newFakeLiveRun(t, check, limits, os.Getenv(liveFaultEnv))
 	default:
 		t.Fatalf("%s=%q: want fake or live", liveModeEnv, mode)
 	}
@@ -158,7 +165,7 @@ func TestModelLiveCheck(t *testing.T) {
 	}
 	require.NoError(t, err)
 	if r.fake != nil && !t.Failed() {
-		if video {
+		if r.video {
 			r.checkFakeVideo(t)
 		} else {
 			r.checkFake(t)
@@ -191,6 +198,7 @@ func TestModelLiveGuards(t *testing.T) {
 	})
 	t.Run("transcripts", liveTranscripts)
 	t.Run("card verdicts", cardVerdicts)
+	t.Run("path verdicts", pathVerdicts)
 	// The session and run caps trip 3 s and 5 s after their start.
 	shortSession, shortRun := liveSessionTeardown+3*time.Second, liveRunTeardown+5*time.Second
 	// The cap allows 8 creates; the assertion below holds these runs to one.
@@ -200,19 +208,19 @@ func TestModelLiveGuards(t *testing.T) {
 		limits liveLimits
 		fault  string
 		want   error
-		video  bool
+		check  string
 	}{
-		{"session cap", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "silent", errSessionCap, false},
-		{"session cap, video", liveLimits{creates: 6, session: shortSession, run: 2 * time.Minute}, "silent", errSessionCap, true},
-		{"session cap, close unanswered", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "no-closed", errSessionCap, false},
-		{"create cap", liveLimits{creates: 1, session: 90 * time.Second, run: 2 * time.Minute}, "", errCreateCap, false},
-		{"run cap", liveLimits{creates: 8, session: 90 * time.Second, run: shortRun}, "silent", errRunCap, false},
-		{"close never confirmed", oneCreate, "no-closed", errMaybeOpen, false},
-		{"create reply lost", oneCreate, "reply-lost", errMaybeOpen, false},
-		{"session never starts", oneCreate, "no-start", errMaybeOpen, false},
+		{"session cap", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "silent", errSessionCap, liveAudioCheck},
+		{"session cap, video", liveLimits{creates: 6, session: shortSession, run: 2 * time.Minute}, "silent", errSessionCap, liveVideoCheck},
+		{"session cap, close unanswered", liveLimits{creates: 8, session: shortSession, run: 2 * time.Minute}, "no-closed", errSessionCap, liveAudioCheck},
+		{"create cap", liveLimits{creates: 1, session: 90 * time.Second, run: 2 * time.Minute}, "", errCreateCap, liveAudioCheck},
+		{"run cap", liveLimits{creates: 8, session: 90 * time.Second, run: shortRun}, "silent", errRunCap, liveAudioCheck},
+		{"close never confirmed", oneCreate, "no-closed", errMaybeOpen, liveAudioCheck},
+		{"create reply lost", oneCreate, "reply-lost", errMaybeOpen, liveAudioCheck},
+		{"session never starts", oneCreate, "no-start", errMaybeOpen, liveAudioCheck},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newFakeLiveRun(t, tc.video, tc.limits, tc.fault)
+			r := newFakeLiveRun(t, tc.check, tc.limits, tc.fault)
 			runErr := r.run()
 			require.ErrorIs(t, runErr, tc.want)
 			dir := t.TempDir()
@@ -237,7 +245,7 @@ func TestModelLiveGuards(t *testing.T) {
 		})
 	}
 	t.Run("signal with several sessions open", func(t *testing.T) {
-		r := newFakeLiveRun(t, false, paidLimits, "silent")
+		r := newFakeLiveRun(t, liveAudioCheck, paidLimits, "silent")
 		ctx := r.guard.start()
 		defer r.guard.stop()
 		for i := range uint64(3) {
@@ -254,7 +262,7 @@ func TestModelLiveGuards(t *testing.T) {
 	// session already started at the vendor, when the scenario ends.
 	for _, kill := range []bool{false, true} {
 		t.Run(fmt.Sprintf("teardown with a retry in flight, kill=%v", kill), func(t *testing.T) {
-			r := newFakeLiveRun(t, false, paidLimits, "slow-retry")
+			r := newFakeLiveRun(t, liveAudioCheck, paidLimits, "slow-retry")
 			ctx := r.guard.start()
 			defer r.guard.stop()
 			r.guard.setScenario("tenure")
@@ -316,6 +324,7 @@ type liveRun struct {
 	fault string
 	rep   liveReport
 	heard []*liveTurn // every measured turn
+	tcp   bool        // the TCP check; video is then also set
 	// video mode: the cards, and the one in front of the caller's camera.
 	video bool
 	cards []liveCard
@@ -333,17 +342,26 @@ type fakeTurn struct {
 	transcripts []gptlivefake.Transcript
 }
 
-func newLiveRun(t *testing.T, video bool, endpoint realtime.Endpoint, key string, limits liveLimits, fake *gptlivefake.Server) *liveRun {
+func newLiveRun(t *testing.T, check string, endpoint realtime.Endpoint, key string, limits liveLimits, fault string, fake *gptlivefake.Server) *liveRun {
 	t.Helper()
-	a, err := gptlive.New(gptlive.Config{Endpoint: endpoint, Key: realtime.NewKey(key), OpenTimeout: liveOpenTimeout, CloseTimeout: liveCloseTimeout})
+	r := &liveRun{t: t, fake: fake, fault: fault, tcp: check == liveTCPCheck, video: check != liveAudioCheck}
+	cfg := gptlive.Config{Endpoint: endpoint, Key: realtime.NewKey(key), OpenTimeout: liveOpenTimeout, CloseTimeout: liveCloseTimeout}
+	if r.tcp {
+		blocked, err := realtimetest.NewBlockedUDP()
+		require.NoError(t, err)
+		cfg.ICETCP = true
+		if fault != "udp-open" {
+			cfg.Net = blocked
+		}
+	}
+	a, err := gptlive.New(cfg)
 	require.NoError(t, err)
-	r := &liveRun{t: t, fake: fake, video: video}
 	r.guard = newLiveGuard(limits)
 	r.guard.secrets.Add(key)
 	a.CaptureCreateReplies(r.guard.secrets, r.guard.reply)
 	r.adapter = liveAdapter{Adapter: a, guard: r.guard}
 	ask := liveAsk
-	if video {
+	if r.video {
 		ask = liveCardAsk
 		r.setCards(t)
 	}
@@ -352,7 +370,7 @@ func newLiveRun(t *testing.T, video bool, endpoint realtime.Endpoint, key string
 	if fake != nil {
 		mode = "fake"
 	}
-	r.rep = liveReport{Mode: mode, Model: gptlive.DefaultModel, Adapter: gptlive.Name, Endpoint: endpoint.URL(""),
+	r.rep = liveReport{Mode: mode, Check: check, Model: gptlive.DefaultModel, Adapter: gptlive.Name, Endpoint: endpoint.URL(""),
 		Limits: liveLimitsReport{MaxCreates: limits.creates, SessionCapS: limits.session.Seconds(), RunCapS: limits.run.Seconds()}}
 	return r
 }
@@ -373,7 +391,7 @@ func newLiveRun(t *testing.T, video bool, endpoint realtime.Endpoint, key string
 //	leak-token  the run writes an ephemeral token of a create reply to the log
 //	slow-close  each session.closed comes 10 s after session.close; the run passes
 //
-// The video scenarios have their own list, liveVideoFaults.
+// The other checks have their own lists, liveVideoFaults and liveTCPFaults.
 var liveFaults = []string{"", "silent", "forget", "wrong", "guess", "reject", "no-closed", "reply-lost", "no-start", "slow-retry", "secret", "leak-key", "leak-token", "slow-close"}
 
 const (
@@ -384,19 +402,16 @@ const (
 // newFakeLiveRun starts the loopback fake. A speaking fake answers each
 // caller turn with voiced Opus and transcripts; the recall answer names the
 // fact, so the check's recall path runs.
-func newFakeLiveRun(t *testing.T, video bool, limits liveLimits, fault string) *liveRun {
+func newFakeLiveRun(t *testing.T, check string, limits liveLimits, fault string) *liveRun {
 	t.Helper()
-	faults := liveFaults
-	if video {
-		faults = liveVideoFaults
-	}
-	require.Contains(t, faults, fault, liveFaultEnv)
+	faults := map[string][]string{liveAudioCheck: liveFaults, liveVideoCheck: liveVideoFaults, liveTCPCheck: liveTCPFaults}
+	require.Contains(t, faults[check], fault, liveFaultEnv)
 	speaks := fault != "silent"
 	turns := make(chan fakeTurn, 1)
 	stop := make(chan struct{})
 	var mu sync.Mutex
 	pending := map[int][]gptlivefake.Transcript{}
-	opts := gptlivefake.Options{Key: modelTestKey, OutputInterval: liveFrame, UsageSeconds: 15}
+	opts := gptlivefake.Options{Key: modelTestKey, OutputInterval: liveFrame, UsageSeconds: 15, ICETCP: check == liveTCPCheck && fault != "no-tcp"}
 	switch fault {
 	case "no-closed":
 		opts.Fault = gptlivefake.FaultNoClosed
@@ -452,8 +467,8 @@ func newFakeLiveRun(t *testing.T, video bool, limits liveLimits, fault string) *
 	}
 	endpoint, err := realtime.LoopbackTestEndpoint(origin)
 	require.NoError(t, err)
-	r := newLiveRun(t, video, endpoint, modelTestKey, limits, fake)
-	r.fault, r.early = fault, early
+	r := newLiveRun(t, check, endpoint, modelTestKey, limits, fault, fake)
+	r.early = early
 	if speaks {
 		r.turns = turns
 	}
@@ -524,7 +539,10 @@ func (r *liveRun) run() (err error) {
 		r.rep.WallSeconds = r.rep.FinishedAt.Sub(r.rep.StartedAt).Seconds()
 	}()
 	scenarios := []func(context.Context) error{r.moveScenarios, r.takeoverScenario, r.directScenario}
-	if r.video {
+	switch {
+	case r.tcp:
+		scenarios = []func(context.Context) error{r.videoScenarios}
+	case r.video:
 		scenarios = []func(context.Context) error{r.videoScenarios, r.videoOffScenario}
 	}
 	for _, scenario := range scenarios {
@@ -1168,6 +1186,9 @@ func (r *liveRun) write(dir string, runErr error) error {
 	if r.video {
 		r.rep.NotObservable = append(r.rep.NotObservable, "whether the vendor decoded the video it was sent: a model that did not see the card and a picture the vendor dropped look the same here")
 	}
+	if r.tcp {
+		r.rep.NotObservable = append(r.rep.NotObservable, "a real firewall: this process drops the model leg's UDP itself, and nothing else has blocked it")
+	}
 	b, err := json.MarshalIndent(r.rep, "", "  ")
 	if err != nil {
 		return err
@@ -1394,6 +1415,7 @@ type liveCreate struct {
 	usage             realtime.Usage
 	closeFailure      *realtime.Failure
 	warnings          []string // codes the vendor or the adapter sent on a live session
+	paths             []string // the ICE paths it used, in words, a repeat left out: see sawPath
 	video             liveVideoSent
 }
 
@@ -1671,7 +1693,7 @@ func (c *liveCreate) copyLocked() liveCreate {
 	cp := *c
 	cp.out = slices.Clone(c.out)
 	cp.fragments = slices.Clone(c.fragments)
-	cp.warnings, cp.video.cards = slices.Clone(c.warnings), slices.Clone(c.video.cards)
+	cp.warnings, cp.video.cards, cp.paths = slices.Clone(c.warnings), slices.Clone(c.video.cards), slices.Clone(c.paths)
 	return cp
 }
 
@@ -1698,6 +1720,7 @@ func (g *liveGuard) current(scenario string) *liveCreate {
 func (g *liveGuard) waitReady(ctx context.Context, scenario string) (*liveCreate, error) {
 	var ready *liveCreate
 	var failed *realtime.Failure
+	var offered string
 	err := liveWait(ctx, 30*time.Second, func() bool {
 		if ready = g.current(scenario); ready != nil {
 			return true
@@ -1707,6 +1730,9 @@ func (g *liveGuard) waitReady(ctx context.Context, scenario string) (*liveCreate
 		for _, c := range g.creates {
 			if c.scenario == scenario && c.failure != nil {
 				failed = c.failure
+				if c.reply != nil && c.reply.Paths != nil {
+					offered = fmt.Sprintf("; the vendor's answer offered paths %q", c.reply.Paths)
+				}
 				return true
 			}
 		}
@@ -1716,7 +1742,7 @@ func (g *liveGuard) waitReady(ctx context.Context, scenario string) (*liveCreate
 		return nil, fmt.Errorf("model session in %s: %w", scenario, err)
 	}
 	if ready == nil {
-		return nil, fmt.Errorf("model create in %s failed: %w", scenario, failed)
+		return nil, fmt.Errorf("model create in %s failed: %w%s", scenario, failed, offered)
 	}
 	return ready, nil
 }
@@ -1841,6 +1867,7 @@ func (a liveAdapter) Open(ctx context.Context, req realtime.OpenRequest, sink re
 		return nil, err
 	}
 	ls := &liveSession{Session: s, guard: a.guard, c: c}
+	ls.sawPath()
 	a.guard.opened(c, ls, nil)
 	return ls, nil
 }
@@ -1859,6 +1886,16 @@ type liveSession struct {
 	realtime.Session
 	guard *liveGuard
 	c     *liveCreate
+}
+
+// sawPath records the path that the session's packets take now.
+func (s *liveSession) sawPath() {
+	path := gptlive.SelectedPath(s.Session)
+	s.guard.mu.Lock()
+	defer s.guard.mu.Unlock()
+	if !slices.Contains(s.c.paths, path) {
+		s.c.paths = append(s.c.paths, path)
+	}
 }
 
 func (s *liveSession) WriteAudio(p realtime.Packet) bool {
@@ -1985,6 +2022,7 @@ func (g *liveGuard) cost() (liveCost, []liveCreateReport) {
 // The report. Durations are milliseconds; a nil value was not observed.
 type liveReport struct {
 	Mode           string              `json:"mode"`
+	Check          string              `json:"check"`
 	Adapter        string              `json:"adapter"`
 	Model          string              `json:"model"`
 	Endpoint       string              `json:"endpoint"`
@@ -2149,7 +2187,7 @@ type liveCreateReport struct {
 func (r liveReport) text() string {
 	var b strings.Builder
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	p("Relais model live check (%s mode, %s, %s)", r.Mode, r.Adapter, r.Model)
+	p("Relais model live check (%s mode, %s check, %s, %s)", r.Mode, r.Check, r.Adapter, r.Model)
 	p("outcome: %s; wall %.1f s; guard: %s", r.Outcome, r.WallSeconds, or(r.GuardTripped, "not tripped"))
 	for _, s := range r.Steps {
 		p("step %s: %s%s", s.Name, s.Result, strings.TrimSuffix(": "+s.Detail, ": "))
