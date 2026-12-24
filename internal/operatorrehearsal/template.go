@@ -184,7 +184,8 @@ func load(root fs.FS, c Config, pinnedComparison bool) (*Topology, error) {
 		return nil, errors.New("unsupported-template-subnet")
 	}
 	// The local topology has no CloudWatch, so its control host runs no alert probe.
-	params := map[string]any{"Profile": "lean", "EnableSessionManager": "true", "EnableDefaultAlarms": "false", "WorkerCallCap": "2", "Architecture": c.Architecture, "ReleaseVersion": c.Version, "ArchiveSHA256": c.ArchiveSHA256, "AWS::Region": localRegion, "AWS::StackName": c.Name}
+	// Its workers get no model settings.
+	params := map[string]any{"Profile": "lean", "EnableSessionManager": "true", "EnableDefaultAlarms": "false", "WorkerSecretArn": "", "WorkerCallCap": "2", "Architecture": c.Architecture, "ReleaseVersion": c.Version, "ArchiveSHA256": c.ArchiveSHA256, "AWS::Region": localRegion, "AWS::StackName": c.Name}
 	for name, value := range worker {
 		if value != "" {
 			params[name] = value
