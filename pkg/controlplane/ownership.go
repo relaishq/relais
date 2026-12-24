@@ -250,7 +250,7 @@ func (p *Plane) cleanupExpired(ctx context.Context, c *call) {
 		p.finishLostCall(c)
 		return
 	}
-	if err := p.store.Release(cleanupCtx, lost); err != nil {
+	if err := p.releaseLost(cleanupCtx, lost); err != nil {
 		return
 	}
 	r := c.cleanupRelay

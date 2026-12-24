@@ -594,3 +594,30 @@ func TestLostRetirementWriteRemainsRecoverable(t *testing.T) {
 		})
 	}
 }
+
+// A loss that control decided but could not commit before its lease ended sends
+// nothing after that. The next renewal of the same tenure lets it finish.
+func TestDeferredLossReleaseWaitsForControlLease(t *testing.T) {
+	forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
+		p, a, _, _ := setup(t)
+		p.store, a.store = store, store
+		authorizeLongControl(t, p)
+		lost, err := store.Claim(t.Context(), "call", a.OwnerID(), time.Minute)
+		require.NoError(t, err)
+		c := p.rebuildCall(lost)
+		c.retiringMembership = true // an earlier attempt proved the membership
+		renewed := p.restart.guard.Load()
+		lapsed := *renewed
+		lapsed.deadline = time.Now()
+		p.restart.guard.Store(&lapsed)
+		_, err = p.commitTerminalLoss(t.Context(), c, lost, lost)
+		require.Error(t, err)
+		_, err = store.Get(t.Context(), lost.SessionID)
+		require.NoError(t, err, "a control without its lease must not end the call")
+		p.restart.guard.Store(renewed)
+		_, err = p.commitTerminalLoss(t.Context(), c, lost, lost)
+		require.NoError(t, err)
+		_, err = store.Get(t.Context(), lost.SessionID)
+		require.ErrorIs(t, err, sessionstore.ErrEnded)
+	})
+}
