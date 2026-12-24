@@ -1236,7 +1236,13 @@ A local HTTP server supplies the archive, and a local file supplies fake
 secrets behind a fake AWS CLI. A wrong digest must stop the **real UserData
 loader** before any service starts and send a failure signal. Valid boot sends
 success, checks each host role image and uses a minimal tool PATH. Linux then runs the shipped units
-with test-only path/address drop-ins and the real hardening settings. A real
+with test-only path/address drop-ins and the real hardening settings. It then
+causes four host faults: both units of one relay host stopped, both workers
+stopped, control stopped, and control's packets to the store dropped by a packet
+filter. A `systemd-run` timer, armed before each fault, must undo it with no other
+help, and control's health must show the fault and then `serving`. For the workers
+the undo first calls `/private/workers/{name}/replace`, because a stopped worker
+stays marked as draining. After that, a real
 `relais-load` caller authenticates through signaling and runs a ten-second
 audio call. The primary is killed after live routes are persisted; the standby
 must restore those routes and forward at least 50 more packets before the call

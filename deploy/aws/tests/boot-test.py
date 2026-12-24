@@ -28,6 +28,7 @@ import tarfile
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.request
 
 from template import ROOT, load, resolve
@@ -568,6 +569,55 @@ masterauth {self.passwords['admin']}
             self.wait(relay_workers, 'both workers registered at ' + prefix)
         print('PASS: same unit ExecStart commands boot two relays with standbys; every worker joins both private paths')
 
+    def control_state(self):
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{self.ports["CONTROL_HTTP_PORT"]}/private/health', timeout=2) as response:
+                return json.load(response)['state']
+        except urllib.error.HTTPError as response:
+            return json.load(response)['state']
+        except OSError:
+            return 'no answer'
+
+    def fault(self, name, action, undo, state, units=()):
+        """Arm a host timer that undoes the fault, cause it, and then only watch."""
+        self.wait(lambda: self.control_state() == 'serving', 'healthy before: ' + name, seconds=45)
+        start = time.monotonic()
+        # The default timer accuracy is one minute, so a drill must set it.
+        subprocess.run(['systemd-run', '--collect', '--unit=relais-test-undo-' + name, '--on-active=12s',
+                        '--timer-property=AccuracySec=100ms', *undo], check=True)
+        subprocess.run(action, check=True)
+        self.wait(lambda: self.control_state() == state, name + ' shows ' + state)
+        # A stopped unit stays stopped: Restart=on-failure would act after 5 s.
+        time.sleep(max(0, start + 8 - time.monotonic()))
+        assert self.control_state() == state, name + ' ended before its undo'
+        for unit in units:
+            active = subprocess.run(['systemctl', 'is-active', unit], capture_output=True, text=True).stdout.strip()
+            # A waiting standby exits 1 on a stop, which systemd shows as failed.
+            assert active in ('inactive', 'failed'), unit + ' is ' + active + ' during ' + name
+        self.wait(lambda: self.control_state() == 'serving', 'host timer undoes: ' + name, seconds=45)
+        assert time.monotonic() - start >= 12, name + ' ended before its undo'
+        print(f'PASS: fault {name}: control shows {state}; the host timer alone undid it, serving after {time.monotonic() - start:.0f} s')
+
+    def faults(self):
+        """The fault drill's host actions, on the real units and one real packet filter."""
+        def stopped(name, state, *services, before_start=()):
+            units = ['relais-test-' + service + '.service' for service in services]
+            undo = ' && '.join([*before_start, shlex.join(['systemctl', 'start', *units])])
+            self.fault(name, ['systemctl', 'stop', *units], ['/bin/sh', '-c', undo], state, units)
+        stopped('relay-host', 'relay_redundancy_missing', 'relay-two', 'relay-two-standby')
+        # A stopped worker has drained, and control keeps that mark for the same
+        # worker until /replace. A start alone never brings it back.
+        control = f'http://127.0.0.1:{self.ports["CONTROL_HTTP_PORT"]}/private/workers/'
+        stopped('workers', 'control_unavailable', 'worker', 'worker-two',
+                before_start=['curl -fsS -X POST ' + control + name + '/replace' for name in ('w1', 'w2')])
+        stopped('control', 'no answer', 'control')
+        # Drop only control's packets to the store; open connections stay open.
+        rules = self.work / 'store-drop.nft'
+        ports = self.seed.replace('127.0.0.1:', '')
+        rules.write_text('table inet relais_drill {\nchain output {\ntype filter hook output priority 0;\n'
+                         'meta skuid "relais-control" tcp dport { ' + ports + ' } drop\n}\n}\n')
+        self.fault('store-drop', ['nft', '-f', str(rules)], ['nft', 'delete', 'table', 'inet', 'relais_drill'], 'control_unavailable')
+
     def get_certificate(self):
         try:
             return ssl.get_server_certificate(('127.0.0.1', self.ports['SIGNAL_PORT']), timeout=1)
@@ -758,6 +808,9 @@ def main():
         trial.role_images()
         stage = 'services'
         trial.services()
+        if args.systemd and not args.mutation:
+            stage = 'faults'
+            trial.faults()
         stage = 'call'
         trial.call()
     except Exception as exc:
