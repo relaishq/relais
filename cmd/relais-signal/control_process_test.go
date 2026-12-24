@@ -67,6 +67,7 @@ func TestControlWorkerProcess(t *testing.T) {
 }
 
 type signalTestCluster struct {
+	dir                   string // binaries and one <name>.log per process
 	control               *clusterprocess.Child
 	workers               []*clusterprocess.Child
 	controlURL, signalURL string
@@ -152,7 +153,7 @@ func startSignalTestClusterStore(t *testing.T, ctx context.Context, relaySet boo
 	require.True(t, roots.AppendCertsFromPEM(pem))
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}
 	t.Cleanup(transport.CloseIdleConnections)
-	return signalTestCluster{control: control, workers: []*clusterprocess.Child{sourceChild, targetChild}, controlURL: controlURL, signalURL: "https://" + signalAddr, relay: relay, target: target, transport: transport}
+	return signalTestCluster{dir: dir, control: control, workers: []*clusterprocess.Child{sourceChild, targetChild}, controlURL: controlURL, signalURL: "https://" + signalAddr, relay: relay, target: target, transport: transport}
 }
 
 func TestPublicHealthProcesses(t *testing.T) {

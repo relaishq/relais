@@ -211,7 +211,7 @@ func newSessionWithCarrier(w *Worker, offer *remoteOffer, carrier *carrierICE, g
 	sess.componentMode = w.cfg.SplitCheckpoints
 	if err := sess.initAgent(false, ResumeOptions{}); err != nil {
 		sess.close()
-		return nil, err
+		return nil, &createStepError{err, "agent"}
 	}
 	// A model bridge needs an accepted Opus audio m-line: a video-only offer,
 	// or one whose audio is not Opus, is refused before any model work.

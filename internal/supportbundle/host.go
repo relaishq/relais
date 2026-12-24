@@ -303,7 +303,7 @@ func (h *host) config(ctx context.Context) []section {
 		return []section{{Name: "config", Component: "all", Source: "file", Redaction: "allowlist", body: b.String()}}
 	}
 	b.WriteString("# /etc/relais/node.json (allowlisted fields; secret ARNs and the worker URL are omitted)\n")
-	for _, key := range []string{"version", "architecture", "sha256", "components", "ssm", "workerSHA256"} {
+	for _, key := range []string{"version", "architecture", "sha256", "components", "ssm", "alerts", "workerSHA256"} {
 		if value, ok := h.nodeJSON[key]; ok {
 			data, _ := json.Marshal(value)
 			fmt.Fprintf(&b, "%s=%s\n", key, data)
@@ -311,28 +311,47 @@ func (h *host) config(ctx context.Context) []section {
 	}
 	out := []section{{Name: "config", Component: "all", Source: "file", Redaction: "allowlist", body: b.String()}}
 	for _, u := range h.units() {
-		text, err := h.c.Run(ctx, "systemctl", "cat", "--no-pager", u.name)
-		body := filterUnit(string(text))
-		if err != nil {
-			body = "not collected: systemctl cat failed: " + err.Error()
+		body := notInstalled
+		if h.installed(u) {
+			text, err := h.c.Run(ctx, "systemctl", "cat", "--no-pager", u.name)
+			body = filterUnit(string(text))
+			if err != nil {
+				body = "not collected: systemctl cat failed: " + err.Error()
+			}
 		}
 		out = append(out, section{Name: "config", Component: u.component, Source: "systemd", Redaction: "allowlist", body: body})
 	}
 	return out
 }
 
-type unit struct{ component, name string }
+// notInstalled stands for an optional unit that this host does not have.
+const notInstalled = "not installed on this host (only a control host with alarms on has it)"
+
+type unit struct {
+	component, name string
+	optional        bool
+}
+
+// installed reports whether the bundle can ask systemd about u. install.sh
+// writes the alert probe's units only on a control host with alarms on.
+func (h *host) installed(u unit) bool {
+	if !u.optional {
+		return true
+	}
+	_, err := os.Lstat(h.path("/etc/systemd/system/" + u.name))
+	return !errors.Is(err, fs.ErrNotExist)
+}
 
 // units lists this host's Relais systemd units in the template.
 func (h *host) units() []unit {
-	out := []unit{{"prepare", "relais-prepare.service"}}
+	out := []unit{{component: "prepare", name: "relais-prepare.service"}}
 	for _, c := range h.components {
-		out = append(out, unit{c, "relais-" + c + ".service"})
+		out = append(out, unit{component: c, name: "relais-" + c + ".service"})
 		if c == "relay" {
-			out = append(out, unit{"relay-standby", "relais-relay-standby.service"})
+			out = append(out, unit{component: "relay-standby", name: "relais-relay-standby.service"})
 		}
 	}
-	return out
+	return append(out, unit{"alerts-timer", "relais-alerts.timer", true}, unit{"alerts", "relais-alerts.service", true})
 }
 
 // pidRecords reads start.sh's name|pid|start|command lines.
@@ -379,8 +398,14 @@ func (h *host) processes(ctx context.Context) section {
 		return section{Name: "processes", Component: "all", Source: "ps", Redaction: "allowlist", body: b.String()}
 	}
 	for _, u := range h.units() {
+		if !h.installed(u) {
+			fmt.Fprintf(&b, "%s: %s\n", u.name, notInstalled)
+			continue
+		}
+		// systemd leaves out a property that the unit's type does not have.
 		out, err := h.c.Run(ctx, "systemctl", "show", u.name, "-p", "ActiveState", "-p", "SubState", "-p", "NRestarts",
-			"-p", "ExecMainStatus", "-p", "ExecMainStartTimestamp", "-p", "MainPID")
+			"-p", "ExecMainStatus", "-p", "ExecMainStartTimestamp", "-p", "MainPID",
+			"-p", "UnitFileState", "-p", "Result", "-p", "LastTriggerUSec", "-p", "NextElapseUSecRealtime")
 		if err != nil {
 			fmt.Fprintf(&b, "%s: systemctl show failed: %v\n", u.name, err)
 			continue
@@ -520,6 +545,10 @@ func (h *host) logs(ctx context.Context) []section {
 		return out
 	}
 	for _, u := range h.units() {
+		if !h.installed(u) {
+			out = append(out, section{Name: "log", Component: u.component, Source: "journald", Redaction: "scrubbed", body: notInstalled})
+			continue
+		}
 		data, err := h.c.Run(ctx, "journalctl", "--no-pager", "-o", "short-iso-precise", "-u", u.name,
 			"--since", "@"+strconv.FormatInt(h.since.Unix(), 10), "-n", strconv.Itoa(logLines+1))
 		text, truncated := capLines(string(data))

@@ -381,6 +381,7 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 	require.Contains(t, text, "control_store_recovered=1")
 	require.Contains(t, text, "RELAIS_REDIS_ADDR=clustercfg.example.invalid:6379")
 	require.Contains(t, text, "compatibility.json version=0.6.0 commit=abc1234")
+	requireNoAlertProbe(t, text) // a control host with alarms off
 }
 
 func TestSystemdBundleNeedsReadableSecretDirectory(t *testing.T) {
@@ -417,6 +418,63 @@ func TestRelayHostBundleNamesWhereControlEvidenceLives(t *testing.T) {
 	require.Contains(t, text, "not collected: control does not run on this host")
 	require.Contains(t, text, "control_store_unavailable=unavailable (not collected: control does not run on this host)")
 	require.NotContains(t, text, "control_store_unavailable=0")
+	requireNoAlertProbe(t, text)
+}
+
+// requireNoAlertProbe checks a host without the alert probe's units: the
+// bundle says so in each section and shows no systemd error.
+func requireNoAlertProbe(t *testing.T, text string) {
+	t.Helper()
+	for _, name := range []string{"alerts-timer", "alerts"} {
+		require.Contains(t, text, "section=config component="+name+" source=systemd redaction=allowlist truncated=false\nnot installed on this host")
+		require.Contains(t, text, "section=log component="+name+" source=journald redaction=scrubbed truncated=false\nnot installed on this host")
+	}
+	require.Contains(t, text, "\nrelais-alerts.timer: not installed on this host")
+	require.Contains(t, text, "\nrelais-alerts.service: not installed on this host")
+}
+
+// AlertSignalMissingAlarm says that the probe stopped. The bundle names which
+// cause it was: a stopped timer, or a probe whose publication is refused.
+func TestControlBundleShowsTheAlertProbe(t *testing.T) {
+	root := t.TempDir()
+	const credential = "registrationCANARY0123456789"
+	writeFile(t, filepath.Join(root, "etc/relais/node.env"), "RELAIS_REDIS_TLS=1\n", 0o644)
+	writeFile(t, filepath.Join(root, "etc/relais/node.json"), `{"components":["control"],"alerts":"true"}`, 0o600)
+	writeFile(t, filepath.Join(root, "run/relais/control.env"), "RELAIS_REDIS_USERNAME=control\nRELAIS_REDIS_PASSWORD=controlpassword123\nRELAIS_WORKER_CREDENTIAL="+
+		credential+"\nRELAIS_SESSIONSTORE_KEY=c2Vzc2lvbi1rZXk=\n", 0o600)
+	answers := map[string]string{"systemctl *": "MainPID=0\n", "journalctl *": "",
+		"systemctl show relais-alerts.timer *": "ActiveState=inactive\nSubState=dead\nUnitFileState=disabled\nResult=success\nLastTriggerUSec=Fri 2026-12-18 08:59:30 UTC\nNextElapseUSecRealtime=\n",
+		"systemctl show relais-alerts.service *": "ActiveState=inactive\nSubState=dead\nNRestarts=0\nExecMainStatus=0\n" +
+			"ExecMainStartTimestamp=Fri 2026-12-18 08:59:30 UTC\nMainPID=0\nUnitFileState=static\nResult=success\n",
+		"journalctl --no-pager -o short-iso-precise -u relais-alerts.timer *": "2026-12-18T09:00:01+00:00 host systemd[1]: Stopped relais-alerts.timer.\n",
+		"journalctl --no-pager -o short-iso-precise -u relais-alerts.service *": "2026-12-18T08:59:31+00:00 host python3[7]: relais-alerts: publish failed: exit status 255\n" +
+			"2026-12-18T08:59:32+00:00 host python3[7]: keep-1 " + credential + " keep-2\n",
+	}
+	for _, name := range []string{"relais-alerts.timer", "relais-alerts.service"} {
+		shipped, err := os.ReadFile(filepath.Join("../../deploy/aws/units", name))
+		require.NoError(t, err)
+		writeFile(t, filepath.Join(root, "etc/systemd/system", name), string(shipped), 0o644)
+		answers["systemctl cat --no-pager "+name] = "# /etc/systemd/system/" + name + "\n" + string(shipped)
+	}
+	run := fakeRunner(t, answers)
+	output := filepath.Join(root, "control.txt")
+	_, err := Write(context.Background(), Config{Role: "control", Since: time.Hour, Output: output, Root: root,
+		Now: func() time.Time { return bundleNow }, Run: run, Stream: streamFrom(run), Environ: func() []string { return nil }})
+	require.NoError(t, err)
+	data, err := os.ReadFile(output)
+	require.NoError(t, err)
+	text := string(data)
+	requireSections(t, text)
+	require.NotContains(t, text, credential)
+	for _, want := range []string{
+		`alerts="true"`, "relais-alerts.timer: ActiveState=inactive SubState=dead UnitFileState=disabled Result=success LastTriggerUSec=Fri 2026-12-18 08:59:30 UTC",
+		"relais-alerts.service: ActiveState=inactive", "Stopped relais-alerts.timer.",
+		"relais-alerts: publish failed: exit status 255", "keep-1 [redacted] keep-2",
+		"OnCalendar=*-*-* *:*:30", "AccuracySec=1s", "DynamicUser=yes", "StateDirectory=relais-alerts", "Environment=[omitted]", "ExecStart=[omitted]",
+	} {
+		require.Contains(t, text, want)
+	}
+	require.NotContains(t, text, "not installed on this host")
 }
 
 // Without a secret file the bundle cannot remove that value from the logs,
