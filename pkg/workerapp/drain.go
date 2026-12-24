@@ -48,13 +48,17 @@ func quiesceWorker(ctx context.Context, control, name string, client *http.Clien
 
 // The context bounds both coordination and waiting; the worker remains live
 // throughout. An unavailable control plane is logged by the caller, then Close
-// releases remaining calls rather than making SIGTERM an unbounded wait.
-func drainWorker(ctx context.Context, control, name string, remaining func() int) error {
+// releases remaining calls rather than making SIGTERM an unbounded wait. The
+// client signs the request, which tells control that this is not an operator's
+// drain. begin repeats BeginDrain for a mark that was not acknowledged: a
+// restarted control learns from the worker's status that it is stopping.
+func drainWorker(ctx context.Context, control, name string, client *http.Client, begin func(), remaining func() int) error {
 	var reply controlplane.DrainResult
-	err := privateapi.Do(ctx, &http.Client{}, control, http.MethodPost, "/workers/"+url.PathEscape(name)+"/drain", nil, &reply, nil)
+	err := privateapi.Do(ctx, client, control, http.MethodPost, "/workers/"+url.PathEscape(name)+"/drain", nil, &reply, nil)
 	if err != nil {
 		return err
 	}
+	begin()
 	var drainErr error
 	if reply.Error != "" {
 		drainErr = errors.New(reply.Error)

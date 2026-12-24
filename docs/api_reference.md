@@ -369,10 +369,13 @@ POST /private/workers/{name}/mark-draining
 This control-process endpoint marks only the named registration draining.
 Placement excludes it and `/status` reports `draining`; heartbeats do not clear
 it. It moves no calls, waits for no incoming reservations, and acquires no call
-lock or drain slot. Authentication is the same as private worker heartbeats:
-**none beyond the existing private listener/network restrictions**. Do not expose
-it through the public signal frontend. It grants no new public control authority.
-`POST /workers/{name}/drain` shares the mark and then runs existing planned moves.
+lock or drain slot. The request needs the same worker signature as a heartbeat
+(403 without it). Do not expose it through the public signal frontend. It grants
+no new public control authority.
+`POST /workers/{name}/drain` also marks the worker and then runs planned moves. It
+needs no signature: with a valid worker signature the mark is the worker's own
+and ends when another process of that worker joins; without one it is an
+operator's and stays. See [how a draining mark ends](deploy.md#how-a-draining-mark-ends).
 
 After the worker acknowledges the mark, it refuses raced `POST /sessions`
 creates with HTTP **409** and typed `worker_draining`. This private refusal is

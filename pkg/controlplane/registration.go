@@ -43,17 +43,20 @@ var registrationName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 func validRegistrationName(name string) bool { return registrationName.MatchString(name) }
 
 func (p *Plane) authorizeWorker(w http.ResponseWriter, r *http.Request) bool {
-	if !p.requestProof.Accepts(p.credential, r, r.PathValue("name")) {
-		http.Error(w, "worker credential refused", http.StatusForbidden)
-		return false
-	}
-	body, err := workerauth.ReadBody(r)
-	digest := sha256.Sum256(body)
-	if err != nil || !workerauth.BodyMatches(r, digest[:]) {
+	if !p.signedByWorker(r) {
 		http.Error(w, "worker credential refused", http.StatusForbidden)
 		return false
 	}
 	return true
+}
+
+func (p *Plane) signedByWorker(r *http.Request) bool {
+	if !p.requestProof.Accepts(p.credential, r, r.PathValue("name")) {
+		return false
+	}
+	body, err := workerauth.ReadBody(r)
+	digest := sha256.Sum256(body)
+	return err == nil && workerauth.BodyMatches(r, digest[:])
 }
 
 func (p *Plane) joinHTTPWorker(ctx context.Context, name, peer string, hb HeartbeatRequest) error {
@@ -108,6 +111,10 @@ func (p *Plane) joinHTTPWorker(ctx context.Context, name, peer string, hb Heartb
 	p.mu.Lock()
 	old = p.workers[name]
 	same = old != nil && old.matchesHTTP(endpoint, hb.Address)
+	if same {
+		// After a control restart, only the worker knows that it is stopping.
+		old.observation.observeStatus(status, false, false)
+	}
 	p.mu.Unlock()
 	if same {
 		return nil

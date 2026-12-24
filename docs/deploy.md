@@ -562,7 +562,7 @@ also cover a single 600 ms reply and steady 450/520 ms replies. A black-holed
 worker is observed once per parallel rebuild attempt; its timeout does not
 cause a second sequential status request.
 
-Drain marks and operation intents are stored before effects. Control-wide
+Operator drain marks and operation intents are stored before effects. Control-wide
 records share one Redis slot; each session intent uses that session's slot.
 Records contain bounded coordination metadata, not snapshots or keys. Unresolved
 creates keep an incoming reservation until reconciled. A failed status read
@@ -582,13 +582,10 @@ recovered 3/3 move-export and 3/3 drain-export cuts from safe checkpoints.
 The exact final export is still not durable; unsafe checkpoints still produce
 a counted loss, so this does not promise no-loss recovery at that cut.
 An interrupted drain keeps its placement fence and reports `partial` in
-`rebuild.outcomes`; call drain again to continue it. A completed drain also
-keeps its persisted placement fence across control restarts. It clears only
-after the old worker has died, all its leases have recovered or ended, and
-a replacement is registered (or the recovered dead worker uses
-`POST /private/workers/<name>/replace`, then completes rejoin). Restarting
-control or calling drain again does not
-clear the mark. Completed interrupted operations report typed outcomes there. Historical move counters and the full
+`rebuild.outcomes`; call drain again to continue it. A completed operator drain
+also keeps its persisted placement fence across control restarts; calling drain
+again does not clear it. [How a draining mark ends](#how-a-draining-mark-ends)
+lists what does. Completed interrupted operations report typed outcomes there. Historical move counters and the full
 event history remain process-local.
 
 See [control restart evidence](guarantees.md#control-restart) for the tested
@@ -654,16 +651,42 @@ A second SIGINT or SIGTERM during drain uses the default immediate exit.
 It then closes. An unreachable control plane or failed drain is logged; the
 worker closes remaining sessions after the bounded attempt.
 
-The placement mark is sticky, like Drain. It is cleared only by
-`POST /private/workers/{name}/replace` after control has declared the old
-registration dead, recovery has settled, and its old leases are gone. Restarting
-a worker at the same address before control declares it dead keeps that
-registration excluded from placement; ordinary heartbeats do not clear it.
-If an early restart already occurred, stop that restarted process again.
-Keep it stopped, observe `dead` with `recovering=false` and zero old
-calls in private `/status`, then use the existing replacement operation before
-starting/rejoining the worker at that address. Do not clear a live mark or bypass
-the replacement guards. See the [process registration API](#process-flags-and-private-apis).
+### How a draining mark ends
+
+A worker with a draining mark takes no new calls. Who set the mark decides how
+it ends:
+
+- **The worker's own shutdown.** The worker signs its mark and its drain call.
+  The mark ends without an operator when another process of that worker has
+  joined, control has recovered the old process, no old lease or assignment is
+  left, and the new process says that it is not stopping. Control checks this at
+  most every 1.5 s, so a host reboot or a service restart needs no other step.
+  The mark is not stored. A restarted control learns from a worker's status that
+  it is still stopping.
+- **An operator's drain**, which is any `POST /workers/{name}/drain` without a
+  valid worker signature. The mark is stored and stays when the worker or
+  control restarts. To end it, stop the worker, wait until private `/status`
+  shows it `dead` with `recovering=false` and zero calls, call
+  `POST /private/workers/{name}/replace`, then start the worker. Control refuses
+  `/replace` for a live worker. A drain by an operator before, during or after
+  the worker's own shutdown has the same effect.
+
+A v0.5.0 worker does not sign its drain call, and a v0.5.0 control does not look
+at the signature. If either one is v0.5.0, a normal stop counts as an operator's
+drain and needs `/replace`. The same applies to a mark that a v0.5.0 control
+stored before you upgraded it.
+
+In two cases an operator's drain ends by itself:
+
+- With `-worker-registration`, control forgets a registered worker that is away
+  for longer than `-worker-retirement-grace` (two minutes by default), and its
+  mark too. `/replace` then answers `unknown worker`. When the worker returns, it
+  takes calls. To keep it out of service, do not start it, or drain it again
+  after it joins.
+- A dial-out worker gets a new registration when its new process links, so it
+  takes calls after each restart.
+
+See the [process registration API](#process-flags-and-private-apis).
 
 Separate processes share an encrypted Redis frame cache. A resumed worker can
 replay cached video; on a cache miss it asks the caller for a fresh keyframe
@@ -778,8 +801,10 @@ keep their existing worker-index semantics.
 ### Authenticated worker registration
 
 Supply a generated `RELAIS_WORKER_CREDENTIAL` through the process environment
-of control and workers. Each deployment has its own credential. Workers use a
-single-use proofs for heartbeats, drain marks and command-link hellos. Each
+of control and workers. Each deployment has its own credential. Workers use
+single-use proofs for heartbeats, drain marks, their own drain call and
+command-link hellos. Control accepts a drain call without a valid proof as an
+operator's. Each
 proof binds the worker name, HTTP method and path, SHA-256 of the request
 body (the first framed hello for a link), a nonce and a Unix timestamp.
 Control admits timestamps within 30 seconds of its clock. This allows 15

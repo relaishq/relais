@@ -105,7 +105,7 @@ type registration struct {
 	linkSequence     uint64 // process identity from the last authenticated hello, guarded by Plane.mu
 	linkInstance     string
 	rebindTarget     netip.AddrPort
-	operatorDraining bool
+	operatorDraining bool // stored as drain:<name>; the worker's own stop is observation.stopping
 	previousAddr     netip.AddrPort
 	inventoryOnce    sync.Once
 	inventoryReader  func(context.Context) (mediaworker.WorkerStatus, error)
@@ -976,22 +976,30 @@ func (p *Plane) MarkDraining(name string) error {
 	if err := p.requireMutationReady(); err != nil {
 		return err
 	}
-	_, err := p.markDraining(name)
+	_, err := p.markDraining(name, false)
 	return err
 }
 
-func (p *Plane) markDraining(name string) (*registration, error) {
+// markDraining records an operator's mark durably. The mark of a worker's own
+// shutdown (self) ends with the process that set it, so it stays in memory: a
+// restarted control reads it from that process. Without a known process it
+// cannot end by itself and is kept like an operator's.
+func (p *Plane) markDraining(name string, self bool) (*registration, error) {
 	if p.dynamicWorkerName(name) {
 		p.joinMu.Lock()
 		defer p.joinMu.Unlock()
 	}
-	if p.restart != nil {
-		p.mu.Lock()
-		exists := p.workers[name] != nil
-		p.mu.Unlock()
-		if !exists {
-			return nil, &unknownWorkerError{fmt.Errorf("controlplane: unknown worker %q: %w", name, sessionstore.ErrNotFound)}
-		}
+	stopping := ""
+	p.mu.Lock()
+	known := p.workers[name]
+	if self && known != nil {
+		stopping = known.processInstanceLocked()
+	}
+	p.mu.Unlock()
+	if known == nil {
+		return nil, &unknownWorkerError{fmt.Errorf("controlplane: unknown worker %q: %w", name, sessionstore.ErrNotFound)}
+	}
+	if p.restart != nil && stopping == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		if err := p.controlRecord(ctx, "drain:"+name, true); err != nil {
@@ -1004,9 +1012,14 @@ func (p *Plane) markDraining(name string) (*registration, error) {
 	if w == nil {
 		return nil, &unknownWorkerError{fmt.Errorf("controlplane: unknown worker %q: %w", name, sessionstore.ErrNotFound)}
 	}
-	w.operatorDraining = true
-	if !w.observation.knowledge().draining {
+	changed := !w.observation.knowledge().draining
+	if stopping != "" {
+		w.observation.markStopping(stopping)
+	} else {
+		w.operatorDraining = true
 		w.observation.markDraining()
+	}
+	if changed {
 		p.observationChangedLocked()
 	}
 	return w, nil
@@ -1020,11 +1033,12 @@ func (p *Plane) markDraining(name string) (*registration, error) {
 // moves nothing. It marks draining before waiting up to one second for
 // incoming reservations, then includes those calls in the drain.
 func (p *Plane) Drain(ctx context.Context, name string) ([]MoveResult, error) {
-	return p.drain(ctx, name, nil)
+	return p.drain(ctx, name, nil, false)
 }
 
 // A non-nil source is an already fenced automatic rebind, not an operator drain.
-func (p *Plane) drain(ctx context.Context, name string, source *registration) (moves []MoveResult, drainErr error) {
+// self is the worker's own shutdown.
+func (p *Plane) drain(ctx context.Context, name string, source *registration, self bool) (moves []MoveResult, drainErr error) {
 	if err := p.requireMutationReady(); err != nil {
 		return nil, err
 	}
@@ -1039,7 +1053,7 @@ func (p *Plane) drain(ctx context.Context, name string, source *registration) (m
 	w := source
 	if w == nil {
 		var err error
-		w, err = p.markDraining(name)
+		w, err = p.markDraining(name, self)
 		if err != nil {
 			return nil, err
 		}

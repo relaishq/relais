@@ -175,6 +175,7 @@ func (p *Plane) Run(ctx context.Context) error {
 				wg.Go(func() {
 					p.reconcileOwnership(ctx)
 					p.retireDynamicWorkers(ctx)
+					p.returnStoppedWorkers(ctx)
 					_ = p.SamplePool(ctx)
 					reconcileMu.Lock()
 					reconciling = false
@@ -500,4 +501,61 @@ func (p *Plane) resetRecoveredDrain(name string) error {
 	old.operatorDraining = false
 	old.observation.draining = old.rebindTarget.IsValid()
 	return nil
+}
+
+// stopEndedLocked reports that another process of the worker has joined since
+// the one that marked it for its own shutdown. A join waits for the recovery of
+// its predecessor. An operator's mark never ends here.
+func (w *registration) stopEndedLocked() bool {
+	stopping := w.observation.stopping
+	return stopping != "" && stopping != w.processInstanceLocked() && !w.operatorDraining && w.reserved == 0
+}
+
+// returnStoppedWorkers gives calls again to a worker that stopped and came
+// back, without an operator, when nothing of its old process is left.
+func (p *Plane) returnStoppedWorkers(ctx context.Context) {
+	if !p.mutationReady() {
+		return
+	}
+	p.mu.Lock()
+	var returned []*registration
+	for _, w := range p.workers {
+		if w.stopEndedLocked() {
+			returned = append(returned, w)
+		}
+	}
+	p.mu.Unlock()
+	for _, w := range returned {
+		p.returnStoppedWorker(ctx, w)
+	}
+}
+
+func (p *Plane) returnStoppedWorker(ctx context.Context, w *registration) {
+	ctx, cancel := context.WithTimeout(ctx, rebuildStatusTimeout)
+	defer cancel()
+	p.mu.Lock()
+	stopped := sessionstore.OwnerID{Name: w.name, Instance: w.observation.stopping}
+	p.mu.Unlock()
+	leases, err := p.store.ListByWorker(ctx, stopped)
+	if err != nil || len(leases) != 0 {
+		return
+	}
+	// A process can stop before it has joined. Its mark then names the
+	// predecessor, so ask the current process whether it is stopping too.
+	status, err := w.recoveryInventory(ctx)
+	if err != nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.workers[w.name] != w || !w.stopEndedLocked() || w.observation.stopping != stopped.Instance || status.Instance != w.processInstanceLocked() {
+		return
+	}
+	if status.Draining {
+		w.observation.markStopping(status.Instance)
+		return
+	}
+	w.observation.resetDrain()
+	p.loadVersion++
+	p.observationChangedLocked()
 }

@@ -24,6 +24,7 @@ type workerObservation struct {
 	relayPending        bool
 	livenessUnknown     bool
 	draining            bool
+	stopping            string // process that set draining for its own shutdown
 	lastHeartbeat       time.Time
 	deathHeartbeat      time.Time
 	deathDetected       time.Time
@@ -99,9 +100,10 @@ func (o *workerObservation) observeStatus(status mediaworker.WorkerStatus, faile
 			o.livenessUnknown = !o.heartbeatObserved
 			return true
 		}
-		o.draining = status.Draining
-	} else if !failed {
-		o.draining = o.draining || status.Draining
+		o.draining = false
+	}
+	if !failed && status.Draining {
+		o.markStopping(status.Instance)
 	}
 	return false
 }
@@ -206,6 +208,9 @@ func (o *workerObservation) recoveryFinished(settled bool) {
 
 func (o *workerObservation) markDraining() { o.draining = true }
 
+// markStopping is the mark of a worker process that is shutting down.
+func (o *workerObservation) markStopping(instance string) { o.stopping, o.draining = instance, true }
+
 // relayRegistered returns whether the old relay-pending branch changed state.
 func (o *workerObservation) relayRegistered() bool {
 	if o.relayPending {
@@ -224,7 +229,7 @@ func (o *workerObservation) canReplaceInstance(reserved int) bool {
 }
 
 // resetDrain follows the caller's durable deletion and identity/lease recheck.
-func (o *workerObservation) resetDrain() { o.draining = false }
+func (o *workerObservation) resetDrain() { o.stopping, o.draining = "", false }
 
 func (o *workerObservation) knowledge() workerKnowledge {
 	// Only its own hello can enroll a dial-out worker whose link is down, so

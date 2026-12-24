@@ -785,6 +785,12 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 		return nil
 	}
 	if old != nil {
+		if err == nil {
+			// Its status may have been unavailable when control restarted.
+			p.mu.Lock()
+			old.observation.observeStatus(status, false, false)
+			p.mu.Unlock()
+		}
 		if err == nil && fixed.URL != "dial-out" && status.Address == old.addr {
 			if e := p.observeHTTPInstance(ctx, fixed.Name, status.Address, status.Instance, ""); e != nil {
 				return e
@@ -833,7 +839,6 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 	if registration.observation.observeStatus(status, down, true) {
 		p.loadVersion++
 	}
-	registration.operatorDraining = registration.observation.idle == nil && status.Draining
 	if fixed.URL == "dial-out" && saved != nil {
 		if saved.RebindTarget != nil {
 			registration.rebindTarget = *saved.RebindTarget
@@ -992,14 +997,7 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 			}
 			p.mu.Lock()
 			worker.observation.observeStatus(status, false, false)
-			draining := worker.observation.idle == nil && status.Draining
-			worker.operatorDraining = worker.operatorDraining || draining
 			p.mu.Unlock()
-			if draining {
-				if err := p.controlRecord(ctx, "drain:"+worker.name, true); err != nil {
-					return err
-				}
-			}
 			for _, installed := range status.Inventory {
 				if installed.Owner != p.ownerID(worker) {
 					continue
