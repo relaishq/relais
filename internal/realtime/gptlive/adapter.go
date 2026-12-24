@@ -94,7 +94,8 @@ type Config struct {
 	// server and nothing else.
 	TURN realtime.TURN
 	// ICETCP lets a leg also connect to a passive TCP candidate in the
-	// vendor's answer. Whether the vendor offers one is not known.
+	// vendor's answer; the offer stays the same. New refuses it together with
+	// TURN, which it would go around.
 	ICETCP bool
 	// Net, when set, replaces the host's network for ICE sockets; a test
 	// blocks UDP with it. Active TCP and the TURN connection do not use it.
@@ -125,7 +126,7 @@ type Adapter struct {
 var errConfig = errors.New("gptlive: invalid configuration")
 
 func New(cfg Config) (*Adapter, error) {
-	if !cfg.Endpoint.Valid() || cfg.Key.Empty() {
+	if !cfg.Endpoint.Valid() || cfg.Key.Empty() || cfg.TURN.Enabled() && cfg.ICETCP {
 		return nil, errConfig
 	}
 	if cfg.Model == "" {
@@ -238,6 +239,20 @@ func (a *Adapter) Open(ctx context.Context, req realtime.OpenRequest, sink realt
 	if f != nil {
 		s.abort()
 		return nil, a.refuse(req.Scope, f)
+	}
+	if s.turn != nil {
+		// The offer's only candidate lives on the TURN connection: without it
+		// the create would start a billed session that nothing can reach.
+		host := req.Authorize
+		req.Authorize = func() error {
+			if s.turn.lost.Load() {
+				return errTURNLost
+			}
+			if host == nil {
+				return nil
+			}
+			return host()
+		}
 	}
 	id, answer, f := a.create(ctx, req, vendor, offer)
 	if f != nil {
@@ -391,8 +406,8 @@ func (a *Adapter) create(ctx context.Context, req realtime.OpenRequest, vendor v
 	gated.seal()
 	if err != nil {
 		switch {
-		case gated.refused.Load():
-			return "", "", realtime.NewFailure(realtime.ReasonNetwork, "not_authorized")
+		case gated.refused.Load() != nil:
+			return "", "", realtime.NewFailure(realtime.ReasonNetwork, *gated.refused.Load())
 		case errors.Is(err, realtime.ErrRedirect):
 			return "", "", realtime.NewFailure(realtime.ReasonRejected, "redirect_refused")
 		case wrote.Load():
@@ -434,19 +449,29 @@ type authorizedBody struct {
 	r         io.Reader
 	authorize func() error
 	once      sync.Once
-	refused   atomic.Bool
+	refused   atomic.Pointer[string] // the internal code
 	sealed    atomic.Bool
 }
 
-var errNotAuthorized = errors.New("gptlive: create not authorized")
+var (
+	errNotAuthorized = errors.New("gptlive: create not authorized")
+	errTURNLost      = errors.New("gptlive: the TURN connection ended before the create")
+)
 
 func (b *authorizedBody) Read(p []byte) (int, error) {
 	b.once.Do(func() {
-		if b.authorize != nil && b.authorize() != nil {
-			b.refused.Store(true)
+		if b.authorize == nil {
+			return
+		}
+		if err := b.authorize(); err != nil {
+			code := "not_authorized"
+			if errors.Is(err, errTURNLost) {
+				code = "turn_lost"
+			}
+			b.refused.Store(&code)
 		}
 	})
-	if b.refused.Load() || b.sealed.Load() {
+	if b.refused.Load() != nil || b.sealed.Load() {
 		return 0, errNotAuthorized
 	}
 	return b.r.Read(p)

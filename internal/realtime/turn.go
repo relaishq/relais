@@ -8,18 +8,18 @@ import (
 	"github.com/pion/stun/v4"
 )
 
-// ErrTURN never names the rejected values: one of them is a secret.
+// ErrTURN never names the rejected values: two of them are secrets.
 var ErrTURN = errors.New("realtime: invalid TURN server: want turns:host:port with TCP, a username and a credential")
 
 // TURN is one operator TURN server for WebRTC model legs, reached with TLS
 // over TCP (RFC 8656), so that a worker needs no UDP out: the server relays
-// UDP to the vendor. The zero value is no TURN server. The credential follows
-// the key rules of ADR 0021 "Secrets": it leaves this value only for the TURN
-// client, whose protocol sends a hash of it and never the credential.
+// UDP to the vendor. The zero value is no TURN server. The username and the
+// credential follow the key rules of ADR 0021 "Secrets": they leave this value
+// only for the TURN client.
 type TURN struct {
-	url, host, username string
-	credential          Key
-	roots               *x509.CertPool // nil: the host's own
+	url, host            string
+	username, credential Key
+	roots                *x509.CertPool // nil: the host's own
 }
 
 // ParseTURN accepts a turns: URI over TCP (RFC 7065). Without a port it means
@@ -29,7 +29,7 @@ func ParseTURN(uri, username, credential string) (TURN, error) {
 	if err != nil || u.Scheme != stun.SchemeTypeTURNS || u.Proto != stun.ProtoTypeTCP || username == "" || credential == "" {
 		return TURN{}, ErrTURN
 	}
-	return TURN{url: u.String(), host: u.Host, username: username, credential: NewKey(credential)}, nil
+	return TURN{url: u.String(), host: u.Host, username: NewKey(username), credential: NewKey(credential)}, nil
 }
 
 // LoopbackTestTURN is the explicit test option: a server on a loopback IP
@@ -52,7 +52,7 @@ func (t TURN) Enabled() bool { return t.url != "" }
 // Client returns what a TURN client needs. Adapters pass it to that client
 // only.
 func (t TURN) Client() (url, username, credential string) {
-	return t.url, t.username, t.credential.secret.value
+	return t.url, t.username.secret.value, t.credential.secret.value
 }
 
 // TLS returns the name the server's certificate must carry and the

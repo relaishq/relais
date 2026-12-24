@@ -2,10 +2,11 @@
 // model (ADR 0021): the caller's Opus audio goes to the model and the model's
 // Opus audio comes back. It needs -agent-split-checkpoints and a relay.
 //
-// The model key comes from RELAIS_MODEL_API_KEY, and the credential of an
-// optional TURN server from RELAIS_MODEL_TURN_CREDENTIAL. main removes both
-// from the process environment before the worker starts, so no child process
-// inherits them; only the adapter holds them. -version and -help need no key.
+// The model key comes from RELAIS_MODEL_API_KEY, and the username and
+// credential of an optional TURN server from RELAIS_MODEL_TURN_USERNAME and
+// RELAIS_MODEL_TURN_CREDENTIAL. main removes all three from the process
+// environment before the worker starts, so no child process inherits them;
+// only the adapter holds them. -version and -help need no key.
 // The support-bundle subcommand keeps the variables: the bundle reads their
 // values only to remove them from what it collects, and starts its own commands
 // without any secret-named variable.
@@ -15,14 +16,18 @@
 //	RELAIS_MODEL_LOOPBACK_TEST=1 accepts a loopback http or ws origin and
 //	                        private model-leg addresses, for the loopback fakes
 //
-// A worker that may open only TCP 443 needs a TURN server for openai-gpt-live/v1,
-// whose media is WebRTC; raw-opus-ws/v1 needs none. With these three set, all
-// model media goes through that server over TLS, and nothing else changes:
+// The media of openai-gpt-live/v1 is WebRTC, over UDP by default. For a worker
+// that may open only TCP 443 there are two settings, of which it takes one;
+// raw-opus-ws/v1 needs neither and refuses both. ICE over TCP needs no server,
+// but no session with the real vendor has used it yet:
+//
+//	RELAIS_MODEL_ICE_TCP=1       also try the TCP candidates of the vendor
+//
+// With these three set, all model media goes through that TURN server over TLS:
 //
 //	RELAIS_MODEL_TURN_URL        turns:turn.example.com:443?transport=tcp
-//	RELAIS_MODEL_TURN_USERNAME
-//	RELAIS_MODEL_TURN_CREDENTIAL read once at startup, so it must not expire
-//	                             while the worker runs
+//	RELAIS_MODEL_TURN_USERNAME   read once at startup, with the credential, so
+//	RELAIS_MODEL_TURN_CREDENTIAL they must not expire while the worker runs
 package main
 
 import (
@@ -40,9 +45,10 @@ import (
 
 const (
 	// Name is the registration name new calls use.
-	Name    = "model"
-	keyEnv  = "RELAIS_MODEL_API_KEY"
-	turnEnv = "RELAIS_MODEL_TURN_" // URL, USERNAME and CREDENTIAL
+	Name      = "model"
+	keyEnv    = "RELAIS_MODEL_API_KEY"
+	iceTCPEnv = "RELAIS_MODEL_ICE_TCP"
+	turnEnv   = "RELAIS_MODEL_TURN_" // URL, USERNAME and CREDENTIAL
 )
 
 func main() {
@@ -59,7 +65,7 @@ func main() {
 		workerapp.Main(workerapp.Options{DefaultAgent: Name})
 		return
 	}
-	adapter, err := newAdapter(key, turn, os.Getenv("RELAIS_MODEL_ADAPTER"), os.Getenv("RELAIS_MODEL_ENDPOINT"), loopback)
+	adapter, err := newAdapter(key, turn, os.Getenv(iceTCPEnv) == "1", os.Getenv("RELAIS_MODEL_ADAPTER"), os.Getenv("RELAIS_MODEL_ENDPOINT"), loopback)
 	if err = errors.Join(turnErr, err); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "model-bridge:", err)
 		os.Exit(2)
@@ -67,10 +73,11 @@ func main() {
 	workerapp.Main(workerapp.Options{DefaultAgent: Name, Agents: []workerapp.Registration{{Name: Name, Model: &workerapp.ModelBridge{Adapter: adapter}}}})
 }
 
-// turnFromEnv reads the TURN settings and removes the credential from the
-// environment. Without any of them there is no TURN server.
+// turnFromEnv reads the TURN settings and removes the username and the
+// credential from the environment. Without any of them there is no TURN server.
 func turnFromEnv(loopback bool) (realtime.TURN, error) {
 	url, username, credential := os.Getenv(turnEnv+"URL"), os.Getenv(turnEnv+"USERNAME"), os.Getenv(turnEnv+"CREDENTIAL")
+	_ = os.Unsetenv(turnEnv + "USERNAME")
 	_ = os.Unsetenv(turnEnv + "CREDENTIAL")
 	if url == "" && username == "" && credential == "" {
 		return realtime.TURN{}, nil
@@ -88,9 +95,12 @@ func turnFromEnv(loopback bool) (realtime.TURN, error) {
 	return turn, nil
 }
 
-func newAdapter(key realtime.Key, turn realtime.TURN, name, origin string, loopback bool) (realtime.Adapter, error) {
+func newAdapter(key realtime.Key, turn realtime.TURN, iceTCP bool, name, origin string, loopback bool) (realtime.Adapter, error) {
 	if key.Empty() {
 		return nil, errors.New(keyEnv + " is required")
+	}
+	if turn.Enabled() && iceTCP {
+		return nil, fmt.Errorf("%s and %sURL: want one of them", iceTCPEnv, turnEnv)
 	}
 	parse := realtime.ParseEndpoint
 	if loopback {
@@ -103,10 +113,13 @@ func newAdapter(key realtime.Key, turn realtime.TURN, name, origin string, loopb
 		if err != nil {
 			return nil, fmt.Errorf("RELAIS_MODEL_ENDPOINT: %w", err)
 		}
-		return gptlive.New(gptlive.Config{Endpoint: endpoint, Key: key, TURN: turn, Logger: logger})
+		return gptlive.New(gptlive.Config{Endpoint: endpoint, Key: key, TURN: turn, ICETCP: iceTCP, Logger: logger})
 	case opusws.Name:
 		if turn.Enabled() {
 			return nil, fmt.Errorf("%sURL: %s needs no TURN server", turnEnv, opusws.Name)
+		}
+		if iceTCP {
+			return nil, fmt.Errorf("%s: %s does not use ICE", iceTCPEnv, opusws.Name)
 		}
 		endpoint, err := parse(strings.Replace(strings.Replace(origin, "https://", "wss://", 1), "http://", "ws://", 1))
 		if err != nil {

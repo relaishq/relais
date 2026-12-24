@@ -66,7 +66,7 @@ func modelGateOutput(create int) [][]byte {
 
 func startModelCall(t *testing.T, ctx context.Context, store sessionstore.Store, wrap func(realtime.Adapter) realtime.Adapter, logs logging.LoggerFactory, options ...func(*gptlive.Config)) *modelCall {
 	t.Helper()
-	fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey, OutputFor: modelGateOutput, OutputInterval: 20 * time.Millisecond})
+	fake, err := gptlivefake.New(gptlivefake.Options{Key: modelTestKey, OutputFor: modelGateOutput, OutputInterval: 20 * time.Millisecond, ICETCP: true})
 	require.NoError(t, err)
 	t.Cleanup(fake.Close)
 	var adapter realtime.Adapter = gptAdapter(t, fake.URL, options...)
@@ -442,11 +442,12 @@ func TestModelBridgeVideoOwnerChangeGate(t *testing.T) {
 	}
 }
 
-func ownerChanges(t *testing.T, store sessionstore.Store, kind string, events int, options ...func(*gptlive.Config)) {
+func ownerChanges(t *testing.T, store sessionstore.Store, kind string, events int, options ...func(*gptlive.Config)) (paths []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), modelGateDeadline)
 	defer cancel()
 	g := startModelCall(t, ctx, store, nil, nil, options...)
 	g.settled(t, 1)
+	paths = append(paths, g.fake.Path(1))
 	var creates, keyframes []time.Duration // from the event to the new session's create and first video
 	for event := range events {
 		owner, next := event%2, event+2
@@ -458,6 +459,7 @@ func ownerChanges(t *testing.T, store sessionstore.Store, kind string, events in
 		}
 		waitFor(t, 20*time.Second, "the new owner's model session", func() bool { return len(g.fake.Creates()) == next })
 		g.settled(t, next)
+		paths = append(paths, g.fake.Path(next))
 		creates = append(creates, g.fake.Creates()[next-1].At.Sub(at))
 		keyframes = append(keyframes, g.fake.Video(next)[0].At.Sub(at))
 		if kind == "takeover" {
@@ -520,6 +522,7 @@ func ownerChanges(t *testing.T, store sessionstore.Store, kind string, events in
 	}
 	t.Logf("MODEL_VIDEO_GATE kind=%s store=%T events=%d create_after_event min=%s max=%s keyframe_after_event median=%s max=%s model_silence median=%s max=%s model_audio_late p95=%s max=%s caller_packets=%d lost_per_event=%v",
 		kind, store, events, percentile(creates, 0), percentile(creates, 100), percentile(keyframes, 50), percentile(keyframes, 100), percentile(silences, 50), percentile(silences, 100), percentile(late, 95), percentile(late, 100), len(g.sent()), lost)
+	return paths
 }
 
 // leakyAdapter loses one video and one audio packet between the worker and

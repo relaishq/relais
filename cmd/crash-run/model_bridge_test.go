@@ -52,7 +52,7 @@ exec sleep 60
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestModelBridgeKeyHelper$")
 		// Not this process's environment: the stand-ins write theirs to disk.
-		cmd.Env = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "RELAIS_TEST_DUMPS=" + dumps, "RELAIS_MODEL_API_KEY=" + canary, "RELAIS_MODEL_TURN_CREDENTIAL=" + canary,
+		cmd.Env = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "RELAIS_TEST_DUMPS=" + dumps, "RELAIS_MODEL_API_KEY=" + canary, "RELAIS_MODEL_TURN_CREDENTIAL=" + canary, "RELAIS_MODEL_TURN_USERNAME=" + canary,
 			"RELAIS_TEST_MODEL_BRIDGE_ARGS=-model-bridge -runs=1 -after=1s -bin=" + bin + " " + store}
 		out, err := cmd.CombinedOutput()
 		cancel()

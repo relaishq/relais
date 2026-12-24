@@ -22,7 +22,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const modelTURNCredential = "relais-test-turn-credential"
+const (
+	modelTURNUsername   = "relais-test-turn-username"
+	modelTURNCredential = "relais-test-turn-credential"
+)
 
 // lockedLog collects log text from several goroutines.
 type lockedLog struct {
@@ -51,33 +54,41 @@ func blockModelUDP(t *testing.T) (*realtimetest.BlockedUDP, func(*gptlive.Config
 
 func startTURNServer(t *testing.T) *realtimetest.TURNServer {
 	t.Helper()
-	server, err := realtimetest.NewTURNServer("worker", modelTURNCredential)
+	server, err := realtimetest.NewTURNServer(modelTURNUsername, modelTURNCredential)
 	require.NoError(t, err)
 	t.Cleanup(server.Close)
 	return server
 }
 
 // The model bridge's video gate, with one planned move and one takeover, when
-// the model leg has only TCP: audio and H.264 go on in every direction, and
-// each owner makes its own TURN allocation.
-func TestModelBridgeTURNGate(t *testing.T) {
+// the model leg has only TCP: through the TURN server, or to the TCP candidate
+// that the model offers. Audio goes on in both directions and the caller's
+// H.264 to the model.
+func TestModelBridgeTCPOnlyGate(t *testing.T) {
 	for _, kind := range []string{"move", "takeover"} {
-		t.Run(kind, func(t *testing.T) {
+		t.Run("TURN/"+kind, func(t *testing.T) {
 			t.Parallel()
 			server := startTURNServer(t)
 			turn, err := realtime.LoopbackTestTURN(server.URL, server.Username, server.Credential, server.Roots)
 			require.NoError(t, err)
 			udp, blocked := blockModelUDP(t)
-			ownerChanges(t, sessionstore.NewMemory(), kind, 1, blocked, func(c *gptlive.Config) { c.TURN = turn })
+			paths := ownerChanges(t, sessionstore.NewMemory(), kind, 1, blocked, func(c *gptlive.Config) { c.TURN = turn })
+			require.Equal(t, []string{"relay udp", "relay udp"}, paths, "every model session uses the TURN server")
 			require.EqualValues(t, 2, server.Allocations.Load(), "one allocation per model session")
 			require.Zero(t, udp.Sockets.Load(), "the model leg opened a UDP socket")
+		})
+		t.Run("ICE-TCP/"+kind, func(t *testing.T) {
+			t.Parallel()
+			_, blocked := blockModelUDP(t)
+			paths := ownerChanges(t, sessionstore.NewMemory(), kind, 1, blocked, func(c *gptlive.Config) { c.ICETCP = true })
+			require.Equal(t, []string{"prflx tcp", "prflx tcp"}, paths, "every model session uses TCP")
 		})
 	}
 }
 
 // Controls: each way to have no path to the model gives its own internal code
 // in the worker's log, brings no media, and the caller stays connected. The
-// credential is in no log, status or checkpoint.
+// username and credential are in no log, status or checkpoint.
 func TestModelBridgeTURNControls(t *testing.T) {
 	for _, tc := range []struct {
 		name, credential, code string
@@ -126,7 +137,9 @@ func TestModelBridgeTURNControls(t *testing.T) {
 				value, _, err := componentcodec.UnmarshalTransport(tuple.Components.Transport)
 				require.NoError(t, err)
 				require.Contains(t, string(value.Host), "model_bridge/v1", "precondition: the checkpoint holds the bridge state")
-				require.NotContains(t, logs.String()+string(shown)+string(value.Host)+fmt.Sprintf("%s%+v", tuple.Components, value), tc.credential)
+				sinks := logs.String() + string(shown) + string(value.Host) + fmt.Sprintf("%s%+v", tuple.Components, value)
+				require.NotContains(t, sinks, tc.credential)
+				require.NotContains(t, sinks, modelTURNUsername)
 				require.Zero(t, fake.Requests(), "no create, so nothing is billed")
 			}
 			require.NoError(t, call.SendAudioPayloads(ctx, realtimetest.FixtureC(25), 20*time.Millisecond))

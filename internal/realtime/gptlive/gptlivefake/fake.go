@@ -92,8 +92,9 @@ type Options struct {
 	// AnswerCandidates, when set, replace every candidate in the answer, so
 	// the only way to reach the fake is a peer-reflexive candidate.
 	AnswerCandidates []string
-	// ICETCP also offers a passive ICE-TCP host candidate (RFC 6544).
-	ICETCP bool
+	// ICETCP also offers a passive ICE-TCP host candidate (RFC 6544), as
+	// GPT-Live does; NoUDP then leaves only that one.
+	ICETCP, NoUDP bool
 	// Generation, when set, is read at the moment each create arrives, so a
 	// test can compare the durable generation with the request.
 	Generation func() uint64
@@ -214,7 +215,11 @@ func New(opts Options) (*Server, error) {
 		}
 		tcp = webrtc.NewICETCPMux(logging.NewDefaultLoggerFactory().NewLogger("ice"), listener, 64)
 		se.SetICETCPMux(tcp)
-		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeTCP4})
+		types := []webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeTCP4}
+		if opts.NoUDP {
+			types = types[1:]
+		}
+		se.SetNetworkTypes(types)
 	}
 	s := &Server{opts: opts, tcp: tcp, audio: map[int][]AudioPacket{}, spoken: map[int][]time.Time{}, video: map[int][]VideoPacket{}, videoSSRC: map[int]uint32{}, closed: make(chan struct{}), api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))}
 	s.http = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
@@ -315,6 +320,19 @@ func (s *Server) Video(create int) []VideoPacket {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]VideoPacket(nil), s.video[create]...)
+}
+
+// Path is the caller-side end of the network path that a create's session
+// uses, as "relay udp" or "prflx tcp"; "" before ICE selects one.
+func (s *Server) Path(create int) string {
+	s.mu.Lock()
+	pc := s.peers[create-1]
+	s.mu.Unlock()
+	pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil {
+		return ""
+	}
+	return pair.Remote.Typ.String() + " " + pair.Remote.Protocol.String()
 }
 
 // SendRTCP sends the adapter one compound packet from the create'th session

@@ -3,13 +3,17 @@ package gptlive
 // ADR 0021 slice 5: the model leg from a network that opens only TCP out.
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,7 +25,10 @@ import (
 	"github.com/relaishq/relais/internal/realtime/realtimetest"
 )
 
-const canaryCredential = "turn-canary-credential-83bd1f"
+const (
+	canaryUsername   = "turn-canary-username-2e90c4"
+	canaryCredential = "turn-canary-credential-83bd1f"
+)
 
 func blockedUDP(t *testing.T) *realtimetest.BlockedUDP {
 	t.Helper()
@@ -34,7 +41,7 @@ func blockedUDP(t *testing.T) *realtimetest.BlockedUDP {
 
 func turnServer(t *testing.T) *realtimetest.TURNServer {
 	t.Helper()
-	s, err := realtimetest.NewTURNServer("worker", canaryCredential)
+	s, err := realtimetest.NewTURNServer(canaryUsername, canaryCredential)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,16 +51,15 @@ func turnServer(t *testing.T) *realtimetest.TURNServer {
 
 func turnConfig(t *testing.T, url, credential string, roots *x509.CertPool) realtime.TURN {
 	t.Helper()
-	c, err := realtime.LoopbackTestTURN(url, "worker", credential, roots)
+	c, err := realtime.LoopbackTestTURN(url, canaryUsername, credential, roots)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return c
 }
 
-// mediaBothWays checks caller audio and H.264 at the fake and model audio at
-// the sink.
-func mediaBothWays(t *testing.T, h *harness, s *session, spoken [][]byte) {
+// mediaFlows checks audio in both directions and the caller's H.264 at the fake.
+func mediaFlows(t *testing.T, h *harness, s *session, spoken [][]byte) {
 	t.Helper()
 	video := fixturePackets(t, 10, 1)
 	sendVideo(s, video)
@@ -80,9 +86,9 @@ func TestUDPBlockedPaths(t *testing.T) {
 		if f != nil {
 			t.Fatal(f)
 		}
-		mediaBothWays(t, h, s, spoken)
-		if n.Sockets.Load() != 0 || server.Allocations.Load() != 1 {
-			t.Fatalf("%d UDP sockets, %d allocations; want 0 and 1", n.Sockets.Load(), server.Allocations.Load())
+		mediaFlows(t, h, s, spoken)
+		if got := h.fake.Path(1); got != "relay udp" || n.Sockets.Load() != 0 || server.Allocations.Load() != 1 {
+			t.Fatalf("path %q, %d UDP sockets, %d allocations; want the relay, 0 and 1", got, n.Sockets.Load(), server.Allocations.Load())
 		}
 	})
 	t.Run("ICE-TCP", func(t *testing.T) {
@@ -92,8 +98,27 @@ func TestUDPBlockedPaths(t *testing.T) {
 		if f != nil {
 			t.Fatal(f)
 		}
-		mediaBothWays(t, h, s, spoken)
+		mediaFlows(t, h, s, spoken)
+		if got := h.fake.Path(1); !strings.HasSuffix(got, " tcp") {
+			t.Fatalf("path %q, want TCP", got)
+		}
 	})
+}
+
+// ICE-TCP would go around the TURN server.
+func TestTURNRefusesICETCP(t *testing.T) {
+	endpoint, err := realtime.LoopbackTestEndpoint("http://127.0.0.1:9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Endpoint: endpoint, Key: realtime.NewKey(canaryKey), TURN: turnConfig(t, "turns:127.0.0.1:9", canaryCredential, nil)}
+	if _, err := New(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ICETCP = true
+	if _, err := New(cfg); err == nil {
+		t.Fatal("TURN together with ICETCP was accepted")
+	}
 }
 
 // Each way to have no path has its own code. Only a vendor that cannot be
@@ -153,6 +178,7 @@ type turnProxy struct {
 	net.Listener
 	stall func()
 	cut   func()
+	ended chan struct{} // closed when the worker's side ends its connection
 }
 
 func newTURNProxy(t *testing.T, server *realtimetest.TURNServer) *turnProxy {
@@ -163,7 +189,7 @@ func newTURNProxy(t *testing.T, server *realtimetest.TURNServer) *turnProxy {
 	}
 	to := strings.TrimSuffix(strings.TrimPrefix(server.URL, "turns:"), "?transport=tcp")
 	stalled, done := make(chan struct{}), make(chan struct{})
-	p := &turnProxy{Listener: l, stall: sync.OnceFunc(func() { close(stalled) }), cut: sync.OnceFunc(func() { close(done) })}
+	p := &turnProxy{Listener: l, stall: sync.OnceFunc(func() { close(stalled) }), cut: sync.OnceFunc(func() { close(done) }), ended: make(chan struct{})}
 	var wg sync.WaitGroup
 	forward := func(dst, src net.Conn) {
 		buf := make([]byte, 4096)
@@ -193,7 +219,7 @@ func newTURNProxy(t *testing.T, server *realtimetest.TURNServer) *turnProxy {
 				_ = in.Close()
 				continue
 			}
-			wg.Go(func() { forward(out, in) })
+			wg.Go(func() { forward(out, in); close(p.ended) })
 			wg.Go(func() { forward(in, out) })
 			wg.Go(func() { <-done; _ = in.Close(); _ = out.Close() })
 		}
@@ -214,13 +240,11 @@ func TestSilentTURNServerEndsAtTheOpenDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
+	ended := make(chan struct{})
 	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func() { _, _ = io.Copy(io.Discard, c) }()
+		if c, err := l.Accept(); err == nil {
+			_, _ = io.Copy(io.Discard, c)
+			close(ended)
 		}
 	}()
 	h := newHarness(t, gptlivefake.Options{}, Config{OpenTimeout: time.Second, Net: blockedUDP(t), TURN: turnConfig(t, "turns:"+l.Addr().String(), canaryCredential, server.Roots)})
@@ -230,6 +254,69 @@ func TestSilentTURNServerEndsAtTheOpenDeadline(t *testing.T) {
 	t.Logf("ended after %s", took)
 	if f == nil || f.Code != "turn_allocation" || took > 1500*time.Millisecond {
 		t.Fatalf("failure %v after %s", f, took)
+	}
+	select {
+	case <-ended:
+	case <-time.After(time.Second):
+		t.Fatal("the aborted open keeps its TURN connection")
+	}
+	if !realtimetest.WaitFor(3*time.Second, func() bool { return !strings.Contains(stacks(), "turn/v5.(*Client).Allocate") }) {
+		t.Fatal("the aborted open keeps its allocation goroutine")
+	}
+}
+
+func stacks() string {
+	buf := make([]byte, 8<<20)
+	return string(buf[:runtime.Stack(buf, true)])
+}
+
+// A refused create leaves no TURN connection either.
+func TestRefusedCreateEndsTheTURNConnection(t *testing.T) {
+	t.Parallel()
+	server := turnServer(t)
+	proxy := newTURNProxy(t, server)
+	h := newHarness(t, gptlivefake.Options{Key: "another-key"}, Config{Net: blockedUDP(t), TURN: turnConfig(t, proxy.url(), canaryCredential, server.Roots)})
+	if _, f := h.open(t); f == nil || server.Allocations.Load() != 1 {
+		t.Fatalf("precondition: failure %v, %d allocations", f, server.Allocations.Load())
+	}
+	select {
+	case <-proxy.ended:
+	case <-time.After(time.Second):
+		t.Fatal("the aborted open keeps its TURN connection")
+	}
+}
+
+// beforeCreate runs f when the adapter's client sends the create, before the
+// connection to the vendor exists.
+type beforeCreate struct {
+	http.RoundTripper
+	f func()
+}
+
+func (b beforeCreate) RoundTrip(r *http.Request) (*http.Response, error) {
+	b.f()
+	return b.RoundTripper.RoundTrip(r)
+}
+
+// A TURN connection that ends between the offer and the create leaves an offer
+// that reaches nothing: no create is sent, and the host counts none.
+func TestTURNLostBeforeTheCreateSendsNone(t *testing.T) {
+	t.Parallel()
+	server := turnServer(t)
+	proxy := newTURNProxy(t, server)
+	h := newHarness(t, gptlivefake.Options{}, Config{Net: blockedUDP(t), TURN: turnConfig(t, proxy.url(), canaryCredential, server.Roots)})
+	h.adapter.client.Transport = beforeCreate{h.adapter.client.Transport, func() {
+		proxy.cut()
+		time.Sleep(300 * time.Millisecond) // the worker's side reads the end
+	}}
+	var authorized atomic.Int32
+	_, err := h.adapter.Open(context.Background(), realtime.OpenRequest{Scope: scope, Authorize: func() error { authorized.Add(1); return nil }}, h.sink)
+	var f *realtime.Failure
+	if !errors.As(err, &f) || f.Reason != realtime.ReasonNetwork || f.Code != "turn_lost" {
+		t.Fatalf("Open = %v, want turn_lost", err)
+	}
+	if got := len(h.fake.Creates()); got != 0 || authorized.Load() != 0 {
+		t.Fatalf("%d creates, %d authorized; want none", got, authorized.Load())
 	}
 }
 
@@ -284,7 +371,8 @@ func pionTrace(t *testing.T) func() string {
 	}
 	stderr := os.Stderr
 	os.Stderr = f
-	t.Cleanup(func() { os.Stderr = stderr; _ = f.Close() })
+	// The file stays open: a peer that still closes may write a last line.
+	t.Cleanup(func() { os.Stderr = stderr })
 	return func() string {
 		b, err := os.ReadFile(f.Name())
 		if err != nil {
@@ -316,9 +404,9 @@ func TestLostTURNConnectionEndsTheSession(t *testing.T) {
 	}
 }
 
-// The TURN credential follows the key's rules: it is in no log, Pion's most
-// verbose ones included, nor in a failure, event or formatted value.
-func TestTURNCredentialStaysSecret(t *testing.T) {
+// The TURN username and credential follow the key's rules: they are in no log,
+// Pion's most verbose ones included, nor in a failure, event or formatted value.
+func TestTURNSecretsStaySecret(t *testing.T) {
 	server := turnServer(t)
 	for name, tc := range map[string]struct {
 		credential string
@@ -340,8 +428,10 @@ func TestTURNCredentialStaysSecret(t *testing.T) {
 			if !strings.Contains(all, "turn") || !strings.Contains(all, "ice TRACE") {
 				t.Fatal("precondition: Pion wrote its trace logs")
 			}
-			if strings.Contains(all, canaryCredential) {
-				t.Fatal("the TURN credential leaked")
+			for _, secret := range []string{canaryUsername, canaryCredential} {
+				if strings.Contains(all, secret) {
+					t.Fatalf("%s leaked", secret)
+				}
 			}
 		})
 	}

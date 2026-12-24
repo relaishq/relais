@@ -460,7 +460,11 @@ func (s *session) abort() {
 	s.mu.Unlock()
 	s.doneOnce.Do(func() { close(s.done) })
 	if s.turn != nil {
-		// Pion's close waits for a TURN request without an answer, about 8 s.
+		// Pion's close waits for an open TURN request. Only a gathered leg can
+		// have reached the vendor, which then learns of the end through it.
+		if s.pc.ICEGatheringState() != webrtc.ICEGatheringStateComplete {
+			s.turn.close()
+		}
 		go s.closePeer()
 		return
 	}

@@ -8,14 +8,14 @@ import (
 	"testing"
 )
 
-func TestTURNShowsNoCredential(t *testing.T) {
-	const credential = "turn-canary-credential-6b2e"
-	turn, err := ParseTURN("turns:turn.example.com:443", "worker", credential)
+func TestTURNShowsNoSecret(t *testing.T) {
+	const username, credential = "turn-canary-username-40d9", "turn-canary-credential-6b2e"
+	turn, err := ParseTURN("turns:turn.example.com:443", username, credential)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if url, username, got := turn.Client(); url != "turns:turn.example.com:443?transport=tcp" || username != "worker" || got != credential {
-		t.Fatalf("client gets %q %q", url, username)
+	if url, name, got := turn.Client(); url != "turns:turn.example.com:443?transport=tcp" || name != username || got != credential {
+		t.Fatalf("client gets %q %q", url, name)
 	}
 	encoded, err := json.Marshal(map[string]any{"server": turn})
 	if err != nil {
@@ -25,8 +25,10 @@ func TestTURNShowsNoCredential(t *testing.T) {
 	slog.New(slog.NewTextHandler(&logs, nil)).Info("turn", "server", turn, "pointer", &turn)
 	slog.New(slog.NewJSONHandler(&logs, nil)).Info("turn", "server", turn, "pointer", &turn)
 	all := fmt.Sprintf("%v %+v %#v %v %+v %#v", turn, turn, turn, &turn, &turn, &turn) + string(encoded) + logs.String()
-	if strings.Contains(all, credential) || strings.Contains(all, fmt.Sprintf("%x", credential)) {
-		t.Fatalf("the credential leaked: %s", all)
+	for _, secret := range []string{username, credential} {
+		if strings.Contains(all, secret) || strings.Contains(all, fmt.Sprintf("%x", secret)) {
+			t.Fatalf("%q leaked: %s", secret, all)
+		}
 	}
 }
 

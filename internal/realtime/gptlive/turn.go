@@ -22,6 +22,11 @@ type turnDialer struct {
 	server realtime.TURN
 	code   atomic.Value // why the session has no relayed address, as an internal code
 	ended  func()       // called when the connection ends
+
+	lost atomic.Bool // the connection ended: the leg's candidate is dead
+	mu   sync.Mutex
+	shut bool
+	conn net.Conn // the TCP connection under TLS
 }
 
 func newTURNDialer(ctx context.Context, server realtime.TURN) *turnDialer {
@@ -41,7 +46,32 @@ func (d *turnDialer) Dial(network, addr string) (net.Conn, error) {
 		return nil, err
 	}
 	d.code.Store("turn_allocation") // until Pion has a relayed address
-	return &turnConn{Conn: conn, ended: d.ended}, nil
+	d.mu.Lock()
+	d.conn = conn.(*tls.Conn).NetConn()
+	shut := d.shut
+	d.mu.Unlock()
+	if shut {
+		d.close()
+		return nil, net.ErrClosed
+	}
+	return &turnConn{Conn: conn, dialer: d}, nil
+}
+
+// close ends the connection at once, without waiting for Pion, and refuses a
+// later one. A TURN request without an answer then fails at its next
+// retransmission, at most 1.6 s later, instead of after about 8 s.
+func (d *turnDialer) close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.shut = true
+	if d.conn != nil {
+		_ = d.conn.Close()
+	}
+}
+
+func (d *turnDialer) connectionEnded() {
+	d.lost.Store(true)
+	d.ended()
 }
 
 // turnWriteTimeout is how long the TURN connection may take no data at all.
@@ -53,14 +83,14 @@ const turnWriteTimeout = 5 * time.Second
 // whole leg, so its end is the session's: ICE alone would need 30 s to see it.
 type turnConn struct {
 	net.Conn
-	mu    sync.Mutex // deadline and write form one operation
-	ended func()
+	mu     sync.Mutex // deadline and write form one operation
+	dialer *turnDialer
 }
 
 func (c *turnConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if err != nil {
-		c.ended()
+		c.dialer.connectionEnded()
 	}
 	return n, err
 }
@@ -73,7 +103,7 @@ func (c *turnConn) Write(p []byte) (int, error) {
 	}
 	n, err := c.Conn.Write(p)
 	if err != nil {
-		c.ended()
+		c.dialer.connectionEnded()
 	}
 	return n, err
 }
