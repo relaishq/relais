@@ -3,7 +3,9 @@ package controlplane_test
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -106,11 +108,27 @@ func TestMoveUnknownExportClassifiesExpiredAndEnded(t *testing.T) {
 					}
 					require.NoError(t, err)
 				}}, Timeout: 2 * time.Second}
+				control := httptest.NewServer(s.plane.Handler())
+				defer control.Close()
+				stream, err := http.Get(control.URL + "/calls/" + call.SessionID() + "/events")
+				require.NoError(t, err)
+				defer func() { _ = stream.Body.Close() }()
+				require.Equal(t, http.StatusOK, stream.StatusCode)
 				moved, err := s.plane.Move(ctx, call.SessionID(), "1")
 				require.ErrorIs(t, err, mediaworker.ErrUnknownSession)
+				streamed := make(chan string, 1)
+				go func() { all, _ := io.ReadAll(stream.Body); streamed <- string(all) }()
+				select {
+				case all := <-streamed:
+					require.Contains(t, all, "event: ended\n", "the stream ends with the call")
+				case <-time.After(3 * time.Second):
+					t.Fatal("control forgot the call, and its event stream stays open")
+				}
 				if outcome != "ended" {
 					require.True(t, moved.Lost, "the move result reports the counted loss")
 					require.Equal(t, "ownership_expired", moved.LossCause)
+				} else {
+					require.False(t, moved.Lost, "a hangup is not a loss")
 				}
 				require.True(t, exported.Load(), "expire/end only after Move reaches export")
 				status, err := s.plane.Status(ctx)

@@ -235,7 +235,8 @@ Server-Sent Events stream over the existing HTTPS listener, with the same bearer
 authorization as `DELETE /calls/{id}`. The caller opens it right after `POST
 /calls`. Events are JSON: `relay-change` (`generation`, `deadline`,
 `required_mids`, `confirmation`) and `ended` (`reason`, `detail`). Confirmation
-is `decode` for A mode or `delivery` for C-only mode. The deadline is an absolute
+is `decode` for A mode or `delivery` for C-only mode. ADR 0021 adds
+`model_unavailable`, which any call can get. The deadline is an absolute
 UTC time. The stream sends a comment line every 5 s so that proxies keep it
 open. A caller reconnects with backoff and receives the current `relay-change`
 again, including a committed generation still awaiting confirmation.

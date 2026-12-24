@@ -34,6 +34,20 @@ func (p *Plane) retireMember(ctx context.Context, retired sessionstore.Lease, pr
 	return nil
 }
 
+// retireForgotten retires the membership of an ended call that control already
+// forgot. The ownership loop does the handoff, and repeats one that fails.
+func (p *Plane) retireForgotten(ended sessionstore.Lease) {
+	if p.restart == nil || p.restart.cleanupJournal == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d := p.membershipCleanupLocked(ended)
+	if p.restart.cleanups[d.key()] == nil {
+		p.restart.cleanups[d.key()] = &call{id: ended.SessionID, terminal: true, cleanupPending: true, cleanupJournalPending: true, observedCleanup: d, lossLease: ended}
+	}
+}
+
 func (p *Plane) membershipCleanupLocked(retired sessionstore.Lease) *observedCleanup {
 	d := &observedCleanup{Lease: retired, Slots: []string{}}
 	_, d.Frames = p.config.FrameCache.(framecache.ConditionalDeleteStore)

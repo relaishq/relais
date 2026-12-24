@@ -526,6 +526,12 @@ func (p *Plane) forgetLocked(c *call) {
 	}
 }
 
+// trackedLocked: the registry still holds this call, not a later one with its
+// ID. The registry lock is held.
+func (p *Plane) trackedLocked(c *call) bool {
+	return p.calls[c.id] == c && !c.forgottenDuringCleanup
+}
+
 func (p *Plane) lookup(id string) (*call, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

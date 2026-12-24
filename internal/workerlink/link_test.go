@@ -232,6 +232,47 @@ func TestSilentLinkClosesDespiteBlockedWriter(t *testing.T) {
 	}
 }
 
+// A caller that gives up while its command waits for the writer, as a closed
+// event stream does, must not close the link that every call uses.
+func TestCanceledCommandKeepsLink(t *testing.T) {
+	peer, _ := pipePeers(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	ctx, cancel := context.WithCancel(context.Background())
+	peer.writeMu.Lock() // another command is being written
+	result := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://worker/status", nil)
+		_, err := peer.RoundTrip(req)
+		result <- err
+	}()
+	for waiting := false; !waiting; time.Sleep(time.Millisecond) {
+		peer.mu.Lock()
+		waiting = len(peer.pending) == 1
+		peer.mu.Unlock()
+	}
+	cancel()
+	err := <-result
+	slots := func() int { peer.mu.Lock(); defer peer.mu.Unlock(); return len(peer.pending) }
+	held := slots()
+	peer.writeMu.Unlock()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled command: %v", err)
+	}
+	if held != 1 {
+		t.Fatalf("a command that still waits for the writer holds %d slots, want 1", held)
+	}
+	for deadline := time.Now().Add(5 * time.Second); slots() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the written command did not give its slot back")
+		}
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://worker/status", nil)
+	resp, err := peer.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("the link did not survive a canceled command: %v", err)
+	}
+	_ = resp.Body.Close()
+}
+
 func TestChunkedValuePreservesMaximumWireBody(t *testing.T) {
 	body := append([]byte{'"'}, bytes.Repeat([]byte{'x'}, privateapi.MaxBody-2)...)
 	body = append(body, '"')

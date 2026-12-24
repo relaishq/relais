@@ -758,10 +758,17 @@ need a new wire-budget admission design before they can be enabled safely.
 ### Model bridge
 
 A [model bridge](adr/0021-realtime-model-bridge.md) connects a call to a hosted
-realtime model. When the model is gone for good, the caller stays connected. The
-worker writes a log line and shows the reason in its private status. **The
-application gets no event yet** ([#858][model-gone]). The rows below are single
-runs, not a service level.
+realtime model. The rows below are single runs or tests with a fake model, not a
+service level.
+
+**Model gone for good:** the caller stays connected, and the application gets a
+typed `model_unavailable` event with the failure class, **at least once while the
+call lives**: once on each [event stream](api_reference.md) it opens. A call
+that ends within about one second after the class is stored can end without the
+event; the caller is gone then. The event follows a stored checkpoint, so it
+survives a planned move and a crash takeover, and the new owner starts no model.
+Without an open stream the application hears nothing. A store outage delays the
+event.
 
 | Case | Status | Evidence |
 | --- | --- | --- |
@@ -769,6 +776,9 @@ runs, not a service level.
 | Recall after a crash takeover, with the real vendor over UDP | **Pass**, one run each for audio and video, 2026-12-23. The kill was in-process. In the video run the script's own timing rule failed; the model's answers were correct | [#798 comments][model-bridge] |
 | The AWS template's boot scripts start the example from an owner secret, and audio reaches a fake model over TCP | **Pass** on loopback | `TestAWSTemplateStartsModelBridge` |
 | Only the worker role, worker hosts and `worker.env` get the owner secret; the support bundle removes the key | **Pass** offline | `policy.py` and `boot-contract-test.py` in `deploy/aws/tests`, `internal/supportbundle` tests |
+| Each failure class; a later stream; the application ends the call | **Pass**, in-process, fake model | `TestModelGoneEventClasses`, `TestModelGoneEventApplicationDecides` |
+| Planned move; crash before and after the stored class; control restart | **Pass**, in-process, memory store | `TestModelGoneEventPlannedMove`, `TestModelGoneEventTakeover`, `TestModelGoneAfterControlRestart` |
+| `relais-signal` in the path; separate processes; the real vendor | **NOT-RUN** | None |
 | A model bridge on a real AWS worker; a real firewall; crash takeover over TCP with the real vendor; packet loss on that TCP connection | **NOT-RUN** | None |
 
 ## Capacity and soak
@@ -1190,7 +1200,6 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 
 [spec]: https://github.com/relaishq/relais/issues/31
 [model-bridge]: https://github.com/relaishq/relais/issues/798
-[model-gone]: https://github.com/relaishq/relais/issues/858
 [model-bridge-tcp]: https://github.com/relaishq/relais/issues/798#issuecomment-8019414661
 [partner-acceptance]: https://github.com/relaishq/relais/issues/665
 [ticket]: https://github.com/relaishq/relais/issues/49

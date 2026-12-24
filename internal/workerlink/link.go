@@ -317,7 +317,8 @@ func (p *Peer) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	p.pending[id] = reply
 	p.mu.Unlock()
-	defer func() { p.mu.Lock(); delete(p.pending, id); p.mu.Unlock() }()
+	release := func() { p.mu.Lock(); delete(p.pending, id); p.mu.Unlock() }
+	defer func() { release() }()
 	deadline, _ := ctx.Deadline()
 	m := Message{Kind: "request", ID: id, Timeout: int64(time.Until(deadline)), Method: req.Method, Path: req.URL.RequestURI(), Body: body, Epoch: parseEpoch(req.Header.Get("X-Relais-Epoch"))}
 	select {
@@ -340,7 +341,14 @@ func (p *Peer) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, privateapi.Uncertain(err)
 		}
 	case <-ctx.Done():
-		p.Close()
+		// A caller that gave up leaves its command to the writer, which keeps
+		// the command's slot. The loss detector closes a writer that is stuck.
+		if errors.Is(ctx.Err(), context.Canceled) {
+			free := release
+			release = func() { go func() { <-sent; free() }() }
+		} else {
+			p.Close()
+		}
 		return nil, privateapi.Uncertain(ctx.Err())
 	case <-p.done:
 		return nil, privateapi.Uncertain(ErrAfterSend)

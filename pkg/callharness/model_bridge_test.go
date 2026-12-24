@@ -59,6 +59,8 @@ type storedHost struct {
 		Generation uint64 `json:"g"`
 		Epoch      uint64 `json:"e"`
 		Creates    uint64 `json:"c"`
+
+		Unavailable string `json:"u"`
 	} `json:"model_bridge/v1"`
 }
 
@@ -174,6 +176,7 @@ type modelRigConfig struct {
 	actor   agent.Factory // the registration's actor; nil is ModelBridgeFactory
 	bounds  agenthost.Bounds
 	video   bool // callers' offers can answer H.264: the bridge is the default agent
+	dialOut []int
 }
 
 func startModelRig(t *testing.T, adapter realtime.Adapter, cfg modelRigConfig) modelRig {
@@ -184,7 +187,7 @@ func startModelRig(t *testing.T, adapter realtime.Adapter, cfg modelRigConfig) m
 		actor = agenthost.ModelBridgeFactory
 	}
 	factory := agenthost.Factory(agenthost.Registration{Name: "model/v1", Factory: actor, Bounds: cfg.bounds, Model: &agenthost.ModelBridge{Adapter: adapter}})
-	h, err := Start(Options{Relay: true, SplitCheckpoints: true, Workers: max(cfg.workers, 1), SessionStore: store, LeaseRenewInterval: cfg.renew, Agent: func(string) mediaworker.AgentConfig {
+	h, err := Start(Options{Relay: true, SplitCheckpoints: true, Workers: max(cfg.workers, 1), SessionStore: store, LeaseRenewInterval: cfg.renew, DialOutWorkers: cfg.dialOut, Agent: func(string) mediaworker.AgentConfig {
 		if cfg.video {
 			return mediaworker.AgentConfig{Default: "model/v1", Registrations: map[string]legacy.Factory{"model/v1": factory}, ModelBridge: cfg.budget}
 		}
