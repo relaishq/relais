@@ -38,7 +38,7 @@ func TestBootFailureRetainsScenarioIdentity(t *testing.T) {
 func checkBootFailureReport(t *testing.T) {
 	dir := t.TempDir()
 	runner := &scenarioBootRunner{}
-	report, err := rehearse(context.Background(), RehearseConfig{Commit: strings.Repeat("a", 40), Output: filepath.Join(dir, "report")}, io.Discard, func(r *rehearsal, _ context.Context) error {
+	report, err := rehearse(context.Background(), RehearseConfig{Commit: strings.Repeat("a", 40), Output: filepath.Join(dir, "rehearsal")}, io.Discard, func(r *rehearsal, _ context.Context) error {
 		r.topology = fixtureTopology(t)
 		data := []byte("scenario archive fixture")
 		archive := filepath.Join(dir, "release.tar.gz")
@@ -62,7 +62,7 @@ func checkBootFailureReport(t *testing.T) {
 	if err == nil || report.Verdict != operator.Failure || !fullDigest.MatchString(report.ScenarioSHA256) || runner.atImage != report.ScenarioSHA256 {
 		t.Fatal("MUTATION: scenario-before-boot", report.ScenarioSHA256, runner.atImage, err)
 	}
-	raw, e := os.ReadFile(filepath.Join(dir, "report/report.json"))
+	raw, e := os.ReadFile(filepath.Join(dir, "rehearsal/report.json"))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -74,7 +74,7 @@ func checkBootFailureReport(t *testing.T) {
 		!slices.Equal(saved.Errors, []string{"boot-failed", "registry-rate-limited"}) {
 		t.Fatalf("image attempts %d, public errors %v", len(runner.builds), saved.Errors)
 	}
-	cmd := exec.Command("python3", "-I", "../../scripts/ci/rehearsal_flakes.py", filepath.Join(dir, "report"))
+	cmd := exec.Command("python3", "-I", "../../scripts/ci/rehearsal_flakes.py", dir, `["rehearsal"]`)
 	cmd.Env = []string{}
 	out, err := cmd.CombinedOutput()
 	if err != nil || string(out) != "signature=registry-rate-limit-flake\nreason=base-image-pull-rate-limited\n" {

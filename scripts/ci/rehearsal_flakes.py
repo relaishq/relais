@@ -5,6 +5,7 @@ The workflow checks out this script and its loader from the default branch.
 Load that sibling by its trusted path so the CLI also works with Python -I.
 """
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -206,18 +207,106 @@ def classify(report):
     return 'generator-saturation-flake', 'generator-exclusion-interval-max-and-move-shortfall'
 
 
-def classify_directory(directory):
+def classify_part_r(report):
+    """Match one caller stall outside every relay-loss event, with no other cause.
+
+    media.completedCalls counts judge rows, not completed calls. An incomplete
+    call instead adds relay-loss-missing to the causes, which must match exactly.
+    """
+    generator_only = ['relay-loss-generator']
+    if (not isinstance(report, dict) or type(report.get('schemaVersion')) is not int or
+            report['schemaVersion'] != 1 or report.get('partR') is not True):
+        return NOT_KNOWN, 'unsupported-report'
+    if (report.get('verdict') != 'failed' or report.get('latched') is not False or
+            report.get('cleanup') is not True or
+            any(report.get(k) != [] for k in ('errors', 'uncertainties', 'exemptions', 'timingUndecided')) or
+            'pooledMedia' not in report or report['pooledMedia'] is not None):
+        return NOT_KNOWN, 'not-a-clean-failure'
+    if report.get('failures') != ['relay-host-loss:procedure-error', 'relay-host-loss:not-passed',
+                                  'relay-host-loss:judge-not-passed']:
+        return NOT_KNOWN, 'unexplained-failure-code'
+    clock = report.get('clockSelection')
+    if not isinstance(clock, dict) or clock.get('cause') != '':
+        return NOT_KNOWN, 'clock-evidence-not-clean'
+    gates = report.get('gates')
+    if not isinstance(gates, list) or len(gates) != 1 or not isinstance(gates[0], dict):
+        return NOT_KNOWN, 'gate-count-or-order-differs'
+    gate = gates[0]
+    media, process = gate.get('media'), gate.get('process')
+    if (gate.get('gate') != 'relay-host-loss' or gate.get('status') != 'inconclusive' or
+            gate.get('reason') != generator_only[0] or gate.get('category', '') != '' or
+            gate.get('procedureCompleted') is not True or gate.get('callerStopped') is not True or
+            not isinstance(media, dict) or media.get('status') != 'inconclusive' or
+            any(type(media.get(k)) is not int or media[k] != 0 for k in ('failedMetrics', 'decryptionFailures')) or
+            not isinstance(process, dict) or not count(process.get('completedSteps')) or
+            process['completedSteps'] == 0):
+        return NOT_KNOWN, 'gate-evidence-not-clean'
+    judged = process.get('relayLoss')
+    if (not isinstance(judged, dict) or judged.get('outcome') != 'inconclusive' or
+            judged.get('causes') != generator_only):
+        return NOT_KNOWN, 'relay-loss-cause-not-generator-only'
+    calls = judged.get('calls')
+    if not isinstance(calls, list) or len(calls) != 4:
+        return NOT_KNOWN, 'relay-loss-call-not-clean'
+    for i, call in enumerate(calls):
+        if (not isinstance(call, dict) or type(call.get('ordinal')) is not int or call['ordinal'] != i or
+                call.get('outcome') != 'inconclusive' or call.get('causes') != generator_only or
+                not count(call.get('gapNs')) or not 0 < call['gapNs'] <= 5_000_000_000 or
+                not count(call.get('episodeCount')) or not count(call.get('iceRestarts'))):
+            return NOT_KNOWN, 'relay-loss-call-not-clean'
+        recovered = call['episodeCount'] == 1 and call['iceRestarts'] > 0
+        untouched = call['episodeCount'] == 0 and call['iceRestarts'] == 0
+        if not (call.get('role') == 'affected' and recovered or call.get('role') == 'unaffected' and untouched):
+            return NOT_KNOWN, 'relay-loss-call-not-clean'
+    if sum(call['role'] == 'affected' for call in calls) < 2:
+        return NOT_KNOWN, 'relay-loss-call-not-clean'
+    generator = judged.get('generator')
+    checks = generator.get('checks') if isinstance(generator, dict) else None
+    if (not isinstance(checks, list) or not count(generator.get('samples')) or generator['samples'] == 0 or
+            type(generator.get('inlineSamples')) is not int or
+            generator['inlineSamples'] != generator['samples'] or
+            any(not isinstance(c, dict) for c in checks) or
+            [c.get('rule') for c in checks] != ['generator-skipped-percent-max', 'generator-flagged-percent-max']):
+        return NOT_KNOWN, 'generator-evidence-not-clean'
+    for check in checks:
+        if (type(check.get('observed')) not in (int, float) or type(check.get('limit')) not in (int, float) or
+                check['limit'] != 1 or not 1 < check['observed'] <= 100 or
+                type(check.get('count')) is not int or check['count'] != 1 or
+                type(check.get('eventOverlaps')) is not int or check['eventOverlaps'] != 0):
+            return NOT_KNOWN, 'generator-evidence-not-clean'
+    return 'relay-loss-generator-flake', 'one-generator-stall-outside-relay-loss-events'
+
+
+# Jobs that leave a report, with the rule for that report.
+JOBS = {'rehearsal': classify, 'part-r': classify_part_r}
+
+
+def classify_directory(directory, rule=classify):
     try:
         report, _ = SUMMARY.load(directory, 'report.json')
     except RecursionError:
         return NOT_KNOWN, 'report-missing-or-malformed'
     if report is None:
         return NOT_KNOWN, 'report-missing-or-malformed'
-    return classify(report)
+    return rule(report)
+
+
+def classify_run(root, failed_jobs):
+    """Every failed job needs its own known signature; each report is in root/<job>."""
+    if (not isinstance(failed_jobs, list) or not failed_jobs or
+            any(not isinstance(job, str) or job not in JOBS for job in failed_jobs)):
+        return NOT_KNOWN, 'unexplained-failed-job'
+    found = []
+    for job in failed_jobs:
+        signature, reason = classify_directory(root / job, JOBS[job])
+        if signature == NOT_KNOWN:
+            return NOT_KNOWN, reason
+        found.append((signature, reason))
+    return tuple(' '.join(values) for values in zip(*found))
 
 
 def main():
-    signature, reason = classify_directory(Path(sys.argv[1]))
+    signature, reason = classify_run(Path(sys.argv[1]), json.loads(sys.argv[2]))
     print(f'signature={signature}\nreason={reason}')
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:

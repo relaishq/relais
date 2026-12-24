@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "partR": true,
+  "verdict": "failed",
+  "latched": false,
+  "cleanup": true,
+  "errors": [],
+  "failures": [
+    "relay-host-loss:procedure-error",
+    "relay-host-loss:not-passed",
+    "relay-host-loss:judge-not-passed"
+  ],
+  "uncertainties": [],
+  "exemptions": [],
+  "timingUndecided": [],
+  "pooledMedia": null,
+  "clockSelection": {
+    "cause": ""
+  },
+  "gates": [
+    {
+      "gate": "relay-host-loss",
+      "status": "inconclusive",
+      "reason": "relay-loss-generator",
+      "procedureCompleted": true,
+      "callerStopped": true,
+      "media": {
+        "status": "inconclusive",
+        "failedMetrics": 0,
+        "decryptionFailures": 0
+      },
+      "process": {
+        "completedSteps": 16,
+        "relayLoss": {
+          "outcome": "inconclusive",
+          "causes": [
+            "relay-loss-generator"
+          ],
+          "calls": [
+            {
+              "ordinal": 0,
+              "role": "unaffected",
+              "outcome": "inconclusive",
+              "causes": [
+                "relay-loss-generator"
+              ],
+              "gapNs": 519974381,
+              "episodeCount": 0,
+              "iceRestarts": 0
+            },
+            {
+              "ordinal": 1,
+              "role": "affected",
+              "outcome": "inconclusive",
+              "causes": [
+                "relay-loss-generator"
+              ],
+              "gapNs": 2088908509,
+              "episodeCount": 1,
+              "iceRestarts": 1
+            },
+            {
+              "ordinal": 2,
+              "role": "affected",
+              "outcome": "inconclusive",
+              "causes": [
+                "relay-loss-generator"
+              ],
+              "gapNs": 2069660108,
+              "episodeCount": 1,
+              "iceRestarts": 1
+            },
+            {
+              "ordinal": 3,
+              "role": "unaffected",
+              "outcome": "inconclusive",
+              "causes": [
+                "relay-loss-generator"
+              ],
+              "gapNs": 522463693,
+              "episodeCount": 0,
+              "iceRestarts": 0
+            }
+          ],
+          "generator": {
+            "samples": 45,
+            "inlineSamples": 45,
+            "checks": [
+              {
+                "rule": "generator-skipped-percent-max",
+                "observed": 1.9607843137254901,
+                "limit": 1,
+                "count": 1,
+                "eventOverlaps": 0
+              },
+              {
+                "rule": "generator-flagged-percent-max",
+                "observed": 1.850833864297067,
+                "limit": 1,
+                "count": 1,
+                "eventOverlaps": 0
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

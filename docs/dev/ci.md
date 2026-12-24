@@ -308,6 +308,17 @@ unstarted calibration, with no latch, uncertainty, or evidence of later work.
 The failure list must contain only those two errors and the expected failures
 for the skipped calibration, gates, pooled media, and relay host loss check.
 
+`relay-loss-generator-flake` covers the `part-r` job: the caller's load generator
+stalled once on the shared runner
+([#703](https://github.com/relaishq/relais/issues/703)). The only judge cause, for
+the run and for each of the four calls, must be `relay-loss-generator`. The only
+generator checks must be the skipped and flagged percent limits, from one sample
+that overlaps no relay-loss event. The procedure, restore and cleanup must
+complete, every gap must stay within 5 s, and only affected calls may restart
+ICE. The gate and its limits do not change.
+
+Every job that failed must match a known signature in its own report. A failed
+job without a rule, such as `template-boot`, prevents the rerun.
 Missing, malformed or unexplained evidence produces `not-known` and no retry.
 Classification and a fixed reason appear in the job summary. Extracted report
 fixtures live in `scripts/ci/fixtures/rehearsal-flakes/`; they include a
@@ -315,7 +326,7 @@ log-only lease refusal that deliberately stays `not-known` because its JSON
 lacks that cause.
 
 This privileged workflow checks out only default-branch code. It reads the
-triggering run's artifact as untrusted JSON with Python `-I`, outside the trusted
+triggering run's two report artifacts as untrusted JSON with Python `-I`, outside the trusted
 checkout. Artifact text never becomes shell code or comment text. Its token has
 only `actions: write`, `issues: write` and `contents: read`. A final live-run
 check prevents a queued handler from retrying an attempt that has already changed.
