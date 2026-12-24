@@ -355,7 +355,11 @@ the vendor can bill each attempt.
 - **Access.** Of the stack's roles, only the worker role can read the secret. Boot writes the values to
   `/run/relais/worker.env` (root, mode 0600). They are in the worker's initial
   process environment, which root and the worker's own user can read. The
-  support bundle removes the key and the TURN username and credential.
+  support bundle removes the key and the TURN username and credential, except a
+  value shorter than eight characters: use longer ones.
+- **A wrong value** that boot cannot judge, such as `true` for
+  `RELAIS_MODEL_ICE_TCP`, stops the worker with exit code 78. systemd does not
+  retry it, and the journal names the setting without its value.
 - **Split checkpoints.** A model bridge needs `-agent-split-checkpoints`. The
   launcher adds the flag when the secret holds `RELAIS_MODEL_API_KEY`.
 - **The boot smoke call** opens no model session, so a wrong key does not stop
