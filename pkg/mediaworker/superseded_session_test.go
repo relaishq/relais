@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/agent"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -24,6 +25,20 @@ type supersededCall struct {
 	state    []byte
 }
 
+// testWait only bounds a failure: no test needs to wait this long.
+const testWait = 10 * time.Second
+
+func awaitTest[T any](t *testing.T, from <-chan T, message string) T {
+	t.Helper()
+	select {
+	case v := <-from:
+		return v
+	case <-time.After(testWait):
+		t.Fatal(message)
+		panic("unreachable")
+	}
+}
+
 func newSupersededCall(t *testing.T, factory agent.Factory) *supersededCall {
 	t.Helper()
 	c := &supersededCall{store: &agentCheckpointStore{Store: sessionstore.NewMemory()}}
@@ -32,7 +47,7 @@ func newSupersededCall(t *testing.T, factory agent.Factory) *supersededCall {
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
 	for _, w := range []**Worker{&c.w, &c.other} {
 		// No renewal or periodic snapshot: the worker cannot notice by itself.
-		*w, err = New(Config{Name: "worker", Agent: AgentConfig{Factory: factory}, SnapshotInterval: time.Hour, Relay: &RelayConfig{
+		*w, err = New(Config{Name: "worker", Agent: AgentConfig{Factory: factory, CallbackTimeout: testWait}, SnapshotInterval: time.Hour, Relay: &RelayConfig{
 			Owners: c.store, Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), LeaseRenewInterval: time.Hour}})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, (*w).Close()) })
@@ -124,7 +139,7 @@ func TestResumeKeepsSessionWithoutProof(t *testing.T) {
 	c := newSupersededCall(t, echoAgent)
 	claimed := c.oldLease
 	claimed.Epoch += 2
-	require.ErrorIs(t, c.resume(t.Context(), claimed), sessionstore.ErrLeaseLost)
+	require.ErrorIs(t, c.resume(t.Context(), claimed), errSessionExists)
 	c.requireOldRuns(t)
 
 	other := claimed
@@ -137,6 +152,8 @@ func TestResumeKeepsSessionWithoutProof(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, c.resume(ended, lease), context.Canceled)
 	c.requireOldRuns(t)
+	require.False(t, c.w.dropSuperseded(ended, c.old, claimed))
+	c.requireOldRuns(t)
 }
 
 // Two requests at the same lease both drop the old session. The hook holds
@@ -145,6 +162,8 @@ func TestConcurrentResumesInstallOneSession(t *testing.T) {
 	c := newSupersededCall(t, echoAgent)
 	lease := c.moveAwayAndBack(t)
 	arrived, install := make(chan struct{}, 2), make(chan struct{})
+	release := sync.OnceFunc(func() { close(install) })
+	t.Cleanup(release)
 	c.store.mu.Lock()
 	c.store.beforePut = func(l sessionstore.Lease) {
 		if l.Epoch == lease.Epoch {
@@ -158,13 +177,19 @@ func TestConcurrentResumesInstallOneSession(t *testing.T) {
 		go func() { results <- c.resume(context.Background(), lease) }()
 	}
 	for range 2 {
-		<-arrived
+		select {
+		case <-arrived:
+		case err := <-results:
+			t.Fatalf("a resume ended before it could install: %v", err)
+		case <-time.After(testWait):
+			t.Fatal("a resume did not reach its installation")
+		}
 	}
 	c.store.mu.Lock()
 	c.store.beforePut = nil
 	c.store.mu.Unlock()
-	close(install)
-	first, second := <-results, <-results
+	release()
+	first, second := awaitTest(t, results, "no first result"), awaitTest(t, results, "no second result")
 	if first != nil {
 		first, second = second, first
 	}
@@ -177,6 +202,8 @@ func TestConcurrentResumesInstallOneSession(t *testing.T) {
 // resume, and its result must not reach the call.
 func TestResumeDoesNotWaitForAgentCallback(t *testing.T) {
 	entered, finish, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	t.Cleanup(release)
 	var created atomic.Int32
 	c := newSupersededCall(t, func(string) agent.Agent {
 		if created.Add(1) > 1 {
@@ -190,36 +217,56 @@ func TestResumeDoesNotWaitForAgentCallback(t *testing.T) {
 		}}
 	})
 	c.send(1)
-	<-entered
+	awaitTest(t, entered, "the callback did not start")
 	lease := c.moveAwayAndBack(t)
 	require.NoError(t, c.resume(t.Context(), lease))
 	current := c.requireReplaced(t, lease)
-	close(finish)
-	<-returned
+	release()
+	awaitTest(t, returned, "the callback did not end")
 	require.NoError(t, c.w.Close()) // the agent loops have ended
 	require.Zero(t, c.old.unit.agentState.Progress.Consumed)
 	require.Zero(t, current.unit.agentState.Progress.Consumed)
 }
 
-// A close that is slower than the resume's deadline must not hold the resume.
-// The retry waits for the rest of the same close, then installs.
-func TestResumeBoundsSlowClose(t *testing.T) {
+// A close or a store read that is too slow gets the plain refusal, never an
+// answer that control must treat as a possible adoption. The close goes on: a
+// later resume waits for the rest of it, then installs.
+func TestResumeRefusesSlowDrop(t *testing.T) {
+	require.LessOrEqual(t, supersededDropTimeout, privateapi.Timeout/4, "control needs the answer in time")
 	c := newSupersededCall(t, echoAgent)
 	lease := c.moveAwayAndBack(t)
+	var writes atomic.Int32
+	requireRefused := func() {
+		t.Helper()
+		err := c.resume(t.Context(), lease)
+		require.Equal(t, errSessionExists, err)
+		require.Zero(t, writes.Load(), "a refused resume must not write at the new lease")
+		require.Same(t, c.old, c.w.session(c.old.id), "nothing may install before the old session is gone")
+	}
+	c.store.mu.Lock()
+	c.store.beforePut = func(l sessionstore.Lease) {
+		if l.Epoch == lease.Epoch {
+			writes.Add(1)
+		}
+	}
+	c.store.beforeGet = func(ctx context.Context) error {
+		<-ctx.Done()
+		return &sessionstore.TransientError{Op: "get", Err: ctx.Err()}
+	}
+	c.store.mu.Unlock()
+	requireRefused()
+	c.requireOldRuns(t)
+	c.store.mu.Lock()
+	c.store.beforeGet = nil
+	c.store.mu.Unlock()
+
 	c.old.unit.moveMu.Lock() // close needs it
 	unlock := sync.OnceFunc(c.old.unit.moveMu.Unlock)
 	t.Cleanup(unlock)
-	ctx, cancel := context.WithCancel(t.Context())
-	result := make(chan error, 1)
-	go func() { result <- c.w.dropSuperseded(ctx, c.old, lease) }()
-	<-c.old.ctx.Done() // the close started
-	cancel()
-	require.ErrorIs(t, <-result, context.Canceled, "the drop must not report an unfinished close as done")
-	require.Same(t, c.old, c.w.session(c.old.id))
-
-	go func() { result <- c.resume(t.Context(), lease) }()
+	requireRefused()
+	require.True(t, c.old.fenced.Load())
 	unlock()
-	require.NoError(t, <-result)
+	require.NoError(t, c.resume(t.Context(), lease))
 	c.requireReplaced(t, lease)
 }
 

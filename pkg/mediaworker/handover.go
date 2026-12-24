@@ -346,10 +346,8 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 			return "", err
 		}
 	}
-	if existing != nil {
-		if err := w.dropSuperseded(parent, existing, opts.Lease); err != nil {
-			return "", err
-		}
+	if existing != nil && !w.dropSuperseded(parent, existing, opts.Lease) {
+		return "", errSessionExists // always definite: nothing was installed
 	}
 
 	var sess *session
@@ -560,21 +558,23 @@ func (w *Worker) SessionReplayRejections(sessionID string) (uint64, error) {
 	return sess.replayRejections.Load(), nil
 }
 
+// supersededDropTimeout bounds the store read and the close together. It stays
+// well below control's request timeout: a late answer looks like a possible
+// adoption, and control could then no longer roll back exactly.
+const supersededDropTimeout = 500 * time.Millisecond
+
 // dropSuperseded ends a session whose lease moved on while this worker was cut
-// off, before its own renewal noticed. The store must confirm the newer lease.
-// It returns once the old session left the registry and its routes. The store
-// refuses later writes at the old epoch, and a late agent callback of a fenced
-// session publishes nothing. A close that outlasts the resume's own deadline
-// continues; the retried resume waits for the rest of it.
-func (w *Worker) dropSuperseded(parent context.Context, old *session, lease sessionstore.Lease) error {
-	ctx, cancel := context.WithTimeout(parent, ownershipTimeout)
+// off, before its own renewal noticed. It reports whether the store confirmed
+// the newer lease and the old session left the registry and its routes in time.
+// The store refuses later writes at the old epoch, and a late agent callback of
+// a fenced session publishes nothing. A close that needs longer continues.
+func (w *Worker) dropSuperseded(parent context.Context, old *session, lease sessionstore.Lease) bool {
+	ctx, cancel := context.WithTimeout(parent, supersededDropTimeout)
 	defer cancel()
 	current, err := w.cfg.Relay.Owners.Get(ctx, lease.SessionID)
-	if err != nil {
-		return err
-	}
-	if current.Worker != lease.Worker || current.Epoch != lease.Epoch {
-		return sessionstore.ErrLeaseLost
+	if err != nil || current.Worker != lease.Worker || current.Epoch != lease.Epoch {
+		w.log.Warnf("session %s: epoch %d not confirmed: %v", old.id, lease.Epoch, err)
+		return false
 	}
 	old.mu.Lock()
 	old.fenced.Store(true)
@@ -584,9 +584,9 @@ func (w *Worker) dropSuperseded(parent context.Context, old *session, lease sess
 	go func() { defer close(closed); old.close() }()
 	select {
 	case <-closed:
-		return nil
+		return true
 	case <-ctx.Done():
-		return ctx.Err()
+		return false
 	}
 }
 

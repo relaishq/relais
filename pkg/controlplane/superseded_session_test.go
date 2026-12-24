@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/workerauth"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -38,6 +40,15 @@ func (h *switchedHeartbeats) Heartbeat(addr netip.AddrPort) error {
 type heldStore struct {
 	*sessionstore.Memory
 	epoch atomic.Uint64
+	reads atomic.Bool // also never answer a lease read
+}
+
+func (s *heldStore) Get(ctx context.Context, id string) (sessionstore.Lease, error) {
+	if s.reads.Load() {
+		<-ctx.Done()
+		return sessionstore.Lease{}, &sessionstore.TransientError{Op: "held", Err: ctx.Err()}
+	}
+	return s.Memory.Get(ctx, id)
 }
 
 func (s *heldStore) hold(ctx context.Context, lease sessionstore.Lease) error {
@@ -65,13 +76,15 @@ func (s *heldStore) PutState(ctx context.Context, lease sessionstore.Lease, stat
 // Issue #840: a control that restarts does not know which workers were cut off
 // before. A worker that kept running keeps its present calls. One whose call
 // moved away meanwhile must be able to take that call back, although it still
-// runs the old session.
+// runs the old session. If it cannot drop that session in time, control must get
+// a definite refusal and roll back to the exact export.
 func TestControlRestartWithRunningSessions(t *testing.T) {
-	t.Run("healthy worker", func(t *testing.T) { testControlRestart(t, false) })
-	t.Run("call moved away and back", func(t *testing.T) { testControlRestart(t, true) })
+	t.Run("healthy worker", func(t *testing.T) { testControlRestart(t, false, false) })
+	t.Run("call moved away and back", func(t *testing.T) { testControlRestart(t, true, false) })
+	t.Run("old session cannot drop in time", func(t *testing.T) { testControlRestart(t, true, true) })
 }
 
-func testControlRestart(t *testing.T, cutOff bool) {
+func testControlRestart(t *testing.T, cutOff, slowDrop bool) {
 	store := sessionstore.NewMemory()
 	r, err := relay.New(relay.Config{Owners: store})
 	require.NoError(t, err)
@@ -179,6 +192,33 @@ func testControlRestart(t *testing.T, cutOff bool) {
 		require.Equal(t, lease.Worker, current.Worker)
 		require.Equal(t, lease.Epoch, current.Epoch)
 		require.Equal(t, 1, workers["a"].SessionCount())
+		return
+	}
+	metric := func(h http.Handler, name string) string {
+		reply := httptest.NewRecorder()
+		h.ServeHTTP(reply, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		for line := range strings.Lines(reply.Body.String()) {
+			if value, ok := strings.CutPrefix(line, name+" "); ok {
+				return strings.TrimSpace(value)
+			}
+		}
+		t.Fatalf("no metric %s", name)
+		return ""
+	}
+	if slowDrop {
+		held.reads.Store(true)
+		result, err := second.Move(ctx, call.SessionID(), "a")
+		require.ErrorContains(t, err, "session already runs on this worker")
+		require.NotErrorIs(t, err, privateapi.ErrUncertain)
+		require.True(t, result.Result.RolledBack)
+		require.Equal(t, "0", metric(second.ProcessHandler(), "relais_control_uncertain_move_resumes_total"))
+		// b took the call over once, with a crash margin. Its rollback is exact.
+		require.Equal(t, "1", metric(workers["b"].PrivateHandler(), "relais_worker_takeovers_resumed_total"))
+		require.Equal(t, "1", metric(workers["b"].PrivateHandler(), "relais_worker_handovers_resumed_total"))
+		requireAudio("b must continue the call")
+		current, err := store.Get(ctx, call.SessionID())
+		require.NoError(t, err)
+		require.Equal(t, "b", current.Worker.Name)
 		return
 	}
 	_, err = second.Move(ctx, call.SessionID(), "a")

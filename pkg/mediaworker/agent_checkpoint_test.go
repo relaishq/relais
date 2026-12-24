@@ -19,6 +19,19 @@ type agentCheckpointStore struct {
 	mu          sync.Mutex
 	beforePut   func(sessionstore.Lease)
 	beforeClock func()
+	beforeGet   func(context.Context) error
+}
+
+func (s *agentCheckpointStore) Get(ctx context.Context, id string) (sessionstore.Lease, error) {
+	s.mu.Lock()
+	hook := s.beforeGet
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return sessionstore.Lease{}, err
+		}
+	}
+	return s.Store.Get(ctx, id)
 }
 
 func (s *agentCheckpointStore) PutState(ctx context.Context, lease sessionstore.Lease, data []byte) error {
