@@ -755,6 +755,22 @@ worker-local drain flags above bound the optional handler wait. The raw move
 memory flag can tighten the supported 1 MiB per-session ceiling; larger payloads
 need a new wire-budget admission design before they can be enabled safely.
 
+### Model bridge
+
+A [model bridge](adr/0021-realtime-model-bridge.md) connects a call to a hosted
+realtime model. When the model is gone for good, the caller stays connected. The
+worker writes a log line and shows the reason in its private status. **The
+application gets no event yet** ([#858][model-gone]). The rows below are single
+runs, not a service level.
+
+| Case | Status | Evidence |
+| --- | --- | --- |
+| Audio and H.264 to the real GPT-Live, before and after a planned move, with UDP blocked in the process and only TCP 443 used | **Pass**, one run, 2026-12-23, one developer machine | [#798 live check][model-bridge-tcp] |
+| Recall after a crash takeover, with the real vendor over UDP | **Pass**, one run each for audio and video, 2026-12-23. The kill was in-process. In the video run the script's own timing rule failed; the model's answers were correct | [#798 comments][model-bridge] |
+| The AWS template's boot scripts start the example from an owner secret, and audio reaches a fake model over TCP | **Pass** on loopback | `TestAWSTemplateStartsModelBridge` |
+| Only the worker role, worker hosts and `worker.env` get the owner secret; the support bundle removes the key | **Pass** offline | `policy.py` and `boot-contract-test.py` in `deploy/aws/tests`, `internal/supportbundle` tests |
+| A model bridge on a real AWS worker; a real firewall; crash takeover over TCP with the real vendor; packet loss on that TCP connection | **NOT-RUN** | None |
+
 ## Capacity and soak
 
 **Capacity guarantee:** The cited short LAN sample recovered after one worker
@@ -1173,6 +1189,9 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
   orchestrator.
 
 [spec]: https://github.com/relaishq/relais/issues/31
+[model-bridge]: https://github.com/relaishq/relais/issues/798
+[model-gone]: https://github.com/relaishq/relais/issues/858
+[model-bridge-tcp]: https://github.com/relaishq/relais/issues/798#issuecomment-8019414661
 [partner-acceptance]: https://github.com/relaishq/relais/issues/665
 [ticket]: https://github.com/relaishq/relais/issues/49
 [main-run]: https://github.com/relaishq/relais/actions/runs/38197061923

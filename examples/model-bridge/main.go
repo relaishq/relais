@@ -40,6 +40,7 @@ import (
 	"github.com/relaishq/relais/internal/realtime"
 	"github.com/relaishq/relais/internal/realtime/gptlive"
 	"github.com/relaishq/relais/internal/realtime/opusws"
+	"github.com/relaishq/relais/internal/redisendpoint"
 	"github.com/relaishq/relais/pkg/workerapp"
 )
 
@@ -49,6 +50,8 @@ const (
 	keyEnv    = "RELAIS_MODEL_API_KEY"
 	iceTCPEnv = "RELAIS_MODEL_ICE_TCP"
 	turnEnv   = "RELAIS_MODEL_TURN_" // URL, USERNAME and CREDENTIAL
+	// The service manager does not retry this exit: a restart changes no setting.
+	exitConfiguration = 78
 )
 
 func main() {
@@ -65,10 +68,11 @@ func main() {
 		workerapp.Main(workerapp.Options{DefaultAgent: Name})
 		return
 	}
-	adapter, err := newAdapter(key, turn, os.Getenv(iceTCPEnv) == "1", os.Getenv("RELAIS_MODEL_ADAPTER"), os.Getenv("RELAIS_MODEL_ENDPOINT"), loopback)
-	if err = errors.Join(turnErr, err); err != nil {
+	iceTCP, iceErr := redisendpoint.EnvSwitch(iceTCPEnv)
+	adapter, err := newAdapter(key, turn, iceTCP, os.Getenv("RELAIS_MODEL_ADAPTER"), os.Getenv("RELAIS_MODEL_ENDPOINT"), loopback)
+	if err = errors.Join(turnErr, iceErr, err); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "model-bridge:", err)
-		os.Exit(2)
+		os.Exit(exitConfiguration)
 	}
 	workerapp.Main(workerapp.Options{DefaultAgent: Name, Agents: []workerapp.Registration{{Name: Name, Model: &workerapp.ModelBridge{Adapter: adapter}}}})
 }
@@ -127,5 +131,5 @@ func newAdapter(key realtime.Key, turn realtime.TURN, iceTCP bool, name, origin 
 		}
 		return opusws.New(opusws.Config{Endpoint: endpoint, Key: key, Logger: logger})
 	}
-	return nil, fmt.Errorf("RELAIS_MODEL_ADAPTER %q: want %s or %s", name, gptlive.Name, opusws.Name)
+	return nil, fmt.Errorf("RELAIS_MODEL_ADAPTER: want %s or %s", gptlive.Name, opusws.Name)
 }

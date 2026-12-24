@@ -273,6 +273,10 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 		"node.env secret-named":      "extratokenCANARY",
 		"node.json secret ARN":       "secretarnCANARY",
 		"node.json worker URL":       "workerurlCANARY",
+		"node.json owner secret ARN": "ownersecretarnCANARY",
+		"worker.env model key":       "modelkeyCANARY01",
+		"worker.env TURN username":   "turnuserCANARY01",
+		"worker.env TURN credential": "turncredCANARY01",
 		"argv bridge token":          "procbridgeCANARY",
 		"status field outside view":  "systemdoutsideCANARY",
 		"failure endpoint in node":   "endpointCANARY.example",
@@ -294,11 +298,14 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 	}, "\n")+"\n", 0o644)
 	writeFile(t, filepath.Join(root, "etc/relais/node.json"), `{"region":"us-west-2","version":"0.6.0","architecture":"arm64","sha256":"`+
 		strings.Repeat("a", 64)+`","ssm":"true","components":["control","signal"],"secrets":{"control":"arn:aws:secretsmanager:us-west-2:1:secret:`+
-		canaries["node.json secret ARN"]+`"},"workerURL":"https://example.invalid/`+canaries["node.json worker URL"]+`"}`, 0o600)
+		canaries["node.json secret ARN"]+`"},"workerSecret":"arn:aws:secretsmanager:us-west-2:1:secret:`+canaries["node.json owner secret ARN"]+`","workerURL":"https://example.invalid/`+canaries["node.json worker URL"]+`"}`, 0o600)
 	writeFile(t, filepath.Join(root, "run/relais/control.env"), "RELAIS_REDIS_USERNAME=control\nRELAIS_REDIS_PASSWORD="+password+
 		"\nRELAIS_WORKER_CREDENTIAL="+credential+"\nRELAIS_SESSIONSTORE_KEY="+canaries["session key base64"]+
 		"\nRELAIS_SESSIONSTORE_OLD_KEYS="+fmt.Sprintf(`{"1":%q,"2":%q}`, canaries["old key hex form"], canaries["old key base64 form"])+"\n", 0o600)
 	writeFile(t, filepath.Join(root, "run/relais/signal.token"), token, 0o600)
+	// prepare.py adds the owner's model settings to the worker's own values.
+	writeFile(t, filepath.Join(root, "run/relais/worker.env"), "RELAIS_REDIS_USERNAME=worker\nRELAIS_MODEL_API_KEY="+canaries["worker.env model key"]+
+		"\nRELAIS_MODEL_TURN_USERNAME="+canaries["worker.env TURN username"]+"\nRELAIS_MODEL_TURN_CREDENTIAL="+canaries["worker.env TURN credential"]+"\n", 0o600)
 	// Files a custom unit adds next to prepare.py's are secret sources too.
 	writeFile(t, filepath.Join(root, "run/relais/agent.env"), "OPENAI_API_KEY="+canaries["extra runtime env file"]+"\n", 0o600)
 	writeFile(t, filepath.Join(root, "run/relais/agent.secret"), canaries["extra runtime plain file"]+"\n", 0o600)
@@ -334,7 +341,8 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 			" cf " + canaries["environment cf token"] + " keep-8\n",
 		"journalctl --no-pager -o short-iso-precise -u relais-signal.service *": "2026-12-18T09:00:00+00:00 host relais-signal[1]: Authorization: Bearer " +
 			canaries["journal bearer"] + " token " + token + " reply {\"secret\": \"" + canaries["journal json secret"] + "\"}\nkeep-9 signal " + token + " keep-10\n" +
-			"keep-11 agent " + canaries["extra runtime env file"] + " and " + canaries["extra runtime plain file"] + " keep-12\n",
+			"keep-11 agent " + canaries["extra runtime env file"] + " and " + canaries["extra runtime plain file"] + " keep-12\n" +
+			"keep-13 model " + canaries["worker.env model key"] + " " + canaries["worker.env TURN username"] + " " + canaries["worker.env TURN credential"] + " keep-14\n",
 		"journalctl --no-pager -o short-iso-precise -u relais-prepare.service *": "2026-12-18T08:00:00+00:00 host python3[1]: role secrets prepared\n",
 	})
 	output := filepath.Join(root, "bundle.txt")
@@ -359,7 +367,8 @@ func TestSystemdBundleRemovesSeededSecrets(t *testing.T) {
 	for _, kept := range []string{"Description=Relais control", "After=relais-prepare.service", "User=relais", "Restart=on-failure",
 		"LoadCredential=", "EnvironmentFile=[omitted]", "Environment=[omitted]", "ExecStart=[omitted]\n[omitted]",
 		"keep-1 store refused [redacted] keep-2", "keep-3 decrypt with [redacted] keep-4", "keep-5 old [redacted] keep-6",
-		"keep-7 turn [redacted] cf [redacted] keep-8", "keep-9 signal [redacted] keep-10", "keep-11 agent [redacted] and [redacted] keep-12"} {
+		"keep-7 turn [redacted] cf [redacted] keep-8", "keep-9 signal [redacted] keep-10", "keep-11 agent [redacted] and [redacted] keep-12",
+		"keep-13 model [redacted] [redacted] [redacted] keep-14"} {
 		require.Contains(t, text, kept)
 	}
 	require.Contains(t, text, `version="0.6.0"`)

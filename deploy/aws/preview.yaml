@@ -31,6 +31,12 @@ Parameters:
     Default: echo
     AllowedPattern: '[A-Za-z0-9][A-Za-z0-9._/-]*'
     Description: Registered agent name passed to the worker.
+  WorkerSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: (arn:[a-z-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6})?
+    Description: Full ARN of your own secret in this region with the model settings of a custom worker. Only worker hosts
+      can read it.
   Architecture:
     Type: String
     Default: arm64
@@ -123,6 +129,11 @@ Rules:
           - ''
       AssertDescription: Supply AlertEmail or AlertTopicArn, not both.
 Conditions:
+  WorkerSecret:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: WorkerSecretArn
+      - ''
   RelaySet:
     Fn::And:
     - Fn::Equals:
@@ -980,6 +991,14 @@ Resources:
             - Ref: WorkerPassword
             - Ref: SnapshotKey
             - Ref: WorkerCredential
+          - Fn::If:
+            - WorkerSecret
+            - Effect: Allow
+              Action:
+              - secretsmanager:GetSecretValue
+              Resource:
+              - Ref: WorkerSecretArn
+            - Ref: AWS::NoValue
           - Effect: Allow
             Action:
             - cloudformation:DescribeStackResource
@@ -2634,6 +2653,33 @@ Resources:
             import sys
             import subprocess
 
+            # The names that the owner's worker secret may set: the settings of
+            # examples/model-bridge, without its loopback test switch. Every other name is
+            # refused, so the secret cannot replace a Relais setting or credential.
+            MODEL_SETTINGS = {'RELAIS_MODEL_' + name for name in (
+                'API_KEY', 'ADAPTER', 'ENDPOINT', 'ICE_TCP', 'TURN_URL', 'TURN_USERNAME', 'TURN_CREDENTIAL')}
+            # Without these two the worker cannot start, and systemd would retry it forever.
+            MODEL_REQUIRED = {'RELAIS_MODEL_API_KEY', 'RELAIS_MODEL_ENDPOINT'}
+
+
+            def model_settings(text):
+                def unique(pairs):
+                    if len(dict(pairs)) != len(pairs):
+                        raise ValueError('duplicate name')
+                    return dict(pairs)
+
+                try:
+                    settings = json.loads(text, object_pairs_hook=unique)
+                    # systemd reads quotes, backslashes and spaces in an EnvironmentFile itself.
+                    valid = MODEL_REQUIRED <= settings.keys() <= MODEL_SETTINGS and all(
+                        re.fullmatch(r'[!#-&(-\[\]-~]+', value) for value in settings.values())
+                except (AttributeError, TypeError, ValueError):
+                    valid = False
+                if not valid:
+                    print('worker secret refused: want a JSON object of the model settings in deploy/aws/README.md', file=sys.stderr)
+                    raise ValueError('invalid worker secret')
+                return settings
+
 
             def prepare(config_path, runtime):
                 config = json.loads(Path(config_path).read_text())
@@ -2683,6 +2729,8 @@ Resources:
                     if role in ('worker', 'control'):
                         entries['RELAIS_WORKER_CREDENTIAL'] = secret(config['secrets']['registration'], r'[A-Za-z0-9]{64}')
                         entries['RELAIS_SESSIONSTORE_KEY'] = secret(config['secrets']['snapshot'], r'[0-9a-f]{64}')
+                    if role == 'worker' and config.get('workerSecret'):
+                        entries.update(model_settings(fetch(config['workerSecret'])))
                     write(role + '.env', ''.join(f'{key}={value}\n' for key, value in entries.items()))
 
 
@@ -2824,9 +2872,11 @@ Resources:
                 exec "$bin/relais-relay" "${args[@]}"
                 ;;
               worker)
+                # Only a model bridge has this key, and it needs split checkpoints (ADR 0021).
                 exec "$bin/relais-worker" -name "$WORKER_NAME" -media "$NODE_PRIVATE:${WORKER_MEDIA_PORT:-24711}" \
                   -http "$NODE_PRIVATE:${WORKER_HTTP_PORT:-24701}" -relay-leg "$RELAY_PRIVATE:${RELAY_LEG_PORT:-24781}" \
-                  -relay-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}" -control "http://$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" -agent "$WORKER_AGENT"
+                  -relay-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}" -control "http://$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" -agent "$WORKER_AGENT" \
+                  ${RELAIS_MODEL_API_KEY:+-agent-split-checkpoints}
                 ;;
               control)
                 relays=(-relay "http://$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}")
@@ -3456,8 +3506,8 @@ Resources:
           content:
             Fn::Sub:
             - '{"region": "${v0}", "version": "${v1}", "architecture": "${v2}", "sha256": "${v3}", "ssm": "${v4}", "components":
-              ["worker"], "workerURL": "${WorkerArtifactURL}", "workerSHA256": "${WorkerArtifactSHA256}", "secrets": {"worker":
-              "${v5}", "snapshot": "${v6}", "registration": "${Registration}"}}'
+              ["worker"], "workerURL": "${WorkerArtifactURL}", "workerSHA256": "${WorkerArtifactSHA256}", "workerSecret":
+              "${WorkerSecretArn}", "secrets": {"worker": "${v5}", "snapshot": "${v6}", "registration": "${Registration}"}}'
             - v0:
                 Ref: AWS::Region
               v1:

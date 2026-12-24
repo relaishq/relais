@@ -65,6 +65,7 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | `WorkerArtifactURL` | Optional public HTTPS URL for a raw Linux worker executable. An empty value selects the release worker. |
 | `WorkerArtifactSHA256` | Supply the executable's 64-digit hexadecimal SHA-256 together with its URL. Leave both empty for the release worker. |
 | `WorkerAgent` | Agent registration passed to `-agent`. Start with a letter or digit. Subsequent characters can also include `.`, `_`, `-` and `/`. Defaults to `echo`. |
+| `WorkerSecretArn` | Optional full ARN of your own secret with the settings of a [model-bridge worker](#run-a-model-bridge-worker). Only worker hosts can read it. Empty by default |
 | `Architecture` | `arm64` (Graviton default) or `x86_64` (archive suffix `amd64`) |
 | `ArmInstanceType`, `X86InstanceType` | Defaults `m7g.large` and `m7i.large`; check regional availability and architecture compatibility |
 | `ImageId` | Required explicit **standard AL2023 AMI ID** matching `Architecture`; no default or changing SSM alias |
@@ -309,6 +310,75 @@ The [offline smoke test](../../pkg/controlplane/aws_worker_smoke_test.go) also
 checks that the example returns the caller's Opus payloads after its recording
 and playback delay, and that an echo worker fails the custom-agent check.
 
+### Run a model-bridge worker
+
+A [model bridge](../../docs/adr/0021-realtime-model-bridge.md) connects a call
+to a hosted realtime model. Start from
+[`examples/model-bridge`](../../examples/model-bridge/main.go) in the source of
+the stack's release, and publish the executable as above. Use a release newer
+than `0.5.0`: the source of `0.5.0` has no model bridge.
+
+1. Create a secret in AWS Secrets Manager, in the stack's account and region.
+   Its value is one JSON object. The console's key/value editor writes this form.
+
+   ```json
+   {
+     "RELAIS_MODEL_API_KEY": "YOUR_VENDOR_KEY",
+     "RELAIS_MODEL_ENDPOINT": "https://api.openai.com",
+     "RELAIS_MODEL_ICE_TCP": "1"
+   }
+   ```
+
+   Use the default encryption key `aws/secretsmanager`. The template grants no
+   `kms:Decrypt`, so a worker host cannot read a secret under your own KMS key.
+2. Create the stack with `WorkerArtifactURL`, `WorkerArtifactSHA256`,
+   `WorkerAgent=model` and `WorkerSecretArn`, the full ARN of the secret.
+
+| Name in the secret | Value |
+| --- | --- |
+| `RELAIS_MODEL_API_KEY` | Required. The vendor's key |
+| `RELAIS_MODEL_ENDPOINT` | Required. The vendor's HTTPS origin |
+| `RELAIS_MODEL_ICE_TCP` | `1` sends the media of `openai-gpt-live/v1` over TCP. **Needed on this stack**, unless you use a TURN server |
+| `RELAIS_MODEL_TURN_URL`, `RELAIS_MODEL_TURN_USERNAME`, `RELAIS_MODEL_TURN_CREDENTIAL` | Your own TURN server over TLS on port 443, in place of `RELAIS_MODEL_ICE_TCP` |
+| `RELAIS_MODEL_ADAPTER` | `openai-gpt-live/v1` (default) or `raw-opus-ws/v1`, which needs neither network setting |
+
+**Worker hosts can open only TCP 443 to the internet.** Without
+`RELAIS_MODEL_ICE_TCP` or a TURN server, a GPT-Live session cannot connect, but
+the vendor can bill each attempt.
+
+- **Other names are refused.** So is a value that is empty, or has a space, a
+  quote, a backslash or a character outside ASCII, a name that appears twice, and
+  a secret without the key or the endpoint. The host then starts no
+  worker, and stack creation fails. The cloud-init output log says
+  `worker secret refused`, and never shows the secret. This check stops a wrong
+  name and keeps the secret from replacing a Relais setting or credential.
+- **Access.** Of the stack's roles, only the worker role can read the secret. Boot writes the values to
+  `/run/relais/worker.env` (root, mode 0600). They are in the worker's initial
+  process environment, which root and the worker's own user can read. The
+  support bundle removes the key and the TURN username and credential, except a
+  value shorter than eight characters: use longer ones.
+- **A wrong value** that boot cannot judge, such as `true` for
+  `RELAIS_MODEL_ICE_TCP`, stops the worker with exit code 78. systemd does not
+  retry it, and the journal names the setting without its value.
+- **Split checkpoints.** A model bridge needs `-agent-split-checkpoints`. The
+  launcher adds the flag when the secret holds `RELAIS_MODEL_API_KEY`.
+- **The boot smoke call** opens no model session, so a wrong key does not stop
+  the boot. Place a test call to check the key.
+- **Rotation.** `relais-prepare.service` reads the secret when a host boots, and
+  writes `/run/relais/worker.env`. **A restart of the worker service reuses that
+  file, so it does not read the new key.** Only a host boot or a restart of
+  `relais-prepare.service` does. Keep the old key valid until every worker host
+  has read the new one. If the secret is missing or refused then, that host starts
+  no worker.
+- **Template without this parameter.** An update to such a template removes the
+  worker role's access. A host that already runs keeps the key in its prepared
+  file, also when the worker service restarts. After its next boot, and on every
+  new host, no model-bridge worker starts.
+
+`TestAWSTemplateStartsModelBridge` runs the real boot scripts and the example
+against a fake model on loopback. The live TCP 443 check ran on a developer
+machine. A model bridge on a real AWS worker is **NOT-RUN**.
+
 ## Operator relay prerequisite
 
 When `EnableSessionManager=true`, boot installs `nftables` on `RelayHost` and
@@ -454,7 +524,7 @@ were read 2026-10-19.
 | Instance identity | Exact secret reads |
 | --- | --- |
 | Relay | Relay store password |
-| Worker | Worker store password, snapshot key and worker credential |
+| Worker | Worker store password, snapshot key, worker credential, and your own secret when `WorkerSecretArn` is set |
 | Control | Control store password, snapshot key and worker credential |
 | Signaling | Signaling token |
 | Shared lean host | Control password, snapshot key, worker credential and signaling token |

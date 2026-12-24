@@ -14,9 +14,11 @@ case ${1:-} in
     exec "$bin/relais-relay" "${args[@]}"
     ;;
   worker)
+    # Only a model bridge has this key, and it needs split checkpoints (ADR 0021).
     exec "$bin/relais-worker" -name "$WORKER_NAME" -media "$NODE_PRIVATE:${WORKER_MEDIA_PORT:-24711}" \
       -http "$NODE_PRIVATE:${WORKER_HTTP_PORT:-24701}" -relay-leg "$RELAY_PRIVATE:${RELAY_LEG_PORT:-24781}" \
-      -relay-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}" -control "http://$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" -agent "$WORKER_AGENT"
+      -relay-media "$RELAY_PUBLIC:${RELAY_MEDIA_PORT:-24780}" -control "http://$CONTROL_PRIVATE:${CONTROL_HTTP_PORT:-24710}" -agent "$WORKER_AGENT" \
+      ${RELAIS_MODEL_API_KEY:+-agent-split-checkpoints}
     ;;
   control)
     relays=(-relay "http://$RELAY_PRIVATE:${RELAY_HTTP_PORT:-24700}")

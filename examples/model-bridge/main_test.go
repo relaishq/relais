@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -103,5 +104,36 @@ func TestICETCPReachesATCPCandidate(t *testing.T) {
 			}
 			s.Close()
 		}
+	}
+}
+
+// A wrong setting ends the process with the exit code that its service does not
+// retry, and the error never shows a value: the owner can paste the key into
+// the wrong field.
+func TestWrongSettingIsNotRetried(t *testing.T) {
+	const canary = "canary-model-key-5d21"
+	if os.Getenv("MODEL_BRIDGE_TEST_MAIN") == "1" {
+		os.Args = []string{"model-bridge"}
+		main()
+		return
+	}
+	for name, setting := range map[string]string{
+		"ICE-TCP":  iceTCPEnv + "=true",
+		"TURN":     turnEnv + "URL=turns:turn.example.com:443",
+		"endpoint": "RELAIS_MODEL_ENDPOINT=https://model.example/" + canary,
+		"adapter":  "RELAIS_MODEL_ADAPTER=" + canary,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestWrongSettingIsNotRetried$")
+			cmd.Env = append(os.Environ(), "MODEL_BRIDGE_TEST_MAIN=1", keyEnv+"="+canary, "RELAIS_MODEL_ENDPOINT=https://model.example", setting)
+			out, _ := cmd.CombinedOutput()
+			if code := cmd.ProcessState.ExitCode(); code != 78 {
+				t.Errorf("exit code %d, want 78: %s", code, out)
+			}
+			variable, _, _ := strings.Cut(setting, "=")
+			if text := string(out); !strings.Contains(text, variable) || strings.Contains(text, canary) {
+				t.Errorf("want the name %s and no value: %s", variable, text)
+			}
+		})
 	}
 }

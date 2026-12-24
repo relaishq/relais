@@ -123,6 +123,9 @@ func TestModelBridgeProcess(t *testing.T) {
 		refused(example, []string{"-agent-split-checkpoints"}, []string{"RELAIS_MODEL_API_KEY=" + canaryModelKey, "RELAIS_MODEL_ADAPTER=raw-opus-ws/v1",
 			"RELAIS_MODEL_ENDPOINT=http://127.0.0.1:9", "RELAIS_MODEL_LOOPBACK_TEST=1", "RELAIS_MODEL_TURN_URL=turns:127.0.0.1:9?transport=tcp",
 			"RELAIS_MODEL_TURN_USERNAME=" + canaryTURNUsername, "RELAIS_MODEL_TURN_CREDENTIAL=" + canaryTURNCredential}, "needs no TURN server")
+		// A value that would leave ICE over TCP off by mistake fails at startup.
+		refused(example, []string{"-agent-split-checkpoints"}, []string{"RELAIS_MODEL_API_KEY=" + canaryModelKey, "RELAIS_MODEL_ENDPOINT=https://model.invalid",
+			"RELAIS_MODEL_ICE_TCP=true"}, "RELAIS_MODEL_ICE_TCP must be 0 or 1")
 	})
 	// -version and -help need no key: the support bundle runs -version with
 	// every secret-named variable removed.
