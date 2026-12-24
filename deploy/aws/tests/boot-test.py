@@ -28,6 +28,7 @@ import tarfile
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.request
 
 from template import ROOT, load, resolve
@@ -113,7 +114,7 @@ def installed_unit_text(directory):
 class Trial:
     def __init__(self, args, work):
         self.args, self.work = args, Path(work)
-        self.children, self.logs, self.units, self.reservations = [], {}, [], []
+        self.children, self.logs, self.units, self.undos, self.reservations = [], {}, [], [], []
         self.named_children = {}
         self.passwords = {r: os.urandom(32).hex() for r in ('admin', 'relay', 'worker', 'control', 'token', 'snapshot', 'registration')}
         # EnvironmentFile validation intentionally accepts only generated alphanumeric secrets.
@@ -568,6 +569,131 @@ masterauth {self.passwords['admin']}
             self.wait(relay_workers, 'both workers registered at ' + prefix)
         print('PASS: same unit ExecStart commands boot two relays with standbys; every worker joins both private paths')
 
+    def control_state(self):
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{self.ports["CONTROL_HTTP_PORT"]}/private/health', timeout=2) as response:
+                return json.load(response)['state']
+        except urllib.error.HTTPError as response:
+            return json.load(response)['state']
+        except OSError:
+            return 'no answer'
+
+    def control_get(self, path):
+        with urllib.request.urlopen(f'http://127.0.0.1:{self.ports["CONTROL_HTTP_PORT"]}{path}', timeout=2) as response:
+            return response.read().decode()
+
+    def lease(self):
+        """The store lease gauge that the alert probe reads, as control prints it."""
+        return re.findall(r'^relais_control_store_lease_healthy (\S+)$', self.control_get('/metrics'), re.M)
+
+    def whole(self):
+        """Control serves, holds its store lease, and can place calls on both workers."""
+        status = json.loads(self.control_get('/status'))
+        placeable = {w['name'] for w in status['workers'] or [] if not (w['draining'] or w['recovering'] or w['dead'])}
+        return (self.control_state() == 'serving' and self.lease() == ['1']
+                and placeable == {'w1', 'w2'} and status['pool']['ready_workers'] == 2 and not status['pool']['stale'])
+
+    def shown(self, unit):
+        """The unit's state in systemd. Its start times and Python's monotonic clock are the same clock."""
+        text = subprocess.check_output(['systemctl', 'show', unit, '-p', 'ActiveState,SubState,Result,InactiveExitTimestampMonotonic'], text=True)
+        return dict(line.split('=', 1) for line in text.splitlines())
+
+    def fault(self, name, action, undo, state, units=(), during=lambda: True):
+        """Arm a host timer that undoes the fault, cause it, and then only watch."""
+        self.wait(self.whole, 'healthy before: ' + name, seconds=45)
+        for unit in units:
+            assert self.shown(unit)['ActiveState'] == 'active', unit + ' is not active before ' + name
+        undo_unit = 'relais-test-undo-' + name
+        self.undos.append(undo_unit)
+        start = time.monotonic()
+        # The default timer accuracy is one minute, so a drill must set it. The
+        # service stays after it exits, so that its result can be read.
+        subprocess.run(['systemd-run', '--unit=' + undo_unit, '--remain-after-exit', '--on-active=20s',
+                        '--timer-property=AccuracySec=100ms', *undo], check=True)
+        subprocess.run(action, check=True)
+        self.wait(lambda: self.control_state() == state, name + ' shows ' + state)
+        # A stopped unit stays stopped: Restart=on-failure would act after 5 s.
+        time.sleep(max(0, start + 8 - time.monotonic()))
+        assert self.control_state() == state, name + ' ended before its undo'
+        self.wait(during, name + ' has its effect', seconds=8)
+        for unit in units:
+            active = self.shown(unit)['ActiveState']
+            # A waiting standby exits 1 on a stop, which systemd shows as failed.
+            assert active in ('inactive', 'failed'), unit + ' is ' + active + ' during ' + name
+        # Only a service that ran and succeeded is active and exited.
+        self.wait(lambda: self.shown(undo_unit)['SubState'] == 'exited', 'host timer ran the undo: ' + name, seconds=45)
+        undone = self.shown(undo_unit)
+        ran = int(undone['InactiveExitTimestampMonotonic'])
+        assert undone['Result'] == 'success' and ran >= (start + 20) * 1e6, name + ' ended before its undo'
+        self.wait(self.whole, 'control and both workers are back: ' + name, seconds=45)
+        for unit in units:
+            back = self.shown(unit)
+            assert back['ActiveState'] == 'active', unit + ' is ' + back['ActiveState'] + ' after ' + name
+            assert int(back['InactiveExitTimestampMonotonic']) >= ran, unit + ' started before the undo of ' + name
+        print(f'PASS: fault {name}: control shows {state}; the host timer alone undid it, whole again after {time.monotonic() - start:.0f} s')
+
+    def end_undos(self):
+        """Disarm every undo, and remove the drill's packet filter if one is left."""
+        for undo in self.undos:
+            subprocess.run(['systemctl', 'stop', undo + '.timer', undo + '.service'], capture_output=True, timeout=25)
+        table = ['table', 'inet', 'relais_drill']
+        if self.undos and subprocess.run(['nft', 'list', *table], capture_output=True).returncode == 0:
+            subprocess.run(['nft', 'delete', *table], check=True)
+
+    def bundle(self, name):
+        """A support bundle from this host's real units, journal and control."""
+        out = self.work / (name + '.txt')
+        subprocess.run(['journalctl', '--sync'], check=True)
+        subprocess.run(['/opt/relais/bin/relais-control', 'support-bundle', '-o', str(out),
+                        '-control', f'http://127.0.0.1:{self.ports["CONTROL_HTTP_PORT"]}'], check=True, capture_output=True, timeout=60)
+        return out.read_text()
+
+    def stopped_probe(self):
+        """Stop the shipped alert timer: the bundle's own text must show the cause."""
+        units = ['relais-alerts.timer', 'relais-alerts.service']
+        for unit in units:
+            shutil.copy2(ROOT / 'units' / unit, '/etc/systemd/system/' + unit)
+            self.units.append(unit)
+        dropins = Path('/etc/systemd/system/relais-alerts.service.d')
+        dropins.mkdir(exist_ok=True)
+        # The probe prints its numbers and publishes nothing, also when the timer starts it.
+        (dropins / 'fixture.conf').write_text('[Service]\nEnvironmentFile=' + str(self.work / 'control.env') + '\nExecStart=\n'
+                                              'ExecStart=/usr/bin/python3 -I /opt/relais/boot/alerts.py --dry-run\n')
+        subprocess.run(['systemctl', 'daemon-reload'], check=True)
+        subprocess.run(['systemctl', 'start', *units], check=True)
+        before = self.bundle('probe-running')
+        subprocess.run(['systemctl', 'stop', 'relais-alerts.timer'], check=True)
+        after = self.bundle('probe-stopped')
+        states = [re.findall(r'^relais-alerts\.timer: .*\bActiveState=(\w+)', text, re.M) for text in (before, after)]
+        assert states == [['active'], ['inactive']], 'the bundle shows the alert timer as ' + str(states)
+        assert all('"ProbeHeartbeat"' in text for text in (before, after)), 'the bundle has no output of the alert probe'
+        print('PASS: fault alert-timer: the support bundle shows the stopped timer and the last probe output')
+
+    def faults(self):
+        """The fault drill's host actions, on the real units and one real packet filter."""
+        def stopped(name, state, *services, before_start=()):
+            units = ['relais-test-' + service + '.service' for service in services]
+            undo = ' && '.join([*before_start, shlex.join(['systemctl', 'start', *units])])
+            self.fault(name, ['systemctl', 'stop', *units], ['/bin/sh', '-c', undo], state, units)
+        stopped('relay-host', 'relay_redundancy_missing', 'relay-two', 'relay-two-standby')
+        # A stopped worker has drained, and control keeps that mark for the same
+        # worker until /replace. A start alone never brings it back.
+        control = f'http://127.0.0.1:{self.ports["CONTROL_HTTP_PORT"]}/private/workers/'
+        stopped('workers', 'control_unavailable', 'worker', 'worker-two',
+                before_start=['curl -fsS -X POST ' + control + name + '/replace' for name in ('w1', 'w2')])
+        stopped('control', 'no answer', 'control')
+        # Drop only control's packets to the store; open connections stay open.
+        rules = self.work / 'store-drop.nft'
+        ports = self.seed.replace('127.0.0.1:', '')
+        rules.write_text('table inet relais_drill {\nchain output {\ntype filter hook output priority 0;\n'
+                         'meta skuid "relais-control" tcp dport { ' + ports + ' } counter drop\n}\n}\n')
+        def dropped():
+            table = subprocess.check_output(['nft', 'list', 'table', 'inet', 'relais_drill'], text=True)
+            return int(re.search(r'counter packets (\d+)', table)[1]) > 0 and self.lease() == ['0']
+        self.fault('store-drop', ['nft', '-f', str(rules)], ['nft', 'delete', 'table', 'inet', 'relais_drill'],
+                   'control_unavailable', during=dropped)
+        self.stopped_probe()
+
     def get_certificate(self):
         try:
             return ssl.get_server_certificate(('127.0.0.1', self.ports['SIGNAL_PORT']), timeout=1)
@@ -698,9 +824,16 @@ masterauth {self.passwords['admin']}
         print('Redacted failure report: ' + str(path), flush=True)
 
     def close(self):
+        try:
+            # First: an armed undo would start the units that teardown stops.
+            self.end_undos()
+        finally:
+            self.teardown()
+
+    def teardown(self):
         unit_order = ['relais-test-' + n + '.service' for n in
                       ('signal', 'worker-two', 'worker', 'control', 'relay-two-standby', 'relay-two', 'relay-standby', 'relay')]
-        for unit in unit_order + ['relais-prepare.service']:
+        for unit in unit_order + ['relais-alerts.timer', 'relais-alerts.service', 'relais-prepare.service']:
             if unit in self.units:
                 subprocess.run(['systemctl', 'stop', unit], capture_output=True, timeout=25)
                 result = subprocess.run(['journalctl', '--unit', unit, '--no-pager', '--output=cat'], capture_output=True)
@@ -758,6 +891,9 @@ def main():
         trial.role_images()
         stage = 'services'
         trial.services()
+        if args.systemd and not args.mutation:
+            stage = 'faults'
+            trial.faults()
         stage = 'call'
         trial.call()
     except Exception as exc:
