@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -91,6 +92,27 @@ func RefreshRedisClusterState(client *redis.ClusterClient) (stop func()) {
 	return func() { once.Do(func() { close(done); <-exited }) }
 }
 
+type clusterSlotsLoadedKey struct{}
+
+// ReloadRedisClusterState reloads the slot map before it returns. ReloadState
+// only schedules a reload, and ForEachMaster hides a failed one: it falls back
+// to the cached map and returns nil. So redisClusterSlotsHook records whether
+// this call's own context received a usable CLUSTER SLOTS reply.
+func ReloadRedisClusterState(ctx context.Context, client *redis.ClusterClient) error {
+	var loaded atomic.Bool
+	ctx = context.WithValue(ctx, clusterSlotsLoadedKey{}, &loaded)
+	if err := client.ForEachMaster(ctx, func(context.Context, *redis.Client) error { return nil }); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !loaded.Load() {
+		return errors.New("redis cluster discovery: no source returned a slot map")
+	}
+	return nil
+}
+
 // IsRedisDialError reports a failed connection attempt. The driver opens a
 // connection before it writes any command bytes, so the command did not run.
 // TLS handshake failures and errors on an established connection use other
@@ -137,6 +159,10 @@ func (redisClusterSlotsHook) ProcessHook(next redis.ProcessHook) redis.ProcessHo
 		}
 		if slots, ok := cmd.(*redis.ClusterSlotsCmd); ok && len(slots.Val()) == 0 {
 			return errors.New("redis cluster discovery: empty CLUSTER SLOTS reply")
+		} else if ok {
+			if loaded, ok := ctx.Value(clusterSlotsLoadedKey{}).(*atomic.Bool); ok {
+				loaded.Store(true)
+			}
 		}
 		return nil
 	}

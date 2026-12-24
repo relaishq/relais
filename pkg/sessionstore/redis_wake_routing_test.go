@@ -17,10 +17,10 @@ import (
 )
 
 // Exercise go-redis's typed redirects and slot discovery over in-memory RESP
-// connections. During ASK migration the importer owns no advertised slots.
+// connections. TestPlannedMoveStoreCommandsFollowMoved covers MOVED. During ASK migration the importer owns no advertised slots.
 func TestWakeIngressAfterIdleSlotChange(t *testing.T) {
 	const old, next = "old.invalid:1234", "next.invalid:1234"
-	for _, fault := range []string{"dial", "MOVED", "ASK"} {
+	for _, fault := range []string{"dial", "ASK"} {
 		t.Run(fault, func(t *testing.T) {
 			var discovers, oldAttempts, accepted atomic.Int32
 			opts := storage.RedisClusterOptions(&redis.UniversalOptions{
@@ -44,6 +44,7 @@ func TestWakeIngressAfterIdleSlotChange(t *testing.T) {
 			}
 			client := redis.NewClusterClient(opts)
 			defer client.Close()
+			client.AddHook(redisMovedHook{client: client})
 			routed := &countScriptsHook{}
 			client.AddHook(routed)
 			ingress := &RedisWakeIngress{store: &Redis{client: client, prefix: "wake:"}}
