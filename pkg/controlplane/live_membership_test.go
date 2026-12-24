@@ -445,7 +445,7 @@ func TestInterruptedPublicEndWithoutStoredLeasePreservesReclaimedID(t *testing.T
 		require.NoError(t, w.EndSession(w.reply.ID))
 		next, err := store.Claim(ctx, w.reply.ID, w.OwnerID(), time.Minute)
 		require.NoError(t, err)
-		_, err = p.finishPublicEnd(ctx, ending, storedEndReason(ending))
+		_, err = p.finishPublicEnd(ctx, ending)
 		require.ErrorIs(t, err, mediaworker.ErrCreateFailed)
 		current, err := store.Get(ctx, next.SessionID)
 		require.NoError(t, err)

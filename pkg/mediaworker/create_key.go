@@ -305,7 +305,8 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 	refused := errors.Is(err, ErrDraining) || errors.Is(err, ErrUnsupportedOffer)
 	if err != nil && (errors.Is(err, privateapi.ErrUncertain) || !refused) {
 		// Control learns only create_failed, so the cause is named here.
-		c.failures.Print("warning: session create failed reason=" + createFailureReason(err))
+		cause := createFailureReason(err)
+		defer func() { c.failures.Print("warning: session create failed reason=" + cause) }() // after the reply is stored
 		err = fmt.Errorf("%w: %v", ErrCreateFailed, err)
 	}
 	reply := CreateReply{ID: id, Answer: answer, Lease: lease}

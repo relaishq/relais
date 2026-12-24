@@ -599,7 +599,7 @@ call IDs.
 | `RelayRedundancyMissingAlarm` | Calls work, but at least one ready worker has only one usable relay, so its calls cannot survive losing that relay. Other workers may still have both | `RelayRedundancy` is 0 in the last 15 samples | 15–17 min | Look at both relay hosts in EC2 and their `relais-relay` journals, then at the worker journals. If you drained a relay on purpose, end the drain. With a custom worker this alarm does not exist, because there is one relay |
 | `CallSetupFailuresAlarm` | Callers reach Relais, but their calls do not start | `CallSetupFailures15m` is 5 or more | 1–3 min after the fifth failure | On the control host, look for `call setup failed` in the `relais-control` journal or the support bundle, and read the line's `reason` in [the table below](#why-a-call-setup-failed). After a worker change, suspect the new worker first |
 | `CapacityRefusalsAlarm` | New calls are refused with 503 `at_capacity`, because no worker that they may use has room below `WorkerCallCap`. Calls in progress continue | `CapacityRefusalMinutes` is 15 or more | 15–18 min after the first refusal; later when callers try rarely | In control's `/status`, compare `pool.demand` with `pool.worker_call_cap` and `pool.ready_workers`. If a worker is missing or draining, bring it back first. If long or forgotten calls hold the slots, end them. Otherwise you need more room: a higher `WorkerCallCap` needs a load test first, and this template has a fixed number of workers. If there is free room, your backend may ask for one full worker (`POST /calls?worker=`): stop doing that. Or control's create journal is full: read the `relais-control` journal |
-| `AlertSignalMissingAlarm` | The probe or the control host is gone, so the other alarms see nothing | No `ProbeHeartbeat` for 6 minutes | about 7–11 min | Look at the control host's EC2 status. If it runs, read its support bundle, or run `systemctl status relais-alerts.timer` and `journalctl -u relais-alerts.service`. In the bundle's `processes` section `relais-alerts.timer` must show `ActiveState=active`; if it does not, run `sudo systemctl enable --now relais-alerts.timer`. If it does, look for lines with `relais-alerts:` in the `alerts` log: `publish failed`, `publish timed out` or `publish command unavailable` names the cause |
+| `AlertSignalMissingAlarm` | The probe or the control host is gone, so the other alarms see nothing | No `ProbeHeartbeat` for 6 minutes | about 7–11 min | Look at the control host's EC2 status. If it runs, read its support bundle, or run `systemctl status relais-alerts.timer` and `journalctl -u relais-alerts.service`. In the bundle's `processes` section `relais-alerts.timer` must show `ActiveState=active`; if it does not, run `sudo systemctl enable --now relais-alerts.timer`. `not installed` means that this host was created without alerts: see [Turn alerts on or off](#turn-alerts-on-or-off). If it does, look for lines with `relais-alerts:` in the `alerts` log: `publish failed`, `publish timed out` or `publish command unavailable` names the cause |
 
 Reading a journal or restarting a service needs a shell on the host. The hosts have none by
 default: create the stack with `EnableSessionManager=true` if you want one.
@@ -695,17 +695,16 @@ The lines hold no offer, key, call ID or error text.
 | `unsupported` | The worker refused the offer. Signaling refuses offers that no worker supports before control counts them, so look at this worker's own limits: for example, a model bridge needs Opus audio |
 | `draining`, `capacity` | The worker was draining, or its table of recent creates was full |
 | `not_sent` | Control could not hand the call to the worker, or the worker refused control's authority |
-| `expired`, `conflict` | The attempt reached the worker too late, or for another worker process or offer |
+| `expired`, `conflict` | The attempt was too old before the worker could take it, or it was for another worker process or offer |
 | `relay_unsupported`, `relay_confirmation` | The worker does not support the relay change that the caller asked for, or control could not confirm it |
 | `call_ended`, `answer_size` | The new call ended or changed owner before the answer, or the answer was empty or too large |
-| `ended_by_control` | An earlier request or control process ended the call; its own line has the reason |
 
 | Reason in the `relais-worker` journal | Meaning |
 | --- | --- |
 | `store` | The worker could not write to the session store: check its network path and store credentials |
 | `agent` | The agent could not start or save its first state |
-| `carrier`, `no_carrier_candidate` | The TURN allocation failed, or the offer had no address that TURN can reach |
-| `relay_unsupported` | The worker does not have the relay slot that control chose |
+| `carrier`, `no_carrier_candidate` | The TURN allocation or its permission failed, or the offer had no address that TURN can reach |
+| `relay_unsupported` | The worker does not have the relay slot that control chose, or its store cannot record it |
 | `not_ready`, `closed` | The worker had no link to control, or was stopping |
 | `internal` | Another failure inside the worker |
 
