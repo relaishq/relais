@@ -22,12 +22,14 @@ DEFAULTS = {
     'WorkerSecretArn': '',
     'Architecture': 'arm64', 'ArmInstanceType': 'm7g.large', 'X86InstanceType': 'm7i.large',
     'EnableSessionManager': 'false', 'EnableDefaultAlarms': 'true', 'AlertEmail': '', 'AlertTopicArn': '',
+    'CheckCallURL': '',
     'WorkerCallCap': '2', 'SignalRateLimit': '100',
 }
-# preview.yaml's AllowedPattern of each alert destination.
+# preview.yaml's AllowedPattern of each alert setting.
 ALERT_PATTERNS = {
     'AlertEmail': r'([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)?',
     'AlertTopicArn': r'(arn:[a-z-]+:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]{1,256})?',
+    'CheckCallURL': r'(https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/calls)?',
 }
 REQUIRED = ('ReleaseVersion', 'ArchiveSHA256', 'CertificateArn', 'ImageId')
 VALKEY_VERSION, VALKEY_FAMILY = '9.0', 'valkey9'
@@ -303,6 +305,16 @@ class Preflight:
                           'set AlertEmail or AlertTopicArn')
         return 'alerts have a destination'
 
+    def check_test_call(self):
+        if not self.p['CheckCallURL']:
+            return 'the scheduled test call is off'
+        if self.p['EnableDefaultAlarms'] != 'true':
+            raise Finding('FAIL', 'the template refuses CheckCallURL with EnableDefaultAlarms=false', 'leave CheckCallURL empty')
+        if self.p['ReleaseVersion'] == '0.5.0':
+            raise Finding('FAIL', 'the template refuses CheckCallURL with ReleaseVersion 0.5.0, which has no check command',
+                          'leave CheckCallURL empty or use a newer release')
+        return 'the scheduled test call has alarms and a release that supports it'
+
     def check_region_tested(self):
         if self.region not in TESTED_REGIONS:
             raise Finding('WARN', 'region %s has not been tested by the project; the checks below still apply'
@@ -546,6 +558,7 @@ class Preflight:
 
     CHECKS = (
         ('stack.name', check_stack_name), ('alerts.destination', check_alerts),
+        ('alerts.test-call', check_test_call),
         ('region.tested', check_region_tested), ('region.zones', check_zones),
         ('region.instance-type', check_instance_type), ('region.valkey', check_valkey),
         ('region.certificate', check_certificate), ('version.release', check_release),

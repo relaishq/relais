@@ -81,6 +81,12 @@ Parameters:
     AllowedPattern: (arn:[a-z-]+:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]{1,256})?
     Description: Existing standard SNS topic in this region for the alarms. Leave empty with AlertEmail. With neither, alarms
       notify nobody.
+  CheckCallURL:
+    Type: String
+    Default: ''
+    AllowedPattern: (https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/calls)?
+    Description: Your public calls URL, for example https://calls.example.org/calls. Places a real test call there every 5
+      minutes and alerts when it fails. Empty means off. The signaling token is sent to this host.
   WorkerCallCap:
     Type: Number
     Default: 2
@@ -128,6 +134,22 @@ Rules:
           - Ref: AlertTopicArn
           - ''
       AssertDescription: Supply AlertEmail or AlertTopicArn, not both.
+  CheckCallSupport:
+    Assertions:
+    - Assert:
+        Fn::Or:
+        - Fn::Equals:
+          - Ref: CheckCallURL
+          - ''
+        - Fn::And:
+          - Fn::Equals:
+            - Ref: EnableDefaultAlarms
+            - 'true'
+          - Fn::Not:
+            - Fn::Equals:
+              - Ref: ReleaseVersion
+              - 0.5.0
+      AssertDescription: CheckCallURL needs EnableDefaultAlarms=true and a ReleaseVersion newer than 0.5.0.
 Conditions:
   WorkerSecret:
     Fn::Not:
@@ -177,6 +199,11 @@ Conditions:
     Fn::Not:
     - Fn::Equals:
       - Ref: AlertTopicArn
+      - ''
+  CheckCalls:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: CheckCallURL
       - ''
 Resources:
   Vpc:
@@ -3814,6 +3841,240 @@ Resources:
       TreatMissingData: breaching
       WarmUpConfiguration:
         WarmUpPeriodDurationInMinutes: 15
+      AlarmActions:
+        Fn::If:
+        - EmailAlerts
+        - - Ref: AlertTopic
+        - Fn::If:
+          - ExistingAlertTopic
+          - - Ref: AlertTopicArn
+          - Ref: AWS::NoValue
+      OKActions:
+        Fn::If:
+        - EmailAlerts
+        - - Ref: AlertTopic
+        - Fn::If:
+          - ExistingAlertTopic
+          - - Ref: AlertTopicArn
+          - Ref: AWS::NoValue
+  CheckCallLog:
+    Type: AWS::Logs::LogGroup
+    Condition: CheckCalls
+    Properties:
+      RetentionInDays: 14
+  CheckCallRole:
+    Type: AWS::IAM::Role
+    Condition: CheckCalls
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      Policies:
+      - PolicyName: CheckOnly
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action:
+            - secretsmanager:GetSecretValue
+            Resource:
+            - Ref: SignalToken
+          - Effect: Allow
+            Action:
+            - logs:CreateLogStream
+            - logs:PutLogEvents
+            Resource:
+            - Fn::GetAtt:
+              - CheckCallLog
+              - Arn
+          - Effect: Allow
+            Action:
+            - cloudwatch:PutMetricData
+            Resource: '*'
+            Condition:
+              StringEquals:
+                cloudwatch:namespace: Relais
+      RoleName:
+        Fn::Sub: ${AWS::StackName}-check
+  CheckCallFunction:
+    Type: AWS::Lambda::Function
+    Condition: CheckCalls
+    Properties:
+      Description: Places one real test call with relais-load check
+      Runtime: python3.13
+      Architectures:
+      - Ref: Architecture
+      Handler: index.handler
+      Role:
+        Fn::GetAtt:
+        - CheckCallRole
+        - Arn
+      MemorySize: 512
+      Timeout: 240
+      LoggingConfig:
+        LogGroup:
+          Ref: CheckCallLog
+      Environment:
+        Variables:
+          ARCHIVE_URL:
+            Fn::Sub:
+            - https://github.com/relaishq/relais/releases/download/v${ReleaseVersion}/relais_${ReleaseVersion}_linux_${Arch}.tar.gz
+            - Arch:
+                Fn::If:
+                - Arm
+                - arm64
+                - amd64
+          ARCHIVE_SHA256:
+            Ref: ArchiveSHA256
+          CHECK_URL:
+            Ref: CheckCallURL
+          EXPECT:
+            Fn::If:
+            - RelaySet
+            - echo
+            - connected
+          STACK:
+            Ref: AWS::StackName
+          TOKEN_SECRET:
+            Ref: SignalToken
+      Code:
+        ZipFile: |
+          """Place one real test call with the release's own relais-load check and publish the step that failed."""
+          import hashlib
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tarfile
+          import tempfile
+          import urllib.request
+          from datetime import datetime, timezone
+
+          import boto3
+
+          # The published number is the position here; CheckCallAlarm's text lists the same numbers.
+          STEPS = ('pass', 'dns', 'connect', 'certificate', 'create', 'udp_path', 'encryption', 'media', 'hangup')
+          NOT_CHECKED = 9
+          FULL = -1  # CapacityRefusalsAlarm owns a full pool
+
+
+          def program():
+              """Return relais-load from the verified archive. A warm environment still has it."""
+              url, digest = os.environ['ARCHIVE_URL'], os.environ['ARCHIVE_SHA256']
+              path = os.path.join(tempfile.gettempdir(), 'relais-load-' + digest)
+              if os.path.exists(path):
+                  return path
+              with tempfile.TemporaryFile() as archive:
+                  with urllib.request.urlopen(url, timeout=20) as reply:
+                      shutil.copyfileobj(reply, archive)
+                  archive.seek(0)
+                  if hashlib.file_digest(archive, 'sha256').hexdigest() != digest:
+                      raise RuntimeError('the archive does not match ArchiveSHA256')
+                  archive.seek(0)
+                  member = url.rsplit('/', 1)[1].removesuffix('.tar.gz') + '/relais-load'
+                  with tarfile.open(fileobj=archive, mode='r:gz') as tar, open(path + '.new', 'wb') as output:
+                      shutil.copyfileobj(tar.extractfile(member), output)
+              os.chmod(path + '.new', 0o700)
+              os.rename(path + '.new', path)
+              return path
+
+
+          def check():
+              load = program()
+              secret = boto3.client('secretsmanager').get_secret_value(SecretId=os.environ['TOKEN_SECRET'])
+              with tempfile.TemporaryFile('w') as token:  # it has no name, so a crash leaves nothing in /tmp
+                  token.write(secret['SecretString'])
+                  token.seek(0)
+                  # /dev/fd is not certain to exist on Lambda; macOS, for the tests, has only that.
+                  descriptors = '/proc/self/fd' if os.path.isdir('/proc/self/fd') else '/dev/fd'
+                  # The check ends itself within 59 s. It gets none of this function's credentials.
+                  run = subprocess.run([load, 'check', '-signaling', os.environ['CHECK_URL'], '-expect', os.environ['EXPECT'],
+                                        '-bearer-token-file', '%s/%d' % (descriptors, token.fileno())], pass_fds=[token.fileno()],
+                                       env={}, capture_output=True, text=True, timeout=75)
+              # Exit code 1 is no proof of a failed call: a release without check exits 1 too.
+              if not run.stdout:
+                  raise RuntimeError('relais-load gave no result line; releases up to 0.5.0 have no check')
+              return json.loads(run.stdout)
+
+
+          def handler(event, context):
+              step = NOT_CHECKED
+              # The scheduled time keeps a delayed or repeated run in its own 5 minutes. A run by hand has none.
+              when = datetime.fromisoformat(event['time']) if event and 'time' in event else datetime.now(timezone.utc)
+              try:
+                  result = check()
+                  print(json.dumps(result))
+                  if result['result'] == 'fail':
+                      step = STEPS.index(result['step'])
+                  else:
+                      step = {'pass': 0, 'full': FULL, 'error': NOT_CHECKED}[result['result']]
+              except Exception as error:  # a broken checker is a result too
+                  print('not checked:', error if type(error) is RuntimeError else type(error).__name__)
+              boto3.client('cloudwatch').put_metric_data(Namespace='Relais', MetricData=[{
+                  'MetricName': 'CheckCallFailedStep', 'Timestamp': when, 'Value': step,
+                  'Dimensions': [{'Name': 'Stack', 'Value': os.environ['STACK']}]}])
+  CheckCallInvokes:
+    Type: AWS::Lambda::EventInvokeConfig
+    Condition: CheckCalls
+    Properties:
+      FunctionName:
+        Ref: CheckCallFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: 60
+  CheckCallSchedule:
+    Type: AWS::Events::Rule
+    Condition: CheckCalls
+    Properties:
+      ScheduleExpression: cron(2/5 * * * ? *)
+      Targets:
+      - Id: check
+        Arn:
+          Fn::GetAtt:
+          - CheckCallFunction
+          - Arn
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+          MaximumEventAgeInSeconds: 60
+  CheckCallPermission:
+    Type: AWS::Lambda::Permission
+    Condition: CheckCalls
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName:
+        Ref: CheckCallFunction
+      Principal: events.amazonaws.com
+      SourceArn:
+        Fn::GetAtt:
+        - CheckCallSchedule
+        - Arn
+  CheckCallAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CheckCalls
+    DependsOn: WorkerPool
+    Properties:
+      AlarmDescription: 'Relais: the scheduled test call failed in 2 of its last 4 runs. The number in this message is the
+        failed step: 1 dns, 2 connect, 3 certificate, 4 create, 5 udp_path, 6 encryption, 7 media, 8 hangup. 9 means that
+        the check itself did not work, which is no proof of an outage. No number means that no run reported. What to do: https://github.com/relaishq/relais/blob/main/deploy/aws/README.md#scheduled-test-call'
+      Namespace: Relais
+      MetricName: CheckCallFailedStep
+      Dimensions:
+      - Name: Stack
+        Value:
+          Ref: AWS::StackName
+      Statistic: Maximum
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 1
+      Period: 300
+      EvaluationPeriods: 4
+      DatapointsToAlarm: 2
+      TreatMissingData: breaching
+      WarmUpConfiguration:
+        WarmUpPeriodDurationInMinutes: 30
       AlarmActions:
         Fn::If:
         - EmailAlerts

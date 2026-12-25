@@ -117,6 +117,12 @@ one call slot. If a scheduler kills the check with `SIGKILL`, the same 30 s appl
   ([alarms](../deploy/aws/README.md)) 15 to 18 minutes after the first refusal,
   even if no real caller was refused.
 
+### AWS template
+
+The [AWS template](../deploy/aws/README.md#scheduled-test-call) can run this check every
+5 minutes and alert you. It is off by default: set `CheckCallURL`. It looks from inside
+AWS, so it does not replace a check from another network.
+
 ### cron
 
 Cron sends mail when a job prints something. This line prints only when the check

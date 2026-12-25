@@ -268,6 +268,23 @@ class PreflightTest(unittest.TestCase):
             self.params.update(AlertEmail=email, AlertTopicArn=arn)
             self.expect('alerts.destination', 'FAIL', 'template refuses')
 
+    def test_scheduled_calls_the_template_refuses_fail(self):
+        self.expect('alerts.test-call', 'PASS', 'is off')
+        self.params['CheckCallURL'] = 'https://calls.example.org/calls'
+        for release, alarms, status, text in (
+                ('0.6.0', 'true', 'PASS', 'a release that supports it'),
+                ('0.5.0', 'true', 'FAIL', 'template refuses CheckCallURL with ReleaseVersion 0.5.0'),
+                ('0.6.0', 'false', 'FAIL', 'template refuses CheckCallURL with EnableDefaultAlarms=false')):
+            self.params.update(ReleaseVersion=release, EnableDefaultAlarms=alarms)
+            result = self.run_preflight()[1]['alerts.test-call']
+            self.assertEqual(result[0], status)
+            self.assertIn(text, result[1])
+        for url in ('http://calls.example.org/calls', 'https://calls.example.org/calls/'):
+            self.params['CheckCallURL'] = url
+            result = self.run_preflight()[1]['alerts.destination']
+            self.assertEqual(result[0], 'FAIL')
+            self.assertIn('CheckCallURL is not valid', result[1])
+
     def test_custom_agent_without_artifact_uses_one_relay(self):
         self.params['WorkerAgent'] = 'delayed-loopback/v1'
         code, results = self.run_preflight()
