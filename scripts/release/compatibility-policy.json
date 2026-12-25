@@ -4,6 +4,7 @@
   "oldest_rollback": "0.5.0",
   "tested_peers": [
     "0.5.0",
+    "0.6.0",
     "self"
   ]
 }
