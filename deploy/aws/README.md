@@ -188,7 +188,7 @@ argument each.
 | --- | --- | --- |
 | `stack.name` | The name | 1–24 lowercase letters, digits and single hyphens, starting with a letter |
 | `alerts.destination` | `EnableDefaultAlarms`, `AlertEmail`, `AlertTopicArn` | `WARN` when alarms are on and would notify nobody |
-| `alerts.test-call` | `CheckCallURL`, `EnableDefaultAlarms`, `ReleaseVersion` | The [scheduled test call](#scheduled-test-call) is off, or its alarms are on and the release is newer than 0.5.0 |
+| `alerts.test-call` | `CheckCallURL`, `EnableDefaultAlarms`, `ReleaseVersion` | The [scheduled test call](#scheduled-test-call) is off, or its alarms are on and the release is newer than 0.6.0 |
 | `region.tested` | The region | `WARN` outside the tested regions (now only `us-east-1`); the checks below still decide |
 | `region.zones` | Zones and default subnets | At least two zones for `Fn::GetAZs` to select |
 | `region.instance-type` | The selected instance type and its zone offerings | Matches `Architecture`, supports automatic recovery and is offered in the expected zones |
@@ -787,9 +787,10 @@ function, its role, schedule, alarm and log.
 
 It needs all of these:
 
-- **A `ReleaseVersion` newer than 0.5.0.** Release 0.5.0 has no `check` command, so the
-  template refuses it together with `CheckCallURL`. **Before a rollback to 0.5.0, first
-  turn the test call off**, with an empty `CheckCallURL`.
+- **A `ReleaseVersion` newer than 0.6.0.** Release 0.5.0 has no `check` command, and the
+  one in 0.6.0 cannot place a call through the load balancer. The template refuses both
+  together with `CheckCallURL`. **Before a rollback to one of them, first turn the test
+  call off**, with an empty `CheckCallURL`.
 - **`EnableDefaultAlarms=true`.** The template refuses `CheckCallURL` without it. For a stack
   [created with `false`](#turn-alerts-on-or-off), run the command yourself.
 - **A certificate that public clients trust.** A self-signed certificate that you
@@ -1310,7 +1311,7 @@ reads have a 10-second deadline per binary before installation can proceed.
 Rollback applies the same check to a fresh running inventory. It conservatively
 retains formats that running builds can continue, even with new admission off.
 If the [scheduled test call](#scheduled-test-call) is on, set `CheckCallURL` to empty
-before a rollback to 0.5.0: the template refuses the two together.
+before a rollback to 0.6.0 or 0.5.0: the template refuses them together.
 The checker refuses a rollback across an unreadable state format or incomplete lifecycle;
 CloudFormation rollback cannot undo agent working/history writes. There is no
 downconversion, truncation, stale legacy checkpoint fallback or force flag. Going

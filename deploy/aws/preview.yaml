@@ -149,7 +149,11 @@ Rules:
             - Fn::Equals:
               - Ref: ReleaseVersion
               - 0.5.0
-      AssertDescription: CheckCallURL needs EnableDefaultAlarms=true and a ReleaseVersion newer than 0.5.0.
+          - Fn::Not:
+            - Fn::Equals:
+              - Ref: ReleaseVersion
+              - 0.6.0
+      AssertDescription: CheckCallURL needs EnableDefaultAlarms=true and a ReleaseVersion newer than 0.6.0.
 Conditions:
   WorkerSecret:
     Fn::Not:

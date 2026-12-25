@@ -186,7 +186,7 @@ def check_test_call(template):
     assert not any(re.fullmatch(parameter['AllowedPattern'], s) for s in (
         'http://calls.example.org/calls', 'https://calls.example.org', 'https://user@calls.example.org/calls',
         'https://localhost/calls', url + '?a=b', url + '/', url + '\n', 'https://calls.example.org:8443/calls'))
-    for refused in ({'EnableDefaultAlarms': 'false'}, {'ReleaseVersion': '0.5.0'}):
+    for refused in ({'EnableDefaultAlarms': 'false'}, {'ReleaseVersion': '0.5.0'}, {'ReleaseVersion': '0.6.0'}):
         resolve(template, **refused)
         try:
             resolve(template, CheckCallURL=url, **refused)
@@ -196,7 +196,7 @@ def check_test_call(template):
     custom = {'WorkerArtifactURL': 'https://artifacts.example.org/worker', 'WorkerArtifactSHA256': 'a' * 64}
     for profile, arch, worker, expect in [(p, *rest) for p in ('lean', 'resilience') for rest in (
             ('arm64', {}, 'echo'), ('x86_64', custom, 'connected'), ('arm64', {'WorkerAgent': 'demo'}, 'connected'))]:
-        chosen = {'ReleaseVersion': '0.6.0', 'ArchiveSHA256': 'b' * 64, 'AlertEmail': 'ops@example.org', **worker}
+        chosen = {'ReleaseVersion': '0.6.1', 'ArchiveSHA256': 'b' * 64, 'AlertEmail': 'ops@example.org', **worker}
         base = resolve(template, profile, arch, **chosen)
         given = resolve(template, profile, arch, CheckCallURL=url, **chosen)
         assert {n: r['Type'] for n, r in given.items() if n not in base} == CHECK_CALL
@@ -211,10 +211,10 @@ def check_test_call(template):
         assert 'VpcConfig' not in function, 'a function inside the VPC would not use the public path'
         assert function['Role'] == 'CheckCallRole.Arn' and function['LoggingConfig'] == {'LogGroup': 'CheckCallLog'}
         assert function['Architectures'] == [arch] and function['Handler'] == 'index.handler'
-        archive = 'relais_0.6.0_linux_%s.tar.gz' % ('arm64' if arch == 'arm64' else 'amd64')
+        archive = 'relais_0.6.1_linux_%s.tar.gz' % ('arm64' if arch == 'arm64' else 'amd64')
         # Ref of a secret is its ARN, not its value.
         assert function['Environment']['Variables'] == {
-            'ARCHIVE_URL': 'https://github.com/relaishq/relais/releases/download/v0.6.0/' + archive,
+            'ARCHIVE_URL': 'https://github.com/relaishq/relais/releases/download/v0.6.1/' + archive,
             'ARCHIVE_SHA256': 'b' * 64, 'CHECK_URL': url, 'EXPECT': expect, 'STACK': 'relais-offline', 'TOKEN_SECRET': 'SignalToken'}
         assert '{{resolve:' not in json.dumps(p)
         # Two runs never overlap, and a failed run is not repeated: each run is a real call.
@@ -561,7 +561,8 @@ def regression_tests(template):
         ('test_call_url_https_only', lambda t: t['Parameters']['CheckCallURL'].update(AllowedPattern='(https?://.*/calls)?')),
         ('test_call_needs_support', lambda t: t['Rules'].pop('CheckCallSupport')),
         ('test_call_needs_alarms', lambda t: t['Rules']['CheckCallSupport']['Assertions'][0]['Assert']['Fn::Or'][1]['Fn::And'].__setitem__(0, {'Fn::Equals': ['', '']})),
-        ('test_call_needs_newer_release', lambda t: t['Rules']['CheckCallSupport']['Assertions'][0]['Assert']['Fn::Or'][1]['Fn::And'].__setitem__(1, {'Fn::Equals': ['', '']})),
+        ('test_call_needs_a_release_with_check', lambda t: t['Rules']['CheckCallSupport']['Assertions'][0]['Assert']['Fn::Or'][1]['Fn::And'].__setitem__(1, {'Fn::Equals': ['', '']})),
+        ('test_call_needs_newer_release', lambda t: t['Rules']['CheckCallSupport']['Assertions'][0]['Assert']['Fn::Or'][1]['Fn::And'].__setitem__(2, {'Fn::Equals': ['', '']})),
         *(('no_' + name + '_by_default', lambda t, name=name: t['Resources'][name].pop('Condition')) for name in CHECK_CALL),
         ('test_call_one_secret', lambda t: check_statements(t)[0]['Resource'].append({'Ref': 'SnapshotKey'})),
         ('test_call_own_log', lambda t: check_statements(t)[1].update(Resource='*')),

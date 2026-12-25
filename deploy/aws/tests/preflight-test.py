@@ -272,9 +272,10 @@ class PreflightTest(unittest.TestCase):
         self.expect('alerts.test-call', 'PASS', 'is off')
         self.params['CheckCallURL'] = 'https://calls.example.org/calls'
         for release, alarms, status, text in (
-                ('0.6.0', 'true', 'PASS', 'a release that supports it'),
-                ('0.5.0', 'true', 'FAIL', 'template refuses CheckCallURL with ReleaseVersion 0.5.0'),
-                ('0.6.0', 'false', 'FAIL', 'template refuses CheckCallURL with EnableDefaultAlarms=false')):
+                ('0.6.1', 'true', 'PASS', 'a release that supports it'),
+                ('0.5.0', 'true', 'FAIL', 'template refuses CheckCallURL with ReleaseVersion 0.5.0 and 0.6.0'),
+                ('0.6.0', 'true', 'FAIL', 'template refuses CheckCallURL with ReleaseVersion 0.5.0 and 0.6.0'),
+                ('0.6.1', 'false', 'FAIL', 'template refuses CheckCallURL with EnableDefaultAlarms=false')):
             self.params.update(ReleaseVersion=release, EnableDefaultAlarms=alarms)
             result = self.run_preflight()[1]['alerts.test-call']
             self.assertEqual(result[0], status)

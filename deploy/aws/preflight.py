@@ -310,8 +310,8 @@ class Preflight:
             return 'the scheduled test call is off'
         if self.p['EnableDefaultAlarms'] != 'true':
             raise Finding('FAIL', 'the template refuses CheckCallURL with EnableDefaultAlarms=false', 'leave CheckCallURL empty')
-        if self.p['ReleaseVersion'] == '0.5.0':
-            raise Finding('FAIL', 'the template refuses CheckCallURL with ReleaseVersion 0.5.0, which has no check command',
+        if self.p['ReleaseVersion'] in ('0.5.0', '0.6.0'):
+            raise Finding('FAIL', 'the template refuses CheckCallURL with ReleaseVersion 0.5.0 and 0.6.0: their check cannot place a call through the load balancer',
                           'leave CheckCallURL empty or use a newer release')
         return 'the scheduled test call has alarms and a release that supports it'
 
