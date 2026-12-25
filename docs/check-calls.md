@@ -10,7 +10,7 @@ your certificate, the load balancer, the token, blocked UDP and missing media.
 
 **Do not use `check` from release 0.6.0 with a server that offers HTTP/2**, such as an
 AWS load balancer. Without `-signaling-cert` it always fails there with
-`"step":"create","reason":"no_reply"`, also when calls work. Use a newer release.
+`"step":"create","reason":"no_reply"`, also when calls work. Release 0.6.1 fixes this.
 
 ```bash
 relais-load check \

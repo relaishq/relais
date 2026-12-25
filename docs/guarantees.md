@@ -11,12 +11,12 @@ sample applies only to its stated workload and topology. Independent machines,
 real cameras and sustained load cannot be inferred from namespace or loopback
 tests.
 
-2026-12-24: v0.6.0 is the current release. No row below records a v0.6.0 result
-yet. The rows do not show two newer results. On v0.5.0, partner acceptance passed
+2026-12-25: v0.6.1 is the current release. No row below records a v0.6.0 or v0.6.1
+result yet. The rows do not show two newer results. On v0.5.0, partner acceptance passed
 on AWS with a custom Go agent: a planned move, a worker crash and a drain
-([#665 result][partner-acceptance]). Between v0.5.0 and v0.6.0, the
-[release pair drill][pair-drill] passed with live calls on one machine: upgrade,
-rollback and automatic rollback.
+([#665 result][partner-acceptance]). From v0.5.0 and from v0.6.0 to
+v0.6.1, the [release pair drill][pair-drill] passed with live calls on one machine:
+upgrade, rollback and automatic rollback.
 
 The full 50-call, one-hour soak **passes** ([#85 result][soak-pass]):
 `outcome=pass`, `acceptance=true`, 119/119 chaos events pass, and no audio unit
@@ -1205,7 +1205,7 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 [model-bridge]: https://github.com/relaishq/relais/issues/798
 [model-bridge-tcp]: https://github.com/relaishq/relais/issues/798#issuecomment-8019414661
 [partner-acceptance]: https://github.com/relaishq/relais/issues/665
-[pair-drill]: https://github.com/relaishq/relais/actions/runs/51663045683
+[pair-drill]: https://github.com/relaishq/relais/actions/runs/51815742603
 [ticket]: https://github.com/relaishq/relais/issues/49
 [main-run]: https://github.com/relaishq/relais/actions/runs/38197061923
 [network-result]: https://github.com/relaishq/relais/issues/37#issuecomment-6117260128
