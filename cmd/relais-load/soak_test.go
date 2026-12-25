@@ -68,7 +68,7 @@ func TestSoakSeedReproducesPlanAndMix(t *testing.T) {
 	require.Equal(t, first, soakSchedule(time.Hour, 30*time.Second, 41, 3))
 	require.False(t, reflect.DeepEqual(first, soakSchedule(time.Hour, 30*time.Second, 42, 3)))
 	require.Len(t, first, 119)
-	require.Len(t, soakSchedule(10*time.Minute+10*time.Second, 30*time.Second, 41, 3), 20, "nightly has one-event headroom under exact 95% coverage")
+	require.Len(t, soakSchedule(30*time.Minute+10*time.Second, 30*time.Second, 41, 3), 60, "nightly has three-event headroom under exact 95% coverage")
 	seen := map[string]bool{}
 	for _, e := range first[:3] {
 		seen[e.Kind] = true

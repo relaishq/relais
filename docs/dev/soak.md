@@ -312,18 +312,31 @@ relay state is freed at once. That change is outside #41.
 ## CI dispatch
 
 The registered `load-calibration.yml` workflow has a separate `soak` job,
-90-minute job budget and 80-minute measurement budget. It does not invoke
-`crash-run`. Nightly uses six calls for 10m10s, giving 20 events. The exact
-95% rule tolerates one inconclusive event. It uses 30-second events, seed
+100-minute job budget and 80-minute measurement budget. It does not invoke
+`crash-run`. Nightly uses six calls for 30m10s, giving 60 events. The exact
+95% rule tolerates three inconclusive events. It uses 30-second events, seed
 41, three workers, two callers per generator, ubuntu-24.04, namespace LAN and
 measured worker/relay floors of eight. Runner metadata, report and every child
 log are uploaded always, including failure. Namespace cleanup is checked.
+
+Nightly ran for 10m10s until 2026-12-25. That was too short for the hourly
+memory projection: about nine minutes of samples follow garbage-collection
+swings. Three of twelve nightlies reported relay growth of 18.6–19.7 MB/h (runs
+[49482821398](https://github.com/relaishq/relais/actions/runs/49482821398),
+[50094306165](https://github.com/relaishq/relais/actions/runs/50094306165) and
+[51816348595](https://github.com/relaishq/relais/actions/runs/51816348595)).
+Two one-hour runs of the newest failed commit measured the relay at +0.6 and
+-0.5 MB/h (runs
+[51840294733](https://github.com/relaishq/relais/actions/runs/51840294733) and
+[51840298217](https://github.com/relaishq/relais/actions/runs/51840298217)).
+Nine-minute windows cut from those two runs projected from -28 to +28 MB/h;
+27-minute windows stayed between -3.1 and +2.3 MB/h. The limit is unchanged.
 
 After the workflow change is published, short dispatch:
 
 ```sh
 gh workflow run load-calibration.yml --repo relaishq/relais \
-  -f mode=soak -f soak_callers=6 -f soak_duration=10m10s -f chaos_interval=30s \
+  -f mode=soak -f soak_callers=6 -f soak_duration=30m10s -f chaos_interval=30s \
   -f seed=41 -f runner_label=ubuntu-24.04 -f callers_per_process=2 \
   -f soak_workers=3 -f worker_floor=8 -f relay_floor=8
 ```
