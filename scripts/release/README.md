@@ -40,6 +40,15 @@ publishing a supported pair, nominate its exact version and floors in the policy
 then run both upgrade and rollback on that candidate. `tested_peers: ["self"]`
 refuses distinct builds.
 
+### Install tests
+
+`release.yml` installs the tag's own archives on Linux (amd64 and arm64) and on an
+Apple silicon Mac. The draft release waits for Linux only, because GitHub can leave
+the Mac job without a machine for hours. Before you publish, read the
+`install-test-mac` result. If it failed, find the cause first. If it got no machine,
+you can publish: say in the release notes that the macOS archives were not
+install-tested.
+
 ### Release pair drill
 
 Every release tag runs the drill in the `release-pair` job of `release.yml`; the
