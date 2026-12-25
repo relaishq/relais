@@ -5,9 +5,8 @@ which step failed. Run it on a schedule, from a network that is not the one your
 deployment uses. It finds what the server's own health checks cannot see: DNS,
 your certificate, the load balancer, the token, blocked UDP and missing media.
 
-`relais-load` is in the [release archive](install.md#download). Releases up to
-0.5.0 do not have `check`; until a later release, [build from
-source](install.md#build-from-source).
+`relais-load` is in the [release archive](install.md#download). It has
+`check` from release 0.6.0.
 
 ```bash
 relais-load check \
@@ -159,7 +158,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      VERSION: 0.0.0 # a release later than 0.5.0
+      VERSION: 0.6.0
     steps:
       - name: Download
         run: |
