@@ -103,6 +103,18 @@ jobs:
     uses: ./.github/workflows/install-test.yml
     with:
       artifact_name: release-archives
+      system: linux
+
+  # The draft does not wait for this job: GitHub can leave it without a Mac for
+  # hours, and deployments run on Linux. Read its result before publishing.
+  install-test-mac:
+    needs: build
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install-test.yml
+    with:
+      artifact_name: release-archives
+      system: darwin
 
   # Every release candidate runs the pair drill (scripts/release/README.md)
   # against each tested peer its policy nominates, or proves that it refuses
