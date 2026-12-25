@@ -16,7 +16,7 @@ Choose `linux` or `darwin` (macOS), and `amd64` (Intel/AMD) or `arm64` (Apple
 silicon/ARM). For example, on an Apple silicon Mac:
 
 ```bash
-VERSION=0.6.0
+VERSION=0.6.1
 OS=darwin
 ARCH=arm64
 ARCHIVE="relais_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -388,10 +388,10 @@ v0.3.0, v0.3.3 with v0.3.2, and v0.3.5 with v0.3.4. v0.3.2 and v0.3.4 support
 only themselves. Read `scripts/release/compatibility-policy.json` in each
 archive's source tag, and let `relais-compat preflight` decide.
 
-Every release from v0.4.0 through v0.5.0 supports only itself. None joins a
-live pool with another release, and none can roll back to another release.
-v0.6.0 lists v0.5.0 as its tested peer: a v0.5.0 pool can upgrade to v0.6.0 and roll
-back with live calls. Start a new pool or stack with v0.6.0.
+Every release from v0.4.0 through v0.5.0 lists only itself, so no upgrade between
+two of these releases works with live calls. v0.6.0 lists v0.5.0 as its tested peer.
+v0.6.1 lists v0.5.0 and v0.6.0: a pool on either one can upgrade to v0.6.1 and roll
+back with live calls. Start a new pool or stack with v0.6.1.
 
 ### What live calls experience during an upgrade
 
@@ -445,7 +445,7 @@ The local script also accepts
 The download archive does not contain that example binary.
 
 To build all four download archives, run `make dist`. Override the output or
-version with `make dist DIST_VERSION=0.6.1 DIST_DIR=dist`. A release version
+version with `make dist DIST_VERSION=0.6.2 DIST_DIR=dist`. A release version
 cannot be older than the policy's floors in
 `scripts/release/compatibility-policy.json` (now 0.5.0).
 
