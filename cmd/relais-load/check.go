@@ -210,8 +210,14 @@ func (c *checker) configure(args []string, stderr io.Writer) error {
 	caller.base.Protocols.SetHTTP1(true)
 	caller.base.DialContext = c.dialSignaling
 	caller.base.TLSHandshakeTimeout = c.env.limits.certificate
+	if caller.base.TLSClientConfig == nil {
+		caller.base.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	// A clone of the default transport still offers h2 in the handshake. A server
+	// that picks it, such as an AWS load balancer, cannot read HTTP/1.1.
+	caller.base.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	if c.env.roots != nil {
-		caller.base.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: c.env.roots}
+		caller.base.TLSClientConfig.RootCAs = c.env.roots
 	}
 	c.origin = origin
 	c.exchange = &checkExchange{base: caller, limit: c.env.limits.create, ms: map[string]int64{}, deletion: checkRefusal{reason: "no_reply"}}

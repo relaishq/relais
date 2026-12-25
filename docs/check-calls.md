@@ -8,6 +8,10 @@ your certificate, the load balancer, the token, blocked UDP and missing media.
 `relais-load` is in the [release archive](install.md#download). It has
 `check` from release 0.6.0.
 
+**Do not use `check` from release 0.6.0 with a server that offers HTTP/2**, such as an
+AWS load balancer. Without `-signaling-cert` it always fails there with
+`"step":"create","reason":"no_reply"`, also when calls work. Use a newer release.
+
 ```bash
 relais-load check \
   -signaling https://calls.example.org/calls \
@@ -158,7 +162,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      VERSION: 0.6.0
+      VERSION: X.Y.Z # a release newer than 0.6.0
     steps:
       - name: Download
         run: |
