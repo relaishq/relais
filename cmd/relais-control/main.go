@@ -79,7 +79,7 @@ func run() error {
 		return buildinfo.PrintVersion(os.Stdout, "relais-control")
 	}
 	if flag.NArg() != 0 { // the flags after it, such as -failure-report=off, would be ignored
-		return fmt.Errorf("unexpected argument %q: write a boolean flag as -flag=true", flag.Arg(0))
+		return errors.New("unexpected argument after the flags: write a boolean flag as -flag=true, and -flag=value without a space")
 	}
 	if !*profile && *usageWindow != sessionstore.DefaultUsageWindow {
 		return errors.New("a non-default -usage-window requires -scale-to-zero-store")

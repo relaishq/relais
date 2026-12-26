@@ -95,7 +95,7 @@ type Event struct {
 	Schema     int       `json:"schema"`
 	Version    string    `json:"version"`
 	Commit     string    `json:"commit"`
-	Run        string    `json:"run"` // random, new for every Reporter
+	Run        string    `json:"run,omitempty"` // random, new for every Reporter
 	Class      Class     `json:"class"`
 	At         time.Time `json:"at"`
 	DurationMS *int64    `json:"duration_ms,omitempty"` // only for a timed class
@@ -133,9 +133,8 @@ type Reporter struct {
 	config  Config
 	run     string
 	queue   chan queued
-	outbox  chan queued // logged events for the endpoint
-	off     atomic.Bool
-	epoch   atomic.Uint64 // advances while off, so an event from before never goes out after it
+	outbox  chan queued   // logged events for the endpoint
+	epoch   atomic.Uint64 // odd while off; an event goes out only in the epoch that made it
 	dropped atomic.Uint64 // not logged since the last logged event
 	unsent  atomic.Uint64 // never handed to the endpoint since its last delivered event
 	client  *http.Client
@@ -179,7 +178,7 @@ func New(config Config) *Reporter {
 }
 
 // Off reports whether the off file was present at the last check.
-func (r *Reporter) Off() bool { return r.off.Load() }
+func (r *Reporter) Off() bool { return r.epoch.Load()%2 == 1 }
 
 // Report queues a class without a timing. It never blocks and never
 // allocates: when the queue is full the event is dropped and counted in the
@@ -195,8 +194,7 @@ func (r *Reporter) enqueue(q queued) {
 	if r == nil {
 		return
 	}
-	q.epoch = r.epoch.Load() // before off: checkSwitch stores them the other way round
-	if r.off.Load() {
+	if q.epoch = r.epoch.Load(); q.epoch%2 == 1 {
 		return
 	}
 	q.at = time.Now()
@@ -218,12 +216,11 @@ func (r *Reporter) checkSwitch() bool {
 	r.switchMu.Lock()
 	_, err := r.stat(r.config.OffFile)
 	off := !errors.Is(err, fs.ErrNotExist)
-	r.off.Store(off)
-	if off {
+	if off != r.Off() {
 		r.epoch.Add(1)
-		if r.cancelSend != nil {
-			r.cancelSend() // nothing goes out after an observed opt-out
-		}
+	}
+	if off && r.cancelSend != nil {
+		r.cancelSend() // nothing goes out after an observed opt-out
 	}
 	r.switchMu.Unlock()
 	return off
@@ -317,7 +314,7 @@ func (r *Reporter) send(ctx context.Context, epoch uint64, data []byte) bool {
 	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
 	defer cancel()
 	r.switchMu.Lock()
-	stale := r.off.Load() || epoch != r.epoch.Load()
+	stale := epoch != r.epoch.Load()
 	if !stale {
 		r.cancelSend = cancel
 	}

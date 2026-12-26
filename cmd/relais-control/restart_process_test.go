@@ -49,6 +49,7 @@ type restartProcesses struct {
 
 func restartBinaries(t *testing.T) string {
 	t.Helper()
+	t.Setenv("RELAIS_FAILURE_REPORT", "log") // RELAIS_TEST_CONTROL_BINARY can be a release build
 	bin := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
