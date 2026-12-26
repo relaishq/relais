@@ -252,7 +252,8 @@ func serviceEnv(key, addr, prefix string) []string {
 		}
 		env = append(env, entry)
 	}
-	env = append(env, "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix)
+	env = append(env, "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix,
+		"RELAIS_FAILURE_REPORT=log") // a load run kills workers on purpose: a release build must not send that
 	if key != "" {
 		env = append(env, "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+key)
 	}

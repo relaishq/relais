@@ -120,6 +120,7 @@ const switchPoll = time.Second
 // queued is what Report copies into the channel: no pointers, no allocation.
 type queued struct {
 	class    Class
+	epoch    uint64
 	at       time.Time
 	duration time.Duration
 	timed    bool
@@ -134,6 +135,7 @@ type Reporter struct {
 	queue   chan queued
 	outbox  chan queued // logged events for the endpoint
 	off     atomic.Bool
+	epoch   atomic.Uint64 // advances while off, so an event from before never goes out after it
 	dropped atomic.Uint64 // not logged since the last logged event
 	unsent  atomic.Uint64 // never handed to the endpoint since its last delivered event
 	client  *http.Client
@@ -190,7 +192,11 @@ func (r *Reporter) ReportTimed(class Class, duration time.Duration) {
 }
 
 func (r *Reporter) enqueue(q queued) {
-	if r == nil || r.off.Load() {
+	if r == nil {
+		return
+	}
+	q.epoch = r.epoch.Load() // before off: checkSwitch stores them the other way round
+	if r.off.Load() {
 		return
 	}
 	q.at = time.Now()
@@ -207,24 +213,19 @@ func (r *Reporter) drop() {
 }
 
 // checkSwitch reads the off file. A switch it cannot read also counts as off.
-// Turning off discards what is queued: those events may not be sent later.
+// Turning off makes every earlier event stale, wherever it is.
 func (r *Reporter) checkSwitch() bool {
 	r.switchMu.Lock()
 	_, err := r.stat(r.config.OffFile)
 	off := !errors.Is(err, fs.ErrNotExist)
 	r.off.Store(off)
-	if off && r.cancelSend != nil {
-		r.cancelSend() // nothing goes out after an observed opt-out
-	}
-	r.switchMu.Unlock()
-	for off {
-		select {
-		case <-r.queue:
-		case <-r.outbox:
-		default:
-			return off
+	if off {
+		r.epoch.Add(1)
+		if r.cancelSend != nil {
+			r.cancelSend() // nothing goes out after an observed opt-out
 		}
 	}
+	r.switchMu.Unlock()
 	return off
 }
 
@@ -268,7 +269,7 @@ func drain(ctx context.Context, events <-chan queued, handle func(queued)) {
 // deliver, it checks the off file again, so nothing is reported while that
 // exists, and only a success clears the count of missed events.
 func (r *Reporter) record(q queued) {
-	if r.checkSwitch() {
+	if r.checkSwitch() || q.epoch != r.epoch.Load() {
 		return
 	}
 	if !r.known[q.class] {
@@ -294,7 +295,7 @@ func (r *Reporter) deliver(ctx context.Context, q queued) {
 		return
 	}
 	unsent := r.unsent.Load()
-	if r.send(ctx, r.encode(q, unsent)) {
+	if r.send(ctx, q.epoch, r.encode(q, unsent)) {
 		r.unsent.Add(^(unsent - 1))
 	}
 }
@@ -312,16 +313,16 @@ func (r *Reporter) encode(q queued, dropped uint64) []byte {
 
 // send logs only fixed failure categories: transport errors can carry the
 // endpoint's address or a redirect location.
-func (r *Reporter) send(ctx context.Context, data []byte) bool {
+func (r *Reporter) send(ctx context.Context, epoch uint64, data []byte) bool {
 	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
 	defer cancel()
 	r.switchMu.Lock()
-	off := r.off.Load()
-	if !off {
+	stale := r.off.Load() || epoch != r.epoch.Load()
+	if !stale {
 		r.cancelSend = cancel
 	}
 	r.switchMu.Unlock()
-	if off {
+	if stale {
 		return false // either a later observation cancels this request, or this sees it
 	}
 	defer func() {

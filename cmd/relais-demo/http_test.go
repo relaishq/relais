@@ -268,6 +268,20 @@ func TestProcessEnvDoesNotLeakSnapshotKeyToRelay(t *testing.T) {
 	require.Contains(t, processEnv("new-key", "127.0.0.1:16379", "demo:", true), "RELAIS_SESSIONSTORE_KEY=new-key")
 }
 
+func TestProcessEnvKeepsFailureReportsLocal(t *testing.T) {
+	for given, want := range map[string]string{"": "log", "off": "off"} {
+		t.Setenv("RELAIS_FAILURE_REPORT", given)
+		env := processEnv("", "127.0.0.1:16379", "demo:", false)
+		var last string
+		for _, entry := range env {
+			if value, found := strings.CutPrefix(entry, "RELAIS_FAILURE_REPORT="); found {
+				last = value // exec uses the last value
+			}
+		}
+		require.Equal(t, want, last)
+	}
+}
+
 func TestFreshUDPDoesNotReuseRegistryAddresses(t *testing.T) {
 	used := map[string]bool{}
 	for i := 0; i < 20; i++ {

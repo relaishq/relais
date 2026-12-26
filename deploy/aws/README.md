@@ -952,7 +952,8 @@ field and class, and what the project stores.
 To keep reports in the stack, create it with `FailureReport=log`. With
 `FailureReport=off`, control makes no reports. A host reads the parameter only
 when it boots for the first time, so a stack update changes it for a replaced
-control host and not for the running one.
+control host and not for the running one. Release 0.5.0 has no failure reporting
+and ignores the parameter; 0.6.0 and 0.6.1 never send to the project.
 
 To stop reporting on a running host, without a restart, create
 `/etc/relais-failure-report-off` on the control host; reports stop within one

@@ -131,6 +131,7 @@ def check_worker_profile(template):
 
 def check_failure_report(template):
     # Empty lets the release choose its own default. Only control reads the setting.
+    assert template['Parameters']['FailureReport']['AllowedValues'] == ['release', 'log', 'off']
     for profile, control in (('lean', 'SharedHost'), ('resilience', 'ControlHost')):
         for choice, setting in ((None, ''), ('release', ''), ('log', 'log'), ('off', 'off')):
             resources = resolve(template, profile, **({'FailureReport': choice} if choice else {}))

@@ -213,8 +213,11 @@ depends on the build:
 | Control | Default |
 | --- | --- |
 | **From a release archive after v0.6.1** | **The log line, and a copy to the Relais project** at `https://reports.relaisrtc.com/v1` |
-| From a release up to v0.6.1, or built from source | The log line only |
-| Started by `start.sh` | The log line only |
+| From release v0.6.0 or v0.6.1, or built from source | The log line only |
+| Started by `start.sh`, `relais-demo` or `relais-load` | The log line only |
+| From release v0.5.0 or older | No failure reporting. It ignores `RELAIS_FAILURE_REPORT` and refuses the flag |
+
+After a rollback, the older release's behavior in this table applies.
 
 **Why the project asks for them:** Relais runs in your account, so without
 reports the project cannot see that a release fails. The project's collector
@@ -228,7 +231,7 @@ which file turns it off.
 | Setting | Effect |
 | --- | --- |
 | `-failure-report log`, or `RELAIS_FAILURE_REPORT=log` | One log line per report. Nothing is sent. The environment variable applies only when the flag is not given; an empty `-failure-report=` is refused at startup. |
-| `-failure-report https://host/path` | The log line, and a copy as a JSON `POST` to that endpoint instead of the project. The URL must not contain credentials, a query or a fragment. Plain HTTP is accepted only on loopback. Up to v0.6.1, an endpoint replaced the log line. |
+| `-failure-report https://host/path` | The log line, and a copy as a JSON `POST` to that endpoint instead of the project. The URL must not contain credentials, a query or a fragment. Plain HTTP is accepted only on loopback. In v0.6.0 and v0.6.1, an endpoint replaces the log line. |
 | `-failure-report off` | No reports. This needs a control restart. |
 | The file `/etc/relais-failure-report-off` exists | Reports stop within one second, without a restart. Delete the file to resume. |
 
@@ -241,7 +244,7 @@ sudo touch /etc/relais-failure-report-off
 Control checks this file every second and again before it sends each report.
 When it sees the file, it cancels a report send in progress. While the file
 exists, control discards new reports and the reports already queued; it does
-not send them later. A file created and deleted within one second may go
+not send them later, also not after you delete the file. A file created and deleted within one second may go
 unseen. Set another path with
 `-failure-report-off-file` or `RELAIS_FAILURE_REPORT_OFF_FILE`. If control
 cannot check the file (for example, permission denied), it also stops
@@ -266,10 +269,10 @@ These are all the fields. A test fails if the report and this table differ.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `schema` | integer | Report format version, now `2` |
+| `schema` | integer | Report format version, now `2`. v0.6.0 and v0.6.1 write `1`, without `run` |
 | `version` | string | Control release version; empty in an unversioned build |
 | `commit` | string | Control source commit; empty in an unversioned build |
-| `run` | string | Random number of 16 hexadecimal digits, new at every control start. It tells one failing deployment from many. It is not made from anything on your host, and control does not store it |
+| `run` | string | Random number of 16 hexadecimal digits, new at every control start. It connects the reports of one control start, and so tells one failing deployment from many. It is not made from anything on your host. It appears only in reports, and so also in your log and support bundle |
 | `class` | string | One failure class from the table below |
 | `at` | time | When control made the report, in UTC whole seconds (RFC 3339) |
 | `duration_ms` | integer | The class's timing in milliseconds; absent for a class without a timing |

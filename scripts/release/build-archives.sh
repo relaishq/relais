@@ -18,6 +18,7 @@ ldflags="-s -w -X $module/pkg/buildinfo.Version=$version -X $module/pkg/buildinf
 # PROJECT_REPORTS=1 is for a published release: its control sends failure
 # reports to the project by default.
 reports=https://reports.relaisrtc.com/v1
+[[ -z ${PROJECT_REPORTS:-} || $PROJECT_REPORTS == 1 && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'PROJECT_REPORTS=1 needs a release version' >&2; exit 2; }
 [[ -z ${PROJECT_REPORTS:-} ]] || ldflags+=" -X $module/internal/failurereport.Project=$reports"
 go run ./scripts/release/compat check
 # Older installers refuse an archive with an extra member, so the license texts
