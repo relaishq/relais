@@ -112,6 +112,9 @@ func TestTemplateTopologyUsesVerifiedBootFiles(t *testing.T) {
 				t.Fatalf("%s missing %s", slot, required)
 			}
 		}
+		if slot == "shared" && !strings.Contains(env, "RELAIS_FAILURE_REPORT=log\n") {
+			t.Fatal("a rehearsal must not report its deliberate faults")
+		}
 		if !strings.Contains(host.UserData, "resource='"+host.Resource+"'") || strings.Contains(host.UserData, "${AWS::") {
 			t.Fatal("UserData not resolved")
 		}

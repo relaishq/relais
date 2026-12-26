@@ -167,7 +167,8 @@ func encodeJSON(v any, indent string) string {
 }
 
 // ReporterState reads control's startup line about failure reporting. It
-// returns the mode (log, endpoint or off) and state (on, paused or off).
+// returns the mode and state (on, paused or off). Modes log, log+endpoint and
+// log+project write failure-report lines; endpoint (up to 0.6.1) and off do not.
 func ReporterState(line string) (mode, state string, ok bool) {
 	switch {
 	case strings.Contains(line, "failure reporting off"):
@@ -179,10 +180,17 @@ func ReporterState(line string) (mode, state string, ok bool) {
 	default:
 		return "", "", false
 	}
-	if strings.Contains(line, "-failure-report endpoint") {
-		return "endpoint", state, true
+	switch {
+	case strings.Contains(line, "also sent to the Relais project"):
+		mode = "log+project"
+	case strings.Contains(line, "also sent to the -failure-report endpoint"):
+		mode = "log+endpoint"
+	case strings.Contains(line, "-failure-report endpoint"):
+		mode = "endpoint"
+	default:
+		mode = "log"
 	}
-	return "log", state, true
+	return mode, state, true
 }
 
 // scanLines streams a reader line by line; visit returns false to stop.
@@ -267,6 +275,8 @@ func (h *host) lineTime(line string) (at time.Time, ok bool) {
 
 // reporterAt is control's reporting setting from one startup line.
 type reporterAt struct{ mode, state string }
+
+func writesLines(mode string) bool { return strings.HasPrefix(mode, "log") }
 
 // journalStartBefore reads the journal newest first from the window start
 // and returns the startup line in effect then, if the journal still has one.
@@ -372,7 +382,7 @@ func (h *host) failures(ctx context.Context) (section, evidence) {
 	switch {
 	case readErr != nil:
 		ev.Why = "control log not fully read: " + h.scrub.text(readErr.Error())
-	case mode != "log":
+	case !writesLines(mode):
 		ev.Why = fmt.Sprintf("reporter mode=%s writes no failure-report lines", mode)
 	default:
 		ev.Available = true
@@ -395,7 +405,7 @@ func (h *host) failures(ctx context.Context) (section, evidence) {
 	}
 	seen := map[reporterAt]bool{}
 	for _, r := range starts {
-		if (r.mode != "log" || r.state != "on") && !seen[r] {
+		if (!writesLines(r.mode) || r.state != "on") && !seen[r] {
 			seen[r] = true
 			ev.Incomplete = append(ev.Incomplete, fmt.Sprintf("control ran with reporting mode=%s state=%s during the window", r.mode, r.state))
 		}

@@ -6,8 +6,10 @@ Download the [latest release](https://github.com/relaishq/relais/releases/latest
 set `VERSION` to its tag number without the leading `v`.
 
 **Failure reporting is on by default.** When `relais-control` detects a failure,
-it writes one report line to its own log: versions, a failure class and timings,
-nothing else. Nothing leaves your hosts unless you set a report endpoint. See
+it writes one report line to its own log: versions, a failure class, timings and
+a random number, nothing else. **From the first release after v0.6.1, a release
+build also sends each report to the Relais project.** To keep reports on your
+host, set `RELAIS_FAILURE_REPORT=log`. See
 [Failure reporting](#failure-reporting) for every field and how to turn it off.
 
 ## Download
@@ -200,21 +202,36 @@ is saved as `.relais-local/pids.stopped`. If a startup fails, see
 
 Failure reporting is **on by default**. Only `relais-control` reports. Each
 time control detects a failure class from the table below, it makes one report.
-A report holds only versions, a failure class and timings. It never holds media,
-transcripts, agent state, IP addresses, host, worker or relay names, call
-identifiers, keys or error text.
+A report holds only versions, a failure class, timings and a random number. It
+never holds media, transcripts, agent state, IP addresses, host, worker or relay
+names, call identifiers, keys or error text.
 
-By default a report stays on the control host. Control writes it to its own log
-as one line: `failure-report` followed by the JSON report. Your alerts can read
-that line. **Nothing is sent to the Relais project.** The project has no
-collector yet. Sending to the project starts only when the project publishes a
-collector address and you set that address with `-failure-report`. At startup,
-control logs whether reporting is on or paused, and which file turns it off.
+Control always writes the report to its own log as one line: `failure-report`
+followed by the JSON report. Your alerts can read that line. Where else it goes
+depends on the build:
+
+| Control | Default |
+| --- | --- |
+| **From a release archive after v0.6.1** | **The log line, and a copy to the Relais project** at `https://reports.relaisrtc.com/v1` |
+| From release v0.6.0 or v0.6.1, or built from source | The log line only |
+| Started by `start.sh`, `relais-demo` or `relais-load` | The log line only |
+| From release v0.5.0 or older | No failure reporting. It ignores `RELAIS_FAILURE_REPORT` and refuses the flag |
+
+After a rollback, the older release's behavior in this table applies.
+
+**Why the project asks for them:** Relais runs in your account, so without
+reports the project cannot see that a release fails. The project's collector
+stores the fields below and the arrival time, for 90 days; deletion can take a few
+more days. It does not store or log your IP address, although the network
+connection itself shows it.
+
+At startup, control logs whether reporting is on or paused, where reports go, and
+which file turns it off.
 
 | Setting | Effect |
 | --- | --- |
-| `-failure-report log` (default), or `RELAIS_FAILURE_REPORT=log` | One log line per report, on the control host. The environment variable applies only when the flag is not given; an empty `-failure-report=` is refused at startup. |
-| `-failure-report https://host/path` | Control sends each report as a JSON `POST` to that endpoint. The URL must not contain credentials, a query or a fragment. Plain HTTP is accepted only on loopback. |
+| `-failure-report log`, or `RELAIS_FAILURE_REPORT=log` | One log line per report. Nothing is sent. The environment variable applies only when the flag is not given; an empty `-failure-report=` is refused at startup. |
+| `-failure-report https://host/path` | The log line, and a copy as a JSON `POST` to that endpoint instead of the project. The URL must not contain credentials, a query or a fragment. Plain HTTP is accepted only on loopback. In v0.6.0 and v0.6.1, an endpoint replaces the log line. |
 | `-failure-report off` | No reports. This needs a control restart. |
 | The file `/etc/relais-failure-report-off` exists | Reports stop within one second, without a restart. Delete the file to resume. |
 
@@ -227,17 +244,18 @@ sudo touch /etc/relais-failure-report-off
 Control checks this file every second and again before it sends each report.
 When it sees the file, it cancels a report send in progress. While the file
 exists, control discards new reports and the reports already queued; it does
-not send them later. A file created and deleted within one second may go
+not send them later, also not after you delete the file. A file created and deleted within one second may go
 unseen. Set another path with
 `-failure-report-off-file` or `RELAIS_FAILURE_REPORT_OFF_FILE`. If control
 cannot check the file (for example, permission denied), it also stops
 reporting. For the local topology, start with
 `RELAIS_FAILURE_REPORT=off ./start.sh`.
 
-Reporting never waits and never slows a call. Control queues at most 64
-reports, and one background sender delivers them. When the queue is full,
-control drops the new report and counts it in the `dropped` field of the next
-delivered report. The count stays until a report is delivered. An endpoint gets
+Reporting never waits and never slows a call. Control queues at most 64 reports
+for its log, and at most 64 logged reports for the endpoint, so a slow endpoint
+never costs a log line. When a queue is full, control drops the report there and
+counts it in the `dropped` field of the next one that gets through. The log and
+the endpoint have separate counts. An endpoint gets
 5 seconds for each report. Control does not retry a failed or slow send. It
 logs only the kind of failure (`timeout`, `canceled`, `connection failed` or
 the HTTP status), never the endpoint address. Reports still queued when control
@@ -251,18 +269,19 @@ These are all the fields. A test fails if the report and this table differ.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `schema` | integer | Report format version, now `1` |
+| `schema` | integer | Report format version, now `2`. v0.6.0 and v0.6.1 write `1`, without `run` |
 | `version` | string | Control release version; empty in an unversioned build |
 | `commit` | string | Control source commit; empty in an unversioned build |
+| `run` | string | Random number of 16 hexadecimal digits, new at every control start. It connects the reports of one control start, and so tells one failing deployment from many. It is not made from anything on your host. It appears only in reports, and so also in your log and support bundle |
 | `class` | string | One failure class from the table below |
 | `at` | time | When control made the report, in UTC whole seconds (RFC 3339) |
 | `duration_ms` | integer | The class's timing in milliseconds; absent for a class without a timing |
-| `dropped` | integer | Reports not sent since the previous delivered report: the queue was full, or the class was not in the table below |
+| `dropped` | integer | Reports missing here since the previous one: the queue was full, or the class was not in the table below |
 
 For example:
 
 ```
-failure-report {"schema":1,"version":"0.6.0","commit":"1a2b3c4","class":"takeover_completed","at":"2026-12-18T09:30:00Z","duration_ms":412,"dropped":0}
+failure-report {"schema":2,"version":"0.7.0","commit":"1a2b3c4","run":"9f86d081884c7d65","class":"takeover_completed","at":"2026-12-18T09:30:00Z","duration_ms":412,"dropped":0}
 ```
 
 ### Failure classes

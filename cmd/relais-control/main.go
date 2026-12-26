@@ -71,12 +71,15 @@ func run() error {
 	carrierServer := flag.String("cold-carrier-server", "", "IPv4 UDP TURN server using RELAIS_TURN_SHARED_SECRET")
 	workerCallCap := flag.Int("worker-call-cap", 0, "hard calls plus incoming reservations per worker (0 = unlimited)")
 	// No environment value as the default: usage output would print an endpoint.
-	failureReport := flag.String("failure-report", "", "failure reports (versions, failure class, timing): log (default), off, or an HTTPS endpoint; RELAIS_FAILURE_REPORT when unset")
+	failureReport := flag.String("failure-report", "", "failure reports (versions, failure class, timing, a random number per start): log, off, or an HTTPS endpoint for a copy; RELAIS_FAILURE_REPORT when unset; this build's default: "+defaultFailureReport())
 	failureReportOff := flag.String("failure-report-off-file", processrun.Env("RELAIS_FAILURE_REPORT_OFF_FILE", failurereport.DefaultOffFile), "failure reporting pauses while this file exists, without a restart")
 	version := buildinfo.VersionFlag(flag.CommandLine)
 	flag.Parse()
 	if *version {
 		return buildinfo.PrintVersion(os.Stdout, "relais-control")
+	}
+	if flag.NArg() != 0 { // the flags after it, such as -failure-report=off, would be ignored
+		return errors.New("unexpected argument after the flags: write a boolean flag as -flag=true, and -flag=value without a space")
 	}
 	if !*profile && *usageWindow != sessionstore.DefaultUsageWindow {
 		return errors.New("a non-default -usage-window requires -scale-to-zero-store")
@@ -115,7 +118,7 @@ func run() error {
 	}
 	// Only an unset flag reads the environment; an explicit empty value is refused.
 	if !flagSet(flag.CommandLine, "failure-report") {
-		*failureReport = processrun.Env("RELAIS_FAILURE_REPORT", "log")
+		*failureReport = processrun.Env("RELAIS_FAILURE_REPORT", defaultFailureReport())
 	}
 	failures, err := newFailureReporter(*failureReport, *failureReportOff)
 	if err != nil {

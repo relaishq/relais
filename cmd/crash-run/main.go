@@ -88,12 +88,13 @@ func processEnv(key, addr, prefix string) []string {
 	env := []string{}
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if name == "RELAIS_WORKER_CREDENTIAL" || name == "RELAIS_MOVE_DIAGNOSTICS" || strings.HasPrefix(name, "RELAIS_SESSIONSTORE_") || strings.HasPrefix(name, "RELAIS_REDIS_") || name == "RELAIS_PRIVATE_NETS" {
+		if name == "RELAIS_WORKER_CREDENTIAL" || name == "RELAIS_MOVE_DIAGNOSTICS" || strings.HasPrefix(name, "RELAIS_SESSIONSTORE_") || strings.HasPrefix(name, "RELAIS_REDIS_") || name == "RELAIS_PRIVATE_NETS" || name == "RELAIS_FAILURE_REPORT" {
 			continue
 		}
 		env = append(env, entry)
 	}
-	return append(env, "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+key, "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix)
+	return append(env, "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+key, "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix,
+		"RELAIS_FAILURE_REPORT=log") // release binaries would send these deliberate faults to the project
 }
 func trial(ctx context.Context, manager *clusterprocess.Manager, bin, dir string, env []string, after, warmup time.Duration, verbose, terminate, pauseWorker, cacheOff bool, topology *nettopology.Topology, profile *profileTrialOptions, stalls ...*storeStallOptions) (out result, trialErr error) {
 	var stall *storeStallOptions

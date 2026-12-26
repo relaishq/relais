@@ -51,7 +51,11 @@ func TestEnvironmentDoesNotLeakStoreKeyToCallersOrRelay(t *testing.T) {
 	t.Setenv("RELAIS_SESSIONSTORE_KEY", "secret")
 	t.Setenv("RELAIS_PRIVATE_NETS", "untrusted")
 	t.Setenv("RELAIS_REDIS_PASSWORD", "inherited")
+	t.Setenv("RELAIS_FAILURE_REPORT", "https://collector.example/v1")
 	env := serviceEnv("", "", "")
+	if env[len(env)-1] != "RELAIS_FAILURE_REPORT=log" {
+		t.Fatal("deliberate faults must not be reported")
+	}
 	for _, entry := range env {
 		if entry == "RELAIS_SESSIONSTORE_KEY=secret" || entry == "RELAIS_PRIVATE_NETS=untrusted" || entry == "RELAIS_REDIS_PASSWORD=inherited" {
 			t.Fatal(entry)

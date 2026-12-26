@@ -45,6 +45,9 @@ func processEnv(key, addr, prefix string, withKey bool) []string {
 		env = append(env, entry)
 	}
 	env = append(env, "RELAIS_REDIS_ADDR="+addr, "RELAIS_REDIS_PREFIX="+prefix)
+	if os.Getenv("RELAIS_FAILURE_REPORT") == "" {
+		env = append(env, "RELAIS_FAILURE_REPORT=log") // the demo kills workers on purpose: a release build must not send that
+	}
 	if withKey {
 		env = append(env, "RELAIS_WORKER_CREDENTIAL="+rand.Text(), "RELAIS_SESSIONSTORE_KEY="+key)
 	}
