@@ -670,9 +670,9 @@ call IDs.
 
 | Alarm | Meaning | Fires when | Time until it fires | What to do |
 | --- | --- | --- | --- | --- |
-| `ControlUnavailableAlarm` | New calls are refused | `ControlServing` is 0 in the last 6 samples | 6–8 min | If the worker or store alarm also fired, start there. Otherwise read the `relais-control` journal on the control host, then restart that service |
-| `NoReadyWorkerAlarm` | No worker is ready. This is worker readiness, not free capacity | `PlaceableWorkers` is 0 in the last 6 samples | 6–8 min | Look at the worker Auto Scaling group's activity and instance health. If instances keep being replaced, check the worker artifact and `relais-worker` journal. A worker that an operator drained stays out of service after a restart: see [how a draining mark ends](../../docs/deploy.md#how-a-draining-mark-ends) for the `/replace` step |
-| `StoreRequirementAlarm` | The session store does not acknowledge control's lease | `StoreLeaseHealthy` is 0 in the last 6 samples | 6–8 min | Look at the Valkey replication group's status and events. Do not delete or recreate it: it holds the state of live calls |
+| `ControlUnavailableAlarm` | New calls are refused | `ControlServing` is 0 in the last 6 samples | about 6–8 min | If the worker or store alarm also fired, start there. Otherwise read the `relais-control` journal on the control host, then restart that service |
+| `NoReadyWorkerAlarm` | No worker is ready. This is worker readiness, not free capacity | `PlaceableWorkers` is 0 in the last 6 samples | about 6–8 min | Look at the worker Auto Scaling group's activity and instance health. If instances keep being replaced, check the worker artifact and `relais-worker` journal. A worker that an operator drained stays out of service after a restart: see [how a draining mark ends](../../docs/deploy.md#how-a-draining-mark-ends) for the `/replace` step |
+| `StoreRequirementAlarm` | The session store does not acknowledge control's lease | `StoreLeaseHealthy` is 0 in the last 6 samples | about 6–8 min | Look at the Valkey replication group's status and events. Do not delete or recreate it: it holds the state of live calls |
 | `RelayRedundancyMissingAlarm` | Calls work, but at least one ready worker has only one usable relay, so its calls cannot survive losing that relay. Other workers may still have both | `RelayRedundancy` is 0 in the last 15 samples | 15–17 min | Look at both relay hosts in EC2 and their `relais-relay` journals, then at the worker journals. If you drained a relay on purpose, end the drain. With a custom worker this alarm does not exist, because there is one relay |
 | `CallSetupFailuresAlarm` | Callers reach Relais, but their calls do not start | `CallSetupFailures15m` is 5 or more | 1–3 min after the fifth failure | On the control host, look for `call setup failed` in the `relais-control` journal or the support bundle, and read the line's `reason` in [the table below](#why-a-call-setup-failed). After a worker change, suspect the new worker first |
 | `CapacityRefusalsAlarm` | New calls are refused with 503 `at_capacity`, because no worker that they may use has room below `WorkerCallCap`. Calls in progress continue | `CapacityRefusalMinutes` is 15 or more | 15–18 min after the first refusal; later when callers try rarely | In control's `/status`, compare `pool.demand` with `pool.worker_call_cap` and `pool.ready_workers`. If a worker is missing or draining, bring it back first. If long or forgotten calls hold the slots, end them. Otherwise you need more room: a higher `WorkerCallCap` needs a load test first, and this template has a fixed number of workers. If there is free room, your backend may ask for one full worker (`POST /calls?worker=`): stop doing that. Or control's create journal is full: read the `relais-control` journal |
@@ -681,10 +681,24 @@ call IDs.
 Reading a journal or restarting a service needs a shell on the host. The hosts have none by
 default: create the stack with `EnableSessionManager=true` if you want one.
 
-The times are calculated from the settings, not measured on AWS. They include up to
-one minute for the next sample and one for the alarm's evaluation. For missing
-data, CloudWatch also looks at a few older minutes, and AWS does not publish how
-many. So one missed sample does not reset an alarm: three bad samples, one missing and
+The times are calculated from the settings. They include up to one minute for the
+next sample and one for the alarm's evaluation. Two fault drills on AWS, one with
+v0.6.0 and one with v0.6.1, agree with them. Each value below is one measurement
+in one small deployment. The time runs from the start named in the table, or from
+the fault, to the alarm.
+
+| Alarm | Measured |
+| --- | --- |
+| `ControlUnavailableAlarm` | 5.8–6.8 min, for three different faults |
+| `NoReadyWorkerAlarm` | 5.9 and 6.4 min |
+| `StoreRequirementAlarm` | 5.9 and 6.1 min |
+| `RelayRedundancyMissingAlarm` | 15.6 and 15.7 min |
+| `CallSetupFailuresAlarm` | 1.2 min after the fifth failure (v0.6.1 only) |
+| `CapacityRefusalsAlarm` | 16.8 min after the first refusal (v0.6.1 only) |
+| `AlertSignalMissingAlarm` | 10.8 and 10.9 min |
+
+For missing data, CloudWatch also looks at a few older minutes, and AWS does not
+publish how many. So one missed sample does not reset an alarm: three bad samples, one missing and
 three bad again still fire ([missing data](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html),
 read 2026-12-23).
 
