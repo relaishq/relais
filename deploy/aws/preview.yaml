@@ -81,6 +81,15 @@ Parameters:
     AllowedPattern: (arn:[a-z-]+:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]{1,256})?
     Description: Existing standard SNS topic in this region for the alarms. Leave empty with AlertEmail. With neither, alarms
       notify nobody.
+  FailureReport:
+    Type: String
+    Default: release
+    AllowedValues:
+    - release
+    - log
+    - 'off'
+    Description: Control's failure reports (versions, failure class, timing). release sends them to the Relais project if
+      that release does so by default, log keeps them on the control host, off makes none. Choose at creation.
   CheckCallURL:
     Type: String
     Default: ''
@@ -155,6 +164,10 @@ Rules:
               - 0.6.0
       AssertDescription: CheckCallURL needs EnableDefaultAlarms=true and a ReleaseVersion newer than 0.6.0.
 Conditions:
+  ReleaseFailureReport:
+    Fn::Equals:
+    - Ref: FailureReport
+    - release
   WorkerSecret:
     Fn::Not:
     - Fn::Equals:
@@ -1633,11 +1646,17 @@ Resources:
               WORKER_NAME=
               RELAIS_STACK=${AWS::StackName}
               AWS_REGION=${AWS::Region}
+              RELAIS_FAILURE_REPORT=${Reports}
             - SecondRelay:
                 Fn::If:
                 - RelaySet
                 - 10.42.1.10
                 - ''
+              Reports:
+                Fn::If:
+                - ReleaseFailureReport
+                - ''
+                - Ref: FailureReport
           mode: '000644'
     DependsOn:
     - PrivateDefaultA
@@ -1786,11 +1805,17 @@ Resources:
               WORKER_NAME=
               RELAIS_STACK=${AWS::StackName}
               AWS_REGION=${AWS::Region}
+              RELAIS_FAILURE_REPORT=${Reports}
             - SecondRelay:
                 Fn::If:
                 - RelaySet
                 - 10.42.1.10
                 - ''
+              Reports:
+                Fn::If:
+                - ReleaseFailureReport
+                - ''
+                - Ref: FailureReport
           mode: '000644'
     DependsOn:
     - PrivateDefaultA

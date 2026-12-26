@@ -178,7 +178,7 @@ These stay open source under Apache-2.0:
 - The engine: relay, workers and control plane, including call state and worker failover.
 - The agent SDKs and the open interfaces that tools and agents build on.
 - Failover benchmarks and the tooling used to produce them.
-- Telemetry and license traffic: if we add any, everything sent from your deployment will be documented, with an open client.
+- Whatever your deployment sends to us: every field is documented, and the client is open. Today that is only [failure reports](docs/install.md#failure-reporting), which release builds after v0.6.1 send by default and you can turn off.
 
 A separate, paid operations layer may be offered later for teams that want less production operations work. It will not replace or restrict the open parts above. Any hosted service we run, such as license checks, will never be in the call path.
 

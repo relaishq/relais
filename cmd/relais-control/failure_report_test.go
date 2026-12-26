@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/internal/supportbundle"
 	"github.com/stretchr/testify/require"
 )
@@ -26,6 +27,20 @@ func TestFailureReportDestination(t *testing.T) {
 		_, err := newFailureReporter(destination, "")
 		require.ErrorContains(t, err, "-failure-report", destination)
 	}
+}
+
+func setProject(t *testing.T, address string) {
+	t.Helper()
+	saved := failurereport.Project
+	failurereport.Project = address
+	t.Cleanup(func() { failurereport.Project = saved })
+}
+
+// Only a release build has a project address, so only it sends by default.
+func TestFailureReportDefault(t *testing.T) {
+	require.Equal(t, "log", defaultFailureReport(), "a build from source keeps its reports")
+	setProject(t, "https://project.example/v1")
+	require.Equal(t, "https://project.example/v1", defaultFailureReport())
 }
 
 // An explicit -failure-report= must not fall through to the environment.
@@ -46,12 +61,16 @@ func TestSupportBundleReadsEveryReporterStartupLine(t *testing.T) {
 	offFile := filepath.Join(t.TempDir(), "off")
 	paused := filepath.Join(t.TempDir(), "paused")
 	require.NoError(t, os.WriteFile(paused, nil, 0o600))
+	const project = "https://project.example/v1"
+	setProject(t, project)
 	for _, tc := range []struct{ destination, offFile, mode, state string }{
 		{"off", offFile, "off", "off"},
 		{"log", offFile, "log", "on"},
-		{"https://collector.example/reports", offFile, "endpoint", "on"},
+		{"https://collector.example/reports", offFile, "log+endpoint", "on"},
+		{project, offFile, "log+project", "on"},
 		{"log", paused, "log", "paused"},
-		{"https://collector.example/reports", paused, "endpoint", "paused"},
+		{"https://collector.example/reports", paused, "log+endpoint", "paused"},
+		{project, paused, "log+project", "paused"},
 	} {
 		logged.Reset()
 		_, err := newFailureReporter(tc.destination, tc.offFile)
@@ -60,7 +79,8 @@ func TestSupportBundleReadsEveryReporterStartupLine(t *testing.T) {
 		mode, state, ok := supportbundle.ReporterState(line)
 		require.True(t, ok, line)
 		require.Equal(t, []string{tc.mode, tc.state}, []string{mode, state}, line)
-		require.NotContains(t, line, "collector.example", "the startup line never names the endpoint")
+		require.NotContains(t, line, "collector.example", "the startup line never names the operator's endpoint")
+		require.Equal(t, tc.destination == project, strings.Contains(line, project), "it names the project's: %s", line)
 	}
 }
 

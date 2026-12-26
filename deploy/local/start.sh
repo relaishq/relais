@@ -169,6 +169,8 @@ worker 2
 RELAIS_SESSIONSTORE_KEY=$(cat "$state/secrets/sessionstore.key")
 RELAIS_WORKER_CREDENTIAL=$(cat "$state/secrets/worker.credential")
 export RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY
+# A trial on one machine keeps its failure reports here, also in a release build.
+export RELAIS_FAILURE_REPORT=${RELAIS_FAILURE_REPORT:-log}
 start control "$bin/relais-control" \
   -http "127.0.0.1:$((port_base+10))" "${control_relays[@]}" \
   -worker "w1=http://127.0.0.1:$((port_base+1))" -worker "w2=http://127.0.0.1:$((port_base+2))"

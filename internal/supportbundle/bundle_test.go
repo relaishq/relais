@@ -529,6 +529,10 @@ func TestFailureCountsCoverTheWholeWindow(t *testing.T) {
 			"section=failures component=control source=file redaction=scrubbed truncated=true"}},
 		"endpoint": {startup: "failure reporting on: sent to the -failure-report endpoint", events: 3, want: []string{
 			"control_store_unavailable=unavailable (reporter mode=endpoint writes no failure-report lines)"}},
+		"log and project": {startup: logStart + ", also sent to the Relais project at https://project.example/v1", events: 3, want: []string{
+			"reporter: mode=log+project state=on", "control_store_unavailable=3 last=2026-12-18T09:29:59Z\n", "3 in the window, complete as far as the log shows"}},
+		"log and endpoint": {startup: logStart + ", also sent to the -failure-report endpoint", events: 3, want: []string{
+			"reporter: mode=log+endpoint state=on", "3 in the window, complete as far as the log shows"}},
 		"paused": {startup: "failure reporting paused: /etc/relais-failure-report-off exists; delete it to resume (one failure-report log line per failure class)",
 			events: 3, want: []string{"control_store_unavailable=3 last=2026-12-18T09:29:59Z incomplete (control ran with reporting mode=log state=paused during the window)"}},
 		"dropped": {startup: logStart, events: 1, last: `2026/12/18 09:00:00 failure-report {"schema":1,"class":"control_store_recovered","at":"2026-12-18T09:00:00Z","dropped":4}`,

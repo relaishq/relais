@@ -129,6 +129,17 @@ def check_worker_profile(template):
                     assert 'workerURL' not in node and 'workerSHA256' not in node
 
 
+def check_failure_report(template):
+    # Empty lets the release choose its own default. Only control reads the setting.
+    for profile, control in (('lean', 'SharedHost'), ('resilience', 'ControlHost')):
+        for choice, setting in ((None, ''), ('release', ''), ('log', 'log'), ('off', 'off')):
+            resources = resolve(template, profile, **({'FailureReport': choice} if choice else {}))
+            settings = {name: line.split('=', 1)[1] for name, resource in resources.items()
+                        for line in resource.get('Metadata', {}).get('RelaisFiles', {}).get('/etc/relais/node.env', {}).get('content', '').splitlines()
+                        if line.startswith('RELAIS_FAILURE_REPORT=')}
+            assert settings == {control: setting}, 'failure report setting: %s' % settings
+
+
 def check_alert_access(template):
     # PutMetricData takes the namespace condition as its scope. Only the role of
     # the host that runs the probe gets it, and only while alarms are on.
@@ -233,6 +244,7 @@ def check(template):
     check_worker_profile(template)
     check_test_call(template)
     check_worker_secret(template)
+    check_failure_report(template)
     check_alert_access(template)
     check_alert_email(template)
     for role in ('relay', 'relay-standby', 'worker', 'control', 'signal'):
@@ -419,7 +431,7 @@ def check(template):
                         'RELAIS_REDIS_PREFIX', 'RELAIS_PRIVATE_NETS', 'RELAY_PRIVATE', 'RELAY_PUBLIC',
                         'RELAY_TWO_PRIVATE', 'RELAY_SLOT', 'CONTROL_PRIVATE', 'WORKER_CALL_CAP',
                         'NODE_PRIVATE', 'WORKER_NAME'} | ({'WORKER_AGENT'} if role == 'worker' else set()) | (
-                        {'RELAIS_STACK', 'AWS_REGION'} if role in ('control', 'shared') else set())
+                        {'RELAIS_STACK', 'AWS_REGION', 'RELAIS_FAILURE_REPORT'} if role in ('control', 'shared') else set())
                     assert ('alerts' in node) == (role in ('control', 'shared')), 'only the control host runs the alert probe'
                     assert settings['RELAY_PRIVATE'] == p['RelayTwoInterface' if name == 'RelayTwoHost' else 'RelayInterface']['PrivateIpAddress']
                     assert settings['RELAY_TWO_PRIVATE'] == p['RelayTwoInterface']['PrivateIpAddress']
@@ -557,6 +569,7 @@ def regression_tests(template):
         ('alert_email_masked', lambda t: t['Parameters']['AlertEmail'].pop('NoEcho')),
         ('alert_email_not_in_metadata', lambda t: t['Resources']['SharedHost']['Metadata'].update(Contact={'Ref': 'AlertEmail'})),
         ('alert_email_not_in_alarm_text', lambda t: t['Resources']['AlertTopic']['Properties'].update(DisplayName={'Ref': 'AlertEmail'})),
+        ('failure_report_choice', lambda t: t['Conditions'].update(ReleaseFailureReport={'Fn::Equals': ['a', 'a']})),
         ('test_call_off_by_default', lambda t: t['Parameters']['CheckCallURL'].update(Default='https://calls.example.org/calls')),
         ('test_call_url_https_only', lambda t: t['Parameters']['CheckCallURL'].update(AllowedPattern='(https?://.*/calls)?')),
         ('test_call_needs_support', lambda t: t['Rules'].pop('CheckCallSupport')),

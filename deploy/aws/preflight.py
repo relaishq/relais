@@ -22,7 +22,7 @@ DEFAULTS = {
     'WorkerSecretArn': '',
     'Architecture': 'arm64', 'ArmInstanceType': 'm7g.large', 'X86InstanceType': 'm7i.large',
     'EnableSessionManager': 'false', 'EnableDefaultAlarms': 'true', 'AlertEmail': '', 'AlertTopicArn': '',
-    'CheckCallURL': '',
+    'CheckCallURL': '', 'FailureReport': 'release',
     'WorkerCallCap': '2', 'SignalRateLimit': '100',
 }
 # preview.yaml's AllowedPattern of each alert setting.
@@ -605,6 +605,8 @@ def load_parameters(path):
         raise ValueError('missing required parameter ' + ', '.join(missing))
     if values['Profile'] not in ('lean', 'resilience') or values['Architecture'] not in ('arm64', 'x86_64'):
         raise ValueError('Profile must be lean or resilience and Architecture arm64 or x86_64')
+    if values['FailureReport'] not in ('release', 'log', 'off'):
+        raise ValueError('FailureReport must be release, log or off')
     return values
 
 

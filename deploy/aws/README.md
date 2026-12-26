@@ -75,6 +75,7 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | `EnableDefaultAlarms` | `true` by default. `false` creates no alarms, topic, publish permission or alert probe. Choose at creation: see [turn alerts on or off](#turn-alerts-on-or-off) |
 | `AlertEmail` | Optional. Creates an SNS topic that sends every alert to this address. Masked in stack descriptions; [every update must pass it again](#connect-or-change-a-destination) |
 | `AlertTopicArn` | Optional ARN of your own standard SNS topic in the stack's region. The template refuses it together with `AlertEmail` |
+| `FailureReport` | `release` by default: what the chosen release does by itself. After v0.6.1, that sends [failure reports](#failure-reporting) to the Relais project. `log` keeps them on the control host, `off` makes none. Choose at creation |
 | `CheckCallURL` | Empty by default, which means off. Your public calls URL, such as `https://calls.example.org/calls`, turns on the [scheduled test call](#scheduled-test-call). Set it by a stack update after your DNS name works |
 | `WorkerCallCap` | Default 2, accepted range 1–8; a refusal boundary, **not** measured EC2 capacity |
 | `SignalRateLimit` | Default 100 requests per source IP per five-minute window; minimum 10 |
@@ -942,17 +943,22 @@ missing-signal alarm reports it.
 
 Failure reporting is **on by default**. Control on the control host writes one
 `failure-report` line to its journal for each failure class it detects. A line
-holds only versions, a failure class and timings: never media, transcripts,
-agent state, IP addresses, names, keys or error text. The template sets no
-report endpoint, so **nothing leaves the stack** and nothing goes to the Relais
-project. [Failure reporting](../../docs/install.md#failure-reporting) lists every
-field and class.
+holds only versions, a failure class, timings and a random number: never media,
+transcripts, agent state, IP addresses, names, keys or error text. **With a
+`ReleaseVersion` after 0.6.1, control also sends each report to the Relais
+project.** [Failure reporting](../../docs/install.md#failure-reporting) lists every
+field and class, and what the project stores.
 
-To stop reporting without a restart, create `/etc/relais-failure-report-off`
-on the control host; reports stop within one second. Delete it to resume. This needs a shell on the host, for
-example a Session Manager session with `EnableSessionManager=true`. The
-template has no parameter for this setting yet, and a replaced control host
-starts with reporting on again.
+To keep reports in the stack, create it with `FailureReport=log`. With
+`FailureReport=off`, control makes no reports. A host reads the parameter only
+when it boots for the first time, so a stack update changes it for a replaced
+control host and not for the running one.
+
+To stop reporting on a running host, without a restart, create
+`/etc/relais-failure-report-off` on the control host; reports stop within one
+second. Delete it to resume. This needs a shell on the host, for example a Session
+Manager session with `EnableSessionManager=true`. A replaced control host does not
+have this file, so also update the stack with `FailureReport=log` or `off`.
 
 ## Support bundle
 

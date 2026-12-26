@@ -7,6 +7,8 @@ package failurereport
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -25,10 +27,14 @@ import (
 // because /etc/relais is readable only by root on the AWS preview hosts.
 const DefaultOffFile = "/etc/relais-failure-report-off"
 
+// Project is the project collector's address. Only a release build sets it
+// (scripts/release/build-archives.sh), so other builds keep reports on the host.
+var Project string
+
 const (
 	defaultQueue   = 64
 	defaultTimeout = 5 * time.Second
-	schema         = 1
+	schema         = 2
 )
 
 // Class is a closed set of failure classes. Each one is documented in
@@ -89,19 +95,21 @@ type Event struct {
 	Schema     int       `json:"schema"`
 	Version    string    `json:"version"`
 	Commit     string    `json:"commit"`
+	Run        string    `json:"run"` // random, new for every Reporter
 	Class      Class     `json:"class"`
 	At         time.Time `json:"at"`
 	DurationMS *int64    `json:"duration_ms,omitempty"` // only for a timed class
 	Dropped    uint64    `json:"dropped"`
 }
 
-// Config selects where reports go. The caller validates Endpoint.
+// Config selects where reports go. Each event is one log line, and also one
+// request when Endpoint is set. The caller validates Endpoint.
 type Config struct {
-	Endpoint string        // HTTPS URL; empty writes one log line per event
+	Endpoint string        // HTTPS URL; empty sends nothing
 	OffFile  string        // reporting pauses while this file exists
 	Log      *log.Logger   // nil selects a logger of its own on stderr
 	Timeout  time.Duration // per HTTPS send; zero selects 5 s
-	Queue    int           // zero selects 64 events
+	Queue    int           // events for the log, and again for the endpoint; zero selects 64
 }
 
 // switchPoll bounds how long after the off file appears an event can still be
@@ -117,12 +125,17 @@ type queued struct {
 	timed    bool
 }
 
-// Reporter queues events for one sender goroutine. A nil Reporter is off.
+// Reporter queues events for the log goroutine, which hands each logged event
+// to the endpoint's goroutine: a slow endpoint never delays or drops a log
+// line. A nil Reporter is off.
 type Reporter struct {
 	config  Config
+	run     string
 	queue   chan queued
+	outbox  chan queued // logged events for the endpoint
 	off     atomic.Bool
-	dropped atomic.Uint64 // not sent since the last delivered event
+	dropped atomic.Uint64 // not logged since the last logged event
+	unsent  atomic.Uint64 // never handed to the endpoint since its last delivered event
 	client  *http.Client
 	known   map[Class]bool
 
@@ -145,9 +158,13 @@ func New(config Config) *Reporter {
 	if config.Queue <= 0 {
 		config.Queue = defaultQueue
 	}
+	var run [8]byte
+	_, _ = rand.Read(run[:]) // never fails
 	r := &Reporter{
 		config: config,
+		run:    hex.EncodeToString(run[:]),
 		queue:  make(chan queued, config.Queue),
+		outbox: make(chan queued, config.Queue),
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		known:  make(map[Class]bool, len(Classes)),
 		stat:   os.Stat,
@@ -180,8 +197,13 @@ func (r *Reporter) enqueue(q queued) {
 	select {
 	case r.queue <- q:
 	default:
-		r.dropped.Add(1)
+		r.drop()
 	}
+}
+
+func (r *Reporter) drop() {
+	r.dropped.Add(1)
+	r.unsent.Add(1)
 }
 
 // checkSwitch reads the off file. A switch it cannot read also counts as off.
@@ -198,6 +220,7 @@ func (r *Reporter) checkSwitch() bool {
 	for off {
 		select {
 		case <-r.queue:
+		case <-r.outbox:
 		default:
 			return off
 		}
@@ -205,11 +228,11 @@ func (r *Reporter) checkSwitch() bool {
 	return off
 }
 
-// Run sends queued events until ctx ends. Events still queued then are dropped.
+// Run reports queued events until ctx ends. Events still queued then are dropped.
 func (r *Reporter) Run(ctx context.Context) {
-	polled := make(chan struct{})
-	go func() {
-		defer close(polled)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() {
 		ticker := time.NewTicker(switchPoll)
 		defer ticker.Stop()
 		for {
@@ -220,50 +243,76 @@ func (r *Reporter) Run(ctx context.Context) {
 				r.checkSwitch()
 			}
 		}
-	}()
-	defer func() { <-polled }()
+	})
+	if r.config.Endpoint != "" {
+		wg.Go(func() { drain(ctx, r.outbox, func(q queued) { r.deliver(ctx, q) }) })
+	}
+	drain(ctx, r.queue, r.record)
+}
+
+func drain(ctx context.Context, events <-chan queued, handle func(queued)) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case q := <-r.queue:
+		case q := <-events:
 			if ctx.Err() != nil {
 				return // select may pick a queued event over cancellation
 			}
-			r.deliver(ctx, q)
+			handle(q)
 		}
 	}
 }
 
-// deliver checks the off file again, so no event is sent while it exists.
-// The dropped count is cleared only by a delivery that succeeded.
-func (r *Reporter) deliver(ctx context.Context, q queued) {
+// record writes one event to the log and hands it to the endpoint. Like
+// deliver, it checks the off file again, so nothing is reported while that
+// exists, and only a success clears the count of missed events.
+func (r *Reporter) record(q queued) {
 	if r.checkSwitch() {
 		return
 	}
 	if !r.known[q.class] {
-		r.dropped.Add(1) // outside the documented allowlist: never sent
+		r.drop() // outside the documented allowlist: never reported
 		return
 	}
 	dropped := r.dropped.Load()
-	e := Event{Schema: schema, Version: buildinfo.Version, Commit: buildinfo.Commit, Class: q.class,
+	if r.config.Log.Output(2, "failure-report "+string(r.encode(q, dropped))) == nil {
+		r.dropped.Add(^(dropped - 1)) // subtract what this event reported
+	}
+	if r.config.Endpoint == "" {
+		return
+	}
+	select {
+	case r.outbox <- q:
+	default:
+		r.unsent.Add(1)
+	}
+}
+
+func (r *Reporter) deliver(ctx context.Context, q queued) {
+	if r.checkSwitch() {
+		return
+	}
+	unsent := r.unsent.Load()
+	if r.send(ctx, r.encode(q, unsent)) {
+		r.unsent.Add(^(unsent - 1))
+	}
+}
+
+func (r *Reporter) encode(q queued, dropped uint64) []byte {
+	e := Event{Schema: schema, Version: buildinfo.Version, Commit: buildinfo.Commit, Run: r.run, Class: q.class,
 		At: q.at.UTC().Truncate(time.Second), Dropped: dropped}
 	if q.timed {
 		ms := q.duration.Milliseconds()
 		e.DurationMS = &ms
 	}
 	data, _ := json.Marshal(e) // Event has only plain fields
-	if r.send(ctx, data) {
-		r.dropped.Add(^(dropped - 1)) // subtract what this event reported
-	}
+	return data
 }
 
 // send logs only fixed failure categories: transport errors can carry the
 // endpoint's address or a redirect location.
 func (r *Reporter) send(ctx context.Context, data []byte) bool {
-	if r.config.Endpoint == "" {
-		return r.config.Log.Output(2, "failure-report "+string(data)) == nil
-	}
 	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
 	defer cancel()
 	r.switchMu.Lock()
