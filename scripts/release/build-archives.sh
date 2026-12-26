@@ -16,6 +16,9 @@ module=$(awk '$1 == "module" {print $2; exit}' go.mod)
 # -s -w drop the symbol table and DWARF; panics still print function names.
 ldflags="-s -w -X $module/pkg/buildinfo.Version=$version -X $module/pkg/buildinfo.Commit=$commit -X $module/pkg/buildinfo.Date=$built"
 go run ./scripts/release/compat check
+# Older installers refuse an archive with an extra member, so the license texts
+# of linked modules go into NOTICE.
+{ cat NOTICE; echo; python3 scripts/release/third_party_notices.py; } > "$work/NOTICE"
 binaries=(relais-relay relais-worker relais-control relais-signal relais-demo relais-load)
 archives=()
 for os in linux darwin; do
@@ -29,7 +32,7 @@ for os in linux darwin; do
     done
     CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "$ldflags" -o "$stage/relais-compat" ./scripts/release/compat
     go run ./scripts/release/compat generate --version "$version" --commit "$commit" --os "$os" --arch "$arch" --output "$stage/compatibility.json"
-    cp LICENSE NOTICE README.md "$stage/"
+    cp LICENSE "$work/NOTICE" README.md "$stage/"
     cp deploy/local/start.sh deploy/local/stop.sh "$stage/"
     chmod 755 "$stage/start.sh" "$stage/stop.sh"
     # BSD tar otherwise adds AppleDouble metadata outside the top-level directory.
