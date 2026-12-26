@@ -3,9 +3,28 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+
+
+def check_notices(tar, base, files):
+    """Require a NOTICE section for every module that the binaries say they contain."""
+    notice = tar.extractfile(base + '/NOTICE')
+    assert notice is not None
+    titles = set(notice.read().decode().splitlines())
+    with tempfile.TemporaryDirectory() as work:
+        for name in sorted(name for name in files if name.startswith('relais-')):
+            source = tar.extractfile(f'{base}/{name}')
+            assert source is not None
+            binary = Path(work) / name
+            with binary.open('wb') as target:
+                shutil.copyfileobj(source, target)
+            info = subprocess.check_output(['go', 'version', '-m', str(binary)], text=True)
+            linked = {' '.join(line.split()[1:3]) for line in info.splitlines() if line.split()[:1] == ['dep']}
+            assert linked <= titles, f'{name}: NOTICE lacks {sorted(linked - titles)}'
 
 
 def check(directory, version, commit):
@@ -44,7 +63,8 @@ def check(directory, version, commit):
                     ['go', 'run', './scripts/release/compat', 'generate', '--version', version,
                      '--commit', commit, '--os', system, '--arch', arch], text=True))
                 assert manifest == expected, 'archive manifest differs from generated contract'
-    print('PASS: all four archive layouts, checksums and generated manifests')
+                check_notices(tar, base, files)
+    print('PASS: all four archive layouts, checksums, generated manifests and license notices')
 
 
 if __name__ == '__main__':

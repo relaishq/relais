@@ -17,6 +17,7 @@ for binary in relais-relay relais-worker relais-control relais-signal relais-dem
 done
 CGO_ENABLED=0 go build -trimpath -ldflags "$flags" -o "$stage/relais-compat" ./scripts/release/compat
 go run ./scripts/release/compat generate --version "$version" --commit "$commit" --os linux --arch amd64 --output "$stage/compatibility.json"
-cp LICENSE NOTICE README.md deploy/local/start.sh deploy/local/stop.sh "$stage/"
+cp LICENSE README.md deploy/local/start.sh deploy/local/stop.sh "$stage/"
+{ cat NOTICE; echo; python3 scripts/release/third_party_notices.py; } > "$stage/NOTICE"
 tar -czf "$out/$base.tar.gz" -C "$out" "$base"
 sha256sum "$out/$base.tar.gz"
