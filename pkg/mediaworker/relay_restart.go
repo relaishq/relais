@@ -57,6 +57,7 @@ type pendingRestart struct {
 	ice      iceState
 	receive  netip.AddrPort // authenticated pending receive path
 	from     sessionstore.RelayAssignment
+	sections string // identity of every offered section; answer fits only these
 	answer   string
 	required []string // fixed before the switch; C covers exactly these MIDs
 	switched chan struct{}
@@ -371,12 +372,18 @@ func dropRejectedMedia(d *sdp.SessionDescription, offer *remoteOffer) {
 	if len(rejected) == 0 {
 		return
 	}
-	for i, a := range d.Attributes {
+	attrs := d.Attributes[:0]
+	for _, a := range d.Attributes {
 		if a.Key == sdp.AttrKeyGroup {
 			fields := slices.DeleteFunc(strings.Fields(a.Value), func(mid string) bool { return rejected[mid] })
-			d.Attributes[i].Value = strings.Join(fields, " ")
+			if len(fields) < 2 {
+				continue // the group named only rejected sections
+			}
+			a.Value = strings.Join(fields, " ")
 		}
+		attrs = append(attrs, a)
 	}
+	d.Attributes = attrs
 }
 
 func (w *Worker) RestartSession(ctx context.Context, id string, req RestartRequest) (string, error) {
@@ -470,6 +477,9 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 			if s.pendingRestart.ice.RemoteUfrag != offer.iceUfrag || s.pendingRestart.ice.RemotePwd != offer.icePwd {
 				return RestartReply{}, restartMismatch(id, "pending_credentials", "")
 			}
+			if s.pendingRestart.sections != everySection {
+				return RestartReply{}, restartMismatch(id, "identity", req.Offer)
+			}
 			return RestartReply{Answer: s.pendingRestart.answer, Required: slices.Clone(s.pendingRestart.required)}, nil
 		}
 		return RestartReply{}, sessionstore.ErrRelayConflict
@@ -483,7 +493,7 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 		}
 		required = slices.Clone(req.Required)
 	}
-	p := &pendingRestart{epoch: epoch, ice: iceState{LocalUfrag: params.iceUfrag, LocalPwd: pwd, RemoteUfrag: offer.iceUfrag, RemotePwd: offer.icePwd, Relay: &slot}, from: a, answer: answer, required: required, switched: make(chan struct{}), aborted: make(chan struct{})}
+	p := &pendingRestart{epoch: epoch, ice: iceState{LocalUfrag: params.iceUfrag, LocalPwd: pwd, RemoteUfrag: offer.iceUfrag, RemotePwd: offer.icePwd, Relay: &slot}, from: a, sections: everySection, answer: answer, required: required, switched: make(chan struct{}), aborted: make(chan struct{})}
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()

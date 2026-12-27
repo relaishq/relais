@@ -45,6 +45,7 @@ func TestRestartIdentityCoversOnlyAcceptedSections(t *testing.T) {
 		{"accepted video removed", first, strings.NewReplacer("BUNDLE 0 1", "BUNDLE 0", "m=video 9", "m=video 0").Replace(restart), false},
 		{"rejected video becomes usable", h264(first), restart, false},
 		{"accepted video changes", first, strings.ReplaceAll(restart, "a=ssrc:456", "a=ssrc:457"), false},
+		{"rejected section in its own group", strings.Replace(first, "BUNDLE 0 1 2", "BUNDLE 0 1\r\na=group:BUNDLE 2", 1), restart, true},
 		{"accepted order changes", first, strings.ReplaceAll(restart, "BUNDLE 0 1", "BUNDLE 1 0"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,6 +108,15 @@ func TestRestartSessionWithDataChannelOffer(t *testing.T) {
 			require.NoError(t, desc.UnmarshalString(answer))
 			group, _ := desc.Attribute(sdp.AttrKeyGroup)
 			require.Equal(t, "BUNDLE 0 1", group)
+
+			// A retry gets the same answer. One with another section does not:
+			// the answer would lack a section.
+			again, err := w.RestartSession(ctx, id, RestartRequest{Offer: tc.restart, Generation: 1, Slot: "r2"})
+			require.NoError(t, err)
+			require.Equal(t, answer, again)
+			more := tc.restart + "m=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:3\r\n"
+			_, err = w.RestartSession(ctx, id, RestartRequest{Offer: more, Generation: 1, Slot: "r2"})
+			require.ErrorIs(t, err, ErrRestartMismatch)
 		})
 	}
 }
