@@ -352,7 +352,7 @@ elseif op=='transfer' then
  return write(ARGV[6],ARGV[7])
 elseif op=='sequence' then
  redis.call('HINCRBY',KEYS[1],'next_seq',1)
- return {1,redis.call('HGET',KEYS[1],'next_seq')}
+ return {1,redis.call('HGET',KEYS[1],'next_seq'),string.format('%.0f',now())}
 elseif op=='put' then
  if redis.call('HGET',KEYS[1],'layout')=='10' then return {-5} end
  local previous=redis.call('HGET',KEYS[1],'state_seq')

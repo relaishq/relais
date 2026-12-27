@@ -35,6 +35,9 @@ type ComponentCommit struct {
 	StateVersion     uint32
 	Expected         *ComponentMetadata
 	WriteBudgetBytes int
+	// Sequence comes from CheckpointReserver and serves one commit attempt.
+	// With zero, the store reserves one itself.
+	Sequence uint64
 	// FinalizeTransport embeds the exact selected write charge (including rotation)
 	// before sealing. It must be pure and preserve encoded transport length.
 	FinalizeTransport func(writtenBytes int) ([]byte, error)
@@ -58,6 +61,15 @@ type ComponentStore interface {
 	ComponentKeyInventory(context.Context) (map[byte]uint64, error)
 }
 
+// CheckpointReserver joins the two round trips before a component commit: it
+// reserves the put sequence and samples the store clock, as Clock does, in one
+// command. The caller captures the state after the reply. Unlike Clock it checks
+// the lease. A reservation without a commit only leaves a gap in the sequence.
+type CheckpointReserver interface {
+	ReserveCheckpoint(context.Context, Lease) (sequence uint64, now time.Time, err error)
+}
+
+var _ CheckpointReserver = (*Redis)(nil)
 var _ ComponentStore = (*Memory)(nil)
 var _ ComponentStore = (*Redis)(nil)
 

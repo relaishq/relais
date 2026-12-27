@@ -297,3 +297,41 @@ func changeComponentByte(t *testing.T, data []byte, kind byte) []byte {
 	require.NoError(t, err)
 	return encoded
 }
+
+// A reserved commit takes two commands, not three, and the reservation carries
+// the store clock that the caller stamps on its capture.
+func TestRedisReservedCheckpointCommitCommands(t *testing.T) {
+	r, wire := recordedRedis(t)
+	ctx := context.Background()
+	const id = "reserved"
+	lease, err := r.Claim(ctx, id, fixtureOwner("w23456"), time.Minute)
+	require.NoError(t, err)
+	first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(id), StateVersion: 1})
+	require.NoError(t, err)
+	r.maintenance.Wait()
+	wire.take()
+	before, err := r.Clock(ctx, id)
+	require.NoError(t, err)
+	clock := wire.take()
+	seq, now, err := r.ReserveCheckpoint(ctx, lease)
+	require.NoError(t, err)
+	require.Equal(t, first.Metadata.References[4].Revision+1, seq)
+	require.False(t, now.Before(before))
+	next := cloneComponents(first.Components)
+	next.Transport = advanceComponentTransport(t, next.Transport)
+	second, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: next, StateVersion: 1, Expected: &first.Metadata, Sequence: seq})
+	require.NoError(t, err)
+	require.Equal(t, seq, second.Metadata.References[4].Revision)
+	require.False(t, second.Checkpoint.StoredAt.Before(now))
+	calls := wire.take()
+	require.Len(t, calls, 2, "reservation and commit")
+	t.Logf("clock request=%d reply=%d; reservation request=%d reply=%d", len(clock[0].request), len(clock[0].reply), len(calls[0].request), len(calls[0].reply))
+
+	// A spent sequence is refused, so a caller cannot publish twice with it.
+	_, err = r.CommitComponents(ctx, lease, ComponentCommit{Components: first.Components, StateVersion: 1, Expected: &second.Metadata, Sequence: seq})
+	require.Error(t, err)
+	_, err = r.Transfer(ctx, lease, fixtureOwner("w23457"), time.Minute)
+	require.NoError(t, err)
+	_, _, err = r.ReserveCheckpoint(ctx, lease)
+	require.ErrorIs(t, err, ErrLeaseLost)
+}

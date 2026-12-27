@@ -252,6 +252,23 @@ func (r *Redis) ReadComponents(ctx context.Context, id string) (ComponentTuple, 
 	}
 	return tupleFromRecord(r, id, record, lease, now)
 }
+
+// ReserveCheckpoint implements CheckpointReserver.
+func (r *Redis) ReserveCheckpoint(ctx context.Context, lease Lease) (uint64, time.Time, error) {
+	reserved, err := r.run(ctx, "sequence", lease.SessionID, lease.Worker.String(), strconv.FormatUint(lease.Epoch, 10), 0)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	seq, err := sequenceNumber(fmt.Sprint(reserved[1]))
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	now, err := strconv.ParseInt(fmt.Sprint(reserved[2]), 10, 64)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	return seq, time.UnixMilli(now), nil
+}
 func (r *Redis) CommitComponents(ctx context.Context, lease Lease, request ComponentCommit) (ComponentTuple, error) {
 	if err := ctx.Err(); err != nil {
 		return ComponentTuple{}, err
@@ -272,13 +289,12 @@ func (r *Redis) commitPrepared(ctx context.Context, lease Lease, request Compone
 	}
 	var uncertain []publication
 	for attempt := 0; attempt < 3; attempt++ {
-		reserved, err := r.run(ctx, "sequence", lease.SessionID, lease.Worker.String(), strconv.FormatUint(lease.Epoch, 10), 0)
-		if err != nil {
-			return ComponentTuple{}, err
-		}
-		seq, err := sequenceNumber(fmt.Sprint(reserved[1]))
-		if err != nil {
-			return ComponentTuple{}, err
+		seq := request.Sequence
+		if seq == 0 || attempt > 0 {
+			var err error
+			if seq, _, err = r.ReserveCheckpoint(ctx, lease); err != nil {
+				return ComponentTuple{}, err
+			}
 		}
 		prepared, err := r.prepareComponents(lease, request, record, seq)
 		if err != nil {

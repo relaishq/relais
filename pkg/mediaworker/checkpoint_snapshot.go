@@ -217,12 +217,7 @@ func (c *sessionCheckpoint) persistSnapshotBudgetMode(parent context.Context, fo
 		settled, err = c.settleComponentWrite(ctx)
 		cancel()
 		if err != nil {
-			if errors.Is(err, sessionstore.ErrLeaseLost) {
-				s.mu.Lock()
-				s.fenced.Store(true)
-				s.mu.Unlock()
-				s.close()
-			}
+			c.fenceLostLease(err)
 			return err
 		}
 	}
@@ -274,7 +269,7 @@ func (c *sessionCheckpoint) persistSnapshotBudgetMode(parent context.Context, fo
 	}
 	s.mu.Unlock()
 	clockSent := time.Now()
-	captured, err := s.worker.cfg.Relay.Owners.Clock(ctx, s.id)
+	sequence, captured, err := c.captureClock(ctx)
 	if err == nil {
 		s.mu.Lock()
 		s.unit.observeStoreClock(captured, clockSent)
@@ -294,6 +289,7 @@ func (c *sessionCheckpoint) persistSnapshotBudgetMode(parent context.Context, fo
 		}
 		s.mu.Unlock()
 		metrics.CheckpointWrites.WithLabelValues("failure").Inc()
+		c.fenceLostLease(err)
 		return err
 	}
 	// Clock may wait while a callback publishes new state. Apply the cap to
@@ -329,7 +325,7 @@ func (c *sessionCheckpoint) persistSnapshotBudgetMode(parent context.Context, fo
 		}
 	}
 	if s.componentMode {
-		wireBytes, err = c.writeComponents(ctx, lease, state, pair, dtlsNext, captured, intent)
+		wireBytes, err = c.writeComponents(ctx, lease, sequence, state, pair, dtlsNext, captured, intent)
 	} else {
 		err = s.worker.cfg.Relay.Owners.PutState(ctx, lease, state)
 	}
@@ -340,14 +336,33 @@ func (c *sessionCheckpoint) persistSnapshotBudgetMode(parent context.Context, fo
 	} else if c.componentPending == nil {
 		c.failSnapshot(v2, intent)
 	}
-
-	if errors.Is(err, sessionstore.ErrLeaseLost) {
-		s.mu.Lock()
-		s.fenced.Store(true)
-		s.mu.Unlock()
-		s.close()
-	}
+	c.fenceLostLease(err)
 	return err
+}
+
+// captureClock samples the store clock before a capture. For a component commit
+// it also reserves the put sequence when the store can do both in one command.
+func (c *sessionCheckpoint) captureClock(ctx context.Context) (uint64, time.Time, error) {
+	s := c.session
+	if store, ok := s.worker.cfg.Relay.Owners.(sessionstore.CheckpointReserver); ok && s.componentMode {
+		s.mu.Lock()
+		lease := s.unit.lease
+		s.mu.Unlock()
+		return store.ReserveCheckpoint(ctx, lease)
+	}
+	now, err := s.worker.cfg.Relay.Owners.Clock(ctx, s.id)
+	return 0, now, err
+}
+
+func (c *sessionCheckpoint) fenceLostLease(err error) {
+	if !errors.Is(err, sessionstore.ErrLeaseLost) {
+		return
+	}
+	s := c.session
+	s.mu.Lock()
+	s.fenced.Store(true)
+	s.mu.Unlock()
+	s.close()
 }
 
 const (

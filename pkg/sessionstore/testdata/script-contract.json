@@ -57,7 +57,8 @@
       "sha": "729fabf7a7b59137a645cda3ec06b0a07b5fc7e2"
     },
     "sessionLua": {
-      "sha": "213ef3e7f63c1edd9a8a7828050ce04dcad6dfc1"
+      "sha": "79aca185a39bebf257f25570dd51cb7943884528",
+      "unchanged_tuples": "The sequence reservation reply also carries the store clock (#883). Only the binary that sends this script reads the reply. Arguments, persisted tuples, fencing and every other reply are unchanged."
     },
     "storeClockLua": {
       "sha": "104ae65debf45156ded1e8e613705534c8e62c17"

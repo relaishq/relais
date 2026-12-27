@@ -332,3 +332,45 @@ func setComponentTestHistory(s *session, history []byte) {
 		s.unit.agentState.History = history
 	}
 }
+
+type reservingStore struct {
+	*sessionstore.Memory
+	next     uint64
+	refusal  error
+	reserved []sessionstore.Lease
+	commits  []uint64
+	clocks   atomic.Int64
+}
+
+func (s *reservingStore) Clock(ctx context.Context, id string) (time.Time, error) {
+	s.clocks.Add(1)
+	return s.Memory.Clock(ctx, id)
+}
+func (s *reservingStore) ReserveCheckpoint(_ context.Context, lease sessionstore.Lease) (uint64, time.Time, error) {
+	if s.refusal != nil {
+		return 0, time.Time{}, s.refusal
+	}
+	s.next++
+	s.reserved = append(s.reserved, lease)
+	return s.next, time.Now(), nil
+}
+func (s *reservingStore) CommitComponents(ctx context.Context, l sessionstore.Lease, c sessionstore.ComponentCommit) (sessionstore.ComponentTuple, error) {
+	s.commits = append(s.commits, c.Sequence)
+	return s.Memory.CommitComponents(ctx, l, c)
+}
+
+func TestSplitWriterReservesSequenceWithCaptureClock(t *testing.T) {
+	store := &reservingStore{Memory: sessionstore.NewMemory()}
+	s := componentWriterSession(t, store, true)
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
+	require.Equal(t, []uint64{1, 2}, store.commits, "each commit uses its own reservation")
+	require.Zero(t, store.clocks.Load())
+	require.Equal(t, s.unit.lease.Epoch, store.reserved[1].Epoch)
+
+	// The reservation is now the first command that sees a lost lease.
+	store.refusal = sessionstore.ErrLeaseLost
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrLeaseLost)
+	require.True(t, s.fenced.Load())
+	require.Len(t, store.commits, 2)
+}
