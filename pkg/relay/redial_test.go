@@ -12,13 +12,13 @@ import (
 // TestEndedSessionReleasesCallerAddress: an active route keeps its caller's
 // address from other sessions, but not once the store says its session ended.
 // Otherwise a caller that hangs up and dials again from the same port gets no
-// answer until the stickiness window passes.
+// answer until the stickiness window passes. One lookup slot is enough.
 func TestEndedSessionReleasesCallerAddress(t *testing.T) {
 	for name, slot := range map[string]string{"single relay": "", "named slot": "r1"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			store := sessionstore.NewMemory()
-			sys := startTestRelay(t, Config{Owners: store, SlotID: slot})
+			sys := startTestRelay(t, Config{Owners: store, SlotID: slot, MaxQueuedLookups: 1})
 			w := sys.worker(t, sessionA)
 			claimTestLease(t, store, sessionB, w.addr())
 			if slot != "" {
@@ -30,26 +30,28 @@ func TestEndedSessionReleasesCallerAddress(t *testing.T) {
 			}
 			c := newTestCaller(t)
 			sys.connect(t, c, w, sessionA)
+			redial := bindingRequest(t, sessionB)
 
-			// The live call keeps its address.
-			for refused := uint64(1); refused <= 3; refused++ {
-				c.send(t, bindingRequest(t, sessionB), sys.relay.PublicAddr())
-				require.Eventually(t, func() bool { return sys.relay.Stats().FlowsRejected == refused }, receiveTimeout, time.Millisecond)
-			}
+			// The live call keeps its address, however often B asks.
+			require.Eventually(t, func() bool {
+				c.send(t, redial, sys.relay.PublicAddr())
+				return sys.relay.Stats().FlowsRejected >= 3
+			}, receiveTimeout, 10*time.Millisecond)
 			w.expectNothing(t)
-
-			// A lease that is only missing proves no end.
-			sys.relay.routeMu.Lock()
-			sys.relay.resolved(sessionA, workerLeg{}, sessionstore.ErrNotFound, []waiter{{caller: c.addr(), blocking: true}})
-			sys.relay.routeMu.Unlock()
-			require.Equal(t, sessionA, sys.relay.flows.blocking(c.addr(), sessionB, time.Now()))
+			require.False(t, sys.relay.ended(ctx, sessionA), "a live call has not ended")
+			require.False(t, sys.relay.ended(ctx, "never-claimed"), "a missing lease proves no end")
 
 			lease, err := store.Get(ctx, sessionA)
 			require.NoError(t, err)
 			require.NoError(t, store.Release(ctx, lease))
-			c.send(t, bindingRequest(t, sessionB), sys.relay.PublicAddr())
-			require.Eventually(t, func() bool { return sys.relay.flows.blocking(c.addr(), sessionB, time.Now()) == "" }, receiveTimeout, time.Millisecond)
-			sys.connect(t, c, w, sessionB)
+			// Retransmit one request, as ICE does, until the address is free.
+			require.Eventually(t, func() bool {
+				c.send(t, redial, sys.relay.PublicAddr())
+				return sys.relay.flows.blocking(c.addr(), sessionB, time.Now()) == ""
+			}, receiveTimeout, 10*time.Millisecond)
+			c.send(t, redial, sys.relay.PublicAddr())
+			w.expect(t, c.addr(), redial, "redial reaches the worker")
+			sys.confirm(t, w, c, redial)
 		})
 	}
 }

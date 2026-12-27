@@ -1048,9 +1048,6 @@ func (r *Relay) owner(sessionID string) (workerLeg, uint64, error) {
 		if err == nil && !assignment.Allows(r.cfg.SlotID) {
 			err = sessionstore.ErrNotFound
 		}
-		if errors.Is(err, sessionstore.ErrNotFound) && r.ended(ctx, sessionID) {
-			err = sessionstore.ErrEnded
-		}
 		return r.resolveOwner(lease.Worker, lease.Epoch, err)
 	}
 
@@ -1064,16 +1061,44 @@ func (r *Relay) owner(sessionID string) (workerLeg, uint64, error) {
 	return r.resolveOwner(owner, 0, err)
 }
 
-// ended reports whether the store says the session was explicitly released.
-// An assignment read cannot tell that from a lease that is only missing.
-func (r *Relay) ended(ctx context.Context, sessionID string) bool {
-	owners, ok := r.cfg.Owners.(interface {
-		Get(context.Context, string) (sessionstore.Lease, error)
-	})
-	if !ok {
-		return false
+// releaseEnded frees the addresses that refused these binding requests for
+// sessionID, if the session holding the address was explicitly ended. A
+// caller that hangs up and dials again from the same address then connects
+// on its next request. A missing lease frees nothing: it can be a gap in a
+// live call's ownership. The read runs on the lookup goroutine, outside every
+// lock and outside the lookup queue.
+func (r *Relay) releaseEnded(ctx context.Context, sessionID string, waiters []waiter) {
+	checked := ""
+	for _, w := range waiters {
+		if w.datagram == nil {
+			continue
+		}
+		blocking := r.flows.blocking(w.caller, sessionID, time.Now())
+		if blocking == "" || blocking == checked {
+			continue
+		}
+		checked = blocking
+		if r.ended(ctx, blocking) {
+			r.routeMu.Lock()
+			r.flows.forget(w.caller, blocking)
+			r.routeMu.Unlock()
+		}
 	}
-	_, err := owners.Get(ctx, sessionID)
+}
+
+// ended reports whether the store says the session was explicitly released.
+// The assignment read of a named slot cannot tell that from a missing lease.
+func (r *Relay) ended(ctx context.Context, sessionID string) bool {
+	ctx, cancel := context.WithTimeout(ctx, r.cfg.OwnerLookupTimeout)
+	defer cancel()
+	var err error
+	if owners, ok := r.cfg.Owners.(interface {
+		Get(context.Context, string) (sessionstore.Lease, error)
+	}); ok {
+		_, err = owners.Get(ctx, sessionID)
+	} else {
+		_, err = r.cfg.Owners.Owner(ctx, sessionID)
+	}
 
 	return errors.Is(err, sessionstore.ErrEnded)
 }
@@ -1098,13 +1123,7 @@ func (r *Relay) resolved(sessionID string, owner workerLeg, err error, waiters [
 				continue
 			}
 			if !r.flows.admit(w.caller, owner, sessionID, w.txID, now) {
-				// Counted as FlowsRejected. A caller that hung up and dials
-				// again from the same address must not wait for the window.
-				if blocking := r.flows.blocking(w.caller, sessionID, now); blocking != "" {
-					r.lookups.checkBlocking(blocking, w.caller)
-				}
-
-				continue
+				continue // counted as FlowsRejected
 			}
 			if isNomination(w.datagram[MaxHeaderLen:]) {
 				r.flows.markNomination(w.caller, w.txID)
@@ -1115,9 +1134,7 @@ func (r *Relay) resolved(sessionID string, owner workerLeg, err error, waiters [
 	case errors.Is(err, sessionstore.ErrNotFound), errors.Is(err, sessionstore.ErrEnded):
 		for _, w := range waiters {
 			if w.datagram == nil {
-				if !w.blocking || errors.Is(err, sessionstore.ErrEnded) {
-					r.flows.forget(w.caller, sessionID)
-				}
+				r.flows.forget(w.caller, sessionID)
 
 				continue
 			}
