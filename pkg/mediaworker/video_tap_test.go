@@ -767,11 +767,47 @@ func TestVideoHandleDeadlineSplit(t *testing.T) {
 		_, err := (acceptedEvents{s}).submit(agent.Event{ID: "audio/1/1", Kind: agent.AudioInput, Input: &in}, eventLive)
 		require.NoError(t, err)
 	})
-	t.Run("save deadline stays terminal", func(t *testing.T) {
+	// One late Save is a stall of the host: the input is dropped, the accepted
+	// state is back and the call goes on. Two in a row end the call.
+	audio := agent.Event{ID: "audio/1/1", Kind: agent.AudioInput, Input: &legacy.Input{Payload: []byte{1}, Progress: legacy.Progress{SSRC: 1, Index: 1}}}
+	for _, tc := range []struct {
+		event   agent.Event
+		dropped error
+	}{{audio, nil}, {video, errVideoDropped}} {
+		t.Run("late save/"+string(tc.event.Kind), func(t *testing.T) {
+			_, s, a := setup(t, time.Millisecond, 150*time.Millisecond)
+			save := func(d time.Duration) {
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				a.save = d
+			}
+			submit := func() error {
+				_, err := (acceptedEvents{s}).submit(tc.event, eventLive)
+				return err
+			}
+			for range 2 { // an accepted event between two stalls resets the count
+				before := cloneAgentState(s.unit.agent.latest)
+				require.ErrorIs(t, submit(), tc.dropped)
+				require.True(t, agentStateEqual(before, s.unit.agent.latest), "the dropped input published nothing")
+				a.mu.Lock()
+				require.Equal(t, before.State.Bytes, a.state.Bytes, "Restore ran")
+				a.mu.Unlock()
+				require.NoError(t, s.ctx.Err())
+				save(0)
+				require.NoError(t, submit())
+				require.Equal(t, append(before.State.Bytes, 1), s.unit.agent.latest.State.Bytes)
+				save(150 * time.Millisecond)
+			}
+			require.ErrorIs(t, submit(), tc.dropped)
+			err := submit()
+			require.ErrorIs(t, err, legacy.ErrSave)
+			require.NotErrorIs(t, err, errVideoDropped)
+		})
+	}
+	t.Run("late save of another event is terminal", func(t *testing.T) {
 		_, s, _ := setup(t, time.Millisecond, 150*time.Millisecond)
-		_, err := (acceptedEvents{s}).submit(video, eventLive)
+		_, err := (acceptedEvents{s}).submit(agent.Event{ID: "timer/1", Kind: agent.TimerFired, Timer: &agent.TimerNotice{ID: "t", Generation: 1}}, eventLive)
 		require.ErrorIs(t, err, legacy.ErrSave)
-		require.NotErrorIs(t, err, errVideoDropped)
 	})
 }
 

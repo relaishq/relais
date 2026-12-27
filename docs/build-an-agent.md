@@ -145,6 +145,9 @@ Selecting `echo` for new calls does not replace a restored custom registration.
 
 `Handle`, `Save`, `Restore`, and move callbacks have deadlines and run serially.
 Keep them short, honor cancellation, and never mutate app state after return.
+A late `Handle` or one late `Save` for audio or video input drops that input:
+the host restores the accepted state and the call goes on. A second late `Save`
+in a row, or a late `Save` for any other event, ends the call with `agent_save`.
 Ignore unknown events. Routed `Control` events carry a stable `EventID` and a copied `ControlMessage`.
 
 `Event.At` is the callback dispatch time and uses the same clock as host timers.
