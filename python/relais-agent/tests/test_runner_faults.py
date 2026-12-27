@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from relais_agent.__main__ import Runner, Session
@@ -20,6 +21,9 @@ class Messages:
             return json.dumps(next(self.messages))
         except StopIteration:
             raise StopAsyncIteration
+
+    async def close(self):
+        pass
 
     async def send(self, raw):
         self.sent.append(json.loads(raw))
@@ -71,6 +75,19 @@ class RunnerFaultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attach.await_count, 1)
         self.assertEqual([m for m in ws.sent if m["type"] == "revoked"], [dict(revoke, type="revoked")])
         self.assertEqual(runner.floors["call"][0], (1, 2))
+
+    async def test_input_gap_keeps_the_session_serving(self):
+        bot = Session(1)
+        self.addAsyncCleanup(bot.close)
+        bot.conversation = SimpleNamespace(pending=None)
+        gap = dict(type="input_gap", first_seq=7, last_seq=9)
+        ws = Messages([gap, dict(type="ping", nonce="after-gap")])
+        # The end of the socket is the only failure.
+        with patch("builtins.print") as log, self.assertRaises(ExceptionGroup) as ended:
+            await bot.serve(ws, bot.permit.bind("owner", scope(Runner("isolated-test-token", 1))))
+        self.assertEqual([type(e) for e in ended.exception.exceptions], [ConnectionError])
+        self.assertEqual(ws.sent, [dict(type="pong", nonce="after-gap")])
+        self.assertEqual(json.loads(log.call_args.args[0]), {"input_gap": gap})
 
     async def test_attach_failure_is_local_and_frees_capacity(self):
         runner = Runner("isolated-test-token", 1)
