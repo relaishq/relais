@@ -37,6 +37,8 @@ func TestUnmatchedCreateRecovery(t *testing.T) {
 			forBudgetRetryStores(t, func(t *testing.T, store sessionstore.Store) {
 				ctx := t.Context()
 				worker, _ := newWakeCreateWorker(t, store)
+				dead := scenario == "reported_dead" || scenario == "surviving_claim"
+				worker.silent = dead // a heartbeat would make the worker live again
 				p := controlForWakeTest(t, store, worker)
 				instance := worker.StatusSnapshot().Instance
 				if scenario == "replacement" {
@@ -57,7 +59,7 @@ func TestUnmatchedCreateRecovery(t *testing.T) {
 						require.NoError(t, store.Release(ctx, claim))
 					}
 				}
-				if scenario == "reported_dead" || scenario == "surviving_claim" {
+				if dead {
 					expireObservedWorker(t, p.workers["a"])
 					p.workers["a"].observation.recoveryFinished(true)
 				}
