@@ -11,19 +11,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [ "base new", "new base" ]
+        order: [ "step1 step2", "step2 step1" ]
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 6ca99831b4f7635d168f797599b6154e8910d8d1
-          path: base
+          ref: 6ff5510c4badea9732e6f0bcd053c8e83ae77579
+          path: step1
       - uses: actions/checkout@v6
         with:
-          ref: 6ff5510c4badea9732e6f0bcd053c8e83ae77579
-          path: new
+          ref: d430d48daf2215fc8f61f794455e0a7136563553
+          path: step2
       - uses: actions/setup-go@v7
         with:
-          go-version-file: base/go.mod
+          go-version-file: step1/go.mod
           cache: false
       - name: Install packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-server ffmpeg && sudo systemctl stop redis-server
