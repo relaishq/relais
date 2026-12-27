@@ -55,12 +55,13 @@ func TestPlaybackPruneCost(t *testing.T) {
 	s.publishTaskIntents(s.unit.agent.latest.V2)
 	s.publishAgent()
 	require.NoError(t, s.unit.checkpoint.restore(checkpointRestore{pair: &s.unit.agentState}))
-	start := time.Now()
-	for range 10 {
+	elapsed := time.Hour
+	for range 10 { // the fastest call: a stalled host slows some, a full scan slows all
+		start := time.Now()
 		s.pruneTasks()
+		elapsed = min(elapsed, time.Since(start))
 	}
-	elapsed := time.Since(start) / 10
-	t.Logf("pruneTasks with 760 live results / 3800 queued refs: %v per call", elapsed)
+	t.Logf("pruneTasks with 760 live results / 3800 queued refs: %v in the fastest call", elapsed)
 	require.Less(t, elapsed, 8*time.Millisecond, "prune must not scan every reference for every retained result")
 }
 
