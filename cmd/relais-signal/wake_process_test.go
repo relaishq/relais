@@ -93,8 +93,8 @@ func TestColdFirstCallThroughPublicSignal(t *testing.T) {
 	testColdFirstCall(t, "cold")
 }
 
-// Eight callers offer their first call at the same time while control is down.
-// They share one control start, and each gets its own call with media.
+// Eight callers reserve their first call before control starts. They share one
+// control process, and each gets its own call with media.
 func TestSimultaneousColdFirstCalls(t *testing.T) {
 	testColdFirstCall(t, "cold-crowd")
 }
@@ -681,12 +681,37 @@ done
 			failStarts.Store(false)
 		}
 	}
-	dialCtx, stop := context.WithTimeout(ctx, 12*time.Second)
+	dialLimit := 12 * time.Second
+	if mode == "cold-crowd" {
+		dialLimit = 20 * time.Second
+	}
+	dialCtx, stop := context.WithTimeout(ctx, dialLimit)
 	defer stop()
 	call := retried
 	var crowd []*callharness.Call
 	if mode == "cold-crowd" {
+		// Control starts only after all eight callers have reserved.
+		holdControls.Store(true)
+		reserved := make(chan int, 1)
+		go func() {
+			count := 0
+			for count < 8 && dialCtx.Err() == nil {
+				time.Sleep(20 * time.Millisecond)
+				count = 0
+				for _, field := range admin.HKeys(dialCtx, wakeHash).Val() {
+					if strings.HasPrefix(field, "request:") {
+						count++
+					}
+				}
+			}
+			holdControls.Store(false)
+			reserved <- count
+		}()
 		crowd = dialTogether(t, dialCtx, h, 8)
+		require.Equal(t, 8, receive(t, reserved))
+		unitMu.Lock()
+		require.Equal(t, 1, launches, "one control process served every first caller")
+		unitMu.Unlock()
 		call, crowd = crowd[0], crowd[1:]
 	}
 	if call == nil {
