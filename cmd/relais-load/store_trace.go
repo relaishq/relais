@@ -112,6 +112,7 @@ type wireWindow struct {
 	NumkeysRESPBytes     int64                 `json:"numkeys_resp_bytes"`
 	CheckpointHSETFields map[string]*byteSizes `json:"checkpoint_hset_fields"`
 	CommitLatencyMS      []float64             `json:"commit_request_reply_ms,omitempty"`
+	metadata             map[string]int        // published metadata length by checkpoint key
 }
 type phaseLoad struct {
 	Phase          string  `json:"phase"`
@@ -143,6 +144,7 @@ type storeObserver struct {
 	phase    string
 	started  time.Time
 	trace    storeTrace
+	metadata map[string]int
 	conns    map[net.Conn]bool
 	closed   bool
 	wg       sync.WaitGroup
@@ -157,7 +159,7 @@ func startStoreObserver(backend string) (*storeObserver, error) {
 	if err != nil {
 		return nil, err
 	}
-	o := &storeObserver{listener: listener, backend: backend, phase: "setup", started: time.Now(), conns: map[net.Conn]bool{}, phaseAt: time.Now(), trace: storeTrace{PhaseSeconds: map[string]float64{}, Phases: map[string]*wireWindow{}, Seconds: map[int64]*wireWindow{}, Note: "Exact plaintext RESP request/reply sizes at an observing proxy on one runner. A separate MONITOR stream counts actual Lua HSET field/value lengths, including initialization and lease metadata. MONITOR overhead is outside application traffic but consumes this same runner. Both arms use the same observer; forwarding adds overhead. Client metrics remain authoritative by session/frame/owners. Script body submissions count every EVAL/SCRIPT LOAD, including warm repeated EVAL bodies. Script loads count actual SCRIPT LOAD commands; NOSCRIPT replies are separate. No Redis internal compilation/cache-hit count is inferred from a warm EVAL submission. Successful v10 commits supply ciphertext lengths and the full published metadata length (decoded from raw/delta arguments for six-argument commits). Transaction payloads sum ciphertext and full metadata; server-generated t and field names are counted separately in HSET evidence. HSET b/m/t field names are one byte each and t is the frozen eight-byte store-clock field. No plaintext or ciphertext values are retained. Failed/unknown replies count attempts but no successful component write. No TLS/NIC/log bytes measured."}}
+	o := &storeObserver{listener: listener, backend: backend, phase: "setup", started: time.Now(), metadata: map[string]int{}, conns: map[net.Conn]bool{}, phaseAt: time.Now(), trace: storeTrace{PhaseSeconds: map[string]float64{}, Phases: map[string]*wireWindow{}, Seconds: map[int64]*wireWindow{}, Note: "Exact plaintext RESP request/reply sizes at an observing proxy on one runner. A separate MONITOR stream counts actual Lua HSET field/value lengths, including initialization and lease metadata. MONITOR overhead is outside application traffic but consumes this same runner. Both arms use the same observer; forwarding adds overhead. Client metrics remain authoritative by session/frame/owners. Script body submissions count every EVAL/SCRIPT LOAD, including warm repeated EVAL bodies. Script loads count actual SCRIPT LOAD commands; NOSCRIPT replies are separate. No Redis internal compilation/cache-hit count is inferred from a warm EVAL submission. Successful v10 commits supply ciphertext lengths and the full published metadata length (from the raw argument, or for a delta from the commit that it replaces). Transaction payloads sum ciphertext and full metadata; server-generated t and field names are counted separately in HSET evidence. HSET b/m/t field names are one byte each and t is the frozen eight-byte store-clock field. No plaintext or ciphertext values are retained. Failed/unknown replies count attempts but no successful component write. No TLS/NIC/log bytes measured."}}
 	o.phaseAt = o.started
 	o.recordHostLoad(o.started, o.phase)
 	o.trace.PhaseIntervals = map[string][]storePhaseInterval{}
@@ -242,10 +244,10 @@ func (o *storeObserver) serve(c net.Conn) {
 		}
 		o.mu.Lock()
 		if o.trace.Phases[phase] == nil {
-			o.trace.Phases[phase] = newWireWindow()
+			o.trace.Phases[phase] = newWireWindow(o.metadata)
 		}
 		if o.trace.Seconds[second] == nil {
-			o.trace.Seconds[second] = newWireWindow()
+			o.trace.Seconds[second] = newWireWindow(o.metadata)
 		}
 		for _, window := range []*wireWindow{o.trace.Phases[phase], o.trace.Seconds[second]} {
 			window.observe(req, reply, err, time.Since(started))
@@ -283,8 +285,8 @@ func (o *storeObserver) close() storeTrace {
 	o.wg.Wait()
 	return o.trace
 }
-func newWireWindow() *wireWindow {
-	return &wireWindow{Transactions: map[string]*byteSizes{}, HSET: map[string]*byteSizes{}, HSETFieldNames: map[string]*byteSizes{}, Components: map[string]*byteSizes{}, KeyArguments: map[string]*byteSizes{}, CheckpointHSETFields: map[string]*byteSizes{}}
+func newWireWindow(metadata map[string]int) *wireWindow {
+	return &wireWindow{metadata: metadata, Transactions: map[string]*byteSizes{}, HSET: map[string]*byteSizes{}, HSETFieldNames: map[string]*byteSizes{}, Components: map[string]*byteSizes{}, KeyArguments: map[string]*byteSizes{}, CheckpointHSETFields: map[string]*byteSizes{}}
 }
 func addSize(values map[string]*byteSizes, key string, n int) {
 	if values[key] == nil {
@@ -333,7 +335,7 @@ func (w *wireWindow) observe(req, reply wireValue, err error, elapsed time.Durat
 	var metadataBytes int
 	if split {
 		if len(args) == 6 {
-			metadataBytes = publishedMetadataBytes(args[0].text, args[1].text)
+			metadataBytes = publishedMetadataBytes(w.metadata[string(a[9].text)], args[1].text)
 			transport, parts = args[2].text, args[3:6]
 		} else {
 			metadataBytes = len(args[3].text)
@@ -365,6 +367,7 @@ func (w *wireWindow) observe(req, reply wireValue, err error, elapsed time.Durat
 		addSize(w.Components, "legacy", len(args[5].text))
 		return
 	}
+	w.metadata[string(a[9].text)] = metadataBytes
 	hot := len(transport) + metadataBytes + len(parts[1].text)
 	addSize(w.Transactions, "published_hot", hot)
 	addSize(w.Transactions, "published_total", hot+len(parts[0].text)+len(parts[2].text))
@@ -381,10 +384,11 @@ func (w *wireWindow) observe(req, reply wireValue, err error, elapsed time.Durat
 }
 
 // The six-argument contract prefixes raw metadata or a delta with a 20-byte
-// reconstruction checksum. A delta preserves the CAS-expected metadata length;
-// raw mode carries the complete new metadata. The successful Lua reply confirms
+// reconstruction checksum. A delta preserves the length of the metadata that it
+// replaces, which the request names only by digest; raw mode carries the complete
+// new metadata. The successful Lua reply confirms
 // the encoding and checksum before these lengths count as published bytes.
-func publishedMetadataBytes(expected, encoded []byte) int {
+func publishedMetadataBytes(previous int, encoded []byte) int {
 	if len(encoded) <= 20 {
 		return 0
 	}
@@ -392,7 +396,7 @@ func publishedMetadataBytes(expected, encoded []byte) int {
 		return len(encoded) - 20
 	}
 	if encoded[20]&0xe0 == 0x80 {
-		return len(expected)
+		return previous
 	}
 	return 0
 }
@@ -448,10 +452,10 @@ func (o *storeObserver) startMonitor() error {
 			phase := o.phase
 			second := int64(time.Since(o.started).Seconds())
 			if o.trace.Phases[phase] == nil {
-				o.trace.Phases[phase] = newWireWindow()
+				o.trace.Phases[phase] = newWireWindow(o.metadata)
 			}
 			if o.trace.Seconds[second] == nil {
-				o.trace.Seconds[second] = newWireWindow()
+				o.trace.Seconds[second] = newWireWindow(o.metadata)
 			}
 			for i := 2; i+1 < len(args); i += 2 {
 				for _, w := range []*wireWindow{o.trace.Phases[phase], o.trace.Seconds[second]} {

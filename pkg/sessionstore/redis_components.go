@@ -37,6 +37,7 @@ local function greater(a,b) return not b or #a>#b or (#a==#b and after(a,b)) end
 local function ref(s,i) return string.sub(s,2+i*41,42+i*41) end
 local function revision(s,i) return string.sub(s,35+i*41,42+i*41) end
 local function bank(s,i) return string.byte(s,219+i) end
+local function sha1(s) return (string.gsub(redis.sha1hex(s),'%x%x',function(x) return string.char(tonumber(x,16)) end)) end
 local function decimal(bytes)
  local digits={0}
  for i=1,#bytes do
@@ -56,48 +57,52 @@ local function validmeta(s)
  for i=0,3 do if revision(s,i)==zero or after(revision(s,i),revision(s,4)) then return false end end
  return true
 end
--- Decode only against the complete CAS expectation, never a different stored tuple.
-if #expected>295 or #encoded<21 or #encoded>315 then return {-6} end
-local checksum=string.sub(encoded,1,20)
-local delta=string.sub(encoded,21)
-local m
-if string.byte(delta,1)==10 then m=delta
-else
- if not validmeta(expected) then return {-6} end
- local tag=string.byte(delta,1)
- if tag<128 or tag>159 then return {-6} end
- local mask=tag-128; local at=2; local pieces={string.sub(expected,1,1)}
- for i=0,4 do
-  if bit.band(mask,bit.lshift(1,i))~=0 then
-   pieces[#pieces+1]=string.sub(delta,at,at+40);at=at+41
-  else pieces[#pieces+1]=ref(expected,i) end
- end
- pieces[#pieces+1]=string.sub(expected,207,218)
- if bit.band(mask,7)~=0 then pieces[#pieces+1]=string.sub(delta,at,at+2);at=at+3
- else pieces[#pieces+1]=string.sub(expected,219,221) end
- pieces[#pieces+1]=string.sub(expected,222)
- if at~=#delta+1 then return {-6} end
- m=table.concat(pieces)
-end
-if not validmeta(m) then return {-6} end
-local digest=string.gsub(redis.sha1hex(m),'%x%x',function(x) return string.char(tonumber(x,16)) end)
-if digest~=checksum then return {-6} end
-local epochbytes=string.sub(m,207,214)
-local owner=string.sub(m,224,-9)
-local epoch,seq=decimal(epochbytes),decimal(revision(m,4))
--- Preflight all key types and all argument bounds before the first mutation.
+if (#expected~=0 and #expected~=20) or #encoded<21 or #encoded>315 then return {-6} end
+-- Preflight all key types before the first read of the tuple and the first mutation.
 for i=1,11 do
  local expectedtype=({'hash','string','string','hash','hash','hash','hash','string','string','string','string'})[i]
  local actual=typ(KEYS[i]); if actual~='none' and actual~=expectedtype then return {-6} end
 end
 local lease=redis.call('HMGET',KEYS[1],'worker','epoch','expires','layout','state_seq','next_seq')
 local time=redis.call('TIME'); local now=tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
-if lease[1]~=owner or lease[2]~=epoch or not lease[3] or tonumber(lease[3])<=now then return {-2} end
+local live=lease[3] and tonumber(lease[3])>now
+-- Decode only against the stored tuple that the expected digest names. For any
+-- other tuple the writer's identity stays unknown here, so the reply carries
+-- the lease and the client reports a lost lease before a superseded state.
+local old=redis.call('HGET',KEYS[7],'m') or ''
+if (old=='' and expected~='') or (old~='' and sha1(old)~=expected) then
+ return {(lease[4] and lease[4]~='10') and -5 or -4,lease[1] or '',lease[2] or '',live and 1 or 0}
+end
+local checksum=string.sub(encoded,1,20)
+local delta=string.sub(encoded,21)
+local m
+if string.byte(delta,1)==10 then m=delta
+else
+ if not validmeta(old) then return {-6} end
+ local tag=string.byte(delta,1)
+ if tag<128 or tag>159 then return {-6} end
+ local mask=tag-128; local at=2; local pieces={string.sub(old,1,1)}
+ for i=0,4 do
+  if bit.band(mask,bit.lshift(1,i))~=0 then
+   pieces[#pieces+1]=string.sub(delta,at,at+40);at=at+41
+  else pieces[#pieces+1]=ref(old,i) end
+ end
+ pieces[#pieces+1]=string.sub(old,207,218)
+ if bit.band(mask,7)~=0 then pieces[#pieces+1]=string.sub(delta,at,at+2);at=at+3
+ else pieces[#pieces+1]=string.sub(old,219,221) end
+ pieces[#pieces+1]=string.sub(old,222)
+ if at~=#delta+1 then return {-6} end
+ m=table.concat(pieces)
+end
+if not validmeta(m) then return {-6} end
+if sha1(m)~=checksum then return {-6} end
+local epochbytes=string.sub(m,207,214)
+local owner=string.sub(m,224,-9)
+local epoch,seq=decimal(epochbytes),decimal(revision(m,4))
+if lease[1]~=owner or lease[2]~=epoch or not live then return {-2} end
 if lease[4] and lease[4]~='10' then return {-5} end
 if #b<30 or #b>131102 or not string.match(seq,'^[1-9][0-9]*$') or #seq>20 then return {-6} end
 if not lease[6] or greater(seq,lease[6]) or not greater(seq,lease[5]) then return {-4} end
-local old=redis.call('HGET',KEYS[7],'m') or ''
-if old~=expected then return {-4} end
 if old~='' and not validmeta(old) then return {-6} end
 if old=='' and redis.call('HEXISTS',KEYS[1],'checkpoint_at')==1 then return {-5} end
 if old=='' and lease[4]=='10' then
@@ -186,9 +191,9 @@ func componentResult(result []interface{}, err error) ([]interface{}, error) {
 	case int64(-2):
 		return nil, ErrLeaseLost
 	case int64(-4):
-		return nil, ErrStateSuperseded
+		return result, ErrStateSuperseded
 	case int64(-5):
-		return nil, ErrCheckpointLayout
+		return result, ErrCheckpointLayout
 	case int64(-6):
 		return nil, ErrUnsafeCheckpoint
 	}
@@ -290,7 +295,7 @@ func (r *Redis) commitPrepared(ctx context.Context, lease Lease, request Compone
 				parts[i] = nil
 			}
 		}
-		result, err := r.runComponent(ctx, componentCommitScript, "component_commit", lease.SessionID, expected, encodeMetadataDelta(expected, m), prepared.record.sealed.Transport, parts[0], parts[1], parts[2])
+		result, err := r.runComponent(ctx, componentCommitScript, "component_commit", lease.SessionID, metadataDigest(expected), encodeMetadataDelta(expected, m), prepared.record.sealed.Transport, parts[0], parts[1], parts[2])
 		if err == nil {
 			stored, e := strconv.ParseInt(fmt.Sprint(result[1]), 10, 64)
 			if e != nil {
@@ -304,6 +309,9 @@ func (r *Redis) commitPrepared(ctx context.Context, lease Lease, request Compone
 			lease.ExpiresAt = time.UnixMilli(expires)
 			checkpoint, e := checkpointAt(prepared.record.stored, prepared.record.stored)
 			return ComponentTuple{Components: cloneComponents(prepared.plain), Metadata: prepared.record.metadata, Lease: lease, Checkpoint: checkpoint, WrittenBytes: prepared.written, RotationDeferred: prepared.deferred}, e
+		}
+		if len(result) == 4 && (fmt.Sprint(result[1]) != lease.Worker.String() || fmt.Sprint(result[2]) != strconv.FormatUint(lease.Epoch, 10) || result[3] != int64(1)) {
+			return ComponentTuple{}, ErrLeaseLost
 		}
 		if errors.Is(err, ErrStateSuperseded) && len(uncertain) > 0 {
 			settleCtx, cancel := context.WithTimeout(context.Background(), transitionCommandLimit)

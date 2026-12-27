@@ -15,9 +15,14 @@ import (
 func TestRedisMetadataDeltaReconstructsExactBytes(t *testing.T) {
 	r := testRedis(t)
 	ctx := context.Background()
-	decode, _, ok := strings.Cut(componentCommitLua, "-- Preflight all key types")
+	decode, _, ok := strings.Cut(componentCommitLua, "local epochbytes=")
 	require.True(t, ok)
 	decode += "return m"
+	keys := r.componentKeys("delta")
+	evaluate := func(base, encoded []byte) (string, error) {
+		require.NoError(t, r.client.HSet(ctx, keys[6], "m", base).Err())
+		return r.client.Eval(ctx, decode, keys, metadataDigest(base), encoded, "", "", "", "").Text()
+	}
 	for _, owner := range []string{"a", "127.0.0.1:23456", strings.Repeat("a", 64)} {
 		m := ComponentMetadata{Format: 10, Owner: owner, OwnerEpoch: 1, StateVersion: 1, SetupGeneration: 1}
 		for i := range m.References {
@@ -39,7 +44,7 @@ func TestRedisMetadataDeltaReconstructsExactBytes(t *testing.T) {
 			packed := mustPackMetadata(t, next)
 			encoded := encodeMetadataDelta(expected, packed)
 			require.LessOrEqual(t, len(encoded), 20+209)
-			result, err := r.client.Eval(ctx, decode, nil, expected, encoded, "", "", "", "").Text()
+			result, err := evaluate(expected, encoded)
 			require.NoError(t, err)
 			require.Equal(t, string(packed), result, "owner %q mask %d", owner, mask)
 		}
@@ -61,7 +66,7 @@ func TestRedisMetadataDeltaReconstructsExactBytes(t *testing.T) {
 			packed := mustPackMetadata(t, next)
 			encoded := encodeMetadataDelta(base, packed)
 			require.Equal(t, byte(10), encoded[20], kind)
-			result, err := r.client.Eval(ctx, decode, nil, base, encoded, "", "", "", "").Text()
+			result, err := evaluate(base, encoded)
 			require.NoError(t, err)
 			require.Equal(t, string(packed), result)
 		}
@@ -101,6 +106,7 @@ func TestRedisMetadataDeltaRejectsBeforePublication(t *testing.T) {
 				delta[20] |= 0x40
 			case "base":
 				base = nil
+				want = ErrStateSuperseded
 			case "corrupt-reference":
 				delta[21] ^= 1 // Same length and valid metadata; only the binding detects this before HSET.
 			case "corrupt-binding":
@@ -109,7 +115,7 @@ func TestRedisMetadataDeltaRejectsBeforePublication(t *testing.T) {
 				base[165] ^= 1
 				want = ErrStateSuperseded // Replaced by the delta, so checksum still matches.
 			}
-			args := []interface{}{base, delta, prepared.record.sealed.Transport, []byte{}, []byte{}, []byte{}}
+			args := []interface{}{metadataDigest(base), delta, prepared.record.sealed.Transport, []byte{}, []byte{}, []byte{}}
 			if kind == "old-argument-count" {
 				args = append(args, "", "", "", "", "")
 			}

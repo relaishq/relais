@@ -222,9 +222,9 @@ func TestRedisComponentCommitWireBytes(t *testing.T) {
 		kind          byte
 		saving, delta int
 	}{
-		{"initialization", 0, 46, 246}, {"host-only", codec.Transport, 251, 42},
-		{"work-only", codec.Work, 165, 127}, {"history-only", codec.History, 165, 127},
-		{"both-app", codec.Root, 124, 168}, {"rotation", 255, 83, 209},
+		{"initialization", 0, 46, 246}, {"host-only", codec.Transport, 478, 42},
+		{"work-only", codec.Work, 392, 127}, {"history-only", codec.History, 392, 127},
+		{"both-app", codec.Root, 351, 168}, {"rotation", 255, 310, 209},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.kind == codec.Work || tc.kind == codec.Root {
@@ -254,16 +254,22 @@ func TestRedisComponentCommitWireBytes(t *testing.T) {
 			require.NoError(t, e)
 			require.Len(t, args[1], 20+tc.delta)
 			epoch, seq := tuple.Metadata.OwnerEpoch, tuple.Metadata.References[4].Revision
+			var expected []byte
+			if previous != nil {
+				expected = mustPackMetadata(t, *previous)
+			}
+			require.Equal(t, string(metadataDigest(expected)), args[0])
 			old := append([]string(nil), call.args[:3+numKeys]...)
 			// SHA length is fixed at 40; its content changes no wire-byte count.
-			old = append(old, tuple.Metadata.Owner, strconv.FormatUint(epoch, 10), args[0], string(packed), args[2], strconv.FormatUint(seq, 10), string(binary.BigEndian.AppendUint64(nil, epoch)), args[3], args[4], args[5], string(binary.BigEndian.AppendUint64(nil, seq)))
+			old = append(old, tuple.Metadata.Owner, strconv.FormatUint(epoch, 10), string(expected), string(packed), args[2], strconv.FormatUint(seq, 10), string(binary.BigEndian.AppendUint64(nil, epoch)), args[3], args[4], args[5], string(binary.BigEndian.AppendUint64(nil, seq)))
 			oldBytes := respCommand(old)
 			require.Equal(t, call.request, respCommand(call.args), "recorded production bytes include all RESP framing")
 			saved := len(oldBytes) - len(call.request)
 			require.Equal(t, tc.saving, saved)
-			// Independent length model includes five removed arguments and the binding.
+			// Independent length model includes five removed arguments, the binding
+			// and the digest of the expected metadata.
 			bulk := func(n int) int { return n + len(strconv.Itoa(n)) + 5 }
-			model := bulk(len(tuple.Metadata.Owner)) + bulk(len(strconv.FormatUint(epoch, 10))) + bulk(len(strconv.FormatUint(seq, 10))) + 2*bulk(8) + bulk(len(packed)) - bulk(20+tc.delta)
+			model := bulk(len(tuple.Metadata.Owner)) + bulk(len(strconv.FormatUint(epoch, 10))) + bulk(len(strconv.FormatUint(seq, 10))) + 2*bulk(8) + bulk(len(packed)) - bulk(20+tc.delta) + bulk(len(expected)) - bulk(len(args[0]))
 			require.Equal(t, model, saved)
 			restored, e := r.ReadComponents(ctx, id)
 			require.NoError(t, e)

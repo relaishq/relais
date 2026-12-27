@@ -15,7 +15,8 @@
       "unchanged_tuples": "New cleanup operation deletes only invalid or absent confirmation fields. Valid persisted tuples and existing wire behaviour are unchanged."
     },
     "componentCommitLua": {
-      "sha": "d7f190cb2413e6478ecdae5a2347bee198a9ea87"
+      "sha": "57f59f46a33986754fc21214d0c6064849e3ec0b",
+      "unchanged_tuples": "The request names the expected metadata by digest instead of repeating it (ADR 0012, #883). Each binary sends its own script and arguments. Persisted tuples, fencing and publication are unchanged, so old and new workers continue each other's tuples."
     },
     "componentReadLua": {
       "sha": "72198f93e1298a750cb0d185a98f5f8a7823d813"

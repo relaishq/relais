@@ -50,7 +50,7 @@ func TestSplitChurnPhaseOverridesPassingWindow(t *testing.T) {
 	r.Telemetry.Processes[0].RatesPerCallSecond[`relais_store_wire_commands_total{store="session"}`] = 40
 	for _, field := range []string{"bytes", "commands", "missing", "short"} {
 		t.Run(field, func(t *testing.T) {
-			window := newWireWindow()
+			window := newWireWindow(map[string]int{})
 			window.Commands = int64(r.Callers) * 70
 			window.RequestBytes = int64(r.Callers) * 100000
 			o := &splitObservation{Scenario: "history-churn", Store: storeTrace{Phases: map[string]*wireWindow{"churn": window}, PhaseSeconds: map[string]float64{"churn": 1}}}
