@@ -21,16 +21,12 @@ jobs:
         with:
           ref: 6ff5510c4badea9732e6f0bcd053c8e83ae77579
           path: new
-      - uses: actions/checkout@v6
-        with:
-          path: tools
       - uses: actions/setup-go@v7
         with:
           go-version-file: base/go.mod
           cache: false
-      - uses: ./tools/.github/actions/ubuntu-packages
-        with:
-          packages: redis-server ffmpeg
+      - name: Install packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-server ffmpeg && sudo systemctl stop redis-server
       - name: Measure twice on a store with a slow disk
         env:
           SYNC_DELAY_US: 4000
