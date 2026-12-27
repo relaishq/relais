@@ -88,6 +88,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 	var effects agent.Effects
 	var tasks []*localTask
 	var saving atomic.Bool
+	var saveFailed atomic.Bool // Save returned an error before the deadline
 	var handleFailed atomic.Bool
 	var refusals []taskRefusal
 	var timers []hostTimer
@@ -182,6 +183,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		saving.Store(true)
 		saved, err = s.measuredSave(ctx, h.v2.instance)
 		if err != nil {
+			saveFailed.Store(ctx.Err() == nil)
 			return fmt.Errorf("%w: %w", legacy.ErrSave, err)
 		}
 		if err := s.validateV2StateMetadata(saved); err != nil {
@@ -255,10 +257,10 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		// A stall of the host during Save must not end a call whose agent is
 		// healthy. The accepted state is back, so one input is dropped like
 		// input with a late Handle. A second late Save in a row is terminal:
-		// that agent cannot save. An error that Save returned in time carries
-		// ErrSave and stays terminal, also when it is a deadline of its own.
+		// that agent cannot save. An error that Save returned in time stays
+		// terminal, also when it is a deadline of its own.
 		if !adoption && (event.Kind == agent.AudioInput || event.Kind == agent.VideoInput) &&
-			errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, legacy.ErrSave) && saving.Load() && !h.v2.lateSave {
+			errors.Is(err, context.DeadlineExceeded) && saving.Load() && !saveFailed.Load() && !h.v2.lateSave {
 			h.v2.lateSave = true
 			if event.Kind == agent.VideoInput {
 				return errVideoDropped
