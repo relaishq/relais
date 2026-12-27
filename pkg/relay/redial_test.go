@@ -55,3 +55,56 @@ func TestEndedSessionReleasesCallerAddress(t *testing.T) {
 		})
 	}
 }
+
+// TestReleaseEndedBatch: one batch of refused requests frees every address an
+// ended session holds, reads each blocking session once, and leaves a session
+// with held packets to tenure cleanup.
+func TestReleaseEndedBatch(t *testing.T) {
+	ctx := context.Background()
+	store := newGatedOwners()
+	sys := startTestRelay(t, Config{Owners: store})
+	w := sys.worker(t, sessionA)
+	var refused []waiter
+	for range 2 {
+		c := newTestCaller(t)
+		sys.connect(t, c, w, sessionA)
+		refused = append(refused, waiter{caller: c.addr(), datagram: []byte{0}})
+	}
+	require.Eventually(t, func() bool {
+		sys.relay.lookups.mu.Lock()
+		defer sys.relay.lookups.mu.Unlock()
+		return len(sys.relay.lookups.pending) == 0
+	}, receiveTimeout, time.Millisecond)
+	blocked := func() (n int) {
+		for _, w := range refused {
+			if sys.relay.flows.blocking(w.caller, sessionB, time.Now()) != "" {
+				n++
+			}
+		}
+		return n
+	}
+
+	before := store.calls(sessionA)
+	sys.relay.releaseEnded(ctx, sessionB, refused)
+	require.Equal(t, 2, blocked(), "a live call keeps both addresses")
+	require.Equal(t, before+1, store.calls(sessionA), "one read for both addresses")
+
+	lease, err := store.Get(ctx, sessionA)
+	require.NoError(t, err)
+	require.NoError(t, store.Release(ctx, lease))
+	setHold := func(h *sessionHold) {
+		sys.relay.forwardMu.Lock()
+		defer sys.relay.forwardMu.Unlock()
+		if h == nil {
+			delete(sys.relay.holds, sessionA)
+		} else {
+			sys.relay.holds[sessionA] = h
+		}
+	}
+	setHold(&sessionHold{})
+	sys.relay.releaseEnded(ctx, sessionB, refused)
+	require.Equal(t, 2, blocked(), "held packets keep the routes for cleanup")
+	setHold(nil)
+	sys.relay.releaseEnded(ctx, sessionB, refused)
+	require.Zero(t, blocked(), "both addresses are free")
+}

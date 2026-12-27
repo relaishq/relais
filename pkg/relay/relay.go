@@ -1065,32 +1065,43 @@ func (r *Relay) owner(sessionID string) (workerLeg, uint64, error) {
 // sessionID, if the session holding the address was explicitly ended. A
 // caller that hangs up and dials again from the same address then connects
 // on its next request. A missing lease frees nothing: it can be a gap in a
-// live call's ownership. The read runs on the lookup goroutine, outside every
-// lock and outside the lookup queue.
+// live call's ownership. A session with held packets keeps its routes, since
+// ForgetSessionTenure may need them to find the hold.
+//
+// The reads run on the lookup goroutine, outside every lock and outside the
+// lookup queue. One timeout bounds them all, so they cannot keep the
+// goroutine from other sessions for longer than one lookup does.
 func (r *Relay) releaseEnded(ctx context.Context, sessionID string, waiters []waiter) {
-	checked := ""
+	ctx, cancel := context.WithTimeout(ctx, r.cfg.OwnerLookupTimeout)
+	defer cancel()
+	ended := map[string]bool{}
 	for _, w := range waiters {
 		if w.datagram == nil {
 			continue
 		}
 		blocking := r.flows.blocking(w.caller, sessionID, time.Now())
-		if blocking == "" || blocking == checked {
+		if blocking == "" {
 			continue
 		}
-		checked = blocking
-		if r.ended(ctx, blocking) {
-			r.routeMu.Lock()
-			r.flows.forget(w.caller, blocking)
-			r.routeMu.Unlock()
+		if _, checked := ended[blocking]; !checked {
+			ended[blocking] = r.ended(ctx, blocking)
 		}
+		if !ended[blocking] {
+			continue
+		}
+		r.forwardMu.Lock()
+		r.routeMu.Lock()
+		if r.holds[blocking] == nil {
+			r.flows.forget(w.caller, blocking)
+		}
+		r.routeMu.Unlock()
+		r.forwardMu.Unlock()
 	}
 }
 
 // ended reports whether the store says the session was explicitly released.
 // The assignment read of a named slot cannot tell that from a missing lease.
 func (r *Relay) ended(ctx context.Context, sessionID string) bool {
-	ctx, cancel := context.WithTimeout(ctx, r.cfg.OwnerLookupTimeout)
-	defer cancel()
 	var err error
 	if owners, ok := r.cfg.Owners.(interface {
 		Get(context.Context, string) (sessionstore.Lease, error)
