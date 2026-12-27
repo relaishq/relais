@@ -28,7 +28,6 @@
 +700ms transfer epoch=2 ok
 +700ms clock ok
 +700ms renew epoch=2 ttl=34s ok
-+700ms clock ok
 +700ms commit epoch=2 state_version=1 written=1274 [kind=1 format=10 length=1334 sha256=0071364df103263b] [kind=2 format=12 length=958 sha256=edb4527d856b47c5] [kind=3 format=10 length=23 sha256=43eec4387dae8376] [kind=4 format=10 length=25 sha256=a638eaa19d0eede6] ok
 +700ms ticks target
 +800ms clock ok

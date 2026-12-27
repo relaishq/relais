@@ -383,6 +383,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 			return "", err
 		}
 	}
+	var adoption <-chan adoptionRead
 	if w.cfg.Relay != nil {
 		if opts.Lease.SessionID != snap.State.ID || opts.Lease.Worker != w.OwnerID() {
 			if sess != nil {
@@ -391,6 +392,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 			}
 			return "", sessionstore.ErrLeaseLost
 		}
+		adoption = w.readAdoption(parent, snap)
 		ctx, cancel := context.WithTimeout(parent, ownershipTimeout)
 		lease, err := w.cfg.Relay.Owners.Renew(ctx, opts.Lease, w.cfg.Relay.LeaseTTL)
 		cancel()
@@ -418,7 +420,7 @@ func (w *Worker) ResumeSession(state []byte, opts ResumeOptions) (id string, res
 			return "", err
 		}
 	}
-	if err := sess.unit.checkpoint.prepareAdoption(parent); err != nil {
+	if err := sess.unit.checkpoint.prepareAdoption(adoption); err != nil {
 		sess.fenced.Store(true)
 		sess.close()
 		return "", err

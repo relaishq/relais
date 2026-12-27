@@ -48,6 +48,8 @@ type sessionCheckpoint struct {
 	lastCheckpoint        time.Time                       // guarded by mu; local acknowledgment time of last successful write
 	snapshotStored        atomic.Bool                     // internal harness readiness observation, no state bytes exposed
 	componentMetadata     *sessionstore.ComponentMetadata // guarded by snapshotMu
+	adoptionClock         time.Time                       // guarded by snapshotMu
+	adoptionClockSent     time.Time                       // guarded by snapshotMu
 	componentPending      *componentPending               // guarded by snapshotMu
 	snapshotMu            sync.Mutex                      // serialize encode/store without blocking packet processing
 	snapshotWanted        chan struct{}

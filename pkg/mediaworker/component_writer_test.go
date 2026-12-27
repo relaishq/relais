@@ -27,12 +27,14 @@ type componentReplyStore struct {
 	unknown        atomic.Bool
 	reads          atomic.Int64
 	puts           atomic.Int64
+	clocks         atomic.Int64
 	committedBytes atomic.Uint64
 	fixedNow       time.Time
 	clockFailure   bool
 }
 
 func (s *componentReplyStore) Clock(ctx context.Context, id string) (time.Time, error) {
+	s.clocks.Add(1)
 	if s.clockFailure {
 		return time.Time{}, errCheckpointClockProbe
 	}
@@ -278,7 +280,7 @@ func TestSplitDTLSGuardUsesCommittedTuple(t *testing.T) {
 func TestSplitExactAdoptionBeforeFirstPublication(t *testing.T) {
 	store := sessionstore.NewMemory()
 	s := componentWriterSession(t, store, false)
-	require.NoError(t, s.unit.checkpoint.prepareAdoption(context.Background()))
+	require.NoError(t, s.unit.checkpoint.prepareAdoption(s.worker.readAdoption(context.Background(), &snapshot{State: sessionState{ID: s.id}, split: &componentSnapshotState{}})))
 	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
 	tuple, err := store.ReadComponents(context.Background(), s.id)
 	require.NoError(t, err)

@@ -273,8 +273,7 @@ func (c *sessionCheckpoint) persistSnapshotBudgetMode(parent context.Context, fo
 		measuredForced = true
 	}
 	s.mu.Unlock()
-	clockSent := time.Now()
-	captured, err := s.worker.cfg.Relay.Owners.Clock(ctx, s.id)
+	captured, clockSent, err := c.captureClock(ctx)
 	if err == nil {
 		s.mu.Lock()
 		s.unit.observeStoreClock(captured, clockSent)

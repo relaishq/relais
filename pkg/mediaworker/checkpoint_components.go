@@ -228,16 +228,41 @@ func (c *sessionCheckpoint) restoreComponentMode(snap *snapshot) {
 		c.componentMetadata = &m
 	}
 }
-func (c *sessionCheckpoint) prepareAdoption(ctx context.Context) error {
-	s := c.session
-	if !s.componentMode || c.componentMetadata != nil || s.worker.cfg.Relay == nil {
+
+// adoptionRead is the stored checkpoint that an adopting worker replaces.
+type adoptionRead struct {
+	tuple sessionstore.ComponentTuple
+	sent  time.Time
+	err   error
+}
+
+// readAdoption starts the read that prepareAdoption needs. It runs beside the
+// lease renewal, so the two cost one round trip while the caller is held. The
+// result is checked against the lease, and the commit against the result.
+func (w *Worker) readAdoption(ctx context.Context, snap *snapshot) <-chan adoptionRead {
+	result := make(chan adoptionRead, 1)
+	if w.cfg.Relay == nil || snap.split == nil || snap.split.metadata != nil {
 		return nil
 	}
-	store, ok := s.worker.cfg.Relay.Owners.(sessionstore.ComponentStore)
+	store, ok := w.cfg.Relay.Owners.(sessionstore.ComponentStore)
 	if !ok {
-		return sessionstore.ErrCheckpointLayout
+		result <- adoptionRead{err: sessionstore.ErrCheckpointLayout}
+		return result
 	}
-	tuple, err := store.ReadComponents(ctx, s.id)
+	go func() {
+		read := adoptionRead{sent: time.Now()}
+		read.tuple, read.err = store.ReadComponents(ctx, snap.State.ID)
+		result <- read
+	}()
+	return result
+}
+
+func (c *sessionCheckpoint) prepareAdoption(result <-chan adoptionRead) error {
+	if result == nil {
+		return nil
+	}
+	read := <-result
+	tuple, err := read.tuple, read.err
 	// A planned export can precede the first periodic checkpoint. The exact
 	// exported capture may initialize this new tenure; the store still refuses
 	// an existing legacy value or a concurrently published component tuple.
@@ -253,7 +278,23 @@ func (c *sessionCheckpoint) prepareAdoption(ctx context.Context) error {
 	}
 	m := tuple.Metadata
 	c.componentMetadata = &m
+	c.adoptionClock, c.adoptionClockSent = tuple.Checkpoint.Now, read.sent
 	return nil
+}
+
+// captureClock returns a store time that is no later than the capture that
+// follows. The first checkpoint after adoption reuses the time its read
+// returned, unless restoring took longer than one snapshot interval.
+func (c *sessionCheckpoint) captureClock(ctx context.Context) (captured, sent time.Time, err error) {
+	s := c.session
+	captured, sent = c.adoptionClock, c.adoptionClockSent
+	c.adoptionClock = time.Time{}
+	if !captured.IsZero() && time.Since(sent) < s.worker.cfg.SnapshotInterval {
+		return captured, sent, nil
+	}
+	sent = time.Now()
+	captured, err = s.worker.cfg.Relay.Owners.Clock(ctx, s.id)
+	return captured, sent, err
 }
 
 func (c *sessionCheckpoint) currentComponentLease() sessionstore.Lease {

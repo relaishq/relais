@@ -354,10 +354,20 @@ func TestSplitAdoptionReadsTransferredPublication(t *testing.T) {
 	require.NoError(t, err)
 	target, _ := dtlsCheckpointSession(t, store, *snap, lease, ResumeOptions{Kind: agent.PlannedMove})
 	require.NoError(t, target.unit.checkpoint.restore(checkpointRestore{snapshot: snap}))
+	target.worker.cfg.SnapshotInterval = time.Minute
 	reads := store.reads.Load()
-	require.NoError(t, target.unit.checkpoint.prepareAdoption(ctx))
+	require.NoError(t, target.unit.checkpoint.prepareAdoption(target.worker.readAdoption(ctx, snap)))
 	require.Equal(t, reads+1, store.reads.Load())
+	clocks := store.clocks.Load()
 	require.NoError(t, target.unit.checkpoint.persist(ctx, checkpointRequired))
+	require.Equal(t, clocks, store.clocks.Load(), "the adoption read already returned the store time")
+	require.NoError(t, target.unit.checkpoint.persist(ctx, checkpointRequired))
+	require.Equal(t, clocks+1, store.clocks.Load(), "a later checkpoint reads the clock again")
+
+	require.NoError(t, target.unit.checkpoint.prepareAdoption(target.worker.readAdoption(ctx, snap)))
+	target.unit.checkpoint.adoptionClockSent = time.Now().Add(-target.worker.cfg.SnapshotInterval)
+	require.NoError(t, target.unit.checkpoint.persist(ctx, checkpointRequired))
+	require.Equal(t, clocks+2, store.clocks.Load(), "a slow restore must not date the checkpoint too early")
 }
 
 func TestSplitRequiredCheckpointBudgetRefusalMatchesLegacy(t *testing.T) {
