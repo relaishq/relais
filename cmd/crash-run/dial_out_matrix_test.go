@@ -282,7 +282,11 @@ func newConfiguredProcessRig(t *testing.T, nat, inbound bool, configure func(*di
 		t.Cleanup(server.Close)
 		rig.inboundEndpoint = server.URL
 	}
-	rig.startControl(t)
+	// With the store profile on, control serves only after its fixed inbound
+	// workers answered. Dial-out workers need its listener to connect.
+	if !inbound {
+		rig.startControl(t)
+	}
 	target, err := url.Parse("http://" + topology.controlAddr)
 	require.NoError(t, err)
 	reverse := httputil.NewSingleHostReverseProxy(target)
@@ -390,6 +394,9 @@ func newConfiguredProcessRig(t *testing.T, nat, inbound bool, configure func(*di
 		require.NoError(t, err)
 		topology.workers[i] = p
 		require.NoError(t, topology.ready(ctx, p, 8*time.Second))
+	}
+	if inbound {
+		rig.startControl(t)
 	}
 	rig.ready(t)
 	return rig

@@ -412,6 +412,11 @@ leg token. These worker transitions do not append usage facts.
 
 `TestIdleProposalOrdersEveryReservation` and
 `TestDelayedWorkerCreateAcrossIdleProposal` exercise the admission boundary.
+`TestCommittedIdleStaysQuiet` watches a real process deployment for 40 s after the
+commit: only activation and signaling run, no store command, connection or packet
+arrives, `relais-control usage` still reads the peak, and the next call connects.
+Activation polls the desired generation once a second and stops after its first
+empty read.
 
 #### Relay slot retirement
 

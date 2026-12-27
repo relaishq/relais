@@ -125,6 +125,13 @@ func TestPublicCallAfterIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit")
 }
 
+// After the commit, the deployment stays silent for longer than every periodic
+// activity: no participant process, store command, heartbeat, poll or relay-leg
+// packet. The retained peak stays readable, and the next call still connects.
+func TestCommittedIdleStaysQuiet(t *testing.T) {
+	testColdFirstCall(t, "commit-quiet")
+}
+
 // A public create reserves immediately before control's commit reaches the
 // primary. The commit is refused, control declines and keeps its tenure, and
 // the call relaunches every stopped participant in the same generation.
@@ -720,6 +727,9 @@ done
 		if commit {
 			// Also covers the commit attempt and, after a crash, the retirement lease.
 			wakeTimeout = 75 * time.Second
+			if mode == "commit-quiet" {
+				wakeTimeout += quietInterval
+			}
 		}
 		wakeCtx, stopWake := context.WithTimeout(ctx, wakeTimeout)
 		defer stopWake()
@@ -880,6 +890,13 @@ done
 				require.NoError(t, stale.Err())
 			case <-time.After(3 * time.Second):
 				t.Fatal("a delayed start resurrected a worker after the commit")
+			}
+			if mode == "commit-quiet" {
+				requireQuietInterval(t, ctx, admin, addr, prefix, user, dir,
+					[]string{control, strings.TrimPrefix(workerURL, "http://"), strings.TrimPrefix(relay.HTTP, "http://")},
+					[]string{workerMedia, relay.Media, relay.Leg})
+				requireRetainedPeak(t, ctx, admin, addr, prefix, dir, 1)
+				require.EqualValues(t, 1, starts.Load())
 			}
 		}
 		if !dialing {
