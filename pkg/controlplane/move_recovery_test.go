@@ -183,7 +183,13 @@ func TestMoveRecoveryExactExportAndSequence(t *testing.T) {
 }
 
 func TestMoveRecoveryRebuildConfirmedInstallation(t *testing.T) {
-	p, a, _, r := setup(t)
+	for _, prepared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prepared=%t", prepared), func(t *testing.T) { testRebuildConfirmedInstallation(t, prepared) })
+	}
+}
+
+func testRebuildConfirmedInstallation(t *testing.T, prepared bool) {
+	p, a, b, r := setup(t)
 	ctx := context.Background()
 	id, _, err := p.Create(ctx, "offer", "a")
 	require.NoError(t, err)
@@ -195,6 +201,10 @@ func TestMoveRecoveryRebuildConfirmedInstallation(t *testing.T) {
 	routing := &sequenceRelay{fakeRelay: r, sequence: sequence, recipient: a}
 	p.SetRelay(routing)
 	intent := sessionstore.ControlIntent{ID: id, Token: "interrupted", Kind: "move", Lease: lease, Started: time.Now()}
+	if prepared {
+		// Control stopped after preparing a transfer that never committed.
+		intent.Candidate = &sessionstore.Lease{SessionID: id, Worker: b.OwnerID(), Epoch: lease.Epoch + 1}
+	}
 	require.NoError(t, p.restart.store.PutControlIntent(ctx, intent))
 	installed := mediaworker.InstalledSession{ID: id, Owner: lease.Worker, Epoch: lease.Epoch}
 	require.NoError(t, p.recovery.rebuild(ctx, intent, map[string]mediaworker.InstalledSession{id + "/" + fmt.Sprint(lease.Epoch) + "/" + lease.Worker.String(): installed}))
@@ -206,6 +216,7 @@ func TestMoveRecoveryRebuildConfirmedInstallation(t *testing.T) {
 	current, err := p.store.Get(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, lease.Epoch, current.Epoch)
+	require.Equal(t, lease.Worker, current.Worker)
 }
 
 type confirmationWorker struct {

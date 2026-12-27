@@ -82,6 +82,30 @@ func WithTransitionIntent(ctx context.Context, id, token string) context.Context
 	return context.WithValue(ctx, transitionIntentKey{}, transitionIntent{ID: id, Token: token})
 }
 
+// TransferPreparer splits Transfer into a part that grants nothing and the
+// atomic ownership change, so a planned move can finish the first part before
+// it pauses the caller. Preparing allocates the epoch, saves the candidate in a
+// linked transition intent and indexes it. The source keeps its lease. A
+// candidate that is settled before the transfer is fenced, and Transfer then
+// allocates a new one.
+type TransferPreparer interface {
+	PrepareTransfer(ctx context.Context, from Lease, to OwnerID, ttl time.Duration) (Lease, error)
+	// AbandonTransfer drops a candidate that no Transfer has used.
+	AbandonTransfer(candidate Lease)
+}
+
+type preparedTransferKey struct{}
+
+// WithPreparedTransfer makes Transfer commit a candidate from PrepareTransfer.
+func WithPreparedTransfer(ctx context.Context, candidate Lease) context.Context {
+	return context.WithValue(ctx, preparedTransferKey{}, candidate)
+}
+
+func preparedTransfer(ctx context.Context, from Lease, to OwnerID) (Lease, bool) {
+	candidate, ok := ctx.Value(preparedTransferKey{}).(Lease)
+	return candidate, ok && candidate.SessionID == from.SessionID && candidate.Worker == to
+}
+
 func validControl(holder string, ttl time.Duration) bool {
 	return holder != "" && len(holder) <= 128 && ttl >= time.Millisecond && ttl <= 30*time.Second
 }
