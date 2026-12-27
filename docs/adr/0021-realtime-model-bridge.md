@@ -671,9 +671,10 @@ SDK decision.
    policy version) are fixed at create and saved in bridge state (below). ICE
    restart re-parses the offer; it must reproduce the saved selection
    exactly, including the required `nack pli` feedback, or the restart is
-   refused (`restartMismatch` with reason `codec`). This check is separate
+   refused (`restartMismatch` with reason `codec`, or `identity` when the
+   offer also has a section the worker rejects). This check is separate
    from the restart identity hash, which strips `rtcp-fb`
-   (`relay_restart.go:325-334`).
+   (`relay_restart.go`, `normalizeRestartOffer`).
    A worker whose registration has another policy identity refuses the
    restore.
 6. **Model answer check.** The adapter checks the model's answer itself, not

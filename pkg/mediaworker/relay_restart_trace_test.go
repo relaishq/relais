@@ -13,7 +13,7 @@ import (
 )
 
 func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testing.T) {
-	for _, reason := range []string{"identity_parse", "offer_parse", "identity", "missing_relay", "relay_slot", "pending_credentials", "required_mid"} {
+	for _, reason := range []string{"offer_parse/malformed", "offer_parse", "identity", "missing_relay", "relay_slot", "pending_credentials", "required_mid"} {
 		t.Run(reason, func(t *testing.T) {
 			var mu sync.Mutex
 			var initial, refused []byte
@@ -50,7 +50,7 @@ func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testin
 			s.mu.Lock()
 			original, pending := s.snapshotState(), s.pendingRestart
 			switch reason {
-			case "identity_parse":
+			case "offer_parse/malformed":
 				req.Offer = "invalid SDP a=ice-pwd:malformed-secret"
 			case "offer_parse":
 				req.Offer = strings.ReplaceAll(offer, "a=setup:actpass", "a=setup:passive")
@@ -76,7 +76,7 @@ func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testin
 			require.Same(t, ErrRestartMismatch, err, "public refusal remains the same sentinel")
 			mu.Lock()
 			defer mu.Unlock()
-			require.Equal(t, "worker-restart-refused/"+reason, event)
+			require.Equal(t, "worker-restart-refused/"+strings.TrimSuffix(reason, "/malformed"), event)
 			require.Equal(t, id, call)
 			require.NotEmpty(t, initial)
 			if reason == "identity" {

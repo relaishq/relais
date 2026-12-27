@@ -121,13 +121,13 @@ func TestPendingRelayOnlyAnswersChecksUntilNomination(t *testing.T) {
 
 func TestRestartIdentityAllowsNegotiatedFeedbackButPinsMedia(t *testing.T) {
 	base := testOffer(testOfferAttrs{audio: []string{"a=ssrc:123 cname:caller", "a=extmap:1 urn:example:extension"}})
-	want, err := restartIdentity(base)
+	want, err := identityOf(base)
 	require.NoError(t, err)
-	got, err := restartIdentity(strings.ReplaceAll(base, "a=extmap:1 urn:example:extension\r\n", ""))
+	got, err := identityOf(strings.ReplaceAll(base, "a=extmap:1 urn:example:extension\r\n", ""))
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	for _, changed := range []string{strings.ReplaceAll(base, "ssrc:123", "ssrc:456"), strings.ReplaceAll(base, "opus/48000/2", "opus/8000/2"), strings.ReplaceAll(base, "AB:", "CD:")} {
-		got, err := restartIdentity(changed)
+		got, err := identityOf(changed)
 		require.NoError(t, err)
 		require.NotEqual(t, want, got)
 	}
