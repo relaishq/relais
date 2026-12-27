@@ -412,6 +412,8 @@ leg token. These worker transitions do not append usage facts.
 
 `TestIdleProposalOrdersEveryReservation` and
 `TestDelayedWorkerCreateAcrossIdleProposal` exercise the admission boundary.
+`TestPublicCallAfterDialOutIdleCommit` and `TestPublicCallAfterMixedPoolIdleCommit`
+repeat the commit and the next call with dial-out workers.
 `TestCommittedIdleStaysQuiet` watches a real process deployment for 40 s after the
 commit, on one host with one inbound worker and one relay pair. Only activation and
 signaling run. No connection or packet reaches the addresses that the stopped

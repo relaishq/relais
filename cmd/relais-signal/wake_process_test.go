@@ -125,6 +125,17 @@ func TestPublicCallAfterIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit")
 }
 
+// The same commit retires a worker that only dials out.
+func TestPublicCallAfterDialOutIdleCommit(t *testing.T) {
+	testColdFirstCall(t, "commit-dial-out")
+}
+
+// The commit needs every worker of a mixed pool: one with a private listener
+// and one that only dials out. Both exit, and the next call relaunches both.
+func TestPublicCallAfterMixedPoolIdleCommit(t *testing.T) {
+	testColdFirstCall(t, "commit-mixed")
+}
+
 // After the commit, the deployment stays silent for longer than every periodic
 // activity: no participant process, store command, heartbeat, poll or relay-leg
 // packet. The retained peak stays readable, and the next call still connects.
@@ -225,7 +236,7 @@ func TestColdCreateWhileStoreBlocksDuringStartup(t *testing.T) {
 }
 
 func testColdFirstCall(t *testing.T, mode string) {
-	dialOut := mode == "retire-dial-out"
+	dialOut := mode == "retire-dial-out" || mode == "commit-dial-out"
 	// Fault modes make a dependency unavailable for the first public create.
 	fault := strings.HasPrefix(mode, "wake-")
 	// Commit modes stop every participant; the variants race the commit itself.
@@ -412,6 +423,12 @@ func testColdFirstCall(t *testing.T, mode string) {
 	}
 	if idle {
 		units["relais-worker@0.service"] = &idleUnit{args: workerArgs}
+		if mode == "commit-mixed" {
+			media, err := clusterprocess.FreeUDP()
+			require.NoError(t, err)
+			units["relais-worker@1.service"] = &idleUnit{args: []string{workerArgs[0], "-name", "1", "-control", target.String(), "-media=" + media, "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off", "-scale-to-zero-store", "-idle-managed", "-connect=dial-out"}}
+			controlArgs = append(controlArgs, "-worker", "1=dial-out")
+		}
 	}
 	unitAt := func(name string) (*clusterprocess.Child, int) {
 		unitMu.Lock()
@@ -514,6 +531,9 @@ done
 	activateArgs := []string{filepath.Join(dir, "relais-control"), "activate", "-socket", socket}
 	if idle {
 		activateArgs = append(activateArgs, "-idle-worker=0")
+		if mode == "commit-mixed" {
+			activateArgs = append(activateArgs, "-idle-worker=1")
+		}
 	}
 	if relayIdle {
 		activateArgs = append(activateArgs, "-idle-relay=a", "-idle-relay=b")
@@ -699,6 +719,18 @@ done
 		}
 		retirement := prefix + "control:{control}:retirement"
 		require.True(t, admin.HExists(ctx, retirement, "worker:0").Val())
+		var dialer *clusterprocess.Child
+		if mode == "commit-mixed" {
+			dialer, count = unitAt("relais-worker@1.service")
+			require.Equal(t, 1, count)
+			select {
+			case <-dialer.Done():
+				require.NoError(t, dialer.Err())
+			case <-time.After(exitWait):
+				t.Fatal("the dial-out worker did not exit after the first call")
+			}
+			require.True(t, admin.HExists(ctx, retirement, "worker:1").Val())
+		}
 		generation, err := admin.HGet(ctx, wakeHash, "generation").Result()
 		require.NoError(t, err)
 		// The stop control sent this worker, with control's authority then.
@@ -937,6 +969,13 @@ done
 			require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
 		}
 		require.Eventually(t, func() bool { return admin.HLen(ctx, retirement).Val() == 0 }, 5*time.Second, 20*time.Millisecond)
+		if dialer != nil {
+			// The settled retirement shows that the new process rejoined.
+			relaunched, count := unitAt("relais-worker@1.service")
+			require.Equal(t, 2, count)
+			require.NotEqual(t, dialer.PID(), relaunched.PID())
+			require.False(t, exited(relaunched))
+		}
 		for _, member := range stopped {
 			// Each stopped member exited and a fresh instance took its socket.
 			child, count := unitAt(member.unit)
