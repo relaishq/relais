@@ -20,7 +20,7 @@ jobs:
           path: base
       - uses: actions/checkout@v6
         with:
-          ref: 8869481acb5c5d3a9fc3ed84e5c6b85160462e22
+          ref: 321050ffe8e855619701969d1e04ccf9a7fd114c
           path: digest
       - uses: actions/setup-go@v7
         with:
