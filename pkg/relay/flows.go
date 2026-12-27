@@ -44,6 +44,8 @@ const maxOutstandingChecks = 8
 //     credentials for another session cannot take an active caller's
 //     address. Media, unanswered requests, and unmatched or replayed
 //     successes renew nothing. The route's own session may always move.
+//     A refused request makes the relay ask the store whether the route's
+//     session has ended; an explicit end releases the address at once.
 //   - Candidates expire after the pending timeout. Routes expire after the
 //     idle timeout without caller packets, but not while active. At most
 //     maxPending candidates exist, the oldest evicted first, and at most
@@ -593,6 +595,20 @@ func (t *flowTable) release(c *callerFlows) {
 // than session, which then may not take the caller's address.
 func (t *flowTable) sticky(c *callerFlows, session string, now time.Time) bool {
 	return c != nil && c.route != nil && c.route.session != session && t.protected(c, now)
+}
+
+// blocking returns the session whose active route keeps session from the
+// caller's address, or "" if none does.
+func (t *flowTable) blocking(caller netip.AddrPort, session string, now time.Time) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	c := t.callers[caller]
+	if !t.sticky(c, session, now) {
+		return ""
+	}
+
+	return c.route.session
 }
 
 // protected reports whether the route is active: its worker answered one of

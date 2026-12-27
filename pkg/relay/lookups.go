@@ -62,6 +62,10 @@ type waiter struct {
 	// request was already forwarded.
 	datagram []byte
 	txID     [stun.TransactionIDSize]byte
+	// blocking marks a refresh of a route that kept another session from the
+	// caller's address. Only an explicit end releases that route: a missing
+	// lease can be a gap in a live call's ownership.
+	blocking bool
 }
 
 func newOwnerLookups(r *Relay, cfg Config) *ownerLookups {
@@ -98,6 +102,13 @@ func (l *ownerLookups) resolve(sessionID string, caller netip.AddrPort, pkt []by
 // It is best effort.
 func (l *ownerLookups) refresh(sessionID string, caller netip.AddrPort) {
 	l.add(sessionID, waiter{caller: caller})
+}
+
+// checkBlocking checks whether the session whose active route kept another
+// session from the caller's address has ended. It is best effort: the caller
+// retransmits its request, and each refusal asks again.
+func (l *ownerLookups) checkBlocking(sessionID string, caller netip.AddrPort) {
+	l.add(sessionID, waiter{caller: caller, blocking: true})
 }
 
 func (l *ownerLookups) add(sessionID string, w waiter) bool {

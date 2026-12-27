@@ -29,7 +29,9 @@
 // caller that arrived within Config.RouteStickinessWindow. Until then the
 // relay drops a binding request for another session from that address,
 // even one with valid credentials, so spoofing an active caller's address
-// cannot take its media. Media and unanswered requests keep nothing
+// cannot take its media. Each drop makes the relay ask the store whether the
+// route's session was explicitly ended; if so, the address is free for the
+// caller's next request. Media and unanswered requests keep nothing
 // active. The session itself may always move, and MoveSession and
 // ForgetSession are unaffected.
 //
@@ -1046,6 +1048,9 @@ func (r *Relay) owner(sessionID string) (workerLeg, uint64, error) {
 		if err == nil && !assignment.Allows(r.cfg.SlotID) {
 			err = sessionstore.ErrNotFound
 		}
+		if errors.Is(err, sessionstore.ErrNotFound) && r.ended(ctx, sessionID) {
+			err = sessionstore.ErrEnded
+		}
 		return r.resolveOwner(lease.Worker, lease.Epoch, err)
 	}
 
@@ -1057,6 +1062,20 @@ func (r *Relay) owner(sessionID string) (workerLeg, uint64, error) {
 	}
 	owner, err := r.cfg.Owners.Owner(ctx, sessionID)
 	return r.resolveOwner(owner, 0, err)
+}
+
+// ended reports whether the store says the session was explicitly released.
+// An assignment read cannot tell that from a lease that is only missing.
+func (r *Relay) ended(ctx context.Context, sessionID string) bool {
+	owners, ok := r.cfg.Owners.(interface {
+		Get(context.Context, string) (sessionstore.Lease, error)
+	})
+	if !ok {
+		return false
+	}
+	_, err := owners.Get(ctx, sessionID)
+
+	return errors.Is(err, sessionstore.ErrEnded)
 }
 
 // resolved acts on a session's owner lookup for the callers waiting on it:
@@ -1079,7 +1098,13 @@ func (r *Relay) resolved(sessionID string, owner workerLeg, err error, waiters [
 				continue
 			}
 			if !r.flows.admit(w.caller, owner, sessionID, w.txID, now) {
-				continue // counted as FlowsRejected
+				// Counted as FlowsRejected. A caller that hung up and dials
+				// again from the same address must not wait for the window.
+				if blocking := r.flows.blocking(w.caller, sessionID, now); blocking != "" {
+					r.lookups.checkBlocking(blocking, w.caller)
+				}
+
+				continue
 			}
 			if isNomination(w.datagram[MaxHeaderLen:]) {
 				r.flows.markNomination(w.caller, w.txID)
@@ -1090,7 +1115,9 @@ func (r *Relay) resolved(sessionID string, owner workerLeg, err error, waiters [
 	case errors.Is(err, sessionstore.ErrNotFound), errors.Is(err, sessionstore.ErrEnded):
 		for _, w := range waiters {
 			if w.datagram == nil {
-				r.flows.forget(w.caller, sessionID)
+				if !w.blocking || errors.Is(err, sessionstore.ErrEnded) {
+					r.flows.forget(w.caller, sessionID)
+				}
 
 				continue
 			}

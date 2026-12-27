@@ -109,8 +109,9 @@ func TestRelayDrainLive(t *testing.T) {
 		if e != nil {
 			var failure *DialError
 			require.ErrorAs(t, e, &failure)
-			t.Fatalf("post-drain dial: %v (failure=%s answer_applied=%t elapsed=%s)",
-				e, failure.Report.Failure, failure.Report.Session != "", failure.Report.Elapsed)
+			t.Fatalf("post-drain dial: %v (failure=%s answer_applied=%t elapsed=%s pairs=%+v r1=%+v r2=%+v)",
+				e, failure.Report.Failure, failure.Report.Session != "", failure.Report.Elapsed,
+				failure.Report.CandidatePairs, relays[0].Stats(), relays[1].Stats())
 		}
 		t.Logf("post-drain dial connected after %s", c.DialReport().Elapsed)
 		_, a, e := store.(sessionstore.RelayAssignments).RelayOwner(postDrainCtx, c.SessionID())
