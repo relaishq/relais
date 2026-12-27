@@ -375,11 +375,12 @@ func dropRejectedMedia(d *sdp.SessionDescription, offer *remoteOffer) {
 	attrs := d.Attributes[:0]
 	for _, a := range d.Attributes {
 		if a.Key == sdp.AttrKeyGroup {
-			fields := slices.DeleteFunc(strings.Fields(a.Value), func(mid string) bool { return rejected[mid] })
-			if len(fields) < 2 {
+			semantics, mids, _ := strings.Cut(a.Value, " ")
+			accepted := slices.DeleteFunc(strings.Fields(mids), func(mid string) bool { return rejected[mid] })
+			if len(accepted) == 0 {
 				continue // the group named only rejected sections
 			}
-			a.Value = strings.Join(fields, " ")
+			a.Value = semantics + " " + strings.Join(accepted, " ")
 		}
 		attrs = append(attrs, a)
 	}

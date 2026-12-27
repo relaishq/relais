@@ -70,7 +70,7 @@ for(const capable of [false,true])test(`Chrome gate samples receiver timestamps 
  class Peer {
   constructor(){this.iceGatheringState='complete';this.connectionState='connected';this.localDescription={sdp:'offer'};}
   close(){this.connectionState='closed';}
-  addEventListener(){} removeEventListener(){} getTransceivers(){return [];} addTransceiver(){} getSenders(){return [];}
+  addEventListener(){} removeEventListener(){} getTransceivers(){return [];} addTransceiver(){} createDataChannel(){} getSenders(){return [];}
   async createOffer(){return {};}
   async setLocalDescription(){} async setRemoteDescription(){}
   getReceivers(){return [{track:{kind:'video'},getSynchronizationSources(){throw Error('wrong receiver');}},receiver];}
