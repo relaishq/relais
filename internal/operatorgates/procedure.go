@@ -314,6 +314,14 @@ func (g *procedure) waitStep(ctx context.Context, purpose string, test func(Step
 		if test(r) {
 			return r, nil
 		}
+		// These waits need the registered call, and a stopped caller never brings
+		// it back. The status read comes first, so a known call loss still wins.
+		switch purpose {
+		case "control-reconstructed", "control-reconstructed-degraded", "restart-takeover":
+			if err = g.p.Broker.CheckStopped(ctx); err != nil {
+				return r, w.end(err)
+			}
+		}
 		if err = g.p.Sleep(ctx, min(500*time.Millisecond, g.end-g.p.Clock.Elapsed())); err != nil {
 			return r, w.end(err)
 		}

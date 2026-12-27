@@ -13,6 +13,7 @@ import (
 	"github.com/relaishq/relais/internal/operatorevidence"
 	"github.com/relaishq/relais/internal/operatorgates/clocks"
 	"github.com/relaishq/relais/internal/releasecompat"
+	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/operator"
 )
 
@@ -199,6 +200,90 @@ func TestTrialSettledRestartsWorkerAfterCallerStop(t *testing.T) {
 	err := c.g.trials(context.Background(), TrialTarget{Takeovers: 1}, "stable")
 	if code(err) != "precondition-failed:caller" || c.count("worker-start") != 1 {
 		t.Fatalf("caller stop interrupted worker settlement: err %v, steps %v", err, c.ops)
+	}
+}
+
+// restartCluster runs the control-restart gate until the named wait. The call
+// is then gone from status, and onPoll sees each later status read. The
+// returned function publishes the caller's stop record.
+func restartCluster(t *testing.T, purpose string, onPoll func(poll int, s *controlplane.Status)) (*trialCluster, *CallerRuntime, func(), *int) {
+	t.Helper()
+	c := newTrialCluster(t)
+	r, values := stoppedCallerRuntime(t, c.clock)
+	c.g.p.Broker = runtimeStopBroker{c.g.p.Broker, r}
+	c.g.end -= RestoreReserve
+	current, polls := "", 0
+	c.g.p.Wait = func(p string) { current = p }
+	c.g.p.Step = func(ctx context.Context, op, slot string, end time.Duration, extra ProcessExtra) (StepResult, error) {
+		out, err := c.step(ctx, op, slot, end, extra)
+		if op == "status" && current == purpose {
+			polls++
+			out.Status.Calls, out.Status.Takeovers = nil, nil
+			onPoll(polls, &out.Status)
+		}
+		return out, err
+	}
+	return c, r, func() { publishCallerStop(r, values) }, &polls
+}
+
+func TestControlRestartWaitsObserveMailboxStop(t *testing.T) {
+	for _, purpose := range []string{"control-reconstructed", "control-reconstructed-degraded", "restart-takeover"} {
+		t.Run(purpose+"/live", func(t *testing.T) {
+			c, _, _, polls := restartCluster(t, purpose, func(int, *controlplane.Status) {})
+			err := c.g.process(context.Background(), operator.ControlRestart)
+			wait := c.g.evidence.ExpiredWait
+			if code(err) != "gate-deadline" || c.clock.Elapsed() < c.g.end || wait == nil || wait.Purpose != purpose || wait.Polls != *polls || !slices.Contains(wait.Last, "calls-none") {
+				t.Fatalf("live caller wait changed: err %v polls %d elapsed %v expired wait %+v", err, *polls, c.clock.Elapsed(), wait)
+			}
+		})
+		t.Run(purpose+"/stopped", func(t *testing.T) {
+			var stop func()
+			c, r, publish, polls := restartCluster(t, purpose, func(poll int, _ *controlplane.Status) {
+				if poll == 2 {
+					stop()
+				}
+			})
+			stop = publish
+			out := runProcessGate(context.Background(), operator.ControlRestart, c.g)
+			if out.Completed || out.Status != operator.Inconclusive || out.Reason != "precondition-failed" || out.ProcedureReason != "precondition-failed:caller" || out.Category != "caller" || *polls != 2 || out.Process.ExpiredWait != nil {
+				t.Fatalf("stopped caller polled to the gate end: polls %d elapsed %v result %+v", *polls, c.clock.Elapsed(), out)
+			}
+			if r.Broker.Stop == nil || r.Broker.Stop.Reason != "generator-saturation-hard-ceiling" || c.dead["w1"] || c.dead["w2"] {
+				t.Fatalf("caller stop lost its reason or worker restoration: stop %+v dead %v", r.Broker.Stop, c.dead)
+			}
+		})
+	}
+}
+
+func TestCallerStopDoesNotHideCallLoss(t *testing.T) {
+	c, _, stop, polls := restartCluster(t, "control-reconstructed", func(_ int, s *controlplane.Status) { s.LostCount = 1 })
+	stop()
+	out := runProcessGate(context.Background(), operator.ControlRestart, c.g)
+	if out.Status != operator.Failure || out.ProcedureReason != "known-call-loss" || *polls != 1 {
+		t.Fatalf("caller stop hid a known call loss: polls %d result %+v", *polls, out)
+	}
+}
+
+func TestWorkerReplacementFinishesAfterCallerStop(t *testing.T) {
+	c := newTrialCluster(t)
+	r, values := stoppedCallerRuntime(t, c.clock)
+	c.g.p.Broker = runtimeStopBroker{c.g.p.Broker, r}
+	publishCallerStop(r, values)
+	c.dead["w2"] = true
+	reads := map[string]int{}
+	current := ""
+	c.g.p.Wait = func(p string) { current = p }
+	c.g.p.Step = func(ctx context.Context, op, slot string, end time.Duration, extra ProcessExtra) (StepResult, error) {
+		out, err := c.step(ctx, op, slot, end, extra)
+		if op == "status" {
+			reads[current]++
+			// Each wait needs a second poll, so each one could see the stop.
+			out.Status.Workers[1].Recovering = reads[current] == 1
+		}
+		return out, err
+	}
+	if err := c.g.replace(context.Background(), "w2"); err != nil || c.count("worker-start") != 1 || reads["worker-settled"] != 2 || reads["worker-alive"] != 2 {
+		t.Fatalf("caller stop interrupted worker replacement: err %v reads %v steps %v", err, reads, c.ops)
 	}
 }
 

@@ -63,6 +63,7 @@ func TestCallerCompletionMalformedReply(t *testing.T) {
 		"missing-exit":         `{"runId":"run-fixture","job":"caller-1","done":true,"stopped":false,"sessions":["one"]}`,
 		"not-done":             `{"runId":"run-fixture","job":"caller-1","done":false,"stopped":false,"exitCode":0,"sessions":["one"]}`,
 		"aborted-wrong-run":    `{"runId":"run-other","job":"caller-1","done":false,"stopped":true,"exitCode":1,"sessions":["one"]}`,
+		"aborted-wrong-job":    `{"runId":"run-fixture","job":"other","done":false,"stopped":true,"exitCode":1,"sessions":["one"]}`,
 		"aborted-missing-exit": `{"runId":"run-fixture","job":"caller-1","done":false,"stopped":true,"sessions":["one"]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
