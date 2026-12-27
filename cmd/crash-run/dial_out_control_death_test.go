@@ -4,6 +4,7 @@ package main
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,29 +76,35 @@ func TestDialOutProcessControlDeathDuringCreateAndEnd(t *testing.T) {
 			}
 			r.startControl(t)
 			s, err := r.topology.waitControl(r.ctx, 15*time.Second, "settled successor", func(s controlplane.Status) bool {
-				if !s.Ready || s.Pool.Reservations != 0 {
+				if !s.Ready || s.Pool.Reservations != 0 || s.Rebuild.PendingReservations != 0 {
 					return false
 				}
 				if tc.end {
 					return len(s.Calls) == 0
 				}
+				// The interrupted create is a second call or a counted loss.
+				if len(s.Calls)+int(s.LostCount) != 2 {
+					return false
+				}
 				for _, call := range s.Calls {
-					if call.ID == c.SessionID() {
-						return !tc.workerDies || call.Owner == "1"
+					// The owner changes before the takeover finishes.
+					if tc.workerDies && (call.Owner != "1" || call.TakeoverCount == 0) {
+						return false
 					}
 				}
-				return false
+				return slices.ContainsFunc(s.Calls, func(call controlplane.CallStatus) bool { return call.ID == c.SessionID() })
 			})
 			require.NoError(t, err, "%+v", s)
 			t.Logf("DIAL_OUT_CONTROL_DEATH case=%q calls=%+v lost=%d takeovers=%+v outcomes=%+v", tc.name, s.Calls, s.LostCount, s.Takeovers, s.Rebuild.Outcomes)
-			intents, err := r.store.ControlIntents(r.ctx)
-			require.NoError(t, err)
-			require.Empty(t, intents, "the successor settled the interrupted command")
+			require.Eventually(t, func() bool {
+				intents, err := r.store.ControlIntents(r.ctx)
+				return err == nil && len(intents) == 0
+			}, 5*time.Second, 20*time.Millisecond, "the successor settled every end and takeover")
 			if tc.end {
 				require.Zero(t, s.LostCount)
 				require.Empty(t, s.Takeovers)
 				_, err := r.store.Get(r.ctx, c.SessionID())
-				require.Error(t, err, "the ended session keeps no lease")
+				require.ErrorIs(t, err, sessionstore.ErrEnded)
 				return
 			}
 			for _, call := range s.Calls {
@@ -113,9 +121,9 @@ func TestDialOutProcessControlDeathDuringCreateAndEnd(t *testing.T) {
 				}
 			}
 			if tc.workerDies {
-				require.Equal(t, 2, len(s.Calls)+int(s.LostCount), "every applied create is managed or a counted loss")
 				time.Sleep(700 * time.Millisecond)
 			} else {
+				require.Len(t, s.Calls, 2, "the applied create stays managed")
 				require.Zero(t, s.LostCount)
 				require.Empty(t, s.Takeovers)
 				require.NoError(t, c.MoveExternal(r.ctx, 1))

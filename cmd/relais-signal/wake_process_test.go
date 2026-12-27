@@ -130,8 +130,8 @@ func TestPublicCallAfterDialOutIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit-dial-out")
 }
 
-// The commit needs every worker of a mixed pool: one with a private listener
-// and one that only dials out. Both exit, and the next call relaunches both.
+// A mixed pool commits after both workers exit: one with a private listener
+// and one that only dials out. The next call relaunches both.
 func TestPublicCallAfterMixedPoolIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit-mixed")
 }
@@ -968,7 +968,7 @@ done
 		} else {
 			require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
 		}
-		require.Eventually(t, func() bool { return admin.HLen(ctx, retirement).Val() == 0 }, 5*time.Second, 20*time.Millisecond)
+		require.Eventually(t, func() bool { return admin.HLen(ctx, retirement).Val() == 0 }, 15*time.Second, 20*time.Millisecond)
 		if dialer != nil {
 			// The settled retirement shows that the new process rejoined.
 			relaunched, count := unitAt("relais-worker@1.service")

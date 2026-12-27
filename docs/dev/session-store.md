@@ -416,8 +416,8 @@ leg token. These worker transitions do not append usage facts.
 repeat the commit and the next call with dial-out workers.
 `TestCommittedIdleStaysQuiet` watches a real process deployment after the commit,
 on one host with one inbound worker and one relay pair. Only activation and
-signaling run. Activation polls the desired generation once a second and stops
-after an empty read. Once it is silent, 40 s must pass without a connection or
+signaling run. Activation must stop its polls of the desired generation within about
+10 s. Once it is silent, 40 s must pass without a connection or
 packet to the addresses that the stopped processes kept, without a store command
 with the deployment's prefix, and without a connection or command from activation.
 Then `relais-control usage` still reads the peak, and the next call connects.
