@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -245,6 +246,16 @@ func newHTTPSystemWithSettings(t *testing.T, source, target, routing *lostReply,
 	done := make(chan struct{})
 	go func() { defer close(done); _ = plane.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
+	if settings.dialOut {
+		// The ready frame can arrive before control publishes the command
+		// link. Until then control has no target for the first call.
+		require.Eventually(t, func() bool {
+			status, err := plane.Status(ctx)
+			return err == nil && slices.ContainsFunc(status.Workers, func(w controlplane.WorkerStatus) bool {
+				return w.Name == "0" && w.Link != nil && w.Link.Connected
+			})
+		}, 3*time.Second, time.Millisecond, "control must publish the command link")
+	}
 	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: ps.URL + "/calls", RelayAddr: r.PublicAddr(), CallerSocket: settings.callerSocket}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, h.Close()) })
