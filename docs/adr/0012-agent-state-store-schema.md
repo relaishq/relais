@@ -633,7 +633,8 @@ A checkpoint took three commands: read the store clock, reserve the sequence, co
 The reservation reply now also carries the store clock, and the worker makes the
 reservation where it read the clock: before it captures the state. The capture time
 keeps its meaning, because the store samples it before the capture. The commit then
-uses the reserved sequence once; a retry reserves a new one. A reservation checks the
+uses the reserved sequence once; a retry reserves a new one. Like the clock read, a
+reservation repeats up to three times after a lost reply. A reservation checks the
 lease, so it is now the first command that sees a lost lease, and the worker stops
 the call there. A reservation without a commit leaves a gap in the sequence, which
 the script always allowed.

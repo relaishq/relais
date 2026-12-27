@@ -329,7 +329,7 @@ func TestRedisReservedCheckpointCommitCommands(t *testing.T) {
 
 	// A spent sequence is refused, so a caller cannot publish twice with it.
 	_, err = r.CommitComponents(ctx, lease, ComponentCommit{Components: first.Components, StateVersion: 1, Expected: &second.Metadata, Sequence: seq})
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrStateSuperseded)
 	_, err = r.Transfer(ctx, lease, fixtureOwner("w23457"), time.Minute)
 	require.NoError(t, err)
 	_, _, err = r.ReserveCheckpoint(ctx, lease)

@@ -179,7 +179,7 @@ func movedStoreReply(name string, args []string) string {
 	case "get":
 		return "*5\r\n:1\r\n" + bulk(fixtureOwner("w1").String()) + bulk("1") + bulk(expires) + bulk("")
 	case "sequence":
-		return "*2\r\n:1\r\n" + bulk("1")
+		return "*3\r\n:1\r\n" + bulk("1") + bulk(expires)
 	case "put":
 		return "*1\r\n:1\r\n"
 	case "component commit":

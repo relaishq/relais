@@ -449,6 +449,9 @@ func (r *Redis) retryRead(ctx context.Context, op string, fn func() error) error
 // failure, that is at most six sends and three reloads; a failed dial or a
 // script cache miss adds sends. The command limit bounds them all. retryRead
 // does the same.
+//
+// A sequence reservation also repeats after a lost reply: a reservation that ran
+// unseen only leaves a gap. It replaces a clock read, which always did so.
 func (r *Redis) retryWrite(ctx context.Context, op string, fn func() error) error {
 	delay := 20 * time.Millisecond
 	// Dial retries do not count toward the other kinds' three attempts.
@@ -459,7 +462,7 @@ func (r *Redis) retryWrite(ctx context.Context, op string, fn func() error) erro
 			return nil
 		}
 		kind := redisKind(err)
-		if !definiteNotRun(kind) {
+		if !definiteNotRun(kind) && (op != "session_sequence" || !retryable(kind)) {
 			return err
 		}
 		if kind == "dial" {
