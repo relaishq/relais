@@ -18,13 +18,14 @@ func SupervisedHandler(ctx context.Context, store interface {
 	generationReader
 }, driver Driver) (http.Handler, func()) {
 	ctx, cancel := context.WithCancel(ctx)
+	launches := &launchRecord{Driver: driver}
 	wake := make(chan struct{}, 1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		supervise(ctx, store, driver, wake)
+		supervise(ctx, store, launches, wake)
 	}()
-	return handler(store, driver, wake), func() { cancel(); <-done }
+	return handler(store, launches, wake), func() { cancel(); <-done }
 }
 
 func supervise(ctx context.Context, store generationReader, driver Driver, wake <-chan struct{}) {

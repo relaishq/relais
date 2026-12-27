@@ -84,6 +84,10 @@ func (functionWakeIngress) AbandonWake(context.Context, sessionstore.WakeReserva
 	return errors.New("unexpected abandonment during host boot")
 }
 
+func (functionWakeIngress) WakeState(context.Context) (string, bool, error) {
+	return "", false, errors.New("unexpected health probe during host boot")
+}
+
 type bootingHost chan string
 
 func (h bootingHost) EnsureRunning(_ context.Context, generation string) error {

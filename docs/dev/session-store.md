@@ -934,7 +934,9 @@ until their one-minute deadlines. If signaling restarts, cold admission can
 use the journal existence check to distinguish first use from retry. If
 neither the issuing process nor the journal can establish first use, a
 supplied ID gets a conservative `pending` until authority returns or the key
-expires. Status, heartbeats, usage and raw media have no activation route.
+expires. Signaling `/health` can read `GET /private/wake-health` when control
+cannot serve. That route reports a committed idle stop or a refused unit start and
+changes nothing. Status, heartbeats, usage and raw media have no activation route.
 
 `TestColdFirstCallThroughPublicSignal` exercises HTTPS, a restricted activation Redis ACL,
 the activation and control executables, and decrypted media using a test service

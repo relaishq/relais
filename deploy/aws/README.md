@@ -446,30 +446,38 @@ describe these limits (read 2026-10-19).
 `GET /health` returns one JSON field, for example `{"state":"serving"}`.
 At boot, a valid state with its matching 200 or 503 response confirms that signal
 is listening, even while control is starting. For each probe, signal sends one
-read-only request to control with a one-second deadline. The probe does not
-contact the activation service, read the session store or place a call.
+read-only request to control with a one-second deadline. When control cannot
+serve and signal has an activation socket, signal then asks activation, also with
+a one-second deadline. Activation reads three fields of the wake record from the
+primary store. A probe never reserves a wake, starts a unit or places a call.
 
 | State | HTTP | Meaning and load-balancer decision |
 | --- | --- | --- |
 | `serving` | 200 | Control is ready for admission and has an eligible worker and relay path. The target stays healthy. |
 | `relay_redundancy_missing` | 200 | In a configured multi-slot pool, at least one placeable worker has only one usable relay slot. Alert on the state and keep routing to the surviving capacity. |
 | `control_unavailable` | 503 | Control has no ready admission path, or signal could not obtain a valid health response by the deadline. The target fails the probe. |
-| `intentionally_idle` | 200 | Reserved for a primary-store observation of a committed idle stop with no newer wake reservation. The target stays healthy so the next authenticated call can wake it. |
-| `cannot_activate` | 503 | Reserved for the runtime's latest definitive failure to activate the current desired generation, observed without requesting another start. The target fails the probe. |
+| `intentionally_idle` | 200 | Control cannot serve, and the primary store shows a committed idle stop with no newer wake reservation. The target stays healthy so the next authenticated call can wake it. |
+| `cannot_activate` | 503 | Control cannot serve, and the service manager refused the latest answered start for the current generation. Read the `relais-control activate` journal for the refusal. The target fails the probe. |
 
 A usable relay slot has a current worker/relay pairing and accepts placement.
 Single-relay setups report admission readiness. This probe does not observe
 same-host standby processes, free call capacity or end-to-end media.
 
-The idle commit and generation-specific activation health report are pending in
-[#609](https://github.com/relaishq/relais/issues/609). Until that evidence is
-available, a missing control listener reports `control_unavailable`, including
-when a launcher is configured. Zero calls, an idle proposal and individual
-retirement receipts cannot establish an intentional stop.
+Without one of these two proofs, a missing control reports `control_unavailable`:
+
+- A deployment that has never woken has no committed stop.
+- Zero calls, an idle proposal and individual retirement receipts are not a
+  committed stop.
+- A start request that timed out, or `systemctl` exit status 1, has an unknown
+  result. A masked unit exits with 1. Exit statuses 3 to 6 are refusals.
+- Activation queues starts and does not wait for them. A unit that starts and then
+  exits is not a refused start.
 
 `TestPublicHealthProcesses` checks serving, a drained relay and killed control
 through HTTPS. `TestColdFirstCallThroughPublicSignal` checks that a probe with
 stopped control leaves the wake record absent and the launch count at zero.
+`TestPublicCallAfterIdleCommit` checks `intentionally_idle` after a real committed
+stop, and `TestColdCreateWhileUnitStartFails` checks `cannot_activate`.
 
 | Source group | Destination group | Allowed private path |
 | --- | --- | --- |

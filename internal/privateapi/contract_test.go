@@ -45,6 +45,7 @@ func endpoints() []endpoint {
 	return []endpoint{
 		{"activation", "POST /private/wake-status", activation.RecordQuery{}, activation.RecordStatus{}, []int{200, 400, 409, 429, 503}},
 		{"activation", "POST /private/wake", activation.Request{}, sessionstore.WakeReservation{}, []int{200, 400, 409, 429, 503}},
+		{"activation", "GET /private/wake-health", nil, activation.Health{}, []int{200, 503}},
 		{"control", "GET /private/health", nil, controlplane.Health{}, []int{200}},
 		{"control", "HEAD /private/admission", nil, nil, []int{204, 503}},
 		{"control", "POST /private/reserved-calls", controlplane.ReservedCall{}, controlplane.ReservedAnswer{}, []int{200, 400, 409, 503}},

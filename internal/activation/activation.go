@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os/exec"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
@@ -20,6 +21,7 @@ type Reserver interface {
 	CreateRecorded(context.Context, string) (bool, error)
 	AbandonWake(context.Context, sessionstore.WakeReservation) error
 	ReserveWake(context.Context, sessionstore.WakeRequest, time.Duration) (sessionstore.WakeReservation, error)
+	WakeState(context.Context) (generation string, committedIdle bool, err error)
 }
 
 type Driver interface {
@@ -84,16 +86,71 @@ type RecordStatus struct {
 	Recorded *bool `json:"recorded"`
 }
 
+// Health states that only activation has the evidence for.
+const (
+	IntentionallyIdle = "intentionally_idle"
+	CannotActivate    = "cannot_activate"
+	// Unknown makes no claim about why control is absent.
+	Unknown = "unknown"
+)
+
+type Health struct {
+	State string `json:"state"`
+}
+
+// launchRecord wraps the driver and keeps the last generation whose start the
+// service manager refused. An unknown outcome changes nothing, and a launch that
+// began before the last decided one cannot replace its outcome.
+type launchRecord struct {
+	Driver
+	mu      sync.Mutex
+	started uint64
+	decided uint64
+	refused string
+}
+
+func (d *launchRecord) EnsureRunning(ctx context.Context, generation string) error {
+	d.mu.Lock()
+	d.started++
+	launch := d.started
+	d.mu.Unlock()
+	err := d.Driver.EnsureRunning(ctx, generation)
+	refused := startRefused(err)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if launch > d.decided && (err == nil || refused) {
+		d.decided, d.refused = launch, ""
+		if refused {
+			d.refused = generation
+		}
+	}
+	return err
+}
+
+func (d *launchRecord) refusedStart(generation string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return generation != "" && d.refused == generation
+}
+
+// startRefused reports a typed refusal from the service manager: systemctl
+// exits 3 to 6 for a job type, permission, missing unit or unit file error.
+// Exit 1 also covers a lost reply to an accepted start, so it proves nothing.
+func startRefused(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() >= 3 && exit.ExitCode() <= 6
+}
+
 type Request struct {
 	Request  sessionstore.WakeRequest `json:"request"`
 	Deadline time.Time                `json:"deadline"`
 }
 
 func Handler(store Reserver, driver Driver) http.Handler {
-	return handler(store, driver, nil)
+	return handler(store, &launchRecord{Driver: driver}, nil)
 }
 
-func handler(store Reserver, driver Driver, wake chan<- struct{}) http.Handler {
+func handler(store Reserver, driver *launchRecord, wake chan<- struct{}) http.Handler {
 	mux := http.NewServeMux()
 	slots := make(chan struct{}, sessionstore.MaxWakeReservations)
 	// A saturated launch queue must still distinguish an existing worker effect
@@ -121,6 +178,21 @@ func handler(store Reserver, driver Driver, wake chan<- struct{}) http.Handler {
 			return
 		}
 		privateapi.Write(w, RecordStatus{Recorded: &recorded})
+	})
+	mux.HandleFunc("GET /private/wake-health", func(w http.ResponseWriter, r *http.Request) {
+		generation, idle, err := store.WakeState(r.Context())
+		if err != nil {
+			http.Error(w, "wake state unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		state := Unknown
+		switch {
+		case idle:
+			state = IntentionallyIdle
+		case driver.refusedStart(generation):
+			state = CannotActivate
+		}
+		privateapi.Write(w, Health{State: state})
 	})
 	mux.HandleFunc("POST /private/wake", func(w http.ResponseWriter, r *http.Request) {
 		var in Request

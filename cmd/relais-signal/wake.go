@@ -54,6 +54,9 @@ type wakeFrontend struct {
 	target      string
 	slots       chan struct{}
 	statusSlots chan struct{}
+	// Unauthenticated probes share activation's socket and store connections
+	// with wakes, so only one probe at a time dials activation.
+	healthSlot chan struct{}
 }
 
 func newWakeFrontend(socket, target string, transport http.RoundTripper) *wakeFrontend {
@@ -62,6 +65,7 @@ func newWakeFrontend(socket, target string, transport http.RoundTripper) *wakeFr
 		control: &http.Client{Transport: transport, CheckRedirect: noRedirect}, target: target,
 		slots:       make(chan struct{}, sessionstore.MaxWakeReservations),
 		statusSlots: make(chan struct{}, sessionstore.MaxWakeReservations),
+		healthSlot:  make(chan struct{}, 1),
 	}
 	if socket != "" {
 		t := upstreamTransport()

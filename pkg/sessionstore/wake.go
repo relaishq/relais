@@ -317,3 +317,12 @@ func (m *Memory) DesiredGeneration(ctx context.Context) (string, error) {
 	m.pruneWakes(time.Now())
 	return m.wakeGeneration, nil
 }
+
+// WakeState reads the desired generation without reserving, pruning or
+// withdrawing idle. committedIdle requires a committed stop with no newer
+// reservation; a deployment that never woke has neither.
+func (m *Memory) WakeState(ctx context.Context) (generation string, committedIdle bool, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.wakeGeneration, m.wakeGeneration == "" && m.idleSequence != 0, ctx.Err()
+}

@@ -191,7 +191,7 @@ func signalingHandler(target *url.URL, token string, transport http.RoundTripper
 				http.Error(w, "query refused", http.StatusBadRequest)
 				return
 			}
-			writeHealth(w, probeHealth(r.Context(), client, target.String()))
+			writeHealth(w, deploymentHealth(r.Context(), client, target.String(), wake))
 			return
 		}
 		auth := r.Header.Values("Authorization")
