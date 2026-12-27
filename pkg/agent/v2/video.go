@@ -15,8 +15,9 @@ import (
 // the full callback deadline. As for AudioInput, a Handle deadline outside
 // Save is quarantined and restored, and the frame is dropped (Skipped reason
 // "callback"); the call continues. A frame whose saved state admission
-// refuses is restored and dropped the same way. Handle errors and Save
-// failures stay terminal.
+// refuses is restored and dropped the same way, and so is a frame with one late
+// Save. Handle errors, Save failures and a second late Save in a row stay
+// terminal.
 //
 // The host never delivers a frame twice, including across moves and
 // takeovers, and persists nothing about video. Keep anything worth
@@ -36,7 +37,7 @@ const (
 	SkipTooLarge    = "too_large"    // above MaxPixels; skipped until a keyframe that fits
 	SkipDecodePanic = "decode_panic" // the decoder panicked; video input ends for the call
 	SkipReplay      = "replay"       // relay replay inside a resume duplicate window
-	SkipCallback    = "callback"     // Handle passed its deadline, or admission refused the state
+	SkipCallback    = "callback"     // Handle or Save passed its deadline, or admission refused the state
 	SkipFence       = "fence"        // still queued when an export fence or close stopped the session
 	SkipDisabled    = "disabled"     // arrived after video input ended for the call
 )

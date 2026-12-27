@@ -25,7 +25,9 @@
 // Required transport snapshots which cannot fit the operator byte/size budget
 // refuse adoption or end the call with ErrCapacity. Store errors never produce
 // Capacity or debit successful-write tokens.
-// Save failures/deadlines, other callback
+// One late Save for an AudioInput or VideoInput restores prior app state and
+// drops that input. A second late Save in a row, a late Save for another event,
+// Save failures, other callback
 // errors, invalid state and unsupported effects fail closed. A Save that grows
 // move-only length beyond the available worker memory fails closed with
 // mediaworker.ErrMoveBudget.
