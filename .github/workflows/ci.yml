@@ -899,6 +899,9 @@ jobs:
           node --test internal/nettopology/testdata/turnspike/caller.test.js
           go test -p 2 -race -tags turnspike,noasm ./pkg/controlplane ./pkg/mediaworker ./internal/nettopology -run '^Test(TURNSpike|TurnSpike)'
           node --test cmd/turn-provider-check/chrome.test.cjs
+          # The first start of Chrome on a new runner can take over 20 s, which
+          # is the launch limit of the tool under test. Start it once before.
+          time timeout 120 google-chrome --headless=new --no-sandbox --disable-gpu --user-data-dir="$(mktemp -d)" --dump-dom about:blank || echo "Chrome did not start in 120 s"
           RELAIS_TURN_FIXTURE_CHROME="$(command -v google-chrome)" go test -p 2 -race -tags turnspike,noasm ./cmd/turn-provider-check
       - name: Build the tagged browser fixture
         run: |

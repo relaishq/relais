@@ -230,6 +230,37 @@ func testConversationMovesLiveCall(t *testing.T, store sessionstore.Store) {
 	target := "b"
 	var prior time.Time
 	var moveGaps []time.Duration
+	defer func() {
+		if !t.Failed() {
+			return
+		}
+		next := uint64(1)
+		for seen[next] {
+			next++
+		}
+		if !prior.IsZero() {
+			t.Logf("last RTP packet arrived %s before failure", time.Since(prior))
+		}
+		mu.Lock()
+		t.Logf("packet diagnostic: received=%d first_missing=%d issued=%d unacknowledged=%d attachments=%d", len(seen), next, issued, len(pending), len(scopes))
+		mu.Unlock()
+		for i, w := range workers {
+			stats := w.AgentStats()
+			scope, err := w.BridgeOutputBinding(id)
+			t.Logf("worker %d: sessions=%d callback_deadlines=%d save_failures=%d input_drops=%d binding_error=%v", i, w.SessionCount(), stats.CallbackDeadlines, stats.SaveFailures, stats.InputDrops, err)
+			if err != nil {
+				continue
+			}
+			for _, seq := range []uint64{next, next + 1} {
+				status, err := w.BridgeOutputStatus(scope, seq)
+				if status.Receipt != nil {
+					t.Logf("epoch=%d output=%d receipt=%q reason=%q", scope.Epoch, seq, status.Receipt.Outcome, status.Receipt.Reason)
+				} else {
+					t.Logf("epoch=%d output=%d status=%q err=%v", scope.Epoch, seq, status.Status, err)
+				}
+			}
+		}
+	}()
 	for n := 1; n <= 120; n++ {
 		select {
 		case item := <-received:
