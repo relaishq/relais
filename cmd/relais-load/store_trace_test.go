@@ -48,6 +48,27 @@ func TestStoreTraceCountsAllAttemptedBytes(t *testing.T) {
 	}
 }
 
+// A delta names its base only by digest, so its length comes from the last
+// published commit of the same call, also when a phase change opened a new window.
+func TestStoreTraceLearnsMetadataLengthFromPublishedCommits(t *testing.T) {
+	known := map[string]int{}
+	setup, churn := newWireWindow(known), newWireWindow(known)
+	command := func(encoded string) wireValue {
+		args := []string{"evalsha", "sha", "11", "l", "r", "e", "o", "n", "s", "p:checkpoint:{sess:x}", "w0", "w1", "h0", "h1"}
+		return wireCommand(append(args, strings.Repeat("d", 20), encoded, "transport", "", "", "")...)
+	}
+	raw := func(n int) string { return strings.Repeat("c", 20) + "\n" + strings.Repeat("m", n-1) }
+	reply := func(text string) wireValue {
+		v, err := readWire(bufio.NewReader(strings.NewReader(text)), 0)
+		require.NoError(t, err)
+		return v
+	}
+	setup.observe(command(raw(240)), reply("*1\r\n:1\r\n"), nil, time.Millisecond)
+	setup.observe(command(raw(250)), reply("*1\r\n:-4\r\n"), nil, time.Millisecond)
+	churn.observe(command(strings.Repeat("c", 20)+"\x90"+strings.Repeat("r", 41)), reply("*1\r\n:1\r\n"), nil, time.Millisecond)
+	require.Equal(t, &byteSizes{Writes: 1, Bytes: 240, Min: 240, Max: 240}, churn.CheckpointHSETFields["m"])
+}
+
 func TestStoreTraceCountsElevenArgumentCommits(t *testing.T) {
 	metadata := string(append([]byte{10}, bytes.Repeat([]byte{'m'}, 235)...))
 	assertSplitCommitTrace(t, []string{"owner", "1", "expected", metadata, "encrypted-checkpoint", "1", "epoch", "encrypted-setup", "encrypted-work", "encrypted-history", "seqbytes"}, 0, len(metadata))

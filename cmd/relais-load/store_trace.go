@@ -386,8 +386,9 @@ func (w *wireWindow) observe(req, reply wireValue, err error, elapsed time.Durat
 // The six-argument contract prefixes raw metadata or a delta with a 20-byte
 // reconstruction checksum. A delta preserves the length of the metadata that it
 // replaces, which the request names only by digest; raw mode carries the complete
-// new metadata. The successful Lua reply confirms
-// the encoding and checksum before these lengths count as published bytes.
+// new metadata. The successful Lua reply confirms the encoding and checksum before
+// these lengths count as published bytes. For a rejected delta that names an older
+// tuple the length is an estimate; request and reply byte counts never depend on it.
 func publishedMetadataBytes(previous int, encoded []byte) int {
 	if len(encoded) <= 20 {
 		return 0

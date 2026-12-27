@@ -594,9 +594,10 @@ route/index writes use EVALSHA with NOSCRIPT fallback; the 25-byte clock stays E
 
 `TestRedisComponentCommitWireBytes` captures the real production client's RESP
 requests and replies and compares each request with the former encoding of the
-same tuple and ciphertext. At a 15-byte owner, 246-byte metadata and three-digit
+same tuple and ciphertext. For the #238 form, at a 15-byte owner, 246-byte metadata and three-digit
 sequence, measured savings equal the model: initialization 46 B, host-only 251 B,
 work-only/history-only 165 B, both-app 124 B, and rotation 83 B. Replies stay 48 B.
+The test now also counts the #883 saving below.
 `TestRedisRouteAndIndexScriptCache` measures 2,401 B per warm route write and 210 B
 per warm index write, and checks cold-cache fallback.
 
@@ -618,7 +619,8 @@ by accident. As with the reconstruction checksum, the digest is not an authentic
 After a mismatch the script cannot decode the delta, so it does not know the writer.
 It returns the superseded or layout refusal together with the lease's worker, epoch
 and liveness. The client reports a lost lease first, as before
-(`TestComponentCommitReportsLeaseLostAfterForeignPublication`).
+(`TestComponentCommitReportsLeaseLostAfterForeignPublication`). A stale capture is
+now always refused as superseded, also when its delta is invalid.
 
 Keys, stored bytes, fencing, sequence rules and publication order do not change. Each
 binary sends its own script and arguments, so old and new workers continue each

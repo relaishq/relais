@@ -185,7 +185,7 @@ func (*beforeCommitScript) AfterProcessPipeline(context.Context, []redis.Cmder) 
 // after another writer published. The caller must still learn that it lost the
 // lease, not only that its state is superseded.
 func TestComponentCommitReportsLeaseLostAfterForeignPublication(t *testing.T) {
-	for _, kind := range []string{"new-owner-published", "expired", "same-owner-published"} {
+	for _, kind := range []string{"new-owner-published", "returned-owner-published", "expired", "same-owner-published"} {
 		t.Run(kind, func(t *testing.T) {
 			r := testRedis(t)
 			ctx := context.Background()
@@ -201,8 +201,13 @@ func TestComponentCommitReportsLeaseLostAfterForeignPublication(t *testing.T) {
 			var published ComponentTuple
 			r.client.AddHook(redisFaultHook{&beforeCommitScript{run: func() {
 				writer := lease
-				if kind == "new-owner-published" {
+				if kind == "new-owner-published" || kind == "returned-owner-published" {
 					writer, err = r.Transfer(ctx, lease, fixtureOwner("w23457"), time.Minute)
+					require.NoError(t, err)
+				}
+				if kind == "returned-owner-published" {
+					// Same owner again, so only the epoch shows the lost lease.
+					writer, err = r.Transfer(ctx, writer, lease.Worker, time.Minute)
 					require.NoError(t, err)
 				}
 				published, err = r.CommitComponents(ctx, writer, commit)
