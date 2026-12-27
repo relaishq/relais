@@ -75,7 +75,7 @@ behavior is documented in [AWS NAT gateways](https://docs.aws.amazon.com/vpc/lat
 | `EnableDefaultAlarms` | `true` by default. `false` creates no alarms, topic, publish permission or alert probe. Choose at creation: see [turn alerts on or off](#turn-alerts-on-or-off) |
 | `AlertEmail` | Optional. Creates an SNS topic that sends every alert to this address. Masked in stack descriptions; [every update must pass it again](#connect-or-change-a-destination) |
 | `AlertTopicArn` | Optional ARN of your own standard SNS topic in the stack's region. The template refuses it together with `AlertEmail` |
-| `FailureReport` | `release` by default: what the chosen release does by itself. After v0.6.1, that sends [failure reports](#failure-reporting) to the Relais project. `log` keeps them on the control host, `off` makes none. Choose at creation |
+| `FailureReport` | `release` by default: what the chosen release does by itself. From v0.7.0, that sends [failure reports](#failure-reporting) to the Relais project. `log` keeps them on the control host, `off` makes none. Choose at creation |
 | `CheckCallURL` | Empty by default, which means off. Your public calls URL, such as `https://calls.example.org/calls`, turns on the [scheduled test call](#scheduled-test-call). Set it by a stack update after your DNS name works |
 | `WorkerCallCap` | Default 2, accepted range 1–8; a refusal boundary, **not** measured EC2 capacity |
 | `SignalRateLimit` | Default 100 requests per source IP per five-minute window; minimum 10 |
@@ -167,7 +167,7 @@ and reviewed from the same release:
 
 ```sh
 cat > params.json <<'JSON'
-[{"ParameterKey": "ReleaseVersion", "ParameterValue": "0.6.1"},
+[{"ParameterKey": "ReleaseVersion", "ParameterValue": "0.7.0"},
  {"ParameterKey": "ArchiveSHA256", "ParameterValue": "<64 hex digits>"},
  {"ParameterKey": "ImageId", "ParameterValue": "ami-..."},
  {"ParameterKey": "CertificateArn", "ParameterValue": "arn:aws:acm:..."}]
@@ -945,7 +945,7 @@ Failure reporting is **on by default**. Control on the control host writes one
 `failure-report` line to its journal for each failure class it detects. A line
 holds only versions, a failure class, timings and a random number: never media,
 transcripts, agent state, IP addresses, names, keys or error text. **With a
-`ReleaseVersion` after 0.6.1, control also sends each report to the Relais
+`ReleaseVersion` of 0.7.0 or later, control also sends each report to the Relais
 project.** [Failure reporting](../../docs/install.md#failure-reporting) lists every
 field and class, and what the project stores.
 
@@ -1298,9 +1298,9 @@ never authorizes an unlisted version; semver proximity supplies no evidence.
 `0.0.0-dev` templates/manual CI artifacts can carry that policy but cannot
 authorize a live rollout. Stamp each build with its own real release version, no
 older than the floors. For example, main nominates
-`tested_peers: ["0.5.0", "0.6.0", "0.6.1", "self"]` with both floors at `0.5.0`,
-so the next release may run beside and roll back to v0.6.1, v0.6.0 and v0.5.0 and
-nothing older.
+`tested_peers: ["0.5.0", "0.6.0", "0.6.1", "0.7.0", "self"]` with both floors at
+`0.5.0`, so the next release may run beside and roll back to v0.7.0, v0.6.1, v0.6.0
+and v0.5.0 and nothing older.
 Regenerate the template, then build and test that candidate
 pair in both directions before publishing or using its allowed verdict, with the
 [release pair drill](../../scripts/release/README.md#release-pair-drill) as the required evidence. Without

@@ -477,7 +477,7 @@ driver strips the key from the relay environment. Run each with `-h` for flags:
   revoke established readiness; a changed relay instance gates admission until
   its allowlist is restored.
   Failure reporting is on by default. It writes to control's own log, and a
-  release build after v0.6.1 also sends each report to the Relais project.
+  release build from v0.7.0 on also sends each report to the Relais project.
   `-failure-report` (`log`, `off` or an HTTPS endpoint) and
   `-failure-report-off-file` control it; see
   [Failure reporting](install.md#failure-reporting).

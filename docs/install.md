@@ -7,7 +7,7 @@ set `VERSION` to its tag number without the leading `v`.
 
 **Failure reporting is on by default.** When `relais-control` detects a failure,
 it writes one report line to its own log: versions, a failure class, timings and
-a random number, nothing else. **From the first release after v0.6.1, a release
+a random number, nothing else. **From v0.7.0, a release
 build also sends each report to the Relais project.** To keep reports on your
 host, set `RELAIS_FAILURE_REPORT=log`. See
 [Failure reporting](#failure-reporting) for every field and how to turn it off.
@@ -18,7 +18,7 @@ Choose `linux` or `darwin` (macOS), and `amd64` (Intel/AMD) or `arm64` (Apple
 silicon/ARM). For example, on an Apple silicon Mac:
 
 ```bash
-VERSION=0.6.1
+VERSION=0.7.0
 OS=darwin
 ARCH=arm64
 ARCHIVE="relais_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -31,7 +31,7 @@ It contains `relais-relay`, `relais-worker`, `relais-control`, `relais-signal`,
 `relais-demo`, `relais-load`, `relais-compat`, `compatibility.json`, `start.sh`,
 `stop.sh`, `LICENSE`, `NOTICE`, and `README.md`. `relais-compat` checks a rolling
 upgrade (see [Upgrading](#upgrading)). `compatibility.json` is the release
-manifest it reads. From the first release after v0.6.1, `NOTICE` also holds the
+manifest it reads. From v0.7.0, `NOTICE` also holds the
 license texts of the third-party code in the binaries.
 
 ## Checksum
@@ -212,7 +212,7 @@ depends on the build:
 
 | Control | Default |
 | --- | --- |
-| **From a release archive after v0.6.1** | **The log line, and a copy to the Relais project** at `https://reports.relaisrtc.com/v1` |
+| **From release v0.7.0 or later** | **The log line, and a copy to the Relais project** at `https://reports.relaisrtc.com/v1` |
 | From release v0.6.0 or v0.6.1, or built from source | The log line only |
 | Started by `start.sh`, `relais-demo` or `relais-load` | The log line only |
 | From release v0.5.0 or older | No failure reporting. It ignores `RELAIS_FAILURE_REPORT` and refuses the flag |
@@ -410,8 +410,9 @@ archive's source tag, and let `relais-compat preflight` decide.
 
 Every release from v0.4.0 through v0.5.0 lists only itself, so no upgrade between
 two of these releases works with live calls. v0.6.0 lists v0.5.0 as its tested peer.
-v0.6.1 lists v0.5.0 and v0.6.0: a pool on either one can upgrade to v0.6.1 and roll
-back with live calls. Start a new pool or stack with v0.6.1.
+v0.6.1 lists v0.5.0 and v0.6.0. v0.7.0 lists v0.5.0, v0.6.0 and v0.6.1: a pool on any
+of them can upgrade to v0.7.0 and roll back with live calls. Start a new pool or stack
+with v0.7.0.
 
 ### What live calls experience during an upgrade
 

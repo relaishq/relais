@@ -69,8 +69,8 @@ Download the [latest release](https://github.com/relaishq/relais/releases/latest
 for your platform. On an Apple silicon Mac:
 
 ```sh
-curl -fLO https://github.com/relaishq/relais/releases/download/v0.6.1/relais_0.6.1_darwin_arm64.tar.gz
-tar -xzf relais_0.6.1_darwin_arm64.tar.gz && cd relais_0.6.1_darwin_arm64
+curl -fLO https://github.com/relaishq/relais/releases/download/v0.7.0/relais_0.7.0_darwin_arm64.tar.gz
+tar -xzf relais_0.7.0_darwin_arm64.tar.gz && cd relais_0.7.0_darwin_arm64
 ./relais-demo -bin . -agent=demo
 ```
 
@@ -136,7 +136,7 @@ See [connect an app](docs/connect-an-app.md) for requests and certificate setup.
 
 Build a keyless custom worker with the [Build your agent guide](docs/build-an-agent.md).
 You write a small Go `main` with `pkg/workerapp` and `pkg/agent/v2`; no fork is
-needed. Add the SDK with `go get github.com/relaishq/relais@v0.6.1`. All workers need
+needed. Add the SDK with `go get github.com/relaishq/relais@v0.7.0`. All workers need
 compatible agents. There is no runtime plugin or subprocess interface for live agents.
 
 Try the push-to-talk [voice-agent example](examples/voice-agent): hold to speak,
@@ -178,7 +178,7 @@ These stay open source under Apache-2.0:
 - The engine: relay, workers and control plane, including call state and worker failover.
 - The agent SDKs and the open interfaces that tools and agents build on.
 - Failover benchmarks and the tooling used to produce them.
-- Whatever your deployment sends to us: every field is documented, and the client is open. Today that is only [failure reports](docs/install.md#failure-reporting), which release builds after v0.6.1 send by default and you can turn off.
+- Whatever your deployment sends to us: every field is documented, and the client is open. Today that is only [failure reports](docs/install.md#failure-reporting), which release builds send by default from v0.7.0 and you can turn off.
 
 A separate, paid operations layer may be offered later for teams that want less production operations work. It will not replace or restrict the open parts above. Any hosted service we run, such as license checks, will never be in the call path.
 
