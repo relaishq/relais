@@ -448,7 +448,7 @@ At boot, a valid state with its matching 200 or 503 response confirms that signa
 is listening, even while control is starting. For each probe, signal sends one
 read-only request to control with a one-second deadline. When control cannot
 serve and signal has an activation socket, signal then asks activation, also with
-a one-second deadline. Activation reads two fields of the wake record from the
+a one-second deadline. Activation reads three fields of the wake record from the
 primary store. A probe never reserves a wake, starts a unit or places a call.
 
 | State | HTTP | Meaning and load-balancer decision |

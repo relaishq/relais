@@ -7,7 +7,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -134,6 +137,31 @@ func TestHealthAsksActivationOnlyWithoutControl(t *testing.T) {
 			require.Equal(t, tc.asked, asked)
 		})
 	}
+}
+
+func TestHealthDialsActivationOnceAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newWakeFrontend("", "http://127.0.0.1:1", signalTransportFunc(refusedControl))
+		var active, peak atomic.Int32
+		f.launcher = &http.Client{Transport: signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+			peak.Store(max(peak.Load(), active.Add(1)))
+			defer active.Add(-1)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}
+		start := time.Now()
+		var probes sync.WaitGroup
+		for range 32 {
+			probes.Go(func() {
+				if got := deploymentHealth(t.Context(), f.control, f.target, f); got != "control_unavailable" {
+					t.Errorf("state = %q", got)
+				}
+			})
+		}
+		probes.Wait()
+		require.EqualValues(t, 1, peak.Load())
+		require.Equal(t, time.Second, time.Since(start), "waiting counts against the probe deadline")
+	})
 }
 
 func TestOnlyCanonicalHealthGETBypassesAuthentication(t *testing.T) {

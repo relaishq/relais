@@ -179,16 +179,7 @@ func handler(store Reserver, driver *launchRecord, wake chan<- struct{}) http.Ha
 		}
 		privateapi.Write(w, RecordStatus{Recorded: &recorded})
 	})
-	// Probes share the store connection pool with wakes. One read at a time
-	// leaves the rest of the pool to them; a waiting probe has its own deadline.
-	probe := make(chan struct{}, 1)
 	mux.HandleFunc("GET /private/wake-health", func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case probe <- struct{}{}:
-			defer func() { <-probe }()
-		case <-r.Context().Done():
-			return
-		}
 		generation, idle, err := store.WakeState(r.Context())
 		if err != nil {
 			http.Error(w, "wake state unavailable", http.StatusServiceUnavailable)

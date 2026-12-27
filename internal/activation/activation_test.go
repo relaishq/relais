@@ -11,8 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -190,34 +188,6 @@ func TestLateLaunchKeepsNewerOutcome(t *testing.T) {
 			require.False(t, d.refusedStart("older"))
 		})
 	}
-}
-
-// slowWakeState counts concurrent reads and holds each until its probe ends.
-type slowWakeState struct {
-	unavailableStore
-	reads, peak atomic.Int32
-}
-
-func (s *slowWakeState) WakeState(ctx context.Context) (string, bool, error) {
-	s.peak.Store(max(s.peak.Load(), s.reads.Add(1)))
-	defer s.reads.Add(-1)
-	<-ctx.Done()
-	return "", false, ctx.Err()
-}
-
-func TestWakeHealthUsesOneStoreRead(t *testing.T) {
-	store := &slowWakeState{}
-	h := Handler(store, driverFunc(nil))
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	var probes sync.WaitGroup
-	for range 32 {
-		probes.Go(func() {
-			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, "GET", "/private/wake-health", nil))
-		})
-	}
-	probes.Wait()
-	require.EqualValues(t, 1, store.peak.Load())
 }
 
 func TestLocalDriverDuringPartialStop(t *testing.T) {

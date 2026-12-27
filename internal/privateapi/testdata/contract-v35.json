@@ -6743,9 +6743,7 @@
         "explicit_statuses": [
           "http.StatusServiceUnavailable"
         ],
-        "anonymous_response_types": [
-          "struct{}"
-        ]
+        "anonymous_response_types": null
       },
       {
         "service": "activation",

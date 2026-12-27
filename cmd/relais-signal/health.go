@@ -21,6 +21,12 @@ func deploymentHealth(ctx context.Context, client *http.Client, control string, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
+	select {
+	case wake.healthSlot <- struct{}{}:
+		defer func() { <-wake.healthSlot }()
+	case <-ctx.Done():
+		return state
+	}
 	var health activation.Health
 	if err := privateapi.Do(ctx, wake.launcher, "http://activation", "GET", "/private/wake-health", nil, &health, nil); err == nil {
 		switch health.State {
