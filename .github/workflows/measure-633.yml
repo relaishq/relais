@@ -7,25 +7,34 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        ref: [ 6ca99831b4f7635d168f797599b6154e8910d8d1, 6ff5510c4badea9732e6f0bcd053c8e83ae77579 ]
-        sync_delay_us: [ 1000, 4000 ]
+        order: [ "base new", "new base" ]
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ matrix.ref }}
+          ref: 6ca99831b4f7635d168f797599b6154e8910d8d1
+          path: base
+      - uses: actions/checkout@v6
+        with:
+          ref: 6ff5510c4badea9732e6f0bcd053c8e83ae77579
+          path: new
+      - uses: actions/checkout@v6
+        with:
+          path: tools
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
-      - uses: ./.github/actions/ubuntu-packages
+          go-version-file: base/go.mod
+          cache: false
+      - uses: ./tools/.github/actions/ubuntu-packages
         with:
           packages: redis-server ffmpeg
       - name: Measure twice on a store with a slow disk
         env:
-          SYNC_DELAY_US: ${{ matrix.sync_delay_us }}
+          SYNC_DELAY_US: 4000
+          ORDER: ${{ matrix.order }}
         run: |
           set -u
           cat > "$RUNNER_TEMP/slow.c" <<'C'
@@ -38,7 +47,10 @@ jobs:
           int fsync(int fd) { int (*real)(int) = dlsym(RTLD_NEXT, "fsync"); wait_disk(); return real(fd); }
           C
           gcc -shared -fPIC -o "$RUNNER_TEMP/slow.so" "$RUNNER_TEMP/slow.c" -ldl
-          for _ in 1 2; do
+          root=$PWD
+          for version in $ORDER $ORDER; do
+            cd "$root/$version"
+            echo "VERSION $version"
             dir=$(mktemp -d "$PWD/redis-XXXX")
             LD_PRELOAD="$RUNNER_TEMP/slow.so" redis-server scripts/dev/store-profile/redis-reference.conf --port 16461 --dir "$dir" --daemonize yes
             sleep 1
@@ -52,11 +64,14 @@ jobs:
             RELAIS_TEST_REDIS_ADDR=127.0.0.1:16461 make measure-store-load || true
             redis-cli -p 16461 shutdown nosave || true
           done
+          cd "$root"
           python3 - <<'PY'
-          import glob, json
-          for path in sorted(glob.glob("bin/store-load-*/raw.json")):
+          import glob, json, os
+          for path in sorted(glob.glob("*/bin/store-load-*/raw.json"), key=os.path.getmtime):
               verdict = json.load(open(path.replace("raw.json", "raw.verdict.json")))
               print("RUN", path, verdict["verdict"], [(s["scenario"], s["verdict"], s["failures"], s["incomplete"], s["service_causes"]) for s in verdict["steps"]])
+              for s in verdict["steps"]:
+                  print("AGES", path.split("/")[0], s["scenario"], {k: round(v, 1) for k, v in (s.get("ages") or {}).items() if k.endswith("_ms")})
               for step, s in zip(json.load(open(path))["steps"], verdict["steps"]):
                   for proc in step["run"]["processes"]:
                       for call in proc["calls"]:
@@ -67,6 +82,6 @@ jobs:
           PY
       - uses: actions/upload-artifact@v7
         with:
-          name: reports-${{ matrix.sync_delay_us }}-${{ matrix.ref }}
-          path: bin/store-load-*/raw*.json
+          name: paired-${{ strategy.job-index }}
+          path: "*/bin/store-load-*/raw*.json"
           retention-days: 7
