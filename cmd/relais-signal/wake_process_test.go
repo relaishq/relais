@@ -402,6 +402,10 @@ func testColdFirstCall(t *testing.T, mode string) {
 		storeProxy = newCommitProxy(t, addr, commitHook{})
 		activationStore = storeProxy.Addr()
 	}
+	var traffic trafficLog
+	if mode == "commit-quiet" {
+		activationStore = newObservedProxy(t, addr, commitHook{}, func(what string) { traffic.add("activation", what) }).Addr()
+	}
 	if mode == "wake-store-blocked-startup" {
 		controlEnv = append(slices.Clone(env), "RELAIS_REDIS_ADDR="+storeProxy.Addr())
 		blockAtStart.Store(true)
@@ -892,9 +896,18 @@ done
 				t.Fatal("a delayed start resurrected a worker after the commit")
 			}
 			if mode == "commit-quiet" {
-				requireQuietInterval(t, ctx, admin, addr, prefix, user, dir,
+				requireQuietInterval(t, ctx, &traffic, admin, addr, activationStore, prefix, dir,
 					[]string{control, strings.TrimPrefix(workerURL, "http://"), strings.TrimPrefix(relay.HTTP, "http://")},
-					[]string{workerMedia, relay.Media, relay.Leg})
+					[]string{workerMedia, relay.Media, relay.Leg},
+					func() int {
+						unitMu.Lock()
+						defer unitMu.Unlock()
+						total := launches
+						for _, unit := range units {
+							total += unit.starts
+						}
+						return total
+					})
 				requireRetainedPeak(t, ctx, admin, addr, prefix, dir, 1)
 				require.EqualValues(t, 1, starts.Load())
 			}

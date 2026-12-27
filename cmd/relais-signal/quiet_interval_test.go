@@ -9,8 +9,7 @@ import (
 	"net"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,35 +24,59 @@ import (
 // deployment: the 34 s worker lease, the key scans, renewals and heartbeats.
 const quietInterval = 40 * time.Second
 
-// trafficLog records what reached one observed place during the interval.
+type trafficEvent struct {
+	at          time.Time
+	place, what string
+}
+
+// trafficLog records everything that reached an observed place.
 type trafficLog struct {
 	mu   sync.Mutex
-	seen []string
+	seen []trafficEvent
 }
 
-func (l *trafficLog) add(what string) {
+func (l *trafficLog) add(place, what string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.seen = append(l.seen, what)
-}
-func (l *trafficLog) reset() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.seen = nil
-}
-func (l *trafficLog) all() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]string(nil), l.seen...)
+	l.seen = append(l.seen, trafficEvent{time.Now(), place, what})
 }
 
-// requireQuietInterval watches a deployment after its committed idle. It takes
-// every address that the stopped participants kept, so a heartbeat, a relay-leg
-// packet or a poll would arrive here, and it reads every store command. Only
-// activation and signaling may still run, and both must stay silent.
-func requireQuietInterval(t *testing.T, ctx context.Context, admin *redis.Client, addr, prefix, activationUser, dir string, tcp, udp []string) {
+// since returns the events at one place, or at every place, after a time.
+func (l *trafficLog) since(at time.Time, place string) []trafficEvent {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var events []trafficEvent
+	for _, e := range l.seen {
+		if e.at.After(at) && (place == "" || e.place == place) {
+			events = append(events, e)
+		}
+	}
+	return events
+}
+
+// finalPoll reports a store read by activation's supervisor. It polls once a
+// second while a generation is desired, and stops at its first empty read.
+func (e trafficEvent) finalPoll(wakeHash string) bool {
+	switch e.place {
+	case "activation":
+		return strings.HasPrefix(e.what, "evalsha ") && strings.Contains(e.what, " "+wakeHash+" supervise ")
+	case "store":
+		return strings.Contains(e.what, ` "`+wakeHash+`" "supervise" `) ||
+			strings.HasSuffix(e.what, ` lua] "HGETALL" "`+wakeHash+`"`) || strings.HasSuffix(e.what, ` lua] "HGET" "`+wakeHash+`" "generation"`)
+	}
+	return false
+}
+
+// requireQuietInterval watches a deployment from its committed idle on. It
+// takes every address that the stopped participants kept, so a heartbeat, a
+// relay-leg packet or a poll arrives here. It reads every store command with
+// this deployment's prefix, and activation's own proxy records each of its
+// connections and commands. Only activation and signaling may still run. The
+// interval starts at activation's final poll, the only traffic allowed.
+func requireQuietInterval(t *testing.T, ctx context.Context, traffic *trafficLog, admin *redis.Client, addr, activationStore, prefix, dir string, tcp, udp []string, launches func() int) {
 	t.Helper()
-	var traffic trafficLog
+	committed := time.Now()
+	require.NotEmpty(t, traffic.since(time.Time{}, "activation"), "activation uses the observed proxy")
 	for _, address := range tcp {
 		listener, err := net.Listen("tcp", address)
 		require.NoError(t, err, "a stopped participant still holds %s", address)
@@ -64,7 +87,7 @@ func requireQuietInterval(t *testing.T, ctx context.Context, admin *redis.Client
 				if err != nil {
 					return
 				}
-				traffic.add("tcp " + address)
+				traffic.add("tcp "+address, conn.RemoteAddr().String())
 				_ = conn.Close()
 			}
 		}()
@@ -76,10 +99,11 @@ func requireQuietInterval(t *testing.T, ctx context.Context, admin *redis.Client
 		go func() {
 			buf := make([]byte, 2048)
 			for {
-				if _, _, err := socket.ReadFrom(buf); err != nil {
+				_, from, err := socket.ReadFrom(buf)
+				if err != nil {
 					return
 				}
-				traffic.add("udp " + address)
+				traffic.add("udp "+address, from.String())
 			}
 		}()
 	}
@@ -99,44 +123,41 @@ func requireQuietInterval(t *testing.T, ctx context.Context, admin *redis.Client
 				return
 			}
 			if strings.Contains(line, prefix) {
-				traffic.add("store " + strings.TrimSpace(line))
+				traffic.add("store", strings.TrimSpace(line))
 			}
 		}
 	}()
 
-	// Activation polls once a second while a generation is desired. Its last
-	// poll finds none, and then it waits for a local request.
-	time.Sleep(2 * time.Second)
-	traffic.reset()
-	started := time.Now()
+	launched := launches()
 	want := []string{"relais-control activate", "relais-signal"}
+	started := committed
 	for time.Since(started) < quietInterval {
 		require.Equal(t, want, deploymentProcesses(t, dir))
-		require.Empty(t, traffic.all())
+		for _, event := range traffic.since(started, "") {
+			// One poll can be waiting and one attempt can take two seconds.
+			require.True(t, event.finalPoll(prefix+"control:{control}:wake") && event.at.Before(committed.Add(10*time.Second)), "traffic after the committed idle: %+v", event)
+			started = event.at
+		}
 		select {
 		case <-time.After(time.Second):
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
 	}
-	// Commands without a key, such as PING, do not carry the prefix.
-	// Activation has its own store user, so its connections show them.
-	for line := range strings.Lines(admin.ClientList(ctx).Val()) {
-		if !strings.Contains(line, " user="+activationUser+" ") {
-			continue
-		}
-		idle, err := strconv.Atoi(regexp.MustCompile(` idle=(\d+) `).FindStringSubmatch(line)[1])
-		require.NoError(t, err)
-		require.GreaterOrEqual(t, time.Duration(idle+1)*time.Second, quietInterval, "activation used the store: %s", line)
-	}
-	require.Empty(t, traffic.all())
+	require.Equal(t, launched, launches(), "nothing was started during the interval")
 
-	// Show that each observer was alive: one probe of each kind arrives.
+	// Show that each observer was alive: exactly its own probe arrives.
+	probed := time.Now()
+	require.Empty(t, traffic.since(started, ""))
 	require.NoError(t, admin.Exists(ctx, prefix+"probe").Err())
-	for _, address := range tcp {
+	places := []string{"store", "activation"}
+	for _, address := range append(slices.Clone(tcp), activationStore) {
 		conn, err := net.Dial("tcp", address)
 		require.NoError(t, err)
 		require.NoError(t, conn.Close())
+	}
+	for _, address := range tcp {
+		places = append(places, "tcp "+address)
 	}
 	for _, address := range udp {
 		conn, err := net.Dial("udp", address)
@@ -144,9 +165,13 @@ func requireQuietInterval(t *testing.T, ctx context.Context, admin *redis.Client
 		_, err = conn.Write([]byte("probe"))
 		require.NoError(t, err)
 		require.NoError(t, conn.Close())
+		places = append(places, "udp "+address)
 	}
-	require.Eventually(t, func() bool { return len(traffic.all()) == 1+len(tcp)+len(udp) }, 5*time.Second, 10*time.Millisecond)
-	t.Logf("QUIET_INTERVAL seconds=%.0f processes=%q store_commands=0 connections=0 packets=0", quietInterval.Seconds(), want)
+	for _, place := range places {
+		require.Eventually(t, func() bool { return len(traffic.since(probed, place)) == 1 }, 5*time.Second, 10*time.Millisecond, "the observer at %s missed its probe", place)
+	}
+	require.Contains(t, traffic.since(probed, "store")[0].what, prefix+"probe")
+	t.Logf("QUIET_INTERVAL seconds=%.0f final_poll_after=%s processes=%q store_commands=0 connections=0 packets=0", quietInterval.Seconds(), started.Sub(committed).Round(time.Millisecond), want)
 }
 
 // deploymentProcesses lists the running binaries of this test's own directory.
@@ -167,9 +192,7 @@ func deploymentProcesses(t *testing.T, dir string) []string {
 		}
 		found = append(found, name)
 	}
-	if len(found) == 2 && found[0] > found[1] {
-		found[0], found[1] = found[1], found[0]
-	}
+	slices.Sort(found)
 	return found
 }
 

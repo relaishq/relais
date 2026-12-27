@@ -413,10 +413,12 @@ leg token. These worker transitions do not append usage facts.
 `TestIdleProposalOrdersEveryReservation` and
 `TestDelayedWorkerCreateAcrossIdleProposal` exercise the admission boundary.
 `TestCommittedIdleStaysQuiet` watches a real process deployment for 40 s after the
-commit: only activation and signaling run, no store command, connection or packet
-arrives, `relais-control usage` still reads the peak, and the next call connects.
-Activation polls the desired generation once a second and stops after its first
-empty read.
+commit, on one host with one inbound worker and one relay pair. Only activation and
+signaling run. No connection or packet reaches the addresses that the stopped
+processes kept, and no store command uses the deployment's prefix or comes from
+activation. The interval starts at activation's final poll: it reads the desired
+generation once a second and stops after its first empty read. Then
+`relais-control usage` still reads the peak, and the next call connects.
 
 #### Relay slot retirement
 

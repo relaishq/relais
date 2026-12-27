@@ -67,9 +67,15 @@ jobs:
       - name: Run the gate
         env:
           GATE: ${{ matrix.gate }}
-          RELAIS_TEST_DIAL_OUT_PROCESS: "1"
-          RELAIS_HARNESS_REQUIRE_FFMPEG: "1"
         run: |
+          # with-redis.py drops inherited RELAIS_TEST_* variables, and without
+          # this one the tests skip. A skipped test must not pass the gate.
+          dial_out() {
+            python3 scripts/dev/with-redis.py env RELAIS_TEST_DIAL_OUT_PROCESS=1 \
+              RELAIS_HARNESS_REQUIRE_FFMPEG=1 go test -race -v "$@" ./cmd/crash-run/ | tee bin/dial-out.log
+            grep -q '^--- PASS' bin/dial-out.log
+            if grep -- '--- SKIP' bin/dial-out.log; then exit 1; fi
+          }
           case "$GATE" in
             store-outage)
               ./bin/crash-run -store-stall=moderate -runs=5 -after=10s
@@ -86,14 +92,14 @@ jobs:
             relay-loss) ./bin/crash-run -relay-loss-processes -runs=10 -after=60s ;;
             relay-*) ./bin/crash-run "-$GATE" -runs=10 -after=60s ;;
             dial-out)
-              python3 scripts/dev/with-redis.py go test -race -v -count=1 -timeout 20m \
+              dial_out -count=1 -timeout 20m \
                 -run '^Test(DialOutProcess|ProcessImmediateMoveAfterUncertainExport)' \
-                -skip '^TestDialOutProcessFullConsent$' ./cmd/crash-run/
+                -skip '^TestDialOutProcessFullConsent$'
               ;;
             dial-out-consent)
-              python3 scripts/dev/with-redis.py go test -race -v -count=10 -timeout 35m \
-                -run '^TestDialOutProcessFullConsent$' ./cmd/crash-run/
+              dial_out -count=10 -timeout 35m -run '^TestDialOutProcessFullConsent$'
               ;;
+            *) echo "unknown gate $GATE" >&2; exit 1 ;;
           esac
       - name: Upload failure logs
         if: failure()
