@@ -29,7 +29,9 @@
 // caller that arrived within Config.RouteStickinessWindow. Until then the
 // relay drops a binding request for another session from that address,
 // even one with valid credentials, so spoofing an active caller's address
-// cannot take its media. Media and unanswered requests keep nothing
+// cannot take its media. Each drop makes the relay ask the store whether the
+// route's session was explicitly ended; if so, the address is free for the
+// caller's next request. Media and unanswered requests keep nothing
 // active. The session itself may always move, and MoveSession and
 // ForgetSession are unaffected.
 //
@@ -1057,6 +1059,59 @@ func (r *Relay) owner(sessionID string) (workerLeg, uint64, error) {
 	}
 	owner, err := r.cfg.Owners.Owner(ctx, sessionID)
 	return r.resolveOwner(owner, 0, err)
+}
+
+// releaseEnded frees the addresses that refused these binding requests for
+// sessionID, if the session holding the address was explicitly ended. A
+// caller that hangs up and dials again from the same address then connects
+// on its next request. A missing lease frees nothing: it can be a gap in a
+// live call's ownership. A session with held packets keeps its routes, since
+// ForgetSessionTenure may need them to find the hold.
+//
+// The reads run on the lookup goroutine, outside every lock and outside the
+// lookup queue. One timeout bounds them all, so they cannot keep the
+// goroutine from other sessions for longer than one lookup does.
+func (r *Relay) releaseEnded(ctx context.Context, sessionID string, waiters []waiter) {
+	ctx, cancel := context.WithTimeout(ctx, r.cfg.OwnerLookupTimeout)
+	defer cancel()
+	ended := map[string]bool{}
+	for _, w := range waiters {
+		if w.datagram == nil {
+			continue
+		}
+		blocking := r.flows.blocking(w.caller, sessionID, time.Now())
+		if blocking == "" {
+			continue
+		}
+		if _, checked := ended[blocking]; !checked {
+			ended[blocking] = r.ended(ctx, blocking)
+		}
+		if !ended[blocking] {
+			continue
+		}
+		r.forwardMu.Lock()
+		r.routeMu.Lock()
+		if r.holds[blocking] == nil {
+			r.flows.forget(w.caller, blocking)
+		}
+		r.routeMu.Unlock()
+		r.forwardMu.Unlock()
+	}
+}
+
+// ended reports whether the store says the session was explicitly released.
+// The assignment read of a named slot cannot tell that from a missing lease.
+func (r *Relay) ended(ctx context.Context, sessionID string) bool {
+	var err error
+	if owners, ok := r.cfg.Owners.(interface {
+		Get(context.Context, string) (sessionstore.Lease, error)
+	}); ok {
+		_, err = owners.Get(ctx, sessionID)
+	} else {
+		_, err = r.cfg.Owners.Owner(ctx, sessionID)
+	}
+
+	return errors.Is(err, sessionstore.ErrEnded)
 }
 
 // resolved acts on a session's owner lookup for the callers waiting on it:

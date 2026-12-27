@@ -195,10 +195,14 @@ func (l *ownerLookups) lookUp(ctx context.Context, sessionID string) {
 	}
 
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if len(lookup.waiters) > 0 {
 		l.queue <- sessionID
 	} else {
 		delete(l.pending, sessionID)
+	}
+	l.mu.Unlock()
+
+	if err == nil {
+		l.relay.releaseEnded(ctx, sessionID, waiters)
 	}
 }
