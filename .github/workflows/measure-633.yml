@@ -1,0 +1,55 @@
+name: Measure 633
+on:
+  push:
+    branches: [ measure/633-linux ]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [ 6ca99831b4f7635d168f797599b6154e8910d8d1, 6ff5510c4badea9732e6f0bcd053c8e83ae77579 ]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: ./.github/actions/ubuntu-packages
+        with:
+          packages: redis-server ffmpeg
+      - name: Measure twice on a durable store
+        run: |
+          set -u
+          redis-server --version; df -hT "$PWD" | tail -1
+          for run in 1 2; do
+            dir=$(mktemp -d "$PWD/redis-XXXX")
+            redis-server scripts/dev/store-profile/redis-reference.conf --port 16461 --dir "$dir" --daemonize yes
+            sleep 1
+            python3 - <<'PY'
+          import socket, time
+          s = socket.create_connection(("127.0.0.1", 16461)); s.setsockopt(6, 1, 1); f = s.makefile("rb"); o = []
+          for _ in range(300):
+              t = time.perf_counter(); s.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$2048\r\n" + b"x" * 2048 + b"\r\n"); f.readline(); o.append((time.perf_counter() - t) * 1e3)
+          o.sort(); print("DURABLE_WRITE_MS p50 %.2f p95 %.2f max %.2f" % (o[150], o[285], o[-1]))
+          PY
+            RELAIS_TEST_REDIS_ADDR=127.0.0.1:16461 make measure-store-load || true
+            redis-cli -p 16461 shutdown nosave || true
+          done
+          python3 - <<'PY'
+          import glob, json
+          for path in sorted(glob.glob("bin/store-load-*/raw.json")):
+              verdict = json.load(open(path.replace("raw.json", "raw.verdict.json")))
+              print("RUN", path, verdict["verdict"], [(s["scenario"], s["verdict"], s["service_causes"]) for s in verdict["steps"]])
+              for step, s in zip(json.load(open(path))["steps"], verdict["steps"]):
+                  for proc in step["run"]["processes"]:
+                      for call in proc["calls"]:
+                          for m in call["call"]["Moves"] or []:
+                              video = [t for t in m["Tracks"] if t["Kind"] == "video"][0]
+                              r = m["Result"] if "Result" in m else m
+                              print("MOVE", s["scenario"], m.get("Kind"), "video_gap=%.1f baseline=%.1f" % (video["Gap"] / 1e6, video["BaselineGapP95"] / 1e6), {k: round(v / 1e6, 1) for k, v in r.items() if k in ("Duration", "Resume", "Export", "Drain")})
+          PY
