@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -30,6 +31,10 @@ func (unavailableStore) AbandonWake(context.Context, sessionstore.WakeReservatio
 
 func (unavailableStore) ReserveWake(context.Context, sessionstore.WakeRequest, time.Duration) (sessionstore.WakeReservation, error) {
 	return sessionstore.WakeReservation{}, errors.New("private store error with test-secret")
+}
+
+func (unavailableStore) WakeState(context.Context) (string, bool, error) {
+	return "", false, errors.New("store unavailable")
 }
 
 func TestActivationFailureLogs(t *testing.T) {
@@ -91,6 +96,71 @@ func TestFailedLaunchAbandonsReservationAndRetainsGeneration(t *testing.T) {
 	generation, err := store.DesiredGeneration(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, requested, generation)
+}
+
+// committedStop stands for the primary after an idle commit; the store and
+// process tests make the real one.
+type committedStop struct {
+	*sessionstore.Memory
+	committed bool
+}
+
+func (s *committedStop) WakeState(ctx context.Context) (string, bool, error) {
+	if s.committed {
+		return "", true, nil
+	}
+	return s.Memory.WakeState(ctx)
+}
+
+// Only a start that the service manager refused, for the generation that is
+// still desired, says the deployment cannot activate.
+func TestWakeHealth(t *testing.T) {
+	refusal := exec.Command("sh", "-c", "exit 5").Run()
+	killed := exec.Command("sh", "-c", "kill -9 $$").Run()
+	store := &committedStop{Memory: sessionstore.NewMemory()}
+	var launch error
+	launches := 0
+	h := Handler(store, driverFunc(func(context.Context, string) error { launches++; return launch }))
+	health := func(want string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		before := launches
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/private/wake-health", nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.JSONEq(t, `{"state":"`+want+`"}`, w.Body.String())
+		require.Equal(t, before, launches, "health started a unit")
+	}
+	wake := func(result error) {
+		t.Helper()
+		launch = result
+		body, err := json.Marshal(Request{Request: sessionstore.WakeRequest{ID: mediaworker.NewCreateKey()}, Deadline: time.Now().Add(10 * time.Second)})
+		require.NoError(t, err)
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/private/wake", bytes.NewReader(body)))
+	}
+	health(Unknown) // never woken: no committed stop to report
+	generation, err := store.DesiredGeneration(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, generation, "health reserved a wake")
+	for _, unknown := range []error{context.DeadlineExceeded, killed} {
+		wake(unknown)
+		health(Unknown)
+	}
+	wake(refusal)
+	health(CannotActivate)
+	wake(context.DeadlineExceeded) // an unknown outcome does not clear a refusal
+	health(CannotActivate)
+	wake(nil)
+	health(Unknown)
+	wake(refusal)
+	health(CannotActivate)
+
+	// The committed stop retires the refused generation with it.
+	store.committed = true
+	health(IntentionallyIdle)
+
+	w := httptest.NewRecorder()
+	Handler(unavailableStore{}, driverFunc(nil)).ServeHTTP(w, httptest.NewRequest("GET", "/private/wake-health", nil))
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 }
 
 func TestLocalDriverDuringPartialStop(t *testing.T) {

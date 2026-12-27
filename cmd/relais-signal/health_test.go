@@ -87,6 +87,55 @@ func TestHealthTimeout(t *testing.T) {
 	require.Equal(t, "control_unavailable", probeHealth(ctx, client, "http://127.0.0.1"))
 }
 
+// Activation's evidence counts only while control cannot serve, and an absent,
+// older or stalled activation service leaves the bounded default.
+func TestHealthAsksActivationOnlyWithoutControl(t *testing.T) {
+	reply := func(code int, body string) signalTransportFunc {
+		return func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+	}
+	stalled := signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		require.True(t, ok)
+		require.LessOrEqual(t, time.Until(deadline), time.Second)
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	idle := reply(200, `{"state":"intentionally_idle"}`)
+	notReady := reply(200, `{"state":"control_unavailable"}`)
+	for _, tc := range []struct {
+		name                string
+		control, activation signalTransportFunc
+		want                string
+		asked               bool
+	}{
+		{"serving", reply(200, `{"state":"serving"}`), idle, "serving", false},
+		{"redundancy missing", reply(200, `{"state":"relay_redundancy_missing"}`), idle, "relay_redundancy_missing", false},
+		{"stopped after idle", refusedControl, idle, "intentionally_idle", true},
+		{"retired but still running", notReady, idle, "intentionally_idle", true},
+		{"refused start", refusedControl, reply(200, `{"state":"cannot_activate"}`), "cannot_activate", true},
+		{"no evidence", refusedControl, reply(200, `{"state":"unknown"}`), "control_unavailable", true},
+		{"not activation's claim", refusedControl, reply(200, `{"state":"serving"}`), "control_unavailable", true},
+		{"older activation", refusedControl, reply(404, "404 page not found"), "control_unavailable", true},
+		{"store unavailable", refusedControl, reply(503, "wake state unavailable"), "control_unavailable", true},
+		{"stalled activation", refusedControl, stalled, "control_unavailable", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWakeFrontend("", "http://127.0.0.1:1", tc.control)
+			asked := false
+			f.launcher = &http.Client{Transport: signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+				asked = true
+				require.Equal(t, "GET", r.Method)
+				require.Equal(t, "/private/wake-health", r.URL.Path)
+				return tc.activation(r)
+			})}
+			require.Equal(t, tc.want, deploymentHealth(t.Context(), f.control, f.target, f))
+			require.Equal(t, tc.asked, asked)
+		})
+	}
+}
+
 func TestOnlyCanonicalHealthGETBypassesAuthentication(t *testing.T) {
 	target, err := url.Parse("http://127.0.0.1:1234")
 	require.NoError(t, err)

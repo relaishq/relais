@@ -251,11 +251,20 @@ func TestRedisWakeIngressReservesWithOnlyWakeHashAccess(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
+	wakeState := func(want string, wantIdle bool) {
+		t.Helper()
+		got, idle, err := ingress.WakeState(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, wantIdle, idle)
+	}
 	launchGeneration("")
+	wakeState("", false)
 	beforeCommands, beforeBytes := storeTraffic(t, "wake_ingress")
 	res, err := ingress.ReserveWake(ctx, WakeRequest{ID: "first"}, 10*time.Second)
 	require.NoError(t, err)
 	launchGeneration(res.Generation)
+	wakeState(res.Generation, false)
 	commands, bytes := storeTraffic(t, "wake_ingress")
 	require.Greater(t, commands, beforeCommands)
 	require.Greater(t, bytes, beforeBytes)

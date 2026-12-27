@@ -165,6 +165,40 @@ func TestIdleCommitRetiresGenerationAndReleasesTenure(t *testing.T) {
 	})
 }
 
+// The commit retires only the generation and the tenure. Ended markers, epoch
+// history, usage facts and export progress stay byte-identical.
+func TestIdleCommitKeepsHistory(t *testing.T) {
+	r := testRedis(t)
+	ctx := t.Context()
+	const id = "finished"
+	kept := append(r.keys(id), r.usageKey(), r.createRecordsKey())
+	for _, key := range kept {
+		require.NoError(t, r.client.HSet(ctx, key, "kept", key).Err())
+	}
+	f := newIdleCommitFixture(t, r)
+	before := make([]string, len(kept))
+	for i, key := range kept {
+		var err error
+		before[i], err = r.client.Dump(ctx, key).Result()
+		require.NoError(t, err)
+	}
+	ingress := &RedisWakeIngress{store: r}
+	generation, idle, err := ingress.WakeState(ctx)
+	require.NoError(t, err)
+	require.Equal(t, f.obs.Generation, generation)
+	require.False(t, idle, "a proposal is not a stop")
+	require.True(t, f.try(t))
+	generation, idle, err = ingress.WakeState(ctx)
+	require.NoError(t, err)
+	require.Empty(t, generation)
+	require.True(t, idle)
+	for i, key := range kept {
+		after, err := r.client.Dump(ctx, key).Result()
+		require.NoError(t, err)
+		require.Equal(t, before[i], after, key)
+	}
+}
+
 // Each missing piece of evidence refuses the commit without effect, and the
 // same proposal commits once the evidence is restored.
 func TestIdleCommitRequiresEveryCondition(t *testing.T) {

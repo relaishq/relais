@@ -506,4 +506,23 @@ func (r *RedisWakeIngress) WorkerLaunchGeneration(ctx context.Context) (string, 
 	return gen, nil
 }
 
+// WakeState reads the primary without reserving, pruning or withdrawing idle.
+// Only the idle commit removes the generation, and it keeps the sequence.
+func (r *RedisWakeIngress) WakeState(ctx context.Context) (generation string, committedIdle bool, err error) {
+	store := r.store
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	var fields []any
+	err = store.retryRead(ctx, "wake_state", func() error {
+		var err error
+		fields, err = store.client.HMGet(ctx, store.controlKey()+":wake", "generation", "sequence").Result()
+		return err
+	})
+	if err != nil {
+		return "", false, err
+	}
+	generation, _ = fields[0].(string)
+	return generation, fields[0] == nil && fields[1] != nil, nil
+}
+
 func (r *RedisWakeIngress) Close() error { return r.store.Close() }

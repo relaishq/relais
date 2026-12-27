@@ -545,9 +545,13 @@ done
 	client := &http.Client{Transport: replayColdAnswer(signalTransport)}
 	publicURL := "https://" + signalAddr
 	// With the real launcher reachable, health cannot reserve a wake or start a unit.
-	health, body := request(t, &http.Client{Transport: transport, Timeout: 5 * time.Second}, "GET", publicURL+"/health", "", "")
-	require.Equal(t, http.StatusServiceUnavailable, health.StatusCode)
-	require.JSONEq(t, `{"state":"control_unavailable"}`, body)
+	requireHealth := func(state string, status int) {
+		t.Helper()
+		health, body := request(t, &http.Client{Transport: transport, Timeout: 5 * time.Second}, "GET", publicURL+"/health", "", "")
+		require.Equal(t, status, health.StatusCode, body)
+		require.JSONEq(t, `{"state":"`+state+`"}`, body)
+	}
+	requireHealth("control_unavailable", http.StatusServiceUnavailable)
 	// A ready relay and worker already send maintenance traffic to stopped control.
 	// Raw media to the actual relay and non-call HTTP must also leave Redis empty.
 	packet, err := net.Dial("udp4", relay.Media)
@@ -635,6 +639,7 @@ done
 			require.False(t, admin.HExists(ctx, wakeHash, "request:"+key).Val())
 			require.NotEmpty(t, admin.HGet(ctx, wakeHash, "generation").Val())
 			require.Zero(t, starts.Load())
+			requireHealth("cannot_activate", http.StatusServiceUnavailable)
 			failStarts.Store(false)
 		}
 	}
@@ -863,6 +868,8 @@ done
 			lease := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
 			require.Equal(t, "", lease[0], "the commit released the exact tenure")
 			require.NotNil(t, lease[1], "epoch history remains")
+			requireHealth("intentionally_idle", http.StatusOK)
+			require.Zero(t, admin.HExists(ctx, wakeHash, "generation").Val(), "health reserved a wake")
 			require.EqualValues(t, 1, starts.Load())
 			// A delayed start for the retired generation binds nothing.
 			stale, err := manager.Start(dir, "delayed-after-commit", env, workerArgs...)
