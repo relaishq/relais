@@ -19,8 +19,15 @@ import (
 // Simulate a lost reply after the actual worker accepted and retained the offer.
 type droppedCreateReply struct {
 	*mediaworker.Worker
-	calls int
-	reply mediaworker.CreateReply
+	calls  int
+	reply  mediaworker.CreateReply
+	silent bool // never sends a heartbeat, like a dead worker
+}
+
+func (w *droppedCreateReply) StartHeartbeats(h mediaworker.Heartbeats) {
+	if !w.silent {
+		w.Worker.StartHeartbeats(h)
+	}
 }
 
 func (w *droppedCreateReply) CreateKeyed(ctx context.Context, req mediaworker.CreateRequest) (mediaworker.CreateReply, error) {
