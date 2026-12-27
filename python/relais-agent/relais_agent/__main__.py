@@ -135,7 +135,10 @@ class Session:
                 elif kind == "checkpointed":
                     self.conversation.acknowledge(message)
                     print(json.dumps({"checkpointed": message}), flush=True)
-                elif kind in ("input_gap", "notice_gap", "refused"):
+                elif kind == "input_gap":
+                    # Lost input is normal under load (ADR 0014); later input follows.
+                    print(json.dumps({"input_gap": message}), flush=True)
+                elif kind in ("notice_gap", "refused"):
                     raise ValueError(f"unexpected {kind}")
                 elif kind == "ping":
                     await ws.send(json.dumps({"type": "pong", "nonce": message["nonce"]}))
