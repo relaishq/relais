@@ -1,0 +1,108 @@
+name: Scale-to-zero gates
+
+# The process fault gates of ci.yml, unchanged, with the scale-to-zero store
+# profile switched on for control and every worker (#612). Run it by hand on
+# the exact revision that a qualification names.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 11 * * *' # Nightly, after the main CI and the soak.
+  pull_request:
+    paths:
+      - '.github/workflows/scale-to-zero-gates.yml'
+      - 'scripts/ci/store_profile_binaries.sh'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scale-to-zero-gates-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GOFLAGS: -tags=noasm
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+jobs:
+  gate:
+    name: gate (${{ matrix.gate }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [store-outage, worker-crash, relay-drain, relay-standby, relay-restart, relay-loss, dial-out, dial-out-consent]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+      - name: Install Redis and ffmpeg
+        uses: ./.github/actions/ubuntu-packages
+        timeout-minutes: 10
+        with:
+          packages: redis-server ffmpeg
+      - name: Build binaries and switch the profile on
+        run: |
+          make build
+          scripts/ci/store_profile_binaries.sh bin
+      # A worker without the profile must stop control at startup. Without this
+      # check, launchers that lost the flag would still pass every gate.
+      - name: Refuse a pool without the profile on its workers
+        run: |
+          mkdir bin/mixed
+          cp bin/relais-relay bin/relais-control bin/mixed/
+          cp bin/profile-off/relais-worker bin/mixed/
+          if ./bin/crash-run -bin bin/mixed -runs=1 -after=1s -compare-cache=false 2>&1 | tee bin/mixed.log; then
+            echo "control accepted a worker without the profile" >&2
+            exit 1
+          fi
+          grep -q 'must disable direct admission with -scale-to-zero-store' bin/mixed.log
+      - name: Run the gate
+        env:
+          GATE: ${{ matrix.gate }}
+          RELAIS_TEST_DIAL_OUT_PROCESS: "1"
+          RELAIS_HARNESS_REQUIRE_FFMPEG: "1"
+        run: |
+          case "$GATE" in
+            store-outage)
+              ./bin/crash-run -store-stall=moderate -runs=5 -after=10s
+              ./bin/crash-run -store-stall=long -runs=5 -after=10s
+              for duration in 5s 15s 29s; do
+                ./bin/crash-run -store-stall=live -store-stall-duration="$duration" -runs=5 -after=10s
+              done
+              ./bin/crash-run -store-stall=expired -store-stall-duration=35s -runs=5 -after=10s
+              ;;
+            worker-crash)
+              ./bin/crash-run
+              ./bin/crash-run -worker-restart -runs=3 -after=1s
+              ;;
+            relay-loss) ./bin/crash-run -relay-loss-processes -runs=10 -after=60s ;;
+            relay-*) ./bin/crash-run "-$GATE" -runs=10 -after=60s ;;
+            dial-out)
+              python3 scripts/dev/with-redis.py go test -race -v -count=1 -timeout 20m \
+                -run '^Test(DialOutProcess|ProcessImmediateMoveAfterUncertainExport)' \
+                -skip '^TestDialOutProcessFullConsent$' ./cmd/crash-run/
+              ;;
+            dial-out-consent)
+              python3 scripts/dev/with-redis.py go test -race -v -count=10 -timeout 35m \
+                -run '^TestDialOutProcessFullConsent$' ./cmd/crash-run/
+              ;;
+          esac
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scale-to-zero-gates-${{ matrix.gate }}-logs
+          path: |
+            bin/crash-run-*
+            bin/mixed.log
+            bin/dial-out-matrix-*
+            bin/dial-out-process-*
+            bin/dial-out-activation-*
