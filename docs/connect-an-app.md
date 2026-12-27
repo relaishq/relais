@@ -76,7 +76,8 @@ The offer and answer are limited to 64 KiB. Oversized requests return 413.
 
 Accepted media is Opus audio and/or VP8 video with `sendrecv`, BUNDLE (tracks
 share one transport), and `rtcp-mux` (media and control share a port). Audio-only
-calls work. Data channels are not supported. There is no agent choice per call.
+calls work. Data channels are not supported: an offer may contain one, and the
+answer rejects only that section. There is no agent choice per call.
 An optional single `?worker=name` pins placement; its name must be 1–256 letters,
 digits, `-`, or `_`. Normally let control choose a worker.
 

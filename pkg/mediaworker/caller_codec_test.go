@@ -516,8 +516,8 @@ func TestH264Selection(t *testing.T) {
 	}
 }
 
-// An ICE restart repeats the saved selection or is refused with reason codec.
-// The restart identity strips rtcp-fb, so it cannot see lost feedback.
+// An ICE restart repeats the saved selection or is refused. The restart
+// identity strips rtcp-fb, so lost feedback alone has reason codec.
 func TestH264RestartReproducesOrRefuses(t *testing.T) {
 	caps := h264ModelCaps()
 	chrome := chromeVideoOffer()
@@ -565,7 +565,7 @@ func TestH264RestartReproducesOrRefuses(t *testing.T) {
 	}
 
 	// Without the first video m-line's nack pli the VP8 m-line the create
-	// rejected wins. It has no track to answer, but the reason stays codec.
+	// rejected wins. It has no track to answer: the accepted sections changed.
 	t.Run("another m-line", func(t *testing.T) {
 		second := noVP8 + "m=video 9 UDP/TLS/RTP/SAVPF 120\r\nc=IN IP4 0.0.0.0\r\na=mid:2\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:120 VP8/90000\r\n"
 		second = strings.Replace(second, "a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2", 1)
@@ -574,7 +574,7 @@ func TestH264RestartReproducesOrRefuses(t *testing.T) {
 		_, restart := codecRestart(t, &caps, second)
 		_, err := restart(without(second, "a=rtcp-fb:109 nack pli"))
 		require.ErrorIs(t, err, ErrRestartMismatch)
-		require.Equal(t, "codec", *reason)
+		require.Equal(t, "identity", *reason)
 	})
 
 	// A lower-ranked H.264 payload is another selection too.

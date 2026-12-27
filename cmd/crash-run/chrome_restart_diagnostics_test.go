@@ -135,7 +135,7 @@ func TestChromeRestartDiagnosticsBoundEvidenceAndRefusals(t *testing.T) {
 	d.observe("worker-restart-refused/offer_parse", "malformed", nil)
 	require.Contains(t, logs[len(logs)-1], "reason=offer_parse")
 	for range 100 {
-		d.observe("worker-restart-refused/identity_parse", "call", nil)
+		d.observe("worker-restart-refused/offer_parse", "call", nil)
 	}
 	require.LessOrEqual(t, len(logs), chromeRestartMaxOffers+5)
 	require.Contains(t, logs[len(logs)-1], "further diagnostics truncated")
