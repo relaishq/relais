@@ -468,7 +468,8 @@ Without one of these two proofs, a missing control reports `control_unavailable`
 - A deployment that has never woken has no committed stop.
 - Zero calls, an idle proposal and individual retirement receipts are not a
   committed stop.
-- A start request that timed out has an unknown result.
+- A start request that timed out, or `systemctl` exit status 1, has an unknown
+  result. A masked unit exits with 1. Exit statuses 3 to 6 are refusals.
 - Activation queues starts and does not wait for them. A unit that starts and then
   exits is not a refused start.
 

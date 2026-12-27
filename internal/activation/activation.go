@@ -99,24 +99,30 @@ type Health struct {
 }
 
 // launchRecord wraps the driver and keeps the last generation whose start the
-// service manager refused. A timeout or a store error leaves the outcome
-// unknown and changes nothing.
+// service manager refused. An unknown outcome changes nothing, and a launch that
+// began before the last decided one cannot replace its outcome.
 type launchRecord struct {
 	Driver
 	mu      sync.Mutex
+	started uint64
+	decided uint64
 	refused string
 }
 
 func (d *launchRecord) EnsureRunning(ctx context.Context, generation string) error {
+	d.mu.Lock()
+	d.started++
+	launch := d.started
+	d.mu.Unlock()
 	err := d.Driver.EnsureRunning(ctx, generation)
-	var exit *exec.ExitError
-	refused := errors.As(err, &exit) && exit.ExitCode() > 0
+	refused := startRefused(err)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if refused {
-		d.refused = generation
-	} else if err == nil && d.refused == generation {
-		d.refused = ""
+	if launch > d.decided && (err == nil || refused) {
+		d.decided, d.refused = launch, ""
+		if refused {
+			d.refused = generation
+		}
 	}
 	return err
 }
@@ -125,6 +131,14 @@ func (d *launchRecord) refusedStart(generation string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return generation != "" && d.refused == generation
+}
+
+// startRefused reports a typed refusal from the service manager: systemctl
+// exits 3 to 6 for a job type, permission, missing unit or unit file error.
+// Exit 1 also covers a lost reply to an accepted start, so it proves nothing.
+func startRefused(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() >= 3 && exit.ExitCode() <= 6
 }
 
 type Request struct {
@@ -165,13 +179,14 @@ func handler(store Reserver, driver *launchRecord, wake chan<- struct{}) http.Ha
 		}
 		privateapi.Write(w, RecordStatus{Recorded: &recorded})
 	})
-	probes := make(chan struct{}, sessionstore.MaxWakeReservations)
+	// Probes share the store connection pool with wakes. One read at a time
+	// leaves the rest of the pool to them; a waiting probe has its own deadline.
+	probe := make(chan struct{}, 1)
 	mux.HandleFunc("GET /private/wake-health", func(w http.ResponseWriter, r *http.Request) {
 		select {
-		case probes <- struct{}{}:
-			defer func() { <-probes }()
-		default:
-			writeQuota(w)
+		case probe <- struct{}{}:
+			defer func() { <-probe }()
+		case <-r.Context().Done():
 			return
 		}
 		generation, idle, err := store.WakeState(r.Context())

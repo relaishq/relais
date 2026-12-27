@@ -491,7 +491,8 @@ set -eu
 [ "$1" = start ] && [ "$2" = --no-block ] && [ "$3" = --no-ask-password ] && [ "$4" = -- ]
 shift 4
 for unit do
-  curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$unit"
+  # Like systemctl, a refused unit exits 5.
+  curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$unit" || exit 5
 done
 `), 0700))
 	// Keep the socket path under the platform sockaddr_un size limit.

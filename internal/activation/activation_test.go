@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,7 +143,8 @@ func TestWakeHealth(t *testing.T) {
 	generation, err := store.DesiredGeneration(t.Context())
 	require.NoError(t, err)
 	require.Empty(t, generation, "health reserved a wake")
-	for _, unknown := range []error{context.DeadlineExceeded, killed} {
+	lostReply := exec.Command("sh", "-c", "exit 1").Run()
+	for _, unknown := range []error{context.DeadlineExceeded, killed, lostReply} {
 		wake(unknown)
 		health(Unknown)
 	}
@@ -161,6 +164,60 @@ func TestWakeHealth(t *testing.T) {
 	w := httptest.NewRecorder()
 	Handler(unavailableStore{}, driverFunc(nil)).ServeHTTP(w, httptest.NewRequest("GET", "/private/wake-health", nil))
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
+// A retired generation's slow start cannot replace the outcome of the start
+// that followed it.
+func TestLateLaunchKeepsNewerOutcome(t *testing.T) {
+	refusal := exec.Command("sh", "-c", "exit 5").Run()
+	for name, late := range map[string]error{"refused": refusal, "accepted": nil} {
+		t.Run(name, func(t *testing.T) {
+			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			d := &launchRecord{Driver: driverFunc(func(_ context.Context, generation string) error {
+				if generation == "older" {
+					close(entered)
+					<-release
+					return late
+				}
+				return refusal
+			})}
+			go func() { defer close(done); _ = d.EnsureRunning(t.Context(), "older") }()
+			<-entered
+			require.Error(t, d.EnsureRunning(t.Context(), "newer"))
+			close(release)
+			<-done
+			require.True(t, d.refusedStart("newer"))
+			require.False(t, d.refusedStart("older"))
+		})
+	}
+}
+
+// slowWakeState counts concurrent reads and holds each until its probe ends.
+type slowWakeState struct {
+	unavailableStore
+	reads, peak atomic.Int32
+}
+
+func (s *slowWakeState) WakeState(ctx context.Context) (string, bool, error) {
+	s.peak.Store(max(s.peak.Load(), s.reads.Add(1)))
+	defer s.reads.Add(-1)
+	<-ctx.Done()
+	return "", false, ctx.Err()
+}
+
+func TestWakeHealthUsesOneStoreRead(t *testing.T) {
+	store := &slowWakeState{}
+	h := Handler(store, driverFunc(nil))
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	var probes sync.WaitGroup
+	for range 32 {
+		probes.Go(func() {
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, "GET", "/private/wake-health", nil))
+		})
+	}
+	probes.Wait()
+	require.EqualValues(t, 1, store.peak.Load())
 }
 
 func TestLocalDriverDuringPartialStop(t *testing.T) {

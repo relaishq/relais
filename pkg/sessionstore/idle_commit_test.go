@@ -192,6 +192,10 @@ func TestIdleCommitKeepsHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, generation)
 	require.True(t, idle)
+	require.NoError(t, r.client.HSet(ctx, r.controlKey()+":wake", "proposed", "1").Err())
+	_, idle, err = ingress.WakeState(ctx)
+	require.NoError(t, err)
+	require.False(t, idle, "an interrupted commit is not a stop")
 	for i, key := range kept {
 		after, err := r.client.Dump(ctx, key).Result()
 		require.NoError(t, err)
