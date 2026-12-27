@@ -374,9 +374,18 @@ func TestSplitWriterReservesSequenceWithCaptureClock(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, snap.State.Checkpoint.CapturedAt.Equal(store.now), "the capture carries the reservation's store clock")
 
+	// A failed reservation leaves nothing to settle, and the next one works.
+	store.refusal = &sessionstore.TransientError{Op: "sequence", Err: context.DeadlineExceeded}
+	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrTransient)
+	require.False(t, s.fenced.Load())
+	require.Nil(t, s.unit.checkpoint.componentPending)
+	store.refusal = nil
+	require.NoError(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired))
+	require.Equal(t, []uint64{1, 2, 3}, store.commits)
+
 	// The reservation is now the first command that sees a lost lease.
 	store.refusal = sessionstore.ErrLeaseLost
 	require.ErrorIs(t, s.unit.checkpoint.persist(context.Background(), checkpointRequired), sessionstore.ErrLeaseLost)
 	require.True(t, s.fenced.Load())
-	require.Len(t, store.commits, 2)
+	require.Len(t, store.commits, 3)
 }
