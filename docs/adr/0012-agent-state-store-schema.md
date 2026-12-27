@@ -552,8 +552,8 @@ remains for v10.
 
 ## Commit wire amendment — #238
 
-The commit request sends six arguments, in order: complete CAS-expected metadata,
-encoded new metadata, transport ciphertext, changed setup ciphertext, changed work
+The commit request sends six arguments, in order: the CAS-expected metadata (since
+#883 its digest, see the next section), encoded new metadata, transport ciphertext, changed setup ciphertext, changed work
 ciphertext, and changed history ciphertext. Unchanged component arguments remain
 empty. The eleven same-slot keys and all stored bytes remain unchanged. Production
 Lua rejects other argument counts; the former eleven-argument notation survives
@@ -606,3 +606,21 @@ The range reflects missing joint work/history counts, not a measured aggregate.
 It exceeds the 2,882.19 B/s target by 231.42–325.82 B/s. Hosted traffic, cold-cache
 loads, CPU/latency and worst-window gate confirmation remain **NOT-RUN**. No default,
 admission, payload-rate or capacity claim changes with this amendment.
+
+## Expected metadata by digest — #883
+
+The first commit argument is now the 20-byte binary SHA-1 of the complete
+CAS-expected metadata, or empty at initialization. The script compares it with the
+SHA-1 of the stored `m`, then decodes the delta against those stored bytes. The
+metadata holds the unique put sequence, so two different tuples do not share a digest
+by accident. As with the reconstruction checksum, the digest is not an authenticator.
+
+After a mismatch the script cannot decode the delta, so it does not know the writer.
+It returns the superseded or layout refusal together with the lease's worker, epoch
+and liveness. The client reports a lost lease first, as before
+(`TestComponentCommitReportsLeaseLostAfterForeignPublication`).
+
+Keys, stored bytes, fencing, sequence rules and publication order do not change. Each
+binary sends its own script and arguments, so old and new workers continue each
+other's tuples. A commit after initialization saves 227 B at 246-byte metadata
+(`TestRedisComponentCommitWireBytes`); the saving grows with the owner name.
