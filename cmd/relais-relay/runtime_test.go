@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -25,6 +27,17 @@ import (
 	"github.com/relaishq/relais/pkg/storage"
 	"github.com/stretchr/testify/require"
 )
+
+// pauseCommand returns only once the process has stopped: kill returns earlier,
+// and on a busy host the process can still answer one more request.
+func pauseCommand(t *testing.T, c *clusterprocess.Child) {
+	t.Helper()
+	require.NoError(t, c.SignalGroup(syscall.SIGSTOP))
+	require.Eventually(t, func() bool {
+		state, err := exec.Command("ps", "-o", "state=", "-p", strconv.Itoa(c.PID())).Output()
+		return err == nil && strings.HasPrefix(strings.TrimSpace(string(state)), "T")
+	}, 5*time.Second, 5*time.Millisecond)
+}
 
 func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	owners, addr, prefix := commandStore(t)
@@ -68,7 +81,7 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	require.NoError(t, err)
 	plan := relayruntime.Slot{Control: guard, Generation: obs.Generation, Sequence: obs.Sequence, Slot: "default", Epoch: initial.Epoch, Forwarder: active.Instance, Members: []relayruntime.Member{active, first, second}}
 	// A real paused standby cannot acknowledge. Active must keep renewing.
-	require.NoError(t, b.SignalGroup(syscall.SIGSTOP))
+	pauseCommand(t, b)
 	t.Cleanup(func() { _ = b.SignalGroup(syscall.SIGCONT) })
 	before, err := owners.GetRelay(ctx, "default")
 	require.NoError(t, err)
@@ -106,7 +119,7 @@ func TestRuntimeStopsConfiguredObserversBeforeForwarderAndWakes(t *testing.T) {
 	acknowledged, err := deliverStop(t, first, firstStop)
 	require.NoError(t, err)
 	require.Equal(t, firstStop, acknowledged.Stopped)
-	require.NoError(t, a.SignalGroup(syscall.SIGSTOP))
+	pauseCommand(t, a)
 	t.Cleanup(func() { _ = a.SignalGroup(syscall.SIGCONT) })
 	bounded, stop := context.WithTimeout(ctx, 2*relaylease.DefaultTTL)
 	_, err = relayruntime.StopSlot(bounded, owners, plan)
