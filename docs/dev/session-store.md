@@ -414,13 +414,13 @@ leg token. These worker transitions do not append usage facts.
 `TestDelayedWorkerCreateAcrossIdleProposal` exercise the admission boundary.
 `TestPublicCallAfterDialOutIdleCommit` and `TestPublicCallAfterMixedPoolIdleCommit`
 repeat the commit and the next call with dial-out workers.
-`TestCommittedIdleStaysQuiet` watches a real process deployment for 40 s after the
-commit, on one host with one inbound worker and one relay pair. Only activation and
-signaling run. No connection or packet reaches the addresses that the stopped
-processes kept, and no store command uses the deployment's prefix or comes from
-activation. The interval starts at activation's final poll: it reads the desired
-generation once a second and stops after its first empty read. Then
-`relais-control usage` still reads the peak, and the next call connects.
+`TestCommittedIdleStaysQuiet` watches a real process deployment after the commit,
+on one host with one inbound worker and one relay pair. Only activation and
+signaling run. Activation polls the desired generation once a second and stops
+after an empty read. Once it is silent, 40 s must pass without a connection or
+packet to the addresses that the stopped processes kept, without a store command
+with the deployment's prefix, and without a connection or command from activation.
+Then `relais-control usage` still reads the peak, and the next call connects.
 
 #### Relay slot retirement
 

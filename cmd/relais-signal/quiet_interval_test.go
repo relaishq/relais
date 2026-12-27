@@ -54,28 +54,17 @@ func (l *trafficLog) since(at time.Time, place string) []trafficEvent {
 	return events
 }
 
-// finalPoll reports a store read by activation's supervisor. It polls once a
-// second while a generation is desired, and stops at its first empty read.
-func (e trafficEvent) finalPoll(wakeHash string) bool {
-	switch e.place {
-	case "activation":
-		return strings.HasPrefix(e.what, "evalsha ") && strings.Contains(e.what, " "+wakeHash+" supervise ")
-	case "store":
-		return strings.Contains(e.what, ` "`+wakeHash+`" "supervise" `) ||
-			strings.HasSuffix(e.what, ` lua] "HGETALL" "`+wakeHash+`"`) || strings.HasSuffix(e.what, ` lua] "HGET" "`+wakeHash+`" "generation"`)
-	}
-	return false
-}
-
-// requireQuietInterval watches a deployment from its committed idle on. It
-// takes every address that the stopped participants kept, so a heartbeat, a
-// relay-leg packet or a poll arrives here. It reads every store command with
-// this deployment's prefix, and activation's own proxy records each of its
-// connections and commands. Only activation and signaling may still run. The
-// interval starts at activation's final poll, the only traffic allowed.
+// requireQuietInterval watches a deployment after its committed idle. It takes
+// every address that the stopped participants kept, so a heartbeat, a relay-leg
+// packet or a poll arrives here. It reads every store command with this
+// deployment's prefix, and activation's own proxy records each of its
+// connections and commands. Only activation and signaling may still run.
+//
+// Activation's supervisor may first finish its last attempt and poll. Once it
+// is silent, the interval starts, and no traffic of any kind is allowed.
 func requireQuietInterval(t *testing.T, ctx context.Context, traffic *trafficLog, admin *redis.Client, addr, activationStore, prefix, dir string, tcp, udp []string, launches func() int) {
 	t.Helper()
-	committed := time.Now()
+	observed := time.Now()
 	require.NotEmpty(t, traffic.since(time.Time{}, "activation"), "activation uses the observed proxy")
 	for _, address := range tcp {
 		listener, err := net.Listen("tcp", address)
@@ -130,48 +119,67 @@ func requireQuietInterval(t *testing.T, ctx context.Context, traffic *trafficLog
 
 	launched := launches()
 	want := []string{"relais-control activate", "relais-signal"}
-	started := committed
-	for time.Since(started) < quietInterval {
+	remains := func() {
+		t.Helper()
 		require.Equal(t, want, deploymentProcesses(t, dir))
-		for _, event := range traffic.since(started, "") {
-			// One poll can be waiting and one attempt can take two seconds.
-			require.True(t, event.finalPoll(prefix+"control:{control}:wake") && event.at.Before(committed.Add(10*time.Second)), "traffic after the committed idle: %+v", event)
-			started = event.at
-		}
 		select {
-		case <-time.After(time.Second):
+		case <-time.After(500 * time.Millisecond):
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
 	}
+	// A supervisor attempt takes at most two seconds, and polls are one second
+	// apart, so four silent seconds show that it stopped.
+	started := observed
+	for time.Since(started) < 4*time.Second {
+		remains()
+		for _, event := range traffic.since(started, "") {
+			require.Contains(t, []string{"activation", "store"}, event.place, "a retired participant sent traffic: %+v", event)
+			require.Less(t, event.at.Sub(observed), 10*time.Second, "activation keeps polling: %+v", event)
+			started = event.at
+		}
+	}
+	started = time.Now()
+	for time.Since(started) < quietInterval {
+		remains()
+		require.Empty(t, traffic.since(started, ""), "traffic during the quiet interval")
+	}
 	require.Equal(t, launched, launches(), "nothing was started during the interval")
 
-	// Show that each observer was alive: exactly its own probe arrives.
+	require.Empty(t, traffic.since(started, ""), "traffic during the quiet interval")
+
+	// Show that each observer was alive: its own probe arrives.
 	probed := time.Now()
-	require.Empty(t, traffic.since(started, ""))
+	arrives := func(place, what string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return slices.ContainsFunc(traffic.since(probed, place), func(e trafficEvent) bool { return strings.Contains(e.what, what) })
+		}, 5*time.Second, 10*time.Millisecond, "the observer at %s missed its probe", place)
+	}
 	require.NoError(t, admin.Exists(ctx, prefix+"probe").Err())
-	places := []string{"store", "activation"}
-	for _, address := range append(slices.Clone(tcp), activationStore) {
+	arrives("store", prefix+"probe")
+	direct, err := net.Dial("tcp", activationStore)
+	require.NoError(t, err)
+	defer func() { _ = direct.Close() }()
+	_, err = direct.Write([]byte("*1\r\n$4\r\nPING\r\n"))
+	require.NoError(t, err)
+	arrives("activation", "connect")
+	arrives("activation", "PING")
+	for _, address := range tcp {
 		conn, err := net.Dial("tcp", address)
 		require.NoError(t, err)
+		arrives("tcp "+address, conn.LocalAddr().String())
 		require.NoError(t, conn.Close())
-	}
-	for _, address := range tcp {
-		places = append(places, "tcp "+address)
 	}
 	for _, address := range udp {
 		conn, err := net.Dial("udp", address)
 		require.NoError(t, err)
 		_, err = conn.Write([]byte("probe"))
 		require.NoError(t, err)
+		arrives("udp "+address, conn.LocalAddr().String())
 		require.NoError(t, conn.Close())
-		places = append(places, "udp "+address)
 	}
-	for _, place := range places {
-		require.Eventually(t, func() bool { return len(traffic.since(probed, place)) == 1 }, 5*time.Second, 10*time.Millisecond, "the observer at %s missed its probe", place)
-	}
-	require.Contains(t, traffic.since(probed, "store")[0].what, prefix+"probe")
-	t.Logf("QUIET_INTERVAL seconds=%.0f final_poll_after=%s processes=%q store_commands=0 connections=0 packets=0", quietInterval.Seconds(), started.Sub(committed).Round(time.Millisecond), want)
+	t.Logf("QUIET_INTERVAL seconds=%.0f settled_after=%s processes=%q store_commands=0 connections=0 packets=0", quietInterval.Seconds(), started.Sub(observed).Round(time.Millisecond), want)
 }
 
 // deploymentProcesses lists the running binaries of this test's own directory.

@@ -764,7 +764,7 @@ done
 			// Also covers the commit attempt and, after a crash, the retirement lease.
 			wakeTimeout = 75 * time.Second
 			if mode == "commit-quiet" {
-				wakeTimeout += quietInterval
+				wakeTimeout += quietInterval + 15*time.Second
 			}
 		}
 		wakeCtx, stopWake := context.WithTimeout(ctx, wakeTimeout)
