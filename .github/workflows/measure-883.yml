@@ -1,0 +1,86 @@
+name: Measure 883
+on:
+  push:
+    branches: [ measure/883-linux ]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        delay: [ 0, 1000 ]
+        order: [ "base digest", "digest base" ]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 6028f34a5e63b9b81f39f82c06a54329b2fdfaeb
+          path: base
+      - uses: actions/checkout@v6
+        with:
+          ref: 8869481acb5c5d3a9fc3ed84e5c6b85160462e22
+          path: digest
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: base/go.mod
+          cache: false
+      - name: Install packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-server ffmpeg && sudo systemctl stop redis-server
+      - name: Measure each build twice on one runner
+        env:
+          SYNC_DELAY_US: ${{ matrix.delay }}
+          ORDER: ${{ matrix.order }}
+        run: |
+          set -u
+          cat > "$RUNNER_TEMP/slow.c" <<'C'
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <stdlib.h>
+          #include <unistd.h>
+          static void wait_disk(void) { const char *v = getenv("SYNC_DELAY_US"); if (v) usleep((useconds_t)atoi(v)); }
+          int fdatasync(int fd) { int (*real)(int) = dlsym(RTLD_NEXT, "fdatasync"); wait_disk(); return real(fd); }
+          int fsync(int fd) { int (*real)(int) = dlsym(RTLD_NEXT, "fsync"); wait_disk(); return real(fd); }
+          C
+          gcc -shared -fPIC -o "$RUNNER_TEMP/slow.so" "$RUNNER_TEMP/slow.c" -ldl
+          root=$PWD
+          for version in $ORDER $ORDER; do
+            cd "$root/$version"
+            echo "VERSION $version"
+            dir=$(mktemp -d "$PWD/redis-XXXX")
+            LD_PRELOAD="$RUNNER_TEMP/slow.so" redis-server scripts/dev/store-profile/redis-reference.conf --port 16461 --dir "$dir" --daemonize yes
+            sleep 1
+            python3 - <<'PY'
+          import socket, time
+          s = socket.create_connection(("127.0.0.1", 16461)); s.setsockopt(6, 1, 1); f = s.makefile("rb"); o = []
+          for _ in range(300):
+              t = time.perf_counter(); s.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$2048\r\n" + b"x" * 2048 + b"\r\n"); f.readline(); o.append((time.perf_counter() - t) * 1e3)
+          o.sort(); print("DURABLE_WRITE_MS p50 %.2f p95 %.2f max %.2f" % (o[150], o[285], o[-1]))
+          PY
+            RELAIS_TEST_REDIS_ADDR=127.0.0.1:16461 make measure-store-load || true
+            redis-cli -p 16461 shutdown nosave || true
+          done
+          cd "$root"
+          python3 - <<'PY'
+          import glob, json, os
+          for path in sorted(glob.glob("*/bin/store-load-*/raw.json"), key=os.path.getmtime):
+              verdict = json.load(open(path.replace("raw.json", "raw.verdict.json")))
+              print("RUN", path, verdict["verdict"], [(s["scenario"], s["verdict"], s["failures"], s["incomplete"], s["service_causes"]) for s in verdict["steps"]])
+              for s in verdict["steps"]:
+                  t = s.get("traffic") or {}
+                  print("TRAFFIC", path.split("/")[0], s["scenario"], "lifecycle", round(t.get("lifecycle", {}).get("request_reply_bytes_per_call_second") or 0), {k: (round(v["request_reply_bytes_per_call_second"]), v.get("rolling_10_seconds", {}).get("max_request_reply_bytes_per_call_second")) for k, v in (t.get("phases") or {}).items() if v.get("request_reply_bytes_per_call_second")})
+                  print("AGES", path.split("/")[0], s["scenario"], {k: round(v, 1) for k, v in (s.get("ages") or {}).items() if k.endswith("_ms")})
+              for step, s in zip(json.load(open(path))["steps"], verdict["steps"]):
+                  for proc in step["run"]["processes"]:
+                      for call in proc["calls"]:
+                          for m in call["call"]["Moves"] or []:
+                              video = [t for t in m["Tracks"] if t["Kind"] == "video"][0]
+                              r = m["Result"]
+                              print("MOVE", s["scenario"], m["Kind"], "video_gap=%.1f baseline=%.1f" % (video["Gap"] / 1e6, video["BaselineGapP95"] / 1e6), {k: round(v / 1e6, 1) for k, v in r.items() if k in ("Duration", "Resume")})
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: paired-${{ strategy.job-index }}
+          path: "*/bin/store-load-*/raw*.json"
+          retention-days: 7
