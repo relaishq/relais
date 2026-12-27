@@ -213,7 +213,7 @@ for new calls up to those limits.
 | Direct worker signaling and embedded unkeyed create | Excluded. Worker signaling returns HTTP 403. Direct create methods return `ErrControlAdmission` before allocating a session. | No claim or cleanup is created. Send offers and hangups to control. |
 | Private worker create, including dial-out commands | An unreserved request is refused. For a new keyed effect the worker checks the current control lease, dispatch record and pending field. It matches the worker instance, target address, relay slot, request binding and offer digest. | A caller-supplied key cannot publish a new session. A repeated valid command uses the original worker receipt. |
 | Rebuild and crash takeover | A lost create reply may leave only a pending field. The session intent records the source and its create key. Control promotes that claim before transferring it. | Control verifies the committed tenure before replacing membership. Worker indexes, routes and inventory also discover legacy calls. |
-| Move, export, rollback and drain | The deployment drain flag fences placement. The session intent covers export. Before transferring a keyed source, control consumes any pending reservation into live membership. The session slot records the transfer candidate. | An observed transfer replaces the exact old live field. Rebuild settles an interrupted candidate before resume or route repair. |
+| Move, export, rollback and drain | The deployment drain flag fences placement. The session intent covers export. Before transferring a keyed source, control consumes any pending reservation into live membership. The session slot records the transfer candidate. A planned move does both before the relay holds the caller (see [Planned move store work](#planned-move-store-work)). | An observed transfer replaces the exact old live field. Rebuild settles an interrupted candidate before resume or route repair. |
 | Explicit end | A live field and session-slot End intent precede the worker command. | Confirmed End hands membership to exact cleanup. Rebuild settles the source or candidate and preserves an independently reclaimed ID. |
 | Relay change and confirmation | Relay assignment, pending generation and confirmation decisions live in the session slot. Recovery episodes also write a proposal intent. Relay loss records a deployment cutoff. | Control restores open episodes and evaluates their durable decisions. A cutoff identifies a relay event, not the complete set of affected calls. |
 | Observed worker-side end or ownership expiry | The live field retains the last published tenure when the worker disappears or releases its lease. | Control replaces observed membership with an exact cleanup receipt. Route and frame retries remain independent of later admissions. |
@@ -701,6 +701,25 @@ the same name and addresses, with the authority control held when it stopped
 the old one. The worker compares the target instance with its own before it
 consults any authority or the store. The new process has a new instance, so
 it refuses both with `stale_tenure` and keeps serving the call.
+
+### Planned move store work
+
+On a durable store each write waits for the disk, and a read can wait behind
+another client's write. Store round trips while the relay holds the caller
+therefore add to the media gap. A planned move does the work that grants
+nothing before the hold: it checks the pending create, allocates the next
+epoch, saves the transfer candidate in the session intent and indexes the
+candidate (`TransferPreparer`). The source keeps its lease until the transfer.
+
+The hold then covers the export, the atomic transfer, the live membership
+update, the route change and the target's adoption. Adoption renews the lease,
+reads the stored checkpoint position and writes the first checkpoint.
+
+A saved candidate does not prove that an export ran. If control dies after
+preparing, rebuild settles the candidate, which fences its epoch. The call
+stays with its owner if that worker still reports it. If the candidate is settled before the transfer, the
+transfer allocates a new one. Rollback and crash takeover still do all the
+transfer work in one step.
 
 ### Observed terminal cleanup
 
@@ -1276,4 +1295,23 @@ Every arm ended with zero lost calls, zero observed decryption failures and a
 passing cleanup check. Echo, steady agent, crash takeover/move and drain
 failed the existing video move-gap threshold. These results apply to this
 single local run.
+
+#### Planned move gap, 2026-12-27
+
+One run each, on one machine with Redis 7.0.11, before (`6ca99831`) and after
+the transfer was prepared ahead of the hold. The video gap limit is the
+baseline p95 plus 50 ms, about 85 ms.
+
+| Move | Pause before / after (ms) | Video gap before / after (ms) |
+| --- | ---: | ---: |
+| Echo | 57.6 / 38.5 | 88.4 / 54.4 |
+| Steady agent | 64.4 / 42.5 | 96.5 / 56.2 |
+| History churn | 60.5 / 43.4 | 61.8 / 62.1 |
+| After a crash takeover | 46.4 / 43.4 | 57.9 / 53.5 |
+| Drain, two calls at once | 83.9, 93.6 / 62.3, 62.4 | 100.8, 109.7 / 79.0, 94.9 |
+
+The drain arm still fails its gap limit. Most of its remaining pause is the
+target's adoption (44.7 ms). One durable write took about 4 ms on this machine
+(macOS); other disks differ.
+
 Each new profile create adds two control-slot reads to the admission budget, one for the dispatch record and one for pending membership.

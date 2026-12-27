@@ -774,15 +774,24 @@ func (r *Redis) Renew(ctx context.Context, lease Lease, ttl time.Duration) (Leas
 func (r *Redis) Transfer(ctx context.Context, from Lease, to OwnerID, ttl time.Duration) (Lease, error) {
 	var lease Lease
 	var err error
+	candidate, prepared := preparedTransfer(ctx, from, to)
 	for range 3 {
-		lease, err = r.transfer(ctx, from, to, ttl)
+		if !prepared {
+			if candidate, err = r.PrepareTransfer(ctx, from, to, ttl); err != nil {
+				return Lease{}, err
+			}
+		}
+		lease, err = r.transfer(ctx, from, candidate, ttl)
 		if !errors.Is(err, errEpochOvertaken) {
 			return lease, err
 		}
+		prepared = false
 	}
 	return lease, err
 }
-func (r *Redis) transfer(ctx context.Context, from Lease, to OwnerID, ttl time.Duration) (Lease, error) {
+
+// PrepareTransfer implements TransferPreparer.
+func (r *Redis) PrepareTransfer(ctx context.Context, from Lease, to OwnerID, ttl time.Duration) (Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return Lease{}, err
 	}
@@ -797,8 +806,20 @@ func (r *Redis) transfer(ctx context.Context, from Lease, to OwnerID, ttl time.D
 	if err := r.journalCandidate(ctx, candidate); err != nil {
 		return Lease{}, err
 	}
-	if err := r.indexContext(ctx, candidate, ttl); err != nil {
+	return candidate, r.indexContext(ctx, candidate, ttl)
+}
+
+// AbandonTransfer implements TransferPreparer.
+func (r *Redis) AbandonTransfer(candidate Lease) { r.unindex(candidate) }
+
+func (r *Redis) transfer(ctx context.Context, from, candidate Lease, ttl time.Duration) (Lease, error) {
+	if err := ctx.Err(); err != nil {
+		r.unindex(candidate)
 		return Lease{}, err
+	}
+	to, epoch := candidate.Worker, strconv.FormatUint(candidate.Epoch, 10)
+	if !valid(from.SessionID, to, ttl) || from.Worker == to {
+		return Lease{}, errors.New("sessionstore: transfer needs a different valid worker and positive TTL")
 	}
 	result, err := r.run(ctx, "transfer", from.SessionID, from.Worker.String(), strconv.FormatUint(from.Epoch, 10), ttl, to.String(), epoch)
 	if errors.Is(err, errEpochOvertaken) {

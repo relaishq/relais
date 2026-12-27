@@ -201,6 +201,16 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 	targetOwner := p.ownerID(target)
 	r = handoffOwners(r, lease.Worker, targetOwner)
 	move := &moveTransfer{call: c, source: source, target: target, relay: r, lease: lease, snapshot: recoveryExact, routed: source.addr, routedLease: lease}
+	prepared, err := m.prepareTransfer(movediag.Phase(ctx, "prepare"), lease, targetOwner)
+	if err != nil {
+		// The move has not started, but the reply still names the call.
+		return MoveResult{Kind: "move", ID: c.id, From: source.name, To: target.name, Error: err.Error()}, err
+	}
+	defer func() {
+		if prepared != nil {
+			p.store.(sessionstore.TransferPreparer).AbandonTransfer(*prepared)
+		}
+	}()
 	start := time.Now()
 	move.plannedStart = &start
 	res = MoveResult{Kind: "move", ID: c.id, From: source.name, To: target.name, Start: start, Result: mediaworker.HandoverResult{SessionID: c.id}}
@@ -333,7 +343,13 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 	res.Result.StateBytes = len(state)
 	// A malformed copy keeps the plain release; resume would reject it anyway.
 	move.exported, _ = mediaworker.SnapshotConsumedInput(state)
-	transferred, err := m.transfer(movediag.Phase(ctx, "transfer"), lease, targetOwner)
+	var transferred sessionstore.Lease
+	if candidate := prepared; candidate != nil {
+		prepared = nil // the store settles it from here
+		transferred, err = m.transferPrepared(movediag.Phase(ctx, "transfer"), lease, *candidate)
+	} else {
+		transferred, err = m.transfer(movediag.Phase(ctx, "transfer"), lease, targetOwner)
+	}
 	if err != nil {
 		if m.retainUncertainMove(move, err) {
 			return res, err
@@ -496,23 +512,23 @@ func (m *moveRecovery) rollback(move *moveTransfer, result *mediaworker.Handover
 	return fmt.Errorf("controlplane: move failed, rolled back: %w", cause)
 }
 
-// transfer adopts an exact candidate after uncertainty. Only settlement can
-// prove a negative; a failed Get must never trigger rollback of a committed move.
-func (m *moveRecovery) transfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID) (sessionstore.Lease, error) {
+// transitionContext links a transfer to the call's durable intent and saves
+// what a successor needs before a candidate can replace the session's token.
+func (m *moveRecovery) transitionContext(ctx context.Context, from sessionstore.Lease) (context.Context, error) {
 	p := m.plane
 	if p.restart != nil {
 		if !p.controlAuthority() {
-			return sessionstore.Lease{}, ErrNotReady
+			return ctx, ErrNotReady
 		}
 		c, e := p.lookup(from.SessionID)
 		if e != nil {
-			return sessionstore.Lease{}, e
+			return ctx, e
 		}
 		if c.intent == nil {
-			return sessionstore.Lease{}, errors.New("controlplane: transfer missing durable intent")
+			return ctx, errors.New("controlplane: transfer missing durable intent")
 		}
 		if err := p.coverIntentCreate(ctx, *c.intent); err != nil {
-			return sessionstore.Lease{}, &sessionstore.TransientError{Op: "publish create before transfer", Err: err}
+			return ctx, &sessionstore.TransientError{Op: "publish create before transfer", Err: err}
 		}
 		if !sameTenure(from, c.intent.Lease) {
 			// A rollback or second target has a different source. Record it
@@ -520,12 +536,71 @@ func (m *moveRecovery) transfer(ctx context.Context, from sessionstore.Lease, to
 			next := *c.intent
 			next.TransferSource = &from
 			if err := p.restart.store.PutControlIntent(ctx, next); err != nil {
-				return sessionstore.Lease{}, err
+				return ctx, err
 			}
 			c.intent = &next
 		}
 		ctx = sessionstore.WithTransitionIntent(ctx, c.id, c.intent.Token)
 	}
+	return ctx, nil
+}
+
+// prepareTransfer does the store work of a planned transfer that grants
+// nothing, while the caller still flows. Each such write waits for the disk on
+// a durable store. It returns nil when the store cannot prepare.
+func (m *moveRecovery) prepareTransfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID) (*sessionstore.Lease, error) {
+	store, ok := m.plane.store.(sessionstore.TransferPreparer)
+	if !ok {
+		return nil, nil
+	}
+	ctx, err := m.transitionContext(ctx, from)
+	if err != nil {
+		return nil, err
+	}
+	candidate, err := store.PrepareTransfer(ctx, from, to, m.plane.ttl)
+	if err != nil {
+		return nil, err
+	}
+	return &candidate, nil
+}
+
+func (m *moveRecovery) transfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID) (sessionstore.Lease, error) {
+	ctx, err := m.transitionContext(ctx, from)
+	if err != nil {
+		return sessionstore.Lease{}, err
+	}
+	return m.commitTransfer(ctx, from, to)
+}
+
+// transferPrepared commits a candidate from prepareTransfer. The call lock has
+// been held since then, so its intent and create coverage are unchanged.
+func (m *moveRecovery) transferPrepared(ctx context.Context, from, candidate sessionstore.Lease) (sessionstore.Lease, error) {
+	p := m.plane
+	if p.restart != nil {
+		refuse := func(err error) (sessionstore.Lease, error) {
+			p.store.(sessionstore.TransferPreparer).AbandonTransfer(candidate)
+			return sessionstore.Lease{}, err
+		}
+		if !p.controlAuthority() {
+			return refuse(ErrNotReady)
+		}
+		c, err := p.lookup(from.SessionID)
+		if err != nil {
+			return refuse(err)
+		}
+		if c.intent == nil {
+			return refuse(errors.New("controlplane: transfer missing durable intent"))
+		}
+		ctx = sessionstore.WithTransitionIntent(ctx, c.id, c.intent.Token)
+	}
+	return m.commitTransfer(sessionstore.WithPreparedTransfer(ctx, candidate), from, candidate.Worker)
+}
+
+// commitTransfer adopts an exact candidate after uncertainty. Only settlement
+// can prove a negative; a failed Get must never trigger rollback of a committed
+// move.
+func (m *moveRecovery) commitTransfer(ctx context.Context, from sessionstore.Lease, to sessionstore.OwnerID) (sessionstore.Lease, error) {
+	p := m.plane
 	p.mu.Lock()
 	source := p.leaseOwnerLocked(from.Worker)
 	if source != nil {
