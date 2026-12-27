@@ -70,18 +70,20 @@ type processLinkGate struct {
 	heartbeatReply    func(controlplane.HeartbeatReply)
 	workerVisit       func(context.Context, workerlink.Message) error
 	controlVisit      func(workerlink.Message) error
-	exportID          atomic.Uint64
-	armed             atomic.Bool
-	entered           chan struct{}
-	release           chan struct{}
-	canceled          chan struct{}
-	once              sync.Once
-	mu                sync.Mutex
-	active            map[*http.Request]context.CancelFunc
-	blocked           bool
-	blackhole         bool
-	restored          chan struct{}
-	discarded         atomic.Uint64
+	// holds selects the request whose applied reply waits; nil means an export.
+	holds     func(method, path string) bool
+	replyID   atomic.Uint64
+	armed     atomic.Bool
+	entered   chan struct{}
+	release   chan struct{}
+	canceled  chan struct{}
+	once      sync.Once
+	mu        sync.Mutex
+	active    map[*http.Request]context.CancelFunc
+	blocked   bool
+	blackhole bool
+	restored  chan struct{}
+	discarded atomic.Uint64
 }
 
 func newProcessLinkGate() *processLinkGate {
@@ -155,7 +157,7 @@ func (g *processLinkGate) workerFrame(ctx context.Context, m workerlink.Message)
 	if err := g.discard(); err != nil {
 		return err
 	}
-	if m.Kind == "reply" && m.ID == g.exportID.Load() && g.armed.CompareAndSwap(true, false) {
+	if m.Kind == "reply" && m.ID == g.replyID.Load() && g.armed.CompareAndSwap(true, false) {
 		close(g.entered)
 		select {
 		case <-g.release:
@@ -315,8 +317,12 @@ func newConfiguredProcessRig(t *testing.T, nat, inbound bool, configure func(*di
 				if err := rig.gate.discard(); err != nil {
 					return err
 				}
-				if m.Kind == "request" && strings.HasSuffix(m.Path, "/export") {
-					rig.gate.exportID.Store(m.ID)
+				held := strings.HasSuffix(m.Path, "/export")
+				if rig.gate.holds != nil {
+					held = rig.gate.holds(m.Method, m.Path)
+				}
+				if m.Kind == "request" && held {
+					rig.gate.replyID.Store(m.ID)
 				}
 				return nil
 			}}
