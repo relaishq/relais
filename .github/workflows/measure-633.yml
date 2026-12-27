@@ -12,6 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         ref: [ 6ca99831b4f7635d168f797599b6154e8910d8d1, 6ff5510c4badea9732e6f0bcd053c8e83ae77579 ]
+        sync_delay_us: [ 1000, 4000 ]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -22,13 +23,24 @@ jobs:
       - uses: ./.github/actions/ubuntu-packages
         with:
           packages: redis-server ffmpeg
-      - name: Measure twice on a durable store
+      - name: Measure twice on a store with a slow disk
+        env:
+          SYNC_DELAY_US: ${{ matrix.sync_delay_us }}
         run: |
           set -u
-          redis-server --version; df -hT "$PWD" | tail -1
-          for run in 1 2; do
+          cat > "$RUNNER_TEMP/slow.c" <<'C'
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <stdlib.h>
+          #include <unistd.h>
+          static void wait_disk(void) { const char *v = getenv("SYNC_DELAY_US"); if (v) usleep((useconds_t)atoi(v)); }
+          int fdatasync(int fd) { int (*real)(int) = dlsym(RTLD_NEXT, "fdatasync"); wait_disk(); return real(fd); }
+          int fsync(int fd) { int (*real)(int) = dlsym(RTLD_NEXT, "fsync"); wait_disk(); return real(fd); }
+          C
+          gcc -shared -fPIC -o "$RUNNER_TEMP/slow.so" "$RUNNER_TEMP/slow.c" -ldl
+          for _ in 1 2; do
             dir=$(mktemp -d "$PWD/redis-XXXX")
-            redis-server scripts/dev/store-profile/redis-reference.conf --port 16461 --dir "$dir" --daemonize yes
+            LD_PRELOAD="$RUNNER_TEMP/slow.so" redis-server scripts/dev/store-profile/redis-reference.conf --port 16461 --dir "$dir" --daemonize yes
             sleep 1
             python3 - <<'PY'
           import socket, time
@@ -44,12 +56,17 @@ jobs:
           import glob, json
           for path in sorted(glob.glob("bin/store-load-*/raw.json")):
               verdict = json.load(open(path.replace("raw.json", "raw.verdict.json")))
-              print("RUN", path, verdict["verdict"], [(s["scenario"], s["verdict"], s["service_causes"]) for s in verdict["steps"]])
+              print("RUN", path, verdict["verdict"], [(s["scenario"], s["verdict"], s["failures"], s["incomplete"], s["service_causes"]) for s in verdict["steps"]])
               for step, s in zip(json.load(open(path))["steps"], verdict["steps"]):
                   for proc in step["run"]["processes"]:
                       for call in proc["calls"]:
                           for m in call["call"]["Moves"] or []:
                               video = [t for t in m["Tracks"] if t["Kind"] == "video"][0]
-                              r = m["Result"] if "Result" in m else m
-                              print("MOVE", s["scenario"], m.get("Kind"), "video_gap=%.1f baseline=%.1f" % (video["Gap"] / 1e6, video["BaselineGapP95"] / 1e6), {k: round(v / 1e6, 1) for k, v in r.items() if k in ("Duration", "Resume", "Export", "Drain")})
+                              r = m["Result"]
+                              print("MOVE", s["scenario"], m["Kind"], "video_gap=%.1f baseline=%.1f" % (video["Gap"] / 1e6, video["BaselineGapP95"] / 1e6), {k: round(v / 1e6, 1) for k, v in r.items() if k in ("Duration", "Resume")})
           PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reports-${{ matrix.sync_delay_us }}-${{ matrix.ref }}
+          path: bin/store-load-*/raw*.json
+          retention-days: 7
