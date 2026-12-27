@@ -767,12 +767,6 @@ func TestVideoHandleDeadlineSplit(t *testing.T) {
 		_, err := (acceptedEvents{s}).submit(agent.Event{ID: "audio/1/1", Kind: agent.AudioInput, Input: &in}, eventLive)
 		require.NoError(t, err)
 	})
-	t.Run("save deadline stays terminal", func(t *testing.T) {
-		_, s, _ := setup(t, time.Millisecond, 150*time.Millisecond)
-		_, err := (acceptedEvents{s}).submit(video, eventLive)
-		require.ErrorIs(t, err, legacy.ErrSave)
-		require.NotErrorIs(t, err, errVideoDropped)
-	})
 }
 
 func TestValidateVideoInput(t *testing.T) {

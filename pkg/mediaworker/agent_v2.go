@@ -63,6 +63,7 @@ type v2Host struct {
 	tasks          []*localTask   // actor-owned
 	receiptRetries []receiptRetry // actor-owned; only receipt-blocked events wait
 	pendingInput   *agentInput    // one backpressured, unconsumed input; actor-owned
+	lateSave       bool           // the last event was dropped for a late Save; actor-owned
 	emissions      chan taskEmission
 	playback       playbackRuntime // guarded by session.mu
 	wakePlayback   chan struct{}

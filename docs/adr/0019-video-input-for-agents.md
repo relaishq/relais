@@ -354,7 +354,9 @@ type VideoInputConfig struct {
   during `Save` is a terminal `ErrSave` today, so a 20 ms limit on `Save` would
   end the agent. A `Handle`-only miss on `VideoInput` follows the `AudioInput`
   quarantine rule: quarantine, Restore, drop that frame (`callback`), call
-  continues. A `Save` miss stays terminal, unchanged. The 20 ms deadline
+  continues. A `Save` miss stays terminal, unchanged. (Amended 2026-12-27,
+  #645: one late `Save` for `AudioInput` or `VideoInput` also drops the input;
+  a second in a row stays terminal.) The 20 ms deadline
   decides whether the frame is dropped; it does not preempt a `Handle` that
   ignores cancellation. So video delays audio by at most one video callback per
   delivery: for an agent that honours its deadlines, up to 20 ms of `Handle`

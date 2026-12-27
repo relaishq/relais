@@ -88,6 +88,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 	var effects agent.Effects
 	var tasks []*localTask
 	var saving atomic.Bool
+	var saveFailed atomic.Bool // Save returned an error before the deadline
 	var handleFailed atomic.Bool
 	var refusals []taskRefusal
 	var timers []hostTimer
@@ -182,6 +183,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		saving.Store(true)
 		saved, err = s.measuredSave(ctx, h.v2.instance)
 		if err != nil {
+			saveFailed.Store(ctx.Err() == nil)
 			return fmt.Errorf("%w: %w", legacy.ErrSave, err)
 		}
 		if err := s.validateV2StateMetadata(saved); err != nil {
@@ -252,6 +254,20 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		if event.Kind == agent.Control && errors.Is(err, errSnapshotAdmissionCapacity) {
 			return agent.ErrCapacity
 		}
+		// A stall of the host during Save must not end a call whose agent is
+		// healthy. The accepted state is back, so one input is dropped like
+		// input with a late Handle. A second late Save in a row is terminal:
+		// that agent cannot save. An error that Save returned in time stays
+		// terminal, also when it is a deadline of its own.
+		if !adoption && (event.Kind == agent.AudioInput || event.Kind == agent.VideoInput) &&
+			errors.Is(err, context.DeadlineExceeded) && saving.Load() && !saveFailed.Load() && !h.v2.lateSave {
+			h.v2.lateSave = true
+			if event.Kind == agent.VideoInput {
+				return errVideoDropped
+			}
+			s.worker.agents.drops.Add(1)
+			return nil
+		}
 		// VideoInput follows the AudioInput rule. Video has no consumed-input
 		// progress, so a frame whose state admission refuses is dropped too,
 		// rather than queued as a Capacity refusal; the actor counts both.
@@ -280,7 +296,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 			s.worker.agents.drops.Add(1)
 			return nil
 		}
-		// Save deadlines, other callback failures, invalid state and rejected effects
+		// Other Save deadlines and callback failures, invalid state and rejected effects
 		// remain terminal. No later event may publish a rejected callback's changes.
 		if errors.Is(err, context.DeadlineExceeded) && saving.Load() {
 			return fmt.Errorf("%w: %w", legacy.ErrSave, err)
@@ -290,6 +306,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		}
 		return err
 	}
+	h.v2.lateSave = false
 	// Finalize the same admitted candidate. Playback is intentionally projected
 	// from the live runtime here: the pacer may have sent packets during Save.
 	// Cancellation removes only unconsumed payloads, under its original locks,
