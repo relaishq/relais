@@ -625,7 +625,7 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 			sess.state.Version = agentRelayStateVersion
 		}
 		sess.state.ICE.Relay = path
-		sess.state.RestartIdentity, err = restartIdentity(offerSDP)
+		sess.state.RestartIdentity, err = restartIdentity(offerSDP, offer)
 		sess.mu.Unlock()
 		if err != nil {
 			sess.close()

@@ -22,7 +22,7 @@ func traceRestartOffer(event, id, offer string) {
 	if offer != "" {
 		// Invalid offers have no normalized evidence. The reason still tells
 		// the observer which check refused the request.
-		normalized, _ = normalizeRestartOffer(offer)
+		normalized, _ = normalizeRestartOffer(offer, nil)
 		// Diagnostic redaction also covers noncanonical attribute spelling;
 		// it must not broaden the persisted identity's accepted cases.
 		lines := strings.Split(string(normalized), "\r\n")

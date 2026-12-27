@@ -16,7 +16,7 @@ func TestRestartIdentityCurrentNormalization(t *testing.T) {
 		video:   []string{"a=sendrecv", "a=msid:stream-1 video-1", "a=rtpmap:97 rtx/90000", "a=fmtp:97 apt=96", "a=ssrc-group:FID 456 789", "a=ssrc:456 cname:caller", "a=ssrc:789 cname:caller"},
 	})
 	base = strings.Replace(base, "SAVPF 96\r\n", "SAVPF 96 97\r\n", 1)
-	want, err := restartIdentity(base)
+	want, err := identityOf(base)
 	require.NoError(t, err)
 	require.Equal(t, "3dd8d076f7c00a7c4c698df7c963321b3b71935794b4d70c222817e3ede16249", want, "workers of one release must agree on the persisted identity bytes")
 	for _, tc := range []struct {
@@ -66,12 +66,15 @@ func TestRestartIdentityCurrentNormalization(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := strings.ReplaceAll(base, tc.from, tc.to)
 			require.NotEqual(t, base, changed, "mutation must affect the offer")
-			got, err := restartIdentity(changed)
-			require.NoError(t, err)
+			got, err := identityOf(changed)
+			if err != nil {
+				require.False(t, tc.accepted, "an offer without usable media is refused")
+				return
+			}
 			require.Equal(t, tc.accepted, want == got)
 		})
 	}
-	_, err = restartIdentity("not SDP")
+	_, err = identityOf("not SDP")
 	require.ErrorIs(t, err, ErrRestartMismatch)
 }
 
@@ -85,14 +88,14 @@ func TestRestartIdentityIgnoresChromeDefaultCandidates(t *testing.T) {
 	initial = strings.ReplaceAll(initial, " 9 UDP/TLS/RTP/SAVPF ", " 36573 UDP/TLS/RTP/SAVPF ")
 	initial = strings.ReplaceAll(initial, "c=IN IP4 0.0.0.0", "c=IN IP4 10.0.141.37")
 	initial = strings.Replace(initial, "t=0 0\r\n", "c=IN IP4 10.0.141.37\r\nt=0 0\r\n", 1)
-	want, err := restartIdentity(initial)
+	want, err := identityOf(initial)
 	require.NoError(t, err)
 	for _, port := range []string{"9", "57630", "57630/2"} {
 		t.Run(port, func(t *testing.T) {
 			restart := strings.ReplaceAll(initial, " 36573 UDP/TLS/RTP/SAVPF ", " "+port+" UDP/TLS/RTP/SAVPF ")
 			restart = strings.ReplaceAll(restart, "c=IN IP4 10.0.141.37", "c=IN IP4 0.0.0.0")
 			restart = strings.ReplaceAll(restart, "a=rtcp:36574 IN IP4 10.0.141.37", "a=rtcp:9 IN IP4 0.0.0.0")
-			got, err := restartIdentity(restart)
+			got, err := identityOf(restart)
 			require.NoError(t, err)
 			require.Equal(t, want, got, "placeholder and regathered default candidates preserve identity")
 			for _, change := range []struct{ name, from, to string }{
@@ -106,7 +109,7 @@ func TestRestartIdentityIgnoresChromeDefaultCandidates(t *testing.T) {
 				t.Run(change.name, func(t *testing.T) {
 					changed := strings.ReplaceAll(restart, change.from, change.to)
 					require.NotEqual(t, restart, changed)
-					got, err := restartIdentity(changed)
+					got, err := identityOf(changed)
 					require.NoError(t, err)
 					require.NotEqual(t, want, got, "media identity stays pinned despite transport changes")
 				})

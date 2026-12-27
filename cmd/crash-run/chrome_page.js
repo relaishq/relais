@@ -51,6 +51,9 @@ chromeGate.addCall=async()=>{
   const media=await navigator.mediaDevices.getUserMedia({audio:true,video:{width:320,height:240,frameRate:30}});
   chromePhase(gate,'add-transceivers');
   for(const track of media.getTracks())relaisColdCaller.addMedia(pc,track,media);
+  // One call also offers a data channel. The worker rejects that section, and
+  // the call must keep every relay-change guarantee of its audio and video.
+  if(gate.index===1)pc.createDataChannel('app');
   chromePhase(gate,'create-offer');
   const offer=await pc.createOffer();
   chromePhase(gate,'set-local-description');

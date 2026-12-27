@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/relaishq/relais/internal/relaytrace"
@@ -305,8 +306,13 @@ func (w *Worker) initialRelay(id string) *RelaySlot {
 // SSRCs, MIDs, protocols, payload lists/order/mappings, BUNDLE, fingerprint
 // and msid stay pinned. parseOffer separately validates the caller's setup
 // role; the worker keeps its original passive answer role.
-func restartIdentity(raw string) (string, error) {
-	data, err := normalizeRestartOffer(raw)
+//
+// It covers only the m-sections the worker accepts in offer, parsed from raw.
+// A browser repeats a section the answer rejected (for example a data channel)
+// with port 0 and outside BUNDLE (RFC 8829 section 5.2.2). A nil offer covers
+// every section.
+func restartIdentity(raw string, offer *remoteOffer) (string, error) {
+	data, err := normalizeRestartOffer(raw, offer)
 	if err != nil {
 		return "", err
 	}
@@ -315,10 +321,13 @@ func restartIdentity(raw string) (string, error) {
 
 // normalizeRestartOffer supplies the bytes for the persisted identity hash
 // and the credential-free input to opt-in restart diagnostics.
-func normalizeRestartOffer(raw string) ([]byte, error) {
+func normalizeRestartOffer(raw string, offer *remoteOffer) ([]byte, error) {
 	var d sdp.SessionDescription
 	if err := d.UnmarshalString(raw); err != nil {
 		return nil, ErrRestartMismatch
+	}
+	if offer != nil {
+		dropRejectedMedia(&d, offer)
 	}
 	d.Origin.SessionVersion = 0
 	d.ConnectionInformation = nil
@@ -343,6 +352,31 @@ func normalizeRestartOffer(raw string) ([]byte, error) {
 		m.Attributes = strip(m.Attributes)
 	}
 	return d.Marshal()
+}
+
+// dropRejectedMedia removes the m-sections the worker rejects in offer, and
+// their MIDs from BUNDLE. It leaves an offer without such sections unchanged:
+// workers of other releases compare the same identity bytes.
+func dropRejectedMedia(d *sdp.SessionDescription, offer *remoteOffer) {
+	kept := d.MediaDescriptions[:0]
+	rejected := map[string]bool{}
+	for i, m := range d.MediaDescriptions {
+		if media := offer.media[i]; media.accepted {
+			kept = append(kept, m)
+		} else {
+			rejected[media.mid] = true
+		}
+	}
+	d.MediaDescriptions = kept
+	if len(rejected) == 0 {
+		return
+	}
+	for i, a := range d.Attributes {
+		if a.Key == sdp.AttrKeyGroup {
+			fields := slices.DeleteFunc(strings.Fields(a.Value), func(mid string) bool { return rejected[mid] })
+			d.Attributes[i].Value = strings.Join(fields, " ")
+		}
+	}
 }
 
 func (w *Worker) RestartSession(ctx context.Context, id string, req RestartRequest) (string, error) {
@@ -383,15 +417,20 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	if !known || a.Pending != req.Slot || req.Generation != a.Generation+1 {
 		return RestartReply{}, sessionstore.ErrRelayConflict
 	}
-	identity, err := restartIdentity(req.Offer)
-	if err != nil {
-		traceRestartOffer("worker-restart-refused/identity_parse", id, "")
-		return RestartReply{}, err
-	}
 	video, formats := s.restartVideo()
 	offer, err := parseOffer(req.Offer, formats...)
 	if err != nil {
 		return RestartReply{}, restartMismatch(id, "offer_parse", "")
+	}
+	identity, err := restartIdentity(req.Offer, offer)
+	if err != nil {
+		return RestartReply{}, err
+	}
+	// Workers up to v0.7.0 stored the identity of every section. A call one of
+	// them admitted can still repeat its first offer unchanged.
+	everySection, err := restartIdentity(req.Offer, nil)
+	if err != nil {
+		return RestartReply{}, err
 	}
 	params := s.answerParams()
 	pwd, err := randomString(icePwdLength)
@@ -414,7 +453,7 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 		return RestartReply{}, sessionstore.ErrLeaseLost
 	}
 	switch {
-	case identity != s.state.RestartIdentity:
+	case identity != s.state.RestartIdentity && everySection != s.state.RestartIdentity:
 		return RestartReply{}, restartMismatch(id, "identity", req.Offer)
 	case video != nil && (offer.h264() == nil || *offer.h264() != *video):
 		// The identity strips rtcp-fb, which decides whether H.264 is usable.

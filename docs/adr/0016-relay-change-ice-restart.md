@@ -179,7 +179,10 @@ caller            signal/control              worker (owner)         relay R2   
    mappings, SSRCs and msid. Default-candidate transport fields may change on
    ICE restart: each nonzero `m=` port and port count, session/media `c=`
    connection data, and `a=rtcp` (RFC 8839 section 4.2.1.2). These fields are
-   ignored by the restart identity; a port of 0 (a rejected m-section) is not.
+   ignored by the restart identity; a port of 0 on an accepted m-section is
+   not. The check covers only the m-sections the worker accepted. A browser
+   repeats a section the worker rejected, such as a data channel, with port 0
+   and outside the BUNDLE group.
    A change to the pinned session identity produces a typed
    `restart_mismatch` outcome. It answers with the original `a=setup` role
    and fingerprint, the new ufrag and password, and the target slot's public
