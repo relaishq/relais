@@ -93,6 +93,12 @@ func TestColdFirstCallThroughPublicSignal(t *testing.T) {
 	testColdFirstCall(t, "cold")
 }
 
+// Eight callers offer their first call at the same time while control is down.
+// They share one control start, and each gets its own call with media.
+func TestSimultaneousColdFirstCalls(t *testing.T) {
+	testColdFirstCall(t, "cold-crowd")
+}
+
 func TestColdFirstCallWithBlockedUsageSink(t *testing.T) {
 	testColdFirstCall(t, "usage")
 }
@@ -678,6 +684,11 @@ done
 	dialCtx, stop := context.WithTimeout(ctx, 12*time.Second)
 	defer stop()
 	call := retried
+	var crowd []*callharness.Call
+	if mode == "cold-crowd" {
+		crowd = dialTogether(t, dialCtx, h, 8)
+		call, crowd = crowd[0], crowd[1:]
+	}
 	if call == nil {
 		call, err = h.Dial(dialCtx, callharness.CallOptions{})
 		require.NoError(t, err)
@@ -696,6 +707,16 @@ done
 	require.Positive(t, report.Tracks[0].Packets)
 	require.Zero(t, report.Tracks[0].UnmatchedPayloads)
 	require.Zero(t, report.DecryptionFailures.Total())
+	for _, other := range crowd {
+		require.NotEqual(t, call.SessionID(), other.SessionID())
+		require.NoError(t, other.SendMedia(ctx, 300*time.Millisecond))
+		report, err := other.Hangup(ctx)
+		require.NoError(t, err)
+		require.Len(t, report.Tracks, 1)
+		require.Positive(t, report.Tracks[0].Packets)
+		require.Zero(t, report.Tracks[0].UnmatchedPayloads)
+		require.Zero(t, report.DecryptionFailures.Total())
+	}
 	if checkUsage != nil {
 		checkUsage(dialComplete)
 	}
@@ -1175,6 +1196,29 @@ func stopIdleRelays(t *testing.T, addr, prefix, sockets, mode string, unitAt fun
 		require.True(t, joined.Joined[member.instance], "%s joined its stop", member.unit)
 	}
 	return members, plan
+}
+
+// dialTogether offers count calls at once and returns them with distinct IDs.
+func dialTogether(t *testing.T, ctx context.Context, h *callharness.Harness, count int) []*callharness.Call {
+	t.Helper()
+	calls, errs := make([]*callharness.Call, count), make([]error, count)
+	begin := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range count {
+		wg.Go(func() {
+			<-begin
+			calls[i], errs[i] = h.Dial(ctx, callharness.CallOptions{})
+		})
+	}
+	close(begin)
+	wg.Wait()
+	ids := make(map[string]bool, count)
+	for i := range count {
+		require.NoError(t, errs[i], "caller %d", i)
+		ids[calls[i].SessionID()] = true
+	}
+	require.Len(t, ids, count)
+	return calls
 }
 
 func receive[T any](t *testing.T, ch <-chan T) T {

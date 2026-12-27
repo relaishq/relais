@@ -968,7 +968,8 @@ changes nothing. Status, heartbeats, usage and raw media have no activation rout
 
 `TestColdFirstCallThroughPublicSignal` exercises HTTPS, a restricted activation Redis ACL,
 the activation and control executables, and decrypted media using a test service
-manager. `TestConcurrentColdOffersShareOneRuntimeStart` covers simultaneous
+manager. `TestSimultaneousColdFirstCalls` repeats it with eight callers at once and
+one control start. `TestConcurrentColdOffersShareOneRuntimeStart` covers simultaneous
 offers and a lost start reply. `TestSupervisedControlProcesses` kills ingress
 before launch, kills starting and active controllers, and observes returned
 audio after the replacement detects and takes over a failed worker's call.
