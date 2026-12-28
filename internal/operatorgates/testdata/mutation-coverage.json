@@ -787,7 +787,8 @@
     "caller-stopped-degraded-restart-polls-deadline",
     "caller-stopped-restart-takeover-polls-deadline",
     "caller-stopped-interrupts-replacement",
-    "caller-stopped-hides-call-loss"
+    "caller-stopped-hides-call-loss",
+    "caller-stopped-read-uses-restore-reserve"
   ],
   "killed": [
     {
@@ -6367,7 +6368,13 @@
     },
     {
       "id": "caller-stopped-hides-call-loss",
-      "test": "TestCallerStopDoesNotHideCallLoss",
+      "test": "TestCallerStopDoesNotHideCallLoss/poll-2",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-read-uses-restore-reserve",
+      "test": "TestCallerStopReadKeepsRestoreReserve",
       "package": "./internal/operatorgates",
       "evidence": "killed"
     }

@@ -8341,10 +8341,21 @@
     "File": "internal/operatorgates/procedure.go",
     "Function": "waitStep",
     "Receiver": "procedure",
-    "Old": "for g.p.Clock.Elapsed() < g.end {\n\t\tw.poll()",
-    "New": "for g.p.Clock.Elapsed() < g.end {\n\t\tif purpose == \"control-reconstructed\" {\n\t\t\tif err := g.p.Broker.CheckStopped(ctx); err != nil {\n\t\t\t\treturn StepResult{}, w.end(err)\n\t\t\t}\n\t\t}\n\t\tw.poll()",
-    "Test": "TestCallerStopDoesNotHideCallLoss",
+    "Old": "\t\t\t\tcancel()\n",
+    "New": "\t\t\t\tcancel()\n\t\t\t\tif stopped != nil {\n\t\t\t\t\treturn r, w.end(stopped)\n\t\t\t\t}\n",
+    "Test": "TestCallerStopDoesNotHideCallLoss/poll-2",
     "Marker": "caller stop hid a known call loss",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-read-uses-restore-reserve",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": "context.WithTimeout(ctx, left)",
+    "New": "context.WithTimeout(ctx, left+RestoreReserve)",
+    "Test": "TestCallerStopReadKeepsRestoreReserve",
+    "Marker": "stop read can use the restore reserve",
     "Package": "./internal/operatorgates"
   }
 ]

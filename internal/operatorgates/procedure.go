@@ -301,6 +301,7 @@ func (g *procedure) wait(ctx context.Context, purpose string, test func(controlp
 }
 func (g *procedure) waitStep(ctx context.Context, purpose string, test func(StepResult) bool) (StepResult, error) {
 	w := g.startWait(purpose)
+	var stopped error
 	for g.p.Clock.Elapsed() < g.end {
 		w.poll()
 		r, err := g.do(ctx, "status", "shared", ProcessExtra{})
@@ -314,12 +315,19 @@ func (g *procedure) waitStep(ctx context.Context, purpose string, test func(Step
 		if test(r) {
 			return r, nil
 		}
+		if stopped != nil {
+			return r, w.end(stopped)
+		}
 		// These waits need the registered call, and a stopped caller never brings
-		// it back. The status read comes first, so a known call loss still wins.
+		// it back. One more status read follows, because control can omit a call
+		// just before it records the loss. Below the floor no status read can
+		// follow. The mailbox read must not use the restoration reserve.
 		switch purpose {
 		case "control-reconstructed", "control-reconstructed-degraded", "restart-takeover":
-			if err = g.p.Broker.CheckStopped(ctx); err != nil {
-				return r, w.end(err)
+			if left := g.end - g.p.Clock.Elapsed(); left > operator.HostSubmissionMinimum+time.Second {
+				read, cancel := context.WithTimeout(ctx, left)
+				stopped = g.p.Broker.CheckStopped(read)
+				cancel()
 			}
 		}
 		if err = g.p.Sleep(ctx, min(500*time.Millisecond, g.end-g.p.Clock.Elapsed())); err != nil {

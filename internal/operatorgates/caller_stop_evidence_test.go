@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -245,7 +246,7 @@ func TestControlRestartWaitsObserveMailboxStop(t *testing.T) {
 			})
 			stop = publish
 			out := runProcessGate(context.Background(), operator.ControlRestart, c.g)
-			if out.Completed || out.Status != operator.Inconclusive || out.Reason != "precondition-failed" || out.ProcedureReason != "precondition-failed:caller" || out.Category != "caller" || *polls != 2 || out.Process.ExpiredWait != nil {
+			if out.Completed || out.Status != operator.Inconclusive || out.Reason != "precondition-failed" || out.ProcedureReason != "precondition-failed:caller" || out.Category != "caller" || *polls != 3 || out.Process.ExpiredWait != nil {
 				t.Fatalf("stopped caller polled to the gate end: polls %d elapsed %v result %+v", *polls, c.clock.Elapsed(), out)
 			}
 			if r.Broker.Stop == nil || r.Broker.Stop.Reason != "generator-saturation-hard-ceiling" || c.dead["w1"] || c.dead["w2"] {
@@ -255,12 +256,44 @@ func TestControlRestartWaitsObserveMailboxStop(t *testing.T) {
 	}
 }
 
+// Control can omit the call from one status and record its loss in the next.
 func TestCallerStopDoesNotHideCallLoss(t *testing.T) {
-	c, _, stop, polls := restartCluster(t, "control-reconstructed", func(_ int, s *controlplane.Status) { s.LostCount = 1 })
-	stop()
-	out := runProcessGate(context.Background(), operator.ControlRestart, c.g)
-	if out.Status != operator.Failure || out.ProcedureReason != "known-call-loss" || *polls != 1 {
-		t.Fatalf("caller stop hid a known call loss: polls %d result %+v", *polls, out)
+	for _, lostAt := range []int{1, 2} {
+		t.Run(fmt.Sprintf("poll-%d", lostAt), func(t *testing.T) {
+			c, _, stop, polls := restartCluster(t, "control-reconstructed", func(poll int, s *controlplane.Status) {
+				if poll >= lostAt {
+					s.LostCount = 1
+				}
+			})
+			stop()
+			out := runProcessGate(context.Background(), operator.ControlRestart, c.g)
+			if out.Status != operator.Failure || out.ProcedureReason != "known-call-loss" || *polls != lostAt {
+				t.Fatalf("caller stop hid a known call loss: polls %d result %+v", *polls, out)
+			}
+		})
+	}
+}
+
+type deadlineBroker struct {
+	GateBroker
+	check func(context.Context)
+}
+
+func (b deadlineBroker) CheckStopped(ctx context.Context) error { b.check(ctx); return nil }
+
+func TestCallerStopReadKeepsRestoreReserve(t *testing.T) {
+	c, _, _, _ := restartCluster(t, "control-reconstructed", func(int, *controlplane.Status) {})
+	reads := 0
+	c.g.p.Broker = deadlineBroker{c.g.p.Broker, func(ctx context.Context) {
+		reads++
+		left := c.g.end - c.clock.Elapsed()
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) > left || left <= operator.HostSubmissionMinimum {
+			t.Fatalf("stop read can use the restore reserve: deadline %v left %v", ok, left)
+		}
+	}}
+	if err := c.g.process(context.Background(), operator.ControlRestart); code(err) != "gate-deadline" || reads == 0 {
+		t.Fatalf("live caller wait changed: err %v reads %d", err, reads)
 	}
 }
 
@@ -277,12 +310,12 @@ func TestWorkerReplacementFinishesAfterCallerStop(t *testing.T) {
 		out, err := c.step(ctx, op, slot, end, extra)
 		if op == "status" {
 			reads[current]++
-			// Each wait needs a second poll, so each one could see the stop.
-			out.Status.Workers[1].Recovering = reads[current] == 1
+			// Each wait needs a third poll. A wait that sees the stop ends on its second.
+			out.Status.Workers[1].Recovering = reads[current] < 3
 		}
 		return out, err
 	}
-	if err := c.g.replace(context.Background(), "w2"); err != nil || c.count("worker-start") != 1 || reads["worker-settled"] != 2 || reads["worker-alive"] != 2 {
+	if err := c.g.replace(context.Background(), "w2"); err != nil || c.count("worker-start") != 1 || reads["worker-settled"] != 3 || reads["worker-alive"] != 3 {
 		t.Fatalf("caller stop interrupted worker replacement: err %v reads %v steps %v", err, reads, c.ops)
 	}
 }
