@@ -238,7 +238,7 @@ func TestComponentMetadataIdentityFencedBeforeWriting(t *testing.T) {
 				}
 			}
 			before := snapshotComponentKeys(t, r, kind)
-			_, err = r.runComponent(ctx, componentCommitScript, "component_commit", kind, expected, encoded, prepared.record.sealed.Transport, parts[0], parts[1], parts[2])
+			_, err = r.runComponent(ctx, componentCommitScript, "component_commit", kind, metadataDigest(expected), encoded, prepared.record.sealed.Transport, parts[0], parts[1], parts[2])
 			require.ErrorIs(t, err, ErrLeaseLost)
 			require.Equal(t, before, snapshotComponentKeys(t, r, kind), "identity refusal precedes every write")
 			restored, err := r.ReadComponents(ctx, kind)

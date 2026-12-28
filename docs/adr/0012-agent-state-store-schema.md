@@ -552,8 +552,8 @@ remains for v10.
 
 ## Commit wire amendment — #238
 
-The commit request sends six arguments, in order: complete CAS-expected metadata,
-encoded new metadata, transport ciphertext, changed setup ciphertext, changed work
+The commit request sends six arguments, in order: the CAS-expected metadata (since
+#883 its digest, see the next section), encoded new metadata, transport ciphertext, changed setup ciphertext, changed work
 ciphertext, and changed history ciphertext. Unchanged component arguments remain
 empty. The eleven same-slot keys and all stored bytes remain unchanged. Production
 Lua rejects other argument counts; the former eleven-argument notation survives
@@ -594,9 +594,10 @@ route/index writes use EVALSHA with NOSCRIPT fallback; the 25-byte clock stays E
 
 `TestRedisComponentCommitWireBytes` captures the real production client's RESP
 requests and replies and compares each request with the former encoding of the
-same tuple and ciphertext. At a 15-byte owner, 246-byte metadata and three-digit
+same tuple and ciphertext. For the #238 form, at a 15-byte owner, 246-byte metadata and three-digit
 sequence, measured savings equal the model: initialization 46 B, host-only 251 B,
 work-only/history-only 165 B, both-app 124 B, and rotation 83 B. Replies stay 48 B.
+The test now also counts the #883 saving below.
 `TestRedisRouteAndIndexScriptCache` measures 2,401 B per warm route write and 210 B
 per warm index write, and checks cold-cache fallback.
 
@@ -606,3 +607,36 @@ The range reflects missing joint work/history counts, not a measured aggregate.
 It exceeds the 2,882.19 B/s target by 231.42–325.82 B/s. Hosted traffic, cold-cache
 loads, CPU/latency and worst-window gate confirmation remain **NOT-RUN**. No default,
 admission, payload-rate or capacity claim changes with this amendment.
+
+## Expected metadata by digest — #883
+
+The first commit argument is now the 20-byte binary SHA-1 of the complete
+CAS-expected metadata, or empty at initialization. The script compares it with the
+SHA-1 of the stored `m`, then decodes the delta against those stored bytes. The
+metadata holds the unique put sequence, so two different tuples do not share a digest
+by accident. As with the reconstruction checksum, the digest is not an authenticator.
+
+After a mismatch the script cannot decode the delta, so it does not know the writer.
+It returns the superseded or layout refusal together with the lease's worker, epoch
+and liveness. The client reports a lost lease first, as before
+(`TestComponentCommitReportsLeaseLostAfterForeignPublication`). A stale capture is
+now always refused as superseded, also when its delta is invalid.
+
+Keys, stored bytes, fencing, sequence rules and publication order do not change. Each
+binary sends its own script and arguments, so old and new workers continue each
+other's tuples. A commit after initialization saves 227 B at 246-byte metadata
+(`TestRedisComponentCommitWireBytes`); the saving grows with the owner name.
+
+### Reservation with the capture clock
+
+A component checkpoint on Redis took three commands: read the store clock, reserve the sequence, commit.
+The reservation reply now also carries the store clock, and the worker makes the
+reservation where it read the clock: before it captures the state. The capture time
+keeps its meaning, because the store samples it before the capture. The commit then
+uses the reserved sequence once; a retry reserves a new one. Like the clock read, a
+reservation gets three attempts in total after lost replies. A failed dial is retried
+until the command limit, as for other writes. A reservation checks the
+lease, so it is now the first command that sees a lost lease, and the worker stops
+the call there. A reservation without a commit leaves a gap in the sequence, which
+the script always allowed. Legacy checkpoints and the in-memory store keep the separate
+clock read.

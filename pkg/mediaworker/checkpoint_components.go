@@ -117,7 +117,7 @@ func componentBudgetRefusal(intent bool) error {
 	return fmt.Errorf("%w: required component snapshot byte budget", agent.ErrCapacity)
 }
 
-func (c *sessionCheckpoint) writeComponents(ctx context.Context, lease sessionstore.Lease, data []byte, pair agentState, next dtlsSequenceCheckpoint, captured time.Time, intent bool) (int, error) {
+func (c *sessionCheckpoint) writeComponents(ctx context.Context, lease sessionstore.Lease, sequence uint64, data []byte, pair agentState, next dtlsSequenceCheckpoint, captured time.Time, intent bool) (int, error) {
 	s := c.session
 	store, ok := s.worker.cfg.Relay.Owners.(sessionstore.ComponentStore)
 	if !ok {
@@ -159,7 +159,7 @@ func (c *sessionCheckpoint) writeComponents(ctx context.Context, lease sessionst
 	}
 	final := wire.Components
 	charge := 0
-	request := sessionstore.ComponentCommit{Components: wire.Components, StateVersion: wire.StateVersion, Expected: c.componentMetadata, WriteBudgetBytes: available}
+	request := sessionstore.ComponentCommit{Components: wire.Components, StateVersion: wire.StateVersion, Expected: c.componentMetadata, WriteBudgetBytes: available, Sequence: sequence}
 	request.FinalizeTransport = func(written int) ([]byte, error) {
 		charge = written + componentProtocolReserve
 		transport := wire.Components.Transport
