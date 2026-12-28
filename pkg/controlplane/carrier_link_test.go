@@ -204,9 +204,8 @@ func coldCarrierLostReplies(t *testing.T, store carrierTestStore) {
 
 // Use a real authenticated command link and local TURN; the allocation socket
 // discards peer packets so discovery can never reach an external candidate.
-func fixedCarrierAdmission(t *testing.T, age time.Duration, wrap func(http.Handler) http.Handler) (*Plane, *mediaworker.Worker, *turn.Server) {
+func fixedCarrierAdmission(t *testing.T, store carrierTestStore, age time.Duration, wrap func(http.Handler) http.Handler) (*Plane, *mediaworker.Worker, *turn.Server) {
 	t.Helper()
-	store := sessionstore.NewMemory()
 	provider, server, _ := localColdTURN(t)
 	addr := netip.MustParseAddrPort("127.0.0.1:1")
 	worker, err := mediaworker.New(mediaworker.Config{Name: "a", FunctionStartedAt: time.Now().Add(-age), ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
@@ -229,9 +228,13 @@ func fixedCarrierAdmission(t *testing.T, age time.Duration, wrap func(http.Handl
 }
 
 func TestCarrierDeadlineLostEndFencesRetainedAllocation(t *testing.T) {
+	forCarrierStores(t, testCarrierDeadlineLostEnd)
+}
+
+func testCarrierDeadlineLostEnd(t *testing.T, store carrierTestStore) {
 	ctx := t.Context()
 	var lost atomic.Int32
-	p, worker, server := fixedCarrierAdmission(t, time.Minute, func(next http.Handler) http.Handler {
+	p, worker, server := fixedCarrierAdmission(t, store, time.Minute, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/sessions/") {
 				lost.Add(1)

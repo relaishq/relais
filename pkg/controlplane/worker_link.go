@@ -436,7 +436,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	w.carrierCapable = hello.Status.CarrierCapable
 	w.carrierAdmitUntil = time.Time{}
 	if age := hello.Status.CarrierWorkerAge; w.carrierCapable && age > 0 {
-		w.carrierAdmitUntil = observedHello.Add(p.config.CarrierMaxLifetime - carrierFunctionMargin - carrierFirstCallBudget - age)
+		w.carrierAdmitUntil = observedHello.Add(p.config.CarrierMaxLifetime - CarrierLifetimeFloor - age)
 	}
 	w.linkInstance, w.linkSequence = hello.Instance, hello.Sequence
 	w.lastContact = time.Now()

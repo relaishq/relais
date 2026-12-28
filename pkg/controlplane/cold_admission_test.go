@@ -1,7 +1,9 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/netip"
 	"strings"
 	"testing"
@@ -40,7 +42,7 @@ func TestColdCarrierAdmissionEligibility(t *testing.T) {
 type unexpectedCarrierMint struct{ t *testing.T }
 
 func (f unexpectedCarrierMint) Mint(context.Context, sessionstore.WakeReservation) (mediaworker.CarrierConfig, error) {
-	f.t.Error("warm placement minted TURN credentials")
+	f.t.Error("minted TURN credentials for a call that no carrier can take")
 	return mediaworker.CarrierConfig{}, context.Canceled
 }
 
@@ -63,13 +65,19 @@ func TestColdCarrierPrefersReadyWorker(t *testing.T) {
 }
 
 func TestColdCarrierAdmissionReservesFirstCallBudget(t *testing.T) {
-	p, _, server := fixedCarrierAdmission(t, 14*time.Minute-5*time.Second, nil)
+	p, _, server := fixedCarrierAdmission(t, sessionstore.NewMemory(), 14*time.Minute-5*time.Second, nil)
+	p.config.CarrierCredentials = unexpectedCarrierMint{t}
+	var log bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(old)
 	in := eligibleColdInput(t)
 	in.Wake = &sessionstore.WakeReservation{Generation: "wake"}
 	w, _, err := p.coldPlacement(t.Context(), in)
 	require.ErrorIs(t, err, ErrNoTarget, "leave the call waiting for the media host")
 	require.Nil(t, w)
 	require.Zero(t, server.AllocationCount())
+	require.Contains(t, log.String(), "too little function time left")
 }
 
 func TestOrdinaryPlacementExcludesJoinedCarrierWorker(t *testing.T) {
