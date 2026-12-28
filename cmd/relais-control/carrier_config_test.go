@@ -27,6 +27,7 @@ func TestColdCarrierProviderConfiguration(t *testing.T) {
 	}{
 		{"cloudflare", "", "", time.Hour}, {"cloudflare", "cold", "127.0.0.1:3478", time.Hour},
 		{"cloudflare", "cold", "", 0}, {"unknown", "cold", "", time.Hour},
+		{"cloudflare", "cold", "", controlplane.CarrierLifetimeFloor}, {"static", "cold", "127.0.0.1:3478", controlplane.CarrierLifetimeFloor},
 	} {
 		_, err := coldCarrierCredentials(tc.provider, tc.worker, tc.server, tc.maxLife)
 		require.Error(t, err)

@@ -22,6 +22,9 @@ const (
 	carrierCredentialLifetime = 30 * time.Minute
 	carrierFunctionMargin     = time.Minute
 	carrierFirstCallBudget    = 10 * time.Second // ADR 0017 first-call request deadline
+	// CarrierLifetimeFloor is the function time that every cold call needs. A
+	// worker with this lifetime or less can never admit one.
+	CarrierLifetimeFloor = carrierFunctionMargin + carrierFirstCallBudget
 )
 
 // StaticCarrierCredentials uses a locally configured TURN REST shared secret.
@@ -66,6 +69,15 @@ func (p *Plane) hostPlacementLocked(w *registration) bool {
 	return p.config.CarrierCredentials == nil || !p.carrierWorkerName(w.name)
 }
 
+// carrierOutOfTime reports a worker that is up but too old for a cold call. A
+// launcher starts a new worker instead.
+func (p *Plane) carrierOutOfTime(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	w := p.workers[name]
+	return w != nil && w.coldReady() && !w.carrierAdmitUntil.IsZero() && !time.Now().Before(w.carrierAdmitUntil)
+}
+
 // Preserve the wake while its media host boots or frees a slot.
 var errCarrierHostWait = errors.New("controlplane: carrier launch unavailable, await host")
 
@@ -74,6 +86,10 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 		return nil, nil, ErrNoTarget
 	}
 	name := p.config.CarrierWorker
+	if p.launcher == nil && p.carrierOutOfTime(name) {
+		slog.Warn("cold call refused: the carrier worker has too little function time left; restart it", "worker", name)
+		return nil, nil, ErrNoTarget
+	}
 	var expected sessionstore.OwnerID
 	var credential mediaworker.CarrierConfig
 	var mintErr error

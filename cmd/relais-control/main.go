@@ -199,7 +199,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if provider != nil && (*carrierPreSwitch <= 0 || *carrierOuter < *carrierPreSwitch || *carrierGrace <= 0 || *carrierMaxLifetime != 0 && *carrierMaxLifetime <= time.Minute) {
+	if provider != nil && (*carrierPreSwitch <= 0 || *carrierOuter < *carrierPreSwitch || *carrierGrace <= 0) {
 		return errors.New("invalid cold carrier deadlines")
 	}
 	if provider != nil && !store.SupportsCarriers() {
@@ -417,11 +417,11 @@ func registerRelayLoop(ctx context.Context, plane *controlplane.Plane, slot stri
 }
 
 func coldCarrierCredentials(kind, worker, server string, maxLifetime time.Duration) (controlplane.CarrierCredentials, error) {
+	if maxLifetime != 0 && maxLifetime <= controlplane.CarrierLifetimeFloor {
+		return nil, fmt.Errorf("-cold-carrier-max-lifetime must exceed %s: a shorter worker can never take a cold call", controlplane.CarrierLifetimeFloor)
+	}
 	switch kind {
 	case "static":
-		if maxLifetime != 0 && maxLifetime <= time.Minute {
-			return nil, errors.New("cold carrier function lifetime must exceed one minute")
-		}
 		if server == "" && worker == "" {
 			return nil, nil
 		}

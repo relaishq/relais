@@ -102,7 +102,7 @@ func TestSetupCountersSkipRetryableRefusals(t *testing.T) {
 func TestSetupCountersWaitForCarrierHandoff(t *testing.T) {
 	var refuse atomic.Bool
 	refuse.Store(true)
-	p, _, _ := fixedCarrierAdmission(t, time.Minute, func(next http.Handler) http.Handler {
+	p, _, _ := fixedCarrierAdmission(t, sessionstore.NewMemory(), time.Minute, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(r.URL.Path, "/carrier-answer") && refuse.Load() {
 				http.Error(w, "handoff not delivered", http.StatusServiceUnavailable)
