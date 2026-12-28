@@ -8,7 +8,8 @@ def local_run():
     data = fixture()
     data.update(kind="local-store-load", topology="loopback-processes",
                 reference=dict(addr="127.0.0.1:16461", revision="1" * 40, redis=REFERENCE.copy(), modified=False,
-                               generator_processes=2, workers=3, generator_gomaxprocs=1, seed=41))
+                               generator_processes=2, workers=3, generator_gomaxprocs=1, seed=41,
+                               store_profile=True))
     steps = {s["measurement"]["scenario"]: s for s in data["steps"] if s["measurement"]["arm"] == "after"}
     data["steps"] = [steps[name] for name in CASES]
     for name, step in steps.items():
@@ -48,6 +49,7 @@ class StoreLoadReport(unittest.TestCase):
     def test_missing_or_invalid_evidence_is_inconclusive(self):
         for change in (lambda d: d["reference"]["redis"].update(appendfsync="everysec"),
                        lambda d: d["reference"].update(addr="192.0.2.1:16461"),
+                       lambda d: d["reference"].update(store_profile=False),
                        lambda d: d["steps"][0].update(generator_outcome="saturated"),
                        lambda d: d["steps"][0]["measurement"]["ages"].update(coverage_complete=False),
                        lambda d: d["steps"][0]["measurement"]["store"]["seconds"]["1"].update(reply_bytes=1),

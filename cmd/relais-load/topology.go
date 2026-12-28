@@ -177,9 +177,16 @@ func startConfiguredTopology(ctx context.Context, m *clusterprocess.Manager, bin
 	}
 	t.External = callharness.ExternalTopology{SignalingURL: controlURL + "/calls", RelayAddr: relayAddr}
 	args := []string{filepath.Join(bin, "relais-control"), "-http", controlAddr, "-relay", relay.HTTP}
+	var profile []string
+	if referenceAddr != "" {
+		// The reference store serves the scale-to-zero profile.
+		profile = []string{"-scale-to-zero-store"}
+		args = append(args, profile...)
+	}
 	for i := range workers {
 		name := fmt.Sprint(i)
-		c, ready, err := start("worker-"+name, worker.Command(bin, "-media", roleBind(t.Network, "worker-"+name, false), "-http", roleBind(t.Network, "worker-"+name, false), "-name", name, "-control", controlURL, "-relay-leg", relay.Leg, "-relay-media", relay.Media)...)
+		workerArgs := append([]string{"-media", roleBind(t.Network, "worker-"+name, false), "-http", roleBind(t.Network, "worker-"+name, false), "-name", name, "-control", controlURL, "-relay-leg", relay.Leg, "-relay-media", relay.Media}, profile...)
+		c, ready, err := start("worker-"+name, worker.Command(bin, workerArgs...)...)
 		if err != nil {
 			return nil, err
 		}

@@ -254,6 +254,8 @@ def grade(data):
     if (not re.fullmatch(r"[0-9a-f]{40}", ref.get("revision", "")) or
             any((ref.get("redis") or {}).get(k) != v for k, v in REFERENCE.items())):
         missing.append("reference profile or revision missing")
+    if ref.get("store_profile") is not True:
+        missing.append("scale-to-zero store profile missing")
     if (data.get("store_commands_budget_per_call_second") != COMMANDS or
             data.get("store_bytes_budget_per_call_second") != BYTES or
             data.get("topology") != "loopback-processes"):
