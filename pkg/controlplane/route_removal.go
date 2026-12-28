@@ -29,21 +29,24 @@ func (r routeRemoval) key() string {
 
 func (p *Plane) queueRouteRemoval(ctx context.Context, r routeRemoval) error {
 	key := r.key()
-	if p.restart == nil {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		if _, exists := p.routeRemovals[key]; !exists && len(p.routeRemovals) >= sessionstore.MaxControlRecords {
-			return sessionstore.ErrControlLimit
-		}
-		p.rememberRouteRemoval(key, r)
-		return nil
-	}
 	if err := p.controlRecord(ctx, key, r); err != nil {
 		return err
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	_, exists := p.routeRemovals[key]
+	if p.restart == nil && !exists && len(p.routeRemovals) >= sessionstore.MaxControlRecords {
+		p.mu.Unlock()
+		return sessionstore.ErrControlLimit
+	}
 	p.rememberRouteRemoval(key, r)
+	pending := len(p.routeRemovals)
+	p.mu.Unlock()
+	// These records share the control journal with worker registrations. A retry
+	// of the same removal stays silent.
+	if p.restart != nil && !exists && pending >= sessionstore.MaxControlRecords/2 {
+		slog.Warn("relay route cleanup fills the control journal; a new worker cannot register when it is full",
+			"slot", r.Slot, "pending", pending, "limit", sessionstore.MaxControlRecords)
+	}
 	return nil
 }
 
@@ -57,6 +60,7 @@ func (p *Plane) rememberRouteRemoval(key string, r routeRemoval) {
 func (p *Plane) restoreRouteRemovals(records map[string]json.RawMessage) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	orphaned := map[string]int{}
 	for key, data := range records {
 		if strings.HasPrefix(key, "route-removal:") {
 			var r routeRemoval
@@ -67,7 +71,15 @@ func (p *Plane) restoreRouteRemovals(records map[string]json.RawMessage) error {
 				return fmt.Errorf("controlplane: invalid route removal record %q", key)
 			}
 			p.rememberRouteRemoval(key, r)
+			if _, configured := p.relaySet[r.Slot]; !configured && (r.Slot != "" || len(p.relaySet) > 0) {
+				orphaned[r.Slot]++
+			}
 		}
+	}
+	// Keep them: the same relay process can come back with its old routes, and
+	// those would block a new worker on the same address.
+	for slot, n := range orphaned {
+		p.restartLog("route-removal:"+slot, "relay route cleanup waits for a relay that is not configured slot=%q pending=%d", slot, n)
 	}
 	return nil
 }

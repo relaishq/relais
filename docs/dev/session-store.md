@@ -526,8 +526,8 @@ participants are unavailable. An undispatched reservation still expires at most
 10 s after it commits: activation caps its lifetime at the 10 s request deadline.
 Expiry, withdrawal and control turnover leave the stop evidence intact.
 
-For worker-only retirement, control clears the exact record and fence together
-under its current lease after the worker rejoins with an empty inventory and a
+For worker-only retirement, control clears the worker's idle record, which blocks
+dispatch, under its current lease after the worker rejoins with an empty inventory and a
 fresh usable relay path. One paired, non-draining slot suffices for ordinary
 placement. When a replacement rejoins after a lost stop reply, the existing
 route cleanup journal retains any deferred predecessor deletion. The relay

@@ -79,6 +79,10 @@ func TestDialOutProcessControlDeathDuringCreateAndEnd(t *testing.T) {
 				if !s.Ready || s.Pool.Reservations != 0 || s.Rebuild.PendingReservations != 0 {
 					return false
 				}
+				// Control can be ready before the target worker's link is back.
+				if target := pairWorker(s, "1"); target == nil || target.Link == nil || !target.Link.Connected {
+					return false
+				}
 				if tc.end {
 					return len(s.Calls) == 0
 				}
