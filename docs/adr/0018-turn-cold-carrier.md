@@ -124,10 +124,11 @@ and `-relay-slot r1` flags. The carrier worker binds its observed route
 before control enrolls the R1 leg. Control's `-cold-carrier-pre-switch`,
 `-cold-carrier-change-limit` and `-cold-carrier-release-grace` default to
 3 s, 5 s and 500 ms. Set `-cold-carrier-max-lifetime` to the function limit.
-Static TURN defaults to 15 min. Control refuses a value of 70 s or less at startup,
-because a cold call needs 60 s before the limit plus a 10 s first-call budget. When a
-fixed worker has less time left than that, the call waits for a media host and
-control logs a warning that names the worker. A function that starts the worker after
+Static TURN defaults to 15 min. Control refuses any other value of 70 s or less at
+startup, because a cold call needs more than 60 s before the limit plus a 10 s
+first-call budget. When a fixed worker has no more time left than that, it does not
+take the call. Control logs a warning that names the worker, and the call gets the
+result of ordinary placement. A function that starts the worker after
 invocation passes the invocation start to the worker with `-function-started-at`
 (RFC 3339). Otherwise the worker measures from startup. At the function
 limit minus 60 s, a call still waiting for R1 ends with the durable reason
