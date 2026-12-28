@@ -782,7 +782,15 @@
     "caller-stopped-publication-deadline-extended",
     "caller-stopped-report-read-skipped",
     "caller-stopped-known-stop-ignored",
-    "caller-stopped-judge-unknown-upgraded"
+    "caller-stopped-judge-unknown-upgraded",
+    "caller-stopped-restart-polls-deadline",
+    "caller-stopped-degraded-restart-polls-deadline",
+    "caller-stopped-restart-takeover-polls-deadline",
+    "caller-stopped-interrupts-replacement",
+    "caller-stopped-hides-call-loss",
+    "caller-stopped-read-uses-restore-reserve",
+    "caller-stopped-late-recovery-continues",
+    "caller-stopped-late-refusal-wins"
   ],
   "killed": [
     {
@@ -6333,6 +6341,54 @@
     {
       "id": "caller-stopped-judge-unknown-upgraded",
       "test": "TestCallerRuntimeJudgeUncertaintyWins/caller-stopped",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-restart-polls-deadline",
+      "test": "TestControlRestartWaitsObserveMailboxStop/control-reconstructed/stopped",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-degraded-restart-polls-deadline",
+      "test": "TestControlRestartWaitsObserveMailboxStop/control-reconstructed-degraded/stopped",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-restart-takeover-polls-deadline",
+      "test": "TestControlRestartWaitsObserveMailboxStop/restart-takeover/stopped",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-interrupts-replacement",
+      "test": "TestWorkerReplacementFinishesAfterCallerStop",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-hides-call-loss",
+      "test": "TestCallerStopDoesNotHideCallLoss/poll-2",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-read-uses-restore-reserve",
+      "test": "TestCallerStopReadKeepsRestoreReserve",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-late-recovery-continues",
+      "test": "TestCallerStopWinsOverLateRecovery/recovered",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-late-refusal-wins",
+      "test": "TestCallerStopWinsOverLateRecovery/refused",
       "package": "./internal/operatorgates",
       "evidence": "killed"
     }

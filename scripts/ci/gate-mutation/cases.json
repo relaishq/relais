@@ -8291,5 +8291,93 @@
     "Test": "TestCallerRuntimeJudgeUncertaintyWins/caller-stopped",
     "Marker": "judge uncertainty lost precedence or its latch",
     "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-restart-polls-deadline",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": "case \"control-reconstructed\", ",
+    "New": "case ",
+    "Test": "TestControlRestartWaitsObserveMailboxStop/control-reconstructed/stopped",
+    "Marker": "stopped caller polled to the gate end",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-degraded-restart-polls-deadline",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": "\"control-reconstructed-degraded\", ",
+    "New": "",
+    "Test": "TestControlRestartWaitsObserveMailboxStop/control-reconstructed-degraded/stopped",
+    "Marker": "stopped caller polled to the gate end",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-restart-takeover-polls-deadline",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": ", \"restart-takeover\":",
+    "New": ":",
+    "Test": "TestControlRestartWaitsObserveMailboxStop/restart-takeover/stopped",
+    "Marker": "stopped caller polled to the gate end",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-interrupts-replacement",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": ", \"restart-takeover\":",
+    "New": ", \"restart-takeover\", \"worker-settled\", \"worker-alive\":",
+    "Test": "TestWorkerReplacementFinishesAfterCallerStop",
+    "Marker": "caller stop interrupted worker replacement",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-hides-call-loss",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": "\t\t\t\tcancel()\n",
+    "New": "\t\t\t\tcancel()\n\t\t\t\tif stopped != nil {\n\t\t\t\t\treturn r, w.end(stopped)\n\t\t\t\t}\n",
+    "Test": "TestCallerStopDoesNotHideCallLoss/poll-2",
+    "Marker": "caller stop hid a known call loss",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-read-uses-restore-reserve",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": "context.WithTimeout(ctx, left)",
+    "New": "context.WithTimeout(ctx, left+RestoreReserve)",
+    "Test": "TestCallerStopReadKeepsRestoreReserve",
+    "Marker": "stop read can use the restore reserve",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-late-recovery-continues",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": "if stopped != nil && !g.unknown && code(err) != \"known-call-loss\" {",
+    "New": "if stopped != nil && !g.unknown && code(err) != \"known-call-loss\" && !test(r) {",
+    "Test": "TestCallerStopWinsOverLateRecovery/recovered",
+    "Marker": "late status replaced the caller stop",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-late-refusal-wins",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": "if stopped != nil && !g.unknown && code(err) != \"known-call-loss\" {",
+    "New": "if stopped != nil && err == nil {",
+    "Test": "TestCallerStopWinsOverLateRecovery/refused",
+    "Marker": "late status replaced the caller stop",
+    "Package": "./internal/operatorgates"
   }
 ]
