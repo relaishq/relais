@@ -124,9 +124,15 @@ func TestBridgeOutputStoreStallAllScopeTokens(t *testing.T) {
 // bounded until a durable acknowledgement and replay horizon allow pruning.
 func TestBridgeOutputStoreStallRetainedTurnLimit(t *testing.T) {
 	rig, scope := newBridgeRig(t, false)
-	for turn := agent.Turn(1); turn <= 5; turn++ {
+	// Five turns always fit and seven never do. The sixth depends on a few
+	// bytes: the encoded clock drops trailing zeros.
+	for turn := agent.Turn(1); turn <= 7; turn++ {
 		if turn > 1 {
-			if _, err := rig.s.worker.BeginBridgeOutput(scope, turn); err != nil {
+			_, err := rig.s.worker.BeginBridgeOutput(scope, turn)
+			if turn > 5 && errors.Is(err, agent.ErrBackpressure) {
+				return
+			}
+			if err != nil {
 				t.Fatalf("begin turn %d: %v", turn, err)
 			}
 		}
@@ -144,7 +150,5 @@ func TestBridgeOutputStoreStallRetainedTurnLimit(t *testing.T) {
 		rig.s.bridgeFinishedLocked(turn)
 		rig.s.mu.Unlock()
 	}
-	if _, err := rig.s.worker.BeginBridgeOutput(scope, 6); !errors.Is(err, agent.ErrBackpressure) {
-		t.Fatalf("sixth retained turn must backpressure: %v", err)
-	}
+	t.Fatal("seventh retained turn must backpressure")
 }

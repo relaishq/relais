@@ -188,7 +188,7 @@ also checks actual exact exports and actor growth. Scope/revision widths and
 outcome changes affect capacity; credit uses their actual bounds.
 
 This store-stall guarantee is single-turn. Without pruning, turn-marker metadata
-fills after five retained turns; a sixth turn cannot begin. Exception ranges
+fills after five or, rarely, six retained turns; the next turn cannot begin. Exception ranges
 also have the existing cap of eight. ADR 0014 does not promise new turns through
 an outage. The limit is covered by `TestBridgeOutputStoreStallRetainedTurnLimit`.
 
