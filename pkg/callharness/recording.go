@@ -187,7 +187,11 @@ func (c *Call) maintainRecording(ctx context.Context) {
 				cancel()
 				c.harness.statusPollMu.Unlock()
 			}
-			c.rec.compactRecording(time.Since(c.rec.start))
+			// A test can move the start back while this runs.
+			c.rec.mu.Lock()
+			start := c.rec.start
+			c.rec.mu.Unlock()
+			c.rec.compactRecording(time.Since(start))
 		}
 	}
 }
