@@ -198,8 +198,12 @@ model-bridge, replenishment and network-namespace drills are not repeated. `make
 `scripts/ci/store_profile_binaries.sh` puts launchers in `bin/` that add
 `-scale-to-zero-store` to control and every worker. The drivers, tests and
 thresholds are the same files as above. It runs nightly, by hand on a chosen
-revision, and on PRs that change the workflow or the script. Each job first
+revision, and on PRs that change the workflow or a script or profile it uses. Each `gate` job first
 checks that control refuses a pool whose workers lack the profile.
+Its `reference` jobs start a fresh durable Redis with
+`scripts/dev/store-profile/redis-reference.conf`. One runs `make qualify-store` and
+two run `make measure-store-load`. Each must pass at its first try, and the JSON
+evidence is kept as an artifact.
 
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
 and manual runs. It uses the Chrome already supplied by `ubuntu-24.04`,
