@@ -40,6 +40,7 @@ apply. With a single relay, losing that host can still end the call.
 2. The caller configures STUN-only ICE servers. Send the offer 100 ms after
    the first server-reflexive candidate, or at 1 s, whichever comes first.
    To qualify for the carrier, the offer must contain a usable public IPv4 UDP candidate.
+   The usable candidates may name at most 8 distinct addresses, because each address needs a permission.
 3. The worker classifies the offered candidates. It creates one TURN permission
    per eligible IP and keeps distinct IP/port pairs in the ICE checklist. Empty,
    mDNS-only and IPv6-only offers use host-wait. A changed peer port can be

@@ -310,6 +310,7 @@ func TestFailedCreateLogsItsReason(t *testing.T) {
 	}
 	for err, want := range map[error]string{
 		ErrClosed: "closed", ErrNotEstablished: "not_ready", ErrNoCarrierCandidate: "no_carrier_candidate",
+		ErrTooManyCarrierPeers: "too_many_carrier_peers",
 		errors.Join(&createStepError{errors.New("allocate at 10.0.0.9"), "carrier"}): "carrier", errors.New("session abc"): "internal",
 	} {
 		require.Equal(t, want, createFailureReason(err))

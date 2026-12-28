@@ -218,6 +218,8 @@ func createFailureReason(err error) string {
 		return "relay_unsupported"
 	case errors.Is(err, ErrNoCarrierCandidate):
 		return "no_carrier_candidate"
+	case errors.Is(err, ErrTooManyCarrierPeers):
+		return "too_many_carrier_peers"
 	}
 	var failed *createStepError
 	if errors.As(err, &failed) {

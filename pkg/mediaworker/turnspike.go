@@ -19,11 +19,11 @@ func SpikeOfferPeers(raw string, eligible func(netip.Addr) bool) ([]net.Addr, er
 	if err != nil {
 		return nil, err
 	}
-	peers := permissionPeers(carrierCandidates(offer, eligible))
-	if len(peers) == 0 {
-		return nil, ErrNoCarrierCandidate
+	candidates, err := admitCarrierCandidates(offer, eligible)
+	if err != nil {
+		return nil, err
 	}
-	return peers, nil
+	return permissionPeers(candidates), nil
 }
 
 func SpikePublicIPv4(addr netip.Addr) bool { return publicCarrierIPv4(addr) }
