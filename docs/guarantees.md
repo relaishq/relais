@@ -811,7 +811,11 @@ store data are outside every row.
 | After the stop settles, 40 s without a participant process, store command, heartbeat, poll or relay-leg packet; the peak is readable without control | Inbound | **Pass** at [`d3d11446`][scale-ci] |
 | Control is off, the worker and relay run: a blocked usage destination does not stop the first call | Inbound | **Pass** at [`d3d11446`][scale-ci] |
 | Control is off, the worker and relay run: eight first calls at once share one control process | Inbound | **Pass** at [`7b026b7f`][scale-latest-ci] |
+| After every participant stops, eight simultaneous calls share one new control process, and each has its own media | Inbound | **Pass** at [`e6e1f298`][scale-idle-ci] |
+| Activation is killed while the stop commits: the stop completes, the restarted activation starts nothing on its own, and the next call connects | Inbound | **Pass** at [`e6e1f298`][scale-idle-ci] |
+| The usage queue is full and its destination never answers, before and after the stop: the next call has media, and the four oldest facts show as a gap | Inbound | **Pass** at [`e6e1f298`][scale-idle-ci] |
 | Control dies during a create, end, move (export, transfer or resume) or operator drain; a worker dies while control is down | Inbound | **Pass** at [`7b026b7f`][scale-latest] |
+| Control is killed and restarted after a one-second wait: 1, 8 and 32 calls stay up, and can then be moved and taken over | Inbound | **Pass** at [`28baa53f`][scale-outage-gates] |
 | Control dies during a create, end, move (export) or the drain after a NAT change; control and a worker die during a create | Dial-out | **Pass** at [`d3d11446`][scale-gates] |
 | Worker crash with 60 s of consent: 10/10 in each of two cache modes | Dial-out | **Pass** at [`d3d11446`][scale-gates] |
 | Worker crash 20/20 | Inbound | **Pass** at [`d3d11446`][scale-gates] |
@@ -830,7 +834,8 @@ stays opt-in.
 
 Media, timing and loss limits are the same as without the profile. The [nightly
 workflow][scale-nightly] repeats the fault, control-restart, S1 and S3 jobs. It
-names six process tests that cannot run unchanged with the profile, with the reasons.
+names four process tests that cannot run unchanged with the profile, and one that
+needs a cluster, with the reasons.
 
 **Limits.**
 
@@ -850,13 +855,7 @@ names six process tests that cannot run unchanged with the profile, with the rea
   two arms. Four studies without it at `c43327c9` gave one
   pass, one inconclusive result and two failures. Store traffic and ages passed in
   all five.
-- One of those six keeps calls up through a control outage with 1, 8 and 32 calls,
-  then moves them and takes them over after the restart. That case was not measured
-  with the profile.
 - The idle-stop tests use a simulated service manager and a short quiet interval.
-- These cases are covered only in parts or with fakes: several first callers after
-  a real idle stop, a crash of activation during the stop, and a full report queue
-  after a real idle stop.
 - An idle stop of real cloud hosts, a managed store and a store failover are not
   measured.
 
@@ -1459,6 +1458,8 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 [scale-ci]: https://github.com/relaishq/relais/actions/runs/52184731318
 [scale-latest-ci]: https://github.com/relaishq/relais/actions/runs/52211778664
 [scale-latest]: https://github.com/relaishq/relais/actions/runs/52211778642
+[scale-idle-ci]: https://github.com/relaishq/relais/actions/runs/52312218861
+[scale-outage-gates]: https://github.com/relaishq/relais/actions/runs/52287042049
 [scale-gates]: https://github.com/relaishq/relais/actions/runs/52184731374
 [scale-nightly]: https://github.com/relaishq/relais/actions/workflows/scale-to-zero-gates.yml
 [store-failover]: https://github.com/relaishq/relais/issues/599
