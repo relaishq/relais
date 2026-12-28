@@ -13,6 +13,8 @@ on:
       - 'scripts/ci/store_profile_binaries.sh'
       - 'scripts/ci/store_load_report.py'
       - 'scripts/dev/store-profile/**'
+      - 'cmd/relais-control/*_process_test.go'
+      - 'cmd/relais-load/topology.go'
 
 permissions:
   contents: read
@@ -36,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gate: [store-outage, worker-crash, relay-drain, relay-standby, relay-restart, relay-loss, dial-out, dial-out-consent]
+        gate: [store-outage, worker-crash, relay-drain, relay-standby, relay-restart, relay-loss, dial-out, dial-out-consent, control-restart]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -101,6 +103,23 @@ jobs:
             dial-out-consent)
               dial_out -count=10 -timeout 35m -run '^TestDialOutProcessFullConsent$'
               ;;
+            control-restart)
+              # Not applicable with the profile. Control answers status only
+              # after it holds the lease and has seen every fixed inbound
+              # worker, but the first four tests query a control that still
+              # waits, and FixedPoolTolerantBootstrap starts a worker late.
+              # ControlGracefulStop claims the lease through a store that has no
+              # usage window. The cluster test needs a cluster.
+              python3 scripts/dev/with-redis.py env RELAIS_TEST_STORE_PROFILE=1 \
+                RELAIS_TEST_REDIS_REQUIRE=1 go test -v -count=1 -timeout 20m \
+                -run '^Test.*Processes$' \
+                -skip '^Test(ControlRestart|ControlRestartSplit|SupervisedControl|SupervisedLaunchersRace|FixedPoolTolerantBootstrap|ControlGracefulStopRetainsLeaseForHandlers|ClusterControlRestart)Processes$' \
+                ./cmd/relais-control/ | tee bin/control-restart.log
+              grep -q 'STORE_PROFILE verified on control and workers' bin/control-restart.log
+              # Change this number when a test is added, removed or renamed.
+              test "$(grep -c '^--- PASS: ' bin/control-restart.log)" = 13
+              if grep -- '--- SKIP' bin/control-restart.log; then exit 1; fi
+              ;;
             *) echo "unknown gate $GATE" >&2; exit 1 ;;
           esac
       - name: Upload failure logs
@@ -114,6 +133,7 @@ jobs:
             bin/dial-out-matrix-*
             bin/dial-out-process-*
             bin/dial-out-activation-*
+            bin/control-restart.log
 
   # The durable reference store on a fresh primary: its full qualification, and
   # two complete load studies. Every study must pass; none is repeated.
@@ -144,8 +164,15 @@ jobs:
           RELAIS_TEST_REDIS_ADDR: 127.0.0.1:16461
         run: |
           mkdir -p bin
+          # A runner disk can stall for hundreds of milliseconds, and every
+          # checkpoint age then shows the stall. The load study keeps the append
+          # file in memory; qualification uses the disk.
+          case "$CHECK" in
+            load-*) dir=$(mktemp -d -p /dev/shm) ;;
+            *) dir=$(mktemp -d) ;;
+          esac
           redis-server scripts/dev/store-profile/redis-reference.conf \
-            --port 16461 --dir "$(mktemp -d)" --daemonize yes
+            --port 16461 --dir "$dir" --daemonize yes
           timeout 10 bash -c 'until redis-cli -p 16461 ping | grep -q PONG; do sleep 0.2; done'
           case "$CHECK" in
             qualify) make -s qualify-store STORE_PROFILE=redis-reference | tee bin/qualification.json ;;

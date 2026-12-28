@@ -193,16 +193,20 @@ The separate `netns-network-profiles` matrix still runs only nightly/manual.
 
 The separate `scale-to-zero-gates.yml` workflow repeats the process gates with the
 scale-to-zero store profile on: store outages, worker crashes, relay drain,
-standby, restart and process loss, and the dial-out fault matrix. Its custom-worker,
+standby, restart and process loss, the dial-out fault matrix, and control
+restarts during call operations. Its custom-worker,
 model-bridge, replenishment and network-namespace drills are not repeated. `make build` first, then
 `scripts/ci/store_profile_binaries.sh` puts launchers in `bin/` that add
 `-scale-to-zero-store` to control and every worker. The drivers, tests and
-thresholds are the same files as above. It runs nightly, by hand on a chosen
-revision, and on PRs that change the workflow or a script or profile it uses. Each `gate` job first
+thresholds are the same files as above. The `control-restart` job builds
+its own binaries. Its tests check that control and both workers really use the profile. It runs nightly, by hand on a chosen
+revision, and on PRs that change the workflow, the launcher script, the load grader, the
+reference profile, control's process tests or the load topology. Each `gate` job first
 checks that control refuses a pool whose workers lack the profile.
 Its `reference` jobs start a fresh durable Redis with
 `scripts/dev/store-profile/redis-reference.conf`. One runs `make qualify-store` and
-two run `make measure-store-load`. Each must pass at its first try, and the JSON
+two run `make measure-store-load` with the append file in memory, because a runner
+disk can stall for hundreds of milliseconds. Each must pass at its first try, and the JSON
 evidence is kept as an artifact.
 
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly

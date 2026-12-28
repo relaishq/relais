@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/relaishq/relais/internal/clusterprocess"
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/redistestcluster"
@@ -66,6 +67,11 @@ func restartBinaries(t *testing.T) string {
 		out, err := command.CombinedOutput()
 		require.NoError(t, err, "%s", out)
 	}
+	// The same tests, with the scale-to-zero store profile on control and workers.
+	if os.Getenv("RELAIS_TEST_STORE_PROFILE") == "1" {
+		out, err := exec.CommandContext(ctx, "../../scripts/ci/store_profile_binaries.sh", bin).CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
 	return bin
 }
 func newRestartProcesses(t *testing.T, ctx context.Context, bin, redisAddr string, cluster bool) *restartProcesses {
@@ -101,6 +107,28 @@ func newRestartProcesses(t *testing.T, ctx context.Context, bin, redisAddr strin
 		sys.workerArgs[i] = args
 		sys.workerChildren[i] = sys.start(fmt.Sprintf("worker-%d", i), args...)
 		sys.workerURLs[i] = "http://" + sys.workers[i]
+	}
+	if os.Getenv("RELAIS_TEST_STORE_PROFILE") == "1" {
+		for _, endpoint := range sys.workerURLs {
+			status, err := (&controlplane.RemoteWorker{URL: endpoint}).Status(ctx)
+			require.NoError(t, err)
+			require.True(t, status.StoreProfile, "worker runs without the store profile")
+		}
+		// Only control started with the profile records the usage window.
+		admin := redis.NewClient(&redis.Options{Addr: redisAddr})
+		t.Cleanup(func() {
+			defer func() { require.NoError(t, admin.Close()) }()
+			var prefix string
+			for _, entry := range sys.env {
+				if value, ok := strings.CutPrefix(entry, "RELAIS_REDIS_PREFIX="); ok {
+					prefix = value
+				}
+			}
+			width, err := admin.HGet(context.Background(), prefix+"control:{control}", "usage_width").Result()
+			require.NoError(t, err, "control ran without the store profile")
+			require.NotEmpty(t, width)
+			t.Log("STORE_PROFILE verified on control and workers")
+		})
 	}
 	return sys
 }

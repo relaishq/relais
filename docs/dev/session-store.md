@@ -1226,13 +1226,18 @@ RELAIS_TEST_REDIS_ADDR="127.0.0.1:$PORT" make measure-store-load
 The driver checks the live role, AOF and eviction settings before admitting
 calls. Five arms share the primary and its script cache. Each uses a separate
 key prefix of equal length. Each arm starts fresh relay, control, worker and
-caller processes. The operator retains ownership of Redis and stops it after
+caller processes. Control and all workers run with `-scale-to-zero-store`.
+The operator retains ownership of Redis and stops it after
 the run. Allow about six minutes plus build time.
 
 Use a quiet machine. On a busy one the callers send late, and the move and
 takeover times say nothing about the store. The verdict is then often
 inconclusive, but it can also be a failure. `scale-to-zero-gates.yml` runs the
-study every night, each time on a fresh GitHub-hosted Ubuntu runner.
+study every night, each time on a fresh GitHub-hosted Ubuntu runner with the
+append file in memory, because a runner disk can stall. To include a real disk,
+put the Redis directory on it and start Redis with
+`--latency-monitor-threshold 20`; `redis-cli latency history aof-fsync-always`
+then shows the stalls.
 
 The offered load is two concurrent callers, one per generator process. All
 arms use the same seeded Opus and VP8 input, media rates and 30-second media

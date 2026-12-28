@@ -28,6 +28,7 @@ def local_run():
         reconcile_bins(trace)
         run["events"] = [{"event": {"kind": event}, "sessions": ["a", "b"], "affected": 2, "recorded": 2} for event in CASES[name]]
         run["limits"] = GENERATOR_LIMITS.copy()
+        run["leaks"]["store_keys"] = ["relais:load:0000000:control:{control}", "relais:load:0000000:control:{control}:usage"]
         run["processes"] = [{"calls": [{"call": {"DecryptionFailures": dict(AuthTag=0, Replay=0, Other=0)}}]}] * 2
         counters = {f'relais_store_wire_{kind}_total{{client="{label}"}}': 1 if kind == "commands" else 0
                     for label in ("owners", "frame", "session") for kind in ("commands", "parse_failures")}
@@ -48,6 +49,8 @@ class StoreLoadReport(unittest.TestCase):
     def test_missing_or_invalid_evidence_is_inconclusive(self):
         for change in (lambda d: d["reference"]["redis"].update(appendfsync="everysec"),
                        lambda d: d["reference"].update(addr="192.0.2.1:16461"),
+                       lambda d: d["steps"][3]["run"]["leaks"].pop("store_keys"),
+                       lambda d: d["steps"][4]["run"]["leaks"]["store_keys"].pop(),
                        lambda d: d["steps"][0].update(generator_outcome="saturated"),
                        lambda d: d["steps"][0]["measurement"]["ages"].update(coverage_complete=False),
                        lambda d: d["steps"][0]["measurement"]["store"]["seconds"]["1"].update(reply_bytes=1),

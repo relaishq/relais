@@ -378,5 +378,9 @@ routine retries wait for the next activation.
   reporter, lose acknowledgements and fill the queue. Admission keeps its budget;
   repeated IDs stay stable and incomplete evidence stays visible.
 
-**NOT-RUN — new adapter acceptance, provider failover, idle/wake recovery,
-first-call timing and usage-delivery fault tests.**
+**Results.** The [scale-to-zero section of the guarantee matrix](../guarantees.md#scale-to-zero)
+records what passed on one host: S1 with the durable reference Redis, S3 with the
+same settings and its append file in memory, the other gates with a disposable
+Redis. **NOT-RUN:** another store
+adapter, provider failover, any gate on a hosted deployment, and first-call timing
+against the targets above on real hosts.

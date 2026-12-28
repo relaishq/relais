@@ -11,8 +11,9 @@ sample applies only to its stated workload and topology. Independent machines,
 real cameras and sustained load cannot be inferred from namespace or loopback
 tests.
 
-2026-12-26: v0.7.0 is the current release. No row below records a result of v0.6.0 or
-later yet. The rows do not show two newer results. On v0.5.0, partner acceptance passed
+2026-12-26: v0.7.0 is the current release. Only the rows under [Scale to zero](#scale-to-zero)
+record results of code newer than v0.6.0. The other rows do not show two newer
+results. On v0.5.0, partner acceptance passed
 on AWS with a custom Go agent: a planned move, a worker crash and a drain
 ([#665 result][partner-acceptance]). From v0.5.0, v0.6.0 and v0.6.1 to
 v0.7.0, the [release pair drill][pair-drill] passed with live calls on one machine:
@@ -784,6 +785,78 @@ event.
 | `relais-signal` in the path; separate processes; the real vendor | **NOT-RUN** | None |
 | A model bridge on a real AWS worker; a real firewall; crash takeover over TCP with the real vendor; packet loss on that TCP connection | **NOT-RUN** | None |
 
+## Scale to zero
+
+The scale-to-zero store profile lets all relays, workers and control stop when no
+call exists, and start again for the next call. It is opt-in
+([ADR 0017](adr/0017-scale-to-zero-store-and-control.md)). This table shows what
+passed, in which configuration, and on which revision ([#612][scale-ticket]).
+
+**Every row is a result on one host over loopback. No gate has run on a hosted
+deployment with the profile: every hosted result is unverified.** Control and all
+workers run with `-scale-to-zero-store`, except in the S1 row, which tests the
+store alone. S1 uses a durable Redis with
+[`redis-reference.conf`](../scripts/dev/store-profile/redis-reference.conf). S3 uses
+the same settings, but its append file is in memory: it does not measure a disk. The
+other rows use one disposable Redis without persistence. A lost host and lost
+store data are outside every row.
+
+| Gate | Workers | Result and revision |
+| --- | --- | --- |
+| Every participant stops after the last call; the next call connects | Inbound, dial-out and mixed | **Pass** at [`d3d11446`][scale-ci] |
+| A new call races the stop; the commit reply is lost; control or signaling dies around the commit | Inbound | **Pass** at [`d3d11446`][scale-ci] |
+| After the stop settles, 40 s without a participant process, store command, heartbeat, poll or relay-leg packet; the peak is readable without control | Inbound | **Pass** at [`d3d11446`][scale-ci] |
+| Control is off, the worker and relay run: a blocked usage destination does not stop the first call | Inbound | **Pass** at [`d3d11446`][scale-ci] |
+| Control is off, the worker and relay run: eight first calls at once share one control process | Inbound | **Pass** at [`7b026b7f`][scale-latest-ci] |
+| Control dies during a create, end, move (export, transfer or resume) or operator drain; a worker dies while control is down | Inbound | **Pass** at [`7b026b7f`][scale-latest] |
+| Control dies during a create, end, move (export) or the drain after a NAT change; control and a worker die during a create | Dial-out | **Pass** at [`d3d11446`][scale-gates] |
+| Worker crash with 60 s of consent: 10/10 in each of two cache modes | Dial-out | **Pass** at [`d3d11446`][scale-gates] |
+| Worker crash 20/20 | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| Relay drain 10/10, standby takeover 20/20, relay restart 10/10 with and 10/10 without restored routes, loss of both processes of one relay while a second relay runs, 10 trials in each of two modes | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| Live call through a store stall: 5/5 at each of 5 s, 15 s and 29 s | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| A worker dies while the store does not answer: 5/5 safe takeovers after a 1.5 s stall, 5/5 refusals of the unsafe snapshot after a 5 s stall | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| Store stall of 35 s, longer than the lease: 5/5 end with one counted loss and confirmed cleanup | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| S1: the durable reference store passes the shared contract | None | **Pass** at [`7b026b7f`][scale-latest] |
+| S3: checkpoint age and store traffic with two callers, reference store settings, append file in memory: 2/2 studies on Linux runners. On a runner disk: 3/4 | Inbound | **Pass without a disk** at [`7b026b7f`][scale-latest] |
+| S2: acknowledged writes survive a store failover | None | **Unverified** ([#599][store-failover]) |
+
+**Status:** **Pass for the local gates, S3 without disk cost. The full guarantee is not
+claimed.** That
+claim needs S2 and S3 on the same deployment, revision and settings. The profile
+stays opt-in.
+
+Media, timing and loss limits are the same as without the profile. The [nightly
+workflow][scale-nightly] repeats the fault, control-restart, S1 and S3 jobs. It
+names six process tests that cannot run unchanged with the profile, with the reasons.
+
+**Limits.**
+
+- S3 has little margin. The history churn arm used up to 129,657 of 131,072 bytes
+  per call-second.
+- S3 depends on the disk of the store. With the append file on the runner's disk,
+  three of four studies passed. The fourth had checkpoint age p99 up to 572 ms and
+  snapshot age p99 up to 673 ms, with a limit of 550 ms. No call was lost. In a
+  separate comparison Redis recorded single disk syncs of up to 264 ms, and the
+  ages rose with them. With the file in memory it recorded none above 20 ms, and
+  in four studies every age p99 stayed below 120 ms. (That comparison used a build
+  without #884, so its churn traffic was over the limit.) The nightly study therefore
+  measures Relais and Redis without the disk. A store whose disk often stalls for
+  more than 100 ms can exceed the age limit.
+- S3 needs a quiet machine. On a busy Mac, one study with the profile (local
+  build of `edbce8a5` plus the changes of `1bf7b510`) failed the video move limit in
+  two arms. Four studies without it at `c43327c9` gave one
+  pass, one inconclusive result and two failures. Store traffic and ages passed in
+  all five.
+- One of those six keeps calls up through a control outage with 1, 8 and 32 calls,
+  then moves them and takes them over after the restart. That case was not measured
+  with the profile.
+- The idle-stop tests use a simulated service manager and a short quiet interval.
+- These cases are covered only in parts or with fakes: several first callers after
+  a real idle stop, a crash of activation during the stop, and a full report queue
+  after a real idle stop.
+- An idle stop of real cloud hosts, a managed store and a store failover are not
+  measured.
+
 ## Capacity and soak
 
 **Capacity guarantee:** The cited short LAN sample recovered after one worker
@@ -1282,6 +1355,13 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 [outage-adr]: adr/0008-store-outage-budget.md
 [move-fix-adr]: adr/0009-planned-move-export-replay.md
 [store-stall]: https://github.com/relaishq/relais/issues/95
+[scale-ticket]: https://github.com/relaishq/relais/issues/612
+[scale-ci]: https://github.com/relaishq/relais/actions/runs/52184731318
+[scale-latest-ci]: https://github.com/relaishq/relais/actions/runs/52211778664
+[scale-latest]: https://github.com/relaishq/relais/actions/runs/52211778642
+[scale-gates]: https://github.com/relaishq/relais/actions/runs/52184731374
+[scale-nightly]: https://github.com/relaishq/relais/actions/workflows/scale-to-zero-gates.yml
+[store-failover]: https://github.com/relaishq/relais/issues/599
 [stall-close]: https://github.com/relaishq/relais/issues/95#issuecomment-6126635047
 [expiry-pr]: https://github.com/relaishq/relais/pull/101
 [outage-pr]: https://github.com/relaishq/relais/pull/103
