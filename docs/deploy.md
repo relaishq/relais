@@ -529,7 +529,8 @@ until control holds its lease and completes the rebuild. `rebuild.phase` shows
 and worker discovery errors also log their causes, at most once per second
 for each source. `duration` and `lease_wait` are
 nanoseconds. Create, move, drain and end refuse with HTTP 503 and
-`control_not_ready` before mutation readiness. Heartbeat detection and crash
+`control_not_ready` before mutation readiness. `relais-signal` tells callers to
+[retry the create or the hangup](api_reference.md#calls-while-control-starts) then. Heartbeat detection and crash
 takeover start after rebuild. Once rebuilt, the ordinary no-destination and
 capacity refusals still apply. Established media continues through live workers
 and the relay while control is down; new calls and recovery wait.

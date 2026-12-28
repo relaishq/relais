@@ -115,7 +115,9 @@ duplicate placement values, and noncanonical or encoded call paths are refused.
 Signal never retries mutations. A timeout, lost response, or generic upstream
 error can leave creation or deletion uncertain. Check status and reconcile with
 private control before retrying. A failed response is not proof that no call
-was created. See [the full frontend contract](dev/signal-frontend.md) for limits,
+was created. The exception is a 503 with `Retry-After`: signal knows
+that no call was made, or that the hangup must be repeated. Retry after that
+time, for example [while control restarts](api_reference.md#calls-while-control-starts). See [the full frontend contract](dev/signal-frontend.md) for limits,
 certificate handling, sanitization, and failure cases, and
 [the API reference](api_reference.md) for lower-level test surfaces.
 
