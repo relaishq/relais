@@ -156,8 +156,8 @@ func TestActivationCrashDuringIdleCommit(t *testing.T) {
 }
 
 // The usage queue is full and its destination never answers, before and after
-// the idle commit. The commit still happens, the next call does not wait for
-// the delivery, and the queue keeps every fact.
+// the idle commit. The commit still happens, the next call has media while its
+// control still waits for the destination, and the queue keeps the newest facts.
 func TestPublicCallAfterIdleCommitWithBlockedUsageSink(t *testing.T) {
 	testColdFirstCall(t, "commit-usage")
 }
@@ -377,11 +377,10 @@ func testColdFirstCall(t *testing.T, mode string) {
 	if idle {
 		controlArgs = []string{"-scale-to-zero-store", "-idle-quiet-interval=300ms"}
 	}
-	var requireUsageHeld func(time.Time)
+	var sink *unansweredSink
 	if mode == "commit-usage" {
-		var sinkURL string
-		sinkURL, requireUsageHeld = unansweredUsageSink(t, addr, prefix, admin)
-		controlArgs = append(controlArgs, "-durable-store", "-usage-sink", sinkURL)
+		sink = newUnansweredSink(t, addr, prefix, admin)
+		controlArgs = append(controlArgs, "-durable-store", "-usage-sink", sink.url)
 	}
 	user, password := "wake-"+rand.Text(), rand.Text()
 	wakeHash := prefix + "control:{control}:wake"
@@ -390,6 +389,8 @@ func testColdFirstCall(t *testing.T, mode string) {
 	// Stand in for systemd's idempotent start-unit operation on hosts without
 	// a service manager. A launch for an unreserved generation must fail.
 	var starts atomic.Int32
+	// unreserved counts the refused start requests.
+	var unreserved atomic.Int32
 	// holdControls queues control starts without running them, as systemd
 	// queues a start job; the supervisor's next start request runs it.
 	var holdControls atomic.Bool
@@ -449,7 +450,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 		activationStore = storeProxy.Addr()
 	}
 	var traffic trafficLog
-	if mode == "commit-quiet" {
+	if mode == "commit-quiet" || mode == "commit-activation-crash" {
 		activationStore = newObservedProxy(t, addr, commitHook{}, func(what string) { traffic.add("activation", what) }).Addr()
 	}
 	if mode == "wake-store-blocked-startup" {
@@ -482,6 +483,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	supervisor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		generation, err := admin.HGet(r.Context(), wakeHash, "generation").Result()
 		if err != nil || generation == "" || r.Method != "POST" {
+			unreserved.Add(1)
 			http.Error(w, "unreserved start", http.StatusConflict)
 			return
 		}
@@ -778,6 +780,9 @@ done
 	if checkUsage != nil {
 		checkUsage(dialComplete)
 	}
+	if sink != nil {
+		sink.delivery(t)
+	}
 	if idle {
 		first, count := workerAt()
 		require.Equal(t, 1, count)
@@ -926,7 +931,11 @@ done
 			require.True(t, commitApplied(receive(t, commitReply)), "the commit needs no activation")
 			// The service manager clears the runtime directory of the dead unit.
 			require.NoError(t, os.Remove(socket))
+			restarted := time.Now()
 			startActivation("activate-restarted")
+			// Its first store command after the connection is the supervisor's
+			// read, which finds no generation to start.
+			require.Eventually(t, func() bool { return len(traffic.since(restarted, "activation")) > 0 }, 5*time.Second, 10*time.Millisecond)
 		case "commit-crash":
 			receive(t, atCommit)
 			require.NoError(t, firstControl.Signal(syscall.SIGKILL))
@@ -998,6 +1007,9 @@ done
 				}
 			}
 		}
+		if sink != nil {
+			require.Empty(t, sink.deliveries, "the stopped control tried once")
+		}
 		if committed && !raced {
 			require.Zero(t, admin.HExists(ctx, wakeHash, "generation").Val(), "the commit retired the generation")
 			lease := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
@@ -1048,8 +1060,17 @@ done
 				t.Fatal("the next call did not connect")
 			}
 		}
-		if requireUsageHeld != nil {
-			requireUsageHeld(time.Now())
+		if sink != nil {
+			ended := sink.delivery(t)
+			require.NoError(t, next.SendMedia(wakeCtx, 300*time.Millisecond))
+			audio := next.RelaySnapshot().Track("audio")
+			require.NotNil(t, audio)
+			require.Positive(t, audio.Packets)
+			select {
+			case <-ended:
+				t.Fatal("media did not flow before the usage delivery ended")
+			default:
+			}
 		}
 		second, count := workerAt()
 		require.Equal(t, 2, count)
@@ -1133,6 +1154,12 @@ done
 			requireOwnMedia(t, wakeCtx, c)
 		}
 		requireNoStrandedSession(t, ctx, admin, prefix, 2+len(crowd), abandoned...)
+		if sink != nil {
+			sink.requireRetained(t)
+		}
+		if mode == "commit-activation-crash" {
+			require.Zero(t, unreserved.Load(), "activation asked for a start without a reservation")
+		}
 
 		manager.Stop(false)
 		<-second.Done()

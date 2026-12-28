@@ -273,6 +273,9 @@ func testControlRestartProcesses(t *testing.T, addr string, cluster bool, counts
 				var err error
 				second, err = sys.manager.Start(sys.dir, "control-contender", sys.env, contender...)
 				require.NoError(t, err)
+				waiting, stop := context.WithTimeout(ctx, 10*time.Second)
+				defer stop()
+				require.NoError(t, second.WaitLog(waiting, "phase=waiting_lease"))
 				require.Never(t, func() bool {
 					response, err := silent.Get("http://" + secondHTTP + "/status")
 					if err == nil {
@@ -285,6 +288,9 @@ func testControlRestartProcesses(t *testing.T, addr string, cluster bool, counts
 					t.Fatalf("the contender exited: %v", second.Err())
 				default:
 				}
+				incumbent, err := sys.status()
+				require.NoError(t, err)
+				require.True(t, incumbent.Ready, "the first control keeps its authority")
 			} else {
 				second = sys.start("control-contender", contender...)
 				var competing controlplane.Status
@@ -320,15 +326,15 @@ func testControlRestartProcesses(t *testing.T, addr string, cluster bool, counts
 			sys.assertOwners(t)
 			// Snapshot freshness is provided by live media, not an artificial sleep.
 			sys.kill(sys.workerChildren[1])
-			var last controlplane.Status
+			var last atomic.Pointer[controlplane.Status]
 			defer func() {
 				if t.Failed() {
-					t.Logf("LAST_STATUS %+v", last)
+					t.Logf("LAST_STATUS %+v", last.Load())
 				}
 			}()
 			require.Eventually(t, func() bool {
 				status, err := sys.status()
-				last = status
+				last.Store(&status)
 				if err != nil || len(status.Calls) != count {
 					return false
 				}

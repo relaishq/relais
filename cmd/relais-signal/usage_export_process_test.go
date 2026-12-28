@@ -103,41 +103,63 @@ func seedIdleUsage(t *testing.T, addr, prefix string, admin *redis.Client) *sess
 	return store
 }
 
-// unansweredUsageSink accepts usage deliveries for a full queue and never
-// answers. The returned check requires one delivery per control process, each
-// starting at the oldest retained fact, and that the next call connected
-// before the second delivery ended.
-func unansweredUsageSink(t *testing.T, addr, prefix string, admin *redis.Client) (string, func(time.Time)) {
+// unansweredSink accepts usage deliveries for a full queue and never answers.
+type unansweredSink struct {
+	url        string
+	journal    *sessionstore.Redis
+	deliveries chan chan struct{}
+}
+
+func newUnansweredSink(t *testing.T, addr, prefix string, admin *redis.Client) *unansweredSink {
 	t.Helper()
-	journal := seedIdleUsage(t, addr, prefix, admin)
-	ended := make(chan time.Time, 8)
+	s := &unansweredSink{journal: seedIdleUsage(t, addr, prefix, admin), deliveries: make(chan chan struct{}, 4)}
 	sink := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		var batch sessionstore.UsageBatch
 		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
 			t.Error(err)
 			return
 		}
-		if batch.After != 0 || batch.Through == 0 {
-			t.Errorf("usage batch after=%d through=%d", batch.After, batch.Through)
+		if batch.After != 0 || len(batch.Events) != 64 {
+			t.Errorf("usage batch after=%d events=%d", batch.After, len(batch.Events))
+		}
+		ended := make(chan struct{})
+		defer close(ended)
+		select {
+		case s.deliveries <- ended:
+		default:
+			t.Error("unexpected usage delivery")
+			return
 		}
 		<-r.Context().Done()
-		ended <- time.Now()
 	}))
 	t.Cleanup(sink.Close)
-	return sink.URL, func(connected time.Time) {
-		t.Helper()
-		for i := range 2 {
-			select {
-			case end := <-ended:
-				if i == 1 {
-					require.True(t, connected.Before(end), "the next call waited for the usage delivery")
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatalf("usage delivery %d did not end", i+1)
-			}
-		}
-		report, err := journal.UsagePeak(t.Context(), true)
-		require.NoError(t, err)
-		require.Zero(t, report.Delivery.Acknowledged)
+	s.url = sink.URL
+	return s
+}
+
+// delivery waits for the next delivery and returns a channel that closes when
+// the sender gives up.
+func (s *unansweredSink) delivery(t *testing.T) <-chan struct{} {
+	t.Helper()
+	select {
+	case ended := <-s.deliveries:
+		return ended
+	case <-time.After(10 * time.Second):
+		t.Fatal("control did not try to deliver usage")
+		panic("unreachable")
 	}
+}
+
+// requireRetained checks the full queue after two calls. Each call added an
+// admission and an end, so the four oldest facts gave way and show as a gap.
+func (s *unansweredSink) requireRetained(t *testing.T) {
+	t.Helper()
+	report, err := s.journal.UsagePeak(t.Context(), true)
+	require.NoError(t, err)
+	require.True(t, report.Current.Complete)
+	require.Equal(t, 1, *report.Current.Peak)
+	require.Zero(t, report.Delivery.Acknowledged)
+	require.EqualValues(t, 5, report.Delivery.OldestRetained)
+	require.Equal(t, &sessionstore.UsageRange{First: 1, Last: 4}, report.Delivery.PendingGap)
+	require.Empty(t, s.deliveries, "one delivery per control process")
 }
