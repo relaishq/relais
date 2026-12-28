@@ -157,6 +157,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: scale-to-zero-reference-${{ matrix.check }}
+          if-no-files-found: error
           path: |
             bin/qualification.json
             bin/store-load-*/raw*.json

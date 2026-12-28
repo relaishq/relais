@@ -1232,7 +1232,7 @@ the run. Allow about six minutes plus build time.
 Use a quiet machine. On a busy one the callers send late, and the move and
 takeover times say nothing about the store. The verdict is then often
 inconclusive, but it can also be a failure. `scale-to-zero-gates.yml` runs the
-study every night on a dedicated Linux runner.
+study every night, each time on a fresh GitHub-hosted Ubuntu runner.
 
 The offered load is two concurrent callers, one per generator process. All
 arms use the same seeded Opus and VP8 input, media rates and 30-second media
