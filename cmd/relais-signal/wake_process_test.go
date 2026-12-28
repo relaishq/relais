@@ -142,6 +142,26 @@ func TestPublicCallAfterMixedPoolIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit-mixed")
 }
 
+// Eight callers reserve at once after everything stopped. They share one new
+// control process, one relaunch of each member, and each gets its own media.
+func TestSimultaneousCallsAfterIdleCommit(t *testing.T) {
+	testColdFirstCall(t, "commit-crowd")
+}
+
+// Activation is killed while control's commit waits at the proxy. The commit
+// needs no activation and applies. The restarted activation starts nothing on
+// its own, and the next call starts a new generation.
+func TestActivationCrashDuringIdleCommit(t *testing.T) {
+	testColdFirstCall(t, "commit-activation-crash")
+}
+
+// The usage queue is full and its destination never answers, before and after
+// the idle commit. The commit still happens, the next call does not wait for
+// the delivery, and the queue keeps every fact.
+func TestPublicCallAfterIdleCommitWithBlockedUsageSink(t *testing.T) {
+	testColdFirstCall(t, "commit-usage")
+}
+
 // After the commit, the deployment stays silent for longer than every periodic
 // activity: no participant process, store command, heartbeat, poll or relay-leg
 // packet. The retained peak stays readable, and the next call still connects.
@@ -357,6 +377,12 @@ func testColdFirstCall(t *testing.T, mode string) {
 	if idle {
 		controlArgs = []string{"-scale-to-zero-store", "-idle-quiet-interval=300ms"}
 	}
+	var requireUsageHeld func(time.Time)
+	if mode == "commit-usage" {
+		var sinkURL string
+		sinkURL, requireUsageHeld = unansweredUsageSink(t, addr, prefix, admin)
+		controlArgs = append(controlArgs, "-durable-store", "-usage-sink", sinkURL)
+	}
 	user, password := "wake-"+rand.Text(), rand.Text()
 	wakeHash := prefix + "control:{control}:wake"
 	require.NoError(t, admin.Do(ctx, "ACL", "SETUSER", user, "on", ">"+password, "~"+wakeHash, "+ping", "+hello", "+eval", "+evalsha", "+time", "+hgetall", "+hget", "+hmget", "+hset", "+hsetnx", "+hdel", "(+hexists ~"+prefix+"control:{control}:creates)").Err())
@@ -391,7 +417,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	}
 	var hook commitHook
 	switch mode {
-	case "commit-before", "commit-signal-crash-before":
+	case "commit-before", "commit-signal-crash-before", "commit-activation-crash":
 		hook.before = func(args []string) bool { atCommit <- args; return waitRelease() }
 	case "commit-crash":
 		hook.before = func(args []string) bool { atCommit <- args; waitRelease(); return false }
@@ -547,9 +573,13 @@ done
 	if relayIdle {
 		activateArgs = append(activateArgs, "-idle-relay=a", "-idle-relay=b")
 	}
-	_, err = manager.Start(dir, "activate", []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "RELAIS_REDIS_ADDR=" + activationStore, "RELAIS_REDIS_PREFIX=" + prefix, "RELAIS_REDIS_USERNAME=" + user, "RELAIS_REDIS_PASSWORD=" + password}, activateArgs...)
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { _, err := os.Stat(socket); return err == nil }, 5*time.Second, 20*time.Millisecond)
+	startActivation := func(name string) *clusterprocess.Child {
+		child, err := manager.Start(dir, name, []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "RELAIS_REDIS_ADDR=" + activationStore, "RELAIS_REDIS_PREFIX=" + prefix, "RELAIS_REDIS_USERNAME=" + user, "RELAIS_REDIS_PASSWORD=" + password}, activateArgs...)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { _, err := os.Stat(socket); return err == nil }, 5*time.Second, 20*time.Millisecond)
+		return child
+	}
+	activator := startActivation("activate")
 	signalAddr, err := clusterprocess.FreeTCP()
 	require.NoError(t, err)
 	roots := x509.NewCertPool()
@@ -692,16 +722,19 @@ done
 	defer stop()
 	call := retried
 	var crowd []*callharness.Call
-	if mode == "cold-crowd" {
-		// Control starts only after all eight callers have reserved.
+	// dialCrowd starts control only after all eight callers have reserved.
+	dialCrowd := func(ctx context.Context) []*callharness.Call {
+		unitMu.Lock()
+		before := launches
+		unitMu.Unlock()
 		holdControls.Store(true)
 		reserved := make(chan int, 1)
 		go func() {
 			count := 0
-			for count < 8 && dialCtx.Err() == nil {
+			for count < 8 && ctx.Err() == nil {
 				time.Sleep(20 * time.Millisecond)
 				count = 0
-				for _, field := range admin.HKeys(dialCtx, wakeHash).Val() {
+				for _, field := range admin.HKeys(ctx, wakeHash).Val() {
 					if strings.HasPrefix(field, "request:") {
 						count++
 					}
@@ -710,11 +743,15 @@ done
 			holdControls.Store(false)
 			reserved <- count
 		}()
-		crowd = dialTogether(t, dialCtx, h, 8)
+		calls := dialTogether(t, ctx, h, 8)
 		require.Equal(t, 8, receive(t, reserved))
 		unitMu.Lock()
-		require.Equal(t, 1, launches, "one control process served every first caller")
-		unitMu.Unlock()
+		defer unitMu.Unlock()
+		require.Equal(t, before+1, launches, "one control process served every first caller")
+		return calls
+	}
+	if mode == "cold-crowd" {
+		crowd = dialCrowd(dialCtx)
 		call, crowd = crowd[0], crowd[1:]
 	}
 	if call == nil {
@@ -736,14 +773,7 @@ done
 	require.Zero(t, report.Tracks[0].UnmatchedPayloads)
 	require.Zero(t, report.DecryptionFailures.Total())
 	for _, other := range crowd {
-		require.NotEqual(t, call.SessionID(), other.SessionID())
-		require.NoError(t, other.SendMedia(ctx, 300*time.Millisecond))
-		report, err := other.Hangup(ctx)
-		require.NoError(t, err)
-		require.Len(t, report.Tracks, 1)
-		require.Positive(t, report.Tracks[0].Packets)
-		require.Zero(t, report.Tracks[0].UnmatchedPayloads)
-		require.Zero(t, report.DecryptionFailures.Total())
+		requireOwnMedia(t, ctx, other)
 	}
 	if checkUsage != nil {
 		checkUsage(dialComplete)
@@ -888,6 +918,15 @@ done
 			}))
 			close(release)
 			startSignal("signal-restarted")
+		case "commit-activation-crash":
+			receive(t, atCommit)
+			require.NoError(t, activator.Signal(syscall.SIGKILL))
+			<-activator.Done()
+			close(release)
+			require.True(t, commitApplied(receive(t, commitReply)), "the commit needs no activation")
+			// The service manager clears the runtime directory of the dead unit.
+			require.NoError(t, os.Remove(socket))
+			startActivation("activate-restarted")
 		case "commit-crash":
 			receive(t, atCommit)
 			require.NoError(t, firstControl.Signal(syscall.SIGKILL))
@@ -993,16 +1032,24 @@ done
 				require.EqualValues(t, 1, starts.Load())
 			}
 		}
-		if !dialing {
-			dialNext()
-		}
 		var next *callharness.Call
-		select {
-		case d := <-nextCall:
-			require.NoError(t, d.err)
-			next = d.call
-		case <-wakeCtx.Done():
-			t.Fatal("the next call did not connect")
+		if mode == "commit-crowd" {
+			crowd = dialCrowd(wakeCtx)
+			next, crowd = crowd[0], crowd[1:]
+		} else {
+			if !dialing {
+				dialNext()
+			}
+			select {
+			case d := <-nextCall:
+				require.NoError(t, d.err)
+				next = d.call
+			case <-wakeCtx.Done():
+				t.Fatal("the next call did not connect")
+			}
+		}
+		if requireUsageHeld != nil {
+			requireUsageHeld(time.Now())
 		}
 		second, count := workerAt()
 		require.Equal(t, 2, count)
@@ -1082,14 +1129,10 @@ done
 			}
 			require.False(t, exited(second), "a late stop stopped the relaunched worker")
 		}
-		require.NoError(t, next.SendMedia(wakeCtx, 300*time.Millisecond))
-		returned, err := next.Hangup(wakeCtx)
-		require.NoError(t, err)
-		require.Len(t, returned.Tracks, 1)
-		require.Positive(t, returned.Tracks[0].Packets)
-		require.Zero(t, returned.Tracks[0].UnmatchedPayloads)
-		require.Zero(t, returned.DecryptionFailures.Total())
-		requireNoStrandedSession(t, ctx, admin, prefix, 2, abandoned...)
+		for _, c := range append(crowd, next) {
+			requireOwnMedia(t, wakeCtx, c)
+		}
+		requireNoStrandedSession(t, ctx, admin, prefix, 2+len(crowd), abandoned...)
 
 		manager.Stop(false)
 		<-second.Done()
@@ -1247,6 +1290,18 @@ func dialTogether(t *testing.T, ctx context.Context, h *callharness.Harness, cou
 	}
 	require.Len(t, ids, count)
 	return calls
+}
+
+// requireOwnMedia sends media, ends the call and requires only its own packets back.
+func requireOwnMedia(t *testing.T, ctx context.Context, c *callharness.Call) {
+	t.Helper()
+	require.NoError(t, c.SendMedia(ctx, 300*time.Millisecond))
+	report, err := c.Hangup(ctx)
+	require.NoError(t, err)
+	require.Len(t, report.Tracks, 1)
+	require.Positive(t, report.Tracks[0].Packets)
+	require.Zero(t, report.Tracks[0].UnmatchedPayloads)
+	require.Zero(t, report.DecryptionFailures.Total())
 }
 
 func receive[T any](t *testing.T, ch <-chan T) T {

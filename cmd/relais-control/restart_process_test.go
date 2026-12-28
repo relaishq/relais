@@ -264,21 +264,44 @@ func testControlRestartProcesses(t *testing.T, addr string, cluster bool, counts
 			defer func() { stopFlow(); flow.Wait() }()
 			// A separate control cannot acquire authority or mutate while first lives.
 			secondHTTP := sys.ports.reserve(t, "tcp")
-			second := sys.start("control-contender", filepath.Join(bin, "relais-control"), "-http", secondHTTP, "-relay", "http://"+sys.relay, "-worker", "0="+sys.workerURLs[0], "-worker", "1="+sys.workerURLs[1])
-			var competing controlplane.Status
-			require.NoError(t, privateapi.Do(ctx, http.DefaultClient, "http://"+secondHTTP, http.MethodGet, "/status", nil, &competing, controlplane.RemoteErrors))
-			require.Never(t, func() bool {
-				var status controlplane.Status
-				err := privateapi.Do(ctx, http.DefaultClient, "http://"+secondHTTP, http.MethodGet, "/status", nil, &status, controlplane.RemoteErrors)
-				return err != nil || status.Ready
-			}, controlplane.ControlLeaseTTL+500*time.Millisecond, 50*time.Millisecond)
-			require.Equal(t, "waiting_lease", competing.Rebuild.Phase)
-			for _, path := range []string{"/calls/" + calls[0].SessionID() + "/move", "/workers/0/drain"} {
-				err := privateapi.Do(ctx, http.DefaultClient, "http://"+secondHTTP, http.MethodPost, path, nil, nil, controlplane.RemoteErrors)
+			contender := []string{filepath.Join(bin, "relais-control"), "-http", secondHTTP, "-relay", "http://" + sys.relay, "-worker", "0=" + sys.workerURLs[0], "-worker", "1=" + sys.workerURLs[1]}
+			var second *clusterprocess.Child
+			if os.Getenv("RELAIS_TEST_STORE_PROFILE") == "1" {
+				// With the profile, control answers no request before it holds the lease.
+				silent := &http.Client{Timeout: 200 * time.Millisecond, Transport: &http.Transport{DisableKeepAlives: true}}
+				sys.ports.handover(t, contender)
+				var err error
+				second, err = sys.manager.Start(sys.dir, "control-contender", sys.env, contender...)
+				require.NoError(t, err)
+				require.Never(t, func() bool {
+					response, err := silent.Get("http://" + secondHTTP + "/status")
+					if err == nil {
+						_ = response.Body.Close()
+					}
+					return err == nil
+				}, controlplane.ControlLeaseTTL+500*time.Millisecond, 50*time.Millisecond)
+				select {
+				case <-second.Done():
+					t.Fatalf("the contender exited: %v", second.Err())
+				default:
+				}
+			} else {
+				second = sys.start("control-contender", contender...)
+				var competing controlplane.Status
+				require.NoError(t, privateapi.Do(ctx, http.DefaultClient, "http://"+secondHTTP, http.MethodGet, "/status", nil, &competing, controlplane.RemoteErrors))
+				require.Never(t, func() bool {
+					var status controlplane.Status
+					err := privateapi.Do(ctx, http.DefaultClient, "http://"+secondHTTP, http.MethodGet, "/status", nil, &status, controlplane.RemoteErrors)
+					return err != nil || status.Ready
+				}, controlplane.ControlLeaseTTL+500*time.Millisecond, 50*time.Millisecond)
+				require.Equal(t, "waiting_lease", competing.Rebuild.Phase)
+				for _, path := range []string{"/calls/" + calls[0].SessionID() + "/move", "/workers/0/drain"} {
+					err := privateapi.Do(ctx, http.DefaultClient, "http://"+secondHTTP, http.MethodPost, path, nil, nil, controlplane.RemoteErrors)
+					require.ErrorIs(t, err, agentv2.ErrControlNotReady)
+				}
+				err := privateapi.Do(ctx, http.DefaultClient, "http://"+secondHTTP, http.MethodDelete, "/calls/"+calls[0].SessionID(), nil, nil, controlplane.RemoteErrors)
 				require.ErrorIs(t, err, agentv2.ErrControlNotReady)
 			}
-			err := privateapi.Do(ctx, http.DefaultClient, "http://"+secondHTTP, http.MethodDelete, "/calls/"+calls[0].SessionID(), nil, nil, controlplane.RemoteErrors)
-			require.ErrorIs(t, err, agentv2.ErrControlNotReady)
 			sys.kill(second)
 			downStart := time.Now()
 			sys.kill(sys.controlChild)

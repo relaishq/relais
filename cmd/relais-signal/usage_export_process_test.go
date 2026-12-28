@@ -102,3 +102,42 @@ func seedIdleUsage(t *testing.T, addr, prefix string, admin *redis.Client) *sess
 	require.NoError(t, admin.HSet(ctx, prefix+"control:{control}:usage", fields).Err())
 	return store
 }
+
+// unansweredUsageSink accepts usage deliveries for a full queue and never
+// answers. The returned check requires one delivery per control process, each
+// starting at the oldest retained fact, and that the next call connected
+// before the second delivery ended.
+func unansweredUsageSink(t *testing.T, addr, prefix string, admin *redis.Client) (string, func(time.Time)) {
+	t.Helper()
+	journal := seedIdleUsage(t, addr, prefix, admin)
+	ended := make(chan time.Time, 8)
+	sink := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var batch sessionstore.UsageBatch
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			t.Error(err)
+			return
+		}
+		if batch.After != 0 || batch.Through == 0 {
+			t.Errorf("usage batch after=%d through=%d", batch.After, batch.Through)
+		}
+		<-r.Context().Done()
+		ended <- time.Now()
+	}))
+	t.Cleanup(sink.Close)
+	return sink.URL, func(connected time.Time) {
+		t.Helper()
+		for i := range 2 {
+			select {
+			case end := <-ended:
+				if i == 1 {
+					require.True(t, connected.Before(end), "the next call waited for the usage delivery")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("usage delivery %d did not end", i+1)
+			}
+		}
+		report, err := journal.UsagePeak(t.Context(), true)
+		require.NoError(t, err)
+		require.Zero(t, report.Delivery.Acknowledged)
+	}
+}
