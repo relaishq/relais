@@ -193,7 +193,8 @@ The separate `netns-network-profiles` matrix still runs only nightly/manual.
 
 The separate `scale-to-zero-gates.yml` workflow repeats the process gates with the
 scale-to-zero store profile on: store outages, worker crashes, relay drain,
-standby, restart and process loss, and the dial-out fault matrix. Its custom-worker,
+standby, restart and process loss, the dial-out fault matrix, and control
+restarts during call operations. Its custom-worker,
 model-bridge, replenishment and network-namespace drills are not repeated. `make build` first, then
 `scripts/ci/store_profile_binaries.sh` puts launchers in `bin/` that add
 `-scale-to-zero-store` to control and every worker. The drivers, tests and

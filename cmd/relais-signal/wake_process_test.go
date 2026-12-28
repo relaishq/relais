@@ -323,7 +323,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	target, err := url.Parse("http://" + control)
 	require.NoError(t, err)
 	workerArgs := []string{filepath.Join(dir, "relais-worker"), "-name", "0", "-control", target.String(), "-http", "127.0.0.1:0", "-media", "127.0.0.1:0", "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off"}
-	if export || idle {
+	if export || idle || mode == "cold-crowd" {
 		workerArgs = append(workerArgs, "-scale-to-zero-store")
 	}
 	var workerURL, workerMedia string
@@ -343,6 +343,9 @@ func testColdFirstCall(t *testing.T, mode string) {
 		workerArgs = append(workerArgs, "-connect=dial-out")
 	}
 	var controlArgs []string
+	if mode == "cold-crowd" {
+		controlArgs = []string{"-scale-to-zero-store"}
+	}
 	var checkUsage func(time.Time)
 	admin := redis.NewClient(&redis.Options{Addr: addr})
 	defer func() { _ = admin.Close() }()

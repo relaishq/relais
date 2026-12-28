@@ -66,6 +66,11 @@ func restartBinaries(t *testing.T) string {
 		out, err := command.CombinedOutput()
 		require.NoError(t, err, "%s", out)
 	}
+	// The same tests, with the scale-to-zero store profile on control and workers.
+	if os.Getenv("RELAIS_TEST_STORE_PROFILE") == "1" {
+		out, err := exec.CommandContext(ctx, "../../scripts/ci/store_profile_binaries.sh", bin).CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
 	return bin
 }
 func newRestartProcesses(t *testing.T, ctx context.Context, bin, redisAddr string, cluster bool) *restartProcesses {

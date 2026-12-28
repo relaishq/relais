@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gate: [store-outage, worker-crash, relay-drain, relay-standby, relay-restart, relay-loss, dial-out, dial-out-consent]
+        gate: [store-outage, worker-crash, relay-drain, relay-standby, relay-restart, relay-loss, dial-out, dial-out-consent, control-restart]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -101,6 +101,19 @@ jobs:
             dial-out-consent)
               dial_out -count=10 -timeout 35m -run '^TestDialOutProcessFullConsent$'
               ;;
+            control-restart)
+              # Not applicable with the profile. Control answers status only
+              # after it holds the lease, but the first four tests query a
+              # control that still waits. The fifth claims the lease through a
+              # store that has no usage window. The cluster test needs a cluster.
+              python3 scripts/dev/with-redis.py env RELAIS_TEST_STORE_PROFILE=1 \
+                RELAIS_TEST_REDIS_REQUIRE=1 go test -v -count=1 -timeout 20m \
+                -run '^Test.*Processes$' \
+                -skip '^Test(ControlRestart|ControlRestartSplit|SupervisedControl|SupervisedLaunchersRace|ControlGracefulStopRetainsLeaseForHandlers|ClusterControlRestart)Processes$' \
+                ./cmd/relais-control/ | tee bin/control-restart.log
+              grep -q '^--- PASS: TestSupervisedControlInterruptedOperationsProcesses' bin/control-restart.log
+              if grep -- '--- SKIP' bin/control-restart.log; then exit 1; fi
+              ;;
             *) echo "unknown gate $GATE" >&2; exit 1 ;;
           esac
       - name: Upload failure logs
@@ -114,6 +127,7 @@ jobs:
             bin/dial-out-matrix-*
             bin/dial-out-process-*
             bin/dial-out-activation-*
+            bin/control-restart.log
 
   # The durable reference store on a fresh primary: its full qualification, and
   # two complete load studies. Every study must pass; none is repeated.
