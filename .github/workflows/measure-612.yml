@@ -1,0 +1,51 @@
+name: Measure 612
+on:
+  push:
+    branches: [ measure/612-disk ]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [ disk-1, disk-2, disk-3, disk-4, disk-5, disk-6, memory-1, memory-2, memory-3, memory-4 ]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: ./.github/actions/ubuntu-packages
+        with:
+          packages: redis-server ffmpeg
+      - name: Study
+        env:
+          RUN: ${{ matrix.run }}
+          RELAIS_TEST_REDIS_ADDR: 127.0.0.1:16461
+          GOFLAGS: -tags=noasm
+        shell: bash
+        run: |
+          make build > /dev/null
+          case "$RUN" in disk-*) dir=$(mktemp -d) ;; *) dir=$(mktemp -d /dev/shm/redis-XXXX) ;; esac
+          df "$dir" | tail -1
+          redis-server scripts/dev/store-profile/redis-reference.conf --port 16461 --dir "$dir" --latency-monitor-threshold 20 --daemonize yes
+          sleep 1
+          make measure-store-load || true
+          echo "LATEST"; redis-cli -p 16461 latency latest
+          for e in aof-fsync-always aof-write aof-write-alone command fast-command; do echo "EVENT $RUN $e $(redis-cli -p 16461 latency history $e | tr '\n' ' ')"; done
+          python3 - <<'PY'
+          import glob, json, os
+          raw = json.load(open(glob.glob("bin/store-load-*/raw.json")[0])); v = json.load(open(glob.glob("bin/store-load-*/raw.verdict.json")[0]))
+          for s, st in zip(v["steps"], raw["steps"]):
+              forced = [p["last_metrics"].get("relais_worker_agent_forced_checkpoint_max_nanoseconds", 0) / 1e6 for p in st["run"]["telemetry"]["processes"] if p.get("last_metrics")]
+              print("ARM", os.environ["RUN"], v["verdict"], s["scenario"], s["verdict"], s["failures"], {k: round(x) for k, x in s["ages"].items() if k.endswith("_ms")}, "forced_ms", round(max(forced or [0])), "setup", st["measurement"].get("setup_finished_at"))
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: study-${{ matrix.run }}
+          path: bin/store-load-*/raw*.json
+          retention-days: 7
