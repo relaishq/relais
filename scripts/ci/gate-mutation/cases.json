@@ -8357,5 +8357,27 @@
     "Test": "TestCallerStopReadKeepsRestoreReserve",
     "Marker": "stop read can use the restore reserve",
     "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-late-recovery-continues",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": "if stopped != nil && !g.unknown && code(err) != \"known-call-loss\" {",
+    "New": "if stopped != nil && !g.unknown && code(err) != \"known-call-loss\" && !test(r) {",
+    "Test": "TestCallerStopWinsOverLateRecovery/recovered",
+    "Marker": "late status replaced the caller stop",
+    "Package": "./internal/operatorgates"
+  },
+  {
+    "ID": "caller-stopped-late-refusal-wins",
+    "File": "internal/operatorgates/procedure.go",
+    "Function": "waitStep",
+    "Receiver": "procedure",
+    "Old": "if stopped != nil && !g.unknown && code(err) != \"known-call-loss\" {",
+    "New": "if stopped != nil && err == nil {",
+    "Test": "TestCallerStopWinsOverLateRecovery/refused",
+    "Marker": "late status replaced the caller stop",
+    "Package": "./internal/operatorgates"
   }
 ]

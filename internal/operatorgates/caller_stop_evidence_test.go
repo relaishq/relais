@@ -281,6 +281,42 @@ type deadlineBroker struct {
 
 func (b deadlineBroker) CheckStopped(ctx context.Context) error { b.check(ctx); return nil }
 
+// The read after the stop may show a finished takeover or be refused. The gate
+// must then feed nothing to the stopped caller, and must restore the worker.
+func TestCallerStopWinsOverLateRecovery(t *testing.T) {
+	for _, last := range []string{"recovered", "refused"} {
+		t.Run(last, func(t *testing.T) {
+			c, r, stop, _ := restartCluster(t, "restart-takeover", func(int, *controlplane.Status) {})
+			hidden, wait := c.g.p.Step, c.g.p.Wait
+			current, polls, recovered := "", 0, false
+			c.g.p.Wait = func(p string) { current = p; wait(p) }
+			c.g.p.Step = func(ctx context.Context, op, slot string, end time.Duration, extra ProcessExtra) (StepResult, error) {
+				if op != "status" || current != "restart-takeover" {
+					return c.step(ctx, op, slot, end, extra)
+				}
+				polls++
+				if polls == 1 {
+					stop()
+					return hidden(ctx, op, slot, end, extra)
+				}
+				if last == "refused" {
+					return StepResult{}, fault("deadline-before-submission")
+				}
+				out, err := c.step(ctx, op, slot, end, extra)
+				recovered = recovered || len(out.Status.Takeovers) > 0
+				return out, err
+			}
+			out := runProcessGate(context.Background(), operator.ControlRestart, c.g)
+			if out.ProcedureReason != "precondition-failed:caller" || out.Status != operator.Inconclusive || recovered != (last == "recovered") {
+				t.Fatalf("late status replaced the caller stop: recovered %v polls %d result %+v", recovered, polls, out)
+			}
+			if r.Broker.Fence.Latched() || c.dead["w1"] || c.dead["w2"] {
+				t.Fatalf("caller stop lost worker restoration: dead %v", c.dead)
+			}
+		})
+	}
+}
+
 func TestCallerStopReadKeepsRestoreReserve(t *testing.T) {
 	c, _, _, _ := restartCluster(t, "control-reconstructed", func(int, *controlplane.Status) {})
 	reads := 0

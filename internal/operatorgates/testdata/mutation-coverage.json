@@ -788,7 +788,9 @@
     "caller-stopped-restart-takeover-polls-deadline",
     "caller-stopped-interrupts-replacement",
     "caller-stopped-hides-call-loss",
-    "caller-stopped-read-uses-restore-reserve"
+    "caller-stopped-read-uses-restore-reserve",
+    "caller-stopped-late-recovery-continues",
+    "caller-stopped-late-refusal-wins"
   ],
   "killed": [
     {
@@ -6375,6 +6377,18 @@
     {
       "id": "caller-stopped-read-uses-restore-reserve",
       "test": "TestCallerStopReadKeepsRestoreReserve",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-late-recovery-continues",
+      "test": "TestCallerStopWinsOverLateRecovery/recovered",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-late-refusal-wins",
+      "test": "TestCallerStopWinsOverLateRecovery/refused",
       "package": "./internal/operatorgates",
       "evidence": "killed"
     }
