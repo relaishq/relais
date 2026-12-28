@@ -32,7 +32,8 @@ of an in-flight command, including stalled connections and failover queues.
 Metadata and worker indexes expire, while the single global epoch counter is
 retained. Do not reset that counter or reuse a cleared namespace with old
 workers or commands still alive. Persistence, eviction and failover durability
-remain deployment concerns outside this prototype.
+belong to the deployment. Control does a [limited check](#store-check-at-control-startup)
+of them when it starts.
 
 IndexGrace also defaults to five minutes and must exceed the two-second
 transition command limit. Index entries use Redis-clock publication scores;
@@ -1164,6 +1165,29 @@ Fault tests cover dropped replies, failed settlement, delayed commands and
 snapshot replay. Encryption tests scan all keys for synthetic DTLS/SRTP secret
 fixtures in raw and base64 forms. `TestLeaseOperationLatency` logs local p50/p99
 API latency from 100 samples; these are not production network measurements.
+
+### Store check at control startup
+
+At each start, control asks every primary for `INFO`, `CONFIG GET maxmemory-policy` and
+`CONFIG GET *append*`, within one second in total. It logs one `store guarantee level=` line and shows the result as
+`store_requirements` in private `GET /status`. The levels follow
+[ADR 0017](../adr/0017-scale-to-zero-store-and-control.md#required-at-both-levels).
+
+| `level` | Meaning |
+| --- | --- |
+| `no-known-gap` | The settings show no eviction, a primary, every write synced to disk, and no connected replica. This is not proof of the full guarantee. |
+| `weaker-during-failover` | A crash or failover of the store can lose acknowledged writes. Calls with a move, takeover or create at that moment can glitch or drop. |
+| `unsupported` | The store evicts state, or the address is a replica. Control **refuses to start** when eviction is on. |
+| `unverified` | The store refused or hid a setting. Ask the provider, or use its own API. |
+
+Each of `eviction`, `primary_role` and `durability` has a `state` (`met`, `not-met` or `unverified`)
+and a `detail`. The worst primary decides. A refused read is never
+`met`, and a known gap decides before a hidden setting, also for the `level`.
+
+The check reads settings once, so it does not see a later change. At every level these
+points stay open: that a proxy sends each command to the primary, that a disconnected
+replica is not promoted, the clock skew across a failover, and latency under load. A service can have a durability that Redis settings do not show; its
+state is then `not-met` or `unverified`.
 
 ### Qualify the reference store
 

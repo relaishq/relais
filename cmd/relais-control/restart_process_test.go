@@ -29,6 +29,7 @@ import (
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -162,7 +163,8 @@ func (s *restartProcesses) waitReady() {
 	s.t.Helper()
 	require.Eventually(s.t, func() bool {
 		status, err := s.status()
-		return err == nil && status.Ready && (os.Getenv("RELAIS_TEST_CONTROL_BINARY") != "" || status.Rebuild != nil && status.Rebuild.Phase == "ready")
+		return err == nil && status.Ready && (os.Getenv("RELAIS_TEST_CONTROL_BINARY") != "" || status.Rebuild != nil && status.Rebuild.Phase == "ready" &&
+			status.StoreRequirements != nil && status.StoreRequirements.Eviction.State == sessionstore.RequirementMet)
 	}, 12*time.Second, 20*time.Millisecond)
 }
 func (s *restartProcesses) kill(child *clusterprocess.Child) {

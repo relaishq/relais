@@ -1249,6 +1249,8 @@ type Status struct {
 	Ready            bool               `json:"ready"`
 	Pool             PoolSample         `json:"pool"`
 	SessionStoreKeys KeyInventoryStatus `json:"session_store_keys"`
+	// StoreRequirements is the check control made when it started.
+	StoreRequirements *sessionstore.Requirements `json:"store_requirements,omitempty"`
 }
 
 // Status lists live calls and reconciles definitive ownership loss.
@@ -1261,7 +1263,7 @@ func (p *Plane) Status(ctx context.Context) (Status, error) {
 		workers = append(workers, w)
 	}
 	// Copy registry flags here; metadata uses its own brief lock below.
-	status := Status{SessionStoreKeys: inventory, Workers: []WorkerStatus{}, Calls: []CallStatus{}, Takeovers: p.recentTakeovers(), LostCount: p.lostCount}
+	status := Status{SessionStoreKeys: inventory, StoreRequirements: p.config.StoreRequirements, Workers: []WorkerStatus{}, Calls: []CallStatus{}, Takeovers: p.recentTakeovers(), LostCount: p.lostCount}
 	for _, w := range workers {
 		knowledge := w.observation.knowledge()
 		worker := WorkerStatus{Link: p.linkStatusLocked(w), Name: w.name, Address: w.addr, Draining: knowledge.draining, Dead: knowledge.dead, LivenessUnknown: knowledge.livenessUnknown, Recovering: knowledge.recovering, LastHeartbeat: knowledge.lastHeartbeat}

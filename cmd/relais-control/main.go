@@ -189,6 +189,13 @@ func run() error {
 			return err
 		}
 	}
+	requirements := store.Requirements(ctx)
+	log.Printf("store guarantee level=%s eviction=%s (%s) primary-role=%s (%s) durability=%s (%s)", requirements.Level,
+		requirements.Eviction.State, requirements.Eviction.Detail, requirements.PrimaryRole.State, requirements.PrimaryRole.Detail,
+		requirements.Durability.State, requirements.Durability.Detail)
+	if requirements.Eviction.State == sessionstore.RequirementNotMet {
+		return fmt.Errorf("the store evicts state (%s); set maxmemory-policy=noeviction", requirements.Eviction.Detail)
+	}
 	r := relays[0].remote
 	frames, err := storeConfig.OpenFrames(ctx)
 	if err != nil {
@@ -208,7 +215,7 @@ func run() error {
 	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
 		CarrierPreSwitch: *carrierPreSwitch, CarrierOuter: *carrierOuter, CarrierReleaseGrace: *carrierGrace, CarrierMaxLifetime: *carrierMaxLifetime, CarrierCredentials: provider, CarrierWorker: *carrierWorker, UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
 		IdleQuietInterval: *idleQuiet, IdleClockMargin: *idleMargin, Generation: *generation, WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
-		Failures: failures,
+		Failures: failures, StoreRequirements: &requirements,
 	})
 	if provider != nil && (len(relays) != 1 || relays[0].id == "") {
 		return errors.New("cold carrier handover requires one named -relay matching the deployment relay slot")

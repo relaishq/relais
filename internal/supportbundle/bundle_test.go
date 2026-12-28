@@ -86,8 +86,9 @@ func fakeControl(t *testing.T, statusSecret, outside string) *httptest.Server {
 		case "/status":
 			_, _ = fmt.Fprintf(w, `{"ready":true,"lost_count":0,"workers":[{"name":"w1","address":"127.0.0.1:25701","call_count":1}],
 "relays":[{"name":"r1","error":"relay refused %s"}],"calls":[{"id":"call-1","owner":"w1"}],"takeovers":[],
-"unknown_field":%q,"session_store_keys":{"state":"ok"},"rebuild":{"phase":"ready","error":"store said password=%s"},
-"pool":{"stale":false,"age_seconds":1}}`, statusSecret, outside, outside)
+"unknown_field":%q,"session_store_keys":{"state":"ok"},
+"store_requirements":{"level":"unverified","eviction":{"state":"met","detail":"fine"},"durability":{"state":"unverified","detail":"refused password=%s"}},"rebuild":{"phase":"ready","error":"store said password=%s"},
+"pool":{"stale":false,"age_seconds":1}}`, statusSecret, outside, outside, outside)
 		case "/metrics":
 			_, _ = fmt.Fprintf(w, "# HELP relais_control_takeovers_total Takeovers.\nrelais_control_takeovers_total 1\n"+
 				"relais_store_commands_total{result=\"ok\"} 5\nother_metric{label=%q} 1\n", outside)
@@ -232,6 +233,8 @@ func TestLocalBundleRemovesSeededSecrets(t *testing.T) {
 	require.Contains(t, text, "relais_control_takeovers_total 1")
 	require.Contains(t, text, `relais_store_commands_total{result="ok"} 5`)
 	require.NotContains(t, text, "other_metric")
+	require.Contains(t, sectionText(text, "store"), "store_requirements.level=unverified")
+	require.Contains(t, sectionText(text, "store"), `store_requirements.durability=unverified detail="refused password=[redacted]"`)
 	require.Contains(t, text, "-failure-report=endpoint")
 	require.Contains(t, text, "-bridge-dev-token=[omitted] -bridge-dev-token=[omitted] -custom=[omitted] -agent=echo")
 	require.Contains(t, text, "worker-2 pid=103: process identity changed; arguments not read")

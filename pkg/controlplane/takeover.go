@@ -56,6 +56,8 @@ type Config struct {
 	LeaseTTL time.Duration
 	// CheckpointEnvelope must match the workers' source-rate contract.
 	CheckpointEnvelope mediaworker.CheckpointEnvelope
+	// StoreRequirements is the store check made at startup, for Status.
+	StoreRequirements *sessionstore.Requirements
 	// Failures receives failure classes and timings; nil reports nothing.
 	Failures *failurereport.Reporter
 	// FrameCache is shared with the workers, for hangup/lost-call cleanup.
