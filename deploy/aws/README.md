@@ -786,9 +786,11 @@ function runs in 30 days. See the [CloudWatch prices](https://aws.amazon.com/clo
 
 ### Scheduled test call
 
-**Off by default. Not yet run on real AWS.** The tests are offline. AWS documents
+**Off by default.** One [run on real AWS](../../docs/guarantees.md#faults-that-raise-an-alarm)
+passed on 2026-12-27 with v0.7.0: UDP media reached the relay and came back, and the alarm
+named the failed step. AWS documents
 [internet access for functions outside a VPC](https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc.html#configuration-vpc-internet-access)
-(read 2026-12-24), but we found no AWS page that confirms UDP to a public address and
+(read 2026-12-24), but we found no AWS page that promises UDP to a public address and
 back. If AWS blocks it, every run fails at step 5.
 
 With `CheckCallURL` set, a small Lambda function places one real audio call to your
