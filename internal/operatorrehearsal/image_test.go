@@ -390,3 +390,23 @@ func TestMissingImagePullRetriesOnceAndPrintsItsCause(t *testing.T) {
 	}
 	require.Equal(t, registryRateLimited, PublicCode(registryRateLimited))
 }
+
+// A boot step that runs into its own timeout exits 124. Its log is the only
+// evidence of the cause (#727), but the stop can cut a secret short.
+func TestTimedOutStepShowsCompleteLinesWithoutSecrets(t *testing.T) {
+	var log bytes.Buffer
+	var secret string
+	d := storeBootDeployment(t, &log, func(c Command) (CommandResult, bool) {
+		if c.Label != "store" {
+			return CommandResult{}, false
+		}
+		return CommandResult{Code: code(124), Stdout: []byte("waiting for relay\ntoken " + secret + "\nsplit " + secret[:12] + "\nlast " + secret[:6]), Stderr: []byte("unit is activating\n")}, true
+	})
+	secret = d.Topology.Secrets["WorkerPassword"]
+	require.EqualError(t, d.Boot(t.Context()), "container-step-failed:store")
+	require.Contains(t, log.String(), "waiting for relay\n")
+	require.Contains(t, log.String(), "[line with part of a secret]\n")
+	require.Contains(t, log.String(), "unit is activating\n")
+	require.NotContains(t, log.String(), secret[:6])
+	require.NotContains(t, log.String(), "last ")
+}

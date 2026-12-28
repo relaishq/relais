@@ -76,12 +76,32 @@ func (t *Topology) diagnosticStreams(r CommandResult) string {
 }
 
 func (t *Topology) diagnosticStreamsLimit(r CommandResult, limit int) string {
+	if r.Err == nil && r.Code != nil && *r.Code == 124 && !r.Truncated && len(r.Stdout) <= limit && len(r.Stderr) <= limit {
+		return "stdout, complete lines:\n" + t.redactCompleteLines(r.Stdout) + "stderr, complete lines:\n" + t.redactCompleteLines(r.Stderr)
+	}
 	// A capture boundary, interruption or lost completion can split a secret.
 	// Full-value replacement cannot make those bytes safe to print.
 	if r.Truncated || r.Err != nil || r.Code == nil || *r.Code < 0 || *r.Code == 124 || *r.Code == 125 || *r.Code == 137 || len(r.Stdout) > limit || len(r.Stderr) > limit {
 		return "stdout/stderr: incomplete output suppressed\n"
 	}
 	return "stdout:\n" + t.Redact(string(r.Stdout)) + "\nstderr:\n" + t.Redact(string(r.Stderr)) + "\n"
+}
+
+// redactCompleteLines returns what a command printed before timeout stopped it.
+// The stop can cut a secret short, so the unfinished last line is left out, and
+// so is a line that still holds the start of a secret after redaction.
+func (t *Topology) redactCompleteLines(stream []byte) string {
+	end := bytes.LastIndexByte(stream, '\n') + 1
+	var out strings.Builder
+	for line := range strings.Lines(t.Redact(string(stream[:end]))) {
+		for _, secret := range t.Secrets {
+			if len(secret) > 8 && strings.Contains(line, secret[:8]) {
+				line = "[line with part of a secret]\n"
+			}
+		}
+		out.WriteString(line)
+	}
+	return out.String()
 }
 
 func (LocalRunner) Run(ctx context.Context, command Command) CommandResult {
