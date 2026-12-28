@@ -14,7 +14,7 @@ import (
 // store work. Only detect establishes death, and only heartbeat completes rejoin.
 // Replacement constructs fresh knowledge instead of reusing a death cycle.
 type workerObservation struct {
-	rejoinedIdle        *workerRejoin // awaiting durable retirement-fence clearance after enrollment
+	rejoinedIdle        *workerRejoin // awaiting durable clearance of its own idle record after enrollment
 	idle                *mediaworker.IdleWorkerRecord
 	linkDown            bool
 	linkSeen            bool

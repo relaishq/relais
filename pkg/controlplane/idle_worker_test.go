@@ -420,7 +420,7 @@ func TestIdleReplacementJournalsLostRelayCleanup(t *testing.T) {
 	require.NoError(t, err)
 	removal := routeRemoval{Slot: "lost", RelayInstance: "lost", Owner: sessionstore.OwnerID{Name: "w", Instance: "old"}, Address: addr}
 	require.Contains(t, rows, removal.key())
-	require.Contains(t, rows, "idle-worker:w", "registration alone cannot clear the deployment fence")
+	require.Contains(t, rows, "idle-worker:w", "registration alone cannot clear the idle record")
 }
 
 // A control started with idle off still honours a worker stop inherited from a

@@ -224,3 +224,96 @@ func TestRetireRouteWhenControlJournalFull(t *testing.T) {
 	require.Zero(t, server.Stats().Workers)
 	require.Empty(t, p.routeRemovals)
 }
+
+// A removed relay slot must not lose its cleanup: the same relay process can
+// return, and its old route would block a new worker on that address.
+func TestUnconfiguredSlotKeepsRouteRemoval(t *testing.T) {
+	ctx := t.Context()
+	store := sessionstore.NewMemory()
+	server, remote, offline := outageRelay(t, store, "", "original", 0)
+	addr := netip.MustParseAddrPort("127.0.0.1:17001")
+	owner := sessionstore.OwnerID{Name: "a", Instance: "old"}
+	p := New(remote, store)
+	authorizeLongControl(t, p)
+	require.NoError(t, p.RegisterInboundRoute(ctx, remote, owner, addr))
+	var registry RelayWorkerRegistry
+	require.NoError(t, registry.Sync(ctx, p, remote))
+	offline.Store(true)
+	require.NoError(t, p.removeOwnerRoutes(ctx, owner, addr, false))
+	require.NoError(t, p.ReleaseControl(ctx))
+	offline.Store(false)
+
+	logged := captureLog(t)
+	restore := func(relays map[string]RelayBinding) *Plane {
+		next := New(remote, store)
+		authorizeLongControl(t, next)
+		next.relaySet = relays
+		records, err := store.ControlRecords(ctx, next.restart.guard.Load().lease)
+		require.NoError(t, err)
+		require.NoError(t, next.restoreRouteRemovals(records))
+		require.Len(t, next.routeRemovals, 1)
+		return next
+	}
+	switched := restore(map[string]RelayBinding{"r1": {}})
+	require.Equal(t, 1, strings.Count(logged.String(), "not configured"))
+	require.NoError(t, switched.ReleaseControl(ctx))
+
+	back := restore(nil)
+	require.Equal(t, 1, strings.Count(logged.String(), "not configured"), "the slot is configured again")
+	replacement := sessionstore.OwnerID{Name: "a", Instance: "new"}
+	require.ErrorContains(t, back.RegisterInboundRoute(ctx, remote, replacement, addr), "endpoint belongs to another owner")
+	require.NoError(t, (&RelayWorkerRegistry{}).Sync(ctx, back, remote))
+	require.Empty(t, back.routeRemovals)
+	require.Zero(t, server.Stats().Workers)
+	require.NoError(t, back.RegisterInboundRoute(ctx, remote, replacement, addr))
+}
+
+func TestRouteRemovalWarnsBeforeJournalFull(t *testing.T) {
+	for _, managed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("managed=%t", managed), func(t *testing.T) {
+			p := New(nil, sessionstore.NewMemory())
+			want := 0 // Without a journal, cleanup cannot block a registration.
+			if managed {
+				authorizeLongControl(t, p)
+				want = 1
+			}
+			logged := captureLog(t)
+			warnings := func() int { return strings.Count(logged.String(), "fills the control journal") }
+			var last routeRemoval
+			for i := range sessionstore.MaxControlRecords / 2 {
+				require.Zero(t, warnings())
+				last = routeRemoval{
+					Owner:   sessionstore.OwnerID{Name: "a", Instance: fmt.Sprint(i)},
+					Address: netip.MustParseAddrPort("127.0.0.1:17001"),
+				}
+				require.NoError(t, p.queueRouteRemoval(t.Context(), last))
+			}
+			require.Equal(t, want, warnings())
+			require.NoError(t, p.queueRouteRemoval(t.Context(), last))
+			require.Equal(t, want, warnings(), "a retry must not warn again")
+		})
+	}
+}
+
+// Saved cleanup must not remove the route of a worker that is registered with
+// the same instance.
+func TestRouteRemovalSparesRegisteredOwner(t *testing.T) {
+	ctx := t.Context()
+	p, worker, _, _ := setup(t)
+	server, remote, _ := outageRelay(t, p.store, "", "original", 0)
+	p.relay = remote
+	var registry RelayWorkerRegistry
+	require.NoError(t, registry.Sync(ctx, p, remote))
+	before := server.Stats().Workers
+	owner := p.ownerID(p.workers["a"])
+	require.NoError(t, p.queueRouteRemoval(ctx, routeRemoval{RelayInstance: "original", Owner: owner, Address: worker.addr}))
+	require.NoError(t, registry.Sync(ctx, p, remote))
+	require.Len(t, p.routeRemovals, 1)
+	require.Equal(t, before, server.Stats().Workers, "the live owner keeps its route")
+	p.mu.Lock()
+	delete(p.workers, "a")
+	p.mu.Unlock()
+	require.NoError(t, registry.Sync(ctx, p, remote))
+	require.Empty(t, p.routeRemovals)
+	require.Equal(t, before-1, server.Stats().Workers)
+}
