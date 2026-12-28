@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -114,11 +115,13 @@ func TestCarrierPeerCapRefusesOfferBeforeAllocation(t *testing.T) {
 	require.True(t, CarrierOfferEligible(offer(maxCarrierPeers)))
 	require.False(t, CarrierOfferEligible(offer(maxCarrierPeers+1)))
 
-	cfg, srv := localCarrierServer(t, nil)
+	server := listenTestUDP(t)
 	w := carrierTestWorker(t)
-	_, _, _, err := w.CreateCarrierSession(t.Context(), offer(maxCarrierPeers+1), cfg)
+	_, _, _, err := w.CreateCarrierSession(t.Context(), offer(maxCarrierPeers+1), CarrierConfig{Server: udpAddrPort(server.LocalAddr()), Username: "user", Password: "password"})
 	require.ErrorIs(t, err, ErrTooManyCarrierPeers)
-	require.Zero(t, srv.AllocationCount())
+	require.NoError(t, server.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
+	_, _, err = server.ReadFrom(make([]byte, 1500))
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded) // the TURN server got no request
 }
 
 func TestCarrierNominationStartsAtCommitAndReleases(t *testing.T) {
