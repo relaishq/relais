@@ -67,7 +67,7 @@ var supportedSRTPProfiles = []dtls.SRTPProtectionProfile{
 type session struct {
 	closeErr         error // available after closeOnce completes
 	carrier          *carrierICE
-	carrierPeers     map[netip.Addr]bool // permitted on this session's retained TURN allocation
+	carrierPeers     map[netip.Addr]bool // granted at admission; the TURN server can expire an entry that is never written to
 	nomination       *CarrierNomination
 	commitTimer      *time.Timer // releases a carrier whose prepared answer never reaches signaling
 	pendingRestart   *pendingRestart

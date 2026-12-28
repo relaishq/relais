@@ -695,7 +695,8 @@ func (w *Worker) admitOffer(ctx context.Context, offerSDP, slotID string, placed
 
 	if carrier != nil {
 		sess.mu.Lock()
-		// CreatePermission succeeded for these IPs before admission. A restart
+		// With a bridge, CreatePermission succeeded for these IPs before
+		// admission. A test carrier without a bridge needs no permission. A restart
 		// can omit candidates without removing the allocation's permissions.
 		sess.carrierPeers = make(map[netip.Addr]bool, len(candidates))
 		for _, candidate := range candidates {

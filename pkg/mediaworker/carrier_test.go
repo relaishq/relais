@@ -100,6 +100,27 @@ func TestCarrierCandidatePermissionsAndChecklist(t *testing.T) {
 	require.EqualValues(t, 150, g.pairs[2].priority)
 }
 
+func TestCarrierPeerCapRefusesOfferBeforeAllocation(t *testing.T) {
+	offer := func(peers int) string {
+		var lines []string
+		for i := range peers {
+			// Each address has two ports: the cap counts addresses.
+			for port := 31000; port < 31002; port++ {
+				lines = append(lines, fmt.Sprintf("a=candidate:%d 1 udp 100 8.8.8.%d %d typ srflx", port, i+1, port))
+			}
+		}
+		return testOffer(testOfferAttrs{audio: append(lines, "a=candidate:1 1 udp 100 10.0.0.1 31000 typ host")})
+	}
+	require.True(t, CarrierOfferEligible(offer(maxCarrierPeers)))
+	require.False(t, CarrierOfferEligible(offer(maxCarrierPeers+1)))
+
+	cfg, srv := localCarrierServer(t, nil)
+	w := carrierTestWorker(t)
+	_, _, _, err := w.CreateCarrierSession(t.Context(), offer(maxCarrierPeers+1), cfg)
+	require.ErrorIs(t, err, ErrTooManyCarrierPeers)
+	require.Zero(t, srv.AllocationCount())
+}
+
 func TestCarrierNominationStartsAtCommitAndReleases(t *testing.T) {
 	cfg, srv := localCarrierServer(t, nil)
 	w := carrierTestWorker(t)

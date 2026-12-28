@@ -52,9 +52,9 @@ func (w *Worker) createAuthorizedCarrier(ctx context.Context, raw string, cfg Ca
 	if err != nil {
 		return "", "", lease, err
 	}
-	candidates := carrierCandidates(offer, eligible)
-	if len(candidates) == 0 {
-		return "", "", lease, ErrNoCarrierCandidate
+	candidates, err := admitCarrierCandidates(offer, eligible)
+	if err != nil {
+		return "", "", lease, err
 	}
 	w.mu.Lock()
 	if closed := w.closed; closed || w.draining {

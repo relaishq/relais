@@ -8,7 +8,15 @@ import (
 	"github.com/pion/ice/v4"
 )
 
-var ErrNoCarrierCandidate = errors.New("mediaworker: no usable carrier candidate on the bundled transport")
+// maxCarrierPeers bounds the TURN permissions of one allocation. Each distinct
+// caller address needs one, and an offer can name about a thousand. A caller
+// normally has one public IPv4 address per network interface.
+const maxCarrierPeers = 8
+
+var (
+	ErrNoCarrierCandidate  = errors.New("mediaworker: no usable carrier candidate on the bundled transport")
+	ErrTooManyCarrierPeers = errors.New("mediaworker: offer names too many carrier peer addresses")
+)
 
 type carrierCandidate struct {
 	addr     netip.AddrPort
@@ -32,6 +40,19 @@ func carrierCandidates(offer *remoteOffer, eligible func(netip.Addr) bool) []car
 		}
 	}
 	return candidates
+}
+
+// admitCarrierCandidates returns the offer's usable candidates, or refuses the
+// offer before any TURN request.
+func admitCarrierCandidates(offer *remoteOffer, eligible func(netip.Addr) bool) ([]carrierCandidate, error) {
+	candidates := carrierCandidates(offer, eligible)
+	switch peers := len(permissionPeers(candidates)); {
+	case peers == 0:
+		return nil, ErrNoCarrierCandidate
+	case peers > maxCarrierPeers:
+		return nil, ErrTooManyCarrierPeers
+	}
+	return candidates, nil
 }
 
 func permissionPeers(candidates []carrierCandidate) []net.Addr {
@@ -66,9 +87,13 @@ func publicCarrierIPv4(ip netip.Addr) bool {
 	return true
 }
 
-// CarrierOfferEligible applies the same bundled transport and public IPv4
-// checks used to install TURN permissions on the worker.
+// CarrierOfferEligible applies the same bundled transport, public IPv4 and
+// address count checks used to install TURN permissions on the worker.
 func CarrierOfferEligible(raw string) bool {
 	offer, err := parseOffer(raw)
-	return err == nil && len(carrierCandidates(offer, publicCarrierIPv4)) > 0
+	if err != nil {
+		return false
+	}
+	_, err = admitCarrierCandidates(offer, publicCarrierIPv4)
+	return err == nil
 }
