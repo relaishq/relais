@@ -273,9 +273,9 @@ of an already-exported planned move uses the same overflow rule.
 | Admission outcome | HTTP status | Body | Retry-After |
 | --- | --- | --- | --- |
 | Ready destinations are full, or Signal has reached its cold activation quota | 503 | JSON `{"code":"at_capacity","message":...}` | `1` |
-| Activation disabled and no eligible worker or ready relay for the first attempt | 503 | JSON `startup_unavailable` | None |
+| Activation disabled and no eligible worker or ready relay for the first attempt | 503 | JSON `startup_unavailable` | `1` |
 | Create journal full (1,024 entries per deployment, independent of the 64 cold wake reservations and 1,024 control safety records) | 503 | JSON `at_capacity` | `1` |
-| Activation enabled and no eligible placement by the single 10 s first-call deadline | 503 | JSON `startup_unavailable` and a `Relais-Request-ID` response header for an undispatched first request | None |
+| Activation enabled and no eligible placement by the single 10 s first-call deadline | 503 | JSON `startup_unavailable` and a `Relais-Request-ID` response header for an undispatched first request | `1` |
 
 Signal preserves the 503 `at_capacity` code and fixed `Retry-After: 1`.
 Without activation, an initial keyed request that cannot reach ready control
@@ -283,6 +283,15 @@ returns 503 `startup_unavailable`. With activation, a new request waits for
 readiness until its deadline. Retry `startup_unavailable`
 with the same offer and request ID. If dispatch is uncertain, Signal returns
 503 `pending` with the request ID.
+
+### Calls while control starts
+
+While control restarts, it does not listen or it refuses requests as not ready.
+A create then gets the `startup_unavailable` answer above. `DELETE /calls/{id}`
+gets 503 with JSON `control_not_ready` and `Retry-After: 1`: the hangup is not
+confirmed, so repeat it. The repeat can return 404 when the call has already
+ended. Any other failure of a hangup, such as a lost response, keeps the
+"operation outcome may be uncertain" text.
 
 Private control `GET /status` adds `ready` and one coherent `pool` observation:
 `demand` (live calls plus incoming reservations still counted toward capacity), `worker_call_cap`, `ready_workers`,

@@ -225,6 +225,7 @@ func TestNoTargetEndsAtColdDeadlineOrImmediatelyWithoutLauncher(t *testing.T) {
 			out := publicOffer(ctx, h, validOffer(t), "")
 			require.Equal(t, http.StatusServiceUnavailable, out.Code)
 			require.Contains(t, out.Body.String(), `"code":"startup_unavailable"`)
+			require.Equal(t, "1", out.Header().Get("Retry-After"))
 			require.NotEmpty(t, out.Header().Get(requestIDHeader))
 			if path == "cold" {
 				require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
@@ -247,6 +248,7 @@ func TestPublicWakeWaitUsesRemainingDeadline(t *testing.T) {
 	w := publicOffer(ctx, h, validOffer(t), "")
 	require.Less(t, time.Since(start), 2*time.Second)
 	require.Equal(t, 503, w.Code)
+	require.Equal(t, "1", w.Header().Get("Retry-After"))
 	require.JSONEq(t, `{"code":"startup_unavailable","message":"`+controlErrors["startup_unavailable"].message+`"}`, w.Body.String())
 	require.NotEmpty(t, w.Header().Get(requestIDHeader))
 	require.EqualValues(t, 1, store.count.Load())

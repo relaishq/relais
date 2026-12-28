@@ -21,6 +21,7 @@ import (
 
 	"github.com/relaishq/relais/internal/clockprobe"
 	"github.com/relaishq/relais/internal/httpidle"
+	"github.com/relaishq/relais/internal/privateapi"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/controlplane"
 )
@@ -80,6 +81,13 @@ func signalingHandler(target *url.URL, token string, transport http.RoundTripper
 		},
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if r.Method == http.MethodDelete && callPath(r.URL.Path) && refusedDial(err) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(hangupNotReady)
+			return
+		}
 		http.Error(w, "signaling unavailable; operation outcome may be uncertain", http.StatusBadGateway)
 	}
 	proxy.ModifyResponse = func(r *http.Response) error {
@@ -126,11 +134,15 @@ func signalingHandler(target *url.URL, token string, transport http.RoundTripper
 			if r.StatusCode == http.StatusTooManyRequests {
 				headers.Set("Retry-After", "1")
 			}
-		} else if r.Request.Method == http.MethodPost && r.Request.URL.Path == "/calls" && r.StatusCode == http.StatusServiceUnavailable && capacityRefusal(data) {
+		} else if r.Request.Method == http.MethodPost && r.Request.URL.Path == "/calls" && r.StatusCode == http.StatusServiceUnavailable && failureCode(data) == "at_capacity" {
 			data, _ = json.Marshal(struct {
 				Code    string `json:"code"`
 				Message string `json:"message"`
 			}{"at_capacity", controlErrors["at_capacity"].message})
+			headers.Set("Content-Type", "application/json")
+			headers.Set("Retry-After", "1")
+		} else if r.Request.Method == http.MethodDelete && callPath(r.Request.URL.Path) && r.StatusCode == http.StatusServiceUnavailable && failureCode(data) == "control_not_ready" {
+			data, _ = json.Marshal(hangupNotReady)
 			headers.Set("Content-Type", "application/json")
 			headers.Set("Retry-After", "1")
 		} else if r.StatusCode >= 400 && r.StatusCode <= 599 {
@@ -559,9 +571,17 @@ var controlErrors = map[string]controlErrorPolicy{
 	"internal":                   {"uncertain", "control outcome uncertain; retry the identical message"},
 }
 
-func capacityRefusal(data []byte) bool {
+func failureCode(data []byte) string {
 	var failure struct {
 		Code string `json:"code"`
 	}
-	return json.Unmarshal(data, &failure) == nil && failure.Code == "at_capacity"
+	if json.Unmarshal(data, &failure) != nil {
+		return ""
+	}
+	return failure.Code
 }
+
+// hangupNotReady is the public answer to a hangup that control was not ready to
+// take. It does not claim that nothing happened, because control can lose its
+// readiness late in a hangup. A repeat is safe.
+var hangupNotReady = privateapi.Failure{Code: "control_not_ready", Message: "control starting; repeat the hangup"}

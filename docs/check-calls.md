@@ -74,7 +74,7 @@ standard error. That line never repeats what you typed.
 | `dns` | 5 s | Finds the name's IPv4 addresses | `not_found`, `timeout`, `failed` |
 | `connect` | 5 s | Opens TCP; tries every address | `refused`, `timeout`, `failed` |
 | `certificate` | 5 s | TLS and the certificate | `expired` (or not valid yet), `name_mismatch`, `untrusted`, `timeout`, `failed` |
-| `create` | 12 s | Creates the call | `unauthorized`, `at_capacity`, `startup_unavailable` (no worker or relay was ready), `http_error`, `timeout`, `no_reply`, `bad_answer` |
+| `create` | 12 s | Creates the call | `unauthorized`, `at_capacity`, `startup_unavailable` (control, or every worker or relay, was not ready), `http_error`, `timeout`, `no_reply`, `bad_answer` |
 | `udp_path` | 17 s with `encryption` | UDP to the relay and back | `no_answer` (nothing came back), `stalled` (some answers, no working path) |
 | `encryption` | | Encryption with the worker | `stalled` |
 | `media` | 5 s | Sends audio and compares what returns | `no_media`, `not_echo`, `too_little` |

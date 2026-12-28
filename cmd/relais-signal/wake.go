@@ -199,7 +199,7 @@ func retryIdentity(w http.ResponseWriter, ids []string, now time.Time) (string, 
 
 func writeColdFailure(w http.ResponseWriter, code string, status int, key string) {
 	w.Header().Set("Content-Type", "application/json")
-	if code == "at_capacity" || code == "create_capacity" {
+	if code == "at_capacity" || code == "create_capacity" || code == "startup_unavailable" {
 		w.Header().Set("Retry-After", "1")
 	}
 	if key != "" {
