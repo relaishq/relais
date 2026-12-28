@@ -198,7 +198,8 @@ restarts during call operations. Its custom-worker,
 model-bridge, replenishment and network-namespace drills are not repeated. `make build` first, then
 `scripts/ci/store_profile_binaries.sh` puts launchers in `bin/` that add
 `-scale-to-zero-store` to control and every worker. The drivers, tests and
-thresholds are the same files as above. It runs nightly, by hand on a chosen
+thresholds are the same files as above. The `control-restart` job builds
+its own binaries. Its tests check that control and both workers really use the profile. It runs nightly, by hand on a chosen
 revision, and on PRs that change the workflow or a script or profile it uses. Each `gate` job first
 checks that control refuses a pool whose workers lack the profile.
 Its `reference` jobs start a fresh durable Redis with
