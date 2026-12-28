@@ -159,3 +159,73 @@ func TestComponentEarlierPublicationSettlesAfterTwoUnknownAttempts(t *testing.T)
 		require.Positive(t, result.WrittenBytes, "settlement returns the first publication's charge")
 	})
 }
+
+// beforeCommitScript runs once between the sequence reservation and the commit
+// script, the only window in which a reserved commit can lose its lease.
+type beforeCommitScript struct {
+	run  func()
+	done atomic.Bool
+}
+
+func (h *beforeCommitScript) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
+	if cmd.Name() == "evalsha" && fmt.Sprint(cmd.Args()[1]) == componentCommitScript.Hash() {
+		if h.done.CompareAndSwap(false, true) {
+			h.run()
+		}
+	}
+	return ctx, nil
+}
+func (*beforeCommitScript) AfterProcess(context.Context, redis.Cmder) error { return nil }
+func (*beforeCommitScript) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+func (*beforeCommitScript) AfterProcessPipeline(context.Context, []redis.Cmder) error { return nil }
+
+// The script names the replaced tuple by digest, so it cannot decode a delta
+// after another writer published. The caller must still learn that it lost the
+// lease, not only that its state is superseded.
+func TestComponentCommitReportsLeaseLostAfterForeignPublication(t *testing.T) {
+	for _, kind := range []string{"new-owner-published", "returned-owner-published", "expired", "same-owner-published"} {
+		t.Run(kind, func(t *testing.T) {
+			r := testRedis(t)
+			ctx := context.Background()
+			lease, err := r.Claim(ctx, kind, fixtureOwner("w23456"), time.Minute)
+			require.NoError(t, err)
+			first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(kind), StateVersion: 1})
+			require.NoError(t, err)
+			r.maintenance.Wait()
+			changed := cloneComponents(first.Components)
+			changed.History = appendComponentBytes(t, changed.History, codec.History, 1)
+			commit := ComponentCommit{Components: changed, StateVersion: 1, Expected: &first.Metadata}
+			want := ErrLeaseLost
+			var published ComponentTuple
+			r.client.AddHook(redisFaultHook{&beforeCommitScript{run: func() {
+				writer := lease
+				if kind == "new-owner-published" || kind == "returned-owner-published" {
+					writer, err = r.Transfer(ctx, lease, fixtureOwner("w23457"), time.Minute)
+					require.NoError(t, err)
+				}
+				if kind == "returned-owner-published" {
+					// Same owner again, so only the epoch shows the lost lease.
+					writer, err = r.Transfer(ctx, writer, lease.Worker, time.Minute)
+					require.NoError(t, err)
+				}
+				published, err = r.CommitComponents(ctx, writer, commit)
+				require.NoError(t, err)
+				if kind == "expired" {
+					require.NoError(t, r.client.HSet(ctx, r.keys(kind)[0], "expires", "1").Err())
+				}
+			}}})
+			if kind == "same-owner-published" {
+				want = ErrStateSuperseded
+			}
+			_, err = r.CommitComponents(ctx, lease, commit)
+			require.ErrorIs(t, err, want)
+			if kind != "expired" {
+				read, err := r.ReadComponents(ctx, kind)
+				require.NoError(t, err)
+				require.Equal(t, published.Metadata, read.Metadata)
+			}
+		})
+	}
+}

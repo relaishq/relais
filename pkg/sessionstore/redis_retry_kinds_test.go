@@ -92,10 +92,15 @@ func TestRedisRetryPathByErrorKind(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.kind, redisKind(tc.err))
+			// A reservation repeats like a read, but a refused dial like a write.
+			reservations := tc.reads
+			if tc.kind == "dial" {
+				reservations = tc.writes
+			}
 			for _, path := range []struct {
 				op   string
 				want int32
-			}{{"renew", tc.writes}, {"get", tc.reads}} {
+			}{{"renew", tc.writes}, {"get", tc.reads}, {"sequence", reservations}} {
 				client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
 				hook := &injectedErrorHook{err: tc.err}
 				client.AddHook(hook)

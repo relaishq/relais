@@ -5,6 +5,17 @@ import (
 	"crypto/sha1"
 )
 
+// metadataDigest names the tuple that a commit expects to replace, or no tuple.
+// Metadata holds the unique put sequence, so two different tuples do not share a
+// digest by accident. Redis compares it with the SHA-1 of the stored bytes.
+func metadataDigest(expected []byte) []byte {
+	if len(expected) == 0 {
+		return nil
+	}
+	digest := sha1.Sum(expected)
+	return digest[:]
+}
+
 // Redis provides SHA-1 for a reconstruction checksum. This is not an
 // authenticator: the full metadata remains bound by HMAC-SHA256 and AEAD.
 // The checksum covers the original metadata, never the encoded delta.

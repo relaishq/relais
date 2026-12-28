@@ -258,3 +258,62 @@ func TestComponentInitialPreparationExpiresAndFailsClosed(t *testing.T) {
 		}
 	})
 }
+
+// loseSequenceReplies runs the reservation, then drops its reply.
+type loseSequenceReplies struct{ left atomic.Int64 }
+
+func (*loseSequenceReplies) BeforeProcess(ctx context.Context, _ redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+func (h *loseSequenceReplies) AfterProcess(_ context.Context, cmd redis.Cmder) error {
+	if argv := sessionCommandArgs(cmd); len(argv) > 0 && argv[0] == "sequence" && cmd.Err() == nil && h.left.Add(-1) >= 0 {
+		return io.EOF
+	}
+	return nil
+}
+func (*loseSequenceReplies) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+func (*loseSequenceReplies) AfterProcessPipeline(context.Context, []redis.Cmder) error { return nil }
+
+// The first checkpoint of a call closes the call when it fails, so one lost
+// reply before the capture must not fail it. The unseen reservation is a gap.
+func TestReserveCheckpointRepeatsAfterLostReply(t *testing.T) {
+	forComponentRedis(t, func(t *testing.T, r *Redis) {
+		ctx := context.Background()
+		lease, err := r.Claim(ctx, "fault", fixtureOwner("w23456"), time.Minute)
+		require.NoError(t, err)
+		r.maintenance.Wait()
+		hook := &loseSequenceReplies{}
+		r.client.AddHook(redisFaultHook{hook})
+		hook.left.Store(2)
+		seq, now, err := r.ReserveCheckpoint(ctx, lease)
+		require.NoError(t, err)
+		require.EqualValues(t, 3, seq)
+		require.False(t, now.IsZero())
+		hook.left.Store(3)
+		_, _, err = r.ReserveCheckpoint(ctx, lease)
+		require.ErrorIs(t, err, ErrTransient, "a longer outage still fails")
+	})
+}
+
+// A supplied sequence serves only the first attempt of a commit.
+func TestReservedCommitRetriesWithFreshSequence(t *testing.T) {
+	forComponentRedis(t, func(t *testing.T, r *Redis) {
+		ctx := context.Background()
+		lease, err := r.Claim(ctx, "fault", fixtureOwner("w23456"), time.Minute)
+		require.NoError(t, err)
+		first, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: componentFixture(lease.SessionID), StateVersion: 1})
+		require.NoError(t, err)
+		seq, _, err := r.ReserveCheckpoint(ctx, lease)
+		require.NoError(t, err)
+		r.maintenance.Wait()
+		hook := &componentFaultHook{r: r, mode: "before-write"}
+		r.client.AddHook(redisFaultHook{hook})
+		hook.armed.Store(true)
+		next, err := r.CommitComponents(ctx, lease, ComponentCommit{Components: first.Components, StateVersion: 1, Expected: &first.Metadata, Sequence: seq})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, hook.trips.Load())
+		require.Equal(t, seq+1, next.Metadata.References[4].Revision)
+	})
+}

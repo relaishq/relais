@@ -105,5 +105,5 @@ func componentCommitFixtureArgs(t *testing.T, old ...interface{}) []interface{} 
 	if fmt.Sprint(old[0]) != metadata.Owner || fmt.Sprint(old[1]) != strconv.FormatUint(metadata.OwnerEpoch, 10) || fmt.Sprint(old[5]) != strconv.FormatUint(metadata.References[4].Revision, 10) || !bytes.Equal(asBytes(old[6]), binary.BigEndian.AppendUint64(nil, metadata.OwnerEpoch)) || !bytes.Equal(asBytes(old[10]), binary.BigEndian.AppendUint64(nil, metadata.References[4].Revision)) {
 		encoded[0] ^= 1
 	}
-	return []interface{}{expected, encoded, old[4], old[7], old[8], old[9]}
+	return []interface{}{metadataDigest(expected), encoded, old[4], old[7], old[8], old[9]}
 }
