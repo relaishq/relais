@@ -405,8 +405,17 @@ func TestTimedOutStepShowsCompleteLinesWithoutSecrets(t *testing.T) {
 	secret = d.Topology.Secrets["WorkerPassword"]
 	require.EqualError(t, d.Boot(t.Context()), "container-step-failed:store")
 	require.Contains(t, log.String(), "waiting for relay\n")
-	require.Contains(t, log.String(), "[line with part of a secret]\n")
+	require.Contains(t, log.String(), "token [secret]\n")
+	require.Equal(t, 1, strings.Count(log.String(), "[line with part of a secret]\n"))
 	require.Contains(t, log.String(), "unit is activating\n")
 	require.NotContains(t, log.String(), secret[:6])
 	require.NotContains(t, log.String(), "last ")
+	complete := []byte("complete\n")
+	for name, result := range map[string]CommandResult{
+		"lost result": {Code: code(124), Err: errors.New("lost"), Stdout: complete},
+		"truncated":   {Code: code(124), Truncated: true, Stdout: complete},
+		"too long":    {Code: code(124), Stdout: complete, Stderr: bytes.Repeat([]byte("x\n"), 10)},
+	} {
+		require.Equal(t, "stdout/stderr: incomplete output suppressed\n", d.Topology.diagnosticStreamsLimit(result, 15), name)
+	}
 }

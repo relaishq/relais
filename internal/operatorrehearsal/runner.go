@@ -89,7 +89,9 @@ func (t *Topology) diagnosticStreamsLimit(r CommandResult, limit int) string {
 
 // redactCompleteLines returns what a command printed before timeout stopped it.
 // The stop can cut a secret short, so the unfinished last line is left out, and
-// so is a line that still holds the start of a secret after redaction.
+// so is a line that still holds 8 characters from the start of a secret. Each
+// secret is 64 random characters for one disposable run: a shorter start does
+// not help to guess it.
 func (t *Topology) redactCompleteLines(stream []byte) string {
 	end := bytes.LastIndexByte(stream, '\n') + 1
 	var out strings.Builder
