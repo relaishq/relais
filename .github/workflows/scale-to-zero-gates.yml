@@ -13,6 +13,8 @@ on:
       - 'scripts/ci/store_profile_binaries.sh'
       - 'scripts/ci/store_load_report.py'
       - 'scripts/dev/store-profile/**'
+      - 'cmd/relais-control/*_process_test.go'
+      - 'cmd/relais-load/topology.go'
 
 permissions:
   contents: read
