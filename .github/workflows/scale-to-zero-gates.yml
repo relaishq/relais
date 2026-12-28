@@ -106,18 +106,18 @@ jobs:
             control-restart)
               # Not applicable with the profile. Control answers status only
               # after it holds the lease and has seen every fixed inbound
-              # worker, but the first four tests query a control that still
+              # worker, but two supervised tests query a control that still
               # waits, and FixedPoolTolerantBootstrap starts a worker late.
               # ControlGracefulStop claims the lease through a store that has no
               # usage window. The cluster test needs a cluster.
               python3 scripts/dev/with-redis.py env RELAIS_TEST_STORE_PROFILE=1 \
                 RELAIS_TEST_REDIS_REQUIRE=1 go test -v -count=1 -timeout 20m \
                 -run '^Test.*Processes$' \
-                -skip '^Test(ControlRestart|ControlRestartSplit|SupervisedControl|SupervisedLaunchersRace|FixedPoolTolerantBootstrap|ControlGracefulStopRetainsLeaseForHandlers|ClusterControlRestart)Processes$' \
+                -skip '^Test(SupervisedControl|SupervisedLaunchersRace|FixedPoolTolerantBootstrap|ControlGracefulStopRetainsLeaseForHandlers|ClusterControlRestart)Processes$' \
                 ./cmd/relais-control/ | tee bin/control-restart.log
               grep -q 'STORE_PROFILE verified on control and workers' bin/control-restart.log
               # Change this number when a test is added, removed or renamed.
-              test "$(grep -c '^--- PASS: ' bin/control-restart.log)" = 13
+              test "$(grep -c '^--- PASS: ' bin/control-restart.log)" = 15
               if grep -- '--- SKIP' bin/control-restart.log; then exit 1; fi
               ;;
             *) echo "unknown gate $GATE" >&2; exit 1 ;;
