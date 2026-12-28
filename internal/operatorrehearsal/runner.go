@@ -76,13 +76,13 @@ func (t *Topology) diagnosticStreams(r CommandResult) string {
 }
 
 func (t *Topology) diagnosticStreamsLimit(r CommandResult, limit int) string {
-	if r.Err == nil && r.Code != nil && *r.Code == 124 && !r.Truncated && len(r.Stdout) <= limit && len(r.Stderr) <= limit {
-		return "stdout, complete lines:\n" + t.redactCompleteLines(r.Stdout) + "stderr, complete lines:\n" + t.redactCompleteLines(r.Stderr)
-	}
 	// A capture boundary, interruption or lost completion can split a secret.
 	// Full-value replacement cannot make those bytes safe to print.
-	if r.Truncated || r.Err != nil || r.Code == nil || *r.Code < 0 || *r.Code == 124 || *r.Code == 125 || *r.Code == 137 || len(r.Stdout) > limit || len(r.Stderr) > limit {
+	if r.Truncated || r.Err != nil || r.Code == nil || *r.Code < 0 || *r.Code == 125 || *r.Code == 137 || len(r.Stdout) > limit || len(r.Stderr) > limit {
 		return "stdout/stderr: incomplete output suppressed\n"
+	}
+	if *r.Code == 124 {
+		return "stdout, complete lines:\n" + t.redactCompleteLines(r.Stdout) + "stderr, complete lines:\n" + t.redactCompleteLines(r.Stderr)
 	}
 	return "stdout:\n" + t.Redact(string(r.Stdout)) + "\nstderr:\n" + t.Redact(string(r.Stderr)) + "\n"
 }
