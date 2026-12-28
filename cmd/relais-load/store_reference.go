@@ -22,8 +22,6 @@ type referenceConfig struct {
 	GOMAXPROCS int               `json:"generator_gomaxprocs"`
 	Seed       int64             `json:"seed"`
 	Workers    int               `json:"workers"`
-	// Control and every worker run with -scale-to-zero-store.
-	StoreProfile bool `json:"store_profile"`
 }
 
 func validateStoreLoad(fs *flag.FlagSet, addr string) error {
@@ -49,7 +47,7 @@ func validateStoreLoad(fs *flag.FlagSet, addr string) error {
 }
 
 func readReferenceConfig(ctx context.Context, c config) (*referenceConfig, error) {
-	r := &referenceConfig{Addr: c.ReferenceAddr, Processes: c.Processes, GOMAXPROCS: c.GOMAXPROCS, Seed: c.Seed, Workers: c.Workers, StoreProfile: true, Redis: map[string]string{}}
+	r := &referenceConfig{Addr: c.ReferenceAddr, Processes: c.Processes, GOMAXPROCS: c.GOMAXPROCS, Seed: c.Seed, Workers: c.Workers, Redis: map[string]string{}}
 	if build, ok := debug.ReadBuildInfo(); ok {
 		for _, setting := range build.Settings {
 			switch setting.Key {

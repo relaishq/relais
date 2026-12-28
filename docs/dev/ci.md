@@ -200,7 +200,8 @@ model-bridge, replenishment and network-namespace drills are not repeated. `make
 `-scale-to-zero-store` to control and every worker. The drivers, tests and
 thresholds are the same files as above. The `control-restart` job builds
 its own binaries. Its tests check that control and both workers really use the profile. It runs nightly, by hand on a chosen
-revision, and on PRs that change the workflow or a script or profile it uses. Each `gate` job first
+revision, and on PRs that change the workflow, the launcher script, the load grader or the
+reference profile. Each `gate` job first
 checks that control refuses a pool whose workers lack the profile.
 Its `reference` jobs start a fresh durable Redis with
 `scripts/dev/store-profile/redis-reference.conf`. One runs `make qualify-store` and

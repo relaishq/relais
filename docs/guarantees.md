@@ -805,12 +805,12 @@ store data are outside every row.
 | A new call races the stop; the commit reply is lost; control or signaling dies around the commit | Inbound | **Pass** at [`d3d11446`][scale-ci] |
 | After the stop settles, 40 s without a participant process, store command, heartbeat, poll or relay-leg packet; the peak is readable without control | Inbound | **Pass** at [`d3d11446`][scale-ci] |
 | Control is off, the worker and relay run: a blocked usage destination does not stop the first call | Inbound | **Pass** at [`d3d11446`][scale-ci] |
-| Control is off, the worker and relay run: eight first calls at once share one control process | Inbound | **Pass** at [`1bf7b510`][scale-latest-ci] |
+| Control is off, the worker and relay run: eight first calls at once share one control process | Inbound | **Pass** in the CI of [#889][scale-latest-ci] |
 | Control dies during a create, end, move (export, transfer or resume) or operator drain; a worker dies while control is down | Inbound | **Pass** at [`1bf7b510`][scale-latest] |
 | Control dies during a create, end, move (export) or the drain after a NAT change; control and a worker die during a create | Dial-out | **Pass** at [`d3d11446`][scale-gates] |
 | Worker crash with 60 s of consent: 10/10 in each of two cache modes | Dial-out | **Pass** at [`d3d11446`][scale-gates] |
 | Worker crash 20/20 | Inbound | **Pass** at [`d3d11446`][scale-gates] |
-| Relay drain 10/10, standby takeover 20/20, relay restart 10/10 with and 10/10 without restored routes, loss of both relay processes 10 trials in each of two modes | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| Relay drain 10/10, standby takeover 20/20, relay restart 10/10 with and 10/10 without restored routes, loss of both processes of one relay while a second relay runs, 10 trials in each of two modes | Inbound | **Pass** at [`d3d11446`][scale-gates] |
 | Live call through a store stall: 5/5 at each of 5 s, 15 s and 29 s | Inbound | **Pass** at [`d3d11446`][scale-gates] |
 | A worker dies while the store does not answer: 5/5 safe takeovers after a 1.5 s stall, 5/5 refusals of the unsafe snapshot after a 5 s stall | Inbound | **Pass** at [`d3d11446`][scale-gates] |
 | Store stall of 35 s, longer than the lease: 5/5 end with one counted loss and confirmed cleanup | Inbound | **Pass** at [`d3d11446`][scale-gates] |
@@ -832,8 +832,9 @@ names six process tests that do not apply with the profile, with the reasons.
   per call-second. The highest age p99 was 479 ms, with a limit of 550 ms. It came
   from the first arm, which also loads the store scripts; the other arms stayed
   below 120 ms.
-- S3 needs a quiet machine. On a busy Mac, one study with the profile failed the
-  video move limit in two arms. Four studies without it at `c43327c9` gave one
+- S3 needs a quiet machine. On a busy Mac, one study with the profile (local
+  build of `edbce8a5` plus the changes of `1bf7b510`) failed the video move limit in
+  two arms. Four studies without it at `c43327c9` gave one
   pass, one inconclusive result and two failures. Store traffic and ages passed in
   all five.
 - The idle-stop tests use a simulated service manager and a short quiet interval.
@@ -1343,7 +1344,7 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 [store-stall]: https://github.com/relaishq/relais/issues/95
 [scale-ticket]: https://github.com/relaishq/relais/issues/612
 [scale-ci]: https://github.com/relaishq/relais/actions/runs/52184731318
-[scale-latest-ci]: https://github.com/relaishq/relais/actions/runs/52204069921
+[scale-latest-ci]: https://github.com/relaishq/relais/pull/889/checks
 [scale-latest]: https://github.com/relaishq/relais/actions/runs/52204069941
 [scale-gates]: https://github.com/relaishq/relais/actions/runs/52184731374
 [scale-nightly]: https://github.com/relaishq/relais/actions/workflows/scale-to-zero-gates.yml

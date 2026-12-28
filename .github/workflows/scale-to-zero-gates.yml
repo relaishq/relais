@@ -12,7 +12,6 @@ on:
       - '.github/workflows/scale-to-zero-gates.yml'
       - 'scripts/ci/store_profile_binaries.sh'
       - 'scripts/ci/store_load_report.py'
-      - 'cmd/relais-load/store_reference.go'
       - 'scripts/dev/store-profile/**'
 
 permissions:

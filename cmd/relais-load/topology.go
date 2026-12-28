@@ -178,8 +178,8 @@ func startConfiguredTopology(ctx context.Context, m *clusterprocess.Manager, bin
 	t.External = callharness.ExternalTopology{SignalingURL: controlURL + "/calls", RelayAddr: relayAddr}
 	args := []string{filepath.Join(bin, "relais-control"), "-http", controlAddr, "-relay", relay.HTTP}
 	var profile []string
-	if referenceAddr != "" {
-		// The reference store serves the scale-to-zero profile.
+	if observe && referenceAddr != "" {
+		// The reference store study qualifies the scale-to-zero profile.
 		profile = []string{"-scale-to-zero-store"}
 		args = append(args, profile...)
 	}

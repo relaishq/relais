@@ -89,6 +89,11 @@ def grade_step(step, calls, duration):
     result = dict(scenario=(step.get("measurement") or {}).get("scenario"), failures=failed, incomplete=missing)
     if step.get("service_outcome") != "pass":
         (failed if step.get("service_outcome") == "fail" else missing).append("capacity service gate")
+    # Only control started with -scale-to-zero-store writes the usage key, and
+    # it refuses a worker that lacks the profile.
+    keys = ((step.get("run") or {}).get("leaks") or {}).get("store_keys") or []
+    if not any(key.endswith(":control:{control}:usage") for key in keys):
+        missing.append("scale-to-zero store profile not observed")
     try:
         collect_recovery(result, step, calls, failed, missing)
     except INCOMPLETE as exc:
@@ -254,8 +259,6 @@ def grade(data):
     if (not re.fullmatch(r"[0-9a-f]{40}", ref.get("revision", "")) or
             any((ref.get("redis") or {}).get(k) != v for k, v in REFERENCE.items())):
         missing.append("reference profile or revision missing")
-    if ref.get("store_profile") is not True:
-        missing.append("scale-to-zero store profile missing")
     if (data.get("store_commands_budget_per_call_second") != COMMANDS or
             data.get("store_bytes_budget_per_call_second") != BYTES or
             data.get("topology") != "loopback-processes"):

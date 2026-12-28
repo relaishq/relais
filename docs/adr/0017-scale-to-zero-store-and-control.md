@@ -379,6 +379,7 @@ routine retries wait for the next activation.
   repeated IDs stay stable and incomplete evidence stays visible.
 
 **Results.** The [scale-to-zero section of the guarantee matrix](../guarantees.md#scale-to-zero)
-records what passed on one host with a reference Redis. **NOT-RUN:** another store
+records what passed on one host: S1 and S3 with the durable reference Redis, the
+other gates with a disposable one. **NOT-RUN:** another store
 adapter, provider failover, any gate on a hosted deployment, and first-call timing
 against the targets above on real hosts.
