@@ -162,8 +162,15 @@ jobs:
           RELAIS_TEST_REDIS_ADDR: 127.0.0.1:16461
         run: |
           mkdir -p bin
+          # A runner disk can stall for hundreds of milliseconds, and every
+          # checkpoint age then shows the stall. The load study keeps the append
+          # file in memory; qualification uses the disk.
+          case "$CHECK" in
+            load-*) dir=$(mktemp -d -p /dev/shm) ;;
+            *) dir=$(mktemp -d) ;;
+          esac
           redis-server scripts/dev/store-profile/redis-reference.conf \
-            --port 16461 --dir "$(mktemp -d)" --daemonize yes
+            --port 16461 --dir "$dir" --daemonize yes
           timeout 10 bash -c 'until redis-cli -p 16461 ping | grep -q PONG; do sleep 0.2; done'
           case "$CHECK" in
             qualify) make -s qualify-store STORE_PROFILE=redis-reference | tee bin/qualification.json ;;

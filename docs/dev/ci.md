@@ -205,7 +205,8 @@ reference profile. Each `gate` job first
 checks that control refuses a pool whose workers lack the profile.
 Its `reference` jobs start a fresh durable Redis with
 `scripts/dev/store-profile/redis-reference.conf`. One runs `make qualify-store` and
-two run `make measure-store-load`. Each must pass at its first try, and the JSON
+two run `make measure-store-load` with the append file in memory, because a runner
+disk can stall for hundreds of milliseconds. Each must pass at its first try, and the JSON
 evidence is kept as an artifact.
 
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly

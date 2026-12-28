@@ -1233,7 +1233,11 @@ the run. Allow about six minutes plus build time.
 Use a quiet machine. On a busy one the callers send late, and the move and
 takeover times say nothing about the store. The verdict is then often
 inconclusive, but it can also be a failure. `scale-to-zero-gates.yml` runs the
-study every night, each time on a fresh GitHub-hosted Ubuntu runner.
+study every night, each time on a fresh GitHub-hosted Ubuntu runner with the
+append file in memory, because a runner disk can stall. To include a real disk,
+put the Redis directory on it and start Redis with
+`--latency-monitor-threshold 20`; `redis-cli latency history aof-fsync-always`
+then shows the stalls.
 
 The offered load is two concurrent callers, one per generator process. All
 arms use the same seeded Opus and VP8 input, media rates and 30-second media

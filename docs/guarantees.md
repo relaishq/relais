@@ -815,7 +815,7 @@ store data are outside every row.
 | A worker dies while the store does not answer: 5/5 safe takeovers after a 1.5 s stall, 5/5 refusals of the unsafe snapshot after a 5 s stall | Inbound | **Pass** at [`d3d11446`][scale-gates] |
 | Store stall of 35 s, longer than the lease: 5/5 end with one counted loss and confirmed cleanup | Inbound | **Pass** at [`d3d11446`][scale-gates] |
 | S1: the durable reference store passes the shared contract | None | **Pass** at [`1bf7b510`][scale-latest] |
-| S3: checkpoint age and store traffic with two callers, durable reference store: 2/2 studies on Linux runners | Inbound | **Pass** at [`1bf7b510`][scale-latest] |
+| S3: checkpoint age and store traffic with two callers, reference store settings, append file in memory: 2/2 studies on Linux runners | Inbound | **Pass** in the CI of [#889][scale-latest-ci] |
 | S2: acknowledged writes survive a store failover | None | **Unverified** ([#599][store-failover]) |
 
 **Status:** **Pass for the local gates. The full guarantee is not claimed.** That
@@ -829,9 +829,16 @@ names six process tests that do not apply with the profile, with the reasons.
 **Limits.**
 
 - S3 has little margin. The history churn arm used up to 129,657 of 131,072 bytes
-  per call-second. The highest age p99 was 479 ms, with a limit of 550 ms. It came
-  from the first arm, which also loads the store scripts; the other arms stayed
-  below 120 ms.
+  per call-second.
+- S3 depends on the disk of the store. With the append file on the runner's disk,
+  three of four studies passed. The fourth had checkpoint age p99 up to 572 ms and
+  snapshot age p99 up to 673 ms, with a limit of 550 ms. No call was lost. In a
+  separate comparison Redis recorded single disk syncs of up to 264 ms, and the
+  ages rose with them. With the file in memory it recorded none above 20 ms, and
+  in four studies every age p99 stayed below 120 ms. (That comparison used a build
+  without #884, so its churn traffic was over the limit.) The nightly study therefore
+  measures Relais and Redis without the disk. A store whose disk often stalls for
+  more than 100 ms can exceed the age limit.
 - S3 needs a quiet machine. On a busy Mac, one study with the profile (local
   build of `edbce8a5` plus the changes of `1bf7b510`) failed the video move limit in
   two arms. Four studies without it at `c43327c9` gave one
