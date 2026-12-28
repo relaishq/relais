@@ -789,46 +789,54 @@ event.
 The scale-to-zero store profile lets all relays, workers and control stop when no
 call exists, and start again for the next call. It is opt-in
 ([ADR 0017](adr/0017-scale-to-zero-store-and-control.md)). This table shows what
-passed, where, and on which revision ([#612][scale-ticket]).
+passed, in which configuration, and on which revision ([#612][scale-ticket]).
 
-**Configuration of the rows that passed:** one host, loopback network, one
-standalone Redis, and `-scale-to-zero-store` on control and all workers. The
-qualification and load rows use a durable Redis with
+**Every row is a result on one host over loopback. No gate has run on a hosted
+deployment with the profile: every hosted result is unverified.** Control and all
+workers run with `-scale-to-zero-store`, except in the S1 row, which tests the
+store alone. S1 and S3 use a durable Redis with
 [`redis-reference.conf`](../scripts/dev/store-profile/redis-reference.conf). The
-other rows use a disposable Redis without persistence. The failure domain is one
-process, or a store that does not answer. A lost host and lost store data are
-outside it. No gate has run on a hosted deployment with the profile: every hosted
-result is **unverified**.
+other rows use one disposable Redis without persistence. A lost host and lost
+store data are outside every row.
 
-| Gate | Local result | Evidence |
+| Gate | Workers | Result and revision |
 | --- | --- | --- |
-| Idle stop, then the next call, with inbound, dial-out and mixed worker pools | **Pass** | Ordinary CI: `TestPublicCallAfter…IdleCommit` |
-| A new call that races the stop; a lost commit reply; a crash of control or signaling around the commit | **Pass**, inbound pool | Ordinary CI: `wake_process_test.go` |
-| Eight simultaneous first calls share one control process; a blocked usage report does not stop a first call | **Pass** | Ordinary CI: `TestSimultaneousColdFirstCalls`, `TestColdFirstCallWithBlockedUsageSink` |
-| Quiet idle: 40 s without a participant process, store command, heartbeat, poll or relay-leg packet; the peak is readable without control | **Pass**, inbound pool | Ordinary CI: `TestCommittedIdleStaysQuiet` |
-| Control dies during a create, end, move or drain, and while a worker is down; inbound pool | **Pass** | `control-restart` job of the [nightly gates][scale-nightly] |
-| The same for a dial-out pool, link faults, and 60 s of consent after a takeover in 10/10 runs | **Pass** | [Gates at `d3d11446`][scale-gates] |
-| Worker crash 20/20; relay drain 10/10, standby 20/20, restart 20/20, and relay loss 10 trials in each of two modes | **Pass** | [Gates at `d3d11446`][scale-gates] |
-| Live call through a store stall: 5/5 at each of 5 s, 15 s and 29 s | **Pass** | [Gates at `d3d11446`][scale-gates] |
-| Worker crash after a store stall: 5/5 safe takeovers after 1.5 s; 5/5 refusals of an unsafe snapshot after 5 s | **Pass** | [Gates at `d3d11446`][scale-gates] |
-| Store stall of 35 s with an expired lease: 5/5 end with one counted loss and confirmed cleanup | **Pass** | [Gates at `d3d11446`][scale-gates] |
-| Store qualification (S1) | **Pass** | [Reference jobs at `e86bf7be`][scale-reference] |
-| Checkpoint age and store traffic with two callers (S3): 2/2 studies on Linux runners. Highest age p99 385 ms, limit 550 ms | **Pass** | [Reference jobs at `e86bf7be`][scale-reference] |
-| Acknowledged writes survive a store failover (S2) | **Unverified** | [#599][store-failover] |
+| Every participant stops after the last call; the next call connects | Inbound, dial-out and mixed | **Pass** at [`d3d11446`][scale-ci] |
+| A new call races the stop; the commit reply is lost; control or signaling dies around the commit | Inbound | **Pass** at [`d3d11446`][scale-ci] |
+| After the stop settles, 40 s without a participant process, store command, heartbeat, poll or relay-leg packet; the peak is readable without control | Inbound | **Pass** at [`d3d11446`][scale-ci] |
+| Control is off, the worker and relay run: a blocked usage destination does not stop the first call | Inbound | **Pass** at [`d3d11446`][scale-ci] |
+| Control is off, the worker and relay run: eight first calls at once share one control process | Inbound | **Pass** at [`1bf7b510`][scale-latest-ci] |
+| Control dies during a create, end, move (export, transfer or resume) or operator drain; a worker dies while control is down | Inbound | **Pass** at [`1bf7b510`][scale-latest] |
+| Control dies during a create, end, move (export) or the drain after a NAT change; control and a worker die during a create | Dial-out | **Pass** at [`d3d11446`][scale-gates] |
+| Worker crash with 60 s of consent: 10/10 in each of two cache modes | Dial-out | **Pass** at [`d3d11446`][scale-gates] |
+| Worker crash 20/20 | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| Relay drain 10/10, standby takeover 20/20, relay restart 10/10 with and 10/10 without restored routes, loss of both relay processes 10 trials in each of two modes | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| Live call through a store stall: 5/5 at each of 5 s, 15 s and 29 s | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| A worker dies while the store does not answer: 5/5 safe takeovers after a 1.5 s stall, 5/5 refusals of the unsafe snapshot after a 5 s stall | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| Store stall of 35 s, longer than the lease: 5/5 end with one counted loss and confirmed cleanup | Inbound | **Pass** at [`d3d11446`][scale-gates] |
+| S1: the durable reference store passes the shared contract | None | **Pass** at [`1bf7b510`][scale-latest] |
+| S3: checkpoint age and store traffic with two callers, durable reference store: 2/2 studies on Linux runners | Inbound | **Pass** at [`1bf7b510`][scale-latest] |
+| S2: acknowledged writes survive a store failover | None | **Unverified** ([#599][store-failover]) |
 
 **Status:** **Pass for the local gates. The full guarantee is not claimed.** That
 claim needs S2 and S3 on the same deployment, revision and settings. The profile
 stays opt-in.
 
-The gates and their limits are the same as without the profile. Each nightly job
-first checks that control refuses a worker without it. Five process tests do not
-apply and are left out; the workflow gives the reasons.
+Media, timing and loss limits are the same as without the profile. The [nightly
+workflow][scale-nightly] repeats the fault, control-restart, S1 and S3 jobs. It
+names six process tests that do not apply with the profile, with the reasons.
 
 **Limits.**
 
-- Four local load studies on a busy Mac gave one pass, one inconclusive result and
-  two failures, all at `c43327c9`. Two of them had callers that sent late. Store
-  traffic passed in all four. The study needs a quiet machine.
+- S3 has little margin. The history churn arm used up to 129,657 of 131,072 bytes
+  per call-second. The highest age p99 was 479 ms, with a limit of 550 ms. It came
+  from the first arm, which also loads the store scripts; the other arms stayed
+  below 120 ms.
+- S3 needs a quiet machine. On a busy Mac, one study with the profile failed the
+  video move limit in two arms. Four studies without it at `c43327c9` gave one
+  pass, one inconclusive result and two failures. Store traffic and ages passed in
+  all five.
+- The idle-stop tests use a simulated service manager and a short quiet interval.
 - These cases are covered only in parts or with fakes: several first callers after
   a real idle stop, a crash of activation during the stop, and a full report queue
   after a real idle stop.
@@ -1334,8 +1342,10 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 [move-fix-adr]: adr/0009-planned-move-export-replay.md
 [store-stall]: https://github.com/relaishq/relais/issues/95
 [scale-ticket]: https://github.com/relaishq/relais/issues/612
+[scale-ci]: https://github.com/relaishq/relais/actions/runs/52184731318
+[scale-latest-ci]: https://github.com/relaishq/relais/actions/runs/52204069921
+[scale-latest]: https://github.com/relaishq/relais/actions/runs/52204069941
 [scale-gates]: https://github.com/relaishq/relais/actions/runs/52184731374
-[scale-reference]: https://github.com/relaishq/relais/actions/runs/52199489314
 [scale-nightly]: https://github.com/relaishq/relais/actions/workflows/scale-to-zero-gates.yml
 [store-failover]: https://github.com/relaishq/relais/issues/599
 [stall-close]: https://github.com/relaishq/relais/issues/95#issuecomment-6126635047
