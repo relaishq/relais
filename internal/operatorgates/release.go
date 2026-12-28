@@ -132,13 +132,17 @@ func (g *procedure) relay(ctx context.Context, strict bool, original int) error 
 		return err
 	}
 	a := before.Inspection.Status
-	if strict {
-		if a.Stats.SelfFences > 0 {
-			return fault("known-relay-failure")
-		}
-		if !measurable(a) || a.Stats.WorkerPackets <= 0 {
-			return fault("missing-relay-evidence")
-		}
+	if a.Stats.SelfFences > 0 {
+		return fault("known-relay-failure")
+	}
+	if strict && (!measurable(a) || a.Stats.WorkerPackets <= 0) {
+		return fault("missing-relay-evidence")
+	}
+	// A caller that is already gone sends no packets, which would look like a
+	// relay failure below. A stop after the restart began decides nothing: a
+	// broken relay can be its cause.
+	if err = g.callerStopped(ctx); err != nil {
+		return err
 	}
 	if _, err = g.do(ctx, "relay-stage", "relay", ProcessExtra{}); err != nil {
 		return err
