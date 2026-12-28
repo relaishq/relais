@@ -275,14 +275,25 @@ func testControlRestartProcesses(t *testing.T, addr string, cluster bool, counts
 				require.NoError(t, err)
 				waiting, stop := context.WithTimeout(ctx, 10*time.Second)
 				defer stop()
-				require.NoError(t, second.WaitLog(waiting, "phase=waiting_lease"))
-				require.Never(t, func() bool {
-					response, err := silent.Get("http://" + secondHTTP + "/status")
+				require.NoError(t, second.WaitLog(waiting, "phase=waiting_lease cause=sessionstore: lease held"))
+				answered := func(method, path string) bool {
+					request, err := http.NewRequestWithContext(ctx, method, "http://"+secondHTTP+path, nil)
+					require.NoError(t, err)
+					response, err := silent.Do(request)
 					if err == nil {
 						_ = response.Body.Close()
+						return true
 					}
-					return err == nil
-				}, controlplane.ControlLeaseTTL+500*time.Millisecond, 50*time.Millisecond)
+					// It accepts the connection and stays silent: not refused or reset.
+					return !os.IsTimeout(err)
+				}
+				end := time.Now().Add(controlplane.ControlLeaseTTL + 500*time.Millisecond)
+				for time.Now().Before(end) {
+					require.False(t, answered(http.MethodGet, "/status"))
+				}
+				require.False(t, answered(http.MethodPost, "/calls/"+calls[0].SessionID()+"/move"))
+				require.False(t, answered(http.MethodPost, "/workers/0/drain"))
+				require.False(t, answered(http.MethodDelete, "/calls/"+calls[0].SessionID()))
 				select {
 				case <-second.Done():
 					t.Fatalf("the contender exited: %v", second.Err())

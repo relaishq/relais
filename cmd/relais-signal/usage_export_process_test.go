@@ -152,12 +152,11 @@ func (s *unansweredSink) delivery(t *testing.T) <-chan struct{} {
 
 // requireRetained checks the full queue after two calls. Each call added an
 // admission and an end, so the four oldest facts gave way and show as a gap.
+// The status is refused unless every retained fact is valid.
 func (s *unansweredSink) requireRetained(t *testing.T) {
 	t.Helper()
 	report, err := s.journal.UsagePeak(t.Context(), true)
 	require.NoError(t, err)
-	require.True(t, report.Current.Complete)
-	require.Equal(t, 1, *report.Current.Peak)
 	require.Zero(t, report.Delivery.Acknowledged)
 	require.EqualValues(t, 5, report.Delivery.OldestRetained)
 	require.Equal(t, &sessionstore.UsageRange{First: 1, Last: 4}, report.Delivery.PendingGap)

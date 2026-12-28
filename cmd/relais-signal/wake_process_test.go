@@ -389,8 +389,9 @@ func testColdFirstCall(t *testing.T, mode string) {
 	// Stand in for systemd's idempotent start-unit operation on hosts without
 	// a service manager. A launch for an unreserved generation must fail.
 	var starts atomic.Int32
-	// unreserved counts the refused start requests.
-	var unreserved atomic.Int32
+	// strayStarts counts start requests from the restarted activation while no
+	// generation was reserved. A late request of the killed one is harmless.
+	var strayStarts atomic.Int32
 	// holdControls queues control starts without running them, as systemd
 	// queues a start job; the supervisor's next start request runs it.
 	var holdControls atomic.Bool
@@ -483,7 +484,9 @@ func testColdFirstCall(t *testing.T, mode string) {
 	supervisor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		generation, err := admin.HGet(r.Context(), wakeHash, "generation").Result()
 		if err != nil || generation == "" || r.Method != "POST" {
-			unreserved.Add(1)
+			if r.Header.Get("X-Activation") == "activate-restarted" {
+				strayStarts.Add(1)
+			}
 			http.Error(w, "unreserved start", http.StatusConflict)
 			return
 		}
@@ -551,15 +554,6 @@ func testColdFirstCall(t *testing.T, mode string) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer supervisor.Close()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "systemctl"), []byte(`#!/bin/sh
-set -eu
-[ "$1" = start ] && [ "$2" = --no-block ] && [ "$3" = --no-ask-password ] && [ "$4" = -- ]
-shift 4
-for unit do
-  # Like systemctl, a refused unit exits 5.
-  curl --noproxy '*' --silent --fail --request POST "`+supervisor.URL+`/$unit" || exit 5
-done
-`), 0700))
 	// Keep the socket path under the platform sockaddr_un size limit.
 	sockDir, err := os.MkdirTemp("", "rw-")
 	require.NoError(t, err)
@@ -576,7 +570,17 @@ done
 		activateArgs = append(activateArgs, "-idle-relay=a", "-idle-relay=b")
 	}
 	startActivation := func(name string) *clusterprocess.Child {
-		child, err := manager.Start(dir, name, []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "RELAIS_REDIS_ADDR=" + activationStore, "RELAIS_REDIS_PREFIX=" + prefix, "RELAIS_REDIS_USERNAME=" + user, "RELAIS_REDIS_PASSWORD=" + password}, activateArgs...)
+		launcher := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(launcher, "systemctl"), []byte(`#!/bin/sh
+set -eu
+[ "$1" = start ] && [ "$2" = --no-block ] && [ "$3" = --no-ask-password ] && [ "$4" = -- ]
+shift 4
+for unit do
+  # Like systemctl, a refused unit exits 5.
+  curl --noproxy '*' --silent --fail --request POST --header "X-Activation: `+name+`" "`+supervisor.URL+`/$unit" || exit 5
+done
+`), 0700))
+		child, err := manager.Start(dir, name, []string{"PATH=" + launcher + ":" + os.Getenv("PATH"), "RELAIS_REDIS_ADDR=" + activationStore, "RELAIS_REDIS_PREFIX=" + prefix, "RELAIS_REDIS_USERNAME=" + user, "RELAIS_REDIS_PASSWORD=" + password}, activateArgs...)
 		require.NoError(t, err)
 		require.Eventually(t, func() bool { _, err := os.Stat(socket); return err == nil }, 5*time.Second, 20*time.Millisecond)
 		return child
@@ -933,9 +937,10 @@ done
 			require.NoError(t, os.Remove(socket))
 			restarted := time.Now()
 			startActivation("activate-restarted")
-			// Its first store command after the connection is the supervisor's
-			// read, which finds no generation to start.
-			require.Eventually(t, func() bool { return len(traffic.since(restarted, "activation")) > 0 }, 5*time.Second, 10*time.Millisecond)
+			// Its supervisor reads the desired generation and finds none.
+			require.Eventually(t, func() bool {
+				return slices.ContainsFunc(traffic.since(restarted, "activation"), func(e trafficEvent) bool { return strings.Contains(e.what, " supervise ") })
+			}, 5*time.Second, 10*time.Millisecond)
 		case "commit-crash":
 			receive(t, atCommit)
 			require.NoError(t, firstControl.Signal(syscall.SIGKILL))
@@ -1063,9 +1068,7 @@ done
 		if sink != nil {
 			ended := sink.delivery(t)
 			require.NoError(t, next.SendMedia(wakeCtx, 300*time.Millisecond))
-			audio := next.RelaySnapshot().Track("audio")
-			require.NotNil(t, audio)
-			require.Positive(t, audio.Packets)
+			require.Eventually(t, func() bool { return audioPackets(next) > 0 }, 10*time.Second, 5*time.Millisecond)
 			select {
 			case <-ended:
 				t.Fatal("media did not flow before the usage delivery ended")
@@ -1157,9 +1160,7 @@ done
 		if sink != nil {
 			sink.requireRetained(t)
 		}
-		if mode == "commit-activation-crash" {
-			require.Zero(t, unreserved.Load(), "activation asked for a start without a reservation")
-		}
+		require.Zero(t, strayStarts.Load(), "the restarted activation asked for a start without a reservation")
 
 		manager.Stop(false)
 		<-second.Done()
@@ -1319,14 +1320,23 @@ func dialTogether(t *testing.T, ctx context.Context, h *callharness.Harness, cou
 	return calls
 }
 
-// requireOwnMedia sends media, ends the call and requires only its own packets back.
+func audioPackets(c *callharness.Call) int {
+	if audio := c.RelaySnapshot().Track("audio"); audio != nil {
+		return int(audio.Packets)
+	}
+	return 0
+}
+
+// requireOwnMedia sends media, ends the call and requires new packets back,
+// all of them its own.
 func requireOwnMedia(t *testing.T, ctx context.Context, c *callharness.Call) {
 	t.Helper()
+	before := audioPackets(c)
 	require.NoError(t, c.SendMedia(ctx, 300*time.Millisecond))
 	report, err := c.Hangup(ctx)
 	require.NoError(t, err)
 	require.Len(t, report.Tracks, 1)
-	require.Positive(t, report.Tracks[0].Packets)
+	require.Greater(t, int(report.Tracks[0].Packets), before)
 	require.Zero(t, report.Tracks[0].UnmatchedPayloads)
 	require.Zero(t, report.DecryptionFailures.Total())
 }
