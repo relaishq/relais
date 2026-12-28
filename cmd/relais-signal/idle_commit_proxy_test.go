@@ -49,9 +49,11 @@ type commitProxy struct {
 	// blocked store would. Closing it delivers them in order.
 	heldMu sync.Mutex
 	held   chan struct{}
-	mu     sync.Mutex
-	conns  []net.Conn
-	wg     sync.WaitGroup
+	// seen, when set, gets every accepted connection and forwarded command.
+	seen  func(what string)
+	mu    sync.Mutex
+	conns []net.Conn
+	wg    sync.WaitGroup
 }
 
 func (p *commitProxy) hold() {
@@ -80,15 +82,23 @@ func (p *commitProxy) wait() {
 
 func newCommitProxy(t *testing.T, target string, hook commitHook) *commitProxy {
 	t.Helper()
+	return newObservedProxy(t, target, hook, nil)
+}
+
+func newObservedProxy(t *testing.T, target string, hook commitHook, seen func(what string)) *commitProxy {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	p := &commitProxy{listener: listener, target: target, hook: hook}
+	p := &commitProxy{listener: listener, target: target, hook: hook, seen: seen}
 	p.armed.Store(true)
 	p.wg.Go(func() {
 		for {
 			in, err := listener.Accept()
 			if err != nil {
 				return
+			}
+			if p.seen != nil {
+				p.seen("connect")
 			}
 			p.wg.Go(func() { p.serve(in) })
 		}
@@ -153,6 +163,9 @@ func (p *commitProxy) serve(in net.Conn) {
 		}
 		var filter func([]byte) []byte
 		args, err := rediswiretest.Command(raw)
+		if p.seen != nil {
+			p.seen(strings.Join(args, " "))
+		}
 		switch {
 		case err != nil:
 		case slices.Contains(args, "commit_idle") && p.armed.CompareAndSwap(true, false):

@@ -93,6 +93,12 @@ func TestColdFirstCallThroughPublicSignal(t *testing.T) {
 	testColdFirstCall(t, "cold")
 }
 
+// Eight callers reserve their first call before control starts. They share one
+// control process, and each gets its own call with media.
+func TestSimultaneousColdFirstCalls(t *testing.T) {
+	testColdFirstCall(t, "cold-crowd")
+}
+
 func TestColdFirstCallWithBlockedUsageSink(t *testing.T) {
 	testColdFirstCall(t, "usage")
 }
@@ -123,6 +129,24 @@ func TestPublicCallAfterIdleForwardingRelayStop(t *testing.T) {
 // public call starts a new generation that relaunches the same members.
 func TestPublicCallAfterIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit")
+}
+
+// The same commit retires a worker that only dials out.
+func TestPublicCallAfterDialOutIdleCommit(t *testing.T) {
+	testColdFirstCall(t, "commit-dial-out")
+}
+
+// A mixed pool commits after both workers exit: one with a private listener
+// and one that only dials out. The next call relaunches both.
+func TestPublicCallAfterMixedPoolIdleCommit(t *testing.T) {
+	testColdFirstCall(t, "commit-mixed")
+}
+
+// After the commit, the deployment stays silent for longer than every periodic
+// activity: no participant process, store command, heartbeat, poll or relay-leg
+// packet. The retained peak stays readable, and the next call still connects.
+func TestCommittedIdleStaysQuiet(t *testing.T) {
+	testColdFirstCall(t, "commit-quiet")
 }
 
 // A public create reserves immediately before control's commit reaches the
@@ -218,7 +242,7 @@ func TestColdCreateWhileStoreBlocksDuringStartup(t *testing.T) {
 }
 
 func testColdFirstCall(t *testing.T, mode string) {
-	dialOut := mode == "retire-dial-out"
+	dialOut := mode == "retire-dial-out" || mode == "commit-dial-out"
 	// Fault modes make a dependency unavailable for the first public create.
 	fault := strings.HasPrefix(mode, "wake-")
 	// Commit modes stop every participant; the variants race the commit itself.
@@ -395,12 +419,22 @@ func testColdFirstCall(t *testing.T, mode string) {
 		storeProxy = newCommitProxy(t, addr, commitHook{})
 		activationStore = storeProxy.Addr()
 	}
+	var traffic trafficLog
+	if mode == "commit-quiet" {
+		activationStore = newObservedProxy(t, addr, commitHook{}, func(what string) { traffic.add("activation", what) }).Addr()
+	}
 	if mode == "wake-store-blocked-startup" {
 		controlEnv = append(slices.Clone(env), "RELAIS_REDIS_ADDR="+storeProxy.Addr())
 		blockAtStart.Store(true)
 	}
 	if idle {
 		units["relais-worker@0.service"] = &idleUnit{args: workerArgs}
+		if mode == "commit-mixed" {
+			media, err := clusterprocess.FreeUDP()
+			require.NoError(t, err)
+			units["relais-worker@1.service"] = &idleUnit{args: []string{workerArgs[0], "-name", "1", "-control", target.String(), "-media=" + media, "-relay-leg", relay.Leg, "-relay-media", relay.Media, "-frame-cache-off", "-scale-to-zero-store", "-idle-managed", "-connect=dial-out"}}
+			controlArgs = append(controlArgs, "-worker", "1=dial-out")
+		}
 	}
 	unitAt := func(name string) (*clusterprocess.Child, int) {
 		unitMu.Lock()
@@ -503,6 +537,9 @@ done
 	activateArgs := []string{filepath.Join(dir, "relais-control"), "activate", "-socket", socket}
 	if idle {
 		activateArgs = append(activateArgs, "-idle-worker=0")
+		if mode == "commit-mixed" {
+			activateArgs = append(activateArgs, "-idle-worker=1")
+		}
 	}
 	if relayIdle {
 		activateArgs = append(activateArgs, "-idle-relay=a", "-idle-relay=b")
@@ -644,9 +681,39 @@ done
 			failStarts.Store(false)
 		}
 	}
-	dialCtx, stop := context.WithTimeout(ctx, 12*time.Second)
+	dialLimit := 12 * time.Second
+	if mode == "cold-crowd" {
+		dialLimit = 20 * time.Second
+	}
+	dialCtx, stop := context.WithTimeout(ctx, dialLimit)
 	defer stop()
 	call := retried
+	var crowd []*callharness.Call
+	if mode == "cold-crowd" {
+		// Control starts only after all eight callers have reserved.
+		holdControls.Store(true)
+		reserved := make(chan int, 1)
+		go func() {
+			count := 0
+			for count < 8 && dialCtx.Err() == nil {
+				time.Sleep(20 * time.Millisecond)
+				count = 0
+				for _, field := range admin.HKeys(dialCtx, wakeHash).Val() {
+					if strings.HasPrefix(field, "request:") {
+						count++
+					}
+				}
+			}
+			holdControls.Store(false)
+			reserved <- count
+		}()
+		crowd = dialTogether(t, dialCtx, h, 8)
+		require.Equal(t, 8, receive(t, reserved))
+		unitMu.Lock()
+		require.Equal(t, 1, launches, "one control process served every first caller")
+		unitMu.Unlock()
+		call, crowd = crowd[0], crowd[1:]
+	}
 	if call == nil {
 		call, err = h.Dial(dialCtx, callharness.CallOptions{})
 		require.NoError(t, err)
@@ -665,6 +732,16 @@ done
 	require.Positive(t, report.Tracks[0].Packets)
 	require.Zero(t, report.Tracks[0].UnmatchedPayloads)
 	require.Zero(t, report.DecryptionFailures.Total())
+	for _, other := range crowd {
+		require.NotEqual(t, call.SessionID(), other.SessionID())
+		require.NoError(t, other.SendMedia(ctx, 300*time.Millisecond))
+		report, err := other.Hangup(ctx)
+		require.NoError(t, err)
+		require.Len(t, report.Tracks, 1)
+		require.Positive(t, report.Tracks[0].Packets)
+		require.Zero(t, report.Tracks[0].UnmatchedPayloads)
+		require.Zero(t, report.DecryptionFailures.Total())
+	}
 	if checkUsage != nil {
 		checkUsage(dialComplete)
 	}
@@ -688,6 +765,18 @@ done
 		}
 		retirement := prefix + "control:{control}:retirement"
 		require.True(t, admin.HExists(ctx, retirement, "worker:0").Val())
+		var dialer *clusterprocess.Child
+		if mode == "commit-mixed" {
+			dialer, count = unitAt("relais-worker@1.service")
+			require.Equal(t, 1, count)
+			select {
+			case <-dialer.Done():
+				require.NoError(t, dialer.Err())
+			case <-time.After(exitWait):
+				t.Fatal("the dial-out worker did not exit after the first call")
+			}
+			require.True(t, admin.HExists(ctx, retirement, "worker:1").Val())
+		}
 		generation, err := admin.HGet(ctx, wakeHash, "generation").Result()
 		require.NoError(t, err)
 		// The stop control sent this worker, with control's authority then.
@@ -720,6 +809,9 @@ done
 		if commit {
 			// Also covers the commit attempt and, after a crash, the retirement lease.
 			wakeTimeout = 75 * time.Second
+			if mode == "commit-quiet" {
+				wakeTimeout += quietInterval + 15*time.Second
+			}
 		}
 		wakeCtx, stopWake := context.WithTimeout(ctx, wakeTimeout)
 		defer stopWake()
@@ -881,6 +973,22 @@ done
 			case <-time.After(3 * time.Second):
 				t.Fatal("a delayed start resurrected a worker after the commit")
 			}
+			if mode == "commit-quiet" {
+				requireQuietInterval(t, ctx, &traffic, admin, addr, activationStore, prefix, dir,
+					[]string{control, strings.TrimPrefix(workerURL, "http://"), strings.TrimPrefix(relay.HTTP, "http://")},
+					[]string{workerMedia, relay.Media, relay.Leg},
+					func() int {
+						unitMu.Lock()
+						defer unitMu.Unlock()
+						total := launches
+						for _, unit := range units {
+							total += unit.starts
+						}
+						return total
+					})
+				requireRetainedPeak(t, ctx, admin, addr, prefix, dir, 1)
+				require.EqualValues(t, 1, starts.Load())
+			}
 		}
 		if !dialing {
 			dialNext()
@@ -906,7 +1014,14 @@ done
 		} else {
 			require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
 		}
-		require.Eventually(t, func() bool { return admin.HLen(ctx, retirement).Val() == 0 }, 5*time.Second, 20*time.Millisecond)
+		require.Eventually(t, func() bool { return admin.HLen(ctx, retirement).Val() == 0 }, 15*time.Second, 20*time.Millisecond)
+		if dialer != nil {
+			// The settled retirement shows that the new process rejoined.
+			relaunched, count := unitAt("relais-worker@1.service")
+			require.Equal(t, 2, count)
+			require.NotEqual(t, dialer.PID(), relaunched.PID())
+			require.False(t, exited(relaunched))
+		}
 		for _, member := range stopped {
 			// Each stopped member exited and a fresh instance took its socket.
 			child, count := unitAt(member.unit)
@@ -1106,6 +1221,29 @@ func stopIdleRelays(t *testing.T, addr, prefix, sockets, mode string, unitAt fun
 		require.True(t, joined.Joined[member.instance], "%s joined its stop", member.unit)
 	}
 	return members, plan
+}
+
+// dialTogether offers count calls at once and returns them with distinct IDs.
+func dialTogether(t *testing.T, ctx context.Context, h *callharness.Harness, count int) []*callharness.Call {
+	t.Helper()
+	calls, errs := make([]*callharness.Call, count), make([]error, count)
+	begin := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range count {
+		wg.Go(func() {
+			<-begin
+			calls[i], errs[i] = h.Dial(ctx, callharness.CallOptions{})
+		})
+	}
+	close(begin)
+	wg.Wait()
+	ids := make(map[string]bool, count)
+	for i := range count {
+		require.NoError(t, errs[i], "caller %d", i)
+		ids[calls[i].SessionID()] = true
+	}
+	require.Len(t, ids, count)
+	return calls
 }
 
 func receive[T any](t *testing.T, ch <-chan T) T {

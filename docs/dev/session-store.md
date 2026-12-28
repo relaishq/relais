@@ -412,6 +412,15 @@ leg token. These worker transitions do not append usage facts.
 
 `TestIdleProposalOrdersEveryReservation` and
 `TestDelayedWorkerCreateAcrossIdleProposal` exercise the admission boundary.
+`TestPublicCallAfterDialOutIdleCommit` and `TestPublicCallAfterMixedPoolIdleCommit`
+repeat the commit and the next call with dial-out workers.
+`TestCommittedIdleStaysQuiet` watches a real process deployment after the commit,
+on one host with one inbound worker and one relay pair. Only activation and
+signaling run. Activation must stop its polls of the desired generation within about
+10 s. Once it is silent, 40 s must pass without a connection or
+packet to the addresses that the stopped processes kept, without a store command
+with the deployment's prefix, and without a connection or command from activation.
+Then `relais-control usage` still reads the peak, and the next call connects.
 
 #### Relay slot retirement
 
@@ -959,7 +968,8 @@ changes nothing. Status, heartbeats, usage and raw media have no activation rout
 
 `TestColdFirstCallThroughPublicSignal` exercises HTTPS, a restricted activation Redis ACL,
 the activation and control executables, and decrypted media using a test service
-manager. `TestConcurrentColdOffersShareOneRuntimeStart` covers simultaneous
+manager. `TestSimultaneousColdFirstCalls` repeats it with eight callers at once and
+one control start. `TestConcurrentColdOffersShareOneRuntimeStart` covers simultaneous
 offers and a lost start reply. `TestSupervisedControlProcesses` kills ingress
 before launch, kills starting and active controllers, and observes returned
 audio after the replacement detects and takes over a failed worker's call.

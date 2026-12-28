@@ -191,6 +191,16 @@ recovery gaps and per-trial tables appear in the job summary. Failed runs
 retain process logs; every outcome checks namespace and link cleanup.
 The separate `netns-network-profiles` matrix still runs only nightly/manual.
 
+The separate `scale-to-zero-gates.yml` workflow repeats the process gates with the
+scale-to-zero store profile on: store outages, worker crashes, relay drain,
+standby, restart and process loss, and the dial-out fault matrix. Its custom-worker,
+model-bridge, replenishment and network-namespace drills are not repeated. `make build` first, then
+`scripts/ci/store_profile_binaries.sh` puts launchers in `bin/` that add
+`-scale-to-zero-store` to control and every worker. The drivers, tests and
+thresholds are the same files as above. It runs nightly, by hand on a chosen
+revision, and on PRs that change the workflow or the script. Each job first
+checks that control refuses a pool whose workers lack the profile.
+
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
 and manual runs. It uses the Chrome already supplied by `ubuntu-24.04`,
 records the exact runner image and browser version, and adds no browser
