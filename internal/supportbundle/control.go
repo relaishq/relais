@@ -19,9 +19,10 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/failurereport"
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
-const notChecked = "durability/eviction: NOT-CHECKED. The bundle never runs CONFIG GET. " +
+const notChecked = "durability/eviction: NOT-CHECKED. Control did not report both, and the bundle never runs CONFIG GET. " +
 	"Check the store with make qualify-store (source checkout, dedicated standalone Redis) " +
 	"or python3 deploy/aws/boot/ready.py --store-policy STACK REGION (AWS template)."
 
@@ -40,6 +41,8 @@ type statusView struct {
 	Pool      *poolView     `json:"pool,omitempty"`
 	Rebuild   *rebuildView  `json:"rebuild,omitempty"`
 	Keys      *keyStoreView `json:"session_store_keys,omitempty"`
+	// Store is control's startup check of the store requirements.
+	Store *sessionstore.Requirements `json:"store_requirements,omitempty"`
 }
 type workerView struct {
 	Name            string    `json:"name"`
@@ -474,6 +477,15 @@ func (h *host) store(view *statusView, ev evidence) section {
 		if view.Keys != nil {
 			fmt.Fprintf(&b, "session_store_keys.state=%s observed_at=%s error=%q\n", view.Keys.State, view.Keys.ObservedAt.Format(time.RFC3339), view.Keys.Error)
 		}
+		if s := view.Store; s != nil {
+			fmt.Fprintf(&b, "store_requirements.level=%s checked_at=%s\n", s.Level, s.CheckedAt.Format(time.RFC3339))
+			for _, r := range []struct {
+				name string
+				sessionstore.Requirement
+			}{{"eviction", s.Eviction}, {"primary_role", s.PrimaryRole}, {"durability", s.Durability}} {
+				fmt.Fprintf(&b, "store_requirements.%s=%s detail=%q\n", r.name, r.State, r.Detail)
+			}
+		}
 		if view.Pool != nil {
 			fmt.Fprintf(&b, "pool.stale=%t pool.age_seconds=%.1f\n", view.Pool.Stale, view.Pool.AgeSeconds)
 		}
@@ -482,6 +494,8 @@ func (h *host) store(view *statusView, ev evidence) section {
 	for _, class := range []string{"control_store_unavailable", "control_store_recovered"} {
 		fmt.Fprintf(&b, "%s=%s\n", class, ev.count(class))
 	}
-	b.WriteString(notChecked + "\n")
+	if view == nil || view.Store == nil || view.Store.Eviction.State == sessionstore.RequirementUnverified || view.Store.Durability.State == sessionstore.RequirementUnverified {
+		b.WriteString(notChecked + "\n")
+	}
 	return section{Name: "store", Component: "control", Source: "generated", Redaction: "allowlist", body: b.String()}
 }

@@ -198,6 +198,12 @@ connection settings. `relais-signal` reaches Redis through control and has no
 Redis client of its own. Keep the session-store encryption key configured as
 before: TLS protects transport; it does not replace encrypted snapshots.
 
+Set `maxmemory-policy=noeviction`. Some managed services use another policy by default, and
+control refuses to start when it sees one. Then read `store_requirements` in private
+`GET /status`. It shows the [known gaps](dev/session-store.md#store-check-at-control-startup)
+in the store's settings. It cannot prove what the store does in a failover, so confirm that
+with your provider.
+
 | Variable | Meaning |
 | --- | --- |
 | `RELAIS_REDIS_ADDR` | Explicit Redis `host:port`, or comma-separated Cluster seeds; `-redis` overrides it. |

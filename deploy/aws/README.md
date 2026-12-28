@@ -601,7 +601,8 @@ The store binds a Valkey 9 parameter group with `cluster-enabled=yes` and
 memory can fail. Valkey must preserve ownership leases and resumable state.
 
 After deployment, verify the policy alongside effective durability. The
-component ACLs exclude `CONFIG`. Use the ElastiCache API to read the stack's
+component ACLs exclude `CONFIG` and `INFO`, so control reports `store_requirements`
+level `unverified` here; that is expected. Use the ElastiCache API to read the stack's
 replication group and its member clusters. Require each member's
 `CacheParameterGroup.ParameterApplyStatus` to be `in-sync` with no nodes
 pending reboot. For each attached group, read `DescribeCacheParameters` and

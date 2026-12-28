@@ -3,9 +3,11 @@ package main
 import (
 	"crypto/rand"
 	"flag"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -45,4 +47,31 @@ func TestIdleIntervalRequiresStoreProfile(t *testing.T) {
 		os.Args = append([]string{"relais-control", "-relay=http://127.0.0.1:1", "-worker-registration"}, flags...)
 		require.ErrorContains(t, run(), "-idle-quiet-interval")
 	}
+}
+
+func TestControlRefusesEvictingStore(t *testing.T) {
+	binary, err := exec.LookPath("redis-server")
+	if err != nil {
+		if os.Getenv("RELAIS_TEST_REDIS_REQUIRE") == "1" {
+			t.Fatal("redis-server required")
+		}
+		t.Skip("redis-server not installed")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := listener.Addr().String()
+	_, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	require.NoError(t, listener.Close())
+	server := exec.CommandContext(t.Context(), binary, "--bind", "127.0.0.1", "--port", port, "--save", "", "--maxmemory-policy", "volatile-lru", "--dir", t.TempDir())
+	require.NoError(t, server.Start())
+	t.Cleanup(func() { _ = server.Process.Kill(); _ = server.Wait() })
+	savedArgs, savedFlags := os.Args, flag.CommandLine
+	t.Cleanup(func() { os.Args, flag.CommandLine = savedArgs, savedFlags })
+	t.Setenv("RELAIS_WORKER_CREDENTIAL", rand.Text())
+	t.Setenv("RELAIS_REDIS_ADDR", addr)
+	t.Setenv("RELAIS_SESSIONSTORE_KEY", strings.Repeat("00", 32))
+	flag.CommandLine = flag.NewFlagSet("control", flag.ContinueOnError)
+	os.Args = []string{"relais-control", "-http=127.0.0.1:0", "-relay=http://127.0.0.1:1", "-worker-registration"}
+	require.EqualError(t, run(), "the store evicts state (maxmemory-policy=volatile-lru can delete call state); set maxmemory-policy=noeviction")
 }

@@ -319,6 +319,10 @@ observation, `demand` is null, including when a configured worker's address is
 still unknown. This is unavailable demand, not zero. Zero is valid only with a
 complete successful observation. Consumers must check validity and freshness.
 
+`store_requirements` has control's startup check of the store: a guarantee `level`,
+`checked_at`, and a `state` and `detail` for `eviction`, `primary_role` and `durability`. See
+[Store check at control startup](dev/session-store.md#store-check-at-control-startup).
+
 Private `/metrics` adds `relais_control_pool_demand`,
 `relais_control_worker_call_cap`, `relais_control_pool_workers{state="ready|draining|unreachable|pending"}`,
 `relais_control_pool_reservations`, `relais_control_refusals_total{reason="at_capacity|no_target"}`,
