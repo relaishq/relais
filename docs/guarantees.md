@@ -11,8 +11,10 @@ sample applies only to its stated workload and topology. Independent machines,
 real cameras and sustained load cannot be inferred from namespace or loopback
 tests.
 
-2026-12-26: v0.7.0 is the current release. Only the rows under [Scale to zero](#scale-to-zero)
-record results of code newer than v0.6.0. The other rows do not show two newer
+2026-12-26: v0.7.0 is the current release. Only the rows under [Scale to zero](#scale-to-zero),
+[Recovery drills on AWS hosts](#recovery-drills-on-aws-hosts) and
+[Relay address change evidence](#relay-address-change-evidence) record results of code
+newer than v0.6.0. The other rows do not show two newer
 results. On v0.5.0, partner acceptance passed
 on AWS with a custom Go agent: a planned move, a worker crash and a drain
 ([#665 result][partner-acceptance]). From v0.5.0, v0.6.0 and v0.6.1 to
@@ -518,8 +520,9 @@ after the active also dies.
 
 **Status:** **Pass for the cited same-host sample and fencing tests.**
 Cross-host relay failover is covered separately in
-[Relay host loss](#relay-host-loss). Loaded, shaped and cloud standby timing
-are not measured.
+[Relay host loss](#relay-host-loss). One AWS run with two takeovers is in
+[Recovery drills on AWS hosts](#recovery-drills-on-aws-hosts). Loaded and shaped
+timing are not measured.
 
 ## Relay host loss
 
@@ -1047,6 +1050,88 @@ and browser-side crash gaps are unverified. [#48][cloud] is closed. The settled 
 figure is still to be posted on #48. The full soak passes separately; mobile
 browsers stay deferred.
 
+## Recovery drills on AWS hosts
+
+Three kinds of drill broke parts of the [AWS preview template](../deploy/aws/README.md)
+on real hosts, with published releases. Each result is **one run** in one region, with
+a small setup and test workers.
+
+### Worker host replacement
+
+**Guarantee:** When a worker host is deleted during a call, another worker takes the
+call over, and a fresh host at a new address registers by itself and takes new calls. No operator
+action is needed.
+
+**Evidence:** The [worker replacement drill][worker-drill] of 2026-12-11, v0.4.4,
+five audio/video calls in two cases. A separate judge and a review of the raw records
+both accepted it.
+
+| Measure | Case A: the owner's host is deleted | Case B: one zone is removed, then restored |
+| --- | --- | --- |
+| What happened to the call | Taken over by the other worker | Moved once to the other worker |
+| Longest pause, audio / video | 427 / 420 ms | 29 / 49 ms |
+| Lost audio units / video frames, all calls of the case | 0 / 0 | 0 / 0 |
+| Reconnects, renegotiations, ICE restarts | 0 | 0 |
+| New call on the replacement worker | Yes | Not tested |
+| Old worker retired after the 120 s rule | Yes, at least 916 ms after it | Yes, at least 71 ms after it |
+
+The last 500 ms of each call are not judged. In case A, one ICE consent check was sent
+between the kill and the takeover and got no reply; the drill allows that.
+
+**Limits:** Earlier attempts did not pass. They led to the retirement rule and to a rule
+that separates network loss from a loss that Relais caused; this run needed no allowance
+for network loss. Server traces miss the ends of the three retired hosts, so the hop of a
+loss there could not be named. The delivery results come from the caller. The pool size
+stays fixed; this is not autoscaling.
+
+**Status:** **Pass for the cited run.**
+
+### Two relay faults in a row
+
+The [relay drill][relay-drill] of 2026-12-27, v0.7.0, killed the relay process that
+carried two calls. About 90 s later it killed the process that had taken over.
+
+| Kill | Standby took over | Killed process ran again, as the standby | Calls lost |
+| --- | ---: | ---: | ---: |
+| First | 0.07 s | 5.1 s | 0 of 2 |
+| Second | 0.08 s | 5.1 s | 0 of 2 |
+
+The longest pause in returned media was **0.10 s**, with a limit of 1 s. Nobody touched
+the deployment between the kills.
+
+**Limits:** For about 5 s after a crash there is no standby, so a second fault in that
+time is not covered. A relay that an operator stops on purpose does not start again. The
+loss of a whole relay host is a different case: see [Relay host loss](#relay-host-loss).
+
+**Status:** **Pass for the cited run.**
+
+### Faults that raise an alarm
+
+The [alert drill][alert-drill] of 2026-12-25, v0.6.1, passed for **8 of 8** faults.
+Except for the terminated host, Relais cannot repair these faults, so it must report them.
+The drill removed each fault again. Then the alarm cleared, both workers were ready, and a
+real call worked. The relay and capacity faults overlapped, so one call covers both.
+The table shows the first alarm of each fault. When both workers stopped, and when control
+lost the store, a control alarm followed after 6.8 and 6.0 min.
+
+| Fault | Result | Limit |
+| --- | --- | ---: |
+| A worker host is terminated | Replaced in 103 s; no alarm, as expected | none |
+| Workers lose the store, so calls fail | Alarm 1.2 min after the fifth failure | 3 min |
+| One relay stops | Alarm after 15.7 min | 17 min |
+| Capacity is full | Alarm 16.8 min after the first refusal | 18 min |
+| Both workers stop | Alarm after 6.4 min | 8 min |
+| Control loses the store | Alarm after 5.9 min | 8 min |
+| Control stops | Alarm after 6.0 min | 8 min |
+| The alert probe stops | Alarm after 10.8 min | 11 min |
+
+The [scheduled test call][test-call-drill], which is off by default, ran on 2026-12-27 with
+v0.7.0. Signaling was stopped on purpose. The alarm came **10.0 min** later, with a limit
+of 12 min, and named the failed step. The call starts inside AWS, so it does not see
+faults of the public internet.
+
+**Status:** **Pass for the cited runs.**
+
 ## Every threshold in the phase-2 spec
 
 This table preserves all rows of [#31's threshold table][spec]. A pass is
@@ -1227,8 +1312,18 @@ address change targets. The `chrome-relay-change` CI job supplies planned
 and unplanned browser gap tables. The `netns-crash-run` matrix's `relay-loss`
 lane supplies live-relay network blackhole trials with eight Pion calls,
 using the existing namespace topology. Job summaries and retained logs are
-the evidence sources. The new CI lanes are NOT-RUN until CI runs the changed
-revision and publishes their gap measurements.
+the evidence sources. Results of [CI run 52234826184][relay-change-run] at `0afc854c`:
+
+| Job | Result |
+| --- | --- |
+| `chrome-relay-change` | Pass |
+| `netns-crash-run (relay-loss)` | 80 of 80 calls recovered; pause 2.04–2.33 s |
+| `relay-continuity (relay-loss)` | 160 of 160 calls recovered; pause 1.97–2.30 s |
+| `relay-continuity (relay-loss-processes)` | 160 of 160 calls recovered; pause 2.00–2.30 s |
+| `relay-continuity (relay-drain)` | 80 of 80 calls moved without a reconnect; longest pause 42 ms audio, 38 ms video |
+
+These are shared CI runners with test callers. A pass with Chrome on a quiet machine is
+**NOT-RUN**.
 
 ### TURN cold carrier (accepted design, not implemented)
 
@@ -1249,7 +1344,7 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 | Paid-cloud or cross-host control failover, or control high availability; only single-control restart on the same endpoints is tested locally ([control restart](#control-restart)) | [Control restart](#control-restart) |
 | Multi-party rooms, fan-out, simulcast or SVC | [#31 out of scope][spec] |
 | TURN, TCP or TLS **media fallback** | [#31 out of scope][spec]. Private HTTP/Redis TCP tuning is a separate matter. |
-| Production store durability, Redis failover/backup operations, or automatic relaunch of failed standbys | [#31][spec]; [session-store limits][session-store]; [ADR 0004][standby-adr] |
+| Production store durability, Redis failover/backup operations, or a standby on a relay host that is lost entirely | [#31][spec]; [session-store limits][session-store]; [ADR 0004][standby-adr] |
 | Control/private API authentication beyond private addresses and firewalls; a proven public signaling front | [#31][spec]; [topology signaling limit][topology] |
 | Unconditional route protection after failed/dropped persistence or partial restoration; protection from stolen session credentials or compromised workers | [ADR 0001][stickiness-adr]; [ADR 0003][routes-adr] |
 | No-loss recovery after buffer loss, overflow, expiry, agent queue overflow or unsafe checkpoint loss; exactly-once application side effects | [ADR 0002][checkpoint-adr]; [ADR 0005][buffer-adr]; [ADR 0006][agent-adr] |
@@ -1278,6 +1373,11 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 [model-bridge]: https://github.com/relaishq/relais/issues/798
 [model-bridge-tcp]: https://github.com/relaishq/relais/issues/798#issuecomment-8019414661
 [partner-acceptance]: https://github.com/relaishq/relais/issues/665
+[worker-drill]: https://github.com/relaishq/relais/issues/542
+[relay-drill]: https://github.com/relaishq/relais/issues/669
+[alert-drill]: https://github.com/relaishq/relais/issues/532
+[test-call-drill]: https://github.com/relaishq/relais/issues/671
+[relay-change-run]: https://github.com/relaishq/relais/actions/runs/52234826184
 [pair-drill]: https://github.com/relaishq/relais/actions/runs/52044720394
 [ticket]: https://github.com/relaishq/relais/issues/49
 [main-run]: https://github.com/relaishq/relais/actions/runs/38197061923
