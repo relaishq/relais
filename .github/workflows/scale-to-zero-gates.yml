@@ -11,6 +11,8 @@ on:
     paths:
       - '.github/workflows/scale-to-zero-gates.yml'
       - 'scripts/ci/store_profile_binaries.sh'
+      - 'scripts/ci/store_load_report.py'
+      - 'scripts/dev/store-profile/**'
 
 permissions:
   contents: read
@@ -112,3 +114,49 @@ jobs:
             bin/dial-out-matrix-*
             bin/dial-out-process-*
             bin/dial-out-activation-*
+
+  # The durable reference store on a fresh primary: its full qualification, and
+  # two complete load studies. Every study must pass; none is repeated.
+  reference:
+    name: reference (${{ matrix.check }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [qualify, load-1, load-2]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+      - name: Install Redis and ffmpeg
+        uses: ./.github/actions/ubuntu-packages
+        timeout-minutes: 10
+        with:
+          packages: redis-server ffmpeg
+      - name: Run the check on a fresh primary
+        env:
+          CHECK: ${{ matrix.check }}
+          RELAIS_TEST_REDIS_ADDR: 127.0.0.1:16461
+        run: |
+          mkdir -p bin
+          redis-server scripts/dev/store-profile/redis-reference.conf \
+            --port 16461 --dir "$(mktemp -d)" --daemonize yes
+          timeout 10 bash -c 'until redis-cli -p 16461 ping | grep -q PONG; do sleep 0.2; done'
+          case "$CHECK" in
+            qualify) make -s qualify-store STORE_PROFILE=redis-reference | tee bin/qualification.json ;;
+            load-*) make measure-store-load ;;
+            *) echo "unknown check $CHECK" >&2; exit 1 ;;
+          esac
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scale-to-zero-reference-${{ matrix.check }}
+          path: |
+            bin/qualification.json
+            bin/store-load-*/raw*.json

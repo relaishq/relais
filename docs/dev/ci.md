@@ -200,6 +200,10 @@ model-bridge, replenishment and network-namespace drills are not repeated. `make
 thresholds are the same files as above. It runs nightly, by hand on a chosen
 revision, and on PRs that change the workflow or the script. Each job first
 checks that control refuses a pool whose workers lack the profile.
+Its `reference` jobs start a fresh durable Redis with
+`scripts/dev/store-profile/redis-reference.conf`. One runs `make qualify-store` and
+two run `make measure-store-load`. Each must pass at its first try, and the JSON
+evidence is kept as an artifact.
 
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
 and manual runs. It uses the Chrome already supplied by `ubuntu-24.04`,
