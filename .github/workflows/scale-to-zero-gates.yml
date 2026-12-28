@@ -106,7 +106,7 @@ jobs:
             control-restart)
               # Not applicable with the profile. Control answers status only
               # after it holds the lease and has seen every fixed inbound
-              # worker, but the supervised tests query a control that still
+              # worker, but two supervised tests query a control that still
               # waits, and FixedPoolTolerantBootstrap starts a worker late.
               # ControlGracefulStop claims the lease through a store that has no
               # usage window. The cluster test needs a cluster.

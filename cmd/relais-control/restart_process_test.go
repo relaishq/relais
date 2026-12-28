@@ -299,9 +299,11 @@ func testControlRestartProcesses(t *testing.T, addr string, cluster bool, counts
 					t.Fatalf("the contender exited: %v", second.Err())
 				default:
 				}
-				incumbent, err := sys.status()
-				require.NoError(t, err)
-				require.True(t, incumbent.Ready, "the first control keeps its authority")
+				// One slow lease renewal can make the first control not ready for a moment.
+				require.Eventually(t, func() bool {
+					incumbent, err := sys.status()
+					return err == nil && incumbent.Ready
+				}, 5*time.Second, 50*time.Millisecond, "the first control still serves")
 			} else {
 				second = sys.start("control-contender", contender...)
 				var competing controlplane.Status

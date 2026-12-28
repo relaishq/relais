@@ -484,7 +484,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	supervisor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		generation, err := admin.HGet(r.Context(), wakeHash, "generation").Result()
 		if err != nil || generation == "" || r.Method != "POST" {
-			if r.Header.Get("X-Activation") == "activate-restarted" {
+			if (err == nil || errors.Is(err, redis.Nil)) && r.Header.Get("X-Activation") == "activate-restarted" {
 				strayStarts.Add(1)
 			}
 			http.Error(w, "unreserved start", http.StatusConflict)
@@ -876,6 +876,14 @@ done
 		unitMu.Lock()
 		firstControl := controls[generation]
 		unitMu.Unlock()
+		requireBeforeCutoff := func(cutoff string) {
+			t.Helper()
+			now, err := admin.Time(ctx).Result()
+			require.NoError(t, err)
+			limit, err := strconv.ParseInt(cutoff, 10, 64)
+			require.NoError(t, err)
+			require.Less(t, now.UnixMilli(), limit, "the held commit is released before its cutoff")
+		}
 		// crashSignal sends a create, waits until it has reserved (ready
 		// reports the store state), kills signal with the create in flight
 		// and returns the create's request ID.
@@ -906,11 +914,7 @@ done
 			require.Eventually(t, func() bool { return admin.HGet(ctx, wakeHash, "sequence").Val() != sequence }, 10*time.Second, 5*time.Millisecond)
 			// Released before its cutoff, the commit can be refused only by
 			// the admitted work, not by the primary clock.
-			now, err := admin.Time(ctx).Result()
-			require.NoError(t, err)
-			limit, err := strconv.ParseInt(cutoff, 10, 64)
-			require.NoError(t, err)
-			require.Less(t, now.UnixMilli(), limit, "the held commit is released before its cutoff")
+			requireBeforeCutoff(cutoff)
 			close(release)
 			require.False(t, commitApplied(receive(t, commitReply)), "the reservation refused the commit")
 		case "commit-signal-crash-before":
@@ -928,9 +932,10 @@ done
 			close(release)
 			startSignal("signal-restarted")
 		case "commit-activation-crash":
-			receive(t, atCommit)
+			_, _, cutoff := commitArgs(receive(t, atCommit))
 			require.NoError(t, activator.Signal(syscall.SIGKILL))
 			<-activator.Done()
+			requireBeforeCutoff(cutoff)
 			close(release)
 			require.True(t, commitApplied(receive(t, commitReply)), "the commit needs no activation")
 			// The service manager clears the runtime directory of the dead unit.
@@ -1347,7 +1352,7 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	case v := <-ch:
 		return v
 	case <-time.After(30 * time.Second):
-		t.Fatal("control did not reach the idle commit")
+		t.Fatal("the expected event did not arrive")
 		panic("unreachable")
 	}
 }
