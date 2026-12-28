@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/pkg/operator"
 	"github.com/relaishq/relais/pkg/relay"
 )
 
@@ -110,5 +111,83 @@ func TestRelayWaitsForFullRejoin(t *testing.T) {
 				t.Fatalf("rejoin evidence: unknown=%v evidence=%+v", c.g.unknown, e)
 			}
 		})
+	}
+}
+
+// A caller stop explains missing packets only when it came before the restart.
+// Every other failure keeps its code, with a stopped and with a live caller.
+func TestRelayRestartWithStoppedCaller(t *testing.T) {
+	const before, after, never = "before", "after", "never"
+	noPackets := func(s *relay.RelayStatus) { s.Stats.WorkerPackets = 0 }
+	selfFence := func(s *relay.RelayStatus) { s.Stats.SelfFences = 1 }
+	wrongAddress := func(s *relay.RelayStatus) { s.Public = netip.MustParseAddrPort("192.0.2.10:3478") }
+	sameInstance := func(s *relay.RelayStatus) { s.Instance = "relay-0" }
+	for _, tc := range []struct {
+		name    string
+		strict  bool
+		stopped string
+		initial func(*relay.RelayStatus) // the inspection before the restart
+		change  func(*relay.RelayStatus) // every inspection after it
+		code    string
+		stops   int
+	}{
+		{"stopped-before", false, before, nil, noPackets, "precondition-failed:caller", 0},
+		{"stopped-before-strict", true, before, nil, noPackets, "precondition-failed:caller", 0},
+		{"stopped-before-known-failure", false, before, selfFence, nil, "known-relay-failure", 0},
+		{"stopped-before-known-failure-strict", true, before, selfFence, nil, "known-relay-failure", 0},
+		{"stopped-after-no-packets", false, after, nil, noPackets, "relay-continuity-failed", 1},
+		{"stopped-after-self-fence", false, after, nil, selfFence, "relay-self-fence", 1},
+		{"stopped-after-wrong-address", false, after, nil, wrongAddress, "relay-continuity-failed", 1},
+		{"stopped-after-same-instance", false, after, nil, sameInstance, "relay-continuity-failed", 1},
+		{"live-wrong-address", false, never, nil, wrongAddress, "relay-continuity-failed", 1},
+		{"live-same-instance", false, never, nil, sameInstance, "relay-continuity-failed", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTrialCluster(t)
+			c.g.end = operator.HostSubmissionMinimum + 5*time.Second
+			reads := 0
+			c.g.p.Broker = stoppingGateBroker{c.g.p.Broker.(*testGateBroker), func() bool {
+				reads++
+				return tc.stopped == before || tc.stopped == after && c.relay > 0
+			}}
+			c.g.p.Step = func(ctx context.Context, op, slot string, end time.Duration, extra ProcessExtra) (StepResult, error) {
+				r, err := c.step(ctx, op, slot, end, extra)
+				change := tc.change
+				if c.relay == 0 {
+					change = tc.initial
+				}
+				if op == "relay-inspect" && change != nil {
+					change(&r.Inspection.Status)
+				}
+				return r, err
+			}
+			err := c.g.relay(context.Background(), tc.strict, 1)
+			if code(err) != tc.code || c.count("relay-stage") != tc.stops || c.count("relay-stop") != tc.stops {
+				t.Fatalf("relay restart with a stopped caller: err=%v ops=%v", err, c.ops)
+			}
+			if tc.code == "known-relay-failure" && reads != 0 {
+				t.Fatalf("a known relay failure waited for %d caller reads", reads)
+			}
+		})
+	}
+}
+
+func TestRelayCallerReadKeepsRestoreReserve(t *testing.T) {
+	// The inspection before the read takes one second.
+	const floor = operator.HostSubmissionMinimum + time.Second
+	for budget, want := range map[time.Duration]int{floor: 0, floor + time.Millisecond: 1, floor + 10*time.Second: 1} {
+		c := newTrialCluster(t)
+		c.g.end = budget
+		reads := 0
+		c.g.p.Broker = deadlineBroker{c.g.p.Broker, func(ctx context.Context) {
+			reads++
+			left := c.g.end - c.clock.Elapsed()
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > left {
+				t.Fatalf("relay caller read can use the restore reserve: deadline %v left %v", ok, left)
+			}
+		}}
+		if err := c.g.relay(context.Background(), false, 1); err != nil || reads != want {
+			t.Fatalf("relay caller read: err=%v reads=%d want=%d", err, reads, want)
+		}
 	}
 }

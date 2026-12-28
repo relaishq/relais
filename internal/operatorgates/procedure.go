@@ -322,21 +322,28 @@ func (g *procedure) waitStep(ctx context.Context, purpose string, test func(Step
 		}
 		// These waits need the registered call, and a stopped caller never brings
 		// it back. One more status read follows, because control can omit a call
-		// just before it records the loss. The mailbox read must not use the
-		// restoration reserve, and below the floor the gate is about to end.
+		// just before it records the loss.
 		switch purpose {
 		case "control-reconstructed", "control-reconstructed-degraded", "restart-takeover":
-			if left := g.end - g.p.Clock.Elapsed(); left > operator.HostSubmissionMinimum {
-				read, cancel := context.WithTimeout(ctx, left)
-				stopped = g.p.Broker.CheckStopped(read)
-				cancel()
-			}
+			stopped = g.callerStopped(ctx)
 		}
 		if err = g.p.Sleep(ctx, min(500*time.Millisecond, g.end-g.p.Clock.Elapsed())); err != nil {
 			return r, w.end(err)
 		}
 	}
 	return StepResult{}, w.end(fault("gate-deadline"))
+}
+
+// callerStopped reads the caller's mailbox. The read must not use the
+// restoration reserve, and below the floor the gate is about to end.
+func (g *procedure) callerStopped(ctx context.Context) error {
+	left := g.end - g.p.Clock.Elapsed()
+	if left <= operator.HostSubmissionMinimum {
+		return nil
+	}
+	read, cancel := context.WithTimeout(ctx, left)
+	defer cancel()
+	return g.p.Broker.CheckStopped(read)
 }
 
 func alive(s controlplane.Status, w string, workers map[string]WorkerEndpoint) bool {

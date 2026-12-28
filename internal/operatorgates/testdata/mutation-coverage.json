@@ -773,6 +773,7 @@
     "caller-stopped-trial-polls-deadline",
     "caller-stopped-takeover-polls-deadline",
     "caller-stopped-interrupts-settlement",
+    "caller-stopped-before-relay-restart-ignored",
     "caller-stopped-receipt-dropped",
     "caller-stopped-late-receipt-not-retained",
     "caller-stopped-collection-qualifies",
@@ -6281,6 +6282,12 @@
     {
       "id": "caller-stopped-interrupts-settlement",
       "test": "TestTrialSettledRestartsWorkerAfterCallerStop",
+      "package": "./internal/operatorgates",
+      "evidence": "killed"
+    },
+    {
+      "id": "caller-stopped-before-relay-restart-ignored",
+      "test": "TestRelayRestartWithStoppedCaller/stopped-before",
       "package": "./internal/operatorgates",
       "evidence": "killed"
     },

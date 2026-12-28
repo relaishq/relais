@@ -8184,6 +8184,17 @@
     "Package": "./internal/operatorgates"
   },
   {
+    "ID": "caller-stopped-before-relay-restart-ignored",
+    "File": "internal/operatorgates/release.go",
+    "Function": "relay",
+    "Receiver": "procedure",
+    "Old": "if err = g.callerStopped(ctx); err != nil {",
+    "New": "if err = g.callerStopped(ctx); false {",
+    "Test": "TestRelayRestartWithStoppedCaller/stopped-before",
+    "Marker": "relay restart with a stopped caller",
+    "Package": "./internal/operatorgates"
+  },
+  {
     "ID": "caller-stopped-receipt-dropped",
     "File": "internal/operatorgates/caller.go",
     "Function": "startCollection",
@@ -8341,8 +8352,8 @@
     "File": "internal/operatorgates/procedure.go",
     "Function": "waitStep",
     "Receiver": "procedure",
-    "Old": "\t\t\t\tcancel()\n",
-    "New": "\t\t\t\tcancel()\n\t\t\t\tif stopped != nil {\n\t\t\t\t\treturn r, w.end(stopped)\n\t\t\t\t}\n",
+    "Old": "\t\t\tstopped = g.callerStopped(ctx)\n",
+    "New": "\t\t\tstopped = g.callerStopped(ctx)\n\t\t\tif stopped != nil {\n\t\t\t\treturn r, w.end(stopped)\n\t\t\t}\n",
     "Test": "TestCallerStopDoesNotHideCallLoss/poll-2",
     "Marker": "caller stop hid a known call loss",
     "Package": "./internal/operatorgates"
@@ -8350,7 +8361,7 @@
   {
     "ID": "caller-stopped-read-uses-restore-reserve",
     "File": "internal/operatorgates/procedure.go",
-    "Function": "waitStep",
+    "Function": "callerStopped",
     "Receiver": "procedure",
     "Old": "context.WithTimeout(ctx, left)",
     "New": "context.WithTimeout(ctx, left+RestoreReserve)",
