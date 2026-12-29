@@ -325,6 +325,11 @@ jobs:
       # ADR 0019 decoder gate: downloads the pinned libvpx vectors.
       - name: VP8 decoder conformance and fuzz (noasm)
         run: make test-vp8decode
+      # Let's Encrypt's test authority, for the ACME tests of relais-signal.
+      - name: Build the local certificate authority
+        run: |
+          GOBIN="$RUNNER_TEMP/pebble" go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
+          echo "RELAIS_TEST_PEBBLE=$RUNNER_TEMP/pebble/pebble" >> "$GITHUB_ENV"
       - name: Run non-harness tests (race detector, Redis required)
         env:
           JUDGE_FLAGS: ${{ github.event_name == 'pull_request' && '-short' || '' }}

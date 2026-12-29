@@ -63,6 +63,46 @@ optional for loaded certificates; when supplied, each IP must match a SAN.
 The leaf fingerprint is printed for loaded certificates too. `-cert-out` is
 only for generated certificates.
 
+## Public certificate
+
+On a host that callers reach by a DNS name, `relais-signal` can get and renew a
+certificate from a public authority (ACME, `tls-alpn-01`):
+
+```sh
+relais-signal \
+  -listen=10.0.0.10:443 \
+  -control=http://10.0.0.10:24710 \
+  -acme-domain=calls.example.com \
+  -acme-cache=/var/lib/relais-signal/acme
+```
+
+With `-acme-domain` you accept the terms of the authority. The default authority
+is Let's Encrypt. `-acme-directory` selects another one, for example a staging
+authority for tests. The DNS record must name this host, and TCP port 443 of that
+address must reach the listener, also for each renewal. `-listen` stays a private
+address behind the public one. The flags exclude `-cert`, `-cert-out` and
+`-advertise-ips`.
+
+`-acme-cache` keeps the account key and the certificate with its private key. Use
+an absolute path on a disk that survives a restart, for one process and one user.
+Without the directory every start orders again, and an authority limits how often.
+Each authority has its own subdirectory, so a staging certificate is never used
+after a change to another authority.
+A directory that cannot be written stops the start. If orders keep failing with a
+key error after a power loss, stop signaling, delete the authority's subdirectory
+and start again.
+
+The process orders the first certificate by itself after the start. Until then,
+and for every other server name, it refuses the TLS handshake. A caller never
+causes the first order. After a failure signaling keeps running, logs
+`no certificate for NAME` and tries again after 2 minutes, then after twice that
+time, up to an hour. Restart it to try at once. Renewal begins about 30 days
+before the end of a 90-day certificate. If it does not succeed, the log says
+`was not renewed` in the last quarter of the lifetime, 22 days before the end. The startup line prints
+`acme_domain=NAME` in place of the fingerprint, because the certificate changes.
+
+## Token options
+
 `-token-env` names the environment variable to read (default:
 `RELAIS_SIGNAL_TOKEN`). `-token-file` takes precedence over the environment and
 reads a token with an optional trailing newline. Tokens must contain 32 to

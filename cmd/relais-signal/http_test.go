@@ -47,7 +47,7 @@ func frontendWithClock(t *testing.T, upstream http.Handler, now func() time.Time
 	handler, err := newHandlerWithClock(target, testToken, transport, now)
 	require.NoError(t, err)
 	srv := httptest.NewUnstartedServer(handler)
-	srv.Config = newServer(srv.Config.Handler, cert)
+	srv.Config = newServer(srv.Config.Handler, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}})
 	srv.TLS = srv.Config.TLSConfig
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
