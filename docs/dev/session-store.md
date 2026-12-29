@@ -549,7 +549,7 @@ again one second later. This covers these cases:
 | The program stops at any point, also with status 0 | systemd restarts it after a failure. Activation starts it again in every case, also under an open proposal. It reads the same members and receipts and continues. After the tenure's release, only the frozen roster still names the forwarder. |
 | The program does not return before a call withdraws the proposal | Recorded targets exit and relaunch without it. |
 | Control restarts | The old tenure is refused. The next attempt reads the new tenure. |
-| A member does not answer | Nothing more is stopped. The next call withdraws the proposal. Without a call, control withdraws it after five quiet intervals plus 30 s, and the members relaunch. |
+| A member does not answer | Nothing more is stopped. The next call withdraws the proposal. Without a call, control withdraws it when the stop made no progress for five quiet intervals plus 30 s, and the stopped members relaunch. |
 
 The gate read is one store command per second, 1% of the 100 commands that the
 [scale-to-zero budget](../guarantees.md#scale-to-zero) allows for one
@@ -1246,7 +1246,7 @@ the ID because time passed: that is a second call. See the
 | A call arrives after the last read | The host starts nothing and still powers off. Activation asks again until the host is off and can start |
 | The host boots without a call | It waits the linger time and powers off |
 | The host loses power | The calls on it end. There is no other host to take them over. The generation remains, so activation starts the host again |
-| The host loses power during an idle stop, before every relay slot is released | It starts again and stays on under the open proposal. The next call withdraws that proposal, or control does after five quiet intervals plus 30 s |
+| The host loses power during an idle stop, before every relay slot is released | It starts again and stays on under the open proposal. The next call withdraws that proposal, or control does when the stop made no progress for five quiet intervals plus 30 s |
 | The host loses power after every relay slot is released | The store has all the evidence, so control commits the stop without a new call. If the host was already asked to start, it waits the linger time and powers off |
 
 **Maintenance.** `systemctl stop relais-idle-host.service` keeps the host on. Add

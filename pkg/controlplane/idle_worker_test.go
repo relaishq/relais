@@ -92,12 +92,25 @@ func TestIdleWorkerLostReceiptKeepsPlacementFenced(t *testing.T) {
 		require.False(t, p.workers["w"].observation.dead)
 
 		quiet.stopSince = quiet.stopSince.Add(-p.idleStopLimit())
-		require.ErrorContains(t, p.checkIdle(ctx, nil, &quiet), "did not finish")
+		require.ErrorContains(t, p.checkIdle(ctx, nil, &quiet), "made no progress")
 		next, err := gate.ObserveIdle(ctx, guard)
 		require.NoError(t, err)
 		require.False(t, next.Proposed)
 		require.Greater(t, next.Sequence, obs.Sequence)
 	})
+}
+
+// Any progress on the same proposal starts the limit again. A long stop with many
+// workers is no reason to withdraw.
+func TestIdleStopWithoutProgressIsWithdrawn(t *testing.T) {
+	var w idleWindow
+	require.False(t, w.stalled(1, 0, time.Minute))
+	w.stopSince = w.stopSince.Add(-time.Minute)
+	w.reset()
+	require.True(t, w.stalled(1, 0, time.Minute))
+	require.False(t, w.stalled(1, 1, time.Minute), "another worker confirmed")
+	w.stopSince = w.stopSince.Add(-time.Minute)
+	require.False(t, w.stalled(2, 1, time.Minute), "a new proposal")
 }
 
 // The first revoke fails before taking effect. The recorded address and process

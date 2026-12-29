@@ -203,6 +203,12 @@ func TestControlCrashBeforeIdleCommitWithoutCall(t *testing.T) {
 	testColdFirstCall(t, "commit-crash-alone")
 }
 
+// The worker dies after control recorded its stop and before its receipt, and
+// nobody calls. Control withdraws the proposal and a later one completes.
+func TestWorkerCrashDuringIdleStopWithoutCall(t *testing.T) {
+	testColdFirstCall(t, "commit-worker-crash-alone")
+}
+
 // A relay dies while the slot stops, and nobody calls. Its receipt can never
 // arrive, so control withdraws the proposal and a later one completes.
 func TestRelayCrashDuringIdleStopWithoutCall(t *testing.T) {
@@ -481,6 +487,9 @@ func testColdFirstCall(t *testing.T, mode string) {
 		hook.before = func(args []string) bool { atCommit <- args; return waitRelease() }
 	case "commit-crash", "commit-crash-alone":
 		hook.before = func(args []string) bool { atCommit <- args; waitRelease(); return false }
+	case "commit-worker-crash-alone":
+		hook.match = func(args []string) bool { return slices.Contains(args, "worker_idle") }
+		hook.reply = func(reply []byte) bool { commitReply <- reply; return waitRelease() }
 	case "commit-after", "commit-signal-crash-after":
 		hook.reply = func(reply []byte) bool { commitReply <- reply; return waitRelease() }
 	case "commit-lost":
@@ -503,7 +512,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	// its action and releases the proxy or ends the program.
 	atStop := make(chan []string, 1)
 	var stopProxy *commitProxy
-	if commit {
+	if commit && mode != "commit-worker-crash-alone" {
 		stopHook := commitHook{held: atStop, applied: strings.HasPrefix(mode, "commit-stop-fenced")}
 		switch {
 		case mode == "commit-stop-race" || stopHook.applied:
@@ -883,9 +892,16 @@ done
 		if storeProxy != nil {
 			exitWait = 25 * time.Second
 		}
+		if mode == "commit-worker-crash-alone" {
+			receive(t, commitReply)
+			require.NoError(t, first.Signal(syscall.SIGKILL))
+			close(release)
+		}
 		select {
 		case <-first.Done():
-			require.NoError(t, first.Err())
+			if mode != "commit-worker-crash-alone" {
+				require.NoError(t, first.Err())
+			}
 		case <-time.After(exitWait):
 			t.Fatal("worker did not exit after the first call")
 		}
@@ -961,6 +977,10 @@ done
 			require.NoError(t, next.err)
 			require.NotEqual(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
 			requireOwnMedia(t, wakeCtx, next.call)
+		}
+		if mode == "commit-worker-crash-alone" {
+			requireIdleAlone()
+			return
 		}
 		var stopped []stoppedRelay
 		var plan relayruntime.Slot

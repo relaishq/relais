@@ -38,18 +38,28 @@ type idleWindow struct {
 	start    time.Time
 	sequence uint64
 	version  uint64
-	// The proposal that is open, and since when this loop has seen it.
-	stopSequence uint64
-	stopSince    time.Time
+	// The open proposal, its confirmed workers and the last progress on it.
+	stopSequence  uint64
+	stopConfirmed int
+	stopSince     time.Time
 }
 
-// reset forgets the quiet observation. An open proposal keeps its age.
+// reset forgets the quiet observation, and no progress of an open proposal.
 func (w *idleWindow) reset() {
 	w.start, w.sequence, w.version = time.Time{}, 0, 0
 }
 
-// idleStopLimit bounds the stop under one proposal. A normal one takes a few of
-// these checks and one attempt at the relay slot.
+// stalled reports a stop without progress for the limit: no further worker
+// confirmed, and the relay slots are still not released.
+func (w *idleWindow) stalled(sequence uint64, confirmed int, limit time.Duration) bool {
+	if w.stopSequence != sequence || w.stopConfirmed != confirmed {
+		w.stopSequence, w.stopConfirmed, w.stopSince = sequence, confirmed, time.Now()
+	}
+	return time.Since(w.stopSince) >= limit
+}
+
+// idleStopLimit bounds one stage of the stop. The longest is an attempt at a
+// relay slot, and a few checks can pass before control sees its result.
 func (p *Plane) idleStopLimit() time.Duration {
 	return 5*p.config.IdleQuietInterval + relayruntime.StopLimit
 }
@@ -74,15 +84,6 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 	}
 	if obs.Busy {
 		return blocked(nil)
-	}
-	if obs.Proposed {
-		if quiet.stopSequence != obs.Sequence {
-			quiet.stopSequence, quiet.stopSince = obs.Sequence, time.Now()
-		} else if time.Since(quiet.stopSince) >= p.idleStopLimit() {
-			// A participant that died before its receipt returns only after a
-			// withdrawal. Without a call, this generation would never end.
-			return blocked(errors.New("idle stop did not finish; proposal withdrawn"))
-		}
 	}
 	p.mu.Lock()
 	relays := make([]RelayBinding, 0, max(1, len(p.relaySet)))
@@ -138,14 +139,22 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 			}
 			failures = errors.Join(failures, err)
 		}
-		if failures != nil {
-			return failures
-		}
 		p.mu.Lock()
 		forwarders, ready := p.idleCommitReadyLocked(relays)
+		confirmed := 0
+		for _, worker := range workers {
+			if record := worker.observation.idle; record != nil && record.Confirmed {
+				confirmed++
+			}
+		}
 		p.mu.Unlock()
-		if !ready {
-			return nil
+		if failures != nil || !ready {
+			if quiet.stalled(obs.Sequence, confirmed, p.idleStopLimit()) {
+				// A participant that died before its receipt returns only after
+				// a withdrawal. Without a call, this generation would never end.
+				return blocked(errors.Join(errors.New("idle stop made no progress; proposal withdrawn"), failures))
+			}
+			return failures
 		}
 		if obs.Proposer != guard.lease.Epoch {
 			// An inherited proposal is advisory. Adopt it only after this
