@@ -22,11 +22,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// commitHook places a test action at the first idle commit control sends.
+// commitHook places a test action at the first idle commit control sends, or
+// at the first command that match selects.
 // before runs while the command waits at the proxy; false drops the command
 // and cuts the connection, so the script never runs. reply runs with the
 // script's reply; false loses it and cuts the connection.
 type commitHook struct {
+	match  func(args []string) bool
 	before func(args []string) bool
 	reply  func(reply []byte) bool
 	// unknown fails every later reread of the desired generation, so the
@@ -34,9 +36,9 @@ type commitHook struct {
 	unknown bool
 }
 
-// commitProxy forwards control's Redis connections. It intercepts only the
-// first wake-script call whose operation is commit_idle; every other command
-// and reply passes through in order.
+// commitProxy forwards one process's Redis connections. It intercepts only the
+// first command its hook matches, by default the wake-script call whose
+// operation is commit_idle. Every other command and reply passes through in order.
 type commitProxy struct {
 	listener net.Listener
 	target   string
@@ -89,6 +91,9 @@ func newObservedProxy(t *testing.T, target string, hook commitHook, seen func(wh
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	if hook.match == nil {
+		hook.match = func(args []string) bool { return slices.Contains(args, "commit_idle") }
+	}
 	p := &commitProxy{listener: listener, target: target, hook: hook, seen: seen}
 	p.armed.Store(true)
 	p.wg.Go(func() {
@@ -168,7 +173,7 @@ func (p *commitProxy) serve(in net.Conn) {
 		}
 		switch {
 		case err != nil:
-		case slices.Contains(args, "commit_idle") && p.armed.CompareAndSwap(true, false):
+		case p.hook.match(args) && p.armed.CompareAndSwap(true, false):
 			if p.hook.before != nil && !p.hook.before(args) {
 				return
 			}

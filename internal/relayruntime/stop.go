@@ -70,6 +70,9 @@ type Slot struct {
 	Members    []Member                  `json:"-"`
 }
 
+// StopLimit bounds one attempt at a slot's stop stage.
+const StopLimit = 30 * time.Second
+
 type store interface {
 	sessionstore.RelayIdleStore
 	ObserveIdle(context.Context, sessionstore.ControlLease) (sessionstore.IdleObservation, error)
@@ -178,11 +181,31 @@ func stopSlot(ctx context.Context, s store, p Slot, exchange func(context.Contex
 // exchangeStop addresses the per-process runtime socket, including when a standby
 // has no relay HTTP listener. The server sends its identity before receiving a command.
 func exchangeStop(ctx context.Context, socket string, cmd Stop) (Stop, error) {
+	var receipt Receipt
+	err := withMember(ctx, socket, func(id Identity, conn net.Conn, dec *json.Decoder) error {
+		if id != cmd.Identity {
+			return WrongIdentity
+		}
+		if err := json.NewEncoder(conn).Encode(cmd); err != nil {
+			return err
+		}
+		return dec.Decode(&receipt)
+	})
+	if err != nil {
+		return Stop{}, err
+	}
+	if receipt.Refused != "" {
+		return Stop{}, receipt.Refused
+	}
+	return receipt.Stopped, nil
+}
+
+func withMember(ctx context.Context, socket string, use func(Identity, net.Conn, *json.Decoder) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	if err != nil {
-		return Stop{}, err
+		return err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -190,20 +213,7 @@ func exchangeStop(ctx context.Context, socket string, cmd Stop) (Stop, error) {
 	dec := json.NewDecoder(io.LimitReader(conn, 8192))
 	var id Identity
 	if err := dec.Decode(&id); err != nil {
-		return Stop{}, err
+		return err
 	}
-	if id != cmd.Identity {
-		return Stop{}, WrongIdentity
-	}
-	if err := json.NewEncoder(conn).Encode(cmd); err != nil {
-		return Stop{}, err
-	}
-	var receipt Receipt
-	if err := dec.Decode(&receipt); err != nil {
-		return Stop{}, err
-	}
-	if receipt.Refused != "" {
-		return Stop{}, receipt.Refused
-	}
-	return receipt.Stopped, nil
+	return use(id, conn, dec)
 }

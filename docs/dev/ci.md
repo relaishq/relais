@@ -208,6 +208,11 @@ Its `reference` jobs start a fresh durable Redis with
 two run `make measure-store-load` with the append file in memory, because a runner
 disk can stall for hundreds of milliseconds. Each must pass at its first try, and the JSON
 evidence is kept as an artifact.
+Its `systemd idle stop` job installs the units of `deploy/local` on the runner
+and runs `scripts/ci/idle_stop_systemd.sh`. Two calls connect with returned media.
+After each call every participant must stop with status 0 and the store must
+receive no command for 10 s. PRs that change those units, activation or the
+relay stop run the workflow too.
 
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
 and manual runs. It uses the Chrome already supplied by `ubuntu-24.04`,

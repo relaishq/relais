@@ -3,6 +3,7 @@ package sessionstore
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -83,6 +84,60 @@ func (r *RedisOwners) RecordRelayRejoin(ctx context.Context, slot, generation, p
 
 func (r *RedisOwners) RecordRelayIdleReceipt(ctx context.Context, receipt RelayIdleReceipt) error {
 	return r.leases.RecordRelayIdleReceipt(ctx, receipt)
+}
+
+// IdleGate reads the wake gate without a control lease and changes nothing.
+// Generation is empty before the first reservation and after a committed stop.
+func (r *RedisOwners) IdleGate(ctx context.Context) (IdleObservation, error) {
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	var fields []any
+	err := r.leases.retryRead(ctx, "idle_gate", func() error {
+		var err error
+		fields, err = r.leases.client.HMGet(ctx, r.leases.controlKey()+":wake", "generation", "sequence", "proposed").Result()
+		return err
+	})
+	if err != nil {
+		return IdleObservation{}, err
+	}
+	gate := IdleObservation{Proposed: fields[2] == "1"}
+	gate.Generation, _ = fields[0].(string)
+	if sequence, ok := fields[1].(string); ok {
+		gate.Sequence, err = strconv.ParseUint(sequence, 10, 64)
+	}
+	return gate, err
+}
+
+// WorkersRetired reads the control tenure, and whether every saved worker
+// registration has a confirmed stop for this proposal. The idle commit makes
+// the same worker check.
+func (r *RedisOwners) WorkersRetired(ctx context.Context, proposal IdleObservation) (ControlLease, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	var fields map[string]string
+	err := r.leases.retryRead(ctx, "workers_retired", func() error {
+		var err error
+		fields, err = r.leases.client.HGetAll(ctx, r.leases.controlKey()).Result()
+		return err
+	})
+	if err != nil {
+		return ControlLease{}, false, err
+	}
+	lease := ControlLease{Holder: fields["holder"]}
+	if lease.Epoch, err = strconv.ParseUint(fields["epoch"], 10, 64); err != nil {
+		return ControlLease{}, false, err
+	}
+	for field := range fields {
+		name, ok := strings.CutPrefix(field, "record:worker:")
+		if ok && !workerRetired([]byte(fields["record:idle-worker:"+name]), proposal.Generation, proposal.Sequence) {
+			return lease, false, nil
+		}
+	}
+	return lease, true, nil
+}
+
+func (r *RedisOwners) RelayIdleState(ctx context.Context) (RelayIdleState, error) {
+	return r.leases.RelayIdleState(ctx)
 }
 
 func (r *RedisOwners) Close() error { return r.leases.Close() }

@@ -35,12 +35,12 @@ type LocalDriver struct {
 	launchGeneration func(context.Context) (string, error)
 }
 
-// Worker and relay unit instances have stable names across deployment generations.
+// Worker, relay and relay stop unit instances have stable names across deployment generations.
 // systemd coalesces starts with the old process until that unit finishes stopping.
 // A stopped relay member exits once a request withdraws its proposal.
-func NewLocalDriver(workers, relays []string, generation func(context.Context) (string, error)) (LocalDriver, error) {
+func NewLocalDriver(workers, relays, relayStops []string, generation func(context.Context) (string, error)) (LocalDriver, error) {
 	driver := LocalDriver{launchGeneration: generation}
-	for kind, names := range map[string][]string{"worker": workers, "relay": relays} {
+	for kind, names := range map[string][]string{"worker": workers, "relay": relays, "relay stop": relayStops} {
 		for _, name := range names {
 			if !workerUnitName.MatchString(name) {
 				return LocalDriver{}, fmt.Errorf("invalid idle %s unit instance %q", kind, name)
@@ -49,6 +49,9 @@ func NewLocalDriver(workers, relays []string, generation func(context.Context) (
 	}
 	for _, name := range relays {
 		driver.memberUnits = append(driver.memberUnits, "relais-relay@"+name+".service")
+	}
+	for _, name := range relayStops {
+		driver.memberUnits = append(driver.memberUnits, "relais-relay-stop@"+name+".service")
 	}
 	for _, name := range workers {
 		driver.memberUnits = append(driver.memberUnits, "relais-worker@"+name+".service")
