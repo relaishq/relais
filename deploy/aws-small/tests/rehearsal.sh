@@ -112,14 +112,15 @@ boot() {
 signaled() { [ "$(sudo tail -n 1 "$cloud/signals.log")" = "-e $1 --stack relais-offline --resource $2 --region us-east-1" ]; }
 active() { systemctl list-units --all --plain --no-legend --state=active,activating "$@"; }
 
-# A release that lacks a flag of the units starts nothing and fails the stack.
-sudo cp "$cloud/stack/IngressHost.json" "$work/ingress.json"
-sudo sed -i 's/-advertise-ips=/-no-such-flag=/' "$cloud/stack/IngressHost.json"
-if boot IngressHost; then fail "a release without a needed flag was accepted"; fi
-signaled 1 IngressHost || fail "the stack did not see the refused release"
+# A release that lacks a flag of the units starts nothing and fails the stack. The
+# media host boots first, so it refuses also what only the ingress host uses.
+sudo cp "$cloud/stack/MediaHost.json" "$work/media.json"
+sudo sed -i 's/-advertise-ips=/-no-such-flag=/' "$cloud/stack/MediaHost.json"
+if boot MediaHost; then fail "a release without a needed flag was accepted"; fi
+signaled 1 MediaHost || fail "the stack did not see the refused release"
 [ -z "$(active 'relais-*')" ] || fail "a refused release started a service"
-[ ! -e /etc/relais/signal.conf ] || fail "a refused release got its settings"
-sudo cp "$work/ingress.json" "$cloud/stack/IngressHost.json"
+[ ! -e /etc/relais/idle-host.conf ] || fail "a refused release got its settings"
+sudo cp "$work/media.json" "$cloud/stack/MediaHost.json"
 
 # The media host boots first. There is no store yet, so it must stay on.
 boot MediaHost || fail "the media host did not boot"

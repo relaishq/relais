@@ -30,7 +30,8 @@ These resources stay, and AWS bills them, **with zero calls**:
 - two secrets in Secrets Manager
 
 After the last call the media host stays on, and is billed, for a 60 s quiet interval
-and 10 more minutes. A call in that time does not wait for a boot.
+and 10 more minutes. The checks in between can add about 3 minutes. A call in that
+time does not wait for a boot.
 
 ## Create a stack
 
@@ -39,7 +40,8 @@ and 10 more minutes. A call in that time does not wait for a boot.
    refuses an older number, and each host checks the programs before it starts any.
    No such release exists yet.
 2. Verify the SHA-256 of that release's Linux archive for your architecture, and
-   select a reviewed standard AL2023 AMI for the same architecture.
+   select a reviewed standard AL2023 AMI for the same architecture. It must be release
+   2023.6.20250203 or later: an older one has no Valkey package.
 3. Create the stack with `--capabilities CAPABILITY_IAM` and the parameters
    `ReleaseVersion`, `ArchiveSHA256`, `ImageId` and `DomainName`. With `DomainName`
    you accept the terms of the certificate authority, Let's Encrypt.

@@ -92,7 +92,7 @@ func TestSmallAWSTemplateStoreUsers(t *testing.T) {
 		"control":    {{"get", "two-hosts-other"}, {"flushall"}, {"config", "set", "appendonly", "no"}, {"acl", "list"}},
 		"worker":     {{"hset", control, "holder", "x"}, {"hset", control + ":wake", "generation", "x"}, {"hget", d.prefix + "relay:{relay:ZGVmYXVsdA}", "epoch"}, {"info"}},
 		"relay":      {{"get", d.prefix + "state:{sess:x}"}, {"hset", control, "holder", "x"}, {"hset", control + ":wake", "generation", "x"}, {"get", d.prefix + "frames:{sess:x}"}},
-		"relay-stop": {{"hset", control + ":wake", "generation", "x"}, {"hset", control, "holder", "x"}, {"get", d.prefix + "state:{sess:x}"}},
+		"relay-stop": {{"hgetall", control + ":live"}, {"hgetall", control + ":cleanups"}, {"hset", control + ":wake", "generation", "x"}, {"hset", control, "holder", "x"}, {"get", d.prefix + "state:{sess:x}"}},
 		"idle-host":  {{"hset", control + ":wake", "generation", "x"}, {"hmget", control, "holder"}, {"eval", "return 1", 0}},
 		"wake":       {{"hget", control, "holder"}, {"hget", control + ":creates", "x"}, {"get", d.prefix + "state:{sess:x}"}},
 	}

@@ -165,7 +165,7 @@ def check_settings(resources):
     ingress, media = resources['IngressHost']['Metadata'], resources['MediaHost']['Metadata']
     assert (ingress['role'], media['role']) == ('ingress', 'media')
     assert ingress['secrets'] == {'media': 'MediaSecret', 'signal': 'SignalToken'} and media['secrets'] == {'media': 'MediaSecret'}
-    assert ingress['certificate'] == '-acme-domain=calls.example.org -acme-cache=/var/lib/relais-signal'
+    assert ingress['certificate'] == media['certificate'] == '-acme-domain=calls.example.org -acme-cache=/var/lib/relais-signal'
     assert ingress['mediaInstance'] == 'MediaHost' and media['publicAddress'] == 'MediaAddress.PublicIp'
     template = resources['BootFiles']['Metadata']['ingress']['/opt/relais/boot/store.conf']['content']
     files = {**prepare.ingress_files(ingress, 'M' * 64, 'S' * 64, template), **prepare.media_files(media, 'M' * 64)}
@@ -195,6 +195,12 @@ def check_settings(resources):
                        'appendfsync always', 'no-appendfsync-on-rewrite no', 'maxmemory-policy noeviction']
     users = {line.split()[1]: line.split()[2:] for line in lines if line.startswith('user ')}
     assert users.pop('default') == ['off'] and set(users) == set(prepare.STORE_USERS)
+    # These two run on the media host or ask for its start, and need very little.
+    wake = 'relais:small:control:{control}:wake'
+    assert users['idle-host'][2:] == ['-@all', '+ping', '+hmget', '%R~' + wake], 'idle-host store access'
+    assert users['wake'][2:] == [
+        '-@all', '+ping', '+time', '+eval', '+evalsha', '+hgetall', '+hget', '+hmget', '+hset', '+hsetnx', '+hdel', '~' + wake,
+        '(+hexists', '~relais:small:control:{control}:creates)'], 'wake store access'
     for name, access in users.items():
         assert access[0] == 'on' and re.fullmatch('#[0-9a-f]{64}', access[1]) and access[2] == '-@all', name
         for rule in access[3:]:
@@ -265,6 +271,16 @@ def check_refusals(template):
             entry['content'] = entry['content'].replace(old, new)
         return change
 
+    def store(user, old, new):
+        def change(t):
+            entry = t['Resources']['BootFiles']['Metadata']['ingress']['/opt/relais/boot/store.conf']
+            lines = entry['content'].splitlines(keepends=True)
+            index = next(i for i, line in enumerate(lines) if line.startswith('user ' + user + ' '))
+            assert old in lines[index]
+            lines[index] = lines[index].replace(old, new)
+            entry['content'] = ''.join(lines)
+        return change
+
     def assign(*keys, value):
         def change(t):
             target = t['Resources']
@@ -309,6 +325,9 @@ def check_refusals(template):
             'ingress', 'relais-control@.service', 'IPAddressDeny=', 'IPAddressAllow=any\nIPAddressDeny=')),
         'control runs as the start user': ('relais-control@', unit(
             'ingress', 'relais-control@.service', 'User=relais-control', 'User=relais-host')),
+        'idle host reads the server state': ('idle-host store access', store('idle-host', '+hmget', '+hmget +info')),
+        'idle host writes its key': ('idle-host store access', store('idle-host', '%R~', '~')),
+        'activation reads every key': ('wake store access', store('wake', ' (+hexists', ' ~relais:small:* (+hexists')),
         'stale unit': ('stale', unit('media', 'relais-worker@.service', 'Type=exec', 'Type=simple')),
         'stale user data': ('stale', lambda t: t['Resources']['MediaHost']['Properties']['UserData']['Fn::Base64'].update(
             {'Fn::Sub': '#!/bin/bash\n'})),

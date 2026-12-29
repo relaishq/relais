@@ -18,9 +18,9 @@ from template import load, resolve  # noqa: E402
 out, version, digest, linger = Path(sys.argv[1]), *sys.argv[2:]
 resources = resolve(load(ROOT / 'small.yaml'), architecture='x86_64', ReleaseVersion=version, ArchiveSHA256=digest)
 ingress, media = resources['IngressHost'], resources['MediaHost']
-ingress['Metadata'].update(
-    certificate='-advertise-ips=10.42.0.10 -cert-out=/var/lib/relais-signal/signal.pem', quietInterval='5s')
-media['Metadata'].update(publicAddress=media['Metadata']['media'], linger=linger + 's')
+certificate = '-advertise-ips=10.42.0.10 -cert-out=/var/lib/relais-signal/signal.pem'
+ingress['Metadata'].update(certificate=certificate, quietInterval='5s')
+media['Metadata'].update(certificate=certificate, publicAddress=media['Metadata']['media'], linger=linger + 's')
 out.mkdir(parents=True)
 for name in ('BootFiles', 'IngressHost', 'MediaHost'):
     (out / (name + '.json')).write_text(json.dumps(resources[name]['Metadata']))

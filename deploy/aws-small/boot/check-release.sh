@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Refuse a release whose programs lack a flag that the units of this role use.
+# Refuse a release whose programs lack a flag that a unit of either host uses.
+# The media host boots first, so each host checks the programs of both.
 # The stack checks the version number. This checks the programs themselves.
 set -euo pipefail
-role=$1 bin=$2 certificate=${3:-}
+bin=$1 certificate=$2
 has() {
   local program=$1 flag=$2
   shift 2
@@ -14,14 +15,11 @@ has() {
     exit 1
   fi
 }
-case $role in
-  ingress)
-    has relais-control -idle-host activate
-    has relais-control -idle-quiet-interval
-    for flag in $certificate; do has relais-signal "${flag%%=*}"; done ;;
-  media)
-    has relais-control -linger idle-host
-    has relais-control -member idle-relay-stop
-    has relais-relay -idle-managed
-    has relais-worker -idle-managed ;;
-esac
+has relais-control -generation
+has relais-control -idle-quiet-interval
+has relais-control -idle-host activate
+has relais-control -linger idle-host
+has relais-control -member idle-relay-stop
+has relais-relay -idle-managed
+has relais-worker -idle-managed
+for flag in $certificate; do has relais-signal "${flag%%=*}"; done

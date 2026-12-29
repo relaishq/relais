@@ -20,7 +20,7 @@ Parameters:
       The ingress host then gets a public certificate from Let's Encrypt. With this value you accept the terms of that authority.
   ImageId:
     Type: AWS::EC2::Image::Id
-    Description: Reviewed standard AL2023 AMI for Architecture. No automatic alias updates.
+    Description: Reviewed standard AL2023 AMI for Architecture, release 2023.6.20250203 or later. No automatic alias updates.
   Architecture:
     Type: String
     Default: arm64
@@ -338,24 +338,24 @@ Resources:
             settings=$(python3 -c '
             import json
             node = json.load(open("/etc/relais/node.json"))
-            print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address")), node.get("certificate", ""))')
+            print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "certificate")))')
             read -r role version architecture digest address certificate <<<"$settings"
 
             case $role in
               ingress)
-                packages=(polkit valkey) components='control signal'
+                packages=(polkit valkey)
                 users=(relais-control relais-signal relais-activation relais-host relais-store)
                 units=(relais-store.service relais-activation.service relais-signal.service) ;;
               media)
-                packages=(polkit) components='control relay worker'
+                packages=(polkit)
                 users=(relais relais-idle-host)
                 # This unit starts the others when the store asks for them.
                 units=(relais-idle-host.service) ;;
               *) echo "unknown role $role" >&2; exit 2 ;;
             esac
             timeout --kill-after=10s 300s dnf install -y "${packages[@]}"
-            "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin "$components"
-            "$boot/check-release.sh" "$role" /usr/local/bin "$certificate"
+            "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin 'control relay signal worker'
+            "$boot/check-release.sh" /usr/local/bin "$certificate"
 
             for user in "${users[@]}"; do
               id "$user" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$user"
@@ -380,15 +380,16 @@ Resources:
               timeout 60 bash -c "until [[ -S /run/relais-wake/activate.sock ]] && (exec 3<>/dev/tcp/$address/443) 2>/dev/null; do sleep 1; done"
             fi
             # The media host does not wait for the store: the ingress host does not exist yet.
-            systemctl is-active "${units[@]}"
+            for unit in "${units[@]}"; do systemctl is-active "$unit"; done
           mode: '0755'
         /opt/relais/boot/check-release.sh:
           content: |
             #!/usr/bin/env bash
-            # Refuse a release whose programs lack a flag that the units of this role use.
+            # Refuse a release whose programs lack a flag that a unit of either host uses.
+            # The media host boots first, so each host checks the programs of both.
             # The stack checks the version number. This checks the programs themselves.
             set -euo pipefail
-            role=$1 bin=$2 certificate=${3:-}
+            bin=$1 certificate=$2
             has() {
               local program=$1 flag=$2
               shift 2
@@ -400,17 +401,14 @@ Resources:
                 exit 1
               fi
             }
-            case $role in
-              ingress)
-                has relais-control -idle-host activate
-                has relais-control -idle-quiet-interval
-                for flag in $certificate; do has relais-signal "${flag%%=*}"; done ;;
-              media)
-                has relais-control -linger idle-host
-                has relais-control -member idle-relay-stop
-                has relais-relay -idle-managed
-                has relais-worker -idle-managed ;;
-            esac
+            has relais-control -generation
+            has relais-control -idle-quiet-interval
+            has relais-control -idle-host activate
+            has relais-control -linger idle-host
+            has relais-control -member idle-relay-stop
+            has relais-relay -idle-managed
+            has relais-worker -idle-managed
+            for flag in $certificate; do has relais-signal "${flag%%=*}"; done
           mode: '0755'
         /opt/relais/boot/prepare.py:
           content: |
@@ -641,7 +639,7 @@ Resources:
             user control on #@control@ -@all +ping +time +info +config|get +scan +eval +evalsha +eval_ro +hmget +hget +hgetall +hkeys +hlen +hexists +hset +hsetnx +hincrby +hdel +get +set +del +exists +incr +type +pttl +pexpire +pexpireat +zadd +zrange +zrem +watch +unwatch +multi +exec ~relais:small:*
             user worker on #@worker@ -@all +ping +time +eval +evalsha +hmget +hget +hgetall +hlen +hexists +hset +hincrby +hdel +get +set +del +exists +type +pttl +pexpireat ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* (+incr ~relais:small:session_epoch) (+eval +evalsha +zadd +zrange +zrem +pttl +pexpire ~relais:small:owner:*) (+eval +evalsha +hget +hset +hdel +del +pexpire ~relais:small:frames:*) (+eval +evalsha +hmget +hget +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:creates ~relais:small:control:{control}:live ~relais:small:control:{control}:retirement) (+hdel ~relais:small:control:{control}:wake)
             user relay on #@relay@ -@all +ping +time +scan (+eval +evalsha ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* ~relais:small:relay:*) (+hmget ~relais:small:lease:* ~relais:small:ended:* ~relais:small:relay:*) (+hget ~relais:small:lease:* ~relais:small:routes:* ~relais:small:relay:*) (+hgetall +pttl +hdel +pexpireat ~relais:small:routes:*) (+hset ~relais:small:routes:* ~relais:small:relay:*) (+hincrby ~relais:small:relay:*) (+del ~relais:small:state:* ~relais:small:record:* ~relais:small:routes:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:*) (+eval +evalsha +hmget ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement) (+hget +hset ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement)
-            user relay-stop on #@relay-stop@ -@all +ping +time +eval +evalsha +hget +hmget +hgetall +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:control:{control}:live ~relais:small:control:{control}:cleanups ~relais:small:relay:{relay:ZGVmYXVsdA} (+hdel ~relais:small:control:{control}:wake) (+hset +del ~relais:small:control:{control}:idle-relays) (+hset ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA})
+            user relay-stop on #@relay-stop@ -@all +ping +time (+eval +evalsha +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:control:{control}:live ~relais:small:control:{control}:cleanups ~relais:small:relay:{relay:ZGVmYXVsdA}) (+hget +hmget +hgetall ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA}) (+hdel ~relais:small:control:{control}:wake) (+hset +del ~relais:small:control:{control}:idle-relays) (+hset ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA})
             user idle-host on #@idle-host@ -@all +ping +hmget %R~relais:small:control:{control}:wake
             user wake on #@wake@ -@all +ping +time +eval +evalsha +hgetall +hget +hmget +hset +hsetnx +hdel ~relais:small:control:{control}:wake (+hexists ~relais:small:control:{control}:creates)
           mode: '0644'
@@ -967,6 +965,8 @@ Resources:
         Fn::GetAtt:
         - MediaAddress
         - PublicIp
+      certificate:
+        Fn::Sub: -acme-domain=${DomainName} -acme-cache=/var/lib/relais-signal
       linger: 10m
       secrets:
         media:

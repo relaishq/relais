@@ -5,15 +5,16 @@ set -euo pipefail
 check=$(cd "$(dirname "$0")/../boot" && pwd)/check-release.sh
 bin=$(mktemp -d)
 certificate='-acme-domain=calls.example.org -acme-cache=/var/lib/relais-signal'
-# program, its arguments before -h, flag, host role
-needed='relais-control|activate |-idle-host|ingress
-relais-control||-idle-quiet-interval|ingress
-relais-signal||-acme-domain|ingress
-relais-signal||-acme-cache|ingress
-relais-control|idle-host |-linger|media
-relais-control|idle-relay-stop |-member|media
-relais-relay||-idle-managed|media
-relais-worker||-idle-managed|media'
+# program, its arguments before -h, flag
+needed='relais-control||-generation
+relais-control||-idle-quiet-interval
+relais-control|activate |-idle-host
+relais-control|idle-host |-linger
+relais-control|idle-relay-stop |-member
+relais-relay||-idle-managed
+relais-worker||-idle-managed
+relais-signal||-acme-domain
+relais-signal||-acme-cache'
 # programs writes the stand-ins without the flag in line $1 of the list.
 programs() {
   local program
@@ -28,12 +29,12 @@ programs() {
   done
 }
 programs 0
-for role in ingress media; do "$check" "$role" "$bin" "$certificate"; done
+"$check" "$bin" "$certificate"
 count=0
-while IFS='|' read -r _ _ flag role; do
+while IFS='|' read -r _ _ flag; do
   count=$((count + 1))
   programs "$count"
-  if answer=$("$check" "$role" "$bin" "$certificate" 2>&1); then echo "accepted a release without $flag" >&2; exit 1; fi
+  if answer=$("$check" "$bin" "$certificate" 2>&1); then echo "accepted a release without $flag" >&2; exit 1; fi
   [[ $answer == *"$flag; start refused"* ]] || { echo "wrong refusal: $answer" >&2; exit 1; }
 done <<<"$needed"
 echo "PASS: $count incomplete releases refused"

@@ -6,24 +6,24 @@ boot=/opt/relais/boot
 settings=$(python3 -c '
 import json
 node = json.load(open("/etc/relais/node.json"))
-print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address")), node.get("certificate", ""))')
+print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "certificate")))')
 read -r role version architecture digest address certificate <<<"$settings"
 
 case $role in
   ingress)
-    packages=(polkit valkey) components='control signal'
+    packages=(polkit valkey)
     users=(relais-control relais-signal relais-activation relais-host relais-store)
     units=(relais-store.service relais-activation.service relais-signal.service) ;;
   media)
-    packages=(polkit) components='control relay worker'
+    packages=(polkit)
     users=(relais relais-idle-host)
     # This unit starts the others when the store asks for them.
     units=(relais-idle-host.service) ;;
   *) echo "unknown role $role" >&2; exit 2 ;;
 esac
 timeout --kill-after=10s 300s dnf install -y "${packages[@]}"
-"$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin "$components"
-"$boot/check-release.sh" "$role" /usr/local/bin "$certificate"
+"$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin 'control relay signal worker'
+"$boot/check-release.sh" /usr/local/bin "$certificate"
 
 for user in "${users[@]}"; do
   id "$user" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$user"
@@ -48,4 +48,4 @@ if [[ $role == ingress ]]; then
   timeout 60 bash -c "until [[ -S /run/relais-wake/activate.sock ]] && (exec 3<>/dev/tcp/$address/443) 2>/dev/null; do sleep 1; done"
 fi
 # The media host does not wait for the store: the ingress host does not exist yet.
-systemctl is-active "${units[@]}"
+for unit in "${units[@]}"; do systemctl is-active "$unit"; done

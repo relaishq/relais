@@ -2,7 +2,8 @@
 # Sourced by the idle stop rehearsals with real systemd units. The caller defines
 # store (a Redis client command), call (one create that must connect), wake (the
 # wake hash), members (the units that stop at idle), linger (seconds) and
-# store_cost (the commands that one use of store sends).
+# store_cost (the commands that one use of store sends). call prints the JSON result
+# of relais-load check.
 # shellcheck disable=SC2154 # wake, members, linger and store_cost belong to the caller.
 fail() {
 	echo "${0##*/}: $*" >&2
@@ -25,9 +26,11 @@ last_generation='' last_processes='' journal=''
 # round makes call $1 and checks the idle stop after it. The media host is on
 # all the time ("on"), or it is off before the call and after the stop ("off").
 round() {
-	local round=$1 host=$2 generation deadline left before name process i
+	local round=$1 host=$2 generation deadline left before name process i answer
 	if [ "$host" = off ]; then
-		if call; then fail "call $round connected before the media host was up"; fi
+		if answer=$(call); then fail "call $round connected before the media host was up"; fi
+		echo "$answer"
+		grep -q '"http_status":503,' <<<"$answer" || fail "call $round did not get the answer that asks for a retry"
 		# Control did not wait for the host.
 		generation=$(store hget "$wake" generation)
 		[ "$(systemctl is-active "relais-control@$generation" || true)" = active ] || fail "call $round started no control"
