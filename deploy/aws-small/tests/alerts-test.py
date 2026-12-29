@@ -77,15 +77,20 @@ class Alerts(unittest.TestCase):
         self.assertEqual(self.minutes(7, OFF, (True, 0, 0)), [NOT_READY + ' started'])
         self.assertEqual(self.minutes(10, OFF, None), [])
         self.assertEqual(self.minutes(1, READY, (True, 1, 1)), [NOT_READY + ' ended'])
-        # It keeps the media host on, and that costs money.
-        self.assertEqual(self.minutes(35, READY, None), [UNUSED + ' started'])
-        self.assertEqual(self.minutes(1, READY, (True, 1, 1)), [UNUSED + ' ended'])
+        # A long call can run now. Its owner must not be told that nobody calls.
+        self.assertEqual(self.minutes(60, READY, None), [])
+        # A host that serves is ready, also without a store.
+        self.assertEqual(self.minutes(7, OFF, (True, 0, 1)), [NOT_READY + ' started'])
+        self.assertEqual(self.minutes(1, READY, None), [NOT_READY + ' ended'])
 
     def test_time_that_nobody_watched(self):
         self.run_once(OFF, (True, 0, 0))
         self.assertEqual(self.run_once(OFF, (True, 0, 0), 86400), [])
         self.assertEqual(self.run_once(OFF, (True, 0, 0), -86400), [])
-        self.assertEqual(self.minutes(3, OFF, (True, 0, 0)), [NOT_READY + ' started'])
+        self.assertEqual(self.minutes(4, OFF, (True, 0, 0)), [])
+        self.assertEqual(self.run_once(OFF, (True, 0, 0)), [NOT_READY + ' started'])
+        # The end is reported after such a time too.
+        self.assertEqual(self.run_once(READY, (True, 1, 1), 86400), [NOT_READY + ' ended'])
 
     def test_a_lost_message_is_sent_again(self):
         self.published = False
@@ -96,6 +101,19 @@ class Alerts(unittest.TestCase):
         self.assertEqual(self.minutes(2, READY, (True, 1, 1)), [NOT_READY + ' ended'] * 2)
         self.published = True
         self.assertEqual(self.minutes(5, READY, (True, 1, 1)), [NOT_READY + ' ended'])
+
+    def test_a_lost_end_is_sent_although_the_state_is_back(self):
+        self.assertEqual(self.minutes(32, IDLE, (False, 0, 2)), [UNUSED + ' started'])
+        self.published = False
+        self.assertEqual(self.minutes(3, IDLE, (False, 0, 4)), [UNUSED + ' ended'] * 3)
+        self.published = True
+        self.assertEqual(self.minutes(30, IDLE, (False, 0, 4)), [UNUSED + ' ended'])
+        self.assertEqual(self.minutes(2, IDLE, (False, 0, 4)), [UNUSED + ' started'])
+
+    def test_a_request_without_an_answer(self):
+        with mock.patch.object(alerts.subprocess, 'run', side_effect=alerts.subprocess.TimeoutExpired('aws', 20)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(alerts.publish({'RELAIS_ALERT_TOPIC': 't', 'AWS_REGION': 'r'}, 's', 'm'))
 
     def test_no_message_without_a_saved_state(self):
         self.minutes(5, OFF, (True, 0, 0))
@@ -118,7 +136,8 @@ class Alerts(unittest.TestCase):
         self.assertEqual(self.read_store('+OK *2 $1 g $1 0 *2 $1 2 $2 17 '), (True, 2, 17))
         self.assertEqual(self.read_store('+OK *2 $1 g $1 1 *2 $1 0 $2 17 '), (False, 0, 17))
         self.assertEqual(self.read_store('+OK *2 $-1 $-1 *2 $-1 $-1 '), (False, 0, 0))
-        for answers in ('', '-WRONGPASS ', '+OK -NOPERM ', '+OK *2 $1 g ', '+OK *2 $1 g $1 0 -NOPERM '):
+        for answers in ('', '-WRONGPASS ', '+OK -NOPERM ', '+OK *2 $1 g ', '+OK *2 $1 g $1 0 -NOPERM ', '+OK *2 $1 g $1 0 *2 $1 2 $2 ',
+                        '+OK *2 $1 g $1 0 *2 $1 2 $2 1'):
             with self.subTest(answers), self.assertRaises(ValueError):
                 self.read_store(answers)
 

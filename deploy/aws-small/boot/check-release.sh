@@ -22,9 +22,7 @@ has relais-control -idle-host activate
 has relais-control -linger idle-host
 has relais-control -member idle-relay-stop
 has relais-relay -idle-managed
-has relais-worker -idle-managed
-has relais-worker -scale-to-zero-store
-has relais-worker -agent
-has relais-worker -agent-split-checkpoints
+# All of them, because the worker can be the owner's own program.
+for flag in -name -connect -idle-managed -scale-to-zero-store -agent -agent-split-checkpoints; do has relais-worker "$flag"; done
 has relais-signal -activation-socket
 for flag in $certificate; do has relais-signal "${flag%%=*}"; done

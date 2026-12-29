@@ -57,7 +57,7 @@ command_file /usr/local/bin/aws <<-'EOF'
 	  "ec2 start-instances --instance-ids MediaHost --region us-east-1 --output text")
 	    if [ -e "$cloud/no-start" ]; then exit 255; fi
 	    [ "$(systemctl show --property=ActiveState --value relais-poweroff.service)" = inactive ]
-	    if systemctl is-active --quiet relais-idle-host.service; then exit 0; fi
+	    if [ -e "$cloud/on" ]; then exit 0; fi
 	    exec systemctl start --no-block --no-ask-password media-boot.service ;;
 	  *) echo "unexpected cloud request: $*" >&2; exit 2 ;;
 	esac
@@ -81,6 +81,7 @@ unit media-boot.service <<-EOF
 	[Service]
 	Type=oneshot
 	ExecStart=/usr/bin/sleep 14
+	ExecStart=/usr/bin/touch $cloud/on
 	ExecStart=/usr/bin/systemctl start relais-idle-host.service
 EOF
 # Like a real poweroff, the request returns before the shutdown begins. The
@@ -97,6 +98,7 @@ unit media-off.service <<-EOF
 	ExecStart=/usr/bin/sleep 4
 	ExecStart=/usr/bin/systemctl stop relais-idle-host.service ${members[*]}
 	ExecStart=/usr/bin/systemctl stop relais-poweroff.service
+	ExecStart=/usr/bin/rm $cloud/on
 EOF
 # The next two belong to the fake aws command above, not to the template.
 sudo mkdir -p /etc/systemd/system/relais-alerts.service.d
@@ -152,6 +154,7 @@ signaled 1 MediaHost || fail "the stack did not see the refused release"
 sudo cp "$work/media.json" "$cloud/stack/MediaHost.json"
 
 # The media host boots first. There is no store yet, so it must stay on.
+sudo touch "$cloud/on"
 boot MediaHost || fail "the media host did not boot"
 signaled 0 MediaHost || fail "the media host did not signal"
 [ "$(systemctl is-enabled amazon-ssm-agent.service || true)" = enabled ] || fail "the agent is off although sessions are on"
@@ -167,6 +170,7 @@ sleep $((linger + 8))
 boot IngressHost || fail "the ingress host did not boot"
 signaled 0 IngressHost || fail "the ingress host did not signal"
 [ "$(systemctl is-enabled amazon-ssm-agent.service || true)" = masked ] || fail "the agent is not masked"
+[ "$(systemctl is-active amazon-ssm-agent.service || true)" = inactive ] || fail "the masked agent still runs"
 # One machine has one /usr/local/bin. The ingress host has just put the release's
 # worker there, so put back the one of the media host.
 sudo install -m 0755 "$work/artifacts/relais-worker" /usr/local/bin/relais-worker
@@ -212,8 +216,10 @@ fi
 if sudo head -n "$first_boots" "$cloud/aws.log" | grep -v '^root '; then fail "a service used the cloud during the first boots"; fi
 if answer=$(valkey-cli -h 10.42.0.10 -p 24720 ping 2>&1) && [ "$answer" = PONG ]; then fail "the store answers without a user"; fi
 [ -z "$(sudo find /etc/relais -type f ! -perm 0600)" ] || fail "a settings file is readable for other users"
-[ "$(sudo grep -rlF "$model_key" /etc/relais | sort | xargs)" = '/etc/relais/workers/w1.conf /etc/relais/workers/w2.conf' ] ||
+[ "$(sudo grep -rlE "$model_key" /etc/relais | sort | xargs)" = '/etc/relais/workers/w1.conf /etc/relais/workers/w2.conf' ] ||
 	fail "the model key is not only in the settings of the workers"
+[ "$(sudo grep -lx "RELAIS_MODEL_API_KEY=$model_key" /etc/relais/workers/w1.conf /etc/relais/workers/w2.conf | wc -l)" = 2 ] ||
+	fail "a worker does not get the model key under its name"
 
 # Only the start program and the alerts may reach the instance metadata service.
 for name in relais-store relais-activation relais-signal relais-control@x relais-idle-host relais-poweroff "${members[@]}"; do
@@ -268,10 +274,17 @@ message() {
 if call; then fail "a call connected without a media host"; fi
 message 'media-host-not-ready started' 30 'relay=none workers=0/2 calls=0'
 sudo rm "$cloud/no-start"
+# Both workers must run with the owner's flags. They stop soon after the call.
 deadline=$((SECONDS + 60))
+(for name in w1 w2; do
+	until pgrep -f "^/usr/local/bin/relais-worker -name=$name .*-agent=echo -agent-split-checkpoints\$"; do
+		[ "$SECONDS" -lt "$deadline" ] || exit 1
+		sleep 0.2
+	done
+done) &
+flags=$!
 until call; do [ "$SECONDS" -lt "$deadline" ] || fail "no call after the media host started"; done
-process=$(systemctl show --property=MainPID --value relais-worker@w1)
-tr '\0' ' ' <"/proc/$process/cmdline" | grep -qF -e '-agent=echo -agent-split-checkpoints' || fail "the worker lacks its flags"
+wait "$flags" || fail "a worker lacks its flags"
 message 'media-host-not-ready ended' 20 'relay=accepted workers=[12]/2 calls=[01]'
 # Nothing powers the media host off now.
 sudo systemctl stop relais-idle-host.service

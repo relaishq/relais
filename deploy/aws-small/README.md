@@ -60,12 +60,16 @@ time does not wait for a boot.
    ```
 5. **DNS record.** Point the A record of `DomainName` at the output `IngressAddress`.
    Signaling can get its certificate only after that.
-6. **Mail.** If you set `AlertEmail`, open the confirmation link that AWS sends to you.
+6. **Mail.** If you set `AlertEmail`, open the confirmation link that AWS sends to you. AWS
+   does not repeat a message from before that. Then choose **Publish message** for the
+   topic in the SNS console, and check that the mail arrives.
 7. **Test call.** Read the bearer token from the secret in the output
    `SignalTokenSecret`, and place a call at the output `CallsUrl`.
    [`relais-load check`](../../docs/check-calls.md) makes one attempt, so the first one
    can fail while the media host boots. Repeat it until it passes. If it does not pass
-   within 5 minutes, read [the first alert](#alerts).
+   within 5 minutes, read [the first alert](#alerts). For another agent than `echo`, choose
+   the right [`-expect`](../../docs/check-calls.md#what-your-agent-returns), or the check
+   fails although the call works. A test call can cost money at your model provider.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -93,7 +97,7 @@ nothing is wrong.
 | State | Meaning | Message after | What to do |
 |---|---|---|---|
 | `media-host-not-ready` | A call wants the media host, but the relay or both workers do not accept connections | 5 minutes | If `relay=none`, look at the media instance in the EC2 console: is it on, and was a start refused, for example by a quota or missing capacity? Otherwise a program does not start. Suspect your worker first. With a [shell](#shell-access), read `journalctl -u 'relais-*'` on the media host |
-| `media-host-unused` | The media host is on and is billed, but no call starts, runs or ends | 30 minutes | If you hold the host on for maintenance, end the hold. Otherwise stop the instance in the EC2 console; the next call starts it again. If it comes back without a call, an idle stop is not finished: read the `relais-*` journals on both hosts |
+| `media-host-unused` | The media host is on and is billed, but no call starts, runs or ends | 30 minutes | If you hold the host on for maintenance, end the hold. Otherwise make sure that no call has started since, and stop the instance in the EC2 console; the next call starts it again. If it comes back without a call, an idle stop is not finished: read the `relais-*` journals on both hosts |
 
 **Why these times.** A caller gives up after 60 s. A media host that was just told to
 stop can need 90 s to stop, and only then it can boot. Five minutes is twice that. A
@@ -102,19 +106,22 @@ that. Add up to 2 minutes for the next check.
 
 A message holds only the name of the state and numbers: `seconds`, `relay` and
 `workers` (`accepted` or `refused`: the host is on; `none`: no answer, as from a host
-that is off) and `calls`. It does not name the stack, so use one topic for each stack.
+that is off) and `calls` (`unknown`: the store did not answer). It does not name the stack, so use one topic for each stack.
 Your own topic must be in the same region. A topic that is encrypted with your own KMS
 key does not work, because the host has no permission for that key.
 
 If the program fails, calls do not notice it. It writes a line with `relais-alerts:`
-to its journal and tries again a minute later.
+to its journal and tries again a minute later. A message can come twice.
 
 **What the alerts cannot see:**
 
 - **The ingress host is down**, or its network or AWS access. Then nobody sends a
   message. Let a monitor outside AWS request `https://YOUR_NAME/health`. It answers 200
-  while calls work and while the deployment is idle. It can answer 503 before the first call
-  and during a cold start, so let the monitor wait 5 minutes. The request starts no host.
+  while calls work and while the deployment is idle. It answers 503 before the first call, so
+  start the monitor after your test call. It can answer 503 during a cold start, so let the
+  monitor wait 5 minutes. The request starts no host.
+- **A store that does not answer.** It keeps the media host on, but calls may run, so there
+  is no message that nobody calls. The outside monitor gets 503.
 - **A boot that takes between 60 s and 5 minutes.** The call that waits for it fails.
 - **Calls that fail although the relay and a worker accept connections**, for example
   because of the certificate, control or a wrong model key.
@@ -140,7 +147,8 @@ These points differ:
   checks its SHA-256 and checks that it has the flags that this template uses. On a
   failure the stack is not created. There is no test call at that time, because the
   store and control do not exist yet. **So place a test call after creation.** An agent
-  name that your worker does not register shows only then.
+  name that your worker does not register, or a refused model setting, shows only then:
+  the workers start again and again, and calls fail.
 - **The secret stays on the disk.** Only the role of the media host can read that one
   secret, and only the settings files of the two workers get its values
   (`/etc/relais/workers`, root, mode 0600, on the encrypted disk). A later boot uses
@@ -176,14 +184,15 @@ host, and it accepts a session only while it is on.
 There is no update in place. Create a second stack, and move your name to it. Do this
 regularly for a newer image, because the hosts install no security updates by themselves.
 
-1. Lower the TTL of the A record. Check that your quota has room for two more Elastic IP
-   addresses.
+1. Lower the TTL of the A record, and wait until the old TTL has passed. Check that your
+   quota has room for two more Elastic IP addresses.
 2. Create the new stack with another stack name and the same `DomainName`.
 3. Move the A record to the new `IngressAddress`, and give your application the new
    bearer token. New calls fail from this moment until the new host has its certificate.
 4. Place a test call. Calls that run on the old stack continue, but a hang-up request now goes
-   to the new stack. Wait until the calls on the old stack have ended.
-5. [Delete the old stack](#delete-the-stack), without step 2.
+   to the new stack. Wait until the calls on the old stack have ended and the TTL has passed.
+5. [Delete the old stack](#delete-the-stack). Keep a worker secret or a topic that the new
+   stack uses.
 
 ### Hold the media host on
 
@@ -203,14 +212,18 @@ Nothing starts the relay and the workers during the hold, so new calls can fail.
 A replacement needs a new disk for the same instance, because the ingress host starts that
 one instance. It also needs a [shell](#shell-access). Without one, create a new stack.
 
-1. Make sure that nobody calls. Start the media host in the EC2 console.
+1. Make sure that nobody calls. Start the media host in the EC2 console, and
+   [hold it on](#hold-the-media-host-on), so that it does not power off during the work.
 2. In the EC2 console, choose **Replace root volume** for that instance, and restore it
    to its launch state. AWS keeps the addresses and
    [reboots the instance](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/replace-root.html).
    Check that the new disk is encrypted.
 3. The new disk has no record of a first boot, so the first boot should run again and
    install the same release, worker and settings. At its end `cfn-signal` reports an error,
-   because the stack exists already. You can ignore that one.
+   because the stack exists already. Ignore that error only if
+   `systemctl is-active relais-idle-host.service` prints `active`. Otherwise the installation
+   failed: read `/var/log/cloud-init-output.log`. Then hold the host on again, within 10
+   minutes, because the new disk does not know the hold.
 4. The new disk has no [list of the stopped relays](../../docs/dev/session-store.md#a-lost-relay-list),
    and calls fail until you repair it. On the **ingress** host, read the names:
 
@@ -246,8 +259,8 @@ Create a new stack instead.
    tokens of your callers.
 3. Delete the stack. This deletes both hosts with their disks, the addresses, the store and
    the two secrets.
-4. Delete what you made yourself: the secret for your worker, your own topic, and volumes that
-   an earlier replacement of the disk left.
+4. Delete what you made yourself and no other stack uses: the secret for your worker, your own
+   topic, and volumes that an earlier replacement of the disk left.
 
 ## Limits
 

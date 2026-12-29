@@ -12,6 +12,8 @@ relais-control|activate |-idle-host
 relais-control|idle-host |-linger
 relais-control|idle-relay-stop |-member
 relais-relay||-idle-managed
+relais-worker||-name
+relais-worker||-connect
 relais-worker||-idle-managed
 relais-worker||-scale-to-zero-store
 relais-worker||-agent

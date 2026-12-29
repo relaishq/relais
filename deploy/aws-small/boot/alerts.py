@@ -15,8 +15,8 @@ import subprocess
 import sys
 import time
 
-# The most that one run adds to a state. Time that nobody watched, such as a
-# restart of this host, and a changed clock must not make a state look long.
+# The longest time between two runs that still counts. After a restart of this host or
+# a changed clock nobody knows whether a state lasted, so it starts again.
 MAX_STEP = 120
 GUIDE = 'https://github.com/relaishq/relais/blob/main/deploy/aws-small/README.md#alerts'
 # state: (setting with its limit, meaning)
@@ -46,20 +46,23 @@ def read_store(environ):
     """Return (a call wants the media host, calls now, admissions and ends so far)."""
     control = environ['RELAIS_REDIS_PREFIX'] + 'control:{control}:'
     with connect(environ['RELAIS_REDIS_ADDR'], 5) as connection, connection.makefile('rb') as replies:
+        def answer_line():
+            line = replies.readline()
+            if not line.endswith(b'\r\n'):
+                raise ValueError('incomplete answer')
+            return line[:-2]
+
         def command(*words):
             connection.sendall((' '.join(words) + '\r\n').encode())
-            line = replies.readline().rstrip()
+            line = answer_line()
             if line == b'+OK':
                 return None
             if line != b'*2':
                 raise ValueError('the store refused a command')
             values = []
             for _ in range(2):
-                size = replies.readline().rstrip()
-                if not size.startswith(b'$'):
-                    raise ValueError('incomplete answer')
                 # A field that is not there has no line of its own.
-                values.append('' if size == b'$-1' else replies.readline().rstrip().decode())
+                values.append('' if answer_line() == b'$-1' else answer_line().decode())
             return values
 
         command('AUTH', environ['RELAIS_REDIS_USERNAME'], environ['RELAIS_REDIS_PASSWORD'])
@@ -74,21 +77,25 @@ def observe(relay, workers, store, changes):
     on = any(state != 'none' for state in (relay, *workers))
     serves = relay == 'accepted' and 'accepted' in workers
     if store is None:
-        # An unreadable store shows no call, and it keeps the media host on.
-        return {'media-host-not-ready': None, 'media-host-unused': on}
+        # Calls may run. Never tell the owner that nobody calls.
+        return {'media-host-not-ready': False if serves else None, 'media-host-unused': None if on else False}
     wanted, calls, now_changes = store
     return {'media-host-not-ready': wanted and not serves,
             'media-host-unused': on and calls == 0 and changes in (None, now_changes)}
 
 
 def publish(environ, subject, message):
-    result = subprocess.run(
-        ['aws', 'sns', 'publish', '--topic-arn', environ['RELAIS_ALERT_TOPIC'], '--region', environ['AWS_REGION'],
-         '--subject', subject, '--message', message, '--cli-connect-timeout', '5', '--cli-read-timeout', '10'],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-    if result.returncode != 0:
+    try:
+        result = subprocess.run(
+            ['aws', 'sns', 'publish', '--topic-arn', environ['RELAIS_ALERT_TOPIC'], '--region', environ['AWS_REGION'],
+             '--subject', subject, '--message', message, '--cli-connect-timeout', '5', '--cli-read-timeout', '10'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        sent = result.returncode == 0
+    except subprocess.TimeoutExpired:
+        sent = False
+    if not sent:
         log('a message was not sent')
-    return result.returncode == 0
+    return sent
 
 
 def log(text):
@@ -106,42 +113,49 @@ def run(environ):
     try:
         state = json.loads(path.read_text())
     except (FileNotFoundError, ValueError):  # A power loss can leave an empty file.
-        state = {'at': time.time(), 'changes': None, 'seconds': {}, 'sent': []}
+        state = {'at': time.time(), 'changes': None, 'alerts': {}}
     relay, *workers = [answer(address) for address in environ['RELAIS_MEDIA_HTTP'].split()]
     try:
         store = read_store(environ)
     except (OSError, ValueError):
         log('the store was not read')
         store = None
-    now = time.time()
-    step = min(max(now - state['at'], 0), MAX_STEP)
+    now, alerts = time.time(), state['alerts']
+    step = now - state['at']
+    watched = 0 <= step <= MAX_STEP
     seen = observe(relay, workers, store, state['changes'])
-    state['at'], seconds = now, state['seconds']
+    state['at'] = now
     if store is not None:
         state['changes'] = store[2]
     numbers = 'relay={} workers={}/{} calls={}'.format(
         relay, workers.count('accepted'), len(workers), 'unknown' if store is None else store[1])
-    due = []
+    # An alert waits until its state has lasted long enough, then it is started. An
+    # ended one stays until its message is sent, also when the state comes back.
     for name, (limit, _) in STATES.items():
-        if seen[name]:
-            seconds[name] = seconds[name] + step if name in seconds else 0
-        elif seen[name] is False and name in seconds and name not in state['sent']:
-            del seconds[name]
-        if seen[name] is False and name in state['sent']:
-            due.append((name, 'ended'))
-        elif seen[name] and name not in state['sent'] and seconds[name] >= int(environ[limit]):
-            due.append((name, 'started'))
+        alert = alerts.get(name, {'phase': 'waiting', 'seconds': 0})
+        if alert['phase'] == 'waiting':
+            if not seen[name]:
+                alerts.pop(name, None)
+                continue
+            alert['seconds'] = alert['seconds'] + step if name in alerts and watched else 0
+            alert['due'] = 'started' if alert['seconds'] >= int(environ[limit]) else None
+        elif alert['phase'] == 'started':
+            alert['seconds'] += step if watched else 0
+            if seen[name] is False:
+                alert.update(phase='ended', due='ended')
+        alerts[name] = alert
     # Save before a message. A state that cannot be saved must not mail each minute.
     save()
-    for name, change in due:
-        if not publish(environ, f'Relais: {name} {change}',
-                       f'{name} {change}: {STATES[name][1]}\nseconds={round(seconds[name])} {numbers}\n{GUIDE}'):
+    for name, alert in list(alerts.items()):
+        change = alert['due']
+        if not change or not publish(
+                environ, f'Relais: {name} {change}',
+                f'{name} {change}: {STATES[name][1]}\nseconds={round(alert["seconds"])} {numbers}\n{GUIDE}'):
             continue
         if change == 'started':
-            state['sent'].append(name)
+            alert.update(phase='started', due=None)
         else:
-            state['sent'].remove(name)
-            del seconds[name]
+            del alerts[name]
         save()
 
 
