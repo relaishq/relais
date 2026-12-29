@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os/exec"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -42,10 +43,8 @@ type LocalDriver struct {
 func NewLocalDriver(workers, relays, relayStops []string, generation func(context.Context) (string, error)) (LocalDriver, error) {
 	driver := LocalDriver{launchGeneration: generation}
 	for kind, names := range map[string][]string{"worker": workers, "relay": relays, "relay stop": relayStops} {
-		for _, name := range names {
-			if !workerUnitName.MatchString(name) {
-				return LocalDriver{}, fmt.Errorf("invalid idle %s unit instance %q", kind, name)
-			}
+		if err := checkUnitNames(kind, names); err != nil {
+			return LocalDriver{}, err
 		}
 	}
 	for _, name := range relays {
@@ -60,7 +59,16 @@ func NewLocalDriver(workers, relays, relayStops []string, generation func(contex
 	return driver, nil
 }
 
-var workerUnitName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+var unitName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+func checkUnitNames(kind string, names []string) error {
+	for _, name := range names {
+		if !unitName.MatchString(name) {
+			return fmt.Errorf("invalid idle %s unit instance %q", kind, name)
+		}
+	}
+	return nil
+}
 
 func (d LocalDriver) EnsureRunning(ctx context.Context, generation string) error {
 	// A relay stop program works under an open proposal. Only this start brings
@@ -73,6 +81,20 @@ func (d LocalDriver) EnsureRunning(ctx context.Context, generation string) error
 		return err
 	}
 	return startUnits(ctx, d.memberUnits...)
+}
+
+// EnsureMembers starts the units on a host that does not run control. The
+// caller has just read the gate. A stop program works under an open proposal,
+// and the other members start only without one.
+func (d LocalDriver) EnsureMembers(ctx context.Context, proposed bool) error {
+	units := d.stopUnits
+	if !proposed {
+		units = slices.Concat(units, d.memberUnits)
+	}
+	if len(units) == 0 {
+		return nil
+	}
+	return startUnits(ctx, units...)
 }
 
 func startUnits(ctx context.Context, units ...string) error {

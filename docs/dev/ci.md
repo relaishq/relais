@@ -209,11 +209,15 @@ two run `make measure-store-load` with the append file in memory, because a runn
 disk can stall for hundreds of milliseconds. Each must pass at its first try, and the JSON
 evidence is kept as an artifact.
 Its `systemd idle stop` job installs the units of `deploy/local` on the runner
-and runs `scripts/ci/idle_stop_systemd.sh`. Two calls connect with returned media.
+and runs `scripts/ci/idle_stop_systemd.sh`. Four calls connect with returned media.
+For the last two the media host is a role of its own on the same runner and is off
+first. The host start unit starts that role after 14 s, and the poweroff unit stops
+it after its linger time. Each call must start control before the media host, and
+the job checks which units the media host's user cannot start or stop.
 After each call every participant must stop with status 0 and the store must
 receive no command for 10 s. The journal must hold a clean exit of each process
-of each round and no failed one. PRs that change those units, activation or the
-relay stop run the workflow too.
+of each round and no failed one. PRs that change those units, activation, the
+media host program or the relay stop run the workflow too.
 
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
 and manual runs. It uses the Chrome already supplied by `ubuntu-24.04`,

@@ -33,7 +33,9 @@ func (l *lockedRuntimeListener) Close() error {
 
 // The lock file lists this holder first, then every earlier holder whose
 // relaunch the store has not yet settled. A start that exits early, or fails
-// before its record lands, leaves those names for the next start.
+// before its record lands, leaves those names for the next start. The names
+// must also survive a reboot: without them no process can settle a stop that
+// was recorded before it, and that record closes dispatch.
 const (
 	maxRuntimeOwners      = 16
 	maxRelayInstanceBytes = 256 // the store's identifier limit
@@ -58,7 +60,10 @@ func (l *lockedRuntimeListener) writeOwners(owners []string) error {
 	if _, err := l.lock.WriteAt(data, 0); err != nil {
 		return err
 	}
-	return l.lock.Truncate(int64(len(data)))
+	if err := l.lock.Truncate(int64(len(data))); err != nil {
+		return err
+	}
+	return l.lock.Sync()
 }
 
 // listenRuntimeSocket also returns the earlier holders of this socket that may

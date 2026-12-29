@@ -36,6 +36,11 @@ redirect and uses no HTTP proxy. It uses IPv4 and HTTP/1.1 only.
 | `audio` | An agent that speaks first | At least 10 decrypted audio packets arrived. The check does not judge the length, the sound or the words |
 | `connected` | A silent agent, or one that waits for speech | UDP works both ways and encryption is set up with the worker. Media is `not_checked` |
 
+The check makes one create and does not repeat it. If the
+[media host is off](dev/session-store.md#media-host-that-can-be-off), the check
+starts it and then fails at `create`. A scheduled check therefore also keeps such a
+host on for longer.
+
 The check sends audio for 4 s. An agent that echoes 2 s late or later needs
 `audio`.
 

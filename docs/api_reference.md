@@ -537,7 +537,10 @@ end the call without this automatic fallback.
 After the one-minute retry window, 409 `create_expired` means the outcome may
 be unknown. Each HTTP attempt has a single ten-second deadline. On `pending`,
 retain the ID and retry with bounded backoff. On an initial `startup_unavailable`,
-activation could not dispatch the call. A completed retry returns the original
+activation could not dispatch the call. Retry it in the same way. A deployment whose
+[media host is off](dev/session-store.md#media-host-that-can-be-off) answers
+with these codes while the host boots. Repeat the create with the same ID until
+the retry deadline, and do not replace the ID because time passed. A completed retry returns the original
 status, Location, content type, answer and negotiated headers. If capability
 persistence failed and control ended the call, the retry returns that failure.
 

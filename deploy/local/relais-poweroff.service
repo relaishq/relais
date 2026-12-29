@@ -1,0 +1,8 @@
+# On a media host that can be off. relais-idle-host.service starts it. It runs
+# as root for this one fixed command.
+[Unit]
+Description=Relais poweroff of an idle media host
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --no-block poweroff

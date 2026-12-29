@@ -28,6 +28,8 @@ func runActivation(args []string) error {
 	flags.Var(&relays, "idle-relay", "local relais-relay@NAME.service slot member to start on wake (repeat per member)")
 	var relayStops workers
 	flags.Var(&relayStops, "idle-relay-stop", "local relais-relay-stop@SLOT.service to start on wake; it stops the slot members at idle (repeat per slot)")
+	var hosts workers
+	flags.Var(&hosts, "idle-host", "local relais-host@NAME.service that starts a media host, requested after control on wake (repeat per host)")
 	socket := flags.String("socket", "", "Unix socket in a private directory shared with relais-signal")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -45,7 +47,11 @@ func runActivation(args []string) error {
 		return errors.New("activation could not open the wake store; check the Redis address, TLS configuration and wake ACL")
 	}
 	defer func() { _ = store.Close() }()
-	driver, err := activation.NewLocalDriver(names, relays, relayStops, store.WorkerLaunchGeneration)
+	local, err := activation.NewLocalDriver(names, relays, relayStops, store.WorkerLaunchGeneration)
+	if err != nil {
+		return err
+	}
+	driver, err := activation.WithHosts(local, hosts)
 	if err != nil {
 		return err
 	}

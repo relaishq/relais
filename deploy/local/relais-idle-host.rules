@@ -1,0 +1,11 @@
+// Install in /etc/polkit-1/rules.d on a media host that can be off. The idle
+// host program may start its member units and the poweroff unit. It may not
+// stop or change them, and it may not start any other unit.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "relais-idle-host" &&
+        action.lookup("verb") == "start" &&
+        /^relais-((relay|relay-stop|worker)@[A-Za-z0-9][A-Za-z0-9_.-]*|poweroff)\.service$/.test(action.lookup("unit"))) {
+        return polkit.Result.YES;
+    }
+});

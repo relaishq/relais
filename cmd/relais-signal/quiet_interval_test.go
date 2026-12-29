@@ -96,26 +96,7 @@ func requireQuietInterval(t *testing.T, ctx context.Context, traffic *trafficLog
 			}
 		}()
 	}
-	monitor, err := net.Dial("tcp", addr)
-	require.NoError(t, err)
-	defer func() { _ = monitor.Close() }()
-	_, err = monitor.Write([]byte("MONITOR\r\n"))
-	require.NoError(t, err)
-	commands := bufio.NewReader(monitor)
-	reply, err := commands.ReadString('\n')
-	require.NoError(t, err)
-	require.Equal(t, "+OK\r\n", reply)
-	go func() {
-		for {
-			line, err := commands.ReadString('\n')
-			if err != nil {
-				return
-			}
-			if strings.Contains(line, prefix) {
-				traffic.add("store", strings.TrimSpace(line))
-			}
-		}
-	}()
+	watchStore(t, addr, prefix, traffic)
 
 	launched := launches()
 	want := []string{"relais-control activate", "relais-signal"}
@@ -180,6 +161,32 @@ func requireQuietInterval(t *testing.T, ctx context.Context, traffic *trafficLog
 		require.NoError(t, conn.Close())
 	}
 	t.Logf("QUIET_INTERVAL seconds=%.0f settled_after=%s processes=%q store_commands=0 connections=0 packets=0", quietInterval.Seconds(), started.Sub(observed).Round(time.Millisecond), want)
+}
+
+// watchStore records every store command with this deployment's prefix until
+// the test ends.
+func watchStore(t *testing.T, addr, prefix string, traffic *trafficLog) {
+	t.Helper()
+	monitor, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = monitor.Close() })
+	_, err = monitor.Write([]byte("MONITOR\r\n"))
+	require.NoError(t, err)
+	commands := bufio.NewReader(monitor)
+	reply, err := commands.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "+OK\r\n", reply)
+	go func() {
+		for {
+			line, err := commands.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if strings.Contains(line, prefix) {
+				traffic.add("store", strings.TrimSpace(line))
+			}
+		}
+	}()
 }
 
 // deploymentProcesses lists the running binaries of this test's own directory.
