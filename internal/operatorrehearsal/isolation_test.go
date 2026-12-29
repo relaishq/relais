@@ -146,5 +146,16 @@ execute('relay-restore',p)
 a=urlparse(p['relay'])
 with socket.create_connection((a.hostname,a.port),timeout=2): pass
 `)
+	// When the store returns, the standby can claim the lease before the active
+	// relay renews it. The old relay then exits, and systemd starts it again
+	// after five seconds. The next check needs both units.
+	if err = d.shell(ctx, "relay", "relay-units-after-isolation", `timeout 45 sh -c 'n=0
+until [ $n = 3 ]; do
+  sleep 1
+  if systemctl is-active --quiet relais-relay.service && systemctl is-active --quiet relais-relay-standby.service; then n=$((n+1)); else n=0; fi
+done'
+`); err != nil {
+		t.Fatal(err)
+	}
 	t.Log("VERIFIED: real host isolation blocks UDP, private HTTP and store, keeps management/loopback; restore and process-independent expiry restore traffic")
 }
