@@ -1062,9 +1062,10 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 		return err
 	}
 	if p.producerCoverage != nil {
+		var obs sessionstore.IdleObservation
 		if p.config.IdleQuietInterval > 0 {
 			// Install or recover the desired generation before opening the listener.
-			obs, err := p.store.(sessionstore.IdleStore).ObserveIdle(ctx, lease)
+			obs, err = p.store.(sessionstore.IdleStore).ObserveIdle(ctx, lease)
 			if err != nil {
 				return err
 			}
@@ -1079,7 +1080,14 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 			return err
 		}
 		if len(p.relaySet) == 0 && !relayReady && p.config.CarrierCredentials == nil {
-			return fmt.Errorf("controlplane: relay workers not registered: %w", ErrNotReady)
+			err := fmt.Errorf("controlplane: relay workers not registered: %w", ErrNotReady)
+			if obs.Proposed {
+				// A relay that stopped for our predecessor's proposal returns
+				// only after its withdrawal. Without a call, nothing else
+				// withdraws it, and this generation would never end.
+				err = errors.Join(err, p.store.(sessionstore.IdleStore).WithdrawIdle(ctx, lease, obs))
+			}
+			return err
 		}
 	}
 	for _, intent := range intents {

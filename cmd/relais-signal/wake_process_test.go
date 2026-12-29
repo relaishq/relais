@@ -196,6 +196,13 @@ func TestControlCrashBeforeIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit-crash")
 }
 
+// Control is killed as above, and nobody calls. The restarted control finds the
+// proposal of its predecessor and no relay. The deployment must still go idle:
+// a media host stays on for as long as the generation remains.
+func TestControlCrashBeforeIdleCommitWithoutCall(t *testing.T) {
+	testColdFirstCall(t, "commit-crash-alone")
+}
+
 // Control is killed after its commit applied, before the reply arrives. The
 // generation is retired; the next call starts a new generation and control.
 func TestControlCrashAfterIdleCommit(t *testing.T) {
@@ -307,7 +314,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	// Commit modes stop every participant; the variants race the commit itself.
 	commit := strings.HasPrefix(mode, "commit")
 	refused := mode == "commit-before" || mode == "commit-signal-crash-before" || mode == "commit-stop-race" || strings.HasPrefix(mode, "commit-stop-fenced")
-	committed := commit && !refused && mode != "commit-crash"
+	committed := commit && !refused && mode != "commit-crash" && mode != "commit-crash-alone"
 	// In these modes a create reserves the next generation before the old
 	// control has exited.
 	raced := mode == "commit-after" || mode == "commit-unknown" || mode == "commit-crash-restart" || mode == "commit-signal-crash-after"
@@ -464,7 +471,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	switch mode {
 	case "commit-before", "commit-signal-crash-before", "commit-activation-crash":
 		hook.before = func(args []string) bool { atCommit <- args; return waitRelease() }
-	case "commit-crash":
+	case "commit-crash", "commit-crash-alone":
 		hook.before = func(args []string) bool { atCommit <- args; waitRelease(); return false }
 	case "commit-after", "commit-signal-crash-after":
 		hook.reply = func(reply []byte) bool { commitReply <- reply; return waitRelease() }
@@ -1071,6 +1078,19 @@ done
 			close(release)
 			require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val(), "the commit never reached the primary")
 			dialNext()
+		case "commit-crash-alone":
+			receive(t, atCommit)
+			require.NoError(t, firstControl.Signal(syscall.SIGKILL))
+			<-firstControl.Done()
+			close(release)
+			require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val(), "the commit never reached the primary")
+			require.Eventually(t, func() bool { return !admin.HExists(ctx, wakeHash, "generation").Val() }, 60*time.Second, 50*time.Millisecond, "the deployment never went idle")
+			require.EqualValues(t, 1, starts.Load())
+			dialNext()
+			next := receive(t, nextCall)
+			require.NoError(t, next.err)
+			requireOwnMedia(t, wakeCtx, next.call)
+			return
 		case "commit-after":
 			require.True(t, commitApplied(receive(t, commitReply)))
 			dialNext()

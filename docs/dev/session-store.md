@@ -746,8 +746,11 @@ confirmed stop and every configured relay is in a released slot of the
 proposal. A relay in a frozen slot is stopping: control skips its status and
 lease checks instead of withdrawing the proposal. An unnamed relay maps to
 the slot whose frozen forwarder is the instance control last saw serving.
-A successor adopts an inherited proposal after its own complete check. A
-tenure with idle disabled never adopts, so it cannot commit an old proposal.
+A successor adopts an inherited proposal after its own complete check. If the
+relay already stopped for that proposal, the check cannot finish. The successor
+then withdraws the proposal, the relay returns, and a later quiet interval can
+propose again. A tenure with idle disabled never adopts, so it cannot commit an
+old proposal.
 
 Control then refuses new mutations, joins its managed work and rereads the
 gate. Only if the proposal is still open with no admitted work does it wait
