@@ -196,6 +196,25 @@ func TestControlCrashBeforeIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit-crash")
 }
 
+// Control is killed as above, and nobody calls. The restarted control finds the
+// proposal of its predecessor and no relay. The deployment must still go idle:
+// a media host stays on for as long as the generation remains.
+func TestControlCrashBeforeIdleCommitWithoutCall(t *testing.T) {
+	testColdFirstCall(t, "commit-crash-alone")
+}
+
+// The worker dies after control recorded its stop and before its receipt, and
+// nobody calls. Control withdraws the proposal and a later one completes.
+func TestWorkerCrashDuringIdleStopWithoutCall(t *testing.T) {
+	testColdFirstCall(t, "commit-worker-crash-alone")
+}
+
+// A relay dies while the slot stops, and nobody calls. Its receipt can never
+// arrive, so control withdraws the proposal and a later one completes.
+func TestRelayCrashDuringIdleStopWithoutCall(t *testing.T) {
+	testColdFirstCall(t, "commit-relay-crash-alone")
+}
+
 // Control is killed after its commit applied, before the reply arrives. The
 // generation is retired; the next call starts a new generation and control.
 func TestControlCrashAfterIdleCommit(t *testing.T) {
@@ -304,10 +323,12 @@ func testColdFirstCall(t *testing.T, mode string) {
 	dialOut := mode == "retire-dial-out" || mode == "commit-dial-out"
 	// Fault modes make a dependency unavailable for the first public create.
 	fault := strings.HasPrefix(mode, "wake-")
+	// Nobody calls after the crash in these modes until the deployment is idle.
+	alone := strings.HasSuffix(mode, "-alone")
 	// Commit modes stop every participant; the variants race the commit itself.
 	commit := strings.HasPrefix(mode, "commit")
 	refused := mode == "commit-before" || mode == "commit-signal-crash-before" || mode == "commit-stop-race" || strings.HasPrefix(mode, "commit-stop-fenced")
-	committed := commit && !refused && mode != "commit-crash"
+	committed := commit && !refused && mode != "commit-crash" && !alone
 	// In these modes a create reserves the next generation before the old
 	// control has exited.
 	raced := mode == "commit-after" || mode == "commit-unknown" || mode == "commit-crash-restart" || mode == "commit-signal-crash-after"
@@ -464,8 +485,11 @@ func testColdFirstCall(t *testing.T, mode string) {
 	switch mode {
 	case "commit-before", "commit-signal-crash-before", "commit-activation-crash":
 		hook.before = func(args []string) bool { atCommit <- args; return waitRelease() }
-	case "commit-crash":
+	case "commit-crash", "commit-crash-alone":
 		hook.before = func(args []string) bool { atCommit <- args; waitRelease(); return false }
+	case "commit-worker-crash-alone":
+		hook.match = func(args []string) bool { return slices.Contains(args, "worker_idle") }
+		hook.reply = func(reply []byte) bool { commitReply <- reply; return waitRelease() }
 	case "commit-after", "commit-signal-crash-after":
 		hook.reply = func(reply []byte) bool { commitReply <- reply; return waitRelease() }
 	case "commit-lost":
@@ -488,7 +512,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	// its action and releases the proxy or ends the program.
 	atStop := make(chan []string, 1)
 	var stopProxy *commitProxy
-	if commit {
+	if commit && mode != "commit-worker-crash-alone" {
 		stopHook := commitHook{held: atStop, applied: strings.HasPrefix(mode, "commit-stop-fenced")}
 		switch {
 		case mode == "commit-stop-race" || stopHook.applied:
@@ -868,9 +892,16 @@ done
 		if storeProxy != nil {
 			exitWait = 25 * time.Second
 		}
+		if mode == "commit-worker-crash-alone" {
+			receive(t, commitReply)
+			require.NoError(t, first.Signal(syscall.SIGKILL))
+			close(release)
+		}
 		select {
 		case <-first.Done():
-			require.NoError(t, first.Err())
+			if mode != "commit-worker-crash-alone" {
+				require.NoError(t, first.Err())
+			}
 		case <-time.After(exitWait):
 			t.Fatal("worker did not exit after the first call")
 		}
@@ -918,6 +949,9 @@ done
 			if mode == "commit-quiet" {
 				wakeTimeout += quietInterval + 15*time.Second
 			}
+			if alone {
+				wakeTimeout += 75 * time.Second // the limit of a stop
+			}
 		}
 		wakeCtx, stopWake := context.WithTimeout(ctx, wakeTimeout)
 		defer stopWake()
@@ -930,6 +964,23 @@ done
 		dialNext := func() {
 			dialing = true
 			go func() { c, err := h.Dial(wakeCtx, callharness.CallOptions{}); nextCall <- dialed{c, err} }()
+		}
+		requireIdleAlone := func() {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				exists, err := admin.HExists(ctx, wakeHash, "generation").Result()
+				return err == nil && !exists
+			}, 90*time.Second, 50*time.Millisecond, "the deployment never went idle")
+			require.EqualValues(t, 1, starts.Load())
+			dialNext()
+			next := receive(t, nextCall)
+			require.NoError(t, next.err)
+			require.NotEqual(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
+			requireOwnMedia(t, wakeCtx, next.call)
+		}
+		if mode == "commit-worker-crash-alone" {
+			requireIdleAlone()
+			return
 		}
 		var stopped []stoppedRelay
 		var plan relayruntime.Slot
@@ -945,6 +996,13 @@ done
 					<-stopper.Done()
 				}
 				switch mode {
+				case "commit-relay-crash-alone":
+					standby, _ := unitAt("relais-relay@b.service")
+					require.NoError(t, standby.Signal(syscall.SIGKILL))
+					<-standby.Done()
+					stopProxy.release(t)
+					requireIdleAlone()
+					return
 				case "commit-stop-race", "commit-stop-fenced", "commit-stop-fenced-crash":
 					stopped, plan = joinedRelays(t, ctx, admin, prefix, relays, serving)
 					require.Len(t, stopped, 1, "only the standby stopped")
@@ -1071,6 +1129,14 @@ done
 			close(release)
 			require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val(), "the commit never reached the primary")
 			dialNext()
+		case "commit-crash-alone":
+			receive(t, atCommit)
+			require.NoError(t, firstControl.Signal(syscall.SIGKILL))
+			<-firstControl.Done()
+			close(release)
+			require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val(), "the commit never reached the primary")
+			requireIdleAlone()
+			return
 		case "commit-after":
 			require.True(t, commitApplied(receive(t, commitReply)))
 			dialNext()
