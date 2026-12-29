@@ -197,7 +197,7 @@ round() {
 		sudo journalctl --sync
 		# The last process is relais-idle-host. Its log has the whole wait.
 		journal=$(sudo journalctl "_SYSTEMD_INVOCATION_ID=${processes[-1]}" --output=short-unix)
-		[ "$(grep -cF 'relais-poweroff.service is "active"; this host starts nothing' <<<"$journal")" = 1 ] ||
+		grep -qE 'relais-poweroff.service is "(active|activating)"; this host starts nothing' <<<"$journal" ||
 			fail "the media host did not see its poweroff request after call $round"
 		left=$(awk '
 			/this host powers off in/ { from = $1 }

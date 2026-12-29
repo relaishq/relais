@@ -10,9 +10,11 @@ import (
 )
 
 const (
-	hostAttempt  = 2 * time.Second
-	hostPoll     = time.Second
-	poweroffUnit = "relais-poweroff.service"
+	hostAttempt = 2 * time.Second
+	// A little longer than relais-poweroff.service waits for its request.
+	poweroffAttempt = 35 * time.Second
+	hostPoll        = time.Second
+	poweroffUnit    = "relais-poweroff.service"
 )
 
 // hostDriver asks for the media host beside control. The local host unit runs the
@@ -68,9 +70,10 @@ type gateReader interface {
 //
 // A call can reserve a generation after the poweroff request and before the
 // shutdown. Members started then would admit that call and die with it. The
-// poweroff unit stays active from its successful request until the reboot, and
-// this host does nothing in that time. systemd keeps that state when this program
-// restarts. After a refused request the unit is failed, and the host serves again.
+// poweroff unit stays active from its successful request until the shutdown
+// begins, and this host does nothing in that time. systemd keeps that state when
+// this program restarts, and it refuses every start once the shutdown began.
+// After a refused request the unit is failed, and the host serves again.
 //
 // Activation's supervisor sleeps without a generation because a local request
 // wakes it. No request reaches this host, so this one polls until it is off.
@@ -123,9 +126,11 @@ func SuperviseHost(ctx context.Context, store gateReader, driver LocalDriver, li
 			// This returns after the request. Whatever its outcome, the state of
 			// the unit decides what happens next, and only another linger time
 			// can lead to another request.
-			if _, err := systemctl(attempt, "start", "--no-ask-password", "--", poweroffUnit); err != nil && ctx.Err() == nil {
+			request, done := context.WithTimeout(ctx, poweroffAttempt)
+			if _, err := systemctl(request, "start", "--no-ask-password", "--", poweroffUnit); err != nil && ctx.Err() == nil {
 				logDriverFailure("media host poweroff", err)
 			}
+			done()
 			idleSince = time.Time{}
 		}
 		cancel()

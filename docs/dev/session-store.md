@@ -1178,7 +1178,7 @@ and these three files:
 | File | Purpose |
 |---|---|
 | [`relais-idle-host.service`](../../deploy/local/relais-idle-host.service) | Runs `relais-control idle-host` as the user `relais-idle-host`. Enable this unit at boot, and no member unit |
-| [`relais-poweroff.service`](../../deploy/local/relais-poweroff.service) | Runs `systemctl poweroff` as root, and stays active from a successful request until the reboot |
+| [`relais-poweroff.service`](../../deploy/local/relais-poweroff.service) | Runs `systemctl poweroff` as root, and stays active from a successful request until the shutdown begins |
 | [`relais-idle-host.rules`](../../deploy/local/relais-idle-host.rules) | polkit rule for `/etc/polkit-1/rules.d`. It lets `relais-idle-host` start every instance of the relay, slot stop and worker units, also one that is not in its flags, and the poweroff unit. It allows no other unit, and no stop or restart |
 
 Put the Redis settings and one line of flags in `/etc/relais/idle-host.conf`:
@@ -1208,12 +1208,14 @@ for the state of `relais-poweroff.service`:
 | `inactive` or `failed`: no request, or a refused one | Read the gate as above |
 | Any other, or no answer: the poweroff is requested or its state is unknown | Start nothing, do not read the store, and log this once |
 
-systemd keeps the state when the program restarts, and a shutdown can take as long
-as it needs. After a refused request the unit is `failed`, so the host serves the
+systemd keeps the state when the program restarts, and the shutdown can begin as
+late as it needs. Once it began, systemd refuses every start on this host. After a refused request the unit is `failed`, so the host serves the
 next call about a second later. It asks for the poweroff again only after another
 linger time without a generation. A request that gets no answer fails after 30 s.
-If somebody cancels an accepted poweroff, the host stays on and starts nothing.
-Then run `systemctl stop relais-poweroff.service`, or power the host off.
+The request also fails while another shutdown of this host is already scheduled.
+If an accepted poweroff is cancelled or fails later, the host stays on and starts
+nothing. Then run `systemctl stop relais-poweroff.service` and
+`systemctl start relais-idle-host.service`, or power the host off.
 
 `-linger` is 10 minutes unless you set it. A generation starts it again, and so
 does a restart of the program. Keep it above 30 s: a host start that was requested
