@@ -1324,13 +1324,27 @@ the evidence sources. Results of [CI run 52234826184][relay-change-run] at `0afc
 These are shared CI runners with test callers. A pass with Chrome on a quiet machine is
 **NOT-RUN**.
 
-### TURN cold carrier (accepted design, not implemented)
+### TURN cold carrier
 
-This row describes the design accepted in ADR 0018. It is not implemented yet and has no guarantee status.
+A call can start through a temporary TURN allocation while the deployment's own relay
+is down, and then change to that relay ([ADR 0018](adr/0018-turn-cold-carrier.md)). A
+deployment must turn it on, and it is experimental. **It passes on one host with a local
+TURN server. No cloud deployment has been verified:** the AWS template has no support
+for it, and the shipped launcher starts a local process, not a cloud function.
 
-| Cold-call path | Failure boundary in the accepted design | Evidence |
-| --- | --- | --- |
-| Temporary TURN carrier | A worker crash on the carrier ends the call. After release, a worker crash follows ordinary takeover rules and a relay crash follows the existing relay-loss rules. With a single relay, relay-host loss can end the call. | **NOT-RUN in cloud.** The local Pion loopback spike, 2026-12, measured from just before publication of the original change event. All 20 clean changes confirmed on the deployment relay in 1.21 s. Three fault cases confirmed rollback on the retained allocation in 6.0–8.0 s. Decrypted packet progress served as a proxy for decode. [ADR 0018 spike evidence](adr/0018-turn-cold-carrier.md#local-spike-evidence) |
+| Cold-call path | Result and evidence |
+| --- | --- |
+| Desktop Chrome through two NATs (Linux network namespaces): cold call, change to the own relay, rollback on the kept allocation | **Pass** at `72155ab`: 10/10 healthy changes and 10/10 rollbacks ([CI][carrier-ci], [test setup](dev/netns-topology.md#chrome-cold-call-on-a-turn-carrier)) |
+| Control stops cleanly and a new one resumes from saved states of the carrier phase (test worker, local TURN); the worker's create reply is lost; the worker launch is ambiguous or fails. A killed control is **not measured** here | **Pass** at `72155ab`, in-process ([CI][carrier-ci]): `TestColdCarrierRestartCuts`, `TestColdCarrierLostRepliesAndLateEvents`, `TestFunctionLauncherAmbiguousInvoke`, `TestFunctionLauncherFailureWaitsForHost` |
+| A real TURN provider, 10 cold calls from one Mac on 2026-12-14 | Answer to first returned audio: p50 267 ms, max 289 ms. This excludes any start of a host or function ([#687 result][carrier-provider]) |
+| A cold call on a cloud deployment with stopped hosts; its time to first media | **NOT-RUN** |
+
+**Limits.** A worker crash on the carrier ends the call. If the deployment's relay does not
+become ready, control ends the call 60 s before the worker's lifetime limit, with the reason
+`cold_carrier_function_limit`. After the carrier is released, a worker
+crash follows the ordinary takeover rules, and a relay crash follows the relay-loss rules.
+With a single relay, loss of its host can end the call. Control refuses the carrier on Redis
+Cluster.
 
 ## Explicit non-guarantees
 
@@ -1378,6 +1392,8 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 [test-call-drill]: https://github.com/relaishq/relais/issues/671
 [relay-change-run]: https://github.com/relaishq/relais/actions/runs/52234826184
 [pair-drill]: https://github.com/relaishq/relais/actions/runs/52425579765
+[carrier-ci]: https://github.com/relaishq/relais/actions/runs/52452375162
+[carrier-provider]: https://github.com/relaishq/relais/issues/687
 [ticket]: https://github.com/relaishq/relais/issues/49
 [main-run]: https://github.com/relaishq/relais/actions/runs/38197061923
 [network-result]: https://github.com/relaishq/relais/issues/37#issuecomment-6117260128
