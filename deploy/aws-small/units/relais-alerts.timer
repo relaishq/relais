@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the Relais alerts check once a minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

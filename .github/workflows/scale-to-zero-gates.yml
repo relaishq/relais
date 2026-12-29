@@ -17,7 +17,7 @@ on:
       - 'cmd/relais-load/topology.go'
       - 'deploy/local/*.service'
       - 'deploy/local/*.rules'
-      - 'scripts/ci/idle_stop_systemd.sh'
+      - 'scripts/ci/idle_stop_*.sh'
       - 'internal/activation/**'
       - 'internal/relayruntime/**'
       - 'cmd/relais-control/activate.go'

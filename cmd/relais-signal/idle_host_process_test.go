@@ -38,20 +38,22 @@ import (
 // program and a worker, and can be off. Only the service managers, the
 // operator's start command and the machine itself are test code.
 type twoHosts struct {
-	t        *testing.T
-	ctx      context.Context
-	dir      string
-	addr     string
-	prefix   string
-	env      []string
-	wake     string // the wake hash
-	admin    *redis.Client
-	manager  *clusterprocess.Manager
-	harness  *callharness.Harness
-	calls    attemptLog
-	hostUser string   // the idle host program's store user
-	hostEnv  []string // its store settings and the media host's systemctl
-	runtime  string   // the relays' state directory, which survives a poweroff
+	t         *testing.T
+	ctx       context.Context
+	dir       string
+	addr      string
+	prefix    string
+	env       []string
+	wake      string // the wake hash
+	admin     *redis.Client
+	manager   *clusterprocess.Manager
+	harness   *callharness.Harness
+	calls     attemptLog
+	hostUser  string              // the idle host program's store user
+	hostEnv   []string            // its store settings and the media host's systemctl
+	runtime   string              // the relays' state directory, which survives a poweroff
+	memberEnv map[string][]string // by unit name; d.env for other units
+	password  string              // of every store user
 
 	// Set these before the first call.
 	linger    time.Duration
@@ -155,6 +157,13 @@ func (l *attemptLog) retryCreate(base http.RoundTripper) http.RoundTripper {
 
 func startTwoHosts(t *testing.T) *twoHosts {
 	t.Helper()
+	return startTwoHostsAs(t, nil)
+}
+
+// startTwoHostsAs gives every program its own store user. rules returns the
+// access rules of each user for a store prefix.
+func startTwoHostsAs(t *testing.T, rules func(prefix string) map[string][]string) *twoHosts {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("two hosts of real processes")
 	}
@@ -209,9 +218,30 @@ func startTwoHosts(t *testing.T) *twoHosts {
 			"-relay-leg=" + relayLeg, "-relay-media=" + relayMedia, "-frame-cache-off", "-scale-to-zero-store", "-idle-managed"}},
 	}
 
-	user, password := "wake-"+rand.Text(), rand.Text()
-	require.NoError(t, d.admin.Do(d.ctx, "ACL", "SETUSER", user, "on", ">"+password, "~"+d.wake, "+ping", "+hello", "+eval", "+evalsha", "+time", "+hgetall", "+hget", "+hmget", "+hset", "+hsetnx", "+hdel", "(+hexists ~"+d.prefix+"control:{control}:creates)").Err())
-	t.Cleanup(func() { _ = d.admin.Do(context.Background(), "ACL", "DELUSER", user).Err() })
+	users := map[string][]string{
+		"wake":      {"~" + d.wake, "+ping", "+hello", "+eval", "+evalsha", "+time", "+hgetall", "+hget", "+hmget", "+hset", "+hsetnx", "+hdel", "(+hexists ~" + d.prefix + "control:{control}:creates)"},
+		"idle-host": {"%R~" + d.wake, "+ping", "+hmget"},
+	}
+	if rules != nil {
+		users = rules(d.prefix)
+	}
+	d.password = rand.Text()
+	for name, access := range users {
+		args := []any{"ACL", "SETUSER", d.storeUser(name), "on", ">" + d.password}
+		for _, rule := range access {
+			args = append(args, rule)
+		}
+		require.NoError(t, d.admin.Do(d.ctx, args...).Err(), name)
+		t.Cleanup(func() { _ = d.admin.Do(context.Background(), "ACL", "DELUSER", d.storeUser(name)).Err() })
+	}
+	as := func(user string) []string {
+		if users[user] == nil {
+			return nil
+		}
+		return []string{"RELAIS_REDIS_USERNAME=" + d.storeUser(user), "RELAIS_REDIS_PASSWORD=" + d.password}
+	}
+	d.memberEnv = map[string][]string{"relais-relay@a.service": as("relay"), "relais-relay@b.service": as("relay"), relayStopUnit: as("relay-stop"), "relais-worker@0.service": as("worker")}
+	controlEnv := append(slices.Clone(d.env), as("control")...)
 	ingress := d.serviceManager("ingress", func(unit string) string {
 		if unit == "relais-host@media.service" {
 			return d.hostStart()
@@ -224,7 +254,7 @@ func startTwoHosts(t *testing.T) *twoHosts {
 		if child := d.controls[generation]; child != nil && !exited(child) {
 			return "0"
 		}
-		child, err := d.manager.Start(d.dir, fmt.Sprintf("control-%d", len(d.controls)), d.env, bin("relais-control"), "-http="+control, "-relay=http://"+relayHTTP, "-worker=0=http://"+workerHTTP,
+		child, err := d.manager.Start(d.dir, fmt.Sprintf("control-%d", len(d.controls)), controlEnv, bin("relais-control"), "-http="+control, "-relay=http://"+relayHTTP, "-worker=0=http://"+workerHTTP,
 			"-scale-to-zero-store", "-idle-quiet-interval=2s", "-generation="+generation)
 		if err != nil {
 			return "1"
@@ -232,15 +262,13 @@ func startTwoHosts(t *testing.T) *twoHosts {
 		d.controls[generation] = child
 		return "0"
 	})
-	d.hostUser = "idle-host-" + rand.Text()
-	require.NoError(t, d.admin.Do(d.ctx, "ACL", "SETUSER", d.hostUser, "on", ">"+password, "%R~"+d.wake, "+ping", "+hmget").Err())
-	t.Cleanup(func() { _ = d.admin.Do(context.Background(), "ACL", "DELUSER", d.hostUser).Err() })
-	d.hostEnv = []string{"PATH=" + d.serviceManager("media", d.startMember), "RELAIS_REDIS_USERNAME=" + d.hostUser, "RELAIS_REDIS_PASSWORD=" + password, "RELAIS_REDIS_PREFIX=" + d.prefix}
+	d.hostUser = d.storeUser("idle-host")
+	d.hostEnv = append(as("idle-host"), "PATH="+d.serviceManager("media", d.startMember), "RELAIS_REDIS_PREFIX="+d.prefix)
 	sockets, err := os.MkdirTemp("", "tw-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(sockets)) })
 	socket := filepath.Join(sockets, "wake.sock")
-	_, err = d.manager.Start(d.dir, "activate", append([]string{"PATH=" + ingress, "RELAIS_REDIS_USERNAME=" + user, "RELAIS_REDIS_PASSWORD=" + password}, store...),
+	_, err = d.manager.Start(d.dir, "activate", append(append([]string{"PATH=" + ingress}, as("wake")...), store...),
 		bin("relais-control"), "activate", "-socket="+socket, "-idle-host=media")
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { _, err := os.Stat(socket); return err == nil }, 5*time.Second, 20*time.Millisecond)
@@ -261,6 +289,11 @@ func startTwoHosts(t *testing.T) *twoHosts {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, d.harness.Close()) })
 	return d
+}
+
+// storeUser is the name of a store user that only this deployment has.
+func (d *twoHosts) storeUser(name string) string {
+	return name + "-" + strings.TrimSuffix(strings.TrimPrefix(d.prefix, "two-hosts:"), ":")
 }
 
 // serviceManager stands in for one host's systemd. It returns a PATH whose
@@ -370,7 +403,7 @@ func (d *twoHosts) startMember(name string) string {
 		return "5"
 	}
 	if unit.child == nil || exited(unit.child) {
-		if err := unit.start(d.manager, d.dir, name, d.env); err != nil {
+		if err := unit.start(d.manager, d.dir, name, append(slices.Clone(d.env), d.memberEnv[name]...)); err != nil {
 			return "1"
 		}
 	}
