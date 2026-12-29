@@ -855,7 +855,9 @@ needs a cluster, with the reasons.
   two arms. Four studies without it at `c43327c9` gave one
   pass, one inconclusive result and two failures. Store traffic and ages passed in
   all five.
-- The idle-stop tests use a simulated service manager and a short quiet interval.
+- The idle-stop tests use a short quiet interval, and most use a simulated
+  service manager. The `systemd idle stop` CI job runs the shipped worker, relay
+  and slot stop units with the real systemd on one host.
 - An idle stop of real cloud hosts, a managed store and a store failover are not
   measured.
 

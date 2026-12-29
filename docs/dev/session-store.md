@@ -556,6 +556,8 @@ call. While a proposal waits, each poll uses at most five commands. One attempt
 for two members uses about 17. After the commit the program reads the gate once
 more and exits, so a stopped deployment has no store traffic. If a call reserves
 a new generation before that last read, the program keeps running and serves it.
+A start that activation sent just before the commit can run the program once
+more. It reads the gate once and exits.
 
 On one Redis server the program needs these permissions. `C` is `<prefix>control:{control}`.
 `L` is `<prefix>relay:{relay:<slot in unpadded base64url>}`.
@@ -671,11 +673,17 @@ A target that never accepted its stop still runs. Its command was lost or
 refused, or the coordinator stopped after it recorded the target. Every
 runtime-enabled relay therefore reads its own target once per second. If it is
 a target and no proposal is open, it exits with status 0. Activation starts it
-again, and the new process records the evidence. The fence keeps new calls
+again, and the new process records the evidence. A relay with a runtime socket
+therefore needs activation, or another supervisor that starts it again after
+status 0. A v0.8.0 relay does not make this read: upgrade both slot members
+before you enable the slot stop unit. The fence keeps new calls
 pending until then. While a relay runs, this read is one store command per
 second. A stopped relay makes none.
 
-This exit cannot end a call:
+This exit cannot end a call while the store keeps its acknowledged writes. A
+failover that loses the target is the limit that
+[ADR 0017](../adr/0017-scale-to-zero-store-and-control.md) accepts for the weaker
+store profile.
 
 - The store records a target only under the open proposal. A proposal opens
   only with no reservation, membership or unfinished cleanup. A create whose
@@ -987,8 +995,9 @@ RELAIS_RELAY_MEMBERS=-member=/run/relais-relay/a.sock -member=/run/relais-relay/
 ```
 
 List every configured member. The program does not stop a member that is
-missing here. Without this unit the relays never stop, and the
-deployment never becomes idle. `scripts/ci/idle_stop_systemd.sh` contains a
+missing here. Without `-idle-relay-stop` the relays never stop, and the
+deployment never becomes idle. If you pass it but do not install the unit,
+activation logs the error and refuses calls. `scripts/ci/idle_stop_systemd.sh` contains a
 complete set of units and settings for one host. The `systemd idle stop` job runs
 it with the real systemd: a call connects and ends, every participant stops, and
 the next call starts them again.

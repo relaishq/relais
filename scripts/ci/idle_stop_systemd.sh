@@ -17,6 +17,8 @@ fail() {
 }
 store() { redis-cli -p "$redis_port" "$@"; }
 commands() { store info stats | sed -n 's/^total_commands_processed:\([0-9]*\).*/\1/p'; }
+# clean reads systemd's record that unit $1 exited with status 0 from $journal.
+clean() { grep -qF "$1.service: Deactivated successfully." <<<"$journal"; }
 # running lists the given units that have not stopped cleanly.
 running() {
 	local name state
@@ -122,7 +124,7 @@ timeout 20 bash -c "until sudo test -S /run/relais-wake/activate.sock && curl -k
 echo
 
 members=(relais-relay@a relais-relay@b relais-relay-stop@default relais-worker@w1)
-last_generation='' last_pids='' generations=()
+last_generation='' last_processes='' journal=''
 for round in 1 2; do
 	sudo "$bin/relais-load" check -signaling "https://$signal/calls" -bearer-token-file "$token" \
 		-signaling-cert /run/relais-signal/signal.pem -expect echo || fail "call $round did not pass"
@@ -130,13 +132,14 @@ for round in 1 2; do
 	[ -n "$generation" ] && [ "$generation" != "$last_generation" ] || fail "call $round started no new generation"
 	units=("${members[@]}" "relais-control@$generation")
 	# The quiet interval is still open, so every participant still runs.
-	pids=''
+	processes=()
 	for name in "${units[@]}"; do
-		pid=$(systemctl show --property=MainPID --value "$name")
-		if [ "$pid" = 0 ] || grep -qw "$pid" <<<"$last_pids"; then
+		process=$(systemctl show --property=InvocationID --value "$name")
+		if [ "$(systemctl show --property=MainPID --value "$name")" = 0 ] || [ -z "$process" ] ||
+			grep -qw "$process" <<<"$last_processes"; then
 			fail "$name is not a fresh process after call $round"
 		fi
-		pids="$pids $pid"
+		processes+=("$process")
 	done
 
 	deadline=$((SECONDS + 60))
@@ -153,19 +156,17 @@ for round in 1 2; do
 	[ "$(($(commands) - before))" = 1 ] || fail "the stopped deployment used the store"
 	left=$(running "${units[@]}")
 	[ -z "$left" ] || fail "started without a call: $left"
-	last_generation=$generation last_pids=$pids
-	generations+=("$generation")
+	# Each process of this round needs its own record of an exit with status 0.
+	sudo journalctl --sync
+	for i in "${!units[@]}"; do
+		journal=$(sudo journalctl "INVOCATION_ID=${processes[$i]}" --output=cat)
+		clean "${units[$i]}" || fail "${units[$i]} has no recorded clean exit after call $round"
+	done
+	last_generation=$generation last_processes=${processes[*]}
 done
-sudo journalctl --sync
+# The last record belongs to one unit only, so the check must refuse another.
+if clean "${units[0]}"; then fail "the clean exit check accepts a missing record"; fi
 journal=$(sudo journalctl --unit='relais-*' --output=cat)
-# clean requires systemd's record of at least $2 exits of unit $1 with status 0.
-clean() {
-	local count
-	count=$(grep -cF "$1.service: Deactivated successfully." <<<"$journal" || true)
-	[ "$count" -ge "$2" ] || fail "$1 has $count recorded clean exits, want $2"
-}
-for name in "${members[@]}"; do clean "$name" 2; done
-for generation in "${generations[@]}"; do clean "relais-control@$generation" 1; done
 # systemd logs this line only for a crash or a nonzero status.
 if grep 'Main process exited' <<<"$journal"; then
 	fail "a participant did not exit with status 0"

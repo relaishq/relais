@@ -87,8 +87,8 @@ func TestIdleRelayStopWithRestrictedStoreAccess(t *testing.T) {
 }
 
 func TestClusterIdleRelayStopWithRestrictedStoreAccess(t *testing.T) {
-	if os.Getenv("RELAIS_TEST_REDIS_CLUSTER") != "1" {
-		t.Skip("set RELAIS_TEST_REDIS_CLUSTER=1 for a disposable cluster")
+	if testing.Short() || os.Getenv("RELAIS_TEST_REDIS_CLUSTER") != "1" {
+		t.Skip("set RELAIS_TEST_REDIS_CLUSTER=1 for a disposable cluster, without -short")
 	}
 	addrs := redistestcluster.Start(t)
 	admin := redis.NewClusterClient(&redis.ClusterOptions{Addrs: addrs})
