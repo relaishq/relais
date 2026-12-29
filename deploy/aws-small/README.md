@@ -6,8 +6,9 @@ nobody calls: the first call starts it, and it powers itself off after the last 
 Use the [AWS preview template](../aws/README.md) when calls must start at once.
 
 **Hosted behavior: NOT-RUN.** Nobody has created this stack in an AWS account.
-CI boots both hosts of the template on one Linux machine with real systemd units and
-stand-ins for the cloud ([rehearsal.sh](tests/rehearsal.sh)). The boot time of a real
+CI boots both hosts of the template on one Linux machine with real systemd units,
+stand-ins for the cloud and a self-signed certificate
+([rehearsal.sh](tests/rehearsal.sh)). The boot time of a real
 media host is not measured, so it is not known that a first call succeeds.
 
 ## What it creates
@@ -58,6 +59,15 @@ caller gets 503. It must repeat the identical create with the same
 `Relais-Request-ID` until it gets another status. The ID expires after 60 s. See
 [caller during a boot](../../docs/dev/session-store.md#media-host-that-can-be-off).
 
+## Permissions
+
+- One program requests the start of the media host. The role of the ingress host may
+  start only that instance, and may read both secrets. No role may stop an instance.
+- Every other Relais service is refused the instance metadata service, which hands
+  out the credentials of the role.
+- Every program has its own store user. The relay and the workers run as different
+  Linux users.
+
 ## Limits
 
 - **One of each.** There is one ingress host, one store and one media host, in one
@@ -72,11 +82,22 @@ caller gets 503. It must repeat the identical create with the same
   settings. Later boots use only the disk. A changed parameter does not reach a
   running host, and a change that replaces an instance can fail, because the old one
   still holds the fixed network interface. For another release, image or secret, create a new stack.
-- The store connection is not encrypted inside the VPC. The security groups allow
-  only the media host, and every program has its own store user.
-- A start of the media host is requested by one program, whose role may start only
-  that instance. No role may stop one. Every other Relais service is refused the
-  instance metadata service, which holds the role's credentials.
+- **No security updates by themselves.** The hosts keep the package versions of the
+  image. The ingress host is open to the internet, so create a new stack from a newer
+  image regularly, and when a fix is urgent.
+- **No spending limit.** Everybody who has the bearer token can start calls, keep the
+  media host on and cause paid traffic. The template sets no limit for calls or
+  connections. Without the token nobody can start the media host, but many
+  connections can load the ingress host, and burstable instance types bill CPU time
+  above their baseline. Set a budget alarm in your account.
+- **A store that is down keeps the media host on.** It powers off only after a
+  successful read that nobody calls.
+- **Trust between the hosts.** Store connections and private HTTP are not encrypted
+  inside the VPC, and private HTTP has no login. The security groups allow only the
+  two hosts. A program that is taken over on the media host can start and end calls
+  without the bearer token.
+- **Move the DNS record before you delete a stack.** Someone else can get the released
+  address, then a certificate for your name, and then the tokens of your callers.
 - Alarms, custom workers and model secrets are not part of this template.
 
 `FailureReport` sets [failure reports](../aws/README.md#failure-reporting) to `log` or

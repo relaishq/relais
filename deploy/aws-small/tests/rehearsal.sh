@@ -127,6 +127,10 @@ boot MediaHost || fail "the media host did not boot"
 signaled 0 MediaHost || fail "the media host did not signal"
 [ "$(systemctl is-enabled amazon-ssm-agent.service || true)" = masked ] || fail "the agent is not masked"
 sudo systemctl unmask amazon-ssm-agent.service
+# A program gets no login manager, which would run outside its unit.
+sudo -u relais-worker loginctl enable-linger || true
+sleep 2
+[ "$(systemctl is-active "user@$(id -u relais-worker).service" || true)" = inactive ] || fail "a program started a login manager"
 sleep $((linger + 8))
 [ "$(running relais-idle-host relais-poweroff)" = 'relais-idle-host active' ] || fail "the media host is not on without a store"
 [ -z "$(active "${members[@]/%/.service}")" ] || fail "a member started without a store"

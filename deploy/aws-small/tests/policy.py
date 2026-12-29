@@ -144,6 +144,22 @@ def check_units(resources):
             assert not denied, path
             reaches.add(Path(path).name)
     assert reaches == {'relais-host@.service'}, 'metadata access drift: ' + ', '.join(sorted(reaches))
+    # A program reads the environment of every other program of its own user.
+    users = {}
+    for role in ('ingress', 'media'):
+        for path in metadata[role]:
+            if path.endswith('.service'):
+                service = directives(metadata[role], path)
+                users[Path(path).name] = ([line[5:] for line in service if line.startswith('User=')] or ['root'])[-1]
+                if not path.endswith(('/relais-poweroff.service', '/relais-host@.service')):
+                    assert {'NoNewPrivileges=yes', 'ProtectSystem=strict', 'ProtectHome=yes', 'PrivateTmp=yes',
+                            'CapabilityBoundingSet=' + 'CAP_NET_BIND_SERVICE' * path.endswith('/relais-signal.service')
+                            } <= set(service), 'sandbox drift: ' + path
+    assert users == {
+        'relais-store.service': 'relais-store', 'relais-activation.service': 'relais-activation',
+        'relais-control@.service': 'relais-control', 'relais-signal.service': 'relais-signal', 'relais-host@.service': 'relais-host',
+        'relais-idle-host.service': 'relais-idle-host', 'relais-poweroff.service': 'root', 'relais-relay@.service': 'relais',
+        'relais-relay-stop@.service': 'relais', 'relais-worker@.service': 'relais-worker'}, 'unit user drift'
     start = directives(metadata['ingress'], '/etc/systemd/system/relais-host@.service')
     assert 'User=relais-host' in start and 'NoNewPrivileges=yes' in start
     for path, entry in metadata['ingress'].items():
@@ -323,7 +339,11 @@ def check_refusals(template):
             'ingress', 'relais-signal.service', 'IPAddressDeny=169.254.169.254/32\n', '')),
         'metadata exception': ('relais-control@', unit(
             'ingress', 'relais-control@.service', 'IPAddressDeny=', 'IPAddressAllow=any\nIPAddressDeny=')),
-        'control runs as the start user': ('relais-control@', unit(
+        'worker runs as the relay user': ('unit user', unit(
+            'media', 'relais-worker@.service.d/user.conf', 'User=relais-worker', 'User=relais')),
+        'relay without a sandbox': ('sandbox', unit(
+            'media', 'relais-relay@.service.d/sandbox.conf', 'NoNewPrivileges=yes\n', '')),
+        'control runs as the start user': ('unit user', unit(
             'ingress', 'relais-control@.service', 'User=relais-control', 'User=relais-host')),
         'idle host reads the server state': ('idle-host store access', store('idle-host', '+hmget', '+hmget +info')),
         'idle host writes its key': ('idle-host store access', store('idle-host', '%R~', '~')),

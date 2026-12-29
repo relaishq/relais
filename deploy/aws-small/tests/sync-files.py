@@ -11,7 +11,8 @@ from template import load  # noqa: E402
 
 BOOT, UNITS, POLKIT = '/opt/relais/boot/', '/etc/systemd/system/', '/etc/polkit-1/rules.d/'
 # The media host runs the units in deploy/local unchanged. Each of them gets the
-# drop-in that keeps it away from the instance metadata service.
+# drop-in that keeps it away from the instance metadata service. The poweroff unit
+# needs root and runs no Relais program, so it gets no sandbox.
 MEDIA_UNITS = ('relais-idle-host.service', 'relais-poweroff.service', 'relais-relay@.service',
                'relais-relay-stop@.service', 'relais-worker@.service')
 # (host role, installed path, source in the repository, mode)
@@ -30,6 +31,9 @@ FILES = [
     ('media', '/etc/sysctl.d/60-relais-udp.conf', 'deploy/aws/boot/udp-buffers.conf', '0644'),
     *(('media', UNITS + name, 'deploy/local/' + name, '0644') for name in MEDIA_UNITS),
     *(('media', UNITS + name + '.d/no-metadata.conf', 'deploy/aws-small/units/no-metadata.conf', '0644') for name in MEDIA_UNITS),
+    *(('media', UNITS + name + '.d/sandbox.conf', 'deploy/aws-small/units/sandbox.conf', '0644')
+      for name in MEDIA_UNITS if name != 'relais-poweroff.service'),
+    ('media', UNITS + 'relais-worker@.service.d/user.conf', 'deploy/aws-small/units/worker-user.conf', '0644'),
     ('media', POLKIT + 'relais-idle-host.rules', 'deploy/local/relais-idle-host.rules', '0644'),
 ]
 

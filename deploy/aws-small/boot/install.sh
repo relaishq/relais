@@ -16,7 +16,7 @@ case $role in
     units=(relais-store.service relais-activation.service relais-signal.service) ;;
   media)
     packages=(polkit)
-    users=(relais relais-idle-host)
+    users=(relais relais-worker relais-idle-host)
     # This unit starts the others when the store asks for them.
     units=(relais-idle-host.service) ;;
   *) echo "unknown role $role" >&2; exit 2 ;;
@@ -37,6 +37,9 @@ python3 "$boot/prepare.py"
 # The host role permits no sessions, so this agent would only hold credentials.
 systemctl disable --now amazon-ssm-agent.service
 systemctl mask amazon-ssm-agent.service
+# A program could ask for a login manager of its own user. That manager runs outside
+# the unit, and so without the unit's block of the instance metadata service.
+systemctl mask user@.service
 if [[ $role == media ]]; then sysctl -p /etc/sysctl.d/60-relais-udp.conf; fi
 systemctl daemon-reload
 systemctl restart polkit.service
