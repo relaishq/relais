@@ -1,0 +1,16 @@
+# On the ingress host. Activation starts it for every generation, after control.
+[Unit]
+Description=Relais start of media host %i
+
+[Service]
+Type=oneshot
+User=relais-host
+Group=relais-host
+NoNewPrivileges=yes
+# The operator supplies this program. It asks for the media host's start and
+# returns at once: 0 if the host starts or runs, nonzero if the start is refused.
+ExecStart=/usr/local/libexec/relais-start-host %i
+TimeoutStartSec=20
+# Runs after a success and after a failure. Activation asks again each second,
+# and systemd joins those starts to this run, so this sets the retry rate.
+ExecStopPost=/usr/bin/sleep 5

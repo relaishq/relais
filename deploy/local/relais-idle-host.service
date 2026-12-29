@@ -1,0 +1,19 @@
+# On a media host that can be off. Enable it at boot, and no member unit.
+[Unit]
+Description=Relais idle media host
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# relais-idle-host.rules lets this user start every relay, slot stop and worker
+# instance and the poweroff unit. It allows nothing else.
+User=relais-idle-host
+Group=relais-idle-host
+NoNewPrivileges=yes
+EnvironmentFile=/etc/relais/idle-host.conf
+ExecStart=/usr/local/bin/relais-control idle-host $RELAIS_IDLE_HOST_FLAGS
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

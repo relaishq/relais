@@ -308,7 +308,9 @@ identity/signalling failures, and a stopped child killed by the identity helper.
 is `RELAIS_HOST_ID`; an explicit flag overrides the environment. Use the same
 stable value for the active and standby on one host, and distinct values for
 different hosts. The recorded marker is `host-id:<value>`; an explicit value
-does not bypass PID namespace, boot or executable verification.
+does not bypass PID namespace, boot or executable verification. Relays that share
+a host ID must also read the same kernel boot ID: containers with a virtual boot
+ID are not supported.
 Changing a configured ID changes the scope marker. Stop and release the active
 before changing the ID for both active and standby.
 

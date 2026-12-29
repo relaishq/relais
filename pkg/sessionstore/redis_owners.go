@@ -91,7 +91,9 @@ func (r *RedisOwners) RelayStopWithdrawn(ctx context.Context, slot, instance str
 }
 
 // IdleGate reads the wake gate without a control lease and changes nothing.
-// Generation is empty before the first reservation and after a committed stop.
+// Generation is empty only before the first reservation and after a committed
+// stop. Any other gate, such as the open proposal of an interrupted commit, is
+// an error.
 func (r *RedisOwners) IdleGate(ctx context.Context) (IdleObservation, error) {
 	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
 	defer cancel()
@@ -108,13 +110,25 @@ func (r *Redis) idleGate(ctx context.Context) (IdleObservation, error) {
 	if err != nil {
 		return IdleObservation{}, err
 	}
-	gate := IdleObservation{Proposed: fields[2] == "1"}
-	gate.Generation, _ = fields[0].(string)
-	if sequence, ok := fields[1].(string); ok {
+	// The first idle observation writes sequence and proposed together.
+	var gate IdleObservation
+	generation, active := fields[0].(string)
+	sequence, used := fields[1].(string)
+	gate.Generation, gate.Proposed = generation, fields[2] == "1"
+	valid := active == (generation != "") && (active || fields[0] == nil && !gate.Proposed)
+	if used {
 		gate.Sequence, err = strconv.ParseUint(sequence, 10, 64)
+		valid = valid && err == nil && (gate.Proposed || fields[2] == "0")
+	} else {
+		valid = valid && fields[1] == nil && fields[2] == nil
 	}
-	return gate, err
+	if !valid {
+		return IdleObservation{}, errInvalidIdleGate
+	}
+	return gate, nil
 }
+
+var errInvalidIdleGate = errors.New("sessionstore: invalid idle gate")
 
 // WorkersRetired reads the control tenure, and whether every worker that the
 // idle commit checks has a confirmed stop for this proposal: every saved

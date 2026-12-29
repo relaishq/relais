@@ -857,7 +857,8 @@ needs a cluster, with the reasons.
   all five.
 - The idle-stop tests use a short quiet interval, and most use a simulated
   service manager. The `systemd idle stop` CI job runs the shipped worker, relay
-  and slot stop units with the real systemd on one host.
+  and slot stop units with the real systemd on one host. It also runs the units of
+  a separate media host there, with local commands for the host start and the poweroff.
 - An idle stop of real cloud hosts, a managed store and a store failover are not
   measured.
 

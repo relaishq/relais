@@ -124,6 +124,27 @@ func TestRuntimeSocketNamesPredecessor(t *testing.T) {
 	require.NoError(t, l.Close())
 }
 
+// Starts that cannot save their record never serve. However many fail, they
+// must not push out the stopped target that a later start must attest.
+func TestFailedRuntimeOwnerSyncKeepsPredecessors(t *testing.T) {
+	path := filepath.Join(shortRuntimeDir(t), "member")
+	seedRuntimeOwner(t, path, "target")
+	sync := syncRuntimeOwners
+	defer func() { syncRuntimeOwners = sync }()
+	failed := errors.New("sync failed")
+	syncRuntimeOwners = func(*os.File) error { return failed }
+	for i := range 2 * maxRuntimeOwners {
+		_, _, err := listenRuntimeSocket(path, fmt.Sprintf("failed-%d", i))
+		require.ErrorIs(t, err, failed)
+	}
+	require.Equal(t, []string{"target"}, runtimeOwners(t, path))
+	syncRuntimeOwners = sync
+	l, predecessors, err := listenRuntimeSocket(path, "next")
+	require.NoError(t, err)
+	require.Equal(t, []string{"target"}, predecessors)
+	require.NoError(t, l.Close())
+}
+
 // A managed start that finds an open proposal or no generation releases its
 // socket without serving it. A gate read error is not a clean exit. Neither
 // exit may drop the stopped target that the next start must attest.

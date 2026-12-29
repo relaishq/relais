@@ -94,6 +94,25 @@ func TestRetireSlotUsesStoredEvidence(t *testing.T) {
 	Retire(ctx, owners, "one", nil) // returns at once
 	require.Zero(t, raw.Exists(ctx, control+":wake").Val())
 
+	// An interrupted commit is not a stop. The program keeps running, and it
+	// exits after the read that shows a closed proposal.
+	wake := control + ":wake"
+	require.NoError(t, raw.HSet(ctx, wake, "sequence", "3", "proposed", "1").Err())
+	returned := make(chan struct{})
+	go func() { Retire(ctx, owners, "one", nil); close(returned) }()
+	select {
+	case <-returned:
+		t.Fatal("exited under an interrupted commit")
+	case <-time.After(1500 * time.Millisecond):
+	}
+	require.NoError(t, raw.HSet(ctx, wake, "proposed", "0").Err())
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("still running after the committed stop")
+	}
+	require.NoError(t, raw.Del(ctx, wake).Err())
+
 	guard, err := db.ClaimControl(ctx, "first", time.Second)
 	require.NoError(t, err)
 	p := sessionstore.RelayProcess{Owner: "a", PID: 42, Start: "start", Host: "host", Namespace: "ns", Executable: "relay"}

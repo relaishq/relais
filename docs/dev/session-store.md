@@ -518,13 +518,14 @@ the relay's user, because the socket directory has mode 0700.
 
 ```bash
 relais-control idle-relay-stop -slot default \
-  -member /run/relais-relay/a.sock -member /run/relais-relay/b.sock
+  -member /var/lib/relais-relay/a.sock -member /var/lib/relais-relay/b.sock
 ```
 
 It polls once per second while the deployment has a generation:
 
 1. It reads the wake gate. With no generation, it exits with status 0. With no
-   open proposal, it waits.
+   open proposal, it waits. An open proposal without a generation is an
+   interrupted commit: the program logs an error and reads again.
 2. It reads the frozen roster. If the slot is already released, it waits.
 3. It reads the retirement and control hashes for the control tenure and the
    workers. Every saved worker and every recorded worker stop target needs a
@@ -653,8 +654,25 @@ proposal is open, and ignores any other name. A transient failure retries
 every 250 ms. A name leaves the list only after the store settles its record.
 A start that exits at the launch gate, or fails before its record lands,
 therefore keeps the stopped target for the next start. A start that exits at
-the gate also removes its own name again. A crash during the
-lock-file write can leave extra names, which the store ignores.
+the gate also removes its own name again. A process crash during the
+lock-file write can leave extra names, which the store ignores. A power loss
+during that write can damage the list.
+
+Keep the socket directory on a disk that survives a reboot, as the unit template
+does. The relay syncs the list to the disk before it serves. An earlier unit
+template kept the lock files in `/run/relais-relay`. If `relais-control
+stop-relay-slot` has stopped relays that ran with it, move the files while the
+members are stopped, before you use the new template:
+
+```bash
+sudo install -d -o relais -g relais -m 0700 /var/lib/relais-relay
+sudo sh -c 'mv /run/relais-relay/*.lock /var/lib/relais-relay/'
+```
+
+If the list is lost while a stopped target is in the store, for example because
+`/run` is empty after a poweroff, no process can settle that target and dispatch
+stays closed.
+[A lost list](#a-lost-relay-list) has the repair.
 
 Control clears a slot's fence in its relay poll, after enrolling workers on
 that relay. All of these must hold:
@@ -979,7 +997,7 @@ and pass `-idle-relay NAME` once per slot member. Put the member's
 and Redis settings in `/etc/relais/relays/NAME.conf`. Every member of the slot
 uses the same fixed addresses. Set `RELAIS_RELAY_ROLE=-standby` for each
 standby. The unit runs `relais-relay -idle-managed` with the runtime socket
-`/run/relais-relay/NAME.sock`. A managed relay takes its socket lock, then
+`/var/lib/relais-relay/NAME.sock`. A managed relay takes its socket lock, then
 reads the generation from the wake hash with `HMGET`. A start that finds no
 generation or an open proposal exits with status 0 and binds nothing. Activation
 starts relay units before worker units.
@@ -991,16 +1009,18 @@ you set it. Put the Redis settings and one line with every member's socket in
 `/etc/relais/relay-slots/SLOT.conf`:
 
 ```ini
-RELAIS_RELAY_MEMBERS=-member=/run/relais-relay/a.sock -member=/run/relais-relay/b.sock
+RELAIS_RELAY_MEMBERS=-member=/var/lib/relais-relay/a.sock -member=/var/lib/relais-relay/b.sock
 ```
 
 List every configured member. The program does not stop a member that is
 missing here. Without `-idle-relay-stop` the relays never stop, and the
 deployment never becomes idle. If you pass it but do not install the unit,
-activation logs the error and refuses each call that has to wake the deployment. `scripts/ci/idle_stop_systemd.sh` contains a
-complete set of units and settings for one host. The `systemd idle stop` job runs
+activation logs the error and refuses each call that has to wake the deployment.
+`scripts/ci/idle_stop_systemd.sh` contains a complete set of units and settings.
+The `systemd idle stop` job runs
 it with the real systemd: a call connects and ends, every participant stops, and
-the next call starts them again.
+the next call starts them again. It does this for one host, and then for the
+[two-host layout](#media-host-that-can-be-off).
 
 While a generation exists, activation starts control and every configured slot
 stop unit again about once per second. An open idle proposal does not prevent
@@ -1113,6 +1133,162 @@ audio after the replacement detects and takes over a failed worker's call.
 reply on a dead worker, a lost transfer or resume reply, interrupted end and
 partial drain. `TestSupervisedLaunchersRaceProcesses` checks that two starts
 for one generation produce a single lease holder with open admission.
+
+### Media host that can be off
+
+The relays and workers can run on a host of their own that is off while nobody
+calls. The first call starts it. After the last call it powers itself off.
+
+| Host | Programs | State |
+|---|---|---|
+| Ingress | Signaling, activation, control | Always on |
+| Media | `relais-control idle-host`, both relay members, the slot stop program, the workers | Off while nobody calls |
+
+There is one media host. It must keep its addresses, its disk and its
+`RELAIS_HOST_ID` while it is off. Control on the ingress host uses the fixed
+private addresses of the relay and the workers, and the workers use control's.
+Private HTTP listeners accept only loopback unless you allow more. Set
+`RELAIS_PRIVATE_NETS` to the private CIDRs of these addresses for control, both
+relay members and each inbound worker. These APIs have no authentication: see
+[Other hosts and security](../deploy.md#other-hosts-and-security).
+
+**Ingress host.** Give activation `-idle-host NAME` instead of the member flags.
+For every generation it starts control first and then `relais-host@NAME.service`,
+again about once per second. It does not wait for that unit. A slow, refused or
+lost host start delays neither control nor the reservation, and it does not make
+activation refuse calls.
+
+Install the [host start unit](../../deploy/local/relais-host@.service) and supply
+the program `/usr/local/libexec/relais-start-host`. It gets NAME, asks for the
+start of that host and returns: status 0 if the host starts or already runs, and
+another status if the start is refused. Relais has no cloud client. Only the
+unit's user, `relais-host`, needs the permission to start the host. Nothing needs
+a permission to stop it. systemd joins repeated starts to the running one and the
+unit waits 5 s after each run, so the program runs at most once in 5 s. It also
+runs while the host is up. Activation sees only whether the unit could be
+started. The result of the program is in the unit's journal. Give activation
+permission to start `relais-host@NAME.service`, as for its control unit. If it
+does not run as root, a polkit rule can allow its user the action
+`org.freedesktop.systemd1.manage-units` with the verb `start` for this unit;
+`relais-idle-host.rules` below shows the form.
+
+**Media host.** Install the relay, slot stop and worker units as for one host,
+and these three files:
+
+| File | Purpose |
+|---|---|
+| [`relais-idle-host.service`](../../deploy/local/relais-idle-host.service) | Runs `relais-control idle-host` as the user `relais-idle-host`. Enable this unit at boot, and no member unit |
+| [`relais-poweroff.service`](../../deploy/local/relais-poweroff.service) | Runs `systemctl poweroff` as root, and stays active from a successful request until the shutdown begins |
+| [`relais-idle-host.rules`](../../deploy/local/relais-idle-host.rules) | polkit rule for `/etc/polkit-1/rules.d`. It lets `relais-idle-host` start every instance of the relay, slot stop and worker units, also one that is not in its flags, and the poweroff unit. It allows no other unit, and no stop or restart |
+
+Put the Redis settings and one line of flags in `/etc/relais/idle-host.conf`:
+
+```ini
+RELAIS_IDLE_HOST_FLAGS=-idle-relay=a -idle-relay=b -idle-relay-stop=default -idle-worker=blue
+```
+
+Name every relay member, slot and worker of this host. On one Redis server the
+program needs only `PING` and `HMGET` on `<prefix>control:{control}:wake`. On Redis
+Cluster it also needs `+cluster|slots` and `+command` on every node, like the
+[slot stop program](#slot-stop-program). It reads the wake gate once per second:
+
+| Read | Action |
+|---|---|
+| A generation, no open proposal | Start every member unit again |
+| A generation with an open proposal | Start only the slot stop units |
+| No generation: the gate was never used, or a committed stop closed it | Wait for the linger time, then start `relais-poweroff.service` after a read that began later |
+| The read fails, or the gate is in any other state | Start nothing and never power off. The linger time continues, but only a successful read can end it |
+
+A call can arrive after the poweroff request and before the shutdown, and it must
+not use this host. Before each of these reads the program therefore asks systemd
+for the state of `relais-poweroff.service`:
+
+| State | Action |
+|---|---|
+| `inactive` or `failed`: no request, or a refused one | Read the gate as above |
+| Any other, or no answer: the poweroff is requested or its state is unknown | Start nothing, do not read the store, and log this once |
+
+systemd keeps the state when the program restarts, and the shutdown can begin as
+late as it needs. Once it began, systemd refuses every start on this host. After a refused request the unit is `failed`, so the host serves the
+next call about a second later. It asks for the poweroff again only after another
+linger time without a generation. A request that gets no answer fails after 30 s.
+The request also fails while another shutdown of this host is already scheduled.
+If an accepted poweroff is cancelled or fails later, the host stays on and starts
+nothing. Then run `systemctl stop relais-poweroff.service` and
+`systemctl start relais-idle-host.service`, or power the host off.
+
+`-linger` is 10 minutes unless you set it. A generation starts it again, and so
+does a restart of the program. Keep it above 30 s: a host start that was requested
+just before the idle commit can run some seconds after it, and would start a host
+that is already off again.
+
+After the media host is off, no process on either host sends a store command by
+itself. A request to signaling can cause one: a `/health` request reads the wake
+gate while control is stopped, and so does a load balancer that polls it.
+
+**Caller during a boot.** The caller gets 503 `pending` or `startup_unavailable`
+after at most 10 s, without a promise that the host will come up. It repeats the
+identical create with the same `Relais-Request-ID`, for example each second, until
+it gets another status. All these attempts make at most one call. The ID expires
+60 s after it was issued. The rest of a shutdown, the boot, the member start and
+the rejoin must fit in that time.
+After 409 `create_expired`, stop and tell the user. Do not send a create without
+the ID because time passed: that is a second call. See the
+[API reference](../api_reference.md#cold-call-fallback).
+
+| Case | What happens |
+|---|---|
+| The host start is refused | The caller gets `create_expired`. The generation remains, so activation keeps asking. When the host starts later without a call, control commits an idle stop and the host powers off |
+| A call arrives during the linger time | The running host serves it. The linger time starts again after that call |
+| A call arrives after the last read | The host starts nothing and still powers off. Activation asks again until the host is off and can start |
+| The host boots without a call | It waits the linger time and powers off |
+| The host loses power | The calls on it end. There is no other host to take them over. The generation remains, so activation starts the host again |
+| The host loses power during an idle stop, before every relay slot is released | It starts again and stays on under the open proposal until the next call withdraws that proposal |
+| The host loses power after every relay slot is released | The store has all the evidence, so control commits the stop without a new call. If the host was already asked to start, it waits the linger time and powers off |
+
+**Maintenance.** `systemctl stop relais-idle-host.service` keeps the host on. Add
+`systemctl disable` if the host will reboot. If the host is off, start it from
+outside and stop the unit within the linger time. Nothing starts the members during
+the hold, so a new call fails if they have stopped. Start and enable the unit to
+end the hold.
+
+#### A lost relay list
+
+A media host with a new disk has no list of the stopped relays, and every create
+ends with `create_expired`. First make sure that the old relays do not run: the
+old host is off or deleted. Read the names from the store. Stop
+`relais-idle-host.service` and one member, because a running member can truncate
+its file. Append each name on a line of its own to the lock file of that member,
+and start `relais-idle-host.service` again. It starts the member. The file must
+belong to the relay's user and have mode 0600. The command below also creates it
+so. It needs the directory `/var/lib/relais-relay`, which the first start of a
+relay unit makes. A file keeps at most 15 earlier names, and the names that are
+already in it count. Put more names into the file of another member.
+
+```bash
+redis-cli hget '<prefix>control:{control}:retirement' relay:default
+# {"<instance>":"<epoch>", ...}: append each <instance>
+sudo systemctl stop relais-idle-host.service relais-relay@b.service
+printf '\n%s' '<instance>' |
+  sudo -u relais sh -c 'umask 077; cat >>/var/lib/relais-relay/b.sock.lock'
+sudo systemctl start relais-idle-host.service
+```
+
+These tests in `cmd/relais-signal` run both roles with real processes. The service
+managers, the start command and the machine are test code.
+
+| Test | Covers |
+|---|---|
+| `TestCallsStartAndStopMediaHost` | A boot of 15 s, several attempts and one call; poweroff; a quiet store; the next boot |
+| `TestControlStartsBesideFailedHostStart` | A refused start, a lost reply and a start command that hangs |
+| `TestCallDuringMediaHostLinger` | A call during the linger time |
+| `TestCallDuringMediaHostShutdown` | A call after the last read; a new idle host program after the poweroff request; a shutdown that begins 15 s later |
+| `TestCallAfterFailedPoweroff` | A refused poweroff: the next call uses the running host, and the next request waits a linger time |
+| `TestStoreOutageKeepsMediaHostOn` | A boot without a call; refused and unanswered reads |
+| `TestCallAfterMediaHostPowerLoss` | Power loss during a call and after a relay was recorded as a stop target |
+| `TestMediaHostWithoutRelayNames` | Closed dispatch without the list, and the repair |
+
+A hosted start, a real poweroff and the time of a real boot are not measured.
 
 ## Component checkpoints (v10)
 

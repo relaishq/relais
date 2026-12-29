@@ -33,7 +33,9 @@ func (l *lockedRuntimeListener) Close() error {
 
 // The lock file lists this holder first, then every earlier holder whose
 // relaunch the store has not yet settled. A start that exits early, or fails
-// before its record lands, leaves those names for the next start.
+// before its record lands, leaves those names for the next start. The names
+// must also survive a reboot: without them no process can settle a stop that
+// was recorded before it, and that record closes dispatch.
 const (
 	maxRuntimeOwners      = 16
 	maxRelayInstanceBytes = 256 // the store's identifier limit
@@ -53,13 +55,19 @@ func (l *lockedRuntimeListener) withdraw(prior []string) error {
 
 func (l *lockedRuntimeListener) writeOwners(owners []string) error {
 	data := []byte(strings.Join(owners, "\n"))
-	// Write before truncating: a crash in between leaves extra names, which the
-	// store ignores, never fewer.
+	// Write before truncating: a process crash in between leaves extra names,
+	// which the store ignores, never fewer. A power loss can damage the list.
 	if _, err := l.lock.WriteAt(data, 0); err != nil {
 		return err
 	}
-	return l.lock.Truncate(int64(len(data)))
+	if err := l.lock.Truncate(int64(len(data))); err != nil {
+		return err
+	}
+	return syncRuntimeOwners(l.lock)
 }
+
+// Tests replace it to fail.
+var syncRuntimeOwners = (*os.File).Sync
 
 // listenRuntimeSocket also returns the earlier holders of this socket that may
 // still need relaunch evidence. Holding the lock proves they have all exited.
@@ -85,6 +93,9 @@ func listenRuntimeSocket(path, instance string) (net.Listener, []string, error) 
 			if err = l.settle(prior); err == nil {
 				return l, prior, nil
 			}
+			// This start never serves. Repeated failures must not fill the
+			// list and push out a stopped target.
+			_ = l.withdraw(prior)
 		}
 		_ = listener.Close()
 	}

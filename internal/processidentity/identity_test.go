@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -419,6 +420,33 @@ func TestSameMachinePreviousBootIsNotForeignNamespace(t *testing.T) {
 	require.ErrorIs(t, SameScope(local, old), ErrForeignScope)
 	old.Start = "unknown:42"
 	require.ErrorIs(t, SameScope(local, old), ErrForeignScope)
+}
+
+// After a reboot the recorded PID can belong to a thread, which the platform
+// calls refuse. Only a valid, different boot ID on the same host skips them.
+func TestPreviousBootProvesExitWithoutThePID(t *testing.T) {
+	const boot, other = "12345678-1234-1234-1234-123456789abc", "87654321-1234-1234-1234-123456789abc"
+	local := Identity{PID: 7, Host: "same-machine", Namespace: "ns", Start: boot + ":42"}
+	refused := errors.New("the PID belongs to a thread")
+	for name, tc := range map[string]struct {
+		target Identity
+		want   error
+	}{
+		"previous boot":          {Identity{PID: 7, Host: local.Host, Namespace: "old", Start: other + ":42"}, nil},
+		"same boot":              {Identity{PID: 7, Host: local.Host, Namespace: "ns", Start: boot + ":1"}, refused},
+		"same boot, upper case":  {Identity{PID: 7, Host: local.Host, Namespace: "ns", Start: strings.ToUpper(boot) + ":1"}, refused},
+		"invalid boot ID":        {Identity{PID: 7, Host: local.Host, Namespace: "ns", Start: "previous-boot:1"}, refused},
+		"no boot ID":             {Identity{PID: 7, Host: local.Host, Namespace: "ns", Start: "1700000000:1"}, refused},
+		"no PID":                 {Identity{Host: local.Host, Namespace: "ns", Start: other + ":42"}, refused},
+		"previous boot, foreign": {Identity{PID: 7, Host: "another-host", Namespace: "ns", Start: other + ":42"}, ErrForeignScope},
+	} {
+		t.Run(name, func(t *testing.T) {
+			exited, err := goneFrom(t.Context(), local, tc.target, func(context.Context, Identity) (bool, error) { return false, refused })
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, tc.want == nil, exited)
+			require.ErrorIs(t, fenceFrom(t.Context(), local, tc.target, func(context.Context, Identity) error { return refused }), tc.want)
+		})
+	}
 }
 func TestPinnedUnreadableIdentityDoesNotProveExit(t *testing.T) {
 	for _, tc := range []struct {
