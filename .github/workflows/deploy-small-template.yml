@@ -76,7 +76,7 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --disable-pip-version-check -r deploy/aws/tests/requirements.txt
-          scripts/ci/build-rehearsal-archive.sh "$RUNNER_TEMP/archive" 0.9.0
+          bash scripts/ci/build-rehearsal-archive.sh "$RUNNER_TEMP/archive" 0.9.0
       - name: Boot both hosts, call a cold media host twice
         env:
           PYTHONDONTWRITEBYTECODE: '1'
