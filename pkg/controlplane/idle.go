@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/relayruntime"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -25,7 +26,7 @@ func (p *Plane) runIdleProposals(ctx context.Context, fixed []FixedWorker) {
 			return
 		case <-timer.C:
 			if err := p.checkIdle(ctx, fixed, &quiet); err != nil {
-				quiet = idleWindow{}
+				quiet.reset()
 				p.restartLog("idle", "idle observation unavailable: %v", err)
 			}
 			timer.Reset(p.config.IdleQuietInterval)
@@ -37,6 +38,30 @@ type idleWindow struct {
 	start    time.Time
 	sequence uint64
 	version  uint64
+	// The open proposal, its confirmed workers and the last progress on it.
+	stopSequence  uint64
+	stopConfirmed int
+	stopSince     time.Time
+}
+
+// reset forgets the quiet observation, and no progress of an open proposal.
+func (w *idleWindow) reset() {
+	w.start, w.sequence, w.version = time.Time{}, 0, 0
+}
+
+// stalled reports a stop without progress for the limit: no further worker
+// confirmed, and the relay slots are still not released.
+func (w *idleWindow) stalled(sequence uint64, confirmed int, limit time.Duration) bool {
+	if w.stopSequence != sequence || w.stopConfirmed != confirmed {
+		w.stopSequence, w.stopConfirmed, w.stopSince = sequence, confirmed, time.Now()
+	}
+	return time.Since(w.stopSince) >= limit
+}
+
+// idleStopLimit bounds one stage of the stop. The longest is an attempt at a
+// relay slot, and a few checks can pass before control sees its result.
+func (p *Plane) idleStopLimit() time.Duration {
+	return 5*p.config.IdleQuietInterval + relayruntime.StopLimit
 }
 
 func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleWindow) error {
@@ -51,7 +76,7 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 	}
 	received := time.Now()
 	blocked := func(cause error) error {
-		*quiet = idleWindow{}
+		quiet.reset()
 		if obs.Proposed {
 			return errors.Join(cause, gate.WithdrawIdle(ctx, guard.lease, obs))
 		}
@@ -101,7 +126,7 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 		return blocked(nil)
 	}
 	if obs.Proposed {
-		*quiet = idleWindow{}
+		quiet.reset()
 		var failures error
 		for _, worker := range workers {
 			err := p.retireIdleWorker(ctx, guard.lease, obs, worker, p.idleRetryAfter())
@@ -114,14 +139,22 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 			}
 			failures = errors.Join(failures, err)
 		}
-		if failures != nil {
-			return failures
-		}
 		p.mu.Lock()
 		forwarders, ready := p.idleCommitReadyLocked(relays)
+		confirmed := 0
+		for _, worker := range workers {
+			if record := worker.observation.idle; record != nil && record.Confirmed {
+				confirmed++
+			}
+		}
 		p.mu.Unlock()
-		if !ready {
-			return nil
+		if failures != nil || !ready {
+			if quiet.stalled(obs.Sequence, confirmed, p.idleStopLimit()) {
+				// A participant that died before its receipt returns only after
+				// a withdrawal. Without a call, this generation would never end.
+				return blocked(errors.Join(errors.New("idle stop made no progress; proposal withdrawn"), failures))
+			}
+			return failures
 		}
 		if obs.Proposer != guard.lease.Epoch {
 			// An inherited proposal is advisory. Adopt it only after this
@@ -145,7 +178,7 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 		}
 	}
 	if quiet.start.IsZero() || quiet.sequence != obs.Sequence || quiet.version != version {
-		*quiet = idleWindow{time.Now(), obs.Sequence, version}
+		quiet.start, quiet.sequence, quiet.version = time.Now(), obs.Sequence, version
 		return nil
 	}
 	if time.Since(quiet.start) < p.config.IdleQuietInterval {
@@ -156,7 +189,7 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 		return err
 	}
 	_, err = gate.ProposeIdle(ctx, guard.lease, obs, cutoff)
-	*quiet = idleWindow{}
+	quiet.reset()
 	return err
 }
 
