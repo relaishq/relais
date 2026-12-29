@@ -38,6 +38,7 @@ class Alerts(unittest.TestCase):
         def publish(_, subject, message):
             self.assertRegex(message, r'\nseconds=\d+ relay=\w+ workers=\d/2 calls=(\d+|unknown)\nhttps://')
             sent.append(subject.removeprefix('Relais: '))
+            self.last = message
             return self.published
 
         read = mock.Mock(side_effect=OSError) if store is None else mock.Mock(return_value=store)
@@ -93,22 +94,29 @@ class Alerts(unittest.TestCase):
         self.assertEqual(self.run_once(READY, (True, 1, 1), 86400), [NOT_READY + ' ended'])
 
     def test_a_lost_message_is_sent_again(self):
+        started, ended = NOT_READY + ' started', NOT_READY + ' ended'
         self.published = False
-        self.assertEqual(self.minutes(7, OFF, (True, 0, 0)), [NOT_READY + ' started'] * 2)
+        self.assertEqual(self.minutes(7, OFF, (True, 0, 0)), [started] * 2)
+        # The state ends, comes back and lasts, while no message gets out.
+        self.assertEqual(self.minutes(2, READY, (True, 1, 1)), [started] * 2)
+        self.assertEqual(self.minutes(7, OFF, (True, 0, 2)), [started] * 7)
         self.published = True
-        self.assertEqual(self.minutes(5, OFF, (True, 0, 0)), [NOT_READY + ' started'])
-        self.published = False
-        self.assertEqual(self.minutes(2, READY, (True, 1, 1)), [NOT_READY + ' ended'] * 2)
-        self.published = True
-        self.assertEqual(self.minutes(5, READY, (True, 1, 1)), [NOT_READY + ' ended'])
+        self.assertEqual(self.minutes(1, OFF, (True, 0, 2)), [started, ended, started])
+        self.assertEqual(self.minutes(5, OFF, (True, 0, 2)), [])
 
-    def test_a_lost_end_is_sent_although_the_state_is_back(self):
-        self.assertEqual(self.minutes(32, IDLE, (False, 0, 2)), [UNUSED + ' started'])
+    def test_unknown_time_does_not_count(self):
+        self.minutes(6, OFF, (True, 0, 0))
+        self.minutes(10, OFF, None)
+        self.run_once(READY, (True, 1, 1))
+        self.assertIn('\nseconds=300 ', self.last)
+
+    def test_messages_do_not_pile_up(self):
         self.published = False
-        self.assertEqual(self.minutes(3, IDLE, (False, 0, 4)), [UNUSED + ' ended'] * 3)
+        for _ in range(20):
+            self.minutes(6, OFF, (True, 0, 0))
+            self.minutes(1, READY, (True, 0, 0))
         self.published = True
-        self.assertEqual(self.minutes(30, IDLE, (False, 0, 4)), [UNUSED + ' ended'])
-        self.assertEqual(self.minutes(2, IDLE, (False, 0, 4)), [UNUSED + ' started'])
+        self.assertEqual(len(self.run_once(READY, (True, 0, 0))), 10)
 
     def test_a_request_without_an_answer(self):
         with mock.patch.object(alerts.subprocess, 'run', side_effect=alerts.subprocess.TimeoutExpired('aws', 20)), \
@@ -137,7 +145,7 @@ class Alerts(unittest.TestCase):
         self.assertEqual(self.read_store('+OK *2 $1 g $1 1 *2 $1 0 $2 17 '), (False, 0, 17))
         self.assertEqual(self.read_store('+OK *2 $-1 $-1 *2 $-1 $-1 '), (False, 0, 0))
         for answers in ('', '-WRONGPASS ', '+OK -NOPERM ', '+OK *2 $1 g ', '+OK *2 $1 g $1 0 -NOPERM ', '+OK *2 $1 g $1 0 *2 $1 2 $2 ',
-                        '+OK *2 $1 g $1 0 *2 $1 2 $2 1'):
+                        '+OK *2 $1 g $1 0 *2 $1 2 $2 1', '+OK *2 $2 g $1 0 *2 $1 2 $2 17 '):
             with self.subTest(answers), self.assertRaises(ValueError):
                 self.read_store(answers)
 

@@ -97,7 +97,7 @@ nothing is wrong.
 | State | Meaning | Message after | What to do |
 |---|---|---|---|
 | `media-host-not-ready` | A call wants the media host, but the relay or both workers do not accept connections | 5 minutes | If `relay=none`, look at the media instance in the EC2 console: is it on, and was a start refused, for example by a quota or missing capacity? Otherwise a program does not start. Suspect your worker first. With a [shell](#shell-access), read `journalctl -u 'relais-*'` on the media host |
-| `media-host-unused` | The media host is on and is billed, but no call starts, runs or ends | 30 minutes | If you hold the host on for maintenance, end the hold. Otherwise make sure that no call has started since, and stop the instance in the EC2 console; the next call starts it again. If it comes back without a call, an idle stop is not finished: read the `relais-*` journals on both hosts |
+| `media-host-unused` | The media host is on and is billed, but no call starts, runs or ends | 30 minutes | If you hold the host on for maintenance, end the hold. Otherwise stop new calls in your application, make sure that no call runs, and stop the instance in the EC2 console; the next call starts it again. If it comes back without a call, an idle stop is not finished: read the `relais-*` journals on both hosts |
 
 **Why these times.** A caller gives up after 60 s. A media host that was just told to
 stop can need 90 s to stop, and only then it can boot. Five minutes is twice that. A
@@ -147,7 +147,7 @@ These points differ:
   checks its SHA-256 and checks that it has the flags that this template uses. On a
   failure the stack is not created. There is no test call at that time, because the
   store and control do not exist yet. **So place a test call after creation.** An agent
-  name that your worker does not register, or a refused model setting, shows only then:
+  name that your worker does not register, or a model setting that it refuses, shows only then:
   the workers start again and again, and calls fail.
 - **The secret stays on the disk.** Only the role of the media host can read that one
   secret, and only the settings files of the two workers get its values
@@ -191,8 +191,10 @@ regularly for a newer image, because the hosts install no security updates by th
    bearer token. New calls fail from this moment until the new host has its certificate.
 4. Place a test call. Calls that run on the old stack continue, but a hang-up request now goes
    to the new stack. Wait until the calls on the old stack have ended and the TTL has passed.
-5. [Delete the old stack](#delete-the-stack). Keep a worker secret or a topic that the new
-   stack uses.
+5. [Delete the old stack](#delete-the-stack), without steps 1 and 2: the A record already
+   points at the new one. Keep a worker secret or a topic of yours that the new stack uses.
+   The topic that `AlertEmail` creates belongs to its stack and is deleted with it, so give
+   the new stack its own `AlertEmail`.
 
 ### Hold the media host on
 
@@ -234,9 +236,9 @@ one instance. It also needs a [shell](#shell-access). Without one, create a new 
    # {"<instance>":"<epoch>", ...}
    ```
 
-   With an empty answer there is nothing to repair. Otherwise run this on the **media**
-   host. The start of the unit makes the directory. Repeat the `printf` command for each
-   instance:
+   With an empty answer there is nothing to repair: only end the hold with the last command
+   below. Otherwise run all of this on the **media** host. The start of the unit makes the
+   directory. Repeat the `printf` command for each instance:
 
    ```bash
    sudo systemctl stop relais-idle-host.service

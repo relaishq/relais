@@ -103,6 +103,8 @@ EOF
 # The next two belong to the fake aws command above, not to the template.
 sudo mkdir -p /etc/systemd/system/relais-alerts.service.d
 unit relais-alerts.service.d/rehearsal.conf <<-EOF
+	[Unit]
+	StartLimitIntervalSec=0
 	[Service]
 	ReadWritePaths=$cloud
 EOF
@@ -248,15 +250,17 @@ if grep -E 'Main process exited|Failed with result' <<<"$journal"; then fail "a 
 
 # The alerts, with short limits. A host that is off does not answer at all.
 unreachable=(INPUT --destination 10.42.0.20 --jump DROP)
-sudo iptables --insert "${unreachable[@]}"
+# shellcheck disable=SC2016 # The inner shell expands it.
+timeout 30 bash -c 'while [ -e "$1/on" ]; do sleep 0.2; done' _ "$cloud" || fail "the last poweroff did not end"
+sudo iptables --wait --insert "${unreachable[@]}"
 sudo mkdir -p /etc/systemd/system/media-boot.service.d /etc/systemd/system/media-off.service.d
 unit media-boot.service.d/reachable.conf <<-EOF
 	[Service]
-	ExecStartPost=/usr/sbin/iptables --delete ${unreachable[*]}
+	ExecStartPost=/usr/sbin/iptables --wait --delete ${unreachable[*]}
 EOF
 unit media-off.service.d/unreachable.conf <<-EOF
 	[Service]
-	ExecStartPost=/usr/sbin/iptables --insert ${unreachable[*]}
+	ExecStartPost=/usr/sbin/iptables --wait --insert ${unreachable[*]}
 EOF
 sudo touch "$cloud/no-start"
 sudo systemctl daemon-reload
@@ -284,13 +288,14 @@ deadline=$((SECONDS + 60))
 done) &
 flags=$!
 until call; do [ "$SECONDS" -lt "$deadline" ] || fail "no call after the media host started"; done
-wait "$flags" || fail "a worker lacks its flags"
-message 'media-host-not-ready ended' 20 'relay=accepted workers=[12]/2 calls=[01]'
-# Nothing powers the media host off now.
+# Nothing powers the media host off from here on.
 sudo systemctl stop relais-idle-host.service
+[ "$(systemctl is-active relais-poweroff.service || true)" = inactive ] || fail "the media host was already stopping"
+wait "$flags" || fail "a worker lacks its flags"
+message 'media-host-not-ready ended' 20 'relay=[a-z]+ workers=[0-2]/2 calls=[01]'
 message 'media-host-unused started' 60 'relay=[a-z]+ workers=[0-2]/2 calls=0'
 sudo systemctl start relais-idle-host.service
-message 'media-host-unused ended' 60 'relay=none workers=0/2 calls=0'
+message 'media-host-unused ended' 90 'relay=none workers=0/2 calls=0'
 [ "$(messages | grep -c '^relais-alerts ')" = 4 ] || fail "want four messages; got: $(messages)"
 if messages | grep -F 10.42.; then fail "a message has an address"; fi
 sudo journalctl --sync

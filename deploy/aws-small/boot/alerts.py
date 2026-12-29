@@ -62,7 +62,11 @@ def read_store(environ):
             values = []
             for _ in range(2):
                 # A field that is not there has no line of its own.
-                values.append('' if answer_line() == b'$-1' else answer_line().decode())
+                size = answer_line()
+                value = b'' if size == b'$-1' else answer_line()
+                if size not in (b'$-1', b'$%d' % len(value)):
+                    raise ValueError('unexpected answer')
+                values.append(value.decode())
             return values
 
         command('AUTH', environ['RELAIS_REDIS_USERNAME'], environ['RELAIS_REDIS_PASSWORD'])
@@ -113,7 +117,7 @@ def run(environ):
     try:
         state = json.loads(path.read_text())
     except (FileNotFoundError, ValueError):  # A power loss can leave an empty file.
-        state = {'at': time.time(), 'changes': None, 'alerts': {}}
+        state = {'at': time.time(), 'changes': None, 'alerts': {}, 'messages': []}
     relay, *workers = [answer(address) for address in environ['RELAIS_MEDIA_HTTP'].split()]
     try:
         store = read_store(environ)
@@ -129,33 +133,34 @@ def run(environ):
         state['changes'] = store[2]
     numbers = 'relay={} workers={}/{} calls={}'.format(
         relay, workers.count('accepted'), len(workers), 'unknown' if store is None else store[1])
-    # An alert waits until its state has lasted long enough, then it is started. An
-    # ended one stays until its message is sent, also when the state comes back.
+    messages = state['messages']
+
+    def message(name, change):
+        messages.append([f'Relais: {name} {change}', f'{name} {change}: {STATES[name][1]}\n'
+                         f'seconds={round(alerts[name]["seconds"])} {numbers}\n{GUIDE}'])
+
     for name, (limit, _) in STATES.items():
-        alert = alerts.get(name, {'phase': 'waiting', 'seconds': 0})
-        if alert['phase'] == 'waiting':
-            if not seen[name]:
-                alerts.pop(name, None)
-                continue
-            alert['seconds'] = alert['seconds'] + step if name in alerts and watched else 0
-            alert['due'] = 'started' if alert['seconds'] >= int(environ[limit]) else None
-        elif alert['phase'] == 'started':
-            alert['seconds'] += step if watched else 0
-            if seen[name] is False:
-                alert.update(phase='ended', due='ended')
-        alerts[name] = alert
+        started = name in alerts and alerts[name]['started']
+        if seen[name]:
+            if name not in alerts or not (watched or started):
+                alerts[name] = {'seconds': 0, 'started': False}
+            elif watched:
+                alerts[name]['seconds'] += step
+            if not started and alerts[name]['seconds'] >= int(environ[limit]):
+                alerts[name]['started'] = True
+                message(name, 'started')
+        elif started and seen[name] is False:
+            message(name, 'ended')
+            del alerts[name]
+        elif not started:
+            alerts.pop(name, None)
+    # The newest are enough after a long time without a connection to the cloud.
+    del messages[:-10]
     # Save before a message. A state that cannot be saved must not mail each minute.
     save()
-    for name, alert in list(alerts.items()):
-        change = alert['due']
-        if not change or not publish(
-                environ, f'Relais: {name} {change}',
-                f'{name} {change}: {STATES[name][1]}\nseconds={round(alert["seconds"])} {numbers}\n{GUIDE}'):
-            continue
-        if change == 'started':
-            alert.update(phase='started', due=None)
-        else:
-            del alerts[name]
+    # In order, and each until the cloud has taken it.
+    while messages and publish(environ, *messages[0]):
+        del messages[0]
         save()
 
 
