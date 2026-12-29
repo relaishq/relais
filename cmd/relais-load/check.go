@@ -569,6 +569,7 @@ type checkExchange struct {
 	known    chan struct{}      // closed when the three fields below are final
 	sent     bool               // the server may have the create request
 	noCall   bool               // a reply proved that it made no call
+	open     bool               // an answer said that a call may exist; no later refusal takes that back
 	resource string             // the call's URL, once a reply named it
 	refusal  checkRefusal       // of a create whose reply came in time
 	deletion checkRefusal       // why the call is not known to have ended; empty after a confirmed DELETE
@@ -646,6 +647,9 @@ func (x *checkExchange) createRepeatedly(req *http.Request) (*http.Response, err
 			return nil, req.Context().Err()
 		case <-time.After(checkPause):
 		}
+		if err := req.Context().Err(); err != nil { // both can be ready
+			return nil, err
+		}
 		if req.Body, err = req.GetBody(); err != nil {
 			return nil, err
 		}
@@ -676,7 +680,7 @@ func (x *checkExchange) create(req *http.Request) (*http.Response, error) {
 	detached, cancel := context.WithCancel(httptrace.WithClientTrace(context.WithoutCancel(req.Context()), trace))
 	known := make(chan struct{})
 	x.mu.Lock()
-	x.cancel, x.known, x.refusal = cancel, known, checkRefusal{}
+	x.cancel, x.known, x.sent, x.refusal = cancel, known, false, checkRefusal{}
 	x.mu.Unlock()
 	type outcome struct {
 		resp    *http.Response
@@ -759,7 +763,7 @@ func (x *checkExchange) reply(req *http.Request, known func()) (*http.Response, 
 		refusal.reason, noCall = failure.Code, true
 	}
 	x.mu.Lock()
-	x.noCall = noCall
+	x.noCall, x.open = noCall, x.open || failure.Code == "pending"
 	x.mu.Unlock()
 	return resp, refusal, nil
 }
@@ -790,7 +794,7 @@ func (x *checkExchange) location(ctx context.Context) (resource string, possible
 	cancel()
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return x.resource, x.sent && !x.noCall
+	return x.resource, x.open || x.sent && !x.noCall
 }
 
 func (x *checkExchange) hangupOutcome() checkRefusal {

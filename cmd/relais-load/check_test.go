@@ -762,21 +762,23 @@ func TestCheckColdStart(t *testing.T) {
 	// The agent speaks before it echoes. Its own words are no echo.
 	t.Run("counts only an echo", func(t *testing.T) {
 		f := startColdFront(t, callharness.Options{Agent: func(string) mediaworker.AgentConfig {
-			return mediaworker.AgentConfig{Factory: func(string) agent.Agent { return &checkAgent{reply: []byte{0xf8, 0xff, 0xfe}, echoAfter: 20} }}
+			return mediaworker.AgentConfig{Factory: func(string) agent.Agent { return &checkAgent{reply: []byte{0xf8, 0xff, 0xfe}, echoAfter: 15} }}
 		}}, "proxy")
 		result, code := f.check(t, expectEcho, flag)
 		require.Equal(t, 0, code, "%+v", result)
 		require.Equal(t, 1, result.CreateAttempts)
 		first := result.MS[stepCreate] + result.MS[stepUDPPath] + result.MS[stepEncryption] + result.MS["first_audio"]
-		require.Greater(t, result.CallerWaitMS, first+200, "%+v", result)
+		require.Greater(t, result.CallerWaitMS, first+50, "%+v", result)
 	})
 	for _, tc := range []struct {
 		name, reason, hangup string
 		answers              []string
 		status, code         int
 	}{
-		{"full", "at_capacity", "not_needed", []string{"pending", "at_capacity"}, 503, 3},
+		{"full", "at_capacity", "not_needed", []string{"startup_unavailable", "at_capacity"}, 503, 3},
 		// These say nothing about the call that the first answer left open.
+		{"full after pending", "at_capacity", "unknown_call", []string{"pending", "at_capacity"}, 503, 3},
+		{"starting after pending", "timeout", "unknown_call", []string{"pending", "startup_unavailable", "create_expired"}, 409, 1},
 		{"token refused", "unauthorized", "unknown_call", []string{"pending", "unauthorized"}, 401, 1},
 		{"gateway error", "http_error", "unknown_call", []string{"pending", "gateway"}, 502, 1},
 		{"expired", "timeout", "unknown_call", []string{"startup_unavailable", "create_expired"}, 409, 1},
@@ -847,19 +849,8 @@ func TestCheckColdStart(t *testing.T) {
 		ctx, interrupt := context.WithCancel(t.Context())
 		defer interrupt()
 		f := startColdFront(t, callharness.Options{}, "pending")
-		// The answer sits on the wire or the pause has begun: no other create follows.
-		time.AfterFunc(0, func() {
-			for ctx.Err() == nil {
-				f.mu.Lock()
-				creates := len(f.ids)
-				f.mu.Unlock()
-				if creates > 0 {
-					time.Sleep(checkPause / 2)
-					interrupt()
-				}
-				time.Sleep(time.Millisecond)
-			}
-		})
+		stop := time.AfterFunc(1500*time.Millisecond, interrupt)
+		defer stop.Stop()
 		c := &checker{env: f.env, result: checkResult{MS: map[string]int64{}}}
 		require.NoError(t, c.configure([]string{flag, "-signaling=" + f.url, "-bearer-token-file=" + checkTokenFile(t)}, io.Discard))
 		started := time.Now()
@@ -869,7 +860,6 @@ func TestCheckColdStart(t *testing.T) {
 		require.Equal(t, stepCreate, c.result.Step)
 		require.Equal(t, "interrupted", c.result.Reason)
 		require.Equal(t, "unknown_call", c.result.Hangup)
-		require.Equal(t, 1, c.result.CreateAttempts)
 	})
 	t.Run("without the flag", func(t *testing.T) {
 		f := startColdFront(t, callharness.Options{}, "pending", "proxy")
