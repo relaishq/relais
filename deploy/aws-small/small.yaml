@@ -1,0 +1,1229 @@
+# Native CloudFormation; file copies are maintained by tests/sync-files.py --write.
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Relais for a deployment that is idle most of the time. A media host that is off between calls, and a small ingress
+  host. Not yet tested on AWS.
+Parameters:
+  ReleaseVersion:
+    Type: String
+    AllowedPattern: 0\.(8\.[1-9][0-9]*|(9|[1-9][0-9]+)\.[0-9]+)|[1-9][0-9]*\.[0-9]+\.[0-9]+
+    Description: Release without the v. It must be newer than 0.8.0, the last one without the programs that this template
+      starts.
+  ArchiveSHA256:
+    Type: String
+    AllowedPattern: '[a-f0-9]{64}'
+    Description: Independently verified SHA-256 of that release's Linux archive for Architecture.
+  DomainName:
+    Type: String
+    AllowedPattern: ([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]([a-z0-9-]*[a-z0-9])?
+    MaxLength: 253
+    Description: Your DNS name for calls, for example calls.example.org. After creation, point its A record at IngressAddress.
+      The ingress host then gets a public certificate from Let's Encrypt. With this value you accept the terms of that authority.
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: Reviewed standard AL2023 AMI for Architecture, release 2023.6.20250203 or later. No automatic alias updates.
+  Architecture:
+    Type: String
+    Default: arm64
+    AllowedValues:
+    - arm64
+    - x86_64
+  IngressInstanceType:
+    Type: String
+    Default: ''
+    AllowedPattern: ([a-z0-9-]+[.][a-z0-9-]+)?
+    Description: Always on. Empty means t4g.small for arm64 and t3.small for x86_64.
+  MediaInstanceType:
+    Type: String
+    Default: ''
+    AllowedPattern: ([a-z0-9-]+[.][a-z0-9-]+)?
+    Description: On only for calls. Empty means m7g.large for arm64 and m7i.large for x86_64.
+  FailureReport:
+    Type: String
+    Default: release
+    AllowedValues:
+    - release
+    - log
+    - 'off'
+    Description: Control's failure reports (versions, failure class, timing). release sends them to the Relais project if
+      that release does so by default, log keeps them on the ingress host, off makes none. Choose at creation.
+Conditions:
+  Arm:
+    Fn::Equals:
+    - Ref: Architecture
+    - arm64
+  DefaultIngressType:
+    Fn::Equals:
+    - Ref: IngressInstanceType
+    - ''
+  DefaultMediaType:
+    Fn::Equals:
+    - Ref: MediaInstanceType
+    - ''
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/24
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: Vpc
+      CidrBlock: 10.42.0.0/24
+      MapPublicIpOnLaunch: false
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  InternetAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId:
+        Ref: Vpc
+      InternetGatewayId:
+        Ref: InternetGateway
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: Vpc
+  InternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetAttachment
+    Properties:
+      RouteTableId:
+        Ref: PublicRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId:
+        Ref: InternetGateway
+  PublicSubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: PublicSubnet
+      RouteTableId:
+        Ref: PublicRoutes
+  IngressGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Relais ingress host
+      VpcId:
+        Ref: Vpc
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 443
+        ToPort: 443
+        CidrIp: 0.0.0.0/0
+        Description: Calls and the certificate check
+      SecurityGroupEgress:
+      - IpProtocol: tcp
+        FromPort: 443
+        ToPort: 443
+        CidrIp: 0.0.0.0/0
+        Description: Release, packages, AWS APIs, certificate authority and failure reports
+  MediaGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Relais media host
+      VpcId:
+        Ref: Vpc
+      SecurityGroupIngress:
+      - IpProtocol: udp
+        FromPort: 24780
+        ToPort: 24780
+        CidrIp: 0.0.0.0/0
+        Description: Caller media
+      SecurityGroupEgress:
+      - IpProtocol: tcp
+        FromPort: 443
+        ToPort: 443
+        CidrIp: 0.0.0.0/0
+        Description: Release, packages and AWS APIs at the first boot
+  StoreIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId:
+        Ref: IngressGroup
+      SourceSecurityGroupId:
+        Ref: MediaGroup
+      IpProtocol: tcp
+      FromPort: 24720
+      ToPort: 24720
+  StoreEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId:
+        Ref: MediaGroup
+      DestinationSecurityGroupId:
+        Ref: IngressGroup
+      IpProtocol: tcp
+      FromPort: 24720
+      ToPort: 24720
+  ControlIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId:
+        Ref: IngressGroup
+      SourceSecurityGroupId:
+        Ref: MediaGroup
+      IpProtocol: tcp
+      FromPort: 24710
+      ToPort: 24710
+  ControlEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId:
+        Ref: MediaGroup
+      DestinationSecurityGroupId:
+        Ref: IngressGroup
+      IpProtocol: tcp
+      FromPort: 24710
+      ToPort: 24710
+  MediaHttpIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId:
+        Ref: MediaGroup
+      SourceSecurityGroupId:
+        Ref: IngressGroup
+      IpProtocol: tcp
+      FromPort: 24700
+      ToPort: 24702
+  MediaHttpEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId:
+        Ref: IngressGroup
+      DestinationSecurityGroupId:
+        Ref: MediaGroup
+      IpProtocol: tcp
+      FromPort: 24700
+      ToPort: 24702
+  SignalToken:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Bearer token for signaling requests
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+        IncludeSpace: false
+  MediaSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Relais derives the store passwords, the snapshot key and the worker credential from this value
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+        IncludeSpace: false
+  IngressRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: ec2.amazonaws.com
+          Action: sts:AssumeRole
+      Policies:
+      - PolicyName: Ingress
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource:
+            - Ref: SignalToken
+            - Ref: MediaSecret
+          - Effect: Allow
+            Action: ec2:StartInstances
+            Resource:
+              Fn::Sub: arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${MediaHost}
+          - Effect: Allow
+            Action:
+            - cloudformation:DescribeStackResource
+            - cloudformation:SignalResource
+            Resource:
+              Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
+  MediaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: ec2.amazonaws.com
+          Action: sts:AssumeRole
+      Policies:
+      - PolicyName: Media
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource:
+              Ref: MediaSecret
+          - Effect: Allow
+            Action:
+            - cloudformation:DescribeStackResource
+            - cloudformation:SignalResource
+            Resource:
+              Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
+  IngressProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+      - Ref: IngressRole
+  MediaProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+      - Ref: MediaRole
+  IngressInterface:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId:
+        Ref: PublicSubnet
+      PrivateIpAddress: 10.42.0.10
+      GroupSet:
+      - Ref: IngressGroup
+  MediaInterface:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId:
+        Ref: PublicSubnet
+      PrivateIpAddress: 10.42.0.20
+      GroupSet:
+      - Ref: MediaGroup
+  IngressAddress:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetAttachment
+    Properties:
+      Domain: vpc
+  MediaAddress:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetAttachment
+    Properties:
+      Domain: vpc
+  IngressAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId:
+        Fn::GetAtt:
+        - IngressAddress
+        - AllocationId
+      NetworkInterfaceId:
+        Ref: IngressInterface
+  MediaAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId:
+        Fn::GetAtt:
+        - MediaAddress
+        - AllocationId
+      NetworkInterfaceId:
+        Ref: MediaInterface
+  BootFiles:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Metadata:
+      common:
+        /opt/relais/boot/install.sh:
+          content: |
+            #!/usr/bin/env bash
+            # Root-only first boot of one host. Every step ends the boot on a failure, and no
+            # Relais service starts before the packages, the release and the settings are there.
+            set -euo pipefail
+            boot=/opt/relais/boot
+            settings=$(python3 -c '
+            import json
+            node = json.load(open("/etc/relais/node.json"))
+            print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "certificate")))')
+            read -r role version architecture digest address certificate <<<"$settings"
+
+            case $role in
+              ingress)
+                packages=(polkit valkey)
+                users=(relais-control relais-signal relais-activation relais-host relais-store)
+                units=(relais-store.service relais-activation.service relais-signal.service) ;;
+              media)
+                packages=(polkit)
+                users=(relais relais-worker relais-idle-host)
+                # This unit starts the others when the store asks for them.
+                units=(relais-idle-host.service) ;;
+              *) echo "unknown role $role" >&2; exit 2 ;;
+            esac
+            timeout --kill-after=10s 300s dnf install -y "${packages[@]}"
+            "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin 'control relay signal worker'
+            "$boot/check-release.sh" /usr/local/bin "$certificate"
+
+            for user in "${users[@]}"; do
+              id "$user" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$user"
+            done
+            if [[ $role == ingress ]]; then
+              # The directory of the activation socket belongs to this group.
+              groupadd --system --force relais-wake
+            fi
+            python3 "$boot/prepare.py"
+
+            # The host role permits no sessions, so this agent would only hold credentials.
+            systemctl disable --now amazon-ssm-agent.service
+            systemctl mask amazon-ssm-agent.service
+            # A program could ask for a login manager of its own user. That manager runs outside
+            # the unit, and so without the unit's block of the instance metadata service.
+            systemctl mask user@.service
+            if [[ $role == media ]]; then sysctl -p /etc/sysctl.d/60-relais-udp.conf; fi
+            systemctl daemon-reload
+            systemctl restart polkit.service
+            systemctl enable --now "${units[@]}"
+
+            if [[ $role == ingress ]]; then
+              # Activation opens its socket after it opened the store with its own user. The
+              # certificate comes later: it needs your DNS record.
+              timeout 60 bash -c "until [[ -S /run/relais-wake/activate.sock ]] && (exec 3<>/dev/tcp/$address/443) 2>/dev/null; do sleep 1; done"
+            fi
+            # The media host does not wait for the store: the ingress host does not exist yet.
+            for unit in "${units[@]}"; do systemctl is-active "$unit"; done
+          mode: '0755'
+        /opt/relais/boot/check-release.sh:
+          content: |
+            #!/usr/bin/env bash
+            # Refuse a release whose programs lack one of the newest flags that the units use.
+            # The media host boots first, so each host checks the programs of both.
+            # The stack checks the version number. This checks the programs themselves.
+            set -euo pipefail
+            bin=$1 certificate=$2
+            has() {
+              local program=$1 flag=$2
+              shift 2
+              # Help ends with a nonzero status. An unknown subcommand prints no such flag.
+              local help
+              help=$(timeout 10 "$bin/$program" "$@" -h 2>&1 </dev/null || true)
+              if ! grep -qE -- "^ +$flag( |\$)" <<<"$help"; then
+                echo "this release has no $program $* $flag; start refused" >&2
+                exit 1
+              fi
+            }
+            has relais-control -generation
+            has relais-control -idle-quiet-interval
+            has relais-control -idle-host activate
+            has relais-control -linger idle-host
+            has relais-control -member idle-relay-stop
+            has relais-relay -idle-managed
+            has relais-worker -idle-managed
+            has relais-signal -activation-socket
+            for flag in $certificate; do has relais-signal "${flag%%=*}"; done
+          mode: '0755'
+        /opt/relais/boot/prepare.py:
+          content: |
+            #!/usr/bin/env python3
+            """Write the settings of every Relais program on this host, once, at the first boot.
+
+            They stay on the encrypted disk, so a later boot needs no secret service. Each file
+            holds only what its own program needs. This never prints a secret or a CLI error.
+            """
+            import hashlib
+            import hmac
+            import json
+            import os
+            from pathlib import Path
+            import re
+            import subprocess
+            import sys
+
+            STORE, CONTROL, SIGNAL = 24720, 24710, 443
+            RELAY_MEDIA, RELAY_LEG, RELAY_HTTP = 24780, 24781, 24700
+            WORKERS = {'w1': (24711, 24701), 'w2': (24712, 24702)}  # media, HTTP
+            STORE_USERS = ('control', 'worker', 'relay', 'relay-stop', 'idle-host', 'wake')
+
+
+            def derive(media_secret, label):
+                """One secret per use. A program that knows one of them cannot find another."""
+                return hmac.new(media_secret.encode(), b'relais-small/' + label.encode(), hashlib.sha256).hexdigest()
+
+
+            def lines(settings):
+                return ''.join(f'{key}={value}\n' for key, value in settings.items())
+
+
+            def store_access(node, media_secret, user):
+                return {
+                    'RELAIS_REDIS_ADDR': f'{node["ingress"]}:{STORE}',
+                    'RELAIS_REDIS_PREFIX': 'relais:small:',
+                    'RELAIS_REDIS_USERNAME': user,
+                    'RELAIS_REDIS_PASSWORD': derive(media_secret, 'store/' + user),
+                }
+
+
+            def ingress_files(node, media_secret, signal_token, store_template):
+                store = store_template.replace('@ADDRESS@', node['ingress'])
+                for user in STORE_USERS:
+                    password = derive(media_secret, 'store/' + user)
+                    store = store.replace(f'@{user}@', hashlib.sha256(password.encode()).hexdigest())
+                workers = ' '.join(f'-worker={name}=http://{node["media"]}:{http}' for name, (_, http) in WORKERS.items())
+                control = {
+                    **store_access(node, media_secret, 'control'),
+                    'RELAIS_PRIVATE_NETS': node['network'],
+                    'RELAIS_SESSIONSTORE_KEY': derive(media_secret, 'snapshot'),
+                    'RELAIS_WORKER_CREDENTIAL': derive(media_secret, 'registration'),
+                    'RELAIS_CONTROL_FLAGS': f'-idle-quiet-interval={node["quietInterval"]} -http={node["ingress"]}:{CONTROL} '
+                                            f'-relay=http://{node["media"]}:{RELAY_HTTP} {workers}',
+                }
+                if node['failureReport'] != 'release':
+                    control['RELAIS_FAILURE_REPORT'] = node['failureReport']
+                return {
+                    'store.conf': store,
+                    'control.conf': lines(control),
+                    'activation.conf': lines(store_access(node, media_secret, 'wake')),
+                    'signal.conf': lines({
+                        'RELAIS_SIGNAL_TOKEN': signal_token,
+                        'RELAIS_SIGNAL_FLAGS': f'-listen={node["ingress"]}:{SIGNAL} -control=http://{node["ingress"]}:{CONTROL}',
+                        'RELAIS_SIGNAL_CERTIFICATE': node['certificate'],
+                    }),
+                    'start-host.conf': lines({'RELAIS_MEDIA_INSTANCE': node['mediaInstance'], 'AWS_REGION': node['region']}),
+                }
+
+
+            def media_files(node, media_secret):
+                public = f'{node["publicAddress"]}:{RELAY_MEDIA}'
+                files = {
+                    'relay-slots/default.conf': lines({
+                        **store_access(node, media_secret, 'relay-stop'),
+                        'RELAIS_RELAY_MEMBERS': '-member=/var/lib/relais-relay/a.sock -member=/var/lib/relais-relay/b.sock',
+                    }),
+                    'idle-host.conf': lines({
+                        **store_access(node, media_secret, 'idle-host'),
+                        'RELAIS_IDLE_HOST_FLAGS': ' '.join((
+                            f'-linger={node["linger"]}', '-idle-relay=a', '-idle-relay=b', '-idle-relay-stop=default',
+                            *(f'-idle-worker={name}' for name in WORKERS))),
+                    }),
+                }
+                for member, role in (('a', ''), ('b', '-standby ')):
+                    files[f'relays/{member}.conf'] = lines({
+                        **store_access(node, media_secret, 'relay'),
+                        'RELAIS_PRIVATE_NETS': node['network'],
+                        'RELAIS_HOST_ID': 'media',
+                        'RELAIS_RELAY_MEDIA': f'{node["media"]}:{RELAY_MEDIA}',
+                        'RELAIS_RELAY_LEG': f'{node["media"]}:{RELAY_LEG}',
+                        'RELAIS_RELAY_HTTP': f'{node["media"]}:{RELAY_HTTP}',
+                        'RELAIS_RELAY_ROLE': f'{role}-advertise-media={public}',
+                    })
+                for name, (media, http) in WORKERS.items():
+                    files[f'workers/{name}.conf'] = lines({
+                        **store_access(node, media_secret, 'worker'),
+                        'RELAIS_PRIVATE_NETS': node['network'],
+                        'RELAIS_SESSIONSTORE_KEY': derive(media_secret, 'snapshot'),
+                        'RELAIS_WORKER_CREDENTIAL': derive(media_secret, 'registration'),
+                        'RELAIS_CONTROL_URL': f'http://{node["ingress"]}:{CONTROL}',
+                        'RELAIS_RELAY_LEG': f'{node["media"]}:{RELAY_LEG}',
+                        'RELAIS_RELAY_MEDIA': public,
+                        'RELAIS_WORKER_MEDIA': f'{node["media"]}:{media}',
+                        'RELAIS_WORKER_HTTP': f'{node["media"]}:{http}',
+                    })
+                return files
+
+
+            def fetch(node, name):
+                result = subprocess.run(['aws', 'secretsmanager', 'get-secret-value', '--secret-id', node['secrets'][name],
+                                         '--region', node['region'], '--query', 'SecretString', '--output', 'text'],
+                                        capture_output=True, text=True, check=True)
+                value = result.stdout.rstrip('\n')
+                if not re.fullmatch(r'[A-Za-z0-9]{64}', value):
+                    raise ValueError('invalid generated secret')
+                return value
+
+
+            def main():
+                node = json.loads(Path('/etc/relais/node.json').read_text())
+                if node['role'] == 'ingress':
+                    template = Path('/opt/relais/boot/store.conf').read_text()
+                    files = ingress_files(node, fetch(node, 'media'), fetch(node, 'signal'), template)
+                else:
+                    files = media_files(node, fetch(node, 'media'))
+                os.umask(0o077)
+                for name, content in files.items():
+                    path = Path('/etc/relais') / name
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_text(content)
+
+
+            if __name__ == '__main__':
+                try:
+                    main()
+                except Exception:
+                    print('settings were not written; start refused', file=sys.stderr)
+                    sys.exit(1)
+                print('settings written')
+          mode: '0755'
+        /opt/relais/boot/download.sh:
+          content: |
+            #!/usr/bin/env bash
+            # Install only caller-pinned bytes. Custom worker hosts receive a raw executable.
+            set -euo pipefail
+            umask 077
+            [[ $# == 5 || $# == 7 ]] || { echo 'usage: download.sh VERSION arm64|x86_64 SHA256 DEST COMPONENTS [WORKER_URL WORKER_SHA256]' >&2; exit 2; }
+            version=$1 arch=$2 digest=$3 dest=$4 components=$5
+            [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][A-Za-z0-9.+-]+)?$ ]] || exit 2
+            [[ $digest =~ ^[a-f0-9]{64}$ ]] || exit 2
+            case $arch in arm64) ;; x86_64) arch=amd64 ;; *) exit 2 ;; esac
+            base="relais_${version}_linux_${arch}"
+            url="https://github.com/relaishq/relais/releases/download/v${version}/${base}.tar.gz"
+            # Local test seam; the stack never sets this variable.
+            url=${RELAIS_TEST_ARCHIVE_URL:-$url}
+            curl_args=(--globoff --fail --silent --show-error --location --retry 3)
+            if [[ -n ${6:-} || -n ${7:-} ]]; then
+              [[ $components == worker && $6 == https://* && $7 =~ ^[a-fA-F0-9]{64}$ ]] || {
+                echo 'custom worker requires an HTTPS URL and SHA-256 on a worker host' >&2; exit 2;
+              }
+              url=$6
+              digest=$(tr 'A-F' 'a-f' <<< "$7")
+              curl_args+=(--proto '=https' --proto-redir '=https')
+            fi
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            curl "${curl_args[@]}" --output "$work/archive" "$url"
+            if command -v sha256sum >/dev/null 2>&1; then
+              actual=$(sha256sum "$work/archive")
+            else
+              actual=$(shasum -a 256 "$work/archive")
+            fi
+            [[ ${actual%% *} == "$digest" ]] || { echo 'artifact digest mismatch; installation refused' >&2; exit 1; }
+            if [[ -n ${6:-} ]]; then
+              install -m 0755 "$work/archive" "$dest/relais-worker"
+              echo 'custom worker verified and installed'
+              exit 0
+            fi
+            # Reject traversal, links, devices and unexpected members before extraction.
+            python3 - "$work/archive" "$base" "$work" <<'PY'
+            import sys, tarfile
+            archive, base, work = sys.argv[1:]
+            allowed = {'relais-relay', 'relais-worker', 'relais-control', 'relais-signal',
+                       'relais-demo', 'relais-load', 'relais-compat', 'compatibility.json', 'start.sh', 'stop.sh', 'LICENSE', 'NOTICE', 'README.md'}
+            with tarfile.open(archive, 'r:gz') as tar:
+                found = set()
+                for member in tar.getmembers():
+                    name = member.name.rstrip('/')
+                    if name == base and member.isdir():
+                        continue
+                    if not member.isfile() or name not in {base + '/' + n for n in allowed} or name in found:
+                        raise SystemExit('unsafe archive; installation refused')
+                    found.add(name)
+                if found != {base + '/' + n for n in allowed}:
+                    raise SystemExit('incomplete archive; compatibility manifest required')
+                tar.extractall(work)
+            PY
+            "$work/$base/relais-compat" artifact --manifest "$work/$base/compatibility.json" \
+              --version "$version" --os linux --arch "$arch" --binary-dir "$work/$base"
+            install -d -m 0755 "$dest"
+            install -m 0644 "$work/$base/compatibility.json" "$dest/compatibility.json"
+            install -m 0755 "$work/$base/relais-compat" "$dest/relais-compat"
+            for component in $components; do
+              case $component in relay|worker|control|signal) ;; *) exit 2 ;; esac
+              install -m 0755 "$work/$base/relais-$component" "$dest/relais-$component"
+            done
+            echo 'artifact verified and installed'
+          mode: '0755'
+      ingress:
+        /opt/relais/boot/store.conf:
+          content: |
+            # The one store server, on the ingress host. ADR 0017 needs every write on disk
+            # and no eviction. prepare.py fills in the address and the password hashes.
+            bind 127.0.0.1 @ADDRESS@
+            port 24720
+            dir /var/lib/relais-store
+            save ""
+            appendonly yes
+            appendfsync always
+            no-appendfsync-on-rewrite no
+            maxmemory-policy noeviction
+
+            # One user per program, with only its commands and keys. "default" is the user of
+            # a client that names none.
+            user default off
+            user control on #@control@ -@all +ping +time +info +config|get +script|load +scan +eval +evalsha +eval_ro +hmget +hget +hgetall +hkeys +hlen +hexists +hset +hsetnx +hincrby +hdel +get +set +del +exists +incr +type +pttl +pexpire +pexpireat +zadd +zrange +zrem +watch +unwatch +multi +exec ~relais:small:*
+            user worker on #@worker@ -@all +ping +time +eval +evalsha +hmget +hget +hgetall +hlen +hexists +hset +hincrby +hdel +get +set +del +exists +type +pttl +pexpireat ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* (+incr ~relais:small:session_epoch) (+eval +evalsha +zadd +zrange +zrem +pttl +pexpire ~relais:small:owner:*) (+eval +evalsha +hget +hset +hdel +del +pexpire ~relais:small:frames:*) (+eval +evalsha +hmget +hget +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:creates ~relais:small:control:{control}:live ~relais:small:control:{control}:retirement) (+hdel ~relais:small:control:{control}:wake)
+            user relay on #@relay@ -@all +ping +time +scan (+eval +evalsha ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* ~relais:small:relay:*) (+hmget ~relais:small:lease:* ~relais:small:ended:* ~relais:small:relay:*) (+hget ~relais:small:lease:* ~relais:small:routes:* ~relais:small:relay:*) (+hgetall +pttl +hdel +pexpireat ~relais:small:routes:*) (+hset ~relais:small:routes:* ~relais:small:relay:*) (+hincrby ~relais:small:relay:*) (+del ~relais:small:state:* ~relais:small:record:* ~relais:small:routes:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:*) (+eval +evalsha +hmget ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement) (+hget +hset ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement)
+            user relay-stop on #@relay-stop@ -@all +ping +time (+eval +evalsha +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:control:{control}:live ~relais:small:control:{control}:cleanups ~relais:small:relay:{relay:ZGVmYXVsdA}) (+hget +hmget +hgetall ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA}) (+hdel ~relais:small:control:{control}:wake) (+hset +del ~relais:small:control:{control}:idle-relays) (+hset ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA})
+            user idle-host on #@idle-host@ -@all +ping +hmget %R~relais:small:control:{control}:wake
+            user wake on #@wake@ -@all +ping +time +eval +evalsha +hgetall +hget +hmget +hset +hsetnx +hdel ~relais:small:control:{control}:wake (+hexists ~relais:small:control:{control}:creates)
+          mode: '0644'
+        /usr/local/libexec/relais-start-host:
+          content: |
+            #!/usr/bin/env bash
+            # relais-host@media.service runs this about every 5 s while a call wants the media
+            # host. A start of a running host succeeds. A host that is still stopping refuses
+            # it, and the next run asks again.
+            set -euo pipefail
+            [[ $1 == media ]]
+            exec aws ec2 start-instances --instance-ids "$RELAIS_MEDIA_INSTANCE" --region "$AWS_REGION" --output text
+          mode: '0755'
+        /etc/systemd/system/relais-store.service:
+          content: |
+            [Unit]
+            Description=Relais store
+            After=network-online.target
+            Wants=network-online.target
+            StartLimitIntervalSec=0
+
+            [Service]
+            Type=exec
+            User=relais-store
+            Group=relais-store
+            StateDirectory=relais-store
+            StateDirectoryMode=0700
+            LoadCredential=store.conf:/etc/relais/store.conf
+            ExecStart=/usr/bin/valkey-server ${CREDENTIALS_DIRECTORY}/store.conf
+            Restart=always
+            RestartSec=1
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            CapabilityBoundingSet=
+            IPAddressDeny=169.254.169.254/32
+
+            [Install]
+            WantedBy=multi-user.target
+          mode: '0644'
+        /etc/systemd/system/relais-activation.service:
+          content: |
+            [Unit]
+            Description=Relais activation
+            After=relais-store.service
+            StartLimitIntervalSec=0
+
+            [Service]
+            Type=exec
+            # relais-activation.rules lets this user start control and the media host start.
+            User=relais-activation
+            Group=relais-wake
+            RuntimeDirectory=relais-wake
+            RuntimeDirectoryMode=0750
+            EnvironmentFile=/etc/relais/activation.conf
+            ExecStart=/usr/local/bin/relais-control activate -socket=/run/relais-wake/activate.sock -idle-host=media
+            Restart=always
+            RestartSec=1
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            CapabilityBoundingSet=
+            IPAddressDeny=169.254.169.254/32
+
+            [Install]
+            WantedBy=multi-user.target
+          mode: '0644'
+        /etc/systemd/system/relais-control@.service:
+          content: |
+            # Activation starts one instance per generation. Do not enable it.
+            [Unit]
+            Description=Relais control for generation %i
+            StartLimitIntervalSec=0
+
+            [Service]
+            Type=exec
+            User=relais-control
+            Group=relais-control
+            EnvironmentFile=/etc/relais/control.conf
+            ExecStart=/usr/local/bin/relais-control -generation=%i -scale-to-zero-store $RELAIS_CONTROL_FLAGS
+            Restart=on-failure
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            CapabilityBoundingSet=
+            IPAddressDeny=169.254.169.254/32
+          mode: '0644'
+        /etc/systemd/system/relais-signal.service:
+          content: |
+            [Unit]
+            Description=Relais signaling
+            After=network-online.target relais-activation.service
+            Wants=network-online.target
+            StartLimitIntervalSec=0
+
+            [Service]
+            Type=exec
+            User=relais-signal
+            Group=relais-signal
+            SupplementaryGroups=relais-wake
+            # The certificate and the account key of the certificate authority.
+            StateDirectory=relais-signal
+            StateDirectoryMode=0700
+            EnvironmentFile=/etc/relais/signal.conf
+            ExecStart=/usr/local/bin/relais-signal -activation-socket=/run/relais-wake/activate.sock $RELAIS_SIGNAL_FLAGS $RELAIS_SIGNAL_CERTIFICATE
+            Restart=always
+            RestartSec=5
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            AmbientCapabilities=CAP_NET_BIND_SERVICE
+            CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+            IPAddressDeny=169.254.169.254/32
+
+            [Install]
+            WantedBy=multi-user.target
+          mode: '0644'
+        /etc/systemd/system/relais-host@.service:
+          content: |
+            # On the ingress host. Activation starts it for every generation, after control.
+            [Unit]
+            Description=Relais start of media host %i
+
+            [Service]
+            Type=oneshot
+            User=relais-host
+            Group=relais-host
+            NoNewPrivileges=yes
+            # The operator supplies this program. It asks for the media host's start and
+            # returns at once: 0 if the host starts or runs, nonzero if the start is refused.
+            ExecStart=/usr/local/libexec/relais-start-host %i
+            TimeoutStartSec=20
+            # Runs after a success and after a failure. Activation asks again each second,
+            # and systemd joins those starts to this run, so this sets the retry rate.
+            ExecStopPost=/usr/bin/sleep 5
+          mode: '0644'
+        /etc/systemd/system/relais-host@.service.d/media.conf:
+          content: |
+            # Of all Relais units, only this one may reach the instance metadata service.
+            [Service]
+            EnvironmentFile=/etc/relais/start-host.conf
+          mode: '0644'
+        /etc/polkit-1/rules.d/relais-activation.rules:
+          content: |
+            // Activation may start control for a generation and the media host's start. It
+            // may start no other unit, and stop or restart none.
+            polkit.addRule(function(action, subject) {
+                if (action.id == "org.freedesktop.systemd1.manage-units" &&
+                    subject.user == "relais-activation" &&
+                    action.lookup("verb") == "start" &&
+                    /^relais-(control@[A-Za-z0-9][A-Za-z0-9_.-]{0,127}|host@media)\.service$/.test(action.lookup("unit"))) {
+                    return polkit.Result.YES;
+                }
+            });
+          mode: '0644'
+      media:
+        /etc/sysctl.d/60-relais-udp.conf:
+          content: |
+            # Relay requests 16 MiB receive/send UDP buffers.
+            net.core.rmem_max = 16777216
+            net.core.wmem_max = 16777216
+          mode: '0644'
+        /etc/systemd/system/relais-idle-host.service:
+          content: |
+            # On a media host that can be off. Enable it at boot, and no member unit.
+            [Unit]
+            Description=Relais idle media host
+            StartLimitIntervalSec=0
+
+            [Service]
+            Type=exec
+            # relais-idle-host.rules lets this user start every relay, slot stop and worker
+            # instance and the poweroff unit. It allows nothing else.
+            User=relais-idle-host
+            Group=relais-idle-host
+            NoNewPrivileges=yes
+            EnvironmentFile=/etc/relais/idle-host.conf
+            ExecStart=/usr/local/bin/relais-control idle-host $RELAIS_IDLE_HOST_FLAGS
+            Restart=always
+            RestartSec=1
+
+            [Install]
+            WantedBy=multi-user.target
+          mode: '0644'
+        /etc/systemd/system/relais-poweroff.service:
+          content: |
+            # On a media host that can be off. relais-idle-host.service starts it. It runs
+            # as root for this one fixed command.
+            [Unit]
+            Description=Relais poweroff of an idle media host
+
+            [Service]
+            Type=oneshot
+            # After a successful request the unit stays active until the shutdown begins, and
+            # relais-idle-host.service then starts nothing. Once the shutdown began, systemd
+            # refuses every start. After a refused request, or one without an answer in this
+            # time, the unit is failed and the host serves again.
+            RemainAfterExit=yes
+            TimeoutStartSec=30
+            ExecStart=/usr/bin/systemctl --no-block poweroff
+          mode: '0644'
+        /etc/systemd/system/relais-relay@.service:
+          content: |
+            [Unit]
+            Description=Relais idle-managed relay slot member %i
+
+            [Service]
+            Type=exec
+            User=relais
+            Group=relais
+            # The lock file beside the socket names stopped relays that the store still waits
+            # for. It must survive a reboot, so it is not in /run.
+            StateDirectory=relais-relay
+            StateDirectoryMode=0700
+            Environment=RELAIS_RELAY_ROLE=
+            EnvironmentFile=/etc/relais/relays/%i.conf
+            ExecStart=/usr/local/bin/relais-relay -idle-managed -runtime-socket=/var/lib/relais-relay/%i.sock $RELAIS_RELAY_ROLE
+            Restart=on-failure
+          mode: '0644'
+        /etc/systemd/system/relais-relay-stop@.service:
+          content: |
+            [Unit]
+            Description=Relais idle stop of relay slot %i
+
+            [Service]
+            Type=exec
+            User=relais
+            Group=relais
+            EnvironmentFile=/etc/relais/relay-slots/%i.conf
+            ExecStart=/usr/local/bin/relais-control idle-relay-stop -slot=%i $RELAIS_RELAY_MEMBERS
+            Restart=on-failure
+          mode: '0644'
+        /etc/systemd/system/relais-worker@.service:
+          content: |
+            [Unit]
+            Description=Relais idle-managed worker %i
+
+            [Service]
+            Type=exec
+            User=relais
+            Group=relais
+            Environment=RELAIS_WORKER_CONNECT=inbound
+            EnvironmentFile=/etc/relais/workers/%i.conf
+            ExecStart=/usr/local/bin/relais-worker -name=%i -scale-to-zero-store -idle-managed -connect=${RELAIS_WORKER_CONNECT}
+            Restart=on-failure
+          mode: '0644'
+        /etc/systemd/system/relais-idle-host.service.d/no-metadata.conf:
+          content: |
+            # The instance metadata service hands out the host's cloud credentials.
+            [Service]
+            IPAddressDeny=169.254.169.254/32
+          mode: '0644'
+        /etc/systemd/system/relais-poweroff.service.d/no-metadata.conf:
+          content: |
+            # The instance metadata service hands out the host's cloud credentials.
+            [Service]
+            IPAddressDeny=169.254.169.254/32
+          mode: '0644'
+        /etc/systemd/system/relais-relay@.service.d/no-metadata.conf:
+          content: |
+            # The instance metadata service hands out the host's cloud credentials.
+            [Service]
+            IPAddressDeny=169.254.169.254/32
+          mode: '0644'
+        /etc/systemd/system/relais-relay-stop@.service.d/no-metadata.conf:
+          content: |
+            # The instance metadata service hands out the host's cloud credentials.
+            [Service]
+            IPAddressDeny=169.254.169.254/32
+          mode: '0644'
+        /etc/systemd/system/relais-worker@.service.d/no-metadata.conf:
+          content: |
+            # The instance metadata service hands out the host's cloud credentials.
+            [Service]
+            IPAddressDeny=169.254.169.254/32
+          mode: '0644'
+        /etc/systemd/system/relais-idle-host.service.d/sandbox.conf:
+          content: |
+            # For the media units of deploy/local, as the units of the ingress host have it.
+            [Service]
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            CapabilityBoundingSet=
+          mode: '0644'
+        /etc/systemd/system/relais-relay@.service.d/sandbox.conf:
+          content: |
+            # For the media units of deploy/local, as the units of the ingress host have it.
+            [Service]
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            CapabilityBoundingSet=
+          mode: '0644'
+        /etc/systemd/system/relais-relay-stop@.service.d/sandbox.conf:
+          content: |
+            # For the media units of deploy/local, as the units of the ingress host have it.
+            [Service]
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            CapabilityBoundingSet=
+          mode: '0644'
+        /etc/systemd/system/relais-worker@.service.d/sandbox.conf:
+          content: |
+            # For the media units of deploy/local, as the units of the ingress host have it.
+            [Service]
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            CapabilityBoundingSet=
+          mode: '0644'
+        /etc/systemd/system/relais-worker@.service.d/user.conf:
+          content: |
+            # The relay is open to the internet. As the same user, it could read the snapshot
+            # key and the credentials out of a worker's environment.
+            [Service]
+            User=relais-worker
+            Group=relais-worker
+          mode: '0644'
+        /etc/polkit-1/rules.d/relais-idle-host.rules:
+          content: |
+            // Install in /etc/polkit-1/rules.d on a media host that can be off. The idle
+            // host program may start any instance of the relay, slot stop and worker units,
+            // also one that its flags do not name, and the poweroff unit. This rule allows
+            // it no other unit, and no stop, restart or reload.
+            polkit.addRule(function(action, subject) {
+                if (action.id == "org.freedesktop.systemd1.manage-units" &&
+                    subject.user == "relais-idle-host" &&
+                    action.lookup("verb") == "start" &&
+                    /^relais-((relay|relay-stop|worker)@[A-Za-z0-9][A-Za-z0-9_.-]{0,63}|poweroff)\.service$/.test(action.lookup("unit"))) {
+                    return polkit.Result.YES;
+                }
+            });
+          mode: '0644'
+    Properties: {}
+  MediaHost:
+    Type: AWS::EC2::Instance
+    DependsOn:
+    - InternetRoute
+    - PublicSubnetRoutes
+    - MediaAssociation
+    - BootFiles
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT15M
+    Metadata:
+      role: media
+      region:
+        Ref: AWS::Region
+      version:
+        Ref: ReleaseVersion
+      architecture:
+        Ref: Architecture
+      sha256:
+        Ref: ArchiveSHA256
+      address: 10.42.0.20
+      network: 10.42.0.0/24
+      ingress: 10.42.0.10
+      media: 10.42.0.20
+      publicAddress:
+        Fn::GetAtt:
+        - MediaAddress
+        - PublicIp
+      certificate:
+        Fn::Sub: -acme-domain=${DomainName} -acme-cache=/var/lib/relais-signal
+      linger: 10m
+      secrets:
+        media:
+          Ref: MediaSecret
+    Properties:
+      ImageId:
+        Ref: ImageId
+      InstanceType:
+        Fn::If:
+        - DefaultMediaType
+        - Fn::If:
+          - Arm
+          - m7g.large
+          - m7i.large
+        - Ref: MediaInstanceType
+      IamInstanceProfile:
+        Ref: MediaProfile
+      InstanceInitiatedShutdownBehavior: stop
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+      - DeviceName: /dev/xvda
+        Ebs:
+          Encrypted: true
+          KmsKeyId:
+            Fn::Sub: arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:alias/aws/ebs
+          VolumeSize: 16
+          VolumeType: gp3
+          DeleteOnTermination: true
+      NetworkInterfaces:
+      - DeviceIndex: '0'
+        NetworkInterfaceId:
+          Ref: MediaInterface
+      UserData:
+        Fn::Base64:
+          Fn::Sub: |
+            #!/bin/bash
+            # The first boot only. CloudFormation substitutes the three names below. A later
+            # boot runs no part of this: systemd starts the enabled units from the disk.
+            set -euo pipefail
+            # shellcheck disable=SC2016 # CloudFormation placeholders, substituted before execution.
+            stack='${AWS::StackName}'
+            # shellcheck disable=SC2016
+            region='${AWS::Region}'
+            resource='MediaHost'
+            finish() {
+              outcome=$?
+              trap - EXIT
+              /opt/aws/bin/cfn-signal -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              exit "$outcome"
+            }
+            trap finish EXIT
+            install -d -m 0700 /etc/relais
+            metadata() {
+              aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$1" \
+                --region "$region" --query StackResourceDetail.Metadata --output text
+            }
+            (umask 077; metadata "$resource" >/etc/relais/node.json; metadata BootFiles >/etc/relais/files.json)
+            python3 - <<'PY'
+            import json
+            from pathlib import Path
+            role = json.loads(Path('/etc/relais/node.json').read_text())['role']
+            files = json.loads(Path('/etc/relais/files.json').read_text())
+            for group in ('common', role):
+                for name, entry in files[group].items():
+                    path = Path(name)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(entry['content'])
+                    path.chmod(int(entry['mode'], 8))
+            PY
+            /opt/relais/boot/install.sh
+      Tags:
+      - Key: Name
+        Value:
+          Fn::Sub: ${AWS::StackName}-media
+  IngressHost:
+    Type: AWS::EC2::Instance
+    DependsOn:
+    - InternetRoute
+    - PublicSubnetRoutes
+    - IngressAssociation
+    - BootFiles
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT15M
+    Metadata:
+      role: ingress
+      region:
+        Ref: AWS::Region
+      version:
+        Ref: ReleaseVersion
+      architecture:
+        Ref: Architecture
+      sha256:
+        Ref: ArchiveSHA256
+      address: 10.42.0.10
+      network: 10.42.0.0/24
+      ingress: 10.42.0.10
+      media: 10.42.0.20
+      mediaInstance:
+        Ref: MediaHost
+      certificate:
+        Fn::Sub: -acme-domain=${DomainName} -acme-cache=/var/lib/relais-signal
+      quietInterval: 60s
+      failureReport:
+        Ref: FailureReport
+      secrets:
+        media:
+          Ref: MediaSecret
+        signal:
+          Ref: SignalToken
+    Properties:
+      ImageId:
+        Ref: ImageId
+      InstanceType:
+        Fn::If:
+        - DefaultIngressType
+        - Fn::If:
+          - Arm
+          - t4g.small
+          - t3.small
+        - Ref: IngressInstanceType
+      IamInstanceProfile:
+        Ref: IngressProfile
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+      - DeviceName: /dev/xvda
+        Ebs:
+          Encrypted: true
+          VolumeSize: 16
+          VolumeType: gp3
+          DeleteOnTermination: true
+      NetworkInterfaces:
+      - DeviceIndex: '0'
+        NetworkInterfaceId:
+          Ref: IngressInterface
+      UserData:
+        Fn::Base64:
+          Fn::Sub: |
+            #!/bin/bash
+            # The first boot only. CloudFormation substitutes the three names below. A later
+            # boot runs no part of this: systemd starts the enabled units from the disk.
+            set -euo pipefail
+            # shellcheck disable=SC2016 # CloudFormation placeholders, substituted before execution.
+            stack='${AWS::StackName}'
+            # shellcheck disable=SC2016
+            region='${AWS::Region}'
+            resource='IngressHost'
+            finish() {
+              outcome=$?
+              trap - EXIT
+              /opt/aws/bin/cfn-signal -e "$outcome" --stack "$stack" --resource "$resource" --region "$region"
+              exit "$outcome"
+            }
+            trap finish EXIT
+            install -d -m 0700 /etc/relais
+            metadata() {
+              aws cloudformation describe-stack-resource --stack-name "$stack" --logical-resource-id "$1" \
+                --region "$region" --query StackResourceDetail.Metadata --output text
+            }
+            (umask 077; metadata "$resource" >/etc/relais/node.json; metadata BootFiles >/etc/relais/files.json)
+            python3 - <<'PY'
+            import json
+            from pathlib import Path
+            role = json.loads(Path('/etc/relais/node.json').read_text())['role']
+            files = json.loads(Path('/etc/relais/files.json').read_text())
+            for group in ('common', role):
+                for name, entry in files[group].items():
+                    path = Path(name)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(entry['content'])
+                    path.chmod(int(entry['mode'], 8))
+            PY
+            /opt/relais/boot/install.sh
+      Tags:
+      - Key: Name
+        Value:
+          Fn::Sub: ${AWS::StackName}-ingress
+Outputs:
+  IngressAddress:
+    Description: Point the A record of DomainName at this address.
+    Value:
+      Fn::GetAtt:
+      - IngressAddress
+      - PublicIp
+  CallsUrl:
+    Value:
+      Fn::Sub: https://${DomainName}/calls
+  SignalTokenSecret:
+    Description: This secret holds the bearer token of signaling requests.
+    Value:
+      Ref: SignalToken
+  MediaAddress:
+    Description: Callers send media to UDP port 24780 of this address.
+    Value:
+      Fn::GetAtt:
+      - MediaAddress
+      - PublicIp
+  MediaInstance:
+    Description: The host that is off while nobody calls.
+    Value:
+      Ref: MediaHost

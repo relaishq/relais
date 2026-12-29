@@ -17,6 +17,10 @@ both die is still lost. The [free host-loss rehearsal](../deploy/aws/README.md#f
 records all eight per-call recovery gaps against the unchanged 5 s budget.
 Single-control restart recovery is tested locally; paid AWS acceptance still blocks public use.
 
+For a deployment that is idle most of the time, the [small AWS template](../deploy/aws-small/README.md)
+turns its media host off between calls. The first call then waits for a boot. No
+one has run it in an AWS account yet.
+
 ## One machine
 
 The [install guide](install.md) provides `start.sh` and `stop.sh` for this full

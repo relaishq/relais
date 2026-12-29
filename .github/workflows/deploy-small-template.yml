@@ -1,0 +1,86 @@
+name: Small AWS template (no account)
+on:
+  pull_request:
+    paths: &paths
+      - 'deploy/aws-small/**'
+      - 'deploy/local/*.service'
+      - 'deploy/local/*.rules'
+      - 'deploy/aws/boot/download.sh'
+      - 'deploy/aws/boot/udp-buffers.conf'
+      - 'deploy/aws/tests/template.py'
+      - 'deploy/aws/tests/requirements.txt'
+      - 'deploy/aws/tests/install-ci-tools.sh'
+      - 'scripts/ci/idle_stop_rounds.sh'
+      - 'scripts/ci/build-rehearsal-archive.sh'
+      - '.github/workflows/deploy-small-template.yml'
+      - 'internal/activation/**'
+      - 'internal/relayruntime/**'
+      - 'cmd/relais-control/**'
+      - 'cmd/relais-relay/**'
+      - 'cmd/relais-signal/**'
+      - 'cmd/relais-worker/**'
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GOFLAGS: -tags=noasm
+
+jobs:
+  template:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.12'
+      - name: Install pinned offline validation tools
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --disable-pip-version-check -r deploy/aws/tests/requirements.txt
+          deploy/aws/tests/install-ci-tools.sh lint "$RUNNER_TEMP/tools"
+      - name: Lint, policy, embedded files and release check
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          "$RUNNER_TEMP/venv/bin/cfn-lint" -r us-east-1 us-west-2 -t deploy/aws-small/small.yaml
+          "$RUNNER_TEMP/venv/bin/python" deploy/aws-small/tests/sync-files.py
+          "$RUNNER_TEMP/venv/bin/python" deploy/aws-small/tests/policy.py
+          deploy/aws-small/tests/check-release-test.sh
+          "$RUNNER_TEMP/tools/shellcheck-v0.11.0/shellcheck" -x deploy/aws-small/boot/*.sh deploy/aws-small/tests/*.sh scripts/ci/idle_stop_*.sh
+  # Both hosts of the resolved template on one runner with the real systemd.
+  small-template-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.12'
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Install Valkey and polkit
+        uses: ./.github/actions/ubuntu-packages
+        timeout-minutes: 10
+        with:
+          packages: valkey-server valkey-tools polkitd
+      - name: Build a release archive from this revision
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --disable-pip-version-check -r deploy/aws/tests/requirements.txt
+          bash scripts/ci/build-rehearsal-archive.sh "$RUNNER_TEMP/archive" 0.9.0
+      - name: Boot both hosts, call a cold media host twice
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: deploy/aws-small/tests/rehearsal.sh "$RUNNER_TEMP/archive/relais_0.9.0_linux_amd64.tar.gz" "$RUNNER_TEMP/venv/bin/python"
+      - name: Show the units' journal
+        if: failure()
+        run: sudo journalctl --unit='relais-*' --unit='media-*' --no-pager | tail -n 500

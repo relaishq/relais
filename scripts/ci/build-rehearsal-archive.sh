@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build only the native Linux archive needed by the container boot proof.
 set -euo pipefail
-[[ $# == 1 ]] || { echo 'usage: build-rehearsal-archive.sh OUT' >&2; exit 2; }
+[[ $# == 1 || $# == 2 ]] || { echo 'usage: build-rehearsal-archive.sh OUT [VERSION]' >&2; exit 2; }
 [[ $(go env GOOS) == linux && $(go env GOARCH) == amd64 ]] || { echo 'requires native linux/amd64' >&2; exit 2; }
-version=0.5.0
+version=${2:-0.5.0}
 commit=$(git rev-parse HEAD)
 module=$(go list -m)
 base="relais_${version}_linux_amd64"
