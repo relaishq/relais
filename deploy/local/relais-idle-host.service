@@ -5,7 +5,8 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=exec
-# relais-idle-host.rules lets this user start the units below, and no others.
+# relais-idle-host.rules lets this user start every relay, slot stop and worker
+# instance and the poweroff unit. It allows nothing else.
 User=relais-idle-host
 Group=relais-idle-host
 NoNewPrivileges=yes

@@ -12,30 +12,27 @@ import (
 const (
 	hostAttempt  = 2 * time.Second
 	hostPoll     = time.Second
+	poweroffTime = time.Minute
 	poweroffUnit = "relais-poweroff.service"
 )
 
-// hostDriver asks for media hosts beside control. The local host unit runs the
+// hostDriver asks for the media host beside control. The local host unit runs the
 // operator's start command. Its outcome never reaches the launch: a slow,
 // refused or lost start changes neither control nor the caller's reservation.
 type hostDriver struct {
 	Driver
-	units  []string
+	unit   string
 	busy   atomic.Bool
 	failed bool // Owned by the start that holds busy.
 }
 
-// WithHosts starts relais-host@NAME.service for each host after driver has
-// started control, on every request for a generation.
-func WithHosts(driver Driver, hosts []string) (Driver, error) {
-	if err := checkUnitNames("host", hosts); err != nil || len(hosts) == 0 {
-		return driver, err
+// WithHost starts relais-host@NAME.service after driver has started control, on
+// every request for a generation.
+func WithHost(driver Driver, name string) (Driver, error) {
+	if err := checkUnitNames("host", []string{name}); err != nil {
+		return nil, err
 	}
-	d := &hostDriver{Driver: driver}
-	for _, name := range hosts {
-		d.units = append(d.units, "relais-host@"+name+".service")
-	}
-	return d, nil
+	return &hostDriver{Driver: driver, unit: "relais-host@" + name + ".service"}, nil
 }
 
 func (d *hostDriver) EnsureRunning(ctx context.Context, generation string) error {
@@ -49,7 +46,7 @@ func (d *hostDriver) EnsureRunning(ctx context.Context, generation string) error
 			// The answer to a caller must not end this start.
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostAttempt)
 			defer cancel()
-			err := startUnits(ctx, d.units...)
+			err := startUnits(ctx, d.unit)
 			switch {
 			case err != nil && !d.failed:
 				logDriverFailure("media host start", err)
@@ -70,14 +67,21 @@ type gateReader interface {
 // store has a generation and the poweroff unit once the store has had none for
 // linger. Only a committed idle stop removes a generation.
 //
+// The poweroff request is only queued, so a call can reserve a generation before
+// the shutdown begins. Members started then would admit that call and die with
+// it. After a request this host therefore starts nothing for poweroffTime. If it
+// is still on after that, the poweroff failed and supervision begins again. A
+// program that restarts inside that time does not know about the request.
+//
 // Activation's supervisor sleeps without a generation because a local request
 // wakes it. No request reaches this host, so this one polls until it is off.
 func SuperviseHost(ctx context.Context, store gateReader, driver LocalDriver, linger time.Duration) {
 	var idleSince time.Time
-	var poweroff bool
 	var last string
 	for {
+		wait := hostPoll
 		attempt, cancel := context.WithTimeout(ctx, hostAttempt)
+		read := time.Now()
 		gate, err := store.IdleGate(attempt)
 		failure := ""
 		switch {
@@ -89,7 +93,7 @@ func SuperviseHost(ctx context.Context, store gateReader, driver LocalDriver, li
 				log.Printf("media host store read failed: kind=%s", storeErrorKind(err))
 			}
 		case gate.Generation != "":
-			idleSince, poweroff = time.Time{}, false
+			idleSince = time.Time{}
 			if err := driver.EnsureMembers(attempt, gate.Proposed); err != nil {
 				failure = "driver"
 				if failure != last && ctx.Err() == nil {
@@ -99,17 +103,13 @@ func SuperviseHost(ctx context.Context, store gateReader, driver LocalDriver, li
 		case idleSince.IsZero():
 			idleSince = time.Now()
 			log.Printf("no desired generation; this host powers off in %v", linger)
-		case time.Since(idleSince) >= linger:
-			if !poweroff {
-				log.Print("no desired generation; powering off")
+		case read.Sub(idleSince) >= linger:
+			log.Print("no desired generation; powering off")
+			// A failed request can still have queued the poweroff.
+			if err := startUnits(attempt, poweroffUnit); err != nil && ctx.Err() == nil {
+				logDriverFailure("media host poweroff", err)
 			}
-			poweroff = true
-			if err := startUnits(attempt, poweroffUnit); err != nil {
-				failure = "poweroff"
-				if failure != last && ctx.Err() == nil {
-					logDriverFailure("media host poweroff", err)
-				}
-			}
+			idleSince, wait = time.Time{}, poweroffTime
 		}
 		cancel()
 		if failure == "" && last != "" && ctx.Err() == nil {
@@ -119,7 +119,10 @@ func SuperviseHost(ctx context.Context, store gateReader, driver LocalDriver, li
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(hostPoll):
+		case <-time.After(wait):
+		}
+		if wait == poweroffTime {
+			log.Printf("this host is still on %v after the poweroff request; supervising again", poweroffTime)
 		}
 	}
 }

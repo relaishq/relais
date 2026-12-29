@@ -58,14 +58,17 @@ type twoHosts struct {
 	// hostStart answers the ingress systemctl for the host unit, with the lock
 	// held. The default runs the operator's command and reports success.
 	hostStart func() string
-	// atPoweroff runs once the machine refuses new units, before it stops them.
-	atPoweroff func()
+	// atRequest runs after the poweroff is queued. Until it returns, the machine
+	// still starts units. atPoweroff runs once the machine refuses new units,
+	// before it stops them.
+	atRequest, atPoweroff func()
 
 	mu       sync.Mutex
 	controls map[string]*clusterprocess.Child
 	units    map[string]*idleUnit
 	idleHost *clusterprocess.Child
 	machine  machineState
+	queued   bool // the poweroff is requested, and the machine still runs
 	boots    int
 	asked    time.Time // the operator's command last ran
 	refused  int       // its runs while the machine was stopping
@@ -318,13 +321,21 @@ func (d *twoHosts) startMember(name string) string {
 		return "1"
 	}
 	if name == "relais-poweroff.service" {
-		d.machine = machineStopping
-		go func() {
-			if d.atPoweroff != nil {
-				d.atPoweroff()
-			}
-			d.stopMachine(syscall.SIGTERM)
-		}()
+		if !d.queued {
+			d.queued = true
+			go func() {
+				if d.atRequest != nil {
+					d.atRequest()
+				}
+				d.mu.Lock()
+				d.machine = machineStopping
+				d.mu.Unlock()
+				if d.atPoweroff != nil {
+					d.atPoweroff()
+				}
+				d.stopMachine(syscall.SIGTERM)
+			}()
+		}
 		return "0"
 	}
 	unit := d.units[name]
@@ -357,7 +368,7 @@ func (d *twoHosts) stopMachine(sig syscall.Signal) {
 		<-child.Done()
 	}
 	d.mu.Lock()
-	d.machine = machineOff
+	d.machine, d.queued = machineOff, false
 	d.mu.Unlock()
 }
 
@@ -427,6 +438,7 @@ func TestCallsStartAndStopMediaHost(t *testing.T) {
 	watchStore(t, d.addr, d.prefix, &traffic)
 	time.Sleep(5 * time.Second)
 	require.Empty(t, traffic.since(time.Time{}, ""), "a stopped deployment used the store")
+	requireStoreObserved(t, d.admin, d.prefix, &traffic)
 	require.Equal(t, []string{"relais-control activate", "relais-signal"}, deploymentProcesses(t, d.dir))
 	_, boots := d.state()
 	require.Equal(t, 1, boots)
@@ -461,25 +473,27 @@ func TestCallDuringMediaHostLinger(t *testing.T) {
 	requireNoStrandedSession(t, d.ctx, d.admin, d.prefix, 2)
 }
 
-// The next call reserves after the idle host's last read, while the machine
-// shuts down. The machine cannot start before it is off, so the ingress host
-// asks again. The same user action then connects on the next boot.
+// The next call reserves after the idle host's last read. The poweroff is only
+// queued then, and the machine still starts units for some seconds: members
+// started now would admit the call and die with the machine. After that the
+// machine shuts down. It cannot start before it is off, so the ingress host asks
+// again. The same user action then connects on the next boot.
 func TestCallDuringMediaHostShutdown(t *testing.T) {
 	d := startTwoHosts(t)
-	stopping, release := make(chan struct{}), make(chan struct{})
-	d.atPoweroff = func() { close(stopping); <-release }
+	requested, release := make(chan struct{}), make(chan struct{})
+	d.atRequest = func() { close(requested); time.Sleep(5 * time.Second) }
+	d.atPoweroff = func() { <-release }
 	call, _ := d.call()
 	requireOwnMedia(t, d.ctx, call)
 	d.commit(20 * time.Second)
-	receive(t, stopping)
-	d.atPoweroff = nil
+	receive(t, requested)
+	d.atRequest = nil
 	go func() {
 		defer close(release)
 		for d.ctx.Err() == nil {
 			d.mu.Lock()
 			refused := d.refused
 			d.mu.Unlock()
-			// The idle host also sees this generation and starts nothing.
 			if refused >= 3 {
 				return
 			}
@@ -501,10 +515,21 @@ func TestControlStartsBesideFailedHostStart(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			d := startTwoHosts(t)
 			began := time.Now()
+			attempts := 0
 			d.hostStart = func() string {
-				// A refused start asks for nothing until the operator repairs it,
-				// so late that the first attempt ends without a call.
-				if outcome != "5" || time.Since(began) > 8*time.Second {
+				attempts++
+				switch {
+				case outcome == "hang" && attempts == 1:
+					// It hangs before it asks for anything. Only a later
+					// attempt can boot the host.
+					return outcome
+				case outcome == "hang":
+					d.askForHost()
+					return "0"
+				case outcome != "5" || time.Since(began) > 8*time.Second:
+					// A refused start asks for nothing until the operator
+					// repairs it, so late that the first attempt ends without
+					// a call.
 					d.askForHost()
 				}
 				return outcome
@@ -523,11 +548,11 @@ func TestControlStartsBesideFailedHostStart(t *testing.T) {
 					time.Sleep(5 * time.Millisecond)
 				}
 			}()
-			call, attempts := d.call()
+			call, creates := d.call()
 			require.Less(t, receive(t, started), 2*time.Second)
-			if len(attempts) > 1 {
+			if len(creates) > 1 {
 				// A failed launch would answer at once, before the host is up.
-				require.Greater(t, attempts[1].sent.Sub(attempts[0].sent), d.bootTime)
+				require.Greater(t, creates[1].sent.Sub(creates[0].sent), d.bootTime)
 			}
 			requireOwnMedia(t, d.ctx, call)
 			d.commit(20 * time.Second)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -107,6 +108,37 @@ func TestLinuxPreviousBootNamespaceCannotSurvive(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exited)
 	require.NoError(t, Fence(context.Background(), id))
+}
+
+// The kernel refuses a pidfd for a thread that does not lead its group. That
+// blocks an exit check in the same boot, and not after a reboot.
+func TestLinuxThreadReusesPreviousBootPID(t *testing.T) {
+	threads, err := os.ReadDir("/proc/self/task")
+	require.NoError(t, err)
+	id, err := Current()
+	require.NoError(t, err)
+	for _, thread := range threads {
+		if tid, err := strconv.Atoi(thread.Name()); err == nil && tid != os.Getpid() {
+			id.PID = tid
+			break
+		}
+	}
+	require.NotEqual(t, os.Getpid(), id.PID, "the Go runtime has more than one thread")
+	_, err = unix.PidfdOpen(id.PID, 0)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, unix.ESRCH)
+	exited, err := Gone(t.Context(), id)
+	require.Error(t, err)
+	require.False(t, exited)
+	require.Error(t, Fence(t.Context(), id))
+
+	_, ticks, ok := strings.Cut(id.Start, ":")
+	require.True(t, ok)
+	id.Start = "00000000-0000-0000-0000-000000000000:" + ticks
+	exited, err = Gone(t.Context(), id)
+	require.NoError(t, err)
+	require.True(t, exited)
+	require.NoError(t, Fence(t.Context(), id))
 }
 func TestLinuxHiddenProcEntryKeepsLivePinnedProcessUnverifiable(t *testing.T) {
 	fd, err := unix.PidfdOpen(os.Getpid(), 0)

@@ -63,8 +63,11 @@ func (l *lockedRuntimeListener) writeOwners(owners []string) error {
 	if err := l.lock.Truncate(int64(len(data))); err != nil {
 		return err
 	}
-	return l.lock.Sync()
+	return syncRuntimeOwners(l.lock)
 }
+
+// Tests replace it to fail.
+var syncRuntimeOwners = (*os.File).Sync
 
 // listenRuntimeSocket also returns the earlier holders of this socket that may
 // still need relaunch evidence. Holding the lock proves they have all exited.
@@ -90,6 +93,9 @@ func listenRuntimeSocket(path, instance string) (net.Listener, []string, error) 
 			if err = l.settle(prior); err == nil {
 				return l, prior, nil
 			}
+			// This start never serves. Repeated failures must not fill the
+			// list and push out a stopped target.
+			_ = l.withdraw(prior)
 		}
 		_ = listener.Close()
 	}

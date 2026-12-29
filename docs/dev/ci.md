@@ -213,7 +213,8 @@ and runs `scripts/ci/idle_stop_systemd.sh`. Four calls connect with returned med
 For the last two the media host is a role of its own on the same runner and is off
 first. The host start unit starts that role after 14 s, and the poweroff unit stops
 it after its linger time. Each call must start control before the media host, and
-the job checks which units the media host's user cannot start or stop.
+the linger time is checked against its setting. The job also checks some units
+that the media host's user cannot start or stop.
 After each call every participant must stop cleanly and the store must
 receive no command for 10 s. The journal must hold a clean exit of the process
 of every participant that ran after each call, and no failed exit at all. PRs

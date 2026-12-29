@@ -100,10 +100,25 @@ func Fence(ctx context.Context, id Identity) error {
 
 // FenceFrom uses the local identity captured with the configured host ID.
 func FenceFrom(ctx context.Context, local, id Identity) error {
+	return fenceFrom(ctx, local, id, fencePlatform)
+}
+
+func fenceFrom(ctx context.Context, local, id Identity, platform func(context.Context, Identity) error) error {
 	if err := SameScope(local, id); err != nil {
 		return err
 	}
-	return fencePlatform(ctx, id)
+	if previousBoot(local, id) {
+		return nil
+	}
+	return platform(ctx, id)
+}
+
+// previousBoot proves the exit of a process that an earlier boot of this host
+// recorded. Call it only after SameScope. No process survives a boot, so do not
+// look at its PID: that number can now belong to anything, also to a thread
+// that the platform calls refuse.
+func previousBoot(local, target Identity) bool {
+	return target.PID > 0 && differentBoot(local.Start, target.Start)
 }
 func fence(ctx context.Context, id Identity, read func(int) (string, bool, error), kill func(int) error) error {
 	if id.PID <= 0 || id.Start == "" {
@@ -190,10 +205,20 @@ func Gone(ctx context.Context, id Identity) (bool, error) {
 
 // GoneFrom uses the local identity captured with the configured host ID.
 func GoneFrom(ctx context.Context, local, id Identity) (bool, error) {
+	return goneFrom(ctx, local, id, gonePlatform)
+}
+
+func goneFrom(ctx context.Context, local, id Identity, platform func(context.Context, Identity) (bool, error)) (bool, error) {
 	if err := SameScope(local, id); err != nil {
 		return false, err
 	}
-	return gonePlatform(ctx, id)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if previousBoot(local, id) {
+		return true, nil
+	}
+	return platform(ctx, id)
 }
 
 // Shared with Linux production discovery so missing machine IDs can be tested

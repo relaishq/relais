@@ -119,6 +119,7 @@ activation() {
 	EOF
 }
 activation "$member_flags"
+linger=12
 unit relais-signal.service <<-EOF
 	[Service]
 	Type=exec
@@ -193,6 +194,15 @@ round() {
 			[ "$SECONDS" -lt "$deadline" ] || fail "the media host is still on after call $round"
 			sleep 0.5
 		done
+		sudo journalctl --sync
+		# The last process is relais-idle-host. Its log has the whole wait.
+		left=$(sudo journalctl "_SYSTEMD_INVOCATION_ID=${processes[-1]}" --output=short-unix | awk '
+			/this host powers off in/ { from = $1 }
+			/generation; powering off/ { to = $1 }
+			END { printf "%d", from && to ? (to - from) * 10 : -1 }')
+		if [ "$left" -lt $((linger * 10 - 5)) ] || [ "$left" -gt $((linger * 10 + 40)) ]; then
+			fail "the media host lingered $left tenths of a second after call $round, not $linger s"
+		fi
 	fi
 
 	# Activation finishes its last poll. Then nothing uses the store.
@@ -242,7 +252,7 @@ unit relais-poweroff.service.d/rehearsal.conf <<-EOF
 EOF
 settings idle-host.conf <<-EOF
 	$redis_settings
-	RELAIS_IDLE_HOST_FLAGS=-linger=12s $member_flags
+	RELAIS_IDLE_HOST_FLAGS=-linger=${linger}s $member_flags
 EOF
 sudo install -m 0644 deploy/local/relais-idle-host.rules /etc/polkit-1/rules.d/
 # This rule belongs to the local start command above, not to a deployment.
@@ -264,18 +274,19 @@ round 4 off
 journal=$(sudo journalctl --unit=relais-poweroff.service --output=cat)
 [ "$(grep -cF 'relais-poweroff.service: Deactivated successfully.' <<<"$journal")" = 2 ] || fail "two idle stops did not cause two poweroffs"
 
-# The rounds show what the media host's user may start. It may do nothing else.
-for refused in 'start relais-host@media.service' 'start media-boot.service' 'stop relais-signal.service' 'restart relais-worker@w1.service'; do
+# The rounds show units that the media host's user may start. The rule refuses
+# other units, other verbs and an instance name that Relais does not accept.
+for refused in 'start relais-worker@_w1.service' 'start relais-host@media.service' 'start media-boot.service' 'stop relais-signal.service' 'restart relais-worker@w1.service'; do
 	read -r verb name <<<"$refused"
 	if answer=$(sudo -u relais-idle-host systemctl "$verb" --no-ask-password "$name" 2>&1); then
 		fail "the media host's user may $refused"
 	fi
 	grep -qiE 'authentication required|access denied' <<<"$answer" || fail "$refused failed for another reason: $answer"
 done
-journal=$(sudo journalctl --unit='relais-*' --output=cat)
-# systemd logs this line for a crash or a nonzero status, also of a process
-# that was not sampled.
-if grep 'Main process exited' <<<"$journal"; then
+journal=$(sudo journalctl --unit='relais-*' --unit=media-boot.service --output=cat)
+# systemd logs these lines for a crash, a nonzero status or a timeout, also of a
+# process that was not sampled.
+if grep -E 'Main process exited|Failed with result' <<<"$journal"; then
 	fail "a participant did not exit cleanly"
 fi
 echo "PASS: four calls, four committed idle stops, two poweroffs"

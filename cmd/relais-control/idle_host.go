@@ -23,8 +23,8 @@ func runIdleHost(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || len(names)+len(relays)+len(relayStops) == 0 || *linger <= 0 {
-		return errors.New("idle-host requires the host's -idle-relay, -idle-relay-stop and -idle-worker units and a positive -linger")
+	if flags.NArg() != 0 || len(names) == 0 || len(relays) == 0 || len(relayStops) == 0 || *linger <= 0 {
+		return errors.New("idle-host requires at least one -idle-relay, one -idle-relay-stop, one -idle-worker and a positive -linger")
 	}
 	driver, err := activation.NewLocalDriver(names, relays, relayStops, nil)
 	if err != nil {

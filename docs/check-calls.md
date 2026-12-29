@@ -38,7 +38,8 @@ redirect and uses no HTTP proxy. It uses IPv4 and HTTP/1.1 only.
 
 The check makes one create and does not repeat it. If the
 [media host is off](dev/session-store.md#media-host-that-can-be-off), the check
-starts it and then fails at `create`. A scheduled check therefore also keeps such a
+starts it. It fails at `create` if the host needs longer than that one attempt,
+which signaling ends after 10 s. A scheduled check therefore also keeps such a
 host on for longer.
 
 The check sends audio for 4 s. An agent that echoes 2 s late or later needs
