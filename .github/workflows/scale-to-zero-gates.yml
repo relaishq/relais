@@ -15,6 +15,13 @@ on:
       - 'scripts/dev/store-profile/**'
       - 'cmd/relais-control/*_process_test.go'
       - 'cmd/relais-load/topology.go'
+      - 'deploy/local/*.service'
+      - 'scripts/ci/idle_stop_systemd.sh'
+      - 'internal/activation/**'
+      - 'internal/relayruntime/**'
+      - 'cmd/relais-control/activate.go'
+      - 'cmd/relais-control/relay_stop.go'
+      - 'cmd/relais-relay/runtime*.go'
 
 permissions:
   contents: read
@@ -134,6 +141,35 @@ jobs:
             bin/dial-out-process-*
             bin/dial-out-activation-*
             bin/control-restart.log
+
+  # One host goes idle, stops every participant and starts again on the next
+  # call, twice, with the real systemd and the units in deploy/local.
+  systemd-idle-stop:
+    name: systemd idle stop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+      - name: Install Redis
+        uses: ./.github/actions/ubuntu-packages
+        timeout-minutes: 10
+        with:
+          packages: redis-server
+      - name: Build binaries
+        run: |
+          mkdir -p bin
+          go build -o bin/ ./cmd/relais-relay ./cmd/relais-worker ./cmd/relais-control ./cmd/relais-signal ./cmd/relais-load
+      - name: Stop and restart one host
+        run: scripts/ci/idle_stop_systemd.sh bin
+      - name: Show the units' journal
+        if: failure()
+        run: sudo journalctl --unit='relais-*' --no-pager | tail -n 500
 
   # The durable reference store on a fresh primary: its full qualification, and
   # two complete load studies. Every study must pass; none is repeated.

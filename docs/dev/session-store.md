@@ -440,8 +440,10 @@ unreachable member stays in the inventory. Replacing an instance requires
 reconciling the roster before another attempt.
 
 The coordinator explicitly invokes the relay stage against a quiet-interval
-proposal. That proposal is advisory.
-On the relay host, run `relais-control stop-relay-slot -inventory FILE` with the
+proposal. That proposal is advisory. A deployment runs the
+[slot stop program](#slot-stop-program), which does this for every proposal.
+To run one stage by hand on the relay host, use
+`relais-control stop-relay-slot -inventory FILE` with the
 deployment Redis settings. Its credential needs the fenced idle
 observation, roster freeze and completion operations, and exact relay tenure
 read and release. In Redis, `observe_idle` can initialize
@@ -505,6 +507,82 @@ same plan can release the joined forwarder even after its lease expires. If
 the release reply is lost, the runtime can settle it by reading the empty
 tenure at the same epoch from the primary. A successor epoch vetoes settlement.
 Relay tenure stays in its own Redis Cluster slot.
+
+#### Slot stop program
+
+`relais-control idle-relay-stop` runs on the relay host and stops one slot each
+time control proposes an idle stop. It uses the stage above and adds no other
+stop protocol. Give it the slot, the runtime socket of every configured member
+and the deployment Redis settings. It needs no session snapshot key. Run it as
+the relay's user, because the socket directory has mode 0700.
+
+```bash
+relais-control idle-relay-stop -slot default \
+  -member /run/relais-relay/a.sock -member /run/relais-relay/b.sock
+```
+
+It polls once per second while the deployment has a generation:
+
+1. It reads the wake gate. With no generation, it exits with status 0. With no
+   open proposal, it waits.
+2. It reads the frozen roster. If the slot is already released, it waits.
+3. It reads the retirement and control hashes for the control tenure and the
+   workers. Every saved worker and every recorded worker stop target needs a
+   confirmed stop for this proposal, as in the idle commit. If one has none,
+   it waits.
+4. It reads the instance of every member from its socket. It takes the
+   forwarder and its epoch from the frozen roster, or from the relay lease
+   before the first freeze.
+5. It runs the relay stage.
+
+The wait in step 3 matters. Control confirms a worker's stop only after the
+relay removes that worker's leg. A relay that stops first leaves the worker
+unconfirmed, and control then cannot commit under that proposal.
+
+The program keeps no state. After a failure it logs the error once and tries
+again one second later. This covers these cases:
+
+| Event | What happens |
+|---|---|
+| A call withdraws the proposal during the stage | The store refuses the next step. Members that joined or are recorded as targets exit and relaunch. The others keep serving. |
+| The program stops at any point, also with status 0 | systemd restarts it after a failure. Activation starts it again in every case, also under an open proposal. It reads the same members and receipts and continues. After the tenure's release, only the frozen roster still names the forwarder. |
+| The program does not return before a call withdraws the proposal | Recorded targets exit and relaunch without it. |
+| Control restarts | The old tenure is refused. The next attempt reads the new tenure. |
+| A member does not answer | Nothing more is stopped, and the proposal stays open. The next call withdraws it. |
+
+The gate read is one store command per second, 1% of the 100 commands that the
+[scale-to-zero budget](../guarantees.md#scale-to-zero) allows for one
+call. While a proposal waits, each poll uses at most five commands. One attempt
+for two members uses about 17. After the commit the program reads the gate once
+more and exits, so a stopped deployment has no store traffic. If a call reserves
+a new generation before that last read, the program keeps running and serves it.
+A start that activation sent just before the commit can run the program once
+more. It reads the gate once and exits.
+
+On one Redis server the program needs these permissions. `C` is `<prefix>control:{control}`.
+`L` is `<prefix>relay:{relay:<slot in unpadded base64url>}`.
+
+| Commands | Keys |
+|---|---|
+| `PING`, `TIME`, `EVAL`, `EVALSHA`, `HGET`, `HMGET`, `HGETALL`, `HLEN` | `C`, `C:wake`, `C:idle-relays`, `C:retirement`, `C:live`, `C:cleanups`, `L` |
+| `HDEL` | `C:wake`, to remove expired reservations |
+| `HSET`, `DEL` | `C:idle-relays` |
+| `HSET` | `C:retirement`, `L` |
+
+Give each write row its own Redis ACL selector (Redis 7 or later). `EVAL` needs
+read and write access to its keys, so the first row uses `~` patterns. The
+program then cannot write `C`, which holds the control lease and the worker
+stop records. `TestIdleRelayStopWithRestrictedStoreAccess` stops a slot with
+exactly these permissions. It checks that this user cannot claim control and
+that Redis refuses its direct writes to `C`.
+
+On Redis Cluster the program also needs `+cluster|slots` and `+command`, which
+use no key. Without `+cluster|slots` it cannot reach the store. Without
+`+command` it works, but the client logs a refused `COMMAND` read. Create the user on
+every node, replicas included. `C` and `L` are in different hash slots, and a
+failover can move either one to another node.
+`TestClusterIdleRelayStopWithRestrictedStoreAccess` makes the same checks on a
+cluster where every node has this user. It does not cover a failover.
 
 #### Dispatch during interrupted retirement
 
@@ -591,10 +669,37 @@ hold the exact bytes control read. It also checks the control lease and
 generation, and that no proposal is open. A retry after a lost reply finds
 both fields absent and succeeds. Control keeps no local latch.
 
-A target that never accepted its stop, for example after a lost first socket
-write, still runs and never records evidence. Its slot stays fenced until the
-runtime restarts that member, for example with
-`systemctl restart relais-relay@NAME`. The fence keeps new calls pending.
+A target that never accepted its stop still runs. Its command was lost or
+refused, or the coordinator stopped after it recorded the target. Every
+runtime-enabled relay therefore reads its own target once per second. If it is
+a target and no proposal is open, it exits with status 0. Activation starts it
+again, and the new process records the evidence. A relay with a runtime socket
+therefore needs activation, or another supervisor that starts it again after
+status 0. A v0.8.0 relay does not make this read: upgrade every slot member
+before you enable the slot stop unit. The fence keeps new calls
+pending until then. While a relay runs, this read is one store command per
+second. A stopped relay makes none.
+
+This exit cannot end a call while the store keeps its acknowledged writes. A
+failover that loses the target is the limit that
+[ADR 0017](../adr/0017-scale-to-zero-store-and-control.md) accepts for a store
+with the weaker guarantee level.
+
+- The store records a target only under the open proposal. A proposal opens
+  only with no reservation, membership or unfinished cleanup. A create whose
+  reply was lost keeps its pending membership, so it prevents the proposal.
+- An admission withdraws the proposal in the same script that records it. After
+  that the store refuses to record a target.
+- The target closes dispatch for the whole deployment. A standby that takes
+  over the slot after that gets no call either.
+- Only evidence from a later process at the same socket clears the target, and
+  that process first needs the lock that a running target holds. A relay that
+  still reads its own target therefore never served a call after the record.
+- The target also prevents a new proposal, so the proposal read after it cannot
+  belong to an earlier stop.
+
+`TestWithdrawnStopTargetRelaunches` covers both members, a takeover by the
+standby and the closed dispatch before and after the exit.
 
 `TestDispatchAfterParticipantsJoinProcesses` interrupts retirement after the
 worker exits and the standby and forwarder have joined. It exercises all three
@@ -654,7 +759,8 @@ for the current control instead of answering `pending`.
 that arrives after the commit restores no authority.
 
 After a commit, control exits with status 0 and the activation supervisor
-sleeps. Joined relay members find their proposal gone and exit. A delayed
+sleeps. Joined relay members find their proposal gone and exit. The slot stop
+program finds no generation and exits. A delayed
 worker or relay start finds no generation and exits without binding. So
 does a restarted control, before it claims. The
 retirement and `idle-relays` hashes, worker stop records, epoch history,
@@ -674,13 +780,22 @@ relay members, then connects the next public call in a new generation.
 
 The process tests in `cmd/relais-signal` race a public create against each
 stop boundary with real processes. A proxy on control's Redis connection
-holds or cuts the commit script, so each race is placed without sleeps.
+holds or cuts the commit script, so each race is placed without sleeps. The
+shipped [slot stop program](#slot-stop-program) stops the relays in every
+committed case. Only the standby and the unreleased-slot rows use a test
+coordinator, which stops at a place where the program would continue.
 
 | Boundary | Test | Outcome |
 |---|---|---|
 | Worker stopped | `TestPublicCallAfterIdleWorkerExit` | Same generation; worker relaunched |
 | Standby relay stopped | `TestPublicCallAfterIdleStandbyRelayStop` | Same generation; standby relaunched |
 | All participants stopped, slot not marked released | `TestPublicCallAfterIdleForwardingRelayStop` | Same generation; both members relaunched |
+| Standby stopped by the stop program, create reserves before the forwarder is recorded as a target | `TestPublicCreateDuringRelayStop` | Same generation; the forwarder keeps its process, only the standby is relaunched |
+| Forwarder recorded as a target, create reserves before its stop command | `TestPublicCreateBetweenRelayTargetAndStop` | Same generation; the forwarder refuses the command, exits by itself and both members are relaunched |
+| Forwarder recorded as a target, create reserves, stop program killed before it sends the command | `TestRelayStopCrashBetweenRelayTargetAndStop` | Same generation; the forwarder exits by itself and both members are relaunched |
+| Stop program ends with status 0 under the open proposal | `TestRelayStopTerminatedUnderProposal` | Activation starts it again; it stops the slot; idle commits |
+| Stop program killed before its first store change | `TestRelayStopCrashBeforeRelaysStop` | The restarted program stops the slot; idle commits |
+| Stop program killed after both relays stopped, slot not marked released | `TestRelayStopCrashAfterRelaysStop` | The restarted program finishes the stop; idle commits |
 | Create reserves while the commit waits | `TestPublicCreateWinsImmediatelyBeforeIdleCommit` | Commit refused; control keeps its tenure |
 | Create reserves before control gets the commit reply | `TestPublicCreateImmediatelyAfterIdleCommit` | New generation and control |
 | Commit reply lost | `TestIdleCommitReplyLost` | Control rereads, exits; next call starts a new generation |
@@ -866,12 +981,31 @@ uses the same fixed addresses. Set `RELAIS_RELAY_ROLE=-standby` for each
 standby. The unit runs `relais-relay -idle-managed` with the runtime socket
 `/run/relais-relay/NAME.sock`. A managed relay takes its socket lock, then
 reads the generation from the wake hash with `HMGET`. A start that finds no
-generation or an open proposal exits with status 0 and binds nothing. Give
-the stop runtime the same socket paths. Activation starts relay units before
-worker units.
+generation or an open proposal exits with status 0 and binds nothing. Activation
+starts relay units before worker units.
 
-While a generation exists and no idle proposal is open, activation starts
-every configured worker and relay unit again about once per second. This undoes a manual
+Install the [slot stop unit template](../../deploy/local/relais-relay-stop@.service)
+beside the relay units and pass `-idle-relay-stop SLOT` to activation. The unit
+instance is the slot name, which is the relay's `-relay-lease`, `default` unless
+you set it. Put the Redis settings and one line with every member's socket in
+`/etc/relais/relay-slots/SLOT.conf`:
+
+```ini
+RELAIS_RELAY_MEMBERS=-member=/run/relais-relay/a.sock -member=/run/relais-relay/b.sock
+```
+
+List every configured member. The program does not stop a member that is
+missing here. Without `-idle-relay-stop` the relays never stop, and the
+deployment never becomes idle. If you pass it but do not install the unit,
+activation logs the error and refuses each call that has to wake the deployment. `scripts/ci/idle_stop_systemd.sh` contains a
+complete set of units and settings for one host. The `systemd idle stop` job runs
+it with the real systemd: a call connects and ends, every participant stops, and
+the next call starts them again.
+
+While a generation exists, activation starts control and every configured slot
+stop unit again about once per second. An open idle proposal does not prevent
+this, because the stop program works under one. While no proposal is open, it
+also starts every configured worker and relay unit again. This undoes a manual
 `systemctl stop relais-worker@NAME`. To stop a worker for maintenance, first
 remove its `-idle-worker NAME` flag from the activation command and restart
 the activation service. Then stop the worker unit. Restore the flag and

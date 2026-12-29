@@ -7,7 +7,6 @@ import (
 	"flag"
 	"io"
 	"os"
-	"time"
 
 	"github.com/relaishq/relais/internal/processrun"
 	"github.com/relaishq/relais/internal/relayruntime"
@@ -38,7 +37,7 @@ func runRelayStop(args []string, in io.Reader, out io.Writer) error {
 	if err := readStopJSON(f, &plan.Members); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), relayruntime.StopLimit)
 	defer cancel()
 	s, err := config.OpenOwners(ctx)
 	if err != nil {
@@ -50,6 +49,32 @@ func runRelayStop(args []string, in io.Reader, out io.Writer) error {
 		return err
 	}
 	return json.NewEncoder(out).Encode(receipts)
+}
+
+// runIdleRelayStop is the relay host's fixed stop unit. It runs beside the slot
+// members, with their user and no snapshot key, while a generation is desired.
+func runIdleRelayStop(args []string) error {
+	flags := flag.NewFlagSet("relais-control idle-relay-stop", flag.ContinueOnError)
+	var config processrun.StoreConfig
+	config.ConnectionFlags(flags)
+	slot := flags.String("slot", "default", "relay lease key shared by the slot members")
+	var members workers
+	flags.Var(&members, "member", "absolute runtime socket path of a configured slot member (repeat for every member)")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || *slot == "" || len(members) == 0 {
+		return errors.New("idle-relay-stop requires -slot and a -member for every configured slot member")
+	}
+	ctx, cancel := processrun.Context()
+	defer cancel()
+	s, err := config.OpenOwners(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = s.Close() }()
+	relayruntime.Retire(ctx, s, *slot, members)
+	return nil
 }
 
 func readStopJSON(r io.Reader, v any) error {

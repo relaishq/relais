@@ -1,0 +1,10 @@
+[Unit]
+Description=Relais idle stop of relay slot %i
+
+[Service]
+Type=exec
+User=relais
+Group=relais
+EnvironmentFile=/etc/relais/relay-slots/%i.conf
+ExecStart=/usr/local/bin/relais-control idle-relay-stop -slot=%i $RELAIS_RELAY_MEMBERS
+Restart=on-failure

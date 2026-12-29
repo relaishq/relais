@@ -236,6 +236,45 @@ func TestSignalCrashAfterIdleCommit(t *testing.T) {
 	testColdFirstCall(t, "commit-signal-crash-after")
 }
 
+// A public create reserves after the slot's stop program stopped the standby,
+// before it stops the forwarder. The store refuses the forwarder's stop. The
+// forwarder keeps its process and the slot, and only the standby relaunches.
+func TestPublicCreateDuringRelayStop(t *testing.T) {
+	testColdFirstCall(t, "commit-stop-race")
+}
+
+// The store records the forwarder as a stop target, then a public create
+// withdraws the proposal before the stop command reaches the forwarder. The
+// forwarder refuses the command, but its record fences dispatch, so it exits
+// and relaunches by itself and the call connects.
+func TestPublicCreateBetweenRelayTargetAndStop(t *testing.T) {
+	testColdFirstCall(t, "commit-stop-fenced")
+}
+
+// The same, but the stop program is killed before it sends the command.
+func TestRelayStopCrashBetweenRelayTargetAndStop(t *testing.T) {
+	testColdFirstCall(t, "commit-stop-fenced-crash")
+}
+
+// The slot's stop program ends with status 0 while the proposal is open. The
+// service manager does not restart it. Activation does, and idle commits.
+func TestRelayStopTerminatedUnderProposal(t *testing.T) {
+	testColdFirstCall(t, "commit-stop-terminated")
+}
+
+// The slot's stop program is killed before its first change reaches the store.
+// It is started again under the same proposal and idle commits.
+func TestRelayStopCrashBeforeRelaysStop(t *testing.T) {
+	testColdFirstCall(t, "commit-stop-crash-before")
+}
+
+// The slot's stop program is killed after both relays stopped and the slot's
+// tenure ended, before it marks the slot released. The restarted program
+// finishes the same stop and idle commits.
+func TestRelayStopCrashAfterRelaysStop(t *testing.T) {
+	testColdFirstCall(t, "commit-stop-crash-after")
+}
+
 // The store is blocked on activation's connection when the first public
 // create arrives, for longer than the 10 s request budget. The caller gets a
 // typed startup_unavailable within the budget. The held reservation commits
@@ -267,7 +306,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	fault := strings.HasPrefix(mode, "wake-")
 	// Commit modes stop every participant; the variants race the commit itself.
 	commit := strings.HasPrefix(mode, "commit")
-	refused := mode == "commit-before" || mode == "commit-signal-crash-before"
+	refused := mode == "commit-before" || mode == "commit-signal-crash-before" || mode == "commit-stop-race" || strings.HasPrefix(mode, "commit-stop-fenced")
 	committed := commit && !refused && mode != "commit-crash"
 	// In these modes a create reserves the next generation before the old
 	// control has exited.
@@ -334,6 +373,10 @@ func testColdFirstCall(t *testing.T, mode string) {
 				args = append(args, "-standby")
 			}
 			units["relais-relay@"+name+".service"] = &idleUnit{args: args}
+		}
+		if commit {
+			units[relayStopUnit] = &idleUnit{args: []string{filepath.Join(dir, "relais-control"), "idle-relay-stop", "-slot=default",
+				"-member=" + filepath.Join(relaySockets, "a"), "-member=" + filepath.Join(relaySockets, "b")}}
 		}
 	} else {
 		relay = start("relay", filepath.Join(dir, "relais-relay"), "-http", "127.0.0.1:0", "-media", "127.0.0.1:0", "-leg", "127.0.0.1:0")
@@ -440,6 +483,26 @@ func testColdFirstCall(t *testing.T, mode string) {
 		proxy := newCommitProxy(t, addr, hook)
 		controlEnv = append(slices.Clone(env), "RELAIS_REDIS_ADDR="+proxy.Addr())
 	}
+	// The slot's first stop program reaches Redis through a proxy that holds
+	// one of its commands, by default its first change. The test then places
+	// its action and releases the proxy or ends the program.
+	atStop := make(chan []string, 1)
+	var stopProxy *commitProxy
+	if commit {
+		stopHook := commitHook{held: atStop, applied: strings.HasPrefix(mode, "commit-stop-fenced")}
+		switch {
+		case mode == "commit-stop-race" || stopHook.applied:
+			// A receipt request names the member's epoch before the last
+			// argument. Only the forwarder has one.
+			stopHook.match = func(args []string) bool { return slices.Contains(args, "prepare") && args[len(args)-2] != "0" }
+		case mode == "commit-stop-crash-after":
+			stopHook.match = func(args []string) bool { return slices.Contains(args, "complete") }
+		default:
+			stopHook.match = func(args []string) bool { return slices.Contains(args, "freeze") }
+		}
+		stopProxy = newCommitProxy(t, addr, stopHook)
+		units[relayStopUnit].firstEnv = []string{"RELAIS_REDIS_ADDR=" + stopProxy.Addr()}
+	}
 	// storeProxy stands for the store in the store fault modes. Before a
 	// cold wake reserves, only activation uses the store; once it has
 	// reserved, control does too.
@@ -502,13 +565,10 @@ func testColdFirstCall(t *testing.T, mode string) {
 					return
 				}
 			}
-			child, err := manager.Start(dir, fmt.Sprintf("%s-%d", r.URL.Path[1:], unit.starts), env, unit.args...)
-			if err != nil {
+			if err := unit.start(manager, dir, r.URL.Path[1:], env); err != nil {
 				http.Error(w, "unit start failed", http.StatusServiceUnavailable)
 				return
 			}
-			unit.child = child
-			unit.starts++
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -568,6 +628,9 @@ func testColdFirstCall(t *testing.T, mode string) {
 	}
 	if relayIdle {
 		activateArgs = append(activateArgs, "-idle-relay=a", "-idle-relay=b")
+		if commit {
+			activateArgs = append(activateArgs, "-idle-relay-stop=default")
+		}
 	}
 	startActivation := func(name string) *clusterprocess.Child {
 		launcher := t.TempDir()
@@ -771,6 +834,15 @@ done
 		mediaCtx = dialCtx
 	}
 	require.NoError(t, call.SendMedia(mediaCtx, 300*time.Millisecond))
+	// Record what is about to stop.
+	var serving servingState
+	if idle {
+		serving = readServingState(t, ctx, admin, prefix)
+	}
+	var relays []stoppedRelay
+	if commit {
+		relays = relayMembers(t, relaySockets, unitAt)
+	}
 	report, err := call.Hangup(ctx)
 	require.NoError(t, err)
 	require.Len(t, report.Tracks, 1)
@@ -819,19 +891,11 @@ done
 			}
 			require.True(t, admin.HExists(ctx, retirement, "worker:1").Val())
 		}
-		generation, err := admin.HGet(ctx, wakeHash, "generation").Result()
-		require.NoError(t, err)
+		generation := serving.generation
 		// The stop control sent this worker, with control's authority then.
 		var retired mediaworker.IdleWorkerRecord
 		require.NoError(t, json.Unmarshal([]byte(admin.HGet(ctx, prefix+"control:{control}", "record:idle-worker:0").Val()), &retired))
-		lease := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
-		holder, ok := lease[0].(string)
-		require.True(t, ok, "control holder")
-		epoch, ok := lease[1].(string)
-		require.True(t, ok, "control epoch")
-		authority, err := strconv.ParseUint(epoch, 10, 64)
-		require.NoError(t, err)
-		lateWorkerStop := mediaworker.IdleWorkerCommand{Target: retired.Target, Authority: sessionstore.ControlLease{Holder: holder, Epoch: authority}}
+		lateWorkerStop := mediaworker.IdleWorkerCommand{Target: retired.Target, Authority: serving.control}
 		// Deliver an already queued start after the old unit has exited. It
 		// must exit without binding either retained address under this proposal.
 		stale, err := manager.Start(dir, "delayed-start", env, workerArgs...)
@@ -870,8 +934,62 @@ done
 		var stopped []stoppedRelay
 		var plan relayruntime.Slot
 		if relayIdle {
-			stopped, plan = stopIdleRelays(t, addr, prefix, relaySockets, mode, unitAt)
-			require.True(t, admin.HExists(ctx, retirement, "relay:default").Val())
+			if commit {
+				stopper, count := unitAt(relayStopUnit)
+				require.Equal(t, 1, count)
+				receive(t, atStop)
+				// Activation can start an ended program at once, so each mode
+				// checks the state of the held command first.
+				end := func(signal syscall.Signal) {
+					require.NoError(t, stopper.Signal(signal))
+					<-stopper.Done()
+				}
+				switch mode {
+				case "commit-stop-race", "commit-stop-fenced", "commit-stop-fenced-crash":
+					stopped, plan = joinedRelays(t, ctx, admin, prefix, relays, serving)
+					require.Len(t, stopped, 1, "only the standby stopped")
+					var targets map[string]string
+					// The call's relaunch clears this fence again.
+					require.NoError(t, json.Unmarshal([]byte(admin.HGet(ctx, retirement, "relay:default").Val()), &targets))
+					if mode == "commit-stop-race" {
+						require.NotContains(t, targets, plan.Forwarder)
+					} else {
+						require.Contains(t, targets, plan.Forwarder)
+						stopped = relays // The forwarder must relaunch too.
+					}
+					dialNext()
+					sequence := strconv.FormatUint(plan.Sequence, 10)
+					require.Eventually(t, func() bool { return admin.HGet(ctx, wakeHash, "sequence").Val() != sequence }, 10*time.Second, 5*time.Millisecond)
+					if mode == "commit-stop-fenced-crash" {
+						end(syscall.SIGKILL)
+					} else {
+						stopProxy.release(t)
+					}
+				case "commit-stop-terminated":
+					end(syscall.SIGTERM)
+					require.NoError(t, stopper.Err())
+				case "commit-stop-crash-before":
+					require.Zero(t, admin.Exists(ctx, prefix+"control:{control}:idle-relays").Val(), "nothing was frozen")
+					end(syscall.SIGKILL)
+				case "commit-stop-crash-after":
+					stopped, _ = joinedRelays(t, ctx, admin, prefix, relays, serving)
+					require.Len(t, stopped, 2, "both relays stopped")
+					require.False(t, relaySlotReleased(ctx, admin, prefix))
+					end(syscall.SIGKILL)
+				default:
+					stopProxy.release(t)
+				}
+				if !strings.HasPrefix(mode, "commit-stop-fenced") && mode != "commit-stop-race" {
+					// Activation starts an ended program again.
+					require.Eventually(t, func() bool { return relaySlotReleased(ctx, admin, prefix) }, 20*time.Second, 5*time.Millisecond, "the shipped program stopped the slot")
+					stopped, plan = joinedRelays(t, ctx, admin, prefix, relays, serving)
+					require.Len(t, stopped, 2)
+					require.True(t, admin.HExists(ctx, retirement, "relay:default").Val())
+				}
+			} else {
+				stopped, plan = stopIdleRelays(t, addr, prefix, relaySockets, mode, unitAt)
+				require.True(t, admin.HExists(ctx, retirement, "relay:default").Val())
+			}
 		}
 		unitMu.Lock()
 		firstControl := controls[generation]
@@ -1008,6 +1126,11 @@ done
 			if mode != "commit-crash-after" && mode != "commit-crash-restart" {
 				participants = append(participants, firstControl)
 			}
+			if !raced {
+				// Its next poll can read a raced create's generation instead.
+				stopper, _ := unitAt(relayStopUnit)
+				participants = append(participants, stopper)
+			}
 			for _, child := range participants {
 				select {
 				case <-child.Done():
@@ -1109,6 +1232,31 @@ done
 			require.NoError(t, member.child.Err())
 			require.NotEqual(t, member.instance, runtimeInstance(t, member.socket))
 		}
+		if mode == "commit-stop-race" {
+			for _, member := range relays {
+				if member.instance != plan.Forwarder {
+					continue
+				}
+				child, count := unitAt(member.unit)
+				require.Equal(t, 1, count)
+				require.Equal(t, member.child.PID(), child.PID())
+				require.False(t, exited(child), "the forwarder kept serving")
+			}
+		}
+		if commit {
+			// One stop program serves each generation.
+			want := 1
+			if strings.Contains(mode, "crash") && strings.HasPrefix(mode, "commit-stop-") || mode == "commit-stop-terminated" {
+				want++
+			}
+			if committed {
+				want++
+			}
+			require.Eventually(t, func() bool {
+				child, count := unitAt(relayStopUnit)
+				return !exited(child) && (raced || count == want)
+			}, 10*time.Second, 20*time.Millisecond, "the next idle has a stop program")
+		}
 		if commit {
 			// One authoritative controller: a commit or a crash hands control
 			// to exactly one successor tenure; a refused commit keeps it.
@@ -1196,15 +1344,104 @@ done
 	require.Equal(t, []string{"generation"}, admin.HKeys(ctx, wakeHash).Val(), "control settled the wake")
 }
 
+const relayStopUnit = "relais-relay-stop@default.service"
+
 type idleUnit struct {
-	args   []string
-	child  *clusterprocess.Child
-	starts int
+	args []string
+	// firstEnv applies only to the unit's first process.
+	firstEnv []string
+	child    *clusterprocess.Child
+	starts   int
+}
+
+func (u *idleUnit) start(manager *clusterprocess.Manager, dir, name string, env []string) error {
+	if u.starts == 0 {
+		env = append(slices.Clone(env), u.firstEnv...)
+	}
+	child, err := manager.Start(dir, fmt.Sprintf("%s-%d", name, u.starts), env, u.args...)
+	if err == nil {
+		u.child = child
+		u.starts++
+	}
+	return err
+}
+
+// servingState is the generation and control tenure that served the first call.
+type servingState struct {
+	generation string
+	control    sessionstore.ControlLease
+}
+
+func readServingState(t *testing.T, ctx context.Context, admin *redis.Client, prefix string) servingState {
+	t.Helper()
+	generation, err := admin.HGet(ctx, prefix+"control:{control}:wake", "generation").Result()
+	require.NoError(t, err)
+	lease := admin.HMGet(ctx, prefix+"control:{control}", "holder", "epoch").Val()
+	holder, ok := lease[0].(string)
+	require.True(t, ok, "control holder")
+	epoch, ok := lease[1].(string)
+	require.True(t, ok, "control epoch")
+	authority, err := strconv.ParseUint(epoch, 10, 64)
+	require.NoError(t, err)
+	return servingState{generation, sessionstore.ControlLease{Holder: holder, Epoch: authority}}
 }
 
 type stoppedRelay struct {
 	unit, socket, instance string
 	child                  *clusterprocess.Child
+}
+
+func relayMembers(t *testing.T, sockets string, unitAt func(string) (*clusterprocess.Child, int)) []stoppedRelay {
+	t.Helper()
+	var members []stoppedRelay
+	for _, name := range []string{"a", "b"} {
+		member := stoppedRelay{unit: "relais-relay@" + name + ".service", socket: filepath.Join(sockets, name)}
+		member.child, _ = unitAt(member.unit)
+		member.instance = runtimeInstance(t, member.socket)
+		members = append(members, member)
+	}
+	return members
+}
+
+func relaySlotReleased(ctx context.Context, admin *redis.Client, prefix string) bool {
+	var state struct {
+		Released bool `json:"released"`
+	}
+	raw := admin.HGet(ctx, prefix+"control:{control}:idle-relays", "state:default").Val()
+	return json.Unmarshal([]byte(raw), &state) == nil && state.Released
+}
+
+// joinedRelays returns the members that joined the stop program's stop, and
+// the plan that the program derived.
+func joinedRelays(t *testing.T, ctx context.Context, admin *redis.Client, prefix string, relays []stoppedRelay, serving servingState) ([]stoppedRelay, relayruntime.Slot) {
+	t.Helper()
+	fields := admin.HGetAll(ctx, prefix+"control:{control}:idle-relays").Val()
+	require.Equal(t, serving.generation, fields["generation"])
+	plan := relayruntime.Slot{Slot: "default", Generation: serving.generation, Control: serving.control}
+	var err error
+	plan.Sequence, err = strconv.ParseUint(fields["sequence"], 10, 64)
+	require.NoError(t, err)
+	var roster map[string]string
+	require.NoError(t, json.Unmarshal([]byte(fields["roster:default"]), &roster))
+	var state struct {
+		Joined map[string]bool `json:"joined"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(fields["state:default"]), &state))
+	require.Len(t, roster, len(relays), "the exact roster")
+	var members []stoppedRelay
+	for _, relay := range relays {
+		epoch, err := strconv.ParseUint(roster[relay.instance], 10, 64)
+		require.NoError(t, err, "%s is in the frozen roster", relay.unit)
+		if epoch != 0 {
+			plan.Forwarder, plan.Epoch = relay.instance, epoch
+		}
+		if state.Joined[relay.instance] {
+			members = append(members, relay)
+		}
+	}
+	require.NotEmpty(t, plan.Forwarder)
+	require.Len(t, state.Joined, len(members), "one receipt per stopped member and no other")
+	return members, plan
 }
 
 func runtimeInstance(t *testing.T, socket string) string {
@@ -1246,7 +1483,8 @@ func (s skipForwarder) PrepareRelayIdleStop(ctx context.Context, guard sessionst
 	return s.Redis.PrepareRelayIdleStop(ctx, guard, r)
 }
 
-// stopIdleRelays plays the same-host runtime under control's open proposal.
+// stopIdleRelays plays the slot's stop program under control's open proposal
+// and interrupts it at a place where the shipped program would continue.
 // It returns the members that joined their stop.
 func stopIdleRelays(t *testing.T, addr, prefix, sockets, mode string, unitAt func(string) (*clusterprocess.Child, int)) ([]stoppedRelay, relayruntime.Slot) {
 	forwarder := mode != "retire-standby"
@@ -1269,25 +1507,17 @@ func stopIdleRelays(t *testing.T, addr, prefix, sockets, mode string, unitAt fun
 	require.NoError(t, err)
 	plan := relayruntime.Slot{Slot: "default", Generation: gate[0].(string), Sequence: sequence, Control: guard, Forwarder: lease.Forwarder.Owner, Epoch: lease.Epoch}
 	var members []stoppedRelay
-	for _, name := range []string{"a", "b"} {
-		socket := filepath.Join(sockets, name)
-		child, _ := unitAt("relais-relay@" + name + ".service")
-		member := stoppedRelay{unit: "relais-relay@" + name + ".service", socket: socket, instance: runtimeInstance(t, socket), child: child}
-		plan.Members = append(plan.Members, relayruntime.Member{Instance: member.instance, Socket: socket})
+	for _, member := range relayMembers(t, sockets, unitAt) {
+		plan.Members = append(plan.Members, relayruntime.Member{Instance: member.instance, Socket: member.socket})
 		if forwarder || member.instance != lease.Forwarder.Owner {
 			members = append(members, member)
 		}
 	}
 	require.Len(t, members, map[bool]int{true: 2, false: 1}[forwarder])
-	switch {
-	case strings.HasPrefix(mode, "commit"):
-		receipts, err := relayruntime.StopSlot(ctx, db, plan)
-		require.NoError(t, err)
-		require.Len(t, receipts, 2)
-	case mode == "retire-forwarder":
+	if forwarder {
 		_, err = relayruntime.StopSlot(ctx, skipComplete{db}, plan)
 		require.ErrorIs(t, err, errNotCompleted)
-	default:
+	} else {
 		_, err = relayruntime.StopSlot(ctx, skipForwarder{db, lease.Forwarder.Owner}, plan)
 		require.ErrorIs(t, err, errInterrupted)
 	}

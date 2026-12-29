@@ -81,10 +81,13 @@ type workerIdleReceipt struct {
 	Confirmed bool `json:"confirmed"`
 }
 
-func (m *Memory) workerRetiredLocked(name, generation string, sequence uint64) bool {
+func workerRetired(raw []byte, generation string, sequence uint64) bool {
 	var r workerIdleReceipt
-	raw := m.controlRecords["idle-worker:"+name]
 	return raw != nil && json.Unmarshal(raw, &r) == nil && r.Confirmed && r.Target.Generation == generation && r.Target.Sequence == sequence
+}
+
+func (m *Memory) workerRetiredLocked(name, generation string, sequence uint64) bool {
+	return workerRetired(m.controlRecords["idle-worker:"+name], generation, sequence)
 }
 
 func (m *Memory) CommitIdle(ctx context.Context, guard ControlLease, c IdleCommit) (bool, error) {

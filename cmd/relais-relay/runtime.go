@@ -19,6 +19,7 @@ import (
 var (
 	errRuntimeStop = errors.New("runtime stopped forwarder")
 	errLaunchGate  = errors.New("launch gate closed")
+	errRelaunch    = errors.New("runtime relaunches a withdrawn stop target")
 )
 
 type runtimeStore interface {
@@ -28,6 +29,10 @@ type runtimeStore interface {
 
 // Superseded joined members exit within this interval so the runtime can relaunch them.
 const supersededPoll = 250 * time.Millisecond
+
+// A withdrawn target that never accepted its stop exits within this interval.
+// It fences new calls meanwhile, so the interval is part of the next call's setup.
+const withdrawnPoll = time.Second
 
 // One runtime socket per process. Requests are serialized. The relay's shutdown path
 // publishes joined after its packet sockets and lease work have stopped.
@@ -80,7 +85,31 @@ func newRuntimeMember(parent context.Context, path, slot, instance, generation s
 	}
 	go m.serve()
 	go m.recordRejoin(predecessors)
+	go m.watchWithdrawn()
 	return m, nil
+}
+
+// watchWithdrawn ends a member whose stop was recorded but never accepted
+// before its proposal was withdrawn: the command was refused, or its sender
+// died. The record fences every dispatch from before the withdrawal until a
+// fresh process at this socket replaces this one, so no call can be here, also
+// if this member has since taken over the slot. Only an exit clears the fence.
+func (m *runtimeMember) watchWithdrawn() {
+	tick := time.NewTicker(withdrawnPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-m.run.Done():
+			return
+		case <-tick.C:
+		}
+		// An unknown result keeps the member running until the next read.
+		if withdrawn, err := m.store.RelayStopWithdrawn(m.run, m.id.Slot, m.id.Instance); err == nil && withdrawn {
+			log.Printf("relay runtime stop withdrawn before it was accepted; exiting for relaunch")
+			m.cancel(errRelaunch)
+			return
+		}
+	}
 }
 
 // recordRejoin attests that a stopped target at this socket was replaced.
@@ -211,6 +240,9 @@ func (m *runtimeMember) finish(err error) error {
 		_ = m.listener.Close()
 		<-m.done
 	}()
+	if errors.Is(context.Cause(m.run), errRelaunch) {
+		return nil
+	}
 	if errors.Is(err, relaylease.ErrObservationStopped) || err == nil && errors.Is(context.Cause(m.run), errRuntimeStop) {
 		// The actual role has joined. Publish even if the socket already timed out.
 		// The accepted command happens-before this join via stopObserving or cancel.

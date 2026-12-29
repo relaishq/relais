@@ -40,6 +40,11 @@ type RelayIdleStore interface {
 type RelayIdleMember interface {
 	CheckRelayIdleMember(context.Context, RelayIdleReceipt) error
 	RecordRelayIdleReceipt(context.Context, RelayIdleReceipt) error
+	// RelayStopWithdrawn reports whether the instance is a recorded stop target
+	// while no proposal is open. It stays true until that process exits: only
+	// its successor's evidence clears the record, and the record refuses both
+	// dispatch and a new proposal.
+	RelayStopWithdrawn(ctx context.Context, slot, instance string) (bool, error)
 }
 
 const (
@@ -157,6 +162,13 @@ func (m *Memory) CheckRelayIdleMember(ctx context.Context, r RelayIdleReceipt) e
 
 func (m *Memory) RecordRelayIdleReceipt(ctx context.Context, r RelayIdleReceipt) error {
 	return m.relayIdleMember(ctx, nil, r, true)
+}
+
+func (m *Memory) RelayStopWithdrawn(ctx context.Context, slot, instance string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, target := m.relayTargetsLocked(slot)[instance]
+	return target && !m.idleProposed, ctx.Err()
 }
 
 func (m *Memory) relayIdleMember(ctx context.Context, guard *ControlLease, r RelayIdleReceipt, record bool) error {
