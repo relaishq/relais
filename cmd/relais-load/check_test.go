@@ -10,7 +10,6 @@ import (
 	"encoding/pem"
 	"io"
 	"log"
-	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -682,14 +681,13 @@ func TestCheckHangsUpAfterCreateFailure(t *testing.T) {
 }
 
 // coldFront is signaling of a deployment that starts. It gives each create the
-// next answer: "proxy" makes the call or repeats its answer, "lost" does the
-// same and closes the connection, "silent" never answers, and any other word is
-// a refusal with that code. The last answer repeats.
+// next answer: "proxy" makes the call, "lost" makes it and closes the connection,
+// "silent" never answers, and any other word is a refusal with that code. The
+// last answer repeats.
 type coldFront struct {
 	*checkFront
 	id      string
 	answers []string
-	answer  *httptest.ResponseRecorder // of the one call
 
 	bodies, ids []string // of each create
 }
@@ -707,24 +705,17 @@ func startColdFront(t *testing.T, opts callharness.Options, answers ...string) *
 		answer := c.answers[min(len(c.ids), len(c.answers)-1)]
 		c.bodies, c.ids = append(c.bodies, string(body)), append(c.ids, r.Header.Get(checkRequestID))
 		f.mu.Unlock()
-		if answer == "silent" {
+		switch answer {
+		case "proxy":
+			return false
+		case "silent":
 			<-r.Context().Done()
 			return true
-		}
-		if answer == "proxy" || answer == "lost" {
-			if c.answer == nil {
-				c.answer = httptest.NewRecorder()
-				proxy.ServeHTTP(c.answer, r)
+		case "lost":
+			proxy.ServeHTTP(httptest.NewRecorder(), r)
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
 			}
-			if answer == "lost" {
-				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
-					_ = conn.Close()
-				}
-				return true
-			}
-			maps.Copy(w.Header(), c.answer.Header())
-			w.WriteHeader(c.answer.Code)
-			_, _ = w.Write(c.answer.Body.Bytes())
 			return true
 		}
 		status := map[string]int{"unauthorized": http.StatusUnauthorized, "create_expired": http.StatusConflict, "gateway": http.StatusBadGateway}[answer]
@@ -771,7 +762,7 @@ func TestCheckColdStart(t *testing.T) {
 	// The agent speaks before it echoes. Its own words are no echo.
 	t.Run("counts only an echo", func(t *testing.T) {
 		f := startColdFront(t, callharness.Options{Agent: func(string) mediaworker.AgentConfig {
-			return mediaworker.AgentConfig{Factory: func(string) agent.Agent { return &checkAgent{reply: []byte{0xf8, 0xff, 0xfe}, echoAfter: 15} }}
+			return mediaworker.AgentConfig{Factory: func(string) agent.Agent { return &checkAgent{reply: []byte{0xf8, 0xff, 0xfe}, echoAfter: 20} }}
 		}}, "proxy")
 		result, code := f.check(t, expectEcho, flag)
 		require.Equal(t, 0, code, "%+v", result)
@@ -810,7 +801,6 @@ func TestCheckColdStart(t *testing.T) {
 	}{
 		{"pending", "unknown_call", []string{"pending"}, http.StatusServiceUnavailable},
 		{"startup_unavailable", "not_needed", []string{"startup_unavailable"}, http.StatusServiceUnavailable},
-		{"no reply", "unknown_call", []string{"startup_unavailable", "silent"}, 0},
 	} {
 		t.Run(tc.name+" until the ID expires", func(t *testing.T) {
 			var end atomic.Value
@@ -840,22 +830,36 @@ func TestCheckColdStart(t *testing.T) {
 		require.Equal(t, "unknown_call", result.Hangup)
 		require.Equal(t, []string{""}, f.ids, "without the ID a second create is a second call")
 	})
-	for _, lost := range []string{"lost", "silent"} {
-		t.Run(lost+" reply to a repeat", func(t *testing.T) {
-			f := startColdFront(t, callharness.Options{}, "pending", lost, "proxy")
-			f.env.limits.create = 2 * time.Second
+	for answer, reason := range map[string]string{"lost": "no_reply", "silent": "timeout"} {
+		t.Run(answer+" reply to a repeat", func(t *testing.T) {
+			f := startColdFront(t, callharness.Options{}, "startup_unavailable", answer, "proxy")
+			f.env.limits.create, f.env.limits.hangup = 2*time.Second, 200*time.Millisecond
 			result, code := f.check(t, expectEcho, flag)
-			require.Equal(t, 0, code, "%+v", result)
-			require.Equal(t, 3, result.CreateAttempts)
-			require.Equal(t, "done", result.Hangup)
-			require.Equal(t, 1, f.deletes)
-			f.requireOneCreate(t, 3)
+			require.Equal(t, 1, code, "%+v", result)
+			require.Equal(t, reason, result.Reason)
+			require.Zero(t, result.HTTPStatus)
+			require.Equal(t, "unknown_call", result.Hangup)
+			require.Equal(t, 2, result.CreateAttempts)
+			require.Len(t, f.ids, 2)
 		})
 	}
 	t.Run("interrupted", func(t *testing.T) {
-		ctx, interrupt := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+		ctx, interrupt := context.WithCancel(t.Context())
 		defer interrupt()
 		f := startColdFront(t, callharness.Options{}, "pending")
+		// The answer sits on the wire or the pause has begun: no other create follows.
+		time.AfterFunc(0, func() {
+			for ctx.Err() == nil {
+				f.mu.Lock()
+				creates := len(f.ids)
+				f.mu.Unlock()
+				if creates > 0 {
+					time.Sleep(checkPause / 2)
+					interrupt()
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
 		c := &checker{env: f.env, result: checkResult{MS: map[string]int64{}}}
 		require.NoError(t, c.configure([]string{flag, "-signaling=" + f.url, "-bearer-token-file=" + checkTokenFile(t)}, io.Discard))
 		started := time.Now()
@@ -865,6 +869,7 @@ func TestCheckColdStart(t *testing.T) {
 		require.Equal(t, stepCreate, c.result.Step)
 		require.Equal(t, "interrupted", c.result.Reason)
 		require.Equal(t, "unknown_call", c.result.Hangup)
+		require.Equal(t, 1, c.result.CreateAttempts)
 	})
 	t.Run("without the flag", func(t *testing.T) {
 		f := startColdFront(t, callharness.Options{}, "pending", "proxy")

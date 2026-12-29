@@ -484,6 +484,7 @@ type coldCheck struct {
 	Hangup         string `json:"hangup"`
 	CreateAttempts int    `json:"create_attempts"`
 	CallerWaitMS   int64  `json:"caller_wait_ms"`
+	exit           int
 }
 
 // check places one test call with relais-load check -cold-start.
@@ -497,9 +498,9 @@ func (d *twoHosts) check() coldCheck {
 	require.NoError(d.t, os.WriteFile(token, []byte(testToken), 0600))
 	command := exec.CommandContext(d.ctx, load, "check", "-cold-start", "-signaling="+d.harness.SignalingURL(),
 		"-signaling-cert="+filepath.Join(d.dir, "signal.pem"), "-bearer-token-file="+token)
-	out, _ = command.Output() // the line has the outcome
+	out, _ = command.Output() // the exit code has the error
 	d.t.Logf("%s", out)
-	var result coldCheck
+	result := coldCheck{exit: command.ProcessState.ExitCode()}
 	require.NoError(d.t, json.Unmarshal(out, &result), "%s", out)
 	return result
 }
@@ -556,7 +557,10 @@ func TestCheckEndsWhenMediaHostNeverStarts(t *testing.T) {
 	t.Parallel()
 	d := startTwoHosts(t)
 	d.hostStart = func() string { return "0" }
+	started := time.Now()
 	result := d.check()
+	require.GreaterOrEqual(t, time.Since(started), 55*time.Second, "the check used the lifetime of the ID")
+	require.Equal(t, 1, result.exit)
 	require.Equal(t, "fail", result.Result, "%+v", result)
 	require.Equal(t, "create", result.Step)
 	require.Equal(t, "timeout", result.Reason)

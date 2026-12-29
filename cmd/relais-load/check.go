@@ -614,52 +614,41 @@ func (x *checkExchange) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // createRepeatedly sends the identical create again while signaling answers
-// that the deployment starts, or when the reply to a repeat is lost. The
-// request ID binds all of them to at most one call. A first create that gets
-// no reply has no ID, and a second one could make a second call.
+// that the deployment starts. The request ID binds all of them to at most one
+// call. A lost reply ends the attempts: it is a fault that the check must show.
 func (x *checkExchange) createRepeatedly(req *http.Request) (*http.Response, error) {
-	id := ""
 	for {
 		x.attempts++
 		resp, err := x.create(req)
-		refusal := x.refused()
-		if id == "" && err == nil {
-			id = resp.Header.Get(checkRequestID)
+		if err != nil {
+			return nil, err
 		}
-		lost := err != nil && refusal.reason == ""
-		expired := refusal.code == "create_expired"
-		// While a host boots, the first answer can be either of the two codes.
-		if id == "" || !lost && !expired && refusal.code != "pending" && refusal.code != "startup_unavailable" {
-			return resp, err
+		if req.Header.Get(checkRequestID) == "" {
+			req = req.Clone(req.Context())
+			req.Header.Set(checkRequestID, resp.Header.Get(checkRequestID))
+		}
+		code := x.refused().code
+		expired := code == "create_expired"
+		// While a host boots, the answer can be either of the two codes.
+		if req.Header.Get(checkRequestID) == "" || !expired && code != "pending" && code != "startup_unavailable" {
+			return resp, nil
 		}
 		// Signaling issued the ID after it got the first create, so the ID
 		// lives a little longer than this.
 		if expired || time.Since(x.first)+checkPause >= x.repeat {
-			if !lost {
-				x.mu.Lock()
-				x.refusal.reason = "timeout"
-				x.mu.Unlock()
-			}
-			return resp, err
+			x.mu.Lock()
+			x.refusal.reason = "timeout"
+			x.mu.Unlock()
+			return resp, nil
 		}
 		select {
 		case <-req.Context().Done():
 			return nil, req.Context().Err()
 		case <-time.After(checkPause):
 		}
-		// End an attempt that timed out, so that its reply cannot mix with the next.
-		x.mu.Lock()
-		cancel, known := x.cancel, x.known
-		x.mu.Unlock()
-		cancel()
-		<-known
-		body, err := req.GetBody()
-		if err != nil {
+		if req.Body, err = req.GetBody(); err != nil {
 			return nil, err
 		}
-		req = req.Clone(req.Context())
-		req.Body = body
-		req.Header.Set(checkRequestID, id)
 		x.enter(stepConnect) // an open connection goes on to create at once
 	}
 }

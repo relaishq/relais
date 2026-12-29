@@ -54,15 +54,14 @@ on: the check would then wait for a deployment that should answer at once.
 
 With the flag, the check does what a [caller must do](api_reference.md#cold-call-fallback).
 It repeats the identical create with the same `Relais-Request-ID` while signaling answers
-`startup_unavailable` or `pending`, one second after each answer. It also repeats when the
-reply to a repeat is lost, because the ID allows at most one call. It does not repeat
-when the first create gets no reply: without the ID, a second create could make a second
-call. Every other answer ends the attempts.
+`startup_unavailable` or `pending`, one second after each answer. The ID allows at most
+one call. Every other answer ends the attempts, and a lost reply does too: the check must
+show that fault.
 
-The ID lives for 60 s, and the check starts no attempt after that. If the deployment
-still starts then, the check fails (exit code 1) with `"step":"create","reason":"timeout"` and
-the `http_status` of the last answer. The host can still come up later. No call waits
-for it.
+The ID lives for 60 s, and the check repeats the create only in that time. The last attempt
+can end some seconds later. If the deployment still starts then, the check fails (exit code
+1) with `"step":"create","reason":"timeout"` and the `http_status` of the last answer. The host
+can still come up later.
 
 The result line gets two more fields:
 
