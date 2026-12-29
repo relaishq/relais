@@ -195,7 +195,9 @@ func testRestrictedIdleRelayStop(t *testing.T, config storage.RedisConfig, admin
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, restricted.Close()) })
 	_, err = restricted.ClaimControl(ctx, "relay-host", time.Second)
-	require.ErrorContains(t, err, "can't run this command or subcommand")
+	require.Error(t, err)
+	// Redis and Valkey word an ACL refusal inside a script differently.
+	require.Regexp(t, "can't run this command or subcommand|ACL failure in script", err.Error())
 	options, err := config.ConnectionOptions()
 	require.NoError(t, err)
 	raw := redis.NewUniversalClient(options)

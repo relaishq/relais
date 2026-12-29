@@ -214,10 +214,11 @@ For the last two the media host is a role of its own on the same runner and is o
 first. The host start unit starts that role after 14 s, and the poweroff unit stops
 it after its linger time. Each call must start control before the media host, and
 the job checks which units the media host's user cannot start or stop.
-After each call every participant must stop with status 0 and the store must
-receive no command for 10 s. The journal must hold a clean exit of each process
-of each round and no failed one. PRs that change those units, activation, the
-media host program or the relay stop run the workflow too.
+After each call every participant must stop cleanly and the store must
+receive no command for 10 s. The journal must hold a clean exit of the process
+of every participant that ran after each call, and no failed exit at all. PRs
+that change those units, activation, the media host program or the relay stop run
+the workflow too.
 
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
 and manual runs. It uses the Chrome already supplied by `ubuntu-24.04`,

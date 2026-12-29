@@ -20,7 +20,8 @@ fail() {
 }
 store() { redis-cli -p "$redis_port" "$@"; }
 commands() { store info stats | sed -n 's/^total_commands_processed:\([0-9]*\).*/\1/p'; }
-# clean reads systemd's record that unit $1 exited with status 0 from $journal.
+# clean reads systemd's record that unit $1 stopped cleanly from $journal: status 0,
+# or a stop signal such as SIGTERM, which this script never sends.
 clean() { grep -qF "$1.service: Deactivated successfully." <<<"$journal"; }
 # running lists the given units that have not stopped cleanly.
 running() {
@@ -201,7 +202,7 @@ round() {
 	[ "$(($(commands) - before))" = 1 ] || fail "the stopped deployment used the store"
 	left=$(running "${units[@]}")
 	[ -z "$left" ] || fail "started without a call: $left"
-	# Each process of this round needs its own record of an exit with status 0.
+	# Each process sampled in this round needs its own record of a clean exit.
 	sudo journalctl --sync
 	for i in "${!units[@]}"; do
 		journal=$(sudo journalctl "INVOCATION_ID=${processes[$i]}" --output=cat)
@@ -272,8 +273,9 @@ for refused in 'start relais-host@media.service' 'start media-boot.service' 'sto
 	grep -qiE 'authentication required|access denied' <<<"$answer" || fail "$refused failed for another reason: $answer"
 done
 journal=$(sudo journalctl --unit='relais-*' --output=cat)
-# systemd logs this line only for a crash or a nonzero status.
+# systemd logs this line for a crash or a nonzero status, also of a process
+# that was not sampled.
 if grep 'Main process exited' <<<"$journal"; then
-	fail "a participant did not exit with status 0"
+	fail "a participant did not exit cleanly"
 fi
 echo "PASS: four calls, four committed idle stops, two poweroffs"

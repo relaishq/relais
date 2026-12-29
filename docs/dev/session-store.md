@@ -681,15 +681,15 @@ runtime-enabled relay therefore reads its own target once per second. If it is
 a target and no proposal is open, it exits with status 0. Activation starts it
 again, and the new process records the evidence. A relay with a runtime socket
 therefore needs activation, or another supervisor that starts it again after
-status 0. A v0.8.0 relay does not make this read: upgrade both slot members
+status 0. A v0.8.0 relay does not make this read: upgrade every slot member
 before you enable the slot stop unit. The fence keeps new calls
 pending until then. While a relay runs, this read is one store command per
 second. A stopped relay makes none.
 
 This exit cannot end a call while the store keeps its acknowledged writes. A
 failover that loses the target is the limit that
-[ADR 0017](../adr/0017-scale-to-zero-store-and-control.md) accepts for the weaker
-store profile.
+[ADR 0017](../adr/0017-scale-to-zero-store-and-control.md) accepts for a store
+with the weaker guarantee level.
 
 - The store records a target only under the open proposal. A proposal opens
   only with no reservation, membership or unfinished cleanup. A create whose
@@ -1003,8 +1003,9 @@ RELAIS_RELAY_MEMBERS=-member=/var/lib/relais-relay/a.sock -member=/var/lib/relai
 List every configured member. The program does not stop a member that is
 missing here. Without `-idle-relay-stop` the relays never stop, and the
 deployment never becomes idle. If you pass it but do not install the unit,
-activation logs the error and refuses calls. `scripts/ci/idle_stop_systemd.sh` contains a
-complete set of units and settings. The `systemd idle stop` job runs
+activation logs the error and refuses each call that has to wake the deployment.
+`scripts/ci/idle_stop_systemd.sh` contains a complete set of units and settings.
+The `systemd idle stop` job runs
 it with the real systemd: a call connects and ends, every participant stops, and
 the next call starts them again. It does this for one host, and then for the
 [two-host layout](#media-host-that-can-be-off).
