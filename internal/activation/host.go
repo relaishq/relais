@@ -12,7 +12,6 @@ import (
 const (
 	hostAttempt  = 2 * time.Second
 	hostPoll     = time.Second
-	poweroffTime = time.Minute
 	poweroffUnit = "relais-poweroff.service"
 )
 
@@ -67,11 +66,11 @@ type gateReader interface {
 // store has a generation and the poweroff unit once the store has had none for
 // linger. Only a committed idle stop removes a generation.
 //
-// The poweroff request is only queued, so a call can reserve a generation before
-// the shutdown begins. Members started then would admit that call and die with
-// it. After a request this host therefore starts nothing for poweroffTime. If it
-// is still on after that, the poweroff failed and supervision begins again. A
-// program that restarts inside that time does not know about the request.
+// A call can reserve a generation after the poweroff request and before the
+// shutdown. Members started then would admit that call and die with it. The
+// poweroff unit stays active from its successful request until the reboot, and
+// this host does nothing in that time. systemd keeps that state when this program
+// restarts. After a refused request the unit is failed, and the host serves again.
 //
 // Activation's supervisor sleeps without a generation because a local request
 // wakes it. No request reaches this host, so this one polls until it is off.
@@ -79,12 +78,28 @@ func SuperviseHost(ctx context.Context, store gateReader, driver LocalDriver, li
 	var idleSince time.Time
 	var last string
 	for {
-		wait := hostPoll
 		attempt, cancel := context.WithTimeout(ctx, hostAttempt)
-		read := time.Now()
-		gate, err := store.IdleGate(attempt)
+		var gate sessionstore.IdleObservation
+		var err error
+		var read time.Time
 		failure := ""
+		poweroff, stateErr := systemctl(attempt, "show", "--property=ActiveState", "--value", "--", poweroffUnit)
+		serving := stateErr == nil && (poweroff == "inactive" || poweroff == "failed")
+		if serving {
+			read = time.Now()
+			gate, err = store.IdleGate(attempt)
+		}
 		switch {
+		case stateErr != nil:
+			failure = "poweroff state"
+			if failure != last && ctx.Err() == nil {
+				logDriverFailure("media host poweroff state", stateErr)
+			}
+		case !serving:
+			failure, idleSince = "poweroff", time.Time{}
+			if failure != last {
+				log.Printf("%s is %q; this host starts nothing in that state", poweroffUnit, poweroff)
+			}
 		case err != nil:
 			// An unknown state starts nothing. It does not end the wait, and
 			// only a successful read can follow the wait with a poweroff.
@@ -105,11 +120,13 @@ func SuperviseHost(ctx context.Context, store gateReader, driver LocalDriver, li
 			log.Printf("no desired generation; this host powers off in %v", linger)
 		case read.Sub(idleSince) >= linger:
 			log.Print("no desired generation; powering off")
-			// A failed request can still have queued the poweroff.
-			if err := startUnits(attempt, poweroffUnit); err != nil && ctx.Err() == nil {
+			// This returns after the request. Whatever its outcome, the state of
+			// the unit decides what happens next, and only another linger time
+			// can lead to another request.
+			if _, err := systemctl(attempt, "start", "--no-ask-password", "--", poweroffUnit); err != nil && ctx.Err() == nil {
 				logDriverFailure("media host poweroff", err)
 			}
-			idleSince, wait = time.Time{}, poweroffTime
+			idleSince = time.Time{}
 		}
 		cancel()
 		if failure == "" && last != "" && ctx.Err() == nil {
@@ -119,10 +136,7 @@ func SuperviseHost(ctx context.Context, store gateReader, driver LocalDriver, li
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
-		}
-		if wait == poweroffTime {
-			log.Printf("this host is still on %v after the poweroff request; supervising again", poweroffTime)
+		case <-time.After(hostPoll):
 		}
 	}
 }

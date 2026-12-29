@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -98,13 +99,17 @@ func (d LocalDriver) EnsureMembers(ctx context.Context, proposed bool) error {
 }
 
 func startUnits(ctx context.Context, units ...string) error {
-	args := append([]string{"start", "--no-block", "--no-ask-password", "--"}, units...)
+	_, err := systemctl(ctx, append([]string{"start", "--no-block", "--no-ask-password", "--"}, units...)...)
+	return err
+}
+
+func systemctl(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "systemctl", args...)
 	// The local system manager needs only the unit name. Keep the activation
 	// process's store credentials out of the child and its diagnostics.
 	cmd.Env = []string{"LC_ALL=C"}
-	_, err := cmd.Output() // ExitError retains bounded stderr.
-	return err
+	out, err := cmd.Output() // ExitError retains bounded stderr.
+	return strings.TrimSpace(string(out)), err
 }
 
 type RecordQuery struct {

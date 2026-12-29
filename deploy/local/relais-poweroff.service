@@ -5,4 +5,9 @@ Description=Relais poweroff of an idle media host
 
 [Service]
 Type=oneshot
+# After a successful request the unit stays active until the reboot, and
+# relais-idle-host.service then starts nothing. After a refused request, or one
+# without an answer in this time, the unit is failed and the host serves again.
+RemainAfterExit=yes
+TimeoutStartSec=30
 ExecStart=/usr/bin/systemctl --no-block poweroff

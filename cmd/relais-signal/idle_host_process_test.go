@@ -7,8 +7,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -58,17 +60,20 @@ type twoHosts struct {
 	// hostStart answers the ingress systemctl for the host unit, with the lock
 	// held. The default runs the operator's command and reports success.
 	hostStart func() string
-	// atRequest runs after the poweroff is queued. Until it returns, the machine
+	// atRequest runs after the poweroff request. Until it returns, the machine
 	// still starts units. atPoweroff runs once the machine refuses new units,
 	// before it stops them.
 	atRequest, atPoweroff func()
+	refusePoweroff        bool
 
 	mu       sync.Mutex
 	controls map[string]*clusterprocess.Child
 	units    map[string]*idleUnit
 	idleHost *clusterprocess.Child
 	machine  machineState
-	queued   bool // the poweroff is requested, and the machine still runs
+	poweroff string      // systemd's state of the poweroff unit
+	requests []time.Time // for the poweroff
+	idleRuns int
 	boots    int
 	asked    time.Time // the operator's command last ran
 	refused  int       // its runs while the machine was stopping
@@ -161,7 +166,7 @@ func startTwoHosts(t *testing.T) *twoHosts {
 		t.Skip("requires dedicated Redis")
 	}
 	d := &twoHosts{t: t, dir: t.TempDir(), addr: addr, hostStore: addr, prefix: "two-hosts:" + rand.Text() + ":",
-		linger: 5 * time.Second, bootTime: time.Second, controls: map[string]*clusterprocess.Child{}, machine: machineOff}
+		linger: 5 * time.Second, bootTime: time.Second, controls: map[string]*clusterprocess.Child{}, machine: machineOff, poweroff: "inactive"}
 	d.hostStart = func() string { d.askForHost(); return "0" }
 	d.wake = d.prefix + "control:{control}:wake"
 	var cancel context.CancelFunc
@@ -260,11 +265,16 @@ func startTwoHosts(t *testing.T) *twoHosts {
 
 // serviceManager stands in for one host's systemd. It returns a PATH whose
 // systemctl asks start for each named unit, continues after a refused one and
-// exits with the first failure, as systemctl does. "hang" never returns.
+// exits with the first failure, as systemctl does. "hang" never returns. Only the
+// poweroff unit answers a question for its state and a start that waits.
 func (d *twoHosts) serviceManager(host string, start func(unit string) string) string {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
+		if r.Method == http.MethodGet {
+			_, _ = fmt.Fprint(w, d.poweroff)
+			return
+		}
 		_, _ = fmt.Fprint(w, start(strings.TrimPrefix(r.URL.Path, "/")))
 	}))
 	d.t.Cleanup(server.Close)
@@ -272,8 +282,12 @@ func (d *twoHosts) serviceManager(host string, start func(unit string) string) s
 	require.NoError(d.t, os.Mkdir(path, 0700))
 	require.NoError(d.t, os.WriteFile(filepath.Join(path, "systemctl"), []byte(`#!/bin/sh
 set -eu
-[ "$1 $2 $3 $4" = "start --no-block --no-ask-password --" ]
-shift 4
+case "$*" in
+  "show --property=ActiveState --value -- relais-poweroff.service") exec curl --noproxy '*' --silent --fail "`+server.URL+`" ;;
+  "start --no-ask-password -- relais-poweroff.service") shift 3 ;;
+  "start --no-block --no-ask-password -- "*) shift 4 ;;
+  *) exit 2 ;;
+esac
 result=0
 for unit do
   code=$(curl --noproxy '*' --silent --fail --request POST "`+server.URL+`/$unit") || code=1
@@ -307,12 +321,20 @@ func (d *twoHosts) askForHost() {
 func (d *twoHosts) boot() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	child, err := d.manager.Start(d.dir, fmt.Sprintf("idle-host-%d", d.boots), append(slices.Clone(d.hostEnv), "RELAIS_REDIS_ADDR="+d.hostStore),
+	if d.startIdleHost() == nil {
+		d.machine = machineOn
+	}
+}
+
+func (d *twoHosts) startIdleHost() error {
+	d.idleRuns++
+	child, err := d.manager.Start(d.dir, fmt.Sprintf("idle-host-%d", d.idleRuns), append(slices.Clone(d.hostEnv), "RELAIS_REDIS_ADDR="+d.hostStore),
 		filepath.Join(d.dir, "relais-control"), "idle-host", "-linger="+d.linger.String(), "-idle-relay=a", "-idle-relay=b", "-idle-relay-stop=default", "-idle-worker=0")
 	if err != nil {
-		return // The test has ended.
+		return err
 	}
-	d.idleHost, d.machine = child, machineOn
+	d.idleHost = child
+	return nil
 }
 
 // startMember is the media host's systemd. A stopping machine refuses starts.
@@ -321,8 +343,13 @@ func (d *twoHosts) startMember(name string) string {
 		return "1"
 	}
 	if name == "relais-poweroff.service" {
-		if !d.queued {
-			d.queued = true
+		d.requests = append(d.requests, time.Now())
+		if d.refusePoweroff {
+			d.poweroff = "failed"
+			return "1"
+		}
+		if d.poweroff != "active" {
+			d.poweroff = "active"
 			go func() {
 				if d.atRequest != nil {
 					d.atRequest()
@@ -350,7 +377,8 @@ func (d *twoHosts) startMember(name string) string {
 	return "0"
 }
 
-// stopMachine ends every process of the media host. SIGKILL is a power loss.
+// stopMachine ends every process of the media host. SIGKILL is a power loss. The
+// next boot has no state of the poweroff unit.
 func (d *twoHosts) stopMachine(sig syscall.Signal) {
 	d.mu.Lock()
 	d.machine = machineStopping
@@ -368,7 +396,7 @@ func (d *twoHosts) stopMachine(sig syscall.Signal) {
 		<-child.Done()
 	}
 	d.mu.Lock()
-	d.machine, d.queued = machineOff, false
+	d.machine, d.poweroff = machineOff, "inactive"
 	d.mu.Unlock()
 }
 
@@ -382,6 +410,16 @@ func (d *twoHosts) idleHostProcess() *clusterprocess.Child {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.idleHost
+}
+
+func (d *twoHosts) memberStarts() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	starts := 0
+	for _, unit := range d.units {
+		starts += unit.starts
+	}
+	return starts
 }
 
 func (d *twoHosts) requireMachine(want machineState, within time.Duration) {
@@ -473,21 +511,37 @@ func TestCallDuringMediaHostLinger(t *testing.T) {
 	requireNoStrandedSession(t, d.ctx, d.admin, d.prefix, 2)
 }
 
-// The next call reserves after the idle host's last read. The poweroff is only
-// queued then, and the machine still starts units for some seconds: members
-// started now would admit the call and die with the machine. After that the
-// machine shuts down. It cannot start before it is off, so the ingress host asks
-// again. The same user action then connects on the next boot.
+// The next call reserves after the idle host's last read. The machine is asked to
+// power off by then, but it still starts units for a long time: members started
+// now would admit the call and die with the machine. A new idle host program on
+// the same boot must not start them either. After that the machine shuts down. It
+// cannot start before it is off, so the ingress host asks again. The same user
+// action then connects on the next boot.
 func TestCallDuringMediaHostShutdown(t *testing.T) {
 	d := startTwoHosts(t)
-	requested, release := make(chan struct{}), make(chan struct{})
-	d.atRequest = func() { close(requested); time.Sleep(5 * time.Second) }
+	requested, restarted, release := make(chan struct{}), make(chan error, 1), make(chan struct{})
+	started := make(chan int, 1)
+	d.atRequest = func() {
+		close(requested)
+		for d.ctx.Err() == nil && d.generation() == "" {
+			time.Sleep(5 * time.Millisecond)
+		}
+		first := d.idleHostProcess()
+		_ = first.Signal(syscall.SIGKILL)
+		<-first.Done()
+		d.mu.Lock()
+		restarted <- d.startIdleHost()
+		d.mu.Unlock()
+		time.Sleep(15 * time.Second)
+		started <- d.memberStarts()
+	}
 	d.atPoweroff = func() { <-release }
 	call, _ := d.call()
 	requireOwnMedia(t, d.ctx, call)
 	d.commit(20 * time.Second)
 	receive(t, requested)
 	d.atRequest = nil
+	before := d.memberStarts()
 	go func() {
 		defer close(release)
 		for d.ctx.Err() == nil {
@@ -501,9 +555,48 @@ func TestCallDuringMediaHostShutdown(t *testing.T) {
 		}
 	}()
 	call, _ = d.call()
+	require.NoError(t, receive(t, restarted))
+	require.Equal(t, before, receive(t, started), "a host that powers off started members")
 	requireOwnMedia(t, d.ctx, call)
 	_, boots := d.state()
 	require.Equal(t, 2, boots)
+	requireNoStrandedSession(t, d.ctx, d.admin, d.prefix, 2)
+}
+
+// The machine refuses to power off. The next call connects on the running host,
+// and the host asks again only after another linger time without a call.
+func TestCallAfterFailedPoweroff(t *testing.T) {
+	d := startTwoHosts(t)
+	d.linger, d.refusePoweroff = 3*time.Second, true
+	requests := func(n int) []time.Time {
+		t.Helper()
+		var out []time.Time
+		require.Eventually(t, func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			out = slices.Clone(d.requests)
+			return len(out) >= n
+		}, 15*time.Second, 5*time.Millisecond)
+		return out
+	}
+	call, _ := d.call()
+	requireOwnMedia(t, d.ctx, call)
+	d.commit(20 * time.Second)
+	failed := requests(1)[0]
+	call, _ = d.call()
+	require.Less(t, time.Since(failed), 10*time.Second)
+	requireOwnMedia(t, d.ctx, call)
+	committed := d.commit(20 * time.Second)
+	asked := requests(3)
+	require.Len(t, asked, 3)
+	require.GreaterOrEqual(t, asked[1].Sub(committed), d.linger-time.Second)
+	require.GreaterOrEqual(t, asked[2].Sub(asked[1]), d.linger)
+	d.mu.Lock()
+	d.refusePoweroff = false
+	d.mu.Unlock()
+	d.requireMachine(machineOff, d.linger+10*time.Second)
+	_, boots := d.state()
+	require.Equal(t, 1, boots)
 	requireNoStrandedSession(t, d.ctx, d.admin, d.prefix, 2)
 }
 
@@ -655,28 +748,80 @@ func TestMediaHostWithoutRelayNames(t *testing.T) {
 	for _, entry := range entries {
 		require.NoError(t, os.Remove(filepath.Join(d.runtime, entry.Name())))
 	}
-	repaired := make(chan time.Time, 1)
-	began := time.Now()
-	go func() {
-		time.Sleep(12 * time.Second)
-		var targets map[string]string
-		_ = json.Unmarshal([]byte(d.admin.HGet(d.ctx, d.prefix+"control:{control}:retirement", "relay:default").Val()), &targets)
-		file, err := os.OpenFile(filepath.Join(d.runtime, "b.lock"), os.O_APPEND|os.O_WRONLY, 0)
-		if err == nil {
-			for name := range targets {
-				_, _ = file.WriteString("\n" + name)
-			}
-			_ = file.Close()
-		}
-		d.mu.Lock()
-		standby := d.units["relais-relay@b.service"].child
-		d.mu.Unlock()
-		repaired <- time.Now()
-		_ = standby.Signal(syscall.SIGTERM)
-	}()
+	// The repair waits until both new members serve and a later attempt has still
+	// got no call. The caller must not wait for it, so it runs beside the call.
+	repaired := make(chan error, 1)
+	go func() { repaired <- d.repairRelayNames() }()
 	call, attempts := d.call()
-	require.True(t, time.Now().After(receive(t, repaired)))
-	require.Greater(t, time.Since(began), 12*time.Second)
+	require.NoError(t, receive(t, repaired))
 	require.Greater(t, len(attempts), 1)
 	requireOwnMedia(t, d.ctx, call)
+}
+
+// repairRelayNames is the documented repair of a lost relay list.
+func (d *twoHosts) repairRelayNames() error {
+	wait := func(what string, done func() bool) error {
+		for end := time.Now().Add(30 * time.Second); !done(); time.Sleep(20 * time.Millisecond) {
+			if d.ctx.Err() != nil || time.Now().After(end) {
+				return fmt.Errorf("no %s", what)
+			}
+		}
+		return nil
+	}
+	if err := wait("serving members", func() bool {
+		for _, name := range []string{"a", "b"} {
+			conn, err := net.Dial("unix", filepath.Join(d.runtime, name))
+			if err != nil {
+				return false
+			}
+			_ = conn.Close()
+		}
+		return true
+	}); err != nil {
+		return err
+	}
+	serving := time.Now()
+	if err := wait("later attempt", func() bool {
+		d.calls.mu.Lock()
+		defer d.calls.mu.Unlock()
+		n := len(d.calls.attempts)
+		return n != 0 && d.calls.attempts[n-1].sent.After(serving)
+	}); err != nil {
+		return err
+	}
+	reply, err := d.admin.HGet(d.ctx, d.prefix+"control:{control}:retirement", "relay:default").Bytes()
+	if err != nil {
+		return err
+	}
+	var targets map[string]string
+	if err := json.Unmarshal(reply, &targets); err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return errors.New("no stopped relay in the store")
+	}
+	d.mu.Lock()
+	stopped := []*clusterprocess.Child{d.idleHost, d.units["relais-relay@b.service"].child}
+	d.mu.Unlock()
+	for _, child := range stopped {
+		if err := child.Signal(syscall.SIGTERM); err != nil {
+			return err
+		}
+		<-child.Done()
+	}
+	file, err := os.OpenFile(filepath.Join(d.runtime, "b.lock"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	for name := range targets {
+		if _, err := file.WriteString("\n" + name); err != nil {
+			return errors.Join(err, file.Close())
+		}
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.startIdleHost()
 }

@@ -55,8 +55,8 @@ func (l *lockedRuntimeListener) withdraw(prior []string) error {
 
 func (l *lockedRuntimeListener) writeOwners(owners []string) error {
 	data := []byte(strings.Join(owners, "\n"))
-	// Write before truncating: a crash in between leaves extra names, which the
-	// store ignores, never fewer.
+	// Write before truncating: a process crash in between leaves extra names,
+	// which the store ignores, never fewer. A power loss can damage the list.
 	if _, err := l.lock.WriteAt(data, 0); err != nil {
 		return err
 	}

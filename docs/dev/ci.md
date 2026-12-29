@@ -211,8 +211,9 @@ evidence is kept as an artifact.
 Its `systemd idle stop` job installs the units of `deploy/local` on the runner
 and runs `scripts/ci/idle_stop_systemd.sh`. Four calls connect with returned media.
 For the last two the media host is a role of its own on the same runner and is off
-first. The host start unit starts that role after 14 s, and the poweroff unit stops
-it after its linger time. Each call must start control before the media host, and
+first. The host start unit starts that role after 14 s. The poweroff unit only
+requests the stop of the role, which begins 4 s later, and the host must start
+nothing between the two. Each call must start control before the media host, and
 the linger time is checked against its setting. The job also checks some units
 that the media host's user cannot start or stop.
 After each call every participant must stop cleanly and the store must

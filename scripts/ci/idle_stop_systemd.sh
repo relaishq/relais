@@ -196,10 +196,13 @@ round() {
 		done
 		sudo journalctl --sync
 		# The last process is relais-idle-host. Its log has the whole wait.
-		left=$(sudo journalctl "_SYSTEMD_INVOCATION_ID=${processes[-1]}" --output=short-unix | awk '
+		journal=$(sudo journalctl "_SYSTEMD_INVOCATION_ID=${processes[-1]}" --output=short-unix)
+		[ "$(grep -cF 'relais-poweroff.service is "active"; this host starts nothing' <<<"$journal")" = 1 ] ||
+			fail "the media host did not see its poweroff request after call $round"
+		left=$(awk '
 			/this host powers off in/ { from = $1 }
 			/generation; powering off/ { to = $1 }
-			END { printf "%d", from && to ? (to - from) * 10 : -1 }')
+			END { printf "%d", from && to ? (to - from) * 10 : -1 }' <<<"$journal")
 		if [ "$left" -lt $((linger * 10 - 5)) ] || [ "$left" -gt $((linger * 10 + 40)) ]; then
 			fail "the media host lingered $left tenths of a second after call $round, not $linger s"
 		fi
@@ -245,10 +248,19 @@ unit media-boot.service <<-EOF
 	ExecStart=/usr/bin/sleep 14
 	ExecStart=/usr/bin/systemctl start relais-idle-host.service
 EOF
+# Like a real poweroff, the request returns before the shutdown begins. The
+# shutdown takes the poweroff unit's state with it, as a reboot does.
 unit relais-poweroff.service.d/rehearsal.conf <<-EOF
 	[Service]
 	ExecStart=
+	ExecStart=/usr/bin/systemctl start --no-block media-off.service
+EOF
+unit media-off.service <<-EOF
+	[Service]
+	Type=oneshot
+	ExecStart=/usr/bin/sleep 4
 	ExecStart=/usr/bin/systemctl stop relais-idle-host.service ${members[*]}
+	ExecStart=/usr/bin/systemctl stop relais-poweroff.service
 EOF
 settings idle-host.conf <<-EOF
 	$redis_settings
@@ -276,14 +288,15 @@ journal=$(sudo journalctl --unit=relais-poweroff.service --output=cat)
 
 # The rounds show units that the media host's user may start. The rule refuses
 # other units, other verbs and an instance name that Relais does not accept.
-for refused in 'start relais-worker@_w1.service' 'start relais-host@media.service' 'start media-boot.service' 'stop relais-signal.service' 'restart relais-worker@w1.service'; do
+long=$(printf 'w%.0s' {1..65})
+for refused in 'start relais-worker@_w1.service' "start relais-worker@$long.service" 'start relais-host@media.service' 'start media-boot.service' 'stop relais-signal.service' 'restart relais-worker@w1.service'; do
 	read -r verb name <<<"$refused"
 	if answer=$(sudo -u relais-idle-host systemctl "$verb" --no-ask-password "$name" 2>&1); then
 		fail "the media host's user may $refused"
 	fi
 	grep -qiE 'authentication required|access denied' <<<"$answer" || fail "$refused failed for another reason: $answer"
 done
-journal=$(sudo journalctl --unit='relais-*' --unit=media-boot.service --output=cat)
+journal=$(sudo journalctl --unit='relais-*' --unit='media-*' --output=cat)
 # systemd logs these lines for a crash, a nonzero status or a timeout, also of a
 # process that was not sampled.
 if grep -E 'Main process exited|Failed with result' <<<"$journal"; then
