@@ -1327,21 +1327,24 @@ These are shared CI runners with test callers. A pass with Chrome on a quiet mac
 ### TURN cold carrier
 
 A call can start through a temporary TURN allocation while the deployment's own relay
-is down, and then change to that relay ([ADR 0018](adr/0018-turn-cold-carrier.md)). It is
-opt-in and experimental. **It passes on one host with a local TURN server. No cloud
-deployment has run it:** the AWS template has no support for it, and the shipped launcher
-starts a local process, not a cloud function.
+is down, and then change to that relay ([ADR 0018](adr/0018-turn-cold-carrier.md)). A
+deployment must turn it on, and it is experimental. **It passes on one host with a local
+TURN server. No cloud deployment has been verified:** the AWS template has no support
+for it, and the shipped launcher starts a local process, not a cloud function.
 
 | Cold-call path | Result and evidence |
 | --- | --- |
 | Desktop Chrome through two NATs (Linux network namespaces): cold call, change to the own relay, rollback on the kept allocation | **Pass** at `72155ab`: 10/10 healthy changes and 10/10 rollbacks ([CI][carrier-ci], [test setup](dev/netns-topology.md#chrome-cold-call-on-a-turn-carrier)) |
-| Control dies during the carrier phase; the create reply is lost; the worker launch is ambiguous or fails | **Pass** at `72155ab`, in-process ([CI][carrier-ci]): `TestColdCarrierRestartCuts`, `TestColdCarrierLostRepliesAndLateEvents`, `TestFunctionLauncherAmbiguousInvoke`, `TestFunctionLauncherFailureWaitsForHost` |
+| Control stops cleanly and a new one resumes from saved states of the carrier phase (test worker, local TURN); the worker's create reply is lost; the worker launch is ambiguous or fails. A killed control is **not measured** here | **Pass** at `72155ab`, in-process ([CI][carrier-ci]): `TestColdCarrierRestartCuts`, `TestColdCarrierLostRepliesAndLateEvents`, `TestFunctionLauncherAmbiguousInvoke`, `TestFunctionLauncherFailureWaitsForHost` |
 | A real TURN provider, 10 cold calls from one Mac on 2026-12-14 | Answer to first returned audio: p50 267 ms, max 289 ms. This excludes any start of a host or function ([#687 result][carrier-provider]) |
 | A cold call on a cloud deployment with stopped hosts; its time to first media | **NOT-RUN** |
 
-**Limits.** A worker crash on the carrier ends the call. After the change, a worker crash
-follows the ordinary takeover rules, and a relay crash follows the relay-loss rules. With a
-single relay, loss of its host can end the call. Control refuses the carrier on Redis Cluster.
+**Limits.** A worker crash on the carrier ends the call. If the deployment's relay does not
+become ready, control ends the call 60 s before the worker's lifetime limit, with the reason
+`cold_carrier_function_limit`. After the carrier is released, a worker
+crash follows the ordinary takeover rules, and a relay crash follows the relay-loss rules.
+With a single relay, loss of its host can end the call. Control refuses the carrier on Redis
+Cluster.
 
 ## Explicit non-guarantees
 
