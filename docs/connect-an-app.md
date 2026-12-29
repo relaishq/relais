@@ -151,6 +151,8 @@ For an existing certificate, replace `-cert-out` with
 is required for generated certificates; with loaded certificates it is optional,
 and every supplied IP must match a certificate Subject Alternative Name (SAN).
 `-cert-out` refuses an existing path and cannot be combined with `-cert`.
+For a public DNS name, signaling can get its own
+[public certificate](dev/signal-frontend.md#public-certificate).
 
 `-token-file=frontend-token.txt` takes precedence over the environment.
 `-token-env` changes the environment variable name (default `RELAIS_SIGNAL_TOKEN`).

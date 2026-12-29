@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/tls"
 	"net/http"
 	"testing"
 
@@ -20,5 +19,5 @@ func TestIdleConnectionsCloseClientFirst(t *testing.T) {
 		require.GreaterOrEqual(t, httpidle.ServerTimeout, 2*client.IdleConnTimeout, name)
 	}
 	caller := http.DefaultTransport.(*http.Transport).IdleConnTimeout
-	require.GreaterOrEqual(t, newServer(nil, tls.Certificate{}).IdleTimeout, 2*caller)
+	require.GreaterOrEqual(t, newServer(nil, nil).IdleTimeout, 2*caller)
 }

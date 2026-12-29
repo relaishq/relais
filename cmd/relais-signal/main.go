@@ -32,6 +32,8 @@ type config struct {
 	TokenEnv, TokenFile           string
 	ActivationSocket              string
 	CertFile, KeyFile, CertOut    string
+	ACMEDomain, ACMECache         string
+	ACMEDirectory                 string
 	ClockProber                   bool
 	ClockTargets                  clockprobe.Targets
 	ClockProbeFile                string
@@ -50,6 +52,9 @@ func parseConfig(args []string) (config, error) {
 	flags.StringVar(&c.CertFile, "cert", "", "existing PEM certificate chain; requires -key")
 	flags.StringVar(&c.KeyFile, "key", "", "existing PEM private key; requires -cert")
 	flags.StringVar(&c.CertOut, "cert-out", "", "write the generated public certificate PEM here for caller trust")
+	flags.StringVar(&c.ACMEDomain, "acme-domain", "", "get and renew a public certificate for this DNS name; you accept the authority's terms")
+	flags.StringVar(&c.ACMECache, "acme-cache", "", "private directory that keeps the account and certificate of -acme-domain")
+	flags.StringVar(&c.ACMEDirectory, "acme-directory", "", "ACME directory URL of another authority (default: Let's Encrypt)")
 	flags.BoolVar(&c.ClockProber, "clock-prober", false, "record frontend-to-host clock probes without changing timing judgments")
 	flags.Var(&c.ClockTargets, "clock-probe-target", "private clock probe target: control|w1|w2=HTTP(S) origin (repeat for all three)")
 	flags.StringVar(&c.ClockProbeFile, "clock-probe-file", "", "append clock probes to this bounded run-local file")
@@ -100,6 +105,9 @@ func (c config) validate() (*url.URL, error) {
 	if c.CertFile != "" && c.CertOut != "" {
 		return nil, errors.New("-cert-out is only for generated certificates")
 	}
+	if err := c.validateACME(); err != nil {
+		return nil, err
+	}
 	return u, nil
 }
 
@@ -129,11 +137,11 @@ func loadToken(c config) (string, error) {
 	return value, nil
 }
 
-func newServer(handler http.Handler, cert tls.Certificate) *http.Server {
+func newServer(handler http.Handler, tlsConfig *tls.Config) *http.Server {
 	return &http.Server{
 		Handler:                      handler,
 		DisableGeneralOptionsHandler: true,
-		TLSConfig:                    &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}},
+		TLSConfig:                    tlsConfig,
 		ReadHeaderTimeout:            5 * time.Second,
 		ReadTimeout:                  15 * time.Second,
 		WriteTimeout:                 15 * time.Second,
@@ -151,9 +159,22 @@ func run(ctx context.Context, c config, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	cert, pemData, fingerprint, err := certificate(c)
-	if err != nil {
-		return err
+	var public *acmeCertificate
+	var tlsConfig *tls.Config
+	var pemData []byte
+	var identity string
+	if c.ACMEDomain != "" {
+		if public, err = newACMECertificate(c); err != nil {
+			return err
+		}
+		tlsConfig, identity = public.tlsConfig(), "acme_domain="+c.ACMEDomain
+	} else {
+		cert, publicPEM, fingerprint, err := certificate(c)
+		if err != nil {
+			return err
+		}
+		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+		pemData, identity = publicPEM, "certificate_sha256="+fingerprint
 	}
 	listener, err := net.Listen("tcp", c.Listen)
 	if err != nil {
@@ -182,7 +203,7 @@ func run(ctx context.Context, c config, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	server := newServer(handler, cert)
+	server := newServer(handler, tlsConfig)
 	if c.ClockProber {
 		stopProbes, err := startClockProber(ctx, c, clockprobe.Run)
 		if err != nil {
@@ -192,7 +213,10 @@ func run(ctx context.Context, c config, output io.Writer) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.ServeTLS(listener, "", "") }()
-	if _, err := fmt.Fprintf(output, "https=%s certificate_sha256=%s\n", listener.Addr(), fingerprint); err != nil {
+	if public != nil {
+		go public.keep(ctx)
+	}
+	if _, err := fmt.Fprintf(output, "https=%s %s\n", listener.Addr(), identity); err != nil {
 		_ = server.Close()
 		<-done
 		return err
