@@ -37,6 +37,47 @@ Parameters:
     Default: ''
     AllowedPattern: ([a-z0-9-]+[.][a-z0-9-]+)?
     Description: On only for calls. Empty means m7g.large for arm64 and m7i.large for x86_64.
+  WorkerArtifactURL:
+    Type: String
+    Default: ''
+    AllowedPattern: (https://[A-Za-z0-9.-]+(:443)?([/?][A-Za-z0-9._~!$&'()*+,;=:@%/?-]*)?)?
+    Description: Public HTTPS URL of the raw Linux worker executable for Architecture.
+  WorkerArtifactSHA256:
+    Type: String
+    Default: ''
+    AllowedPattern: ([A-Fa-f0-9]{64})?
+    Description: SHA-256 of the executable at WorkerArtifactURL.
+  WorkerAgent:
+    Type: String
+    Default: echo
+    AllowedPattern: '[A-Za-z0-9][A-Za-z0-9._/-]*'
+    Description: Registered agent name passed to the worker.
+  WorkerSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: (arn:[a-z-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6})?
+    Description: Full ARN of your own secret in this region with the model settings of a custom worker. Only the media host
+      can read it.
+  AlertEmail:
+    Type: String
+    NoEcho: true
+    Default: ''
+    AllowedPattern: ([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)?
+    Description: Creates an SNS topic that mails the two alerts to this address. AWS sends a confirmation link that you must
+      open. Choose at creation.
+  AlertTopicArn:
+    Type: String
+    Default: ''
+    AllowedPattern: (arn:[a-z-]+:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]{1,256})?
+    Description: Existing standard SNS topic in this region for the two alerts. Leave empty with AlertEmail. With neither,
+      nobody checks for these states.
+  EnableSessionManager:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+    - 'false'
+    - 'true'
+    Description: Shell access to both hosts with Session Manager. Choose at creation.
   FailureReport:
     Type: String
     Default: release
@@ -46,6 +87,39 @@ Parameters:
     - 'off'
     Description: Control's failure reports (versions, failure class, timing). release sends them to the Relais project if
       that release does so by default, log keeps them on the ingress host, off makes none. Choose at creation.
+Rules:
+  WorkerArtifactPair:
+    Assertions:
+    - Assert:
+        Fn::Or:
+        - Fn::And:
+          - Fn::Equals:
+            - Ref: WorkerArtifactURL
+            - ''
+          - Fn::Equals:
+            - Ref: WorkerArtifactSHA256
+            - ''
+        - Fn::And:
+          - Fn::Not:
+            - Fn::Equals:
+              - Ref: WorkerArtifactURL
+              - ''
+          - Fn::Not:
+            - Fn::Equals:
+              - Ref: WorkerArtifactSHA256
+              - ''
+      AssertDescription: Supply WorkerArtifactURL and WorkerArtifactSHA256 together.
+  OneAlertDestination:
+    Assertions:
+    - Assert:
+        Fn::Or:
+        - Fn::Equals:
+          - Ref: AlertEmail
+          - ''
+        - Fn::Equals:
+          - Ref: AlertTopicArn
+          - ''
+      AssertDescription: Supply AlertEmail or AlertTopicArn, not both.
 Conditions:
   Arm:
     Fn::Equals:
@@ -59,6 +133,25 @@ Conditions:
     Fn::Equals:
     - Ref: MediaInstanceType
     - ''
+  WorkerSecret:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: WorkerSecretArn
+      - ''
+  SessionManager:
+    Fn::Equals:
+    - Ref: EnableSessionManager
+    - 'true'
+  EmailAlerts:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: AlertEmail
+      - ''
+  ExistingAlertTopic:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: AlertTopicArn
+      - ''
 Resources:
   Vpc:
     Type: AWS::EC2::VPC
@@ -215,6 +308,18 @@ Resources:
         PasswordLength: 64
         ExcludePunctuation: true
         IncludeSpace: false
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: EmailAlerts
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: EmailAlerts
+    Properties:
+      TopicArn:
+        Ref: AlertTopic
+      Protocol: email
+      Endpoint:
+        Ref: AlertEmail
   IngressRole:
     Type: AWS::IAM::Role
     Properties:
@@ -245,6 +350,40 @@ Resources:
             - cloudformation:SignalResource
             Resource:
               Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
+          - Fn::If:
+            - EmailAlerts
+            - Effect: Allow
+              Action: sns:Publish
+              Resource:
+                Ref: AlertTopic
+            - Fn::If:
+              - ExistingAlertTopic
+              - Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  Ref: AlertTopicArn
+              - Ref: AWS::NoValue
+          - Fn::If:
+            - SessionManager
+            - Effect: Allow
+              Action:
+              - ssmmessages:CreateControlChannel
+              - ssmmessages:CreateDataChannel
+              - ssmmessages:OpenControlChannel
+              - ssmmessages:OpenDataChannel
+              Resource: '*'
+            - Ref: AWS::NoValue
+          - Fn::If:
+            - SessionManager
+            - Effect: Allow
+              Action: ssm:UpdateInstanceInformation
+              Resource:
+                Fn::Sub: arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+              Condition:
+                StringEquals:
+                  aws:ResourceTag/Name:
+                    Fn::Sub: ${AWS::StackName}-ingress
+            - Ref: AWS::NoValue
   MediaRole:
     Type: AWS::IAM::Role
     Properties:
@@ -270,6 +409,34 @@ Resources:
             - cloudformation:SignalResource
             Resource:
               Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
+          - Fn::If:
+            - WorkerSecret
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource:
+                Ref: WorkerSecretArn
+            - Ref: AWS::NoValue
+          - Fn::If:
+            - SessionManager
+            - Effect: Allow
+              Action:
+              - ssmmessages:CreateControlChannel
+              - ssmmessages:CreateDataChannel
+              - ssmmessages:OpenControlChannel
+              - ssmmessages:OpenDataChannel
+              Resource: '*'
+            - Ref: AWS::NoValue
+          - Fn::If:
+            - SessionManager
+            - Effect: Allow
+              Action: ssm:UpdateInstanceInformation
+              Resource:
+                Fn::Sub: arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+              Condition:
+                StringEquals:
+                  aws:ResourceTag/Name:
+                    Fn::Sub: ${AWS::StackName}-media
+            - Ref: AWS::NoValue
   IngressProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:
@@ -338,13 +505,19 @@ Resources:
             settings=$(python3 -c '
             import json
             node = json.load(open("/etc/relais/node.json"))
-            print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "certificate")))')
-            read -r role version architecture digest address certificate <<<"$settings"
+            print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "ssm", "certificate")))
+            print(node.get("alertTopic", ""))
+            print(node.get("workerURL", ""), node.get("workerSHA256", ""))')
+            {
+              read -r role version architecture digest address ssm certificate
+              read -r alert_topic
+              read -r worker_url worker_digest
+            } <<<"$settings"
 
             case $role in
               ingress)
                 packages=(polkit valkey)
-                users=(relais-control relais-signal relais-activation relais-host relais-store)
+                users=(relais-control relais-signal relais-activation relais-host relais-store relais-alerts)
                 units=(relais-store.service relais-activation.service relais-signal.service) ;;
               media)
                 packages=(polkit)
@@ -355,6 +528,9 @@ Resources:
             esac
             timeout --kill-after=10s 300s dnf install -y "${packages[@]}"
             "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin 'control relay signal worker'
+            if [[ -n $worker_url ]]; then
+              "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin worker "$worker_url" "$worker_digest"
+            fi
             "$boot/check-release.sh" /usr/local/bin "$certificate"
 
             for user in "${users[@]}"; do
@@ -366,11 +542,16 @@ Resources:
             fi
             python3 "$boot/prepare.py"
 
-            # The host role permits no sessions, so this agent would only hold credentials.
-            systemctl disable --now amazon-ssm-agent.service
-            systemctl mask amazon-ssm-agent.service
+            if [[ $ssm == true ]]; then
+              systemctl enable --now amazon-ssm-agent.service
+            else
+              # The host role permits no sessions, so this agent would only hold credentials.
+              systemctl disable --now amazon-ssm-agent.service
+              systemctl mask amazon-ssm-agent.service
+            fi
             # A program could ask for a login manager of its own user. That manager runs outside
-            # the unit, and so without the unit's block of the instance metadata service.
+            # the unit, and so without the unit's block of the instance metadata service. A shell of
+            # Session Manager is a child of its agent and needs no such manager.
             systemctl mask user@.service
             if [[ $role == media ]]; then sysctl -p /etc/sysctl.d/60-relais-udp.conf; fi
             systemctl daemon-reload
@@ -384,11 +565,16 @@ Resources:
             fi
             # The media host does not wait for the store: the ingress host does not exist yet.
             for unit in "${units[@]}"; do systemctl is-active "$unit"; done
+            # Calls do not need the alerts, so a failure here does not end the boot.
+            if [[ -n $alert_topic ]] && ! systemctl enable --now relais-alerts.timer; then
+              echo 'relais-alerts: the timer did not start; the boot continues' >&2
+            fi
           mode: '0755'
         /opt/relais/boot/check-release.sh:
           content: |
             #!/usr/bin/env bash
-            # Refuse a release whose programs lack one of the newest flags that the units use.
+            # Refuse a release, or a custom worker, that lacks one of the newest flags that the
+            # units use.
             # The media host boots first, so each host checks the programs of both.
             # The stack checks the version number. This checks the programs themselves.
             set -euo pipefail
@@ -400,7 +586,7 @@ Resources:
               local help
               help=$(timeout 10 "$bin/$program" "$@" -h 2>&1 </dev/null || true)
               if ! grep -qE -- "^ +$flag( |\$)" <<<"$help"; then
-                echo "this release has no $program $* $flag; start refused" >&2
+                echo "the installed $program $* has no $flag; start refused" >&2
                 exit 1
               fi
             }
@@ -410,7 +596,8 @@ Resources:
             has relais-control -linger idle-host
             has relais-control -member idle-relay-stop
             has relais-relay -idle-managed
-            has relais-worker -idle-managed
+            # All of them, because the worker can be the owner's own program.
+            for flag in -name -connect -idle-managed -scale-to-zero-store -agent -agent-split-checkpoints; do has relais-worker "$flag"; done
             has relais-signal -activation-socket
             for flag in $certificate; do has relais-signal "${flag%%=*}"; done
           mode: '0755'
@@ -434,7 +621,7 @@ Resources:
             STORE, CONTROL, SIGNAL = 24720, 24710, 443
             RELAY_MEDIA, RELAY_LEG, RELAY_HTTP = 24780, 24781, 24700
             WORKERS = {'w1': (24711, 24701), 'w2': (24712, 24702)}  # media, HTTP
-            STORE_USERS = ('control', 'worker', 'relay', 'relay-stop', 'idle-host', 'wake')
+            STORE_USERS = ('control', 'worker', 'relay', 'relay-stop', 'idle-host', 'wake', 'alerts')
 
 
             def derive(media_secret, label):
@@ -481,10 +668,18 @@ Resources:
                         'RELAIS_SIGNAL_CERTIFICATE': node['certificate'],
                     }),
                     'start-host.conf': lines({'RELAIS_MEDIA_INSTANCE': node['mediaInstance'], 'AWS_REGION': node['region']}),
+                    'alerts.conf': lines({
+                        **store_access(node, media_secret, 'alerts'),
+                        'RELAIS_MEDIA_HTTP': ' '.join(f'{node["media"]}:{port}' for port in (RELAY_HTTP, *(http for _, http in WORKERS.values()))),
+                        'RELAIS_NOT_READY_SECONDS': node['notReadySeconds'],
+                        'RELAIS_UNUSED_SECONDS': node['unusedSeconds'],
+                        'RELAIS_ALERT_TOPIC': node['alertTopic'],
+                        'AWS_REGION': node['region'],
+                    }),
                 }
 
 
-            def media_files(node, media_secret):
+            def media_files(node, media_secret, model):
                 public = f'{node["publicAddress"]}:{RELAY_MEDIA}'
                 files = {
                     'relay-slots/default.conf': lines({
@@ -519,15 +714,22 @@ Resources:
                         'RELAIS_RELAY_MEDIA': public,
                         'RELAIS_WORKER_MEDIA': f'{node["media"]}:{media}',
                         'RELAIS_WORKER_HTTP': f'{node["media"]}:{http}',
+                        # A model bridge needs split checkpoints (ADR 0021).
+                        'RELAIS_WORKER_FLAGS': f'-agent={node["workerAgent"]}' + (' -agent-split-checkpoints' if model else ''),
+                        **model,
                     })
                 return files
 
 
-            def fetch(node, name):
-                result = subprocess.run(['aws', 'secretsmanager', 'get-secret-value', '--secret-id', node['secrets'][name],
+            def fetch(node, secret):
+                result = subprocess.run(['aws', 'secretsmanager', 'get-secret-value', '--secret-id', secret,
                                          '--region', node['region'], '--query', 'SecretString', '--output', 'text'],
                                         capture_output=True, text=True, check=True)
-                value = result.stdout.rstrip('\n')
+                return result.stdout.rstrip('\n')
+
+
+            def generated(node, name):
+                value = fetch(node, node['secrets'][name])
                 if not re.fullmatch(r'[A-Za-z0-9]{64}', value):
                     raise ValueError('invalid generated secret')
                 return value
@@ -537,9 +739,13 @@ Resources:
                 node = json.loads(Path('/etc/relais/node.json').read_text())
                 if node['role'] == 'ingress':
                     template = Path('/opt/relais/boot/store.conf').read_text()
-                    files = ingress_files(node, fetch(node, 'media'), fetch(node, 'signal'), template)
+                    files = ingress_files(node, generated(node, 'media'), generated(node, 'signal'), template)
                 else:
-                    files = media_files(node, fetch(node, 'media'))
+                    model = {}
+                    if node['workerSecret']:
+                        from model_settings import model_settings  # deploy/aws/boot/prepare.py; only the media host has it.
+                        model = model_settings(fetch(node, node['workerSecret']))
+                    files = media_files(node, generated(node, 'media'), model)
                 os.umask(0o077)
                 for name, content in files.items():
                     path = Path('/etc/relais') / name
@@ -646,7 +852,182 @@ Resources:
             user relay-stop on #@relay-stop@ -@all +ping +time (+eval +evalsha +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:control:{control}:live ~relais:small:control:{control}:cleanups ~relais:small:relay:{relay:ZGVmYXVsdA}) (+hget +hmget +hgetall ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA}) (+hdel ~relais:small:control:{control}:wake) (+hset +del ~relais:small:control:{control}:idle-relays) (+hset ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA})
             user idle-host on #@idle-host@ -@all +ping +hmget %R~relais:small:control:{control}:wake
             user wake on #@wake@ -@all +ping +time +eval +evalsha +hgetall +hget +hmget +hset +hsetnx +hdel ~relais:small:control:{control}:wake (+hexists ~relais:small:control:{control}:creates)
+            user alerts on #@alerts@ -@all +hmget %R~relais:small:control:{control}:wake %R~relais:small:control:{control}:usage
           mode: '0644'
+        /opt/relais/boot/alerts.py:
+          content: |
+            #!/usr/bin/env python3
+            """Mail the owner when one of two states lasts too long, and when it ends.
+
+            relais-alerts.timer runs this once a minute on the ingress host.
+
+            It opens and closes private connections to the media host and reads two store
+            keys. It uses the cloud only to send a message, and a message holds only names of
+            states and numbers. A failure is one log line; the next run tries again.
+            """
+            import json
+            import os
+            from pathlib import Path
+            import socket
+            import subprocess
+            import sys
+            import time
+
+            # The longest time between two runs that still counts. After a restart of this host or
+            # a changed clock nobody knows whether a state lasted, so it starts again.
+            MAX_STEP = 120
+            GUIDE = 'https://github.com/relaishq/relais/blob/main/deploy/aws-small/README.md#alerts'
+            # state: (setting with its limit, meaning)
+            STATES = {
+                'media-host-not-ready': ('RELAIS_NOT_READY_SECONDS', 'A call wants the media host, and it does not serve calls.'),
+                'media-host-unused': ('RELAIS_UNUSED_SECONDS', 'The media host is on, and nobody calls.'),
+            }
+
+
+            def connect(address, timeout):
+                host, port = address.rsplit(':', 1)
+                return socket.create_connection((host, int(port)), timeout=timeout)
+
+
+            def answer(address):
+                """A host that is on accepts or refuses. One that is off does not answer."""
+                try:
+                    connect(address, 2).close()
+                except ConnectionRefusedError:
+                    return 'refused'
+                except OSError:
+                    return 'none'
+                return 'accepted'
+
+
+            def read_store(environ):
+                """Return (a call wants the media host, calls now, admissions and ends so far)."""
+                control = environ['RELAIS_REDIS_PREFIX'] + 'control:{control}:'
+                with connect(environ['RELAIS_REDIS_ADDR'], 5) as connection, connection.makefile('rb') as replies:
+                    def answer_line():
+                        line = replies.readline()
+                        if not line.endswith(b'\r\n'):
+                            raise ValueError('incomplete answer')
+                        return line[:-2]
+
+                    def command(*words):
+                        connection.sendall((' '.join(words) + '\r\n').encode())
+                        line = answer_line()
+                        if line == b'+OK':
+                            return None
+                        if line != b'*2':
+                            raise ValueError('the store refused a command')
+                        values = []
+                        for _ in range(2):
+                            # A field that is not there has no line of its own.
+                            size = answer_line()
+                            value = b'' if size == b'$-1' else answer_line()
+                            if size not in (b'$-1', b'$%d' % len(value)):
+                                raise ValueError('unexpected answer')
+                            values.append(value.decode())
+                        return values
+
+                    command('AUTH', environ['RELAIS_REDIS_USERNAME'], environ['RELAIS_REDIS_PASSWORD'])
+                    generation, proposed = command('HMGET', control + 'wake', 'generation', 'proposed')
+                    active, changes = command('HMGET', control + 'usage', 'active', 'seq')
+                # Under an open proposal the members stop, and no call waits.
+                return generation != '' and proposed != '1', int(active or 0), int(changes or 0)
+
+
+            def observe(relay, workers, store, changes):
+                """Return state -> True, False, or None for unknown."""
+                on = any(state != 'none' for state in (relay, *workers))
+                serves = relay == 'accepted' and 'accepted' in workers
+                if store is None:
+                    # Calls may run. Never tell the owner that nobody calls.
+                    return {'media-host-not-ready': False if serves else None, 'media-host-unused': None if on else False}
+                wanted, calls, now_changes = store
+                return {'media-host-not-ready': wanted and not serves,
+                        'media-host-unused': on and calls == 0 and changes in (None, now_changes)}
+
+
+            def publish(environ, subject, message):
+                try:
+                    result = subprocess.run(
+                        ['aws', 'sns', 'publish', '--topic-arn', environ['RELAIS_ALERT_TOPIC'], '--region', environ['AWS_REGION'],
+                         '--subject', subject, '--message', message, '--cli-connect-timeout', '5', '--cli-read-timeout', '10'],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                    sent = result.returncode == 0
+                except subprocess.TimeoutExpired:
+                    sent = False
+                if not sent:
+                    log('a message was not sent')
+                return sent
+
+
+            def log(text):
+                # Fixed text only: never an address, a secret or a tool's output.
+                print('relais-alerts: ' + text, file=sys.stderr)
+
+
+            def run(environ):
+                path = Path(environ['STATE_DIRECTORY']) / 'state.json'
+
+                def save():
+                    path.with_suffix('.tmp').write_text(json.dumps(state))
+                    path.with_suffix('.tmp').replace(path)
+
+                try:
+                    state = json.loads(path.read_text())
+                except (FileNotFoundError, ValueError):  # A power loss can leave an empty file.
+                    state = {'at': time.time(), 'changes': None, 'alerts': {}, 'messages': []}
+                relay, *workers = [answer(address) for address in environ['RELAIS_MEDIA_HTTP'].split()]
+                try:
+                    store = read_store(environ)
+                except (OSError, ValueError):
+                    log('the store was not read')
+                    store = None
+                now, alerts = time.time(), state['alerts']
+                step = now - state['at']
+                watched = 0 <= step <= MAX_STEP
+                seen = observe(relay, workers, store, state['changes'])
+                state['at'] = now
+                if store is not None:
+                    state['changes'] = store[2]
+                numbers = 'relay={} workers={}/{} calls={}'.format(
+                    relay, workers.count('accepted'), len(workers), 'unknown' if store is None else store[1])
+                messages = state['messages']
+
+                def message(name, change):
+                    messages.append([f'Relais: {name} {change}', f'{name} {change}: {STATES[name][1]}\n'
+                                     f'seconds={round(alerts[name]["seconds"])} {numbers}\n{GUIDE}'])
+
+                for name, (limit, _) in STATES.items():
+                    started = name in alerts and alerts[name]['started']
+                    if seen[name]:
+                        if name not in alerts or not (watched or started):
+                            alerts[name] = {'seconds': 0, 'started': False}
+                        elif watched:
+                            alerts[name]['seconds'] += step
+                        if not started and alerts[name]['seconds'] >= int(environ[limit]):
+                            alerts[name]['started'] = True
+                            message(name, 'started')
+                    elif started and seen[name] is False:
+                        message(name, 'ended')
+                        del alerts[name]
+                    elif not started:
+                        alerts.pop(name, None)
+                # The newest are enough after a long time without a connection to the cloud.
+                del messages[:-10]
+                # Save before a message. A state that cannot be saved must not mail each minute.
+                save()
+                # In order, and each until the cloud has taken it.
+                while messages and publish(environ, *messages[0]):
+                    del messages[0]
+                    save()
+
+
+            if __name__ == '__main__':
+                try:
+                    run(os.environ)
+                except Exception:  # The next run tries again, and calls do not depend on this.
+                    log('the check failed')
+          mode: '0755'
         /usr/local/libexec/relais-start-host:
           content: |
             #!/usr/bin/env bash
@@ -765,6 +1146,44 @@ Resources:
             [Install]
             WantedBy=multi-user.target
           mode: '0644'
+        /etc/systemd/system/relais-alerts.service:
+          content: |
+            [Unit]
+            Description=Relais alerts (state names and numbers only)
+            After=relais-store.service
+
+            [Service]
+            Type=oneshot
+            # No IPAddressDeny here: a message needs the credentials of the instance metadata
+            # service.
+            User=relais-alerts
+            Group=relais-alerts
+            StateDirectory=relais-alerts
+            StateDirectoryMode=0700
+            EnvironmentFile=/etc/relais/alerts.conf
+            Environment=HOME=/tmp
+            ExecStart=/usr/bin/python3 -I /opt/relais/boot/alerts.py
+            TimeoutStartSec=90
+            Nice=10
+            MemoryMax=256M
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            CapabilityBoundingSet=
+          mode: '0644'
+        /etc/systemd/system/relais-alerts.timer:
+          content: |
+            [Unit]
+            Description=Run the Relais alerts check once a minute
+
+            [Timer]
+            OnCalendar=minutely
+            AccuracySec=1s
+
+            [Install]
+            WantedBy=timers.target
+          mode: '0644'
         /etc/systemd/system/relais-host@.service:
           content: |
             # On the ingress host. Activation starts it for every generation, after control.
@@ -786,7 +1205,8 @@ Resources:
           mode: '0644'
         /etc/systemd/system/relais-host@.service.d/media.conf:
           content: |
-            # Of all Relais units, only this one may reach the instance metadata service.
+            # Of all Relais units, only this one and relais-alerts.service may reach the
+            # instance metadata service.
             [Service]
             EnvironmentFile=/etc/relais/start-host.conf
           mode: '0644'
@@ -804,6 +1224,106 @@ Resources:
             });
           mode: '0644'
       media:
+        /opt/relais/boot/model_settings.py:
+          content: |
+            #!/usr/bin/env python3
+            """Fetch exact secret references; never print a secret or a CLI exception."""
+            import json
+            import os
+            from pathlib import Path
+            import re
+            import sys
+            import subprocess
+
+            # The names that the owner's worker secret may set: the settings of
+            # examples/model-bridge, without its loopback test switch. Every other name is
+            # refused, so the secret cannot replace a Relais setting or credential.
+            MODEL_SETTINGS = {'RELAIS_MODEL_' + name for name in (
+                'API_KEY', 'ADAPTER', 'ENDPOINT', 'ICE_TCP', 'TURN_URL', 'TURN_USERNAME', 'TURN_CREDENTIAL')}
+            # Without these two the worker cannot start, and systemd would retry it forever.
+            MODEL_REQUIRED = {'RELAIS_MODEL_API_KEY', 'RELAIS_MODEL_ENDPOINT'}
+
+
+            def model_settings(text):
+                def unique(pairs):
+                    if len(dict(pairs)) != len(pairs):
+                        raise ValueError('duplicate name')
+                    return dict(pairs)
+
+                try:
+                    settings = json.loads(text, object_pairs_hook=unique)
+                    # systemd reads quotes, backslashes and spaces in an EnvironmentFile itself.
+                    valid = MODEL_REQUIRED <= settings.keys() <= MODEL_SETTINGS and all(
+                        re.fullmatch(r'[!#-&(-\[\]-~]+', value) for value in settings.values())
+                except (AttributeError, TypeError, ValueError):
+                    valid = False
+                if not valid:
+                    print('worker secret refused: want a JSON object of the model settings in deploy/aws/README.md', file=sys.stderr)
+                    raise ValueError('invalid worker secret')
+                return settings
+
+
+            def prepare(config_path, runtime):
+                config = json.loads(Path(config_path).read_text())
+                root = Path(runtime)
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.chmod(root, 0o700)
+                if os.environ.get('RELAIS_TEST_SECRET_FILE'):
+                    values = json.loads(Path(os.environ['RELAIS_TEST_SECRET_FILE']).read_text())
+                    fetch = values.__getitem__
+                else:
+                    def fetch(arn):
+                        result = subprocess.run(['aws', 'secretsmanager', 'get-secret-value', '--secret-id', arn,
+                                                 '--region', config['region'], '--query', 'SecretString', '--output', 'text'],
+                                                capture_output=True, text=True, check=True)
+                        return result.stdout.rstrip('\n')
+
+                def write(name, value):
+                    path = root / name
+                    # Refuse symlinks. Runtime directory is root-only in the real boot path.
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                    try:
+                        os.fchmod(fd, 0o600)
+                        with os.fdopen(fd, 'w') as stream:
+                            stream.write(value)
+                    except BaseException:
+                        path.unlink(missing_ok=True)
+                        raise
+
+                def secret(arn, pattern):
+                    value = fetch(arn)
+                    if not re.fullmatch(pattern, value):
+                        raise ValueError('invalid generated secret')
+                    return value
+
+                # Remove old values before a failed refresh can leave stale credentials usable.
+                for role in config['components']:
+                    (root / (role + '.env')).unlink(missing_ok=True)
+                (root / 'signal.token').unlink(missing_ok=True)
+                for role in config['components']:
+                    if role == 'signal':
+                        write('signal.token', secret(config['secrets']['token'], r'[A-Za-z0-9]{64}'))
+                        continue
+                    entries = {
+                        'RELAIS_REDIS_USERNAME': role,
+                        'RELAIS_REDIS_PASSWORD': secret(config['secrets'][role], r'[A-Za-z0-9]{64}'),
+                    }
+                    if role in ('worker', 'control'):
+                        entries['RELAIS_WORKER_CREDENTIAL'] = secret(config['secrets']['registration'], r'[A-Za-z0-9]{64}')
+                        entries['RELAIS_SESSIONSTORE_KEY'] = secret(config['secrets']['snapshot'], r'[0-9a-f]{64}')
+                    if role == 'worker' and config.get('workerSecret'):
+                        entries.update(model_settings(fetch(config['workerSecret'])))
+                    write(role + '.env', ''.join(f'{key}={value}\n' for key, value in entries.items()))
+
+
+            if __name__ == '__main__':
+                try:
+                    prepare(sys.argv[1], sys.argv[2])
+                except Exception:
+                    print('secret preparation failed; start refused', file=sys.stderr)
+                    sys.exit(1)
+                print('role secrets prepared')
+          mode: '0644'
         /etc/sysctl.d/60-relais-udp.conf:
           content: |
             # Relay requests 16 MiB receive/send UDP buffers.
@@ -890,8 +1410,9 @@ Resources:
             User=relais
             Group=relais
             Environment=RELAIS_WORKER_CONNECT=inbound
+            Environment=RELAIS_WORKER_FLAGS=
             EnvironmentFile=/etc/relais/workers/%i.conf
-            ExecStart=/usr/local/bin/relais-worker -name=%i -scale-to-zero-store -idle-managed -connect=${RELAIS_WORKER_CONNECT}
+            ExecStart=/usr/local/bin/relais-worker -name=%i -scale-to-zero-store -idle-managed -connect=${RELAIS_WORKER_CONNECT} $RELAIS_WORKER_FLAGS
             Restart=on-failure
           mode: '0644'
         /etc/systemd/system/relais-idle-host.service.d/no-metadata.conf:
@@ -1023,6 +1544,16 @@ Resources:
       secrets:
         media:
           Ref: MediaSecret
+      ssm:
+        Ref: EnableSessionManager
+      workerURL:
+        Ref: WorkerArtifactURL
+      workerSHA256:
+        Ref: WorkerArtifactSHA256
+      workerAgent:
+        Ref: WorkerAgent
+      workerSecret:
+        Ref: WorkerSecretArn
     Properties:
       ImageId:
         Ref: ImageId
@@ -1133,6 +1664,15 @@ Resources:
           Ref: MediaSecret
         signal:
           Ref: SignalToken
+      ssm:
+        Ref: EnableSessionManager
+      alertTopic:
+        Fn::If:
+        - EmailAlerts
+        - Ref: AlertTopic
+        - Ref: AlertTopicArn
+      notReadySeconds: 300
+      unusedSeconds: 1800
     Properties:
       ImageId:
         Ref: ImageId

@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -48,29 +50,46 @@ func smallStoreUsers(t *testing.T, prefix string) map[string][]string {
 
 // Every program of the two-host layout runs with its own store user of the small
 // AWS template: a cold call, an idle stop, a new boot, a power loss during a call
-// and the recovery after it. The store refuses no command of any program, and it
-// refuses each program what only another one needs.
+// and the recovery after it, with the default worker and then with the split
+// checkpoints of a model bridge. The alerts program names both states and their
+// ends. The store refuses no command of any program, and it refuses each program
+// what only another one needs.
 func TestSmallAWSTemplateStoreUsers(t *testing.T) {
 	var users map[string][]string
 	d := startTwoHostsAs(t, func(prefix string) map[string][]string {
 		users = smallStoreUsers(t, prefix)
 		return users
 	})
-	require.Len(t, users, 6)
+	require.Len(t, users, 7)
 	// The store has room for few entries, and this test must see its own.
 	require.NoError(t, d.admin.Do(d.ctx, "ACL", "LOG", "RESET").Err())
+	// Long enough to see the media host off.
+	d.bootTime = 3 * time.Second
+	alerts := d.alertsProgram()
 	call, _ := d.call()
 	requireOwnMedia(t, d.ctx, call)
 	d.commit(20 * time.Second)
 	d.requireMachine(machineOff, d.linger+10*time.Second)
-	lost, _ := d.call()
-	require.NoError(t, lost.SendMedia(d.ctx, 300*time.Millisecond))
-	d.stopMachine(syscall.SIGKILL)
-	d.requireMachine(machineOn, 10*time.Second)
-	call, _ = d.call()
-	requireOwnMedia(t, d.ctx, call)
-	d.commit(60 * time.Second)
-	d.requireMachine(machineOff, d.linger+10*time.Second)
+	for _, flags := range [][]string{nil, {"-agent-split-checkpoints"}} {
+		// The addresses of this host answer also while it is off.
+		require.Regexp(t, `^media-host-unused started: .*\nseconds=0 relay=refused workers=0/1 calls=0\n`, alerts())
+		d.mu.Lock()
+		worker := d.units["relais-worker@0.service"]
+		worker.args = append(worker.args, flags...)
+		d.mu.Unlock()
+		lost, _ := d.call()
+		require.NoError(t, lost.SendMedia(d.ctx, 300*time.Millisecond))
+		require.Regexp(t, `^media-host-unused ended: .*\nseconds=\d+ relay=accepted workers=1/1 calls=1\n`, alerts())
+		require.Empty(t, alerts())
+		d.stopMachine(syscall.SIGKILL)
+		require.Regexp(t, `^media-host-not-ready started: .*\nseconds=0 relay=refused workers=0/1 calls=\d\n`, alerts())
+		d.requireMachine(machineOn, 10*time.Second)
+		call, _ = d.call()
+		requireOwnMedia(t, d.ctx, call)
+		require.Regexp(t, `^media-host-not-ready ended: .*\nseconds=\d+ relay=accepted workers=1/1 calls=\d\n`, alerts())
+		d.commit(60 * time.Second)
+		d.requireMachine(machineOff, d.linger+10*time.Second)
+	}
 	// These calls have no video, so use its frame cache as both programs do.
 	frame := framecache.Frame{Track: framecache.Track{Kind: "video", SSRC: 1}, Keyframe: true, Packets: []framecache.Packet{{Marker: true, Payload: []byte{1}}}}
 	cache := func(user string) *framecache.Redis {
@@ -111,6 +130,7 @@ func TestSmallAWSTemplateStoreUsers(t *testing.T) {
 		"relay":      {{"get", d.prefix + "state:{sess:x}"}, {"hset", control, "holder", "x"}, {"hset", control + ":wake", "generation", "x"}, {"get", d.prefix + "frames:{sess:x}"}},
 		"relay-stop": {{"hgetall", control + ":live"}, {"hgetall", control + ":cleanups"}, {"hset", control + ":wake", "generation", "x"}, {"hset", control, "holder", "x"}, {"get", d.prefix + "state:{sess:x}"}},
 		"idle-host":  {{"hset", control + ":wake", "generation", "x"}, {"hmget", control, "holder"}, {"eval", "return 1", 0}},
+		"alerts":     {{"hset", control + ":wake", "generation", "x"}, {"hgetall", control + ":wake"}, {"hmget", control + ":creates", "x"}, {"hmget", control, "holder"}},
 		"wake":       {{"hget", control, "holder"}, {"hget", control + ":creates", "x"}, {"get", d.prefix + "state:{sess:x}"}},
 	}
 	for name := range users {
@@ -120,6 +140,37 @@ func TestSmallAWSTemplateStoreUsers(t *testing.T) {
 			require.NoError(t, err, "%s %v", name, command)
 			require.Contains(t, answer, "no permissions", "%s may %v", name, command)
 		}
+	}
+}
+
+// alertsProgram returns one run of the program that relais-alerts.timer starts.
+// The limits are 0 s, and a stand-in for the cloud returns the messages.
+func (d *twoHosts) alertsProgram() func() string {
+	d.t.Helper()
+	program, err := filepath.Abs("../../deploy/aws-small/boot/alerts.py")
+	require.NoError(d.t, err)
+	dir := d.t.TempDir()
+	sent := filepath.Join(dir, "sent")
+	require.NoError(d.t, os.WriteFile(filepath.Join(dir, "aws"), []byte("#!/bin/sh\n[ \"$1 $2 $3 $4 $9\" = 'sns publish --topic-arn topic --message' ] && printf '%s\\n' \"${10}\" >>'"+sent+"'\n"), 0700))
+	var addresses []string
+	for _, name := range []string{"relais-relay@a.service", "relais-worker@0.service"} {
+		args := strings.Join(d.units[name].args, "=")
+		address, _, _ := strings.Cut(strings.SplitN(args, "=-http=", 2)[1], "=")
+		addresses = append(addresses, address)
+	}
+	return func() string {
+		d.t.Helper()
+		require.NoError(d.t, os.WriteFile(sent, nil, 0600))
+		run := exec.CommandContext(d.ctx, "python3", "-I", program)
+		run.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "STATE_DIRECTORY=" + dir, "RELAIS_REDIS_ADDR=" + d.addr, "RELAIS_REDIS_PREFIX=" + d.prefix,
+			"RELAIS_REDIS_USERNAME=" + d.storeUser("alerts"), "RELAIS_REDIS_PASSWORD=" + d.password, "RELAIS_MEDIA_HTTP=" + strings.Join(addresses, " "),
+			"RELAIS_NOT_READY_SECONDS=0", "RELAIS_UNUSED_SECONDS=0", "RELAIS_ALERT_TOPIC=topic", "AWS_REGION=region"}
+		out, err := run.CombinedOutput()
+		require.NoError(d.t, err)
+		require.Empty(d.t, string(out))
+		messages, err := os.ReadFile(sent)
+		require.NoError(d.t, err)
+		return string(messages)
 	}
 }
 

@@ -1,0 +1,23 @@
+[Unit]
+Description=Relais alerts (state names and numbers only)
+After=relais-store.service
+
+[Service]
+Type=oneshot
+# No IPAddressDeny here: a message needs the credentials of the instance metadata
+# service.
+User=relais-alerts
+Group=relais-alerts
+StateDirectory=relais-alerts
+StateDirectoryMode=0700
+EnvironmentFile=/etc/relais/alerts.conf
+Environment=HOME=/tmp
+ExecStart=/usr/bin/python3 -I /opt/relais/boot/alerts.py
+TimeoutStartSec=90
+Nice=10
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=

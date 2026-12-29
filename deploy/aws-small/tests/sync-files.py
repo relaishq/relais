@@ -22,12 +22,16 @@ FILES = [
     ('common', BOOT + 'prepare.py', 'deploy/aws-small/boot/prepare.py', '0755'),
     ('common', BOOT + 'download.sh', 'deploy/aws/boot/download.sh', '0755'),
     ('ingress', BOOT + 'store.conf', 'deploy/aws-small/boot/store.conf', '0644'),
+    ('ingress', BOOT + 'alerts.py', 'deploy/aws-small/boot/alerts.py', '0755'),
     ('ingress', '/usr/local/libexec/relais-start-host', 'deploy/aws-small/boot/start-host.sh', '0755'),
     *(('ingress', UNITS + name, 'deploy/aws-small/units/' + name, '0644') for name in (
-        'relais-store.service', 'relais-activation.service', 'relais-control@.service', 'relais-signal.service')),
+        'relais-store.service', 'relais-activation.service', 'relais-control@.service', 'relais-signal.service',
+        'relais-alerts.service', 'relais-alerts.timer')),
     ('ingress', UNITS + 'relais-host@.service', 'deploy/local/relais-host@.service', '0644'),
     ('ingress', UNITS + 'relais-host@.service.d/media.conf', 'deploy/aws-small/units/start-host.conf', '0644'),
     ('ingress', POLKIT + 'relais-activation.rules', 'deploy/aws-small/units/relais-activation.rules', '0644'),
+    # The check of the owner's worker secret, for prepare.py.
+    ('media', BOOT + 'model_settings.py', 'deploy/aws/boot/prepare.py', '0644'),
     ('media', '/etc/sysctl.d/60-relais-udp.conf', 'deploy/aws/boot/udp-buffers.conf', '0644'),
     *(('media', UNITS + name, 'deploy/local/' + name, '0644') for name in MEDIA_UNITS),
     *(('media', UNITS + name + '.d/no-metadata.conf', 'deploy/aws-small/units/no-metadata.conf', '0644') for name in MEDIA_UNITS),

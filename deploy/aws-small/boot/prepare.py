@@ -16,7 +16,7 @@ import sys
 STORE, CONTROL, SIGNAL = 24720, 24710, 443
 RELAY_MEDIA, RELAY_LEG, RELAY_HTTP = 24780, 24781, 24700
 WORKERS = {'w1': (24711, 24701), 'w2': (24712, 24702)}  # media, HTTP
-STORE_USERS = ('control', 'worker', 'relay', 'relay-stop', 'idle-host', 'wake')
+STORE_USERS = ('control', 'worker', 'relay', 'relay-stop', 'idle-host', 'wake', 'alerts')
 
 
 def derive(media_secret, label):
@@ -63,10 +63,18 @@ def ingress_files(node, media_secret, signal_token, store_template):
             'RELAIS_SIGNAL_CERTIFICATE': node['certificate'],
         }),
         'start-host.conf': lines({'RELAIS_MEDIA_INSTANCE': node['mediaInstance'], 'AWS_REGION': node['region']}),
+        'alerts.conf': lines({
+            **store_access(node, media_secret, 'alerts'),
+            'RELAIS_MEDIA_HTTP': ' '.join(f'{node["media"]}:{port}' for port in (RELAY_HTTP, *(http for _, http in WORKERS.values()))),
+            'RELAIS_NOT_READY_SECONDS': node['notReadySeconds'],
+            'RELAIS_UNUSED_SECONDS': node['unusedSeconds'],
+            'RELAIS_ALERT_TOPIC': node['alertTopic'],
+            'AWS_REGION': node['region'],
+        }),
     }
 
 
-def media_files(node, media_secret):
+def media_files(node, media_secret, model):
     public = f'{node["publicAddress"]}:{RELAY_MEDIA}'
     files = {
         'relay-slots/default.conf': lines({
@@ -101,15 +109,22 @@ def media_files(node, media_secret):
             'RELAIS_RELAY_MEDIA': public,
             'RELAIS_WORKER_MEDIA': f'{node["media"]}:{media}',
             'RELAIS_WORKER_HTTP': f'{node["media"]}:{http}',
+            # A model bridge needs split checkpoints (ADR 0021).
+            'RELAIS_WORKER_FLAGS': f'-agent={node["workerAgent"]}' + (' -agent-split-checkpoints' if model else ''),
+            **model,
         })
     return files
 
 
-def fetch(node, name):
-    result = subprocess.run(['aws', 'secretsmanager', 'get-secret-value', '--secret-id', node['secrets'][name],
+def fetch(node, secret):
+    result = subprocess.run(['aws', 'secretsmanager', 'get-secret-value', '--secret-id', secret,
                              '--region', node['region'], '--query', 'SecretString', '--output', 'text'],
                             capture_output=True, text=True, check=True)
-    value = result.stdout.rstrip('\n')
+    return result.stdout.rstrip('\n')
+
+
+def generated(node, name):
+    value = fetch(node, node['secrets'][name])
     if not re.fullmatch(r'[A-Za-z0-9]{64}', value):
         raise ValueError('invalid generated secret')
     return value
@@ -119,9 +134,13 @@ def main():
     node = json.loads(Path('/etc/relais/node.json').read_text())
     if node['role'] == 'ingress':
         template = Path('/opt/relais/boot/store.conf').read_text()
-        files = ingress_files(node, fetch(node, 'media'), fetch(node, 'signal'), template)
+        files = ingress_files(node, generated(node, 'media'), generated(node, 'signal'), template)
     else:
-        files = media_files(node, fetch(node, 'media'))
+        model = {}
+        if node['workerSecret']:
+            from model_settings import model_settings  # deploy/aws/boot/prepare.py; only the media host has it.
+            model = model_settings(fetch(node, node['workerSecret']))
+        files = media_files(node, generated(node, 'media'), model)
     os.umask(0o077)
     for name, content in files.items():
         path = Path('/etc/relais') / name
