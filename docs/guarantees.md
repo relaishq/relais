@@ -11,14 +11,14 @@ sample applies only to its stated workload and topology. Independent machines,
 real cameras and sustained load cannot be inferred from namespace or loopback
 tests.
 
-2026-12-26: v0.7.0 is the current release. Only the rows under [Scale to zero](#scale-to-zero),
+2026-12-28: v0.8.0 is the current release. Only the rows under [Scale to zero](#scale-to-zero),
 [Recovery drills on AWS hosts](#recovery-drills-on-aws-hosts) and
 [Relay address change evidence](#relay-address-change-evidence) record results of code
 newer than v0.6.0. The other rows do not show two newer
 results. On v0.5.0, partner acceptance passed
 on AWS with a custom Go agent: a planned move, a worker crash and a drain
-([#665 result][partner-acceptance]). From v0.5.0, v0.6.0 and v0.6.1 to
-v0.7.0, the [release pair drill][pair-drill] passed with live calls on one machine:
+([#665 result][partner-acceptance]). From v0.5.0, v0.6.0, v0.6.1 and
+v0.7.0 to v0.8.0, the [release pair drill][pair-drill] passed with live calls on one machine:
 upgrade, rollback and automatic rollback.
 
 The full 50-call, one-hour soak **passes** ([#85 result][soak-pass]):
@@ -1377,7 +1377,7 @@ This row describes the design accepted in ADR 0018. It is not implemented yet an
 [alert-drill]: https://github.com/relaishq/relais/issues/532
 [test-call-drill]: https://github.com/relaishq/relais/issues/671
 [relay-change-run]: https://github.com/relaishq/relais/actions/runs/52234826184
-[pair-drill]: https://github.com/relaishq/relais/actions/runs/52044720394
+[pair-drill]: https://github.com/relaishq/relais/actions/runs/52425579765
 [ticket]: https://github.com/relaishq/relais/issues/49
 [main-run]: https://github.com/relaishq/relais/actions/runs/38197061923
 [network-result]: https://github.com/relaishq/relais/issues/37#issuecomment-6117260128
