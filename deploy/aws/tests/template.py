@@ -24,8 +24,8 @@ def tag(loader, suffix, node):
 Loader.add_multi_constructor('!', tag)
 
 
-def load():
-    return yaml.load((ROOT / 'preview.yaml').read_text(), Loader=Loader)
+def load(path=ROOT / 'preview.yaml'):
+    return yaml.load(path.read_text(), Loader=Loader)
 
 
 def resolve(template, profile='lean', architecture='arm64', ssm='false', **parameters):

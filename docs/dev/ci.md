@@ -222,6 +222,15 @@ of every participant that ran after each call, and no failed exit at all. PRs
 that change those units, activation, the media host program or the relay stop run
 the workflow too.
 
+The `deploy-small-template.yml` workflow checks the
+[small AWS template](../../deploy/aws-small/README.md) without an account. Its
+`small-template-boot` job takes the user data, units and settings out of the resolved template
+and boots both hosts on one runner with real systemd units and fake cloud commands.
+The media host boots before the store exists and must stay on. Then two calls must
+start the media host, connect with returned media and end in a poweroff request.
+These boots have no archive, package or secret source. The rounds are the same code
+as in the `systemd idle stop` job.
+
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
 and manual runs. It uses the Chrome already supplied by `ubuntu-24.04`,
 records the exact runner image and browser version, and adds no browser

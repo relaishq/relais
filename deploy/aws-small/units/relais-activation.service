@@ -1,0 +1,25 @@
+[Unit]
+Description=Relais activation
+After=relais-store.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# relais-activation.rules lets this user start control and the media host start.
+User=relais-activation
+Group=relais-wake
+RuntimeDirectory=relais-wake
+RuntimeDirectoryMode=0750
+EnvironmentFile=/etc/relais/activation.conf
+ExecStart=/usr/local/bin/relais-control activate -socket=/run/relais-wake/activate.sock -idle-host=media
+Restart=always
+RestartSec=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+IPAddressDeny=169.254.169.254/32
+
+[Install]
+WantedBy=multi-user.target

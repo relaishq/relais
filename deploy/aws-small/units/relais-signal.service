@@ -1,0 +1,28 @@
+[Unit]
+Description=Relais signaling
+After=network-online.target relais-activation.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=relais-signal
+Group=relais-signal
+SupplementaryGroups=relais-wake
+# The certificate and the account key of the certificate authority.
+StateDirectory=relais-signal
+StateDirectoryMode=0700
+EnvironmentFile=/etc/relais/signal.conf
+ExecStart=/usr/local/bin/relais-signal -activation-socket=/run/relais-wake/activate.sock $RELAIS_SIGNAL_FLAGS $RELAIS_SIGNAL_CERTIFICATE
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+IPAddressDeny=169.254.169.254/32
+
+[Install]
+WantedBy=multi-user.target

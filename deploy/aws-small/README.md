@@ -1,0 +1,96 @@
+# Small AWS template
+
+[small.yaml](small.yaml) is a CloudFormation template for a deployment that is idle
+most of the time. A small ingress host is always on. The media host is off while
+nobody calls: the first call starts it, and it powers itself off after the last one.
+Use the [AWS preview template](../aws/README.md) when calls must start at once.
+
+**Hosted behavior: NOT-RUN.** Nobody has created this stack in an AWS account.
+CI boots both hosts of the template on one Linux machine with real systemd units and
+stand-ins for the cloud ([rehearsal.sh](tests/rehearsal.sh)). The boot time of a real
+media host is not measured, so it is not known that a first call succeeds.
+
+## What it creates
+
+| Host | Runs | State |
+|---|---|---|
+| Ingress | Signaling on port 443 with a public certificate, activation, control, one Valkey server, the start of the media host | Always on |
+| Media | Two relay members, two workers with the `echo` agent, the idle programs of [`deploy/local`](../local) | Off while nobody calls |
+
+One new VPC with one public subnet holds both hosts. There is no NAT gateway, load
+balancer, web firewall or managed store. The security groups open TCP 443 on the
+ingress host and UDP 24780 on the media host. All other ports are open only between
+the two hosts.
+
+These resources stay, and AWS bills them, **with zero calls**:
+
+- the ingress instance and its 16 GiB encrypted disk
+- the 16 GiB encrypted disk of the media host
+- two public IPv4 addresses, also while the media host is off
+- two secrets in Secrets Manager
+
+After the last call the media host stays on, and is billed, for a 60 s quiet interval
+and 10 more minutes. A call in that time does not wait for a boot.
+
+## Create a stack
+
+1. Choose a release newer than v0.8.0. Older ones lack the programs that this
+   template starts, and signaling needs the `-acme-domain` flag. The template
+   refuses an older number, and each host checks the programs before it starts any.
+   No such release exists yet.
+2. Verify the SHA-256 of that release's Linux archive for your architecture, and
+   select a reviewed standard AL2023 AMI for the same architecture.
+3. Create the stack with `--capabilities CAPABILITY_IAM` and the parameters
+   `ReleaseVersion`, `ArchiveSHA256`, `ImageId` and `DomainName`. With `DomainName`
+   you accept the terms of the certificate authority, Let's Encrypt.
+4. Point the A record of `DomainName` at the output `IngressAddress`. Signaling can
+   get its certificate only after that.
+5. Read the bearer token from the secret in the output `SignalTokenSecret`, and
+   place a call at the output `CallsUrl`. [`relais-load check`](../../docs/check-calls.md)
+   makes one attempt, so the first one can fail while the media host boots.
+
+## The first call waits
+
+A call after an idle time waits for the start of the media host. Until then the
+caller gets 503. It must repeat the identical create with the same
+`Relais-Request-ID` until it gets another status. The ID expires after 60 s. See
+[caller during a boot](../../docs/dev/session-store.md#media-host-that-can-be-off).
+
+## Limits
+
+- **One of each.** There is one ingress host, one store and one media host, in one
+  availability zone. While the ingress host is down, no call can start. If the media
+  host fails, its calls end and it starts again. If one worker crashes, the other one
+  on the same host takes over its calls.
+- **A lost ingress disk loses the store**, the certificate and all call state. There
+  is no backup. **A new media disk** needs the repair of a
+  [lost relay list](../../docs/dev/session-store.md#a-lost-relay-list), and these hosts
+  have no shell access. In both cases create a new stack and move the DNS record.
+- **No update in place.** The first boot installs the release, the packages and the
+  settings. Later boots use only the disk. A changed parameter does not reach a
+  running host, and a change that replaces an instance can fail, because the old one
+  still holds the fixed network interface. For another release, image or secret, create a new stack.
+- The store connection is not encrypted inside the VPC. The security groups allow
+  only the media host, and every program has its own store user.
+- A start of the media host is requested by one program, whose role may start only
+  that instance. No role may stop one. Every other Relais service is refused the
+  instance metadata service, which holds the role's credentials.
+- Alarms, custom workers and model secrets are not part of this template.
+
+`FailureReport` sets [failure reports](../aws/README.md#failure-reporting) to `log` or
+`off`. The default does what the release does by itself.
+
+## Change the template
+
+The template embeds copies of its files. Edit the source, then refresh and check:
+
+```bash
+python3 deploy/aws-small/tests/sync-files.py --write
+python3 deploy/aws-small/tests/policy.py
+deploy/aws-small/tests/check-release-test.sh
+```
+
+The Python tools need the packages in `deploy/aws/tests/requirements.txt`.
+`TestSmallAWSTemplateStoreUsers` in `cmd/relais-signal` runs every program with its
+own store user from [store.conf](boot/store.conf). `rehearsal.sh` changes the machine
+that it runs on, so use it only on a disposable one.

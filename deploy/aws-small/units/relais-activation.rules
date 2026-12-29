@@ -1,0 +1,10 @@
+// Activation may start control for a generation and the media host's start. It
+// may start no other unit, and stop or restart none.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "relais-activation" &&
+        action.lookup("verb") == "start" &&
+        /^relais-(control@[A-Za-z0-9][A-Za-z0-9_.-]{0,127}|host@media)\.service$/.test(action.lookup("unit"))) {
+        return polkit.Result.YES;
+    }
+});
