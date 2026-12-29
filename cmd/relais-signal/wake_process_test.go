@@ -203,6 +203,12 @@ func TestControlCrashBeforeIdleCommitWithoutCall(t *testing.T) {
 	testColdFirstCall(t, "commit-crash-alone")
 }
 
+// A relay dies while the slot stops, and nobody calls. Its receipt can never
+// arrive, so control withdraws the proposal and a later one completes.
+func TestRelayCrashDuringIdleStopWithoutCall(t *testing.T) {
+	testColdFirstCall(t, "commit-relay-crash-alone")
+}
+
 // Control is killed after its commit applied, before the reply arrives. The
 // generation is retired; the next call starts a new generation and control.
 func TestControlCrashAfterIdleCommit(t *testing.T) {
@@ -311,10 +317,12 @@ func testColdFirstCall(t *testing.T, mode string) {
 	dialOut := mode == "retire-dial-out" || mode == "commit-dial-out"
 	// Fault modes make a dependency unavailable for the first public create.
 	fault := strings.HasPrefix(mode, "wake-")
+	// Nobody calls after the crash in these modes until the deployment is idle.
+	alone := strings.HasSuffix(mode, "-alone")
 	// Commit modes stop every participant; the variants race the commit itself.
 	commit := strings.HasPrefix(mode, "commit")
 	refused := mode == "commit-before" || mode == "commit-signal-crash-before" || mode == "commit-stop-race" || strings.HasPrefix(mode, "commit-stop-fenced")
-	committed := commit && !refused && mode != "commit-crash" && mode != "commit-crash-alone"
+	committed := commit && !refused && mode != "commit-crash" && !alone
 	// In these modes a create reserves the next generation before the old
 	// control has exited.
 	raced := mode == "commit-after" || mode == "commit-unknown" || mode == "commit-crash-restart" || mode == "commit-signal-crash-after"
@@ -925,6 +933,9 @@ done
 			if mode == "commit-quiet" {
 				wakeTimeout += quietInterval + 15*time.Second
 			}
+			if alone {
+				wakeTimeout += 75 * time.Second // the limit of a stop
+			}
 		}
 		wakeCtx, stopWake := context.WithTimeout(ctx, wakeTimeout)
 		defer stopWake()
@@ -937,6 +948,19 @@ done
 		dialNext := func() {
 			dialing = true
 			go func() { c, err := h.Dial(wakeCtx, callharness.CallOptions{}); nextCall <- dialed{c, err} }()
+		}
+		requireIdleAlone := func() {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				exists, err := admin.HExists(ctx, wakeHash, "generation").Result()
+				return err == nil && !exists
+			}, 90*time.Second, 50*time.Millisecond, "the deployment never went idle")
+			require.EqualValues(t, 1, starts.Load())
+			dialNext()
+			next := receive(t, nextCall)
+			require.NoError(t, next.err)
+			require.NotEqual(t, generation, admin.HGet(ctx, wakeHash, "generation").Val())
+			requireOwnMedia(t, wakeCtx, next.call)
 		}
 		var stopped []stoppedRelay
 		var plan relayruntime.Slot
@@ -952,6 +976,13 @@ done
 					<-stopper.Done()
 				}
 				switch mode {
+				case "commit-relay-crash-alone":
+					standby, _ := unitAt("relais-relay@b.service")
+					require.NoError(t, standby.Signal(syscall.SIGKILL))
+					<-standby.Done()
+					stopProxy.release(t)
+					requireIdleAlone()
+					return
 				case "commit-stop-race", "commit-stop-fenced", "commit-stop-fenced-crash":
 					stopped, plan = joinedRelays(t, ctx, admin, prefix, relays, serving)
 					require.Len(t, stopped, 1, "only the standby stopped")
@@ -1084,12 +1115,7 @@ done
 			<-firstControl.Done()
 			close(release)
 			require.Equal(t, generation, admin.HGet(ctx, wakeHash, "generation").Val(), "the commit never reached the primary")
-			require.Eventually(t, func() bool { return !admin.HExists(ctx, wakeHash, "generation").Val() }, 60*time.Second, 50*time.Millisecond, "the deployment never went idle")
-			require.EqualValues(t, 1, starts.Load())
-			dialNext()
-			next := receive(t, nextCall)
-			require.NoError(t, next.err)
-			requireOwnMedia(t, wakeCtx, next.call)
+			requireIdleAlone()
 			return
 		case "commit-after":
 			require.True(t, commitApplied(receive(t, commitReply)))

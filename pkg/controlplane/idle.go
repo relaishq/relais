@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/internal/relayruntime"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -25,7 +26,7 @@ func (p *Plane) runIdleProposals(ctx context.Context, fixed []FixedWorker) {
 			return
 		case <-timer.C:
 			if err := p.checkIdle(ctx, fixed, &quiet); err != nil {
-				quiet = idleWindow{}
+				quiet.reset()
 				p.restartLog("idle", "idle observation unavailable: %v", err)
 			}
 			timer.Reset(p.config.IdleQuietInterval)
@@ -37,6 +38,20 @@ type idleWindow struct {
 	start    time.Time
 	sequence uint64
 	version  uint64
+	// The proposal that is open, and since when this loop has seen it.
+	stopSequence uint64
+	stopSince    time.Time
+}
+
+// reset forgets the quiet observation. An open proposal keeps its age.
+func (w *idleWindow) reset() {
+	w.start, w.sequence, w.version = time.Time{}, 0, 0
+}
+
+// idleStopLimit bounds the stop under one proposal. A normal one takes a few of
+// these checks and one attempt at the relay slot.
+func (p *Plane) idleStopLimit() time.Duration {
+	return 5*p.config.IdleQuietInterval + relayruntime.StopLimit
 }
 
 func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleWindow) error {
@@ -51,7 +66,7 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 	}
 	received := time.Now()
 	blocked := func(cause error) error {
-		*quiet = idleWindow{}
+		quiet.reset()
 		if obs.Proposed {
 			return errors.Join(cause, gate.WithdrawIdle(ctx, guard.lease, obs))
 		}
@@ -59,6 +74,15 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 	}
 	if obs.Busy {
 		return blocked(nil)
+	}
+	if obs.Proposed {
+		if quiet.stopSequence != obs.Sequence {
+			quiet.stopSequence, quiet.stopSince = obs.Sequence, time.Now()
+		} else if time.Since(quiet.stopSince) >= p.idleStopLimit() {
+			// A participant that died before its receipt returns only after a
+			// withdrawal. Without a call, this generation would never end.
+			return blocked(errors.New("idle stop did not finish; proposal withdrawn"))
+		}
 	}
 	p.mu.Lock()
 	relays := make([]RelayBinding, 0, max(1, len(p.relaySet)))
@@ -101,7 +125,7 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 		return blocked(nil)
 	}
 	if obs.Proposed {
-		*quiet = idleWindow{}
+		quiet.reset()
 		var failures error
 		for _, worker := range workers {
 			err := p.retireIdleWorker(ctx, guard.lease, obs, worker, p.idleRetryAfter())
@@ -145,7 +169,7 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 		}
 	}
 	if quiet.start.IsZero() || quiet.sequence != obs.Sequence || quiet.version != version {
-		*quiet = idleWindow{time.Now(), obs.Sequence, version}
+		quiet.start, quiet.sequence, quiet.version = time.Now(), obs.Sequence, version
 		return nil
 	}
 	if time.Since(quiet.start) < p.config.IdleQuietInterval {
@@ -156,7 +180,7 @@ func (p *Plane) checkIdle(ctx context.Context, fixed []FixedWorker, quiet *idleW
 		return err
 	}
 	_, err = gate.ProposeIdle(ctx, guard.lease, obs, cutoff)
-	*quiet = idleWindow{}
+	quiet.reset()
 	return err
 }
 

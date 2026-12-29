@@ -73,6 +73,11 @@ func TestIdleWorkerLostReceiptKeepsPlacementFenced(t *testing.T) {
 		w.observation.lastHeartbeat = time.Now().Add(-time.Hour)
 		_, _ = p.remoteHeartbeat(ctx, "w", HeartbeatRequest{Address: addr, Instance: "old"})
 		require.False(t, w.observation.detect(time.Now(), time.Minute).newDeath, "a lost command reply cannot hide a fresh independent heartbeat")
+		quiet.stopSince = quiet.stopSince.Add(time.Second - p.idleStopLimit())
+		require.Error(t, p.checkIdle(ctx, nil, &quiet))
+		obs, err = gate.ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		require.True(t, obs.Proposed, "failed attempts keep the proposal until its limit")
 		lost.Store(false)
 		mismatch.Store(true)
 		require.Error(t, p.checkIdle(ctx, nil, &quiet))
@@ -85,6 +90,13 @@ func TestIdleWorkerLostReceiptKeepsPlacementFenced(t *testing.T) {
 		require.Equal(t, addr, relay.revoked)
 		require.Equal(t, "old", relay.instance)
 		require.False(t, p.workers["w"].observation.dead)
+
+		quiet.stopSince = quiet.stopSince.Add(-p.idleStopLimit())
+		require.ErrorContains(t, p.checkIdle(ctx, nil, &quiet), "did not finish")
+		next, err := gate.ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		require.False(t, next.Proposed)
+		require.Greater(t, next.Sequence, obs.Sequence)
 	})
 }
 
