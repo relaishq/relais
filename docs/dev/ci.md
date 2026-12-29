@@ -210,9 +210,9 @@ disk can stall for hundreds of milliseconds. Each must pass at its first try, an
 evidence is kept as an artifact.
 Its `systemd idle stop` job installs the units of `deploy/local` on the runner
 and runs `scripts/ci/idle_stop_systemd.sh`. Two calls connect with returned media.
-After each call every participant must stop with status 0 and the store must
-receive no command for 10 s. The journal must hold a clean exit of each process
-of each round and no failed one. PRs that change those units, activation or the
+After each call every participant must stop cleanly and the store must
+receive no command for 10 s. The journal must hold a clean exit of the process
+of every participant that ran after each call, and no failed exit at all. PRs that change those units, activation or the
 relay stop run the workflow too.
 
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
