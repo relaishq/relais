@@ -242,14 +242,15 @@ def check_settings(resources):
 
 
 def check(template):
-    resources = resolve(template, DomainName='calls.example.org')
-    assert dict(Counter(r['Type'] for r in resources.values())) == EXPECTED_TYPES, 'resource inventory drift'
-    assert len(resources) == len(template['Resources']), 'this template has no conditional resource'
-    check_network(resources)
-    check_permissions(resources)
-    check_hosts(resources)
-    check_units(resources)
-    check_settings(resources)
+    for architecture in ('arm64', 'x86_64'):
+        resources = resolve(template, architecture=architecture, DomainName='calls.example.org')
+        assert dict(Counter(r['Type'] for r in resources.values())) == EXPECTED_TYPES, 'resource inventory drift'
+        assert len(resources) == len(template['Resources']), 'this template has no conditional resource'
+        check_network(resources)
+        check_permissions(resources)
+        check_hosts(resources)
+        check_units(resources)
+        check_settings(resources)
     sync.check(template)
 
 
@@ -320,6 +321,8 @@ def check_refusals(template):
             'GroupId': {'Ref': 'IngressGroup'}, 'CidrIp': ANY, 'IpProtocol': 'tcp', 'FromPort': 24720, 'ToPort': 24720})),
         'wider media ports': ('security group', assign(
             'MediaGroup', 'Properties', 'SecurityGroupIngress', 0, 'ToPort', value=24781)),
+        'wider ports on one architecture': ('security group', assign(
+            'IngressGroup', 'Properties', 'SecurityGroupIngress', 0, 'ToPort', value={'Fn::If': ['Arm', 443, 444]})),
         'stop permission': ('permission', lambda t: statements(t, 'IngressRole')[1].update(
             Action=['ec2:StartInstances', 'ec2:StopInstances'])),
         'start of every instance': ('permission', lambda t: statements(t, 'IngressRole')[1].update(Resource='*')),

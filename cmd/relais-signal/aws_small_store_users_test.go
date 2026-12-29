@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/pkg/framecache"
+	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/relaishq/relais/pkg/storage"
 	"github.com/stretchr/testify/require"
 )
@@ -85,6 +86,22 @@ func TestSmallAWSTemplateStoreUsers(t *testing.T) {
 	require.Len(t, frames, 1)
 	require.NoError(t, worker.DeleteSession(d.ctx, "video"))
 	require.NoError(t, cache("control").DeleteSessionIf(d.ctx, "video", func() (bool, error) { return true, nil }))
+	// A restarted store has no scripts. A takeover is then the first to need one.
+	sessions := func(user string) *sessionstore.Redis {
+		c, err := sessionstore.NewRedis(d.ctx, storage.RedisConfig{Addr: d.addr, Username: d.storeUser(user), Password: d.password, Prefix: d.prefix}, make([]byte, 32))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	owner, takeover := sessions("worker"), sessions("control")
+	dead := sessionstore.OwnerID{Name: "dead", Instance: "x"}
+	lease, err := owner.Claim(d.ctx, "cold-scripts", dead, time.Minute)
+	require.NoError(t, err)
+	require.NoError(t, d.admin.ScriptFlush(d.ctx).Err())
+	leases, err := takeover.ListByWorker(d.ctx, dead)
+	require.NoError(t, err)
+	require.Len(t, leases, 1)
+	require.NoError(t, owner.Release(d.ctx, lease))
 	require.Empty(t, d.refusedCommands())
 
 	control := d.prefix + "control:{control}"

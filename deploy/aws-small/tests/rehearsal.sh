@@ -145,6 +145,11 @@ while [ -n "$(running relais-idle-host relais-poweroff)" ]; do
 	sleep 0.5
 done
 
+# A later boot starts what the first boot enabled. Here media-boot.service does it.
+for name in relais-store relais-activation relais-signal relais-idle-host; do
+	[ "$(systemctl is-enabled "$name")" = enabled ] || fail "$name does not start at boot"
+done
+
 # From here a boot has only the disk: no archive, no packages, no user data.
 kill "$archive_server"
 command_file /usr/local/bin/dnf <<<'#!/bin/false'

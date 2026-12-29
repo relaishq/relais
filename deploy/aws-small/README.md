@@ -44,8 +44,9 @@ time does not wait for a boot.
    select a reviewed standard AL2023 AMI for the same architecture. It must be release
    2023.6.20250203 or later: an older one has no Valkey package.
 3. Create the stack with `--capabilities CAPABILITY_IAM` and the parameters
-   `ReleaseVersion`, `ArchiveSHA256`, `ImageId` and `DomainName`. With `DomainName`
-   you accept the terms of the certificate authority, Let's Encrypt.
+   `ReleaseVersion`, `ArchiveSHA256`, `ImageId` and `DomainName`. The default is
+   arm64. For x86_64, add `Architecture=x86_64`. With `DomainName` you accept the terms
+   of the certificate authority, Let's Encrypt.
 4. Point the A record of `DomainName` at the output `IngressAddress`. Signaling can
    get its certificate only after that.
 5. Read the bearer token from the secret in the output `SignalTokenSecret`, and
@@ -73,7 +74,8 @@ caller gets 503. It must repeat the identical create with the same
 - **One of each.** There is one ingress host, one store and one media host, in one
   availability zone. While the ingress host is down, no call can start. If the media
   host fails, its calls end and it starts again. If one worker crashes, the other one
-  on the same host takes over its calls.
+  on the same host takes over its calls, within the
+  [guarantees of a takeover](../../docs/guarantees.md).
 - **A lost ingress disk loses the store**, the certificate and all call state. There
   is no backup. **A new media disk** needs the repair of a
   [lost relay list](../../docs/dev/session-store.md#a-lost-relay-list), and these hosts

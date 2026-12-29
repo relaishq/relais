@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Refuse a release whose programs lack a flag that a unit of either host uses.
+# Refuse a release whose programs lack one of the newest flags that the units use.
 # The media host boots first, so each host checks the programs of both.
 # The stack checks the version number. This checks the programs themselves.
 set -euo pipefail
@@ -22,4 +22,5 @@ has relais-control -linger idle-host
 has relais-control -member idle-relay-stop
 has relais-relay -idle-managed
 has relais-worker -idle-managed
+has relais-signal -activation-socket
 for flag in $certificate; do has relais-signal "${flag%%=*}"; done

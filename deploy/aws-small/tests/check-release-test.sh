@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The release check refuses programs that lack any one flag of the units. Runs
+# The release check refuses programs that lack any one flag of its list. Runs
 # offline with stand-ins that print help in the form of Go's flag package.
 set -euo pipefail
 check=$(cd "$(dirname "$0")/../boot" && pwd)/check-release.sh
@@ -13,6 +13,7 @@ relais-control|idle-host |-linger
 relais-control|idle-relay-stop |-member
 relais-relay||-idle-managed
 relais-worker||-idle-managed
+relais-signal||-activation-socket
 relais-signal||-acme-domain
 relais-signal||-acme-cache'
 # programs writes the stand-ins without the flag in line $1 of the list.
