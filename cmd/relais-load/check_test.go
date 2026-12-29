@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -9,6 +10,7 @@ import (
 	"encoding/pem"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -152,11 +154,14 @@ func checkTokenFile(t *testing.T) string {
 	return file
 }
 
-func (f *checkFront) check(t *testing.T, expect string) (checkResult, int) {
+func (f *checkFront) check(t *testing.T, expect string, flags ...string) (checkResult, int) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	code := runCheck([]string{"-signaling=" + f.url, "-bearer-token-file=" + checkTokenFile(t), "-expect=" + expect}, &stdout, &stderr, f.env)
+	code := runCheck(append(flags, "-signaling="+f.url, "-bearer-token-file="+checkTokenFile(t), "-expect="+expect), &stdout, &stderr, f.env)
 	require.Empty(t, stderr.String())
+	if len(flags) == 0 {
+		require.NotRegexp(t, "create_attempts|caller_wait_ms", stdout.String())
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return readCheck(t, stdout.String(), stderr.String(), f.calls...), code
@@ -676,6 +681,202 @@ func TestCheckHangsUpAfterCreateFailure(t *testing.T) {
 	})
 }
 
+// coldFront is signaling of a deployment that starts. It gives each create the
+// next answer: "proxy" makes the call or repeats its answer, "lost" does the
+// same and closes the connection, "silent" never answers, and any other word is
+// a refusal with that code. The last answer repeats.
+type coldFront struct {
+	*checkFront
+	id      string
+	answers []string
+	answer  *httptest.ResponseRecorder // of the one call
+
+	bodies, ids []string // of each create
+}
+
+func startColdFront(t *testing.T, opts callharness.Options, answers ...string) *coldFront {
+	t.Helper()
+	c := &coldFront{id: "create:k1.secret~id", answers: answers}
+	c.checkFront = startCheckFront(t, opts, func(f *checkFront, proxy http.Handler, w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodPost {
+			return false
+		}
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		f.mu.Lock()
+		answer := c.answers[min(len(c.ids), len(c.answers)-1)]
+		c.bodies, c.ids = append(c.bodies, string(body)), append(c.ids, r.Header.Get(checkRequestID))
+		f.mu.Unlock()
+		if answer == "silent" {
+			<-r.Context().Done()
+			return true
+		}
+		if answer == "proxy" || answer == "lost" {
+			if c.answer == nil {
+				c.answer = httptest.NewRecorder()
+				proxy.ServeHTTP(c.answer, r)
+			}
+			if answer == "lost" {
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = conn.Close()
+				}
+				return true
+			}
+			maps.Copy(w.Header(), c.answer.Header())
+			w.WriteHeader(c.answer.Code)
+			_, _ = w.Write(c.answer.Body.Bytes())
+			return true
+		}
+		status := map[string]int{"unauthorized": http.StatusUnauthorized, "create_expired": http.StatusConflict, "gateway": http.StatusBadGateway}[answer]
+		w.Header().Set(checkRequestID, c.id)
+		w.WriteHeader(cmp.Or(status, http.StatusServiceUnavailable))
+		_, _ = io.WriteString(w, `{"code":"`+answer+`","message":"secret 192.0.2.7"}`)
+		return true
+	})
+	c.calls = []string{c.id}
+	return c
+}
+
+// requireOneCreate checks that every create after the first one repeated it.
+func (c *coldFront) requireOneCreate(t *testing.T, attempts int) {
+	t.Helper()
+	require.Len(t, c.ids, attempts)
+	require.Empty(t, c.ids[0])
+	for i := range attempts - 1 {
+		require.Equal(t, c.id, c.ids[i+1])
+		require.Equal(t, c.bodies[0], c.bodies[i+1])
+	}
+	requireNoCalls(t, c.system)
+}
+
+func TestCheckColdStart(t *testing.T) {
+	const flag = "-cold-start"
+	for name, expect := range map[string]string{"echo": expectEcho, "audio": expectAudio, "connected": expectConnected} {
+		t.Run("waits for "+name, func(t *testing.T) {
+			f := startColdFront(t, callharness.Options{}, "startup_unavailable", "pending", "proxy")
+			result, code := f.check(t, expect, flag)
+			require.Equal(t, 0, code, "%+v", result)
+			require.Equal(t, 3, result.CreateAttempts)
+			require.Equal(t, "done", result.Hangup)
+			require.Equal(t, 1, f.deletes)
+			require.GreaterOrEqual(t, result.MS[stepCreate], int64(2000), "the step has every attempt and pause")
+			wait := result.MS[stepCreate] + result.MS[stepUDPPath] + result.MS[stepEncryption]
+			if expect != expectConnected {
+				wait += result.MS["first_audio"]
+			}
+			require.InDelta(t, wait, result.CallerWaitMS, 200, "%+v", result)
+			f.requireOneCreate(t, 3)
+		})
+	}
+	// The agent speaks before it echoes. Its own words are no echo.
+	t.Run("counts only an echo", func(t *testing.T) {
+		f := startColdFront(t, callharness.Options{Agent: func(string) mediaworker.AgentConfig {
+			return mediaworker.AgentConfig{Factory: func(string) agent.Agent { return &checkAgent{reply: []byte{0xf8, 0xff, 0xfe}, echoAfter: 15} }}
+		}}, "proxy")
+		result, code := f.check(t, expectEcho, flag)
+		require.Equal(t, 0, code, "%+v", result)
+		require.Equal(t, 1, result.CreateAttempts)
+		first := result.MS[stepCreate] + result.MS[stepUDPPath] + result.MS[stepEncryption] + result.MS["first_audio"]
+		require.Greater(t, result.CallerWaitMS, first+200, "%+v", result)
+	})
+	for _, tc := range []struct {
+		name, reason, hangup string
+		answers              []string
+		status, code         int
+	}{
+		{"full", "at_capacity", "not_needed", []string{"pending", "at_capacity"}, 503, 3},
+		// These say nothing about the call that the first answer left open.
+		{"token refused", "unauthorized", "unknown_call", []string{"pending", "unauthorized"}, 401, 1},
+		{"gateway error", "http_error", "unknown_call", []string{"pending", "gateway"}, 502, 1},
+		{"expired", "timeout", "unknown_call", []string{"startup_unavailable", "create_expired"}, 409, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := startColdFront(t, callharness.Options{}, tc.answers...)
+			result, code := f.check(t, expectEcho, flag)
+			require.Equal(t, tc.code, code, "%+v", result)
+			require.Equal(t, stepCreate, result.Step)
+			require.Equal(t, tc.reason, result.Reason)
+			require.Equal(t, tc.status, result.HTTPStatus)
+			require.Equal(t, tc.hangup, result.Hangup)
+			require.Equal(t, len(tc.answers), result.CreateAttempts)
+			require.Zero(t, result.CallerWaitMS)
+			f.requireOneCreate(t, len(tc.answers))
+		})
+	}
+	for _, tc := range []struct {
+		name, hangup string
+		answers      []string
+		status       int
+	}{
+		{"pending", "unknown_call", []string{"pending"}, http.StatusServiceUnavailable},
+		{"startup_unavailable", "not_needed", []string{"startup_unavailable"}, http.StatusServiceUnavailable},
+		{"no reply", "unknown_call", []string{"startup_unavailable", "silent"}, 0},
+	} {
+		t.Run(tc.name+" until the ID expires", func(t *testing.T) {
+			var end atomic.Value
+			f := startColdFront(t, callharness.Options{}, tc.answers...)
+			f.env.idLifetime = 2500 * time.Millisecond
+			f.env.limits.create, f.env.limits.hangup = time.Second, 200*time.Millisecond
+			f.env.socket = func(conn net.PacketConn) net.PacketConn { return deadlineSocket{conn, &end} }
+			started := time.Now()
+			result, code := f.check(t, expectEcho, flag)
+			require.Less(t, time.Since(started), 5*time.Second)
+			require.Equal(t, 1, code, "%+v", result)
+			require.Equal(t, stepCreate, result.Step)
+			require.Equal(t, "timeout", result.Reason)
+			require.Equal(t, tc.status, result.HTTPStatus)
+			require.Equal(t, tc.hangup, result.Hangup)
+			require.Greater(t, result.CreateAttempts, 1)
+			require.LessOrEqual(t, result.CreateAttempts, 3)
+			f.requireOneCreate(t, result.CreateAttempts)
+			require.WithinDuration(t, started.Add(f.env.limits.work()+f.env.idLifetime), end.Load().(time.Time), 2*time.Second)
+		})
+	}
+	t.Run("lost first reply", func(t *testing.T) {
+		f := startColdFront(t, callharness.Options{}, "lost", "proxy")
+		result, code := f.check(t, expectEcho, flag)
+		require.Equal(t, 1, code, "%+v", result)
+		require.Equal(t, "no_reply", result.Reason)
+		require.Equal(t, "unknown_call", result.Hangup)
+		require.Equal(t, []string{""}, f.ids, "without the ID a second create is a second call")
+	})
+	for _, lost := range []string{"lost", "silent"} {
+		t.Run(lost+" reply to a repeat", func(t *testing.T) {
+			f := startColdFront(t, callharness.Options{}, "pending", lost, "proxy")
+			f.env.limits.create = 2 * time.Second
+			result, code := f.check(t, expectEcho, flag)
+			require.Equal(t, 0, code, "%+v", result)
+			require.Equal(t, 3, result.CreateAttempts)
+			require.Equal(t, "done", result.Hangup)
+			require.Equal(t, 1, f.deletes)
+			f.requireOneCreate(t, 3)
+		})
+	}
+	t.Run("interrupted", func(t *testing.T) {
+		ctx, interrupt := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+		defer interrupt()
+		f := startColdFront(t, callharness.Options{}, "pending")
+		c := &checker{env: f.env, result: checkResult{MS: map[string]int64{}}}
+		require.NoError(t, c.configure([]string{flag, "-signaling=" + f.url, "-bearer-token-file=" + checkTokenFile(t)}, io.Discard))
+		started := time.Now()
+		c.run(ctx)
+		require.Less(t, time.Since(started), 5*time.Second)
+		require.Equal(t, checkError, c.result.Result)
+		require.Equal(t, stepCreate, c.result.Step)
+		require.Equal(t, "interrupted", c.result.Reason)
+		require.Equal(t, "unknown_call", c.result.Hangup)
+	})
+	t.Run("without the flag", func(t *testing.T) {
+		f := startColdFront(t, callharness.Options{}, "pending", "proxy")
+		result, code := f.check(t, expectEcho)
+		require.Equal(t, 1, code)
+		require.Equal(t, "http_error", result.Reason)
+		require.Equal(t, http.StatusServiceUnavailable, result.HTTPStatus)
+		require.Equal(t, "unknown_call", result.Hangup)
+		f.requireOneCreate(t, 1)
+	})
+}
+
 // blockedTransport stands for work of the caller that has no limit of its own.
 type blockedTransport struct{}
 
@@ -686,6 +887,7 @@ func (blockedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func TestCheckHasOneDeadline(t *testing.T) {
 	require.LessOrEqual(t, defaultCheckLimits.work()+defaultCheckLimits.hangup, time.Minute)
+	require.LessOrEqual(t, defaultCheckLimits.work()+defaultCheckLimits.hangup+systemCheckEnv().idLifetime, 2*time.Minute)
 	c := &checker{env: systemCheckEnv(), result: checkResult{MS: map[string]int64{}}}
 	c.env.limits = checkLimits{dns: 100 * time.Millisecond, connect: 100 * time.Millisecond, hangup: 100 * time.Millisecond}
 	c.env.resolve = func(context.Context, string) ([]netip.Addr, error) {
@@ -788,16 +990,22 @@ func TestCheckTokenStaysAtSignaling(t *testing.T) {
 }
 
 // checkAgent answers every caller packet with reply; nil stays silent. With
-// repeat it answers with the first packet it heard, again and again.
+// repeat it answers with the first packet it heard, again and again. After
+// echoAfter packets, if set, it echoes.
 type checkAgent struct {
 	agent.Echo
-	reply  []byte
-	repeat bool
+	reply     []byte
+	repeat    bool
+	echoAfter int
+	heard     int
 }
 
 func (a *checkAgent) Process(_ context.Context, in agent.Input) (agent.Output, error) {
 	if a.repeat && a.reply == nil {
 		a.reply = in.Payload
+	}
+	if a.heard++; a.echoAfter > 0 && a.heard > a.echoAfter {
+		return agent.Output{Audio: in.Payload}, nil
 	}
 	return agent.Output{Audio: a.reply}, nil
 }

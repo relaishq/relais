@@ -23,6 +23,7 @@ import (
 	"github.com/relaishq/relais/internal/processrun"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/mediaworker"
 )
 
 // The result line and the exit codes are a contract that operators script
@@ -61,6 +62,10 @@ const (
 	// It is no duration: a packet can hold 2.5 to 120 ms of audio.
 	checkMinAudio = 10
 	maxCheckReply = 64 << 10 // the signaling frontend's own response limit
+
+	// checkPause is the time between an answer and the next create of -cold-start.
+	checkPause     = time.Second
+	checkRequestID = "Relais-Request-ID"
 )
 
 // checkResult holds fixed words, numbers and times only: never an address,
@@ -77,6 +82,9 @@ type checkResult struct {
 	SentPackets     int              `json:"sent_packets"`
 	ReturnedPackets int              `json:"returned_packets"`
 	MS              map[string]int64 `json:"ms"`
+	// Only with -cold-start.
+	CreateAttempts int   `json:"create_attempts,omitempty"`
+	CallerWaitMS   int64 `json:"caller_wait_ms,omitempty"`
 }
 
 // checkLimits bounds every step. The defaults add up to 59 s.
@@ -99,12 +107,15 @@ func (l checkLimits) work() time.Duration {
 }
 
 // checkEnv is what a test replaces: name lookup, trusted roots, the media
-// socket and the time limits.
+// socket, the time limits and the lifetime of a request ID.
 type checkEnv struct {
 	resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 	roots   *x509.CertPool
 	socket  func(net.PacketConn) net.PacketConn
 	limits  checkLimits
+	// idLifetime is how long -cold-start repeats the create. Only that flag
+	// adds it to the time for the work.
+	idLifetime time.Duration
 }
 
 func systemCheckEnv() checkEnv {
@@ -112,7 +123,8 @@ func systemCheckEnv() checkEnv {
 		resolve: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
 		},
-		limits: defaultCheckLimits,
+		limits:     defaultCheckLimits,
+		idLifetime: mediaworker.CreateRetryWindow,
 	}
 }
 
@@ -143,6 +155,9 @@ type checker struct {
 	result checkResult
 
 	exchange *checkExchange
+
+	firstMedia sync.Once
+	waitEnd    time.Time // the end of caller_wait_ms
 }
 
 // finish records the first outcome other than pass. Later ones, such as the
@@ -160,6 +175,7 @@ func (c *checker) configure(args []string, stderr io.Writer) error {
 	tokenFile := fs.String("bearer-token-file", "", "file containing the signaling bearer token")
 	certFile := fs.String("signaling-cert", "", "PEM file containing the pinned HTTPS server certificate; default: the system's trusted roots")
 	fs.StringVar(&c.result.Expect, "expect", expectEcho, "what the agent returns: echo, audio (it speaks first) or connected (media is not checked)")
+	coldStart := fs.Bool("cold-start", false, "repeat the create while the deployment starts, for up to 60 s, and report how long the caller waited")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fs.SetOutput(stderr)
@@ -221,6 +237,9 @@ func (c *checker) configure(args []string, stderr io.Writer) error {
 	}
 	c.origin = origin
 	c.exchange = &checkExchange{base: caller, limit: c.env.limits.create, ms: map[string]int64{}, deletion: checkRefusal{reason: "no_reply"}}
+	if *coldStart {
+		c.exchange.repeat = c.env.idLifetime
+	}
 	c.client = &http.Client{Transport: c.exchange, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return nil
 }
@@ -251,7 +270,7 @@ func (c *checker) run(ctx context.Context) {
 	defer c.client.CloseIdleConnections()
 	// Bounds local work too, which has no step of its own. ctx itself ends
 	// only on a stop signal.
-	work, done := context.WithTimeout(ctx, c.env.limits.work())
+	work, done := context.WithTimeout(ctx, c.env.limits.work()+c.exchange.repeat)
 	defer done()
 	c.exchange.enter(stepDNS)
 	lookup, cancel := context.WithTimeout(work, c.env.limits.dns)
@@ -328,11 +347,19 @@ func (c *checker) call(ctx, work context.Context, harness *callharness.Harness) 
 	c.exchange.created = func() { time.AfterFunc(c.env.limits.path, cancel) }
 	started := time.Now()
 	c.exchange.enter(stepConnect)
-	call, err := harness.Dial(dial, callharness.CallOptions{Worker: -1})
+	opts := callharness.CallOptions{Worker: -1}
+	if c.exchange.repeat > 0 {
+		opts.AudioTrace = c.audioReceived
+	}
+	call, err := harness.Dial(dial, opts)
+	c.result.CreateAttempts = c.exchange.attempts
 	if err != nil {
 		c.dialFailed(ctx, err)
 		c.hangupAfterFailedDial(ctx)
 		return
+	}
+	if c.result.Expect == expectConnected {
+		c.waitEnd = time.Now()
 	}
 	c.pathTimes(call.DialReport())
 
@@ -359,7 +386,19 @@ func (c *checker) call(ctx, work context.Context, harness *callharness.Harness) 
 	if c.result.Expect != expectConnected && c.result.Result == "" {
 		c.judgeMedia(report, mediaStart.Sub(started))
 	}
+	if c.exchange.repeat > 0 && (c.result.Expect == expectConnected || c.result.Media == "ok") {
+		c.result.CallerWaitMS = c.waitEnd.Sub(c.exchange.first).Milliseconds()
+	}
 	c.judgeHangup()
+}
+
+// audioReceived ends the caller's wait at the first packet that counts for
+// -expect: with echo one that the check sent, with audio any audio.
+func (c *checker) audioReceived(r callharness.AudioReceipt) {
+	if c.result.Expect == expectEcho && r.Boundary == callharness.AudioMatched ||
+		c.result.Expect == expectAudio && r.Boundary == callharness.AudioTrackRead {
+		c.firstMedia.Do(func() { c.waitEnd = time.Now() })
+	}
 }
 
 // dialFailed names the step from what the caller observed.
@@ -507,6 +546,7 @@ func failureReason(err error, fallback string) string {
 type checkRefusal struct {
 	status int
 	reason string
+	code   string // signaling's own word; never printed
 }
 
 // checkExchange carries the create and the hang-up. It names the step that a
@@ -516,6 +556,10 @@ type checkExchange struct {
 	base    *callerTransport
 	limit   time.Duration // of the create, from the open connection to the reply
 	created func()        // runs once, when a usable reply names the call
+	repeat  time.Duration // how long to repeat the create; zero sends it once
+
+	attempts int       // counted only with repeat
+	first    time.Time // when the first create had an open connection
 
 	mu       sync.Mutex
 	step     string
@@ -537,7 +581,7 @@ func (x *checkExchange) enter(step string) string {
 	defer x.mu.Unlock()
 	now, previous := time.Now(), x.step
 	if previous != "" {
-		x.ms[previous] = now.Sub(x.entered).Milliseconds()
+		x.ms[previous] += now.Sub(x.entered).Milliseconds()
 	}
 	x.step, x.entered = step, now
 	return previous
@@ -551,6 +595,9 @@ func (x *checkExchange) times() map[string]int64 {
 
 func (x *checkExchange) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method == http.MethodPost {
+		if x.repeat > 0 {
+			return x.createRepeatedly(req)
+		}
 		return x.create(req)
 	}
 	resp, err := x.base.RoundTrip(req)
@@ -564,6 +611,57 @@ func (x *checkExchange) RoundTrip(req *http.Request) (*http.Response, error) {
 	x.deletion = failed
 	x.mu.Unlock()
 	return resp, err
+}
+
+// createRepeatedly sends the identical create again while signaling answers
+// that the deployment starts, or when the reply to a repeat is lost. The
+// request ID binds all of them to at most one call. A first create that gets
+// no reply has no ID, and a second one could make a second call.
+func (x *checkExchange) createRepeatedly(req *http.Request) (*http.Response, error) {
+	id := ""
+	for {
+		x.attempts++
+		resp, err := x.create(req)
+		refusal := x.refused()
+		if id == "" && err == nil {
+			id = resp.Header.Get(checkRequestID)
+		}
+		lost := err != nil && refusal.reason == ""
+		expired := refusal.code == "create_expired"
+		// While a host boots, the first answer can be either of the two codes.
+		if id == "" || !lost && !expired && refusal.code != "pending" && refusal.code != "startup_unavailable" {
+			return resp, err
+		}
+		// Signaling issued the ID after it got the first create, so the ID
+		// lives a little longer than this.
+		if expired || time.Since(x.first)+checkPause >= x.repeat {
+			if !lost {
+				x.mu.Lock()
+				x.refusal.reason = "timeout"
+				x.mu.Unlock()
+			}
+			return resp, err
+		}
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(checkPause):
+		}
+		// End an attempt that timed out, so that its reply cannot mix with the next.
+		x.mu.Lock()
+		cancel, known := x.cancel, x.known
+		x.mu.Unlock()
+		cancel()
+		<-known
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		req = req.Clone(req.Context())
+		req.Body = body
+		req.Header.Set(checkRequestID, id)
+		x.enter(stepConnect) // an open connection goes on to create at once
+	}
 }
 
 func (x *checkExchange) create(req *http.Request) (*http.Response, error) {
@@ -581,7 +679,7 @@ func (x *checkExchange) create(req *http.Request) (*http.Response, error) {
 		TLSHandshakeStart: func() { reached(stepCertificate) },
 		GotConn: func(httptrace.GotConnInfo) {
 			x.mu.Lock()
-			x.sent = true
+			x.sent, x.noCall = true, false
 			x.mu.Unlock()
 			reached(stepCreate)
 		},
@@ -589,7 +687,7 @@ func (x *checkExchange) create(req *http.Request) (*http.Response, error) {
 	detached, cancel := context.WithCancel(httptrace.WithClientTrace(context.WithoutCancel(req.Context()), trace))
 	known := make(chan struct{})
 	x.mu.Lock()
-	x.cancel, x.known = cancel, known
+	x.cancel, x.known, x.refusal = cancel, known, checkRefusal{}
 	x.mu.Unlock()
 	type outcome struct {
 		resp    *http.Response
@@ -610,6 +708,9 @@ func (x *checkExchange) create(req *http.Request) (*http.Response, error) {
 		case step := <-steps:
 			x.enter(step)
 			if step == stepCreate {
+				if x.first.IsZero() {
+					x.first = time.Now()
+				}
 				limit = time.After(x.limit)
 			}
 		case o := <-replied:
@@ -659,7 +760,9 @@ func (x *checkExchange) reply(req *http.Request, known func()) (*http.Response, 
 		Code string `json:"code"`
 	}
 	_ = json.Unmarshal(body, &failure)
-	refusal, noCall := checkRefusal{status: resp.StatusCode, reason: "http_error"}, resp.StatusCode < 500
+	refusal := checkRefusal{status: resp.StatusCode, reason: "http_error", code: failure.Code}
+	// A refused repeat proves nothing about the attempts before it.
+	noCall := resp.StatusCode < 500 && req.Header.Get(checkRequestID) == ""
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
 		refusal.reason = "unauthorized"

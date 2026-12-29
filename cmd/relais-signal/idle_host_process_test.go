@@ -443,6 +443,34 @@ func (d *twoHosts) call() (*callharness.Call, []createAttempt) {
 	return call, attempts
 }
 
+type coldCheck struct {
+	Result         string `json:"result"`
+	Step           string `json:"step"`
+	Reason         string `json:"reason"`
+	HTTPStatus     int    `json:"http_status"`
+	Hangup         string `json:"hangup"`
+	CreateAttempts int    `json:"create_attempts"`
+	CallerWaitMS   int64  `json:"caller_wait_ms"`
+}
+
+// check places one test call with relais-load check -cold-start.
+func (d *twoHosts) check() coldCheck {
+	d.t.Helper()
+	load, token := filepath.Join(d.dir, "relais-load"), filepath.Join(d.dir, "token")
+	build := exec.CommandContext(d.ctx, "go", "build", "-o", load, "./cmd/relais-load")
+	build.Dir = "../.."
+	out, err := build.CombinedOutput()
+	require.NoError(d.t, err, "%s", out)
+	require.NoError(d.t, os.WriteFile(token, []byte(testToken), 0600))
+	command := exec.CommandContext(d.ctx, load, "check", "-cold-start", "-signaling="+d.harness.SignalingURL(),
+		"-signaling-cert="+filepath.Join(d.dir, "signal.pem"), "-bearer-token-file="+token)
+	out, _ = command.Output() // the line has the outcome
+	d.t.Logf("%s", out)
+	var result coldCheck
+	require.NoError(d.t, json.Unmarshal(out, &result), "%s", out)
+	return result
+}
+
 // commit waits for the committed idle stop after the last call.
 func (d *twoHosts) commit(within time.Duration) time.Time {
 	d.t.Helper()
@@ -450,21 +478,21 @@ func (d *twoHosts) commit(within time.Duration) time.Time {
 	return time.Now()
 }
 
-// The first call finds the media host off. Control starts at once, the host
-// takes 15 s, and one user action makes one call over several attempts. After
-// the call everything stops, the host powers off, and no process of either
-// host uses the store. The next call boots the host again. Its relays then
-// settle the stop of their predecessors with the names that the disk kept.
+// The first call finds the media host off. It is the operator's check. Control
+// starts at once, the host takes 12 s, longer than one attempt, and the check
+// makes one call over several attempts. After the call everything stops, the
+// host powers off, and no process of either host uses the store. The next call
+// boots the host again. Its relays then settle the stop of their predecessors
+// with the names that the disk kept.
 func TestCallsStartAndStopMediaHost(t *testing.T) {
+	t.Parallel() // with the check below, so that its 60 s cost little
 	d := startTwoHosts(t)
-	d.bootTime = 15 * time.Second
-	call, attempts := d.call()
-	require.Greater(t, len(attempts), 1)
-	for _, a := range attempts[:len(attempts)-1] {
-		require.Contains(t, []string{"pending", "startup_unavailable"}, a.code)
-	}
-	require.GreaterOrEqual(t, time.Since(attempts[0].sent), d.bootTime)
-	requireOwnMedia(t, d.ctx, call)
+	d.bootTime = 12 * time.Second
+	result := d.check()
+	require.Equal(t, "pass", result.Result, "%+v", result)
+	require.Equal(t, "done", result.Hangup)
+	require.Greater(t, result.CreateAttempts, 1)
+	require.GreaterOrEqual(t, result.CallerWaitMS, d.bootTime.Milliseconds())
 	committed := d.commit(20 * time.Second)
 	d.requireMachine(machineOff, d.linger+10*time.Second)
 	require.GreaterOrEqual(t, time.Since(committed), d.linger-time.Second)
@@ -482,11 +510,27 @@ func TestCallsStartAndStopMediaHost(t *testing.T) {
 	require.Equal(t, 1, boots)
 
 	d.bootTime = time.Second
-	call, _ = d.call()
+	call, _ := d.call()
 	requireOwnMedia(t, d.ctx, call)
 	_, boots = d.state()
 	require.Equal(t, 2, boots)
 	requireNoStrandedSession(t, d.ctx, d.admin, d.prefix, 2)
+}
+
+// The start command succeeds and the media host never comes up. The check ends
+// with its request ID and leaves no call.
+func TestCheckEndsWhenMediaHostNeverStarts(t *testing.T) {
+	t.Parallel()
+	d := startTwoHosts(t)
+	d.hostStart = func() string { return "0" }
+	result := d.check()
+	require.Equal(t, "fail", result.Result, "%+v", result)
+	require.Equal(t, "create", result.Step)
+	require.Equal(t, "timeout", result.Reason)
+	require.NotZero(t, result.HTTPStatus)
+	require.GreaterOrEqual(t, result.CreateAttempts, 5)
+	require.Zero(t, result.CallerWaitMS)
+	requireNoStrandedSession(t, d.ctx, d.admin, d.prefix, 0)
 }
 
 // A call that arrives during the linger time uses the running host, and the

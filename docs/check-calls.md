@@ -24,6 +24,7 @@ relais-load check \
 | `-bearer-token-file` | File with the [signaling token](connect-an-app.md). There is no flag or variable for the token itself. Make the file readable only by the user that runs the check |
 | `-signaling-cert` | PEM file with a pinned server certificate, for a self-signed one. The default is the system's trusted roots |
 | `-expect` | What your agent returns; see below |
+| `-cold-start` | Waits for a deployment that is off; see [Cold start](#cold-start). In releases after 0.8.0 |
 
 The token goes only to the host and port in `-signaling`. The check follows no
 redirect and uses no HTTP proxy. It uses IPv4 and HTTP/1.1 only.
@@ -36,7 +37,7 @@ redirect and uses no HTTP proxy. It uses IPv4 and HTTP/1.1 only.
 | `audio` | An agent that speaks first | At least 10 decrypted audio packets arrived. The check does not judge the length, the sound or the words |
 | `connected` | A silent agent, or one that waits for speech | UDP works both ways and encryption is set up with the worker. Media is `not_checked` |
 
-The check makes one create and does not repeat it. If the
+Without `-cold-start`, the check makes one create and does not repeat it. If the
 [media host is off](dev/session-store.md#media-host-that-can-be-off), the check
 starts it. It fails at `create` if the host needs longer than that one attempt,
 which signaling ends after 10 s. A scheduled check therefore also keeps such a
@@ -44,6 +45,40 @@ host on for longer.
 
 The check sends audio for 4 s. An agent that echoes 2 s late or later needs
 `audio`.
+
+## Cold start
+
+Use `-cold-start` to place one call on a deployment that is off, and to read how long
+the caller waited. Leave it out of a scheduled check of a deployment that is always
+on: the check would then wait for a deployment that should answer at once.
+
+With the flag, the check does what a [caller must do](api_reference.md#cold-call-fallback).
+It repeats the identical create with the same `Relais-Request-ID` while signaling answers
+`startup_unavailable` or `pending`, one second after each answer. It also repeats when the
+reply to a repeat is lost, because the ID allows at most one call. It does not repeat
+when the first create gets no reply: without the ID, a second create could make a second
+call. Every other answer ends the attempts.
+
+The ID lives for 60 s, and the check starts no attempt after that. If the deployment
+still starts then, the check fails (exit code 1) with `"step":"create","reason":"timeout"` and
+the `http_status` of the last answer. The host can still come up later. No call waits
+for it.
+
+The result line gets two more fields:
+
+| Field | Meaning |
+| --- | --- |
+| `create_attempts` | How many times the check tried the create. Absent if it tried none |
+| `caller_wait_ms` | Time from the first create request, on an open connection, to the end point below, on this host's monotonic clock. Only when that point was reached and media did not fail |
+
+| `-expect` | End point of `caller_wait_ms` |
+| --- | --- |
+| `echo` | The first returned packet that the check sent. Other audio before it does not count |
+| `audio` | The first decrypted audio packet |
+| `connected` | Encryption with the worker is set up. The check does not look at media, so this is not the time to the first sound |
+
+`create` in `ms` then covers all attempts and the pauses between them. A new connection
+for a repeat adds its time to `connect` and `certificate`.
 
 ## Result
 
@@ -74,6 +109,7 @@ standard error. That line never repeats what you typed.
 | `hangup` | `done`, `failed`, `not_needed` (no call was made) or `unknown_call`; see [Hang-up](#hang-up) |
 | `sent_packets`, `returned_packets` | Audio packets. The check sends 50 each second. With `echo`, `returned_packets` counts each sent packet that came back, once |
 | `ms` | Time in each step that ran, in milliseconds. `first_audio` is the time from the start of sending to the first returned packet |
+| `create_attempts`, `caller_wait_ms` | Only with [`-cold-start`](#cold-start) |
 
 | `step` | Limit | What it does | `reason` |
 | --- | --- | --- | --- |
@@ -87,6 +123,7 @@ standard error. That line never repeats what you typed.
 | `hangup` | 10 s | Ends the call | `http_error`, `timeout`, `no_reply`, or a `connect` or `certificate` reason |
 
 The limits add up to 59 s, and one deadline covers all the work before the hang-up.
+With `-cold-start`, the 12 s apply to each attempt and the total is 119 s.
 With exit code 2, `reason` is `flags`,
 `signaling_url`, `token_file`, `certificate_file`, `local_network` (this
 host has no route or cannot send) or `interrupted`.
@@ -102,7 +139,7 @@ after a failed step, a lost reply, a time limit or a stop signal (`SIGINT`,
 waits for it inside those 10 s, because only the reply names the call.
 
 `failed` means that signaling did not confirm the hang-up with status 200. `unknown_call` means
-that a call may exist, but no reply named it. In both cases the worker ends the
+that a call may exist, but no reply named it. A `pending` answer means this too. In both cases the worker ends the
 call by itself: it stops a call after 30 s without a connectivity check from the
 caller (`defaultConsentTimeout` in
 [`pkg/mediaworker/ice.go`](../pkg/mediaworker/ice.go)). Until then the call holds
@@ -115,7 +152,8 @@ one call slot. If a scheduler kills the check with `SIGKILL`, the same 30 s appl
 - **Scale to zero.** A check is a real call. It wakes a sleeping deployment and
   prevents an idle stop while it lives. If your deployment stops when idle, run
   the check once a day or not at all. The create waits at most 10 s for the wake;
-  a slower start gives `startup_unavailable`.
+  a slower start gives `startup_unavailable`. [`-cold-start`](#cold-start) waits
+  longer.
 - **Model cost.** The check starts your agent. If the agent uses a paid model,
   each check costs model time. A check every 5 minutes is 8,640 calls in 30 days.
 - **Usage.** Checks have no mark. They count in usage reports and in call metrics
