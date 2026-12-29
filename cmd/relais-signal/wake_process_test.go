@@ -243,8 +243,27 @@ func TestPublicCreateDuringRelayStop(t *testing.T) {
 	testColdFirstCall(t, "commit-stop-race")
 }
 
+// The store records the forwarder as a stop target, then a public create
+// withdraws the proposal before the stop command reaches the forwarder. The
+// forwarder refuses the command, but its record fences dispatch, so it exits
+// and relaunches by itself and the call connects.
+func TestPublicCreateBetweenRelayTargetAndStop(t *testing.T) {
+	testColdFirstCall(t, "commit-stop-fenced")
+}
+
+// The same, but the stop program is killed before it sends the command.
+func TestRelayStopCrashBetweenRelayTargetAndStop(t *testing.T) {
+	testColdFirstCall(t, "commit-stop-fenced-crash")
+}
+
+// The slot's stop program ends with status 0 while the proposal is open. The
+// service manager does not restart it. Activation does, and idle commits.
+func TestRelayStopTerminatedUnderProposal(t *testing.T) {
+	testColdFirstCall(t, "commit-stop-terminated")
+}
+
 // The slot's stop program is killed before its first change reaches the store.
-// The service manager restarts it under the same proposal and idle commits.
+// It is started again under the same proposal and idle commits.
 func TestRelayStopCrashBeforeRelaysStop(t *testing.T) {
 	testColdFirstCall(t, "commit-stop-crash-before")
 }
@@ -287,7 +306,7 @@ func testColdFirstCall(t *testing.T, mode string) {
 	fault := strings.HasPrefix(mode, "wake-")
 	// Commit modes stop every participant; the variants race the commit itself.
 	commit := strings.HasPrefix(mode, "commit")
-	refused := mode == "commit-before" || mode == "commit-signal-crash-before" || mode == "commit-stop-race"
+	refused := mode == "commit-before" || mode == "commit-signal-crash-before" || mode == "commit-stop-race" || strings.HasPrefix(mode, "commit-stop-fenced")
 	committed := commit && !refused && mode != "commit-crash"
 	// In these modes a create reserves the next generation before the old
 	// control has exited.
@@ -464,27 +483,25 @@ func testColdFirstCall(t *testing.T, mode string) {
 		proxy := newCommitProxy(t, addr, hook)
 		controlEnv = append(slices.Clone(env), "RELAIS_REDIS_ADDR="+proxy.Addr())
 	}
-	// The commit variants hold the relay stop until the test is ready to place
-	// its action, because a held commit has a cutoff.
-	pauseRelayStop := hook.before != nil || hook.reply != nil
-	// Hooks at one command of the slot's first stop program.
+	// The slot's first stop program reaches Redis through a proxy that holds
+	// one of its commands, by default its first change. The test then places
+	// its action and releases the proxy or ends the program.
 	atStop := make(chan []string, 1)
-	stopHook := commitHook{before: func(args []string) bool {
-		atStop <- args
-		return waitRelease() && mode == "commit-stop-race"
-	}}
-	switch mode {
-	case "commit-stop-race":
-		// A receipt request names the member's epoch before the last
-		// argument. Only the forwarder has one.
-		stopHook.match = func(args []string) bool { return slices.Contains(args, "prepare") && args[len(args)-2] != "0" }
-	case "commit-stop-crash-before":
-		stopHook.match = func(args []string) bool { return slices.Contains(args, "freeze") }
-	case "commit-stop-crash-after":
-		stopHook.match = func(args []string) bool { return slices.Contains(args, "complete") }
-	}
-	if stopHook.match != nil {
-		units[relayStopUnit].firstEnv = []string{"RELAIS_REDIS_ADDR=" + newCommitProxy(t, addr, stopHook).Addr()}
+	var stopProxy *commitProxy
+	if commit {
+		stopHook := commitHook{held: atStop, applied: strings.HasPrefix(mode, "commit-stop-fenced")}
+		switch {
+		case mode == "commit-stop-race" || stopHook.applied:
+			// A receipt request names the member's epoch before the last
+			// argument. Only the forwarder has one.
+			stopHook.match = func(args []string) bool { return slices.Contains(args, "prepare") && args[len(args)-2] != "0" }
+		case mode == "commit-stop-crash-after":
+			stopHook.match = func(args []string) bool { return slices.Contains(args, "complete") }
+		default:
+			stopHook.match = func(args []string) bool { return slices.Contains(args, "freeze") }
+		}
+		stopProxy = newCommitProxy(t, addr, stopHook)
+		units[relayStopUnit].firstEnv = []string{"RELAIS_REDIS_ADDR=" + stopProxy.Addr()}
 	}
 	// storeProxy stands for the store in the store fault modes. Before a
 	// cold wake reserves, only activation uses the store; once it has
@@ -817,8 +834,7 @@ done
 		mediaCtx = dialCtx
 	}
 	require.NoError(t, call.SendMedia(mediaCtx, 300*time.Millisecond))
-	// The deployment can commit idle soon after the last hangup. Record what
-	// is about to stop.
+	// Record what is about to stop.
 	var serving servingState
 	if idle {
 		serving = readServingState(t, ctx, admin, prefix)
@@ -826,10 +842,6 @@ done
 	var relays []stoppedRelay
 	if commit {
 		relays = relayMembers(t, relaySockets, unitAt)
-		if pauseRelayStop {
-			stopper, _ := unitAt(relayStopUnit)
-			require.NoError(t, stopper.Signal(syscall.SIGSTOP))
-		}
 	}
 	report, err := call.Hangup(ctx)
 	require.NoError(t, err)
@@ -923,50 +935,59 @@ done
 		var plan relayruntime.Slot
 		if relayIdle {
 			if commit {
-				first, count := unitAt(relayStopUnit)
+				stopper, count := unitAt(relayStopUnit)
 				require.Equal(t, 1, count)
-				if pauseRelayStop {
-					require.NoError(t, first.Signal(syscall.SIGCONT))
+				receive(t, atStop)
+				// Activation can start an ended program at once, so each mode
+				// checks the state of the held command first.
+				end := func(signal syscall.Signal) {
+					require.NoError(t, stopper.Signal(signal))
+					<-stopper.Done()
 				}
 				switch mode {
-				case "commit-stop-race":
-					receive(t, atStop)
+				case "commit-stop-race", "commit-stop-fenced", "commit-stop-fenced-crash":
 					stopped, plan = joinedRelays(t, ctx, admin, prefix, relays, serving)
 					require.Len(t, stopped, 1, "only the standby stopped")
+					var targets map[string]string
 					// The call's relaunch clears this fence again.
-					require.True(t, admin.HExists(ctx, retirement, "relay:default").Val())
+					require.NoError(t, json.Unmarshal([]byte(admin.HGet(ctx, retirement, "relay:default").Val()), &targets))
+					if mode == "commit-stop-race" {
+						require.NotContains(t, targets, plan.Forwarder)
+					} else {
+						require.Contains(t, targets, plan.Forwarder)
+						stopped = relays // The forwarder must relaunch too.
+					}
 					dialNext()
 					sequence := strconv.FormatUint(plan.Sequence, 10)
 					require.Eventually(t, func() bool { return admin.HGet(ctx, wakeHash, "sequence").Val() != sequence }, 10*time.Second, 5*time.Millisecond)
-					close(release)
-				case "commit-stop-crash-before", "commit-stop-crash-after":
-					receive(t, atStop)
-					require.NoError(t, first.Signal(syscall.SIGKILL))
-					<-first.Done()
-					close(release)
-					if mode == "commit-stop-crash-before" {
-						require.Zero(t, admin.Exists(ctx, prefix+"control:{control}:idle-relays").Val(), "nothing was frozen")
+					if mode == "commit-stop-fenced-crash" {
+						end(syscall.SIGKILL)
 					} else {
-						stopped, _ = joinedRelays(t, ctx, admin, prefix, relays, serving)
-						require.Len(t, stopped, 2, "both relays stopped")
-						require.False(t, relaySlotReleased(ctx, admin, prefix))
+						stopProxy.release(t)
 					}
-					// The unit has Restart=on-failure. Activation starts
-					// nothing while the proposal is open.
-					unitMu.Lock()
-					err := units[relayStopUnit].start(manager, dir, relayStopUnit, env)
-					unitMu.Unlock()
-					require.NoError(t, err)
+				case "commit-stop-terminated":
+					end(syscall.SIGTERM)
+					require.NoError(t, stopper.Err())
+				case "commit-stop-crash-before":
+					require.Zero(t, admin.Exists(ctx, prefix+"control:{control}:idle-relays").Val(), "nothing was frozen")
+					end(syscall.SIGKILL)
+				case "commit-stop-crash-after":
+					stopped, _ = joinedRelays(t, ctx, admin, prefix, relays, serving)
+					require.Len(t, stopped, 2, "both relays stopped")
+					require.False(t, relaySlotReleased(ctx, admin, prefix))
+					end(syscall.SIGKILL)
+				default:
+					stopProxy.release(t)
 				}
-				if mode != "commit-stop-race" {
+				if !strings.HasPrefix(mode, "commit-stop-fenced") && mode != "commit-stop-race" {
+					// Activation starts an ended program again.
 					require.Eventually(t, func() bool { return relaySlotReleased(ctx, admin, prefix) }, 20*time.Second, 5*time.Millisecond, "the shipped program stopped the slot")
 					stopped, plan = joinedRelays(t, ctx, admin, prefix, relays, serving)
 					require.Len(t, stopped, 2)
+					require.True(t, admin.HExists(ctx, retirement, "relay:default").Val())
 				}
 			} else {
 				stopped, plan = stopIdleRelays(t, addr, prefix, relaySockets, mode, unitAt)
-			}
-			if mode != "commit-stop-race" {
 				require.True(t, admin.HExists(ctx, retirement, "relay:default").Val())
 			}
 		}
@@ -1225,7 +1246,7 @@ done
 		if commit {
 			// One stop program serves each generation.
 			want := 1
-			if strings.HasPrefix(mode, "commit-stop-crash") {
+			if strings.Contains(mode, "crash") && strings.HasPrefix(mode, "commit-stop-") || mode == "commit-stop-terminated" {
 				want++
 			}
 			if committed {
@@ -1406,7 +1427,7 @@ func joinedRelays(t *testing.T, ctx context.Context, admin *redis.Client, prefix
 		Joined map[string]bool `json:"joined"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(fields["state:default"]), &state))
-	require.Len(t, roster, len(relays))
+	require.Len(t, roster, len(relays), "the exact roster")
 	var members []stoppedRelay
 	for _, relay := range relays {
 		epoch, err := strconv.ParseUint(roster[relay.instance], 10, 64)
@@ -1419,6 +1440,7 @@ func joinedRelays(t *testing.T, ctx context.Context, admin *redis.Client, prefix
 		}
 	}
 	require.NotEmpty(t, plan.Forwarder)
+	require.Len(t, state.Joined, len(members), "one receipt per stopped member and no other")
 	return members, plan
 }
 

@@ -31,6 +31,7 @@ type Driver interface {
 // LocalDriver starts the same supervisor unit on every request for a generation.
 // The service manager coalesces active and queued starts even across launcher restarts.
 type LocalDriver struct {
+	stopUnits        []string
 	memberUnits      []string
 	launchGeneration func(context.Context) (string, error)
 }
@@ -51,7 +52,7 @@ func NewLocalDriver(workers, relays, relayStops []string, generation func(contex
 		driver.memberUnits = append(driver.memberUnits, "relais-relay@"+name+".service")
 	}
 	for _, name := range relayStops {
-		driver.memberUnits = append(driver.memberUnits, "relais-relay-stop@"+name+".service")
+		driver.stopUnits = append(driver.stopUnits, "relais-relay-stop@"+name+".service")
 	}
 	for _, name := range workers {
 		driver.memberUnits = append(driver.memberUnits, "relais-worker@"+name+".service")
@@ -62,7 +63,9 @@ func NewLocalDriver(workers, relays, relayStops []string, generation func(contex
 var workerUnitName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 
 func (d LocalDriver) EnsureRunning(ctx context.Context, generation string) error {
-	if err := startUnits(ctx, "relais-control@"+generation+".service"); err != nil || len(d.memberUnits) == 0 {
+	// A relay stop program works under an open proposal. Only this start brings
+	// back one that exited there, so it does not wait for the launch generation.
+	if err := startUnits(ctx, append([]string{"relais-control@" + generation + ".service"}, d.stopUnits...)...); err != nil || len(d.memberUnits) == 0 {
 		return err
 	}
 	current, err := d.launchGeneration(ctx)

@@ -122,7 +122,7 @@ timeout 20 bash -c "until sudo test -S /run/relais-wake/activate.sock && curl -k
 echo
 
 members=(relais-relay@a relais-relay@b relais-relay-stop@default relais-worker@w1)
-last_generation='' last_pids=''
+last_generation='' last_pids='' generations=()
 for round in 1 2; do
 	sudo "$bin/relais-load" check -signaling "https://$signal/calls" -bearer-token-file "$token" \
 		-signaling-cert /run/relais-signal/signal.pem -expect echo || fail "call $round did not pass"
@@ -154,9 +154,20 @@ for round in 1 2; do
 	left=$(running "${units[@]}")
 	[ -z "$left" ] || fail "started without a call: $left"
 	last_generation=$generation last_pids=$pids
+	generations+=("$generation")
 done
+sudo journalctl --sync
+journal=$(sudo journalctl --unit='relais-*' --output=cat)
+# clean requires systemd's record of at least $2 exits of unit $1 with status 0.
+clean() {
+	local count
+	count=$(grep -cF "$1.service: Deactivated successfully." <<<"$journal" || true)
+	[ "$count" -ge "$2" ] || fail "$1 has $count recorded clean exits, want $2"
+}
+for name in "${members[@]}"; do clean "$name" 2; done
+for generation in "${generations[@]}"; do clean "relais-control@$generation" 1; done
 # systemd logs this line only for a crash or a nonzero status.
-if sudo journalctl --unit='relais-*' --output=cat | grep 'Main process exited'; then
+if grep 'Main process exited' <<<"$journal"; then
 	fail "a participant did not exit with status 0"
 fi
 echo "PASS: two calls, two committed idle stops"

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/relaishq/relais/internal/redistestcluster"
 	"github.com/relaishq/relais/internal/redistestenv"
 	"github.com/relaishq/relais/internal/relayruntime"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -55,7 +57,8 @@ func TestIdleRelayStopRequiresMembers(t *testing.T) {
 }
 
 // relayStopRules is the documented store access of the relay host's stop
-// program. It cannot write the control hash, which holds the control lease.
+// program on one Redis server. It cannot write the control hash, which holds
+// the control lease.
 func relayStopRules(prefix, slot string) []any {
 	control := prefix + "control:{control}"
 	wake, relays, retirement := control+":wake", control+":idle-relays", control+":retirement"
@@ -65,8 +68,11 @@ func relayStopRules(prefix, slot string) []any {
 		"(-@all +hdel ~" + wake + ")", "(-@all +hset +del ~" + relays + ")", "(-@all +hset ~" + retirement + " ~" + lease + ")"}
 }
 
-// The program stops the slot, outlives the commit by one poll and exits, with
-// only the documented access and no snapshot key.
+// relayStopClusterRules is what the same program needs in addition on Redis
+// Cluster, on every node. The client needs the slot map. It works without the
+// command table but logs each refusal.
+var relayStopClusterRules = []any{"+cluster|slots", "+command"}
+
 func TestIdleRelayStopWithRestrictedStoreAccess(t *testing.T) {
 	addr := redistestenv.Address(t)
 	if addr == "" {
@@ -75,9 +81,28 @@ func TestIdleRelayStopWithRestrictedStoreAccess(t *testing.T) {
 		}
 		t.Skip("dedicated Redis not configured")
 	}
+	admin := redis.NewClient(&redis.Options{Addr: addr})
+	t.Cleanup(func() { require.NoError(t, admin.Close()) })
+	testRestrictedIdleRelayStop(t, storage.RedisConfig{Addr: addr}, admin, []string{addr}, nil, "-redis", addr)
+}
+
+func TestClusterIdleRelayStopWithRestrictedStoreAccess(t *testing.T) {
+	if os.Getenv("RELAIS_TEST_REDIS_CLUSTER") != "1" {
+		t.Skip("set RELAIS_TEST_REDIS_CLUSTER=1 for a disposable cluster")
+	}
+	addrs := redistestcluster.Start(t)
+	admin := redis.NewClusterClient(&redis.ClusterOptions{Addrs: addrs})
+	t.Cleanup(func() { require.NoError(t, admin.Close()) })
+	testRestrictedIdleRelayStop(t, storage.RedisConfig{Cluster: true, Addrs: addrs}, admin, addrs, relayStopClusterRules, "-redis", strings.Join(addrs, ","), "-redis-cluster")
+}
+
+// The program stops the slot, outlives the commit by one poll and exits, with
+// only the documented access and no snapshot key.
+func testRestrictedIdleRelayStop(t *testing.T, config storage.RedisConfig, admin redis.UniversalClient, nodes []string, extraRules []any, args ...string) {
 	ctx := t.Context()
 	prefix := "idle-relay-stop:" + rand.Text() + ":"
-	db, err := sessionstore.NewRedis(ctx, storage.RedisConfig{Addr: addr, Prefix: prefix}, make([]byte, 32))
+	config.Prefix = prefix
+	db, err := sessionstore.NewRedis(ctx, config, make([]byte, 32))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	guard, err := db.ClaimControl(ctx, "control", 30*time.Second)
@@ -92,7 +117,7 @@ func TestIdleRelayStopWithRestrictedStoreAccess(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "rs-") // Unix socket paths are length-limited.
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	args := []string{"-slot", "one"}
+	args = append(args, "-redis-prefix", prefix, "-slot", "one")
 	for _, instance := range []string{"a", "b"} {
 		path := filepath.Join(dir, instance)
 		args = append(args, "-member", path)
@@ -118,11 +143,20 @@ func TestIdleRelayStopWithRestrictedStoreAccess(t *testing.T) {
 		t.Cleanup(func() { _ = listener.Close(); <-served })
 	}
 
-	admin := redis.NewClient(&redis.Options{Addr: addr})
-	t.Cleanup(func() { require.NoError(t, admin.Close()) })
 	user, password := "relay-stop-"+rand.Text(), rand.Text()
-	require.NoError(t, admin.Do(ctx, append([]any{"ACL", "SETUSER", user, "on", ">" + password}, relayStopRules(prefix, "one")...)...).Err())
-	t.Cleanup(func() { require.NoError(t, admin.Do(context.Background(), "ACL", "DELUSER", user).Err()) })
+	// The slot map of a new cluster can still miss a replica, so name each node.
+	onEveryNode := func(ctx context.Context, command ...any) error {
+		for _, addr := range nodes {
+			node := redis.NewClient(&redis.Options{Addr: addr})
+			if err := errors.Join(node.Do(ctx, command...).Err(), node.Close()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	rules := append(relayStopRules(prefix, "one"), extraRules...)
+	require.NoError(t, onEveryNode(ctx, append([]any{"ACL", "SETUSER", user, "on", ">" + password}, rules...)...))
+	t.Cleanup(func() { require.NoError(t, onEveryNode(context.Background(), "ACL", "DELUSER", user)) })
 	t.Setenv("RELAIS_SESSIONSTORE_KEY", "")
 	t.Setenv("RELAIS_REDIS_USERNAME", user)
 	t.Setenv("RELAIS_REDIS_PASSWORD", password)
@@ -133,7 +167,7 @@ func TestIdleRelayStopWithRestrictedStoreAccess(t *testing.T) {
 	expired := "request:expired"
 	require.NoError(t, admin.HSet(ctx, prefix+"control:{control}:wake", expired, `{"expires":1}`).Err())
 	exited := make(chan error, 1)
-	go func() { exited <- runIdleRelayStop(append([]string{"-redis", addr, "-redis-prefix", prefix}, args...)) }()
+	go func() { exited <- runIdleRelayStop(args) }()
 	require.Eventually(t, func() bool {
 		state, err := db.RelayIdleState(ctx)
 		return err == nil && state.Slots["one"].Released
@@ -154,12 +188,22 @@ func TestIdleRelayStopWithRestrictedStoreAccess(t *testing.T) {
 		t.Fatal("the program kept running after the commit")
 	}
 
-	// The released control lease is free, but this user cannot take it.
-	restricted, err := sessionstore.NewRedis(ctx, storage.RedisConfig{Addr: addr, Prefix: prefix, Username: user, Password: password}, make([]byte, 32))
+	// The released control lease is free, but this user can change no field of
+	// the hash that holds it, so it cannot claim control.
+	config.Username, config.Password = user, password
+	restricted, err := sessionstore.NewRedis(ctx, config, make([]byte, 32))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, restricted.Close()) })
 	_, err = restricted.ClaimControl(ctx, "relay-host", time.Second)
 	require.ErrorContains(t, err, "can't run this command or subcommand")
+	options, err := config.ConnectionOptions()
+	require.NoError(t, err)
+	raw := redis.NewUniversalClient(options)
+	t.Cleanup(func() { require.NoError(t, raw.Close()) })
+	control := prefix + "control:{control}"
+	for _, write := range [][]any{{"HSET", control, "holder", "relay-host"}, {"HINCRBY", control, "epoch", 1}, {"HDEL", control, "expires"}, {"DEL", control}} {
+		require.ErrorContains(t, raw.Do(ctx, write...).Err(), "NOPERM", write[0])
+	}
 	_, err = db.ClaimControl(ctx, "control", time.Second)
 	require.NoError(t, err)
 }

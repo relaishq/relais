@@ -214,14 +214,16 @@ func TestWorkerUnitStartsOnlyForOpenGeneration(t *testing.T) {
 	generation := "older"
 	driver, err := NewLocalDriver([]string{"a", "b"}, []string{"r"}, []string{"slot"}, func(context.Context) (string, error) { return generation, nil })
 	require.NoError(t, err)
-	const control = "start --no-block --no-ask-password -- relais-control@desired.service\n"
+	// A relay stop program that exited under an open proposal must run again,
+	// so its unit starts with control. An open proposal reads as "".
+	const control = "start --no-block --no-ask-password -- relais-control@desired.service relais-relay-stop@slot.service\n"
 	for _, gate := range []string{"older", "", "desired"} {
 		generation = gate
 		require.NoError(t, driver.EnsureRunning(t.Context(), "desired"))
 	}
 	got, err := os.ReadFile(logPath)
 	require.NoError(t, err)
-	require.Equal(t, control+control+control+"start --no-block --no-ask-password -- relais-relay@r.service relais-relay-stop@slot.service relais-worker@a.service relais-worker@b.service\n", string(got))
+	require.Equal(t, control+control+control+"start --no-block --no-ask-password -- relais-relay@r.service relais-worker@a.service relais-worker@b.service\n", string(got))
 	for _, bad := range []string{"", "../../unit", "*", "bad@worker", "--now"} {
 		_, err := NewLocalDriver([]string{bad}, nil, nil, nil)
 		require.Error(t, err)

@@ -31,6 +31,11 @@ type commitHook struct {
 	match  func(args []string) bool
 	before func(args []string) bool
 	reply  func(reply []byte) bool
+	// held gets the command once the proxy holds it and everything after it,
+	// retries included, until release. With applied, the command has run and
+	// the proxy holds its reply instead.
+	held    chan<- []string
+	applied bool
 	// unknown fails every later reread of the desired generation, so the
 	// commit's outcome stays unknown to control.
 	unknown bool
@@ -176,6 +181,18 @@ func (p *commitProxy) serve(in net.Conn) {
 		case p.hook.match(args) && p.armed.CompareAndSwap(true, false):
 			if p.hook.before != nil && !p.hook.before(args) {
 				return
+			}
+			if p.hook.held != nil && !p.hook.applied {
+				p.hold()
+				p.hook.held <- args
+			}
+			if p.hook.applied {
+				filter = func(r []byte) []byte {
+					p.hold()
+					p.hook.held <- args
+					p.wait()
+					return r
+				}
 			}
 			if reply := p.hook.reply; reply != nil {
 				filter = func(r []byte) []byte {

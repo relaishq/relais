@@ -143,6 +143,17 @@ func TestRetireSlotUsesStoredEvidence(t *testing.T) {
 	}
 	record("y", gate.Sequence, true)
 
+	// The commit also requires every stop target, whose registration can be gone.
+	require.NoError(t, raw.HSet(ctx, control+":retirement", "worker:z", "row").Err())
+	_, retired, err := owners.WorkersRetired(ctx, gate)
+	require.NoError(t, err)
+	require.False(t, retired, "the unregistered target z has no confirmed stop")
+	record("z", gate.Sequence, true)
+	_, retired, err = owners.WorkersRetired(ctx, gate)
+	require.NoError(t, err)
+	require.True(t, retired)
+	require.NoError(t, raw.HDel(ctx, control+":retirement", "worker:z").Err())
+
 	require.ErrorContains(t, retireSlot(ctx, owners, gate, "one", sockets), sockets[1])
 	untouched("a member does not answer")
 	other := members.serve(t, db, sockets[1], Identity{Slot: "two", Instance: "b", Generation: gate.Generation})

@@ -526,8 +526,10 @@ It polls once per second while the deployment has a generation:
 1. It reads the wake gate. With no generation, it exits with status 0. With no
    open proposal, it waits.
 2. It reads the frozen roster. If the slot is already released, it waits.
-3. It reads the control hash for the control tenure. It also checks that every
-   saved worker has a confirmed stop for this proposal. If one has not, it waits.
+3. It reads the retirement and control hashes for the control tenure and the
+   workers. Every saved worker and every recorded worker stop target needs a
+   confirmed stop for this proposal, as in the idle commit. If one has none,
+   it waits.
 4. It reads the instance of every member from its socket. It takes the
    forwarder and its epoch from the frozen roster, or from the relay lease
    before the first freeze.
@@ -542,19 +544,20 @@ again one second later. This covers these cases:
 
 | Event | What happens |
 |---|---|
-| A call withdraws the proposal during the stage | The store refuses the next step. Members that joined exit and relaunch. The others keep serving. |
-| The program stops at any point | systemd restarts it. It reads the same members and receipts and continues. After the tenure's release, only the frozen roster still names the forwarder. |
+| A call withdraws the proposal during the stage | The store refuses the next step. Members that joined or are recorded as targets exit and relaunch. The others keep serving. |
+| The program stops at any point, also with status 0 | systemd restarts it after a failure. Activation starts it again in every case, also under an open proposal. It reads the same members and receipts and continues. After the tenure's release, only the frozen roster still names the forwarder. |
+| The program does not return before a call withdraws the proposal | Recorded targets exit and relaunch without it. |
 | Control restarts | The old tenure is refused. The next attempt reads the new tenure. |
 | A member does not answer | Nothing more is stopped, and the proposal stays open. The next call withdraws it. |
 
 The gate read is one store command per second, 1% of the 100 commands that the
 [scale-to-zero budget](../guarantees.md#scale-to-zero) allows for one
-call. While a proposal waits, each poll uses at most four commands. One attempt
-for two members uses about 16. After the commit the program reads the gate once
+call. While a proposal waits, each poll uses at most five commands. One attempt
+for two members uses about 17. After the commit the program reads the gate once
 more and exits, so a stopped deployment has no store traffic. If a call reserves
 a new generation before that last read, the program keeps running and serves it.
 
-The program needs these Redis permissions. `C` is `<prefix>control:{control}`.
+On one Redis server the program needs these permissions. `C` is `<prefix>control:{control}`.
 `L` is `<prefix>relay:{relay:<slot in unpadded base64url>}`.
 
 | Commands | Keys |
@@ -568,7 +571,16 @@ Give each write row its own Redis ACL selector (Redis 7 or later). `EVAL` needs
 read and write access to its keys, so the first row uses `~` patterns. The
 program then cannot write `C`, which holds the control lease and the worker
 stop records. `TestIdleRelayStopWithRestrictedStoreAccess` stops a slot with
-exactly these permissions and checks that this user cannot claim control.
+exactly these permissions. It checks that this user cannot claim control and
+that Redis refuses its direct writes to `C`.
+
+On Redis Cluster the program also needs `+cluster|slots` and `+command`, which
+use no key. Without `+cluster|slots` it cannot reach the store. Without
+`+command` it works, but the client logs a refused `COMMAND` read. Create the user on
+every node, replicas included. `C` and `L` are in different hash slots, and a
+failover can move either one to another node.
+`TestClusterIdleRelayStopWithRestrictedStoreAccess` makes the same checks on a
+cluster where every node has this user. It does not cover a failover.
 
 #### Dispatch during interrupted retirement
 
@@ -655,10 +667,31 @@ hold the exact bytes control read. It also checks the control lease and
 generation, and that no proposal is open. A retry after a lost reply finds
 both fields absent and succeeds. Control keeps no local latch.
 
-A target that never accepted its stop, for example after a lost first socket
-write, still runs and never records evidence. Its slot stays fenced until the
-runtime restarts that member, for example with
-`systemctl restart relais-relay@NAME`. The fence keeps new calls pending.
+A target that never accepted its stop still runs. Its command was lost or
+refused, or the coordinator stopped after it recorded the target. Every
+runtime-enabled relay therefore reads its own target once per second. If it is
+a target and no proposal is open, it exits with status 0. Activation starts it
+again, and the new process records the evidence. The fence keeps new calls
+pending until then. While a relay runs, this read is one store command per
+second. A stopped relay makes none.
+
+This exit cannot end a call:
+
+- The store records a target only under the open proposal. A proposal opens
+  only with no reservation, membership or unfinished cleanup. A create whose
+  reply was lost keeps its pending membership, so it prevents the proposal.
+- An admission withdraws the proposal in the same script that records it. After
+  that the store refuses to record a target.
+- The target closes dispatch for the whole deployment. A standby that takes
+  over the slot after that gets no call either.
+- Only evidence from a later process at the same socket clears the target, and
+  that process first needs the lock that a running target holds. A relay that
+  still reads its own target therefore never served a call after the record.
+- The target also prevents a new proposal, so the proposal read after it cannot
+  belong to an earlier stop.
+
+`TestWithdrawnStopTargetRelaunches` covers both members, a takeover by the
+standby and the closed dispatch before and after the exit.
 
 `TestDispatchAfterParticipantsJoinProcesses` interrupts retirement after the
 worker exits and the standby and forwarder have joined. It exercises all three
@@ -749,7 +782,10 @@ coordinator, which stops at a place where the program would continue.
 | Worker stopped | `TestPublicCallAfterIdleWorkerExit` | Same generation; worker relaunched |
 | Standby relay stopped | `TestPublicCallAfterIdleStandbyRelayStop` | Same generation; standby relaunched |
 | All participants stopped, slot not marked released | `TestPublicCallAfterIdleForwardingRelayStop` | Same generation; both members relaunched |
-| Standby stopped by the stop program, create reserves before the forwarder's stop | `TestPublicCreateDuringRelayStop` | Same generation; the forwarder keeps its process, only the standby is relaunched |
+| Standby stopped by the stop program, create reserves before the forwarder is recorded as a target | `TestPublicCreateDuringRelayStop` | Same generation; the forwarder keeps its process, only the standby is relaunched |
+| Forwarder recorded as a target, create reserves before its stop command | `TestPublicCreateBetweenRelayTargetAndStop` | Same generation; the forwarder refuses the command, exits by itself and both members are relaunched |
+| Forwarder recorded as a target, create reserves, stop program killed before it sends the command | `TestRelayStopCrashBetweenRelayTargetAndStop` | Same generation; the forwarder exits by itself and both members are relaunched |
+| Stop program ends with status 0 under the open proposal | `TestRelayStopTerminatedUnderProposal` | Activation starts it again; it stops the slot; idle commits |
 | Stop program killed before its first store change | `TestRelayStopCrashBeforeRelaysStop` | The restarted program stops the slot; idle commits |
 | Stop program killed after both relays stopped, slot not marked released | `TestRelayStopCrashAfterRelaysStop` | The restarted program finishes the stop; idle commits |
 | Create reserves while the commit waits | `TestPublicCreateWinsImmediatelyBeforeIdleCommit` | Commit refused; control keeps its tenure |
@@ -957,8 +993,10 @@ complete set of units and settings for one host. The `systemd idle stop` job run
 it with the real systemd: a call connects and ends, every participant stops, and
 the next call starts them again.
 
-While a generation exists and no idle proposal is open, activation starts
-every configured worker, relay and slot stop unit again about once per second. This undoes a manual
+While a generation exists, activation starts control and every configured slot
+stop unit again about once per second. An open idle proposal does not prevent
+this, because the stop program works under one. While no proposal is open, it
+also starts every configured worker and relay unit again. This undoes a manual
 `systemctl stop relais-worker@NAME`. To stop a worker for maintenance, first
 remove its `-idle-worker NAME` flag from the activation command and restart
 the activation service. Then stop the worker unit. Restore the flag and

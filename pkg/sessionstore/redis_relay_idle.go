@@ -183,6 +183,31 @@ func (r *Redis) RecordRelayIdleReceipt(ctx context.Context, receipt RelayIdleRec
 	return r.relayIdleMember(ctx, "record", receipt)
 }
 
+// RelayStopWithdrawn reads the record before the gate. A target stays recorded
+// while its process lives, so a later closed gate cannot belong to an earlier record.
+func (r *Redis) RelayStopWithdrawn(ctx context.Context, slot, instance string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, transitionCommandLimit)
+	defer cancel()
+	var raw string
+	err := r.retryRead(ctx, "relay_stop_target", func() error {
+		var err error
+		raw, err = r.client.HGet(ctx, r.retirementKey(), "relay:"+slot).Result()
+		if errors.Is(err, redis.Nil) {
+			raw, err = "{}", nil
+		}
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+	var targets map[string]string
+	if err := json.Unmarshal([]byte(raw), &targets); err != nil || targets[instance] == "" {
+		return false, err
+	}
+	gate, err := r.idleGate(ctx)
+	return err == nil && !gate.Proposed, err
+}
+
 // RecordRelayRejoin uses the relay's existing EVAL and HSET permissions on the retirement hash.
 func (r *Redis) RecordRelayRejoin(ctx context.Context, slot, generation, predecessor, instance string) error {
 	if !validRelayIdleID(slot) || !validRelayIdleID(generation) || !validRelayIdleID(predecessor) || !validRelayIdleID(instance) {
