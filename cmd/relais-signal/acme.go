@@ -67,10 +67,10 @@ func newACMECertificate(c config) (*acmeCertificate, error) {
 	// The manager's cache does not name the authority. In one directory, a staging
 	// certificate would stay in use after a change to the public authority.
 	cache := autocert.DirCache(filepath.Join(c.ACMECache, url.QueryEscape(directory)))
-	// The manager ignores a failed write. Every restart would then order again,
-	// until the authority refuses.
+	// The manager ignores a failed write of the first certificate. Every restart
+	// would then order again, until the authority refuses.
 	const probe = "write-check"
-	if err := errors.Join(cache.Put(context.Background(), probe, nil), cache.Delete(context.Background(), probe)); err != nil {
+	if err := errors.Join(cache.Put(context.Background(), probe, make([]byte, 16<<10)), cache.Delete(context.Background(), probe)); err != nil {
 		return nil, errors.New("-acme-cache is not writable")
 	}
 	return &acmeCertificate{domain: c.ACMEDomain, retry: acmeFirstRetry, manager: &autocert.Manager{
@@ -137,8 +137,9 @@ func (a *acmeCertificate) keep(ctx context.Context) {
 	}
 }
 
-// renewalLate is true in the last quarter of the certificate's lifetime. The
-// manager starts to renew in the last third, or 30 days before the end.
+// renewalLate is true in the last quarter of the certificate's lifetime, and at
+// most 22 days before its end. The manager starts to renew in the last third, and
+// at most 30 days before the end.
 func renewalLate(cert *tls.Certificate, now time.Time) bool {
-	return cert.Leaf.NotAfter.Sub(now) < cert.Leaf.NotAfter.Sub(cert.Leaf.NotBefore)/4
+	return cert.Leaf.NotAfter.Sub(now) < min(cert.Leaf.NotAfter.Sub(cert.Leaf.NotBefore)/4, 22*24*time.Hour)
 }

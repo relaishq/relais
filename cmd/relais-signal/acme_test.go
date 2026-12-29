@@ -101,8 +101,7 @@ func TestSignalRunsWithoutACMEAuthority(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return strings.Contains(logs.String(), "no certificate for "+acmeTestDomain) && strings.Contains(logs.String(), "next attempt in 2m0s")
 	}, 30*time.Second, 50*time.Millisecond)
-	_, err := tls.Dial("tcp", addr, &tls.Config{MinVersion: tls.VersionTLS12, ServerName: acmeTestDomain})
-	require.Error(t, err)
+	(&acmeSignal{addr: addr}).requireRefused(t, acmeTestDomain)
 	select {
 	case err := <-done:
 		t.Fatalf("signaling stopped: %v", err)
@@ -124,6 +123,9 @@ func TestRenewalLate(t *testing.T) {
 	cert := &tls.Certificate{Leaf: &x509.Certificate{NotBefore: start, NotAfter: start.Add(80 * time.Hour)}}
 	require.False(t, renewalLate(cert, start.Add(59*time.Hour)))
 	require.True(t, renewalLate(cert, start.Add(61*time.Hour)))
+	year := &tls.Certificate{Leaf: &x509.Certificate{NotBefore: start, NotAfter: start.Add(365 * 24 * time.Hour)}}
+	require.False(t, renewalLate(year, start.Add(340*24*time.Hour)))
+	require.True(t, renewalLate(year, start.Add(344*24*time.Hour)))
 }
 
 // countOrders counts the certificate orders that reach the authority.
@@ -131,10 +133,12 @@ type countOrders struct {
 	http.RoundTripper
 	orders atomic.Int32
 	down   atomic.Bool
+	failed atomic.Int32
 }
 
 func (c *countOrders) RoundTrip(r *http.Request) (*http.Response, error) {
 	if c.down.Load() {
+		c.failed.Add(1)
 		return nil, errors.New("authority is down")
 	}
 	if strings.HasSuffix(r.URL.Path, "/order-plz") {
@@ -213,7 +217,7 @@ func startPebble(t *testing.T, validationAddr string, validity time.Duration) (s
 	require.NoError(t, os.WriteFile(configFile, settings, 0600))
 	// The binary comes from the test's own environment.
 	cmd := exec.Command(pebble, "-config", configFile, "-dnsserver", localDNS(t)) // #nosec G204 G702
-	cmd.Env = append(os.Environ(), "PEBBLE_VA_NOSLEEP=1")
+	cmd.Env = append(os.Environ(), "PEBBLE_VA_NOSLEEP=1", "PEBBLE_WFE_NONCEREJECT=0")
 	output := &lockedBuffer{}
 	cmd.Stdout, cmd.Stderr = output, output
 	require.NoError(t, cmd.Start())
@@ -297,7 +301,13 @@ func (s *acmeSignal) get() (string, *x509.Certificate, error) {
 // accepts every certificate.
 func (s *acmeSignal) requireRefused(t *testing.T, name string) {
 	t.Helper()
-	conn, err := tls.Dial("tcp", s.addr, &tls.Config{ServerName: name, InsecureSkipVerify: true}) // #nosec G402
+	s.requireHandshakeRefused(t, &tls.Config{ServerName: name})
+}
+
+func (s *acmeSignal) requireHandshakeRefused(t *testing.T, client *tls.Config) {
+	t.Helper()
+	client.InsecureSkipVerify = true // #nosec G402
+	conn, err := tls.Dial("tcp", s.addr, client)
 	if err == nil {
 		_ = conn.Close()
 	}
@@ -323,6 +333,10 @@ func TestACMECertificateFromLocalAuthority(t *testing.T) {
 	require.Equal(t, "HTTP/2.0", proto)
 	require.Equal(t, []string{acmeTestDomain}, first.DNSNames)
 	s.requireRefused(t, "other.relais.test")
+	// A client without ECDSA does not cause an order for a second key type.
+	s.requireHandshakeRefused(t, &tls.Config{
+		ServerName: acmeTestDomain, MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+	})
 	require.EqualValues(t, 1, s.authority.orders.Load())
 	stop()
 
@@ -359,7 +373,7 @@ func TestACMERecoversFromFailedOrder(t *testing.T) {
 	defer stop()
 	public.retry = 61 * time.Second // the manager keeps a failure for one minute
 	go public.keep(t.Context())
-	time.Sleep(time.Second)
+	require.Eventually(t, func() bool { return s.authority.failed.Load() > 0 }, 15*time.Second, 10*time.Millisecond)
 	require.False(t, public.ready.Load())
 	s.authority.down.Store(false)
 	require.Eventually(t, public.ready.Load, 75*time.Second, 100*time.Millisecond)

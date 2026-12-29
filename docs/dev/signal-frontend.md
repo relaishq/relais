@@ -88,7 +88,9 @@ an absolute path on a disk that survives a restart, for one process and one user
 Without the directory every start orders again, and an authority limits how often.
 Each authority has its own subdirectory, so a staging certificate is never used
 after a change to another authority.
-A directory that cannot be written stops the start.
+A directory that cannot be written stops the start. If orders keep failing with a
+key error after a power loss, stop signaling, delete the authority's subdirectory
+and start again.
 
 The process orders the first certificate by itself after the start. Until then,
 and for every other server name, it refuses the TLS handshake. A caller never
@@ -96,7 +98,7 @@ causes the first order. After a failure signaling keeps running, logs
 `no certificate for NAME` and tries again after 2 minutes, then after twice that
 time, up to an hour. Restart it to try at once. Renewal begins about 30 days
 before the end of a 90-day certificate. If it does not succeed, the log says
-`was not renewed` in the last quarter of the lifetime. The startup line prints
+`was not renewed` in the last quarter of the lifetime, 22 days before the end. The startup line prints
 `acme_domain=NAME` in place of the fingerprint, because the certificate changes.
 
 ## Token options
