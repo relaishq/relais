@@ -6,7 +6,9 @@ on:
       - 'deploy/local/*.service'
       - 'deploy/local/*.rules'
       - 'deploy/aws/boot/download.sh'
+      - 'deploy/aws/boot/prepare.py'
       - 'deploy/aws/boot/udp-buffers.conf'
+      - 'deploy/aws/preview.yaml'
       - 'deploy/aws/tests/template.py'
       - 'deploy/aws/tests/requirements.txt'
       - 'deploy/aws/tests/install-ci-tools.sh'
@@ -51,6 +53,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/cfn-lint" -r us-east-1 us-west-2 -t deploy/aws-small/small.yaml
           "$RUNNER_TEMP/venv/bin/python" deploy/aws-small/tests/sync-files.py
           "$RUNNER_TEMP/venv/bin/python" deploy/aws-small/tests/policy.py
+          "$RUNNER_TEMP/venv/bin/python" deploy/aws-small/tests/alerts-test.py
           deploy/aws-small/tests/check-release-test.sh
           "$RUNNER_TEMP/tools/shellcheck-v0.11.0/shellcheck" -x deploy/aws-small/boot/*.sh deploy/aws-small/tests/*.sh scripts/ci/idle_stop_*.sh
   # Both hosts of the resolved template on one runner with the real systemd.

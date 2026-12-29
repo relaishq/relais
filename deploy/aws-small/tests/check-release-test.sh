@@ -13,6 +13,9 @@ relais-control|idle-host |-linger
 relais-control|idle-relay-stop |-member
 relais-relay||-idle-managed
 relais-worker||-idle-managed
+relais-worker||-scale-to-zero-store
+relais-worker||-agent
+relais-worker||-agent-split-checkpoints
 relais-signal||-activation-socket
 relais-signal||-acme-domain
 relais-signal||-acme-cache'

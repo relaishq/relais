@@ -1038,8 +1038,9 @@ prefix, credentials, snapshot key and registration credential there. Set
 `RELAIS_CONTROL_URL`, `RELAIS_RELAY_LEG`, `RELAIS_RELAY_MEDIA` and a fixed
 `RELAIS_WORKER_MEDIA`. For inbound workers set the matching fixed
 `RELAIS_WORKER_HTTP`. For dial-out workers set `RELAIS_WORKER_CONNECT=dial-out`
-and use `-worker NAME=dial-out` on control. The unit supplies `-name=%i` on
-every start, even after its original process is gone.
+and use `-worker NAME=dial-out` on control. `RELAIS_WORKER_FLAGS` adds flags, such
+as `-agent=NAME`. The unit supplies `-name=%i` on every start, even after its
+original process is gone.
 
 The manager runs one service per worker name across generations. Activation
 requests worker starts only for the current generation with no open idle

@@ -20,6 +20,7 @@ def module(path):
 
 
 prepare, sync = module(ROOT / 'boot/prepare.py'), module(ROOT / 'tests/sync-files.py')
+PREVIEW = load()
 
 # Every resource type and its number. A NAT gateway, load balancer, web ACL,
 # managed store or second host is a deliberate change of this list.
@@ -31,6 +32,14 @@ EXPECTED_TYPES = {
     'AWS::EC2::NetworkInterface': 2, 'AWS::EC2::EIP': 2, 'AWS::EC2::EIPAssociation': 2,
     'AWS::EC2::Instance': 2, 'AWS::CloudFormation::WaitConditionHandle': 1,
 }
+SECRET = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:model-AbCdEf'
+TOPIC = 'arn:aws:sns:us-east-1:123456789012:alerts'
+MODEL = {'RELAIS_MODEL_API_KEY': 'K' * 64, 'RELAIS_MODEL_ENDPOINT': 'https://model.example'}
+# Each optional permission belongs to one choice of the owner.
+CHOICES = (
+    {}, {'AlertEmail': 'owner@example.org'}, {'AlertTopicArn': TOPIC}, {'EnableSessionManager': 'true'},
+    {'WorkerSecretArn': SECRET, 'WorkerAgent': 'model', 'WorkerArtifactURL': 'https://artifacts.example/worker', 'WorkerArtifactSHA256': 'a' * 64},
+)
 ANY = '0.0.0.0/0'
 # (direction, group, peer, protocol, first port, last port)
 EXPECTED_RULES = {
@@ -42,13 +51,31 @@ EXPECTED_RULES = {
 }
 BOOT = {'Effect': 'Allow', 'Action': ['cloudformation:DescribeStackResource', 'cloudformation:SignalResource'],
         'Resource': 'arn:aws:cloudformation:us-east-1:ACCOUNT:stack/relais-offline/*'}
-EXPECTED_STATEMENTS = {
-    'IngressRole': [
-        {'Effect': 'Allow', 'Action': 'secretsmanager:GetSecretValue', 'Resource': ['SignalToken', 'MediaSecret']},
-        {'Effect': 'Allow', 'Action': 'ec2:StartInstances', 'Resource': 'arn:aws:ec2:us-east-1:ACCOUNT:instance/MediaHost'},
-        BOOT],
-    'MediaRole': [{'Effect': 'Allow', 'Action': 'secretsmanager:GetSecretValue', 'Resource': 'MediaSecret'}, BOOT],
-}
+
+
+def secrets(resource):
+    return {'Effect': 'Allow', 'Action': 'secretsmanager:GetSecretValue', 'Resource': resource}
+
+
+def expected_statements(role, choice):
+    ingress = role == 'IngressRole'
+    expected = [secrets(['SignalToken', 'MediaSecret']), {
+        'Effect': 'Allow', 'Action': 'ec2:StartInstances', 'Resource': 'arn:aws:ec2:us-east-1:ACCOUNT:instance/MediaHost'},
+        BOOT] if ingress else [secrets('MediaSecret'), BOOT]
+    if ingress and ('AlertEmail' in choice or 'AlertTopicArn' in choice):
+        expected.append({'Effect': 'Allow', 'Action': 'sns:Publish', 'Resource': choice.get('AlertTopicArn', 'AlertTopic')})
+    if not ingress and 'WorkerSecretArn' in choice:
+        expected.append(secrets(SECRET))
+    if choice.get('EnableSessionManager') == 'true':
+        expected += [
+            {'Effect': 'Allow', 'Resource': '*', 'Action': [
+                'ssmmessages:CreateControlChannel', 'ssmmessages:CreateDataChannel',
+                'ssmmessages:OpenControlChannel', 'ssmmessages:OpenDataChannel']},
+            {'Effect': 'Allow', 'Action': 'ssm:UpdateInstanceInformation', 'Resource': 'arn:aws:ec2:us-east-1:ACCOUNT:instance/*',
+             'Condition': {'StringEquals': {'aws:ResourceTag/Name': 'relais-offline-' + ('ingress' if ingress else 'media')}}}]
+    return expected
+
+
 ASSUME = {'Version': '2012-10-17', 'Statement': [
     {'Effect': 'Allow', 'Principal': {'Service': 'ec2.amazonaws.com'}, 'Action': 'sts:AssumeRole'}]}
 METADATA_ADDRESS = '169.254.169.254/32'
@@ -89,16 +116,19 @@ def check_network(resources):
             'AllocationId': host + 'Address.AllocationId', 'NetworkInterfaceId': name}, host + ' needs its own fixed address'
 
 
-def check_permissions(resources):
+def check_permissions(resources, choice):
     for name, resource in resources.items():
         if resource['Type'].startswith('AWS::IAM::') and resource['Type'] != 'AWS::IAM::InstanceProfile':
             properties = resource['Properties']
             assert set(properties) == {'AssumeRolePolicyDocument', 'Policies'}, 'unexpected grant in ' + name
             assert properties['AssumeRolePolicyDocument'] == ASSUME and len(properties['Policies']) == 1, name
-            assert properties['Policies'][0]['PolicyDocument']['Statement'] == EXPECTED_STATEMENTS[name], 'permission drift in ' + name
+            granted = [s for s in properties['Policies'][0]['PolicyDocument']['Statement'] if s is not None]
+            assert granted == expected_statements(name, choice), 'permission drift in ' + name
     for host in ('Ingress', 'Media'):
         assert resources[host + 'Profile']['Properties'] == {'Roles': [host + 'Role']}
         assert resources[host + 'Host']['Properties']['IamInstanceProfile'] == host + 'Profile'
+        # The session permission names the host by this tag.
+        assert resources[host + 'Host']['Properties']['Tags'] == [{'Key': 'Name', 'Value': 'relais-offline-' + host.lower()}]
 
 
 def check_hosts(resources):
@@ -143,7 +173,7 @@ def check_units(resources):
                 continue
             assert not denied, path
             reaches.add(Path(path).name)
-    assert reaches == {'relais-host@.service'}, 'metadata access drift: ' + ', '.join(sorted(reaches))
+    assert reaches == {'relais-host@.service', 'relais-alerts.service'}, 'metadata access drift: ' + ', '.join(sorted(reaches))
     # A program reads the environment of every other program of its own user.
     users = {}
     for role in ('ingress', 'media'):
@@ -158,6 +188,7 @@ def check_units(resources):
     assert users == {
         'relais-store.service': 'relais-store', 'relais-activation.service': 'relais-activation',
         'relais-control@.service': 'relais-control', 'relais-signal.service': 'relais-signal', 'relais-host@.service': 'relais-host',
+        'relais-alerts.service': 'relais-alerts',
         'relais-idle-host.service': 'relais-idle-host', 'relais-poweroff.service': 'root', 'relais-relay@.service': 'relais',
         'relais-relay-stop@.service': 'relais', 'relais-worker@.service': 'relais-worker'}, 'unit user drift'
     start = directives(metadata['ingress'], '/etc/systemd/system/relais-host@.service')
@@ -165,11 +196,13 @@ def check_units(resources):
     for path, entry in metadata['ingress'].items():
         if path != '/etc/systemd/system/relais-host@.service' and path.endswith('.service'):
             assert 'User=relais-host' not in entry['content'].splitlines(), path
-    # Nothing outside the start program may ask the cloud for a change.
+    # Only the start program and the alerts may ask the cloud for something after the first boot.
     everything = {**metadata['common'], **metadata['ingress'], **metadata['media']}
     commands = {(path, command) for path, entry in everything.items()
                 for command in re.findall(r"\baws[' ,]+(\w+)[' ,]+([\w-]+)", entry['content'])}
     assert commands == {('/usr/local/libexec/relais-start-host', ('ec2', 'start-instances')),
+                        ('/opt/relais/boot/alerts.py', ('sns', 'publish')),
+                        ('/opt/relais/boot/model_settings.py', ('secretsmanager', 'get-secret-value')),
                         ('/opt/relais/boot/prepare.py', ('secretsmanager', 'get-secret-value'))}, commands
 
 
@@ -177,30 +210,38 @@ def settings(text):
     return dict(line.split('=', 1) for line in text.splitlines())
 
 
-def check_settings(resources):
+def check_settings(resources, choice):
     ingress, media = resources['IngressHost']['Metadata'], resources['MediaHost']['Metadata']
     assert (ingress['role'], media['role']) == ('ingress', 'media')
     assert ingress['secrets'] == {'media': 'MediaSecret', 'signal': 'SignalToken'} and media['secrets'] == {'media': 'MediaSecret'}
     assert ingress['certificate'] == media['certificate'] == '-acme-domain=calls.example.org -acme-cache=/var/lib/relais-signal'
     assert ingress['mediaInstance'] == 'MediaHost' and media['publicAddress'] == 'MediaAddress.PublicIp'
+    assert 'workerSecret' not in ingress and media['workerSecret'] == choice.get('WorkerSecretArn', ''), 'worker secret'
+    assert (media['workerURL'], media['workerSHA256']) == tuple(choice.get('WorkerArtifact' + k, '') for k in ('URL', 'SHA256'))
+    assert ingress['ssm'] == media['ssm'] == choice.get('EnableSessionManager', 'false'), 'sessions'
+    topic = 'AlertTopic' if 'AlertEmail' in choice else choice.get('AlertTopicArn', '')
+    assert ingress['alertTopic'] == topic and 'alertTopic' not in media, 'alert destination'
     template = resources['BootFiles']['Metadata']['ingress']['/opt/relais/boot/store.conf']['content']
-    files = {**prepare.ingress_files(ingress, 'M' * 64, 'S' * 64, template), **prepare.media_files(media, 'M' * 64)}
+    model = MODEL if media['workerSecret'] else {}
+    files = {**prepare.ingress_files(ingress, 'M' * 64, 'S' * 64, template), **prepare.media_files(media, 'M' * 64, model)}
     assert set(files) == {
-        'store.conf', 'control.conf', 'activation.conf', 'signal.conf', 'start-host.conf', 'idle-host.conf',
+        'store.conf', 'control.conf', 'activation.conf', 'signal.conf', 'start-host.conf', 'alerts.conf', 'idle-host.conf',
         'relay-slots/default.conf', 'relays/a.conf', 'relays/b.conf', 'workers/w1.conf', 'workers/w2.conf'}
 
     # Each file holds the secrets of its own program only.
     derived = {label: prepare.derive('M' * 64, label)
                for label in ('snapshot', 'registration', *('store/' + user for user in prepare.STORE_USERS))}
     assert len(set(derived.values())) == len(derived)
-    known = {**derived, 'signal': 'S' * 64, 'media': 'M' * 64}
+    known = {**derived, 'signal': 'S' * 64, 'media': 'M' * 64, 'model': 'K' * 64}
+    model_key = {'model'} if model else set()
     holds = {name: {label for label, value in known.items() if value in text} for name, text in files.items()}
     assert holds == {
         'store.conf': set(), 'start-host.conf': set(), 'signal.conf': {'signal'}, 'activation.conf': {'store/wake'},
+        'alerts.conf': {'store/alerts'},
         'control.conf': {'store/control', 'snapshot', 'registration'}, 'idle-host.conf': {'store/idle-host'},
         'relay-slots/default.conf': {'store/relay-stop'}, 'relays/a.conf': {'store/relay'}, 'relays/b.conf': {'store/relay'},
-        'workers/w1.conf': {'store/worker', 'snapshot', 'registration'},
-        'workers/w2.conf': {'store/worker', 'snapshot', 'registration'}}, holds
+        'workers/w1.conf': {'store/worker', 'snapshot', 'registration'} | model_key,
+        'workers/w2.conf': {'store/worker', 'snapshot', 'registration'} | model_key}, holds
 
     # The store. Its rules per user are proven in cmd/relais-signal.
     store = files['store.conf']
@@ -211,12 +252,13 @@ def check_settings(resources):
                        'appendfsync always', 'no-appendfsync-on-rewrite no', 'maxmemory-policy noeviction']
     users = {line.split()[1]: line.split()[2:] for line in lines if line.startswith('user ')}
     assert users.pop('default') == ['off'] and set(users) == set(prepare.STORE_USERS)
-    # These two run on the media host or ask for its start, and need very little.
+    # These need very little.
     wake = 'relais:small:control:{control}:wake'
     assert users['idle-host'][2:] == ['-@all', '+ping', '+hmget', '%R~' + wake], 'idle-host store access'
     assert users['wake'][2:] == [
         '-@all', '+ping', '+time', '+eval', '+evalsha', '+hgetall', '+hget', '+hmget', '+hset', '+hsetnx', '+hdel', '~' + wake,
         '(+hexists', '~relais:small:control:{control}:creates)'], 'wake store access'
+    assert users['alerts'][2:] == ['-@all', '+hmget', '%R~' + wake, '%R~relais:small:control:{control}:usage'], 'alerts store access'
     for name, access in users.items():
         assert access[0] == 'on' and re.fullmatch('#[0-9a-f]{64}', access[1]) and access[2] == '-@all', name
         for rule in access[3:]:
@@ -235,22 +277,44 @@ def check_settings(resources):
     assert relay['RELAIS_RELAY_ROLE'] == '-advertise-media=MediaAddress.PublicIp:24780'
     assert (worker['RELAIS_WORKER_HTTP'], second['RELAIS_WORKER_HTTP']) == ('10.42.0.20:24701', '10.42.0.20:24702')
     assert worker['RELAIS_WORKER_MEDIA'] != second['RELAIS_WORKER_MEDIA']
+    flags = '-agent=model -agent-split-checkpoints' if model else '-agent=echo'
+    assert worker['RELAIS_WORKER_FLAGS'] == second['RELAIS_WORKER_FLAGS'] == flags
+    alerts = settings(files['alerts.conf'])
+    assert alerts['RELAIS_MEDIA_HTTP'] == '10.42.0.20:24700 10.42.0.20:24701 10.42.0.20:24702'
+    # A normal idle stop takes about 14 minutes: 60 s, checks of 3 minutes and the linger time.
+    assert (alerts['RELAIS_NOT_READY_SECONDS'], alerts['RELAIS_UNUSED_SECONDS'], alerts['RELAIS_ALERT_TOPIC']) == ('300', '1800', topic)
     for name, text in files.items():
         if 'store/' in str(holds[name]):
             assert settings(text)['RELAIS_REDIS_ADDR'] == '10.42.0.10:24720', name
     assert '-linger=10m' in settings(files['idle-host.conf'])['RELAIS_IDLE_HOST_FLAGS'].split()
 
 
+def check_shared(template):
+    """The parameters of both templates mean the same. Only the descriptions differ."""
+    def rules_of(parameter):
+        return {key: value for key, value in parameter.items() if key != 'Description'}
+
+    for name in ('WorkerArtifactURL', 'WorkerArtifactSHA256', 'WorkerAgent', 'WorkerSecretArn', 'EnableSessionManager',
+                 'AlertEmail', 'AlertTopicArn', 'FailureReport'):
+        assert rules_of(template['Parameters'][name]) == rules_of(PREVIEW['Parameters'][name]), 'parameter drift: ' + name
+    for name in ('WorkerArtifactPair', 'OneAlertDestination'):
+        assert template['Rules'].get(name) == PREVIEW['Rules'][name], 'rule drift: ' + name
+
+
 def check(template):
-    for architecture in ('arm64', 'x86_64'):
-        resources = resolve(template, architecture=architecture, DomainName='calls.example.org')
-        assert dict(Counter(r['Type'] for r in resources.values())) == EXPECTED_TYPES, 'resource inventory drift'
-        assert len(resources) == len(template['Resources']), 'this template has no conditional resource'
+    check_shared(template)
+    for architecture, choice in ((a, c) for a in ('arm64', 'x86_64') for c in CHOICES):
+        resources = resolve(template, architecture=architecture, DomainName='calls.example.org', **choice)
+        mail = {'AWS::SNS::Topic': 1, 'AWS::SNS::Subscription': 1} if 'AlertEmail' in choice else {}
+        assert dict(Counter(r['Type'] for r in resources.values())) == {**EXPECTED_TYPES, **mail}, 'resource inventory drift'
+        if mail:
+            assert resources['AlertEmailSubscription']['Properties'] == {
+                'TopicArn': 'AlertTopic', 'Protocol': 'email', 'Endpoint': choice['AlertEmail']}, 'alert subscription'
         check_network(resources)
-        check_permissions(resources)
+        check_permissions(resources, choice)
         check_hosts(resources)
         check_units(resources)
-        check_settings(resources)
+        check_settings(resources, choice)
     sync.check(template)
 
 
@@ -265,6 +329,14 @@ def check_parameters(template):
         pattern = parameters[name]['AllowedPattern']
         assert all(re.fullmatch(pattern, value) for value in valid), name
         assert not any(re.fullmatch(pattern, value) for value in invalid), name
+    for choice, reason in (({'WorkerArtifactURL': 'https://artifacts.example/worker'}, 'together'), ({'WorkerArtifactSHA256': 'a' * 64}, 'together'),
+                           ({'AlertEmail': 'owner@example.org', 'AlertTopicArn': TOPIC}, 'not both')):
+        try:
+            resolve(template, **choice)
+        except ValueError as error:
+            assert reason in str(error)
+        else:
+            raise SystemExit(f'the rules accept: {choice}')
     for architecture, ingress, media in (('arm64', 't4g.small', 'm7g.large'), ('x86_64', 't3.small', 'm7i.large')):
         resources = resolve(template, architecture=architecture)
         assert (resources['IngressHost']['Properties']['InstanceType'], resources['MediaHost']['Properties']['InstanceType']) == (ingress, media)
@@ -307,6 +379,9 @@ def check_refusals(template):
             target[keys[-1]] = value
         return change
 
+    def parameter(name, **changes):
+        return lambda t: t['Parameters'][name].update(changes)
+
     def add(name, kind, **properties):
         return lambda t: t['Resources'].update({name: {'Type': kind, 'Properties': properties}})
 
@@ -329,6 +404,32 @@ def check_refusals(template):
         'media host may start': ('permission', lambda t: statements(t, 'MediaRole').append(statements(t, 'IngressRole')[1])),
         'media host reads the token': ('permission', lambda t: statements(t, 'MediaRole')[0].update(
             Resource=[{'Ref': 'MediaSecret'}, {'Ref': 'SignalToken'}])),
+        'media host sends alerts': ('permission', lambda t: statements(t, 'MediaRole').append(statements(t, 'IngressRole')[3])),
+        'alerts to every topic': ('permission', assign(
+            'IngressRole', 'Properties', 'Policies', 0, 'PolicyDocument', 'Statement', 3, 'Fn::If', 1, 'Resource', value='*')),
+        'alert permission without alerts': ('permission', assign(
+            'IngressRole', 'Properties', 'Policies', 0, 'PolicyDocument', 'Statement', 3, value={
+                'Effect': 'Allow', 'Action': 'sns:Publish', 'Resource': {'Ref': 'AlertTopicArn'}})),
+        'alert topic without alerts': ('inventory', lambda t: t['Resources']['AlertTopic'].pop('Condition')),
+        'mail to someone else': ('alert subscription', assign(
+            'AlertEmailSubscription', 'Properties', 'Endpoint', value='other@example.org')),
+        'media host reads every secret': ('permission', assign(
+            'MediaRole', 'Properties', 'Policies', 0, 'PolicyDocument', 'Statement', 2, 'Fn::If', 1, 'Resource', value='*')),
+        'ingress host reads the worker secret': ('permission', lambda t: statements(t, 'IngressRole').append(statements(t, 'MediaRole')[2])),
+        'sessions without the choice': ('permission', assign(
+            'MediaRole', 'Properties', 'Policies', 0, 'PolicyDocument', 'Statement', 3, value={
+                'Effect': 'Allow', 'Action': 'ssmmessages:*', 'Resource': '*'})),
+        'session of another instance': ('permission', lambda t: statements(t, 'IngressRole')[5]['Fn::If'][1].pop('Condition')),
+        'agent runs without the choice': ('sessions', assign('MediaHost', 'Metadata', 'ssm', value='true')),
+        'sessions by default': ('parameter drift', parameter('EnableSessionManager', Default='true')),
+        'visible mail address': ('parameter drift', parameter('AlertEmail', NoEcho=False)),
+        'any topic value': ('parameter drift', parameter('AlertTopicArn', AllowedPattern='.*')),
+        'agent name with flags': ('parameter drift', parameter('WorkerAgent', AllowedPattern='.*')),
+        'worker without HTTPS': ('parameter drift', parameter('WorkerArtifactURL', AllowedPattern='.*')),
+        'any digest value': ('parameter drift', parameter('WorkerArtifactSHA256', AllowedPattern='.*')),
+        'any secret value': ('parameter drift', parameter('WorkerSecretArn', AllowedPattern='.*')),
+        'worker without a digest': ('rule drift', lambda t: t['Rules'].pop('WorkerArtifactPair')),
+        'two alert destinations': ('rule drift', lambda t: t['Rules'].pop('OneAlertDestination')),
         'managed policy': ('unexpected grant', lambda t: t['Resources']['MediaRole']['Properties'].update(
             ManagedPolicyArns=['arn:aws:iam::aws:policy/AdministratorAccess'])),
         'poweroff deletes the host': ('poweroff', assign(
@@ -346,11 +447,16 @@ def check_refusals(template):
             'media', 'relais-worker@.service.d/user.conf', 'User=relais-worker', 'User=relais')),
         'relay without a sandbox': ('sandbox', unit(
             'media', 'relais-relay@.service.d/sandbox.conf', 'NoNewPrivileges=yes\n', '')),
+        'alerts run as the start user': ('unit user', unit(
+            'ingress', 'relais-alerts.service', 'User=relais-alerts', 'User=relais-host')),
+        'alerts without a sandbox': ('sandbox', unit('ingress', 'relais-alerts.service', 'ProtectSystem=strict\n', '')),
         'control runs as the start user': ('unit user', unit(
             'ingress', 'relais-control@.service', 'User=relais-control', 'User=relais-host')),
         'idle host reads the server state': ('idle-host store access', store('idle-host', '+hmget', '+hmget +info')),
         'idle host writes its key': ('idle-host store access', store('idle-host', '%R~', '~')),
         'activation reads every key': ('wake store access', store('wake', ' (+hexists', ' ~relais:small:* (+hexists')),
+        'alerts read every key': ('alerts store access', store('alerts', '%R~relais:small:control:{control}:usage', '%R~relais:small:*')),
+        'alerts write a key': ('alerts store access', store('alerts', '%R~relais:small:control:{control}:wake', '~relais:small:control:{control}:wake')),
         'stale unit': ('stale', unit('media', 'relais-worker@.service', 'Type=exec', 'Type=simple')),
         'stale user data': ('stale', lambda t: t['Resources']['MediaHost']['Properties']['UserData']['Fn::Base64'].update(
             {'Fn::Sub': '#!/bin/bash\n'})),

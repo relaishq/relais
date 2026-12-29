@@ -23,13 +23,20 @@ members=(relais-relay@a relais-relay@b relais-relay-stop@default relais-worker@w
 # One machine has the addresses of both hosts.
 for address in 10.42.0.10 10.42.0.20; do sudo ip address add "$address/32" dev lo; done
 digest=$(sha256sum "$archive")
-"$python" deploy/aws-small/tests/hosts.py "$work/stack" "$version" "${digest%% *}" "$linger"
+# The owner's worker: the release's program with other bytes, so with its own digest.
+mkdir "$work/artifacts"
+{ cat "${archive%.tar.gz}/relais-worker"; echo custom; } >"$work/artifacts/relais-worker"
+worker_digest=$(sha256sum "$work/artifacts/relais-worker")
+"$python" deploy/aws-small/tests/hosts.py "$work/stack" "$version" "${digest%% *}" "$linger" "${worker_digest%% *}"
 sudo install -d -m 0755 "$cloud" /opt/aws/bin
 sudo cp -r "$work/stack" "$cloud/"
 token=$work/token
 openssl rand -hex 32 >"$token"
 sudo install -m 0600 "$token" "$cloud/SignalToken"
 openssl rand -hex 32 | sudo install -m 0600 /dev/stdin "$cloud/MediaSecret"
+model_key=$(openssl rand -hex 32)
+echo "{\"RELAIS_MODEL_API_KEY\": \"$model_key\", \"RELAIS_MODEL_ENDPOINT\": \"https://model.example\"}" |
+	sudo install -m 0600 /dev/stdin "$cloud/WorkerSecret"
 sudo install -m 0666 /dev/null "$cloud/aws.log"
 
 unit() { sudo tee "/etc/systemd/system/$1" >/dev/null; }
@@ -46,7 +53,9 @@ command_file /usr/local/bin/aws <<-'EOF'
 	    cat "$cloud/stack/$6.json" ;;
 	  "secretsmanager get-secret-value --secret-id "*" --region us-east-1 --query SecretString --output text")
 	    cat "$cloud/$4" ;;
+	  "sns publish --topic-arn rehearsal-topic --region us-east-1 --subject "*) ;;
 	  "ec2 start-instances --instance-ids MediaHost --region us-east-1 --output text")
+	    if [ -e "$cloud/no-start" ]; then exit 255; fi
 	    [ "$(systemctl show --property=ActiveState --value relais-poweroff.service)" = inactive ]
 	    if systemctl is-active --quiet relais-idle-host.service; then exit 0; fi
 	    exec systemctl start --no-block --no-ask-password media-boot.service ;;
@@ -89,7 +98,12 @@ unit media-off.service <<-EOF
 	ExecStart=/usr/bin/systemctl stop relais-idle-host.service ${members[*]}
 	ExecStart=/usr/bin/systemctl stop relais-poweroff.service
 EOF
-# This rule belongs to the fake aws command above, not to the template.
+# The next two belong to the fake aws command above, not to the template.
+sudo mkdir -p /etc/systemd/system/relais-alerts.service.d
+unit relais-alerts.service.d/rehearsal.conf <<-EOF
+	[Service]
+	ReadWritePaths=$cloud
+EOF
 sudo tee /etc/polkit-1/rules.d/relais-rehearsal.rules >/dev/null <<-'EOF'
 	polkit.addRule(function(action, subject) {
 	    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "relais-host" &&
@@ -103,11 +117,26 @@ sudo systemctl start amazon-ssm-agent.service
 
 python3 -m http.server --bind 127.0.0.1 --directory "$(dirname "$archive")" 18480 >/dev/null 2>&1 &
 archive_server=$!
-trap 'kill "$archive_server" 2>/dev/null || true' EXIT
+# The owner's worker needs HTTPS.
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=rehearsal -addext subjectAltName=IP:127.0.0.1 \
+	-keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+python3 -c '
+import functools, http.server, ssl, sys
+certificate, key, directory = sys.argv[1:]
+server = http.server.HTTPServer(("127.0.0.1", 18443), functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory))
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(certificate, key)
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()' "$work/cert.pem" "$work/key.pem" "$work/artifacts" 2>/dev/null &
+worker_server=$!
+trap 'kill "$archive_server" "$worker_server" 2>/dev/null || true' EXIT
 timeout 10 bash -c 'until curl -sfI http://127.0.0.1:18480/ >/dev/null; do sleep 0.2; done'
+# shellcheck disable=SC2016 # The inner shell expands it.
+timeout 10 bash -c 'until curl -sfI --cacert "$1" https://127.0.0.1:18443/ >/dev/null; do sleep 0.2; done' _ "$work/cert.pem"
 # boot runs the user data of host $1, as cloud-init does on the first boot only.
 boot() {
-	sudo env RELAIS_TEST_ARCHIVE_URL="http://127.0.0.1:18480/$(basename "$archive")" bash "$cloud/stack/$1.sh"
+	sudo env RELAIS_TEST_ARCHIVE_URL="http://127.0.0.1:18480/$(basename "$archive")" CURL_CA_BUNDLE="$work/cert.pem" \
+		bash "$cloud/stack/$1.sh"
 }
 signaled() { [ "$(sudo tail -n 1 "$cloud/signals.log")" = "-e $1 --stack relais-offline --resource $2 --region us-east-1" ]; }
 active() { systemctl list-units --all --plain --no-legend --state=active,activating "$@"; }
@@ -125,8 +154,8 @@ sudo cp "$work/media.json" "$cloud/stack/MediaHost.json"
 # The media host boots first. There is no store yet, so it must stay on.
 boot MediaHost || fail "the media host did not boot"
 signaled 0 MediaHost || fail "the media host did not signal"
-[ "$(systemctl is-enabled amazon-ssm-agent.service || true)" = masked ] || fail "the agent is not masked"
-sudo systemctl unmask amazon-ssm-agent.service
+[ "$(systemctl is-enabled amazon-ssm-agent.service || true)" = enabled ] || fail "the agent is off although sessions are on"
+[ "$(sha256sum </usr/local/bin/relais-worker)" = "${worker_digest%% *}  -" ] || fail "the owner's worker is not installed"
 # A program gets no login manager, which would run outside its unit.
 sudo -u relais-worker loginctl enable-linger || true
 sleep 2
@@ -137,6 +166,14 @@ sleep $((linger + 8))
 
 boot IngressHost || fail "the ingress host did not boot"
 signaled 0 IngressHost || fail "the ingress host did not signal"
+[ "$(systemctl is-enabled amazon-ssm-agent.service || true)" = masked ] || fail "the agent is not masked"
+# One machine has one /usr/local/bin. The ingress host has just put the release's
+# worker there, so put back the one of the media host.
+sudo install -m 0755 "$work/artifacts/relais-worker" /usr/local/bin/relais-worker
+[ "$(systemctl is-active relais-alerts.timer || true)" = active ] || fail "the alerts do not run"
+# The alerts read the store. Each round below checks that a stopped deployment
+# leaves it alone, so the alerts run again only after the rounds.
+sudo systemctl stop relais-alerts.timer
 [ "$(sudo sort -u "$cloud/dnf.log")" = "$(printf 'install -y polkit\ninstall -y polkit valkey')" ] || fail "unexpected packages"
 # A successful read shows that nobody calls.
 deadline=$((SECONDS + 60))
@@ -146,12 +183,12 @@ while [ -n "$(running relais-idle-host relais-poweroff)" ]; do
 done
 
 # A later boot starts what the first boot enabled. Here media-boot.service does it.
-for name in relais-store relais-activation relais-signal relais-idle-host; do
+for name in relais-store relais-activation relais-signal relais-idle-host relais-alerts.timer; do
 	[ "$(systemctl is-enabled "$name")" = enabled ] || fail "$name does not start at boot"
 done
 
 # From here a boot has only the disk: no archive, no packages, no user data.
-kill "$archive_server"
+kill "$archive_server" "$worker_server"
 command_file /usr/local/bin/dnf <<<'#!/bin/false'
 first_boots=$(wc -l <"$cloud/aws.log")
 started=$(date '+%Y-%m-%d %H:%M:%S')
@@ -175,12 +212,16 @@ fi
 if sudo head -n "$first_boots" "$cloud/aws.log" | grep -v '^root '; then fail "a service used the cloud during the first boots"; fi
 if answer=$(valkey-cli -h 10.42.0.10 -p 24720 ping 2>&1) && [ "$answer" = PONG ]; then fail "the store answers without a user"; fi
 [ -z "$(sudo find /etc/relais -type f ! -perm 0600)" ] || fail "a settings file is readable for other users"
+[ "$(sudo grep -rlF "$model_key" /etc/relais | sort | xargs)" = '/etc/relais/workers/w1.conf /etc/relais/workers/w2.conf' ] ||
+	fail "the model key is not only in the settings of the workers"
 
-# Only the start program may reach the instance metadata service.
+# Only the start program and the alerts may reach the instance metadata service.
 for name in relais-store relais-activation relais-signal relais-control@x relais-idle-host relais-poweroff "${members[@]}"; do
 	[ "$(systemctl show --property=IPAddressDeny --value "$name")" = 169.254.169.254/32 ] || fail "$name reaches the metadata service"
 done
-[ -z "$(systemctl show --property=IPAddressDeny --value relais-host@media)" ] || fail "the start program cannot reach the metadata service"
+for name in relais-host@media relais-alerts; do
+	[ -z "$(systemctl show --property=IPAddressDeny --value "$name")" ] || fail "$name cannot reach the metadata service"
+done
 
 # Activation may start control and the media host, and nothing else.
 for refused in 'start relais-host@other.service' 'start relais-worker@w1.service' 'start relais-poweroff.service' 'stop relais-signal.service' 'restart relais-store.service'; do
@@ -193,9 +234,53 @@ sudo journalctl --sync
 journal=$(sudo journalctl --unit=relais-poweroff.service --output=cat)
 [ "$(grep -cF 'relais-poweroff.service: Deactivated successfully.' <<<"$journal")" = 3 ] || fail "want three poweroffs"
 journal=$(sudo journalctl --unit='relais-*' --unit='media-*' --output=cat)
-for secret in "$(<"$token")" "$(sudo cat "$cloud/MediaSecret")" "$password"; do
+for secret in "$(<"$token")" "$(sudo cat "$cloud/MediaSecret")" "$password" "$model_key"; do
 	if grep -qF "$secret" <<<"$journal"; then fail "a secret is in the journal"; fi
 done
 journal=$(sudo journalctl --unit='relais-*' --unit='media-*' --output=cat --since "$started")
 if grep -E 'Main process exited|Failed with result' <<<"$journal"; then fail "a program did not exit cleanly"; fi
-echo "PASS: refused release, two first boots, two cold calls, three poweroffs"
+
+# The alerts, with short limits. A host that is off does not answer at all.
+unreachable=(INPUT --destination 10.42.0.20 --jump DROP)
+sudo iptables --insert "${unreachable[@]}"
+sudo mkdir -p /etc/systemd/system/media-boot.service.d /etc/systemd/system/media-off.service.d
+unit media-boot.service.d/reachable.conf <<-EOF
+	[Service]
+	ExecStartPost=/usr/sbin/iptables --delete ${unreachable[*]}
+EOF
+unit media-off.service.d/unreachable.conf <<-EOF
+	[Service]
+	ExecStartPost=/usr/sbin/iptables --insert ${unreachable[*]}
+EOF
+sudo touch "$cloud/no-start"
+sudo systemctl daemon-reload
+sudo systemctl start relais-alerts.timer
+messages() { sudo sed -n '/^relais-alerts /,/^https:/p' "$cloud/aws.log"; }
+# message waits up to $2 seconds for the message $1 with the numbers $3.
+message() {
+	local deadline=$((SECONDS + $2))
+	until messages | grep -A 1 -e "--subject Relais: $1 --message $1: " | grep -qE "^seconds=[0-9]+ $3\$"; do
+		[ "$SECONDS" -lt "$deadline" ] || fail "no message in $2 s: $1; got: $(messages)"
+		sleep 0.5
+	done
+}
+# The cloud refuses every start, so a call waits for a host that does not come.
+if call; then fail "a call connected without a media host"; fi
+message 'media-host-not-ready started' 30 'relay=none workers=0/2 calls=0'
+sudo rm "$cloud/no-start"
+deadline=$((SECONDS + 60))
+until call; do [ "$SECONDS" -lt "$deadline" ] || fail "no call after the media host started"; done
+process=$(systemctl show --property=MainPID --value relais-worker@w1)
+tr '\0' ' ' <"/proc/$process/cmdline" | grep -qF -e '-agent=echo -agent-split-checkpoints' || fail "the worker lacks its flags"
+message 'media-host-not-ready ended' 20 'relay=accepted workers=[12]/2 calls=[01]'
+# Nothing powers the media host off now.
+sudo systemctl stop relais-idle-host.service
+message 'media-host-unused started' 60 'relay=[a-z]+ workers=[0-2]/2 calls=0'
+sudo systemctl start relais-idle-host.service
+message 'media-host-unused ended' 60 'relay=none workers=0/2 calls=0'
+[ "$(messages | grep -c '^relais-alerts ')" = 4 ] || fail "want four messages; got: $(messages)"
+if messages | grep -F 10.42.; then fail "a message has an address"; fi
+sudo journalctl --sync
+journal=$(sudo journalctl --unit=relais-alerts.service --output=cat)
+if grep -E 'relais-alerts: |Failed with result' <<<"$journal"; then fail "a run of the alerts failed"; fi
+echo "PASS: refused release, two first boots, two cold calls, three poweroffs, two alerts"

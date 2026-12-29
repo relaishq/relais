@@ -229,7 +229,11 @@ and boots both hosts on one runner with real systemd units and fake cloud comman
 The media host boots before the store exists and must stay on. Then two calls must
 start the media host, connect with returned media and end in a poweroff request.
 These boots have no archive, package or secret source. The rounds are the same code
-as in the `systemd idle stop` job.
+as in the `systemd idle stop` job. The media host runs a custom worker: the release's
+program with another digest, from a local HTTPS server and with model settings.
+At the end both alerts must start and end with short limits: the fake cloud first refuses
+every start of the media host, and later nothing powers the host off. Its address then
+drops packets while it is off.
 
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
 and manual runs. It uses the Chrome already supplied by `ubuntu-24.04`,

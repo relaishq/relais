@@ -6,13 +6,19 @@ boot=/opt/relais/boot
 settings=$(python3 -c '
 import json
 node = json.load(open("/etc/relais/node.json"))
-print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "certificate")))')
-read -r role version architecture digest address certificate <<<"$settings"
+print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "ssm", "certificate")))
+print(node.get("alertTopic", ""))
+print(node.get("workerURL", ""), node.get("workerSHA256", ""))')
+{
+  read -r role version architecture digest address ssm certificate
+  read -r alert_topic
+  read -r worker_url worker_digest
+} <<<"$settings"
 
 case $role in
   ingress)
     packages=(polkit valkey)
-    users=(relais-control relais-signal relais-activation relais-host relais-store)
+    users=(relais-control relais-signal relais-activation relais-host relais-store relais-alerts)
     units=(relais-store.service relais-activation.service relais-signal.service) ;;
   media)
     packages=(polkit)
@@ -23,6 +29,9 @@ case $role in
 esac
 timeout --kill-after=10s 300s dnf install -y "${packages[@]}"
 "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin 'control relay signal worker'
+if [[ -n $worker_url ]]; then
+  "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin worker "$worker_url" "$worker_digest"
+fi
 "$boot/check-release.sh" /usr/local/bin "$certificate"
 
 for user in "${users[@]}"; do
@@ -34,11 +43,16 @@ if [[ $role == ingress ]]; then
 fi
 python3 "$boot/prepare.py"
 
-# The host role permits no sessions, so this agent would only hold credentials.
-systemctl disable --now amazon-ssm-agent.service
-systemctl mask amazon-ssm-agent.service
+if [[ $ssm == true ]]; then
+  systemctl enable --now amazon-ssm-agent.service
+else
+  # The host role permits no sessions, so this agent would only hold credentials.
+  systemctl disable --now amazon-ssm-agent.service
+  systemctl mask amazon-ssm-agent.service
+fi
 # A program could ask for a login manager of its own user. That manager runs outside
-# the unit, and so without the unit's block of the instance metadata service.
+# the unit, and so without the unit's block of the instance metadata service. A shell of
+# Session Manager is a child of its agent and needs no such manager.
 systemctl mask user@.service
 if [[ $role == media ]]; then sysctl -p /etc/sysctl.d/60-relais-udp.conf; fi
 systemctl daemon-reload
@@ -52,3 +66,7 @@ if [[ $role == ingress ]]; then
 fi
 # The media host does not wait for the store: the ingress host does not exist yet.
 for unit in "${units[@]}"; do systemctl is-active "$unit"; done
+# Calls do not need the alerts, so a failure here does not end the boot.
+if [[ -n $alert_topic ]] && ! systemctl enable --now relais-alerts.timer; then
+  echo 'relais-alerts: the timer did not start; the boot continues' >&2
+fi
