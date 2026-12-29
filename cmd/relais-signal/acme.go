@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -55,21 +56,28 @@ type acmeCertificate struct {
 	domain  string
 	manager *autocert.Manager
 	ready   atomic.Bool
+	retry   time.Duration // before the second order
 }
 
 func newACMECertificate(c config) (*acmeCertificate, error) {
-	cache := autocert.DirCache(c.ACMECache)
+	directory := c.ACMEDirectory
+	if directory == "" {
+		directory = autocert.DefaultACMEDirectory
+	}
+	// The manager's cache does not name the authority. In one directory, a staging
+	// certificate would stay in use after a change to the public authority.
+	cache := autocert.DirCache(filepath.Join(c.ACMECache, url.QueryEscape(directory)))
 	// The manager ignores a failed write. Every restart would then order again,
 	// until the authority refuses.
 	const probe = "write-check"
 	if err := errors.Join(cache.Put(context.Background(), probe, nil), cache.Delete(context.Background(), probe)); err != nil {
 		return nil, errors.New("-acme-cache is not writable")
 	}
-	return &acmeCertificate{domain: c.ACMEDomain, manager: &autocert.Manager{
+	return &acmeCertificate{domain: c.ACMEDomain, retry: acmeFirstRetry, manager: &autocert.Manager{
 		Prompt:     autocert.AcceptTOS, // the operator accepts with -acme-domain
 		Cache:      cache,
 		HostPolicy: autocert.HostWhitelist(c.ACMEDomain),
-		Client:     &acme.Client{DirectoryURL: c.ACMEDirectory, UserAgent: "relais-signal"},
+		Client:     &acme.Client{DirectoryURL: directory, UserAgent: "relais-signal"},
 	}}, nil
 }
 
@@ -84,7 +92,7 @@ func (a *acmeCertificate) get(hello *tls.ClientHelloInfo) (*tls.Certificate, err
 	if len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto {
 		return a.manager.GetCertificate(hello)
 	}
-	if hello.ServerName != a.domain {
+	if !strings.EqualFold(hello.ServerName, a.domain) {
 		return nil, errors.New("no certificate for this server name")
 	}
 	if !a.ready.Load() {
@@ -105,7 +113,7 @@ func (a *acmeCertificate) current() (*tls.Certificate, error) {
 // keep gets the first certificate, which also starts the manager's renewal. The
 // manager does not report a failed renewal, so keep then checks the expiry.
 func (a *acmeCertificate) keep(ctx context.Context) {
-	retry := acmeFirstRetry
+	retry := a.retry
 	for {
 		wait := acmeCheck
 		cert, err := a.current()
@@ -130,7 +138,7 @@ func (a *acmeCertificate) keep(ctx context.Context) {
 }
 
 // renewalLate is true in the last quarter of the certificate's lifetime. The
-// manager starts to renew before the last third, or 30 days before the end.
+// manager starts to renew in the last third, or 30 days before the end.
 func renewalLate(cert *tls.Certificate, now time.Time) bool {
 	return cert.Leaf.NotAfter.Sub(now) < cert.Leaf.NotAfter.Sub(cert.Leaf.NotBefore)/4
 }

@@ -35,8 +35,9 @@ its negative controls (`TestVideoAgentGateControls`) and its verdict unit test
 every frame needs a core under the race detector, so it runs without it; the
 main timing job runs it on Redis too.
 The `unit-tests` job builds Pebble, the test authority of Let's Encrypt, so that
-`TestACMECertificateFromLocalAuthority` runs. Elsewhere that test needs a binary in
-`RELAIS_TEST_PEBBLE` and skips without it.
+`TestACMECertificateFromLocalAuthority`, `TestACMERecoversFromFailedOrder` and
+`TestACMERenewsCertificate` run. Elsewhere they need a binary in
+`RELAIS_TEST_PEBBLE` and skip without it.
 
 Before its race tests, the `unit-tests` job runs the VP8 decoder gate,
 `make test-vp8decode` ([ADR 0019](../adr/0019-video-input-for-agents.md)): it downloads the libvpx `vp80-00-comprehensive`

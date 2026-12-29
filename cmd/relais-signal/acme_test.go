@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -129,9 +130,13 @@ func TestRenewalLate(t *testing.T) {
 type countOrders struct {
 	http.RoundTripper
 	orders atomic.Int32
+	down   atomic.Bool
 }
 
 func (c *countOrders) RoundTrip(r *http.Request) (*http.Response, error) {
+	if c.down.Load() {
+		return nil, errors.New("authority is down")
+	}
 	if strings.HasSuffix(r.URL.Path, "/order-plz") {
 		c.orders.Add(1)
 	}
@@ -182,7 +187,7 @@ func localDNS(t *testing.T) string {
 
 // startPebble runs Let's Encrypt's test authority. It returns its directory URL,
 // a transport that trusts its API, and the root of the certificates it issues.
-func startPebble(t *testing.T, validationAddr string) (string, http.RoundTripper, *x509.CertPool) {
+func startPebble(t *testing.T, validationAddr string, validity time.Duration) (string, http.RoundTripper, *x509.CertPool) {
 	t.Helper()
 	pebble := os.Getenv("RELAIS_TEST_PEBBLE")
 	if pebble == "" {
@@ -202,7 +207,7 @@ func startPebble(t *testing.T, validationAddr string) (string, http.RoundTripper
 	settings, err := json.Marshal(map[string]any{"pebble": map[string]any{
 		"listenAddress": apiAddr, "managementListenAddress": managementAddr,
 		"certificate": certFile, "privateKey": keyFile, "tlsPort": validation.Port, "keyAlgorithm": "ecdsa",
-		"profiles": map[string]any{"default": map[string]any{"description": "test", "validityPeriod": 7776000}},
+		"profiles": map[string]any{"default": map[string]any{"description": "test", "validityPeriod": int(validity.Seconds())}},
 	}})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(configFile, settings, 0600))
@@ -236,71 +241,143 @@ func startPebble(t *testing.T, validationAddr string) (string, http.RoundTripper
 	return "https://" + apiAddr + "/dir", transport, issued
 }
 
-func TestACMECertificateFromLocalAuthority(t *testing.T) {
-	addr := freeAddress(t)
-	directory, transport, roots := startPebble(t, addr)
-	authority := &countOrders{RoundTripper: transport}
-	c := config{ACMEDomain: acmeTestDomain, ACMECache: filepath.Join(t.TempDir(), "acme"), ACMEDirectory: directory}
+// acmeSignal serves on one address with certificates of one test authority.
+type acmeSignal struct {
+	addr      string
+	config    config
+	authority *countOrders
+	roots     *x509.CertPool
+}
 
-	// serve runs the certificate as run does, with the test authority's own root.
-	serve := func(keep bool) (*acmeCertificate, func()) {
-		public, err := newACMECertificate(c)
-		require.NoError(t, err)
-		public.manager.Client.HTTPClient = &http.Client{Transport: authority}
-		listener, err := net.Listen("tcp", addr)
-		require.NoError(t, err)
-		server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, r.Proto) }), public.tlsConfig())
-		done := make(chan struct{})
-		go func() { defer close(done); _ = server.ServeTLS(listener, "", "") }()
-		ctx, cancel := context.WithCancel(context.Background())
-		if keep {
-			go public.keep(ctx)
-		}
-		return public, func() { cancel(); _ = server.Close(); <-done }
+func newACMESignal(t *testing.T, validity time.Duration) *acmeSignal {
+	t.Helper()
+	s := &acmeSignal{addr: freeAddress(t)}
+	s.config = config{ACMEDomain: acmeTestDomain, ACMECache: filepath.Join(t.TempDir(), "acme")}
+	s.use(t, validity)
+	return s
+}
+
+// use changes to a new authority.
+func (s *acmeSignal) use(t *testing.T, validity time.Duration) {
+	t.Helper()
+	directory, transport, roots := startPebble(t, s.addr, validity)
+	s.config.ACMEDirectory, s.authority, s.roots = directory, &countOrders{RoundTripper: transport}, roots
+}
+
+// serve runs the certificate as run does, with the test authority's own root.
+func (s *acmeSignal) serve(t *testing.T) (*acmeCertificate, func()) {
+	t.Helper()
+	public, err := newACMECertificate(s.config)
+	require.NoError(t, err)
+	public.manager.Client.HTTPClient = &http.Client{Transport: s.authority}
+	listener, err := net.Listen("tcp", s.addr)
+	require.NoError(t, err)
+	server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, r.Proto) }), public.tlsConfig())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = server.ServeTLS(listener, "", "") }()
+	return public, func() { _ = server.Close(); <-done }
+}
+
+func (s *acmeSignal) get() (string, *x509.Certificate, error) {
+	client := &http.Transport{
+		ForceAttemptHTTP2: true,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: s.roots, ServerName: strings.ToUpper(acmeTestDomain)},
 	}
-	get := func(name string) (string, *x509.Certificate, error) {
-		client := &http.Transport{
-			ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: name},
-		}
-		defer client.CloseIdleConnections()
-		resp, err := (&http.Client{Transport: client, Timeout: 10 * time.Second}).Get("https://" + addr + "/")
-		if err != nil {
-			return "", nil, err
-		}
-		defer func() { _ = resp.Body.Close() }()
-		body, err := io.ReadAll(resp.Body)
-		return string(body), resp.TLS.PeerCertificates[0], err
+	defer client.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: client, Timeout: 10 * time.Second}).Get("https://" + s.addr + "/")
+	if err != nil {
+		return "", nil, err
 	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	return string(body), resp.TLS.PeerCertificates[0], err
+}
+
+// requireRefused checks that signaling itself refuses the handshake: this client
+// accepts every certificate.
+func (s *acmeSignal) requireRefused(t *testing.T, name string) {
+	t.Helper()
+	conn, err := tls.Dial("tcp", s.addr, &tls.Config{ServerName: name, InsecureSkipVerify: true}) // #nosec G402
+	if err == nil {
+		_ = conn.Close()
+	}
+	require.ErrorContains(t, err, "remote error")
+}
+
+func TestACMECertificateFromLocalAuthority(t *testing.T) {
+	s := newACMESignal(t, 90*24*time.Hour)
 
 	// A caller causes no order, neither for the domain nor for another name.
-	_, stop := serve(false)
-	for _, name := range []string{acmeTestDomain, "other.relais.test"} {
-		_, _, err := get(name)
-		require.Error(t, err)
+	_, stop := s.serve(t)
+	for _, name := range []string{acmeTestDomain, "other.relais.test", ""} {
+		s.requireRefused(t, name)
 	}
-	require.Zero(t, authority.orders.Load())
+	require.Zero(t, s.authority.orders.Load())
 	stop()
 
-	public, stop := serve(true)
+	public, stop := s.serve(t)
+	go public.keep(t.Context())
 	require.Eventually(t, public.ready.Load, 15*time.Second, 50*time.Millisecond)
-	proto, first, err := get(acmeTestDomain)
+	proto, first, err := s.get()
 	require.NoError(t, err)
 	require.Equal(t, "HTTP/2.0", proto)
 	require.Equal(t, []string{acmeTestDomain}, first.DNSNames)
-	_, _, err = get("other.relais.test")
-	require.Error(t, err)
-	require.EqualValues(t, 1, authority.orders.Load())
+	s.requireRefused(t, "other.relais.test")
+	require.EqualValues(t, 1, s.authority.orders.Load())
 	stop()
 
 	// A restart serves the stored certificate.
-	public, stop = serve(true)
-	defer stop()
+	public, stop = s.serve(t)
+	go public.keep(t.Context())
 	require.Eventually(t, public.ready.Load, 10*time.Second, 10*time.Millisecond)
-	_, second, err := get(acmeTestDomain)
+	_, second, err := s.get()
 	require.NoError(t, err)
 	require.Equal(t, first.Raw, second.Raw)
-	require.EqualValues(t, 1, authority.orders.Load())
-	info, err := os.Stat(c.ACMECache)
+	require.EqualValues(t, 1, s.authority.orders.Load())
+	info, err := os.Stat(s.config.ACMECache)
 	require.NoError(t, err)
 	require.Zero(t, info.Mode().Perm()&0077)
+	stop()
+
+	// Another authority does not inherit that certificate.
+	s.use(t, 90*24*time.Hour)
+	public, stop = s.serve(t)
+	defer stop()
+	go public.keep(t.Context())
+	require.Eventually(t, public.ready.Load, 15*time.Second, 50*time.Millisecond)
+	_, third, err := s.get()
+	require.NoError(t, err)
+	require.NotEqual(t, first.Raw, third.Raw)
+	require.EqualValues(t, 1, s.authority.orders.Load())
+}
+
+func TestACMERecoversFromFailedOrder(t *testing.T) {
+	t.Parallel()
+	s := newACMESignal(t, 90*24*time.Hour)
+	s.authority.down.Store(true)
+	public, stop := s.serve(t)
+	defer stop()
+	public.retry = 61 * time.Second // the manager keeps a failure for one minute
+	go public.keep(t.Context())
+	time.Sleep(time.Second)
+	require.False(t, public.ready.Load())
+	s.authority.down.Store(false)
+	require.Eventually(t, public.ready.Load, 75*time.Second, 100*time.Millisecond)
+	_, _, err := s.get()
+	require.NoError(t, err)
+}
+
+func TestACMERenewsCertificate(t *testing.T) {
+	t.Parallel()
+	s := newACMESignal(t, 30*time.Second)
+	public, stop := s.serve(t)
+	defer stop()
+	go public.keep(t.Context())
+	require.Eventually(t, public.ready.Load, 15*time.Second, 50*time.Millisecond)
+	_, first, err := s.get()
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, now, err := s.get()
+		return err == nil && !now.Equal(first)
+	}, 29*time.Second, 500*time.Millisecond)
 }

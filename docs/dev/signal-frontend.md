@@ -86,6 +86,8 @@ address behind the public one. The flags exclude `-cert`, `-cert-out` and
 `-acme-cache` keeps the account key and the certificate with its private key. Use
 an absolute path on a disk that survives a restart, for one process and one user.
 Without the directory every start orders again, and an authority limits how often.
+Each authority has its own subdirectory, so a staging certificate is never used
+after a change to another authority.
 A directory that cannot be written stops the start.
 
 The process orders the first certificate by itself after the start. Until then,
