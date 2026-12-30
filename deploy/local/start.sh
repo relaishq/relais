@@ -82,6 +82,12 @@ unset RELAIS_WORKER_CREDENTIAL RELAIS_SESSIONSTORE_KEY RELAIS_SESSIONSTORE_KEY_I
 export RELAIS_REDIS_ADDR="127.0.0.1:$redis_port"
 export RELAIS_REDIS_PREFIX="relais:local:$redis_port:"
 ctrl="http://127.0.0.1:$((port_base+10))"
+# show_log prints the end of a program's log. A worker can be the user's own program and
+# hold secrets in its log, so its log stays in the private file.
+show_log() {
+  [[ $1 == worker-* ]] ||
+    awk '{line[NR%5]=$0} END {for (i=NR>5?NR-4:1; i<=NR; i++) print line[i%5]}' "$state/logs/$1.log" >&2 || true
+}
 start() {
   local name=$1 pid stamp comm expected identity_recorded=0 i
   shift
@@ -107,7 +113,7 @@ start() {
   done
   if [[ $identity_recorded != 1 ]]; then
     echo "$name identity could not be recorded; stopping our child $pid" >&2
-    tail -n 5 "$state/logs/$name.log" >&2
+    show_log "$name"
     kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     return 1
@@ -118,7 +124,7 @@ wait_ready() {
   local name=$1 pattern=$2 pid i
   pid=$(awk -F '|' -v name="$name" '$1==name {pid=$2} END {print pid}' "$state/pids")
   for ((i=0; i<150; i++)); do
-    kill -0 "$pid" 2>/dev/null || { echo "$name exited; see $state/logs/$name.log" >&2; tail -n 5 "$state/logs/$name.log" >&2; return 1; }
+    kill -0 "$pid" 2>/dev/null || { echo "$name exited; see $state/logs/$name.log" >&2; show_log "$name"; return 1; }
     if grep -q "$pattern" "$state/logs/$name.log"; then return 0; fi
     sleep 0.1
   done
