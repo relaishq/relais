@@ -3,6 +3,8 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -59,14 +61,23 @@ func (p *Plane) runRelayLoss(ctx context.Context) {
 							if !p.relayAuthority() {
 								continue
 							}
+							// Bind the decision to a tenure known before the lease read. A
+							// relay that enrolls after it is not the one that is gone.
+							p.mu.Lock()
+							known := p.relaySet[id]
+							p.mu.Unlock()
 							readCtx, cancel := context.WithTimeout(ctx, relaylease.DefaultPoll)
 							lease, err := leases.GetRelay(readCtx, id)
 							cancel()
-							if observation.Observe(lease, err, time.Now(), relayLossAfter) && (!haveSettled || lease.Epoch != settledEpoch) {
+							epoch := lease.Epoch
+							if epoch == 0 {
+								epoch = max(known.epoch, known.cutoff)
+							}
+							if observation.Observe(lease, err, time.Now(), relayLossAfter) && epoch != 0 && (!haveSettled || epoch != settledEpoch) {
 								// Cutoff acknowledgement permits admission, but journal and call
 								// recovery errors must also settle before this observer can stop.
-								if p.loseRelay(ctx, id, lease.Epoch) == nil {
-									settledEpoch, haveSettled = lease.Epoch, true
+								if p.loseRelay(ctx, id, epoch) == nil {
+									settledEpoch, haveSettled = epoch, true
 								}
 							}
 						}
@@ -78,9 +89,6 @@ func (p *Plane) runRelayLoss(ctx context.Context) {
 }
 
 func (p *Plane) loseRelay(ctx context.Context, slot string, observed uint64) error {
-	// An idle stop ends its relay on purpose: cut the tenure off, report no loss.
-	// Without that evidence, a failed read included, it is a loss.
-	stopped, _ := p.relayRetiring(ctx, slot)
 	p.relayPlacement.Lock()
 	p.mu.Lock()
 	binding := p.relaySet[slot]
@@ -102,10 +110,7 @@ func (p *Plane) loseRelay(ctx context.Context, slot string, observed uint64) err
 	}
 	if binding.lostAt.IsZero() {
 		binding.lostAt = time.Now() // the decision; retries keep it
-		if !stopped {
-			p.relayMetrics.losses.WithLabelValues(slot).Inc()
-			p.config.Failures.Report(failurereport.RelayLost)
-		}
+		binding.unreported = true
 	}
 	if binding.lossUnaffected == nil {
 		binding.lossUnaffected = make(map[string]bool)
@@ -149,10 +154,26 @@ func (p *Plane) loseRelay(ctx context.Context, slot string, observed uint64) err
 	p.mu.Lock()
 	current := p.relaySet[slot]
 	current.cutoff = max(current.cutoff, epoch)
+	unreported := current.unreported
+	current.unreported = false
 	p.relaySet[slot] = current
 	p.mu.Unlock()
 	p.relayPlacement.Unlock()
-	var wg sync.WaitGroup
+	var wg, report sync.WaitGroup
+	defer report.Wait()
+	if unreported {
+		report.Go(func() {
+			// An idle stop ends this tenure on purpose, so that is no loss.
+			// Without that evidence, a failed read included, it is one.
+			bounded, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			stop, _ := p.relayRetirement(bounded, slot)
+			if stop == nil || !slices.Contains(slices.Collect(maps.Values(stop.Targets)), epoch) {
+				p.relayMetrics.losses.WithLabelValues(slot).Inc()
+				p.config.Failures.Report(failurereport.RelayLost)
+			}
+		})
+	}
 	out := make(chan error, len(workers))
 	for _, w := range workers {
 		wg.Go(func() {

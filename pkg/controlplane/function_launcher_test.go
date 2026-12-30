@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -251,7 +252,47 @@ func newFunctionRig(t *testing.T, store carrierTestStore, creds StaticCarrierCre
 	require.NoError(t, p.ConfigureFunctionLauncher(invoker))
 	require.NoError(t, p.ConfigureRelaySet(t.Context(), []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: rig.links.relay}}))
 	authorizeLongControl(t, p)
+	_, err := p.EnableStoreProfile(t.Context()) // a carrier deployment runs with it
+	require.NoError(t, err)
 	return rig
+}
+
+// A dial-out worker has one relay leg, so it cannot serve two relays.
+func TestDialOutWorkerCannotJoinRelaySet(t *testing.T) {
+	rig := newAdmissionRig(t, nil)
+	require.NoError(t, rig.p.ConfigureRelaySet(t.Context(), relayTestSlots()))
+	_, err := rig.open(t, "A", 1, 0, rig.addr)
+	require.Error(t, err)
+	require.Empty(t, rig.p.workers)
+}
+
+// The media host is off during a cold call. A relay address that accepts and
+// never answers must not use up the function's handshake.
+func TestFunctionJoinsBeforeSilentRelay(t *testing.T) {
+	store := sessionstore.NewMemory()
+	rig := newAdmissionRig(t, nil, store)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	p := rig.p
+	rig.links.relay.URL = "http://" + listener.Addr().String()
+	p.config.CarrierCredentials, p.config.CarrierWorker = StaticCarrierCredentials{}, "a"
+	require.NoError(t, p.ConfigureRelaySet(t.Context(), []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: rig.links.relay}}))
+	authorizeLongControl(t, p)
+	addr := netip.MustParseAddrPort("127.0.0.1:1")
+	worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = worker.Close() })
+	ctx, stop := context.WithCancel(t.Context())
+	d := &DialOut{Credential: fixtureCredential, Name: "a", URL: rig.server.URL, Worker: worker, Ready: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	t.Cleanup(func() { stop(); <-done })
+	select {
+	case <-d.Ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the function spent its handshake on the powered-off host")
+	}
 }
 
 func TestUnexpectedFunctionCannotRegister(t *testing.T) {
@@ -262,7 +303,7 @@ func TestUnexpectedFunctionCannotRegister(t *testing.T) {
 			return nil
 		}))
 		name := "function-0123456789abcdef0123456789abcdef"
-		status := mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + "unexpected", InventoryKnown: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
+		status := mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + "unexpected", InventoryKnown: true, StoreProfile: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
 		_, err := rig.openWorkerWithStatus(t, name, 1, 0, netip.AddrPort{}, status)
 		require.ErrorIs(t, err, errFunctionGone)
 		rig.p.mu.Lock()

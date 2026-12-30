@@ -67,7 +67,14 @@ type twoHosts struct {
 	// still starts units. atPoweroff runs once the machine refuses new units,
 	// before it stops them.
 	atRequest, atPoweroff func()
-	refusePoweroff        bool
+	// beforeBoot can hold a starting machine. It runs after bootTime.
+	beforeBoot func()
+	// With silent, connections to an address of the media host that has no
+	// process hang without an answer, as to a cloud machine that is off. On one
+	// test machine they are otherwise refused at once.
+	silent         []string
+	listeners      []net.Listener
+	refusePoweroff bool
 
 	mu       sync.Mutex
 	controls map[string]*clusterprocess.Child
@@ -220,7 +227,15 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 	relayURL := "http://" + relayHTTP
 	var relaySlot, coldEnv, coldArgs []string
 	if carrier != nil {
-		d.slot = "r1"
+		d.slot, d.silent = "r1", []string{relayHTTP, workerHTTP}
+		d.silence()
+		t.Cleanup(func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			for _, l := range d.listeners {
+				_ = l.Close()
+			}
+		})
 		relayURL, relaySlot = "r1="+relayURL, []string{"-relay-slot=r1", "-relay-lease=r1"}
 		coldEnv = []string{"RELAIS_TURN_SHARED_SECRET=" + carrierSecret, "RELAIS_RELAY_LEG=" + relayLeg, "RELAIS_RELAY_MEDIA=" + relayMedia, "RELAIS_WORKER_MEDIA=127.0.0.1:0"}
 		coldArgs = []string{"-cold-carrier-worker=function", "-cold-carrier-server=" + carrier.addr, "-cold-carrier-process=" + bin("relais-worker"),
@@ -368,7 +383,12 @@ func (d *twoHosts) askForHost() {
 	case machineOff:
 		d.machine = machineBooting
 		d.boots++
-		time.AfterFunc(d.bootTime, d.boot)
+		time.AfterFunc(d.bootTime, func() {
+			if d.beforeBoot != nil {
+				d.beforeBoot()
+			}
+			d.boot()
+		})
 	case machineStopping:
 		// A machine cannot start until it has stopped.
 		d.refused++
@@ -379,6 +399,10 @@ func (d *twoHosts) askForHost() {
 func (d *twoHosts) boot() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	for _, l := range d.listeners {
+		_ = l.Close()
+	}
+	d.listeners = nil
 	if d.startIdleHost() == nil {
 		d.machine = machineOn
 	}
@@ -455,7 +479,21 @@ func (d *twoHosts) stopMachine(sig syscall.Signal) {
 	}
 	d.mu.Lock()
 	d.machine, d.poweroff = machineOff, "inactive"
+	d.silence()
 	d.mu.Unlock()
+}
+
+// silence accepts connections for the powered-off host and never reads them.
+// The caller holds the lock, or no process runs yet.
+func (d *twoHosts) silence() {
+	for _, addr := range d.silent {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			d.t.Errorf("silent media host: %v", err)
+			return
+		}
+		d.listeners = append(d.listeners, l)
+	}
 }
 
 func (d *twoHosts) state() (machineState, int) {

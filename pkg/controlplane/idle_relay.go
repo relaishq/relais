@@ -3,7 +3,6 @@ package controlplane
 import (
 	"context"
 	"errors"
-	"slices"
 
 	"github.com/relaishq/relais/pkg/sessionstore"
 )
@@ -60,15 +59,20 @@ func (p *Plane) finishRelayWake(ctx context.Context, instance string, epoch uint
 	return failures
 }
 
-// relayRetiring reports an idle stop that still names this slot. A relay that
-// was told to stop exits even after a call withdrew the stop.
-func (p *Plane) relayRetiring(ctx context.Context, slot string) (bool, error) {
+// relayRetirement returns the idle stop that still names this slot, or nil. A
+// relay that was told to stop exits even after a call withdrew the stop.
+func (p *Plane) relayRetirement(ctx context.Context, slot string) (*sessionstore.RelayRetirement, error) {
 	fences, ok := p.store.(sessionstore.RelayRetirementStore)
 	if !ok || p.config.IdleQuietInterval == 0 && !p.inheritedIdle.Load() {
-		return false, nil
+		return nil, nil
 	}
 	all, err := fences.RelayRetirements(ctx)
-	return slices.ContainsFunc(all, func(f sessionstore.RelayRetirement) bool { return f.Slot == slot }), err
+	for _, f := range all {
+		if f.Slot == slot {
+			return &f, err
+		}
+	}
+	return nil, err
 }
 
 // The slot must have moved past every stopped forwarder's tenure.

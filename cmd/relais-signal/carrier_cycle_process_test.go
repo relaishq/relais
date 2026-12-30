@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sync/atomic"
 	"testing"
@@ -105,17 +109,26 @@ func (p publicCandidate) RoundTrip(r *http.Request) (*http.Response, error) {
 	return p.base.RoundTrip(r)
 }
 
-// Each call finds the media host off. A function worker answers it on a TURN
-// allocation while the host boots. The call changes to the deployment's own
-// relay and moves to the host's worker, and the allocation closes during the
-// call. After the call the deployment is idle again with the host off. The
-// second cycle starts from what the first idle stop left: its retirement
-// markers and a control that cuts the stopped relay off.
+// Each call finds the media host off, and connections to it hang. A function
+// worker answers the call on a TURN allocation, and the caller hears audio
+// before the host starts to boot. The call changes to the deployment's own relay
+// and moves to the host's worker, and the allocation closes during the call.
+// After the call the deployment is idle again with the host off. The second cycle
+// starts from what the first idle stop left: its retirement markers and a control
+// that cuts the stopped relay off.
 func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 	t.Parallel() // it waits most of the time for the end of a function worker
 	carrier := startCarrierTURN(t)
 	d := startTwoHostsWith(t, nil, carrier)
+	// Longer than control's 2 s wait before it cuts a missing relay off.
 	d.bootTime = 6 * time.Second
+	heard := make(chan struct{})
+	d.beforeBoot = func() {
+		select {
+		case <-heard:
+		case <-d.ctx.Done():
+		}
+	}
 	store, err := sessionstore.NewRedis(d.ctx, storage.RedisConfig{Addr: d.addr, Prefix: d.prefix}, make([]byte, 32))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
@@ -124,18 +137,26 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 		call, err := d.harness.Dial(d.ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
 		attempts := d.calls.take()
 		require.NoError(t, err, "%+v", attempts)
-		machine, _ := d.state()
-		require.NotEqual(t, machineOn, machine, "the call waited for the media host: %+v", attempts)
+		connected := time.Since(started)
 		require.True(t, sessionstore.IsCarrierCall(call.SessionID()))
 		require.EqualValues(t, cycle, carrier.created.Load())
 		require.Equal(t, 1, carrier.server.AllocationCount())
-		require.NoError(t, call.SendMedia(d.ctx, 300*time.Millisecond))
-		machine, _ = d.state()
-		require.NotEqual(t, machineOn, machine)
+		for before := audioPackets(call); audioPackets(call) <= before; {
+			require.Less(t, time.Since(started), 30*time.Second, "no returned audio on the carrier")
+			require.NoError(t, call.SendMedia(d.ctx, 100*time.Millisecond))
+		}
 		answered := time.Since(started)
+		machine, _ := d.state()
+		require.Equal(t, machineBooting, machine)
+		select {
+		case heard <- struct{}{}:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the media host was not asked to start")
+		}
 
+		mediaCtx, stopMedia := context.WithCancel(d.ctx)
 		media := make(chan error, 1)
-		go func() { media <- call.SendMedia(d.ctx, 20*time.Second) }()
+		go func() { media <- call.SendMedia(mediaCtx, time.Minute) }()
 		require.Eventually(t, func() bool {
 			_, at, err := store.Carrier(d.ctx, call.SessionID())
 			if err != nil || at.Slot != d.slot || at.Pending != "" {
@@ -143,10 +164,11 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 			}
 			lease, err := store.Get(d.ctx, call.SessionID())
 			return err == nil && lease.Worker.Name == "0" && carrier.server.AllocationCount() == 0
-		}, 19*time.Second, 50*time.Millisecond, "the call did not reach the media host and release its allocation")
+		}, 45*time.Second, 50*time.Millisecond, "the call did not reach the media host and release its allocation")
 		moved := time.Since(started)
 		require.EqualValues(t, cycle, carrier.closed.Load())
-		require.NoError(t, receive(t, media))
+		stopMedia()
+		require.ErrorIs(t, receive(t, media), context.Canceled)
 		requireOwnMedia(t, d.ctx, call)
 
 		d.commit(carrierLifetime + 20*time.Second)
@@ -158,9 +180,15 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 			require.Zero(t, d.admin.HLen(d.ctx, d.prefix+"control:{control}:"+left).Val(), left)
 		}
 		require.Equal(t, []string{"relais-control activate", "relais-signal"}, deploymentProcesses(t, d.dir))
+		cutoff := d.admin.HExists(d.ctx, d.prefix+"control:{control}", "record:relay-cutoff:r1").Val()
+		require.Equal(t, cycle > 1, cutoff, "only the second control finds a stopped relay to cut off")
+		logged, err := os.ReadFile(filepath.Join(d.dir, fmt.Sprintf("control-%d.log", cycle-1)))
+		require.NoError(t, err)
+		require.Contains(t, string(logged), "failure reporting on")
+		require.NotContains(t, string(logged), `"class":"relay_lost"`, "the relay stopped on purpose")
 		_, boots := d.state()
 		require.Equal(t, cycle, boots)
 		require.EqualValues(t, cycle, carrier.created.Load(), "one allocation for each call")
-		t.Logf("cycle %d: media on the carrier %v, on the media host %v, all %v", cycle, answered, moved, time.Since(started))
+		t.Logf("cycle %d: connected %v, audio on the carrier %v, on the media host %v, all %v, %d attempts", cycle, connected, answered, moved, time.Since(started), len(attempts))
 	}
 }

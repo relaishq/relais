@@ -319,18 +319,19 @@ func TestRelayMetricsCountLossDecisionOnce(t *testing.T) {
 }
 
 // An idle stop ends its relay on purpose. The next control still cuts that
-// tenure off, but reports no loss (#924).
+// tenure off, but reports no loss (#924). A later tenure can be lost while the
+// marker of the stopped one remains.
 func TestIdleStoppedRelayIsNoLoss(t *testing.T) {
-	p, _, _, _ := relayFailurePlane(t, sessionstore.NewMemory())
-	stopRelayRecoveries(t, p)
-	authorizeLongControl(t, p)
-	p.config.IdleQuietInterval = time.Minute
-	leaveRetirementMarkers(t, p)
-	require.NoError(t, p.loseRelay(t.Context(), "r1", 0))
-	require.True(t, p.relaySet["r1"].cutoffDone)
-	require.Zero(t, relayMetric(t, p, "relais_control_relay_loss_decisions_total", map[string]string{"slot": "r1"}))
-	require.NoError(t, p.loseRelay(t.Context(), "r2", 0))
-	require.Equal(t, float64(1), relayMetric(t, p, "relais_control_relay_loss_decisions_total", map[string]string{"slot": "r2"}))
+	for epoch, losses := range map[uint64]float64{1: 0, 2: 1} {
+		p, _, _, _ := relayFailurePlane(t, sessionstore.NewMemory())
+		stopRelayRecoveries(t, p)
+		authorizeLongControl(t, p)
+		p.config.IdleQuietInterval = time.Minute
+		leaveRetirementMarkers(t, p) // names epoch 1 of r1
+		require.NoError(t, p.loseRelay(t.Context(), "r1", epoch))
+		require.True(t, p.relaySet["r1"].cutoffDone)
+		require.Equal(t, losses, relayMetric(t, p, "relais_control_relay_loss_decisions_total", map[string]string{"slot": "r1"}))
+	}
 }
 
 // Profiles without a relay set expose no relay series.

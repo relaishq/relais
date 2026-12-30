@@ -118,7 +118,7 @@ func coldCarrierLostReplies(t *testing.T, store carrierTestStore) {
 
 	name := starts[0].Name
 	addr := netip.MustParseAddrPort("127.0.0.1:1")
-	worker, err := mediaworker.New(mediaworker.Config{Name: name, FunctionStartedAt: starts[0].StartedAt, ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
+	worker, err := mediaworker.New(mediaworker.Config{Name: name, StoreProfile: true, FunctionStartedAt: starts[0].StartedAt, ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = worker.Close() })
 	connect := func(rig *admissionRig, seq uint64, handler http.Handler) {
@@ -175,9 +175,10 @@ func coldCarrierLostReplies(t *testing.T, store carrierTestStore) {
 	}))
 	next := nextRig.p
 	// The duplicate arrives first. Only the journal on the new control knows the winner.
-	duplicate := mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + "duplicate", InventoryKnown: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
+	duplicate := mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + "duplicate", InventoryKnown: true, StoreProfile: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
 	_, err = nextRig.openWorkerWithStatus(t, name, 1, 0, netip.AddrPort{}, duplicate)
 	require.ErrorIs(t, err, errFunctionGone)
+	require.NoError(t, next.rebuild(ctx, nil), "the function is not back yet")
 	connect(nextRig, 2, h)
 	require.NoError(t, next.rebuild(ctx, nil))
 	require.Equal(t, rec.Owner, next.ownerID(next.workers[name]))
@@ -259,6 +260,15 @@ func leaveRetirementMarkers(t *testing.T, p *Plane) func() {
 		require.Len(t, all, 1)
 		require.NoError(t, fences.ClearRelayRetirement(ctx, guard, gate, all[0]))
 	}
+}
+
+// A function that never got a call, for example because its credential mint
+// failed, stays connected. It must not hold up the relay for another call.
+func TestUnusedFunctionAcceptsRelayCutoff(t *testing.T) {
+	p, worker, _ := fixedCarrierAdmission(t, sessionstore.NewMemory(), time.Minute, nil)
+	require.Zero(t, worker.SessionCount())
+	require.NoError(t, p.loseRelay(t.Context(), "r1", 1))
+	require.True(t, p.relaySet["r1"].cutoffDone)
 }
 
 // A cold call uses neither the stopped worker nor the stopped relay (#923).

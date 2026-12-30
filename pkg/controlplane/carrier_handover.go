@@ -91,7 +91,7 @@ func (p *Plane) tryCarrierChange(ctx context.Context, guard sessionstore.Control
 	}
 	// The carrier create passed the retirement markers because it uses no
 	// stopped participant. The store adds no marker while this call is live.
-	if retiring, err := p.relayRetiring(ctx, target); err != nil || retiring {
+	if stop, err := p.relayRetirement(ctx, target); err != nil || stop != nil {
 		return err
 	}
 	pending := at

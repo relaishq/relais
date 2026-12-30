@@ -661,6 +661,10 @@ fields. Every other create is refused as described above.
   `relay:<slot>` field. It moves the call only to a worker that has rejoined,
   which clears `worker:<name>` first.
 
+The cold carrier is experimental. Its function worker must be the same release as
+control. Before you roll control back to an earlier release, turn the carrier off
+and make sure that no carrier call is live.
+
 `TestCarrierCreatePassesRetirement`, `TestCarrierCreateAfterIdleStop`,
 `TestFunctionLauncherFailureAfterIdleStop` and
 `TestCarrierChangeWaitsForStoppedRelay` cover these rules.

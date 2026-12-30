@@ -61,6 +61,7 @@ type RelayBinding struct {
 	drainEpoch     uint64
 	lost           bool
 	lostAt         time.Time
+	unreported     bool            // the loss is decided, but not yet in the metric and report
 	lossUnaffected map[string]bool // guarded by Plane.mu
 }
 type relayChangeWorker interface {

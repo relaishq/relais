@@ -150,28 +150,35 @@ func TestCarrierAbortFencesRealWorkerAndRetainsAllocation(t *testing.T) {
 }
 
 func TestCarrierFirstRelayEnrollment(t *testing.T) {
-	for _, carrier := range []bool{false, true} {
-		t.Run(map[bool]string{false: "ordinary", true: "retained_carrier"}[carrier], func(t *testing.T) {
+	for _, first := range []string{"ordinary", "retained_carrier", "unused"} {
+		t.Run(first, func(t *testing.T) {
+			carrier := first == "retained_carrier"
 			ctx := t.Context()
 			w := configuredCarrierTestWorker(t, Config{ListenAddr: "0.0.0.0:0"})
 			w.MarkLinkReady()
 			raw := testOffer(testOfferAttrs{audio: []string{"a=candidate:1 1 udp 100 127.0.0.1 31234 typ host"}})
-			if carrier {
+			call := func() {
 				cfg, _ := localCarrierServer(t, nil)
 				_, _, _, err := w.createCarrierSession(ctx, raw, cfg, netip.Addr.IsLoopback, carrierLoopback)
 				require.NoError(t, err)
-			} else {
+			}
+			if carrier {
+				call()
+			} else if first == "ordinary" {
 				_, _, err := w.CreateSession(ctx, raw)
 				require.NoError(t, err)
 			}
 			slot := RelaySlot{ID: "r1", Leg: w.cfg.Relay.Addr, Public: w.cfg.Relay.PublicAddr}
 			req := RelaySetRequest{Slots: []RelaySlot{slot}, Epochs: map[string]uint64{"r1": 1}}
 			err := w.ConfigureRelays(ctx, req)
-			if !carrier {
+			if first == "ordinary" {
 				require.ErrorIs(t, err, ErrRelayUnsupported)
 				return
 			}
 			require.NoError(t, err)
+			if first == "unused" {
+				call() // a retry of its reservation can still use it
+			}
 			slot.ID = "r2"
 			require.ErrorIs(t, w.ConfigureRelays(ctx, RelaySetRequest{Slots: []RelaySlot{slot}, Epochs: map[string]uint64{"r2": 1}}), ErrRelayUnsupported)
 		})

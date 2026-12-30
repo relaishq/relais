@@ -4,8 +4,10 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/relaishq/relais/internal/relaylease"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
@@ -53,6 +55,77 @@ func TestRelayLossObserverRetriesRecoveryAfterJournalFailure(t *testing.T) {
 		defer p.mu.Unlock()
 		return c.terminal
 	}, 8*time.Second, time.Millisecond, "the next observer pass must apply the relay-loss end rule")
+}
+
+// enrollAtLoss lets a relay take the empty slot right after the read that
+// makes the observer decide on a loss.
+type enrollAtLoss struct {
+	*sessionstore.Memory
+	observation relaylease.Observation
+	enroll      func()
+}
+
+func (s *enrollAtLoss) GetRelay(ctx context.Context, id string) (sessionstore.RelayLease, error) {
+	lease, err := s.Memory.GetRelay(ctx, id)
+	if s.enroll != nil && s.observation.Observe(lease, err, time.Now(), relayLossAfter) {
+		s.enroll()
+		s.enroll = nil
+	}
+	return lease, err
+}
+
+func TestRelayLossOfEmptySlotSparesNewTenure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &enrollAtLoss{Memory: sessionstore.NewMemory()}
+		p := New(&fakeRelay{}, store)
+		require.NoError(t, p.ConfigureRelaySet(t.Context(), relayTestSlots()[:1]))
+		enrolled := false
+		store.enroll = func() {
+			lease, err := store.ClaimRelay(t.Context(), "r1", sessionstore.RelayProcess{Owner: "r1", PID: 1, Start: "test", Host: "test", Namespace: "test", Executable: "test"}, time.Hour)
+			require.NoError(t, err)
+			p.mu.Lock()
+			b := p.relaySet["r1"]
+			b.epoch, b.joinedEpoch, enrolled = lease.Epoch, lease.Epoch, true
+			p.relaySet["r1"] = b
+			p.mu.Unlock()
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); p.runRelayLoss(ctx) }()
+		time.Sleep(2 * relayLossAfter)
+		cancel()
+		<-done
+		require.True(t, enrolled)
+		require.Zero(t, p.relaySet["r1"].cutoff)
+		require.False(t, p.relaySet["r1"].lost)
+	})
+}
+
+// slowMarkers answers the diagnostic read only when its caller gives up.
+type slowMarkers struct{ *sessionstore.Memory }
+
+func (s slowMarkers) RelayRetirements(ctx context.Context) ([]sessionstore.RelayRetirement, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRelayLossFencesBeforeDiagnosis(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, _, _, _ := relayFailurePlane(t, slowMarkers{sessionstore.NewMemory()})
+		stopRelayRecoveries(t, p)
+		p.config.IdleQuietInterval = time.Minute
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() { done <- p.loseRelay(t.Context(), "r1", 0) }()
+		synctest.Wait()
+		p.mu.Lock()
+		b := p.relaySet["r1"]
+		p.mu.Unlock()
+		require.Equal(t, start, b.lostAt)
+		require.True(t, b.cutoffDone)
+		require.NoError(t, <-done)
+		require.Equal(t, float64(1), relayMetric(t, p, "relais_control_relay_loss_decisions_total", map[string]string{"slot": "r1"}), "an unknown cause is a loss")
+	})
 }
 
 func (s *observedRelayReads) GetRelay(ctx context.Context, id string) (sessionstore.RelayLease, error) {

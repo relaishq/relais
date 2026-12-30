@@ -319,8 +319,15 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	if entry.legRelay != nil {
 		target = entry.legRelay
 	}
+	// A cold carrier worker can precede its deployment relay, whose host may be
+	// off and answer nothing. Its first leg is bound later on the command stream,
+	// so the hello never spends its handshake time on that relay.
+	p.mu.Lock()
+	relays := len(p.relaySet)
+	cold := relays == 1 && p.config.CarrierCredentials != nil && hello.Status.CarrierCapable && carrier && (old == nil || !old.addr.IsValid())
+	p.mu.Unlock()
 	token := ""
-	if target != nil {
+	if target != nil && !cold {
 		candidate := randomToken()
 		pinned, err := target.pinRoute(req.Context(), p, nil)
 		if err == nil {
@@ -408,11 +415,9 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 			}
 		}
 		if old == nil {
-			// The command stream cannot configure a relay until the hello is
-			// acknowledged. The carrier may also precede its deployment relay.
-			p.mu.Lock()
-			cold := len(p.relaySet) == 1 && p.config.CarrierCredentials != nil && hello.Status.CarrierCapable && carrier
-			p.mu.Unlock()
+			if relays > 1 {
+				return // a dial-out worker has one leg, so it cannot join a relay set
+			}
 			if err := p.register(name, address.Address, entry.remote, hello.Instance, !cold); err != nil {
 				return
 			}
