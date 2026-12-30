@@ -233,7 +233,14 @@ and the log ends with the minimum, median and maximum time of each step. The oth
 make one fault each: a relay that never answers the caller's checks, a control process
 killed at five points, two lost create replies, and a function launch that runs twice.
 Each one requires the outcome of ADR 0018 and that every allocation is closed. The unit
-job runs only two cycles without a fault. PRs that change these tests run the workflow too.
+job runs only two cycles without a fault. The `cold carrier` job then runs `make test-chrome-carrier`: the
+runner's Chrome makes two of these calls with the shipped demo page, its fake microphone
+and the page's test pattern. A local STUN server gives Chrome its public address. The page's own
+ICE restart takes the call from the allocation to the relay. The job summary has the selected
+candidate pairs, the longest audio and video gaps with a resolution of about 70 ms, and the
+concealed audio. The test fails on a gap of 2 s. It uses loopback, so kernel NAT stays with the
+[`chrome-turn-netns`](netns-topology.md#chrome-cold-call-on-a-turn-carrier) job.
+PRs that change these tests or the page's two caller libraries run the workflow too.
 
 The `deploy-small-template.yml` workflow checks the
 [small AWS template](../../deploy/aws-small/README.md) without an account. Its
