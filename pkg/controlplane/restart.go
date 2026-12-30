@@ -82,6 +82,13 @@ type createIntent struct {
 	admitted    sessionstore.Lease            // exact receipt retained for a local settlement retry
 }
 
+// carrierFailed reports a carrier create that made no session: its worker got no
+// TURN allocation, or never got the command. A host may take the same request.
+// The row has no word of its own, so that an older control reads it as a refusal.
+func (i createIntent) carrierFailed() bool {
+	return i.Carrier && i.Disposition == "not_sent"
+}
+
 var errCreateStatus = errors.New("controlplane: create worker status unavailable")
 
 // RestartOutcome is a typed result for an operation whose HTTP caller was lost.

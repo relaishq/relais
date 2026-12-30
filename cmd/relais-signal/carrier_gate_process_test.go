@@ -22,7 +22,9 @@ import (
 
 	"github.com/relaishq/relais/internal/clusterprocess"
 	"github.com/relaishq/relais/internal/processidentity"
+	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
+	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
@@ -507,4 +509,116 @@ wait
 	requireOwnMedia(t, h.ctx, c.Call)
 	h.requireIdle(t, c, time.Now())
 	require.Equal(t, []string{"exit 0", "exit 0"}, recorded("exit "))
+}
+
+// The TURN server refuses the credential, or never answers. The function worker
+// tries once and exits. The caller's request waits for the media host with its
+// own ID, and the host answers it. The journal names the reason and no address.
+func TestCarrierGateRefusedCredential(t *testing.T) {
+	requireCarrierGate(t)
+	t.Parallel()
+	testCarrierFailure(t, startCarrierTURN(t, "another secret"), "carrier")
+}
+
+func TestCarrierGateSilentServer(t *testing.T) {
+	requireCarrierGate(t)
+	t.Parallel()
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = socket.Close() })
+	testCarrierFailure(t, &carrierTURN{addr: socket.LocalAddr().String()}, "carrier_timeout")
+}
+
+func testCarrierFailure(t *testing.T, turn *carrierTURN, reason string) {
+	h := startCarrierHostsWith(t, turn)
+	h.stopFunctions(t)
+	answer := h.dialHost(t)
+	waiting := "cold call has no carrier and waits for the media host"
+	require.Eventually(t, func() bool { return strings.Contains(h.controlLog(t), waiting) }, 20*time.Second, 20*time.Millisecond)
+	// Signaling repeats a waiting create every 100 ms.
+	time.Sleep(3 * time.Second)
+	require.Zero(t, h.workers(t), "the function worker outlived its work")
+	h.boot(t)
+	c := answer()
+	require.Less(t, c.connected, mediaworker.CreateRetryWindow)
+	requireOwnMedia(t, h.ctx, c.Call)
+	h.requireIdle(t, c, time.Now())
+	logged := h.controlLog(t)
+	require.Equal(t, 1, strings.Count(logged, "session create failed reason="), "the call went to the carrier again")
+	require.Contains(t, logged, "session create failed reason="+reason+"\n")
+	require.Equal(t, 1, strings.Count(logged, waiting))
+	require.NotContains(t, logged, "call setup failed")
+	require.NotContains(t, logged, turn.addr)
+}
+
+// dialHost places a call that the media host has to answer. The returned
+// function waits for that answer.
+func (h *carrierHosts) dialHost(t *testing.T) func() *carrierCall {
+	c := &carrierCall{started: time.Now()}
+	h.dialed++
+	h.hosted++
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		c.Call, err = h.harness.Dial(h.ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
+		done <- err
+	}()
+	return func() *carrierCall {
+		t.Helper()
+		err := receive(t, done)
+		c.connected, c.attempts = time.Since(c.started), h.calls.take()
+		require.NoError(t, err, "%+v", c.attempts)
+		require.False(t, sessionstore.IsCarrierCall(c.SessionID()))
+		for _, a := range c.attempts {
+			require.Equal(t, c.attempts[0].id, a.id)
+		}
+		return c
+	}
+}
+
+// controlLog joins the journals of control and of its function workers.
+func (h *carrierHosts) controlLog(t *testing.T) string {
+	t.Helper()
+	h.mu.Lock()
+	runs := h.controlRuns
+	h.mu.Unlock()
+	var all strings.Builder
+	for run := range runs {
+		logged, err := os.ReadFile(filepath.Join(h.dir, fmt.Sprintf("control-%d.log", run)))
+		require.NoError(t, err)
+		all.Write(logged)
+	}
+	return all.String()
+}
+
+// The operator allows one cold call at once. The second caller waits for the
+// media host while the first is on its allocation, also after a restart of
+// control.
+func TestCarrierGateCallLimit(t *testing.T) {
+	requireCarrierGate(t)
+	t.Parallel()
+	h := startCarrierHosts(t)
+	h.stopFunctions(t)
+	h.carrierCalls = 1
+	c := h.dial(t)
+	stop := h.send(t, c)
+	answer := h.dialHost(t)
+	limited := func() {
+		t.Helper()
+		time.Sleep(3 * time.Second)
+		require.EqualValues(t, 1, h.turn.created.Load(), "a second allocation")
+		require.Equal(t, 1, h.workers(t), "a second function worker")
+	}
+	limited()
+	h.killControl()
+	require.Eventually(t, func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.controlRuns == 2 }, 20*time.Second, 20*time.Millisecond, "control did not start again")
+	limited()
+	h.boot(t)
+	h.requireMoved(t, c)
+	over := answer()
+	require.Less(t, over.connected, mediaworker.CreateRetryWindow)
+	stop()
+	requireOwnMedia(t, h.ctx, c.Call)
+	requireOwnMedia(t, h.ctx, over.Call)
+	h.requireIdle(t, c, time.Now())
 }

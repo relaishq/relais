@@ -88,6 +88,9 @@ func (p *Plane) carrierOutOfTime(name string) bool {
 var errCarrierHostWait = errors.New("controlplane: carrier launch unavailable, await host")
 
 func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registration, *mediaworker.CarrierConfig, error) {
+	if in.hostOnly {
+		return nil, nil, errCarrierHostWait
+	}
 	if !p.carrierEligible(in) {
 		return nil, nil, ErrNoTarget
 	}
@@ -95,6 +98,10 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 	if p.launcher == nil && p.carrierOutOfTime(name) {
 		slog.Warn("cold call refused: the carrier worker has too little function time left; restart it", "worker", name)
 		return nil, nil, ErrNoTarget
+	}
+	// Signaling repeats a waiting call every 100 ms. Mint only for one that can launch.
+	if p.launcher != nil && !p.launcher.available(p.launcher.name(*in.Wake)) {
+		return nil, nil, errCarrierHostWait
 	}
 	var expected sessionstore.OwnerID
 	var credential mediaworker.CarrierConfig

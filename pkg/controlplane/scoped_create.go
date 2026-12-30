@@ -23,6 +23,7 @@ import (
 type CreateInput struct {
 	ColdCarrierOff bool `json:"cold_carrier_off,omitempty"`
 	public         *publicCreateState
+	hostOnly       bool // the carrier already failed this request
 	// Wake is supplied only by trusted activation, after reserving WakeRequest(key).
 	Wake          *sessionstore.WakeReservation `json:"wake"`
 	Caller        string                        `json:"caller"`
@@ -127,6 +128,14 @@ func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInp
 	if !intent.Retain || intent.Binding != binding || (intent.Public == nil) != (in.public == nil) {
 		return lease, nil, mediaworker.ErrCreateConflict
 	}
+	if intent.carrierFailed() {
+		// The failed attempt used up its reservation. The caller's next try has a
+		// new one, which keeps the deployment awake while the host boots.
+		if in.Wake != nil && (wake == nil || *wake != *in.Wake) {
+			return lease, nil, mediaworker.ErrCreatePending
+		}
+		return lease, &intent, nil
+	}
 	// A retry of a keyed request can arrive after its internally reserved wake
 	// has settled. The retained request binding identifies the same receipt.
 	if in.Wake == nil && intent.Wake != nil && in.public == nil {
@@ -208,7 +217,7 @@ func createDisposition(err error) string {
 	switch {
 	case err == nil:
 		return "created"
-	case errors.Is(err, mediaworker.ErrControlAdmission), errors.Is(err, ErrCreateNotSent), errors.Is(err, privateapi.ErrNotSent):
+	case errors.Is(err, mediaworker.ErrControlAdmission), errors.Is(err, mediaworker.ErrCarrierUnavailable), errors.Is(err, ErrCreateNotSent), errors.Is(err, privateapi.ErrNotSent):
 		return "not_sent"
 	case errors.Is(err, privateapi.ErrUncertain), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return ""
@@ -270,7 +279,13 @@ func (p *Plane) saveCreateDisposition(key string, intent createIntent) error {
 	case createNotAdmitted:
 		counts = counts && local != nil && local.lost
 	case "not_sent":
-		counts = counts && (local == nil || !local.hungUp)
+		counts = counts && !intent.Carrier && (local == nil || !local.hungUp)
+	}
+	if err == nil && intent.carrierFailed() {
+		p.metrics.setupLog.Print("warning: cold call has no carrier and waits for the media host worker=" + privateapi.LogValue(intent.Worker))
+		if p.launcher != nil {
+			p.launcher.fail(intent.Worker) // its one request is done with it
+		}
 	}
 	if counts {
 		p.failSetup(key, intent.Worker, workerRefusalReason(intent.Disposition))
@@ -358,6 +373,11 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 		// A missing receipt cannot override that durable decision.
 		if intent.Disposition == "ending" {
 			return empty, errors.Join(mediaworker.ErrCreatePending, err)
+		}
+		if errors.Is(err, mediaworker.ErrCarrierUnavailable) {
+			intent.Disposition = createDisposition(err)
+			_ = p.settleObservedCreate(key, intent)
+			return empty, err
 		}
 		// A lookup transport failure proves nothing about the original command.
 		switch disposition := createDisposition(err); disposition {

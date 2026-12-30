@@ -80,7 +80,7 @@
       "unchanged_tuples": "A create for a cold carrier passes participant retirement markers (#923). Only the arguments between a binary and its own script change. The wake, journal, membership and retirement tuples and all refusal replies are unchanged, and every other create is refused as before."
     }
   },
-  "private_http_contract": 36,
+  "private_http_contract": 37,
   "redis_key_contract": 13,
   "redis_key_golden_sha256": {
     "framecache": "7df2f4606485a52e42840e7aa63f6f731db1f8dfeab858f41829b4119ad0dc35",
@@ -88,7 +88,7 @@
   },
   "relay_udp_contract": 3,
   "relay_udp_golden_sha256": "3ff7baf9748f6b962e224bbc3e76b5489b4e12afbccd1428168da034409fe154",
-  "private_http_golden_sha256": "be10bb08d0537692823debcb90ea9505898bb3d3a55d9f4107e42b3187e0b083",
+  "private_http_golden_sha256": "7d867b88890e9456739d106f5b92be5c423a679bad1ddb32723a7fa36cf144a9",
   "roles": {
     "control": {
       "default": {
@@ -144,7 +144,7 @@
               17,
               18,
               31,
-              36
+              37
             ],
             "writes": [
               31
@@ -159,7 +159,7 @@
               17,
               18,
               31,
-              36
+              37
             ]
           },
           "redis_keys": {
@@ -269,7 +269,7 @@
               17,
               18,
               31,
-              36
+              37
             ],
             "writes": [
               31
@@ -284,7 +284,7 @@
               17,
               18,
               31,
-              36
+              37
             ]
           },
           "redis_keys": {
@@ -387,13 +387,13 @@
           },
           "private_http": {
             "reads": [
-              36
+              37
             ],
             "writes": [
-              36
+              37
             ],
             "continues": [
-              36
+              37
             ]
           },
           "redis_keys": {
@@ -467,7 +467,7 @@
               17,
               18,
               31,
-              36
+              37
             ],
             "writes": [
               2
@@ -482,7 +482,7 @@
               17,
               18,
               31,
-              36
+              37
             ]
           },
           "redis_keys": {
@@ -547,7 +547,7 @@
               17,
               18,
               31,
-              36
+              37
             ],
             "writes": [
               2
@@ -562,7 +562,7 @@
               17,
               18,
               31,
-              36
+              37
             ]
           },
           "redis_keys": {
@@ -618,13 +618,13 @@
         "formats": {
           "private_http": {
             "reads": [
-              36
+              37
             ],
             "writes": [
-              36
+              37
             ],
             "continues": [
-              36
+              37
             ]
           },
           "redis_keys": {
@@ -690,7 +690,7 @@
               17,
               18,
               31,
-              36
+              37
             ],
             "writes": [
               2,
@@ -706,7 +706,7 @@
               17,
               18,
               31,
-              36
+              37
             ]
           }
         }
@@ -715,13 +715,13 @@
         "formats": {
           "private_http": {
             "reads": [
-              36
+              37
             ],
             "writes": [
-              36
+              37
             ],
             "continues": [
-              36
+              37
             ]
           }
         }
@@ -739,7 +739,7 @@
               17,
               18,
               31,
-              36
+              37
             ],
             "writes": [
               2,
@@ -755,7 +755,7 @@
               17,
               18,
               31,
-              36
+              37
             ]
           }
         }
@@ -815,7 +815,7 @@
               17,
               18,
               31,
-              36
+              37
             ],
             "writes": [
               31
@@ -830,7 +830,7 @@
               17,
               18,
               31,
-              36
+              37
             ]
           },
           "redis_keys": {
@@ -958,7 +958,7 @@
               17,
               18,
               31,
-              36
+              37
             ],
             "writes": [
               31
@@ -973,7 +973,7 @@
               17,
               18,
               31,
-              36
+              37
             ]
           },
           "redis_keys": {
@@ -1099,13 +1099,13 @@
           },
           "private_http": {
             "reads": [
-              36
+              37
             ],
             "writes": [
-              36
+              37
             ],
             "continues": [
-              36
+              37
             ]
           },
           "redis_keys": {
@@ -1236,7 +1236,7 @@
               17,
               18,
               31,
-              36
+              37
             ],
             "writes": [
               31
@@ -1251,7 +1251,7 @@
               17,
               18,
               31,
-              36
+              37
             ]
           },
           "redis_keys": {

@@ -662,6 +662,14 @@ fields. Every other create is refused as described above.
   with the retired generation is refused as expired.
 - If no function starts, the reservation stays and the request waits for the
   host. The host's create meets the ordinary fence.
+- If the function worker gets no TURN allocation, it has claimed no session. It
+  says so with `carrier_unavailable`. Control then stores the row as `not_sent`,
+  which ends the reservation, and answers `pending`. The caller repeats the
+  request with the same request ID and gets a new reservation, which keeps the
+  media host starting. While the row exists, no control starts a function or
+  mints a credential for this request. Control removes the row right before it
+  begins the create on the host. If the worker's reply is lost, the row stays
+  unfinished and the request waits for that worker's answer.
 - Control changes the call to a relay slot only when that slot has no
   `relay:<slot>` field. It moves the call only to a worker that has rejoined,
   which clears `worker:<name>` first.

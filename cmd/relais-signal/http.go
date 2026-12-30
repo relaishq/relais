@@ -506,6 +506,7 @@ var controlErrors = map[string]controlErrorPolicy{
 	"startup_unavailable":        {"retryable", "control startup unavailable; retry the identical message with the same request ID"},
 	"pending":                    {"retryable", "call creation may be in progress; retry the identical message with the same request ID"},
 	"create_pending":             {"retryable", "call creation is pending. To check its result, retry the identical message with the same key"},
+	"carrier_unavailable":        {"retryable", "call creation is pending; retry the identical message with the same request ID"},
 	"create_capacity":            {"definite", "call creation is at capacity. Please back off and retry with a new create key"},
 	"create_absent":              {"definite", "no result is available for this expired request"},
 	"control_admission_required": {"definite", "worker requires a control reservation; create calls through control"},

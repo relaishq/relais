@@ -704,7 +704,14 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 					err = ErrCreateNotSent
 				}
 			} else {
-				createKey, err = p.startCreateIntent(ctx, w, attemptKey, intent, authority)
+				if in.hostOnly {
+					// The begin needs a key without a row. The row of the failed carrier
+					// stays until here, so that no repeat goes to the carrier again.
+					err = p.putControlRecord(ctx, authority, key, nil)
+				}
+				if err == nil {
+					createKey, err = p.startCreateIntent(ctx, w, attemptKey, intent, authority)
+				}
 			}
 		} else if attemptKey != "" {
 			err = ErrNoTarget

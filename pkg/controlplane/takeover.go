@@ -28,6 +28,7 @@ import (
 type Config struct {
 	CarrierCredentials  CarrierCredentials
 	CarrierWorker       string // fixed dial-out name, or the function name prefix with a launcher
+	CarrierMaxCalls     int    // function workers at once with a launcher (zero selects sessionstore.MaxWakeReservations)
 	CarrierReleaseGrace time.Duration
 	CarrierPreSwitch    time.Duration
 	CarrierOuter        time.Duration

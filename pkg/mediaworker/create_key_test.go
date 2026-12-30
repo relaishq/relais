@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -311,7 +312,8 @@ func TestFailedCreateLogsItsReason(t *testing.T) {
 	for err, want := range map[error]string{
 		ErrClosed: "closed", ErrNotEstablished: "not_ready", ErrNoCarrierCandidate: "no_carrier_candidate",
 		ErrTooManyCarrierPeers: "too_many_carrier_peers",
-		errors.Join(&createStepError{errors.New("allocate at 10.0.0.9"), "carrier"}): "carrier", errors.New("session abc"): "internal",
+		errors.Join(carrierUnavailable(errors.New("allocate at 10.0.0.9"))): "carrier", errors.New("session abc"): "internal",
+		carrierUnavailable(fmt.Errorf("allocate at 10.0.0.9: %w", context.DeadlineExceeded)): "carrier_timeout",
 	} {
 		require.Equal(t, want, createFailureReason(err))
 	}

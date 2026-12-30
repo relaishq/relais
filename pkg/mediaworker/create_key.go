@@ -39,6 +39,8 @@ var (
 	ErrCreateFailed     = errors.New("mediaworker: create completed without a session")
 	ErrCreateRecovered  = errors.New("mediaworker: create settled by recovery; original answer unavailable")
 	ErrCreateCapacity   = errors.New("mediaworker: create result cache full")
+	// ErrCarrierUnavailable proves that a carrier create claimed no session.
+	ErrCarrierUnavailable = errors.New("mediaworker: no usable TURN allocation")
 )
 
 // NewCreateKey issues an opaque reservation. Its immutable timestamp lets a
@@ -309,7 +311,11 @@ func (w *Worker) CreateKeyed(ctx context.Context, req CreateRequest) (CreateRepl
 		// Control learns only create_failed, so the cause is named here.
 		cause := createFailureReason(err)
 		defer func() { c.failures.Print("warning: session create failed reason=" + cause) }() // after the reply is stored
-		err = fmt.Errorf("%w: %v", ErrCreateFailed, err)
+		result := ErrCreateFailed
+		if errors.Is(err, ErrCarrierUnavailable) {
+			result = ErrCarrierUnavailable
+		}
+		err = fmt.Errorf("%w: %v", result, err)
 	}
 	reply := CreateReply{ID: id, Answer: answer, Lease: lease}
 	c.mu.Lock()

@@ -198,7 +198,7 @@ jobs:
           mkdir -p bin
           make test-carrier-gate | tee bin/cold-carrier.log
           # Change this number when a test is added, removed or renamed.
-          test "$(grep -c '^--- PASS: ' bin/cold-carrier.log)" = 5
+          test "$(grep -c '^--- PASS: ' bin/cold-carrier.log)" = 8
           for point in on_the_carrier create_not_settled create_settled function_not_retired function_retired; do
             grep -q "^    --- PASS: TestCarrierGateControlCrash/$point " bin/cold-carrier.log
           done

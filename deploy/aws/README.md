@@ -896,7 +896,8 @@ The lines hold no offer, key, call ID or error text.
 | --- | --- |
 | `store` | The worker could not write to the session store: check its network path and store credentials |
 | `agent` | The agent could not start or save its first state |
-| `carrier`, `no_carrier_candidate` | The TURN allocation or its permission failed, or the offer had no address that TURN can reach |
+| `carrier`, `carrier_timeout` | The TURN server refused the allocation or its permission, or did not answer in time. The call then waits for the media host, and control does not count a failed setup |
+| `no_carrier_candidate` | The offer had no address that TURN can reach |
 | `too_many_carrier_peers` | The offer's usable UDP candidates named more than 8 public IPv4 addresses |
 | `relay_unsupported` | The worker does not have the relay slot that control chose, or its store cannot record it |
 | `not_ready`, `closed` | The worker had no link to control, or was stopping |
