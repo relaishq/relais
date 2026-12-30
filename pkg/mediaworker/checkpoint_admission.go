@@ -377,6 +377,7 @@ func (c *sessionCheckpoint) preflightHost(r checkpointHostPreflight) (int, error
 		s.projectModelLocked(&envelope)
 		s.mu.Unlock()
 	}
+	envelope = s.withSilence(envelope)
 	envelope.Quota = c.captureSnapshotQuota(s.taskNow())
 	limit := min(s.unit.agent.v2.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes)
 	metadata := s.compactControlMetadata(&envelope, limit)
@@ -410,6 +411,7 @@ func (c *sessionCheckpoint) preflightHost(r checkpointHostPreflight) (int, error
 			s.mu.Lock()
 			envelope.Playback = s.projectedPlaybackLocked(e, r.event).snapshot()
 			s.mu.Unlock()
+			envelope = s.withSilence(envelope)
 			if s.compactControlMetadata(&envelope, limit) <= limit {
 				return metadata, errTaskAdmissionBackpressure
 			}

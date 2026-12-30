@@ -127,9 +127,11 @@ relais-control ... -cold-carrier-process=/opt/agent/my-worker \
 ```
 
 `-cold-carrier-env` takes the name of a variable in control's environment, never its
-value. Both workers must be the same build with the same agent settings. Otherwise
+value. Both workers must be the same build with the same agent settings: the same module
+version, or the same file if the build has none, such as a `(devel)` build. Otherwise
 callers wait for the media host, and control logs `cold call waits for the media host`
 with both agents. The first call after you install or change the agent also waits.
+Control does not compare provider keys, so test the function's key yourself.
 
 This works for Go agents on `pkg/workerapp`, such as the
 [voice agent](../examples/voice-agent/main.go). It does not work for remote or Python

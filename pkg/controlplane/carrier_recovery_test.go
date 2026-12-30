@@ -84,7 +84,7 @@ func TestColdCarrierRestartCuts(t *testing.T) {
 				w.allocation = openRecoveryAllocation(t, provider)
 				open := func() *Plane {
 					p := New(&fakeRelay{}, s)
-					require.NoError(t, p.register("cold", w.addr, w, w.instance, false))
+					require.NoError(t, p.register("cold", w.addr, w, w.instance, "", false))
 					authorizeLongControl(t, p)
 					return p
 				}
@@ -274,7 +274,7 @@ func TestCarrierEndsOneMinuteBeforeFunctionLimit(t *testing.T) {
 		const id = "turnabcdefghijklmnop"
 		w := &recoveryCarrierWorker{relayProtocolWorker: &relayProtocolWorker{fakeWorker: &fakeWorker{store: s, name: "cold", instance: "dial-out:one", addr: netip.MustParseAddrPort("127.0.0.1:17003")}}}
 		p := NewWithConfig(&fakeRelay{}, s, Config{CarrierMaxLifetime: 10 * time.Minute})
-		require.NoError(t, p.register("cold", w.addr, w, w.instance, false))
+		require.NoError(t, p.register("cold", w.addr, w, w.instance, "", false))
 		authorizeLongControl(t, p)
 		alloc := sessionstore.CarrierAllocation{Nonce: "standalone", SlotEpoch: 1, Public: w.addr, Private: w.addr}
 		lease, err := s.ClaimCarrier(ctx, p.restart.guard.Load().lease, id, w.OwnerID(), time.Minute, alloc)
@@ -307,7 +307,7 @@ func TestCarrierChangeWaitsForStoppedRelay(t *testing.T) {
 		ctx := t.Context()
 		w := &recoveryCarrierWorker{relayProtocolWorker: &relayProtocolWorker{fakeWorker: &fakeWorker{store: s, name: "cold", instance: "dial-out:one", addr: netip.MustParseAddrPort("127.0.0.1:17001")}}}
 		p := NewWithConfig(&fakeRelay{}, s, Config{IdleQuietInterval: time.Minute})
-		require.NoError(t, p.register("cold", w.addr, w, w.instance, false))
+		require.NoError(t, p.register("cold", w.addr, w, w.instance, "", false))
 		authorizeLongControl(t, p)
 		relaunched := leaveRetirementMarkers(t, p)
 		guard, id := p.restart.guard.Load().lease, "turnabcdefghijklmnop"
@@ -336,7 +336,7 @@ func TestCarrierExpiredRollbackNeverPublishes(t *testing.T) {
 		const id = "turnabcdefghijklmnop"
 		w := &recoveryCarrierWorker{relayProtocolWorker: &relayProtocolWorker{fakeWorker: &fakeWorker{store: s, name: "cold", instance: "dial-out:one", addr: netip.MustParseAddrPort("127.0.0.1:17003")}}}
 		p := New(&fakeRelay{}, s)
-		require.NoError(t, p.register("cold", w.addr, w, w.instance, false))
+		require.NoError(t, p.register("cold", w.addr, w, w.instance, "", false))
 		authorizeLongControl(t, p)
 		guard := p.restart.guard.Load().lease
 		alloc := sessionstore.CarrierAllocation{Nonce: "retained", SlotEpoch: 1, Public: w.addr, Private: w.addr}

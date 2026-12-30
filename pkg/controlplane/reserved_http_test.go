@@ -54,7 +54,7 @@ func TestWakeAdmissionChecksCurrentControlAndRelay(t *testing.T) {
 	winner.SetRelayReady(true)
 	require.Equal(t, 204, status(winner))
 	loser := New(&fakeRelay{}, store)
-	require.NoError(t, loser.register("a", w.LocalAddr(), w, w.StatusSnapshot().Instance, true))
+	require.NoError(t, loser.register("a", w.LocalAddr(), w, w.StatusSnapshot().Instance, "", true))
 	require.NoError(t, loser.EnableRestart())
 	_, err := store.ClaimControl(t.Context(), "second", 10*time.Second)
 	require.Error(t, err)

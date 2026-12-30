@@ -134,7 +134,7 @@ func (p *Plane) registerFirstHTTPWorker(name string, worker *RemoteWorker, statu
 	if status.Sessions != 0 || len(status.Inventory) != 0 {
 		return errors.New("controlplane: new worker must join empty")
 	}
-	if err := p.register(name, status.Address, worker, status.Instance, true); err != nil {
+	if err := p.register(name, status.Address, worker, status.Instance, status.Agent, true); err != nil {
 		return err
 	}
 	// The heartbeat handler has already checked its credential and body. Only
@@ -559,7 +559,7 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) (began bool) 
 	return true
 }
 
-func staticWorkerInstance(name string, worker Worker) (string, error) {
+func staticWorkerInstance(name string, worker Worker) (instance, agent string, err error) {
 	var owner sessionstore.OwnerID
 	switch w := worker.(type) {
 	case interface{ OwnerID() sessionstore.OwnerID }:
@@ -569,13 +569,14 @@ func staticWorkerInstance(name string, worker Worker) (string, error) {
 		defer cancel()
 		status, err := w.Status(ctx)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		owner = sessionstore.OwnerID{Name: name, Instance: status.Instance}
+		owner, agent = sessionstore.OwnerID{Name: name, Instance: status.Instance}, status.Agent
 	default:
-		return "", errors.New("controlplane: worker instance unavailable")
+		return "", "", errors.New("controlplane: worker instance unavailable")
 	}
-	return staticInstance(name, owner)
+	instance, err = staticInstance(name, owner)
+	return instance, agent, err
 }
 
 // RegisterObservedWorker uses the same private status observation that authorized
@@ -590,7 +591,7 @@ func (p *Plane) RegisterObservedWorker(name string, worker *RemoteWorker, status
 	if err != nil {
 		return err
 	}
-	return p.register(name, status.Address, worker, instance, true)
+	return p.register(name, status.Address, worker, instance, status.Agent, true)
 }
 
 func staticInstance(name string, owner sessionstore.OwnerID) (string, error) {

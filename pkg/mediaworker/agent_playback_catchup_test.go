@@ -1,6 +1,8 @@
 package mediaworker
 
 import (
+	"context"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -297,6 +299,10 @@ func TestSilentAgentConfirmsCarrierChange(t *testing.T) {
 		s.carrier = &carrierICE{}
 		pace(time.Hour, 0) // the call has not changed its relay
 		s.relayDelivery = &relayDelivery{generation: 1}
+		negotiated := s.state.Audio
+		s.state.Audio = trackState{Opened: true}
+		pace(time.Hour, 0) // a call without audio
+		s.state.Audio = negotiated
 		pace(20*time.Millisecond, 1)
 		first := p.nextTS
 		time.Sleep(20 * time.Millisecond)
@@ -311,4 +317,35 @@ func TestSilentAgentConfirmsCarrierChange(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		pace(time.Hour, 3)
 	})
+}
+
+// Silence starts without admission, so what an event may store on a carrier
+// call leaves room for its clock. The restore refuses metadata above the limit.
+func TestMetadataLimitLeavesRoomForSilence(t *testing.T) {
+	handlers := map[string]agent.TaskHandler{"wait/v1": func(context.Context, *agent.TaskRun) error { return nil }}
+	accepted, refused := 0, 0
+	for limit := 400; limit <= 700; limit += 5 {
+		rig := newAcceptedEventRig(t, agenthost.Bounds{MaxPendingBytes: limit}, handlers)
+		rig.app.handle = func(context.Context, agent.Event) (e agent.Effects, _ error) {
+			for i := range 3 {
+				e.StartTasks = append(e.StartTasks, agent.TaskSpec{Step: strconv.Itoa(i), Kind: "wait/v1", Class: agent.ReadOnly})
+			}
+			return e, nil
+		}
+		s := rig.s
+		s.unit.storeClock = s.unit.storeClock.Add(123456789)
+		s.carrier, s.relayDelivery = &carrierICE{}, &relayDelivery{generation: 1}
+		if _, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive); err != nil {
+			refused++
+		} else {
+			accepted++
+		}
+		sent := s.state.Audio.Packets
+		_, err := s.paceOne()
+		require.NoError(t, err)
+		require.Equal(t, sent+1, s.state.Audio.Packets)
+		require.NoError(t, s.validateRestoredAgentBounds(s.unit.agent.v2.registration.Bounds, true), "limit %d", limit)
+	}
+	require.Positive(t, accepted)
+	require.Positive(t, refused, "the limits must include one that is too small")
 }

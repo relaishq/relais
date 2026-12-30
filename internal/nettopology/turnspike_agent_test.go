@@ -250,18 +250,28 @@ func voiceCarrier(t *testing.T, store carrierBackend, split, rollback, silent bo
 	control("ptt.start")
 	second := record(180 * time.Millisecond)
 	if !rollback {
+		addHost := func(name string, cfg mediaworker.Config) *mediaworker.Worker {
+			r := late.target.Load()
+			cfg.Name, cfg.Relay = name, &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}
+			host, err := mediaworker.New(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = host.Close() })
+			api := httptest.NewServer(host.PrivateHandler())
+			t.Cleanup(api.Close)
+			require.NoError(t, f.plane.Register(name, host.LocalAddr(), &controlplane.RemoteWorker{URL: api.URL, Client: api.Client()}))
+			registry := controlplane.RelayWorkerRegistry{Slot: "r1"}
+			require.NoError(t, registry.Sync(ctx, f.plane, late.api))
+			return host
+		}
+		addHost("echo-host", mediaworker.Config{})
+		require.ErrorContains(t, f.plane.SpikeMoveReleasedCarrier(ctx, id), "no media host runs the agent")
 		cfg, onHost := newWorker()
-		r := late.target.Load()
-		cfg.Name, cfg.Relay = "media-host", &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}
-		host, err := mediaworker.New(cfg)
-		require.NoError(t, err)
-		defer host.Close()
-		api := httptest.NewServer(host.PrivateHandler())
-		defer api.Close()
-		require.NoError(t, f.plane.Register(cfg.Name, host.LocalAddr(), &controlplane.RemoteWorker{URL: api.URL, Client: api.Client()}))
-		registry := controlplane.RelayWorkerRegistry{Slot: "r1"}
-		require.NoError(t, registry.Sync(ctx, f.plane, late.api))
-		require.NoError(t, f.plane.SpikeMoveReleasedCarrier(ctx, id))
+		host := addHost("media-host", cfg)
+		require.Eventually(t, func() bool {
+			require.NoError(t, f.plane.SpikeMoveReleasedCarrier(ctx, id))
+			lease, err := store.Get(ctx, id)
+			return err == nil && lease.Worker != f.worker.OwnerID()
+		}, 3*time.Second, 25*time.Millisecond)
 		lease, err := store.Get(ctx, id)
 		require.NoError(t, err)
 		require.Equal(t, host.OwnerID(), lease.Worker)

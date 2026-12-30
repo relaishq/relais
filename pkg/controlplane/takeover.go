@@ -390,13 +390,13 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 	if err != nil || len(leases) != 0 {
 		return errors.New("controlplane: replacement still has leases")
 	}
-	var instance string
+	var instance, agent string
 	if !p.workerUsesLink(name, worker) {
 		// A dial-out worker has no command stream before its hello ends.
 		if err := p.configureWorkerRelays(ctx, worker); err != nil {
 			return err
 		}
-		instance, err = staticWorkerInstance(name, worker)
+		instance, agent, err = staticWorkerInstance(name, worker)
 		if err != nil {
 			return err
 		}
@@ -408,7 +408,7 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 			return err
 		}
 	}
-	if err := p.saveRegistration(ctx, name, addr, worker, instance); err != nil {
+	if err := p.saveRegistration(ctx, name, addr, worker, instance, agent); err != nil {
 		return err
 	}
 
@@ -438,7 +438,7 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 		observation.deathCycle = old.observation.deathCycle
 		observation.draining = old.operatorDraining
 	}
-	p.workers[name] = &registration{name: name, addr: addr, worker: worker, instance: instance, observation: observation, operatorDraining: idleReplacement && old.operatorDraining}
+	p.workers[name] = &registration{name: name, addr: addr, worker: worker, instance: instance, agent: agent, observation: observation, operatorDraining: idleReplacement && old.operatorDraining}
 	p.mu.Unlock()
 	if w, ok := worker.(interface{ StartHeartbeats(mediaworker.Heartbeats) }); ok {
 		w.StartHeartbeats(p)

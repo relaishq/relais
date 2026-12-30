@@ -1,6 +1,9 @@
 package mediaworker
 
 import (
+	"os"
+	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -31,19 +34,48 @@ func TestAgentIdentity(t *testing.T) {
 		"limits":   func(_ *Config, r *agenthost.Registration) { r.Bounds.MaxStateBytes = 512 },
 		"split":    func(c *Config, _ *agenthost.Registration) { c.SplitCheckpoints = true },
 		"snapshot": func(c *Config, _ *agenthost.Registration) { c.SnapshotLimits.MaxBytes = 7000 },
+		"moves":    func(c *Config, _ *agenthost.Registration) { c.SnapshotLimits.MoveBytesTotal = 8 << 20 },
 	} {
 		id := agentIdentity(config(change))
 		require.Empty(t, seen[id], "%s has the identity of another agent", name)
 		seen[id] = name
 	}
 	require.Empty(t, agentIdentity(Config{}), "echo reports nothing, so its status is unchanged")
-	require.Equal(t, opaqueAgent, agentIdentity(Config{Agent: AgentConfig{Factory: func(string) legacy.Agent {
+	opaque := Config{Agent: AgentConfig{Factory: func(string) legacy.Agent {
 		t.Fatal("probed a legacy factory")
 		return nil
-	}}}))
+	}}}
+	require.Regexp(t, "^legacy#[0-9a-f]{12}$", agentIdentity(opaque))
+	split := opaque
+	split.SplitCheckpoints = true
+	require.NotEqual(t, agentIdentity(opaque), agentIdentity(split))
 
 	w, err := New(config(func(*Config, *agenthost.Registration) {}))
 	require.NoError(t, err)
 	defer w.Close()
 	require.Equal(t, base, w.StatusSnapshot().Agent)
+}
+
+// Two development builds have the same version and can have different source.
+func TestBuildIdentity(t *testing.T) {
+	executable := func(content string) func() (string, error) {
+		path := filepath.Join(t.TempDir(), "worker")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		return func() (string, error) { return path, nil }
+	}
+	build := func(version, modified string) *debug.BuildInfo {
+		return &debug.BuildInfo{Main: debug.Module{Path: "example.com/app", Version: version}, Settings: []debug.BuildSetting{{Key: "vcs.modified", Value: modified}}}
+	}
+	require.Equal(t, "example.com/app@v1.2.3", buildIdentity(build("v1.2.3", "false"), executable("a")))
+	for name, info := range map[string]*debug.BuildInfo{
+		"missing": nil, "no-version": build("", "false"), "devel": build("(devel)", "false"),
+		"modified": build("v1.2.3", "true"), "dirty": build("v1.2.3+dirty", "false"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, buildIdentity(info, executable("a")), buildIdentity(info, executable("a")))
+			require.NotEqual(t, buildIdentity(info, executable("a")), buildIdentity(info, executable("b")))
+		})
+	}
+	unreadable := func() (string, error) { return "", os.ErrNotExist }
+	require.NotEqual(t, buildIdentity(nil, unreadable), buildIdentity(nil, unreadable), "an unknown build equals no other")
 }

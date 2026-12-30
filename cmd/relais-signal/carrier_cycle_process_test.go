@@ -124,6 +124,7 @@ func (p publicCandidate) RoundTrip(r *http.Request) (*http.Response, error) {
 type carrierHosts struct {
 	*twoHosts
 	turn    *carrierTURN
+	options callharness.CallOptions
 	store   *sessionstore.Redis
 	release chan struct{} // lets one boot go on
 	dialed  int
@@ -150,7 +151,8 @@ func startCarrierHosts(t *testing.T) *carrierHosts {
 
 func startCarrierHostsWith(t *testing.T, turn *carrierTURN) *carrierHosts {
 	t.Helper()
-	h := &carrierHosts{twoHosts: startTwoHostsWith(t, nil, turn), turn: turn, release: make(chan struct{})}
+	h := &carrierHosts{twoHosts: startTwoHostsWith(t, nil, turn), turn: turn, release: make(chan struct{}),
+		options: callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true}}
 	t.Cleanup(func() {
 		if !t.Failed() {
 			return
@@ -190,7 +192,7 @@ func (h *carrierHosts) dial(t *testing.T) *carrierCall {
 func (h *carrierHosts) connect(t *testing.T) *carrierCall {
 	t.Helper()
 	c := &carrierCall{started: time.Now()}
-	call, err := h.harness.Dial(h.ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
+	call, err := h.harness.Dial(h.ctx, h.options)
 	c.Call, c.attempts = call, h.calls.take()
 	require.NoError(t, err, "%+v", c.attempts)
 	c.id, c.connected = call.SessionID(), time.Since(c.started)

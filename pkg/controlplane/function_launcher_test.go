@@ -60,7 +60,7 @@ func testFunctionLauncherFailure(t *testing.T, store carrierTestStore, stopped b
 	host, _ := newWakeCreateWorker(t, store)
 	server := httptest.NewServer(host.PrivateHandler())
 	t.Cleanup(server.Close)
-	require.NoError(t, p.register("a", host.LocalAddr(), &RemoteWorker{URL: server.URL, Client: server.Client()}, host.OwnerID().Instance, true))
+	require.NoError(t, p.register("a", host.LocalAddr(), &RemoteWorker{URL: server.URL, Client: server.Client()}, host.OwnerID().Instance, "", true))
 	// The arriving host can be full. Keep this wake while waiting for a slot.
 	p.config.WorkerCallCap = 1
 	busy, err := p.pickCapacity(t.Context(), "a", nil, false, "")

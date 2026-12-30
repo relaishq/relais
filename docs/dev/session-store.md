@@ -684,12 +684,20 @@ fields. Every other create is refused as described above.
 
 The field `agent` in a media host's `worker:<name>` record is the agent that the host
 reported ([ADR 0018](../adr/0018-turn-cold-carrier.md#agents-on-the-function-worker)).
-Control writes it only with a cold carrier, and echo has no field. An earlier release
-ignores it, and removes it when it writes the record; the next cold call then
-waits for the media host once. Private HTTP contract 38 adds `agent` to a worker's
-status. A split checkpoint has room for 64 bytes of worker ID; a longer one, such as
-that of a function worker, is stored as its SHA-1 digest. An earlier release can
-continue such a call after a takeover or a move.
+Control writes it only with a cold carrier, in the same write as the instance, and echo
+has no field. An earlier release ignores it, and removes it when it writes the record;
+the next cold call then waits for the media host once. Private HTTP contract 38 adds
+`agent` to a worker's status. The heartbeat does not have it: an earlier control refuses
+a heartbeat with an unknown field, and an upgrade replaces the workers first.
+
+A split checkpoint has room for 64 bytes of worker ID, which is
+`base64(name).base64(instance)`. A longer ID is stored as its SHA-1 digest. This applies
+to each function worker and to an ordinary worker with a long name: more than 12 bytes
+for a dial-out worker, or more than 21 bytes for a worker with an HTTP endpoint. Before
+this release, the calls of such a worker ended at their first split checkpoint. An
+earlier control or reader cannot verify such a call while its owner and epoch are the
+same; it can continue it after a takeover or a move. So put every control and every
+worker on this release before such a worker takes calls with split checkpoints.
 
 The cold carrier is experimental. Its function worker must be the same release as
 control. To turn the function launcher off, or to roll control back to an earlier

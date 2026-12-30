@@ -9,62 +9,19 @@ import (
 	"github.com/relaishq/relais/internal/privateapi"
 )
 
-// recordHostAgents stores the agent of each running media host, once for each
-// process. At a cold call the hosts are off and control is often new, so only
-// the store can say which agent takes the call over. A dial-out host is stored
-// with its hello.
-func (p *Plane) recordHostAgents(ctx context.Context) {
+// storedAgent is the agent in a worker's record, which is written together with
+// the instance. At a cold call the hosts are off and control is often new, so
+// only the store can say which agent takes the call over.
+func (p *Plane) storedAgent(agent string) string {
 	if p.config.CarrierCredentials == nil {
-		return
+		return ""
 	}
-	p.mu.Lock()
-	var hosts []*registration
-	for _, w := range p.workers {
-		if p.hostPlacementLocked(w) && w.linkInstance == "" && w.instance != "" && w.agentInstance != w.instance && w.observation.knowledge().eligible && !w.retiring {
-			hosts = append(hosts, w)
-		}
-	}
-	p.mu.Unlock()
-	for _, w := range hosts {
-		if err := p.recordHostAgent(ctx, w); err != nil {
-			p.restartLog("agent:"+w.name, "worker agent record name=%s error=%v", w.name, err)
-		}
-	}
-}
-
-func (p *Plane) recordHostAgent(ctx context.Context, w *registration) error {
-	w.instanceMu.Lock() // serializes writes of the worker's record
-	defer w.instanceMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, discoveryStatusTimeout)
-	defer cancel()
-	status, err := w.recoveryInventory(ctx)
-	if err != nil {
-		return err
-	}
-	p.mu.Lock()
-	current := p.workers[w.name] == w && !w.retiring && w.observation.idle == nil && w.instance == status.Instance
-	p.mu.Unlock()
-	if !current {
-		return nil
-	}
-	saved, err := p.linkRecord(ctx, w.name)
-	if err != nil {
-		return err
-	}
-	if saved.Agent != status.Agent {
-		saved.Agent = status.Agent
-		if err := p.controlRecord(ctx, "worker:"+w.name, saved); err != nil {
-			return err
-		}
-	}
-	p.mu.Lock()
-	w.agentInstance = status.Instance
-	p.mu.Unlock()
-	return nil
+	return agent
 }
 
 // hostTakesAgent reports that every known media host can take over a call of
-// this agent. An agent without a known host waits for one. Echo does not: a
+// this agent. A host that the operator drains takes no calls, so it does not
+// count. An agent without a known host waits for one. Echo does not: a
 // deployment without an agent has nothing to compare.
 func (p *Plane) hostTakesAgent(ctx context.Context, worker, agent string) (bool, error) {
 	records, err := p.linkRecords(ctx)
@@ -74,7 +31,7 @@ func (p *Plane) hostTakesAgent(ctx context.Context, worker, agent string) (bool,
 	known := false
 	for key, data := range records {
 		name, ok := strings.CutPrefix(key, "worker:")
-		if !ok || p.carrierWorkerName(name) {
+		if !ok || p.carrierWorkerName(name) || records["drain:"+name] != nil {
 			continue
 		}
 		var host FixedWorker

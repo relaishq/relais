@@ -317,7 +317,7 @@ func (p *Plane) putControlRecord(ctx context.Context, lease sessionstore.Control
 	}
 	return p.restart.store.PutControlRecord(ctx, lease, key, data)
 }
-func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.AddrPort, worker Worker, instances ...string) error {
+func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.AddrPort, worker Worker, instance, agent string) error {
 	if p.restart == nil {
 		return nil
 	}
@@ -340,12 +340,12 @@ func (p *Plane) saveRegistration(ctx context.Context, name string, addr netip.Ad
 		return err
 	}
 	if saved.Address != addr {
-		saved.Instance = ""
+		saved.Instance, saved.Agent = "", ""
 	}
 	saved.StoreProfile = p.producerCoverage != nil
 	saved.Name, saved.URL, saved.Address = name, remote.URL, addr
-	if len(instances) != 0 && instances[0] != "" {
-		saved.Instance = instances[0]
+	if instance != "" {
+		saved.Instance, saved.Agent = instance, p.storedAgent(agent)
 	}
 	saved.Dynamic = p.dynamicWorkers && !p.fixedWorkers[name]
 	return p.controlRecord(ctx, "worker:"+name, saved)
@@ -729,7 +729,6 @@ func (p *Plane) runManagedWork(ctx context.Context, workers []FixedWorker) error
 					})
 				}
 				wg.Wait()
-				p.recordHostAgents(ctx)
 				p.reconcileCarriers(ctx)
 				if err := p.reconcileCreates(ctx); err != nil {
 					p.restartLog("creates", "create reconciliation error=%v", err)
@@ -824,6 +823,9 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 				p.loadVersion++
 				p.observationChangedLocked()
 			}
+			if status.Instance == old.instance {
+				old.agent = status.Agent
+			}
 			p.mu.Unlock()
 		}
 		if err == nil && fixed.URL != "dial-out" && status.Address == old.addr {
@@ -858,14 +860,14 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 		address = saved.Address
 		down = true
 	}
-	instance := status.Instance
+	instance, agent := status.Instance, status.Agent
 	// A record with no instance establishes its baseline on the first observation.
-	if saved != nil {
-		instance = saved.Instance
+	if saved != nil && saved.Instance != instance {
+		instance, agent = saved.Instance, saved.Agent
 	}
 	// A down saved registration is metadata for death detection. It has no
 	// eligible relay pair until the returning process acknowledges enrollment.
-	if err := p.register(fixed.Name, address, worker, instance, !down); err != nil {
+	if err := p.register(fixed.Name, address, worker, instance, agent, !down); err != nil {
 		return err
 	}
 	log.Printf("worker bootstrap name=%s attempt=1 result=registered", fixed.Name)

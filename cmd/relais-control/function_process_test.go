@@ -64,10 +64,11 @@ func TestLocalFunctionProcessProfile(t *testing.T) {
 	require.NoError(t, err)
 	for _, env := range p.env {
 		key, _, _ := strings.Cut(env, "=")
-		require.NotContains(t, []string{"RELAIS_TURN_SHARED_SECRET", "CF_TURN_API_TOKEN", "TEST_OTHER_KEY"}, key)
+		require.False(t, slices.Contains([]string{"RELAIS_TURN_SHARED_SECRET", "CF_TURN_API_TOKEN", "TEST_OTHER_KEY"}, key), "the function got a variable that is not for it")
 	}
-	require.Contains(t, p.env, "TEST_MODEL_KEY=test-model-canary")
-	require.NotContains(t, strings.Join(p.args, " "), "test-model-canary")
+	// Fixed messages: a failure must not print the environment or arguments.
+	require.True(t, slices.Contains(p.env, "TEST_MODEL_KEY=test-model-canary"), "the function did not get the named variable")
+	require.False(t, strings.Contains(strings.Join(p.args, " "), "test-model-canary"), "a secret is on the command line")
 	p.env = append(p.env, "RELAIS_TEST_FUNCTION_CHILD=1")
 	p.args = append([]string{"-test.run=^TestLocalFunctionChild$", "--"}, p.args...)
 	in := controlplane.FunctionInvocation{Name: "function-test", StartedAt: time.Now().Add(-30 * time.Second), Lifetime: time.Minute}
@@ -76,7 +77,7 @@ func TestLocalFunctionProcessProfile(t *testing.T) {
 	cancel() // the accepted invocation outlives the request
 	select {
 	case got := <-hello:
-		require.Equal(t, "legacy", got.Status.Agent, "the function did not get the agent settings")
+		require.True(t, strings.HasPrefix(got.Status.Agent, "legacy#"), "the function did not get the agent settings")
 		require.True(t, got.Status.CarrierCapable && got.Status.StoreProfile)
 		require.GreaterOrEqual(t, got.Status.CarrierWorkerAge, 30*time.Second)
 		require.Equal(t, workerlink.ContractVersion, got.Contract)
@@ -93,7 +94,7 @@ func TestLocalFunctionSettingsRefused(t *testing.T) {
 	t.Setenv("RELAIS_TURN_SHARED_SECRET", "test-control-only")
 	t.Setenv("CF_TURN_KEY_ID", "test-control-only")
 	t.Setenv("CF_TURN_API_TOKEN", "test-control-only")
-	for _, c := range []struct{ args, env []string }{
+	for i, c := range []struct{ args, env []string }{
 		{env: []string{"TEST_MODEL_KEY=test-canary"}},
 		{env: []string{"test-canary"}},
 		{env: []string{""}},
@@ -104,7 +105,7 @@ func TestLocalFunctionSettingsRefused(t *testing.T) {
 		{args: []string{"--"}},
 	} {
 		_, err := newProcessInvoker("/worker", "127.0.0.1:1", processrun.StoreConfig{}, true, c.args, c.env)
-		require.Error(t, err, "%+v", c)
-		require.NotContains(t, err.Error(), "test-canary")
+		require.Error(t, err, "case %d", i)
+		require.False(t, strings.Contains(err.Error(), "test-canary"), "the error of case %d repeats the entry", i)
 	}
 }

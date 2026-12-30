@@ -59,7 +59,7 @@ func TestPublicCreateCrashChild(t *testing.T) {
 	status, err := w.Status(t.Context())
 	require.NoError(t, err)
 	p := New(&fakeRelay{}, store)
-	require.NoError(t, p.register("a", status.Address, w, status.Instance, true))
+	require.NoError(t, p.register("a", status.Address, w, status.Instance, "", true))
 	require.NoError(t, p.EnableRestart())
 	go p.maintainControl(t.Context(), make(chan error, 1))
 	require.Eventually(t, func() bool { return p.controlMutationAuthority() && p.controlAuthority() }, 5*time.Second, 10*time.Millisecond)
@@ -176,7 +176,7 @@ func TestPublicCreateCrashThroughSignal(t *testing.T) {
 
 	successorStore := &publicFailureRedis{Redis: store}
 	next := New(&fakeRelay{}, successorStore)
-	require.NoError(t, next.register("a", worker.LocalAddr(), worker, worker.StatusSnapshot().Instance, true))
+	require.NoError(t, next.register("a", worker.LocalAddr(), worker, worker.StatusSnapshot().Instance, "", true))
 	require.NoError(t, next.EnableRestart())
 	var lease sessionstore.ControlLease
 	require.Eventually(t, func() bool { lease, err = store.ClaimControl(ctx, "successor", 30*time.Second); return err == nil }, 10*time.Second, 50*time.Millisecond)

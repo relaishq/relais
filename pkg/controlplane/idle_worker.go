@@ -258,7 +258,7 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 		}
 	}
 	if !link {
-		if err := p.saveRegistration(ctx, w.name, req.Address, w.worker, req.Instance); err != nil {
+		if err := p.saveRegistration(ctx, w.name, req.Address, w.worker, req.Instance, s.Agent); err != nil {
 			return HeartbeatReply{}, err
 		}
 	}
@@ -276,7 +276,7 @@ func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req Heartbea
 	observation.heartbeatObserved = true
 	observation.draining = w.operatorDraining
 	observation.rejoinedIdle = &workerRejoin{record: record, gate: obs}
-	next := &registration{name: w.name, addr: req.Address, instance: req.Instance, linkSequence: sequence, worker: w.worker, observation: observation, operatorDraining: w.operatorDraining}
+	next := &registration{name: w.name, addr: req.Address, instance: req.Instance, agent: s.Agent, linkSequence: sequence, worker: w.worker, observation: observation, operatorDraining: w.operatorDraining}
 	if link {
 		next.instance = w.instance // relay pairing identity
 		next.linkInstance = req.Instance

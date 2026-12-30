@@ -146,10 +146,9 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 	if same, err := p.hostTakesAgent(ctx, name, agent); err != nil {
 		return nil, nil, err
 	} else if !same {
-		if p.launcher == nil {
-			return nil, nil, ErrNoTarget
+		if p.launcher != nil {
+			p.launcher.fail(name)
 		}
-		p.launcher.fail(name)
 		return nil, nil, errCarrierHostWait
 	}
 	load, err := p.readWorkerLoad(ctx, w, "")

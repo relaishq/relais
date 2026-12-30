@@ -363,10 +363,11 @@ func modelMetadataBytes(reg agenthost.Registration, budget ModelBridgeConfig) in
 	return len(metadata)
 }
 
-// withWorstModel is e with a model bridge's state at its worst case: what
-// metadata admitted now must leave room for, as the state grows later
-// without admission. The host's worst case is fixed when it is built.
+// withWorstModel is e with silence and a model bridge's state at their worst
+// case: what metadata admitted now must leave room for, as the state grows
+// later without admission. The host's worst case is fixed when it is built.
 func withWorstModel(s *session, e v2Envelope) v2Envelope {
+	e = s.withSilence(e)
 	if m := s.unit.agent.v2.model; m != nil {
 		worst := m.worst
 		e.Model = &worst

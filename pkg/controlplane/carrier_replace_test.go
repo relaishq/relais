@@ -66,7 +66,7 @@ func newFailedCarrier(t *testing.T, store carrierTestStore, left time.Duration) 
 		f.host.PrivateHandler().ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	require.NoError(t, p.register("a", f.host.LocalAddr(), &RemoteWorker{URL: server.URL, Client: server.Client()}, f.host.OwnerID().Instance, true))
+	require.NoError(t, p.register("a", f.host.LocalAddr(), &RemoteWorker{URL: server.URL, Client: server.Client()}, f.host.OwnerID().Instance, "", true))
 	return f
 }
 
@@ -197,7 +197,7 @@ func TestStaleScanKeepsHostRecoveryRecord(t *testing.T) {
 			privateapi.Error(w, mediaworker.ErrCarrierUnavailable, mediaworker.RemoteErrors)
 		}))
 		t.Cleanup(server.Close)
-		require.NoError(t, f.p.register(f.began.Worker, netip.MustParseAddrPort("127.0.0.1:9"), &RemoteWorker{URL: server.URL}, f.began.Instance, true))
+		require.NoError(t, f.p.register(f.began.Worker, netip.MustParseAddrPort("127.0.0.1:9"), &RemoteWorker{URL: server.URL}, f.began.Instance, "", true))
 		function := f.p.workers[f.began.Worker]
 		f.startHost(t)
 
@@ -241,7 +241,7 @@ func TestDelayedCarrierRequestJoinsHostAttempt(t *testing.T) {
 // that waits for it ends when the host attempt takes over.
 func TestHostAttemptReleasesCarrierReservation(t *testing.T) {
 	f := newFailedCarrier(t, sessionstore.NewMemory(), mediaworker.CreateRetryWindow)
-	require.NoError(t, f.p.register(f.failed.Worker, netip.MustParseAddrPort("127.0.0.1:9"), &RemoteWorker{URL: "http://127.0.0.1:9"}, f.failed.Instance, true))
+	require.NoError(t, f.p.register(f.failed.Worker, netip.MustParseAddrPort("127.0.0.1:9"), &RemoteWorker{URL: "http://127.0.0.1:9"}, f.failed.Instance, "", true))
 	function := f.p.workers[f.failed.Worker]
 	function.reserved, function.createKeys = 1, map[string]bool{f.key: true}
 	f.p.restart.creates = map[string]*pendingCreate{f.key: {worker: function, reserved: true, settled: true, intent: f.failed}}
@@ -257,7 +257,7 @@ func TestFailedFunctionRetiresAfterHostAnswer(t *testing.T) {
 	f := newFailedCarrier(t, sessionstore.NewMemory(), mediaworker.CreateRetryWindow)
 	p := f.p
 	p.config.CarrierMaxLifetime = 2 * CarrierLifetimeFloor
-	require.NoError(t, p.register(f.failed.Worker, netip.MustParseAddrPort("127.0.0.1:9"), &RemoteWorker{URL: "http://127.0.0.1:9"}, f.failed.Instance, true))
+	require.NoError(t, p.register(f.failed.Worker, netip.MustParseAddrPort("127.0.0.1:9"), &RemoteWorker{URL: "http://127.0.0.1:9"}, f.failed.Instance, "", true))
 	function := p.workers[f.failed.Worker]
 	function.carrierAdmitUntil = time.Now().Add(p.config.CarrierMaxLifetime - CarrierLifetimeFloor)
 	_, err := again(t, p, f.key, f.in)
@@ -305,7 +305,7 @@ func TestRegainedControlRecoversHostAttempt(t *testing.T) {
 		t.Run(map[bool]string{false: "unknown", true: "settled"}[settled], func(t *testing.T) {
 			forCarrierStores(t, func(t *testing.T, store carrierTestStore) {
 				f := newFailedCarrier(t, store, mediaworker.CreateRetryWindow)
-				require.NoError(t, f.p.register(f.failed.Worker, netip.MustParseAddrPort("127.0.0.1:9"), &RemoteWorker{URL: "http://127.0.0.1:9"}, f.failed.Instance, true))
+				require.NoError(t, f.p.register(f.failed.Worker, netip.MustParseAddrPort("127.0.0.1:9"), &RemoteWorker{URL: "http://127.0.0.1:9"}, f.failed.Instance, "", true))
 				function, host := f.p.workers[f.failed.Worker], f.p.workers["a"]
 				f.startHost(t)
 				// The other control reserved the host, not this one.

@@ -54,7 +54,7 @@ func newWakeCreateWorker(t *testing.T, store sessionstore.Store) (*droppedCreate
 func controlForWakeTest(t *testing.T, store sessionstore.Store, w *droppedCreateReply) *Plane {
 	t.Helper()
 	p := New(&fakeRelay{}, store)
-	require.NoError(t, p.register("a", w.LocalAddr(), w, w.StatusSnapshot().Instance, true))
+	require.NoError(t, p.register("a", w.LocalAddr(), w, w.StatusSnapshot().Instance, "", true))
 	authorizeLongControl(t, p)
 	return p
 }

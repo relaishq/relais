@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -12,12 +13,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/relaishq/relais/examples/voice-agent/voice"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
+	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/stretchr/testify/require"
 )
@@ -32,8 +36,11 @@ type voiceTurn struct {
 // voiceHosts is a deployment whose media host runs the voice agent.
 type voiceHosts struct {
 	*carrierHosts
-	key   string // for the model; it must not leave the environment
-	turns chan voiceTurn
+	key    string // for the model; it must not leave the environment
+	turns  chan voiceTurn
+	speech [][32]byte // the payloads of one answer
+	mu     sync.Mutex
+	heard  []callharness.AudioReceipt // of all calls, one SSRC for each
 }
 
 // startVoiceHosts gives the media host's worker split checkpoints. args are the
@@ -46,8 +53,18 @@ func startVoiceHosts(t *testing.T, args ...string) *voiceHosts {
 	out, err := build.CombinedOutput()
 	require.NoError(t, err, "%s", out)
 	audio := []byte{1} // the format of a recording, with five packets
-	for range 5 {
-		audio = append(binary.BigEndian.AppendUint16(audio, 3), 0xf8, 0xff, 0xfe)
+	for i := range byte(5) {
+		packet := []byte{0xf8, 0x10, i} // no silence, which is f8 ff fe
+		audio = append(binary.BigEndian.AppendUint16(audio, 3), packet...)
+		h.speech = append(h.speech, sha256.Sum256(packet))
+	}
+	h.options.RecordAudioHashes = true
+	h.options.AudioTrace = func(r callharness.AudioReceipt) {
+		if r.Boundary == callharness.AudioTrackRead {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.heard = append(h.heard, r)
+		}
 	}
 	speech, err := voice.RecordingOgg(audio)
 	require.NoError(t, err)
@@ -92,33 +109,52 @@ func (h *voiceHosts) ask(t *testing.T, c *carrierCall, turn uint64) voiceTurn {
 		body, err := json.Marshal(agent.ControlMessage{ID: fmt.Sprint(sequence), Sequence: sequence, Name: name})
 		require.NoError(t, err)
 		var last string
-		defer func() {
-			if t.Failed() {
-				t.Logf("last reply to %s: %s", name, last)
-			}
-		}()
-		require.Eventually(t, func() bool {
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 			r, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.harness.SignalingURL()+"/"+c.SessionID()+"/agent/control", bytes.NewReader(body))
 			require.NoError(t, err)
 			r.Header.Set("Content-Type", "application/json")
 			resp, err := h.caller.RoundTrip(r)
 			if err != nil {
-				return false
+				last = err.Error()
+				continue
 			}
 			reply, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
 			last = resp.Status + " " + string(reply)
-			return resp.StatusCode == http.StatusOK
-		}, 10*time.Second, 50*time.Millisecond, name)
+		}
+		require.Fail(t, "the agent did not accept the control message", "%s: %s", name, last)
 	}
 	press(2*turn-1, "ptt.start")
 	require.NoError(t, c.SendMedia(h.ctx, 300*time.Millisecond))
-	// The agent has nothing to say until the button is released.
-	before := audioPackets(c.Call)
 	press(2*turn, "ptt.stop")
 	asked := receive(t, h.turns)
-	require.Eventually(t, func() bool { return audioPackets(c.Call) >= before+5 }, 10*time.Second, 20*time.Millisecond, "the caller did not hear the answer")
+	want := slices.Repeat(h.speech, int(turn))
+	require.Eventually(t, func() bool {
+		heard := slices.DeleteFunc(c.ReceivedAudio(), func(packet [32]byte) bool { return !slices.Contains(h.speech, packet) })
+		return slices.Equal(want, heard)
+	}, 10*time.Second, 20*time.Millisecond, "the caller did not hear each answer once and in order")
+	h.requireOneStream(t)
 	return asked
+}
+
+// requireOneStream requires that the audio of each call has every sequence
+// number once and that its clock never repeats or goes back.
+func (h *voiceHosts) requireOneStream(t *testing.T) {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	last := map[uint32]callharness.AudioReceipt{}
+	for _, r := range h.heard {
+		if before, ok := last[r.SSRC]; ok {
+			require.Equal(t, before.Sequence+1, r.Sequence)
+			require.GreaterOrEqual(t, int32(r.Timestamp-before.Timestamp), int32(960), "packet %d", r.Sequence)
+		}
+		last[r.SSRC] = r
+	}
+	require.NotEmpty(t, last)
 }
 
 // requireNoKey looks for the model key where other users can read.
@@ -126,14 +162,14 @@ func (h *voiceHosts) requireNoKey(t *testing.T) {
 	t.Helper()
 	commands, err := exec.Command("ps", "-axww", "-o", "command=").Output()
 	require.NoError(t, err)
-	require.NotContains(t, string(commands), h.key)
+	require.False(t, strings.Contains(string(commands), h.key), "the model key is on a command line")
 	logs, err := filepath.Glob(filepath.Join(h.dir, "*.log"))
 	require.NoError(t, err)
 	require.NotEmpty(t, logs)
 	for _, name := range logs {
 		text, err := os.ReadFile(name)
 		require.NoError(t, err)
-		require.NotContains(t, string(text), h.key, name)
+		require.False(t, strings.Contains(string(text), h.key), "the model key is in %s", filepath.Base(name))
 	}
 }
 

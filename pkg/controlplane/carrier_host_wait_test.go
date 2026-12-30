@@ -149,7 +149,7 @@ func TestCarrierFailureThenHostAnswers(t *testing.T) {
 		host, _ := newWakeCreateWorker(t, store)
 		server := httptest.NewServer(host.PrivateHandler())
 		t.Cleanup(server.Close)
-		require.NoError(t, p.register("a", host.LocalAddr(), &RemoteWorker{URL: server.URL, Client: server.Client()}, host.OwnerID().Instance, true))
+		require.NoError(t, p.register("a", host.LocalAddr(), &RemoteWorker{URL: server.URL, Client: server.Client()}, host.OwnerID().Instance, "", true))
 		p.config.WorkerCallCap = 1
 		busy, err := p.pickCapacity(t.Context(), "a", nil, false, "")
 		require.NoError(t, err)

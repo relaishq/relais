@@ -419,7 +419,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 				return // a dial-out worker has one leg, so it cannot join a relay set
 			}
 			// The command stream starts after this, so the relay loop enrolls the worker.
-			if err := p.register(name, address.Address, entry.remote, hello.Instance, false); err != nil {
+			if err := p.register(name, address.Address, entry.remote, hello.Instance, hello.Status.Agent, false); err != nil {
 				return
 			}
 		} else if !old.addr.IsValid() && address.Address.IsValid() && !instanceChanged {

@@ -2,6 +2,7 @@ package mediaworker
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -399,7 +400,18 @@ func (s *session) paceOne() (time.Duration, error) {
 // is confirmed only when the caller decodes new audio (ADR 0016 section 5), so
 // an agent with nothing to say sends silence until the carrier is cut off.
 func (s *session) needsSilenceLocked() bool {
-	return s.carrier != nil && !s.carrier.cutoff && s.relayDelivery != nil
+	return s.carrier != nil && !s.carrier.cutoff && s.relayDelivery != nil && s.state.Audio.negotiated()
+}
+
+// withSilence is e with the largest clock that silence can store: what metadata
+// admitted now must leave room for, because silence starts without admission.
+func (s *session) withSilence(e v2Envelope) v2Envelope {
+	h := s.unit.agent.v2 // nil while the registration is checked
+	if s.carrier != nil && (h == nil || h.bridge == nil && h.model == nil) {
+		e.Playback.NextAt = time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.UTC)
+		e.Playback.NextTS, e.Playback.Initialized = math.MaxUint32, true
+	}
+	return e
 }
 
 // paceSilenceLocked sends 20 ms of Opus silence on the playback clock, so later

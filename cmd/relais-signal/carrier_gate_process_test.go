@@ -22,7 +22,6 @@ import (
 
 	"github.com/relaishq/relais/internal/clusterprocess"
 	"github.com/relaishq/relais/internal/processidentity"
-	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -335,8 +334,13 @@ func TestCarrierGateControlCrash(t *testing.T) {
 			stop()
 			requireOwnMedia(t, h.ctx, c.Call)
 			require.Equal(t, generation, h.generation())
+			// After the idle commit, a start that read the old generation just before
+			// it is possible. That control stops at once.
+			h.mu.Lock()
+			runs := h.controlRuns
+			h.mu.Unlock()
+			require.Equal(t, 2, runs)
 			h.requireIdle(t, c, time.Now())
-			require.Equal(t, 2, h.controlRuns)
 			for _, a := range c.attempts {
 				require.Equal(t, c.attempts[0].id, a.id)
 			}
@@ -563,7 +567,7 @@ func (h *carrierHosts) dialHost(t *testing.T) func() *carrierCall {
 	done := make(chan error, 1)
 	go func() {
 		var err error
-		c.Call, err = h.harness.Dial(h.ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
+		c.Call, err = h.harness.Dial(h.ctx, h.options)
 		done <- err
 	}()
 	return func() *carrierCall {

@@ -211,7 +211,7 @@ func TestCreateLostBeforeClaimSettlesAfterInstanceRetirement(t *testing.T) {
 		replacement := &crashBeforeClaim{fakeWorker: &fakeWorker{name: "a", addr: addr, store: store}, instance: "new"}
 		control := func(worker *crashBeforeClaim) *Plane {
 			p := New(&fakeRelay{}, store)
-			require.NoError(t, p.register("a", addr, worker, worker.instance, true))
+			require.NoError(t, p.register("a", addr, worker, worker.instance, "", true))
 			authorizeLongControl(t, p)
 			return p
 		}

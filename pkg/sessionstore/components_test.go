@@ -343,7 +343,7 @@ func TestComponentEmptyHistoryAndSchemaChange(t *testing.T) {
 }
 
 // The metadata holds 64 bytes of owner. The ID of a function worker is longer.
-func TestComponentsOfWorkerWithLongName(t *testing.T) {
+func TestClusterComponentsOfWorkerWithLongName(t *testing.T) {
 	forComponentStores(t, func(t *testing.T, s Store) {
 		ctx := context.Background()
 		cs := s.(ComponentStore)
@@ -362,6 +362,13 @@ func TestComponentsOfWorkerWithLongName(t *testing.T) {
 		c.Transport = advanceComponentTransport(t, c.Transport)
 		second, err := cs.CommitComponents(ctx, lease, ComponentCommit{Components: c, StateVersion: 1, Expected: &first.Metadata})
 		require.NoError(t, err)
+		// Both compare the digest with the lease while the epochs are equal.
+		live, err := cs.ReadComponents(ctx, lease.SessionID)
+		require.NoError(t, err)
+		require.Equal(t, second.Metadata, live.Metadata)
+		counts, err := cs.ComponentKeyInventory(ctx)
+		require.NoError(t, err)
+		require.Equal(t, map[byte]uint64{0: 5}, counts)
 		host, err := s.Transfer(ctx, lease, fixtureOwner("0"), time.Minute)
 		require.NoError(t, err)
 		taken, err := cs.ReadComponents(ctx, lease.SessionID)
