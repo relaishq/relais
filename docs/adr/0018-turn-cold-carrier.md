@@ -119,10 +119,13 @@ Control ends a function worker when its one request can no longer use it:
 - Or the request key has expired, 60 s after the function started. This covers a
   function whose credential mint failed.
 
-The 10 s launch budget must be over in both cases. Control checks every 1.5 s at
-most. It keeps the worker while a lease, reservation, create, unfinished create
-row, unresolved create receipt, move or control intent names it, or while the
-worker reports a session. A read that fails also keeps it. Placement and
+The control that launched the function also waits until the 10 s launch budget is
+over. After a restart, control does not know that budget and does not wait for it:
+a repeated request gets the result of its final create row, not the function.
+
+Control checks every 1.5 s at most. It keeps the worker while a lease,
+reservation, create, unfinished create row, unresolved create receipt, move or
+control intent names it, or while the worker reports a session. A read that fails also keeps it. Placement and
 retirement claim the worker under one lock, and control reads this evidence again
 after it has the claim. A create that comes at the same moment therefore either
 keeps the worker or does not use it.

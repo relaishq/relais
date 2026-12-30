@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/relaishq/relais/internal/privateapi"
@@ -157,9 +159,16 @@ func (w *registration) lastControlContact() time.Time {
 }
 
 func (p *Plane) mayRetireLocked(w *registration) bool {
-	return p.workers[w.name] == w && w.observation.idle == nil && !p.fixedWorkers[w.name] && p.settledLocked(w) &&
-		(w.retiring && p.functionIdleLocked(w) || w.observation.canReplace(w.reserved) &&
-			time.Since(w.lastControlContact()) >= max(p.config.DeadAfter, p.config.RetirementGrace))
+	o := &w.observation
+	if p.workers[w.name] != w || o.idle != nil || p.fixedWorkers[w.name] || !p.settledLocked(w) {
+		return false
+	}
+	// The fence stays only after its checks passed, so a retry needs no grace.
+	// A worker that died meanwhile must first finish its recovery.
+	if w.retiring && !w.previousAddr.IsValid() && !w.rebindTarget.IsValid() && !o.recovering && (!o.dead || o.recovered) {
+		return true
+	}
+	return o.canReplace(w.reserved) && time.Since(w.lastControlContact()) >= max(p.config.DeadAfter, p.config.RetirementGrace)
 }
 
 func (p *Plane) retireDynamicWorkers(ctx context.Context) {
@@ -205,51 +214,58 @@ func (p *Plane) retireFunctions(ctx context.Context) {
 		}
 	}
 	p.mu.Unlock()
-	for _, w := range idle {
-		// Do not fence a worker that its request can still use.
-		if p.functionDone(ctx, w) {
-			p.retireFunction(ctx, w)
-		}
-	}
+	// Do not fence a worker that its request can still use.
+	p.retireFunction(ctx, p.functionsDone(ctx, idle)...)
 }
 
-// retireFunction fences w against placement, which reserves it under the same
-// lock, and then reads its work again. Work that arrived first keeps the worker.
-func (p *Plane) retireFunction(ctx context.Context, w *registration) {
+// retireFunction fences the workers against placement, which reserves a worker
+// under the same lock, and then reads their work again. Work that arrived first
+// keeps its worker.
+func (p *Plane) retireFunction(ctx context.Context, workers ...*registration) {
 	p.mu.Lock()
-	if w.retiring || !p.functionIdleLocked(w) {
-		p.mu.Unlock()
-		return
+	var fenced []*registration
+	for _, w := range workers {
+		if !w.retiring && p.functionIdleLocked(w) {
+			w.retiring = true
+			fenced = append(fenced, w)
+		}
 	}
-	w.retiring = true
-	instance := w.ownerIDLocked().Instance
 	p.mu.Unlock()
-	bounded, cancel := context.WithTimeout(ctx, rebuildStatusTimeout)
-	defer cancel()
-	status, err := w.recoveryInventory(bounded)
-	if err != nil || status.Instance != instance || !status.InventoryKnown || status.Truncated || status.Sessions != 0 || len(status.Inventory) != 0 || !p.functionDone(ctx, w) {
+	empty := make([]bool, len(fenced))
+	var wg sync.WaitGroup
+	for i, w := range fenced {
+		wg.Go(func() {
+			bounded, cancel := context.WithTimeout(ctx, rebuildStatusTimeout)
+			defer cancel()
+			status, err := w.recoveryInventory(bounded)
+			empty[i] = err == nil && status.Instance == p.ownerID(w).Instance && status.InventoryKnown && !status.Truncated && status.Sessions == 0 && len(status.Inventory) == 0
+		})
+	}
+	wg.Wait()
+	done := p.functionsDone(ctx, fenced)
+	for i, w := range fenced {
+		if empty[i] && slices.Contains(done, w) {
+			p.retireWorker(ctx, w)
+			continue
+		}
 		p.mu.Lock()
 		w.retiring = false
 		p.mu.Unlock()
-		return
 	}
-	p.retireWorker(ctx, w)
 }
 
-// functionDone reports that the store holds no work for w and that the request
-// which started w is settled. That is so when its create row has a final
-// outcome, on this worker or on a host, or when its key has expired. Every read
-// failure keeps the worker.
-func (p *Plane) functionDone(ctx context.Context, w *registration) bool {
+// functionsDone returns the workers whose request is settled and for which the
+// store holds no work. A request is settled when its create row has a final
+// outcome, on the function or on a host, or when its key has expired. A read
+// that fails keeps the worker.
+func (p *Plane) functionsDone(ctx context.Context, workers []*registration) []*registration {
+	index, ok := p.store.(sessionstore.MembershipJournal)
+	if !ok || len(workers) == 0 {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, controlRequestTimeout)
 	defer cancel()
-	p.mu.Lock()
-	owner := w.ownerIDLocked()
-	// The key is older than the function, so it expires first.
-	started := w.carrierAdmitUntil.Add(CarrierLifetimeFloor - p.config.CarrierMaxLifetime)
-	p.mu.Unlock()
-	settled := time.Since(started) >= mediaworker.CreateRetryWindow
-	busy := map[string]bool{}
+	settled, busy := map[string]bool{}, map[string]bool{}
 	p.restart.mu.Lock()
 	for _, local := range p.restart.creates {
 		busy[local.intent.Worker] = true
@@ -257,11 +273,11 @@ func (p *Plane) functionDone(ctx context.Context, w *registration) bool {
 	p.restart.mu.Unlock()
 	tenure, err := p.controlLease()
 	if err != nil {
-		return false
+		return nil
 	}
 	records, err := p.restart.store.ControlRecords(ctx, tenure)
 	if err != nil {
-		return false
+		return nil
 	}
 	for key, row := range records {
 		if !strings.HasPrefix(key, "create:") {
@@ -269,31 +285,37 @@ func (p *Plane) functionDone(ctx context.Context, w *registration) bool {
 		}
 		var intent createIntent
 		if json.Unmarshal(row, &intent) != nil {
-			return false
+			return nil
 		}
 		if !createRowFinished(intent.Disposition) {
 			busy[intent.Worker] = true
-		} else if intent.Wake != nil && p.launcher.name(*intent.Wake) == w.name {
-			settled = true
+		} else if intent.Wake != nil {
+			settled[p.launcher.name(*intent.Wake)] = true
 		}
 	}
-	if !settled {
-		return false
-	}
-	index, ok := p.store.(sessionstore.MembershipJournal)
-	if !ok {
-		return false
-	}
-	leases, err := p.store.ListByWorker(ctx, owner)
-	if err != nil || len(leases) != 0 {
-		return false
-	}
-	claims, err := index.CreateRecoveryClaims(ctx, owner)
-	if err != nil || len(claims) != 0 {
-		return false
+	var done []*registration
+	for _, w := range workers {
+		p.mu.Lock()
+		owner := w.ownerIDLocked()
+		// The key is older than the function, so it expires first.
+		started := w.carrierAdmitUntil.Add(CarrierLifetimeFloor - p.config.CarrierMaxLifetime)
+		p.mu.Unlock()
+		if !settled[w.name] && time.Since(started) < mediaworker.CreateRetryWindow {
+			continue
+		}
+		if leases, err := p.store.ListByWorker(ctx, owner); err != nil || len(leases) != 0 {
+			continue
+		}
+		if claims, err := index.CreateRecoveryClaims(ctx, owner); err != nil || len(claims) != 0 {
+			continue
+		}
+		done = append(done, w)
 	}
 	// An operation that moves a claim journals it first, so read this last.
-	return p.addIntentWorkers(ctx, busy) == nil && !busy[w.name]
+	if p.addIntentWorkers(ctx, busy) != nil {
+		return nil
+	}
+	return slices.DeleteFunc(done, func(w *registration) bool { return busy[w.name] })
 }
 
 // addIntentWorkers adds each worker that an operation in progress names.

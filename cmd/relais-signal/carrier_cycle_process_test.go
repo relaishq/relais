@@ -159,7 +159,7 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 
 		mediaCtx, stopMedia := context.WithCancel(d.ctx)
 		media := make(chan error, 1)
-		go func() { media <- call.SendMedia(mediaCtx, time.Minute) }()
+		go func() { media <- call.SendMedia(mediaCtx, 2*time.Minute) }() // longer than both waits below
 		require.Eventually(t, func() bool {
 			_, at, err := store.Carrier(d.ctx, call.SessionID())
 			if err != nil || at.Slot != d.slot || at.Pending != "" {

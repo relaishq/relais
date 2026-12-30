@@ -172,7 +172,14 @@ func (s *RelayWorkerRegistry) Registered() int { return len(s.registered) }
 // the acknowledgement so retirement can revoke the exact instance afterwards.
 func (p *Plane) enrollLeg(ctx context.Context, w *registration, r interface {
 	RegisterOwner(context.Context, sessionstore.OwnerID, netip.AddrPort) error
-}, status *relay.RelayStatus) error {
+}, status *relay.RelayStatus) (err error) {
+	defer func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if err != nil && p.workers[w.name] != w {
+			err = relayAdmissionWait(err) // it retired or changed meanwhile
+		}
+	}()
 	if remote, ok := r.(*RemoteRelay); ok {
 		pinned, err := remote.pinRoute(ctx, p, status)
 		if err != nil {
@@ -180,12 +187,12 @@ func (p *Plane) enrollLeg(ctx context.Context, w *registration, r interface {
 		}
 		r = pinned
 	}
-	if p.workerUsesLink(w.name, w.worker) {
+	if entry := p.workerEntry(w.name, w.worker); entry != nil {
 		remote, ok := r.(*RemoteRelay)
 		if !ok {
 			return ErrNotReady
 		}
-		return p.links.enroll(ctx, w, remote)
+		return p.links.enroll(ctx, entry, w, remote)
 	}
 	w.legMu.Lock()
 	defer w.legMu.Unlock()
@@ -200,8 +207,7 @@ func (p *Plane) enrollLeg(ctx context.Context, w *registration, r interface {
 }
 
 // enroll issues the first relay token on the already authenticated command stream.
-func (l *WorkerLinks) enroll(ctx context.Context, w *registration, target *RemoteRelay) error {
-	e := l.entry(w.name)
+func (l *WorkerLinks) enroll(ctx context.Context, e *linkEntry, w *registration, target *RemoteRelay) error {
 	select {
 	case e.admission <- struct{}{}:
 		defer func() { <-e.admission }()

@@ -35,6 +35,9 @@ func (p *Plane) remoteHeartbeat(ctx context.Context, name string, req HeartbeatR
 		// Retirement fences intake, not independent evidence of liveness.
 		worker.observation.recordHeartbeat(time.Now())
 	}
+	if link && worker.retiring && !worker.observation.dead && worker.processInstanceLocked() == req.Instance {
+		worker.observation.recordHeartbeat(time.Now()) // likewise for a function worker
+	}
 	p.mu.Unlock()
 	if waking {
 		return p.wakeHeartbeat(ctx, worker, req)

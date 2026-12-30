@@ -2,16 +2,19 @@ package controlplane
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pion/turn/v5"
 	"github.com/relaishq/relais/internal/workerlink"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
@@ -25,6 +28,7 @@ type retireRig struct {
 	wrap   func(http.Handler) http.Handler
 	worker *mediaworker.Worker // of the last launch
 	exited chan struct{}       // one value for each function that ended
+	stop   context.CancelFunc  // ends every function process
 }
 
 func newRetireRig(t *testing.T, store carrierTestStore) *retireRig {
@@ -32,6 +36,7 @@ func newRetireRig(t *testing.T, store carrierTestStore) *retireRig {
 	creds, server, _ := localColdTURN(t)
 	r := &retireRig{turn: server, exited: make(chan struct{}, 4)}
 	ctx, stop := context.WithCancel(t.Context())
+	r.stop = stop
 	r.admissionRig = newFunctionRig(t, store, creds, fakeFunctionInvoker(func(_ context.Context, in FunctionInvocation) error {
 		addr := netip.MustParseAddrPort("127.0.0.1:1")
 		w, err := mediaworker.New(mediaworker.Config{Name: in.Name, StoreProfile: true, FunctionStartedAt: in.StartedAt.Add(-r.age), ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
@@ -236,6 +241,16 @@ func TestFunctionRetirementWaitsForUnresolvedWork(t *testing.T) {
 	store := &unresolvedStore{Memory: sessionstore.NewMemory()}
 	r := newRetireRig(t, store)
 	r.age = mediaworker.CreateRetryWindow
+	var unread atomic.Bool
+	r.wrap = func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if unread.Load() && req.URL.Path == "/status" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			next.ServeHTTP(w, req)
+		})
+	}
 	in, key := r.reserve(t)
 	w := r.launch(t, in)
 	r.endLaunches()
@@ -252,6 +267,9 @@ func TestFunctionRetirementWaitsForUnresolvedWork(t *testing.T) {
 	store.claims, store.intents = nil, []sessionstore.ControlIntent{{Candidate: &sessionstore.Lease{SessionID: "s", Worker: owner}}}
 	r.requireKept(t, "a move names it")
 	store.intents = nil
+	unread.Store(true)
+	r.requireKept(t, "its own report is missing")
+	unread.Store(false)
 	r.p.mu.Lock()
 	admit := w.carrierAdmitUntil
 	w.carrierAdmitUntil = time.Time{}
@@ -267,25 +285,115 @@ func TestFunctionRetirementWaitsForUnresolvedWork(t *testing.T) {
 type failingWorkerDelete struct {
 	*sessionstore.Memory
 	failures int
+	lost     func() // runs after a lost reply
 }
 
 func (s *failingWorkerDelete) DeleteWorkerRegistration(ctx context.Context, lease sessionstore.ControlLease, name string) error {
 	if s.failures > 0 {
 		s.failures--
+		if s.lost != nil {
+			s.lost()
+		}
 		return errors.Join(errors.New("reply lost"), s.Memory.DeleteWorkerRegistration(ctx, lease, name))
 	}
 	return s.Memory.DeleteWorkerRegistration(ctx, lease, name)
 }
 
+// The real detector runs here. Its 400 ms death limit is shorter than the 1.5 s
+// between two retirement passes, and the ordinary grace is 2 min.
 func TestFunctionRetirementSurvivesLostReply(t *testing.T) {
-	store := &failingWorkerDelete{Memory: sessionstore.NewMemory(), failures: 1}
+	for _, stops := range []bool{false, true} {
+		t.Run(map[bool]string{false: "worker lives", true: "worker stops"}[stops], func(t *testing.T) {
+			store := &failingWorkerDelete{Memory: sessionstore.NewMemory(), failures: 1}
+			r := newRetireRig(t, store)
+			r.age = mediaworker.CreateRetryWindow
+			in, _ := r.reserve(t)
+			r.launch(t, in)
+			r.endLaunches()
+			if stops {
+				store.lost = r.stop
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			detector := make(chan error, 1)
+			go func() { detector <- r.p.Run(ctx) }()
+			require.Eventually(t, func() bool { return r.function() == nil }, 8*time.Second, 10*time.Millisecond, "control kept the function")
+			select {
+			case <-r.exited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the function process did not exit")
+			}
+			cancel()
+			require.NoError(t, <-detector)
+			require.Zero(t, store.failures)
+			deaths := map[bool]uint64{true: 1}[stops]
+			require.Equal(t, deaths, r.p.metrics.detections.Load(), "only a stopped worker is dead")
+			r.p.mu.Lock()
+			defer r.p.mu.Unlock()
+			require.Empty(t, r.p.recentTakeovers(), "the death had nothing to recover")
+		})
+	}
+}
+
+// countingStore counts the complete reads of the control records.
+type countingStore struct {
+	*sessionstore.Memory
+	records atomic.Int32
+}
+
+func (s *countingStore) ControlRecords(ctx context.Context, lease sessionstore.ControlLease) (map[string]json.RawMessage, error) {
+	s.records.Add(1)
+	return s.Memory.ControlRecords(ctx, lease)
+}
+
+func TestFunctionRetirementSharesReads(t *testing.T) {
+	store := &countingStore{Memory: sessionstore.NewMemory()}
 	r := newRetireRig(t, store)
 	r.age = mediaworker.CreateRetryWindow
-	in, _ := r.reserve(t)
-	r.launch(t, in)
+	for range 3 {
+		in, _ := r.reserve(t)
+		r.launch(t, in)
+	}
 	r.endLaunches()
-	r.requireRetired(t)
-	require.Zero(t, store.failures)
+	store.records.Store(0)
+	r.p.retireFunctions(t.Context())
+	require.Nil(t, r.function())
+	require.EqualValues(t, 2, store.records.Load(), "one read before the fences and one after them")
+}
+
+// Relay admission and a worker's wake can find the command link just before
+// retirement removes it.
+func TestLinkRemovalDuringAdmission(t *testing.T) {
+	r := newRetireRig(t, sessionstore.NewMemory())
+	in, _ := r.reserve(t)
+	w := r.launch(t, in)
+	entry := r.links.entry(w.name)
+	r.p.mu.Lock()
+	delete(r.p.workers, w.name)
+	r.p.mu.Unlock()
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			r.links.removeEntry(w.name, entry)
+			r.links.entriesMu.Lock()
+			r.links.entries[w.name] = entry
+			r.links.entriesMu.Unlock()
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	status := &relay.RelayStatus{Instance: "relay"}
+	for range 20000 {
+		err := r.p.enrollLeg(t.Context(), w, r.links.relay, status)
+		require.ErrorIs(t, err, ErrNotReady)
+		require.ErrorIs(t, err, errRelayAdmissionWaiting, "a retired worker is no relay fault")
+		_, err = r.p.wakeHeartbeat(t.Context(), w, HeartbeatRequest{})
+		require.Error(t, err)
+	}
 }
 
 // A linked worker process that still has a session ignores function_gone. Its

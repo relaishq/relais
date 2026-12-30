@@ -667,9 +667,18 @@ func (w *registration) processInstanceLocked() string {
 }
 
 func (p *Plane) workerUsesLink(name string, worker Worker) bool {
+	return p.workerEntry(name, worker) != nil
+}
+
+// workerEntry returns the link entry that serves worker, or nil. Retirement can
+// remove the entry at any time, so use this one result and do not look it up
+// again.
+func (p *Plane) workerEntry(name string, worker Worker) *linkEntry {
 	if p.links == nil {
-		return false
+		return nil
 	}
-	entry := p.links.entry(name)
-	return entry != nil && entry.remote == worker
+	if entry := p.links.entry(name); entry != nil && entry.remote == worker {
+		return entry
+	}
+	return nil
 }

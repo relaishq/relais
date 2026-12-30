@@ -175,9 +175,9 @@ type workerWakeChallenge struct {
 func (p *Plane) wakeHeartbeat(ctx context.Context, w *registration, req HeartbeatRequest) (HeartbeatReply, error) {
 	// Keep the hello, leg token and command peer fixed through the status
 	// challenge and publication. Link admissions use this same lock order.
-	link := p.workerUsesLink(w.name, w.worker)
+	entry := p.workerEntry(w.name, w.worker)
+	link := entry != nil
 	if link {
-		entry := p.links.entry(w.name)
 		select {
 		case entry.admission <- struct{}{}:
 			defer func() { <-entry.admission }()
