@@ -239,7 +239,7 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 		relayURL, relaySlot = "r1="+relayURL, []string{"-relay-slot=r1", "-relay-lease=r1"}
 		coldEnv = []string{"RELAIS_TURN_SHARED_SECRET=" + carrierSecret, "RELAIS_RELAY_LEG=" + relayLeg, "RELAIS_RELAY_MEDIA=" + relayMedia, "RELAIS_WORKER_MEDIA=127.0.0.1:0"}
 		coldArgs = []string{"-cold-carrier-worker=function", "-cold-carrier-server=" + carrier.addr, "-cold-carrier-process=" + bin("relais-worker"),
-			"-cold-carrier-max-lifetime=" + carrierLifetime.String(), "-worker-retirement-grace=5s"}
+			"-cold-carrier-max-lifetime=" + carrierLifetime.String()}
 	}
 	relayStop := "relais-relay-stop@" + d.slot + ".service"
 	relay := func(name string, extra ...string) *idleUnit {

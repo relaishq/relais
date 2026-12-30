@@ -175,6 +175,11 @@ the worker's link admission while it deletes the record. A later link joins as a
 worker, as after ordinary retirement. A function worker without a pending
 launch is told that its function is gone.
 
+A connected function worker does not wait for that grace. Control retires it when
+its request is settled and nothing names it. [ADR 0018](../adr/0018-turn-cold-carrier.md)
+lists the checks. The idle proof refuses every registered function worker, so
+this retirement comes before the idle proposal.
+
 `TestUnregisteredWakeCreateSettlesAfterAbsenceWindow` and
 `TestUnlinkedWorkerRecordRetiresAndRelinks` cover the window, the record
 retirement, the idle proof and a later link on both stores.

@@ -157,8 +157,9 @@ func (w *registration) lastControlContact() time.Time {
 }
 
 func (p *Plane) mayRetireLocked(w *registration) bool {
-	return p.workers[w.name] == w && w.observation.idle == nil && !p.fixedWorkers[w.name] && w.observation.canReplace(w.reserved) && p.settledLocked(w) &&
-		time.Since(w.lastControlContact()) >= max(p.config.DeadAfter, p.config.RetirementGrace)
+	return p.workers[w.name] == w && w.observation.idle == nil && !p.fixedWorkers[w.name] && p.settledLocked(w) &&
+		(w.retiring && p.functionIdleLocked(w) || w.observation.canReplace(w.reserved) &&
+			time.Since(w.lastControlContact()) >= max(p.config.DeadAfter, p.config.RetirementGrace))
 }
 
 func (p *Plane) retireDynamicWorkers(ctx context.Context) {
@@ -177,6 +178,138 @@ func (p *Plane) retireDynamicWorkers(ctx context.Context) {
 		p.retireWorker(ctx, w)
 	}
 	p.retireUnlinkedWorkers(ctx)
+	p.retireFunctions(ctx)
+}
+
+// functionIdleLocked reports a connected function worker of the launcher that
+// holds nothing in this control. Only the store and the worker can say that its
+// work is done.
+func (p *Plane) functionIdleLocked(w *registration) bool {
+	o := &w.observation
+	return p.launcher != nil && p.launcher.ownsName(w.name) && p.workers[w.name] == w && p.settledLocked(w) && len(w.createKeys) == 0 &&
+		!w.carrierAdmitUntil.IsZero() && o.idle == nil && o.rejoinedIdle == nil && !o.dead && !o.recovering && !o.linkDown && !w.previousAddr.IsValid() && !w.rebindTarget.IsValid()
+}
+
+// retireFunctions ends each function worker whose one request can no longer use
+// it. The worker then exits on the function_gone answer to its next link. Its
+// lifetime remains the last resort.
+func (p *Plane) retireFunctions(ctx context.Context) {
+	if p.launcher == nil || p.restart == nil {
+		return
+	}
+	p.mu.Lock()
+	var idle []*registration
+	for _, w := range p.workers {
+		if !w.retiring && p.functionIdleLocked(w) && !p.launcher.expected(w.name) {
+			idle = append(idle, w)
+		}
+	}
+	p.mu.Unlock()
+	for _, w := range idle {
+		// Do not fence a worker that its request can still use.
+		if p.functionDone(ctx, w) {
+			p.retireFunction(ctx, w)
+		}
+	}
+}
+
+// retireFunction fences w against placement, which reserves it under the same
+// lock, and then reads its work again. Work that arrived first keeps the worker.
+func (p *Plane) retireFunction(ctx context.Context, w *registration) {
+	p.mu.Lock()
+	if w.retiring || !p.functionIdleLocked(w) {
+		p.mu.Unlock()
+		return
+	}
+	w.retiring = true
+	instance := w.ownerIDLocked().Instance
+	p.mu.Unlock()
+	bounded, cancel := context.WithTimeout(ctx, rebuildStatusTimeout)
+	defer cancel()
+	status, err := w.recoveryInventory(bounded)
+	if err != nil || status.Instance != instance || !status.InventoryKnown || status.Truncated || status.Sessions != 0 || len(status.Inventory) != 0 || !p.functionDone(ctx, w) {
+		p.mu.Lock()
+		w.retiring = false
+		p.mu.Unlock()
+		return
+	}
+	p.retireWorker(ctx, w)
+}
+
+// functionDone reports that the store holds no work for w and that the request
+// which started w is settled. That is so when its create row has a final
+// outcome, on this worker or on a host, or when its key has expired. Every read
+// failure keeps the worker.
+func (p *Plane) functionDone(ctx context.Context, w *registration) bool {
+	ctx, cancel := context.WithTimeout(ctx, controlRequestTimeout)
+	defer cancel()
+	p.mu.Lock()
+	owner := w.ownerIDLocked()
+	// The key is older than the function, so it expires first.
+	started := w.carrierAdmitUntil.Add(CarrierLifetimeFloor - p.config.CarrierMaxLifetime)
+	p.mu.Unlock()
+	settled := time.Since(started) >= mediaworker.CreateRetryWindow
+	busy := map[string]bool{}
+	p.restart.mu.Lock()
+	for _, local := range p.restart.creates {
+		busy[local.intent.Worker] = true
+	}
+	p.restart.mu.Unlock()
+	tenure, err := p.controlLease()
+	if err != nil {
+		return false
+	}
+	records, err := p.restart.store.ControlRecords(ctx, tenure)
+	if err != nil {
+		return false
+	}
+	for key, row := range records {
+		if !strings.HasPrefix(key, "create:") {
+			continue
+		}
+		var intent createIntent
+		if json.Unmarshal(row, &intent) != nil {
+			return false
+		}
+		if !createRowFinished(intent.Disposition) {
+			busy[intent.Worker] = true
+		} else if intent.Wake != nil && p.launcher.name(*intent.Wake) == w.name {
+			settled = true
+		}
+	}
+	if !settled {
+		return false
+	}
+	index, ok := p.store.(sessionstore.MembershipJournal)
+	if !ok {
+		return false
+	}
+	leases, err := p.store.ListByWorker(ctx, owner)
+	if err != nil || len(leases) != 0 {
+		return false
+	}
+	claims, err := index.CreateRecoveryClaims(ctx, owner)
+	if err != nil || len(claims) != 0 {
+		return false
+	}
+	// An operation that moves a claim journals it first, so read this last.
+	return p.addIntentWorkers(ctx, busy) == nil && !busy[w.name]
+}
+
+// addIntentWorkers adds each worker that an operation in progress names.
+func (p *Plane) addIntentWorkers(ctx context.Context, busy map[string]bool) error {
+	intents, err := p.restart.store.ControlIntents(ctx)
+	if err != nil {
+		return err
+	}
+	for _, op := range intents {
+		for _, ref := range []*sessionstore.Lease{&op.Lease, op.TransferSource, op.Candidate} {
+			if ref != nil {
+				busy[ref.Worker.Name] = true
+			}
+		}
+	}
+	return nil
 }
 
 // retireUnlinkedWorkers removes the saved record of a dynamic dial-out worker
@@ -247,16 +380,8 @@ func (p *Plane) retireUnlinkedWorkers(ctx context.Context) {
 	if len(due) == 0 {
 		return
 	}
-	intents, err := p.restart.store.ControlIntents(ctx)
-	if err != nil {
+	if err := p.addIntentWorkers(ctx, busy); err != nil {
 		return
-	}
-	for _, op := range intents {
-		for _, ref := range []*sessionstore.Lease{&op.Lease, op.TransferSource, op.Candidate} {
-			if ref != nil {
-				busy[ref.Worker.Name] = true
-			}
-		}
 	}
 	// The complete index read refuses on an unreadable or recent uncommitted
 	// entry, so a claim still in flight also keeps the record.
