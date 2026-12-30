@@ -204,7 +204,7 @@ func TestRelayFaultShowsBesideWaitingWorker(t *testing.T) {
 	rig.p.workers["broken"] = &registration{name: "broken", worker: &RemoteWorker{}}
 	rig.p.mu.Unlock()
 	registry := &RelayWorkerRegistry{Slot: "r1"}
-	require.Error(t, registry.Sync(t.Context(), rig.p, rig.links.relay))
+	require.ErrorIs(t, registry.Sync(t.Context(), rig.p, rig.links.relay), ErrNotReady, "the relay loop polls fast for the waiting worker")
 	fault := func() string {
 		rig.p.mu.Lock()
 		defer rig.p.mu.Unlock()

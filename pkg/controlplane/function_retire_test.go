@@ -200,7 +200,11 @@ func TestFunctionRetirementRacesCreate(t *testing.T) {
 		in, key := r.reserve(t)
 		done := make(chan error, 1)
 		go func() { _, err := r.p.publicCreate(t.Context(), key, in); done <- err }()
-		<-entered
+		select {
+		case <-entered:
+		case err := <-done:
+			t.Fatalf("the create did not reach the worker: %v", err)
+		}
 		r.endLaunches()
 		r.requireKept(t, "a create is in progress")
 		w := r.function()
@@ -520,14 +524,19 @@ func TestFunctionRetirementOutlivesSlowReads(t *testing.T) {
 	require.Nil(t, r.function())
 }
 
-// countingStore counts the complete reads of the control records.
+type countedRead struct{}
+
+// countingStore counts the complete reads of the control records that a context
+// with a countedRead asks for. A retired worker links again and reads them too.
 type countingStore struct {
 	*sessionstore.Memory
 	records atomic.Int32
 }
 
 func (s *countingStore) ControlRecords(ctx context.Context, lease sessionstore.ControlLease) (map[string]json.RawMessage, error) {
-	s.records.Add(1)
+	if ctx.Value(countedRead{}) != nil {
+		s.records.Add(1)
+	}
 	return s.Memory.ControlRecords(ctx, lease)
 }
 
@@ -540,8 +549,7 @@ func TestFunctionRetirementSharesReads(t *testing.T) {
 		r.launch(t, in)
 	}
 	r.endLaunches()
-	store.records.Store(0)
-	r.p.retireFunctions(t.Context())
+	r.p.retireFunctions(context.WithValue(t.Context(), countedRead{}, true))
 	require.Nil(t, r.function())
 	require.EqualValues(t, 2, store.records.Load(), "one read before the fences and one after them")
 }

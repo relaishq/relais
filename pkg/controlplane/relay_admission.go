@@ -346,6 +346,9 @@ func (p *Plane) syncRelaySlot(ctx context.Context, id string, remote interface {
 		p.relayPlacement.Unlock()
 	}
 	// Real faults remain visible even when another pair is waiting.
+	if failures != nil && waiting {
+		return errors.Join(failures, ErrNotReady) // which keeps the caller polling fast
+	}
 	if failures != nil {
 		return failures
 	}
