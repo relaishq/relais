@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -21,48 +22,65 @@ import (
 
 // The signal frontend retries no-target with the same undispatched reservation.
 func TestFunctionLauncherFailureWaitsForHost(t *testing.T) {
-	forCarrierStores(t, func(t *testing.T, store carrierTestStore) {
-		p := New(&fakeRelay{}, store)
-		authorizeLongControl(t, p)
-		credentials, _, allocations := localColdTURN(t)
-		p.ConfigureWorkerRegistration(fixtureCredential, false)
-		p.config.CarrierCredentials, p.config.CarrierWorker = credentials, "function"
-		calls := 0
-		require.NoError(t, p.ConfigureFunctionLauncher(fakeFunctionInvoker(func(context.Context, FunctionInvocation) error {
-			calls++
-			return errors.New("failed to start process")
-		})))
-		in := eligibleColdInput(t)
-		key := mediaworker.NewCreateKey()
-		res, err := store.ReserveWake(t.Context(), in.WakeRequest(key), 10*time.Second)
-		require.NoError(t, err)
-		in.Wake = &res
+	forCarrierStores(t, func(t *testing.T, store carrierTestStore) { testFunctionLauncherFailure(t, store, false) })
+}
+
+// After an idle stop the same request waits for the host behind its markers.
+func TestFunctionLauncherFailureAfterIdleStop(t *testing.T) {
+	forCarrierStores(t, func(t *testing.T, store carrierTestStore) { testFunctionLauncherFailure(t, store, true) })
+}
+
+func testFunctionLauncherFailure(t *testing.T, store carrierTestStore, stopped bool) {
+	p := New(&fakeRelay{}, store)
+	authorizeLongControl(t, p)
+	rejoined := func() {}
+	if stopped {
+		rejoined = leaveRetirementMarkers(t, p)
+	}
+	credentials, _, allocations := localColdTURN(t)
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
+	p.config.CarrierCredentials, p.config.CarrierWorker = credentials, "function"
+	calls := 0
+	require.NoError(t, p.ConfigureFunctionLauncher(fakeFunctionInvoker(func(context.Context, FunctionInvocation) error {
+		calls++
+		return errors.New("failed to start process")
+	})))
+	in := eligibleColdInput(t)
+	key := mediaworker.NewCreateKey()
+	res, err := store.ReserveWake(t.Context(), in.WakeRequest(key), 10*time.Second)
+	require.NoError(t, err)
+	in.Wake = &res
+	_, err = p.publicCreate(t.Context(), key, in)
+	require.ErrorIs(t, err, ErrNoTarget)
+	pending, err := store.PendingWakes(t.Context(), p.restart.guard.Load().lease)
+	require.NoError(t, err)
+	require.Equal(t, []sessionstore.WakeReservation{res}, pending)
+	_, err = p.publicCreate(t.Context(), key, in)
+	require.ErrorIs(t, err, ErrNoTarget)
+	host, _ := newWakeCreateWorker(t, store)
+	server := httptest.NewServer(host.PrivateHandler())
+	t.Cleanup(server.Close)
+	require.NoError(t, p.register("a", host.LocalAddr(), &RemoteWorker{URL: server.URL, Client: server.Client()}, host.OwnerID().Instance, true))
+	// The arriving host can be full. Keep this wake while waiting for a slot.
+	p.config.WorkerCallCap = 1
+	busy, err := p.pickCapacity(t.Context(), "a", nil, false, "")
+	require.NoError(t, err)
+	_, err = p.publicCreate(t.Context(), key, in)
+	require.ErrorIs(t, err, ErrNoTarget)
+	p.unreserve(busy)
+	if stopped {
 		_, err = p.publicCreate(t.Context(), key, in)
-		require.ErrorIs(t, err, ErrNoTarget)
-		pending, err := store.PendingWakes(t.Context(), p.restart.guard.Load().lease)
-		require.NoError(t, err)
-		require.Equal(t, []sessionstore.WakeReservation{res}, pending)
-		_, err = p.publicCreate(t.Context(), key, in)
-		require.ErrorIs(t, err, ErrNoTarget)
-		host, _ := newWakeCreateWorker(t, store)
-		server := httptest.NewServer(host.PrivateHandler())
-		t.Cleanup(server.Close)
-		require.NoError(t, p.register("a", host.LocalAddr(), &RemoteWorker{URL: server.URL, Client: server.Client()}, host.OwnerID().Instance, true))
-		// The arriving host can be full. Keep this wake while waiting for a slot.
-		p.config.WorkerCallCap = 1
-		busy, err := p.pickCapacity(t.Context(), "a", nil, false, "")
-		require.NoError(t, err)
-		_, err = p.publicCreate(t.Context(), key, in)
-		require.ErrorIs(t, err, ErrNoTarget)
-		p.unreserve(busy)
-		answer, err := p.publicCreate(t.Context(), key, in)
-		require.NoError(t, err)
-		require.NotEmpty(t, answer.ID)
-		require.False(t, sessionstore.IsCarrierCall(answer.ID))
-		require.Equal(t, 1, host.SessionCount())
-		require.Equal(t, 1, calls)
-		require.Zero(t, allocations.count.Load())
-	})
+		require.ErrorIs(t, err, sessionstore.ErrDispatchFenced, "the host's create keeps the ordinary fence")
+		require.Zero(t, host.SessionCount())
+	}
+	rejoined()
+	answer, err := p.publicCreate(t.Context(), key, in)
+	require.NoError(t, err)
+	require.NotEmpty(t, answer.ID)
+	require.False(t, sessionstore.IsCarrierCall(answer.ID))
+	require.Equal(t, 1, host.SessionCount())
+	require.Equal(t, 1, calls)
+	require.Zero(t, allocations.count.Load())
 }
 
 type fakeFunctionInvoker func(context.Context, FunctionInvocation) error
@@ -234,7 +252,47 @@ func newFunctionRig(t *testing.T, store carrierTestStore, creds StaticCarrierCre
 	require.NoError(t, p.ConfigureFunctionLauncher(invoker))
 	require.NoError(t, p.ConfigureRelaySet(t.Context(), []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: rig.links.relay}}))
 	authorizeLongControl(t, p)
+	_, err := p.EnableStoreProfile(t.Context()) // a carrier deployment runs with it
+	require.NoError(t, err)
 	return rig
+}
+
+// A dial-out worker has one relay leg, so it cannot serve two relays.
+func TestDialOutWorkerCannotJoinRelaySet(t *testing.T) {
+	rig := newAdmissionRig(t, nil)
+	require.NoError(t, rig.p.ConfigureRelaySet(t.Context(), relayTestSlots()))
+	_, err := rig.open(t, "A", 1, 0, rig.addr)
+	require.Error(t, err)
+	require.Empty(t, rig.p.workers)
+}
+
+// The media host is off during a cold call. A relay address that accepts and
+// never answers must not use up the function's handshake.
+func TestFunctionJoinsBeforeSilentRelay(t *testing.T) {
+	store := sessionstore.NewMemory()
+	rig := newAdmissionRig(t, nil, store)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	p := rig.p
+	rig.links.relay.URL = "http://" + listener.Addr().String()
+	p.config.CarrierCredentials, p.config.CarrierWorker = StaticCarrierCredentials{}, "a"
+	require.NoError(t, p.ConfigureRelaySet(t.Context(), []RelayBinding{{Slot: mediaworker.RelaySlot{ID: "r1"}, Relay: rig.links.relay}}))
+	authorizeLongControl(t, p)
+	addr := netip.MustParseAddrPort("127.0.0.1:1")
+	worker, err := mediaworker.New(mediaworker.Config{Name: "a", ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = worker.Close() })
+	ctx, stop := context.WithCancel(t.Context())
+	d := &DialOut{Credential: fixtureCredential, Name: "a", URL: rig.server.URL, Worker: worker, Ready: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	t.Cleanup(func() { stop(); <-done })
+	select {
+	case <-d.Ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the function spent its handshake on the powered-off host")
+	}
 }
 
 func TestUnexpectedFunctionCannotRegister(t *testing.T) {
@@ -245,7 +303,7 @@ func TestUnexpectedFunctionCannotRegister(t *testing.T) {
 			return nil
 		}))
 		name := "function-0123456789abcdef0123456789abcdef"
-		status := mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + "unexpected", InventoryKnown: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
+		status := mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + "unexpected", InventoryKnown: true, StoreProfile: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
 		_, err := rig.openWorkerWithStatus(t, name, 1, 0, netip.AddrPort{}, status)
 		require.ErrorIs(t, err, errFunctionGone)
 		rig.p.mu.Lock()

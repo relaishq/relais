@@ -306,7 +306,7 @@ control metric in the last column.
 | `call_lost_relay_lost` | A call was lost with its relay | none | none |
 | `call_lost_relay_change_failed` | A call was lost: the change to another relay did not complete | none | none |
 | `call_lost_other` | A call was lost for a cause without its own class | none | none |
-| `relay_lost` | Control decided a relay slot is lost | none | `relais_control_relay_loss_decisions_total` |
+| `relay_lost` | Control decided a relay slot is lost. A relay that an idle stop ended is not reported | none | `relais_control_relay_loss_decisions_total` |
 | `control_lease_lost` | Control lost its control lease (it expired, or another control took it) and must rebuild | none | none |
 | `control_store_unavailable` | A control lease request to the store failed or timed out; once per outage | none | `relais_control_store_lease_healthy` becomes 0 |
 | `control_store_recovered` | The store acknowledged control's lease again after `control_store_unavailable` | outage duration | `relais_control_store_lease_healthy` becomes 1 |

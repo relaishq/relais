@@ -186,9 +186,9 @@ pinned-modules: ## Download the Go modules of pinned source commits that tests b
 	done
 
 test-unit: pinned-modules ## Run all non-harness tests with the race detector; set RELAIS_TEST_REDIS_ADDR for Redis suites
-	# The slowest packages take about 7 min on a CI runner (operatorgates 418 s,
-	# controlplane 440 s); 10m timed out on slow runners. Keep about 2x headroom.
-	$(GOTEST) -race -v -count=1 -timeout 20m $(filter-out github.com/relaishq/relais/internal/operatorevidence/judge-src,$(UNIT_PKGS))
+	# The slowest packages took 1086 s (cmd/relais-signal) and 708 s (controlplane)
+	# on a CI runner for PR #926. Keep headroom for slow runners.
+	$(GOTEST) -race -v -count=1 -timeout 30m $(filter-out github.com/relaishq/relais/internal/operatorevidence/judge-src,$(UNIT_PKGS))
 	$(MAKE) test-unit-judge
 
 # Before handover: race-test changed packages, packages whose tests read a changed file,
@@ -201,7 +201,7 @@ test-affected: ## Race-test packages a change can break (BASE=origin/main)
 	harness=github.com/relaishq/relais/pkg/callharness; judge=github.com/relaishq/relais/internal/operatorevidence/judge-src; \
 	rest="$$(printf '%s\n' $$pkgs | grep -vx -e "$$harness" -e "$$judge" || true)"; \
 	if [ -z "$$pkgs" ]; then echo "no affected Go packages"; fi; \
-	if [ -n "$$rest" ]; then echo "$$rest"; $(MAKE) pinned-modules; $(GOTEST) -race -count=1 -timeout 20m $$rest; fi; \
+	if [ -n "$$rest" ]; then echo "$$rest"; $(MAKE) pinned-modules; $(GOTEST) -race -count=1 -timeout 30m $$rest; fi; \
 	if printf '%s\n' $$pkgs | grep -qx "$$harness"; then $(MAKE) test-harness-short; fi; \
 	if printf '%s\n' $$pkgs | grep -qx "$$judge"; then $(MAKE) test-unit-judge JUDGE_FLAGS=-short; fi
 

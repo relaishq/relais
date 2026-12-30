@@ -1,11 +1,14 @@
 package mediaworker
 
 import (
+	"context"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/relaishq/relais/internal/iceufrag"
+	"github.com/relaishq/relais/internal/relayleg"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
@@ -147,30 +150,87 @@ func TestCarrierAbortFencesRealWorkerAndRetainsAllocation(t *testing.T) {
 }
 
 func TestCarrierFirstRelayEnrollment(t *testing.T) {
-	for _, carrier := range []bool{false, true} {
-		t.Run(map[bool]string{false: "ordinary", true: "retained_carrier"}[carrier], func(t *testing.T) {
+	for _, first := range []string{"ordinary", "retained_carrier", "unused"} {
+		t.Run(first, func(t *testing.T) {
+			carrier := first == "retained_carrier"
 			ctx := t.Context()
 			w := configuredCarrierTestWorker(t, Config{ListenAddr: "0.0.0.0:0"})
 			w.MarkLinkReady()
 			raw := testOffer(testOfferAttrs{audio: []string{"a=candidate:1 1 udp 100 127.0.0.1 31234 typ host"}})
-			if carrier {
+			call := func() {
 				cfg, _ := localCarrierServer(t, nil)
 				_, _, _, err := w.createCarrierSession(ctx, raw, cfg, netip.Addr.IsLoopback, carrierLoopback)
 				require.NoError(t, err)
-			} else {
+			}
+			if carrier {
+				call()
+			} else if first == "ordinary" {
 				_, _, err := w.CreateSession(ctx, raw)
 				require.NoError(t, err)
 			}
 			slot := RelaySlot{ID: "r1", Leg: w.cfg.Relay.Addr, Public: w.cfg.Relay.PublicAddr}
 			req := RelaySetRequest{Slots: []RelaySlot{slot}, Epochs: map[string]uint64{"r1": 1}}
 			err := w.ConfigureRelays(ctx, req)
-			if !carrier {
+			if first == "ordinary" {
 				require.ErrorIs(t, err, ErrRelayUnsupported)
 				return
 			}
 			require.NoError(t, err)
+			if first == "unused" {
+				call() // a retry of its reservation can still use it
+			}
 			slot.ID = "r2"
 			require.ErrorIs(t, w.ConfigureRelays(ctx, RelaySetRequest{Slots: []RelaySlot{slot}, Epochs: map[string]uint64{"r2": 1}}), ErrRelayUnsupported)
 		})
+	}
+}
+
+// After an idle stop, control cuts the stopped relay off at a new function
+// worker before that worker's first enrollment (#924).
+func TestCarrierRelayCutoffKeepsEnrollmentLeg(t *testing.T) {
+	ctx := t.Context()
+	leg := listenTestUDP(t)
+	addr := udpAddrPort(leg.LocalAddr())
+	w, err := New(Config{Name: "cold", ListenAddr: "0.0.0.0:0", Relay: &RelayConfig{Addr: addr, PublicAddr: addr, Owners: sessionstore.NewMemory(), DialOut: true}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	w.MarkLinkReady()
+	turn, _ := localCarrierServer(t, nil)
+	raw := testOffer(testOfferAttrs{audio: []string{"a=candidate:1 1 udp 100 127.0.0.1 31234 typ host"}})
+	_, _, _, err = w.createCarrierSession(ctx, raw, turn, netip.Addr.IsLoopback, carrierLoopback)
+	require.NoError(t, err)
+	go func() { // the relay answers each signed hello
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := leg.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			if kind, token, _, ok := relayleg.ParseBinding(buf[:n]); ok && kind == relayleg.Hello {
+				_, _ = leg.WriteToUDPAddrPort(relayleg.Binding(relayleg.Observed, token, from), from)
+			}
+		}
+	}()
+	caller := netip.MustParseAddrPort("192.0.2.9:4567")
+	enroll := func(epoch uint64) error {
+		return w.ConfigureRelays(ctx, relayEnrollment([]RelaySlot{{ID: "r1", Leg: addr, Public: addr}}, epoch))
+	}
+	bind := func(token string) error {
+		bounded, stop := context.WithTimeout(ctx, 2*time.Second)
+		defer stop()
+		_, err := w.BindRelay(bounded, token)
+		return err
+	}
+	// The second round cuts off an enrolled relay.
+	for i, token := range []string{strings.Repeat("a1", 16), strings.Repeat("b2", 16)} {
+		epoch := uint64(i + 1)
+		require.NoError(t, w.ConfigureRelays(ctx, RelaySetRequest{Cutoffs: map[string]uint64{"r1": epoch}}))
+		_, err = w.sendVia([]byte{0x80, 111}, caller, addr)
+		require.ErrorIs(t, err, ErrRelayUnsupported, "a cut off leg carries no media")
+		require.NoError(t, bind(token), "the returning relay must be able to enroll again")
+		require.ErrorIs(t, enroll(epoch), ErrRelayUnsupported, "the cut off tenure stays refused")
+		require.NoError(t, enroll(epoch+1))
+		_, err = w.sendVia([]byte{0x80, 111}, caller, addr)
+		require.NoError(t, err)
 	}
 }

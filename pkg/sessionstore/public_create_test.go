@@ -113,7 +113,7 @@ func TestWarmFinalDecisionSurvivesLateWorkerFinish(t *testing.T) {
 		require.NoError(t, store.BeginWakeCreate(ctx, lease, warm, "binding", prior))
 		require.NoError(t, store.AdvancePublicCreate(ctx, lease, warm, prior, answered, true, "SDP", time.Now().Add(time.Minute)))
 		require.Error(t, store.FinishWakeCreate(ctx, lease, warm, refused))
-		record, _, err := store.CreateRecord(ctx, lease, warm.RequestID, "")
+		record, _, err := store.CreateRecord(ctx, lease, warm.RequestID, "", false)
 		require.NoError(t, err)
 		require.Equal(t, answered, record)
 	})

@@ -318,6 +318,31 @@ func TestRelayMetricsCountLossDecisionOnce(t *testing.T) {
 	require.Zero(t, losses("r2"))
 }
 
+// An idle stop ends its relay on purpose. The next control still cuts that
+// tenure off, but reports no loss (#924). A later tenure can be lost before any
+// worker joins it, while the marker of the stopped one remains.
+func TestIdleStoppedRelayIsNoLoss(t *testing.T) {
+	p, _, _, _ := relayFailurePlane(t, sessionstore.NewMemory())
+	stopRelayRecoveries(t, p)
+	authorizeLongControl(t, p)
+	p.config.IdleQuietInterval = time.Minute
+	leaveRetirementMarkers(t, p) // names epoch 1 of r1
+	var decided time.Time
+	for _, loss := range []struct {
+		epoch uint64
+		count float64
+	}{{1, 0}, {2, 1}, {2, 1}} {
+		require.NoError(t, p.loseRelay(t.Context(), "r1", loss.epoch))
+		b := p.relaySet["r1"]
+		require.True(t, b.cutoffDone)
+		require.Equal(t, loss.count, relayMetric(t, p, "relais_control_relay_loss_decisions_total", map[string]string{"slot": "r1"}))
+		if decided.IsZero() {
+			decided = b.lostAt
+		}
+		require.Equal(t, decided, b.lostAt, "calls keep the recovery limit of the first decision")
+	}
+}
+
 // Profiles without a relay set expose no relay series.
 func TestRelayMetricsAbsentWithoutRelaySet(t *testing.T) {
 	p := New(&fakeRelay{}, sessionstore.NewMemory())

@@ -438,7 +438,7 @@ func TestUnlinkedFunctionWorkerIsToldGone(t *testing.T) {
 		saved, err := p.linkRecord(ctx, name)
 		require.NoError(t, err)
 		require.Empty(t, saved.Instance, "the record retired")
-		status := mediaworker.WorkerStatus{Instance: instance, InventoryKnown: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
+		status := mediaworker.WorkerStatus{Instance: instance, InventoryKnown: true, StoreProfile: true, CarrierCapable: true, CarrierWorkerAge: time.Second}
 		_, err = rig.openWorkerWithStatus(t, name, 2, 0, netip.AddrPort{}, status)
 		require.ErrorIs(t, err, errFunctionGone)
 		p.mu.Lock()

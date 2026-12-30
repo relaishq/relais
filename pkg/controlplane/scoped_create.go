@@ -102,7 +102,7 @@ func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInp
 		return lease, nil, ErrNotReady
 	}
 	binding := in.binding()
-	data, wake, err := store.CreateRecord(ctx, lease, key, binding)
+	data, wake, err := store.CreateRecord(ctx, lease, key, binding, p.carrierOffered(*in))
 	if errors.Is(err, sessionstore.ErrDispatchFenced) {
 		return lease, nil, p.waitForRetirement(ctx, lease, key, *in)
 	}
@@ -311,7 +311,7 @@ func (p *Plane) putCreateIntent(ctx context.Context, lease sessionstore.ControlL
 		prior.Disposition = ""
 		err := p.advancePublic(ctx, prior, intent, true, "")
 		if err != nil {
-			stored, _, readErr := p.store.(sessionstore.PublicCreateStore).CreateRecord(ctx, lease, key, "")
+			stored, _, readErr := p.store.(sessionstore.PublicCreateStore).CreateRecord(ctx, lease, key, "", false)
 			if readErr == nil && bytes.Equal(stored, data) {
 				return nil
 			}
@@ -502,7 +502,7 @@ func (p *Plane) loadCreateIntent(ctx context.Context, guard sessionstore.Control
 	var data json.RawMessage
 	var err error
 	if store, ok := p.store.(sessionstore.PublicCreateStore); ok {
-		data, _, err = store.CreateRecord(ctx, guard, key, "")
+		data, _, err = store.CreateRecord(ctx, guard, key, "", false)
 	} else {
 		var rows map[string]json.RawMessage
 		rows, err = p.restart.store.ControlRecords(ctx, guard)

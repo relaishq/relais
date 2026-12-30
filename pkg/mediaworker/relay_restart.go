@@ -196,7 +196,7 @@ func (w *Worker) ConfigureRelays(ctx context.Context, req RelaySetRequest) error
 			}
 		}
 	}
-	if w.cfg.Relay.DialOut && (len(req.Slots) > 1 || len(req.Slots) == 1 && req.Slots[0].Leg != c.relay || w.relaySlots == nil && len(w.sessions) == 0) {
+	if w.cfg.Relay.DialOut && (len(req.Slots) > 1 || len(req.Slots) == 1 && req.Slots[0].Leg != c.relay) {
 		w.mu.Unlock()
 		return ErrRelayUnsupported
 	}

@@ -54,6 +54,7 @@ type twoHosts struct {
 	runtime   string              // the relays' state directory, which survives a poweroff
 	memberEnv map[string][]string // by unit name; d.env for other units
 	password  string              // of every store user
+	slot      string              // the relay slot
 
 	// Set these before the first call.
 	linger    time.Duration
@@ -66,7 +67,14 @@ type twoHosts struct {
 	// still starts units. atPoweroff runs once the machine refuses new units,
 	// before it stops them.
 	atRequest, atPoweroff func()
-	refusePoweroff        bool
+	// beforeBoot can hold a starting machine. It runs after bootTime.
+	beforeBoot func()
+	// With silent, connections to an address of the media host that has no
+	// process hang without an answer, as to a cloud machine that is off. On one
+	// test machine they are otherwise refused at once.
+	silent         []string
+	listeners      []net.Listener
+	refusePoweroff bool
 
 	mu       sync.Mutex
 	controls map[string]*clusterprocess.Child
@@ -157,12 +165,18 @@ func (l *attemptLog) retryCreate(base http.RoundTripper) http.RoundTripper {
 
 func startTwoHosts(t *testing.T) *twoHosts {
 	t.Helper()
-	return startTwoHostsAs(t, nil)
+	return startTwoHostsWith(t, nil, nil)
 }
 
-// startTwoHostsAs gives every program its own store user. rules returns the
-// access rules of each user for a store prefix.
 func startTwoHostsAs(t *testing.T, rules func(prefix string) map[string][]string) *twoHosts {
+	t.Helper()
+	return startTwoHostsWith(t, rules, nil)
+}
+
+// startTwoHostsWith can give every program its own store user: rules returns the
+// access rules of each user for a store prefix. With a cold carrier, a call that
+// finds the media host off is answered on that TURN server.
+func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]string, carrier *carrierTURN) *twoHosts {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("two hosts of real processes")
@@ -174,12 +188,16 @@ func startTwoHostsAs(t *testing.T, rules func(prefix string) map[string][]string
 		}
 		t.Skip("requires dedicated Redis")
 	}
-	d := &twoHosts{t: t, dir: t.TempDir(), addr: addr, hostStore: addr, prefix: "two-hosts:" + rand.Text() + ":",
+	d := &twoHosts{t: t, dir: t.TempDir(), addr: addr, hostStore: addr, prefix: "two-hosts:" + rand.Text() + ":", slot: "default",
 		linger: 5 * time.Second, bootTime: time.Second, controls: map[string]*clusterprocess.Child{}, machine: machineOff, poweroff: "inactive"}
 	d.hostStart = func() string { d.askForHost(); return "0" }
 	d.wake = d.prefix + "control:{control}:wake"
 	var cancel context.CancelFunc
-	d.ctx, cancel = context.WithTimeout(t.Context(), 4*time.Minute)
+	limit := 4 * time.Minute
+	if carrier != nil {
+		limit = 8 * time.Minute
+	}
+	d.ctx, cancel = context.WithTimeout(t.Context(), limit)
 	t.Cleanup(cancel)
 	for _, name := range []string{"relais-relay", "relais-worker", "relais-control", "relais-signal"} {
 		build := exec.CommandContext(d.ctx, "go", "build", "-o", filepath.Join(d.dir, name), "./cmd/"+name)
@@ -206,13 +224,31 @@ func startTwoHostsAs(t *testing.T, rules func(prefix string) map[string][]string
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(d.runtime)) })
 	bin := func(name string) string { return filepath.Join(d.dir, name) }
+	relayURL := "http://" + relayHTTP
+	var relaySlot, coldEnv, coldArgs []string
+	if carrier != nil {
+		d.slot, d.silent = "r1", []string{relayHTTP, workerHTTP}
+		d.silence()
+		t.Cleanup(func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			for _, l := range d.listeners {
+				_ = l.Close()
+			}
+		})
+		relayURL, relaySlot = "r1="+relayURL, []string{"-relay-slot=r1", "-relay-lease=r1"}
+		coldEnv = []string{"RELAIS_TURN_SHARED_SECRET=" + carrierSecret, "RELAIS_RELAY_LEG=" + relayLeg, "RELAIS_RELAY_MEDIA=" + relayMedia, "RELAIS_WORKER_MEDIA=127.0.0.1:0"}
+		coldArgs = []string{"-cold-carrier-worker=function", "-cold-carrier-server=" + carrier.addr, "-cold-carrier-process=" + bin("relais-worker"),
+			"-cold-carrier-max-lifetime=" + carrierLifetime.String(), "-worker-retirement-grace=5s"}
+	}
+	relayStop := "relais-relay-stop@" + d.slot + ".service"
 	relay := func(name string, extra ...string) *idleUnit {
-		return &idleUnit{args: append([]string{bin("relais-relay"), "-idle-managed", "-runtime-socket", filepath.Join(d.runtime, name), "-host-id", "media-host", "-http", relayHTTP, "-media", relayMedia, "-leg", relayLeg}, extra...)}
+		return &idleUnit{args: append([]string{bin("relais-relay"), "-idle-managed", "-runtime-socket", filepath.Join(d.runtime, name), "-host-id", "media-host", "-http", relayHTTP, "-media", relayMedia, "-leg", relayLeg}, append(relaySlot, extra...)...)}
 	}
 	d.units = map[string]*idleUnit{
 		"relais-relay@a.service": relay("a"),
 		"relais-relay@b.service": relay("b", "-standby"),
-		relayStopUnit: {args: []string{bin("relais-control"), "idle-relay-stop", "-slot=default",
+		relayStop: {args: []string{bin("relais-control"), "idle-relay-stop", "-slot=" + d.slot,
 			"-member=" + filepath.Join(d.runtime, "a"), "-member=" + filepath.Join(d.runtime, "b")}},
 		"relais-worker@0.service": {args: []string{bin("relais-worker"), "-name=0", "-control=http://" + control, "-http=" + workerHTTP, "-media=" + workerMedia,
 			"-relay-leg=" + relayLeg, "-relay-media=" + relayMedia, "-frame-cache-off", "-scale-to-zero-store", "-idle-managed"}},
@@ -240,8 +276,8 @@ func startTwoHostsAs(t *testing.T, rules func(prefix string) map[string][]string
 		}
 		return []string{"RELAIS_REDIS_USERNAME=" + d.storeUser(user), "RELAIS_REDIS_PASSWORD=" + d.password}
 	}
-	d.memberEnv = map[string][]string{"relais-relay@a.service": as("relay"), "relais-relay@b.service": as("relay"), relayStopUnit: as("relay-stop"), "relais-worker@0.service": as("worker")}
-	controlEnv := append(slices.Clone(d.env), as("control")...)
+	d.memberEnv = map[string][]string{"relais-relay@a.service": as("relay"), "relais-relay@b.service": as("relay"), relayStop: as("relay-stop"), "relais-worker@0.service": as("worker")}
+	controlEnv := slices.Concat(d.env, as("control"), coldEnv)
 	ingress := d.serviceManager("ingress", func(unit string) string {
 		if unit == "relais-host@media.service" {
 			return d.hostStart()
@@ -254,8 +290,8 @@ func startTwoHostsAs(t *testing.T, rules func(prefix string) map[string][]string
 		if child := d.controls[generation]; child != nil && !exited(child) {
 			return "0"
 		}
-		child, err := d.manager.Start(d.dir, fmt.Sprintf("control-%d", len(d.controls)), controlEnv, bin("relais-control"), "-http="+control, "-relay=http://"+relayHTTP, "-worker=0=http://"+workerHTTP,
-			"-scale-to-zero-store", "-idle-quiet-interval=2s", "-generation="+generation)
+		child, err := d.manager.Start(d.dir, fmt.Sprintf("control-%d", len(d.controls)), controlEnv, append([]string{bin("relais-control"), "-http=" + control, "-relay=" + relayURL, "-worker=0=http://" + workerHTTP,
+			"-scale-to-zero-store", "-idle-quiet-interval=2s", "-generation=" + generation}, coldArgs...)...)
 		if err != nil {
 			return "1"
 		}
@@ -283,9 +319,13 @@ func startTwoHostsAs(t *testing.T, rules func(prefix string) map[string][]string
 	require.True(t, roots.AppendCertsFromPEM(pem))
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}
 	t.Cleanup(transport.CloseIdleConnections)
+	var caller http.RoundTripper = authenticatedTransport{base: transport}
+	if carrier != nil {
+		caller = publicCandidate{caller}
+	}
 	d.harness, err = callharness.Start(callharness.Options{External: &callharness.ExternalTopology{
 		SignalingURL: "https://" + signalAddr + "/calls", RelayAddr: netip.MustParseAddrPort(relayMedia),
-		HTTPClient: &http.Client{Transport: d.calls.retryCreate(authenticatedTransport{base: transport})}}})
+		HTTPClient: &http.Client{Transport: d.calls.retryCreate(caller)}}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, d.harness.Close()) })
 	return d
@@ -343,7 +383,12 @@ func (d *twoHosts) askForHost() {
 	case machineOff:
 		d.machine = machineBooting
 		d.boots++
-		time.AfterFunc(d.bootTime, d.boot)
+		time.AfterFunc(d.bootTime, func() {
+			if d.beforeBoot != nil {
+				d.beforeBoot()
+			}
+			d.boot()
+		})
 	case machineStopping:
 		// A machine cannot start until it has stopped.
 		d.refused++
@@ -354,6 +399,10 @@ func (d *twoHosts) askForHost() {
 func (d *twoHosts) boot() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	for _, l := range d.listeners {
+		_ = l.Close()
+	}
+	d.listeners = nil
 	if d.startIdleHost() == nil {
 		d.machine = machineOn
 	}
@@ -362,7 +411,7 @@ func (d *twoHosts) boot() {
 func (d *twoHosts) startIdleHost() error {
 	d.idleRuns++
 	child, err := d.manager.Start(d.dir, fmt.Sprintf("idle-host-%d", d.idleRuns), append(slices.Clone(d.hostEnv), "RELAIS_REDIS_ADDR="+d.hostStore),
-		filepath.Join(d.dir, "relais-control"), "idle-host", "-linger="+d.linger.String(), "-idle-relay=a", "-idle-relay=b", "-idle-relay-stop=default", "-idle-worker=0")
+		filepath.Join(d.dir, "relais-control"), "idle-host", "-linger="+d.linger.String(), "-idle-relay=a", "-idle-relay=b", "-idle-relay-stop="+d.slot, "-idle-worker=0")
 	if err != nil {
 		return err
 	}
@@ -430,7 +479,21 @@ func (d *twoHosts) stopMachine(sig syscall.Signal) {
 	}
 	d.mu.Lock()
 	d.machine, d.poweroff = machineOff, "inactive"
+	d.silence()
 	d.mu.Unlock()
+}
+
+// silence accepts connections for the powered-off host and never reads them.
+// The caller holds the lock, or no process runs yet.
+func (d *twoHosts) silence() {
+	for _, addr := range d.silent {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			d.t.Errorf("silent media host: %v", err)
+			return
+		}
+		d.listeners = append(d.listeners, l)
+	}
 }
 
 func (d *twoHosts) state() (machineState, int) {

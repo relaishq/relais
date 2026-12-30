@@ -76,7 +76,8 @@
       "sha": "f05e9e5220e6c292c863592f001f2492ba11c57c"
     },
     "wakeLua": {
-      "sha": "89b543f67565404ae369de10556e81e984387ca9"
+      "sha": "9afe42dcc1b6a4d48d5922e5c0c5ecc130bd576e",
+      "unchanged_tuples": "A create for a cold carrier passes participant retirement markers (#923). Only the arguments between a binary and its own script change. The wake, journal, membership and retirement tuples and all refusal replies are unchanged, and every other create is refused as before."
     }
   },
   "private_http_contract": 36,

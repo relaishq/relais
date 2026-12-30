@@ -118,7 +118,8 @@ func (p *Plane) checkRecoveredCoverage(ctx context.Context, guard sessionstore.C
 		if err != nil {
 			return err
 		}
-		if !ok || !mediaworker.IsScopedCreateKey(key) || intent.Binding == "" || intent.Instance == "" || !intent.Address.IsValid() {
+		// A carrier's worker has no relay address before it takes its call.
+		if !ok || !mediaworker.IsScopedCreateKey(key) || intent.Binding == "" || intent.Instance == "" || !intent.Address.IsValid() && !intent.Carrier {
 			return fmt.Errorf("%w: uncovered create %q (profile activation requires a fresh namespace)", errProducerCoverage, key)
 		}
 		pending[key] = intent.ownerID()

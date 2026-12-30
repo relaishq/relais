@@ -300,6 +300,36 @@ func TestCarrierEndsOneMinuteBeforeFunctionLimit(t *testing.T) {
 
 // A controller that resumes after both deadlines must retire the old
 // generation without offering a rollback whose recovery time already ran out.
+// A relay that was told to stop exits even after a call withdrew the stop. The
+// call stays on its allocation until that relay's replacement is enrolled.
+func TestCarrierChangeWaitsForStoppedRelay(t *testing.T) {
+	forCarrierStores(t, func(t *testing.T, s carrierTestStore) {
+		ctx := t.Context()
+		w := &recoveryCarrierWorker{relayProtocolWorker: &relayProtocolWorker{fakeWorker: &fakeWorker{store: s, name: "cold", instance: "dial-out:one", addr: netip.MustParseAddrPort("127.0.0.1:17001")}}}
+		p := NewWithConfig(&fakeRelay{}, s, Config{IdleQuietInterval: time.Minute})
+		require.NoError(t, p.register("cold", w.addr, w, w.instance, false))
+		authorizeLongControl(t, p)
+		relaunched := leaveRetirementMarkers(t, p)
+		guard, id := p.restart.guard.Load().lease, "turnabcdefghijklmnop"
+		l, err := s.ClaimCarrier(ctx, guard, id, w.OwnerID(), time.Minute, sessionstore.CarrierAllocation{Nonce: "allocation", SlotEpoch: 1, Public: netip.MustParseAddrPort("127.0.0.1:17002"), Private: w.addr})
+		require.NoError(t, err)
+		owner := p.workers["cold"]
+		p.relaySet = map[string]RelayBinding{"r1": {epoch: 1, pairs: map[*registration]relayPairAck{owner: {epoch: 1, instance: owner.instance}}}}
+		change := func() string {
+			t.Helper()
+			rec, at, err := s.Carrier(ctx, id)
+			require.NoError(t, err)
+			require.NoError(t, p.tryCarrierChange(ctx, guard, l, at, rec, &mediaworker.CarrierInventory{AnswerCommitted: true, Nominated: true}, time.Now()))
+			_, at, err = s.Carrier(ctx, id)
+			require.NoError(t, err)
+			return at.Pending
+		}
+		require.Empty(t, change())
+		relaunched()
+		require.Equal(t, "r1", change())
+	})
+}
+
 func TestCarrierExpiredRollbackNeverPublishes(t *testing.T) {
 	forCarrierStores(t, func(t *testing.T, s carrierTestStore) {
 		ctx := t.Context()

@@ -68,6 +68,19 @@ func validWakeRecord(id string, data json.RawMessage) bool {
 	return strings.HasPrefix(id, "create:") && len(data) > 0 && controlRecordValid(id, data)
 }
 
+// carrierWorker names the function worker of a create that control admitted to
+// a cold carrier, from the journal row that the worker checks as well.
+func carrierWorker(data json.RawMessage) string {
+	var row struct {
+		Carrier bool   `json:"carrier"`
+		Worker  string `json:"worker"`
+	}
+	if json.Unmarshal(data, &row) != nil || !row.Carrier {
+		return ""
+	}
+	return row.Worker
+}
+
 func (req WakeRequest) validate(ttl time.Duration) error {
 	if req.ID == "" || len(req.ID) > 128 || !utf8.ValidString(req.ID) || ttl < time.Millisecond || ttl > 10*time.Second {
 		return errors.New("sessionstore: invalid wake request or lifetime")
@@ -292,7 +305,11 @@ func (m *Memory) writeWakeCreate(ctx context.Context, lease ControlLease, res Wa
 		if len(m.createRecords) >= MaxCreateRecords {
 			return ErrControlLimit
 		}
-		if err := m.changeMembership(res.RequestID, createMembership{reserve: true}); err != nil {
+		change := createMembership{reserve: true}
+		if !warm {
+			change.carrier = carrierWorker(data)
+		}
+		if err := m.changeMembership(res.RequestID, change); err != nil {
 			return err
 		}
 		if !warm {

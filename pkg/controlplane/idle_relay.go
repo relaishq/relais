@@ -59,6 +59,22 @@ func (p *Plane) finishRelayWake(ctx context.Context, instance string, epoch uint
 	return failures
 }
 
+// relayRetirement returns the idle stop that still names this slot, or nil. A
+// relay that was told to stop exits even after a call withdrew the stop.
+func (p *Plane) relayRetirement(ctx context.Context, slot string) (*sessionstore.RelayRetirement, error) {
+	fences, ok := p.store.(sessionstore.RelayRetirementStore)
+	if !ok || p.config.IdleQuietInterval == 0 && !p.inheritedIdle.Load() {
+		return nil, nil
+	}
+	all, err := fences.RelayRetirements(ctx)
+	for _, f := range all {
+		if f.Slot == slot {
+			return &f, err
+		}
+	}
+	return nil, err
+}
+
 // The slot must have moved past every stopped forwarder's tenure.
 func relayedPast(fence sessionstore.RelayRetirement, l sessionstore.RelayLease) bool {
 	for _, epoch := range fence.Targets {

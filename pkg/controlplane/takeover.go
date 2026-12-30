@@ -358,7 +358,7 @@ func (p *Plane) Replace(name string, addr netip.AddrPort, worker Worker) error {
 }
 
 func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) error {
-	if !addr.IsValid() || worker == nil {
+	if worker == nil || !addr.IsValid() && !p.workerUsesLink(name, worker) {
 		return errors.New("controlplane: invalid replacement")
 	}
 	p.relayPlacement.RLock()
@@ -377,7 +377,7 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 		return errors.New("controlplane: replacement requires a recovered dead worker")
 	}
 	for otherName, w := range p.workers {
-		if otherName != name && w.addr == addr {
+		if addr.IsValid() && otherName != name && w.addr == addr {
 			p.mu.Unlock()
 			return errors.New("controlplane: duplicate worker address")
 		}
@@ -389,11 +389,12 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 	if err != nil || len(leases) != 0 {
 		return errors.New("controlplane: replacement still has leases")
 	}
-	if err := p.configureWorkerRelays(ctx, worker); err != nil {
-		return err
-	}
 	var instance string
 	if !p.workerUsesLink(name, worker) {
+		// A dial-out worker has no command stream before its hello ends.
+		if err := p.configureWorkerRelays(ctx, worker); err != nil {
+			return err
+		}
 		instance, err = staticWorkerInstance(name, worker)
 		if err != nil {
 			return err
@@ -424,7 +425,7 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 		return errors.New("controlplane: replacement raced with rejoin or recovery")
 	}
 	for otherName, w := range p.workers {
-		if otherName != name && w.addr == addr {
+		if addr.IsValid() && otherName != name && w.addr == addr {
 			p.mu.Unlock()
 			return errors.New("controlplane: duplicate worker address")
 		}
