@@ -55,6 +55,8 @@ type twoHosts struct {
 	memberEnv map[string][]string // by unit name; d.env for other units
 	password  string              // of every store user
 	slot      string              // the relay slot
+	// control and relayMedia are the addresses that signaling and callers use.
+	control, relayMedia string
 
 	// Set these before the first call.
 	linger    time.Duration
@@ -69,6 +71,15 @@ type twoHosts struct {
 	atRequest, atPoweroff func()
 	// beforeBoot can hold a starting machine. It runs after bootTime.
 	beforeBoot func()
+	// Control listens on controlHTTP, by default the control address. Its first
+	// process also gets firstControlEnv.
+	controlHTTP     string
+	firstControlEnv []string
+	// functionProgram is the cold carrier's worker, with functionLifetime.
+	functionProgram  string
+	functionLifetime time.Duration
+	// caller sends every request of the callers.
+	caller http.RoundTripper
 	// With silent, connections to an address of the media host that has no
 	// process hang without an answer, as to a cloud machine that is off. On one
 	// test machine they are otherwise refused at once.
@@ -78,15 +89,17 @@ type twoHosts struct {
 
 	mu       sync.Mutex
 	controls map[string]*clusterprocess.Child
-	units    map[string]*idleUnit
-	idleHost *clusterprocess.Child
-	machine  machineState
-	poweroff string      // systemd's state of the poweroff unit
-	requests []time.Time // for the poweroff
-	idleRuns int
-	boots    int
-	asked    time.Time // the operator's command last ran
-	refused  int       // its runs while the machine was stopping
+	// controlRuns counts control's processes. Each has its own log.
+	controlRuns int
+	units       map[string]*idleUnit
+	idleHost    *clusterprocess.Child
+	machine     machineState
+	poweroff    string      // systemd's state of the poweroff unit
+	requests    []time.Time // for the poweroff
+	idleRuns    int
+	boots       int
+	asked       time.Time // the operator's command last ran
+	refused     int       // its runs while the machine was stopping
 }
 
 type machineState string
@@ -195,7 +208,7 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 	var cancel context.CancelFunc
 	limit := 4 * time.Minute
 	if carrier != nil {
-		limit = 8 * time.Minute
+		limit = 15 * time.Minute
 	}
 	d.ctx, cancel = context.WithTimeout(t.Context(), limit)
 	t.Cleanup(cancel)
@@ -217,15 +230,17 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 		return a
 	}
 	control := port(clusterprocess.FreeTCP)
+	d.control, d.controlHTTP = control, control
 	relayHTTP, workerHTTP := port(clusterprocess.FreeTCP), port(clusterprocess.FreeTCP)
 	relayMedia, relayLeg, workerMedia := port(clusterprocess.FreeUDP), port(clusterprocess.FreeUDP), port(clusterprocess.FreeUDP)
+	d.relayMedia = relayMedia
 	var err error
 	d.runtime, err = os.MkdirTemp("", "th-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(d.runtime)) })
 	bin := func(name string) string { return filepath.Join(d.dir, name) }
 	relayURL := "http://" + relayHTTP
-	var relaySlot, coldEnv, coldArgs []string
+	var relaySlot, coldEnv []string
 	if carrier != nil {
 		d.slot, d.silent = "r1", []string{relayHTTP, workerHTTP}
 		d.silence()
@@ -238,8 +253,7 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 		})
 		relayURL, relaySlot = "r1="+relayURL, []string{"-relay-slot=r1", "-relay-lease=r1"}
 		coldEnv = []string{"RELAIS_TURN_SHARED_SECRET=" + carrierSecret, "RELAIS_RELAY_LEG=" + relayLeg, "RELAIS_RELAY_MEDIA=" + relayMedia, "RELAIS_WORKER_MEDIA=127.0.0.1:0"}
-		coldArgs = []string{"-cold-carrier-worker=function", "-cold-carrier-server=" + carrier.addr, "-cold-carrier-process=" + bin("relais-worker"),
-			"-cold-carrier-max-lifetime=" + carrierLifetime.String()}
+		d.functionProgram, d.functionLifetime = bin("relais-worker"), carrierLifetime
 	}
 	relayStop := "relais-relay-stop@" + d.slot + ".service"
 	relay := func(name string, extra ...string) *idleUnit {
@@ -290,12 +304,22 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 		if child := d.controls[generation]; child != nil && !exited(child) {
 			return "0"
 		}
-		child, err := d.manager.Start(d.dir, fmt.Sprintf("control-%d", len(d.controls)), controlEnv, append([]string{bin("relais-control"), "-http=" + control, "-relay=" + relayURL, "-worker=0=http://" + workerHTTP,
-			"-scale-to-zero-store", "-idle-quiet-interval=2s", "-generation=" + generation}, coldArgs...)...)
+		args := []string{bin("relais-control"), "-http=" + d.controlHTTP, "-relay=" + relayURL, "-worker=0=http://" + workerHTTP,
+			"-scale-to-zero-store", "-idle-quiet-interval=2s", "-generation=" + generation}
+		if carrier != nil {
+			args = append(args, "-cold-carrier-worker=function", "-cold-carrier-server="+carrier.addr, "-cold-carrier-process="+d.functionProgram,
+				"-cold-carrier-max-lifetime="+d.functionLifetime.String())
+		}
+		env := controlEnv
+		if d.controlRuns == 0 {
+			env = slices.Concat(controlEnv, d.firstControlEnv)
+		}
+		child, err := d.manager.Start(d.dir, fmt.Sprintf("control-%d", d.controlRuns), env, args...)
 		if err != nil {
 			return "1"
 		}
 		d.controls[generation] = child
+		d.controlRuns++
 		return "0"
 	})
 	d.hostUser = d.storeUser("idle-host")
@@ -319,13 +343,14 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 	require.True(t, roots.AppendCertsFromPEM(pem))
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}
 	t.Cleanup(transport.CloseIdleConnections)
-	var caller http.RoundTripper = authenticatedTransport{base: transport}
+	d.caller = authenticatedTransport{base: transport}
 	if carrier != nil {
-		caller = publicCandidate{caller}
+		d.caller = publicCandidate{d.caller}
 	}
+	send := signalTransportFunc(func(r *http.Request) (*http.Response, error) { return d.caller.RoundTrip(r) })
 	d.harness, err = callharness.Start(callharness.Options{External: &callharness.ExternalTopology{
 		SignalingURL: "https://" + signalAddr + "/calls", RelayAddr: netip.MustParseAddrPort(relayMedia),
-		HTTPClient: &http.Client{Transport: d.calls.retryCreate(caller)}}})
+		HTTPClient: &http.Client{Transport: d.calls.retryCreate(send)}}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, d.harness.Close()) })
 	return d
@@ -500,6 +525,18 @@ func (d *twoHosts) state() (machineState, int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.machine, d.boots
+}
+
+// killControl ends the control process of the desired generation and returns
+// that generation. Activation starts it again.
+func (d *twoHosts) killControl() string {
+	generation := d.generation()
+	d.mu.Lock()
+	child := d.controls[generation]
+	d.mu.Unlock()
+	_ = child.Signal(syscall.SIGKILL)
+	<-child.Done()
+	return generation
 }
 
 func (d *twoHosts) idleHostProcess() *clusterprocess.Child {

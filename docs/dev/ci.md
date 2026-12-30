@@ -226,6 +226,14 @@ receive no command for 10 s. The journal must hold a clean exit of the process
 of every participant that ran after each call, and no failed exit at all. PRs
 that change those units, activation, the media host program or the relay stop run
 the workflow too.
+Its `cold carrier` job runs `make test-carrier-gate`: real processes of the two-host
+layout with a local TURN server and the media host off before each call. Ten calls in
+a row start on a TURN allocation, move to the media host and leave the deployment idle,
+and the log ends with the minimum, median and maximum time of each step. The other tests
+make one fault each: a relay that never answers the caller's checks, a control process
+killed at five points, two lost create replies, and a function launch that runs twice.
+Each one requires the outcome of ADR 0018 and that every allocation is closed. The unit
+job runs only two cycles without a fault. PRs that change these tests run the workflow too.
 
 The `deploy-small-template.yml` workflow checks the
 [small AWS template](../../deploy/aws-small/README.md) without an account. Its
