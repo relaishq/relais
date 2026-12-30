@@ -41,7 +41,7 @@ time does not wait for a boot.
 1. Choose a release newer than v0.8.0. Older ones lack the programs that this
    template starts, and signaling needs the `-acme-domain` flag. The template
    refuses an older number, and each host checks the programs before it starts any.
-   No such release exists yet.
+   v0.9.0 is the first such release.
 2. Verify the SHA-256 of that release's Linux archive for your architecture, and
    select a reviewed standard AL2023 AMI for the same architecture. It must be release
    2023.6.20250203 or later: an older one has no Valkey package.
