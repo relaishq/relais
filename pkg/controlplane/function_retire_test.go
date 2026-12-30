@@ -1,12 +1,14 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/relay"
 	"github.com/relaishq/relais/pkg/sessionstore"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,6 +30,7 @@ type retireRig struct {
 	age    time.Duration // of a function at its launch
 	wrap   func(http.Handler) http.Handler
 	worker *mediaworker.Worker // of the last launch
+	leg    *relay.Relay        // a running deployment relay, or nil
 	exited chan struct{}       // one value for each function that ended
 	stop   context.CancelFunc  // ends every function process
 }
@@ -34,12 +38,33 @@ type retireRig struct {
 func newRetireRig(t *testing.T, store carrierTestStore) *retireRig {
 	t.Helper()
 	creds, server, _ := localColdTURN(t)
-	r := &retireRig{turn: server, exited: make(chan struct{}, 4)}
+	r := &retireRig{turn: server, exited: make(chan struct{}, 16)}
+	r.admissionRig = newFunctionRig(t, store, creds, r.invoker(t, store))
+	return r
+}
+
+// newEnrolledRetireRig has a running relay, so its functions can get a leg.
+func newEnrolledRetireRig(t *testing.T) *retireRig {
+	t.Helper()
+	creds, server, _ := localColdTURN(t)
+	r := &retireRig{turn: server, exited: make(chan struct{}, 16)}
+	r.admissionRig, r.leg = newRunningRelayRig(t, creds, "function")
+	require.NoError(t, r.p.ConfigureFunctionLauncher(r.invoker(t, r.p.store.(*sessionstore.Memory))))
+	_, err := r.p.EnableStoreProfile(t.Context())
+	require.NoError(t, err)
+	return r
+}
+
+func (r *retireRig) invoker(t *testing.T, store carrierTestStore) FunctionInvoker {
 	ctx, stop := context.WithCancel(t.Context())
 	r.stop = stop
-	r.admissionRig = newFunctionRig(t, store, creds, fakeFunctionInvoker(func(_ context.Context, in FunctionInvocation) error {
-		addr := netip.MustParseAddrPort("127.0.0.1:1")
-		w, err := mediaworker.New(mediaworker.Config{Name: in.Name, StoreProfile: true, FunctionStartedAt: in.StartedAt.Add(-r.age), ListenAddr: "127.0.0.1:0", Relay: &mediaworker.RelayConfig{Addr: addr, PublicAddr: addr, DialOut: true, Owners: store}})
+	t.Cleanup(stop)
+	return fakeFunctionInvoker(func(_ context.Context, in FunctionInvocation) error {
+		leg := &mediaworker.RelayConfig{Addr: netip.MustParseAddrPort("127.0.0.1:1"), PublicAddr: netip.MustParseAddrPort("127.0.0.1:1"), DialOut: true, Owners: store}
+		if r.leg != nil {
+			leg.Addr, leg.PublicAddr = r.leg.WorkerAddr(), r.leg.PublicAddr()
+		}
+		w, err := mediaworker.New(mediaworker.Config{Name: in.Name, StoreProfile: true, FunctionStartedAt: in.StartedAt.Add(-r.age), ListenAddr: "127.0.0.1:0", Relay: leg})
 		if err != nil {
 			return err
 		}
@@ -51,9 +76,7 @@ func newRetireRig(t *testing.T, store carrierTestStore) *retireRig {
 		d := &DialOut{Credential: fixtureCredential, Name: in.Name, URL: r.server.URL, Worker: w, Handler: handler}
 		go func() { _ = d.Run(ctx); _ = w.Close(); r.exited <- struct{}{} }()
 		return nil
-	}))
-	t.Cleanup(stop)
-	return r
+	})
 }
 
 func (r *retireRig) reserve(t *testing.T) (CreateInput, string) {
@@ -332,6 +355,169 @@ func TestFunctionRetirementSurvivesLostReply(t *testing.T) {
 			require.Empty(t, r.p.recentTakeovers(), "the death had nothing to recover")
 		})
 	}
+}
+
+func (r *retireRig) workerRecords(t *testing.T) (names []string) {
+	t.Helper()
+	records, err := r.p.linkRecords(t.Context())
+	require.NoError(t, err)
+	for key := range records {
+		if strings.HasPrefix(key, "worker:") {
+			names = append(names, key)
+		}
+	}
+	return names
+}
+
+// loseDelete retires the function, but control does not learn that its record
+// is gone. The worker stays connected.
+func (r *retireRig) loseDelete(t *testing.T, w *registration) {
+	t.Helper()
+	r.p.restart.store = &failingWorkerDelete{Memory: r.p.store.(*sessionstore.Memory), failures: 1}
+	r.p.retireFunctions(t.Context())
+	require.Same(t, w, r.function())
+	require.True(t, w.retiring)
+	require.Empty(t, r.workerRecords(t))
+}
+
+// Until the retry, nothing may write the deleted record again. It would lack
+// the fields that the first link stored, and the next control refuses to start
+// with such a record.
+func TestFunctionRecordStaysDeletedAfterLostReply(t *testing.T) {
+	t.Run("enrollment", func(t *testing.T) {
+		r := newEnrolledRetireRig(t)
+		r.age = mediaworker.CreateRetryWindow
+		in, _ := r.reserve(t)
+		w := r.launch(t, in)
+		r.endLaunches()
+		r.loseDelete(t, w)
+		err := r.p.enrollLeg(t.Context(), w, r.links.relay, nil)
+		assert.ErrorIs(t, err, errRelayAdmissionWaiting)
+		assert.Empty(t, r.workerRecords(t))
+		// This control ends before its retry.
+		r.p.BeginShutdown()
+		store := r.p.store.(*sessionstore.Memory)
+		require.NoError(t, store.ReleaseControl(t.Context(), r.p.restart.guard.Load().lease))
+		next := newFunctionRig(t, store, StaticCarrierCredentials{}, fakeFunctionInvoker(nil))
+		require.NoError(t, next.p.rebuild(t.Context(), nil))
+	})
+	t.Run("rebind", func(t *testing.T) {
+		r := newEnrolledRetireRig(t)
+		r.age = mediaworker.CreateRetryWindow
+		in, _ := r.reserve(t)
+		w := r.launch(t, in)
+		require.NoError(t, r.p.enrollLeg(t.Context(), w, r.links.relay, nil))
+		w = r.function()
+		r.endLaunches()
+		r.loseDelete(t, w)
+		entry := r.links.entry(w.name)
+		accepting, err := newAdmissionRig(t, nil).links.relay.pinRoute(t.Context(), r.p, nil)
+		require.NoError(t, err)
+		entry.legRelay = accepting // it takes every address
+		body, err := json.Marshal(LinkAddress{Address: netip.MustParseAddrPort("127.0.0.1:9")})
+		require.NoError(t, err)
+		out := httptest.NewRecorder()
+		peer := entry.peer
+		r.links.legHandler(w.name, entry, &peer).ServeHTTP(out, httptest.NewRequest(http.MethodPost, "/leg-address", bytes.NewReader(body)))
+		require.GreaterOrEqual(t, out.Code, 400)
+		require.Empty(t, r.workerRecords(t))
+		r.p.mu.Lock()
+		require.False(t, w.rebindTarget.IsValid())
+		r.p.mu.Unlock()
+		r.requireRetired(t)
+	})
+}
+
+// A rebind that began before the fence ends the retirement. The fence must not
+// stay, because the worker needs a new link to finish the rebind.
+func TestFunctionRebindEndsRetirement(t *testing.T) {
+	r := newEnrolledRetireRig(t)
+	r.age = mediaworker.CreateRetryWindow
+	var rebound *registration
+	r.wrap = func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/status" {
+				r.p.mu.Lock()
+				var fenced *registration
+				for _, w := range r.p.workers {
+					if w.retiring && rebound == nil {
+						fenced, rebound = w, w
+					}
+				}
+				r.p.mu.Unlock()
+				if fenced != nil {
+					assert.NoError(t, r.p.beginRebind(req.Context(), fenced, netip.MustParseAddrPort("127.0.0.1:9")))
+				}
+			}
+			next.ServeHTTP(rw, req)
+		})
+	}
+	in, _ := r.reserve(t)
+	require.NoError(t, r.p.enrollLeg(t.Context(), r.launch(t, in), r.links.relay, nil))
+	r.endLaunches()
+	w := r.function()
+	r.p.retireFunctions(t.Context())
+	require.Same(t, w, rebound)
+	require.False(t, w.retiring, "the fence outlived its retirement")
+	require.NoError(t, r.p.clearRebind(t.Context(), w, false))
+	r.requireRetired(t)
+}
+
+// slowOwnerStore answers owner reads slowly, and one owner not at all.
+type slowOwnerStore struct {
+	*sessionstore.Memory
+	delay   time.Duration
+	blocked atomic.Pointer[sessionstore.OwnerID]
+}
+
+func (s *slowOwnerStore) wait(ctx context.Context, owner sessionstore.OwnerID) error {
+	delay := s.delay
+	if blocked := s.blocked.Load(); blocked != nil && *blocked == owner {
+		delay = time.Hour
+	}
+	select {
+	case <-time.After(delay):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *slowOwnerStore) ListByWorker(ctx context.Context, owner sessionstore.OwnerID) ([]sessionstore.Lease, error) {
+	if err := s.wait(ctx, owner); err != nil {
+		return nil, err
+	}
+	return s.Memory.ListByWorker(ctx, owner)
+}
+
+func (s *slowOwnerStore) CreateRecoveryClaims(ctx context.Context, owner sessionstore.OwnerID) ([]sessionstore.Lease, error) {
+	if err := s.wait(ctx, owner); err != nil {
+		return nil, err
+	}
+	return s.Memory.CreateRecoveryClaims(ctx, owner)
+}
+
+func TestFunctionRetirementOutlivesSlowReads(t *testing.T) {
+	store := &slowOwnerStore{Memory: sessionstore.NewMemory()}
+	r := newRetireRig(t, store)
+	r.age = mediaworker.CreateRetryWindow
+	for range 12 {
+		in, _ := r.reserve(t)
+		r.launch(t, in)
+	}
+	r.endLaunches()
+	stuck := r.function()
+	owner := r.p.ownerID(stuck)
+	store.blocked.Store(&owner)
+	store.delay = 40 * time.Millisecond // 12 workers with 2 reads need more than one 750 ms limit in sequence
+	r.p.retireFunctions(t.Context())
+	r.p.mu.Lock()
+	require.Len(t, r.p.workers, 1, "one unreadable owner holds up the others")
+	require.False(t, stuck.retiring)
+	r.p.mu.Unlock()
+	store.blocked.Store(nil)
+	r.p.retireFunctions(t.Context())
+	require.Nil(t, r.function())
 }
 
 // countingStore counts the complete reads of the control records.

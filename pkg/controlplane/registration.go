@@ -163,8 +163,8 @@ func (p *Plane) mayRetireLocked(w *registration) bool {
 	if p.workers[w.name] != w || o.idle != nil || p.fixedWorkers[w.name] || !p.settledLocked(w) {
 		return false
 	}
-	// The fence stays only after its checks passed, so a retry needs no grace.
-	// A worker that died meanwhile must first finish its recovery.
+	// The checks before the fence stand for the grace, also in a retry. A worker
+	// that died meanwhile must first finish its recovery.
 	if w.retiring && !w.previousAddr.IsValid() && !w.rebindTarget.IsValid() && !o.recovering && (!o.dead || o.recovered) {
 		return true
 	}
@@ -244,8 +244,7 @@ func (p *Plane) retireFunction(ctx context.Context, workers ...*registration) {
 	wg.Wait()
 	done := p.functionsDone(ctx, fenced)
 	for i, w := range fenced {
-		if empty[i] && slices.Contains(done, w) {
-			p.retireWorker(ctx, w)
+		if empty[i] && slices.Contains(done, w) && p.retireWorker(ctx, w) {
 			continue
 		}
 		p.mu.Lock()
@@ -263,8 +262,6 @@ func (p *Plane) functionsDone(ctx context.Context, workers []*registration) []*r
 	if !ok || len(workers) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, controlRequestTimeout)
-	defer cancel()
 	settled, busy := map[string]bool{}, map[string]bool{}
 	p.restart.mu.Lock()
 	for _, local := range p.restart.creates {
@@ -275,7 +272,9 @@ func (p *Plane) functionsDone(ctx context.Context, workers []*registration) []*r
 	if err != nil {
 		return nil
 	}
-	records, err := p.restart.store.ControlRecords(ctx, tenure)
+	shared, cancel := context.WithTimeout(ctx, controlRequestTimeout)
+	records, err := p.restart.store.ControlRecords(shared, tenure)
+	cancel()
 	if err != nil {
 		return nil
 	}
@@ -293,8 +292,13 @@ func (p *Plane) functionsDone(ctx context.Context, workers []*registration) []*r
 			settled[p.launcher.name(*intent.Wake)] = true
 		}
 	}
-	var done []*registration
-	for _, w := range workers {
+	// Read several owners at a time. One that does not answer costs only itself:
+	// the others finish, and the last read has its own time.
+	owners, cancel := context.WithTimeout(ctx, controlRequestTimeout)
+	free := make([]bool, len(workers))
+	slots := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i, w := range workers {
 		p.mu.Lock()
 		owner := w.ownerIDLocked()
 		// The key is older than the function, so it expires first.
@@ -303,19 +307,31 @@ func (p *Plane) functionsDone(ctx context.Context, workers []*registration) []*r
 		if !settled[w.name] && time.Since(started) < mediaworker.CreateRetryWindow {
 			continue
 		}
-		if leases, err := p.store.ListByWorker(ctx, owner); err != nil || len(leases) != 0 {
-			continue
-		}
-		if claims, err := index.CreateRecoveryClaims(ctx, owner); err != nil || len(claims) != 0 {
-			continue
-		}
-		done = append(done, w)
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			if leases, err := p.store.ListByWorker(owners, owner); err != nil || len(leases) != 0 {
+				return
+			}
+			claims, err := index.CreateRecoveryClaims(owners, owner)
+			free[i] = err == nil && len(claims) == 0
+		})
 	}
+	wg.Wait()
+	cancel()
 	// An operation that moves a claim journals it first, so read this last.
-	if p.addIntentWorkers(ctx, busy) != nil {
+	last, cancel := context.WithTimeout(ctx, controlRequestTimeout)
+	defer cancel()
+	if p.addIntentWorkers(last, busy) != nil {
 		return nil
 	}
-	return slices.DeleteFunc(done, func(w *registration) bool { return busy[w.name] })
+	var done []*registration
+	for i, w := range workers {
+		if free[i] && !busy[w.name] {
+			done = append(done, w)
+		}
+	}
+	return done
 }
 
 // addIntentWorkers adds each worker that an operation in progress names.
@@ -453,7 +469,9 @@ func (p *Plane) retireUnlinked(ctx context.Context, tenure sessionstore.ControlL
 	slog.Info("registration-retired", "registration", name, "reason", "never relinked")
 }
 
-func (p *Plane) retireWorker(ctx context.Context, w *registration) {
+// retireWorker reports whether the removal of w began. Its fence then stays
+// until a retry ends the removal.
+func (p *Plane) retireWorker(ctx context.Context, w *registration) (began bool) {
 	ctx, cancel := context.WithTimeout(ctx, controlRequestTimeout)
 	defer cancel()
 	var entry *linkEntry
@@ -465,7 +483,7 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 		case entry.admission <- struct{}{}:
 			defer func() { <-entry.admission }()
 		case <-ctx.Done():
-			return
+			return false
 		}
 	}
 	p.joinMu.Lock()
@@ -475,7 +493,7 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 	p.mu.Lock()
 	if !p.mayRetireLocked(w) {
 		p.mu.Unlock()
-		return
+		return false
 	}
 	cycle := w.observation.deathCycle
 	addresses := [...]netip.AddrPort{w.addr, w.previousAddr, w.rebindTarget}
@@ -487,18 +505,18 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 		var err error
 		tenure, err = p.controlLease()
 		if err != nil {
-			return
+			return false
 		}
 	}
 	// Every relay endpoint of this incarnation shares one lease index.
 	leases, err := p.store.ListByWorker(ctx, p.ownerID(w))
 	if err != nil || len(leases) != 0 {
-		return
+		return false
 	}
 	p.mu.Lock()
 	if !p.mayRetireLocked(w) || w.observation.deathCycle != cycle {
 		p.mu.Unlock()
-		return
+		return false
 	}
 	// A lost delete reply can mean both records were already removed. Keep
 	// rejoin fenced until a retry confirms deletion under the same authority.
@@ -510,13 +528,13 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 	if w.addr.IsValid() {
 		if err := p.removeOwnerRoutes(ctx, p.ownerID(w), w.addr, false); err != nil {
 			slog.Warn("worker retirement route cleanup failed", "worker", w.name, "error", err)
-			return
+			return true
 		}
 	}
 	if p.restart != nil {
 		if err := p.restart.store.DeleteWorkerRegistration(ctx, tenure, w.name); err != nil {
 			slog.Warn("worker retirement record deletion failed", "worker", w.name, "error", err)
-			return
+			return true
 		}
 	}
 	p.mu.Lock()
@@ -534,6 +552,7 @@ func (p *Plane) retireWorker(ctx context.Context, w *registration) {
 		p.links.Drop(w.name)
 		p.links.removeEntry(w.name, entry)
 	}
+	return true
 }
 
 func staticWorkerInstance(name string, worker Worker) (string, error) {

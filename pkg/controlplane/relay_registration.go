@@ -176,8 +176,8 @@ func (p *Plane) enrollLeg(ctx context.Context, w *registration, r interface {
 	defer func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if err != nil && p.workers[w.name] != w {
-			err = relayAdmissionWait(err) // it retired or changed meanwhile
+		if err != nil && (p.workers[w.name] != w || w.retiring) {
+			err = relayAdmissionWait(err) // it retires or changed meanwhile
 		}
 	}()
 	if remote, ok := r.(*RemoteRelay); ok {
@@ -221,7 +221,7 @@ func (l *WorkerLinks) enroll(ctx context.Context, e *linkEntry, w *registration,
 	e.mu.Unlock()
 	p := l.plane
 	p.mu.Lock()
-	current := p.workers[w.name] == w && w.observation.knowledge().relayEligible && !w.observation.linkDown
+	current := p.workers[w.name] == w && !w.retiring && w.observation.knowledge().relayEligible && !w.observation.linkDown
 	owner := w.ownerIDLocked()
 	p.mu.Unlock()
 	if !current || peer == nil || !p.controlAuthority() {
@@ -243,7 +243,7 @@ func (l *WorkerLinks) enroll(ctx context.Context, e *linkEntry, w *registration,
 	// The first leg replaces this registration. Reserve it, so that no create
 	// counts on the old one meanwhile, and wait for a create that already does.
 	p.mu.Lock()
-	busy := w.reserved != 0
+	busy := w.reserved != 0 || w.retiring
 	if !busy {
 		w.reserved++
 	}
