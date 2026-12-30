@@ -146,7 +146,7 @@ func (d *DialOut) connect(ctx context.Context, client *http.Client) error {
 		return err
 	}
 	if welcome.FunctionGone {
-		if d.started {
+		if d.started && d.Worker.SessionCount() != 0 {
 			// A reconnect can still own a live session. Only its lease and the
 			// normal death/rejoin procedure can fence that session.
 			return ErrWorkerLinkUnavailable

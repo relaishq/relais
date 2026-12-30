@@ -95,11 +95,19 @@ type ReplayRelay interface {
 type registration struct {
 	carrierAdmitUntil time.Time // local deadline estimated from authenticated worker age
 
-	carrierCapable   bool
-	legMu            sync.Mutex          // serializes relay enrollment with retirement
-	wakeChallenge    workerWakeChallenge // guarded by instanceMu
-	retiring         bool                // fenced removal of a recovered dynamic registration
-	lastContact      time.Time           // authenticated contact during the rejoin handshake
+	carrierCapable bool
+	legMu          sync.Mutex          // serializes relay enrollment with retirement
+	wakeChallenge  workerWakeChallenge // guarded by instanceMu
+	// retiring fences the removal of this registration. It is guarded by
+	// Plane.mu. retireFunction sets it before its last checks and clears it if
+	// they fail. retireWorker sets it when the removal begins. From then on
+	// nothing clears it: a lost reply can hide that the record is gone, so the
+	// fence ends only with the registration or with this control.
+	// While it is set, no create, enrollment, rebind, link or replacement may
+	// start on the registration. One that started before can still finish: the
+	// removal waits for it under the link admission and then checks again.
+	retiring         bool
+	lastContact      time.Time // authenticated contact during the rejoin handshake
 	instanceMu       sync.Mutex
 	instance         string
 	linkSequence     uint64 // process identity from the last authenticated hello, guarded by Plane.mu

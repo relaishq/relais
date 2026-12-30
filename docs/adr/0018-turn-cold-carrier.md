@@ -112,12 +112,32 @@ from the configured prefix and the 32-character lowercase hex reservation suffix
 Other carrier-capable dial-out workers can serve as ordinary hosts once their
 relay routes are ready.
 
-If the host wins and the function registers within the launch budget, the
-function stays idle without a TURN allocation. Its runtime exits at
-`CarrierMaxLifetime`, measured from invocation start. Managed idle-stop can
-retire it earlier only when the whole deployment qualifies as idle. Dynamic
-registration retirement cleans up after worker loss. Stopping a healthy unused
-function as soon as its host wins is follow-up work for [#280](https://github.com/relaishq/relais/issues/280).
+Control ends a function worker when its one request can no longer use it:
+
+- The create row of that request has a final outcome, on the function or on a
+  host. A live call keeps its function until the call ends or moves to a host.
+- Or the request key has expired, 60 s after the function started. This covers a
+  function whose credential mint failed.
+
+The control that launched the function also waits until the 10 s launch budget is
+over. After a restart, control does not know that budget and does not wait for it:
+a repeated request gets the result of its final create row, not the function.
+
+Control checks every 1.5 s at most. It keeps the worker while a lease,
+reservation, create, unfinished create row, unresolved create receipt, move or
+control intent names it, or while the worker reports a session. A read that fails also keeps it. Placement and
+retirement claim the worker under one lock, and control reads this evidence again
+after it has the claim. A create that comes at the same moment therefore either
+keeps the worker or does not use it.
+
+Control then deletes the registration and closes the command link. The next link
+gets the `function_gone` welcome, and a worker process without a session exits.
+If a control stops before the deletion, the next control repeats the check. The
+function lifetime remains the last limit: `CarrierMaxLifetime` from invocation
+start. A fixed worker named by `-cold-carrier-worker` is never ended. A function
+from before this rule loses its registration, but its process runs until its
+lifetime ends. `TestFunctionRetires*` and `TestFunctionRetirement*` cover these
+rules, and `TestCarrierCallsStartAndStopMediaHost` covers the idle stop.
 
 Configure the deployment relay as one named control slot, for example
 `-relay r1=http://relay:7006`. Give the relay matching `-relay-lease r1`

@@ -290,7 +290,10 @@ func (p *Plane) syncRelaySlot(ctx context.Context, id string, remote interface {
 		if joined {
 			continue
 		}
-		if err := p.enrollLeg(ctx, w, remote, &status); err != nil {
+		if err := p.enrollLeg(ctx, w, remote, &status); errors.Is(err, errRelayAdmissionWaiting) {
+			waiting = true
+			continue
+		} else if err != nil {
 			failures = errors.Join(failures, err)
 			continue
 		}
@@ -343,6 +346,9 @@ func (p *Plane) syncRelaySlot(ctx context.Context, id string, remote interface {
 		p.relayPlacement.Unlock()
 	}
 	// Real faults remain visible even when another pair is waiting.
+	if failures != nil && waiting {
+		return errors.Join(failures, ErrNotReady) // which keeps the caller polling fast
+	}
 	if failures != nil {
 		return failures
 	}

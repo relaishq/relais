@@ -10,13 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pion/turn/v5"
 	"github.com/relaishq/relais/pkg/callharness"
-	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/relaishq/relais/pkg/storage"
 	"github.com/stretchr/testify/require"
@@ -24,11 +24,8 @@ import (
 
 const carrierSecret = "local-turn"
 
-// A call can stay on the carrier until 60 s before the end of its function
-// worker. These 110 s give the media host 50 s to boot and take the call; it
-// needs about 6 s on an idle machine. The idle stop waits for the end of the
-// function worker, so the lifetime also sets the cycle time.
-const carrierLifetime = controlplane.CarrierLifetimeFloor + 40*time.Second
+// No part of the cycle waits for the end of a function worker's lifetime.
+const carrierLifetime = 5 * time.Minute
 
 // carrierTURN is a local TURN server. A carrier refuses a caller without a
 // public address, so its allocations show the loopback caller as callerIP.
@@ -119,7 +116,7 @@ func (p publicCandidate) RoundTrip(r *http.Request) (*http.Response, error) {
 // starts from what the first idle stop left: its retirement markers and a control
 // that cuts the stopped relay off.
 func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
-	t.Parallel() // it waits most of the time for the end of a function worker
+	t.Parallel()
 	carrier := startCarrierTURN(t)
 	d := startTwoHostsWith(t, nil, carrier)
 	heard := make(chan struct{})
@@ -162,7 +159,7 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 
 		mediaCtx, stopMedia := context.WithCancel(d.ctx)
 		media := make(chan error, 1)
-		go func() { media <- call.SendMedia(mediaCtx, time.Minute) }()
+		go func() { media <- call.SendMedia(mediaCtx, 2*time.Minute) }() // longer than both waits below
 		require.Eventually(t, func() bool {
 			_, at, err := store.Carrier(d.ctx, call.SessionID())
 			if err != nil || at.Slot != d.slot || at.Pending != "" {
@@ -173,16 +170,23 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 		}, 45*time.Second, 50*time.Millisecond, "the call did not reach the media host and release its allocation")
 		moved := time.Since(started)
 		require.EqualValues(t, cycle, carrier.closed.Load())
+		if cycle == 2 {
+			// A longer call goes on without its function worker.
+			require.Eventually(t, func() bool {
+				workers := slices.DeleteFunc(deploymentProcesses(t, d.dir), func(name string) bool { return name != "relais-worker" })
+				return len(workers) == 1 // the media host's
+			}, 30*time.Second, 50*time.Millisecond, "the function worker outlived its work")
+		}
 		stopMedia()
 		require.ErrorIs(t, receive(t, media), context.Canceled)
 		requireOwnMedia(t, d.ctx, call)
 
-		d.commit(carrierLifetime + 20*time.Second)
+		hungUp := time.Now()
+		idle := d.commit(45 * time.Second).Sub(hungUp) // the function worker has minutes left
 		d.requireMachine(machineOff, d.linger+10*time.Second)
-		// The create record is gone by now: control removes it with its 60 s key.
 		require.Empty(t, d.admin.Keys(d.ctx, d.prefix+"lease:*").Val())
 		require.Len(t, d.admin.Keys(d.ctx, d.prefix+"epoch:*").Val(), cycle, "sessions ever created")
-		for _, left := range []string{"live", "cleanups", "creates"} {
+		for _, left := range []string{"live", "cleanups"} {
 			require.Zero(t, d.admin.HLen(d.ctx, d.prefix+"control:{control}:"+left).Val(), left)
 		}
 		require.Equal(t, []string{"relais-control activate", "relais-signal"}, deploymentProcesses(t, d.dir))
@@ -197,6 +201,6 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 		_, boots := d.state()
 		require.Equal(t, cycle, boots)
 		require.EqualValues(t, cycle, carrier.created.Load(), "one allocation for each call")
-		t.Logf("cycle %d: connected %v, audio on the carrier %v, on the media host %v, all %v, %d attempts", cycle, connected, answered, moved, time.Since(started), len(attempts))
+		t.Logf("cycle %d: connected %v, audio on the carrier %v, on the media host %v, idle %v after the hangup, all %v, %d attempts", cycle, connected, answered, moved, idle, time.Since(started), len(attempts))
 	}
 }

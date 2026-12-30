@@ -53,14 +53,23 @@ func (l *WorkerLinks) legHandler(name string, e *linkEntry, peer **workerlink.Pe
 		w := p.workers[name]
 		previous := netip.AddrPort{}
 		rebindTarget := netip.AddrPort{}
+		retiring := false
 		if w != nil {
 			previous = w.previousAddr
 			rebindTarget = w.rebindTarget
+			retiring = w.retiring
 		}
 		pending := previous.IsValid()
 		p.mu.Unlock()
 		if w == nil {
 			http.NotFound(rw, r)
+			return
+		}
+		if retiring {
+			// The worker does not repeat this report. Its next hello carries the
+			// address if the retirement stops.
+			(*peer).Close()
+			privateapi.Error(rw, ErrWorkerLinkUnavailable, RemoteErrors)
 			return
 		}
 		if !pending && !rebindTarget.IsValid() && body.Address == w.addr {

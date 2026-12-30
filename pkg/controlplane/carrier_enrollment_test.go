@@ -193,3 +193,27 @@ func TestCarrierWorkerReplacedBeforeFirstLeg(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, sessionstore.IsCarrierCall(answer.ID))
 }
+
+// A worker that must wait does not hide the relay fault of another worker.
+func TestRelayFaultShowsBesideWaitingWorker(t *testing.T) {
+	provider, _, _ := localColdTURN(t)
+	rig, relay := newRunningRelayRig(t, provider, "a")
+	rig.joinDialOut(t, relay, nil)
+	rig.p.mu.Lock()
+	rig.p.workers["a"].reserved++ // a create counts on it
+	rig.p.workers["broken"] = &registration{name: "broken", worker: &RemoteWorker{}}
+	rig.p.mu.Unlock()
+	registry := &RelayWorkerRegistry{Slot: "r1"}
+	require.ErrorIs(t, registry.Sync(t.Context(), rig.p, rig.links.relay), ErrNotReady, "the relay loop polls fast for the waiting worker")
+	fault := func() string {
+		rig.p.mu.Lock()
+		defer rig.p.mu.Unlock()
+		return rig.p.relaySet["r1"].admissionError
+	}
+	require.NotEmpty(t, fault())
+	rig.p.mu.Lock()
+	delete(rig.p.workers, "broken")
+	rig.p.mu.Unlock()
+	require.ErrorIs(t, registry.Sync(t.Context(), rig.p, rig.links.relay), errRelayAdmissionWaiting)
+	require.Empty(t, fault())
+}
