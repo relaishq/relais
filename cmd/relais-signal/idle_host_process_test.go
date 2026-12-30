@@ -527,15 +527,16 @@ func (d *twoHosts) state() (machineState, int) {
 	return d.machine, d.boots
 }
 
-// killControl ends the control process of the desired generation. Activation
-// starts it again.
-func (d *twoHosts) killControl() {
+// killControl ends the control process of the desired generation and returns
+// that generation. Activation starts it again.
+func (d *twoHosts) killControl() string {
 	generation := d.generation()
 	d.mu.Lock()
 	child := d.controls[generation]
 	d.mu.Unlock()
 	_ = child.Signal(syscall.SIGKILL)
 	<-child.Done()
+	return generation
 }
 
 func (d *twoHosts) idleHostProcess() *clusterprocess.Child {

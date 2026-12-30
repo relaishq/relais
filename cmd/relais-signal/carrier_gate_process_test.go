@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -15,11 +17,12 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/relaishq/relais/internal/clusterprocess"
+	"github.com/relaishq/relais/internal/processidentity"
+	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
@@ -127,7 +130,7 @@ func TestCarrierGateRelayDropsChecks(t *testing.T) {
 	c := h.dial(t)
 	h.boot(t)
 	stop := h.send(t, c)
-	h.requireRollbacks(t, c, 1)
+	requireBackoff(t, h.follow(t, c, 40*time.Second, func(_ sessionstore.CarrierRecord, failed []failedChange) bool { return len(failed) == 1 }))
 	require.Positive(t, network.dropped.Load())
 	network.blocked.Store(false)
 	h.requireMoved(t, c)
@@ -142,21 +145,24 @@ func TestCarrierGateRelayDropsChecks(t *testing.T) {
 	c = h.dial(t)
 	h.boot(t)
 	go func() { _ = c.SendMedia(h.ctx, 5*time.Minute) }() // ends with the call
-	h.requireRollbacks(t, c, 2)
 	limit := h.functionLifetime - time.Minute
-	rec, at := h.onCarrier(t, c)
-	for ; rec.End == ""; rec, at = h.onCarrier(t, c) {
-		require.Less(t, time.Since(c.started), limit+20*time.Second, "the call outlived its function's limit")
-		time.Sleep(50 * time.Millisecond)
-	}
+	var end string
+	changes := h.follow(t, c, limit+20*time.Second, func(rec sessionstore.CarrierRecord, _ []failedChange) bool {
+		end = rec.End
+		return end != ""
+	})
 	ended := time.Now()
-	require.Equal(t, sessionstore.CarrierFunctionLimit, rec.End)
+	require.Equal(t, sessionstore.CarrierFunctionLimit, end)
 	require.Greater(t, ended.Sub(c.started), limit-5*time.Second)
+	require.GreaterOrEqual(t, len(changes), 4)
+	requireBackoff(t, changes)
+	last := len(changes) - 1
+	require.Greater(t, changes[last-1].back.atMost(changes[last].start), changes[0].back.atLeast(changes[1].start)+2*time.Second, "the wait did not grow")
 	_, err := h.store.Get(h.ctx, c.SessionID())
 	require.ErrorIs(t, err, sessionstore.ErrEnded)
 	require.Contains(t, h.events(t, c), sessionstore.CarrierFunctionLimit, "the caller can read the reason")
 	require.Eventually(t, func() bool { return h.turn.server.AllocationCount() == 0 }, 5*time.Second, 20*time.Millisecond, "the allocation outlived the call")
-	t.Logf("ended %v after the dial at generation %d, allocation closed %v later", ended.Sub(c.started), at.Generation, time.Since(ended))
+	t.Logf("ended %v after the dial and %d failed changes, allocation closed %v later", ended.Sub(c.started), len(changes), time.Since(ended))
 	h.requireIdle(t, c, ended)
 }
 
@@ -169,27 +175,77 @@ func (h *carrierHosts) onCarrier(t *testing.T, c *carrierCall) (sessionstore.Car
 	return rec, at
 }
 
-// requireRollbacks waits until count changes to the relay failed and the caller
-// again hears the call on its one allocation.
-func (h *carrierHosts) requireRollbacks(t *testing.T, c *carrierCall, count int) {
+// span holds the moment of a change that polling saw: not before the last read
+// without it began, and not after the first read with it ended.
+type span struct{ earliest, latest time.Time }
+
+// atLeast and atMost bound the time from one change to a later one. A slow poll
+// makes them wider and never wrong.
+func (from span) atLeast(to span) time.Duration { return to.earliest.Sub(from.latest) }
+func (from span) atMost(to span) time.Duration  { return to.latest.Sub(from.earliest) }
+
+// failedChange is one change to the relay that control rolled back. The caller's
+// audio is counted when the call is settled on its allocation again, and at the
+// next change or the end of the call.
+type failedChange struct {
+	start, abort, back span
+	audio, audioAfter  int
+}
+
+// follow reads the call on its carrier until done, and returns every failed
+// change that is settled by then.
+func (h *carrierHosts) follow(t *testing.T, c *carrierCall, within time.Duration, done func(sessionstore.CarrierRecord, []failedChange) bool) []failedChange {
 	t.Helper()
-	// Each failed attempt uses two generations: the change and its rollback.
-	var silent time.Duration
-	last, heard := audioPackets(c.Call), time.Now()
-	for waiting := time.Now(); ; time.Sleep(20 * time.Millisecond) {
-		if now := audioPackets(c.Call); now > last {
-			last, heard = now, time.Now()
+	var settled []failedChange
+	var open *failedChange
+	last := time.Now()
+	for deadline := last.Add(within); ; time.Sleep(20 * time.Millisecond) {
+		began := time.Now()
+		rec, at := h.onCarrier(t, c)
+		now := span{last, time.Now()}
+		last = began
+		audio := audioPackets(c.Call)
+		switch {
+		case open == nil && at.Pending == h.slot:
+			open = &failedChange{start: now}
+		case open != nil && open.abort == (span{}) && at.Pending != h.slot:
+			open.abort = now
 		}
-		silent = max(silent, time.Since(heard))
-		if _, at := h.onCarrier(t, c); at.Pending == "" && at.Generation >= uint64(2*count) {
-			break
+		if n := len(settled); n != 0 && (open == nil || open.start == now) {
+			settled[n-1].audioAfter = audio
 		}
-		require.Less(t, time.Since(waiting), 40*time.Second, "the change to a silent relay was not rolled back")
+		// Each failed change uses two generations: the change and its rollback.
+		if open != nil && open.abort != (span{}) && at.Pending == "" && at.Generation == uint64(2*len(settled)+2) {
+			open.back, open.audio, open.audioAfter = now, audio, audio
+			settled = append(settled, *open)
+			open = nil
+			h.requireOneAllocation(t)
+		}
+		if done(rec, settled) {
+			return settled
+		}
+		require.True(t, began.Before(deadline), "after %v: %+v at %+v", within, rec, at)
 	}
-	before := audioPackets(c.Call)
-	require.Eventually(t, func() bool { return audioPackets(c.Call) > before }, 3*time.Second, 20*time.Millisecond, "no audio after the rollback")
-	h.requireOneAllocation(t)
-	t.Logf("%d failed changes, %v without audio at most, %v after the dial", count, silent, time.Since(c.started))
+}
+
+// requireBackoff checks the times of ADR 0018: control aborts a change after 3 s,
+// before the 5 s limit, and waits before the next one. The wait begins at 1 s
+// after the caller confirmed the rollback, and doubles.
+func requireBackoff(t *testing.T, changes []failedChange) {
+	t.Helper()
+	for i, change := range changes {
+		t.Logf("change %d: aborted after %v, on the carrier again after %v", i+1, change.start.atMost(change.abort), change.start.atMost(change.back))
+		require.GreaterOrEqual(t, change.start.atMost(change.abort), 3*time.Second, "change %d was aborted early", i+1)
+		require.Less(t, change.start.atLeast(change.abort), 4500*time.Millisecond, "change %d was aborted late", i+1)
+		if i == 0 {
+			continue
+		}
+		back, wait := changes[i-1], time.Second<<(i-1)
+		t.Logf("change %d: %v after the last one was rolled back, with %d audio packets", i+1, back.back.atMost(change.start), back.audioAfter-back.audio)
+		require.GreaterOrEqual(t, back.back.atMost(change.start), wait, "change %d came too early", i+1)
+		require.Less(t, back.back.atLeast(change.start), wait+8*time.Second, "change %d came too late", i+1)
+		require.Greater(t, back.audioAfter, back.audio, "no audio between change %d and %d", i, i+1)
+	}
 }
 
 // events reads the event stream of an ended call.
@@ -225,44 +281,52 @@ func TestCarrierGateControlCrash(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		match func([]string) bool // the store command at which control dies
-		ran   bool                // after the store ran it, and before control has its reply
+		// With reply, control dies after the store ran the command with this
+		// result, and before it has the reply. Otherwise the store never gets it.
+		reply string
 	}{
 		{name: "on the carrier"},
 		{name: "create not settled", match: created},
-		{name: "create settled", match: created, ran: true},
+		{name: "create settled", match: created, reply: "*1\r\n$2\r\nok\r\n"},
 		{name: "function not retired", match: retired},
-		{name: "function retired", match: retired, ran: true},
+		{name: "function retired", match: retired, reply: "*1\r\n:1\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := startCarrierHosts(t)
 			h.stopFunctions(t)
-			killed := make(chan struct{})
+			killed := make(chan string, 1) // the generation of the control that died
 			if tc.match != nil {
-				kill := func() bool { h.killControl(); close(killed); return false }
 				hook := commitHook{match: tc.match}
-				if tc.ran {
-					hook.reply = func([]byte) bool { return kill() }
+				if tc.reply == "" {
+					hook.before = func([]string) bool { killed <- h.killControl(); return false }
 				} else {
-					hook.before = func([]string) bool { return kill() }
+					hook.reply = func(got []byte) bool {
+						if string(got) != tc.reply {
+							t.Errorf("the store did not run the command: %q", got)
+							killed <- ""
+							return true
+						}
+						killed <- h.killControl()
+						return false
+					}
 				}
 				h.firstControlEnv = []string{"RELAIS_REDIS_ADDR=" + newCommitProxy(t, h.addr, hook).Addr()}
 			}
 			c := h.dial(t)
-			generation := h.generation()
 			if tc.match == nil {
 				before := audioPackets(c.Call)
-				h.killControl()
+				killed <- h.killControl()
 				require.NoError(t, c.SendMedia(h.ctx, 2*time.Second))
 				got := audioPackets(c.Call) - before
 				require.Greater(t, got, 80, "the caller lost audio with control")
 				t.Logf("%d of 100 audio packets came back in the 2 s after the kill", got)
-				close(killed)
 			}
 			h.boot(t)
 			stop := h.send(t, c)
 			h.requireMoved(t, c)
-			receive(t, killed)
+			generation := receive(t, killed)
+			require.NotEmpty(t, generation, "control was not killed")
 			h.requireFunctionGone(t)
 			stop()
 			requireOwnMedia(t, h.ctx, c.Call)
@@ -277,16 +341,33 @@ func TestCarrierGateControlCrash(t *testing.T) {
 }
 
 // stopFunctions ends the function workers that a failed test leaves. The death
-// of the control that started them takes them from the process manager.
+// of the control that started them takes them from the process manager. The
+// identity is fixed before the command is read, and Fence checks it again right
+// before the kill, so a reused PID is safe.
 func (h *carrierHosts) stopFunctions(t *testing.T) {
 	t.Cleanup(func() {
-		out, _ := exec.Command("ps", "-axww", "-o", "pid=", "-o", "command=").Output()
-		for line := range strings.Lines(string(out)) {
-			pid, command, _ := strings.Cut(strings.TrimSpace(line), " ")
-			if strings.HasPrefix(strings.TrimSpace(command), filepath.Join(h.dir, "relais-worker")+" -connect=dial-out") {
-				if n, err := strconv.Atoi(pid); err == nil {
-					_ = syscall.Kill(n, syscall.SIGKILL)
-				}
+		if !t.Failed() {
+			return // requireIdle found no process
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		pids, err := exec.CommandContext(ctx, "ps", "-axww", "-o", "pid=", "-o", "command=").Output()
+		if err != nil {
+			t.Logf("function workers may be left: %v", err)
+		}
+		function := filepath.Join(h.dir, "relais-worker") + " -connect=dial-out"
+		for line := range strings.Lines(string(pids)) {
+			if !strings.Contains(line, function) {
+				continue
+			}
+			pid, _ := strconv.Atoi(strings.Fields(line)[0])
+			id, err := processidentity.Observe(pid)
+			if err != nil {
+				continue // it has exited
+			}
+			command, _ := exec.CommandContext(ctx, "ps", "-ww", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+			if strings.HasPrefix(string(command), function) {
+				t.Logf("function worker %d stopped: %v", pid, processidentity.Fence(ctx, id))
 			}
 		}
 	})
@@ -299,10 +380,24 @@ func TestCarrierGateLostCreateReplies(t *testing.T) {
 	requireCarrierGate(t)
 	t.Parallel()
 	h := startCarrierHosts(t)
-	h.caller = replayColdAnswer(h.caller)
 	lost := h.loseAnswer(t)
+	var got controlplane.ReservedAnswer // the one that the caller uses
+	replayed := replayColdAnswer(h.caller)
+	h.caller = signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := replayed.RoundTrip(r)
+		if err != nil || r.URL.Path != "/calls" || resp.StatusCode != http.StatusCreated {
+			return resp, err
+		}
+		sdp, err := io.ReadAll(resp.Body)
+		resp.Body = io.NopCloser(bytes.NewReader(sdp))
+		got = controlplane.ReservedAnswer{ID: strings.TrimPrefix(resp.Header.Get("Location"), "/calls/"), Answer: string(sdp),
+			RelayChange: resp.Header.Get("Relais-Relay-Change") == "true", MediaProgress: resp.Header.Get("Relais-Media-Progress") == "true"}
+		return resp, err
+	})
 	c := h.dial(t)
-	require.Contains(t, receive(t, lost), c.SessionID(), "the lost answer was another session's")
+	require.Equal(t, c.SessionID(), got.ID)
+	require.NotEmpty(t, got.Answer)
+	require.Equal(t, receive(t, lost), got, "the caller did not get the lost answer")
 	var statuses []string
 	for _, a := range c.attempts {
 		require.Equal(t, c.attempts[0].id, a.id)
@@ -319,12 +414,12 @@ func TestCarrierGateLostCreateReplies(t *testing.T) {
 
 // loseAnswer cuts the connection between signaling and control when control's
 // first create answer is on it, and returns that answer.
-func (h *carrierHosts) loseAnswer(t *testing.T) <-chan string {
+func (h *carrierHosts) loseAnswer(t *testing.T) <-chan controlplane.ReservedAnswer {
 	t.Helper()
 	var err error
 	h.controlHTTP, err = clusterprocess.FreeTCP()
 	require.NoError(t, err)
-	lost := make(chan string, 1)
+	lost := make(chan controlplane.ReservedAnswer, 1)
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: h.controlHTTP})
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		if resp.Request.URL.Path != "/private/reserved-calls" || resp.StatusCode != http.StatusOK {
@@ -335,8 +430,12 @@ func (h *carrierHosts) loseAnswer(t *testing.T) <-chan string {
 			return err
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(body))
+		var answer controlplane.ReservedAnswer
+		if err := json.Unmarshal(body, &answer); err != nil {
+			return err
+		}
 		select {
-		case lost <- string(body):
+		case lost <- answer:
 			return http.ErrAbortHandler
 		default:
 			return nil

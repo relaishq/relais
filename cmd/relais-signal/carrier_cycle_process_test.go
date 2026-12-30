@@ -223,10 +223,10 @@ func (h *carrierHosts) requireMoved(t *testing.T, c *carrierCall) {
 			return false
 		}
 		lease, err := h.store.Get(h.ctx, c.SessionID())
-		return err == nil && lease.Worker.Name == "0" && h.turn.server.AllocationCount() == 0
+		// The server forgets an allocation before it closes the socket.
+		return err == nil && lease.Worker.Name == "0" && h.turn.server.AllocationCount() == 0 && h.turn.closed.Load() == int32(h.dialed)
 	}, 45*time.Second, 50*time.Millisecond, "the call did not reach the media host and release its allocation")
 	c.moved = time.Since(c.started)
-	require.EqualValues(t, h.dialed, h.turn.closed.Load())
 }
 
 // workers counts the worker processes of both hosts.
