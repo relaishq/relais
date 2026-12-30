@@ -60,6 +60,13 @@ func (r *admissionRig) joinDialOut(t *testing.T, relay *relay.Relay, wrap func(h
 	case <-time.After(5 * time.Second):
 		t.Fatal("the worker did not join")
 	}
+	// The worker is ready before control marks its link as up.
+	require.Eventually(t, func() bool {
+		r.p.mu.Lock()
+		defer r.p.mu.Unlock()
+		w := r.p.workers["a"]
+		return w != nil && !w.observation.linkDown
+	}, 5*time.Second, 10*time.Millisecond)
 	return stop
 }
 
@@ -106,7 +113,11 @@ func TestCarrierWorkerJoinsRelayDuringMint(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() { answer, err := create(); done <- result{answer, err} }()
-	<-mint.entered
+	select {
+	case <-mint.entered:
+	case got := <-done:
+		t.Fatalf("the create made no credentials: %v", got.err)
+	}
 	registry := RelayWorkerRegistry{Slot: "r1"}
 	require.Eventually(t, func() bool { _ = registry.Sync(t.Context(), rig.p, rig.links.relay); return rig.joined() }, 5*time.Second, 10*time.Millisecond)
 	close(mint.release)
@@ -133,7 +144,11 @@ func TestFirstLegWaitsForCarrierCreate(t *testing.T) {
 	first := coldCreate(t, rig.p)
 	done := make(chan error, 1)
 	go func() { _, err := first(); done <- err }()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("the create did not reach the worker: %v", err)
+	}
 	rig.p.mu.Lock()
 	w := rig.p.workers["a"]
 	rig.p.mu.Unlock()
