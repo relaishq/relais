@@ -186,7 +186,7 @@ func (from span) atMost(to span) time.Duration  { return to.latest.Sub(from.earl
 
 // failedChange is one change to the relay that control rolled back. The caller's
 // audio is counted when the call is settled on its allocation again, and at the
-// next change or the end of the call.
+// last read before the next change or at the end of the call.
 type failedChange struct {
 	start, abort, back span
 	audio, audioAfter  int
@@ -211,7 +211,7 @@ func (h *carrierHosts) follow(t *testing.T, c *carrierCall, within time.Duration
 		case open != nil && open.abort == (span{}) && at.Pending != h.slot:
 			open.abort = now
 		}
-		if n := len(settled); n != 0 && (open == nil || open.start == now) {
+		if n := len(settled); n != 0 && open == nil {
 			settled[n-1].audioAfter = audio
 		}
 		// Each failed change uses two generations: the change and its rollback.
@@ -235,7 +235,9 @@ func requireBackoff(t *testing.T, changes []failedChange) {
 	t.Helper()
 	for i, change := range changes {
 		t.Logf("change %d: aborted after %v, on the carrier again after %v", i+1, change.start.atMost(change.abort), change.start.atMost(change.back))
-		require.GreaterOrEqual(t, change.start.atMost(change.abort), 3*time.Second, "change %d was aborted early", i+1)
+		// Control counts the 3 s from before it writes the change, so a slow
+		// control makes the seen time shorter.
+		require.GreaterOrEqual(t, change.start.atMost(change.abort), 2*time.Second, "change %d was aborted early", i+1)
 		require.Less(t, change.start.atLeast(change.abort), 4500*time.Millisecond, "change %d was aborted late", i+1)
 		if i == 0 {
 			continue
