@@ -24,9 +24,11 @@ import (
 
 const carrierSecret = "local-turn"
 
-// carrierLifetime leaves a function worker 10 s to register and take the call.
-// The idle stop waits for the end of this worker, so it sets the cycle time.
-const carrierLifetime = controlplane.CarrierLifetimeFloor + 10*time.Second
+// A call can stay on the carrier until 60 s before the end of its function
+// worker. These 110 s give the media host 50 s to boot and take the call; it
+// needs about 6 s on an idle machine. The idle stop waits for the end of the
+// function worker, so the lifetime also sets the cycle time.
+const carrierLifetime = controlplane.CarrierLifetimeFloor + 40*time.Second
 
 // carrierTURN is a local TURN server. A carrier refuses a caller without a
 // public address, so its allocations show the loopback caller as callerIP.
@@ -120,8 +122,6 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 	t.Parallel() // it waits most of the time for the end of a function worker
 	carrier := startCarrierTURN(t)
 	d := startTwoHostsWith(t, nil, carrier)
-	// Longer than control's 2 s wait before it cuts a missing relay off.
-	d.bootTime = 6 * time.Second
 	heard := make(chan struct{})
 	d.beforeBoot = func() {
 		select {
@@ -132,6 +132,7 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 	store, err := sessionstore.NewRedis(d.ctx, storage.RedisConfig{Addr: d.addr, Prefix: d.prefix}, make([]byte, 32))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
+	var stopped uint64 // tenure of the relay that the last idle stop ended
 	for cycle := 1; cycle <= 2; cycle++ {
 		started := time.Now()
 		call, err := d.harness.Dial(d.ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
@@ -146,12 +147,17 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 			require.NoError(t, call.SendMedia(d.ctx, 100*time.Millisecond))
 		}
 		answered := time.Since(started)
-		machine, _ := d.state()
-		require.Equal(t, machineBooting, machine)
+		d.requireMachine(machineBooting, 20*time.Second)
+		// The media host stays off until control has cut off the relay that the
+		// last idle stop ended. The first cycle has none.
+		require.Eventually(t, func() bool {
+			cutoff, _ := d.admin.HGet(d.ctx, d.prefix+"control:{control}", "record:relay-cutoff:r1").Uint64()
+			return cutoff >= stopped
+		}, 20*time.Second, 50*time.Millisecond, "control did not cut off the stopped relay")
 		select {
 		case heard <- struct{}{}:
 		case <-time.After(20 * time.Second):
-			t.Fatal("the media host was not asked to start")
+			t.Fatal("the media host did not get to its boot")
 		}
 
 		mediaCtx, stopMedia := context.WithCancel(d.ctx)
@@ -180,8 +186,10 @@ func TestCarrierCallsStartAndStopMediaHost(t *testing.T) {
 			require.Zero(t, d.admin.HLen(d.ctx, d.prefix+"control:{control}:"+left).Val(), left)
 		}
 		require.Equal(t, []string{"relais-control activate", "relais-signal"}, deploymentProcesses(t, d.dir))
-		cutoff := d.admin.HExists(d.ctx, d.prefix+"control:{control}", "record:relay-cutoff:r1").Val()
-		require.Equal(t, cycle > 1, cutoff, "only the second control finds a stopped relay to cut off")
+		lease, err := store.GetRelay(d.ctx, "r1")
+		require.NoError(t, err)
+		require.Greater(t, lease.Epoch, stopped)
+		stopped = lease.Epoch
 		logged, err := os.ReadFile(filepath.Join(d.dir, fmt.Sprintf("control-%d.log", cycle-1)))
 		require.NoError(t, err)
 		require.Contains(t, string(logged), "failure reporting on")

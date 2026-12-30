@@ -234,6 +234,18 @@ func (l *WorkerLinks) enroll(ctx context.Context, w *registration, target *Remot
 		}
 		return err
 	}
+	// The first leg replaces this registration. Reserve it, so that no create
+	// counts on the old one meanwhile, and wait for a create that already does.
+	p.mu.Lock()
+	busy := w.reserved != 0
+	if !busy {
+		w.reserved++
+	}
+	p.mu.Unlock()
+	if busy {
+		return relayAdmissionWait(ErrNotReady)
+	}
+	defer p.unreserve(w)
 	token := randomToken()
 	if err := target.ExpectWorker(ctx, token, owner); err != nil {
 		return err
@@ -269,7 +281,7 @@ func (p *Plane) installFirstLeg(ctx context.Context, old *registration, to netip
 	if p.workers[old.name] != old || p.owner(to) != nil || !old.observation.knowledge().relayEligible {
 		return ErrNotReady
 	}
-	next := &registration{carrierCapable: old.carrierCapable, name: old.name, addr: to, worker: old.worker, instance: old.instance, linkInstance: old.linkInstance, linkSequence: old.linkSequence, observation: old.observation, lastContact: old.lastContact, operatorDraining: old.operatorDraining}
+	next := &registration{carrierCapable: old.carrierCapable, carrierAdmitUntil: old.carrierAdmitUntil, name: old.name, addr: to, worker: old.worker, instance: old.instance, linkInstance: old.linkInstance, linkSequence: old.linkSequence, observation: old.observation, lastContact: old.lastContact, operatorDraining: old.operatorDraining}
 	next.observation.relayRegistered()
 	p.workers[old.name] = next
 	p.loadVersion++

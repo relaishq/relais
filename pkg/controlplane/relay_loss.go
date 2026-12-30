@@ -110,7 +110,6 @@ func (p *Plane) loseRelay(ctx context.Context, slot string, observed uint64) err
 	}
 	if binding.lostAt.IsZero() {
 		binding.lostAt = time.Now() // the decision; retries keep it
-		binding.unreported = true
 	}
 	if binding.lossUnaffected == nil {
 		binding.lossUnaffected = make(map[string]bool)
@@ -154,8 +153,8 @@ func (p *Plane) loseRelay(ctx context.Context, slot string, observed uint64) err
 	p.mu.Lock()
 	current := p.relaySet[slot]
 	current.cutoff = max(current.cutoff, epoch)
-	unreported := current.unreported
-	current.unreported = false
+	unreported := epoch > current.reportedLoss
+	current.reportedLoss = max(current.reportedLoss, epoch)
 	p.relaySet[slot] = current
 	p.mu.Unlock()
 	p.relayPlacement.Unlock()
