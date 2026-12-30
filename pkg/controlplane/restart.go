@@ -61,6 +61,7 @@ type FixedWorker struct {
 	Instance        string          `json:"instance,omitempty"`
 	Sequence        uint64          `json:"sequence,omitempty"`
 	DeathCycle      uint64          `json:"death_cycle,omitempty"`
+	Agent           string          `json:"agent,omitempty"` // WorkerStatus.Agent; only the cold carrier reads it
 	PreviousAddress *netip.AddrPort `json:"previous_address,omitempty"`
 	Name            string          `json:"name"`
 	URL             string          `json:"url"`
@@ -728,6 +729,7 @@ func (p *Plane) runManagedWork(ctx context.Context, workers []FixedWorker) error
 					})
 				}
 				wg.Wait()
+				p.recordHostAgents(ctx)
 				p.reconcileCarriers(ctx)
 				if err := p.reconcileCreates(ctx); err != nil {
 					p.restartLog("creates", "create reconciliation error=%v", err)

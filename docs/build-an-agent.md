@@ -113,6 +113,30 @@ starting any process. Their stock rules remain unchanged. Store-stall modes
 require the named example workload; unknown custom registrations are refused
 with an explanation.
 
+## Answer calls while the media host is off
+
+With the [cold carrier](adr/0018-turn-cold-carrier.md#agents-on-the-function-worker)
+(experimental), a short-lived worker answers a call while the media host starts, and
+the call then moves to the host with its checkpoint. Give control the program and
+the settings of your media host's worker:
+
+```sh
+relais-control ... -cold-carrier-process=/opt/agent/my-worker \
+  -cold-carrier-arg=-agent=my-agent/v1 -cold-carrier-arg=-agent-split-checkpoints \
+  -cold-carrier-env=OPENAI_API_KEY
+```
+
+`-cold-carrier-env` takes the name of a variable in control's environment, never its
+value. Both workers must be the same build with the same agent settings. Otherwise
+callers wait for the media host, and control logs `cold call waits for the media host`
+with both agents. The first call after you install or change the agent also waits.
+
+This works for Go agents on `pkg/workerapp`, such as the
+[voice agent](../examples/voice-agent/main.go). It does not work for remote or Python
+agents, or for a [realtime model bridge](adr/0021-realtime-model-bridge.md). The move
+is an ordinary planned move: the agent keeps its saved state and accepted playback, and
+a task that has not finished follows the rules of [its kind](#read-only-and-side-effecting-work).
+
 ## Register the factory and tasks
 
 The [example main](../examples/delayed-loopback/main.go) calls

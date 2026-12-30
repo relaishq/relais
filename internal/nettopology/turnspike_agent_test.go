@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,7 +76,7 @@ func opusPackets(ctx context.Context, data []byte) ([][]byte, error) {
 
 func TestVoiceAgentCarrierHandover(t *testing.T) {
 	for _, backend := range []string{"memory", "redis"} {
-		for _, scenario := range []string{"move", "split-move", "split-rollback"} {
+		for _, scenario := range []string{"move", "silent-move", "split-move", "split-rollback"} {
 			t.Run(backend+"/"+scenario, func(t *testing.T) {
 				var store carrierBackend = sessionstore.NewMemory()
 				if backend == "redis" {
@@ -91,13 +92,13 @@ func TestVoiceAgentCarrierHandover(t *testing.T) {
 					t.Cleanup(func() { _ = r.Close() })
 					store = r
 				}
-				voiceCarrier(t, store, scenario != "move", scenario == "split-rollback")
+				voiceCarrier(t, store, strings.HasPrefix(scenario, "split"), scenario == "split-rollback", scenario == "silent-move")
 			})
 		}
 	}
 }
 
-func voiceCarrier(t *testing.T, store carrierBackend, split, rollback bool) {
+func voiceCarrier(t *testing.T, store carrierBackend, split, rollback, silent bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	source, err := os.ReadFile("../../pkg/callharness/testdata/caller-audio.ogg")
@@ -229,11 +230,18 @@ func voiceCarrier(t *testing.T, store carrierBackend, split, rollback bool) {
 	}
 	require.Eventually(t, func() bool { return call.SpikeSelectedRelay(generation, candidate.String()) }, 4*time.Second, 10*time.Millisecond)
 	first = append(slices.Clone(first), record(80*time.Millisecond)...)
+	confirmed := func() {
+		t.Helper()
+		wait(func(rec sessionstore.CarrierRecord, at sessionstore.RelayAssignment) bool {
+			_, proof, err := store.RelayConfirmation(ctx, id)
+			return err == nil && proof.Confirmed(at) && (rollback || rec.Release == sessionstore.CarrierReleased)
+		})
+	}
+	if silent {
+		confirmed() // the agent still listens, so only silence can prove the new path
+	}
 	exchange := reply(first, nil)
-	wait(func(rec sessionstore.CarrierRecord, at sessionstore.RelayAssignment) bool {
-		_, proof, err := store.RelayConfirmation(ctx, id)
-		return err == nil && proof.Confirmed(at) && (rollback || rec.Release == sessionstore.CarrierReleased)
-	})
+	confirmed()
 	if rollback {
 		require.Equal(t, 1, f.server.AllocationCount(), "rollback retained TURN")
 	} else {

@@ -135,9 +135,22 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 	w := p.workers[name]
 	ready := w != nil && w.coldReady() && time.Now().Before(w.carrierAdmitUntil) && (!expected.IsValid() || w.linkInstance == expected.Instance)
 	version := p.loadVersion
+	agent := ""
+	if ready {
+		agent = w.agent
+	}
 	p.mu.Unlock()
 	if !ready {
 		return nil, nil, ErrNoTarget
+	}
+	if same, err := p.hostTakesAgent(ctx, name, agent); err != nil {
+		return nil, nil, err
+	} else if !same {
+		if p.launcher == nil {
+			return nil, nil, ErrNoTarget
+		}
+		p.launcher.fail(name)
+		return nil, nil, errCarrierHostWait
 	}
 	load, err := p.readWorkerLoad(ctx, w, "")
 	if err != nil {

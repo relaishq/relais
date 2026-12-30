@@ -96,6 +96,8 @@ type registration struct {
 	carrierAdmitUntil time.Time // local deadline estimated from authenticated worker age
 
 	carrierCapable bool
+	agent          string              // agent of a linked worker, guarded by Plane.mu
+	agentInstance  string              // process whose agent is stored, guarded by Plane.mu
 	legMu          sync.Mutex          // serializes relay enrollment with retirement
 	wakeChallenge  workerWakeChallenge // guarded by instanceMu
 	// retiring fences the removal of this registration. It is guarded by

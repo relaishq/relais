@@ -3,6 +3,7 @@ package sessionstore
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -338,5 +339,35 @@ func TestComponentEmptyHistoryAndSchemaChange(t *testing.T) {
 		restored, err = cs.ReadComponents(ctx, lease.SessionID)
 		require.NoError(t, err)
 		require.Equal(t, next.Metadata, restored.Metadata)
+	})
+}
+
+// The metadata holds 64 bytes of owner. The ID of a function worker is longer.
+func TestComponentsOfWorkerWithLongName(t *testing.T) {
+	forComponentStores(t, func(t *testing.T, s Store) {
+		ctx := context.Background()
+		cs := s.(ComponentStore)
+		function := OwnerID{Name: "function-" + strings.Repeat("a", 32), Instance: DialOutInstancePrefix + strings.Repeat("B", 26)}
+		require.Greater(t, len(function.String()), 64)
+		other := function
+		other.Instance += "C"
+		require.NotEqual(t, function.ComponentOwner(), other.ComponentOwner())
+		require.Equal(t, fixtureOwner("w23456").String(), fixtureOwner("w23456").ComponentOwner(), "a short ID stays as it was")
+		lease, err := s.Claim(ctx, "long-name", function, time.Minute)
+		require.NoError(t, err)
+		c := componentFixture(lease.SessionID)
+		first, err := cs.CommitComponents(ctx, lease, ComponentCommit{Components: c, StateVersion: 1})
+		require.NoError(t, err)
+		require.Equal(t, function.ComponentOwner(), first.Metadata.Owner)
+		c.Transport = advanceComponentTransport(t, c.Transport)
+		second, err := cs.CommitComponents(ctx, lease, ComponentCommit{Components: c, StateVersion: 1, Expected: &first.Metadata})
+		require.NoError(t, err)
+		host, err := s.Transfer(ctx, lease, fixtureOwner("0"), time.Minute)
+		require.NoError(t, err)
+		taken, err := cs.ReadComponents(ctx, lease.SessionID)
+		require.NoError(t, err)
+		require.Equal(t, c, taken.Components)
+		_, err = cs.CommitComponents(ctx, host, ComponentCommit{Components: c, StateVersion: 1, Expected: &second.Metadata})
+		require.NoError(t, err)
 	})
 }

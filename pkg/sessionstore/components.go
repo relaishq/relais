@@ -141,7 +141,7 @@ func (r *Redis) prepareComponents(lease Lease, request ComponentCommit, current 
 	if err := validComponents(lease.SessionID, request.Components); err != nil {
 		return p, err
 	}
-	m := ComponentMetadata{Format: 10, Owner: lease.Worker.String(), OwnerEpoch: lease.Epoch, StateVersion: request.StateVersion, SetupGeneration: lease.Epoch}
+	m := ComponentMetadata{Format: 10, Owner: lease.Worker.ComponentOwner(), OwnerEpoch: lease.Epoch, StateVersion: request.StateVersion, SetupGeneration: lease.Epoch}
 	if current != nil {
 		if err := validateComponentMetadata(current.metadata); err != nil {
 			return p, err
@@ -150,7 +150,7 @@ func (r *Redis) prepareComponents(lease Lease, request ComponentCommit, current 
 			return p, ErrStateSuperseded
 		}
 		m = current.metadata
-		m.Owner = lease.Worker.String()
+		m.Owner = lease.Worker.ComponentOwner()
 		m.OwnerEpoch = lease.Epoch
 		m.StateVersion = request.StateVersion
 	} else if request.Expected != nil {
@@ -288,7 +288,7 @@ func tupleFromRecord(r *Redis, id string, record componentRecord, lease Lease, n
 	if err != nil {
 		return ComponentTuple{}, err
 	}
-	if record.metadata.OwnerEpoch > lease.Epoch || (record.metadata.OwnerEpoch == lease.Epoch && record.metadata.Owner != lease.Worker.String()) {
+	if record.metadata.OwnerEpoch > lease.Epoch || (record.metadata.OwnerEpoch == lease.Epoch && record.metadata.Owner != lease.Worker.ComponentOwner()) {
 		return ComponentTuple{}, ErrUnsafeCheckpoint
 	}
 	checkpoint, err := checkpointAt(record.stored, now)
@@ -320,7 +320,7 @@ func (r *Redis) authenticateInventoryMetadata(id string, record componentRecord,
 		return err
 	}
 	m := record.metadata
-	if m.OwnerEpoch > lease.Epoch || (m.OwnerEpoch == lease.Epoch && m.Owner != lease.Worker.String()) {
+	if m.OwnerEpoch > lease.Epoch || (m.OwnerEpoch == lease.Epoch && m.Owner != lease.Worker.ComponentOwner()) {
 		return ErrUnsafeCheckpoint
 	}
 	ref := m.References[4]

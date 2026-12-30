@@ -912,6 +912,9 @@ These record choices the accepted text left open while building sections 5,
   track that never sent is left out. It travels in the restart request.
   Worker-injected confirmation media (encoded silence, still frames) is not
   built; a source that pauses during an attempt fails that attempt.
+  **Amended 2026-12-30 (#933):** for a call that leaves a TURN carrier, where every
+  negotiated track is required, the worker sends Opus silence while a Go agent is
+  silent. Other relay changes, model output and video still have no injected media.
 - **Deadlines.** The event and reply deadline is the planned deadline or the
   episode deadline, never a per-attempt bound. A caller stall request after the
   commit fails the current attempt at once, in both modes.

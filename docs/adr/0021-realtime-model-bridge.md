@@ -414,6 +414,11 @@ and the paid test measure remote overlap.
 | Takeover | Takeover gap, about 5.9 s permit expiry wait, then setup time | Dead worker's session ends at the vendor on connection loss; new generation after adoption and predecessor permit expiry |
 | Stale owner | Fenced by the relay | Stops forwarding at fence or confirmed lease loss; starts nothing without a permit; closes |
 
+A cold call moves from its function worker to the media host once, soon after its
+answer, so an agent with a model session would pay the planned move in its first
+seconds. The function worker refuses such an agent, and these calls wait for the
+media host ([ADR 0018](0018-turn-cold-carrier.md#agents-on-the-function-worker)).
+
 **Model permanently gone (owner decision, 2026-12-19).** Keep the caller
 connected, emit a typed `model_unavailable` event (with the
 failure class) to the application through the call's event stream and agent

@@ -2,9 +2,11 @@ package workerapp
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
+	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,7 +45,14 @@ func TestWorkerConnectionModeRejectsInvalidConfiguration(t *testing.T) {
 func TestFunctionWorkerRejectsExpiredOrUnsupportedProfile(t *testing.T) {
 	args := []string{"-connect=dial-out", "-function-lifetime=1s", "-function-started-at=2000-01-01T00:00:00Z"}
 	require.ErrorIs(t, Run(t.Context(), args, Options{}), context.DeadlineExceeded)
-	for _, flag := range []string{"-connect=inbound", "-agent=demo", "-agent-split-checkpoints"} {
-		require.ErrorContains(t, Run(t.Context(), append(args, flag), Options{}), "function profile")
+	// The deadline check comes after the profile check, so these agents pass it.
+	custom := Options{DefaultAgent: "custom/v1", Agents: []Registration{{Name: "custom/v1", Factory: func(agent.FactoryArgs) agent.Agent { return nil }}}}
+	require.ErrorIs(t, Run(t.Context(), args, custom), context.DeadlineExceeded)
+	require.ErrorIs(t, Run(t.Context(), append(slices.Clone(args), "-agent-split-checkpoints"), custom), context.DeadlineExceeded)
+	require.ErrorIs(t, Run(t.Context(), append(slices.Clone(args), "-agent=demo"), Options{}), context.DeadlineExceeded)
+	for _, flag := range []string{"-connect=inbound", "-bridge-url=ws://127.0.0.1:1"} {
+		require.ErrorContains(t, Run(t.Context(), append(slices.Clone(args), flag), Options{}), "function profile")
 	}
+	model := Options{DefaultAgent: "model/v1", Agents: []Registration{{Name: "model/v1", Model: &ModelBridge{Adapter: declaredAdapter{opusCaps()}}}}}
+	require.ErrorContains(t, Run(t.Context(), args, model), "function profile")
 }

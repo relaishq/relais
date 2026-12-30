@@ -177,6 +177,18 @@ func startCarrierHostsWith(t *testing.T, turn *carrierTURN) *carrierHosts {
 // dial places a call and hears it on its allocation.
 func (h *carrierHosts) dial(t *testing.T) *carrierCall {
 	t.Helper()
+	c := h.connect(t)
+	for before := audioPackets(c.Call); audioPackets(c.Call) <= before; {
+		require.Less(t, time.Since(c.started), 30*time.Second, "no returned audio on the carrier")
+		require.NoError(t, c.SendMedia(h.ctx, 100*time.Millisecond))
+	}
+	c.audible = time.Since(c.started)
+	return c
+}
+
+// connect places a call that is answered on the carrier.
+func (h *carrierHosts) connect(t *testing.T) *carrierCall {
+	t.Helper()
 	c := &carrierCall{started: time.Now()}
 	call, err := h.harness.Dial(h.ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
 	c.Call, c.attempts = call, h.calls.take()
@@ -185,18 +197,13 @@ func (h *carrierHosts) dial(t *testing.T) *carrierCall {
 	h.dialed++
 	require.True(t, sessionstore.IsCarrierCall(c.id))
 	h.requireOneAllocation(t)
-	for before := audioPackets(call); audioPackets(call) <= before; {
-		require.Less(t, time.Since(c.started), 30*time.Second, "no returned audio on the carrier")
-		require.NoError(t, call.SendMedia(h.ctx, 100*time.Millisecond))
-	}
-	c.audible = time.Since(c.started)
 	return c
 }
 
 // requireOneAllocation is for a call on the carrier.
 func (h *carrierHosts) requireOneAllocation(t *testing.T) {
 	t.Helper()
-	require.EqualValues(t, h.dialed, h.turn.created.Load(), "one allocation for each call")
+	require.EqualValues(t, h.dialed-h.hosted, h.turn.created.Load(), "one allocation for each call")
 	require.Equal(t, 1, h.turn.server.AllocationCount())
 }
 

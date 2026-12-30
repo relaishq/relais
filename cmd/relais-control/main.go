@@ -69,6 +69,9 @@ func run() error {
 	retirementGrace := flag.Duration("worker-retirement-grace", 0, "time to retain a recovered dynamic worker after last contact (0 uses 2m)")
 	carrierWorker := flag.String("cold-carrier-worker", "", "dial-out worker reserved for cold TURN admission")
 	functionProcess := flag.String("cold-carrier-process", "", "local relais-worker executable to invoke per reservation (-cold-carrier-worker is the name prefix)")
+	var functionArgs, functionEnv workers
+	flag.Var(&functionArgs, "cold-carrier-arg", "relais-worker flag for each -cold-carrier-process, such as -cold-carrier-arg=-agent=demo (repeat for each flag; use the media host's agent settings; other users of the host can read it, so give a secret with -cold-carrier-env)")
+	flag.Var(&functionEnv, "cold-carrier-env", "name of a variable in control's environment that each -cold-carrier-process also gets, such as a model key (repeat for each name; never the value)")
 	carrierProvider := flag.String("cold-carrier-provider", "static", "TURN credential provider: static or cloudflare")
 	carrierPreSwitch := flag.Duration("cold-carrier-pre-switch", 3*time.Second, "time to wait for an authenticated R1 check")
 	carrierOuter := flag.Duration("cold-carrier-change-limit", 5*time.Second, "outer bound for a TURN-origin R1 attempt")
@@ -119,6 +122,9 @@ func run() error {
 	}
 	if *carrierMaxCalls < 1 || *carrierMaxCalls > sessionstore.MaxWakeReservations {
 		return fmt.Errorf("-cold-carrier-max-calls must be 1 to %d", sessionstore.MaxWakeReservations)
+	}
+	if *functionProcess == "" && len(functionArgs)+len(functionEnv) > 0 {
+		return errors.New("-cold-carrier-arg and -cold-carrier-env require -cold-carrier-process")
 	}
 	if *workerCallCap < 0 {
 		return errors.New("worker-call-cap must be nonnegative")
@@ -252,7 +258,7 @@ func run() error {
 	plane.ConfigureWorkerRegistration(credential, *dynamic)
 	links := plane.ConfigureDialOut(dialOut, r)
 	if *functionProcess != "" {
-		invoke, err := newProcessInvoker(*functionProcess, listener.Addr().String(), storeConfig, *profile)
+		invoke, err := newProcessInvoker(*functionProcess, listener.Addr().String(), storeConfig, *profile, functionArgs, functionEnv)
 		if err != nil {
 			return err
 		}

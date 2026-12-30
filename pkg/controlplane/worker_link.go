@@ -439,7 +439,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	entry.restoring = false
 	p.mu.Lock()
 	w := p.workers[name]
-	w.carrierCapable = hello.Status.CarrierCapable
+	w.carrierCapable, w.agent = hello.Status.CarrierCapable, hello.Status.Agent
 	w.carrierAdmitUntil = time.Time{}
 	if age := hello.Status.CarrierWorkerAge; w.carrierCapable && age > 0 {
 		w.carrierAdmitUntil = observedHello.Add(p.config.CarrierMaxLifetime - CarrierLifetimeFloor - age)

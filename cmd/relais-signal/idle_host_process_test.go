@@ -80,6 +80,8 @@ type twoHosts struct {
 	functionLifetime time.Duration
 	// carrierCalls is the limit of cold calls at once. Zero keeps the default.
 	carrierCalls int
+	// Every control process also gets controlArgs and controlEnv.
+	controlArgs, controlEnv []string
 	// caller sends every request of the callers.
 	caller http.RoundTripper
 	// With silent, connections to an address of the media host that has no
@@ -315,9 +317,10 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 				args = append(args, fmt.Sprintf("-cold-carrier-max-calls=%d", d.carrierCalls))
 			}
 		}
-		env := controlEnv
+		args = append(args, d.controlArgs...)
+		env := slices.Concat(controlEnv, d.controlEnv)
 		if d.controlRuns == 0 {
-			env = slices.Concat(controlEnv, d.firstControlEnv)
+			env = append(env, d.firstControlEnv...)
 		}
 		child, err := d.manager.Start(d.dir, fmt.Sprintf("control-%d", d.controlRuns), env, args...)
 		if err != nil {

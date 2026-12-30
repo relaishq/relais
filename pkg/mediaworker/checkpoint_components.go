@@ -28,7 +28,7 @@ func (c *sessionCheckpoint) componentAdmission(data []byte) (componentSizes, err
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return componentSizes{}, err
 	}
-	m := componentMetadata{Format: 10, Owner: s.worker.OwnerID().String()}
+	m := componentMetadata{Format: 10, Owner: s.worker.OwnerID().ComponentOwner()}
 	return c.componentBudgets().admit(sessionComponents(wire.Components), m)
 }
 
@@ -91,7 +91,7 @@ func (c *sessionCheckpoint) settleComponentWrite(ctx context.Context) (func(), e
 	// An earlier command can land after its settlement read. Rebase only onto
 	// our own tenure. This is ordering evidence, not an acknowledgment of the
 	// pending capture or its DTLS bound.
-	if tuple.Metadata.Owner == lease.Worker.String() && tuple.Metadata.OwnerEpoch == lease.Epoch {
+	if tuple.Metadata.Owner == lease.Worker.ComponentOwner() && tuple.Metadata.OwnerEpoch == lease.Epoch {
 		c.componentMetadata = &tuple.Metadata
 		c.failComponentPending()
 		return nil, nil

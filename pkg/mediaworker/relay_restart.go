@@ -146,6 +146,9 @@ func (s *session) switchRelayLocked(path relayPath) bool {
 	s.state.ICE = p.ice
 	// Fix C's sequence boundaries before any media leaves on the new path.
 	s.relayDelivery = s.newRelayDeliveryLocked(p.from.Generation+1, p.required)
+	if s.needsSilenceLocked() && s.unit.agent.v2 != nil {
+		s.wakePacer()
+	}
 	s.consent.Reset(s.worker.cfg.consentTimeout)
 	if relaytrace.Enabled() {
 		relaytrace.Emit("worker-switch", path.leg.String(), nil)

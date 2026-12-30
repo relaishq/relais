@@ -106,11 +106,44 @@ refusal, or `reason=carrier_timeout` without an answer. Control logs
 
 Set `RELAIS_RELAY_LEG` and `RELAIS_RELAY_MEDIA` to the deployment relay's UDP
 endpoints in the local control environment. Use port zero for the worker's
-local bind so simultaneous functions have distinct sockets. The child runs
-the dial-out echo worker with control's store profile, the invocation's
+local bind so simultaneous functions have distinct sockets. The child is a
+dial-out worker with control's store profile, the invocation's
 `-function-started-at` and the matching `-function-lifetime`. It receives
-the worker credential and store settings. Control delivers the minted TURN
+the worker credential and store settings. It runs the echo agent unless
+[an agent is set](#agents-on-the-function-worker). Control delivers the minted TURN
 credential only when dispatching the admitted create.
+
+#### Agents on the function worker
+
+**Added 2026-12-30 (#933).** The function worker runs the same agent as the media
+host. The operator states its settings on control, which passes them on without
+reading them:
+
+- `-cold-carrier-arg` is one `relais-worker` flag, such as
+  `-cold-carrier-arg=-agent=demo`. Repeat it for each flag. Control's own flags
+  come after these and win. Other users of the host can read a command line.
+- `-cold-carrier-env` is the **name** of one variable in control's environment,
+  such as `OPENAI_API_KEY`. The function also gets that variable. Control refuses
+  to start if the variable is not set, or if an entry holds a value; the error
+  does not repeat the entry. The function never gets the TURN provider's secrets.
+
+A worker reports its agent as a name and a digest: the agent's name, task kinds,
+limits, split checkpoints, the snapshot settings, and the path and version of the
+program. Control stores the agent of each media host, because the hosts are off
+at a cold call and control itself can be new. Before it creates the session on the
+carrier, it compares the two. If they differ, or if no host has reported an agent
+and the function's agent is not echo, the function ends and the caller waits for
+the media host. Control logs `cold call waits for the media host` with both agents.
+So the first call after an installation or an agent change waits for the host.
+
+| Agent | On the function worker |
+| --- | --- |
+| Echo, and Go agents on `pkg/workerapp`, such as `examples/voice-agent` | Yes |
+| Remote or Python agent (`-bridge-url`) | No. Its runner dials the worker at a fixed loopback address. The worker refuses to start. |
+| Realtime model bridge (ADR 0021) | No. A silent model sends no audio, and the change to the relay needs audio to confirm. The worker refuses to start. |
+
+A Go agent can be silent when the call changes to the relay. The worker then sends
+Opus silence until the carrier has its cutoff (ADR 0016).
 
 Control derives the name suffix from the generation, request ID and attempt.
 The invoke, its single retry after an uncertain reply, and the wait for a link

@@ -276,3 +276,39 @@ func TestBridgeOutputIdleRebaseReplacesOldGapCoverage(t *testing.T) {
 		require.Empty(t, p.bridgeQueue)
 	})
 }
+
+// A relay change of a carrier call needs new audio at the caller, also from an
+// agent that has nothing to say. Speech then continues the same media clock.
+func TestSilentAgentConfirmsCarrierChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := catchUpPlaybackRig(t, false, 1)
+		s := rig.s
+		p := &s.unit.agent.v2.playback
+		speech := p.queue
+		p.queue = nil
+		pace := func(want time.Duration, packets uint64) {
+			t.Helper()
+			delay, err := s.paceOne()
+			require.NoError(t, err)
+			require.Equal(t, want, delay)
+			require.EqualValues(t, packets, s.state.Audio.Packets)
+		}
+		pace(time.Hour, 0)
+		s.carrier = &carrierICE{}
+		pace(time.Hour, 0) // the call has not changed its relay
+		s.relayDelivery = &relayDelivery{generation: 1}
+		pace(20*time.Millisecond, 1)
+		first := p.nextTS
+		time.Sleep(20 * time.Millisecond)
+		pace(20*time.Millisecond, 2)
+		require.Equal(t, first+960, p.nextTS)
+		p.queue = speech
+		time.Sleep(20 * time.Millisecond)
+		pace(20*time.Millisecond, 3)
+		require.Equal(t, first+2*960, p.nextTS)
+		require.Empty(t, p.queue)
+		s.carrier.cutoff = true
+		time.Sleep(20 * time.Millisecond)
+		pace(time.Hour, 3)
+	})
+}

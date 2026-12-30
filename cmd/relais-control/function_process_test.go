@@ -37,6 +37,8 @@ func TestLocalFunctionProcessProfile(t *testing.T) {
 	t.Setenv("RELAIS_RELAY_MEDIA", "127.0.0.1:2")
 	t.Setenv("RELAIS_TURN_SHARED_SECRET", "test-control-only")
 	t.Setenv("CF_TURN_API_TOKEN", "test-control-only")
+	t.Setenv("TEST_MODEL_KEY", "test-model-canary")
+	t.Setenv("TEST_OTHER_KEY", "test-not-named")
 
 	hello := make(chan controlplane.LinkHello, 1)
 	control := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -58,12 +60,14 @@ func TestLocalFunctionProcessProfile(t *testing.T) {
 	t.Cleanup(control.Close)
 	binary, err := os.Executable()
 	require.NoError(t, err)
-	p, err := newProcessInvoker(binary, control.Listener.Addr().String(), processrun.StoreConfig{Address: addr, Prefix: "function-process-" + rand.Text(), OutageBudget: 30 * time.Second}, true)
+	p, err := newProcessInvoker(binary, control.Listener.Addr().String(), processrun.StoreConfig{Address: addr, Prefix: "function-process-" + rand.Text(), OutageBudget: 30 * time.Second}, true, []string{"-agent=demo", "-connect=inbound"}, []string{"TEST_MODEL_KEY"})
 	require.NoError(t, err)
 	for _, env := range p.env {
 		key, _, _ := strings.Cut(env, "=")
-		require.NotContains(t, []string{"RELAIS_TURN_SHARED_SECRET", "CF_TURN_API_TOKEN"}, key)
+		require.NotContains(t, []string{"RELAIS_TURN_SHARED_SECRET", "CF_TURN_API_TOKEN", "TEST_OTHER_KEY"}, key)
 	}
+	require.Contains(t, p.env, "TEST_MODEL_KEY=test-model-canary")
+	require.NotContains(t, strings.Join(p.args, " "), "test-model-canary")
 	p.env = append(p.env, "RELAIS_TEST_FUNCTION_CHILD=1")
 	p.args = append([]string{"-test.run=^TestLocalFunctionChild$", "--"}, p.args...)
 	in := controlplane.FunctionInvocation{Name: "function-test", StartedAt: time.Now().Add(-30 * time.Second), Lifetime: time.Minute}
@@ -72,6 +76,7 @@ func TestLocalFunctionProcessProfile(t *testing.T) {
 	cancel() // the accepted invocation outlives the request
 	select {
 	case got := <-hello:
+		require.Equal(t, "legacy", got.Status.Agent, "the function did not get the agent settings")
 		require.True(t, got.Status.CarrierCapable && got.Status.StoreProfile)
 		require.GreaterOrEqual(t, got.Status.CarrierWorkerAge, 30*time.Second)
 		require.Equal(t, workerlink.ContractVersion, got.Contract)
@@ -79,4 +84,27 @@ func TestLocalFunctionProcessProfile(t *testing.T) {
 		t.Fatal("local worker did not register")
 	}
 	require.Eventually(t, func() bool { return len(p.slots) == 0 }, 5*time.Second, 10*time.Millisecond, "reap the unneeded function before its deadline")
+}
+
+// A rejected entry can be a secret in the wrong place, so no error repeats it.
+func TestLocalFunctionSettingsRefused(t *testing.T) {
+	t.Setenv("RELAIS_RELAY_LEG", "127.0.0.1:1")
+	t.Setenv("RELAIS_RELAY_MEDIA", "127.0.0.1:2")
+	t.Setenv("RELAIS_TURN_SHARED_SECRET", "test-control-only")
+	t.Setenv("CF_TURN_KEY_ID", "test-control-only")
+	t.Setenv("CF_TURN_API_TOKEN", "test-control-only")
+	for _, c := range []struct{ args, env []string }{
+		{env: []string{"TEST_MODEL_KEY=test-canary"}},
+		{env: []string{"test-canary"}},
+		{env: []string{""}},
+		{env: []string{"RELAIS_TURN_SHARED_SECRET"}},
+		{env: []string{"CF_TURN_KEY_ID"}},
+		{env: []string{"CF_TURN_API_TOKEN"}},
+		{args: []string{"test-canary"}},
+		{args: []string{"--"}},
+	} {
+		_, err := newProcessInvoker("/worker", "127.0.0.1:1", processrun.StoreConfig{}, true, c.args, c.env)
+		require.Error(t, err, "%+v", c)
+		require.NotContains(t, err.Error(), "test-canary")
+	}
 }
