@@ -215,6 +215,7 @@ jobs:
           { echo "Runner image: $ImageOS $ImageVersion"; "$RELAIS_CHROME" --version; } | tee bin/chrome-carrier.log
           make test-chrome-carrier | tee -a bin/chrome-carrier.log
           grep -q '^--- PASS: TestChromeCarrierCycles ' bin/chrome-carrier.log
+          test "$(grep -c ': call [0-9]*: .*longest gap' bin/chrome-carrier.log)" = 2
           grep -E '^(Runner|Google)|: call [0-9]+: ' bin/chrome-carrier.log >> "$GITHUB_STEP_SUMMARY"
       - name: Upload failure logs
         if: failure()

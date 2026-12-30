@@ -96,6 +96,8 @@ func (h *carrierHosts) chromeOrigin(t *testing.T) string {
 // chromeObserver only reads the connections that the page makes. Chrome keeps
 // one getStats report for 50 ms, so reads are about 70 ms apart. That limits the
 // resolution of a gap. The concealed audio is exact.
+// Own is the time at which the page last read a new number from its own test
+// pattern in the returned video.
 const chromeObserver = `{
   const Peer = RTCPeerConnection;
   window.RTCPeerConnection = class extends Peer {
@@ -109,7 +111,8 @@ const chromeObserver = `{
         const audio = inbound('audio'), video = inbound('video');
         const pair = report.get(rows.find(r => r.type === 'transport')?.selectedCandidatePairId);
         const local = report.get(pair?.localCandidateId), remote = report.get(pair?.remoteCandidateId);
-        samples.push({at:performance.now(), energy:audio.totalAudioEnergy ?? 0,
+        const gap = relaisDemo.results()?.media?.videoGapMs;
+        samples.push({at:performance.now(), own:Number.isFinite(gap) ? performance.now() - gap : 0, energy:audio.totalAudioEnergy ?? 0,
           heard:(audio.totalSamplesReceived - audio.concealedSamples) || 0, concealed:audio.concealedSamples ?? 0, frames:video.framesDecoded ?? 0,
           pair:pair?.id ?? '', local:local?.candidateType ?? '', remote:remote?.candidateType ?? '', address:remote ? remote.address + ':' + remote.port : ''});
         setTimeout(read, 20);
@@ -122,7 +125,7 @@ const chromeObserver = `{
 // chromeSample is one read of getStats. Heard counts the audio samples that
 // were played out and not concealed, at 48 kHz.
 type chromeSample struct {
-	At, Energy                   float64
+	At, Own, Energy              float64
 	Heard, Concealed, Frames     int
 	Pair, Local, Remote, Address string
 }
@@ -154,9 +157,6 @@ type chromeCall struct {
 	ID                  string
 	ConnectedThroughout bool
 	IceRestartCalls     []struct{ AtMs float64 }
-	Media               struct {
-		VideoGapMs any // since the last frame with a new number of the page's own test pattern, or "unverified"
-	}
 }
 
 // do runs one of the page's own actions and waits for its result.
@@ -175,8 +175,8 @@ func (c *chromeCaller) samples(from int) (out []chromeSample) {
 	return out
 }
 
-// requireMedia returns when the call has two seconds of its own audio and video
-// on one candidate pair whose remote end has this type.
+// requireMedia returns when the call has two seconds of audio that is not silent
+// and of the page's own video on one candidate pair whose remote end has this type.
 func (c *chromeCaller) requireMedia(from int, remote string) []chromeSample {
 	c.t.Helper()
 	for limit := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
@@ -189,12 +189,13 @@ func (c *chromeCaller) requireMedia(from int, remote string) []chromeSample {
 		}
 		if len(on) > 0 {
 			first, last := on[0], on[len(on)-1]
-			if last.At-first.At >= 2000 && last.Heard-first.Heard >= 48000 && last.Energy > first.Energy && last.Frames-first.Frames >= 20 {
+			if last.At-first.At >= 2000 && last.Heard-first.Heard >= 48000 && last.Energy > first.Energy && last.Frames-first.Frames >= 20 &&
+				last.Own-first.At >= 1000 {
 				return on
 			}
 		}
 		if time.Now().After(limit) {
-			require.FailNow(c.t, "no returned audio and video", "remote candidate %s: %+v", remote, on)
+			require.FailNow(c.t, "no returned audio and video", "remote candidate %s: %d of %d samples, first %+v, last %+v", remote, len(on), len(all), all[len(all)-max(len(on), 1)], all[len(all)-1])
 		}
 	}
 }
@@ -248,15 +249,16 @@ func TestChromeCarrierCycles(t *testing.T) {
 		call := chrome.do("relaisDemo.stop()")
 		h.requireIdle(t, c, time.Now())
 		require.True(t, call.ConnectedThroughout)
-		own, seen := call.Media.VideoGapMs.(float64)
-		require.True(t, seen && own < 2000, "the page did not get its own frames back: %v", call.Media.VideoGapMs)
 		require.NotEmpty(t, call.IceRestartCalls)
 		playing := slices.IndexFunc(all, func(s chromeSample) bool { return s.Heard > 0 && s.Frames > 0 })
 		restart := slices.IndexFunc(all, func(s chromeSample) bool { return s.At > call.IceRestartCalls[0].AtMs })
+		require.GreaterOrEqual(t, playing, 0)
+		require.Greater(t, restart, playing)
 		audioBefore, videoBefore := longestGaps(all[playing:restart])
 		audio, video := longestGaps(all[restart-1:])
 		t.Logf("call %d: %d ICE restarts, selected pair %s-%s and then %s-%s, longest gap on the carrier %.0f ms audio and %.0f ms video, from the restart to the hangup %.0f ms and %.0f ms with %d ms of concealed audio",
 			h.dialed, len(call.IceRestartCalls), cold[0].Local, cold[0].Remote, warm[0].Local, warm[0].Remote, audioBefore, videoBefore, audio, video, (all[len(all)-1].Concealed-all[restart-1].Concealed)/48)
-		require.Less(t, max(audio, video), 2000.0, "the change interrupted the media")
+		audio, video = longestGaps(all[playing:]) // also a gap that the restart splits
+		require.Less(t, max(audio, video), 2000.0, "the media stopped during the call")
 	}
 }
