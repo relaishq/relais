@@ -25,7 +25,7 @@ BUILD_TIME ?= $(shell date -u '+%Y-%m-%d_%H:%M:%S')
 # Linker flags (populate pkg/buildinfo)
 LDFLAGS=-ldflags "-X github.com/relaishq/relais/pkg/buildinfo.Version=$(VERSION) -X github.com/relaishq/relais/pkg/buildinfo.Commit=$(COMMIT) -X github.com/relaishq/relais/pkg/buildinfo.Date=$(BUILD_TIME)"
 
-.PHONY: check check-quality check-rules test-external-module test-ci-scripts test-python-agent test-demo-page test-inventories test-affected test-unit-local test-vp8decode all build clean test coverage deps lint lint-install vet fmt bench profile test-streams test-stream-groups test-cluster test-unit test-harness test-harness-short test-harness-timing test-harness-smoke test-video-process test-full demo demo-cluster demo-agent crash-run release-pair release-pair-source help
+.PHONY: check check-quality check-rules test-external-module test-ci-scripts test-python-agent test-demo-page test-inventories test-affected test-unit-local test-vp8decode all build clean test coverage deps lint lint-install vet fmt bench profile test-streams test-stream-groups test-cluster test-unit test-harness test-harness-short test-harness-timing test-harness-smoke test-video-process test-carrier-gate test-full demo demo-cluster demo-agent crash-run release-pair release-pair-source help
 
 all: test build
 
@@ -247,6 +247,9 @@ test-harness-timing: ## Run the relay move, drain and takeover timing tests with
 
 test-video-process: ## Run the video agent gate (ADR 0019) on separate relay, control and worker processes with real SIGKILLs, and its duplicate-window negative control; needs RELAIS_TEST_REDIS_REQUIRE=1 and a dedicated Redis (RELAIS_TEST_REDIS_ADDR, or redis-server to start one)
 	$(GOTEST) -v -count=1 -timeout 10m -run '^TestVideoAgentProcess(Gate|DuplicateControl)$$' ./pkg/callharness/
+
+test-carrier-gate: ## Run ten calls that each start and stop the media host from a cold carrier, and the faults of the change to it (#697), with real processes on a throwaway Redis; about 10 minutes
+	python3 scripts/dev/with-redis.py env RELAIS_TEST_REDIS_REQUIRE=1 RELAIS_TEST_CARRIER_GATE=1 $(GOTEST) -race -v -count=1 -parallel 2 -timeout 30m -run '^TestCarrierGate' ./cmd/relais-signal/
 
 test-full: ## Run race units and the full in-process race/timing matrix; requires dedicated Redis and ffmpeg
 	$(MAKE) test-unit
