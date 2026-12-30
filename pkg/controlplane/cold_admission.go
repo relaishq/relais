@@ -88,7 +88,7 @@ func (p *Plane) carrierOutOfTime(name string) bool {
 var errCarrierHostWait = errors.New("controlplane: carrier launch unavailable, await host")
 
 func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registration, *mediaworker.CarrierConfig, error) {
-	if in.hostOnly {
+	if in.failed != nil {
 		return nil, nil, errCarrierHostWait
 	}
 	if !p.carrierEligible(in) {
@@ -123,6 +123,9 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 		// Mint errors are fixed strings without provider details; log them so a
 		// bad provider setup does not silently send every cold call to host-wait.
 		slog.Warn("cold carrier credential mint failed", "error", mintErr)
+		if p.launcher != nil {
+			p.launcher.mintFailed(name)
+		}
 		return nil, nil, ErrNoTarget
 	}
 	if name == "" || in.Worker != "" && in.Worker != name {

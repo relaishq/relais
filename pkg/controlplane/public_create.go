@@ -46,9 +46,6 @@ func (p *Plane) runPublicCreate(ctx context.Context, key string, in CreateInput)
 		return empty, err
 	}
 	store := p.store.(sessionstore.PublicCreateStore)
-	if prior != nil && prior.carrierFailed() {
-		in.hostOnly, prior = true, nil
-	}
 	if prior != nil {
 		intent := *prior
 		// An earlier control process counted the failures that it stored.

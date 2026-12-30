@@ -658,7 +658,7 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 			if p.producerCoverage != nil || intent.Carrier {
 				intent.OfferDigest = fmt.Sprintf("%x", sha256.Sum256([]byte(offer)))
 			}
-			intent.Public = in.public
+			intent.Public, intent.replaces = in.public, in.failed
 			if in.Wake != nil {
 				res := *in.Wake
 				res.Dispatched = true // persisted only by the atomic begin operation
@@ -704,14 +704,7 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 					err = ErrCreateNotSent
 				}
 			} else {
-				if in.hostOnly {
-					// The begin needs a key without a row. The row of the failed carrier
-					// stays until here, so that no repeat goes to the carrier again.
-					err = p.putControlRecord(ctx, authority, key, nil)
-				}
-				if err == nil {
-					createKey, err = p.startCreateIntent(ctx, w, attemptKey, intent, authority)
-				}
+				createKey, err = p.startCreateIntent(ctx, w, attemptKey, intent, authority)
 			}
 		} else if attemptKey != "" {
 			err = ErrNoTarget

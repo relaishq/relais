@@ -61,6 +61,9 @@ type WakeStore interface {
 type WakeCreateStore interface {
 	WakeStore
 	BeginWakeCreate(context.Context, ControlLease, WakeReservation, string, json.RawMessage) error
+	// ReplaceWakeCreate begins the next attempt of a key in the place of its exact
+	// finished row prior. In any other state of the key it changes nothing.
+	ReplaceWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, binding string, prior, data json.RawMessage) error
 	FinishWakeCreate(context.Context, ControlLease, WakeReservation, json.RawMessage) error
 }
 
@@ -261,14 +264,18 @@ func (m *Memory) SettleWake(ctx context.Context, lease ControlLease, res WakeRes
 }
 
 func (m *Memory) BeginWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, binding string, data json.RawMessage) error {
-	return m.writeWakeCreate(ctx, lease, res, &binding, data)
+	return m.writeWakeCreate(ctx, lease, res, &binding, nil, data)
+}
+
+func (m *Memory) ReplaceWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, binding string, prior, data json.RawMessage) error {
+	return m.writeWakeCreate(ctx, lease, res, &binding, prior, data)
 }
 
 func (m *Memory) FinishWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, data json.RawMessage) error {
-	return m.writeWakeCreate(ctx, lease, res, nil, data)
+	return m.writeWakeCreate(ctx, lease, res, nil, nil, data)
 }
 
-func (m *Memory) writeWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, binding *string, data json.RawMessage) error {
+func (m *Memory) writeWakeCreate(ctx context.Context, lease ControlLease, res WakeReservation, binding *string, prior, data json.RawMessage) error {
 	if !validWakeRecord(res.RequestID, data) {
 		return ErrControlLimit
 	}
@@ -299,13 +306,13 @@ func (m *Memory) writeWakeCreate(ctx context.Context, lease ControlLease, res Wa
 		}
 		delete(m.wakes, res.RequestID)
 	} else {
-		if old != nil || warm && ok || !warm && (entry.Dispatched || hex.EncodeToString(entry.digest[:]) != *binding) {
+		if !bytes.Equal(old, prior) || warm && ok || !warm && (entry.Dispatched || hex.EncodeToString(entry.digest[:]) != *binding) {
 			return ErrWakeConflict
 		}
-		if len(m.createRecords) >= MaxCreateRecords {
+		if old == nil && len(m.createRecords) >= MaxCreateRecords {
 			return ErrControlLimit
 		}
-		change := createMembership{reserve: true}
+		change := createMembership{reserve: true, replace: old != nil}
 		if !warm {
 			change.carrier = carrierWorker(data)
 		}

@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -260,6 +261,12 @@ func TestCarrierMaxCalls(t *testing.T) {
 		_, err = next.p.publicCreate(t.Context(), overKey, over)
 		require.ErrorIs(t, err, ErrNoTarget)
 		require.Zero(t, launches, "the first call's function still runs")
+		// Its link can break before control registers it again.
+		_, err = next.openWorkerWithStatus(t, r.function().name, 1, 0, netip.AddrPort{}, r.worker.StatusSnapshot())
+		require.Error(t, err)
+		_, err = next.p.publicCreate(t.Context(), overKey, over)
+		require.ErrorIs(t, err, ErrNoTarget)
+		require.Zero(t, launches, "the first call's function still runs without a link")
 		require.EqualValues(t, 1, mint.count.Load())
 		next.p.config.CarrierMaxCalls = 2
 		_, err = next.p.publicCreate(t.Context(), overKey, over)
@@ -267,4 +274,53 @@ func TestCarrierMaxCalls(t *testing.T) {
 		require.Equal(t, 1, launches)
 		require.NotEmpty(t, answer.ID)
 	})
+}
+
+// A launch can link and use up its budget while another call reads the limit.
+func TestCarrierLimitCountsLaunchThatLinks(t *testing.T) {
+	r := newRetireRig(t, sessionstore.NewMemory())
+	r.p.config.CarrierMaxCalls = 1
+	l := r.p.launcher
+	first, second := l.name(sessionstore.WakeReservation{RequestID: "first"}), l.name(sessionstore.WakeReservation{RequestID: "second"})
+	launch, _ := l.attempt(first)
+	l.mu.Lock()
+	available := make(chan bool)
+	go func() { available <- l.available(second) }()
+	time.Sleep(50 * time.Millisecond) // until it waits for the lock
+	r.links.ensureEntry(first)
+	launch.started = launch.started.Add(-carrierFirstCallBudget)
+	l.mu.Unlock()
+	require.False(t, <-available)
+}
+
+// refusingMint refuses a number of credentials.
+type refusingMint struct {
+	countedMint
+	refusals int32
+}
+
+func (m *refusingMint) Mint(ctx context.Context, r sessionstore.WakeReservation) (mediaworker.CarrierConfig, error) {
+	c, err := m.countedMint.Mint(ctx, r)
+	if m.count.Load() <= m.refusals {
+		return c, errors.New("refused")
+	}
+	return c, err
+}
+
+// Signaling repeats a waiting call every 100 ms. A refused mint pauses.
+func TestCarrierRefusedMintPauses(t *testing.T) {
+	r := newRetireRig(t, sessionstore.NewMemory())
+	mint := &refusingMint{refusals: 1}
+	mint.StaticCarrierCredentials = r.p.config.CarrierCredentials.(StaticCarrierCredentials)
+	r.p.config.CarrierCredentials = mint
+	in, key := r.reserve(t)
+	for range 3 {
+		_, err := r.p.publicCreate(t.Context(), key, in)
+		require.ErrorIs(t, err, ErrNoTarget)
+	}
+	require.EqualValues(t, 1, mint.count.Load())
+	r.p.launcher.attempts[r.function().name].mintAfter = time.Now()
+	_, err := r.p.publicCreate(t.Context(), key, in)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, mint.count.Load())
 }

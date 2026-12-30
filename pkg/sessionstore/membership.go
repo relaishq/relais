@@ -27,6 +27,7 @@ type MembershipJournal interface {
 type createMembershipKey struct{}
 type createMembership struct {
 	reserve bool
+	replace bool   // the caller compared the row that the reservation replaces
 	carrier string // function worker of a cold carrier create
 	admit   Lease
 }
@@ -68,7 +69,7 @@ func decodeMember(field, value string) (Lease, error) {
 func (m *Memory) changeMembership(key string, change createMembership) error {
 	pending := "pending:" + key
 	if change.reserve {
-		if _, exists := m.liveMembers[pending]; exists || m.createRecords[key] != nil {
+		if _, exists := m.liveMembers[pending]; exists || !change.replace && m.createRecords[key] != nil {
 			return ErrWakeConflict
 		}
 		if len(m.liveMembers) >= MaxLiveRecords || len(m.liveMembers)+len(m.cleanupRecords) >= MaxCleanupRecords {

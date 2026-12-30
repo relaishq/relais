@@ -33,9 +33,14 @@ type FunctionInvoker interface {
 var ErrFunctionInvokeUnknown = errors.New("function invocation outcome unknown")
 
 type functionLaunch struct {
-	started time.Time
-	failed  bool
+	started   time.Time
+	mintAfter time.Time
+	failed    bool
 }
+
+// mintRetryPause limits a refused mint to one a second for each waiting call,
+// which signaling repeats every 100 ms.
+const mintRetryPause = time.Second
 
 type functionLauncher struct {
 	plane    *Plane
@@ -87,11 +92,26 @@ func (l *functionLauncher) expected(name string) bool {
 	return a != nil && !a.failed && time.Since(a.started) < carrierFirstCallBudget
 }
 
-func (l *functionLauncher) attempt(name string) (*functionLaunch, bool) {
-	linked := l.linked()
+// failed reports a launch whose request is done with it.
+func (l *functionLauncher) failed(name string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.availableLocked(name, linked) {
+	a := l.attempts[name]
+	return a != nil && a.failed
+}
+
+func (l *functionLauncher) mintFailed(name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if a := l.attempts[name]; a != nil {
+		a.mintAfter = time.Now().Add(mintRetryPause)
+	}
+}
+
+func (l *functionLauncher) attempt(name string) (*functionLaunch, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.availableLocked(name) {
 		return nil, false
 	}
 	if a := l.attempts[name]; a != nil {
@@ -102,12 +122,13 @@ func (l *functionLauncher) attempt(name string) (*functionLaunch, bool) {
 	return a, true
 }
 
-// available reports whether name has a function or may start one now.
+// available reports whether name may get a credential, for its function or for
+// one that may start now.
 func (l *functionLauncher) available(name string) bool {
-	linked := l.linked()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.availableLocked(name, linked)
+	a := l.attempts[name]
+	return l.availableLocked(name) && (a == nil || !time.Now().Before(a.mintAfter))
 }
 
 // linked lists the registered function workers. A rebuild restores them from the
@@ -126,9 +147,11 @@ func (l *functionLauncher) linked() map[string]bool {
 	return names
 }
 
-// Read linked before taking the lock: a launch that links in between is then
-// counted at least once.
-func (l *functionLauncher) availableLocked(name string, functions map[string]bool) bool {
+// Read linked under the lock. Only a launch within its budget may link first
+// (expected), so one that the loop drops at its deadline is already linked, or
+// its process has to exit.
+func (l *functionLauncher) availableLocked(name string) bool {
+	functions := l.linked()
 	now := time.Now()
 	for key, a := range l.attempts {
 		if now.Sub(a.started) >= carrierFirstCallBudget {

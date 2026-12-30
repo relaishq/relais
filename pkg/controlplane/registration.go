@@ -255,8 +255,8 @@ func (p *Plane) retireFunction(ctx context.Context, workers ...*registration) {
 
 // functionsDone returns the workers whose request is settled and for which the
 // store holds no work. A request is settled when its create row has a final
-// outcome, on the function or on a host, or when its key has expired. A read
-// that fails keeps the worker.
+// outcome, on the function or on a host, when its launch failed, or when its key
+// has expired. A read that fails keeps the worker.
 func (p *Plane) functionsDone(ctx context.Context, workers []*registration) []*registration {
 	index, ok := p.store.(sessionstore.MembershipJournal)
 	if !ok || len(workers) == 0 {
@@ -304,7 +304,7 @@ func (p *Plane) functionsDone(ctx context.Context, workers []*registration) []*r
 		// The key is older than the function, so it expires first.
 		started := w.carrierAdmitUntil.Add(CarrierLifetimeFloor - p.config.CarrierMaxLifetime)
 		p.mu.Unlock()
-		if !settled[w.name] && time.Since(started) < mediaworker.CreateRetryWindow {
+		if !settled[w.name] && !p.launcher.failed(w.name) && time.Since(started) < mediaworker.CreateRetryWindow {
 			continue
 		}
 		wg.Go(func() {

@@ -23,7 +23,7 @@ import (
 type CreateInput struct {
 	ColdCarrierOff bool `json:"cold_carrier_off,omitempty"`
 	public         *publicCreateState
-	hostOnly       bool // the carrier already failed this request
+	failed         json.RawMessage // the exact row of this key's failed carrier attempt; only a host may replace it
 	// Wake is supplied only by trusted activation, after reserving WakeRequest(key).
 	Wake          *sessionstore.WakeReservation `json:"wake"`
 	Caller        string                        `json:"caller"`
@@ -92,7 +92,7 @@ func (p *Plane) lockCreateRequest(key string, in CreateInput) error {
 }
 
 // readCreateRequest binds the retained row and any replacement cold receipt
-// under the same control lease. A nil intent means placement has no journal entry.
+// under the same control lease. A nil intent means that a new attempt may begin.
 func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInput) (sessionstore.ControlLease, *createIntent, error) {
 	lease, err := p.controlLease()
 	if err != nil {
@@ -134,7 +134,8 @@ func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInp
 		if in.Wake != nil && (wake == nil || *wake != *in.Wake) {
 			return lease, nil, mediaworker.ErrCreatePending
 		}
-		return lease, &intent, nil
+		in.failed = data
+		return lease, nil, nil
 	}
 	// A retry of a keyed request can arrive after its internally reserved wake
 	// has settled. The retained request binding identifies the same receipt.
@@ -145,10 +146,8 @@ func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInp
 	if expectsLocator != (intent.Wake != nil) {
 		return lease, nil, mediaworker.ErrCreateConflict
 	}
+	// The current attempt answers a delayed duplicate that still names an earlier one.
 	if in.Wake != nil && in.Wake.Attempt != intent.Wake.Attempt {
-		if intent.Wake.Generation != "" && (intent.Disposition == "" || intent.Disposition == "ending") {
-			return lease, nil, mediaworker.ErrCreateConflict
-		}
 		unsent := *in.Wake
 		unsent.Dispatched = false
 		if err := store.SettleWake(ctx, lease, unsent); err != nil && !errors.Is(err, sessionstore.ErrWakeExpired) {
@@ -313,7 +312,11 @@ func (p *Plane) putCreateIntent(ctx context.Context, lease sessionstore.ControlL
 		return nil
 	}
 	if intent.Disposition == "" {
-		err := wakes.BeginWakeCreate(ctx, lease, *intent.Wake, intent.Binding, data)
+		if intent.replaces != nil {
+			err = wakes.ReplaceWakeCreate(ctx, lease, *intent.Wake, intent.Binding, intent.replaces, data)
+		} else {
+			err = wakes.BeginWakeCreate(ctx, lease, *intent.Wake, intent.Binding, data)
+		}
 		if intent.Public != nil && errors.Is(err, sessionstore.ErrControlLimit) {
 			return ErrAtCapacity
 		}
@@ -645,6 +648,11 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		return nil
 	}
 	p.restart.mu.Unlock()
+	// The scan can hold an earlier attempt of this key. The next scan has the row
+	// of this one.
+	if local != nil && !local.intent.sameAttempt(intent) {
+		return nil
+	}
 	// The scan can predate the dispatcher's final write. In particular, a
 	// cleared not-sent request must never regain a reservation from that scan.
 	if local == nil && intent.Disposition == "" {
@@ -653,7 +661,7 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 			return err
 		}
 		stored, err := p.loadCreateIntent(ctx, guard, key)
-		if err != nil || stored == nil {
+		if err != nil || stored == nil || !stored.sameAttempt(intent) {
 			return err
 		}
 		intent = *stored
@@ -667,6 +675,9 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		_ = p.commitColdAnswer(ctx, intent.Public.ID)
 	}
 	if intent.Disposition != "" {
+		if expired && intent.carrierFailed() {
+			return p.expireFailedCarrier(ctx, key, expiry)
+		}
 		if expired {
 			return p.controlRecord(ctx, key, nil)
 		}
@@ -790,6 +801,38 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		_ = p.settleObservedCreate(key, intent)
 	}
 	return nil
+}
+
+// expireFailedCarrier removes the row of a failed carrier attempt. A host attempt
+// can still replace this row, even with a begin that arrives late. So first take
+// the row, which makes it final, and then delete it.
+func (p *Plane) expireFailedCarrier(ctx context.Context, key string, expiry time.Time) error {
+	guard, err := p.controlLease()
+	if err != nil {
+		return err
+	}
+	store := p.store.(sessionstore.PublicCreateStore)
+	prior, _, err := store.CreateRecord(ctx, guard, key, "", false)
+	if err != nil || len(prior) == 0 {
+		return err
+	}
+	var row createIntent
+	if err := json.Unmarshal(prior, &row); err != nil || !row.carrierFailed() {
+		return err
+	}
+	row.Disposition = "expired"
+	final, err := json.Marshal(row)
+	if err != nil {
+		return err
+	}
+	err = store.AdvancePublicCreate(ctx, guard, sessionstore.WakeReservation{RequestID: key}, prior, final, true, "", expiry)
+	if errors.Is(err, sessionstore.ErrWakeConflict) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return p.putControlRecord(ctx, guard, key, nil)
 }
 
 // Legacy records can settle through their original recovery rules. A pending
