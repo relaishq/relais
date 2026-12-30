@@ -27,6 +27,7 @@ type MembershipJournal interface {
 type createMembershipKey struct{}
 type createMembership struct {
 	reserve bool
+	carrier string // function worker of a cold carrier create
 	admit   Lease
 }
 
@@ -73,7 +74,8 @@ func (m *Memory) changeMembership(key string, change createMembership) error {
 		if len(m.liveMembers) >= MaxLiveRecords || len(m.liveMembers)+len(m.cleanupRecords) >= MaxCleanupRecords {
 			return ErrControlLimit
 		}
-		if m.dispatchFenced() {
+		// A cold carrier uses no retired participant, unless its own worker is one.
+		if m.dispatchFenced() && (change.carrier == "" || m.retiringWorkers[change.carrier]) {
 			return ErrDispatchFenced
 		}
 		if m.liveMembers == nil {

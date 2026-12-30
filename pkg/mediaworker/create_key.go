@@ -166,7 +166,7 @@ func (w *Worker) LookupCreate(_ context.Context, q CreateLookup) (CreateReply, e
 
 type createReservationReader interface {
 	HasPendingCreate(context.Context, sessionstore.ControlLease, string) (bool, error)
-	CreateRecord(context.Context, sessionstore.ControlLease, string, string) (json.RawMessage, *sessionstore.WakeReservation, error)
+	CreateRecord(context.Context, sessionstore.ControlLease, string, string, bool) (json.RawMessage, *sessionstore.WakeReservation, error)
 }
 
 // A caller-supplied key alone grants no authority. The deployment record binds
@@ -176,7 +176,7 @@ func (w *Worker) checkReservedCreate(ctx context.Context, req CreateRequest, off
 	if !supported {
 		return ErrControlAdmission
 	}
-	raw, _, err := store.CreateRecord(ctx, req.Authority, req.Reservation, req.Binding)
+	raw, _, err := store.CreateRecord(ctx, req.Authority, req.Reservation, req.Binding, false)
 	if err != nil {
 		return err
 	}

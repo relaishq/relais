@@ -46,8 +46,14 @@ func (p StaticCarrierCredentials) Mint(ctx context.Context, _ sessionstore.WakeR
 }
 
 func (p *Plane) carrierEligible(in CreateInput) bool {
+	return in.Wake != nil && in.Wake.Generation != "" && p.carrierOffered(in)
+}
+
+// carrierOffered reports a request that can use the carrier once the store
+// confirms its cold reservation.
+func (p *Plane) carrierOffered(in CreateInput) bool {
 	cs, supported := p.store.(sessionstore.CarrierStore)
-	return p.config.CarrierCredentials != nil && supported && cs.SupportsCarriers() && p.restart != nil && p.mutationReady() && in.Wake != nil && in.Wake.Generation != "" && !in.ColdCarrierOff && in.RelayChange && in.MediaProgress && mediaworker.CarrierOfferEligible(in.Offer)
+	return p.config.CarrierCredentials != nil && supported && cs.SupportsCarriers() && p.restart != nil && p.mutationReady() && !in.ColdCarrierOff && in.RelayChange && in.MediaProgress && mediaworker.CarrierOfferEligible(in.Offer)
 }
 
 // Caller holds p.mu. A carrier needs the authenticated command path but may

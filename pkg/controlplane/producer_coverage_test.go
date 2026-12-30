@@ -106,6 +106,54 @@ func TestStoreProfileWaitsForFixedWorkerOnCleanStart(t *testing.T) {
 	}
 }
 
+// With a cold carrier, control serves before its media host ever started. The
+// host's worker takes no call until its first status proves coverage (#922).
+func TestStoreProfileCarrierServesBeforeFixedWorker(t *testing.T) {
+	ctx := t.Context()
+	addr := netip.MustParseAddrPort("127.0.0.1:24133")
+	var status atomic.Pointer[mediaworker.WorkerStatus]
+	worker := fixtureServer("fixed", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if s := status.Load(); s != nil {
+			privateapi.Write(w, *s)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(worker.Close)
+	fixed := FixedWorker{Name: "fixed", URL: worker.URL}
+	p := NewWithConfig(&terminalTenureRelay{fakeRelay: &fakeRelay{}}, sessionstore.NewMemory(), Config{CarrierCredentials: StaticCarrierCredentials{}, CarrierWorker: "function"})
+	p.ConfigureWorkerRegistration(fixtureCredential, false)
+	authorizeLongControl(t, p)
+	p.restart.ready.Store(false)
+	gate, err := p.EnableStoreProfile(ctx)
+	require.NoError(t, err)
+	p.SetRelayReady(true)
+	require.NoError(t, p.rebuild(ctx, []FixedWorker{fixed}))
+	select {
+	case <-gate:
+	default:
+		t.Fatal("control waits for a worker on a stopped host")
+	}
+	p.restart.ready.Store(true)
+	place := func() error {
+		w, err := p.pickCapacity(ctx, "", nil, false, "")
+		if err == nil {
+			p.unreserve(w)
+		}
+		return err
+	}
+	require.ErrorIs(t, place(), ErrNoTarget)
+	status.Store(&mediaworker.WorkerStatus{Instance: "first", Address: addr, InventoryKnown: true})
+	require.ErrorIs(t, p.discoverWorker(ctx, fixed, nil), errProducerCoverage)
+	require.ErrorIs(t, place(), ErrNoTarget)
+	status.Store(&mediaworker.WorkerStatus{Instance: "first", Address: addr, InventoryKnown: true, StoreProfile: true})
+	require.NoError(t, p.discoverWorker(ctx, fixed, nil))
+	require.Equal(t, "first", p.workers["fixed"].instance)
+	status.Store(&mediaworker.WorkerStatus{Instance: "second", Address: addr, InventoryKnown: true})
+	require.ErrorIs(t, p.discoverWorker(ctx, fixed, nil), errProducerCoverage)
+	require.Equal(t, "first", p.workers["fixed"].instance)
+}
+
 func TestStoreProfileManagedCreate(t *testing.T) {
 	for _, mode := range []string{"inbound", "dial-out"} {
 		t.Run(mode, func(t *testing.T) {

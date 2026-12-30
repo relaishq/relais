@@ -778,8 +778,10 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 			if saved != nil && (!saved.StoreProfile || saved.URL != fixed.URL) {
 				return fmt.Errorf("%w: saved registration for worker %q has no coverage for this endpoint (profile activation requires a fresh namespace)", errProducerCoverage, fixed.Name)
 			}
-			if saved == nil && fixed.URL != "dial-out" && !p.restart.ready.Load() {
+			if saved == nil && fixed.URL != "dial-out" && p.config.CarrierCredentials == nil && !p.restart.ready.Load() {
 				// Retry an unseen inbound worker before opening the HTTP gate.
+				// A cold carrier serves without it. It stays unregistered, and
+				// so not placeable, until its first status passes the check above.
 				return fmt.Errorf("controlplane: waiting for fixed worker %q to report store profile coverage: %w", fixed.Name, err)
 			}
 		}

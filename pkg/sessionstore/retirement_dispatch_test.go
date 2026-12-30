@@ -55,7 +55,7 @@ func TestRetirementFenceCoversEveryCreatePath(t *testing.T) {
 					require.Equal(t, obs.Generation, res.Generation)
 				}
 				binding := hex.EncodeToString(req.Digest[:])
-				_, _, err = s.(PublicCreateStore).CreateRecord(ctx, guard, req.ID, binding)
+				_, _, err = s.(PublicCreateStore).CreateRecord(ctx, guard, req.ID, binding, false)
 				require.ErrorIs(t, err, ErrDispatchFenced)
 				if path == "keyed" {
 					err = control.PutControlRecord(WithMembershipReservation(ctx), guard, req.ID, row)
@@ -146,5 +146,93 @@ func TestRetirementRetainsOnlyAddressedRelayStops(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []any{obs.Generation, strconv.FormatUint(obs.Sequence, 10)}, header)
 		}
+	})
+}
+
+// The stopped worker and relay keep their markers after a withdrawal and after
+// the commit. A cold carrier uses neither, so only its create passes them.
+func TestCarrierCreatePassesRetirement(t *testing.T) {
+	const carrierRow, ordinaryRow = `{"carrier":true,"worker":"fn"}`, `{"worker":"w"}`
+	req := WakeRequest{ID: "create:cold"}
+	binding := hex.EncodeToString(req.Digest[:])
+	reserve := func(t *testing.T, s Store) WakeReservation {
+		t.Helper()
+		res, err := s.(WakeStore).ReserveWake(t.Context(), req, 10*time.Second)
+		require.NoError(t, err)
+		return res
+	}
+	t.Run("create first", func(t *testing.T) {
+		forComponentStores(t, func(t *testing.T, s Store) {
+			ctx := t.Context()
+			f := newIdleCommitFixture(t, s)
+			creates, gate := s.(PublicCreateStore), s.(IdleStore)
+			res := reserve(t, s)
+			require.Equal(t, f.obs.Generation, res.Generation)
+			require.False(t, f.try(t), "the reservation withdraws the proposal")
+			row, wake, err := creates.CreateRecord(ctx, f.guard, req.ID, binding, true)
+			require.NoError(t, err)
+			require.Empty(t, row)
+			require.Equal(t, &res, wake)
+			require.NoError(t, creates.BeginWakeCreate(ctx, f.guard, res, binding, json.RawMessage(carrierRow)))
+			require.False(t, f.try(t))
+			obs, err := gate.ObserveIdle(ctx, f.guard)
+			require.NoError(t, err)
+			require.True(t, obs.Busy)
+			require.False(t, obs.Proposed)
+			// The markers of the withdrawn stop still refuse the next proposal.
+			require.NoError(t, creates.FinishWakeCreate(ctx, f.guard, res, json.RawMessage(carrierRow)))
+			obs, err = gate.ObserveIdle(ctx, f.guard)
+			require.NoError(t, err)
+			require.False(t, obs.Busy)
+			ok, err := gate.ProposeIdle(ctx, f.guard, obs, f.guard.ExpiresAt)
+			require.NoError(t, err)
+			require.False(t, ok)
+		})
+	})
+	t.Run("commit first", func(t *testing.T) {
+		forComponentStores(t, func(t *testing.T, s Store) {
+			ctx := t.Context()
+			stale, err := s.(WakeStore).ReserveWake(ctx, req, time.Millisecond)
+			require.NoError(t, err)
+			time.Sleep(10 * time.Millisecond)
+			f := newIdleCommitFixture(t, s)
+			require.Equal(t, f.obs.Generation, stale.Generation)
+			creates := s.(PublicCreateStore)
+			begin := func(guard ControlLease, res WakeReservation) error {
+				return creates.BeginWakeCreate(ctx, guard, res, binding, json.RawMessage(carrierRow))
+			}
+			_, _, err = creates.CreateRecord(ctx, f.guard, req.ID, binding, true)
+			require.ErrorIs(t, err, ErrDispatchFenced, "an expired reservation is no cold admission")
+			require.ErrorIs(t, begin(f.guard, stale), ErrWakeExpired)
+			require.True(t, f.try(t), "a refused create leaves the proposal open")
+			require.ErrorIs(t, begin(f.guard, stale), ErrLeaseLost)
+			next, err := s.(ControlStore).ClaimControl(ctx, "next", 5*time.Second)
+			require.NoError(t, err)
+			require.ErrorIs(t, begin(next, stale), ErrWakeExpired)
+			res := reserve(t, s)
+			require.NotEqual(t, stale.Generation, res.Generation)
+			require.ErrorIs(t, begin(next, stale), ErrWakeExpired, "the retired generation cannot use the new reservation")
+			require.NoError(t, begin(next, res))
+		})
+	})
+	t.Run("ordinary", func(t *testing.T) {
+		forComponentStores(t, func(t *testing.T, s Store) {
+			ctx := t.Context()
+			f := newIdleCommitFixture(t, s)
+			creates := s.(PublicCreateStore)
+			_, _, err := creates.CreateRecord(ctx, f.guard, req.ID, binding, true)
+			require.ErrorIs(t, err, ErrDispatchFenced, "a warm create has no cold reservation")
+			err = creates.BeginWakeCreate(ctx, f.guard, WakeReservation{RequestID: req.ID}, binding, json.RawMessage(carrierRow))
+			require.ErrorIs(t, err, ErrDispatchFenced)
+			res := reserve(t, s)
+			_, _, err = creates.CreateRecord(ctx, f.guard, req.ID, binding, false)
+			require.ErrorIs(t, err, ErrDispatchFenced)
+			for _, row := range []string{ordinaryRow, `{"carrier":true,"worker":"w"}`} {
+				require.ErrorIs(t, creates.BeginWakeCreate(ctx, f.guard, res, binding, json.RawMessage(row)), ErrDispatchFenced, row)
+			}
+			pending, err := s.(MembershipJournal).HasPendingCreate(ctx, f.guard, req.ID)
+			require.NoError(t, err)
+			require.False(t, pending)
+		})
 	})
 }

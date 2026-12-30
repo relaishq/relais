@@ -200,10 +200,10 @@ local row = live(field,raw)
 local record = 'record:'..id
 local journal = KEYS[3]
 if op == 'create_record' then
- local binding = unpack(ARGV,OPERANDS)
+ local binding, carrier = unpack(ARGV,OPERANDS)
  if row and binding ~= '' and row.digest ~= binding then return {'conflict'} end
  local intent=redis.call('HGET',journal,record)
- if not intent and binding~='' and redis.call('HLEN',KEYS[4])>0 then return {'fenced'} end
+ if not intent and binding~='' and redis.call('HLEN',KEYS[4])>0 and not (carrier=='1' and row) then return {'fenced'} end
  return {'ok',intent or '',row and raw or ''}
 end
 local generation, attempt, payload = unpack(ARGV,OPERANDS)
@@ -214,12 +214,13 @@ if not warm and (not row or row.generation ~= generation or row.attempt ~= attem
  return {'expired'}
 end
 if op == 'begin_create' then
- local binding, limit, liveLimit, cleanupLimit = unpack(ARGV,AFTER_PAYLOAD)
+ local binding, limit, liveLimit, cleanupLimit, carrier = unpack(ARGV,AFTER_PAYLOAD)
  if (warm and row) or (not warm and (row.dispatched or row.digest ~= binding)) or redis.call('HEXISTS',journal,record) == 1 then return {'conflict'} end
  local members,cleanups=KEYS[5],KEYS[4]
  local count=redis.call('HLEN',members)
  if count+redis.call('HLEN',cleanups) >= tonumber(cleanupLimit) or count >= tonumber(liveLimit) or redis.call('HLEN',journal) >= tonumber(limit) then return {'control_limit'} end
- if redis.call('HLEN',KEYS[6])>0 then return {'fenced'} end
+ -- A cold carrier uses no retired participant, unless its own worker is one.
+ if redis.call('HLEN',KEYS[6])>0 and (warm or carrier=='' or redis.call('HEXISTS',KEYS[6],'worker:'..carrier)==1) then return {'fenced'} end
  if not redis.acl_check_cmd('HSET',members,'pending:'..id,'') then return redis.error_reply('NOPERM membership reservation') end
  admit(KEYS[1])
  if not warm then
@@ -419,7 +420,7 @@ func (r *Redis) BeginWakeCreate(ctx context.Context, lease ControlLease, res Wak
 	if !validWakeRecord(res.RequestID, data) {
 		return ErrControlLimit
 	}
-	_, err := r.wakeOperation(ctx, "begin_create", lease, res.RequestID, res.Generation, res.Attempt, string(data), binding, MaxCreateRecords, MaxLiveRecords, MaxCleanupRecords)
+	_, err := r.wakeOperation(ctx, "begin_create", lease, res.RequestID, res.Generation, res.Attempt, string(data), binding, MaxCreateRecords, MaxLiveRecords, MaxCleanupRecords, carrierWorker(data))
 	return err
 }
 

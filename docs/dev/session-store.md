@@ -241,10 +241,13 @@ each configured frame cache. Control refuses demo and test registration flags.
 Control checks configured and restored workers before serving HTTP. A
 previously verified registration can retain its recovery identity while down.
 On first start, HTTP stays closed while control retries an unavailable fixed
-inbound worker. An authenticated status that lacks profile coverage causes
-startup to fail. Each dial-out process must pass hello on its first connection
-and every reconnect. A newly announced HTTP worker must pass its authenticated
-inventory check. Use one deployment credential for the pool.
+inbound worker. With a cold carrier configured, control serves without that
+worker, because its host can still be off. The worker takes no call until its
+first authenticated status shows profile coverage. An authenticated status that
+lacks profile coverage causes startup to fail. After startup, control logs it
+and does not register the worker. Each dial-out process must pass hello on its
+first connection and every reconnect. A newly announced HTTP worker must pass
+its authenticated inventory check. Use one deployment credential for the pool.
 
 On subsequent starts in the same profile namespace, control can recover a
 pending keyed admission or an interrupted transfer with covered source membership.
@@ -588,7 +591,8 @@ cluster where every node has this user. It does not cover a failover.
 #### Dispatch during interrupted retirement
 
 Store script contract 17 and key contract 11 add the deployment hash
-`control:{control}:retirement`. Any field in this hash closes dispatch.
+`control:{control}:retirement`. Any field in this hash closes dispatch, except
+to a [cold carrier](#cold-carrier-during-retirement).
 All keys used for a dispatch decision share the deployment slot.
 
 | Field | Written before the stop | Evidence kept after withdrawal |
@@ -637,6 +641,29 @@ starts a new process on the retained addresses and verifies returned audio.
 standby, or both relay members, under the proposal. The next public call
 relaunches each stopped member at its retained runtime socket and addresses.
 Control clears the relay fence, and the call returns decrypted audio.
+
+#### Cold carrier during retirement
+
+A create that control admits to a cold carrier runs on its own function worker
+and TURN allocation. It uses no stopped participant, so it passes the retirement
+fields. Every other create is refused as described above.
+
+- `create_record` lets the request continue only with a live cold reservation.
+  `begin_create` decides: the journal row must say `carrier`, and its worker must
+  have no `worker:<name>` field. A warm create never passes.
+- The reservation already withdrew the proposal. The begin checks the exact
+  generation and attempt, and adds a pending membership. An idle commit or a new
+  proposal is therefore refused while the call exists. After a commit, a create
+  with the retired generation is refused as expired.
+- If no function starts, the reservation stays and the request waits for the
+  host. The host's create meets the ordinary fence.
+- Control changes the call to a relay slot only when that slot has no
+  `relay:<slot>` field. It moves the call only to a worker that has rejoined,
+  which clears `worker:<name>` first.
+
+`TestCarrierCreatePassesRetirement`, `TestCarrierCreateAfterIdleStop`,
+`TestFunctionLauncherFailureAfterIdleStop` and
+`TestCarrierChangeWaitsForStoppedRelay` cover these rules.
 
 #### Relaunch after an interrupted relay stop
 
@@ -708,8 +735,9 @@ with the weaker guarantee level.
   reply was lost keeps its pending membership, so it prevents the proposal.
 - An admission withdraws the proposal in the same script that records it. After
   that the store refuses to record a target.
-- The target closes dispatch for the whole deployment. A standby that takes
-  over the slot after that gets no call either.
+- The target closes dispatch for the whole deployment, except to a cold carrier.
+  A standby that takes over the slot after that gets no call either. Control does
+  not change a carrier call to a slot that still has a target.
 - Only evidence from a later process at the same socket clears the target, and
   that process first needs the lock that a running target holds. A relay that
   still reads its own target therefore never served a call after the record.

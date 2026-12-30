@@ -99,7 +99,7 @@ func (p *Plane) runPublicCreate(ctx context.Context, key string, in CreateInput)
 		}
 		return empty, p.publicWorkerError(ctx, lease, key, err)
 	}
-	data, _, err := store.CreateRecord(ctx, lease, key, "")
+	data, _, err := store.CreateRecord(ctx, lease, key, "", false)
 	if err != nil {
 		return empty, err
 	}
@@ -117,7 +117,7 @@ func (p *Plane) publicWorkerError(ctx context.Context, lease sessionstore.Contro
 	if disposition == "" {
 		return cause
 	}
-	data, _, err := p.store.(sessionstore.PublicCreateStore).CreateRecord(ctx, lease, key, "")
+	data, _, err := p.store.(sessionstore.PublicCreateStore).CreateRecord(ctx, lease, key, "", false)
 	var intent createIntent
 	if err != nil || json.Unmarshal(data, &intent) != nil || intent.Disposition != disposition {
 		return mediaworker.ErrCreatePending

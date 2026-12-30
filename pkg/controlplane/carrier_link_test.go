@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -225,6 +226,64 @@ func fixedCarrierAdmission(t *testing.T, store carrierTestStore, age time.Durati
 	stream.run(worker.LinkHandler(handler))
 	worker.MarkLinkReady()
 	return p, worker, server
+}
+
+// leaveRetirementMarkers records an idle stop of relay slot r1 and one worker,
+// then withdraws it. The returned function records that both came back.
+func leaveRetirementMarkers(t *testing.T, p *Plane) func() {
+	t.Helper()
+	ctx := t.Context()
+	guard := p.restart.guard.Load().lease
+	idle, workers := p.store.(sessionstore.IdleStore), p.store.(sessionstore.WorkerIdleStore)
+	relays, rejoin := p.store.(sessionstore.RelayIdleStore), p.store.(sessionstore.RelayRejoin)
+	fences := p.store.(sessionstore.RelayRetirementStore)
+	obs, err := idle.ObserveIdle(ctx, guard)
+	require.NoError(t, err)
+	ok, err := idle.ProposeIdle(ctx, guard, obs, guard.ExpiresAt)
+	require.NoError(t, err)
+	require.True(t, ok)
+	obs.Proposed = true
+	record := json.RawMessage(`{"confirmed":true}`)
+	require.NoError(t, workers.SwapWorkerIdle(ctx, guard, obs, "stopped", nil, record))
+	proposal := sessionstore.RelayIdleProposal{Slot: "r1", Generation: obs.Generation, Sequence: obs.Sequence}
+	require.NoError(t, relays.FreezeRelayIdle(ctx, guard, sessionstore.RelayIdleRoster{RelayIdleProposal: proposal, Members: []string{"old"}, Forwarder: "old", Epoch: 1}))
+	require.NoError(t, relays.PrepareRelayIdleStop(ctx, guard, sessionstore.RelayIdleReceipt{RelayIdleProposal: proposal, Instance: "old", Epoch: 1}))
+	require.NoError(t, idle.WithdrawIdle(ctx, guard, obs))
+	return func() {
+		gate, err := idle.ObserveIdle(ctx, guard)
+		require.NoError(t, err)
+		require.NoError(t, workers.SwapWorkerIdle(ctx, guard, gate, "stopped", record, nil))
+		require.NoError(t, rejoin.RecordRelayRejoin(ctx, "r1", gate.Generation, "old", "fresh"))
+		all, err := fences.RelayRetirements(ctx)
+		require.NoError(t, err)
+		require.Len(t, all, 1)
+		require.NoError(t, fences.ClearRelayRetirement(ctx, guard, gate, all[0]))
+	}
+}
+
+// A cold call uses neither the stopped worker nor the stopped relay (#923).
+func TestCarrierCreateAfterIdleStop(t *testing.T) {
+	forCarrierStores(t, func(t *testing.T, store carrierTestStore) {
+		ctx := t.Context()
+		p, worker, server := fixedCarrierAdmission(t, store, time.Minute, nil)
+		leaveRetirementMarkers(t, p)
+		in := eligibleColdInput(t)
+		in.ColdCarrierOff = true
+		key := mediaworker.NewCreateKey()
+		_, err := p.publicCreate(ctx, key, in)
+		require.ErrorIs(t, err, sessionstore.ErrDispatchFenced)
+		require.Zero(t, worker.SessionCount())
+
+		in = eligibleColdInput(t)
+		key = mediaworker.NewCreateKey()
+		res, err := store.ReserveWake(ctx, in.WakeRequest(key), 10*time.Second)
+		require.NoError(t, err)
+		in.Wake = &res
+		reply, err := p.publicCreate(ctx, key, in)
+		require.NoError(t, err)
+		require.True(t, sessionstore.IsCarrierCall(reply.ID))
+		require.Equal(t, 1, server.AllocationCount())
+	})
 }
 
 func TestCarrierDeadlineLostEndFencesRetainedAllocation(t *testing.T) {

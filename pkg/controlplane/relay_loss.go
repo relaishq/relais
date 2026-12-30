@@ -78,6 +78,9 @@ func (p *Plane) runRelayLoss(ctx context.Context) {
 }
 
 func (p *Plane) loseRelay(ctx context.Context, slot string, observed uint64) error {
+	// An idle stop ends its relay on purpose: cut the tenure off, report no loss.
+	// Without that evidence, a failed read included, it is a loss.
+	stopped, _ := p.relayRetiring(ctx, slot)
 	p.relayPlacement.Lock()
 	p.mu.Lock()
 	binding := p.relaySet[slot]
@@ -99,8 +102,10 @@ func (p *Plane) loseRelay(ctx context.Context, slot string, observed uint64) err
 	}
 	if binding.lostAt.IsZero() {
 		binding.lostAt = time.Now() // the decision; retries keep it
-		p.relayMetrics.losses.WithLabelValues(slot).Inc()
-		p.config.Failures.Report(failurereport.RelayLost)
+		if !stopped {
+			p.relayMetrics.losses.WithLabelValues(slot).Inc()
+			p.config.Failures.Report(failurereport.RelayLost)
+		}
 	}
 	if binding.lossUnaffected == nil {
 		binding.lossUnaffected = make(map[string]bool)

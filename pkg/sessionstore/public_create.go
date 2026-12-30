@@ -16,14 +16,16 @@ import (
 type PublicCreateStore interface {
 	WakeCreateStore
 	QueueRetirementWake(context.Context, ControlLease, WakeRequest, WakeReservation, time.Duration) error
-	CreateRecord(ctx context.Context, lease ControlLease, key, binding string) (json.RawMessage, *WakeReservation, error)
+	CreateRecord(ctx context.Context, lease ControlLease, key, binding string, carrier bool) (json.RawMessage, *WakeReservation, error)
 	AdvancePublicCreate(ctx context.Context, lease ControlLease, res WakeReservation, prior, next json.RawMessage, final bool, answer string, expiry time.Time) error
 	PublicCreateAnswer(ctx context.Context, lease ControlLease, key string) (string, error)
 }
 
 // CreateRecord reads one journal entry and its optional cold reservation under
-// the same lease. A warm first admission has neither.
-func (m *Memory) CreateRecord(ctx context.Context, lease ControlLease, key, binding string) (json.RawMessage, *WakeReservation, error) {
+// the same lease. A warm first admission has neither. A participant retirement
+// refuses a new create, except one with a live cold reservation that control
+// may place on a carrier. BeginWakeCreate decides that placement.
+func (m *Memory) CreateRecord(ctx context.Context, lease ControlLease, key, binding string, carrier bool) (json.RawMessage, *WakeReservation, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
@@ -40,14 +42,14 @@ func (m *Memory) CreateRecord(ctx context.Context, lease ControlLease, key, bind
 		res := row.WakeReservation
 		wake = &res
 	}
-	if binding != "" && m.createRecords[key] == nil && m.dispatchFenced() {
+	if binding != "" && m.createRecords[key] == nil && m.dispatchFenced() && (!carrier || wake == nil) {
 		return nil, nil, ErrDispatchFenced
 	}
 	return bytes.Clone(m.createRecords[key]), wake, nil
 }
 
-func (r *Redis) CreateRecord(ctx context.Context, lease ControlLease, key, binding string) (json.RawMessage, *WakeReservation, error) {
-	reply, err := r.wakeOperation(ctx, "create_record", lease, key, binding)
+func (r *Redis) CreateRecord(ctx context.Context, lease ControlLease, key, binding string, carrier bool) (json.RawMessage, *WakeReservation, error) {
+	reply, err := r.wakeOperation(ctx, "create_record", lease, key, binding, carrier)
 	if err != nil {
 		return nil, nil, err
 	}

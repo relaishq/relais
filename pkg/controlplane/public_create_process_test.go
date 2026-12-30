@@ -189,7 +189,7 @@ func TestPublicCreateCrashThroughSignal(t *testing.T) {
 	require.Empty(t, pending)
 	for _, id := range keys {
 		key, _, _ := strings.Cut(id, "~")
-		record, wake, err := store.CreateRecord(ctx, lease, key, "")
+		record, wake, err := store.CreateRecord(ctx, lease, key, "", false)
 		require.NoError(t, err)
 		require.Nil(t, wake)
 		var intent createIntent
