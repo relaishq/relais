@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,8 +64,9 @@ func (c *carrierTURN) AllocatePacketConn(config turn.AllocateListenerConfig) (ne
 
 type carrierAllocation struct {
 	net.PacketConn
-	turn   *carrierTURN
-	closed atomic.Bool
+	turn    *carrierTURN
+	callers sync.Map // by port, the local address of each caller
+	closed  atomic.Bool
 }
 
 func (a *carrierAllocation) WriteTo(b []byte, to net.Addr) (int, error) {
@@ -72,7 +74,11 @@ func (a *carrierAllocation) WriteTo(b []byte, to net.Addr) (int, error) {
 	if !peer.IP.Equal(callerIP) {
 		return len(b), nil
 	}
-	return a.PacketConn.WriteTo(b, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: peer.Port})
+	caller, ok := a.callers.Load(peer.Port)
+	if !ok {
+		caller = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: peer.Port}
+	}
+	return a.PacketConn.WriteTo(b, caller.(net.Addr))
 }
 
 func (a *carrierAllocation) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -80,7 +86,9 @@ func (a *carrierAllocation) ReadFrom(b []byte) (int, net.Addr, error) {
 	if err != nil {
 		return n, from, err
 	}
-	return n, &net.UDPAddr{IP: callerIP, Port: from.(*net.UDPAddr).Port}, nil
+	port := from.(*net.UDPAddr).Port
+	a.callers.Store(port, from)
+	return n, &net.UDPAddr{IP: callerIP, Port: port}, nil
 }
 
 func (a *carrierAllocation) Close() error {
@@ -127,6 +135,7 @@ type carrierHosts struct {
 // all from the dial, and from its end to the committed idle stop.
 type carrierCall struct {
 	*callharness.Call
+	id                              string
 	started                         time.Time
 	connected, audible, moved, idle time.Duration
 	attempts                        []createAttempt
@@ -166,9 +175,9 @@ func (h *carrierHosts) dial(t *testing.T) *carrierCall {
 	call, err := h.harness.Dial(h.ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
 	c.Call, c.attempts = call, h.calls.take()
 	require.NoError(t, err, "%+v", c.attempts)
-	c.connected = time.Since(c.started)
+	c.id, c.connected = call.SessionID(), time.Since(c.started)
 	h.dialed++
-	require.True(t, sessionstore.IsCarrierCall(call.SessionID()))
+	require.True(t, sessionstore.IsCarrierCall(c.id))
 	h.requireOneAllocation(t)
 	for before := audioPackets(call); audioPackets(call) <= before; {
 		require.Less(t, time.Since(c.started), 30*time.Second, "no returned audio on the carrier")
@@ -218,11 +227,11 @@ func (h *carrierHosts) send(t *testing.T, c *carrierCall) (stop func()) {
 func (h *carrierHosts) requireMoved(t *testing.T, c *carrierCall) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		_, at, err := h.store.Carrier(h.ctx, c.SessionID())
+		_, at, err := h.store.Carrier(h.ctx, c.id)
 		if err != nil || at.Slot != h.slot || at.Pending != "" {
 			return false
 		}
-		lease, err := h.store.Get(h.ctx, c.SessionID())
+		lease, err := h.store.Get(h.ctx, c.id)
 		// The server forgets an allocation before it closes the socket.
 		return err == nil && lease.Worker.Name == "0" && h.turn.server.AllocationCount() == 0 && h.turn.closed.Load() == int32(h.dialed)
 	}, 45*time.Second, 50*time.Millisecond, "the call did not reach the media host and release its allocation")

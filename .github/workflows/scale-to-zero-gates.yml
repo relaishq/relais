@@ -15,6 +15,8 @@ on:
       - 'scripts/dev/store-profile/**'
       - 'cmd/relais-control/*_process_test.go'
       - 'cmd/relais-signal/carrier_*_process_test.go'
+      - 'cmd/relais-demo/web/cold-caller.js'
+      - 'cmd/relais-demo/web/relay-change.js'
       - 'cmd/relais-load/topology.go'
       - 'deploy/local/*.service'
       - 'deploy/local/*.rules'
@@ -203,12 +205,25 @@ jobs:
             grep -q "^    --- PASS: TestCarrierGateControlCrash/$point " bin/cold-carrier.log
           done
           if grep -- '--- SKIP' bin/cold-carrier.log; then exit 1; fi
+      # The browser of the versioned runner image, as in ci.yml.
+      - name: Run the cycle with Chrome
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p bin
+          RELAIS_CHROME="$(command -v google-chrome)"
+          export RELAIS_CHROME
+          { echo "Runner image: $ImageOS $ImageVersion"; "$RELAIS_CHROME" --version; } | tee bin/chrome-carrier.log
+          make test-chrome-carrier | tee -a bin/chrome-carrier.log
+          grep -q '^--- PASS: TestChromeCarrierCycles ' bin/chrome-carrier.log
+          grep -E '^(Runner|Google)|: call [0-9]+: ' bin/chrome-carrier.log >> "$GITHUB_STEP_SUMMARY"
       - name: Upload failure logs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: scale-to-zero-gates-cold-carrier-logs
-          path: bin/cold-carrier.log
+          path: |
+            bin/cold-carrier.log
+            bin/chrome-carrier.log
 
   # The durable reference store on a fresh primary: its full qualification, and
   # two complete load studies. Every study must pass; none is repeated.
