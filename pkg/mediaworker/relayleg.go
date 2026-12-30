@@ -73,9 +73,11 @@ func (c *relayConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
 		c.peersMu.RLock()
 		allowed := c.allowedLocked(from)
 		c.peersMu.RUnlock()
-		if !allowed {
+		if !allowed && from != c.relay {
 			continue
 		}
+		// A cutoff ends a leg's media, not its enrollment: only a binding reply
+		// from the configured leg lets a returning relay enroll again.
 		if kind, token, addr, ok := relayleg.ParseBinding(buf[:n]); ok {
 			c.bindingMu.Lock()
 			matches := token == c.bindingToken
@@ -86,6 +88,9 @@ func (c *relayConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
 				default:
 				}
 			}
+			continue
+		}
+		if !allowed {
 			continue
 		}
 		if id, ack, ok := relayleg.ParseBarrier(buf[:n]); ok {
