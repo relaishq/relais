@@ -65,8 +65,8 @@ time does not wait for a boot.
    topic in the SNS console, and check that the mail arrives.
 7. **Test call.** Read the bearer token from the secret in the output
    `SignalTokenSecret`, and place a call at the output `CallsUrl`.
-   [`relais-load check`](../../docs/check-calls.md) makes one attempt, so the first one
-   can fail while the media host boots. Repeat it until it passes. If it does not pass
+   [`relais-load check -cold-start`](../../docs/check-calls.md#cold-start) repeats
+   the call for up to 60 s while the media host boots, and reports how long the caller waited. If it does not pass
    within 5 minutes, read [the first alert](#alerts). For another agent than `echo`, choose
    the right [`-expect`](../../docs/check-calls.md#what-your-agent-returns), or the check
    fails although the call works. A test call can cost money at your model provider.

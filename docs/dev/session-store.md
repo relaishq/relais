@@ -746,7 +746,7 @@ confirmed stop and every configured relay is in a released slot of the
 proposal. A relay in a frozen slot is stopping: control skips its status and
 lease checks instead of withdrawing the proposal. An unnamed relay maps to
 the slot whose frozen forwarder is the instance control last saw serving.
-A successor adopts an inherited proposal after its own complete check. If the
+A successor adopts an inherited proposal after its own complete check. If the only
 relay already stopped for that proposal, the check cannot finish. The successor
 then withdraws the proposal, the relay returns, and a later quiet interval can
 propose again. A tenure with idle disabled never adopts, so it cannot commit an
@@ -1283,7 +1283,8 @@ managers, the start command and the machine are test code.
 
 | Test | Covers |
 |---|---|
-| `TestCallsStartAndStopMediaHost` | A boot of 15 s, several attempts and one call; poweroff; a quiet store; the next boot |
+| `TestCallsStartAndStopMediaHost` | `relais-load check -cold-start` with a boot of 12 s, several attempts and one call; poweroff; a quiet store; the next boot |
+| `TestCheckEndsWhenMediaHostNeverStarts` | The same check with a boot that never ends |
 | `TestControlStartsBesideFailedHostStart` | A refused start, a lost reply and a start command that hangs |
 | `TestCallDuringMediaHostLinger` | A call during the linger time |
 | `TestCallDuringMediaHostShutdown` | A call after the last read; a new idle host program after the poweroff request; a shutdown that begins 15 s later |
