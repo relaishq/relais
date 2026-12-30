@@ -107,6 +107,7 @@ start() {
   done
   if [[ $identity_recorded != 1 ]]; then
     echo "$name identity could not be recorded; stopping our child $pid" >&2
+    tail -n 5 "$state/logs/$name.log" >&2
     kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     return 1
@@ -117,7 +118,7 @@ wait_ready() {
   local name=$1 pattern=$2 pid i
   pid=$(awk -F '|' -v name="$name" '$1==name {pid=$2} END {print pid}' "$state/pids")
   for ((i=0; i<150; i++)); do
-    kill -0 "$pid" 2>/dev/null || { echo "$name exited; see $state/logs/$name.log" >&2; return 1; }
+    kill -0 "$pid" 2>/dev/null || { echo "$name exited; see $state/logs/$name.log" >&2; tail -n 5 "$state/logs/$name.log" >&2; return 1; }
     if grep -q "$pattern" "$state/logs/$name.log"; then return 0; fi
     sleep 0.1
   done
