@@ -18,7 +18,7 @@ Choose `linux` or `darwin` (macOS), and `amd64` (Intel/AMD) or `arm64` (Apple
 silicon/ARM). For example, on an Apple silicon Mac:
 
 ```bash
-VERSION=0.8.0
+VERSION=0.9.0
 OS=darwin
 ARCH=arm64
 ARCHIVE="relais_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -411,10 +411,11 @@ archive's source tag, and let `relais-compat preflight` decide.
 Every release from v0.4.0 through v0.5.0 lists only itself, so no upgrade between
 two of these releases works with live calls. v0.6.0 lists v0.5.0 as its tested peer.
 v0.6.1 lists v0.5.0 and v0.6.0. v0.7.0 lists v0.5.0, v0.6.0 and v0.6.1.
-v0.8.0 lists v0.5.0, v0.6.0, v0.6.1 and v0.7.0: a pool on any of them can upgrade to
-v0.8.0 and roll back with live calls. Start a new pool or stack with v0.8.0.
+v0.8.0 lists v0.5.0, v0.6.0, v0.6.1 and v0.7.0. v0.9.0 lists these four and v0.8.0: a
+pool on any of them can upgrade to v0.9.0 and roll back with live calls. Start a new pool
+or stack with v0.9.0.
 
-Before you upgrade to v0.8.0, set `maxmemory-policy` to `noeviction` in your Redis.
+Before you upgrade to v0.8.0 or later, set `maxmemory-policy` to `noeviction` in your Redis.
 From v0.8.0, control refuses to start when it sees another value, because such a store
 can delete call state. See [Managed Redis](deploy.md#managed-redis).
 
