@@ -190,11 +190,12 @@ func (c *chromeCaller) requireMedia(from int, remote string) []chromeSample {
 		if len(on) > 0 {
 			first, last := on[0], on[len(on)-1]
 			if last.At-first.At >= 2000 && last.Heard-first.Heard >= 48000 && last.Energy > first.Energy && last.Frames-first.Frames >= 20 &&
-				last.Own-first.At >= 1000 {
+				last.Own-first.At >= 1000 && last.At-last.Own < 1000 {
 				return on
 			}
 		}
 		if time.Now().After(limit) {
+			require.NotEmpty(c.t, all, "the page made no samples")
 			require.FailNow(c.t, "no returned audio and video", "remote candidate %s: %d of %d samples, first %+v, last %+v", remote, len(on), len(all), all[len(all)-max(len(on), 1)], all[len(all)-1])
 		}
 	}
