@@ -11,7 +11,7 @@ sample applies only to its stated workload and topology. Independent machines,
 real cameras and sustained load cannot be inferred from namespace or loopback
 tests.
 
-2026-12-29: v0.9.0 is the current release. Only the rows under [Scale to zero](#scale-to-zero),
+2026-12-30: v0.9.0 is the current release. Only the rows under [Scale to zero](#scale-to-zero),
 [Recovery drills on AWS hosts](#recovery-drills-on-aws-hosts) and
 [Relay address change evidence](#relay-address-change-evidence) record results of code
 newer than v0.6.0. The other rows do not show two newer
@@ -1394,7 +1394,7 @@ Cluster.
 [alert-drill]: https://github.com/relaishq/relais/issues/532
 [test-call-drill]: https://github.com/relaishq/relais/issues/671
 [relay-change-run]: https://github.com/relaishq/relais/actions/runs/52234826184
-[pair-drill]: https://github.com/relaishq/relais/actions/runs/RELEASE_RUN
+[pair-drill]: https://github.com/relaishq/relais/actions/runs/52711204405
 [carrier-ci]: https://github.com/relaishq/relais/actions/runs/52452375162
 [carrier-provider]: https://github.com/relaishq/relais/issues/687
 [ticket]: https://github.com/relaishq/relais/issues/49
