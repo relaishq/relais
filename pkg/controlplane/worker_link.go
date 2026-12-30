@@ -500,15 +500,10 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 }
 
 // The caller owns entry.admission. A waiter on a discarded entry retries
-// against the current entry before touching the registry. An entry with a saved
-// instance stays, as a rebuild leaves it: its worker can still run, and the
-// limit of cold calls counts it. Retirement removes the record and the entry.
+// against the current entry before touching the registry.
 func (l *WorkerLinks) discardUnregistered(name string, entry *linkEntry) {
 	p := l.plane
-	entry.mu.Lock()
-	saved := entry.instance != ""
-	entry.mu.Unlock()
-	if saved || !p.dynamicWorkerName(name) {
+	if !p.dynamicWorkerName(name) {
 		return
 	}
 	p.joinMu.Lock()

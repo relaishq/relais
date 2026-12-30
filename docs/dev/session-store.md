@@ -674,8 +674,10 @@ fields. Every other create is refused as described above.
   membership. If the key has any other row, or the begin is fenced, nothing
   changes. A key can so have two attempts, one after the other. Recovery acts on
   the attempt that it read (worker, instance and start time) and leaves another
-  one alone. At the key's expiry, control first makes the failed row final
-  (`expired`) with a compare, and then deletes it.
+  one alone. A control that regains its lease drops its local record of an attempt
+  that another control has replaced, while the row of the new attempt exists.
+  At the key's expiry, control first makes the
+  failed row final (`expired`) with a compare, and then deletes it.
 - Control changes the call to a relay slot only when that slot has no
   `relay:<slot>` field. It moves the call only to a worker that has rejoined,
   which clears `worker:<name>` first.

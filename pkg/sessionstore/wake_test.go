@@ -413,6 +413,11 @@ func TestReplaceWakeCreate(t *testing.T) {
 				first := reserve()
 				require.ErrorIs(t, creates.ReplaceWakeCreate(ctx, lease, first, binding, failed, second), ErrWakeConflict, "no row")
 				require.NoError(t, creates.BeginWakeCreate(ctx, lease, first, binding, started))
+				unfinished := req
+				unfinished.ID = "create:unfinished"
+				warmFirst := WakeReservation{RequestID: unfinished.ID}
+				require.NoError(t, creates.BeginWakeCreate(ctx, lease, warmFirst, binding, started))
+				require.ErrorIs(t, creates.ReplaceWakeCreate(ctx, lease, warmFirst, binding, started, second), ErrWakeConflict, "unfinished row")
 				require.NoError(t, creates.FinishWakeCreate(ctx, lease, first, failed))
 
 				next := WakeReservation{RequestID: req.ID}

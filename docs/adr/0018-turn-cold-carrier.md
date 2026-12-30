@@ -93,9 +93,10 @@ Each cold call has its own function worker. `-cold-carrier-max-calls` limits how
 many run at once (default and maximum 64). Control counts the registered function
 workers, also those that an earlier control process started, and the launches in
 progress. A call over the limit uses host-wait. The limit guards resources, not
-safety: control does not count a function that has not linked yet when a new
-control process starts, or that starts after its 10 s launch budget. Such a
-function gets no call and exits when it links.
+safety. For a short time after control restarts, more calls than the limit can
+run. Control does not count a function whose first link was not finished before
+the restart, or whose first link after the restart broke, until it links again.
+Such a function can still take its own call.
 
 If the TURN server refuses the credential or does not answer, the caller waits for
 the media host with the same request ID, and control does not try the carrier again

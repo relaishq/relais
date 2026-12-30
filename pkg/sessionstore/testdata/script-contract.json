@@ -70,8 +70,8 @@
       "sha": "f05e9e5220e6c292c863592f001f2492ba11c57c"
     },
     "wakeLua": {
-      "sha": "dec901a8eb99821171a12be5d1ff05fa7729af30",
-      "unchanged_tuples": "A create for a cold carrier passes participant retirement markers (#923). A begin names the exact row that it replaces, and an empty argument keeps the rule that the key has no row (#929). Only the arguments between a binary and its own script change. The wake, journal, membership and retirement tuples and all refusal replies are unchanged. An older control reads the replaced row and the new row as ordinary rows."
+      "sha": "9a5afcd37a227c321e40b7c30e755dce3c860a73",
+      "unchanged_tuples": "A create for a cold carrier passes participant retirement markers (#923). A begin names the exact row that it replaces, and an empty argument keeps the rule that the key has no row (#929). A key with a pending membership refuses every begin; its row was unfinished, so this refusal already applied. Only the arguments between a binary and its own script change. The wake, journal, membership and retirement tuples and all refusal replies are unchanged. An older control reads the replaced row and the new row as ordinary rows."
     }
   }
 }

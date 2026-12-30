@@ -215,7 +215,7 @@ if not warm and (not row or row.generation ~= generation or row.attempt ~= attem
 end
 if op == 'begin_create' then
  local binding, limit, liveLimit, cleanupLimit, carrier, prior = unpack(ARGV,AFTER_PAYLOAD)
- if (warm and row) or (not warm and (row.dispatched or row.digest ~= binding)) or (redis.call('HGET',journal,record) or '') ~= prior then return {'conflict'} end
+ if (warm and row) or (not warm and (row.dispatched or row.digest ~= binding)) or (redis.call('HGET',journal,record) or '') ~= prior or redis.call('HEXISTS',KEYS[5],'pending:'..id) == 1 then return {'conflict'} end
  local members,cleanups=KEYS[5],KEYS[4]
  local count=redis.call('HLEN',members)
  if count+redis.call('HLEN',cleanups) >= tonumber(cleanupLimit) or count >= tonumber(liveLimit) or (prior=='' and redis.call('HLEN',journal) >= tonumber(limit)) then return {'control_limit'} end

@@ -641,16 +641,16 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 
 	p.restart.mu.Lock()
 	local := p.restart.creates[key]
-	if local != nil && local.settled {
-		settled := local.intent
-		p.restart.mu.Unlock()
-		_ = p.settleObservedCreate(key, settled)
-		return nil
+	var record pendingCreate
+	if local != nil {
+		record = *local
 	}
 	p.restart.mu.Unlock()
-	// The scan can hold an earlier attempt of this key. The next scan has the row
-	// of this one.
-	if local != nil && !local.intent.sameAttempt(intent) {
+	if local != nil && !record.intent.sameAttempt(intent) {
+		return p.dropReplacedCreate(ctx, key, record) // the next scan has the current attempt
+	}
+	if record.settled {
+		_ = p.settleObservedCreate(key, record.intent)
 		return nil
 	}
 	// The scan can predate the dispatcher's final write. In particular, a
@@ -799,6 +799,27 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 	if retired {
 		intent.Disposition = "recovered"
 		_ = p.settleObservedCreate(key, intent)
+	}
+	return nil
+}
+
+// dropReplacedCreate ends the local record of an attempt that another control
+// replaced while this one had lost its lease. If the row still has the local
+// attempt, only the caller's scan was old, and the record stays.
+func (p *Plane) dropReplacedCreate(ctx context.Context, key string, local pendingCreate) error {
+	guard, err := p.controlLease()
+	if err != nil {
+		return err
+	}
+	stored, err := p.loadCreateIntent(ctx, guard, key)
+	if err != nil || stored == nil || stored.sameAttempt(local.intent) {
+		return err
+	}
+	p.restart.mu.Lock()
+	delete(p.restart.creates, key)
+	p.restart.mu.Unlock()
+	if local.reserved {
+		p.unreserveCreate(local.worker, key)
 	}
 	return nil
 }

@@ -261,13 +261,6 @@ func TestCarrierMaxCalls(t *testing.T) {
 		_, err = next.p.publicCreate(t.Context(), overKey, over)
 		require.ErrorIs(t, err, ErrNoTarget)
 		require.Zero(t, launches, "the first call's function still runs")
-		// Its link can break before control registers it again.
-		_, err = next.openWorkerWithStatus(t, r.function().name, 1, 0, netip.AddrPort{}, r.worker.StatusSnapshot())
-		require.Error(t, err)
-		_, err = next.p.publicCreate(t.Context(), overKey, over)
-		require.ErrorIs(t, err, ErrNoTarget)
-		require.Zero(t, launches, "the first call's function still runs without a link")
-		require.EqualValues(t, 1, mint.count.Load())
 		next.p.config.CarrierMaxCalls = 2
 		_, err = next.p.publicCreate(t.Context(), overKey, over)
 		require.ErrorIs(t, err, ErrNoTarget)
@@ -323,4 +316,50 @@ func TestCarrierRefusedMintPauses(t *testing.T) {
 	_, err := r.p.publicCreate(t.Context(), key, in)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, mint.count.Load())
+}
+
+// lostRegistrationDelete deletes a registration, but loses the first reply.
+type lostRegistrationDelete struct {
+	sessionstore.ControlStore
+	lost bool
+}
+
+func (s *lostRegistrationDelete) DeleteWorkerRegistration(ctx context.Context, lease sessionstore.ControlLease, name string) error {
+	err := s.ControlStore.DeleteWorkerRegistration(ctx, lease, name)
+	if err == nil && !s.lost {
+		s.lost = true
+		return sessionstore.ErrTransient
+	}
+	return err
+}
+
+// Control can die during the first link of a function, or never see the function
+// again. Its registration then ends, and with it the slot that it uses.
+func TestGoneFunctionFreesItsSlot(t *testing.T) {
+	for _, joined := range []bool{false, true} {
+		t.Run(map[bool]string{false: "first link not finished", true: "delete reply lost"}[joined], func(t *testing.T) {
+			forCarrierStores(t, func(t *testing.T, store carrierTestStore) {
+				p := newFunctionRig(t, store, StaticCarrierCredentials{}, fakeFunctionInvoker(nil)).p
+				p.config.CarrierMaxCalls = 1
+				name := p.launcher.name(sessionstore.WakeReservation{RequestID: "gone"})
+				saved := FixedWorker{Dynamic: true, StoreProfile: true, Name: name, URL: "dial-out"}
+				if joined {
+					saved.Instance = sessionstore.DialOutInstancePrefix + "gone"
+					p.config.DeadAfter, p.config.RetirementGrace = 0, 0
+					p.restart.store = &lostRegistrationDelete{ControlStore: p.restart.store}
+				}
+				require.NoError(t, p.controlRecord(t.Context(), "worker:"+name, saved))
+				require.NoError(t, p.rebuild(t.Context(), nil))
+				next := p.launcher.name(sessionstore.WakeReservation{RequestID: "next"})
+				require.False(t, p.launcher.available(next))
+				for range 2 {
+					p.retireUnlinkedWorkers(t.Context())
+				}
+				records, err := p.linkRecords(t.Context())
+				require.NoError(t, err)
+				require.NotContains(t, records, "worker:"+name)
+				require.True(t, p.launcher.available(next))
+			})
+		})
+	}
 }

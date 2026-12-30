@@ -297,3 +297,33 @@ func TestLateHostBeginStaysPending(t *testing.T) {
 	f.requireHostRow(t)
 	require.Zero(t, f.host.SessionCount())
 }
+
+// Control can lose its lease with a local record of the carrier attempt, while
+// another control starts the host attempt. The record then does not hide the row.
+func TestRegainedControlRecoversHostAttempt(t *testing.T) {
+	for _, settled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unknown", true: "settled"}[settled], func(t *testing.T) {
+			forCarrierStores(t, func(t *testing.T, store carrierTestStore) {
+				f := newFailedCarrier(t, store, mediaworker.CreateRetryWindow)
+				require.NoError(t, f.p.register(f.failed.Worker, netip.MustParseAddrPort("127.0.0.1:9"), &RemoteWorker{URL: "http://127.0.0.1:9"}, f.failed.Instance, true))
+				function, host := f.p.workers[f.failed.Worker], f.p.workers["a"]
+				f.startHost(t)
+				// The other control reserved the host, not this one.
+				f.p.unreserveCreate(host, f.key)
+				function.reserved, function.createKeys = 1, map[string]bool{f.key: true}
+				f.p.restart.creates[f.key] = &pendingCreate{worker: function, reserved: true, settled: settled, intent: map[bool]createIntent{false: f.began, true: f.failed}[settled]}
+				for range 3 {
+					require.NoError(t, f.p.reconcileCreates(t.Context()))
+				}
+				require.Empty(t, f.p.restart.creates)
+				require.Zero(t, function.reserved)
+				require.Empty(t, function.createKeys)
+				require.Zero(t, host.reserved)
+				answer, err := again(t, f.p, f.key, f.in)
+				require.NoError(t, err)
+				require.NotEmpty(t, answer.Answer)
+				require.Equal(t, 1, f.host.SessionCount())
+			})
+		})
+	}
+}
