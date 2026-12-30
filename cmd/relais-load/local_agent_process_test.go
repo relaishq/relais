@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -15,6 +18,32 @@ import (
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/stretchr/testify/require"
 )
+
+// localPortBase returns a base for start.sh whose fixed offsets are all free now.
+// Another test process can hold any of them (#919).
+func localPortBase(t *testing.T) int {
+	for range 20 {
+		addr, err := clusterprocess.FreeTCP()
+		require.NoError(t, err)
+		base := int(netip.MustParseAddrPort(addr).Port())
+		free := func(network string, offset int) bool {
+			var held io.Closer
+			at := fmt.Sprintf("127.0.0.1:%d", base+offset)
+			if network == "udp" {
+				held, err = net.ListenPacket(network, at)
+			} else {
+				held, err = net.Listen(network, at)
+			}
+			return err == nil && held.Close() == nil
+		}
+		if !slices.ContainsFunc([]int{1, 2, 3, 4, 10, 43}, func(n int) bool { return !free("tcp", n) }) &&
+			!slices.ContainsFunc([]int{11, 12, 80, 81, 82, 83}, func(n int) bool { return !free("udp", n) }) {
+			return base
+		}
+	}
+	t.Fatal("no free block of ports")
+	return 0
+}
 
 // Exercise the shipped launcher and its HTTPS signaling endpoint together. Keep
 // the guide's relative binary paths while building inside a private directory.
@@ -42,9 +71,7 @@ func TestLocalCustomAgentCall(t *testing.T) {
 	for _, profile := range []string{"single-relay", "relay-set"} {
 		t.Run(profile, func(t *testing.T) {
 			state := t.TempDir()
-			baseAddr, err := clusterprocess.FreeTCP()
-			require.NoError(t, err)
-			base := int(netip.MustParseAddrPort(baseAddr).Port())
+			base := localPortBase(t)
 			args := []string{"-bin", "bin", "-worker-bin", "bin/delayed-loopback", "-agent", "delayed-loopback/v1",
 				"-state", state, "-redis-port", strconv.Itoa(base + 4)}
 			if profile == "single-relay" {
