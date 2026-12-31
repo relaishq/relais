@@ -69,6 +69,12 @@ func (s *session) snapshotLimits() SnapshotLimits {
 	return s.worker.cfg.SnapshotLimits
 }
 
+// retainedMoveBytes is the part of the worker budget that sessions can retain.
+// It keeps one export's worst-case copy/base64 scratch available at admission.
+func (l SnapshotLimits) retainedMoveBytes() int64 {
+	return l.MoveBytesTotal - 8*int64(l.MoveBytesPerSession)
+}
+
 // Validate checks limits at the stock worker's 100 ms snapshot interval.
 func (l SnapshotLimits) Validate() error { return l.ValidateForInterval(100 * time.Millisecond) }
 
@@ -213,8 +219,12 @@ func (l SnapshotLimits) validateResourceLimits() error {
 	if l.BurstBytes < 2*l.MaxBytes {
 		return fmt.Errorf("%w: -agent-snapshot-burst-bytes must be at least %d", agent.ErrCapacity, 2*l.MaxBytes)
 	}
-	if l.MoveBytesTotal <= int64(l.MoveBytesPerSession)*8 {
-		return fmt.Errorf("%w: -agent-move-bytes-total must be at least %d", agent.ErrCapacity, int64(l.MoveBytesPerSession)*8+1)
+	// One export can need 17 session limits: 8 that retainedMoveBytes keeps free,
+	// 8 for the copies of a full session and 1 for its recording. The other 7
+	// cover what those copies count beyond the session limit: the IDs of finished
+	// tasks (6 KiB) and queued model audio (512 KiB).
+	if minimum := int64(l.MoveBytesPerSession) * 24; l.MoveBytesTotal < minimum {
+		return fmt.Errorf("%w: -agent-move-bytes-total must be at least %d", agent.ErrCapacity, minimum)
 	}
 	return nil
 }

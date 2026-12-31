@@ -705,7 +705,7 @@ func (s *session) reserveBridgeMemory(delta int64) error {
 	if n < 0 || n > s.bridgeMemoryLimitLocked() {
 		return agent.ErrBackpressure
 	}
-	if delta > 0 && !s.worker.reserveMoveBytesWithin(delta, s.snapshotLimits().MoveBytesTotal-int64(v2ExportScratchBytes)) {
+	if delta > 0 && !s.worker.reserveMoveBytesWithin(delta, s.snapshotLimits().retainedMoveBytes()) {
 		return ErrMoveBudget
 	}
 	if delta < 0 {

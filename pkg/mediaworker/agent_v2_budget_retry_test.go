@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"net/netip"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -140,7 +141,7 @@ func TestV2BudgetRefusalBeforeLeaseRenew(t *testing.T) {
 				require.NoError(t, err)
 				pressure := int64(v2MoveWorkerBytes)
 				if growing {
-					pressure = v2MoveWorkerBytes - v2ExportScratchBytes - 2
+					pressure = target.cfg.SnapshotLimits.retainedMoveBytes() - 2
 				}
 				require.True(t, target.reserveMoveBytes(pressure))
 				defer target.moveBytes.Add(-pressure)
@@ -200,4 +201,61 @@ func TestV2PostPauseErrorIsNotDefinitive(t *testing.T) {
 	require.EqualValues(t, 8, w.AgentStats().InputDrops)
 	require.True(t, s.unit.agent.failed.Load())
 	require.Zero(t, w.moveBytes.Load())
+}
+
+// A move budget that starts a worker can move a call at its session limit.
+func TestMoveBudgetFitsCallAtSessionLimit(t *testing.T) {
+	const session = 4096
+	newWorker := func(t *testing.T, total int, a agent.Agent) *Worker {
+		reg := agenthost.Registration{Name: "move-limit/v1", Factory: func(agent.FactoryArgs) agent.Agent { return a },
+			Tasks: map[string]agent.TaskHandler{"k": func(context.Context, *agent.TaskRun) error { return nil }}}
+		w, err := New(Config{Name: "worker", Agent: AgentConfig{CallbackTimeout: 500 * time.Millisecond, Factory: agenthost.Factory(reg)}, SnapshotLimits: SnapshotLimits{MoveBytesPerSession: session, MoveBytesTotal: int64(total)}})
+		if err != nil {
+			require.Less(t, total, 24*session)
+			require.ErrorIs(t, err, agent.ErrCapacity)
+			require.ErrorContains(t, err, "-agent-move-bytes-total must be at least 98304")
+			return nil
+		}
+		t.Cleanup(func() { require.NoError(t, w.Close()) })
+		return w
+	}
+	for _, total := range []int{8*session + 1, 10 * session, 17 * session, 24*session - 1, 24 * session} {
+		t.Run("restore/"+strconv.Itoa(total), func(t *testing.T) {
+			w := newWorker(t, total, &v2UnitAgent{state: agent.State{Version: 1, HasMoveOnly: true, MoveOnlyLength: session}, payload: make([]byte, session)})
+			if w == nil {
+				return
+			}
+			call, client := dialDTLSCaller(t, w)
+			defer client.Close()
+			data, err := w.ExportSession(call.id)
+			require.NoError(t, err)
+			_, err = w.ResumeSession(data, ResumeOptions{})
+			require.NoError(t, err, "the worker started with a move budget that moves no call")
+		})
+		// The queued input fills the recording after the export reserved its
+		// scratch, which also has the IDs of finished tasks in the replay window.
+		t.Run("growth/"+strconv.Itoa(total), func(t *testing.T) {
+			a := &v2UnitAgent{state: agent.State{Version: 1, HasMoveOnly: true, MoveOnlyLength: session - 1}, payload: make([]byte, session)}
+			a.callback = func(context.Context) { a.state.MoveOnlyLength = session }
+			w := newWorker(t, total, a)
+			if w == nil {
+				return
+			}
+			s := sessionFromState(w, sessionState{Version: 7, ID: "growth"})
+			defer s.close()
+			require.NoError(t, s.initAgent(false, ResumeOptions{}))
+			for i := range 7 { // as many as the host metadata holds
+				step := strconv.Itoa(i)
+				spec := agent.TaskSpec{Step: step, Kind: "k", Class: agent.ReadOnly}
+				s.unit.agent.v2.tasks = append(s.unit.agent.v2.tasks, &localTask{intent: taskIntent{ID: deriveTaskID(s.id, "move-limit/v1", "e", step), Step: step, Kind: "k", Class: agent.ReadOnly, Digest: taskDigest(spec), Phase: taskStarted, Published: 1, Cursor: 1, Terminal: agent.OK, Final: true}})
+			}
+			s.publishTaskIntents(s.unit.agent.latest.V2)
+			s.unit.agent.queue <- agentInput{}
+			request := agentFlush{done: make(chan error, 1), deadline: time.Now().Add(10 * time.Second), moveOnly: make(chan agentMoveExport, 1)}
+			require.True(t, s.finishAgentFlush(request), "the export ended the call")
+			require.NoError(t, <-request.done)
+			require.Equal(t, 1, a.handles)
+			require.EqualValues(t, session, s.unit.moveReserved)
+		})
+	}
 }
