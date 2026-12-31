@@ -2,12 +2,15 @@ package mediaworker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,7 +47,11 @@ func (c *carrierTestTap) WriteTo(p []byte, peer net.Addr) (int, error) {
 
 func localCarrierServer(t *testing.T, sends chan string) (CarrierConfig, *turn.Server) {
 	t.Helper()
-	control := listenTestUDP(t)
+	return localCarrierServerOn(t, listenTestUDP(t), sends)
+}
+
+func localCarrierServerOn(t *testing.T, control net.PacketConn, sends chan string) (CarrierConfig, *turn.Server) {
+	t.Helper()
 	const key = "local-carrier-test"
 	user, pwd, err := turn.GenerateLongTermTURNRESTCredentials(key, "worker", time.Hour)
 	require.NoError(t, err)
@@ -54,6 +61,73 @@ func localCarrierServer(t *testing.T, sends chan string) (CarrierConfig, *turn.S
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = server.Close() })
 	return CarrierConfig{Server: udpAddrPort(control.LocalAddr()), Username: user, Password: pwd}, server
+}
+
+// deafConn drops every packet of the first ports that send to it.
+type deafConn struct {
+	net.PacketConn
+	deaf  int
+	mu    sync.Mutex
+	ports []string
+}
+
+func (c *deafConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, from, err := c.PacketConn.ReadFrom(p)
+		if err != nil || c.hears(from.String()) {
+			return n, from, err
+		}
+	}
+}
+
+func (c *deafConn) hears(port string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !slices.Contains(c.ports, port) {
+		c.ports = append(c.ports, port)
+	}
+	return slices.Index(c.ports, port) >= c.deaf
+}
+
+func (c *deafConn) seen() int { c.mu.Lock(); defer c.mu.Unlock(); return len(c.ports) }
+
+// A TURN service can ignore one local port for good. The worker asks again from
+// a new port. It does not repeat a request that the service refused.
+func TestCarrierAllocationUsesNewPort(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		deaf, ports int
+		password    string
+		err         error
+	}{
+		{name: "first port answered", ports: 1},
+		{name: "first port ignored", deaf: 1, ports: 2},
+		{name: "two ports ignored", deaf: 2, ports: 3},
+		{name: "silent server", deaf: 10, ports: 3, err: context.DeadlineExceeded},
+		{name: "refused", ports: 1, password: "wrong"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conn := &deafConn{PacketConn: listenTestUDP(t), deaf: tc.deaf}
+			cfg, server := localCarrierServerOn(t, conn, nil)
+			if tc.password != "" {
+				cfg.Password = tc.password
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), ownershipTimeout)
+			defer cancel()
+			b, err := allocateCarrier(ctx, cfg, netip.IPv4Unspecified(), carrierLoopback)
+			require.Equal(t, tc.ports, conn.seen())
+			if tc.err != nil || tc.password != "" {
+				require.Error(t, err)
+				require.Equal(t, tc.err != nil, errors.Is(err, context.DeadlineExceeded), "%v", err)
+				require.Zero(t, server.AllocationCount())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 1, server.AllocationCount())
+			require.NoError(t, b.close())
+		})
+	}
 }
 
 func carrierTestWorker(t *testing.T) *Worker {

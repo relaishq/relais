@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/failurereport"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
@@ -73,6 +76,9 @@ func TestCarrierFailureWaitsForHost(t *testing.T) {
 				r := &retireRig{exited: make(chan struct{}, 16)}
 				r.admissionRig = newFunctionRig(t, store, mint.StaticCarrierCredentials, r.invoker(t, store))
 				logged := captureLog(t)
+				reports := &syncBuffer{}
+				r.p.config.Failures = failurereport.New(failurereport.Config{Log: log.New(reports, "", 0)})
+				go r.p.config.Failures.Run(t.Context())
 				r.p.config.CarrierCredentials = mint
 				in, key := r.reserve(t)
 				var err error
@@ -102,6 +108,12 @@ func TestCarrierFailureWaitsForHost(t *testing.T) {
 					_, err = again(t, r.p, key, in)
 					require.ErrorIs(t, err, ErrNoTarget)
 				}
+				// A call without a reservation is refused, and is the only report.
+				_, err = r.p.create(t.Context(), CreateInput{Caller: "control", Offer: in.Offer, Worker: "no-such-worker"}, "", sessionstore.ControlLease{})
+				require.ErrorIs(t, err, ErrNoTarget)
+				require.Contains(t, planeMetricsBody(r.p), `relais_control_refusals_total{reason="no_target"} 1`)
+				require.Eventually(t, func() bool { return reports.String() != "" }, 5*time.Second, 10*time.Millisecond)
+				require.Equal(t, 1, strings.Count(reports.String(), "call_refused_no_target"), "%s", reports.String())
 				_, wake = createRow(t, r.p, key)
 				require.NotNil(t, wake, "the reservation starts the media host")
 				r.requireRetired(t) // within its launch budget

@@ -367,7 +367,9 @@ to the worker is not counted either, unless it comes back with the same request
 ID and gets the failure; nor is an answer that no caller came back for.
 `relais_control_calls_total` and `relais_control_call_errors_total` count
 internal creates instead; a create that the public path then ends is a created
-call there. `relais_control_start_time_seconds` is the Unix time the control
+call there. With the cold carrier on, a call that waits for the media host is no
+failed or refused create: neither these counters, `relais_control_refusals_total`
+nor a failure report has it. `relais_control_start_time_seconds` is the Unix time the control
 process started; a new value means every control counter restarted from zero.
 
 ## Worker read-loop metric

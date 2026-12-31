@@ -592,6 +592,12 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 		}
 	}
 	defer func() {
+		// With a cold carrier, a call that gets none waits for the media host.
+		// Signaling repeats its create every 100 ms: control refused nothing.
+		waits := p.config.CarrierCredentials != nil && in.Wake != nil && in.Wake.Generation != "" && errors.Is(createErr, ErrNoTarget)
+		if waits {
+			return
+		}
 		if createErr != nil {
 			p.metrics.callErrors.Add(1)
 			p.mu.Lock()
