@@ -82,8 +82,10 @@ own audio on the allocation, change to a relay on this Mac, move to the media ho
 and end, and the deployment is idle again. A third call does the same with the voice agent
 and a scripted model.
 
-The log has the times of the first two calls, and their audio packets sent and lost, on the
-carrier and after the change. It has no address, call ID or credential. The loss has no limit.
+The log has the times of the first two calls and their audio packets: sent on the carrier,
+back at the caller's socket from it, and not played. The test's caller drops the one or two
+packets that are still on their way when it changes, so "not played" is not network loss. The
+log has no address, call ID or credential. The loss has no limit.
 The test fails if the key or a minted credential is in a program's log or on a command line,
 or if the function worker gets the key. It does not see the provider's allocations: control's
 record says only that the worker closed its own. It refuses to run when `CI` is set.

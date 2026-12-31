@@ -240,6 +240,7 @@ type natCaller struct {
 	heard, changed    time.Time // the first returned audio, and the first audio to the relay
 	sent              map[uint16]*sentAudio
 	ordinals          map[uint32]uint16
+	back              int // audio packets that came to the socket from the carrier
 }
 
 type sentAudio struct{ relay, returned bool }
@@ -273,9 +274,23 @@ func newNATCaller(ctx context.Context, server, relay string) (*natCaller, error)
 
 func (c *natCaller) LocalAddr() net.Addr { return net.UDPAddrFromAddrPort(c.local) }
 
+// isAudio is for a call with audio only. The other packets with version 2 are RTCP.
+func isAudio(p []byte) bool { return len(p) >= 12 && p[0]>>6 == 2 && (p[1] < 192 || p[1] > 223) }
+
+// ReadFrom counts what the network brings back. Pion's caller forgets the
+// carrier at its ICE restart, and drops the audio that is still on its way.
+func (c *natCaller) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, from, err := c.UDPConn.ReadFrom(p)
+	if err == nil && isAudio(p[:n]) && from.String() != c.relay {
+		c.mu.Lock()
+		c.back++
+		c.mu.Unlock()
+	}
+	return n, from, err
+}
+
 func (c *natCaller) WriteTo(p []byte, to net.Addr) (int, error) {
-	// The call has audio only. The other packets with version 2 are RTCP.
-	if len(p) >= 12 && p[0]>>6 == 2 && (p[1] < 192 || p[1] > 223) {
+	if isAudio(p) {
 		relay := to.String() == c.relay
 		c.mu.Lock()
 		if relay && c.changed.IsZero() {
@@ -325,8 +340,8 @@ func (c *natCaller) trace(r callharness.AudioReceipt) {
 	}
 }
 
-// audio counts the packets that the caller sent on one path, and those that did
-// not come back on any path.
+// audio counts the packets that the caller sent on one path, and those that it
+// did not play from any path.
 func (c *natCaller) audio(relay bool) (sent, lost int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -368,8 +383,11 @@ func (h *providerHosts) cycles(t *testing.T, calls int) {
 		sent, lost := caller.audio(false)
 		later, laterLost := caller.audio(true)
 		require.Greater(t, sent, lost, "no returned audio of the carrier")
-		t.Logf("cycle %d: answer %v after the offer, first returned audio %v after it; %v on the carrier; audio packets sent and lost: %d and %d on the carrier, %d and %d after the change",
-			n+1, caller.answered.Sub(caller.offered).Round(time.Millisecond), caller.heard.Sub(caller.offered).Round(time.Millisecond), caller.changed.Sub(caller.answered).Round(time.Millisecond), sent, lost, later, laterLost)
+		caller.mu.Lock()
+		back := caller.back
+		caller.mu.Unlock()
+		t.Logf("cycle %d: answer %v after the offer, first returned audio %v after it; %v on the carrier; audio packets: %d sent on the carrier, %d back at the socket from it, %d not played; %d sent after the change, %d not played",
+			n+1, caller.answered.Sub(caller.offered).Round(time.Millisecond), caller.heard.Sub(caller.offered).Round(time.Millisecond), caller.changed.Sub(caller.answered).Round(time.Millisecond), sent, back, lost, later, laterLost)
 	}
 }
 
@@ -401,9 +419,8 @@ func (h *providerHosts) voiceCall(t *testing.T) {
 // The released programs use Cloudflare's TURN service together, from the machine
 // of an operator who gives the key (#687). The caller is behind this machine's real NAT.
 // Not observed: the provider's allocations, their number and their end, and the path
-// of a packet between the caller and the provider. A lost packet is one that the
-// caller sent and never got back, so the direction of the loss is not known. The
-// test sets no limit for the loss.
+// of a packet between the caller and the provider, so the direction of a loss is not
+// known. The test sets no limit for the loss.
 func TestCarrierProviderCycles(t *testing.T) {
 	startProviderHosts(t, requireOperatorSource(t)).cycles(t, 2)
 }
