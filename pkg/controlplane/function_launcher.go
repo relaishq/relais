@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,9 +33,14 @@ type FunctionInvoker interface {
 var ErrFunctionInvokeUnknown = errors.New("function invocation outcome unknown")
 
 type functionLaunch struct {
-	started time.Time
-	failed  bool
+	started   time.Time
+	mintAfter time.Time
+	failed    bool
 }
+
+// mintRetryPause limits a refused mint to one a second for each waiting call,
+// which signaling repeats every 100 ms.
+const mintRetryPause = time.Second
 
 type functionLauncher struct {
 	plane    *Plane
@@ -86,27 +92,87 @@ func (l *functionLauncher) expected(name string) bool {
 	return a != nil && !a.failed && time.Since(a.started) < carrierFirstCallBudget
 }
 
+// failed reports a launch whose request is done with it.
+func (l *functionLauncher) failed(name string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := l.attempts[name]
+	return a != nil && a.failed
+}
+
+func (l *functionLauncher) mintFailed(name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if a := l.attempts[name]; a != nil {
+		a.mintAfter = time.Now().Add(mintRetryPause)
+	}
+}
+
 func (l *functionLauncher) attempt(name string) (*functionLaunch, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.availableLocked(name) {
+		return nil, false
+	}
+	if a := l.attempts[name]; a != nil {
+		return a, false
+	}
+	a := &functionLaunch{started: time.Now()}
+	l.attempts[name] = a
+	return a, true
+}
+
+// available reports whether name may get a credential, for its function or for
+// one that may start now.
+func (l *functionLauncher) available(name string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := l.attempts[name]
+	return l.availableLocked(name) && (a == nil || !time.Now().Before(a.mintAfter))
+}
+
+// linked lists the registered function workers. A rebuild restores them from the
+// store before control places a call, so the limit holds after a restart.
+func (l *functionLauncher) linked() map[string]bool {
+	names := make(map[string]bool)
+	if links := l.plane.links; links != nil {
+		links.entriesMu.RLock()
+		defer links.entriesMu.RUnlock()
+		for name := range links.entries {
+			if l.ownsName(name) {
+				names[name] = true
+			}
+		}
+	}
+	return names
+}
+
+// Read linked under the lock. Only a launch within its budget may link first
+// (expected), so one that the loop drops at its deadline is already linked, or
+// its process has to exit.
+func (l *functionLauncher) availableLocked(name string) bool {
+	functions := l.linked()
 	now := time.Now()
 	for key, a := range l.attempts {
 		if now.Sub(a.started) >= carrierFirstCallBudget {
 			delete(l.attempts, key)
+		} else if !a.failed {
+			functions[key] = true
 		}
 	}
 	if a := l.attempts[name]; a != nil {
-		if a.failed {
-			return nil, false
-		}
-		return a, false
+		return !a.failed
 	}
-	if len(l.attempts) >= sessionstore.MaxWakeReservations {
-		return nil, false
+	return functions[name] || len(functions) < cmp.Or(l.plane.config.CarrierMaxCalls, sessionstore.MaxWakeReservations)
+}
+
+// fail ends the launch budget of name. A process that links later has to exit.
+func (l *functionLauncher) fail(name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if a := l.attempts[name]; a != nil {
+		a.failed = true
 	}
-	a := &functionLaunch{started: now}
-	l.attempts[name] = a
-	return a, true
 }
 
 func (l *functionLauncher) EnsureWorker(ctx context.Context, r sessionstore.WakeReservation) (sessionstore.OwnerID, error) {
@@ -134,9 +200,7 @@ func (l *functionLauncher) EnsureWorker(ctx context.Context, r sessionstore.Wake
 				_ = l.invoker.Invoke(ctx, in)
 			}
 		} else if err != nil {
-			l.mu.Lock()
-			a.failed = true
-			l.mu.Unlock()
+			l.fail(name)
 			return sessionstore.OwnerID{}, ErrNoTarget
 		}
 	}

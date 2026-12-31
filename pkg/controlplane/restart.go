@@ -80,6 +80,20 @@ type createIntent struct {
 	Worker      string                        `json:"worker"`
 	Started     time.Time                     `json:"started"`
 	admitted    sessionstore.Lease            // exact receipt retained for a local settlement retry
+	replaces    json.RawMessage               // exact stored row that the begin of this attempt replaces
+}
+
+// sameAttempt compares the attempts, not their state. One key can have a carrier
+// attempt and then a host attempt.
+func (i createIntent) sameAttempt(o createIntent) bool {
+	return i.Worker == o.Worker && i.Instance == o.Instance && i.Started.Equal(o.Started)
+}
+
+// carrierFailed reports a carrier create that made no session: its worker got no
+// TURN allocation, or never got the command. A host may take the same request.
+// The row has no word of its own, so that an older control reads it as a refusal.
+func (i createIntent) carrierFailed() bool {
+	return i.Carrier && i.Disposition == "not_sent"
 }
 
 var errCreateStatus = errors.New("controlplane: create worker status unavailable")
@@ -1310,8 +1324,12 @@ func (p *Plane) startCreateIntent(ctx context.Context, worker *registration, key
 		if p.restart.creates == nil {
 			p.restart.creates = map[string]*pendingCreate{}
 		}
+		earlier := p.restart.creates[key]
 		p.restart.creates[key] = &pendingCreate{worker: worker, active: true, reserved: true, intent: intent}
 		p.restart.mu.Unlock()
+		if earlier != nil && earlier.reserved {
+			p.unreserveCreate(earlier.worker, key) // a failed attempt whose final write lost its reply
+		}
 		var err error
 		if authority.Holder == "" {
 			authority, err = p.controlLease()
@@ -1330,7 +1348,8 @@ func (p *Plane) startCreateIntent(ctx context.Context, worker *registration, key
 				// An unacknowledged begin can arrive after this goroutine
 				// returns. A retry can win the same attempt in the meantime.
 				// Only the installed journal can authorize its settlement.
-				if errors.Is(err, sessionstore.ErrTransient) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				// A row that changed meanwhile is another attempt of this request.
+				if intent.replaces != nil && errors.Is(err, sessionstore.ErrWakeConflict) || errors.Is(err, sessionstore.ErrTransient) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					err = errors.Join(mediaworker.ErrCreatePending, err)
 				}
 			} else if intent.Binding != "" && authority.Holder != "" && !errors.Is(err, sessionstore.ErrWakeConflict) && !errors.Is(err, sessionstore.ErrDispatchFenced) {

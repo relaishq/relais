@@ -383,6 +383,64 @@ func TestWakeCreateJournalTransitions(t *testing.T) {
 	})
 }
 
+// The next attempt of a key takes the place of the exact finished row, in one
+// step with its dispatch and membership. No other state of the key lets it begin.
+func TestReplaceWakeCreate(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cold", true: "warm"}[warm], func(t *testing.T) {
+			forComponentStores(t, func(t *testing.T, store Store) {
+				ctx := t.Context()
+				creates, control, journal := store.(PublicCreateStore), store.(ControlStore), store.(MembershipJournal)
+				req := WakeRequest{ID: "create:again"}
+				binding := fmt.Sprintf("%x", req.Digest)
+				started, failed, second := json.RawMessage(`{"worker":"fn"}`), json.RawMessage(`{"worker":"fn","result":"none"}`), json.RawMessage(`{"worker":"a"}`)
+				lease, err := control.ClaimControl(ctx, "control", 10*time.Second)
+				require.NoError(t, err)
+				reserve := func() WakeReservation {
+					res, err := creates.ReserveWake(ctx, req, 10*time.Second)
+					require.NoError(t, err)
+					return res
+				}
+				requireRow := func(want json.RawMessage, reserved bool) {
+					t.Helper()
+					row, _, err := creates.CreateRecord(ctx, lease, req.ID, "", false)
+					require.NoError(t, err)
+					require.Equal(t, string(want), string(row))
+					pending, err := journal.HasPendingCreate(ctx, lease, req.ID)
+					require.NoError(t, err)
+					require.Equal(t, reserved, pending)
+				}
+				first := reserve()
+				require.ErrorIs(t, creates.ReplaceWakeCreate(ctx, lease, first, binding, failed, second), ErrWakeConflict, "no row")
+				require.NoError(t, creates.BeginWakeCreate(ctx, lease, first, binding, started))
+				unfinished := req
+				unfinished.ID = "create:unfinished"
+				warmFirst := WakeReservation{RequestID: unfinished.ID}
+				require.NoError(t, creates.BeginWakeCreate(ctx, lease, warmFirst, binding, started))
+				require.ErrorIs(t, creates.ReplaceWakeCreate(ctx, lease, warmFirst, binding, started, second), ErrWakeConflict, "unfinished row")
+				require.NoError(t, creates.FinishWakeCreate(ctx, lease, first, failed))
+
+				next := WakeReservation{RequestID: req.ID}
+				if !warm {
+					next = reserve()
+				}
+				require.ErrorIs(t, creates.BeginWakeCreate(ctx, lease, next, binding, second), ErrWakeConflict)
+				require.ErrorIs(t, creates.ReplaceWakeCreate(ctx, lease, next, binding, started, second), ErrWakeConflict, "another row")
+				require.ErrorIs(t, creates.ReplaceWakeCreate(ctx, ControlLease{}, next, binding, failed, second), ErrLeaseLost)
+				requireRow(failed, false)
+				require.NoError(t, creates.ReplaceWakeCreate(ctx, lease, next, binding, failed, second))
+				requireRow(second, true)
+				require.ErrorIs(t, creates.ReplaceWakeCreate(ctx, lease, next, binding, failed, second), ErrWakeConflict, "repeated")
+				require.ErrorIs(t, creates.FinishWakeCreate(ctx, lease, first, failed), ErrWakeExpired, "a late write of the first attempt")
+				requireRow(second, true)
+				rows, err := creates.PendingWakes(ctx, lease)
+				require.NoError(t, err)
+				require.Len(t, rows, map[bool]int{false: 1, true: 0}[warm])
+			})
+		})
+	}
+}
+
 func TestRedisWakeCreateRefusesPartialJournalWrites(t *testing.T) {
 	ctx := t.Context()
 	admin := testRedis(t)

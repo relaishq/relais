@@ -235,6 +235,7 @@ func TestCarrierShutdownInterruptsPendingAllocation(t *testing.T) {
 	select {
 	case err := <-placed:
 		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, ErrCarrierUnavailable)
 	case <-time.After(3 * time.Second):
 		t.Fatal("carrier placement outlived worker shutdown")
 	}

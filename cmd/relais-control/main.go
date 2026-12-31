@@ -74,6 +74,7 @@ func run() error {
 	carrierOuter := flag.Duration("cold-carrier-change-limit", 5*time.Second, "outer bound for a TURN-origin R1 attempt")
 	carrierGrace := flag.Duration("cold-carrier-release-grace", 500*time.Millisecond, "grace after R1 commit and decoded confirmation")
 	carrierMaxLifetime := flag.Duration("cold-carrier-max-lifetime", 0, "worker function lifetime (set to the platform limit; static TURN defaults to 15m)")
+	carrierMaxCalls := flag.Int("cold-carrier-max-calls", sessionstore.MaxWakeReservations, "cold calls at once with -cold-carrier-process; a call over the limit waits for the media host")
 	carrierServer := flag.String("cold-carrier-server", "", "IPv4 UDP TURN server using RELAIS_TURN_SHARED_SECRET")
 	workerCallCap := flag.Int("worker-call-cap", 0, "hard calls plus incoming reservations per worker (0 = unlimited)")
 	// No environment value as the default: usage output would print an endpoint.
@@ -115,6 +116,9 @@ func run() error {
 	}
 	if *idleMargin < controlplane.DefaultIdleClockMargin || *idleMargin >= controlplane.RetirementLeaseTTL {
 		return fmt.Errorf("-idle-clock-margin must be at least %v and below the %v retirement lease", controlplane.DefaultIdleClockMargin, controlplane.RetirementLeaseTTL)
+	}
+	if *carrierMaxCalls < 1 || *carrierMaxCalls > sessionstore.MaxWakeReservations {
+		return fmt.Errorf("-cold-carrier-max-calls must be 1 to %d", sessionstore.MaxWakeReservations)
 	}
 	if *workerCallCap < 0 {
 		return errors.New("worker-call-cap must be nonnegative")
@@ -219,7 +223,7 @@ func run() error {
 		return sessionstore.ErrCarrierUnsupported
 	}
 	plane := controlplane.NewWithConfig(r, store, controlplane.Config{
-		CarrierPreSwitch: *carrierPreSwitch, CarrierOuter: *carrierOuter, CarrierReleaseGrace: *carrierGrace, CarrierMaxLifetime: *carrierMaxLifetime, CarrierCredentials: provider, CarrierWorker: *carrierWorker, UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
+		CarrierPreSwitch: *carrierPreSwitch, CarrierOuter: *carrierOuter, CarrierReleaseGrace: *carrierGrace, CarrierMaxLifetime: *carrierMaxLifetime, CarrierMaxCalls: *carrierMaxCalls, CarrierCredentials: provider, CarrierWorker: *carrierWorker, UsageWindow: *usageWindow, FrameCache: frames, StoreOutageBudget: storeConfig.OutageBudget,
 		IdleQuietInterval: *idleQuiet, IdleClockMargin: *idleMargin, Generation: *generation, WorkerCallCap: *workerCallCap, RetirementGrace: *retirementGrace,
 		Failures: failures, StoreRequirements: &requirements,
 	})

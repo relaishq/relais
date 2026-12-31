@@ -56,7 +56,8 @@ apply. With a single relay, losing that host can still end the call.
    own process nonce. Mint the worker's short-lived
    credential in parallel and deliver it in memory over the authenticated
    command link. A duplicate function from an uncertain invoke exits without
-   allocating. A launch or mint failure uses host-wait. Persist the lease,
+   allocating. A launch or mint failure uses host-wait, and so does a worker
+   that gets no TURN allocation. Persist the lease,
    assignment, accepted mode and carrier record before handing the answer to
    signaling.
 6. Start the nomination budget at that handoff. Initially allow 4 s, subject
@@ -87,6 +88,21 @@ media host asynchronously. For example, give the systemd control template a
 `Wants=` dependency on the media-host service and allow both services to start
 together. The activation driver queues the generation with `--no-block`.
 Once control holds its lease it can invoke the function while the host boots.
+
+Each cold call has its own function worker. `-cold-carrier-max-calls` limits how
+many run at once (default and maximum 64). Control counts the registered function
+workers, also those that an earlier control process started, and the launches in
+progress. A call over the limit uses host-wait. The limit guards resources, not
+safety. For a short time after control restarts, more calls than the limit can
+run. Control does not count a function whose first link was not finished before
+the restart, or whose first link after the restart broke, until it links again.
+Such a function can still take its own call.
+
+If the TURN server refuses the credential or does not answer, the caller waits for
+the media host with the same request ID, and control does not try the carrier again
+for that request. The worker logs `session create failed reason=carrier` after a
+refusal, or `reason=carrier_timeout` without an answer. Control logs
+`cold call has no carrier and waits for the media host` with the worker's name.
 
 Set `RELAIS_RELAY_LEG` and `RELAIS_RELAY_MEDIA` to the deployment relay's UDP
 endpoints in the local control environment. Use port zero for the worker's

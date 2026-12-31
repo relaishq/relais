@@ -658,7 +658,7 @@ func (p *Plane) create(ctx context.Context, in CreateInput, key string, authorit
 			if p.producerCoverage != nil || intent.Carrier {
 				intent.OfferDigest = fmt.Sprintf("%x", sha256.Sum256([]byte(offer)))
 			}
-			intent.Public = in.public
+			intent.Public, intent.replaces = in.public, in.failed
 			if in.Wake != nil {
 				res := *in.Wake
 				res.Dispatched = true // persisted only by the atomic begin operation

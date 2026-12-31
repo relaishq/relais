@@ -23,6 +23,7 @@ import (
 type CreateInput struct {
 	ColdCarrierOff bool `json:"cold_carrier_off,omitempty"`
 	public         *publicCreateState
+	failed         json.RawMessage // the exact row of this key's failed carrier attempt; only a host may replace it
 	// Wake is supplied only by trusted activation, after reserving WakeRequest(key).
 	Wake          *sessionstore.WakeReservation `json:"wake"`
 	Caller        string                        `json:"caller"`
@@ -91,7 +92,7 @@ func (p *Plane) lockCreateRequest(key string, in CreateInput) error {
 }
 
 // readCreateRequest binds the retained row and any replacement cold receipt
-// under the same control lease. A nil intent means placement has no journal entry.
+// under the same control lease. A nil intent means that a new attempt may begin.
 func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInput) (sessionstore.ControlLease, *createIntent, error) {
 	lease, err := p.controlLease()
 	if err != nil {
@@ -127,6 +128,15 @@ func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInp
 	if !intent.Retain || intent.Binding != binding || (intent.Public == nil) != (in.public == nil) {
 		return lease, nil, mediaworker.ErrCreateConflict
 	}
+	if intent.carrierFailed() {
+		// The failed attempt used up its reservation. The caller's next try has a
+		// new one, which keeps the deployment awake while the host boots.
+		if in.Wake != nil && (wake == nil || *wake != *in.Wake) {
+			return lease, nil, mediaworker.ErrCreatePending
+		}
+		in.failed = data
+		return lease, nil, nil
+	}
 	// A retry of a keyed request can arrive after its internally reserved wake
 	// has settled. The retained request binding identifies the same receipt.
 	if in.Wake == nil && intent.Wake != nil && in.public == nil {
@@ -136,10 +146,8 @@ func (p *Plane) readCreateRequest(ctx context.Context, key string, in *CreateInp
 	if expectsLocator != (intent.Wake != nil) {
 		return lease, nil, mediaworker.ErrCreateConflict
 	}
+	// The current attempt answers a delayed duplicate that still names an earlier one.
 	if in.Wake != nil && in.Wake.Attempt != intent.Wake.Attempt {
-		if intent.Wake.Generation != "" && (intent.Disposition == "" || intent.Disposition == "ending") {
-			return lease, nil, mediaworker.ErrCreateConflict
-		}
 		unsent := *in.Wake
 		unsent.Dispatched = false
 		if err := store.SettleWake(ctx, lease, unsent); err != nil && !errors.Is(err, sessionstore.ErrWakeExpired) {
@@ -208,7 +216,7 @@ func createDisposition(err error) string {
 	switch {
 	case err == nil:
 		return "created"
-	case errors.Is(err, mediaworker.ErrControlAdmission), errors.Is(err, ErrCreateNotSent), errors.Is(err, privateapi.ErrNotSent):
+	case errors.Is(err, mediaworker.ErrControlAdmission), errors.Is(err, mediaworker.ErrCarrierUnavailable), errors.Is(err, ErrCreateNotSent), errors.Is(err, privateapi.ErrNotSent):
 		return "not_sent"
 	case errors.Is(err, privateapi.ErrUncertain), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return ""
@@ -270,7 +278,13 @@ func (p *Plane) saveCreateDisposition(key string, intent createIntent) error {
 	case createNotAdmitted:
 		counts = counts && local != nil && local.lost
 	case "not_sent":
-		counts = counts && (local == nil || !local.hungUp)
+		counts = counts && !intent.Carrier && (local == nil || !local.hungUp)
+	}
+	if err == nil && intent.carrierFailed() {
+		p.metrics.setupLog.Print("warning: cold call has no carrier and waits for the media host worker=" + privateapi.LogValue(intent.Worker))
+		if p.launcher != nil {
+			p.launcher.fail(intent.Worker) // its one request is done with it
+		}
 	}
 	if counts {
 		p.failSetup(key, intent.Worker, workerRefusalReason(intent.Disposition))
@@ -298,7 +312,11 @@ func (p *Plane) putCreateIntent(ctx context.Context, lease sessionstore.ControlL
 		return nil
 	}
 	if intent.Disposition == "" {
-		err := wakes.BeginWakeCreate(ctx, lease, *intent.Wake, intent.Binding, data)
+		if intent.replaces != nil {
+			err = wakes.ReplaceWakeCreate(ctx, lease, *intent.Wake, intent.Binding, intent.replaces, data)
+		} else {
+			err = wakes.BeginWakeCreate(ctx, lease, *intent.Wake, intent.Binding, data)
+		}
 		if intent.Public != nil && errors.Is(err, sessionstore.ErrControlLimit) {
 			return ErrAtCapacity
 		}
@@ -358,6 +376,11 @@ func (p *Plane) observeScopedCreate(ctx context.Context, key string, intent crea
 		// A missing receipt cannot override that durable decision.
 		if intent.Disposition == "ending" {
 			return empty, errors.Join(mediaworker.ErrCreatePending, err)
+		}
+		if errors.Is(err, mediaworker.ErrCarrierUnavailable) {
+			intent.Disposition = createDisposition(err)
+			_ = p.settleObservedCreate(key, intent)
+			return empty, err
 		}
 		// A lookup transport failure proves nothing about the original command.
 		switch disposition := createDisposition(err); disposition {
@@ -618,13 +641,18 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 
 	p.restart.mu.Lock()
 	local := p.restart.creates[key]
-	if local != nil && local.settled {
-		settled := local.intent
-		p.restart.mu.Unlock()
-		_ = p.settleObservedCreate(key, settled)
-		return nil
+	var record pendingCreate
+	if local != nil {
+		record = *local
 	}
 	p.restart.mu.Unlock()
+	if local != nil && !record.intent.sameAttempt(intent) {
+		return p.dropReplacedCreate(ctx, key, record) // the next scan has the current attempt
+	}
+	if record.settled {
+		_ = p.settleObservedCreate(key, record.intent)
+		return nil
+	}
 	// The scan can predate the dispatcher's final write. In particular, a
 	// cleared not-sent request must never regain a reservation from that scan.
 	if local == nil && intent.Disposition == "" {
@@ -633,7 +661,7 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 			return err
 		}
 		stored, err := p.loadCreateIntent(ctx, guard, key)
-		if err != nil || stored == nil {
+		if err != nil || stored == nil || !stored.sameAttempt(intent) {
 			return err
 		}
 		intent = *stored
@@ -647,6 +675,9 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		_ = p.commitColdAnswer(ctx, intent.Public.ID)
 	}
 	if intent.Disposition != "" {
+		if expired && intent.carrierFailed() {
+			return p.expireFailedCarrier(ctx, key, expiry)
+		}
 		if expired {
 			return p.controlRecord(ctx, key, nil)
 		}
@@ -770,6 +801,59 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 		_ = p.settleObservedCreate(key, intent)
 	}
 	return nil
+}
+
+// dropReplacedCreate ends the local record of an attempt that another control
+// replaced while this one had lost its lease. If the row still has the local
+// attempt, only the caller's scan was old, and the record stays.
+func (p *Plane) dropReplacedCreate(ctx context.Context, key string, local pendingCreate) error {
+	guard, err := p.controlLease()
+	if err != nil {
+		return err
+	}
+	stored, err := p.loadCreateIntent(ctx, guard, key)
+	if err != nil || stored == nil || stored.sameAttempt(local.intent) {
+		return err
+	}
+	p.restart.mu.Lock()
+	delete(p.restart.creates, key)
+	p.restart.mu.Unlock()
+	if local.reserved {
+		p.unreserveCreate(local.worker, key)
+	}
+	return nil
+}
+
+// expireFailedCarrier removes the row of a failed carrier attempt. A host attempt
+// can still replace this row, even with a begin that arrives late. So first take
+// the row, which makes it final, and then delete it.
+func (p *Plane) expireFailedCarrier(ctx context.Context, key string, expiry time.Time) error {
+	guard, err := p.controlLease()
+	if err != nil {
+		return err
+	}
+	store := p.store.(sessionstore.PublicCreateStore)
+	prior, _, err := store.CreateRecord(ctx, guard, key, "", false)
+	if err != nil || len(prior) == 0 {
+		return err
+	}
+	var row createIntent
+	if err := json.Unmarshal(prior, &row); err != nil || !row.carrierFailed() {
+		return err
+	}
+	row.Disposition = "expired"
+	final, err := json.Marshal(row)
+	if err != nil {
+		return err
+	}
+	err = store.AdvancePublicCreate(ctx, guard, sessionstore.WakeReservation{RequestID: key}, prior, final, true, "", expiry)
+	if errors.Is(err, sessionstore.ErrWakeConflict) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return p.putControlRecord(ctx, guard, key, nil)
 }
 
 // Legacy records can settle through their original recovery rules. A pending

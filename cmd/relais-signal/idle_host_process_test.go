@@ -78,6 +78,8 @@ type twoHosts struct {
 	// functionProgram is the cold carrier's worker, with functionLifetime.
 	functionProgram  string
 	functionLifetime time.Duration
+	// carrierCalls is the limit of cold calls at once. Zero keeps the default.
+	carrierCalls int
 	// caller sends every request of the callers.
 	caller http.RoundTripper
 	// With silent, connections to an address of the media host that has no
@@ -309,6 +311,9 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 		if carrier != nil {
 			args = append(args, "-cold-carrier-worker=function", "-cold-carrier-server="+carrier.addr, "-cold-carrier-process="+d.functionProgram,
 				"-cold-carrier-max-lifetime="+d.functionLifetime.String())
+			if d.carrierCalls != 0 {
+				args = append(args, fmt.Sprintf("-cold-carrier-max-calls=%d", d.carrierCalls))
+			}
 		}
 		env := controlEnv
 		if d.controlRuns == 0 {

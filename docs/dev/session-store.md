@@ -662,15 +662,44 @@ fields. Every other create is refused as described above.
   with the retired generation is refused as expired.
 - If no function starts, the reservation stays and the request waits for the
   host. The host's create meets the ordinary fence.
+- If the function worker gets no TURN allocation, it has claimed no session. It
+  says so with `carrier_unavailable`. Control then stores the row as `not_sent`,
+  which ends the reservation, and answers `pending`. The caller repeats the
+  request with the same request ID and gets a new reservation, which keeps the
+  media host starting. While the row exists, no control starts a function or
+  mints a credential for this request. If the worker's reply is lost, the row
+  stays unfinished and the request waits for that worker's answer.
+- The host's `begin_create` names the exact bytes of the failed row. One script
+  call replaces that row, dispatches the new reservation and adds the pending
+  membership. If the key has any other row, or the begin is fenced, nothing
+  changes. A key can so have two attempts, one after the other. Recovery acts on
+  the attempt that it read (worker, instance and start time) and leaves another
+  one alone. A control that regains its lease drops its local record of an attempt
+  that another control has replaced, while the row of the new attempt exists.
+  At the key's expiry, control first makes the
+  failed row final (`expired`) with a compare, and then deletes it.
 - Control changes the call to a relay slot only when that slot has no
   `relay:<slot>` field. It moves the call only to a worker that has rejoined,
   which clears `worker:<name>` first.
 
 The cold carrier is experimental. Its function worker must be the same release as
-control. Before you roll control back to an earlier release, turn the carrier off
-and make sure that no carrier call is live.
+control. To turn the function launcher off, or to roll control back to an earlier
+release:
+
+1. Stop new calls and let the carrier calls end. Keep the launcher on, because it
+   retires the function workers.
+2. Wait until the control hash has no field `record:worker:<prefix>-*`, where
+   `<prefix>` is the value of `-cold-carrier-worker`. Without the launcher,
+   control refuses to start while it finds such a registration (`saved worker ...
+   missing from -worker`), unless it accepts dynamic workers. v0.9.0 does the same.
+3. Turn the launcher off, and then roll back.
+
+A row of a failed carrier attempt needs no action. An earlier control reads
+`not_sent` as a definite refusal, so that request fails when its caller repeats
+it. The row goes when its key expires.
 
 `TestCarrierCreatePassesRetirement`, `TestCarrierCreateAfterIdleStop`,
+`TestFencedHostAttemptKeepsCarrierFailure`, `TestReplaceWakeCreate`,
 `TestFunctionLauncherFailureAfterIdleStop` and
 `TestCarrierChangeWaitsForStoppedRelay` cover these rules.
 

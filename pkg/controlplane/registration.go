@@ -255,8 +255,8 @@ func (p *Plane) retireFunction(ctx context.Context, workers ...*registration) {
 
 // functionsDone returns the workers whose request is settled and for which the
 // store holds no work. A request is settled when its create row has a final
-// outcome, on the function or on a host, or when its key has expired. A read
-// that fails keeps the worker.
+// outcome, on the function or on a host, when its launch failed, or when its key
+// has expired. A read that fails keeps the worker.
 func (p *Plane) functionsDone(ctx context.Context, workers []*registration) []*registration {
 	index, ok := p.store.(sessionstore.MembershipJournal)
 	if !ok || len(workers) == 0 {
@@ -304,7 +304,7 @@ func (p *Plane) functionsDone(ctx context.Context, workers []*registration) []*r
 		// The key is older than the function, so it expires first.
 		started := w.carrierAdmitUntil.Add(CarrierLifetimeFloor - p.config.CarrierMaxLifetime)
 		p.mu.Unlock()
-		if !settled[w.name] && time.Since(started) < mediaworker.CreateRetryWindow {
+		if !settled[w.name] && !p.launcher.failed(w.name) && time.Since(started) < mediaworker.CreateRetryWindow {
 			continue
 		}
 		wg.Go(func() {
@@ -357,7 +357,9 @@ func (p *Plane) addIntentWorkers(ctx context.Context, busy map[string]bool) erro
 // ordinary retirement grace without a link, and only while the store holds no
 // lease, index entry, intent or unfinished create row for that worker and no
 // launch for it is pending. A later link joins as a new worker, as after
-// ordinary retirement.
+// ordinary retirement. A function without a saved instance gets no grace: its
+// first link did not finish, so it had no work, and it cannot link again after
+// its launch budget.
 func (p *Plane) retireUnlinkedWorkers(ctx context.Context) {
 	if p.restart == nil || p.links == nil {
 		return
@@ -401,7 +403,7 @@ func (p *Plane) retireUnlinkedWorkers(ctx context.Context) {
 	p.restart.unlinkedSince = make(map[string]time.Time)
 	var due []FixedWorker
 	for name, w := range saved {
-		if p.workers[name] != nil || !w.Dynamic || !p.dynamicWorkerName(name) || w.URL != "dial-out" || w.Address.IsValid() || w.Instance == "" {
+		if p.workers[name] != nil || !w.Dynamic || !p.dynamicWorkerName(name) || w.URL != "dial-out" || w.Address.IsValid() || w.Instance == "" && (p.launcher == nil || !p.launcher.ownsName(name)) {
 			continue
 		}
 		first, seen := since[name]
@@ -409,7 +411,7 @@ func (p *Plane) retireUnlinkedWorkers(ctx context.Context) {
 			first = now
 		}
 		p.restart.unlinkedSince[name] = first
-		if !busy[name] && now.Sub(first) >= grace && w.PreviousAddress == nil && w.RebindTarget == nil {
+		if !busy[name] && (w.Instance == "" || now.Sub(first) >= grace) && w.PreviousAddress == nil && w.RebindTarget == nil {
 			due = append(due, w)
 		}
 	}
@@ -458,11 +460,13 @@ func (p *Plane) retireUnlinked(ctx context.Context, tenure sessionstore.ControlL
 	if registered || p.links.entry(name) != entry {
 		return
 	}
+	// A lost reply can hide that the record is gone. A record that stays gets a
+	// new entry at the next try or link.
+	p.links.removeEntry(name, entry)
 	if err := p.restart.store.DeleteWorkerRegistration(ctx, tenure, name); err != nil {
 		slog.Warn("unlinked worker record deletion failed", "worker", name, "error", err)
 		return
 	}
-	p.links.removeEntry(name, entry)
 	p.restart.mu.Lock()
 	delete(p.restart.unlinkedSince, name)
 	p.restart.mu.Unlock()

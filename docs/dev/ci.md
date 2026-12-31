@@ -231,7 +231,9 @@ layout with a local TURN server and the media host off before each call. Ten cal
 a row start on a TURN allocation, move to the media host and leave the deployment idle,
 and the log ends with the minimum, median and maximum time of each step. The other tests
 make one fault each: a relay that never answers the caller's checks, a control process
-killed at five points, two lost create replies, and a function launch that runs twice.
+killed at five points, two lost create replies, a function launch that runs twice, a
+TURN server that refuses the credential and one that never answers. The last one has a
+limit of one cold call at once and restarts control while the second caller waits.
 Each one requires the outcome of ADR 0018 and that every allocation is closed. The unit
 job runs only two cycles without a fault. The `cold carrier` job then runs `make test-chrome-carrier`: the
 runner's Chrome makes two of these calls with the shipped demo page, its fake microphone

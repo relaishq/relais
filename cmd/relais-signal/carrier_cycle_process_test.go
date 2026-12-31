@@ -41,12 +41,12 @@ type carrierTURN struct {
 
 var callerIP = net.IPv4(8, 8, 8, 8)
 
-func startCarrierTURN(t *testing.T) *carrierTURN {
+func startCarrierTURN(t *testing.T, secret string) *carrierTURN {
 	t.Helper()
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	c := &carrierTURN{addr: socket.LocalAddr().String(), RelayAddressGeneratorStatic: turn.RelayAddressGeneratorStatic{RelayAddress: net.IPv4(127, 0, 0, 1), Address: "127.0.0.1"}}
-	c.server, err = turn.NewServer(turn.ServerConfig{Realm: "local", AuthHandler: turn.LongTermTURNRESTAuthHandler(carrierSecret, nil),
+	c.server, err = turn.NewServer(turn.ServerConfig{Realm: "local", AuthHandler: turn.LongTermTURNRESTAuthHandler(secret, nil),
 		PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: socket, RelayAddressGenerator: c}}})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.server.Close() })
@@ -127,6 +127,8 @@ type carrierHosts struct {
 	store   *sessionstore.Redis
 	release chan struct{} // lets one boot go on
 	dialed  int
+	hosted  int    // the dialed calls that never had an allocation
+	booted  int    // boots that a test let go on
 	stopped uint64 // tenure of the relay that the last idle stop ended
 }
 
@@ -143,7 +145,11 @@ type carrierCall struct {
 
 func startCarrierHosts(t *testing.T) *carrierHosts {
 	t.Helper()
-	turn := startCarrierTURN(t)
+	return startCarrierHostsWith(t, startCarrierTURN(t, carrierSecret))
+}
+
+func startCarrierHostsWith(t *testing.T, turn *carrierTURN) *carrierHosts {
+	t.Helper()
 	h := &carrierHosts{twoHosts: startTwoHostsWith(t, nil, turn), turn: turn, release: make(chan struct{})}
 	t.Cleanup(func() {
 		if !t.Failed() {
@@ -205,6 +211,7 @@ func (h *carrierHosts) boot(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond, "control did not cut off the stopped relay")
 	select {
 	case h.release <- struct{}{}:
+		h.booted++
 	case <-time.After(20 * time.Second):
 		t.Fatal("the media host did not get to its boot")
 	}
@@ -233,7 +240,7 @@ func (h *carrierHosts) requireMoved(t *testing.T, c *carrierCall) {
 		}
 		lease, err := h.store.Get(h.ctx, c.id)
 		// The server forgets an allocation before it closes the socket.
-		return err == nil && lease.Worker.Name == "0" && h.turn.server.AllocationCount() == 0 && h.turn.closed.Load() == int32(h.dialed)
+		return err == nil && lease.Worker.Name == "0" && h.turn.server.AllocationCount() == 0 && h.turn.closed.Load() == int32(h.dialed-h.hosted)
 	}, 45*time.Second, 50*time.Millisecond, "the call did not reach the media host and release its allocation")
 	c.moved = time.Since(c.started)
 }
@@ -274,10 +281,12 @@ func (h *carrierHosts) requireIdle(t *testing.T, c *carrierCall, ended time.Time
 		require.NotContains(t, string(logged), `"class":"relay_lost"`, "the relay stopped on purpose")
 	}
 	_, boots := h.state()
-	require.Equal(t, h.dialed, boots)
-	require.EqualValues(t, h.dialed, h.turn.created.Load(), "one allocation for each call")
-	require.EqualValues(t, h.dialed, h.turn.closed.Load(), "an allocation is open")
-	require.Zero(t, h.turn.server.AllocationCount())
+	require.Equal(t, h.booted, boots)
+	require.EqualValues(t, h.dialed-h.hosted, h.turn.created.Load(), "one allocation for each call")
+	require.EqualValues(t, h.dialed-h.hosted, h.turn.closed.Load(), "an allocation is open")
+	if h.turn.server != nil {
+		require.Zero(t, h.turn.server.AllocationCount())
+	}
 	t.Logf("call %d: connected %v, audio on the carrier %v, on the media host %v, idle %v after its end, %d attempts", h.dialed, c.connected, c.audible, c.moved, c.idle, len(c.attempts))
 }
 

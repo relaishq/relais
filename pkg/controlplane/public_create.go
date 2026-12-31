@@ -122,6 +122,9 @@ func (p *Plane) publicWorkerError(ctx context.Context, lease sessionstore.Contro
 	if err != nil || json.Unmarshal(data, &intent) != nil || intent.Disposition != disposition {
 		return mediaworker.ErrCreatePending
 	}
+	if intent.carrierFailed() {
+		return mediaworker.ErrCreatePending // the caller's next try waits for a host
+	}
 	p.failSetup(key, intent.Worker, workerRefusalReason(disposition)) // stored as the call's outcome
 	return cause
 }

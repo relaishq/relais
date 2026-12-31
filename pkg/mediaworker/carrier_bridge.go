@@ -84,10 +84,10 @@ func (w *Worker) createAuthorizedCarrier(ctx context.Context, raw string, cfg Ca
 	}
 	b, err := allocateCarrier(ctx, cfg, netip.IPv4Unspecified(), local)
 	if err != nil {
-		return "", "", lease, &createStepError{err, "carrier"}
+		return "", "", lease, carrierUnavailable(err)
 	}
 	if err = b.permit(ctx, candidates); err != nil {
-		return "", "", lease, &createStepError{errors.Join(err, b.close()), "carrier"}
+		return "", "", lease, carrierUnavailable(errors.Join(err, b.close()))
 	}
 	c := &carrierICE{allocation: sessionstore.CarrierAllocation{Nonce: rand.Text(), Public: b.public, Private: udpAddrPort(b.local.LocalAddr()), SlotEpoch: 1}, eligible: eligible, mapped: b.mapped, leg: udpAddrPort(b.local.LocalAddr()), bridge: b}
 	leg.peersMu.Lock()
@@ -107,6 +107,15 @@ func (w *Worker) createAuthorizedCarrier(ctx context.Context, raw string, cfg Ca
 		err = errors.Join(err, b.close())
 	}
 	return
+}
+
+// carrierUnavailable wraps a TURN failure that comes before the session claim.
+func carrierUnavailable(err error) error {
+	step := "carrier"
+	if errors.Is(err, context.DeadlineExceeded) {
+		step = "carrier_timeout"
+	}
+	return &createStepError{errors.Join(ErrCarrierUnavailable, err), step}
 }
 
 func (w *Worker) carrierOnLeg(addr netip.AddrPort) *carrierICE {
