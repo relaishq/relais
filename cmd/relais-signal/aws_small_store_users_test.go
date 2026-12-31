@@ -53,14 +53,15 @@ func smallStoreUsers(t *testing.T, prefix string) map[string][]string {
 // and the recovery after it, with the default worker and then with the split
 // checkpoints of a model bridge. The alerts program names both states and their
 // ends. The store refuses no command of any program, and it refuses each program
-// what only another one needs.
+// what only another one needs. A second deployment has the cold carrier and makes
+// one call that starts on it.
 func TestSmallAWSTemplateStoreUsers(t *testing.T) {
 	var users map[string][]string
 	d := startTwoHostsAs(t, func(prefix string) map[string][]string {
 		users = smallStoreUsers(t, prefix)
 		return users
 	})
-	require.Len(t, users, 7)
+	require.Len(t, users, 8)
 	// The store has room for few entries, and this test must see its own.
 	require.NoError(t, d.admin.Do(d.ctx, "ACL", "LOG", "RESET").Err())
 	// Long enough to see the media host off.
@@ -123,10 +124,20 @@ func TestSmallAWSTemplateStoreUsers(t *testing.T) {
 	require.NoError(t, owner.Release(d.ctx, lease))
 	require.Empty(t, d.refusedCommands())
 
+	// Here control starts the function worker as a process with control's store
+	// settings. The template's unit has its own, so a script sets its user.
+	h := startCarrierHostsWith(t, func(prefix string) map[string][]string { return smallStoreUsers(t, prefix) }, startCarrierTURN(t, carrierSecret))
+	program := h.functionProgram
+	h.functionProgram = filepath.Join(h.dir, "function")
+	require.NoError(t, os.WriteFile(h.functionProgram, []byte("#!/bin/sh\nexport RELAIS_REDIS_USERNAME="+h.storeUser("function")+"\nexec '"+program+"' \"$@\"\n"), 0700))
+	h.cycle(t)
+	require.Empty(t, h.refusedCommands())
+
 	control := d.prefix + "control:{control}"
 	forbidden := map[string][][]any{
 		"control":    {{"get", "two-hosts-other"}, {"flushall"}, {"config", "set", "appendonly", "no"}, {"acl", "list"}},
 		"worker":     {{"hset", control, "holder", "x"}, {"hset", control + ":wake", "generation", "x"}, {"hget", d.prefix + "relay:{relay:ZGVmYXVsdA}", "epoch"}, {"info"}},
+		"function":   {{"hset", control, "holder", "x"}, {"hset", control + ":wake", "generation", "x"}, {"hget", d.prefix + "relay:{relay:ZGVmYXVsdA}", "epoch"}, {"info"}},
 		"relay":      {{"get", d.prefix + "state:{sess:x}"}, {"hset", control, "holder", "x"}, {"hset", control + ":wake", "generation", "x"}, {"get", d.prefix + "frames:{sess:x}"}},
 		"relay-stop": {{"hgetall", control + ":live"}, {"hgetall", control + ":cleanups"}, {"hset", control + ":wake", "generation", "x"}, {"hset", control, "holder", "x"}, {"get", d.prefix + "state:{sess:x}"}},
 		"idle-host":  {{"hset", control + ":wake", "generation", "x"}, {"hmget", control, "holder"}, {"eval", "return 1", 0}},

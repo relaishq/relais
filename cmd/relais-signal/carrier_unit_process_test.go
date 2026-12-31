@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +23,9 @@ import (
 // of control does not end that unit. The call goes on through it, changes to the
 // relay when the media host is up, and the unit ends.
 // scripts/ci/idle_stop_systemd.sh runs this against its own deployment, whose
-// media host boots when this test creates RELAIS_TEST_UNIT_BOOT.
+// media host boots when this test creates RELAIS_TEST_UNIT_BOOT. The rehearsal of
+// the small AWS template also gives RELAIS_TEST_UNIT_LIMIT, control's limit of
+// cold calls. The test then makes that many, and one more that waits for the host.
 func TestCarrierFunctionUnit(t *testing.T) {
 	signaling := os.Getenv("RELAIS_TEST_UNIT_SIGNALING")
 	if signaling == "" {
@@ -39,10 +42,15 @@ func TestCarrierFunctionUnit(t *testing.T) {
 	require.NoError(t, err)
 	transport := &http.Transport{IdleConnTimeout: httpidle.ClientTimeout, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}}
 	defer transport.CloseIdleConnections()
-	var calls attemptLog
+	limit, limited := 1, os.Getenv("RELAIS_TEST_UNIT_LIMIT")
+	if limited != "" {
+		limit, err = strconv.Atoi(limited)
+		require.NoError(t, err)
+	}
+	var attempts attemptLog
 	harness, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{
 		SignalingURL: signaling, RelayAddr: netip.MustParseAddrPort(os.Getenv("RELAIS_TEST_UNIT_RELAY")),
-		HTTPClient: &http.Client{Transport: calls.retryCreate(publicCandidate{signalTransportFunc(func(r *http.Request) (*http.Response, error) {
+		HTTPClient: &http.Client{Transport: attempts.retryCreate(publicCandidate{signalTransportFunc(func(r *http.Request) (*http.Response, error) {
 			r = r.Clone(r.Context())
 			r.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
 			return transport.RoundTrip(r)
@@ -50,9 +58,15 @@ func TestCarrierFunctionUnit(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, harness.Close()) }()
 
-	call, err := harness.Dial(ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
-	require.NoError(t, err, "%+v", calls.take())
-	require.True(t, sessionstore.IsCarrierCall(call.SessionID()), "the call did not start on the carrier")
+	options := callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true}
+	var calls []*callharness.Call
+	for range limit {
+		call, err := harness.Dial(ctx, options)
+		require.NoError(t, err, "%+v", attempts.take())
+		require.True(t, sessionstore.IsCarrierCall(call.SessionID()), "the call did not start on the carrier")
+		calls = append(calls, call)
+	}
+	call := calls[0]
 	// hears sends 2 s of audio, 100 packets, and requires most of them back.
 	hears := func(when string) {
 		t.Helper()
@@ -64,10 +78,20 @@ func TestCarrierFunctionUnit(t *testing.T) {
 	}
 	require.NoError(t, call.SendMedia(ctx, 500*time.Millisecond)) // the start of the call
 	hears("on the carrier")
+	over := make(chan error, 1)
+	var waiting *callharness.Call
+	if limited != "" {
+		go func() {
+			var err error
+			waiting, err = harness.Dial(ctx, options)
+			over <- err
+		}()
+		time.Sleep(3 * time.Second) // as long as a function worker needs
+	}
 
 	control, function := activeUnits(t, "relais-control@*"), activeUnits(t, "relais-function@*")
 	require.Len(t, control, 1)
-	require.Len(t, function, 1)
+	require.Len(t, function, limit)
 	controlPID, functionPID := mainPID(t, control[0]), mainPID(t, function[0])
 	cgroup, err := os.ReadFile("/proc/" + functionPID + "/cgroup")
 	require.NoError(t, err)
@@ -77,22 +101,34 @@ func TestCarrierFunctionUnit(t *testing.T) {
 	require.Eventually(t, func() bool { pid := mainPID(t, control[0]); return pid != "0" && pid != controlPID }, 10*time.Second, 50*time.Millisecond, "systemd did not start control again")
 	hears("with the new control")
 	require.Equal(t, functionPID, mainPID(t, function[0]), "the function worker did not survive control")
-	require.Equal(t, 1, turn.server.AllocationCount(), "the call left the carrier too early")
+	require.Equal(t, function, activeUnits(t, "relais-function@*"))
+	require.Equal(t, limit, turn.server.AllocationCount(), "a call left the carrier too early, or one over the limit is on it")
 
 	require.NoError(t, os.WriteFile(os.Getenv("RELAIS_TEST_UNIT_BOOT"), nil, 0644))
 	mediaCtx, stopMedia := context.WithCancel(ctx)
 	defer stopMedia()
-	media := make(chan error, 1)
-	go func() { media <- call.SendMedia(mediaCtx, 3*time.Minute) }()
+	media := make(chan error, limit)
+	for _, call := range calls {
+		go func() { media <- call.SendMedia(mediaCtx, 3*time.Minute) }()
+	}
 	require.Eventually(t, func() bool {
 		return turn.server.AllocationCount() == 0 && len(activeUnits(t, "relais-function@*")) == 0
 	},
-		90*time.Second, 100*time.Millisecond, "the call did not leave the carrier")
+		90*time.Second, 100*time.Millisecond, "the calls did not leave the carrier")
 	stopMedia()
-	require.ErrorIs(t, receive(t, media), context.Canceled)
+	for range calls {
+		require.ErrorIs(t, receive(t, media), context.Canceled)
+	}
 	hears("on the media host")
-	require.EqualValues(t, 1, turn.created.Load())
-	requireOwnMedia(t, ctx, call)
+	if limited != "" {
+		require.NoError(t, receive(t, over), "%+v", attempts.take())
+		require.False(t, sessionstore.IsCarrierCall(waiting.SessionID()), "a call over the limit is on the carrier")
+		calls = append(calls, waiting)
+	}
+	require.EqualValues(t, limit, turn.created.Load())
+	for _, call := range calls {
+		requireOwnMedia(t, ctx, call)
+	}
 }
 
 // activeUnits lists the running instances that match pattern.

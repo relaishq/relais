@@ -56,8 +56,8 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: (arn:[a-z-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6})?
-    Description: Full ARN of your own secret in this region with the model settings of a custom worker. Only the media host
-      can read it.
+    Description: Full ARN of your own secret in this region with the model settings of a custom worker. The media host can
+      read it. With CarrierSecretArn the ingress host can too.
   AlertEmail:
     Type: String
     NoEcho: true
@@ -87,6 +87,17 @@ Parameters:
     - 'off'
     Description: Control's failure reports (versions, failure class, timing). release sends them to the Relais project if
       that release does so by default, log keeps them on the ingress host, off makes none. Choose at creation.
+  CarrierSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: (arn:[a-z-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6})?
+    Description: Experimental. Full ARN of your own secret in this region with the key of a TURN provider. A call then starts
+      through that provider while the media host boots. Empty means off. Choose at creation.
+  CarrierServer:
+    Type: String
+    Default: ''
+    AllowedPattern: (([0-9]{1,3}\.){3}[0-9]{1,3})?
+    Description: IPv4 address of your own TURN server on UDP port 3478. Empty with CarrierSecretArn means Cloudflare.
 Rules:
   WorkerArtifactPair:
     Assertions:
@@ -120,6 +131,30 @@ Rules:
           - Ref: AlertTopicArn
           - ''
       AssertDescription: Supply AlertEmail or AlertTopicArn, not both.
+  CarrierServerNeedsSecret:
+    Assertions:
+    - Assert:
+        Fn::Or:
+        - Fn::Equals:
+          - Ref: CarrierServer
+          - ''
+        - Fn::Not:
+          - Fn::Equals:
+            - Ref: CarrierSecretArn
+            - ''
+      AssertDescription: CarrierServer needs CarrierSecretArn.
+  CarrierRelease:
+    Assertions:
+    - Assert:
+        Fn::Or:
+        - Fn::Equals:
+          - Ref: CarrierSecretArn
+          - ''
+        - Fn::Not:
+          - Fn::Equals:
+            - Ref: ReleaseVersion
+            - 0.9.0
+      AssertDescription: CarrierSecretArn needs release 0.10.0 or later.
 Conditions:
   Arm:
     Fn::Equals:
@@ -152,6 +187,19 @@ Conditions:
     - Fn::Equals:
       - Ref: AlertTopicArn
       - ''
+  Carrier:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: CarrierSecretArn
+      - ''
+  CarrierAgentSecret:
+    Fn::And:
+    - Condition: Carrier
+    - Condition: WorkerSecret
+  CloudflareCarrier:
+    Fn::Equals:
+    - Ref: CarrierServer
+    - ''
 Resources:
   Vpc:
     Type: AWS::EC2::VPC
@@ -292,6 +340,43 @@ Resources:
       IpProtocol: tcp
       FromPort: 24700
       ToPort: 24702
+  CarrierTurnEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: Carrier
+    Properties:
+      GroupId:
+        Ref: IngressGroup
+      CidrIp:
+        Fn::If:
+        - CloudflareCarrier
+        - 0.0.0.0/0
+        - Fn::Sub: ${CarrierServer}/32
+      IpProtocol: udp
+      FromPort: 3478
+      ToPort: 3478
+      Description: Cold calls to the TURN provider
+  CarrierLegIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Carrier
+    Properties:
+      GroupId:
+        Ref: MediaGroup
+      SourceSecurityGroupId:
+        Ref: IngressGroup
+      IpProtocol: udp
+      FromPort: 24781
+      ToPort: 24781
+  CarrierLegEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: Carrier
+    Properties:
+      GroupId:
+        Ref: IngressGroup
+      DestinationSecurityGroupId:
+        Ref: MediaGroup
+      IpProtocol: udp
+      FromPort: 24781
+      ToPort: 24781
   SignalToken:
     Type: AWS::SecretsManager::Secret
     Properties:
@@ -383,6 +468,20 @@ Resources:
                 StringEquals:
                   aws:ResourceTag/Name:
                     Fn::Sub: ${AWS::StackName}-ingress
+            - Ref: AWS::NoValue
+          - Fn::If:
+            - Carrier
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource:
+                Ref: CarrierSecretArn
+            - Ref: AWS::NoValue
+          - Fn::If:
+            - CarrierAgentSecret
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource:
+                Ref: WorkerSecretArn
             - Ref: AWS::NoValue
   MediaRole:
     Type: AWS::IAM::Role
@@ -505,11 +604,13 @@ Resources:
             settings=$(python3 -c '
             import json
             node = json.load(open("/etc/relais/node.json"))
-            print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "ssm", "certificate")))
+            carrier = node.get("carrier")
+            worker = carrier or node
+            print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "ssm")), "true" if carrier else "false", node["certificate"])
             print(node.get("alertTopic", ""))
-            print(node.get("workerURL", ""), node.get("workerSHA256", ""))')
+            print(worker.get("workerURL", ""), worker.get("workerSHA256", ""))')
             {
-              read -r role version architecture digest address ssm certificate
+              read -r role version architecture digest address ssm carrier certificate
               read -r alert_topic
               read -r worker_url worker_digest
             } <<<"$settings"
@@ -526,12 +627,13 @@ Resources:
                 units=(relais-idle-host.service) ;;
               *) echo "unknown role $role" >&2; exit 2 ;;
             esac
+            if [[ $carrier == true ]]; then users+=(relais-function); fi
             timeout --kill-after=10s 300s dnf install -y "${packages[@]}"
             "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin 'control relay signal worker'
             if [[ -n $worker_url ]]; then
               "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin worker "$worker_url" "$worker_digest"
             fi
-            "$boot/check-release.sh" /usr/local/bin "$certificate"
+            "$boot/check-release.sh" /usr/local/bin "$certificate" "$carrier"
 
             for user in "${users[@]}"; do
               id "$user" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$user"
@@ -578,7 +680,7 @@ Resources:
             # The media host boots first, so each host checks the programs of both.
             # The stack checks the version number. This checks the programs themselves.
             set -euo pipefail
-            bin=$1 certificate=$2
+            bin=$1 certificate=$2 carrier=$3
             has() {
               local program=$1 flag=$2
               shift 2
@@ -599,6 +701,8 @@ Resources:
             # All of them, because the worker can be the owner's own program.
             for flag in -name -connect -idle-managed -scale-to-zero-store -agent -agent-split-checkpoints; do has relais-worker "$flag"; done
             has relais-signal -activation-socket
+            # The cold carrier needs v0.10.0 or later.
+            if [[ $carrier == true ]]; then has relais-control -cold-carrier-unit; fi
             for flag in $certificate; do has relais-signal "${flag%%=*}"; done
           mode: '0755'
         /opt/relais/boot/prepare.py:
@@ -621,7 +725,7 @@ Resources:
             STORE, CONTROL, SIGNAL = 24720, 24710, 443
             RELAY_MEDIA, RELAY_LEG, RELAY_HTTP = 24780, 24781, 24700
             WORKERS = {'w1': (24711, 24701), 'w2': (24712, 24702)}  # media, HTTP
-            STORE_USERS = ('control', 'worker', 'relay', 'relay-stop', 'idle-host', 'wake', 'alerts')
+            STORE_USERS = ('control', 'worker', 'function', 'relay', 'relay-stop', 'idle-host', 'wake', 'alerts')
 
 
             def derive(media_secret, label):
@@ -642,23 +746,66 @@ Resources:
                 }
 
 
-            def ingress_files(node, media_secret, signal_token, store_template):
+            def agent_flags(worker, model):
+                """A call moves only between workers with the same agent settings, so the media
+                host's workers and the function worker both use this. A model bridge needs split
+                checkpoints (ADR 0021)."""
+                return f'-agent={worker["workerAgent"]}' + (' -agent-split-checkpoints' if model else '')
+
+
+            def worker_settings(node, media_secret, user, public, model):
+                return {
+                    **store_access(node, media_secret, user),
+                    'RELAIS_PRIVATE_NETS': node['network'],
+                    'RELAIS_SESSIONSTORE_KEY': derive(media_secret, 'snapshot'),
+                    'RELAIS_WORKER_CREDENTIAL': derive(media_secret, 'registration'),
+                    'RELAIS_CONTROL_URL': f'http://{node["ingress"]}:{CONTROL}',
+                    'RELAIS_RELAY_LEG': f'{node["media"]}:{RELAY_LEG}',
+                    'RELAIS_RELAY_MEDIA': public,
+                    **model,
+                }
+
+
+            def carrier_settings(carrier, text):
+                """The owner's TURN secret, for control only. Without a server it is Cloudflare's."""
+                want = {'RELAIS_TURN_SHARED_SECRET'} if carrier['server'] else {'CF_TURN_KEY_ID', 'CF_TURN_API_TOKEN'}
+                try:
+                    settings = json.loads(text)
+                    # systemd reads quotes, backslashes and spaces in an EnvironmentFile itself.
+                    valid = settings.keys() == want and all(re.fullmatch(r'[!#-&(-\[\]-~]+', value) for value in settings.values())
+                except (AttributeError, TypeError, ValueError):
+                    valid = False
+                if not valid:
+                    print('carrier secret refused: want a JSON object with only ' + ' and '.join(sorted(want)), file=sys.stderr)
+                    raise ValueError('invalid carrier secret')
+                return settings
+
+
+            def ingress_files(node, media_secret, signal_token, store_template, turn, model):
                 store = store_template.replace('@ADDRESS@', node['ingress'])
                 for user in STORE_USERS:
                     password = derive(media_secret, 'store/' + user)
                     store = store.replace(f'@{user}@', hashlib.sha256(password.encode()).hexdigest())
                 workers = ' '.join(f'-worker={name}=http://{node["media"]}:{http}' for name, (_, http) in WORKERS.items())
+                carrier = node.get('carrier')
                 control = {
                     **store_access(node, media_secret, 'control'),
                     'RELAIS_PRIVATE_NETS': node['network'],
                     'RELAIS_SESSIONSTORE_KEY': derive(media_secret, 'snapshot'),
                     'RELAIS_WORKER_CREDENTIAL': derive(media_secret, 'registration'),
                     'RELAIS_CONTROL_FLAGS': f'-idle-quiet-interval={node["quietInterval"]} -http={node["ingress"]}:{CONTROL} '
-                                            f'-relay=http://{node["media"]}:{RELAY_HTTP} {workers}',
+                                            f'-relay={"default=" if carrier else ""}http://{node["media"]}:{RELAY_HTTP} {workers}',
                 }
+                if carrier:
+                    # The lifetime is the one in relais-function@.service.
+                    control['RELAIS_CONTROL_FLAGS'] += (
+                        ' -cold-carrier-worker=function -cold-carrier-unit=relais-function@ -cold-carrier-max-calls=4'
+                        ' -cold-carrier-max-lifetime=15m '
+                        + (f'-cold-carrier-server={carrier["server"]}:3478' if carrier['server'] else '-cold-carrier-provider=cloudflare'))
+                    control.update(turn)
                 if node['failureReport'] != 'release':
                     control['RELAIS_FAILURE_REPORT'] = node['failureReport']
-                return {
+                files = {
                     'store.conf': store,
                     'control.conf': lines(control),
                     'activation.conf': lines(store_access(node, media_secret, 'wake')),
@@ -677,6 +824,13 @@ Resources:
                         'AWS_REGION': node['region'],
                     }),
                 }
+                if carrier:
+                    files['function.conf'] = lines({
+                        **worker_settings(node, media_secret, 'function', f'{carrier["publicAddress"]}:{RELAY_MEDIA}', model),
+                        'RELAIS_WORKER_MEDIA': f'{node["ingress"]}:0',
+                        'RELAIS_FUNCTION_FLAGS': agent_flags(carrier, model),
+                    })
+                return files
 
 
             def media_files(node, media_secret, model):
@@ -693,6 +847,9 @@ Resources:
                             *(f'-idle-worker={name}' for name in WORKERS))),
                     }),
                 }
+                # The cold carrier needs a relay with a name. Without it, control gives a call to no
+                # name, and a relay with one would refuse that call.
+                slot = f'-relay-slot={node["relaySlot"]} ' if node.get('relaySlot') else ''
                 for member, role in (('a', ''), ('b', '-standby ')):
                     files[f'relays/{member}.conf'] = lines({
                         **store_access(node, media_secret, 'relay'),
@@ -701,22 +858,14 @@ Resources:
                         'RELAIS_RELAY_MEDIA': f'{node["media"]}:{RELAY_MEDIA}',
                         'RELAIS_RELAY_LEG': f'{node["media"]}:{RELAY_LEG}',
                         'RELAIS_RELAY_HTTP': f'{node["media"]}:{RELAY_HTTP}',
-                        'RELAIS_RELAY_ROLE': f'{role}-advertise-media={public}',
+                        'RELAIS_RELAY_ROLE': f'{slot}{role}-advertise-media={public}',
                     })
                 for name, (media, http) in WORKERS.items():
                     files[f'workers/{name}.conf'] = lines({
-                        **store_access(node, media_secret, 'worker'),
-                        'RELAIS_PRIVATE_NETS': node['network'],
-                        'RELAIS_SESSIONSTORE_KEY': derive(media_secret, 'snapshot'),
-                        'RELAIS_WORKER_CREDENTIAL': derive(media_secret, 'registration'),
-                        'RELAIS_CONTROL_URL': f'http://{node["ingress"]}:{CONTROL}',
-                        'RELAIS_RELAY_LEG': f'{node["media"]}:{RELAY_LEG}',
-                        'RELAIS_RELAY_MEDIA': public,
+                        **worker_settings(node, media_secret, 'worker', public, model),
                         'RELAIS_WORKER_MEDIA': f'{node["media"]}:{media}',
                         'RELAIS_WORKER_HTTP': f'{node["media"]}:{http}',
-                        # A model bridge needs split checkpoints (ADR 0021).
-                        'RELAIS_WORKER_FLAGS': f'-agent={node["workerAgent"]}' + (' -agent-split-checkpoints' if model else ''),
-                        **model,
+                        'RELAIS_WORKER_FLAGS': agent_flags(node, model),
                     })
                 return files
 
@@ -735,17 +884,24 @@ Resources:
                 return value
 
 
+            def model_secret(node, secret):
+                if not secret:
+                    return {}
+                from model_settings import model_settings  # deploy/aws/boot/prepare.py; only a host with workers has it.
+                return model_settings(fetch(node, secret))
+
+
             def main():
                 node = json.loads(Path('/etc/relais/node.json').read_text())
                 if node['role'] == 'ingress':
                     template = Path('/opt/relais/boot/store.conf').read_text()
-                    files = ingress_files(node, generated(node, 'media'), generated(node, 'signal'), template)
+                    turn, model = {}, {}
+                    if node.get('carrier'):
+                        turn = carrier_settings(node['carrier'], fetch(node, node['carrier']['secret']))
+                        model = model_secret(node, node['carrier']['workerSecret'])
+                    files = ingress_files(node, generated(node, 'media'), generated(node, 'signal'), template, turn, model)
                 else:
-                    model = {}
-                    if node['workerSecret']:
-                        from model_settings import model_settings  # deploy/aws/boot/prepare.py; only the media host has it.
-                        model = model_settings(fetch(node, node['workerSecret']))
-                    files = media_files(node, generated(node, 'media'), model)
+                    files = media_files(node, generated(node, 'media'), model_secret(node, node['workerSecret']))
                 os.umask(0o077)
                 for name, content in files.items():
                     path = Path('/etc/relais') / name
@@ -848,6 +1004,7 @@ Resources:
             user default off
             user control on #@control@ -@all +ping +time +info +config|get +script|load +scan +eval +evalsha +eval_ro +hmget +hget +hgetall +hkeys +hlen +hexists +hset +hsetnx +hincrby +hdel +get +set +del +exists +incr +type +pttl +pexpire +pexpireat +zadd +zrange +zrem +watch +unwatch +multi +exec ~relais:small:*
             user worker on #@worker@ -@all +ping +time +eval +evalsha +hmget +hget +hgetall +hlen +hexists +hset +hincrby +hdel +get +set +del +exists +type +pttl +pexpireat ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* (+incr ~relais:small:session_epoch) (+eval +evalsha +zadd +zrange +zrem +pttl +pexpire ~relais:small:owner:*) (+eval +evalsha +hget +hset +hdel +del +pexpire ~relais:small:frames:*) (+eval +evalsha +hmget +hget +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:creates ~relais:small:control:{control}:live ~relais:small:control:{control}:retirement) (+hdel ~relais:small:control:{control}:wake)
+            user function on #@function@ -@all +ping +time +eval +evalsha +hmget +hget +hgetall +hlen +hexists +hset +hincrby +hdel +get +set +del +exists +type +pttl +pexpireat ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* (+incr ~relais:small:session_epoch) (+eval +evalsha +zadd +zrange +zrem +pttl +pexpire ~relais:small:owner:*) (+eval +evalsha +hget +hset +hdel +del +pexpire ~relais:small:frames:*) (+eval +evalsha +hmget +hget +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:creates ~relais:small:control:{control}:live ~relais:small:control:{control}:retirement) (+hdel ~relais:small:control:{control}:wake) (+eval +evalsha ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* ~relais:small:control:{control})
             user relay on #@relay@ -@all +ping +time +scan (+eval +evalsha ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* ~relais:small:relay:*) (+hmget ~relais:small:lease:* ~relais:small:ended:* ~relais:small:relay:*) (+hget ~relais:small:lease:* ~relais:small:routes:* ~relais:small:relay:*) (+hgetall +pttl +hdel +pexpireat ~relais:small:routes:*) (+hset ~relais:small:routes:* ~relais:small:relay:*) (+hincrby ~relais:small:relay:*) (+del ~relais:small:state:* ~relais:small:record:* ~relais:small:routes:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:*) (+eval +evalsha +hmget ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement) (+hget +hset ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement)
             user relay-stop on #@relay-stop@ -@all +ping +time (+eval +evalsha +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:control:{control}:live ~relais:small:control:{control}:cleanups ~relais:small:relay:{relay:ZGVmYXVsdA}) (+hget +hmget +hgetall ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA}) (+hdel ~relais:small:control:{control}:wake) (+hset +del ~relais:small:control:{control}:idle-relays) (+hset ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA})
             user idle-host on #@idle-host@ -@all +ping +hmget %R~relais:small:control:{control}:wake
@@ -1223,7 +1380,7 @@ Resources:
                 }
             });
           mode: '0644'
-      media:
+      worker:
         /opt/relais/boot/model_settings.py:
           content: |
             #!/usr/bin/env python3
@@ -1324,6 +1481,7 @@ Resources:
                     sys.exit(1)
                 print('role secrets prepared')
           mode: '0644'
+      media:
         /etc/sysctl.d/60-relais-udp.conf:
           content: |
             # Relay requests 16 MiB receive/send UDP buffers.
@@ -1508,6 +1666,79 @@ Resources:
                 }
             });
           mode: '0644'
+      carrier:
+        /etc/systemd/system/relais-function@.service:
+          content: |
+            # On control's host. Control starts one instance for each call that arrives while
+            # the media host is off, with -cold-carrier-unit=relais-function@. Do not enable it.
+            [Unit]
+            Description=Relais function worker %i
+            # Each call has a new name, so nobody would reset a failed instance.
+            CollectMode=inactive-or-failed
+
+            [Service]
+            Type=exec
+            # Not control's user. This program reads media from the internet, and control's
+            # settings hold the secret of the TURN provider.
+            User=relais-function
+            Group=relais-function
+            Slice=system-relaisfunction.slice
+            Environment=RELAIS_FUNCTION_FLAGS=
+            EnvironmentFile=/etc/relais/function.conf
+            # The lifetime starts with this process. Keep it equal to control's
+            # -cold-carrier-max-lifetime: control ends a call one minute before that limit.
+            ExecStart=/usr/local/bin/relais-worker -name=%i -connect=dial-out -scale-to-zero-store -function-lifetime=15m $RELAIS_FUNCTION_FLAGS
+            # Control refuses a second process with the name of the first.
+            Restart=no
+            # The worker ends itself at its lifetime. This stops one that hangs.
+            RuntimeMaxSec=930
+            # Enough for one echo call. Measure your own agent, and raise them if it needs more.
+            MemoryMax=192M
+            TasksMax=64
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            CapabilityBoundingSet=
+            # Hides the processes of control and of the other users.
+            ProtectProc=invisible
+          mode: '0644'
+        /etc/systemd/system/relais-function@.service.d/no-metadata.conf:
+          content: |
+            # The instance metadata service hands out the host's cloud credentials.
+            [Service]
+            IPAddressDeny=169.254.169.254/32
+          mode: '0644'
+        /etc/systemd/system/system-relaisfunction.slice:
+          content: |
+            # All function workers together. They share a host with control, signaling and
+            # often the store, which must keep running when every cold call is busy. The name
+            # puts this slice directly below system.slice, beside those units: a weight counts
+            # only between neighbours, and a name such as relais-function.slice has none.
+            [Unit]
+            Description=Relais function workers
+
+            [Slice]
+            # A fifth of the default weight. It counts only while the CPU is short.
+            CPUWeight=20
+            # Less than 64 full instances. Set -cold-carrier-max-calls to what fits in here.
+            MemoryMax=640M
+          mode: '0644'
+        /etc/polkit-1/rules.d/relais-function.rules:
+          content: |
+            // Install in /etc/polkit-1/rules.d on control's host. Control runs as the user
+            // relais-control and may start a function worker for one call. The instance is
+            // the name that control makes with -cold-carrier-worker=function. This rule
+            // allows no other unit, and no stop, restart or reload.
+            polkit.addRule(function(action, subject) {
+                if (action.id == "org.freedesktop.systemd1.manage-units" &&
+                    subject.user == "relais-control" &&
+                    action.lookup("verb") == "start" &&
+                    /^relais-function@function-[0-9a-f]{32}\.service$/.test(action.lookup("unit"))) {
+                    return polkit.Result.YES;
+                }
+            });
+          mode: '0644'
     Properties: {}
   MediaHost:
     Type: AWS::EC2::Instance
@@ -1522,6 +1753,15 @@ Resources:
         Timeout: PT15M
     Metadata:
       role: media
+      files:
+      - common
+      - media
+      - worker
+      relaySlot:
+        Fn::If:
+        - Carrier
+        - default
+        - Ref: AWS::NoValue
       region:
         Ref: AWS::Region
       version:
@@ -1613,9 +1853,9 @@ Resources:
             python3 - <<'PY'
             import json
             from pathlib import Path
-            role = json.loads(Path('/etc/relais/node.json').read_text())['role']
+            node = json.loads(Path('/etc/relais/node.json').read_text())
             files = json.loads(Path('/etc/relais/files.json').read_text())
-            for group in ('common', role):
+            for group in node['files']:
                 for name, entry in files[group].items():
                     path = Path(name)
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1640,6 +1880,35 @@ Resources:
         Timeout: PT15M
     Metadata:
       role: ingress
+      files:
+        Fn::If:
+        - Carrier
+        - - common
+          - ingress
+          - worker
+          - carrier
+        - - common
+          - ingress
+      carrier:
+        Fn::If:
+        - Carrier
+        - secret:
+            Ref: CarrierSecretArn
+          server:
+            Ref: CarrierServer
+          publicAddress:
+            Fn::GetAtt:
+            - MediaAddress
+            - PublicIp
+          workerURL:
+            Ref: WorkerArtifactURL
+          workerSHA256:
+            Ref: WorkerArtifactSHA256
+          workerAgent:
+            Ref: WorkerAgent
+          workerSecret:
+            Ref: WorkerSecretArn
+        - Ref: AWS::NoValue
       region:
         Ref: AWS::Region
       version:
@@ -1729,9 +1998,9 @@ Resources:
             python3 - <<'PY'
             import json
             from pathlib import Path
-            role = json.loads(Path('/etc/relais/node.json').read_text())['role']
+            node = json.loads(Path('/etc/relais/node.json').read_text())
             files = json.loads(Path('/etc/relais/files.json').read_text())
-            for group in ('common', role):
+            for group in node['files']:
                 for name, entry in files[group].items():
                     path = Path(name)
                     path.parent.mkdir(parents=True, exist_ok=True)

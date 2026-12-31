@@ -15,7 +15,7 @@ BOOT, UNITS, POLKIT = '/opt/relais/boot/', '/etc/systemd/system/', '/etc/polkit-
 # needs root and runs no Relais program, so it gets no sandbox.
 MEDIA_UNITS = ('relais-idle-host.service', 'relais-poweroff.service', 'relais-relay@.service',
                'relais-relay-stop@.service', 'relais-worker@.service')
-# (host role, installed path, source in the repository, mode)
+# (group, installed path, source in the repository, mode)
 FILES = [
     ('common', BOOT + 'install.sh', 'deploy/aws-small/boot/install.sh', '0755'),
     ('common', BOOT + 'check-release.sh', 'deploy/aws-small/boot/check-release.sh', '0755'),
@@ -31,7 +31,7 @@ FILES = [
     ('ingress', UNITS + 'relais-host@.service.d/media.conf', 'deploy/aws-small/units/start-host.conf', '0644'),
     ('ingress', POLKIT + 'relais-activation.rules', 'deploy/aws-small/units/relais-activation.rules', '0644'),
     # The check of the owner's worker secret, for prepare.py.
-    ('media', BOOT + 'model_settings.py', 'deploy/aws/boot/prepare.py', '0644'),
+    ('worker', BOOT + 'model_settings.py', 'deploy/aws/boot/prepare.py', '0644'),
     ('media', '/etc/sysctl.d/60-relais-udp.conf', 'deploy/aws/boot/udp-buffers.conf', '0644'),
     *(('media', UNITS + name, 'deploy/local/' + name, '0644') for name in MEDIA_UNITS),
     *(('media', UNITS + name + '.d/no-metadata.conf', 'deploy/aws-small/units/no-metadata.conf', '0644') for name in MEDIA_UNITS),
@@ -39,13 +39,18 @@ FILES = [
       for name in MEDIA_UNITS if name != 'relais-poweroff.service'),
     ('media', UNITS + 'relais-worker@.service.d/user.conf', 'deploy/aws-small/units/worker-user.conf', '0644'),
     ('media', POLKIT + 'relais-idle-host.rules', 'deploy/local/relais-idle-host.rules', '0644'),
+    # The ingress host gets these and the group before only with the cold carrier.
+    ('carrier', UNITS + 'relais-function@.service', 'deploy/local/relais-function@.service', '0644'),
+    ('carrier', UNITS + 'relais-function@.service.d/no-metadata.conf', 'deploy/aws-small/units/no-metadata.conf', '0644'),
+    ('carrier', UNITS + 'system-relaisfunction.slice', 'deploy/local/system-relaisfunction.slice', '0644'),
+    ('carrier', POLKIT + 'relais-function.rules', 'deploy/local/relais-function.rules', '0644'),
 ]
 
 
 def copies():
-    groups = {'common': {}, 'ingress': {}, 'media': {}}
-    for role, path, source, mode in FILES:
-        groups[role][path] = {'content': (REPOSITORY / source).read_text(), 'mode': mode}
+    groups = {}
+    for group, path, source, mode in FILES:
+        groups.setdefault(group, {})[path] = {'content': (REPOSITORY / source).read_text(), 'mode': mode}
     return groups
 
 

@@ -246,7 +246,7 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 	relayURL := "http://" + relayHTTP
 	var relaySlot, coldEnv []string
 	if carrier != nil {
-		d.slot, d.silent = "r1", []string{relayHTTP, workerHTTP}
+		d.silent = []string{relayHTTP, workerHTTP}
 		d.silence()
 		t.Cleanup(func() {
 			d.mu.Lock()
@@ -255,7 +255,7 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 				_ = l.Close()
 			}
 		})
-		relayURL, relaySlot = "r1="+relayURL, []string{"-relay-slot=r1", "-relay-lease=r1"}
+		relayURL, relaySlot = d.slot+"="+relayURL, []string{"-relay-slot=" + d.slot}
 		coldEnv = []string{"RELAIS_TURN_SHARED_SECRET=" + carrierSecret, "RELAIS_RELAY_LEG=" + relayLeg, "RELAIS_RELAY_MEDIA=" + relayMedia, "RELAIS_WORKER_MEDIA=127.0.0.1:0"}
 		d.functionProgram, d.functionLifetime = bin("relais-worker"), carrierLifetime
 	}
