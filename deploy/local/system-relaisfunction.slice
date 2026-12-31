@@ -1,5 +1,7 @@
 # All function workers together. They share a host with control, signaling and
-# often the store, which must keep running when every cold call is busy.
+# often the store, which must keep running when every cold call is busy. The name
+# puts this slice directly below system.slice, beside those units: a weight counts
+# only between neighbours, and a name such as relais-function.slice has none.
 [Unit]
 Description=Relais function workers
 

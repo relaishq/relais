@@ -222,7 +222,7 @@ turn=127.0.0.1:18250
 for name in relais-control relais-function; do
 	sudo useradd --system --no-create-home --shell /usr/sbin/nologin "$name"
 done
-sudo install -m 0644 deploy/local/relais-function.slice /etc/systemd/system/
+sudo install -m 0644 deploy/local/system-relaisfunction.slice /etc/systemd/system/
 sudo install -m 0644 deploy/local/relais-function.rules /etc/polkit-1/rules.d/
 settings function.conf <<-EOF
 	$redis_settings
@@ -242,6 +242,16 @@ unit relais-control@.service.d/carrier.conf <<-EOF
 	ExecStart=
 	ExecStart=/usr/local/bin/relais-control -generation=%i -scale-to-zero-store -idle-quiet-interval=5s -http=$control -relay=default=http://$relay -worker=w1=http://$worker -cold-carrier-worker=function -cold-carrier-server=$turn -cold-carrier-unit=relais-function@
 EOF
+# The media host waits for the test's word instead of 14 s, so a slow machine
+# cannot boot it before control is killed.
+boot=/run/relais-media-boot
+sudo mkdir -p /etc/systemd/system/media-boot.service.d
+unit media-boot.service.d/carrier.conf <<-EOF
+	[Service]
+	ExecStart=
+	ExecStart=/bin/sh -c 'until [ -e $boot ]; do sleep 0.2; done'
+	ExecStart=/usr/bin/systemctl start relais-idle-host.service
+EOF
 sudo systemctl daemon-reload
 sudo systemctl restart polkit.service
 
@@ -254,18 +264,19 @@ may_not relais-function start "$function"
 
 # The test program is the caller and the TURN server, and it kills control.
 answer=$(sudo env RELAIS_TEST_UNIT_SIGNALING="https://$signal/calls" RELAIS_TEST_UNIT_RELAY="$relay_media" \
-	RELAIS_TEST_UNIT_CERT=/run/relais-signal/signal.pem RELAIS_TEST_UNIT_TOKEN="$token" RELAIS_TEST_UNIT_TURN="$turn" \
+	RELAIS_TEST_UNIT_CERT=/run/relais-signal/signal.pem RELAIS_TEST_UNIT_TOKEN="$token" RELAIS_TEST_UNIT_TURN="$turn" RELAIS_TEST_UNIT_BOOT="$boot" \
 	"$bin/relais-signal.test" -test.v -test.run='^TestCarrierFunctionUnit$' 2>&1) || { echo "$answer"; fail "the cold call failed"; }
 echo "$answer"
 grep -q '^--- PASS: TestCarrierFunctionUnit ' <<<"$answer" || fail "the cold call did not run"
 
 # A failed function unit leaves the list, so its journal must show a clean exit.
 deadline=$((SECONDS + 90))
-while left=$(
-	running "${members[@]}" relais-idle-host relais-poweroff
-	systemctl list-units --plain --no-legend --state=active,activating,deactivating,failed 'relais-control@*' 'relais-function@*'
-) && [ -n "$left" ]; do
-	[ "$SECONDS" -lt "$deadline" ] || fail "90 s after the cold call: $left"
+while true; do
+	left=$(running "${members[@]}" relais-idle-host relais-poweroff) || fail "cannot read the units' states"
+	instances=$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,failed 'relais-control@*' 'relais-function@*') ||
+		fail "cannot list the instances"
+	[ -n "$left$instances" ] || break
+	[ "$SECONDS" -lt "$deadline" ] || fail "90 s after the cold call: $left $instances"
 	sleep 0.5
 done
 [ "$(store hexists "$wake" generation)" = 0 ] || fail "idle did not commit after the cold call"

@@ -104,7 +104,7 @@ func (r *retireRig) endLaunches() {
 	r.p.launcher.mu.Lock()
 	defer r.p.launcher.mu.Unlock()
 	for _, a := range r.p.launcher.attempts {
-		a.started = a.started.Add(-carrierFirstCallBudget)
+		a.started, a.end = a.started.Add(-carrierFirstCallBudget), time.Now()
 	}
 }
 

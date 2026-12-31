@@ -317,6 +317,40 @@ func TestUnexpectedFunctionCannotRegister(t *testing.T) {
 	})
 }
 
+// The wake reservation ends with its request, before the budget of a launch that
+// began late in it. A function that links between the two gets function_gone and
+// takes no place, because no call can use it. One that links in time stays.
+func TestFunctionLinksOnlyDuringItsRequest(t *testing.T) {
+	launched := make(chan string, 1)
+	rig := newFunctionRig(t, sessionstore.NewMemory(), StaticCarrierCredentials{}, fakeFunctionInvoker(func(_ context.Context, in FunctionInvocation) error {
+		launched <- in.Name
+		return nil
+	}))
+	rig.p.config.CarrierMaxCalls = 1
+	status := mediaworker.WorkerStatus{Instance: sessionstore.DialOutInstancePrefix + "function", InventoryKnown: true, StoreProfile: true, CarrierCapable: true, CarrierWorkerAge: time.Millisecond}
+	other := rig.p.launcher.name(sessionstore.WakeReservation{RequestID: "other"})
+
+	request, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, err := rig.p.launcher.EnsureWorker(request, sessionstore.WakeReservation{RequestID: "late", Attempt: "a", Generation: "g"})
+	require.ErrorIs(t, err, ErrNoTarget)
+	_, err = rig.openWorkerWithStatus(t, <-launched, 1, 0, netip.AddrPort{}, status)
+	require.ErrorIs(t, err, errFunctionGone)
+	require.True(t, rig.p.launcher.available(other), "a function that may not link keeps its place")
+
+	request, cancel = context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ensured := make(chan error, 1)
+	go func() {
+		_, err := rig.p.launcher.EnsureWorker(request, sessionstore.WakeReservation{RequestID: "in time", Attempt: "a", Generation: "g"})
+		ensured <- err
+	}()
+	_, err = rig.openWorkerWithStatus(t, <-launched, 1, 0, netip.AddrPort{}, status)
+	require.NoError(t, err)
+	require.NoError(t, <-ensured)
+	require.False(t, rig.p.launcher.available(other))
+}
+
 type pausedCarrierMint chan struct{}
 
 func (m pausedCarrierMint) Mint(context.Context, sessionstore.WakeReservation) (mediaworker.CarrierConfig, error) {

@@ -11,7 +11,7 @@ Type=exec
 # settings hold the secret of the TURN provider.
 User=relais-function
 Group=relais-function
-Slice=relais-function.slice
+Slice=system-relaisfunction.slice
 Environment=RELAIS_FUNCTION_FLAGS=
 EnvironmentFile=/etc/relais/function.conf
 # The lifetime starts with this process. Keep it equal to control's
