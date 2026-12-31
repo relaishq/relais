@@ -21,10 +21,12 @@ on:
       - 'cmd/relais-load/topology.go'
       - 'deploy/local/*.service'
       - 'deploy/local/*.rules'
+      - 'deploy/local/*.slice'
       - 'scripts/ci/idle_stop_*.sh'
       - 'internal/activation/**'
       - 'internal/relayruntime/**'
       - 'cmd/relais-control/activate.go'
+      - 'cmd/relais-control/function_unit.go'
       - 'cmd/relais-control/idle_host.go'
       - 'cmd/relais-control/relay_stop.go'
       - 'cmd/relais-relay/runtime*.go'
@@ -149,7 +151,8 @@ jobs:
             bin/control-restart.log
 
   # One host goes idle, stops every participant and starts again on the next
-  # call, twice, with the real systemd and the units in deploy/local.
+  # call, twice, with the real systemd and the units in deploy/local. Then one call
+  # starts on a function worker's unit and survives a crash of control.
   systemd-idle-stop:
     name: systemd idle stop
     runs-on: ubuntu-24.04
@@ -171,7 +174,8 @@ jobs:
         run: |
           mkdir -p bin
           go build -o bin/ ./cmd/relais-relay ./cmd/relais-worker ./cmd/relais-control ./cmd/relais-signal ./cmd/relais-load
-      - name: Stop and restart one host, then an ingress and a media host
+          go test -c -o bin/relais-signal.test ./cmd/relais-signal
+      - name: Stop and restart one host, then an ingress and a media host, then a cold call
         run: scripts/ci/idle_stop_systemd.sh bin
       - name: Show the units' journal
         if: failure()

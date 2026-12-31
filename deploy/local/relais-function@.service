@@ -1,0 +1,33 @@
+# On control's host. Control starts one instance for each call that arrives while
+# the media host is off, with -cold-carrier-unit=relais-function@. Do not enable it.
+[Unit]
+Description=Relais function worker %i
+# Each call has a new name, so nobody would reset a failed instance.
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+# Not control's user. This program reads media from the internet, and control's
+# settings hold the secret of the TURN provider.
+User=relais-function
+Group=relais-function
+Slice=system-relaisfunction.slice
+Environment=RELAIS_FUNCTION_FLAGS=
+EnvironmentFile=/etc/relais/function.conf
+# The lifetime starts with this process. Keep it equal to control's
+# -cold-carrier-max-lifetime: control ends a call one minute before that limit.
+ExecStart=/usr/local/bin/relais-worker -name=%i -connect=dial-out -scale-to-zero-store -function-lifetime=15m $RELAIS_FUNCTION_FLAGS
+# Control refuses a second process with the name of the first.
+Restart=no
+# The worker ends itself at its lifetime. This stops one that hangs.
+RuntimeMaxSec=930
+# Enough for one echo call. Measure your own agent, and raise them if it needs more.
+MemoryMax=192M
+TasksMax=64
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+# Hides the processes of control and of the other users.
+ProtectProc=invisible

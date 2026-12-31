@@ -74,14 +74,14 @@ func checkUnitNames(kind string, names []string) error {
 func (d LocalDriver) EnsureRunning(ctx context.Context, generation string) error {
 	// A relay stop program works under an open proposal. Only this start brings
 	// back one that exited there, so it does not wait for the launch generation.
-	if err := startUnits(ctx, append([]string{"relais-control@" + generation + ".service"}, d.stopUnits...)...); err != nil || len(d.memberUnits) == 0 {
+	if err := StartUnits(ctx, append([]string{"relais-control@" + generation + ".service"}, d.stopUnits...)...); err != nil || len(d.memberUnits) == 0 {
 		return err
 	}
 	current, err := d.launchGeneration(ctx)
 	if err != nil || current != generation {
 		return err
 	}
-	return startUnits(ctx, d.memberUnits...)
+	return StartUnits(ctx, d.memberUnits...)
 }
 
 // EnsureMembers starts the units on a host that does not run control. The
@@ -95,10 +95,11 @@ func (d LocalDriver) EnsureMembers(ctx context.Context, proposed bool) error {
 	if len(units) == 0 {
 		return nil
 	}
-	return startUnits(ctx, units...)
+	return StartUnits(ctx, units...)
 }
 
-func startUnits(ctx context.Context, units ...string) error {
+// StartUnits asks systemd to start units and does not wait for them.
+func StartUnits(ctx context.Context, units ...string) error {
 	_, err := systemctl(ctx, append([]string{"start", "--no-block", "--no-ask-password", "--"}, units...)...)
 	return err
 }
@@ -148,7 +149,7 @@ func (d *launchRecord) EnsureRunning(ctx context.Context, generation string) err
 	launch := d.started
 	d.mu.Unlock()
 	err := d.Driver.EnsureRunning(ctx, generation)
-	refused := startRefused(err)
+	refused := StartRefused(err)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if launch > d.decided && (err == nil || refused) {
@@ -166,10 +167,10 @@ func (d *launchRecord) refusedStart(generation string) bool {
 	return generation != "" && d.refused == generation
 }
 
-// startRefused reports a typed refusal from the service manager: systemctl
+// StartRefused reports a typed refusal from the service manager: systemctl
 // exits 3 to 6 for a job type, permission, missing unit or unit file error.
 // Exit 1 also covers a lost reply to an accepted start, so it proves nothing.
-func startRefused(err error) bool {
+func StartRefused(err error) bool {
 	var exit *exec.ExitError
 	return errors.As(err, &exit) && exit.ExitCode() >= 3 && exit.ExitCode() <= 6
 }

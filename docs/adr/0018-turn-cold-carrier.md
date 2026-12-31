@@ -113,10 +113,58 @@ the worker credential and store settings. It runs the echo agent unless
 [an agent is set](#agents-on-the-function-worker). Control delivers the minted TURN
 credential only when dispatching the admitted create.
 
+#### Function workers as systemd units
+
+**Added 2026-12-30 (#936).** With `-cold-carrier-process` the function is a child
+of control. On a host with systemd, a crash of control then also ends each live
+cold call, the function has control's user, and it uses control's memory limit.
+There, pass `-cold-carrier-unit=relais-function@` instead. Control then runs
+`systemctl start --no-block relais-function@NAME.service` with a limit of 2 s and only
+`LC_ALL=C` in its environment. The two flags exclude each other. `-cold-carrier-arg` and
+`-cold-carrier-env` have no effect on a unit, so control refuses them with it.
+
+Install these files on control's host:
+
+| File | Purpose |
+| --- | --- |
+| [`relais-function@.service`](../../deploy/local/relais-function@.service) | One function worker, with its own user and limits |
+| [`system-relaisfunction.slice`](../../deploy/local/system-relaisfunction.slice) | The CPU weight and memory limit of all function workers together |
+| [`relais-function.rules`](../../deploy/local/relais-function.rules) | polkit rule for `/etc/polkit-1/rules.d`. Control's user `relais-control` may start instances for `-cold-carrier-worker=function`, and nothing else |
+
+The unit owns the settings. Put these in `/etc/relais/function.conf`, with mode
+0600: the Redis settings, `RELAIS_SESSIONSTORE_KEY`, `RELAIS_WORKER_CREDENTIAL`,
+`RELAIS_CONTROL_URL`, `RELAIS_RELAY_LEG`, `RELAIS_RELAY_MEDIA`, and
+`RELAIS_WORKER_MEDIA` with port zero if loopback does not reach the TURN server.
+`RELAIS_FUNCTION_FLAGS` takes the agent's flags, and a model key is one more variable.
+Give control's own settings file mode 0600 too. Never put the TURN provider's secret
+in `function.conf`.
+
+Control passes only the name. The function therefore counts its lifetime from the
+start of its process, and it reports that age, so control's limits and the function's
+own deadline use the same start. systemd can start the process late: the
+[launch budget](#agents-on-the-function-worker) limits its first link, not its start.
+The unit's `-function-lifetime` must equal `-cold-carrier-max-lifetime`: control cannot
+see a difference. `RuntimeMaxSec` is 30 s longer and only stops a process that hangs.
+
+| Event | Result |
+| --- | --- |
+| systemd refuses the start (`systemctl` exits with 3 to 6, or cannot run) | The caller waits for the media host, and the call leaves the limit at once |
+| The start has no clear answer | One retry with the same name, then a wait for the link until the launch budget ends. The call counts in the limit until then. A missing polkit rule usually ends here: `systemctl` exits with 1, "interactive authentication required" |
+| The unit exits before its link | The same wait. The call leaves the limit when the launch budget ends |
+| The instance already runs | systemd does nothing |
+| The unit starts after an idle commit | It holds nothing in the store. It tries to reach control until its own lifetime ends, or until the next control answers `function_gone` |
+| Control is killed | The unit and its call continue, and the function links to the next control |
+
+Control logs `function unit start failed` with the reason. A function that exits
+early has it in its own journal. The `systemd idle stop` job makes one cold call with
+these files, kills control during it and requires a clean end of the unit.
+`TestFunctionUnitStart` covers the answers of `systemctl`.
+
 #### Agents on the function worker
 
 **Added 2026-12-30 (#933).** The function worker runs the same agent as the media
-host. The operator states its settings on control, which passes them on without
+host. With a [unit](#function-workers-as-systemd-units), its settings are in the
+unit. Otherwise the operator states them on control, which passes them on without
 reading them:
 
 - `-cold-carrier-arg` is one `relais-worker` flag, such as
@@ -165,7 +213,11 @@ Opus silence until the carrier has its cutoff (ADR 0016).
 
 Control derives the name suffix from the generation, request ID and attempt.
 The invoke, its single retry after an uncertain reply, and the wait for a link
-share one 10 s budget from attempt start. The retry keeps the name and lifetime.
+share one launch budget: 10 s from attempt start, or less if the deadline of the
+request that launched the function is earlier. Control answers a later first link
+with `function_gone`. If an earlier request made the wake reservation, it can end
+before that budget. A function that links in between has no call and ends after
+about 60 s. The retry keeps the name and lifetime.
 The first signed link binds the process nonce. A second process receives a terminal
 `function_gone` welcome and exits before allocation. A reconnect of the winner
 uses the stored identity. Control and dial-out workers must use worker link v8
@@ -186,7 +238,7 @@ Control ends a function worker when its one request can no longer use it:
 - Or the request key has expired, 60 s after the function started. This covers a
   function whose credential mint failed.
 
-The control that launched the function also waits until the 10 s launch budget is
+The control that launched the function also waits until the launch budget is
 over. After a restart, control does not know that budget and does not wait for it:
 a repeated request gets the result of its final create row, not the function.
 

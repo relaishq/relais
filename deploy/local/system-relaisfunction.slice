@@ -1,0 +1,12 @@
+# All function workers together. They share a host with control, signaling and
+# often the store, which must keep running when every cold call is busy. The name
+# puts this slice directly below system.slice, beside those units: a weight counts
+# only between neighbours, and a name such as relais-function.slice has none.
+[Unit]
+Description=Relais function workers
+
+[Slice]
+# A fifth of the default weight. It counts only while the CPU is short.
+CPUWeight=20
+# Less than 64 full instances. Set -cold-carrier-max-calls to what fits in here.
+MemoryMax=640M

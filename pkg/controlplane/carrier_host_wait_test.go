@@ -275,7 +275,7 @@ func TestCarrierLimitCountsLaunchThatLinks(t *testing.T) {
 	r.p.config.CarrierMaxCalls = 1
 	l := r.p.launcher
 	first, second := l.name(sessionstore.WakeReservation{RequestID: "first"}), l.name(sessionstore.WakeReservation{RequestID: "second"})
-	launch, _ := l.attempt(first)
+	launch, _ := l.attempt(t.Context(), first)
 	l.mu.Lock()
 	available := make(chan bool)
 	go func() { available <- l.available(second) }()

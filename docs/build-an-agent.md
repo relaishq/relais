@@ -133,6 +133,10 @@ callers wait for the media host, and control logs `cold call waits for the media
 with both agents. The first call after you install or change the agent also waits.
 Control does not compare provider keys, so test the function's key yourself.
 
+On a host with systemd, use `-cold-carrier-unit` instead, so that a crash of control
+does not end these calls. The program, the flags and the key are then in
+[the unit and its settings](adr/0018-turn-cold-carrier.md#function-workers-as-systemd-units).
+
 This works for Go agents on `pkg/workerapp`, such as the
 [voice agent](../examples/voice-agent/main.go). It does not work for remote or Python
 agents, or for a [realtime model bridge](adr/0021-realtime-model-bridge.md). The move

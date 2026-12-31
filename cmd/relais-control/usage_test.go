@@ -95,6 +95,7 @@ func TestUsageCommandReadsStoppedDeploymentWithRestrictedACL(t *testing.T) {
 func TestSettingsRequireStoreProfile(t *testing.T) {
 	oldFlags, oldArgs := flag.CommandLine, os.Args
 	t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
+	const wrongUnit = "-cold-carrier-unit must be a template unit name up to its @, such as relais-function@, and excludes -cold-carrier-process"
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -103,6 +104,11 @@ func TestSettingsRequireStoreProfile(t *testing.T) {
 		{[]string{"-scale-to-zero-store", "-durable-store"}, "control requires -relay and either -worker or -worker-registration"},
 		{[]string{"-cold-carrier-worker=function"}, "-cold-carrier-worker requires -scale-to-zero-store"},
 		{[]string{"-scale-to-zero-store", "-cold-carrier-worker=function"}, "control requires -relay and either -worker or -worker-registration"},
+		{[]string{"-scale-to-zero-store", "-relay=r", "-worker=w", "-cold-carrier-unit=relais-function@", "-cold-carrier-process=/worker"}, wrongUnit},
+		{[]string{"-scale-to-zero-store", "-relay=r", "-worker=w", "-cold-carrier-unit=relais-function@", "-cold-carrier-arg=-agent=demo"}, "-cold-carrier-arg and -cold-carrier-env require -cold-carrier-process"},
+		{[]string{"-scale-to-zero-store", "-relay=r", "-worker=w", "-cold-carrier-unit=relais-function"}, wrongUnit},
+		{[]string{"-scale-to-zero-store", "-relay=r", "-worker=w", "-cold-carrier-unit=--now@"}, wrongUnit},
+		{[]string{"-scale-to-zero-store", "-relay=r", "-worker=w", "-cold-carrier-unit=../function@"}, wrongUnit},
 		{[]string{"-usage-window=1h"}, "a non-default -usage-window requires -scale-to-zero-store"},
 		{[]string{"-usage-window=24h"}, "control requires -relay and either -worker or -worker-registration"},
 		{[]string{"-scale-to-zero-store", "-usage-window=1h"}, "control requires -relay and either -worker or -worker-registration"},

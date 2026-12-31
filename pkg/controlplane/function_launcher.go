@@ -32,8 +32,13 @@ type FunctionInvoker interface {
 // ErrFunctionInvokeUnknown means that the runtime may have accepted the request.
 var ErrFunctionInvokeUnknown = errors.New("function invocation outcome unknown")
 
+// functionLaunch may link first until end: the end of its 10 s budget, or the
+// deadline of the request that launched it, if that is earlier. Control does not
+// know when the wake reservation ends. If an earlier request made it, that can be
+// before end.
 type functionLaunch struct {
 	started   time.Time
+	end       time.Time
 	mintAfter time.Time
 	failed    bool
 }
@@ -89,7 +94,7 @@ func (l *functionLauncher) expected(name string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	a := l.attempts[name]
-	return a != nil && !a.failed && time.Since(a.started) < carrierFirstCallBudget
+	return a != nil && !a.failed && time.Now().Before(a.end)
 }
 
 // failed reports a launch whose request is done with it.
@@ -108,7 +113,7 @@ func (l *functionLauncher) mintFailed(name string) {
 	}
 }
 
-func (l *functionLauncher) attempt(name string) (*functionLaunch, bool) {
+func (l *functionLauncher) attempt(ctx context.Context, name string) (*functionLaunch, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.availableLocked(name) {
@@ -117,7 +122,11 @@ func (l *functionLauncher) attempt(name string) (*functionLaunch, bool) {
 	if a := l.attempts[name]; a != nil {
 		return a, false
 	}
-	a := &functionLaunch{started: time.Now()}
+	now := time.Now()
+	a := &functionLaunch{started: now, end: now.Add(carrierFirstCallBudget)}
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(a.end) {
+		a.end = deadline
+	}
 	l.attempts[name] = a
 	return a, true
 }
@@ -147,8 +156,8 @@ func (l *functionLauncher) linked() map[string]bool {
 	return names
 }
 
-// Read linked under the lock. Only a launch within its budget may link first
-// (expected), so one that the loop drops at its deadline is already linked, or
+// Read linked under the lock. Only a launch before its end may link first
+// (expected), so one that the loop skips after it is already linked, or
 // its process has to exit.
 func (l *functionLauncher) availableLocked(name string) bool {
 	functions := l.linked()
@@ -156,12 +165,12 @@ func (l *functionLauncher) availableLocked(name string) bool {
 	for key, a := range l.attempts {
 		if now.Sub(a.started) >= carrierFirstCallBudget {
 			delete(l.attempts, key)
-		} else if !a.failed {
+		} else if !a.failed && now.Before(a.end) {
 			functions[key] = true
 		}
 	}
 	if a := l.attempts[name]; a != nil {
-		return !a.failed
+		return !a.failed && (now.Before(a.end) || functions[name])
 	}
 	return functions[name] || len(functions) < cmp.Or(l.plane.config.CarrierMaxCalls, sessionstore.MaxWakeReservations)
 }
@@ -181,11 +190,11 @@ func (l *functionLauncher) EnsureWorker(ctx context.Context, r sessionstore.Wake
 	}
 	name := l.name(r)
 	p := l.plane
-	a, first := l.attempt(name)
+	a, first := l.attempt(ctx, name)
 	if a == nil {
 		return sessionstore.OwnerID{}, ErrNoTarget
 	}
-	ctx, cancel := context.WithDeadline(ctx, a.started.Add(carrierFirstCallBudget))
+	ctx, cancel := context.WithDeadline(ctx, a.end)
 	defer cancel()
 	// A surviving worker can reconnect to a fresh control before a repeated invoke.
 	p.mu.Lock()
