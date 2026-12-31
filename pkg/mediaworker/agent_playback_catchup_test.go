@@ -2,12 +2,15 @@ package mediaworker
 
 import (
 	"context"
+	"encoding/json"
+	"math"
 	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/relaishq/relais/internal/agenthost"
+	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -319,24 +322,40 @@ func TestSilentAgentConfirmsCarrierChange(t *testing.T) {
 	})
 }
 
-// Silence starts without admission, so what an event may store on a carrier
-// call leaves room for its clock. The restore refuses metadata above the limit.
-func TestMetadataLimitLeavesRoomForSilence(t *testing.T) {
+// A carrier call stores the clock of its silence and its quota after admission.
+// A host must still accept the export, and the clock must not make the call
+// refuse events. An agent without room for one event does not start.
+func TestCarrierMetadataFitsHost(t *testing.T) {
+	zone := time.FixedZone("", 14*60*60)
 	handlers := map[string]agent.TaskHandler{"wait/v1": func(context.Context, *agent.TaskRun) error { return nil }}
-	accepted, refused := 0, 0
-	for limit := 400; limit <= 700; limit += 5 {
+	refusedStart, refusedTasks, accepted := 0, 0, 0
+	for limit := 400; limit <= 1000; limit += 5 {
 		rig := newAcceptedEventRig(t, agenthost.Bounds{MaxPendingBytes: limit}, handlers)
+		s := rig.s
+		s.carrier, s.relayDelivery = &carrierICE{}, &relayDelivery{generation: 1}
+		s.unit.agentState = agentState{}
+		if err := s.initAgent(false, ResumeOptions{}); err != nil {
+			require.ErrorIs(t, err, agent.ErrIncompatibleAgent)
+			refusedStart++
+			continue
+		}
+		tasks := 0
 		rig.app.handle = func(context.Context, agent.Event) (e agent.Effects, _ error) {
-			for i := range 3 {
+			for i := range tasks {
 				e.StartTasks = append(e.StartTasks, agent.TaskSpec{Step: strconv.Itoa(i), Kind: "wait/v1", Class: agent.ReadOnly})
 			}
 			return e, nil
 		}
-		s := rig.s
-		s.unit.storeClock = s.unit.storeClock.Add(123456789)
-		s.carrier, s.relayDelivery = &carrierICE{}, &relayDelivery{generation: 1}
-		if _, err := (acceptedEvents{s}).submit(agent.Event{Kind: agent.Started}, eventLive); err != nil {
-			refused++
+		s.unit.storeClock = time.Date(2020, 1, 1, 0, 0, 0, 123456789, zone)
+		submit := func(kind agent.EventKind) error {
+			_, err := (acceptedEvents{s}).submit(agent.Event{Kind: kind, Input: &legacy.Input{}}, eventLive)
+			return err
+		}
+		require.NoError(t, submit(agent.Started), "limit %d", limit)
+		require.NoError(t, submit(agent.AudioInput), "limit %d", limit)
+		tasks = 3
+		if submit(agent.AudioInput) != nil {
+			refusedTasks++
 		} else {
 			accepted++
 		}
@@ -344,8 +363,28 @@ func TestMetadataLimitLeavesRoomForSilence(t *testing.T) {
 		_, err := s.paceOne()
 		require.NoError(t, err)
 		require.Equal(t, sent+1, s.state.Audio.Packets)
+		tasks = 0
+		require.NoError(t, submit(agent.AudioInput), "limit %d: the clock refused an event that fitted before", limit)
+		s.unit.agentState.V2.Quota = &snapshotQuota{Version: 1, Balance: quotaBalance(0), At: s.taskNow()}
+		require.False(t, s.unit.agentState.V2.Playback.NextAt.IsZero())
 		require.NoError(t, s.validateRestoredAgentBounds(s.unit.agent.v2.registration.Bounds, true), "limit %d", limit)
 	}
+	require.Positive(t, refusedStart)
+	require.Positive(t, refusedTasks)
 	require.Positive(t, accepted)
-	require.Positive(t, refused, "the limits must include one that is too small")
+}
+
+func TestCarrierMetadataReserve(t *testing.T) {
+	encoded := func(e v2Envelope) int {
+		data, err := json.Marshal(e)
+		require.NoError(t, err)
+		return len(data)
+	}
+	latest := time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.FixedZone("", 14*60*60))
+	largest := v2Envelope{
+		Quota:          &snapshotQuota{Version: 1, Balance: quotaBalance(math.MaxUint64), At: latest},
+		Playback:       playbackState{NextAt: latest, NextTS: math.MaxUint32, Initialized: true},
+		MoveOnlyLength: math.MaxInt,
+	}
+	require.LessOrEqual(t, encoded(largest)-encoded(v2Envelope{HasMoveOnly: true}), carrierMetadataReserve)
 }

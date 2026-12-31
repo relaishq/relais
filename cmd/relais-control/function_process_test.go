@@ -60,7 +60,7 @@ func TestLocalFunctionProcessProfile(t *testing.T) {
 	t.Cleanup(control.Close)
 	binary, err := os.Executable()
 	require.NoError(t, err)
-	p, err := newProcessInvoker(binary, control.Listener.Addr().String(), processrun.StoreConfig{Address: addr, Prefix: "function-process-" + rand.Text(), OutageBudget: 30 * time.Second}, true, []string{"-agent=demo", "-connect=inbound"}, []string{"TEST_MODEL_KEY"})
+	p, err := newProcessInvoker(binary, control.Listener.Addr().String(), processrun.StoreConfig{Address: addr, Prefix: "function-process-" + rand.Text(), OutageBudget: 30 * time.Second}, []string{"-agent=demo", "-connect=inbound"}, []string{"TEST_MODEL_KEY"})
 	require.NoError(t, err)
 	for _, env := range p.env {
 		key, _, _ := strings.Cut(env, "=")
@@ -104,7 +104,7 @@ func TestLocalFunctionSettingsRefused(t *testing.T) {
 		{args: []string{"test-canary"}},
 		{args: []string{"--"}},
 	} {
-		_, err := newProcessInvoker("/worker", "127.0.0.1:1", processrun.StoreConfig{}, true, c.args, c.env)
+		_, err := newProcessInvoker("/worker", "127.0.0.1:1", processrun.StoreConfig{}, c.args, c.env)
 		require.Error(t, err, "case %d", i)
 		require.False(t, strings.Contains(err.Error(), "test-canary"), "the error of case %d repeats the entry", i)
 	}

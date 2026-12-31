@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,11 +37,18 @@ type voiceTurn struct {
 // voiceHosts is a deployment whose media host runs the voice agent.
 type voiceHosts struct {
 	*carrierHosts
-	key    string // for the model; it must not leave the environment
-	turns  chan voiceTurn
-	speech [][32]byte // the payloads of one answer
-	mu     sync.Mutex
-	heard  []callharness.AudioReceipt // of all calls, one SSRC for each
+	key   string // for the model; it must not leave the environment
+	turns chan voiceTurn
+	mu    sync.Mutex
+	heard []callharness.AudioReceipt // of the present call
+}
+
+// speech is one answer, with packets that no other answer has.
+func speech(answer int) (packets [][]byte) {
+	for i := range byte(5) {
+		packets = append(packets, []byte{0xf8, 0x10, byte(answer), i}) // no silence, which is f8 ff fe
+	}
+	return packets
 }
 
 // startVoiceHosts gives the media host's worker split checkpoints. args are the
@@ -52,12 +60,6 @@ func startVoiceHosts(t *testing.T, args ...string) *voiceHosts {
 	build := exec.CommandContext(h.ctx, "go", "build", "-o", filepath.Join(h.dir, "relais-worker"), "../../examples/voice-agent/testdata/voice-worker")
 	out, err := build.CombinedOutput()
 	require.NoError(t, err, "%s", out)
-	audio := []byte{1} // the format of a recording, with five packets
-	for i := range byte(5) {
-		packet := []byte{0xf8, 0x10, i} // no silence, which is f8 ff fe
-		audio = append(binary.BigEndian.AppendUint16(audio, 3), packet...)
-		h.speech = append(h.speech, sha256.Sum256(packet))
-	}
 	h.options.RecordAudioHashes = true
 	h.options.AudioTrace = func(r callharness.AudioReceipt) {
 		if r.Boundary == callharness.AudioTrackRead {
@@ -66,8 +68,6 @@ func startVoiceHosts(t *testing.T, args ...string) *voiceHosts {
 			h.heard = append(h.heard, r)
 		}
 	}
-	speech, err := voice.RecordingOgg(audio)
-	require.NoError(t, err)
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+h.key {
 			http.Error(w, "wrong key", http.StatusUnauthorized)
@@ -84,7 +84,21 @@ func startVoiceHosts(t *testing.T, args ...string) *voiceHosts {
 			h.turns <- turn
 			_, _ = fmt.Fprintf(w, "answer %d", len(turn.History)+1)
 		case "/speech":
-			_, _ = w.Write(speech)
+			var text string
+			var answer int
+			err := json.NewDecoder(r.Body).Decode(&text)
+			if err == nil {
+				_, err = fmt.Sscanf(text, "answer %d", &answer)
+			}
+			audio := []byte{1} // the format of a recording
+			for _, packet := range speech(answer) {
+				audio = append(binary.BigEndian.AppendUint16(audio, uint16(len(packet))), packet...)
+			}
+			ogg, e := voice.RecordingOgg(audio)
+			if err := errors.Join(err, e); err != nil {
+				t.Error(err)
+			}
+			_, _ = w.Write(ogg)
 		}
 	}))
 	t.Cleanup(model.Close)
@@ -131,30 +145,42 @@ func (h *voiceHosts) ask(t *testing.T, c *carrierCall, turn uint64) voiceTurn {
 	require.NoError(t, c.SendMedia(h.ctx, 300*time.Millisecond))
 	press(2*turn, "ptt.stop")
 	asked := receive(t, h.turns)
-	want := slices.Repeat(h.speech, int(turn))
-	require.Eventually(t, func() bool {
-		heard := slices.DeleteFunc(c.ReceivedAudio(), func(packet [32]byte) bool { return !slices.Contains(h.speech, packet) })
-		return slices.Equal(want, heard)
-	}, 10*time.Second, 20*time.Millisecond, "the caller did not hear each answer once and in order")
-	h.requireOneStream(t)
+	require.Eventually(t, func() bool { return h.heardAnswers(c, int(turn)) }, 10*time.Second, 20*time.Millisecond, "the caller did not hear each answer once and in order")
 	return asked
 }
 
-// requireOneStream requires that the audio of each call has every sequence
-// number once and that its clock never repeats or goes back.
-func (h *voiceHosts) requireOneStream(t *testing.T) {
-	t.Helper()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	last := map[uint32]callharness.AudioReceipt{}
-	for _, r := range h.heard {
-		if before, ok := last[r.SSRC]; ok {
-			require.Equal(t, before.Sequence+1, r.Sequence)
-			require.GreaterOrEqual(t, int32(r.Timestamp-before.Timestamp), int32(960), "packet %d", r.Sequence)
+// heardAnswers reports that the call has the first answers, once and in order,
+// and else only silence.
+func (h *voiceHosts) heardAnswers(c *carrierCall, answers int) bool {
+	var want [][32]byte
+	for answer := range answers {
+		for _, packet := range speech(answer + 1) {
+			want = append(want, sha256.Sum256(packet))
 		}
-		last[r.SSRC] = r
 	}
-	require.NotEmpty(t, last)
+	silence := sha256.Sum256([]byte{0xf8, 0xff, 0xfe})
+	return slices.Equal(want, slices.DeleteFunc(c.ReceivedAudio(), func(packet [32]byte) bool { return packet == silence }))
+}
+
+// hangUp ends the call and checks all its audio: one stream with every sequence
+// number once and a clock that never repeats or goes back.
+func (h *voiceHosts) hangUp(t *testing.T, c *carrierCall, answers int) {
+	t.Helper()
+	_, err := c.Hangup(h.ctx)
+	require.NoError(t, err)
+	require.True(t, h.heardAnswers(c, answers), "the audio changed after the last answer")
+	h.mu.Lock()
+	heard := h.heard
+	h.heard = nil
+	h.mu.Unlock()
+	require.Len(t, heard, len(c.ReceivedAudio()))
+	for i, r := range heard[1:] {
+		before := heard[i]
+		require.Equal(t, before.SSRC, r.SSRC)
+		require.Equal(t, before.Sequence+1, r.Sequence)
+		require.GreaterOrEqual(t, int32(r.Timestamp-before.Timestamp), int32(960), "packet %d", r.Sequence)
+	}
+	h.requireIdle(t, c, time.Now())
 }
 
 // requireNoKey looks for the model key where other users can read.
@@ -185,9 +211,7 @@ func (h *voiceHosts) hostCall(t *testing.T, waiting string) {
 	c := answer()
 	require.Less(t, c.connected, mediaworker.CreateRetryWindow)
 	require.Empty(t, h.ask(t, c, 1).History)
-	_, err := c.Hangup(h.ctx)
-	require.NoError(t, err)
-	h.requireIdle(t, c, time.Now())
+	h.hangUp(t, c, 1)
 }
 
 const noHostAgent = "no host has reported its agent yet"
@@ -214,9 +238,7 @@ func TestCarrierGateVoiceAgent(t *testing.T) {
 	second := h.ask(t, c, 2)
 	require.NotEqual(t, first.worker, second.worker, "one process asked both questions")
 	require.Equal(t, []voice.Exchange{{User: "question", Assistant: "answer 1"}}, second.History)
-	_, err := c.Hangup(h.ctx)
-	require.NoError(t, err)
-	h.requireIdle(t, c, time.Now())
+	h.hangUp(t, c, 2)
 	h.requireNoKey(t)
 }
 

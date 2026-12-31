@@ -324,8 +324,10 @@ existing call's profile. Explicit limits retain their meaning; working state can
 be configured up to 64 KiB, subject to actual encoded-size and rate admission.
 No field is silently clamped or truncated. The serialized host metadata allowance
 is 2,048 bytes, including durable side-effect requests, task cursors, and reference
-metadata. The default active task count is four. Move memory has a separate
-budget and includes recording, ReadOnly requests, reply payloads, and backlog.
+metadata. On a cold carrier, admission leaves 256 of these bytes free, and the
+function worker refuses to start with an agent whose `MaxPendingBytes` is below 1,024.
+The default active task count is four. Move memory has a separate budget and includes
+recording, ReadOnly requests, reply payloads, and backlog.
 Size reservations from real payloads, not fixed estimates.
 
 These worker-only flags set operator ceilings:

@@ -439,7 +439,9 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	entry.restoring = false
 	p.mu.Lock()
 	w := p.workers[name]
-	w.carrierCapable, w.agent = hello.Status.CarrierCapable, hello.Status.Agent
+	agentChanged := w.agent != hello.Status.Agent
+	w.agent = hello.Status.Agent
+	w.carrierCapable = hello.Status.CarrierCapable
 	w.carrierAdmitUntil = time.Time{}
 	if age := hello.Status.CarrierWorkerAge; w.carrierCapable && age > 0 {
 		w.carrierAdmitUntil = observedHello.Add(p.config.CarrierMaxLifetime - CarrierLifetimeFloor - age)
@@ -473,6 +475,11 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	}
 	if err := p.saveLinkRecord(req.Context(), name, registered.addr, previous, &hello, cycle); err != nil {
 		return
+	}
+	if agentChanged { // a cold call compares with the record
+		p.mu.Lock()
+		p.loadVersion++
+		p.mu.Unlock()
 	}
 	if err := workerlink.WriteValue(rw, "ready", LinkReady{Address: readyAddress, Activate: activation}); err != nil {
 		return

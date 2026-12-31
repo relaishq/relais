@@ -157,7 +157,10 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.workers[name] != w || expected.IsValid() && w.linkInstance != expected.Instance || version != p.loadVersion || !w.coldReady() || !time.Now().Before(w.carrierAdmitUntil) || !p.mutationReady() || load.leases != 0 || w.reserved != 0 {
+	if version != p.loadVersion {
+		return nil, nil, errCarrierHostWait // the compared host can have changed
+	}
+	if p.workers[name] != w || expected.IsValid() && w.linkInstance != expected.Instance || !w.coldReady() || !time.Now().Before(w.carrierAdmitUntil) || !p.mutationReady() || load.leases != 0 || w.reserved != 0 {
 		return nil, nil, ErrNoTarget
 	}
 	w.reserved++

@@ -46,6 +46,11 @@ func TestAgentIdentity(t *testing.T) {
 		return nil
 	}}}
 	require.Regexp(t, "^legacy#[0-9a-f]{12}$", agentIdentity(opaque))
+	state := opaque
+	state.Agent.MaxStateBytes = legacy.DefaultMaxStateBytes
+	require.Equal(t, agentIdentity(opaque), agentIdentity(state), "the written default is the same setting")
+	state.Agent.MaxStateBytes++
+	require.NotEqual(t, agentIdentity(opaque), agentIdentity(state))
 	split := opaque
 	split.SplitCheckpoints = true
 	require.NotEqual(t, agentIdentity(opaque), agentIdentity(split))
@@ -64,9 +69,12 @@ func TestBuildIdentity(t *testing.T) {
 		return func() (string, error) { return path, nil }
 	}
 	build := func(version, modified string) *debug.BuildInfo {
-		return &debug.BuildInfo{Main: debug.Module{Path: "example.com/app", Version: version}, Settings: []debug.BuildSetting{{Key: "vcs.modified", Value: modified}}}
+		return &debug.BuildInfo{Path: "example.com/app/cmd/worker", Main: debug.Module{Path: "example.com/app", Version: version}, Settings: []debug.BuildSetting{{Key: "vcs.modified", Value: modified}}}
 	}
-	require.Equal(t, "example.com/app@v1.2.3", buildIdentity(build("v1.2.3", "false"), executable("a")))
+	release := build("v1.2.3", "false")
+	require.Equal(t, "example.com/app/cmd/worker@v1.2.3", buildIdentity(release, executable("a")))
+	release.Path = "example.com/app/cmd/other"
+	require.Equal(t, "example.com/app/cmd/other@v1.2.3", buildIdentity(release, executable("a")), "one module can have more programs")
 	for name, info := range map[string]*debug.BuildInfo{
 		"missing": nil, "no-version": build("", "false"), "devel": build("(devel)", "false"),
 		"modified": build("v1.2.3", "true"), "dirty": build("v1.2.3+dirty", "false"),

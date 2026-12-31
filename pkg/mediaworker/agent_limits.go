@@ -282,6 +282,31 @@ func ValidateAgentRegistration(name string, kinds []string, bounds agent.Limits,
 	return nil
 }
 
+// carrierMetadataReserve is the room that admission leaves free on a carrier
+// call. Silence starts the playback clock without admission, and the export
+// then adds the quota and the final length of the move data. A host must accept
+// the result, so an export and a restore use the full limit.
+const carrierMetadataReserve = 256
+
+// metadataLimit is the largest host metadata that an admission may accept.
+func (s *session) metadataLimit(b agenthost.Bounds) int {
+	limit := min(b.MaxPendingBytes, v2HostMetadataBytes)
+	if s.carrier != nil {
+		limit -= carrierMetadataReserve
+	}
+	return limit
+}
+
+// withoutReserved is e without what carrierMetadataReserve has room for, so the
+// start of the clock does not refuse an event that fitted before.
+func (s *session) withoutReserved(e v2Envelope) v2Envelope {
+	if s.carrier != nil {
+		e.Quota = nil
+		e.Playback.NextAt, e.Playback.NextTS, e.Playback.Initialized = time.Time{}, 0, false
+	}
+	return e
+}
+
 // validateRestoredAgentBounds checks the encoded content against this worker,
 // independently of identity. Never truncate an adopted state or payload.
 func (s *session) validateRestoredAgentBounds(b agenthost.Bounds, exact bool) error {

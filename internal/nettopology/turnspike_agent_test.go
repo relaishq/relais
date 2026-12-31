@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -126,7 +127,7 @@ func voiceCarrier(t *testing.T, store carrierBackend, split, rollback, silent bo
 	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: server.URL + "/calls", RelayAddr: f.public, CallerSocket: func() (net.PacketConn, error) { return caller, nil }}})
 	require.NoError(t, err)
 	defer h.Close()
-	call, err := h.Dial(ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
+	call, err := h.Dial(ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true, RecordAudioHashes: true})
 	require.NoError(t, err)
 	id := call.SessionID()
 	worker, provider := f.worker, onCold
@@ -149,15 +150,16 @@ func voiceCarrier(t *testing.T, store carrierBackend, split, rollback, silent bo
 		}, 3*time.Second, 5*time.Millisecond, "agent consumed all %d caller packets", sent)
 		return frames[:sent-before]
 	}
+	silence := sha256.Sum256([]byte{0xf8, 0xff, 0xfe})
+	var speech [][32]byte // the start of each reply
+	for _, frame := range frames[:10] {
+		speech = append(speech, sha256.Sum256(frame))
+	}
 	var lastID uint64
 	var heard bool
 	reply := func(want [][]byte, history []voice.Exchange) voice.Exchange {
 		t.Helper()
-		base := call.RelaySnapshot().Track("audio")
-		before := uint64(0)
-		if base != nil {
-			before = uint64(base.Packets)
-		}
+		before := len(call.ReceivedAudio())
 		control("ptt.stop")
 		select {
 		case got := <-provider.input:
@@ -183,10 +185,11 @@ func voiceCarrier(t *testing.T, store carrierBackend, split, rollback, silent bo
 		case <-ctx.Done():
 			t.Fatal("no reply")
 		}
-		require.Eventually(t, func() bool {
-			track := call.RelaySnapshot().Track("audio")
-			return track != nil && uint64(track.Packets) > before
-		}, 4*time.Second, 10*time.Millisecond, "caller heard this worker's reply")
+		spoken := func() [][32]byte {
+			return slices.DeleteFunc(call.ReceivedAudio()[before:], func(packet [32]byte) bool { return packet == silence })
+		}
+		require.Eventually(t, func() bool { return len(spoken()) >= len(speech) }, 4*time.Second, 10*time.Millisecond, "caller heard this worker's reply")
+		require.Equal(t, speech, spoken()[:len(speech)])
 		text := fmt.Sprintf("heard %d packets", len(want))
 		return voice.Exchange{User: text, Assistant: "reply to " + text}
 	}

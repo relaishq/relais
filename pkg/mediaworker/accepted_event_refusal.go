@@ -59,7 +59,7 @@ func (s *session) refuseSnapshotEvent(event agent.Event, before agentState) erro
 	if err := s.taskMetadataBudget(*s.unit.agent.latest.V2, next.V2.Tasks, next.V2.Capacity, false); err != nil {
 		return err
 	}
-	s.compactControlMetadata(next.V2, min(h.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes))
+	s.compactControlMetadata(next.V2, s.metadataLimit(h.registration.Bounds))
 	next.Revision++
 	if _, err := s.unit.checkpoint.admit(checkpointAdmission{candidate: next, prior: s.unit.agent.latest}); err != nil {
 		return err

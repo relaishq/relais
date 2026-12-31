@@ -39,7 +39,7 @@ func (p *Plane) observeHTTPInstance(ctx context.Context, name string, address ne
 		p.mu.Unlock()
 		return nil
 	}
-	agent := "" // unknown without the store profile; cold calls then wait for a host
+	agent := "" // a cold carrier needs the store profile
 	if p.producerCoverage != nil && !p.workerUsesLink(name, w.worker) {
 		p.mu.Unlock()
 		status, err := w.recoveryInventory(ctx)
@@ -83,6 +83,7 @@ func (p *Plane) observeHTTPInstance(ctx context.Context, name string, address ne
 		w.observation.relayPending = true
 	}
 	w.instance, w.agent = instance, agent
+	p.loadVersion++
 	p.mu.Unlock()
 	return nil
 }

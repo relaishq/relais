@@ -129,7 +129,7 @@ reading them:
 
 A worker reports its agent as a name and a digest: the agent's name, task kinds,
 limits, split checkpoints, the snapshot and move budgets, and the build. A program
-built from a clean module version is known by its path and version. Any other build,
+built from a clean module version is known by its package path and version. Any other build,
 such as `(devel)` or one with local changes, is known by the SHA-256 of its executable,
 so both workers then need the same file. The comparison covers the agent, its settings
 and the build. It does not show that a provider key works, or that the two workers
@@ -137,17 +137,18 @@ have the same key.
 
 Control stores the agent of each media host with the host's process, because the hosts
 are off at a cold call and control itself can be new. It takes both from the status
-that admits the process, which for a worker with an HTTP endpoint needs
-`-scale-to-zero-store`. Before it creates the session on the carrier, it compares the
-two agents. If they differ, or if no host has reported an agent and the function's
-agent is not echo, the function ends and the caller waits for the media host. Control
-logs `cold call waits for the media host` with both agents. So the first call after an
+that admits the process, so `-cold-carrier-worker` needs `-scale-to-zero-store`.
+Before it creates the session on the carrier, it compares the two agents. If they
+differ, or if no host has reported an agent and the function's agent is not echo, the
+function ends and the caller waits for the media host. Control logs
+`cold call waits for the media host` with both agents. So the first call after an
 installation or an agent change waits for the host.
 
-The comparison skips a host under an operator's drain (`mark-draining`), which takes no
-calls. A host that is gone for good but was not drained keeps its record, and its old
-agent can make each cold call wait. Drain it. The drain ends when a new process takes
-the host's place.
+The comparison skips a host under an operator's drain (`POST /workers/{name}/drain`),
+which takes no calls. A host that is gone for good but was not drained keeps its record,
+and its old agent can make each cold call wait. Drain it. A restart of the worker or
+of control does not end the drain; see
+[how a draining mark ends](../deploy.md#how-a-draining-mark-ends).
 
 The move of the released call makes the same comparison with the running host. With no
 host for the agent, or if the host refuses the call, the function keeps the call and

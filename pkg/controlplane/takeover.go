@@ -439,6 +439,7 @@ func (p *Plane) replaceWorker(name string, addr netip.AddrPort, worker Worker) e
 		observation.draining = old.operatorDraining
 	}
 	p.workers[name] = &registration{name: name, addr: addr, worker: worker, instance: instance, agent: agent, observation: observation, operatorDraining: idleReplacement && old.operatorDraining}
+	p.loadVersion++
 	p.mu.Unlock()
 	if w, ok := worker.(interface{ StartHeartbeats(mediaworker.Heartbeats) }); ok {
 		w.StartHeartbeats(p)

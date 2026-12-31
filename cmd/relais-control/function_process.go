@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -26,7 +25,7 @@ type processInvoker struct {
 	slots     chan struct{}
 }
 
-func newProcessInvoker(path, control string, store processrun.StoreConfig, profile bool, workerArgs, envNames []string) (*processInvoker, error) {
+func newProcessInvoker(path, control string, store processrun.StoreConfig, workerArgs, envNames []string) (*processInvoker, error) {
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("-cold-carrier-process requires an absolute executable path")
 	}
@@ -47,7 +46,7 @@ func newProcessInvoker(path, control string, store processrun.StoreConfig, profi
 		"-connect=dial-out", "-control=http://"+addr.String(),
 		"-redis="+store.Address, "-redis-prefix="+store.Prefix,
 		"-store-outage-budget="+store.OutageBudget.String(),
-		"-scale-to-zero-store="+strconv.FormatBool(profile),
+		"-scale-to-zero-store=true",
 	)
 	for _, key := range []string{"RELAIS_RELAY_LEG", "RELAIS_RELAY_MEDIA"} {
 		ep, err := netip.ParseAddrPort(os.Getenv(key))

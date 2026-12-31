@@ -55,4 +55,8 @@ func TestFunctionWorkerRejectsExpiredOrUnsupportedProfile(t *testing.T) {
 	}
 	model := Options{DefaultAgent: "model/v1", Agents: []Registration{{Name: "model/v1", Model: &ModelBridge{Adapter: declaredAdapter{opusCaps()}}}}}
 	require.ErrorContains(t, Run(t.Context(), args, model), "function profile")
+	custom.Agents[0].Limits.MaxPendingBytes = 1023
+	require.ErrorContains(t, Run(t.Context(), args, custom), "MaxPendingBytes")
+	custom.Agents[0].Limits.MaxPendingBytes = 1024
+	require.ErrorIs(t, Run(t.Context(), args, custom), context.DeadlineExceeded)
 }

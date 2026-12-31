@@ -104,6 +104,42 @@ func TestFixedCarrierWorkerNeedsAgentOfHost(t *testing.T) {
 	require.ErrorIs(t, err, errCarrierHostWait)
 }
 
+type listHookStore struct {
+	*sessionstore.Memory
+	hook func()
+}
+
+func (s *listHookStore) ListByWorker(ctx context.Context, owner sessionstore.OwnerID) ([]sessionstore.Lease, error) {
+	if s.hook != nil {
+		s.hook()
+	}
+	return s.Memory.ListByWorker(ctx, owner)
+}
+
+// A host can change its agent after the comparison. The call then waits, and
+// its next try compares again.
+func TestColdCallComparesChangedHostAgain(t *testing.T) {
+	store := &listHookStore{Memory: sessionstore.NewMemory()}
+	r := newRetireRig(t, store)
+	r.agent = namedAgent("voice/v1")
+	host := FixedWorker{Name: "a", URL: "http://host", Address: netip.MustParseAddrPort("127.0.0.1:1"), Instance: "first", StoreProfile: true, Agent: agentOf(t, r.agent)}
+	require.NoError(t, r.p.controlRecord(t.Context(), "worker:a", host))
+	r.p.mu.Lock()
+	r.p.workers["a"] = &registration{name: "a", addr: host.Address, instance: host.Instance, observation: newWorkerObservation(time.Now(), false)}
+	r.p.mu.Unlock()
+	status := mediaworker.WorkerStatus{Address: host.Address, Instance: host.Instance, Agent: host.Agent, InventoryKnown: true, StoreProfile: true}
+	in, _ := r.reserve(t)
+	store.hook = func() {
+		store.hook = nil
+		require.NoError(t, r.p.registerObservedWorker(t.Context(), host, &host, nil, status, nil))
+	}
+	_, _, err := r.p.coldPlacement(t.Context(), in)
+	require.ErrorIs(t, err, errCarrierHostWait)
+	_, credential, err := r.p.coldPlacement(t.Context(), in)
+	require.NoError(t, err, "the function did not stay for the next try")
+	require.NotNil(t, credential)
+}
+
 // Control stores the agent with the process that runs it, because at the next
 // cold call the host is off and control is new. The status that admits a
 // process brings both.
@@ -152,10 +188,12 @@ func TestHostAgentOutlivesHostAndControl(t *testing.T) {
 		challenge, err := p.remoteHeartbeat(t.Context(), "a", next)
 		require.NoError(t, err)
 		next.Token = challenge.Token
+		version := p.loadVersion
 		_, err = p.remoteHeartbeat(t.Context(), "a", next)
 		require.NoError(t, err)
 		stored("next", "other/v1#1")
 		require.Equal(t, "other/v1#1", w.agent)
+		require.Greater(t, p.loadVersion, version, "a cold call can still use the comparison with the old agent")
 
 		// A process that reports no agent clears it, and so does another address.
 		require.NoError(t, p.saveRegistration(t.Context(), "a", status.Address, remote, "third", ""))
@@ -192,9 +230,24 @@ func TestDialOutHostAgentIsStored(t *testing.T) {
 		stream, err := rig.openWorkerWithStatus(t, "a", 1, 0, rig.addr, status)
 		require.NoError(t, err)
 		stream.run(statusHandler())
+		agent := func() (string, uint64) {
+			rig.p.mu.Lock()
+			defer rig.p.mu.Unlock()
+			return rig.p.workers["a"].agent, rig.p.loadVersion
+		}
 		row, err := rig.p.linkRecord(t.Context(), "a")
 		require.NoError(t, err)
 		require.Equal(t, status.Instance, row.Instance)
 		require.Equal(t, want, row.Agent)
+
+		// The host returns with another agent, as its replacement does.
+		first, version := agent()
+		require.Equal(t, "voice/v1#1", first)
+		status.Agent = "other/v1#1"
+		_, err = rig.openWorkerWithStatus(t, "a", 2, 0, rig.addr, status)
+		require.NoError(t, err)
+		second, changed := agent()
+		require.Equal(t, "other/v1#1", second)
+		require.Greater(t, changed, version, "a cold call can still use the comparison with the old agent")
 	}
 }

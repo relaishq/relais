@@ -63,7 +63,7 @@ func (host acceptedEvents) control(m agent.ControlMessage, mode eventMode) (agen
 	event := agent.Event{Kind: agent.Control, ID: agent.EventID("control/" + digest), Control: &m}
 	candidate := next
 	stageControl(&candidate, event)
-	limit := min(s.unit.agent.v2.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes)
+	limit := s.metadataLimit(s.unit.agent.v2.registration.Bounds)
 	// A small declared limit can shorten the sparse window. Only acknowledged
 	// prefixes may be compacted; a full unacknowledged window refuses admission.
 	// Receipts stay after admission while model bridge state still grows,

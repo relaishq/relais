@@ -97,6 +97,10 @@ func run() error {
 	if *durable && !*profile {
 		return errors.New("-durable-store requires -scale-to-zero-store")
 	}
+	// Only the profile can stop a media host, and its status read gives control the host's agent.
+	if *carrierWorker != "" && !*profile {
+		return errors.New("-cold-carrier-worker requires -scale-to-zero-store")
+	}
 	if err := validateUsageSink(*sink, *profile); err != nil {
 		return err
 	}
@@ -258,7 +262,7 @@ func run() error {
 	plane.ConfigureWorkerRegistration(credential, *dynamic)
 	links := plane.ConfigureDialOut(dialOut, r)
 	if *functionProcess != "" {
-		invoke, err := newProcessInvoker(*functionProcess, listener.Addr().String(), storeConfig, *profile, functionArgs, functionEnv)
+		invoke, err := newProcessInvoker(*functionProcess, listener.Addr().String(), storeConfig, functionArgs, functionEnv)
 		if err != nil {
 			return err
 		}

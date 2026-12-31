@@ -823,8 +823,9 @@ func (p *Plane) registerObservedWorker(ctx context.Context, fixed FixedWorker, s
 				p.loadVersion++
 				p.observationChangedLocked()
 			}
-			if status.Instance == old.instance {
+			if status.Instance == old.instance && status.Agent != old.agent {
 				old.agent = status.Agent
+				p.loadVersion++
 			}
 			p.mu.Unlock()
 		}

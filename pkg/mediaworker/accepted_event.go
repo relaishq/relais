@@ -221,7 +221,7 @@ func (m acceptedEvents) accept(event agent.Event, mode eventMode, control *v2Env
 		// Compaction remains local until the whole callback transaction commits.
 		if len(candidate.V2.Controls) > 0 {
 			guarded := taskMetadataGuard(*candidate.V2)
-			s.compactControlMetadata(&guarded, min(h.v2.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes))
+			s.compactControlMetadata(&guarded, s.metadataLimit(h.v2.registration.Bounds))
 			candidate.V2.Controls, candidate.V2.ControlFloor = guarded.Controls, guarded.ControlFloor
 		}
 		candidate.Revision++

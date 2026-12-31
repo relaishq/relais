@@ -42,6 +42,7 @@ func agentIdentity(cfg Config) string {
 		}
 	case cfg.Agent.Factory != nil:
 		name = "legacy" // it has no registration to compare
+		id.Bounds.MaxStateBytes = cfg.Agent.defaults().MaxStateBytes
 	default:
 		return ""
 	}
@@ -58,7 +59,7 @@ var runningBuild = sync.OnceValue(func() string {
 	return buildIdentity(info, os.Executable)
 })
 
-// buildIdentity is the module version of a release. Other builds can have the
+// buildIdentity is the program and module version of a release. Other builds can have the
 // same version and different source, so their executable is compared.
 func buildIdentity(info *debug.BuildInfo, executable func() (string, error)) string {
 	if info != nil && info.Main.Version != "" && info.Main.Version != "(devel)" && !strings.HasSuffix(info.Main.Version, "+dirty") {
@@ -67,7 +68,7 @@ func buildIdentity(info *debug.BuildInfo, executable func() (string, error)) str
 			modified = modified || setting.Key == "vcs.modified" && setting.Value == "true"
 		}
 		if !modified {
-			return info.Main.Path + "@" + info.Main.Version
+			return info.Path + "@" + info.Main.Version
 		}
 	}
 	unknown := rand.Text() // equal to no other build

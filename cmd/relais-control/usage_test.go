@@ -92,7 +92,7 @@ func TestUsageCommandReadsStoppedDeploymentWithRestrictedACL(t *testing.T) {
 	require.Error(t, runUsage(nil, &out))
 }
 
-func TestUsageWindowRequiresStoreProfile(t *testing.T) {
+func TestSettingsRequireStoreProfile(t *testing.T) {
 	oldFlags, oldArgs := flag.CommandLine, os.Args
 	t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
 	for _, tc := range []struct {
@@ -101,6 +101,8 @@ func TestUsageWindowRequiresStoreProfile(t *testing.T) {
 	}{
 		{[]string{"-durable-store"}, "-durable-store requires -scale-to-zero-store"},
 		{[]string{"-scale-to-zero-store", "-durable-store"}, "control requires -relay and either -worker or -worker-registration"},
+		{[]string{"-cold-carrier-worker=function"}, "-cold-carrier-worker requires -scale-to-zero-store"},
+		{[]string{"-scale-to-zero-store", "-cold-carrier-worker=function"}, "control requires -relay and either -worker or -worker-registration"},
 		{[]string{"-usage-window=1h"}, "a non-default -usage-window requires -scale-to-zero-store"},
 		{[]string{"-usage-window=24h"}, "control requires -relay and either -worker or -worker-registration"},
 		{[]string{"-scale-to-zero-store", "-usage-window=1h"}, "control requires -relay and either -worker or -worker-registration"},

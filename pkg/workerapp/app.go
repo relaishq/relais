@@ -93,6 +93,11 @@ func Run(ctx context.Context, args []string, options Options) error {
 			if r.Name == *agentName && r.Model != nil {
 				return errors.New("function profile does not support a model bridge agent")
 			}
+			// A carrier call keeps part of it free. Below this, calls could be answered
+			// only to fail, so refuse here and let the caller wait for the media host.
+			if n := r.Limits.MaxPendingBytes; r.Name == *agentName && n > 0 && n < 1024 {
+				return errors.New("function profile requires an agent limit MaxPendingBytes of at least 1024")
+			}
 		}
 		var endFunction context.CancelFunc
 		ctx, endFunction = context.WithDeadline(ctx, started.Add(*f.functionLifetime))
