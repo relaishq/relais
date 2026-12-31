@@ -1439,7 +1439,7 @@ incompatible targets can cause loss before a compatible target is tried
 During a mixed rollout, keep each split worker's legacy
 profile able to fit your registrations (zero/default declarations fit the default
 profile) so legacy calls can move there. No state is truncated to fit.
-The real codec test `TestSplitFullSizeCallFitsHotCap` encodes 5,982 B hot (162 B
+The real codec test `TestSplitFullSizeCallFitsHotCap` encodes 5,984 B hot (160 B
 headroom): a 1:1 two-track call with fixture IDs, IPv6, maximal counters,
 3,072 B working state and the full 2,048 B host allowance. It does not bound
 arbitrary negotiated text or SSRC growth. Actual encoded admission refuses

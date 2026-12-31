@@ -104,6 +104,7 @@ func TestComponentRelayPathSize(t *testing.T) {
 	before, err := splitSessionComponents(snap, nil, nil)
 	require.NoError(t, err)
 	addr := netip.MustParseAddrPort("255.255.255.255:65535")
+	snap.Version, snap.State.Version = agentRelayStateVersion, agentRelayStateVersion
 	snap.State.RestartIdentity = strings.Repeat("f", 64)
 	snap.State.ICE = iceState{RemoteAddr: snap.State.ICE.RemoteAddr, Relay: &RelaySlot{ID: "default", Leg: addr, Public: addr},
 		LocalUfrag: iceufrag.Format(snap.State.ID, math.MaxUint64), LocalPwd: strings.Repeat("l", 32), RemoteUfrag: "abcd", RemotePwd: strings.Repeat("r", 24)}

@@ -146,18 +146,18 @@ func TestTurnSpikeLateRelay(t *testing.T) {
 }
 
 // countingAgent is a version 1 agent. It echoes each packet and saves how many
-// it got.
-type countingAgent struct{ packets uint64 }
+// it got, and which instance the call started with.
+type countingAgent struct{ packets, first uint64 }
 
 func (a *countingAgent) Process(_ context.Context, in legacy.Input) (legacy.Output, error) {
 	a.packets++
 	return legacy.Output{Audio: in.Payload, Changed: true}, nil
 }
 func (a *countingAgent) Save(context.Context) (legacy.State, error) {
-	return legacy.State{Version: 1, Bytes: binary.BigEndian.AppendUint64(nil, a.packets)}, nil
+	return legacy.State{Version: 1, Bytes: binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, a.packets), a.first)}, nil
 }
 func (a *countingAgent) Restore(_ context.Context, state legacy.State) error {
-	a.packets = binary.BigEndian.Uint64(state.Bytes)
+	a.packets, a.first = binary.BigEndian.Uint64(state.Bytes), binary.BigEndian.Uint64(state.Bytes[8:])
 	return nil
 }
 func (*countingAgent) Resume(context.Context, legacy.ResumeNotice) error { return nil }
@@ -167,8 +167,9 @@ func (*countingAgent) Resume(context.Context, legacy.ResumeNotice) error { retur
 func TestTurnSpikeLegacyAgent(t *testing.T) {
 	for name, split := range map[string]bool{"whole": false, "split": true} {
 		t.Run(name, func(t *testing.T) {
+			var instances atomic.Uint64
 			loopbackChange(t, "healthy", mediaworker.Config{SplitCheckpoints: split,
-				Agent: mediaworker.AgentConfig{Factory: func(string) legacy.Agent { return &countingAgent{} }}})
+				Agent: mediaworker.AgentConfig{Factory: func(string) legacy.Agent { return &countingAgent{first: instances.Add(1)} }}})
 		})
 	}
 }
@@ -345,6 +346,11 @@ func loopbackChange(t *testing.T, scenario string, cfg mediaworker.Config) {
 		host, err := mediaworker.New(cfg)
 		require.NoError(t, err)
 		defer host.Close()
+		var started legacy.State
+		if cfg.Agent.Factory != nil {
+			started, _, err = f.worker.SessionAgent(call.SessionID())
+			require.NoError(t, err)
+		}
 		var refused atomic.Bool
 		handler := host.PrivateHandler()
 		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -387,6 +393,7 @@ func loopbackChange(t *testing.T, scenario string, cfg mediaworker.Config) {
 			require.NoError(t, err)
 			require.Greater(t, progress.Consumed, uint64(baseline.Track("audio").Packets))
 			require.Equal(t, progress.Consumed, binary.BigEndian.Uint64(state.Bytes), "the agent lost packets that the call counted")
+			require.Equal(t, started.Bytes[8:], state.Bytes[8:], "the host's agent does not have the function's state")
 		}
 	}
 	if scenario == "drop-checks" || scenario == "delayed-answer" {

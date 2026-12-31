@@ -1,9 +1,8 @@
 # v10 component codec fixtures (slice A)
 
-These codecs are not selected by live calls, checkpoint writes, store APIs or
-legacy decoders. `components.go` converts owned captures into four components
-and assembles an internal restore input. A later slice must implement the v10
-lifecycle and public/self-contained export envelope before enabling admission.
+Calls with split checkpoints use these codecs for their checkpoint writes, exports
+and restores. The legacy decoders do not use them. `components.go` converts owned
+captures into four components and assembles an internal restore input.
 
 Each component starts with a format byte and kind (setup=1, transport=2, work=3,
 history=4). The format is 10, with one exception. The transport component of a
@@ -86,11 +85,11 @@ relay. The Demo A state below does (5783 + 242 = 6025 bytes).
 **These are not universal legacy-state maxima.** Negotiated text, authenticated
 SSRC counts and peer certificate chains have no corresponding finite aggregate
 bounds today. `TestComponentEncodedAdmissionBoundary` grows a real transport
-encoding to exactly 6144 hot bytes, admits it, then rejects 6145. The unwired
-`componentBudgets.admit` requires explicit budgets and counts actual component
-encodings; it sets no live defaults. The later activation slice must use actual
-encoded admission, including setup and total transaction caps, rather than infer
-that any legacy session fits or enforce a new two-SSRC maximum. Oversize data is
+encoding to exactly 6144 hot bytes, admits it, then rejects 6145. Live admission
+of a call with split checkpoints counts the actual component encodings with
+`componentBudgets.admit`, including the setup and total transaction caps. The
+budgets come from `splitComponentBudgets`. Admission does not infer that any legacy
+session fits and does not enforce a two-SSRC maximum. Oversize data is
 refused, never truncated. No numeric allocation revision is needed for the
 measured profile; unconditional fit for arbitrary legacy state is not claimed.
 

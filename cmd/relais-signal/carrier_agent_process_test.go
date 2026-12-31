@@ -23,9 +23,11 @@ import (
 
 	"github.com/relaishq/relais/examples/voice-agent/voice"
 	"github.com/relaishq/relais/internal/clusterprocess"
+	"github.com/relaishq/relais/internal/componentcodec"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,6 +45,8 @@ type voiceHosts struct {
 	turns chan voiceTurn
 	mu    sync.Mutex
 	heard []callharness.AudioReceipt // of the present call
+	// The packets heard before the kill and when the takeover was seen.
+	killed, takenOver int
 }
 
 // speech is one answer, with packets that no other answer has.
@@ -178,16 +182,55 @@ func (h *voiceHosts) heardAnswers(c *carrierCall, answers int) bool {
 	return slices.Equal(want, slices.DeleteFunc(c.ReceivedAudio(), func(packet [32]byte) bool { return packet == silence }))
 }
 
-// killOwner kills the media host's worker that has the call. The host's other
-// worker must take the call over on the same relay, without an ICE restart.
-func (h *voiceHosts) killOwner(t *testing.T, c *carrierCall) {
+// stored is the conversation and the phase of the agent in the call's last stored
+// checkpoint.
+func (h *voiceHosts) stored(c *carrierCall) ([]voice.Exchange, string, error) {
+	var state voice.State
+	if tuple, err := h.store.ReadComponents(h.ctx, c.id); err == nil {
+		var work, history []byte
+		if err := errors.Join(componentcodec.Unmarshal(tuple.Components.Work, componentcodec.Work, &work),
+			componentcodec.Unmarshal(tuple.Components.History, componentcodec.History, &history)); err != nil {
+			return nil, "", err
+		}
+		err := errors.Join(json.Unmarshal(work, &state), json.Unmarshal(history, &state.History))
+		return state.History, state.Phase, err
+	}
+	raw, err := h.store.GetState(h.ctx, c.id) // one checkpoint has no components
+	if err != nil {
+		return nil, "", err
+	}
+	var snapshot struct {
+		State struct{ Agent struct{ State agent.State } }
+	}
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		return nil, "", err
+	}
+	err = json.Unmarshal(snapshot.State.Agent.State.Bytes, &state)
+	return state.History, state.Phase, err
+}
+
+// killOwner kills the media host's worker that has the call, after the store has
+// the conversation and the end of its last answer. The host's other worker must
+// take the call over on the same relay, without an ICE restart.
+func (h *voiceHosts) killOwner(t *testing.T, c *carrierCall, conversation []voice.Exchange) {
 	t.Helper()
+	waited := time.Now()
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		history, phase, err := h.stored(c)
+		require.NoError(collect, err)
+		require.Equal(collect, conversation, history)
+		require.Equal(collect, "idle", phase)
+	}, 5*time.Second, 10*time.Millisecond, "the store does not have the last turn")
+	t.Logf("the store had the last turn after %v", time.Since(waited))
 	_, relay, err := h.store.Carrier(h.ctx, c.id)
 	require.NoError(t, err)
 	before, err := h.store.Get(h.ctx, c.id)
 	require.NoError(t, err)
-	h.mu.Lock()
+	h.twoHosts.mu.Lock() // not h.mu, which guards the audio
 	owner := h.units["relais-worker@"+before.Worker.Name+".service"].child
+	h.twoHosts.mu.Unlock()
+	h.mu.Lock()
+	h.killed = len(h.heard)
 	h.mu.Unlock()
 	killed := time.Now()
 	require.NoError(t, owner.Signal(syscall.SIGKILL))
@@ -196,6 +239,9 @@ func (h *voiceHosts) killOwner(t *testing.T, c *carrierCall) {
 		after, err = h.store.Get(h.ctx, c.id)
 		return err == nil && after.Epoch > before.Epoch
 	}, 10*time.Second, 10*time.Millisecond, "no worker took the call over")
+	h.mu.Lock()
+	h.takenOver = len(h.heard)
+	h.mu.Unlock()
 	t.Logf("worker %s took the call over %v after the kill of worker %s", after.Worker.Name, time.Since(killed), before.Worker.Name)
 	require.Contains(t, h.hostWorkers, after.Worker.Name)
 	require.NotEqual(t, before.Worker.Name, after.Worker.Name)
@@ -205,30 +251,33 @@ func (h *voiceHosts) killOwner(t *testing.T, c *carrierCall) {
 }
 
 // hangUp ends the call and checks all its audio: one stream with a clock that
-// never repeats or goes back, and with every sequence number once. Each takeover
-// skips sequence numbers, because the checkpoint can be older than the last packet.
-func (h *voiceHosts) hangUp(t *testing.T, c *carrierCall, answers, takeovers int) {
+// never repeats or goes back, and with every sequence number once. Only a takeover
+// can skip sequence numbers, once and forward: its checkpoint can be older than
+// the last packet of the killed worker.
+func (h *voiceHosts) hangUp(t *testing.T, c *carrierCall, answers int) {
 	t.Helper()
 	report, err := c.Hangup(h.ctx)
 	require.NoError(t, err)
 	require.Zero(t, report.DecryptionFailures.Total())
 	require.True(t, h.heardAnswers(c, answers), "the audio changed after the last answer")
 	h.mu.Lock()
-	heard := h.heard
-	h.heard = nil
+	heard, killed, takenOver := h.heard, h.killed, h.takenOver
+	h.heard, h.killed, h.takenOver = nil, 0, 0
 	h.mu.Unlock()
 	require.Len(t, heard, len(c.ReceivedAudio()))
-	skips := 0
+	var skips []int
 	for i, r := range heard[1:] {
 		before := heard[i]
 		require.Equal(t, before.SSRC, r.SSRC)
 		if r.Sequence != before.Sequence+1 {
-			skips++
+			skips = append(skips, i+1)
+			require.True(t, killed > 0 && killed <= i+1 && i+1 <= takenOver, "packet %d of the call has sequence number %d after %d; the takeover was between packets %d and %d", i+1, r.Sequence, before.Sequence, killed, takenOver)
 			require.Positive(t, int16(r.Sequence-before.Sequence), "packet %d after %d", r.Sequence, before.Sequence)
 		}
 		require.GreaterOrEqual(t, int32(r.Timestamp-before.Timestamp), int32(960), "packet %d", r.Sequence)
 	}
-	require.Equal(t, takeovers, skips, "skips in the sequence numbers")
+	require.LessOrEqual(t, len(skips), 1, "more than one skip at the takeover: %v", skips)
+	t.Logf("%d packets, skips at %v, takeover between %d and %d", len(heard), skips, killed, takenOver)
 	h.requireIdle(t, c, time.Now())
 }
 
@@ -260,7 +309,7 @@ func (h *voiceHosts) hostCall(t *testing.T, waiting string) {
 	c := answer()
 	require.Less(t, c.connected, mediaworker.CreateRetryWindow)
 	require.Empty(t, h.ask(t, c, 1).History)
-	h.hangUp(t, c, 1, 0)
+	h.hangUp(t, c, 1)
 }
 
 const noHostAgent = "no host has reported its agent yet"
@@ -300,11 +349,12 @@ func TestCarrierGateVoiceAgent(t *testing.T) {
 			history := []voice.Exchange{{User: "question", Assistant: "answer 1"}}
 			require.Equal(t, history, second.History)
 
-			h.killOwner(t, c)
+			history = append(history, voice.Exchange{User: "question", Assistant: "answer 2"})
+			h.killOwner(t, c, history)
 			third := h.ask(t, c, 3)
 			require.NotEqual(t, second.worker, third.worker, "the killed process asked again")
-			require.Equal(t, append(history, voice.Exchange{User: "question", Assistant: "answer 2"}), third.History)
-			h.hangUp(t, c, 3, 1)
+			require.Equal(t, history, third.History)
+			h.hangUp(t, c, 3)
 			h.requireNoKey(t)
 		})
 	}
