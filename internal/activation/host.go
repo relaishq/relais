@@ -47,7 +47,7 @@ func (d *hostDriver) EnsureRunning(ctx context.Context, generation string) error
 			// The answer to a caller must not end this start.
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostAttempt)
 			defer cancel()
-			err := startUnits(ctx, d.unit)
+			err := StartUnits(ctx, d.unit)
 			switch {
 			case err != nil && !d.failed:
 				logDriverFailure("media host start", err)

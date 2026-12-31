@@ -43,7 +43,12 @@ var callerIP = net.IPv4(8, 8, 8, 8)
 
 func startCarrierTURN(t *testing.T, secret string) *carrierTURN {
 	t.Helper()
-	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	return startCarrierTURNAt(t, "127.0.0.1:0", secret)
+}
+
+func startCarrierTURNAt(t *testing.T, addr, secret string) *carrierTURN {
+	t.Helper()
+	socket, err := net.ListenPacket("udp4", addr)
 	require.NoError(t, err)
 	c := &carrierTURN{addr: socket.LocalAddr().String(), RelayAddressGeneratorStatic: turn.RelayAddressGeneratorStatic{RelayAddress: net.IPv4(127, 0, 0, 1), Address: "127.0.0.1"}}
 	c.server, err = turn.NewServer(turn.ServerConfig{Realm: "local", AuthHandler: turn.LongTermTURNRESTAuthHandler(secret, nil),

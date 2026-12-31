@@ -3,7 +3,9 @@
 # in deploy/local: a call connects and ends, every participant stops, and the
 # next call starts them again. Rounds 1 and 2 use the one-host layout. Rounds 3
 # and 4 use the two-host layout with both roles on this host: local commands
-# stand in for the cloud start and the poweroff of the media host. Needs a
+# stand in for the cloud start and the poweroff of the media host. Then a cold
+# call starts on a function worker's unit, while the media host is off, and
+# control is killed. Needs bin/relais-signal.test beside the programs, and a
 # disposable Linux host with systemd, polkit, passwordless sudo and redis-server.
 # It leaves its users, units and files there.
 set -euo pipefail
@@ -194,15 +196,18 @@ round 4 off
 journal=$(sudo journalctl --unit=relais-poweroff.service --output=cat)
 [ "$(grep -cF 'relais-poweroff.service: Deactivated successfully.' <<<"$journal")" = 2 ] || fail "two idle stops did not cause two poweroffs"
 
+# may_not requires that polkit refuses user $1 the verb $2 on unit $3.
+may_not() {
+	local answer
+	if answer=$(sudo -u "$1" systemctl "$2" --no-ask-password "$3" 2>&1); then fail "$1 may $2 $3"; fi
+	grep -qiE 'authentication required|access denied' <<<"$answer" || fail "$1: $2 $3 failed for another reason: $answer"
+}
 # The rounds show units that the media host's user may start. The rule refuses
 # other units, other verbs and an instance name that Relais does not accept.
 long=$(printf 'w%.0s' {1..65})
 for refused in 'start relais-worker@_w1.service' "start relais-worker@$long.service" 'start relais-host@media.service' 'start media-boot.service' 'stop relais-signal.service' 'restart relais-worker@w1.service'; do
 	read -r verb name <<<"$refused"
-	if answer=$(sudo -u relais-idle-host systemctl "$verb" --no-ask-password "$name" 2>&1); then
-		fail "the media host's user may $refused"
-	fi
-	grep -qiE 'authentication required|access denied' <<<"$answer" || fail "$refused failed for another reason: $answer"
+	may_not relais-idle-host "$verb" "$name"
 done
 journal=$(sudo journalctl --unit='relais-*' --unit='media-*' --output=cat)
 # systemd logs these lines for a crash, a nonzero status or a timeout, also of a
@@ -210,4 +215,62 @@ journal=$(sudo journalctl --unit='relais-*' --unit='media-*' --output=cat)
 if grep -E 'Main process exited|Failed with result' <<<"$journal"; then
 	fail "a participant did not exit cleanly"
 fi
-echo "PASS: four calls, four committed idle stops, two poweroffs"
+
+# A cold call. Control gets its own user, a named relay slot and the carrier.
+# The function worker gets another user and its own settings.
+turn=127.0.0.1:18250
+for name in relais-control relais-function; do
+	sudo useradd --system --no-create-home --shell /usr/sbin/nologin "$name"
+done
+sudo install -m 0644 deploy/local/relais-function.slice /etc/systemd/system/
+sudo install -m 0644 deploy/local/relais-function.rules /etc/polkit-1/rules.d/
+settings function.conf <<-EOF
+	$redis_settings
+	$credentials
+	RELAIS_CONTROL_URL=http://$control
+	RELAIS_RELAY_LEG=$relay_leg
+	RELAIS_RELAY_MEDIA=$relay_media
+EOF
+sudo tee -a /etc/relais/control.conf >/dev/null <<<'RELAIS_TURN_SHARED_SECRET=local-turn'
+sudo chmod 0600 /etc/relais/control.conf /etc/relais/function.conf
+sudo sed -i 's/^RELAIS_RELAY_ROLE=/&-relay-slot=default /' /etc/relais/relays/a.conf /etc/relais/relays/b.conf
+sudo mkdir -p /etc/systemd/system/relais-control@.service.d
+unit relais-control@.service.d/carrier.conf <<-EOF
+	[Service]
+	User=relais-control
+	Group=relais-control
+	ExecStart=
+	ExecStart=/usr/local/bin/relais-control -generation=%i -scale-to-zero-store -idle-quiet-interval=5s -http=$control -relay=default=http://$relay -worker=w1=http://$worker -cold-carrier-worker=function -cold-carrier-server=$turn -cold-carrier-unit=relais-function@
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart polkit.service
+
+if sudo -u relais-function test -r /etc/relais/control.conf; then fail "the function worker can read control's settings"; fi
+function=relais-function@function-$(printf '0%.0s' {1..32}).service
+may_not relais-control start relais-function@other.service
+may_not relais-control restart "$function"
+may_not relais-control start relais-host@media.service
+may_not relais-function start "$function"
+
+# The test program is the caller and the TURN server, and it kills control.
+answer=$(sudo env RELAIS_TEST_UNIT_SIGNALING="https://$signal/calls" RELAIS_TEST_UNIT_RELAY="$relay_media" \
+	RELAIS_TEST_UNIT_CERT=/run/relais-signal/signal.pem RELAIS_TEST_UNIT_TOKEN="$token" RELAIS_TEST_UNIT_TURN="$turn" \
+	"$bin/relais-signal.test" -test.v -test.run='^TestCarrierFunctionUnit$' 2>&1) || { echo "$answer"; fail "the cold call failed"; }
+echo "$answer"
+grep -q '^--- PASS: TestCarrierFunctionUnit ' <<<"$answer" || fail "the cold call did not run"
+
+# A failed function unit leaves the list, so its journal must show a clean exit.
+deadline=$((SECONDS + 90))
+while left=$(
+	running "${members[@]}" relais-idle-host relais-poweroff
+	systemctl list-units --plain --no-legend --state=active,activating,deactivating,failed 'relais-control@*' 'relais-function@*'
+) && [ -n "$left" ]; do
+	[ "$SECONDS" -lt "$deadline" ] || fail "90 s after the cold call: $left"
+	sleep 0.5
+done
+[ "$(store hexists "$wake" generation)" = 0 ] || fail "idle did not commit after the cold call"
+sudo journalctl --sync
+journal=$(sudo journalctl --unit='relais-function@*' --output=cat)
+[ "$(grep -cF '.service: Deactivated successfully.' <<<"$journal")" = 1 ] || fail "not one clean exit of a function worker"
+if grep -E 'Main process exited|Failed with result' <<<"$journal"; then fail "a function worker did not exit cleanly"; fi
+echo "PASS: four calls, four committed idle stops, two poweroffs, one cold call through a crash of control"

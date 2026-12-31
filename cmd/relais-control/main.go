@@ -72,12 +72,13 @@ func run() error {
 	var functionArgs, functionEnv workers
 	flag.Var(&functionArgs, "cold-carrier-arg", "relais-worker flag for each -cold-carrier-process, such as -cold-carrier-arg=-agent=demo (repeat for each flag; use the media host's agent settings; other users of the host can read it, so give a secret with -cold-carrier-env)")
 	flag.Var(&functionEnv, "cold-carrier-env", "name of a variable in control's environment that each -cold-carrier-process also gets, such as a model key (repeat for each name; never the value)")
+	functionUnitPrefix := flag.String("cold-carrier-unit", "", "prefix of a local systemd template unit to start per reservation instead of -cold-carrier-process, such as relais-function@ (the unit owns the worker's settings)")
 	carrierProvider := flag.String("cold-carrier-provider", "static", "TURN credential provider: static or cloudflare")
 	carrierPreSwitch := flag.Duration("cold-carrier-pre-switch", 3*time.Second, "time to wait for an authenticated R1 check")
 	carrierOuter := flag.Duration("cold-carrier-change-limit", 5*time.Second, "outer bound for a TURN-origin R1 attempt")
 	carrierGrace := flag.Duration("cold-carrier-release-grace", 500*time.Millisecond, "grace after R1 commit and decoded confirmation")
 	carrierMaxLifetime := flag.Duration("cold-carrier-max-lifetime", 0, "worker function lifetime (set to the platform limit; static TURN defaults to 15m)")
-	carrierMaxCalls := flag.Int("cold-carrier-max-calls", sessionstore.MaxWakeReservations, "cold calls at once with -cold-carrier-process; a call over the limit waits for the media host")
+	carrierMaxCalls := flag.Int("cold-carrier-max-calls", sessionstore.MaxWakeReservations, "cold calls at once with -cold-carrier-process or -cold-carrier-unit; a call over the limit waits for the media host")
 	carrierServer := flag.String("cold-carrier-server", "", "IPv4 UDP TURN server using RELAIS_TURN_SHARED_SECRET")
 	workerCallCap := flag.Int("worker-call-cap", 0, "hard calls plus incoming reservations per worker (0 = unlimited)")
 	// No environment value as the default: usage output would print an endpoint.
@@ -129,6 +130,9 @@ func run() error {
 	}
 	if *functionProcess == "" && len(functionArgs)+len(functionEnv) > 0 {
 		return errors.New("-cold-carrier-arg and -cold-carrier-env require -cold-carrier-process")
+	}
+	if *functionUnitPrefix != "" && (*functionProcess != "" || !functionUnit.MatchString(*functionUnitPrefix)) {
+		return errors.New("-cold-carrier-unit must be a template unit name up to its @, such as relais-function@, and excludes -cold-carrier-process")
 	}
 	if *workerCallCap < 0 {
 		return errors.New("worker-call-cap must be nonnegative")
@@ -267,6 +271,11 @@ func run() error {
 			return err
 		}
 		if err := plane.ConfigureFunctionLauncher(invoke); err != nil {
+			return err
+		}
+	}
+	if *functionUnitPrefix != "" {
+		if err := plane.ConfigureFunctionLauncher(unitInvoker(*functionUnitPrefix)); err != nil {
 			return err
 		}
 	}

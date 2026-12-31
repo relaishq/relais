@@ -223,9 +223,14 @@ the linger time is checked against its setting. The job also checks some units
 that the media host's user cannot start or stop.
 After each call every participant must stop cleanly and the store must
 receive no command for 10 s. The journal must hold a clean exit of the process
-of every participant that ran after each call, and no failed exit at all. PRs
-that change those units, activation, the media host program or the relay stop run
-the workflow too.
+of every participant that ran after each call, and no failed exit at all. Then
+`TestCarrierFunctionUnit` makes one cold call against the same deployment, with a TURN
+server in the test program. Control starts the function worker as a unit, is killed with
+SIGKILL and starts again. The same function process must keep the call until it is on the
+media host, and exit cleanly. No function unit is left, and the deployment is idle again.
+The job also checks that the function's user cannot read control's settings, and some
+units that control's user cannot start. PRs that change those units, the unit start in
+control, activation, the media host program or the relay stop run the workflow too.
 Its `cold carrier` job runs `make test-carrier-gate`: real processes of the two-host
 layout with a local TURN server and the media host off before each call. Ten calls in
 a row start on a TURN allocation, move to the media host and leave the deployment idle,

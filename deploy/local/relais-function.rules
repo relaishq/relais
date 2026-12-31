@@ -1,0 +1,12 @@
+// Install in /etc/polkit-1/rules.d on control's host. Control runs as the user
+// relais-control and may start a function worker for one call. The instance is
+// the name that control makes with -cold-carrier-worker=function. This rule
+// allows no other unit, and no stop, restart or reload.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "relais-control" &&
+        action.lookup("verb") == "start" &&
+        /^relais-function@function-[0-9a-f]{32}\.service$/.test(action.lookup("unit"))) {
+        return polkit.Result.YES;
+    }
+});
