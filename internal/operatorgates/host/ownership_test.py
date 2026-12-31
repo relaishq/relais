@@ -1,6 +1,7 @@
 """Offline Redis lease and worker-status transcripts for the operator host."""
 import unittest
 import urllib.error
+from http.client import IncompleteRead
 from unittest.mock import Mock, call, patch
 
 import preview_process as host
@@ -57,7 +58,7 @@ class OwnershipTests(unittest.TestCase):
     def test_lease_of_unreachable_worker_counts_for_its_name(self):
         # Right after a crash the leases are still live and /status does not answer.
         leases = {"a": ["dzE.Zmlyc3Q", "2000"], "b": ["dzE.Zmlyc3Q", "2000"], "c": ["dzI.ZGlhbC1vdXQ6c2Vjb25k", "2000"]}
-        for failure in (urllib.error.URLError("refused"), ConnectionRefusedError(), TimeoutError()):
+        for failure in (urllib.error.URLError("refused"), ConnectionRefusedError(), TimeoutError(), IncompleteRead(b"{")):
             with self.subTest(failure=type(failure).__name__):
                 down = {"http://worker-one/status": failure}
                 value, reads = self.observe(leases, down=down)
