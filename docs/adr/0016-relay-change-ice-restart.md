@@ -1075,9 +1075,11 @@ retry slot, delivered detail and unchanged episode deadline in each case.
 
 - **Chrome:** tested this round, headless, with fake media.
 - **Pion caller:** tested this round, in the harness and `crash-run`.
-- **Safari:** later and untested. The page uses the same code, so a failed
-  restart there ends the call explicitly (section 7).
-- **Firefox and mobile browsers:** not tested and not claimed. Mobile stays with
+- **Safari and Firefox:** no automated test. A one-time test on 2026-12-31 moved
+  VP8 calls three times between two relays with Safari 27.2 (macOS) and
+  Firefox 161 (Linux) and 162 (macOS). Safari's stats have no remote address, so
+  the page ties the new pair to the answer by its ICE username fragment.
+- **Mobile browsers:** not tested and not claimed. They stay with
   [#98](https://github.com/relaishq/relais/issues/98).
 - **Third-party WHIP clients** without the event stream: no planned relay change
   and no unplanned recovery. Their calls drop on relay loss.

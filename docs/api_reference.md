@@ -182,7 +182,9 @@ echo must delete the call and report `relay_unsupported`.
 - **C (delivery).** The owning worker reads the caller's SRTCP receiver
   reports on the new path. Every required track must report a sequence sent
   after the switch. C completes a `delivery` call; it is diagnostic for `decode`.
-- **A (decode).** After applying the answer and selecting the new pair, the
+- **A (decode).** After applying the answer and selecting the new pair (Safari's
+  stats have no remote `address`; there, compare the remote candidate's
+  `usernameFragment` with the answer's `a=ice-ufrag`), the
   caller discards 500 ms, then observes at least 500 ms of new decoded output
   on each required MID (non-concealed audio samples, new decoded video frames).
   It posts `POST /calls/{id}/media-progress` with `Content-Type:

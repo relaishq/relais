@@ -83,3 +83,27 @@ test('a decode restart answer has exactly one remote candidate', () => {
   for(const extra of [one, 'a=candidate:2 1 tcp 100 192.0.2.12 9 typ host tcptype active\r\n'])
     assert.throws(()=>cold.progressReporter(pc,response,one+extra,1),/candidate/);
 });
+
+test('decode report ties the new pair to the restart answer, with or without a remote address', () => {
+  const answer='a=ice-ufrag:call+2\r\na=candidate:1 1 udp 100 192.0.2.11 30000 typ host\r\n';
+  const pc={getTransceivers:()=>[{mid:'v',receiver:{track:{kind:'video'}}}]};
+  const response=new Response('',{headers:{'Relais-Required-Mids':'["v"]','Relais-Relay-Generation':'2','Relais-Relay-Confirmation':'decode'}});
+  const reports=(remote,previous=[])=>{
+    const reporter=cold.progressReporter(pc,response,answer,2);
+    let report;
+    for(let now=0,n=0;now<=3000;now+=100,n++)report ??= reporter.observe(now,[
+      {type:'transport',id:'t',selectedCandidatePairId:'new'},
+      {type:'candidate-pair',id:'new',nominated:true,state:'succeeded',remoteCandidateId:'r'},
+      {type:'remote-candidate',id:'r',port:30000,candidateType:'host',...remote},
+      {type:'inbound-rtp',id:'in',kind:'video',mid:'v',transportId:'t',packetsReceived:n,framesDecoded:n},
+    ],new Set(previous));
+    return !!report;
+  };
+  assert.ok(reports({address:'192.0.2.11'}));
+  assert.ok(reports({usernameFragment:'call+2'}),'Safari has no address');
+  assert.ok(!reports({address:'192.0.2.12',usernameFragment:'call+2'}));
+  assert.ok(!reports({usernameFragment:'call+1'}),'an older answer');
+  assert.ok(!reports({}));
+  assert.ok(!reports({usernameFragment:'call+2',port:30001}));
+  assert.ok(!reports({usernameFragment:'call+2'},['new']));
+});
