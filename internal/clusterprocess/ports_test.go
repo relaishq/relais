@@ -101,6 +101,21 @@ func TestFreePortRejectsOccupiedBand(t *testing.T) {
 	}
 }
 
+// #141: a load topology picked UDP ports by their TCP side and failed when a
+// socket held the UDP side. A UDP pick must take the next free port instead.
+func TestFreeUDPSkipsPortHeldOnlyByUDP(t *testing.T) {
+	isolateIssuedPorts(t)
+	socket, port := occupy(t, "udp", "127.0.0.1:0")
+	defer socket.Close()
+	first := min(port, 65535-20)
+	for range 50 {
+		isolateIssuedPorts(t)
+		addr, err := freePortInBand("udp", portBand{first, first + 20})
+		require.NoError(t, err)
+		require.NotEqual(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), addr)
+	}
+}
+
 // #413: a topology picked its relay HTTP and control ports separately. Both
 // picks returned one released port, the relay bound it first and control
 // failed with EADDRINUSE. A later pick must never name an issued port, even

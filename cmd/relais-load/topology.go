@@ -128,21 +128,17 @@ func startConfiguredTopology(ctx context.Context, m *clusterprocess.Manager, bin
 				continue
 			}
 			var err error
-			if t.Network == nil {
-				args[i], err = clusterprocess.FreeTCP()
-			} else {
+			switch {
+			case t.Network != nil:
 				host, _, _ := net.SplitHostPort(args[i])
 				args[i] = net.JoinHostPort(host, fmt.Sprint(40000+i))
+			case bindsUDP(args[i-1]):
+				args[i], err = clusterprocess.FreeUDP()
+			default:
+				args[i], err = clusterprocess.FreeTCP()
 			}
 			if err != nil {
 				return nil, clusterprocess.Ready{}, err
-			}
-			if t.Network == nil && (args[i-1] == "-media" || args[i-1] == "-leg") {
-				socket, err := net.ListenPacket("udp4", args[i])
-				if err != nil {
-					return nil, clusterprocess.Ready{}, err
-				}
-				_ = socket.Close()
 			}
 		}
 		c, err := startRole(m, t.Network, dir, name, childEnv, args...)
@@ -209,6 +205,10 @@ func startConfiguredTopology(ctx context.Context, m *clusterprocess.Manager, bin
 	}
 	return t, err
 }
+
+// bindsUDP keeps UDP roles off a TCP pick, which can name a port whose UDP side
+// is in use (#141).
+func bindsUDP(flag string) bool { return flag == "-media" || flag == "-leg" }
 
 func (t *topology) startRedis(ctx context.Context, dir string) (string, string, error) {
 	addr, err := redisAddress(t.Network)

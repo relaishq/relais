@@ -63,6 +63,8 @@ func recordServer(child *clusterprocess.Child, pidFile string) (string, error) {
 	return path, os.Rename(file.Name(), path)
 }
 
+// Parallel runs share the registry, so a record can disappear at any step: its
+// owner or another cleanup has already handled it.
 func cleanupStaleServers(ctx context.Context) error {
 	root := registryRoot()
 	if err := privateRegistry(root); errors.Is(err, os.ErrNotExist) {
@@ -77,6 +79,10 @@ func cleanupStaleServers(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	local, err := processidentity.Current()
+	if err != nil {
+		return err
+	}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "server-") || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
@@ -85,6 +91,9 @@ func cleanupStaleServers(ctx context.Context) error {
 			return errors.New("server ownership record cannot be a symbolic link")
 		}
 		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -96,6 +105,9 @@ func cleanupStaleServers(ctx context.Context) error {
 		}
 		path := filepath.Join(root, entry.Name())
 		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -106,38 +118,65 @@ func cleanupStaleServers(ctx context.Context) error {
 		if record.Harness != serverHarness {
 			return errors.New("unrecognized server ownership record")
 		}
-		parentGone, err := processidentity.Gone(ctx, record.Parent)
-		if err != nil {
+		if processidentity.SameScope(local, record.Parent) != nil || processidentity.SameScope(local, record.Server) != nil {
+			// Without a machine ID, or from another container, the recorded PIDs
+			// prove nothing here. Leave the record and its processes alone.
+			continue
+		}
+		var parentGone bool
+		if err := settle(ctx, func() (err error) {
+			parentGone, err = processidentity.GoneFrom(ctx, local, record.Parent)
+			return err
+		}); err != nil {
 			return err
 		}
 		if !parentGone {
 			continue
 		}
-		serverGone, err := processidentity.Gone(ctx, record.Server)
-		if err != nil {
+		if err := settle(ctx, func() error { return stopServer(ctx, local, record) }); err != nil {
 			return err
 		}
-		if !serverGone {
-			pid, err := os.ReadFile(record.PIDFile)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("cannot verify owned Redis pid file: %w", err)
-			}
-			number, err := strconv.Atoi(strings.TrimSpace(string(pid)))
-			if len(pid) > 0 && (err != nil || number != record.Server.PID) {
-				return errors.New("owned Redis pid file does not match its recorded identity")
-			}
-			fenceCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			err = processidentity.Fence(fenceCtx, record.Server)
-			cancel()
-			if err != nil {
-				return err
-			}
-		}
-		if err := os.Remove(path); err != nil {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
 	return nil
+}
+
+// settle repeats a check that failed. Another cleanup or the watchdog can stop
+// the process during the check, and an exiting process is briefly unreadable.
+// A live process that stays unverifiable still fails.
+func settle(ctx context.Context, check func() error) error {
+	var err error
+	for range 20 {
+		if err = check(); err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return err
+}
+
+func stopServer(ctx context.Context, local processidentity.Identity, record serverRecord) error {
+	gone, err := processidentity.GoneFrom(ctx, local, record.Server)
+	if err != nil || gone {
+		return err
+	}
+	pid, err := os.ReadFile(record.PIDFile)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot verify owned Redis pid file: %w", err)
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(string(pid)))
+	if len(pid) > 0 && (err != nil || number != record.Server.PID) {
+		return errors.New("owned Redis pid file does not match its recorded identity")
+	}
+	fenceCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return processidentity.FenceFrom(fenceCtx, local, record.Server)
 }
 
 func privateRegistry(root string) error {
