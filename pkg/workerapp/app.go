@@ -19,6 +19,7 @@ import (
 	"github.com/relaishq/relais/internal/supportbundle"
 	"github.com/relaishq/relais/internal/udpbuffer"
 	"github.com/relaishq/relais/internal/workerauth"
+	"github.com/relaishq/relais/internal/workerprobe"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/buildinfo"
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -151,6 +152,7 @@ func Run(ctx context.Context, args []string, options Options) error {
 	if err != nil {
 		return err
 	}
+	agentConfig.CallbackTimeout = workerprobe.CallbackTimeout() // zero outside tests: the default applies
 	legAddr, err := netip.ParseAddrPort(*leg)
 	if err != nil {
 		return err
