@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Fail closed on topology or permission drift of small.yaml. No credentials, no AWS API."""
 from collections import Counter
+import contextlib
 import copy
 import importlib.util
+import io
+import json
 from pathlib import Path
 import re
 import sys
@@ -34,11 +37,14 @@ EXPECTED_TYPES = {
 }
 SECRET = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:model-AbCdEf'
 TOPIC = 'arn:aws:sns:us-east-1:123456789012:alerts'
+CARRIER = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:turn-GhIjKl'
+TURN = {'server': {'RELAIS_TURN_SHARED_SECRET': 'T' * 64}, 'cloudflare': {'CF_TURN_KEY_ID': 'I' * 32, 'CF_TURN_API_TOKEN': 'T' * 64}}
 MODEL = {'RELAIS_MODEL_API_KEY': 'K' * 64, 'RELAIS_MODEL_ENDPOINT': 'https://model.example'}
+WORKER = {'WorkerSecretArn': SECRET, 'WorkerAgent': 'model', 'WorkerArtifactURL': 'https://artifacts.example/worker', 'WorkerArtifactSHA256': 'a' * 64}
 # Each optional permission belongs to one choice of the owner.
 CHOICES = (
     {}, {'AlertEmail': 'owner@example.org'}, {'AlertTopicArn': TOPIC}, {'EnableSessionManager': 'true'},
-    {'WorkerSecretArn': SECRET, 'WorkerAgent': 'model', 'WorkerArtifactURL': 'https://artifacts.example/worker', 'WorkerArtifactSHA256': 'a' * 64},
+    WORKER, {'CarrierSecretArn': CARRIER, 'WorkerAgent': 'demo'}, {'CarrierSecretArn': CARRIER, 'CarrierServer': '203.0.113.7', **WORKER},
 )
 ANY = '0.0.0.0/0'
 # (direction, group, peer, protocol, first port, last port)
@@ -49,6 +55,19 @@ EXPECTED_RULES = {
     ('in', 'IngressGroup', 'MediaGroup', 'tcp', 24710, 24710), ('out', 'MediaGroup', 'IngressGroup', 'tcp', 24710, 24710),
     ('in', 'MediaGroup', 'IngressGroup', 'tcp', 24700, 24702), ('out', 'IngressGroup', 'MediaGroup', 'tcp', 24700, 24702),
 }
+# With the cold carrier only: the function worker reaches the TURN server and the relay.
+CARRIER_TYPES = {'AWS::EC2::SecurityGroupIngress': 1, 'AWS::EC2::SecurityGroupEgress': 2}
+
+
+def expected_rules(choice):
+    if 'CarrierSecretArn' not in choice:
+        return EXPECTED_RULES
+    turn = choice['CarrierServer'] + '/32' if 'CarrierServer' in choice else ANY
+    return EXPECTED_RULES | {
+        ('out', 'IngressGroup', turn, 'udp', 3478, 3478),
+        ('in', 'MediaGroup', 'IngressGroup', 'udp', 24781, 24781), ('out', 'IngressGroup', 'MediaGroup', 'udp', 24781, 24781)}
+
+
 BOOT = {'Effect': 'Allow', 'Action': ['cloudformation:DescribeStackResource', 'cloudformation:SignalResource'],
         'Resource': 'arn:aws:cloudformation:us-east-1:ACCOUNT:stack/relais-offline/*'}
 
@@ -73,6 +92,8 @@ def expected_statements(role, choice):
                 'ssmmessages:OpenControlChannel', 'ssmmessages:OpenDataChannel']},
             {'Effect': 'Allow', 'Action': 'ssm:UpdateInstanceInformation', 'Resource': 'arn:aws:ec2:us-east-1:ACCOUNT:instance/*',
              'Condition': {'StringEquals': {'aws:ResourceTag/Name': 'relais-offline-' + ('ingress' if ingress else 'media')}}}]
+    if ingress and 'CarrierSecretArn' in choice:
+        expected += [secrets(secret) for secret in (CARRIER, choice.get('WorkerSecretArn')) if secret]
     return expected
 
 
@@ -101,10 +122,10 @@ def rules(resources):
     return found
 
 
-def check_network(resources):
+def check_network(resources, choice):
     found = rules(resources)
-    assert len(found) == len(set(found)) and set(found) == EXPECTED_RULES, 'security group drift'
-    for port in {port for rule in EXPECTED_RULES for port in rule[4:]}:
+    assert len(found) == len(set(found)) and set(found) == expected_rules(choice), 'security group drift'
+    for port in {port for rule in found for port in rule[4:]}:
         assert not 32768 <= port <= 60999, 'port in the ephemeral range'
     addresses = {'IngressInterface': ('10.42.0.10', 'IngressGroup'), 'MediaInterface': ('10.42.0.20', 'MediaGroup')}
     for name, (address, group) in addresses.items():
@@ -160,9 +181,9 @@ def directives(files, path):
 
 def check_units(resources):
     metadata = resources['BootFiles']['Metadata']
-    assert set(metadata) == {'common', 'ingress', 'media'}
+    assert set(metadata) == {'common', 'ingress', 'media', 'worker', 'carrier'}
     reaches = set()
-    for role in ('ingress', 'media'):
+    for role in ('ingress', 'media', 'carrier'):
         for path in metadata[role]:
             if not path.endswith('.service'):
                 continue
@@ -173,10 +194,11 @@ def check_units(resources):
                 continue
             assert not denied, path
             reaches.add(Path(path).name)
+    assert metadata['worker'].keys() == {'/opt/relais/boot/model_settings.py'}
     assert reaches == {'relais-host@.service', 'relais-alerts.service'}, 'metadata access drift: ' + ', '.join(sorted(reaches))
     # A program reads the environment of every other program of its own user.
     users = {}
-    for role in ('ingress', 'media'):
+    for role in ('ingress', 'media', 'carrier'):
         for path in metadata[role]:
             if path.endswith('.service'):
                 service = directives(metadata[role], path)
@@ -190,14 +212,15 @@ def check_units(resources):
         'relais-control@.service': 'relais-control', 'relais-signal.service': 'relais-signal', 'relais-host@.service': 'relais-host',
         'relais-alerts.service': 'relais-alerts',
         'relais-idle-host.service': 'relais-idle-host', 'relais-poweroff.service': 'root', 'relais-relay@.service': 'relais',
-        'relais-relay-stop@.service': 'relais', 'relais-worker@.service': 'relais-worker'}, 'unit user drift'
+        'relais-relay-stop@.service': 'relais', 'relais-worker@.service': 'relais-worker',
+        'relais-function@.service': 'relais-function'}, 'unit user drift'
     start = directives(metadata['ingress'], '/etc/systemd/system/relais-host@.service')
     assert 'User=relais-host' in start and 'NoNewPrivileges=yes' in start
     for path, entry in metadata['ingress'].items():
         if path != '/etc/systemd/system/relais-host@.service' and path.endswith('.service'):
             assert 'User=relais-host' not in entry['content'].splitlines(), path
     # Only the start program and the alerts may ask the cloud for something after the first boot.
-    everything = {**metadata['common'], **metadata['ingress'], **metadata['media']}
+    everything = {path: entry for files in metadata.values() for path, entry in files.items()}
     commands = {(path, command) for path, entry in everything.items()
                 for command in re.findall(r"\baws[' ,]+(\w+)[' ,]+([\w-]+)", entry['content'])}
     assert commands == {('/usr/local/libexec/relais-start-host', ('ec2', 'start-instances')),
@@ -223,8 +246,21 @@ def check_settings(resources, choice):
     assert ingress['alertTopic'] == topic and 'alertTopic' not in media, 'alert destination'
     template = resources['BootFiles']['Metadata']['ingress']['/opt/relais/boot/store.conf']['content']
     model = MODEL if media['workerSecret'] else {}
-    files = {**prepare.ingress_files(ingress, 'M' * 64, 'S' * 64, template), **prepare.media_files(media, 'M' * 64, model)}
-    assert set(files) == {
+    carrier = ingress['carrier']  # None is no key at all in a stack.
+    assert (ingress['files'], media['files']) == (
+        ['common', 'ingress'] + ['worker', 'carrier'] * bool(carrier), ['common', 'media', 'worker']), 'files of a host'
+    turn = {}
+    if 'CarrierSecretArn' in choice:
+        # The function worker is the media host's worker program, with the same settings.
+        assert carrier == {'secret': CARRIER, 'server': choice.get('CarrierServer', ''), **{key: media[key] for key in (
+            'publicAddress', 'workerURL', 'workerSHA256', 'workerAgent', 'workerSecret')}}, 'function worker'
+        turn = TURN['server' if carrier['server'] else 'cloudflare']
+    else:
+        assert carrier is None and media['relaySlot'] is None, 'carrier without the choice'
+    files = {**prepare.ingress_files(ingress, 'M' * 64, 'S' * 64, template, turn, model if carrier else {}),
+             **prepare.media_files(media, 'M' * 64, model)}
+    # The carrier adds one file, and changes only the settings of control and the relay.
+    assert set(files) == ({'function.conf'} if carrier else set()) | {
         'store.conf', 'control.conf', 'activation.conf', 'signal.conf', 'start-host.conf', 'alerts.conf', 'idle-host.conf',
         'relay-slots/default.conf', 'relays/a.conf', 'relays/b.conf', 'workers/w1.conf', 'workers/w2.conf'}
 
@@ -232,13 +268,15 @@ def check_settings(resources, choice):
     derived = {label: prepare.derive('M' * 64, label)
                for label in ('snapshot', 'registration', *('store/' + user for user in prepare.STORE_USERS))}
     assert len(set(derived.values())) == len(derived)
-    known = {**derived, 'signal': 'S' * 64, 'media': 'M' * 64, 'model': 'K' * 64}
+    known = {**derived, 'signal': 'S' * 64, 'media': 'M' * 64, 'model': 'K' * 64, 'turn': 'T' * 64}
     model_key = {'model'} if model else set()
     holds = {name: {label for label, value in known.items() if value in text} for name, text in files.items()}
     assert holds == {
+        # This program reads media from the internet on control's host.
+        **({'function.conf': {'store/function', 'snapshot', 'registration'} | model_key} if carrier else {}),
         'store.conf': set(), 'start-host.conf': set(), 'signal.conf': {'signal'}, 'activation.conf': {'store/wake'},
         'alerts.conf': {'store/alerts'},
-        'control.conf': {'store/control', 'snapshot', 'registration'}, 'idle-host.conf': {'store/idle-host'},
+        'control.conf': {'store/control', 'snapshot', 'registration'} | ({'turn'} if carrier else set()), 'idle-host.conf': {'store/idle-host'},
         'relay-slots/default.conf': {'store/relay-stop'}, 'relays/a.conf': {'store/relay'}, 'relays/b.conf': {'store/relay'},
         'workers/w1.conf': {'store/worker', 'snapshot', 'registration'} | model_key,
         'workers/w2.conf': {'store/worker', 'snapshot', 'registration'} | model_key}, holds
@@ -251,7 +289,8 @@ def check_settings(resources, choice):
     assert options == ['bind 127.0.0.1 10.42.0.10', 'port 24720', 'dir /var/lib/relais-store', 'save ""', 'appendonly yes',
                        'appendfsync always', 'no-appendfsync-on-rewrite no', 'maxmemory-policy noeviction']
     users = {line.split()[1]: line.split()[2:] for line in lines if line.startswith('user ')}
-    assert users.pop('default') == ['off'] and set(users) == set(prepare.STORE_USERS)
+    assert users.pop('default') == ['off'] and set(users) == {
+        'control', 'worker', 'relay', 'relay-stop', 'idle-host', 'wake', 'alerts', *(['function'] if carrier else [])}, 'store users'
     # These need very little.
     wake = 'relais:small:control:{control}:wake'
     assert users['idle-host'][2:] == ['-@all', '+ping', '+hmget', '%R~' + wake], 'idle-host store access'
@@ -269,16 +308,32 @@ def check_settings(resources, choice):
     control, signal, worker, relay = (settings(files[name]) for name in (
         'control.conf', 'signal.conf', 'workers/w1.conf', 'relays/a.conf'))
     second = settings(files['workers/w2.conf'])
+    provider = '-cold-carrier-server=203.0.113.7:3478' if 'CarrierServer' in choice else '-cold-carrier-provider=cloudflare'
+    # Without the carrier, control gives calls to a relay without a name, and a relay with one refuses them.
     assert control['RELAIS_CONTROL_FLAGS'].split() == [
-        '-idle-quiet-interval=60s', '-http=10.42.0.10:24710', '-relay=http://10.42.0.20:24700',
-        '-worker=w1=http://10.42.0.20:24701', '-worker=w2=http://10.42.0.20:24702']
+        '-idle-quiet-interval=60s', '-http=10.42.0.10:24710', '-relay=' + 'default=' * bool(carrier) + 'http://10.42.0.20:24700',
+        '-worker=w1=http://10.42.0.20:24701', '-worker=w2=http://10.42.0.20:24702'] + [
+        '-cold-carrier-worker=function', '-cold-carrier-unit=relais-function@', '-cold-carrier-max-calls=4',
+        '-cold-carrier-max-lifetime=15m', provider] * bool(carrier), 'control flags'
+    assert {key: control[key] for key in turn} == turn
     assert signal['RELAIS_SIGNAL_FLAGS'] == '-listen=10.42.0.10:443 -control=http://10.42.0.10:24710'
     assert relay['RELAIS_RELAY_MEDIA'] == '10.42.0.20:24780' and relay['RELAIS_RELAY_HTTP'] == '10.42.0.20:24700'
-    assert relay['RELAIS_RELAY_ROLE'] == '-advertise-media=MediaAddress.PublicIp:24780'
+    slot = '-relay-slot=default ' * bool(carrier)
+    assert (relay['RELAIS_RELAY_ROLE'], settings(files['relays/b.conf'])['RELAIS_RELAY_ROLE']) == (
+        slot + '-advertise-media=MediaAddress.PublicIp:24780', slot + '-standby -advertise-media=MediaAddress.PublicIp:24780'), 'relay role'
     assert (worker['RELAIS_WORKER_HTTP'], second['RELAIS_WORKER_HTTP']) == ('10.42.0.20:24701', '10.42.0.20:24702')
     assert worker['RELAIS_WORKER_MEDIA'] != second['RELAIS_WORKER_MEDIA']
-    flags = '-agent=model -agent-split-checkpoints' if model else '-agent=echo'
+    flags = f"-agent={choice.get('WorkerAgent', 'echo')}" + ' -agent-split-checkpoints' * bool(model)
     assert worker['RELAIS_WORKER_FLAGS'] == second['RELAIS_WORKER_FLAGS'] == flags
+    if carrier:
+        function = settings(files['function.conf'])
+        for other in (worker, second):
+            # It has no HTTP address: it dials control.
+            same = {key: value for key, value in other.items() if key not in ('RELAIS_WORKER_HTTP', 'RELAIS_WORKER_FLAGS')}
+            assert function == {**same, 'RELAIS_WORKER_MEDIA': '10.42.0.10:0', 'RELAIS_FUNCTION_FLAGS': flags,
+                                'RELAIS_REDIS_USERNAME': 'function', 'RELAIS_REDIS_PASSWORD': derived['store/function']}, 'function settings'
+        unit = resources['BootFiles']['Metadata']['carrier']['/etc/systemd/system/relais-function@.service']['content']
+        assert ' -function-lifetime=15m ' in unit, 'function lifetime'
     alerts = settings(files['alerts.conf'])
     assert alerts['RELAIS_MEDIA_HTTP'] == '10.42.0.20:24700 10.42.0.20:24701 10.42.0.20:24702'
     # A normal idle stop takes about 14 minutes: 60 s, checks of 3 minutes and the linger time.
@@ -306,11 +361,12 @@ def check(template):
     for architecture, choice in ((a, c) for a in ('arm64', 'x86_64') for c in CHOICES):
         resources = resolve(template, architecture=architecture, DomainName='calls.example.org', **choice)
         mail = {'AWS::SNS::Topic': 1, 'AWS::SNS::Subscription': 1} if 'AlertEmail' in choice else {}
-        assert dict(Counter(r['Type'] for r in resources.values())) == {**EXPECTED_TYPES, **mail}, 'resource inventory drift'
+        carrier = CARRIER_TYPES if 'CarrierSecretArn' in choice else {}
+        assert Counter(r['Type'] for r in resources.values()) == Counter(EXPECTED_TYPES) + Counter(mail) + Counter(carrier), 'resource inventory drift'
         if mail:
             assert resources['AlertEmailSubscription']['Properties'] == {
                 'TopicArn': 'AlertTopic', 'Protocol': 'email', 'Endpoint': choice['AlertEmail']}, 'alert subscription'
-        check_network(resources)
+        check_network(resources, choice)
         check_permissions(resources, choice)
         check_hosts(resources)
         check_units(resources)
@@ -325,12 +381,17 @@ def check_parameters(template):
         ('DomainName', ['calls.example.org', 'a.b-c.example'], ['', 'localhost', 'Calls.example.org', '10.0.0.1', 'a b.org', '*.example.org', 'x.org -cert=y']),
         ('IngressInstanceType', ['', 't4g.small', 'u-3tb1.metal'], ['t4g', 'x y.z']),
         ('MediaInstanceType', ['', 'm7g.large'], ['m7g', 'x y.z']),
+        ('CarrierSecretArn', ['', CARRIER], [TOPIC, '*']),
+        ('CarrierServer', ['', '203.0.113.7'], ['turn.example.org', '203.0.113.7:3478', '203.0.113.0/24', '::1']),
     ):
         pattern = parameters[name]['AllowedPattern']
         assert all(re.fullmatch(pattern, value) for value in valid), name
         assert not any(re.fullmatch(pattern, value) for value in invalid), name
     for choice, reason in (({'WorkerArtifactURL': 'https://artifacts.example/worker'}, 'together'), ({'WorkerArtifactSHA256': 'a' * 64}, 'together'),
-                           ({'AlertEmail': 'owner@example.org', 'AlertTopicArn': TOPIC}, 'not both')):
+                           ({'AlertEmail': 'owner@example.org', 'AlertTopicArn': TOPIC}, 'not both'),
+                           ({'CarrierServer': '203.0.113.7'}, 'needs CarrierSecretArn'),
+                           ({'CarrierSecretArn': SECRET, 'WorkerSecretArn': SECRET}, 'two secrets'),
+                           ({'CarrierSecretArn': CARRIER, 'ReleaseVersion': '0.9.0'}, 'needs release 0.10.0')):
         try:
             resolve(template, **choice)
         except ValueError as error:
@@ -342,9 +403,22 @@ def check_parameters(template):
         assert (resources['IngressHost']['Properties']['InstanceType'], resources['MediaHost']['Properties']['InstanceType']) == (ingress, media)
         resources = resolve(template, architecture=architecture, IngressInstanceType='c7g.large', MediaInstanceType='c7g.xlarge')
         assert (resources['IngressHost']['Properties']['InstanceType'], resources['MediaHost']['Properties']['InstanceType']) == ('c7g.large', 'c7g.xlarge')
+    resolve(template, ReleaseVersion='0.9.0')
+    for kind, name in (('server', '203.0.113.7'), ('cloudflare', '')):
+        assert prepare.carrier_settings({'server': name}, json.dumps(TURN[kind])) == TURN[kind]
+        twice = json.dumps(TURN[kind])[:-1] + ', ' + json.dumps(TURN[kind])[1:]
+        for refused in (twice, *map(json.dumps, (
+                TURN['cloudflare' if name else 'server'], {**TURN['server'], **TURN['cloudflare']}, {**TURN[kind], 'RELAIS_REDIS_ADDR': 'x'},
+                dict.fromkeys(TURN[kind], ''), dict.fromkeys(TURN[kind], 'a b'), dict.fromkeys(TURN[kind], 1), {}, []))):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    prepare.carrier_settings({'server': name}, refused)
+            except ValueError:
+                continue
+            raise SystemExit(f'the {kind} carrier accepts another secret')
     for choice, expected in (('release', None), ('log', 'log'), ('off', 'off')):
         node = resolve(template, FailureReport=choice)['IngressHost']['Metadata']
-        control = settings(prepare.ingress_files(node, 'M' * 64, 'S' * 64, '')['control.conf'])
+        control = settings(prepare.ingress_files(node, 'M' * 64, 'S' * 64, '', {}, {})['control.conf'])
         assert control.get('RELAIS_FAILURE_REPORT') == expected
 
 
@@ -427,6 +501,21 @@ def check_refusals(template):
         'agent name with flags': ('parameter drift', parameter('WorkerAgent', AllowedPattern='.*')),
         'worker without HTTPS': ('parameter drift', parameter('WorkerArtifactURL', AllowedPattern='.*')),
         'any digest value': ('parameter drift', parameter('WorkerArtifactSHA256', AllowedPattern='.*')),
+        'TURN from every port': ('security group', assign('CarrierTurnEgress', 'Properties', 'FromPort', value=1024)),
+        'TURN without the carrier': ('inventory', lambda t: t['Resources']['CarrierTurnEgress'].pop('Condition')),
+        'own TURN server and every other one': ('security group', assign('CarrierTurnEgress', 'Properties', 'CidrIp', value=ANY)),
+        'public relay leg': ('security group', assign('CarrierLegIngress', 'Properties', value={
+            'GroupId': {'Ref': 'MediaGroup'}, 'CidrIp': ANY, 'IpProtocol': 'udp', 'FromPort': 24781, 'ToPort': 24781})),
+        'media host reads the TURN key': ('permission', lambda t: statements(t, 'MediaRole').append(statements(t, 'IngressRole')[6])),
+        'ingress host reads every carrier secret': ('permission', assign(
+            'IngressRole', 'Properties', 'Policies', 0, 'PolicyDocument', 'Statement', 6, 'Fn::If', 1, 'Resource', value='*')),
+        'worker secret without the carrier': ('permission', assign(
+            'IngressRole', 'Properties', 'Policies', 0, 'PolicyDocument', 'Statement', 7, 'Fn::If', 0, value='WorkerSecret')),
+        'function runs as control': ('unit user', unit('carrier', 'relais-function@.service', 'User=relais-function', 'User=relais-control')),
+        'function reaches metadata': ('metadata access', unit(
+            'carrier', 'relais-function@.service.d/no-metadata.conf', 'IPAddressDeny=169.254.169.254/32\n', '')),
+        'function runs another agent': ('function worker', assign('IngressHost', 'Metadata', 'carrier', 'Fn::If', 1, 'workerAgent', value='echo')),
+        'relay name without the carrier': ('carrier without', assign('MediaHost', 'Metadata', 'relaySlot', value='default')),
         'any secret value': ('parameter drift', parameter('WorkerSecretArn', AllowedPattern='.*')),
         'worker without a digest': ('rule drift', lambda t: t['Rules'].pop('WorkerArtifactPair')),
         'two alert destinations': ('rule drift', lambda t: t['Rules'].pop('OneAlertDestination')),

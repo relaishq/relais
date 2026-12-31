@@ -151,12 +151,13 @@ type carrierCall struct {
 
 func startCarrierHosts(t *testing.T) *carrierHosts {
 	t.Helper()
-	return startCarrierHostsWith(t, startCarrierTURN(t, carrierSecret))
+	return startCarrierHostsWith(t, nil, startCarrierTURN(t, carrierSecret))
 }
 
-func startCarrierHostsWith(t *testing.T, turn *carrierTURN) *carrierHosts {
+// startCarrierHostsWith takes the rules of startTwoHostsWith.
+func startCarrierHostsWith(t *testing.T, rules func(prefix string) map[string][]string, turn *carrierTURN) *carrierHosts {
 	t.Helper()
-	h := &carrierHosts{twoHosts: startTwoHostsWith(t, nil, turn), turn: turn, release: make(chan struct{}),
+	h := &carrierHosts{twoHosts: startTwoHostsWith(t, rules, turn), turn: turn, release: make(chan struct{}),
 		options: callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true}}
 	t.Cleanup(func() {
 		if !t.Failed() {
@@ -220,7 +221,7 @@ func (h *carrierHosts) boot(t *testing.T) {
 	t.Helper()
 	h.requireMachine(machineBooting, 20*time.Second)
 	require.Eventually(t, func() bool {
-		cutoff, _ := h.admin.HGet(h.ctx, h.prefix+"control:{control}", "record:relay-cutoff:r1").Uint64()
+		cutoff, _ := h.admin.HGet(h.ctx, h.prefix+"control:{control}", "record:relay-cutoff:"+h.slot).Uint64()
 		return cutoff >= h.stopped
 	}, 20*time.Second, 50*time.Millisecond, "control did not cut off the stopped relay")
 	select {
@@ -281,7 +282,7 @@ func (h *carrierHosts) requireIdle(t *testing.T, c *carrierCall, ended time.Time
 		require.Zero(t, h.admin.HLen(h.ctx, h.prefix+"control:{control}:"+left).Val(), left)
 	}
 	require.Equal(t, []string{"relais-control activate", "relais-signal"}, deploymentProcesses(t, h.dir))
-	lease, err := h.store.GetRelay(h.ctx, "r1")
+	lease, err := h.store.GetRelay(h.ctx, h.slot)
 	require.NoError(t, err)
 	require.Greater(t, lease.Epoch, h.stopped)
 	h.stopped = lease.Epoch

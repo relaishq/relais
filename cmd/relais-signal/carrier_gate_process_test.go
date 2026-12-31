@@ -537,7 +537,7 @@ func TestCarrierGateSilentServer(t *testing.T) {
 }
 
 func testCarrierFailure(t *testing.T, turn *carrierTURN, reason string) {
-	h := startCarrierHostsWith(t, turn)
+	h := startCarrierHostsWith(t, nil, turn)
 	h.stopFunctions(t)
 	answer := h.dialHost(t)
 	waiting := "cold call has no carrier and waits for the media host"

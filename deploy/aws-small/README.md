@@ -41,7 +41,8 @@ time does not wait for a boot.
 1. Choose a release newer than v0.8.0. Older ones lack the programs that this
    template starts, and signaling needs the `-acme-domain` flag. The template
    refuses an older number, and each host checks the programs before it starts any.
-   v0.9.0 is the first such release.
+   v0.9.0 is the first such release. The [cold carrier](#cold-carrier) needs v0.10.0 or
+   later.
 2. Verify the SHA-256 of that release's Linux archive for your architecture, and
    select a reviewed standard AL2023 AMI for the same architecture. It must be release
    2023.6.20250203 or later: an older one has no Valkey package.
@@ -77,6 +78,7 @@ time does not wait for a boot.
 | `IngressInstanceType`, `MediaInstanceType` | By architecture | The two instance types |
 | `WorkerArtifactURL`, `WorkerArtifactSHA256`, `WorkerAgent`, `WorkerSecretArn` | The `echo` agent of the release | [Your own worker](#custom-worker) |
 | `AlertEmail` or `AlertTopicArn` | Empty: no alerts | [Alerts by mail](#alerts) |
+| `CarrierSecretArn`, `CarrierServer` | Empty: off | Experimental: the first call starts on a TURN server and [does not wait for the boot](#cold-carrier) |
 | `EnableSessionManager` | `false` | `true` permits a [shell](#shell-access) on both hosts |
 | `FailureReport` | `release` | `log` or `off` changes [failure reports](../aws/README.md#failure-reporting). The default does what the release does by itself |
 
@@ -86,6 +88,77 @@ A call after an idle time waits for the start of the media host. Until then the
 caller gets 503. It must repeat the identical create with the same
 `Relais-Request-ID` until it gets another status. The ID expires after 60 s. See
 [caller during a boot](../../docs/dev/session-store.md#media-host-that-can-be-off).
+
+## Cold carrier
+
+**Experimental, off by default, and NOT-RUN on AWS.** With it, a caller does not wait for
+the media host. The ingress host starts a small worker for the call at once. Caller and
+worker meet on a TURN server, a public service that forwards media. When the media host is
+up, the call moves there, and the small worker ends.
+
+**Turn it on**
+
+1. Get a TURN key. Example: in the Cloudflare dashboard, open **Realtime**, then **TURN
+   Server**, and create a key. Cloudflare shows its secret only once. Check their terms:
+   they must allow your use. The media of the first seconds passes through this provider,
+   and it can bill the traffic.
+2. Create a secret in Secrets Manager, in the region of the stack, with exactly this JSON:
+
+   ```json
+   {"CF_TURN_KEY_ID": "KEY_ID", "CF_TURN_API_TOKEN": "SECRET"}
+   ```
+   Use the default encryption key `aws/secretsmanager`. The stack cannot read a secret
+   under your own KMS key. Do not use the secret of your worker here.
+3. Create the stack with the ARN of that secret in `CarrierSecretArn`.
+
+The secret stays yours. The stack does not delete it, and AWS bills it until you do.
+
+For a TURN server of your own, set `CarrierServer` to its IPv4 address. It must listen on
+UDP port 3478 and take credentials from a shared secret, as coturn does with
+`use-auth-secret`. The JSON is then `{"RELAIS_TURN_SHARED_SECRET": "SECRET"}`. With other
+names in the JSON, or the names of both kinds, the ingress host refuses to start and the
+stack is not created.
+
+**Which calls use it.** The caller must ask for it, and must have a public IPv4 address
+or a NAT: see [cold call fallback](../../docs/api_reference.md#cold-call-fallback).
+`relais-load check` does not ask. All these calls still [wait for the media host](#the-first-call-waits):
+
+- a call that does not ask for the carrier
+- a fifth call while four calls are on it
+- a call for which the provider refuses the key or does not answer
+- the first call of a new stack with another agent than `echo`: control must first learn
+  which agent the media host runs
+- **every call to a [model bridge](../aws/README.md#run-a-model-bridge-worker) or to a
+  remote or Python agent.** They do not run on the carrier. Leave `CarrierSecretArn` empty
+  for them, because your model key would be on the ingress host without use.
+
+**When the caller cannot reach the TURN server.** The call ends with the reason
+`cold_path_unreachable`. The caller must then make a new call: a new offer, a new request ID and the header
+`Relais-Cold-Carrier: off`. The new call waits for the media host. The
+[API reference](../../docs/api_reference.md#cold-call-fallback) has the steps.
+
+A Go agent in [your own worker](#custom-worker) can use the carrier. The ingress host then
+installs the same program and gives it the same agent name and model settings. Build it
+from the same Relais release as `ReleaseVersion`.
+
+**The risk.** A program that reads media from the internet now runs on the host that is
+always on, beside control and the store. It has its own Linux user and store user, and
+memory limits. It cannot read the TURN key, the bearer token or the cloud credentials of the
+host. If someone takes it over, it can still read call state and the settings of your
+agent, also a model key, use the private HTTP of control, and open connections to the
+internet. These limits make an attack harder. They are not a separate machine.
+
+**Limits**
+
+- A call can use 192 MiB of memory at most. The four calls share 640 MiB. When all four
+  are big, a call can end below 192 MiB. `echo` needs less. Measure your own agent.
+- A call ends if its small worker fails while the call still uses the TURN server. It also ends if the media host is
+  not up 14 minutes after the start.
+- To change the TURN key, change the secret, open a [shell](#shell-access) on the ingress
+  host and run `sudo python3 /opt/relais/boot/prepare.py`. Control uses it from its next
+  start, after an idle stop. Without a shell, create a new stack.
+
+[ADR 0018](../../docs/adr/0018-turn-cold-carrier.md) has the design.
 
 ## Alerts
 
@@ -149,14 +222,19 @@ These points differ:
   store and control do not exist yet. **So place a test call after creation.** An agent
   name that your worker does not register, or a model setting that it refuses, shows only then:
   the workers start again and again, and calls fail.
+- **The installation starts your program as root**, with `-h`, to read its flags. With the
+  [cold carrier](#cold-carrier) it does so on both hosts. So use only a program that you
+  trust. Later it runs as its own user.
 - **The secret stays on the disk.** Only the role of the media host can read that one
   secret, and only the settings files of the two workers get its values
   (`/etc/relais/workers`, root, mode 0600, on the encrypted disk). A later boot uses
-  these files and needs neither the URL nor the secret.
+  these files and needs neither the URL nor the secret. With the [cold carrier](#cold-carrier),
+  the role of the ingress host can read it too, and `/etc/relais/function.conf` there has
+  the same values.
 
 | Change | What you do |
 |---|---|
-| Another value in the same secret, such as a new key | Change the secret. While the media host is on, open a [shell](#shell-access) there and run `sudo python3 /opt/relais/boot/prepare.py`. Workers that start after that use the new value, at the latest after the next idle stop. Keep the old key valid until then. Without a shell, [create a new stack](#new-release-image-or-worker) |
+| Another value in the same secret, such as a new key | Change the secret. While the media host is on, open a [shell](#shell-access) there and run `sudo python3 /opt/relais/boot/prepare.py`. Workers that start after that use the new value, at the latest after the next idle stop. Keep the old key valid until then. With the [cold carrier](#cold-carrier), run the command on the ingress host too. Without a shell, [create a new stack](#new-release-image-or-worker) |
 | Another executable, agent name or secret | [Create a new stack](#new-release-image-or-worker) |
 
 ## Shell access
@@ -171,7 +249,8 @@ host, and it accepts a session only while it is on.
 
 - One program requests the start of the media host. The role of the ingress host may
   start only that instance, may read both secrets of the stack and, with alerts, may
-  publish to that one topic. No role may stop an instance.
+  publish to that one topic. With the [cold carrier](#cold-carrier) it may also read your
+  TURN secret and your worker secret. No role may stop an instance.
 - Two programs can reach the instance metadata service, which hands out the credentials
   of the role: the start program and the alerts. Every other Relais service is refused.
 - Every program has its own store user. The relay and the workers run as different
@@ -192,7 +271,7 @@ regularly for a newer image, because the hosts install no security updates by th
 4. Place a test call. Calls that run on the old stack continue, but a hang-up request now goes
    to the new stack. Wait until the calls on the old stack have ended and the TTL has passed.
 5. [Delete the old stack](#delete-the-stack), without steps 1 and 2: the A record already
-   points at the new one. Keep a worker secret or a topic of yours that the new stack uses.
+   points at the new one. Keep a secret or a topic of yours that the new stack uses.
    The topic that `AlertEmail` creates belongs to its stack and is deleted with it, so give
    the new stack its own `AlertEmail`.
 
@@ -261,8 +340,8 @@ Create a new stack instead.
    tokens of your callers.
 3. Delete the stack. This deletes both hosts with their disks, the addresses, the store and
    the two secrets.
-4. Delete what you made yourself and no other stack uses: the secret for your worker, your own
-   topic, and volumes that an earlier replacement of the disk left.
+4. Delete what you made yourself and no other stack uses: the secret for your worker, your
+   TURN secret, your own topic, and volumes that an earlier replacement of the disk left.
 
 ## Limits
 

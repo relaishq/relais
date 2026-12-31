@@ -262,9 +262,13 @@ start the media host, connect with returned media and end in a poweroff request.
 These boots have no archive, package or secret source. The rounds are the same code
 as in the `systemd idle stop` job. The media host runs a custom worker: the release's
 program with another digest, from a local HTTPS server and with model settings.
-At the end both alerts must start and end with short limits: the fake cloud first refuses
+Then both alerts must start and end with short limits: the fake cloud first refuses
 every start of the media host, and later nothing powers the host off. Its address then
-drops packets while it is off.
+drops packets while it is off. At the end both hosts boot again as a new deployment with
+the cold carrier. `TestCarrierFunctionUnit` makes four calls on a TURN server in the test
+program and a fifth that must wait for the media host, and kills control with SIGKILL. The
+four function processes must keep their calls until the media host has them. The function's
+user must not read control's settings, and only control may have the TURN secret.
 
 The `chrome-relay-change` job runs `TestChromeRelayChange` on main, nightly
 and manual runs. It uses the Chrome already supplied by `ubuntu-24.04`,
