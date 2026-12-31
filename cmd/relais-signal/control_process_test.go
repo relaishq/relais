@@ -20,6 +20,7 @@ import (
 	"github.com/relaishq/relais/internal/privateapi"
 	"github.com/relaishq/relais/internal/processrun"
 	"github.com/relaishq/relais/internal/redistestenv"
+	"github.com/relaishq/relais/internal/workerprobe"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -62,6 +63,7 @@ func TestControlWorkerProcess(t *testing.T) {
 	if marker == 0 {
 		t.Fatal("missing worker args")
 	}
+	workerprobe.SetCallbackTimeout(500 * time.Millisecond)
 	err := workerapp.Run(ctx, os.Args[marker:], workerapp.Options{DefaultAgent: "control-process/v1", Agents: []workerapp.Registration{{Name: "control-process/v1", Factory: func(agent.FactoryArgs) agent.Agent { return &processControlAgent{} }}}})
 	require.NoError(t, err)
 }

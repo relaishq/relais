@@ -23,6 +23,7 @@ import (
 
 	"github.com/relaishq/relais/internal/clusterprocess"
 	"github.com/relaishq/relais/internal/redistestenv"
+	"github.com/relaishq/relais/internal/workerprobe"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
@@ -145,6 +146,7 @@ func TestDrainProcessWorker(t *testing.T) {
 			return nil
 		}
 	}
+	workerprobe.SetCallbackTimeout(500 * time.Millisecond)
 	workerapp.Main(workerapp.Options{DefaultAgent: reg.Name, Agents: []workerapp.Registration{reg}})
 }
 
