@@ -37,6 +37,7 @@ type carrierTURN struct {
 	server          *turn.Server
 	addr            string
 	created, closed atomic.Int32
+	provider        bool // a real provider instead, which nobody can ask for its allocations
 }
 
 var callerIP = net.IPv4(8, 8, 8, 8)
@@ -110,17 +111,24 @@ type publicCandidate struct{ base http.RoundTripper }
 var hostCandidate = regexp.MustCompile(`a=candidate:\S+ 1 udp \d+ 127\.0\.0\.1 (\d+) typ host[^\r\n]*\r\n`)
 
 func (p publicCandidate) RoundTrip(r *http.Request) (*http.Response, error) {
+	return withOffer(p.base, r, func(offer []byte) []byte {
+		return hostCandidate.ReplaceAll(offer, []byte("${0}a=candidate:77 1 udp 1694498815 "+callerIP.String()+" ${1} typ srflx raddr 127.0.0.1 rport ${1}\r\n"))
+	})
+}
+
+// withOffer sends a request. When it has an offer, rewrite changes it.
+func withOffer(base http.RoundTripper, r *http.Request, rewrite func([]byte) []byte) (*http.Response, error) {
 	if r.Method != http.MethodPost || r.URL.Path != "/calls" && !strings.HasSuffix(r.URL.Path, "/ice-restart") {
-		return p.base.RoundTrip(r)
+		return base.RoundTrip(r)
 	}
 	offer, err := io.ReadAll(r.Body)
 	if err != nil {
 		return nil, err
 	}
-	offer = hostCandidate.ReplaceAll(offer, []byte("${0}a=candidate:77 1 udp 1694498815 "+callerIP.String()+" ${1} typ srflx raddr 127.0.0.1 rport ${1}\r\n"))
+	offer = rewrite(offer)
 	r = r.Clone(r.Context())
 	r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(offer)), int64(len(offer))
-	return p.base.RoundTrip(r)
+	return base.RoundTrip(r)
 }
 
 // carrierHosts is the two-host layout with a cold carrier. The media host is off
@@ -136,6 +144,8 @@ type carrierHosts struct {
 	hosted  int    // the dialed calls that never had an allocation
 	booted  int    // boots that a test let go on
 	stopped uint64 // tenure of the relay that the last idle stop ended
+	// scrub takes out of a failure's text what the test must not log.
+	scrub func(string) string
 }
 
 // carrierCall is one call, with the time that each step took: until it
@@ -158,6 +168,7 @@ func startCarrierHosts(t *testing.T) *carrierHosts {
 func startCarrierHostsWith(t *testing.T, rules func(prefix string) map[string][]string, turn *carrierTURN) *carrierHosts {
 	t.Helper()
 	h := &carrierHosts{twoHosts: startTwoHostsWith(t, rules, turn), turn: turn, release: make(chan struct{}),
+		scrub:   func(text string) string { return text },
 		options: callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true}}
 	t.Cleanup(func() {
 		if !t.Failed() {
@@ -166,7 +177,7 @@ func startCarrierHostsWith(t *testing.T, rules func(prefix string) map[string][]
 		logs, _ := filepath.Glob(filepath.Join(h.dir, "*.log"))
 		for _, name := range logs {
 			text, _ := os.ReadFile(name)
-			t.Logf("%s:\n%s", filepath.Base(name), text)
+			t.Logf("%s:\n%s", filepath.Base(name), h.scrub(string(text)))
 		}
 	})
 	h.beforeBoot = func() {
@@ -200,7 +211,9 @@ func (h *carrierHosts) connect(t *testing.T) *carrierCall {
 	c := &carrierCall{started: time.Now()}
 	call, err := h.harness.Dial(h.ctx, h.options)
 	c.Call, c.attempts = call, h.calls.take()
-	require.NoError(t, err, "%+v", c.attempts)
+	if err != nil {
+		t.Fatal(h.scrub(fmt.Sprintf("%v: %+v", err, c.attempts)))
+	}
 	c.id, c.connected = call.SessionID(), time.Since(c.started)
 	h.dialed++
 	require.True(t, sessionstore.IsCarrierCall(c.id))
@@ -211,8 +224,22 @@ func (h *carrierHosts) connect(t *testing.T) *carrierCall {
 // requireOneAllocation is for a call on the carrier.
 func (h *carrierHosts) requireOneAllocation(t *testing.T) {
 	t.Helper()
+	if h.turn.provider {
+		return
+	}
 	require.EqualValues(t, h.dialed-h.hosted, h.turn.created.Load(), "one allocation for each call")
 	require.Equal(t, 1, h.turn.server.AllocationCount())
+}
+
+// released reports that no allocation is left. A provider has no such answer.
+// There it is control's record of this call: the worker closed its allocation. It
+// is no proof that the provider ended it.
+func (h *carrierHosts) released(call sessionstore.CarrierRecord) bool {
+	if h.turn.provider {
+		return call.Release == sessionstore.CarrierReleased
+	}
+	// The server forgets an allocation before it closes the socket.
+	return h.turn.server.AllocationCount() == 0 && h.turn.closed.Load() == int32(h.dialed-h.hosted)
 }
 
 // boot lets the media host start. It stays off until control has cut off the
@@ -249,13 +276,12 @@ func (h *carrierHosts) send(t *testing.T, c *carrierCall) (stop func()) {
 func (h *carrierHosts) requireMoved(t *testing.T, c *carrierCall) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		_, at, err := h.store.Carrier(h.ctx, c.id)
+		call, at, err := h.store.Carrier(h.ctx, c.id)
 		if err != nil || at.Slot != h.slot || at.Pending != "" {
 			return false
 		}
 		lease, err := h.store.Get(h.ctx, c.id)
-		// The server forgets an allocation before it closes the socket.
-		return err == nil && slices.Contains(h.hostWorkers, lease.Worker.Name) && h.turn.server.AllocationCount() == 0 && h.turn.closed.Load() == int32(h.dialed-h.hosted)
+		return err == nil && slices.Contains(h.hostWorkers, lease.Worker.Name) && h.released(call)
 	}, 45*time.Second, 50*time.Millisecond, "the call did not reach the media host and release its allocation")
 	c.moved = time.Since(c.started)
 }
@@ -297,8 +323,10 @@ func (h *carrierHosts) requireIdle(t *testing.T, c *carrierCall, ended time.Time
 	}
 	_, boots := h.state()
 	require.Equal(t, h.booted, boots)
-	require.EqualValues(t, h.dialed-h.hosted, h.turn.created.Load(), "one allocation for each call")
-	require.EqualValues(t, h.dialed-h.hosted, h.turn.closed.Load(), "an allocation is open")
+	if !h.turn.provider {
+		require.EqualValues(t, h.dialed-h.hosted, h.turn.created.Load(), "one allocation for each call")
+		require.EqualValues(t, h.dialed-h.hosted, h.turn.closed.Load(), "an allocation is open")
+	}
 	if h.turn.server != nil {
 		require.Zero(t, h.turn.server.AllocationCount())
 	}

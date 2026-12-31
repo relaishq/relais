@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,12 +12,12 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/pion/stun/v4"
+	"github.com/relaishq/relais/internal/turnprovider"
 	"github.com/relaishq/relais/pkg/mediaworker"
 )
 
@@ -37,41 +36,11 @@ func loadProvider(base, path string) (provider, error) {
 			return provider{}, errors.New("custom provider must be a loopback HTTP origin")
 		}
 	}
-	f, err := os.Open(path)
+	key, token, err := turnprovider.KeyFile(path)
 	if err != nil {
-		return provider{}, errors.New("cannot open provider key file")
+		return provider{}, err
 	}
-	defer f.Close()
-	p := provider{base: base}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		key, v, ok := strings.Cut(strings.TrimPrefix(line, "export "), "=")
-		if !ok {
-			continue
-		}
-		var dst *string
-		switch strings.TrimSpace(key) {
-		case "CF_TURN_KEY_ID":
-			dst = &p.key
-		case "CF_TURN_API_TOKEN":
-			dst = &p.token
-		default:
-			continue
-		}
-		v = strings.TrimSpace(v)
-		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[0] == v[len(v)-1] {
-			v = v[1 : len(v)-1]
-		}
-		if *dst != "" || v == "" || strings.ContainsAny(v, " \t\r\n") {
-			return provider{}, errors.New("invalid provider key file")
-		}
-		*dst = v
-	}
-	if sc.Err() != nil || p.key == "" || p.token == "" {
-		return provider{}, errors.New("provider key file incomplete")
-	}
-	return p, nil
+	return provider{base: base, key: key, token: token}, nil
 }
 
 type credentials struct {

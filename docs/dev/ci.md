@@ -247,7 +247,10 @@ conversation. The caller hears each answer once, in one RTP stream. No sequence 
 missing before the kill or after the takeover. At the takeover the numbers can skip forward
 once. It runs with split checkpoints
 and with one checkpoint. In the other, the two workers have different agent settings, and
-the caller waits for the host.
+the caller waits for the host. `TestCarrierGateProviderFixture` runs the calls of the operator's
+[test with a real TURN provider](provider-turn-check.md#the-released-programs-together) against the local
+TURN server, and `TestCarrierGateProviderUnavailable` requires that a call waits for the media
+host when control cannot reach the provider's credential service. No CI job uses a real provider.
 Each one requires the outcome of ADR 0018 and that every allocation is closed. The unit
 job runs only two cycles without a fault. The `cold carrier` job then runs `make test-chrome-carrier`: the
 runner's Chrome makes two of these calls with the shipped demo page, its fake microphone
