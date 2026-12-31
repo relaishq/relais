@@ -110,7 +110,7 @@ func TestOrdinaryPlacementWithFunctionLauncher(t *testing.T) {
 	for i, name := range names {
 		addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(17001+i))
 		worker := &fakeWorker{name: name, instance: sessionstore.DialOutInstancePrefix + name, addr: addr, store: p.store, running: map[string]bool{}}
-		require.NoError(t, p.register(name, addr, worker, worker.instance, true))
+		require.NoError(t, p.register(name, addr, worker, worker.instance, "", true))
 		p.workers[name].carrierCapable = true
 	}
 	_, _, err := p.Create(t.Context(), "offer", names[0])

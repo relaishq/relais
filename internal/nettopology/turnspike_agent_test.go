@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,7 +77,7 @@ func opusPackets(ctx context.Context, data []byte) ([][]byte, error) {
 
 func TestVoiceAgentCarrierHandover(t *testing.T) {
 	for _, backend := range []string{"memory", "redis"} {
-		for _, scenario := range []string{"move", "split-move", "split-rollback"} {
+		for _, scenario := range []string{"move", "silent-move", "split-move", "split-rollback"} {
 			t.Run(backend+"/"+scenario, func(t *testing.T) {
 				var store carrierBackend = sessionstore.NewMemory()
 				if backend == "redis" {
@@ -91,13 +93,13 @@ func TestVoiceAgentCarrierHandover(t *testing.T) {
 					t.Cleanup(func() { _ = r.Close() })
 					store = r
 				}
-				voiceCarrier(t, store, scenario != "move", scenario == "split-rollback")
+				voiceCarrier(t, store, strings.HasPrefix(scenario, "split"), scenario == "split-rollback", scenario == "silent-move")
 			})
 		}
 	}
 }
 
-func voiceCarrier(t *testing.T, store carrierBackend, split, rollback bool) {
+func voiceCarrier(t *testing.T, store carrierBackend, split, rollback, silent bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	source, err := os.ReadFile("../../pkg/callharness/testdata/caller-audio.ogg")
@@ -125,7 +127,7 @@ func voiceCarrier(t *testing.T, store carrierBackend, split, rollback bool) {
 	h, err := callharness.Start(callharness.Options{External: &callharness.ExternalTopology{SignalingURL: server.URL + "/calls", RelayAddr: f.public, CallerSocket: func() (net.PacketConn, error) { return caller, nil }}})
 	require.NoError(t, err)
 	defer h.Close()
-	call, err := h.Dial(ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
+	call, err := h.Dial(ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true, RecordAudioHashes: true})
 	require.NoError(t, err)
 	id := call.SessionID()
 	worker, provider := f.worker, onCold
@@ -148,15 +150,16 @@ func voiceCarrier(t *testing.T, store carrierBackend, split, rollback bool) {
 		}, 3*time.Second, 5*time.Millisecond, "agent consumed all %d caller packets", sent)
 		return frames[:sent-before]
 	}
+	silence := sha256.Sum256([]byte{0xf8, 0xff, 0xfe})
+	var speech [][32]byte // the start of each reply
+	for _, frame := range frames[:10] {
+		speech = append(speech, sha256.Sum256(frame))
+	}
 	var lastID uint64
 	var heard bool
 	reply := func(want [][]byte, history []voice.Exchange) voice.Exchange {
 		t.Helper()
-		base := call.RelaySnapshot().Track("audio")
-		before := uint64(0)
-		if base != nil {
-			before = uint64(base.Packets)
-		}
+		before := len(call.ReceivedAudio())
 		control("ptt.stop")
 		select {
 		case got := <-provider.input:
@@ -182,10 +185,11 @@ func voiceCarrier(t *testing.T, store carrierBackend, split, rollback bool) {
 		case <-ctx.Done():
 			t.Fatal("no reply")
 		}
-		require.Eventually(t, func() bool {
-			track := call.RelaySnapshot().Track("audio")
-			return track != nil && uint64(track.Packets) > before
-		}, 4*time.Second, 10*time.Millisecond, "caller heard this worker's reply")
+		spoken := func() [][32]byte {
+			return slices.DeleteFunc(call.ReceivedAudio()[before:], func(packet [32]byte) bool { return packet == silence })
+		}
+		require.Eventually(t, func() bool { return len(spoken()) >= len(speech) }, 4*time.Second, 10*time.Millisecond, "caller heard this worker's reply")
+		require.Equal(t, speech, spoken()[:len(speech)])
 		text := fmt.Sprintf("heard %d packets", len(want))
 		return voice.Exchange{User: text, Assistant: "reply to " + text}
 	}
@@ -229,11 +233,18 @@ func voiceCarrier(t *testing.T, store carrierBackend, split, rollback bool) {
 	}
 	require.Eventually(t, func() bool { return call.SpikeSelectedRelay(generation, candidate.String()) }, 4*time.Second, 10*time.Millisecond)
 	first = append(slices.Clone(first), record(80*time.Millisecond)...)
+	confirmed := func() {
+		t.Helper()
+		wait(func(rec sessionstore.CarrierRecord, at sessionstore.RelayAssignment) bool {
+			_, proof, err := store.RelayConfirmation(ctx, id)
+			return err == nil && proof.Confirmed(at) && (rollback || rec.Release == sessionstore.CarrierReleased)
+		})
+	}
+	if silent {
+		confirmed() // the agent still listens, so only silence can prove the new path
+	}
 	exchange := reply(first, nil)
-	wait(func(rec sessionstore.CarrierRecord, at sessionstore.RelayAssignment) bool {
-		_, proof, err := store.RelayConfirmation(ctx, id)
-		return err == nil && proof.Confirmed(at) && (rollback || rec.Release == sessionstore.CarrierReleased)
-	})
+	confirmed()
 	if rollback {
 		require.Equal(t, 1, f.server.AllocationCount(), "rollback retained TURN")
 	} else {
@@ -242,18 +253,28 @@ func voiceCarrier(t *testing.T, store carrierBackend, split, rollback bool) {
 	control("ptt.start")
 	second := record(180 * time.Millisecond)
 	if !rollback {
+		addHost := func(name string, cfg mediaworker.Config) *mediaworker.Worker {
+			r := late.target.Load()
+			cfg.Name, cfg.Relay = name, &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}
+			host, err := mediaworker.New(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = host.Close() })
+			api := httptest.NewServer(host.PrivateHandler())
+			t.Cleanup(api.Close)
+			require.NoError(t, f.plane.Register(name, host.LocalAddr(), &controlplane.RemoteWorker{URL: api.URL, Client: api.Client()}))
+			registry := controlplane.RelayWorkerRegistry{Slot: "r1"}
+			require.NoError(t, registry.Sync(ctx, f.plane, late.api))
+			return host
+		}
+		addHost("echo-host", mediaworker.Config{})
+		require.ErrorContains(t, f.plane.SpikeMoveReleasedCarrier(ctx, id), "no media host runs the agent")
 		cfg, onHost := newWorker()
-		r := late.target.Load()
-		cfg.Name, cfg.Relay = "media-host", &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: store}
-		host, err := mediaworker.New(cfg)
-		require.NoError(t, err)
-		defer host.Close()
-		api := httptest.NewServer(host.PrivateHandler())
-		defer api.Close()
-		require.NoError(t, f.plane.Register(cfg.Name, host.LocalAddr(), &controlplane.RemoteWorker{URL: api.URL, Client: api.Client()}))
-		registry := controlplane.RelayWorkerRegistry{Slot: "r1"}
-		require.NoError(t, registry.Sync(ctx, f.plane, late.api))
-		require.NoError(t, f.plane.SpikeMoveReleasedCarrier(ctx, id))
+		host := addHost("media-host", cfg)
+		require.Eventually(t, func() bool {
+			require.NoError(t, f.plane.SpikeMoveReleasedCarrier(ctx, id))
+			lease, err := store.Get(ctx, id)
+			return err == nil && lease.Worker != f.worker.OwnerID()
+		}, 3*time.Second, 25*time.Millisecond)
 		lease, err := store.Get(ctx, id)
 		require.NoError(t, err)
 		require.Equal(t, host.OwnerID(), lease.Worker)

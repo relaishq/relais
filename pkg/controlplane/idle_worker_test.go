@@ -51,7 +51,7 @@ func TestIdleWorkerLostReceiptKeepsPlacementFenced(t *testing.T) {
 		_, err := p.EnableStoreProfile(ctx)
 		require.NoError(t, err)
 		p.SetRelayReady(true)
-		require.NoError(t, p.register("w", addr, &RemoteWorker{URL: worker.URL}, "old", true))
+		require.NoError(t, p.register("w", addr, &RemoteWorker{URL: worker.URL}, "old", "", true))
 		guard := p.restart.guard.Load().lease
 		gate := s.(sessionstore.IdleStore)
 		obs, err := gate.ObserveIdle(ctx, guard)
@@ -159,7 +159,7 @@ func TestWakeReenrollsReusedAddressAndRejectsRetiredHeartbeat(t *testing.T) {
 		authorizeLongControl(t, p)
 		_, err := p.EnableStoreProfile(ctx)
 		require.NoError(t, err)
-		require.NoError(t, p.register("w", addr, p.HTTPWorker("w", worker.URL, nil), "old", true))
+		require.NoError(t, p.register("w", addr, p.HTTPWorker("w", worker.URL, nil), "old", "", true))
 		registry := RelayWorkerRegistry{}
 		require.NoError(t, registry.Sync(ctx, p, r))
 		require.Equal(t, 1, r.enrolled)
@@ -302,7 +302,7 @@ func TestIdleWorkerWakeRequiresCurrentGeneration(t *testing.T) {
 			privateapi.Write(rw, mediaworker.WorkerStatus{StoreProfile: true, Instance: "current", Address: addr, InventoryKnown: true})
 		}))
 		t.Cleanup(srv.Close)
-		require.NoError(t, p.register("w", retiredAddr, p.HTTPWorker("w", srv.URL, nil), "old", true))
+		require.NoError(t, p.register("w", retiredAddr, p.HTTPWorker("w", srv.URL, nil), "old", "", true))
 		w := p.workers["w"]
 		w.wakeChallenge = workerWakeChallenge{generation: "previous", instance: "current", address: addr, token: "previous-token"}
 		hb := HeartbeatRequest{Instance: "current", Address: addr, Token: "previous-token"}

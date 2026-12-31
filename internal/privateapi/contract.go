@@ -4,4 +4,5 @@ package privateapi
 // Change it when their versioned request/response fixtures change. This is a
 // release contract, not runtime negotiation or authentication.
 // Version 37 adds the worker's carrier_unavailable refusal of a create.
-const ContractVersion = 37
+// Version 38 adds the worker's agent identity to its status.
+const ContractVersion = 38

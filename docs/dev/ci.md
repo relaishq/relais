@@ -234,6 +234,10 @@ make one fault each: a relay that never answers the caller's checks, a control p
 killed at five points, two lost create replies, a function launch that runs twice, a
 TURN server that refuses the credential and one that never answers. The last one has a
 limit of one cold call at once and restarts control while the second caller waits.
+Two tests run the voice agent with a scripted model server. In one, the function and the
+host each answer a question of one call, and the second answer knows the first. The caller
+hears each answer once, in one RTP stream without a gap in its sequence numbers. In the
+other, the two workers have different agent settings, and the caller waits for the host.
 Each one requires the outcome of ADR 0018 and that every allocation is closed. The unit
 job runs only two cycles without a fault. The `cold carrier` job then runs `make test-chrome-carrier`: the
 runner's Chrome makes two of these calls with the shipped demo page, its fake microphone

@@ -239,6 +239,8 @@ type Config struct {
 	// workers; the worker attaches to it instead of listening on ListenAddr.
 	socket *Socket
 
+	// agentIdentity is reported in WorkerStatus.
+	agentIdentity string
 	// socketBuffers is what the worker's socket, or the shared one,
 	// requested and got.
 	socketBuffers udpbuffer.Result
@@ -369,6 +371,7 @@ func New(cfg Config) (*Worker, error) {
 		return nil, err
 	}
 	cfg.splitLimits = cfg.SnapshotLimits.splitDefaults()
+	cfg.agentIdentity = agentIdentity(cfg) // before the defaults fill in echo
 	cfg.Agent = cfg.Agent.defaults()
 	cfg.SnapshotLimits = cfg.SnapshotLimits.defaults()
 	cfg.CheckpointEnvelope = cfg.CheckpointEnvelope.Defaults()

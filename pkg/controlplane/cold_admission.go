@@ -135,9 +135,21 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 	w := p.workers[name]
 	ready := w != nil && w.coldReady() && time.Now().Before(w.carrierAdmitUntil) && (!expected.IsValid() || w.linkInstance == expected.Instance)
 	version := p.loadVersion
+	agent := ""
+	if ready {
+		agent = w.agent
+	}
 	p.mu.Unlock()
 	if !ready {
 		return nil, nil, ErrNoTarget
+	}
+	if same, err := p.hostTakesAgent(ctx, name, agent); err != nil {
+		return nil, nil, err
+	} else if !same {
+		if p.launcher != nil {
+			p.launcher.fail(name)
+		}
+		return nil, nil, errCarrierHostWait
 	}
 	load, err := p.readWorkerLoad(ctx, w, "")
 	if err != nil {
@@ -145,7 +157,10 @@ func (p *Plane) coldPlacement(ctx context.Context, in CreateInput) (*registratio
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.workers[name] != w || expected.IsValid() && w.linkInstance != expected.Instance || version != p.loadVersion || !w.coldReady() || !time.Now().Before(w.carrierAdmitUntil) || !p.mutationReady() || load.leases != 0 || w.reserved != 0 {
+	if version != p.loadVersion {
+		return nil, nil, errCarrierHostWait // the compared host can have changed
+	}
+	if p.workers[name] != w || expected.IsValid() && w.linkInstance != expected.Instance || !w.coldReady() || !time.Now().Before(w.carrierAdmitUntil) || !p.mutationReady() || load.leases != 0 || w.reserved != 0 {
 		return nil, nil, ErrNoTarget
 	}
 	w.reserved++

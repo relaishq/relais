@@ -215,7 +215,8 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) 
 	if err != nil {
 		return err
 	}
-	if lease.Worker != rec.Owner || lease.Epoch != rec.Epoch {
+	// The rollback of a refused move gives the call back at a higher epoch.
+	if lease.Worker != rec.Owner {
 		c.carrierReleased.Store(true)
 		return nil
 	}
@@ -229,9 +230,21 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) 
 	c.relaySlot = at.Slot
 	c.relayEvent = nil
 	c.stateMu.Unlock()
+	otherAgent := false
 	target, err := p.pickCapacityMatching(ctx, "", nil, false, id, func(w *registration) bool {
-		return !p.carrierWorkerName(w.name) && w.ownerIDLocked() != rec.Owner && p.relayPairLocked(w, at.Slot)
+		if p.carrierWorkerName(w.name) || w.ownerIDLocked() == rec.Owner || !p.relayPairLocked(w, at.Slot) {
+			return false
+		}
+		source := p.leaseOwnerLocked(rec.Owner)
+		if source == nil || source.agent == w.agent {
+			return source != nil
+		}
+		otherAgent = true
+		return false
 	})
+	if errors.Is(err, ErrNoTarget) && otherAgent {
+		return errors.New("controlplane: no media host runs the agent of the call")
+	}
 	if err != nil {
 		return err
 	}

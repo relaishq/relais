@@ -106,11 +106,62 @@ refusal, or `reason=carrier_timeout` without an answer. Control logs
 
 Set `RELAIS_RELAY_LEG` and `RELAIS_RELAY_MEDIA` to the deployment relay's UDP
 endpoints in the local control environment. Use port zero for the worker's
-local bind so simultaneous functions have distinct sockets. The child runs
-the dial-out echo worker with control's store profile, the invocation's
+local bind so simultaneous functions have distinct sockets. The child is a
+dial-out worker with control's store profile, the invocation's
 `-function-started-at` and the matching `-function-lifetime`. It receives
-the worker credential and store settings. Control delivers the minted TURN
+the worker credential and store settings. It runs the echo agent unless
+[an agent is set](#agents-on-the-function-worker). Control delivers the minted TURN
 credential only when dispatching the admitted create.
+
+#### Agents on the function worker
+
+**Added 2026-12-30 (#933).** The function worker runs the same agent as the media
+host. The operator states its settings on control, which passes them on without
+reading them:
+
+- `-cold-carrier-arg` is one `relais-worker` flag, such as
+  `-cold-carrier-arg=-agent=demo`. Repeat it for each flag. Control's own flags
+  come after these and win. Other users of the host can read a command line.
+- `-cold-carrier-env` is the **name** of one variable in control's environment,
+  such as `OPENAI_API_KEY`. The function also gets that variable. Control refuses
+  to start if the variable is not set, or if an entry holds a value; the error
+  does not repeat the entry. The function never gets the TURN provider's secrets.
+
+A worker reports its agent as a name and a digest: the agent's name, task kinds,
+limits, split checkpoints, the snapshot and move budgets, and the build. A program
+built from a clean module version is known by its package path and version. Any other build,
+such as `(devel)` or one with local changes, is known by the SHA-256 of its executable,
+so both workers then need the same file. The comparison covers the agent, its settings
+and the build. It does not show that a provider key works, or that the two workers
+have the same key.
+
+Control stores the agent of each media host with the host's process, because the hosts
+are off at a cold call and control itself can be new. It takes both from the status
+that admits the process, so `-cold-carrier-worker` needs `-scale-to-zero-store`.
+Before it creates the session on the carrier, it compares the two agents. If they
+differ, or if no host has reported an agent and the function's agent is not echo, the
+function ends and the caller waits for the media host. Control logs
+`cold call waits for the media host` with both agents. So the first call after an
+installation or an agent change waits for the host.
+
+The comparison skips a host under an operator's drain (`POST /workers/{name}/drain`),
+which takes no calls. A host that is gone for good but was not drained keeps its record,
+and its old agent can make each cold call wait. Drain it. A restart of the worker or
+of control does not end the drain; see
+[how a draining mark ends](../deploy.md#how-a-draining-mark-ends).
+
+The move of the released call makes the same comparison with the running host. With no
+host for the agent, or if the host refuses the call, the function keeps the call and
+control tries again after 1 to 8 seconds.
+
+| Agent | On the function worker |
+| --- | --- |
+| Echo, and Go agents on `pkg/workerapp`, such as `examples/voice-agent` | Yes |
+| Remote or Python agent (`-bridge-url`) | No. Its runner dials the worker at a fixed loopback address. The worker refuses to start. |
+| Realtime model bridge (ADR 0021) | No. A silent model sends no audio, and the change to the relay needs audio to confirm. The worker refuses to start. |
+
+A Go agent can be silent when the call changes to the relay. The worker then sends
+Opus silence until the carrier has its cutoff (ADR 0016).
 
 Control derives the name suffix from the generation, request ID and attempt.
 The invoke, its single retry after an uncertain reply, and the wait for a link

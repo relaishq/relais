@@ -300,7 +300,7 @@ func TestRetireDynamicWorkerFencesDeletionAndRebuild(t *testing.T) {
 	}
 	p := newPlane()
 	addr := netip.MustParseAddrPort("127.0.0.1:24131")
-	require.NoError(t, p.register("fresh", addr, p.HTTPWorker("fresh", "http://127.0.0.1:24132", nil), testowner.ID("fresh").Instance, true))
+	require.NoError(t, p.register("fresh", addr, p.HTTPWorker("fresh", "http://127.0.0.1:24132", nil), testowner.ID("fresh").Instance, "", true))
 	require.NoError(t, p.MarkDraining("fresh"))
 	w := p.workers["fresh"]
 	w.observation.recordHeartbeat(time.Now().Add(-p.config.RetirementGrace))

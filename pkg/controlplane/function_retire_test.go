@@ -33,6 +33,7 @@ type retireRig struct {
 	leg    *relay.Relay        // a running deployment relay, or nil
 	exited chan struct{}       // one value for each function that ended
 	stop   context.CancelFunc  // ends every function process
+	agent  mediaworker.AgentConfig
 }
 
 func newRetireRig(t *testing.T, store carrierTestStore) *retireRig {
@@ -64,7 +65,7 @@ func (r *retireRig) invoker(t *testing.T, store carrierTestStore) FunctionInvoke
 		if r.leg != nil {
 			leg.Addr, leg.PublicAddr = r.leg.WorkerAddr(), r.leg.PublicAddr()
 		}
-		w, err := mediaworker.New(mediaworker.Config{Name: in.Name, StoreProfile: true, FunctionStartedAt: in.StartedAt.Add(-r.age), ListenAddr: "127.0.0.1:0", Relay: leg})
+		w, err := mediaworker.New(mediaworker.Config{Name: in.Name, Agent: r.agent, StoreProfile: true, FunctionStartedAt: in.StartedAt.Add(-r.age), ListenAddr: "127.0.0.1:0", Relay: leg})
 		if err != nil {
 			return err
 		}

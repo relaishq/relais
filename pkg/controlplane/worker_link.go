@@ -419,7 +419,7 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 				return // a dial-out worker has one leg, so it cannot join a relay set
 			}
 			// The command stream starts after this, so the relay loop enrolls the worker.
-			if err := p.register(name, address.Address, entry.remote, hello.Instance, false); err != nil {
+			if err := p.register(name, address.Address, entry.remote, hello.Instance, hello.Status.Agent, false); err != nil {
 				return
 			}
 		} else if !old.addr.IsValid() && address.Address.IsValid() && !instanceChanged {
@@ -439,6 +439,8 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	entry.restoring = false
 	p.mu.Lock()
 	w := p.workers[name]
+	agentChanged := w.agent != hello.Status.Agent
+	w.agent = hello.Status.Agent
 	w.carrierCapable = hello.Status.CarrierCapable
 	w.carrierAdmitUntil = time.Time{}
 	if age := hello.Status.CarrierWorkerAge; w.carrierCapable && age > 0 {
@@ -473,6 +475,11 @@ func (l *WorkerLinks) serve(rw http.ResponseWriter, req *http.Request) {
 	}
 	if err := p.saveLinkRecord(req.Context(), name, registered.addr, previous, &hello, cycle); err != nil {
 		return
+	}
+	if agentChanged { // a cold call compares with the record
+		p.mu.Lock()
+		p.loadVersion++
+		p.mu.Unlock()
 	}
 	if err := workerlink.WriteValue(rw, "ready", LinkReady{Address: readyAddress, Activate: activation}); err != nil {
 		return

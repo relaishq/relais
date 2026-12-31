@@ -1,11 +1,16 @@
 package mediaworker
 
 import (
+	"context"
+	"encoding/json"
+	"math"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/relaishq/relais/internal/agenthost"
+	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -275,4 +280,111 @@ func TestBridgeOutputIdleRebaseReplacesOldGapCoverage(t *testing.T) {
 		require.EqualValues(t, 3, s.state.Audio.Packets)
 		require.Empty(t, p.bridgeQueue)
 	})
+}
+
+// A relay change of a carrier call needs new audio at the caller, also from an
+// agent that has nothing to say. Speech then continues the same media clock.
+func TestSilentAgentConfirmsCarrierChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := catchUpPlaybackRig(t, false, 1)
+		s := rig.s
+		p := &s.unit.agent.v2.playback
+		speech := p.queue
+		p.queue = nil
+		pace := func(want time.Duration, packets uint64) {
+			t.Helper()
+			delay, err := s.paceOne()
+			require.NoError(t, err)
+			require.Equal(t, want, delay)
+			require.EqualValues(t, packets, s.state.Audio.Packets)
+		}
+		pace(time.Hour, 0)
+		s.carrier = &carrierICE{}
+		pace(time.Hour, 0) // the call has not changed its relay
+		s.relayDelivery = &relayDelivery{generation: 1}
+		negotiated := s.state.Audio
+		s.state.Audio = trackState{Opened: true}
+		pace(time.Hour, 0) // a call without audio
+		s.state.Audio = negotiated
+		pace(20*time.Millisecond, 1)
+		first := p.nextTS
+		time.Sleep(20 * time.Millisecond)
+		pace(20*time.Millisecond, 2)
+		require.Equal(t, first+960, p.nextTS)
+		p.queue = speech
+		time.Sleep(20 * time.Millisecond)
+		pace(20*time.Millisecond, 3)
+		require.Equal(t, first+2*960, p.nextTS)
+		require.Empty(t, p.queue)
+		s.carrier.cutoff = true
+		time.Sleep(20 * time.Millisecond)
+		pace(time.Hour, 3)
+	})
+}
+
+// A carrier call stores the clock of its silence and its quota after admission.
+// A host must still accept the export, and the clock must not make the call
+// refuse events. An agent without room for one event does not start.
+func TestCarrierMetadataFitsHost(t *testing.T) {
+	zone := time.FixedZone("", 14*60*60)
+	handlers := map[string]agent.TaskHandler{"wait/v1": func(context.Context, *agent.TaskRun) error { return nil }}
+	refusedStart, refusedTasks, accepted := 0, 0, 0
+	for limit := 400; limit <= 1000; limit += 5 {
+		rig := newAcceptedEventRig(t, agenthost.Bounds{MaxPendingBytes: limit}, handlers)
+		s := rig.s
+		s.carrier, s.relayDelivery = &carrierICE{}, &relayDelivery{generation: 1}
+		s.unit.agentState = agentState{}
+		if err := s.initAgent(false, ResumeOptions{}); err != nil {
+			require.ErrorIs(t, err, agent.ErrIncompatibleAgent)
+			refusedStart++
+			continue
+		}
+		tasks := 0
+		rig.app.handle = func(context.Context, agent.Event) (e agent.Effects, _ error) {
+			for i := range tasks {
+				e.StartTasks = append(e.StartTasks, agent.TaskSpec{Step: strconv.Itoa(i), Kind: "wait/v1", Class: agent.ReadOnly})
+			}
+			return e, nil
+		}
+		s.unit.storeClock = time.Date(2020, 1, 1, 0, 0, 0, 123456789, zone)
+		submit := func(kind agent.EventKind) error {
+			_, err := (acceptedEvents{s}).submit(agent.Event{Kind: kind, Input: &legacy.Input{}}, eventLive)
+			return err
+		}
+		require.NoError(t, submit(agent.Started), "limit %d", limit)
+		require.NoError(t, submit(agent.AudioInput), "limit %d", limit)
+		tasks = 3
+		if submit(agent.AudioInput) != nil {
+			refusedTasks++
+		} else {
+			accepted++
+		}
+		sent := s.state.Audio.Packets
+		_, err := s.paceOne()
+		require.NoError(t, err)
+		require.Equal(t, sent+1, s.state.Audio.Packets)
+		tasks = 0
+		require.NoError(t, submit(agent.AudioInput), "limit %d: the clock refused an event that fitted before", limit)
+		s.unit.agentState.V2.Quota = &snapshotQuota{Version: 1, Balance: quotaBalance(0), At: s.taskNow()}
+		require.False(t, s.unit.agentState.V2.Playback.NextAt.IsZero())
+		require.NoError(t, s.validateRestoredAgentBounds(s.unit.agent.v2.registration.Bounds, true), "limit %d", limit)
+	}
+	require.Positive(t, refusedStart)
+	require.Positive(t, refusedTasks)
+	require.Positive(t, accepted)
+}
+
+func TestCarrierMetadataReserve(t *testing.T) {
+	encoded := func(e v2Envelope) int {
+		data, err := json.Marshal(e)
+		require.NoError(t, err)
+		return len(data)
+	}
+	latest := time.Date(2000, 1, 1, 0, 0, 0, 999999999, time.FixedZone("", 14*60*60))
+	largest := v2Envelope{
+		Quota:          &snapshotQuota{Version: 1, Balance: quotaBalance(math.MaxUint64), At: latest},
+		Playback:       playbackState{NextAt: latest, NextTS: math.MaxUint32, Initialized: true},
+		MoveOnlyLength: math.MaxInt,
+	}
+	require.LessOrEqual(t, encoded(largest)-encoded(v2Envelope{HasMoveOnly: true}), carrierMetadataReserve)
 }

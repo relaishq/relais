@@ -20,6 +20,8 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/stun/v4"
+	"github.com/relaishq/relais/internal/privateapi"
+	"github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
@@ -311,7 +313,15 @@ func loopbackChange(t *testing.T, scenario string) {
 		host, err := mediaworker.New(mediaworker.Config{Name: "media-host", Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: f.store}})
 		require.NoError(t, err)
 		defer host.Close()
-		api := httptest.NewServer(host.PrivateHandler())
+		var refused atomic.Bool
+		handler := host.PrivateHandler()
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/resume" && refused.CompareAndSwap(false, true) {
+				privateapi.Error(w, agent.ErrIncompatibleAgent, map[string]error{"agent_incompatible": agent.ErrIncompatibleAgent})
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}))
 		defer api.Close()
 		require.NoError(t, f.plane.Register("media-host", host.LocalAddr(), &controlplane.RemoteWorker{URL: api.URL, Client: api.Client()}))
 		registry := controlplane.RelayWorkerRegistry{Slot: "r1"}
@@ -324,13 +334,17 @@ func loopbackChange(t *testing.T, scenario string) {
 		require.NoError(t, f.plane.SpikeMoveReleasedCarrier(ctx, call.SessionID()))
 		require.Equal(t, holds, late.holds.Load(), "a discovery tick during backoff must not hold the relay")
 		require.Eventually(t, func() bool {
-			require.NoError(t, f.plane.SpikeMoveReleasedCarrier(ctx, call.SessionID()))
+			_ = f.plane.SpikeMoveReleasedCarrier(ctx, call.SessionID()) // the host refuses this one
 			return late.holds.Load() > holds
 		}, 3*time.Second, 25*time.Millisecond)
-		lease, err := f.store.Get(ctx, call.SessionID())
-		require.NoError(t, err)
-		require.Equal(t, host.OwnerID(), lease.Worker)
-		require.Greater(t, lease.Epoch, uint64(1))
+		// The refused move gives the call back at a higher epoch, and is tried again.
+		require.Eventually(t, func() bool {
+			_ = f.plane.SpikeMoveReleasedCarrier(ctx, call.SessionID())
+			lease, err := f.store.Get(ctx, call.SessionID())
+			require.NoError(t, err)
+			return lease.Worker == host.OwnerID()
+		}, 8*time.Second, 25*time.Millisecond, "the refused call stayed on the function")
+		require.True(t, refused.Load())
 		moved := call.RelaySnapshot()
 		require.Eventually(t, func() bool {
 			now := call.RelaySnapshot()

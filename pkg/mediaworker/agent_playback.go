@@ -343,7 +343,8 @@ func (s *session) paceOne() (time.Duration, error) {
 	defer s.mu.Unlock()
 	p := &s.unit.agent.v2.playback
 	model := s.unit.agent.v2.model
-	if s.unit.agent.paused || s.worker.paused.Load() || s.fenced.Load() || s.ctx.Err() != nil || s.srtpOut == nil || (len(p.queue) == 0 && len(p.bridgeQueue) == 0 && (model == nil || model.playout.Buffered() == 0)) {
+	silence := s.unit.agent.v2.bridge == nil && model == nil && len(p.queue) == 0 && s.needsSilenceLocked()
+	if s.unit.agent.paused || s.worker.paused.Load() || s.fenced.Load() || s.ctx.Err() != nil || s.srtpOut == nil || (!silence && len(p.queue) == 0 && len(p.bridgeQueue) == 0 && (model == nil || model.playout.Buffered() == 0)) {
 		return time.Hour, nil
 	}
 	if !s.trackSendableLocked(&s.state.Audio) {
@@ -358,6 +359,9 @@ func (s *session) paceOne() (time.Duration, error) {
 	now := s.taskClockLocked()
 	if now.Before(p.nextAt) {
 		return p.nextAt.Sub(now), nil
+	}
+	if silence {
+		return s.paceSilenceLocked(now)
 	}
 	for sent := 0; sent < playbackCatchUpPackets && len(p.queue) > 0 && !now.Before(p.nextAt); sent++ {
 		ref := p.queue[0]
@@ -389,6 +393,32 @@ func (s *session) paceOne() (time.Duration, error) {
 		s.unit.agentState.V2.Playback = p.snapshot()
 	}
 	return max(0, p.nextAt.Sub(s.taskClockLocked())), nil
+}
+
+// needsSilenceLocked reports a carrier call that changed its relay. Its change
+// is confirmed only when the caller decodes new audio (ADR 0016 section 5), so
+// an agent with nothing to say sends silence until the carrier is cut off.
+func (s *session) needsSilenceLocked() bool {
+	return s.carrier != nil && !s.carrier.cutoff && s.relayDelivery != nil && s.state.Audio.negotiated()
+}
+
+// paceSilenceLocked sends 20 ms of Opus silence on the playback clock, so later
+// speech continues its timestamps.
+func (s *session) paceSilenceLocked(now time.Time) (time.Duration, error) {
+	const duration = 20 * time.Millisecond
+	p := &s.unit.agent.v2.playback
+	if !p.initialized {
+		p.nextTS, p.nextAt, p.initialized = s.state.Audio.InitialTS, now, true
+	}
+	p.rebase(now)
+	header := rtp.Header{Version: 2, PayloadType: s.state.Audio.PayloadType, SSRC: s.state.Audio.SSRC, Timestamp: p.nextTS}
+	if err := s.sendAgentAudioLocked(header, []byte{0xf8, 0xff, 0xfe}, s.unit.agentState); err != nil {
+		return 0, fmt.Errorf("paced silence encryption: %w", err)
+	}
+	p.nextAt = p.nextAt.Add(duration)
+	p.nextTS += rtpClockTicks(duration)
+	s.unit.agentState.V2.Playback = p.snapshot()
+	return duration, nil
 }
 
 // RFC 6716 section 3 framing validation (https://www.rfc-editor.org/rfc/rfc6716.html#section-3).

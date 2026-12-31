@@ -99,6 +99,7 @@ type InstalledSession struct {
 }
 
 type WorkerStatus struct {
+	Agent            string              `json:"agent,omitempty"` // agentIdentity; empty for echo
 	CarrierWorkerAge time.Duration       `json:"carrier_worker_age_ns,omitempty"`
 	CarrierCapable   bool                `json:"carrier_capable,omitempty"`
 	StoreProfile     bool                `json:"store_profile,omitempty"`

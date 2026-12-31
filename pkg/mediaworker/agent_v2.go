@@ -156,7 +156,7 @@ func (s *session) initV2Agent(r *agenthost.Adapter, restoring bool, opts ResumeO
 	if err != nil {
 		return s.agentError(err)
 	}
-	if len(metadata) > min(reg.Bounds.MaxPendingBytes, v2HostMetadataBytes) {
+	if len(metadata) > s.metadataLimit(reg.Bounds) {
 		return s.agentError(fmt.Errorf("%w: registration metadata exceeds internal host budget", agent.ErrIncompatibleAgent))
 	}
 	// Crash metadata has no payload to copy or reserve. Exact restores only

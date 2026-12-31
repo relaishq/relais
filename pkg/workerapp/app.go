@@ -81,8 +81,23 @@ func Run(ctx context.Context, args []string, options Options) error {
 		started = started.Add(when.Sub(started))
 	}
 	if *f.functionLifetime != 0 {
-		if *f.functionLifetime <= 0 || *f.connect != "dial-out" || *split || *agentName != "echo" || len(options.Agents) != 0 {
-			return errors.New("function profile requires a positive lifetime, dial-out and the legacy echo worker")
+		if *f.functionLifetime <= 0 || *f.connect != "dial-out" {
+			return errors.New("function profile requires a positive lifetime and dial-out")
+		}
+		// The bridge's runner and bot dial this worker at a fixed loopback address.
+		if *f.bridgeURL != "" {
+			return errors.New("function profile does not support -bridge-url")
+		}
+		for _, r := range options.Agents {
+			// A silent model gives the relay change no media to confirm.
+			if r.Name == *agentName && r.Model != nil {
+				return errors.New("function profile does not support a model bridge agent")
+			}
+			// A carrier call keeps part of it free. Below this, calls could be answered
+			// only to fail, so refuse here and let the caller wait for the media host.
+			if n := r.Limits.MaxPendingBytes; r.Name == *agentName && n > 0 && n < 1024 {
+				return errors.New("function profile requires an agent limit MaxPendingBytes of at least 1024")
+			}
 		}
 		var endFunction context.CancelFunc
 		ctx, endFunction = context.WithDeadline(ctx, started.Add(*f.functionLifetime))

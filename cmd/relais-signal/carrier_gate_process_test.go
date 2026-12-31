@@ -22,7 +22,6 @@ import (
 
 	"github.com/relaishq/relais/internal/clusterprocess"
 	"github.com/relaishq/relais/internal/processidentity"
-	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
 	"github.com/relaishq/relais/pkg/sessionstore"
@@ -335,8 +334,13 @@ func TestCarrierGateControlCrash(t *testing.T) {
 			stop()
 			requireOwnMedia(t, h.ctx, c.Call)
 			require.Equal(t, generation, h.generation())
+			// After the idle commit, a start that read the old generation just before
+			// it is possible. That control stops at once.
+			h.mu.Lock()
+			runs := h.controlRuns
+			h.mu.Unlock()
+			require.Equal(t, 2, runs)
 			h.requireIdle(t, c, time.Now())
-			require.Equal(t, 2, h.controlRuns)
 			for _, a := range c.attempts {
 				require.Equal(t, c.attempts[0].id, a.id)
 			}
@@ -359,9 +363,12 @@ func (h *carrierHosts) stopFunctions(t *testing.T) {
 		if err != nil {
 			t.Logf("function workers may be left: %v", err)
 		}
-		function := filepath.Join(h.dir, "relais-worker") + " -connect=dial-out"
+		function := func(command string) bool {
+			_, args, ok := strings.Cut(command, filepath.Join(h.dir, "relais-worker")+" ")
+			return ok && strings.Contains(" "+args, " -connect=dial-out")
+		}
 		for line := range strings.Lines(string(pids)) {
-			if !strings.Contains(line, function) {
+			if !function(line) {
 				continue
 			}
 			pid, _ := strconv.Atoi(strings.Fields(line)[0])
@@ -370,7 +377,7 @@ func (h *carrierHosts) stopFunctions(t *testing.T) {
 				continue // it has exited
 			}
 			command, _ := exec.CommandContext(ctx, "ps", "-ww", "-p", strconv.Itoa(pid), "-o", "command=").Output()
-			if strings.HasPrefix(string(command), function) {
+			if function(string(command)) {
 				t.Logf("function worker %d stopped: %v", pid, processidentity.Fence(ctx, id))
 			}
 		}
@@ -560,7 +567,7 @@ func (h *carrierHosts) dialHost(t *testing.T) func() *carrierCall {
 	done := make(chan error, 1)
 	go func() {
 		var err error
-		c.Call, err = h.harness.Dial(h.ctx, callharness.CallOptions{Worker: -1, RelayChange: true, MediaProgress: true})
+		c.Call, err = h.harness.Dial(h.ctx, h.options)
 		done <- err
 	}()
 	return func() *carrierCall {

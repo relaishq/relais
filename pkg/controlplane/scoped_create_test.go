@@ -363,7 +363,7 @@ func TestScopedCreateNotSentStaysDefinite(t *testing.T) {
 			store := sessionstore.NewMemory()
 			rig := newPipeAdmissionRig(t, noContentHandler(), store)
 			p := New(&fakeRelay{}, store) // placement succeeds, then the command transport refuses dispatch
-			require.NoError(t, p.register("a", rig.addr, rig.links.entry("a").remote, instance, true))
+			require.NoError(t, p.register("a", rig.addr, rig.links.entry("a").remote, instance, "", true))
 			authorizeLongControl(t, p)
 			key := mediaworker.NewCreateKey()
 			in := CreateInput{Offer: "offer", Caller: "caller", Worker: "a"}
@@ -554,7 +554,7 @@ func TestScopedWorkerRefusalsSettleWithoutRedispatch(t *testing.T) {
 				t.Cleanup(server.Close)
 				p := New(&fakeRelay{}, sessionstore.NewMemory())
 				addr := netip.MustParseAddrPort("127.0.0.1:1")
-				require.NoError(t, p.register("a", addr, &RemoteWorker{URL: server.URL}, "original", true))
+				require.NoError(t, p.register("a", addr, &RemoteWorker{URL: server.URL}, "original", "", true))
 				authorizeLongControl(t, p)
 				key := mediaworker.NewCreateKey()
 				input := CreateInput{Caller: "caller", Offer: "offer", Worker: "a"}

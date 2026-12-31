@@ -39,6 +39,7 @@ func (p *Plane) observeHTTPInstance(ctx context.Context, name string, address ne
 		p.mu.Unlock()
 		return nil
 	}
+	agent := "" // a cold carrier needs the store profile
 	if p.producerCoverage != nil && !p.workerUsesLink(name, w.worker) {
 		p.mu.Unlock()
 		status, err := w.recoveryInventory(ctx)
@@ -48,6 +49,7 @@ func (p *Plane) observeHTTPInstance(ctx context.Context, name string, address ne
 		if err := coveredWorkerStatus(name, status); err != nil {
 			return err
 		}
+		agent = status.Agent
 		if status.Instance != instance || status.Address != address {
 			return fmt.Errorf("%w: worker %q changed during rejoin", errProducerCoverage, name)
 		}
@@ -73,14 +75,15 @@ func (p *Plane) observeHTTPInstance(ctx context.Context, name string, address ne
 			return err
 		}
 	}
-	if err := p.saveRegistration(ctx, name, address, w.worker, instance); err != nil {
+	if err := p.saveRegistration(ctx, name, address, w.worker, instance, agent); err != nil {
 		return err
 	}
 	p.mu.Lock()
 	if p.bootstrap && len(p.relaySet) == 0 {
 		w.observation.relayPending = true
 	}
-	w.instance = instance
+	w.instance, w.agent = instance, agent
+	p.loadVersion++
 	p.mu.Unlock()
 	return nil
 }

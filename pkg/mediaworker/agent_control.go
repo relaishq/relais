@@ -105,7 +105,7 @@ func controlMetadataBytes(records int) int {
 // this checks whether even one empty message can ever fit at maximum counters.
 func (s *session) controlSupported() bool {
 	r := s.unit.agent.v2.registration
-	limit := min(r.Bounds.MaxPendingBytes, v2HostMetadataBytes)
+	limit := s.metadataLimit(r.Bounds)
 	one := controlMetadataBytes(1)
 	if controlMetadataBudget(limit) < one {
 		return false

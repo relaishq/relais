@@ -9,8 +9,8 @@
       "unchanged_tuples": "New cleanup operation deletes only invalid or absent confirmation fields. Valid persisted tuples and existing wire behaviour are unchanged."
     },
     "componentCommitLua": {
-      "sha": "57f59f46a33986754fc21214d0c6064849e3ec0b",
-      "unchanged_tuples": "The request names the expected metadata by digest instead of repeating it (ADR 0012, #883). The arguments and refusal replies between a binary and its own script change. Persisted tuples, fencing and publication are unchanged, so old and new workers continue each other's tuples."
+      "sha": "e289583db5cf9f525fc0d549764dad81549aa5fd",
+      "unchanged_tuples": "The request names the expected metadata by digest instead of repeating it (ADR 0012, #883). The arguments and refusal replies between a binary and its own script change. A worker ID longer than the owner field's 64 bytes is in the metadata as its SHA-1 digest (#933); no binary could commit for such a worker before, and a shorter ID stays as it was. All other persisted tuples, fencing and publication are unchanged, so old and new workers continue each other's tuples."
     },
     "componentReadLua": {
       "sha": "72198f93e1298a750cb0d185a98f5f8a7823d813"

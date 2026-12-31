@@ -367,6 +367,7 @@ func modelMetadataBytes(reg agenthost.Registration, budget ModelBridgeConfig) in
 // metadata admitted now must leave room for, as the state grows later
 // without admission. The host's worst case is fixed when it is built.
 func withWorstModel(s *session, e v2Envelope) v2Envelope {
+	e = s.withoutReserved(e)
 	if m := s.unit.agent.v2.model; m != nil {
 		worst := m.worst
 		e.Model = &worst

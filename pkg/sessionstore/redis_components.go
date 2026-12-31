@@ -99,7 +99,9 @@ if sha1(m)~=checksum then return {-6} end
 local epochbytes=string.sub(m,207,214)
 local owner=string.sub(m,224,-9)
 local epoch,seq=decimal(epochbytes),decimal(revision(m,4))
-if lease[1]~=owner or lease[2]~=epoch or not live then return {-2} end
+-- OwnerID.ComponentOwner: a longer worker ID is in the tuple as its digest.
+local holder=lease[1]; if holder and #holder>64 then holder=redis.sha1hex(holder) end
+if holder~=owner or lease[2]~=epoch or not live then return {-2} end
 if lease[4] and lease[4]~='10' then return {-5} end
 if #b<30 or #b>131102 or not string.match(seq,'^[1-9][0-9]*$') or #seq>20 then return {-6} end
 if not lease[6] or greater(seq,lease[6]) or not greater(seq,lease[5]) then return {-4} end

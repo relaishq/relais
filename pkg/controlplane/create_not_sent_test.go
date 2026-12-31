@@ -29,7 +29,7 @@ func TestDialRefusedCreateIsDefiniteAndReleasesReservation(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	worker := &RemoteWorker{URL: "http://worker.invalid", Client: &http.Client{Transport: transport}}
 	p := New(&fakeRelay{}, store)
-	require.NoError(t, p.register("a", address, worker, testowner.ID("a").Instance, true))
+	require.NoError(t, p.register("a", address, worker, testowner.ID("a").Instance, "", true))
 	authorizeTestControl(t, p)
 	_, _, err := p.Create(ctx, "offer", "a")
 	require.ErrorIs(t, err, ErrCreateNotSent)

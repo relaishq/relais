@@ -66,6 +66,7 @@ func (p *Plane) saveLinkRecord(ctx context.Context, name string, address, previo
 	saved.Name, saved.URL, saved.Address = name, "dial-out", address
 	if hello != nil {
 		saved.Instance, saved.Sequence, saved.DeathCycle = hello.Instance, hello.Sequence, cycle
+		saved.Agent = p.storedAgent(hello.Status.Agent)
 	}
 	saved.PreviousAddress = nil
 	if previous.IsValid() {

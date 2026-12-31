@@ -125,8 +125,11 @@ func TestReplacementRemovesPreAddressRebindRegistration(t *testing.T) {
 	stream.run(statusHandler())
 	require.NoError(t, r.p.store.Release(context.Background(), lease))
 	r.declareDead()
+	version := func() uint64 { r.p.mu.Lock(); defer r.p.mu.Unlock(); return r.p.loadVersion }
+	before := version()
 	stream, err = r.open(t, "B", 1, 0, next)
 	require.NoError(t, err)
+	require.Greater(t, version(), before, "a placement can still use what it read of the old process")
 	stream.run(statusHandler())
 	h.mu.Lock()
 	defer h.mu.Unlock()

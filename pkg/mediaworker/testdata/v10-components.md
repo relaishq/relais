@@ -54,6 +54,7 @@ owner (64), setup generation (8). Store-generated `t` adds 8; b/m/t field names
 add 3; protocol framing reserve adds 78: **384 bytes**. Store time is not predicted
 or included in client AEAD associated data. Metadata is stored once as `m`, never
 duplicated in encrypted payloads. Digests themselves are binary in this layout.
+A worker ID above 64 bytes is stored as the hex SHA-1 digest of the ID.
 
 ## Real encoded-size report
 

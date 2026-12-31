@@ -300,7 +300,7 @@ func (s *session) publishTaskIntents(envelope *v2Envelope) {
 		envelope.Tasks[i] = cloneTaskIntent(t.intent)
 	}
 	if len(envelope.Controls) > 0 {
-		s.compactControlMetadata(envelope, min(h.registration.Bounds.MaxPendingBytes, v2HostMetadataBytes))
+		s.compactControlMetadata(envelope, s.metadataLimit(h.registration.Bounds))
 	}
 }
 func cloneTaskIntent(t taskIntent) taskIntent { t.Request = slices.Clone(t.Request); return t }

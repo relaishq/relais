@@ -96,6 +96,7 @@ type registration struct {
 	carrierAdmitUntil time.Time // local deadline estimated from authenticated worker age
 
 	carrierCapable bool
+	agent          string              // WorkerStatus.Agent of the process, guarded by Plane.mu
 	legMu          sync.Mutex          // serializes relay enrollment with retirement
 	wakeChallenge  workerWakeChallenge // guarded by instanceMu
 	// retiring fences the removal of this registration. It is guarded by
@@ -290,14 +291,14 @@ func (p *Plane) Register(name string, addr netip.AddrPort, worker Worker) error 
 			return err
 		}
 	}
-	instance, err := staticWorkerInstance(name, worker)
+	instance, agent, err := staticWorkerInstance(name, worker)
 	if err != nil {
 		return err
 	}
-	return p.register(name, addr, worker, instance, true)
+	return p.register(name, addr, worker, instance, agent, true)
 }
 
-func (p *Plane) register(name string, addr netip.AddrPort, worker Worker, instance string, enroll bool) error {
+func (p *Plane) register(name string, addr netip.AddrPort, worker Worker, instance, agent string, enroll bool) error {
 	if name == "" || worker == nil || !addr.IsValid() && !p.workerUsesLink(name, worker) {
 		return errors.New("controlplane: worker needs name, address and interface")
 	}
@@ -330,7 +331,7 @@ func (p *Plane) register(name string, addr netip.AddrPort, worker Worker, instan
 	if err != nil {
 		return err
 	}
-	err = p.saveRegistration(ctx, name, addr, worker, instance)
+	err = p.saveRegistration(ctx, name, addr, worker, instance, agent)
 	if err != nil {
 		return err
 	}
@@ -352,7 +353,7 @@ func (p *Plane) register(name string, addr netip.AddrPort, worker Worker, instan
 		observation.deathCycle = idle.Target.DeathCycle
 	}
 	observation.linkDown = p.workerUsesLink(name, worker)
-	p.workers[name] = &registration{name: name, addr: addr, worker: worker, observation: observation, instance: instance}
+	p.workers[name] = &registration{name: name, addr: addr, worker: worker, observation: observation, instance: instance, agent: agent}
 	delete(p.pendingWorkers, name)
 	p.loadVersion++
 	p.observationChangedLocked()
