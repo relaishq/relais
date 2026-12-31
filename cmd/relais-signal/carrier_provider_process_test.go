@@ -42,10 +42,11 @@ type carrierSource struct {
 	secrets   []string // that only control may have
 }
 
-// cloudflareSource makes control mint credentials at the real provider.
+// cloudflareSource makes control mint credentials at the real provider. An
+// operator's GODEBUG could make Go log the headers of the request.
 func cloudflareSource(keyID, token string) carrierSource {
 	return carrierSource{turn: &carrierTURN{provider: true}, stun: "stun.cloudflare.com:3478", args: []string{"-cold-carrier-provider=cloudflare"},
-		env: []string{"CF_TURN_KEY_ID=" + keyID, "CF_TURN_API_TOKEN=" + token}, secrets: []string{keyID, token}}
+		env: []string{"CF_TURN_KEY_ID=" + keyID, "CF_TURN_API_TOKEN=" + token, "GODEBUG="}, secrets: []string{keyID, token}}
 }
 
 // localSource is the local TURN server, and a STUN server that knows the same NAT.
@@ -172,6 +173,9 @@ func (h *providerHosts) learn(link io.Reader) {
 		if err != nil {
 			return
 		}
+		if m.Kind != "request" {
+			continue // a reply can have the ID of a request of the other side
+		}
 		body := append(bodies[m.ID], m.Body...)
 		if m.More {
 			bodies[m.ID] = body
@@ -213,18 +217,18 @@ var (
 )
 
 // hidePrivate takes the secrets, addresses and IDs out of the logs that a failed
-// test prints. An ID is a long word with a digit or without a small letter.
+// test prints. An ID is a long word that is not only small letters with "_" or "-" in it.
 func (h *providerHosts) hidePrivate(text string) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, secret := range h.secrets {
-		text = strings.ReplaceAll(text, secret, "[credential]")
+		text = strings.NewReplacer(secret, "[credential]", url.PathEscape(secret), "[credential]").Replace(text)
 	}
 	return anyID.ReplaceAllStringFunc(anyAddress.ReplaceAllString(text, "[address]"), func(word string) string {
-		if strings.ContainsAny(word, "0123456789") || strings.ToUpper(word) == word {
-			return "[id]"
+		if strings.ContainsAny(word, "_-") && !strings.ContainsAny(word, "0123456789") && strings.ToLower(word) == word {
+			return word
 		}
-		return word
+		return "[id]"
 	})
 }
 
@@ -240,7 +244,7 @@ type natCaller struct {
 	heard, changed    time.Time // the first returned audio, and the first audio to the relay
 	sent              map[uint16]*sentAudio
 	ordinals          map[uint32]uint16
-	back              int // audio packets that came to the socket from the carrier
+	back              map[uint16]bool // by the worker's sequence number: audio that came to the socket, but not from the relay
 }
 
 type sentAudio struct{ relay, returned bool }
@@ -269,7 +273,7 @@ func newNATCaller(ctx context.Context, server, relay string) (*natCaller, error)
 		return nil, err
 	}
 	return &natCaller{UDPConn: socket, local: netip.AddrPortFrom(local, socket.LocalAddr().(*net.UDPAddr).AddrPort().Port()), mapped: mapped,
-		relay: relay, sent: map[uint16]*sentAudio{}, ordinals: map[uint32]uint16{}}, nil
+		relay: relay, sent: map[uint16]*sentAudio{}, ordinals: map[uint32]uint16{}, back: map[uint16]bool{}}, nil
 }
 
 func (c *natCaller) LocalAddr() net.Addr { return net.UDPAddrFromAddrPort(c.local) }
@@ -283,23 +287,30 @@ func (c *natCaller) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, from, err := c.UDPConn.ReadFrom(p)
 	if err == nil && isAudio(p[:n]) && from.String() != c.relay {
 		c.mu.Lock()
-		c.back++
+		c.back[binary.BigEndian.Uint16(p[2:4])] = true
 		c.mu.Unlock()
 	}
 	return n, from, err
 }
 
 func (c *natCaller) WriteTo(p []byte, to net.Addr) (int, error) {
-	if isAudio(p) {
-		relay := to.String() == c.relay
+	if !isAudio(p) {
+		return c.UDPConn.WriteTo(p, to)
+	}
+	relay, sequence := to.String() == c.relay, binary.BigEndian.Uint16(p[2:4])
+	c.mu.Lock()
+	if relay && c.changed.IsZero() {
+		c.changed = time.Now()
+	}
+	c.sent[sequence] = &sentAudio{relay: relay} // before the write: the answer can be fast
+	c.mu.Unlock()
+	n, err := c.UDPConn.WriteTo(p, to)
+	if err != nil {
 		c.mu.Lock()
-		if relay && c.changed.IsZero() {
-			c.changed = time.Now()
-		}
-		c.sent[binary.BigEndian.Uint16(p[2:4])] = &sentAudio{relay: relay}
+		delete(c.sent, sequence)
 		c.mu.Unlock()
 	}
-	return c.UDPConn.WriteTo(p, to)
+	return n, err
 }
 
 // signal adds the public candidate to the caller's offers.
@@ -340,8 +351,8 @@ func (c *natCaller) trace(r callharness.AudioReceipt) {
 	}
 }
 
-// audio counts the packets that the caller sent on one path, and those that it
-// did not play from any path.
+// audio counts the packets that the caller sent on one path, and those whose
+// payload it did not get back decrypted from any path.
 func (c *natCaller) audio(relay bool) (sent, lost int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -384,9 +395,9 @@ func (h *providerHosts) cycles(t *testing.T, calls int) {
 		later, laterLost := caller.audio(true)
 		require.Greater(t, sent, lost, "no returned audio of the carrier")
 		caller.mu.Lock()
-		back := caller.back
+		back := len(caller.back)
 		caller.mu.Unlock()
-		t.Logf("cycle %d: answer %v after the offer, first returned audio %v after it; %v on the carrier; audio packets: %d sent on the carrier, %d back at the socket from it, %d not played; %d sent after the change, %d not played",
+		t.Logf("cycle %d: answer %v after the offer, first returned audio %v after it; %v on the carrier; audio packets: %d sent on the carrier, %d back at the socket from it, %d without a match in the caller; %d sent after the change, %d without a match",
 			n+1, caller.answered.Sub(caller.offered).Round(time.Millisecond), caller.heard.Sub(caller.offered).Round(time.Millisecond), caller.changed.Sub(caller.answered).Round(time.Millisecond), sent, back, lost, later, laterLost)
 	}
 }
@@ -502,7 +513,7 @@ func TestCarrierProviderSource(t *testing.T) {
 	require.NoError(t, os.WriteFile(missing, []byte("OTHER=x\nexport CF_TURN_KEY_ID='canary-id'\nCF_TURN_API_TOKEN=canary-token\n"), 0600))
 	source, err := operatorSource()
 	require.NoError(t, err)
-	require.Equal(t, []string{"CF_TURN_KEY_ID=canary-id", "CF_TURN_API_TOKEN=canary-token"}, source.env)
+	require.Equal(t, []string{"CF_TURN_KEY_ID=canary-id", "CF_TURN_API_TOKEN=canary-token", "GODEBUG="}, source.env)
 	require.Equal(t, []string{"canary-id", "canary-token"}, source.secrets)
 	require.NotContains(t, strings.Join(source.args, " "), "canary")
 }
@@ -520,11 +531,10 @@ func TestPublishedSecrets(t *testing.T) {
 	input, err := command.StdinPipe()
 	require.NoError(t, err)
 	require.NoError(t, command.Start())
+	t.Cleanup(func() { _ = input.Close(); _ = command.Wait() })
 	require.ElementsMatch(t, []string{"a command line", "control-0.log"}, published(t, dir, user, password))
-	require.NoError(t, input.Close())
-	_ = command.Wait()
 
 	h := &providerHosts{secrets: []string{user, password}}
 	require.Equal(t, "[credential] [credential] 16:10:59 at [address] and [address] session [id] request [id]: cold_path_unreachable credential_service_unavailable",
-		h.hidePrivate(user+" "+password+" 16:10:59 at 192.0.2.7:4000 and 2001:db8::7 session turnabc123def456ghij request ABCDEFGHIJKLMNOPQRSTUVWXYZ: cold_path_unreachable credential_service_unavailable"))
+		h.hidePrivate(url.PathEscape(user)+" "+password+" 16:10:59 at 192.0.2.7:4000 and 2001:db8::7 session turnabcdefghijklmnop request ABCDEFGHIJKLMNOPQRSTUVWXYZ: cold_path_unreachable credential_service_unavailable"))
 }

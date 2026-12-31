@@ -318,8 +318,9 @@ func (h *carrierHosts) requireIdle(t *testing.T, c *carrierCall, ended time.Time
 	for run := range runs {
 		logged, err := os.ReadFile(filepath.Join(h.dir, fmt.Sprintf("control-%d.log", run)))
 		require.NoError(t, err)
-		require.Contains(t, string(logged), "failure reporting on")
-		require.NotContains(t, string(logged), `"class":"relay_lost"`, "the relay stopped on purpose")
+		// Never print the journal here: it is not scrubbed.
+		require.True(t, strings.Contains(string(logged), "failure reporting on"), "control %d has no failure reporting", run)
+		require.False(t, strings.Contains(string(logged), `"class":"relay_lost"`), "the relay stopped on purpose")
 	}
 	_, boots := h.state()
 	require.Equal(t, h.booted, boots)

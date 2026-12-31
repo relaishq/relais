@@ -83,11 +83,13 @@ and end, and the deployment is idle again. A third call does the same with the v
 and a scripted model.
 
 The log has the times of the first two calls and their audio packets: sent on the carrier,
-back at the caller's socket from it, and not played. The test's caller drops the one or two
-packets that are still on their way when it changes, so "not played" is not network loss. The
-log has no address, call ID or credential. The loss has no limit.
-The test fails if the key or a minted credential is in a program's log or on a command line,
-or if the function worker gets the key. It does not see the provider's allocations: control's
+back at the caller's socket from it, and without a match in the caller, which decrypts them
+but plays nothing. The caller drops the one or two packets that are still on their way when it
+changes, so a packet without a match is not always network loss. The log has no address, call
+ID or credential. The loss has no limit.
+The test fails if the key, or a credential that a worker got, is in a program's log or on a
+command line at the moment of a check, or if the function worker gets the key. It does not know
+a credential that control minted and gave to no worker. It does not see the provider's allocations: control's
 record says only that the worker closed its own. It refuses to run when `CI` is set.
 `TestCarrierGateProviderFixture` makes the same calls with a local TURN server.
 
