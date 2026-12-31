@@ -24,7 +24,10 @@ func TestPeakExcludesParent(t *testing.T) {
 		t.Logf("child peak=%d", rss)
 		return
 	}
-	const size = 512 << 20
+	if testing.Short() {
+		t.Skip("uses 256 MiB")
+	}
+	const size = 256 << 20
 	memory := make([]byte, size)
 	for i := 0; i < size; i += os.Getpagesize() {
 		memory[i] = 1
