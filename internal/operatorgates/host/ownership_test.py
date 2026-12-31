@@ -1,7 +1,8 @@
 """Offline Redis lease and worker-status transcripts for the operator host."""
+import io
 import unittest
 import urllib.error
-from http.client import IncompleteRead
+from http.client import HTTPResponse, IncompleteRead
 from unittest.mock import Mock, call, patch
 
 import preview_process as host
@@ -74,6 +75,19 @@ class OwnershipTests(unittest.TestCase):
         refused = urllib.error.HTTPError("http://worker-one/status", 500, "error", {}, None)
         with self.assertRaises(urllib.error.HTTPError):
             self.observe(leases, down={"http://worker-one/status": refused})
+
+    def test_reply_cut_off_before_its_declared_length_counts_for_its_name(self):
+        def cut_off(request, timeout):
+            reply = HTTPResponse(Mock(makefile=lambda mode: io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")))
+            reply.begin()
+            return reply
+        seed, shard = Mock(), Mock()
+        seed.call.return_value = [[0, 16383, ["store", 1234]]]
+        shard.scan.side_effect = [["a"], []]
+        shard.call.side_effect = [["1", "0"], ["dzE.Zmlyc3Q", "2000"]]
+        with patch.object(host, "RedisRead", side_effect=[seed, shard]), patch.object(host, "control_password"), patch.object(host.urllib.request, "build_opener", return_value=Mock(open=cut_off)):
+            value = host.execute("store-status", dict(self.parameters, redisKeyContract=host.OWNER_ID_LAYOUT))
+        self.assertEqual(value, {"owners": {"w1": 1, "w2": 0}, "transfers": 0})
 
     def test_pinned_rehearsal_drained_w1_with_w2_lease(self):
         # v0.3.4 and v0.3.5 use Redis key layout 1 and write UDP endpoints.

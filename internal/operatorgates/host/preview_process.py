@@ -174,7 +174,7 @@ def ownership(p):
                             instance = http(p["workers"][name]["http"] + "/status").get("instance")
                         except urllib.error.HTTPError:
                             raise  # An answer, not a lost worker.
-                        except (OSError, HTTPException):  # HTTPException: the reply was cut off.
+                        except (OSError, HTTPException, json.JSONDecodeError):  # The last two: a cut-off reply.
                             # A crashed worker leaves leases until takeover or expiry. They still
                             # count for the name they carry, so that worker is never "empty".
                             instances[name] = None
