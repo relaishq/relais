@@ -386,6 +386,8 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 			// The source resumes from a store checkpoint with crash margins.
 			// That copy may predate the export, so keep the plain release.
 			move.exported = nil
+		} else if p.carrierWorkerName(lease.Worker.Name) {
+			c.carrierRefusedBy = append(c.carrierRefusedBy, targetOwner)
 		}
 		err = m.rollback(move, &res.Result, err)
 		return res, err

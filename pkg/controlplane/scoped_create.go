@@ -647,11 +647,17 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 	}
 	p.restart.mu.Unlock()
 	if local != nil && !record.intent.sameAttempt(intent) {
-		return p.dropReplacedCreate(ctx, key, record) // the next scan has the current attempt
+		_, err := p.dropEndedCreate(ctx, key, record, expired)
+		return err // the next scan has the current attempt
 	}
-	if record.settled {
-		_ = p.settleObservedCreate(key, record.intent)
+	if record.settled && p.settleObservedCreate(key, record.intent) == nil {
 		return nil
+	}
+	if local != nil && !record.active && (record.settled || expired || createRowFinished(intent.Disposition)) {
+		dropped, err := p.dropEndedCreate(ctx, key, record, expired)
+		if err != nil || dropped || record.settled {
+			return err
+		}
 	}
 	// The scan can predate the dispatcher's final write. In particular, a
 	// cleared not-sent request must never regain a reservation from that scan.
@@ -803,17 +809,21 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 	return nil
 }
 
-// dropReplacedCreate ends the local record of an attempt that another control
-// replaced while this one had lost its lease. If the row still has the local
-// attempt, only the caller's scan was old, and the record stays.
-func (p *Plane) dropReplacedCreate(ctx context.Context, key string, local pendingCreate) error {
+// dropEndedCreate ends the local record of an attempt that another control
+// finished or replaced while this one had lost its lease. That control can also
+// have deleted the row when the key expired. If the row still has the local
+// attempt without a final outcome, the record stays.
+func (p *Plane) dropEndedCreate(ctx context.Context, key string, local pendingCreate, expired bool) (bool, error) {
 	guard, err := p.controlLease()
 	if err != nil {
-		return err
+		return false, err
 	}
 	stored, err := p.loadCreateIntent(ctx, guard, key)
-	if err != nil || stored == nil || stored.sameAttempt(local.intent) {
-		return err
+	if err != nil {
+		return false, err
+	}
+	if stored == nil && !expired || stored != nil && stored.sameAttempt(local.intent) && !createRowFinished(stored.Disposition) {
+		return false, nil
 	}
 	p.restart.mu.Lock()
 	delete(p.restart.creates, key)
@@ -821,7 +831,7 @@ func (p *Plane) dropReplacedCreate(ctx context.Context, key string, local pendin
 	if local.reserved {
 		p.unreserveCreate(local.worker, key)
 	}
-	return nil
+	return true, nil
 }
 
 // expireFailedCarrier removes the row of a failed carrier attempt. A host attempt
