@@ -342,7 +342,7 @@ These worker-only flags set operator ceilings:
 | `-agent-snapshot-bytes-per-second` | 0 → 81920 | Successful snapshot payload bytes per session-second |
 | `-agent-snapshot-burst-bytes` | 0 → 28672 | Snapshot byte burst per session |
 | `-agent-move-bytes-per-session` | 1048576 | Move memory per session |
-| `-agent-move-bytes-total` | 67108864 | Worker move memory, including export scratch |
+| `-agent-move-bytes-total` | 67108864 | Worker move memory, including export scratch. At least 24 times the session limit |
 
 Split sessions use a **6,144 B hot cap**, **70,000 B/s** and a **40,960 B burst** when the cap/rate/burst
 flags are zero (the flag defaults). Explicit flag values apply to both profiles.

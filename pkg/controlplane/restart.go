@@ -964,6 +964,14 @@ func (p *Plane) rebuild(ctx context.Context, fixed []FixedWorker) error {
 			return err
 		}
 	}
+	if p.launcher != nil {
+		// Another control can have retired a function while this one had lost its lease.
+		for name := range p.launcher.linked() {
+			if _, ok := saved[name]; !ok {
+				p.links.discardIdleEntry(name)
+			}
+		}
+	}
 	var wg sync.WaitGroup
 	failures := make(chan error, len(fixed))
 	type observation struct {

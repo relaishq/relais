@@ -523,6 +523,22 @@ func (l *WorkerLinks) discardUnregistered(name string, entry *linkEntry) {
 		l.removeEntry(name, entry)
 	}
 }
+
+// discardIdleEntry removes the entry of a name without a registration. A link in
+// progress holds the admission and removes its own entry if it fails.
+func (l *WorkerLinks) discardIdleEntry(name string) {
+	entry := l.entry(name)
+	if entry == nil {
+		return
+	}
+	select {
+	case entry.admission <- struct{}{}:
+		l.discardUnregistered(name, entry)
+		<-entry.admission
+	default:
+	}
+}
+
 func (l *WorkerLinks) removeEntry(name string, entry *linkEntry) {
 	l.entriesMu.Lock()
 	defer l.entriesMu.Unlock()

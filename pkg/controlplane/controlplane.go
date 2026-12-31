@@ -178,6 +178,10 @@ type call struct {
 	cleanupWithoutJournal  bool             // capacity fallback; never acknowledge a journal row
 	cleanupError           string           // last failed attempt, guarded by the plane registry lock
 
+	// carrierRefusedBy has the hosts that refused the move off the carrier in
+	// this round, the latest one last. Guarded by mu.
+	carrierRefusedBy []sessionstore.OwnerID
+
 	// hungUp records a completed End; retained retries keep this call.
 	coldAnswerCommitted    atomic.Bool
 	carrierRetryGeneration uint64        // guarded by stateMu

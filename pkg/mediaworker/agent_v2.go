@@ -26,8 +26,6 @@ const (
 	v2MoveWorkerBytes          = 64 << 20
 	v2MaxWireBytes             = 4 << 20
 	v2HostMetadataBytes        = 2 << 10
-	// Keep one export's worst-case copy/base64 scratch available at admission.
-	v2ExportScratchBytes = 8 * v2MoveSessionBytes
 )
 
 // Versions 8 and 9 contain this subtree. The legacy state/progress encoding is unchanged.
@@ -434,7 +432,7 @@ func (s *session) reserveMoveBytes(n int64, requestBytes ...int64) error {
 			return s.actorMovePressure(ErrMoveBudget)
 		}
 	}
-	if delta > 0 && !s.worker.reserveMoveBytesWithin(delta, s.snapshotLimits().MoveBytesTotal-int64(8*s.snapshotLimits().MoveBytesPerSession)) {
+	if delta > 0 && !s.worker.reserveMoveBytesWithin(delta, s.snapshotLimits().retainedMoveBytes()) {
 		s.worker.moveBytes.Add(-scratchDelta)
 		return s.actorMovePressure(ErrMoveBudget)
 	}

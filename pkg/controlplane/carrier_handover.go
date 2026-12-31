@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/relaishq/relais/pkg/mediaworker"
@@ -217,6 +218,7 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) 
 	}
 	// The rollback of a refused move gives the call back at a higher epoch.
 	if lease.Worker != rec.Owner {
+		c.carrierRefusedBy = nil
 		c.carrierReleased.Store(true)
 		return nil
 	}
@@ -230,9 +232,9 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) 
 	c.relaySlot = at.Slot
 	c.relayEvent = nil
 	c.stateMu.Unlock()
-	otherAgent := false
-	target, err := p.pickCapacityMatching(ctx, "", nil, false, id, func(w *registration) bool {
-		if p.carrierWorkerName(w.name) || w.ownerIDLocked() == rec.Owner || !p.relayPairLocked(w, at.Slot) {
+	otherAgent, refusedBy := false, c.carrierRefusedBy
+	takes := func(w *registration) bool {
+		if p.carrierWorkerName(w.name) || w.ownerIDLocked() == rec.Owner || slices.Contains(refusedBy, w.ownerIDLocked()) || !p.relayPairLocked(w, at.Slot) {
 			return false
 		}
 		source := p.leaseOwnerLocked(rec.Owner)
@@ -241,7 +243,14 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) 
 		}
 		otherAgent = true
 		return false
-	})
+	}
+	target, err := p.pickCapacityMatching(ctx, "", nil, false, id, takes)
+	for len(refusedBy) > 0 && (errors.Is(err, ErrNoTarget) || errors.Is(err, ErrAtCapacity)) {
+		// No other host can take the call now, so a new round starts. The latest
+		// refuser stays the last resort.
+		refusedBy = refusedBy[max(1, len(refusedBy)-1):]
+		target, err = p.pickCapacityMatching(ctx, "", nil, false, id, takes)
+	}
 	if errors.Is(err, ErrNoTarget) && otherAgent {
 		return errors.New("controlplane: no media host runs the agent of the call")
 	}
@@ -249,8 +258,10 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) 
 		return err
 	}
 	defer p.unreserve(target)
+	c.carrierRefusedBy = refusedBy
 	_, err = p.recovery.moveLocked(ctx, c, lease, target)
 	if err == nil {
+		c.carrierRefusedBy = nil
 		c.carrierReleased.Store(true)
 	}
 	return err

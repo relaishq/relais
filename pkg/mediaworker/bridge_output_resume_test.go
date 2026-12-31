@@ -30,6 +30,17 @@ func stopBridgeResumeWorker(w *Worker, id string) {
 	w.running.Wait()
 }
 func TestBridgeOutputResumeReservesBridgeOnlyScratch(t *testing.T) {
+	t.Run("default limits", func(t *testing.T) { resumeBridgeOnly(t, SnapshotLimits{}, BridgeOutputLimits{}) })
+	// The smallest worker budget of a small session limit is below the export
+	// reserve of the default session limit.
+	t.Run("small session limit", func(t *testing.T) {
+		limits := SnapshotLimits{MoveBytesPerSession: 256 << 10, MoveBytesTotal: 24 * 256 << 10}
+		require.NoError(t, limits.splitDefaults().Validate())
+		resumeBridgeOnly(t, limits, BridgeOutputLimits{ActorReserveBytes: 4 << 10, ExportHeadroomBytes: 4 << 10, ObserverRequestBytes: 4 << 10, ObserverMailboxBytes: 4 << 10, AdapterMoveOnlyBytes: 1 << 10})
+	})
+}
+func resumeBridgeOnly(t *testing.T, limits SnapshotLimits, profile BridgeOutputLimits) {
+	t.Helper()
 	rig, scope := newBridgeRig(t, false)
 	s := rig.s
 	s.worker.cfg.Agent.CallbackTimeout = time.Hour
@@ -45,7 +56,10 @@ func TestBridgeOutputResumeReservesBridgeOnlyScratch(t *testing.T) {
 	cfg := s.worker.cfg
 	cfg.SplitCheckpoints = true
 	cfg.Relay.LeaseTTL = time.Hour
+	cfg.SnapshotLimits = limits.defaults()
+	cfg.Agent.BridgeOutput = profile.Defaults()
 	target, _ := bridgeResumeWorker(cfg, s.worker.OwnerID())
+	target.splitLimits = limits.splitDefaults()
 	target.paused.Store(true)
 	t.Cleanup(func() { stopBridgeResumeWorker(target, s.id) })
 	target.cfg.Agent.Factory = agenthost.Factory(agenthost.Registration{Name: "bridge", Factory: func(agent.FactoryArgs) agent.Agent {

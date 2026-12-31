@@ -65,7 +65,7 @@ func TestTaskCrashRestoreDoesNotReserveLostBytes(t *testing.T) {
 	next.state = s.state
 	next.unit.agentState = cloneAgentState(s.unit.agentState)
 	// Other sessions already hold almost all of the worker's session budget.
-	pressure := int64(v2MoveWorkerBytes - v2ExportScratchBytes - (100 << 10))
+	pressure := SnapshotLimits{}.defaults().retainedMoveBytes() - (100 << 10)
 	require.True(t, w.reserveMoveBytes(pressure))
 	defer w.moveBytes.Add(-pressure)
 	err := next.initAgent(true, ResumeOptions{Kind: legacy.Takeover, SequenceMargin: 8192})
