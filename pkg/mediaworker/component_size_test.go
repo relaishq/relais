@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relaishq/relais/internal/iceufrag"
 	"github.com/relaishq/relais/pkg/agent"
 	agentv2 "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/stretchr/testify/require"
@@ -93,6 +94,27 @@ func TestComponentSizeBudgets(t *testing.T) {
 	require.NoError(t, err)
 	_, err = defaultComponentBudgets.admit(tooLarge, componentMaxMetadata())
 	require.ErrorIs(t, err, agentv2.ErrCapacity)
+}
+
+// A call on a named relay has its ICE credentials and relay addresses in the
+// transport component, which then has format 12. Its full-size profile is over
+// the default cap. The credentials have the lengths that Chrome uses.
+func TestComponentRelayPathSize(t *testing.T) {
+	snap := maximalComponentSnapshot(t)
+	before, err := splitSessionComponents(snap, nil, nil)
+	require.NoError(t, err)
+	addr := netip.MustParseAddrPort("255.255.255.255:65535")
+	snap.State.RestartIdentity = strings.Repeat("f", 64)
+	snap.State.ICE = iceState{RemoteAddr: snap.State.ICE.RemoteAddr, Relay: &RelaySlot{ID: "default", Leg: addr, Public: addr},
+		LocalUfrag: iceufrag.Format(snap.State.ID, math.MaxUint64), LocalPwd: strings.Repeat("l", 32), RemoteUfrag: "abcd", RemotePwd: strings.Repeat("r", 24)}
+	after, err := splitSessionComponents(snap, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte{10, 10, 10, 10}, []byte{before.Setup[0], before.Transport[0], before.Work[0], before.History[0]})
+	require.Equal(t, []byte{10, 12, 10, 10}, []byte{after.Setup[0], after.Transport[0], after.Work[0], after.History[0]})
+	require.Equal(t, 242, len(after.Transport)-len(before.Transport))
+	measured, err := defaultComponentBudgets.admit(after, componentMaxMetadata())
+	require.ErrorIs(t, err, agentv2.ErrCapacity)
+	require.Equal(t, 6226, measured.Hot)
 }
 
 func TestComponentDemoWorstStateFitsWorkingAndHistory(t *testing.T) {

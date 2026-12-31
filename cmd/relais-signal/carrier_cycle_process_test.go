@@ -255,7 +255,7 @@ func (h *carrierHosts) requireMoved(t *testing.T, c *carrierCall) {
 		}
 		lease, err := h.store.Get(h.ctx, c.id)
 		// The server forgets an allocation before it closes the socket.
-		return err == nil && lease.Worker.Name == "0" && h.turn.server.AllocationCount() == 0 && h.turn.closed.Load() == int32(h.dialed-h.hosted)
+		return err == nil && slices.Contains(h.hostWorkers, lease.Worker.Name) && h.turn.server.AllocationCount() == 0 && h.turn.closed.Load() == int32(h.dialed-h.hosted)
 	}, 45*time.Second, 50*time.Millisecond, "the call did not reach the media host and release its allocation")
 	c.moved = time.Since(c.started)
 }
@@ -267,7 +267,7 @@ func (h *carrierHosts) workers(t *testing.T) int {
 
 func (h *carrierHosts) requireFunctionGone(t *testing.T) {
 	t.Helper()
-	require.Eventually(t, func() bool { return h.workers(t) == 1 }, 30*time.Second, 50*time.Millisecond, "the function worker outlived its work")
+	require.Eventually(t, func() bool { return h.workers(t) == len(h.hostWorkers) }, 30*time.Second, 50*time.Millisecond, "the function worker outlived its work")
 }
 
 // requireIdle waits for the idle stop after the call ended, and requires that

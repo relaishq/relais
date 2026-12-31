@@ -53,6 +53,16 @@ move-only audio. **Relay-host loss ends calls on that relay.** See the
 [custom-agent guide](build-an-agent.md#run-a-custom-go-agent-locally) and the
 [delayed-loopback move and takeover tests](../pkg/callharness/delayed_loopback_test.go).
 
+On a relay set, two process tests on one machine cover a custom Go agent, with code newer
+than v0.9.0. With one named relay,
+[`TestCarrierGateVoiceAgent`](../cmd/relais-signal/carrier_agent_process_test.go) starts a
+call on the [cold carrier](#turn-cold-carrier). The call changes to the relay and moves to a
+host worker, and then SIGKILL ends that worker between two turns. The other host worker takes
+the call over. The agent keeps its conversation, and the caller hears each answer once. With
+two named relays, [`TestLocalCustomAgentCall`](../cmd/relais-load/local_agent_process_test.go)
+only makes a call. A change of an agent's call from one deployment relay to another is
+**not measured**.
+
 - **Pass** means the cited sample met its acceptance rules. It does not mean
   that every deployment or every failure path has passed.
 - **Fail/inconclusive** records a known failure or evidence that cannot prove

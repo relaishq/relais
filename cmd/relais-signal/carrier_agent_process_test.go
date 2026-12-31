@@ -17,10 +17,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/relaishq/relais/examples/voice-agent/voice"
+	"github.com/relaishq/relais/internal/clusterprocess"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/mediaworker"
@@ -51,9 +53,9 @@ func speech(answer int) (packets [][]byte) {
 	return packets
 }
 
-// startVoiceHosts gives the media host's worker split checkpoints. args are the
-// settings of the function worker.
-func startVoiceHosts(t *testing.T, args ...string) *voiceHosts {
+// startVoiceHosts takes the agent settings of the media host's worker and of the
+// function worker.
+func startVoiceHosts(t *testing.T, host, function []string) *voiceHosts {
 	t.Helper()
 	h := &voiceHosts{carrierHosts: startCarrierHosts(t), key: "canary-" + rand.Text(), turns: make(chan voiceTurn, 8)}
 	h.stopFunctions(t)
@@ -103,15 +105,29 @@ func startVoiceHosts(t *testing.T, args ...string) *voiceHosts {
 	}))
 	t.Cleanup(model.Close)
 	env := []string{"OPENAI_API_KEY=" + h.key, "TEST_MODEL_URL=" + model.URL}
-	const host = "relais-worker@0.service"
-	h.memberEnv[host] = append(h.memberEnv[host], env...)
-	h.units[host].args = append(h.units[host].args, "-agent-split-checkpoints")
+	const unit = "relais-worker@0.service"
+	h.memberEnv[unit] = append(h.memberEnv[unit], env...)
+	h.units[unit].args = append(h.units[unit].args, host...)
 	h.controlEnv = env
 	h.controlArgs = []string{"-cold-carrier-env=OPENAI_API_KEY", "-cold-carrier-env=TEST_MODEL_URL"}
-	for _, arg := range args {
+	for _, arg := range function {
 		h.controlArgs = append(h.controlArgs, "-cold-carrier-arg="+arg)
 	}
 	return h
+}
+
+// addWorker gives the media host a second worker with the settings of the first.
+func (h *voiceHosts) addWorker(t *testing.T) {
+	t.Helper()
+	http, err := clusterprocess.FreeTCP()
+	require.NoError(t, err)
+	media, err := clusterprocess.FreeUDP()
+	require.NoError(t, err)
+	const first, second = "relais-worker@0.service", "relais-worker@1.service"
+	h.units[second] = &idleUnit{args: append(slices.Clone(h.units[first].args), "-name=1", "-http="+http, "-media="+media)}
+	h.memberEnv[second] = h.memberEnv[first]
+	h.hostWorkers = append(h.hostWorkers, "1")
+	h.controlArgs = append(h.controlArgs, "-worker=1=http://"+http)
 }
 
 // ask speaks to the agent, hears its answer and returns what the model was asked.
@@ -162,24 +178,57 @@ func (h *voiceHosts) heardAnswers(c *carrierCall, answers int) bool {
 	return slices.Equal(want, slices.DeleteFunc(c.ReceivedAudio(), func(packet [32]byte) bool { return packet == silence }))
 }
 
-// hangUp ends the call and checks all its audio: one stream with every sequence
-// number once and a clock that never repeats or goes back.
-func (h *voiceHosts) hangUp(t *testing.T, c *carrierCall, answers int) {
+// killOwner kills the media host's worker that has the call. The host's other
+// worker must take the call over on the same relay, without an ICE restart.
+func (h *voiceHosts) killOwner(t *testing.T, c *carrierCall) {
 	t.Helper()
-	_, err := c.Hangup(h.ctx)
+	_, relay, err := h.store.Carrier(h.ctx, c.id)
 	require.NoError(t, err)
+	before, err := h.store.Get(h.ctx, c.id)
+	require.NoError(t, err)
+	h.mu.Lock()
+	owner := h.units["relais-worker@"+before.Worker.Name+".service"].child
+	h.mu.Unlock()
+	killed := time.Now()
+	require.NoError(t, owner.Signal(syscall.SIGKILL))
+	after := before
+	require.Eventually(t, func() bool {
+		after, err = h.store.Get(h.ctx, c.id)
+		return err == nil && after.Epoch > before.Epoch
+	}, 10*time.Second, 10*time.Millisecond, "no worker took the call over")
+	t.Logf("worker %s took the call over %v after the kill of worker %s", after.Worker.Name, time.Since(killed), before.Worker.Name)
+	require.Contains(t, h.hostWorkers, after.Worker.Name)
+	require.NotEqual(t, before.Worker.Name, after.Worker.Name)
+	_, now, err := h.store.Carrier(h.ctx, c.id)
+	require.NoError(t, err)
+	require.Equal(t, relay, now)
+}
+
+// hangUp ends the call and checks all its audio: one stream with a clock that
+// never repeats or goes back, and with every sequence number once. Each takeover
+// skips sequence numbers, because the checkpoint can be older than the last packet.
+func (h *voiceHosts) hangUp(t *testing.T, c *carrierCall, answers, takeovers int) {
+	t.Helper()
+	report, err := c.Hangup(h.ctx)
+	require.NoError(t, err)
+	require.Zero(t, report.DecryptionFailures.Total())
 	require.True(t, h.heardAnswers(c, answers), "the audio changed after the last answer")
 	h.mu.Lock()
 	heard := h.heard
 	h.heard = nil
 	h.mu.Unlock()
 	require.Len(t, heard, len(c.ReceivedAudio()))
+	skips := 0
 	for i, r := range heard[1:] {
 		before := heard[i]
 		require.Equal(t, before.SSRC, r.SSRC)
-		require.Equal(t, before.Sequence+1, r.Sequence)
+		if r.Sequence != before.Sequence+1 {
+			skips++
+			require.Positive(t, int16(r.Sequence-before.Sequence), "packet %d after %d", r.Sequence, before.Sequence)
+		}
 		require.GreaterOrEqual(t, int32(r.Timestamp-before.Timestamp), int32(960), "packet %d", r.Sequence)
 	}
+	require.Equal(t, takeovers, skips, "skips in the sequence numbers")
 	h.requireIdle(t, c, time.Now())
 }
 
@@ -211,35 +260,54 @@ func (h *voiceHosts) hostCall(t *testing.T, waiting string) {
 	c := answer()
 	require.Less(t, c.connected, mediaworker.CreateRetryWindow)
 	require.Empty(t, h.ask(t, c, 1).History)
-	h.hangUp(t, c, 1)
+	h.hangUp(t, c, 1, 0)
 }
 
 const noHostAgent = "no host has reported its agent yet"
 
+// The agent settings of the two checkpoint profiles. The voice agent does not fit
+// the default budgets of the single one.
+var (
+	splitCheckpoints = []string{"-agent-split-checkpoints"}
+	oneCheckpoint    = []string{"-agent-max-snapshot-bytes=24576", "-agent-snapshot-bytes-per-second=270336", "-agent-snapshot-burst-bytes=98304"}
+)
+
 // The first call of a deployment waits for the media host, which then reports
 // its agent. The second call starts on the carrier, where the function runs the
 // same agent. The agent is silent while the call changes to the relay and moves
-// to the host, and knows the conversation there.
+// to the host, and knows the conversation there. Then that worker of the host is
+// killed. The other one takes the call over and answers the next question.
 func TestCarrierGateVoiceAgent(t *testing.T) {
 	requireCarrierGate(t)
-	t.Parallel()
-	h := startVoiceHosts(t, "-agent-split-checkpoints")
-	h.hostCall(t, noHostAgent)
+	for name, settings := range map[string][]string{"split checkpoints": splitCheckpoints, "one checkpoint": oneCheckpoint} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := startVoiceHosts(t, settings, settings)
+			h.addWorker(t)
+			h.hostCall(t, noHostAgent)
 
-	c := h.connect(t)
-	first := h.ask(t, c, 1)
-	require.Empty(t, first.History)
-	h.requireNoKey(t)
-	h.boot(t)
-	stop := h.send(t, c)
-	h.requireMoved(t, c)
-	h.requireFunctionGone(t)
-	stop()
-	second := h.ask(t, c, 2)
-	require.NotEqual(t, first.worker, second.worker, "one process asked both questions")
-	require.Equal(t, []voice.Exchange{{User: "question", Assistant: "answer 1"}}, second.History)
-	h.hangUp(t, c, 2)
-	h.requireNoKey(t)
+			c := h.connect(t)
+			first := h.ask(t, c, 1)
+			require.Empty(t, first.History)
+			h.requireNoKey(t)
+			h.boot(t)
+			stop := h.send(t, c)
+			h.requireMoved(t, c)
+			h.requireFunctionGone(t)
+			stop()
+			second := h.ask(t, c, 2)
+			require.NotEqual(t, first.worker, second.worker, "one process asked both questions")
+			history := []voice.Exchange{{User: "question", Assistant: "answer 1"}}
+			require.Equal(t, history, second.History)
+
+			h.killOwner(t, c)
+			third := h.ask(t, c, 3)
+			require.NotEqual(t, second.worker, third.worker, "the killed process asked again")
+			require.Equal(t, append(history, voice.Exchange{User: "question", Assistant: "answer 2"}), third.History)
+			h.hangUp(t, c, 3, 1)
+			h.requireNoKey(t)
+		})
+	}
 }
 
 // The function runs the agent without the host's checkpoint setting, so the host
@@ -247,7 +315,7 @@ func TestCarrierGateVoiceAgent(t *testing.T) {
 func TestCarrierGateDifferentAgent(t *testing.T) {
 	requireCarrierGate(t)
 	t.Parallel()
-	h := startVoiceHosts(t, "-agent-max-snapshot-bytes=24576", "-agent-snapshot-bytes-per-second=270336", "-agent-snapshot-burst-bytes=98304")
+	h := startVoiceHosts(t, splitCheckpoints, oneCheckpoint)
 	h.hostCall(t, noHostAgent)
 	h.hostCall(t, "the carrier worker and the host run different agents or builds")
 	require.Contains(t, h.controlLog(t), "host_agent=")

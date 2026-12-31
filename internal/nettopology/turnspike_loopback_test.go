@@ -5,6 +5,7 @@ package nettopology
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net"
@@ -21,10 +22,12 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/stun/v4"
 	"github.com/relaishq/relais/internal/privateapi"
+	legacy "github.com/relaishq/relais/pkg/agent"
 	"github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/callharness"
 	"github.com/relaishq/relais/pkg/controlplane"
 	"github.com/relaishq/relais/pkg/mediaworker"
+	"github.com/relaishq/relais/pkg/sessionstore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,7 +141,35 @@ func TestTurnSpikeNominationExpiry(t *testing.T) {
 
 func TestTurnSpikeLateRelay(t *testing.T) {
 	for _, scenario := range []string{"healthy", "drop-checks", "drop-return", "delayed-answer", "late-nomination"} {
-		t.Run(scenario, func(t *testing.T) { loopbackChange(t, scenario) })
+		t.Run(scenario, func(t *testing.T) { loopbackChange(t, scenario, mediaworker.Config{}) })
+	}
+}
+
+// countingAgent is a version 1 agent. It echoes each packet and saves how many
+// it got.
+type countingAgent struct{ packets uint64 }
+
+func (a *countingAgent) Process(_ context.Context, in legacy.Input) (legacy.Output, error) {
+	a.packets++
+	return legacy.Output{Audio: in.Payload, Changed: true}, nil
+}
+func (a *countingAgent) Save(context.Context) (legacy.State, error) {
+	return legacy.State{Version: 1, Bytes: binary.BigEndian.AppendUint64(nil, a.packets)}, nil
+}
+func (a *countingAgent) Restore(_ context.Context, state legacy.State) error {
+	a.packets = binary.BigEndian.Uint64(state.Bytes)
+	return nil
+}
+func (*countingAgent) Resume(context.Context, legacy.ResumeNotice) error { return nil }
+
+// A custom version 1 agent starts on the carrier too, and its state goes with the
+// call to the media host.
+func TestTurnSpikeLegacyAgent(t *testing.T) {
+	for name, split := range map[string]bool{"whole": false, "split": true} {
+		t.Run(name, func(t *testing.T) {
+			loopbackChange(t, "healthy", mediaworker.Config{SplitCheckpoints: split,
+				Agent: mediaworker.AgentConfig{Factory: func(string) legacy.Agent { return &countingAgent{} }}})
+		})
 	}
 }
 
@@ -169,7 +200,7 @@ func iceAttribute(raw, key string) string {
 	return ""
 }
 
-func loopbackChange(t *testing.T, scenario string) {
+func loopbackChange(t *testing.T, scenario string, cfg mediaworker.Config) {
 	loop := netip.MustParseAddrPort("127.0.0.1:0")
 	caller, err := carrierUDP("", loop)
 	require.NoError(t, err)
@@ -180,7 +211,7 @@ func loopbackChange(t *testing.T, scenario string) {
 		cut = &dropR1Return{PacketConn: caller, late: late}
 		caller = cut
 	}
-	f := startCarrier(t, "", loop, loop, loop, udpTuple(caller.LocalAddr()), netip.Addr.IsLoopback, late.binding())
+	f := startCarrierWorker(t, &carrierStore{Memory: sessionstore.NewMemory()}, cfg, "", loop, loop, loop, udpTuple(caller.LocalAddr()), netip.Addr.IsLoopback, late.binding())
 	require.NoError(t, f.plane.SpikeTurnBounds(3*time.Second, 5*time.Second, f.worker.SpikePendingCheck))
 	handler := f.loopbackSignaling()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -310,7 +341,8 @@ func loopbackChange(t *testing.T, scenario string) {
 	}
 	if scenario == "healthy" {
 		r := late.target.Load()
-		host, err := mediaworker.New(mediaworker.Config{Name: "media-host", Relay: &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: f.store}})
+		cfg.Name, cfg.Relay = "media-host", &mediaworker.RelayConfig{Addr: r.WorkerAddr(), PublicAddr: r.PublicAddr(), Owners: f.store}
+		host, err := mediaworker.New(cfg)
 		require.NoError(t, err)
 		defer host.Close()
 		var refused atomic.Bool
@@ -350,6 +382,12 @@ func loopbackChange(t *testing.T, scenario string) {
 			now := call.RelaySnapshot()
 			return now.Track("audio").Packets > moved.Track("audio").Packets && now.Track("video").Packets > moved.Track("video").Packets
 		}, 2*time.Second, 20*time.Millisecond)
+		if cfg.Agent.Factory != nil {
+			state, progress, err := host.SessionAgent(call.SessionID())
+			require.NoError(t, err)
+			require.Greater(t, progress.Consumed, uint64(baseline.Track("audio").Packets))
+			require.Equal(t, progress.Consumed, binary.BigEndian.Uint64(state.Bytes), "the agent lost packets that the call counted")
+		}
 	}
 	if scenario == "drop-checks" || scenario == "delayed-answer" {
 		// These calls finish on TURN. Mirror Chrome closing its PeerConnection
