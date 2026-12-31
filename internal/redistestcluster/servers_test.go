@@ -5,6 +5,7 @@ package redistestcluster
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +33,7 @@ func TestClusterStaleRedisServers(t *testing.T) {
 	if _, err := exec.LookPath("redis-server"); err != nil {
 		t.Skip("redis-server not installed")
 	}
+	identityWithHost(t)
 	dir := t.TempDir()
 	t.Setenv("RELAIS_TEST_ARTIFACT_DIR", filepath.Join(dir, "artifacts"))
 	orphanDir := filepath.Join(dir, "orphan")
@@ -67,7 +69,7 @@ func TestClusterStaleRedisServers(t *testing.T) {
 	require.NoError(t, os.Mkdir(otherDir, 0700))
 	other, _ := startStandaloneServer(t, otherDir)
 	defer other.Stop()
-	require.NoError(t, cleanupStaleServers(ctx))
+	concurrentCleanup(t, ctx)
 	gone, err = processidentity.Gone(ctx, orphan.Server)
 	require.NoError(t, err)
 	require.True(t, gone)
@@ -129,4 +131,72 @@ func TestClusterServerRegistryPermissions(t *testing.T) {
 	require.NoError(t, os.MkdirAll(registryRoot(), 0755))
 	require.NoError(t, os.Chmod(registryRoot(), 0755))
 	require.ErrorContains(t, cleanupStaleServers(context.Background()), "private directory")
+}
+
+// Agents on one machine run cluster tests at the same time and share one registry (#204).
+func TestClusterServerRegistryConcurrentCleanup(t *testing.T) {
+	t.Setenv("RELAIS_TEST_ARTIFACT_DIR", t.TempDir())
+	exited := identityWithHost(t)
+	exited.Start += "-previous"
+	for i := range 200 {
+		writeServerRecord(t, i, serverRecord{Harness: serverHarness, Parent: exited, Server: exited})
+	}
+	concurrentCleanup(t, context.Background())
+	left, err := os.ReadDir(registryRoot())
+	require.NoError(t, err)
+	require.Empty(t, left)
+}
+
+// A host without a machine ID records UnknownHost, so nobody can tell whether
+// the recorded PIDs belong to it.
+func TestClusterServerRegistrySkipsUnknownHost(t *testing.T) {
+	t.Setenv("RELAIS_TEST_ARTIFACT_DIR", t.TempDir())
+	exited, err := processidentity.Current()
+	require.NoError(t, err)
+	exited.Start += "-previous"
+	unknown := exited
+	unknown.Host = processidentity.UnknownHost
+	paths := []string{
+		writeServerRecord(t, 0, serverRecord{Harness: serverHarness, Parent: unknown, Server: unknown}),
+		writeServerRecord(t, 1, serverRecord{Harness: serverHarness, Parent: exited, Server: unknown}),
+	}
+	require.NoError(t, cleanupStaleServers(context.Background()))
+	for _, path := range paths {
+		require.FileExists(t, path)
+	}
+}
+
+func concurrentCleanup(t *testing.T, ctx context.Context) {
+	t.Helper()
+	start, results := make(chan struct{}), make(chan error, 4)
+	for range cap(results) {
+		go func() {
+			<-start
+			results <- cleanupStaleServers(ctx)
+		}()
+	}
+	close(start)
+	for range cap(results) {
+		require.NoError(t, <-results)
+	}
+}
+
+func identityWithHost(t *testing.T) processidentity.Identity {
+	t.Helper()
+	identity, err := processidentity.Current()
+	require.NoError(t, err)
+	if identity.Host == processidentity.UnknownHost {
+		t.Skip("no machine ID: cleanup skips every record on this host")
+	}
+	return identity
+}
+
+func writeServerRecord(t *testing.T, id int, record serverRecord) string {
+	t.Helper()
+	data, err := json.Marshal(record)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(registryRoot(), 0700))
+	path := filepath.Join(registryRoot(), fmt.Sprintf("server-%d.json", id))
+	require.NoError(t, os.WriteFile(path, data, 0600))
+	return path
 }
