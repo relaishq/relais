@@ -1,13 +1,15 @@
 # v10 component codec fixtures (slice A)
 
-These codecs are not selected by live calls, checkpoint writes, store APIs or
-legacy decoders. `components.go` converts owned captures into four components
-and assembles an internal restore input. A later slice must implement the v10
-lifecycle and public/self-contained export envelope before enabling admission.
+Calls with split checkpoints use these codecs for their checkpoint writes, exports
+and restores. The legacy decoders do not use them. `components.go` converts owned
+captures into four components and assembles an internal restore input.
 
-Each component starts with format 10 and kind (setup=1, transport=2, work=3,
-history=4). Decoding is capped at 128 KiB, above the 64 KiB configurable working
-ceiling plus framing and all proposed component caps; move-only export payloads
+Each component starts with a format byte and kind (setup=1, transport=2, work=3,
+history=4). The format is 10, with one exception. The transport component of a
+call on a named relay has format 12, because it also has the ICE credentials, the
+relay slot with its addresses and the restart identity. The setup component of
+that call has no ICE credentials. Decoding is capped at 128 KiB, above the
+64 KiB configurable working ceiling plus framing and all proposed component caps; move-only export payloads
 are separate. Collection counts must fit the minimum encoded bytes per element
 before allocation. Raw byte payloads use a bulk-copy path. `component_binary.go` documents the binary grammar. Hex files contain
 actual canonical wire bytes, not ciphertext or secret production data. Existing
@@ -58,31 +60,36 @@ A worker ID above 64 bytes is stored as the hex SHA-1 digest of the ID.
 
 ## Real encoded-size report
 
-`go test -v ./pkg/mediaworker -run '^TestComponent(SizeBudgets|DemoWorstStateFitsWorkingAndHistory|EncodedAdmissionBoundary)$'`
+`go test -v ./pkg/mediaworker -run '^TestComponent(SizeBudgets|RelayPathSize|DemoWorstStateFitsWorkingAndHistory|EncodedAdmissionBoundary)$'`
 
 The max-width two-stream fixture uses the full 2048-byte aggregate host cap,
 IPv6 plus zone/port, maximum-width counters, epochs, times, rates and receive
 masks, full 3072-byte raw work and 8192-byte raw history. Numeric binary widths
 also cover counter growth. With the fixture's negotiated track identifiers:
 
-| Item | Encoded bytes | Proposed cap |
+| Item | Encoded bytes | Default cap |
 | --- | ---: | ---: |
-| Transport and host, encrypted | 2492 | 3676 with full work/reserve |
+| Transport and host, encrypted | 2492 | 2652 with full work/reserve |
 | Working, encrypted (3072 raw) | 3108 | included in hot |
-| Hot, including metadata/framing | 5984 | 7168 |
+| Hot, including metadata/framing | 5984 | 6144 |
+| Hot with the relay path of format 12 | 6226 | 6144 |
 | Setup, encrypted real ECDSA fixture | 1435 | 4096 |
 | History, encrypted (8192 raw) | 8228 | 8448 |
 | Reference reserve | 384 | 384 |
 | Whole transaction | 15647 | 20480 |
 
+The relay path adds **242 bytes** to the transport, with IPv4 relay addresses and
+credentials of Chrome's lengths. So this full-size profile does not fit on a named
+relay. The Demo A state below does (5783 + 242 = 6025 bytes).
+
 **These are not universal legacy-state maxima.** Negotiated text, authenticated
 SSRC counts and peer certificate chains have no corresponding finite aggregate
 bounds today. `TestComponentEncodedAdmissionBoundary` grows a real transport
-encoding to exactly 7168 hot bytes, admits it, then rejects 7169. The unwired
-`componentBudgets.admit` requires explicit budgets and counts actual component
-encodings; it sets no live defaults. The later activation slice must use actual
-encoded admission, including setup and total transaction caps, rather than infer
-that any legacy session fits or enforce a new two-SSRC maximum. Oversize data is
+encoding to exactly 6144 hot bytes, admits it, then rejects 6145. Live admission
+of a call with split checkpoints counts the actual component encodings with
+`componentBudgets.admit`, including the setup and total transaction caps. The
+budgets come from `splitComponentBudgets`. Admission does not infer that any legacy
+session fits and does not enforce a two-SSRC maximum. Oversize data is
 refused, never truncated. No numeric allocation revision is needed for the
 measured profile; unconditional fit for arbitrary legacy state is not claimed.
 

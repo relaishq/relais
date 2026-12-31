@@ -354,7 +354,7 @@ hot write per second reserves `11 × 6,144 = 67,584 B/s`, leaving 2,416 B/s for
 cold changes at that maximum pattern. These are admission bounds, not measured
 store traffic or capacity claims.
 
-`TestSplitFullSizeCallFitsHotCap` measures **5,982 B**, leaving **162 B** of hot headroom,
+`TestSplitFullSizeCallFitsHotCap` measures **5,984 B**, leaving **160 B** of hot headroom,
 for a 1:1 call with two tracks, fixture track IDs, IPv6, maximal counters and full
 2,048 B host metadata plus 3,072 B working state. Larger negotiated transport
 state still faces actual encoded admission. `TestSplitTransportGrowthRefusesSaveWithoutLosingCall`

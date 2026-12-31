@@ -104,6 +104,11 @@ each worker's connection mode during an upgrade. Changing mode requires a new
 worker name. Bridge attach and split-checkpoint dial-out profiles are separate
 work.
 
+Function workers of the [cold carrier](../../docs/adr/0018-turn-cold-carrier.md) are not
+part of a pool inventory: each one serves one call and ends, so no rollout step can replace it.
+Freeze new calls and wait until no function worker runs before you collect the inventory.
+Preflight refuses a listed one (`unknown_profile`) when the target profile is `split`.
+
 The `model-bridge` worker profile is for a custom build whose workers register a
 model bridge (ADR 0021). No released binary registers one, so the published
 manifest has no such profile. The custom build's reviewed manifest adds it with

@@ -77,7 +77,7 @@ func opusPackets(ctx context.Context, data []byte) ([][]byte, error) {
 
 func TestVoiceAgentCarrierHandover(t *testing.T) {
 	for _, backend := range []string{"memory", "redis"} {
-		for _, scenario := range []string{"move", "silent-move", "split-move", "split-rollback"} {
+		for _, scenario := range []string{"move", "silent-move", "rollback", "split-move", "split-rollback"} {
 			t.Run(backend+"/"+scenario, func(t *testing.T) {
 				var store carrierBackend = sessionstore.NewMemory()
 				if backend == "redis" {
@@ -93,7 +93,7 @@ func TestVoiceAgentCarrierHandover(t *testing.T) {
 					t.Cleanup(func() { _ = r.Close() })
 					store = r
 				}
-				voiceCarrier(t, store, strings.HasPrefix(scenario, "split"), scenario == "split-rollback", scenario == "silent-move")
+				voiceCarrier(t, store, strings.HasPrefix(scenario, "split"), strings.HasSuffix(scenario, "rollback"), scenario == "silent-move")
 			})
 		}
 	}

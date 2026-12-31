@@ -80,6 +80,8 @@ type twoHosts struct {
 	functionLifetime time.Duration
 	// carrierCalls is the limit of cold calls at once. Zero keeps the default.
 	carrierCalls int
+	// hostWorkers names the workers that the idle host program starts.
+	hostWorkers []string
 	// Every control process also gets controlArgs and controlEnv.
 	controlArgs, controlEnv []string
 	// caller sends every request of the callers.
@@ -205,7 +207,7 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 		}
 		t.Skip("requires dedicated Redis")
 	}
-	d := &twoHosts{t: t, dir: t.TempDir(), addr: addr, hostStore: addr, prefix: "two-hosts:" + rand.Text() + ":", slot: "default",
+	d := &twoHosts{t: t, dir: t.TempDir(), addr: addr, hostStore: addr, prefix: "two-hosts:" + rand.Text() + ":", slot: "default", hostWorkers: []string{"0"},
 		linger: 5 * time.Second, bootTime: time.Second, controls: map[string]*clusterprocess.Child{}, machine: machineOff, poweroff: "inactive"}
 	d.hostStart = func() string { d.askForHost(); return "0" }
 	d.wake = d.prefix + "control:{control}:wake"
@@ -443,8 +445,11 @@ func (d *twoHosts) boot() {
 
 func (d *twoHosts) startIdleHost() error {
 	d.idleRuns++
-	child, err := d.manager.Start(d.dir, fmt.Sprintf("idle-host-%d", d.idleRuns), append(slices.Clone(d.hostEnv), "RELAIS_REDIS_ADDR="+d.hostStore),
-		filepath.Join(d.dir, "relais-control"), "idle-host", "-linger="+d.linger.String(), "-idle-relay=a", "-idle-relay=b", "-idle-relay-stop="+d.slot, "-idle-worker=0")
+	args := []string{filepath.Join(d.dir, "relais-control"), "idle-host", "-linger=" + d.linger.String(), "-idle-relay=a", "-idle-relay=b", "-idle-relay-stop=" + d.slot}
+	for _, name := range d.hostWorkers {
+		args = append(args, "-idle-worker="+name)
+	}
+	child, err := d.manager.Start(d.dir, fmt.Sprintf("idle-host-%d", d.idleRuns), append(slices.Clone(d.hostEnv), "RELAIS_REDIS_ADDR="+d.hostStore), args...)
 	if err != nil {
 		return err
 	}
