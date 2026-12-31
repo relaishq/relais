@@ -4,13 +4,14 @@
 # and cfn-signal commands stand in for the cloud, and local units for the start and
 # the poweroff of the media host.
 #
-# usage: rehearsal.sh ARCHIVE PYTHON
+# usage: rehearsal.sh ARCHIVE PYTHON SIGNAL_TEST
 # ARCHIVE is relais_VERSION_linux_amd64.tar.gz beside its unpacked directory, as
-# scripts/ci/build-rehearsal-archive.sh leaves it. PYTHON has PyYAML. Needs polkit,
-# valkey-server and passwordless sudo. It leaves its users, units and files there.
+# scripts/ci/build-rehearsal-archive.sh leaves it. PYTHON has PyYAML. SIGNAL_TEST is
+# the test program of cmd/relais-signal. Needs polkit, valkey-server and passwordless
+# sudo. It leaves its users, units and files there.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-archive=$(realpath "$1") python=$2
+archive=$(realpath "$1") python=$2 signal_test=$(realpath "$3")
 load="${archive%.tar.gz}/relais-load"
 version=$(basename "$archive"); version=${version#relais_}; version=${version%_linux_amd64.tar.gz}
 . scripts/ci/idle_stop_rounds.sh
@@ -28,6 +29,8 @@ mkdir "$work/artifacts"
 { cat "${archive%.tar.gz}/relais-worker"; echo custom; } >"$work/artifacts/relais-worker"
 worker_digest=$(sha256sum "$work/artifacts/relais-worker")
 "$python" deploy/aws-small/tests/hosts.py "$work/stack" "$version" "${digest%% *}" "$linger" "${worker_digest%% *}"
+turn=127.0.0.1
+"$python" deploy/aws-small/tests/hosts.py "$work/carrier" "$version" "${digest%% *}" "$linger" "${worker_digest%% *}" "$turn"
 sudo install -d -m 0755 "$cloud" /opt/aws/bin
 sudo cp -r "$work/stack" "$cloud/"
 token=$work/token
@@ -37,6 +40,8 @@ openssl rand -hex 32 | sudo install -m 0600 /dev/stdin "$cloud/MediaSecret"
 model_key=$(openssl rand -hex 32)
 echo "{\"RELAIS_MODEL_API_KEY\": \"$model_key\", \"RELAIS_MODEL_ENDPOINT\": \"https://model.example\"}" |
 	sudo install -m 0600 /dev/stdin "$cloud/WorkerSecret"
+turn_secret=local-turn # of the TURN server in SIGNAL_TEST
+echo "{\"RELAIS_TURN_SHARED_SECRET\": \"$turn_secret\"}" | sudo install -m 0600 /dev/stdin "$cloud/CarrierSecret"
 sudo install -m 0666 /dev/null "$cloud/aws.log"
 
 unit() { sudo tee "/etc/systemd/system/$1" >/dev/null; }
@@ -119,12 +124,14 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl start amazon-ssm-agent.service
 
-python3 -m http.server --bind 127.0.0.1 --directory "$(dirname "$archive")" 18480 >/dev/null 2>&1 &
-archive_server=$!
 # The owner's worker needs HTTPS.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=rehearsal -addext subjectAltName=IP:127.0.0.1 \
 	-keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
-python3 -c '
+# serve offers the archive and the owner's worker until stop_serving.
+serve() {
+	python3 -m http.server --bind 127.0.0.1 --directory "$(dirname "$archive")" 18480 >/dev/null 2>&1 &
+	archive_server=$!
+	python3 -c '
 import functools, http.server, ssl, sys
 certificate, key, directory = sys.argv[1:]
 server = http.server.HTTPServer(("127.0.0.1", 18443), functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory))
@@ -132,11 +139,14 @@ context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(certificate, key)
 server.socket = context.wrap_socket(server.socket, server_side=True)
 server.serve_forever()' "$work/cert.pem" "$work/key.pem" "$work/artifacts" 2>/dev/null &
-worker_server=$!
-trap 'kill "$archive_server" "$worker_server" 2>/dev/null || true' EXIT
-timeout 10 bash -c 'until curl -sfI http://127.0.0.1:18480/ >/dev/null; do sleep 0.2; done'
-# shellcheck disable=SC2016 # The inner shell expands it.
-timeout 10 bash -c 'until curl -sfI --cacert "$1" https://127.0.0.1:18443/ >/dev/null; do sleep 0.2; done' _ "$work/cert.pem"
+	worker_server=$!
+	timeout 10 bash -c 'until curl -sfI http://127.0.0.1:18480/ >/dev/null; do sleep 0.2; done'
+	# shellcheck disable=SC2016 # The inner shell expands it.
+	timeout 10 bash -c 'until curl -sfI --cacert "$1" https://127.0.0.1:18443/ >/dev/null; do sleep 0.2; done' _ "$work/cert.pem"
+}
+stop_serving() { kill "$archive_server" "$worker_server" 2>/dev/null || true; }
+trap stop_serving EXIT
+serve
 # boot runs the user data of host $1, as cloud-init does on the first boot only.
 boot() {
 	sudo env RELAIS_TEST_ARCHIVE_URL="http://127.0.0.1:18480/$(basename "$archive")" CURL_CA_BUNDLE="$work/cert.pem" \
@@ -194,7 +204,7 @@ for name in relais-store relais-activation relais-signal relais-idle-host relais
 done
 
 # From here a boot has only the disk: no archive, no packages, no user data.
-kill "$archive_server" "$worker_server"
+stop_serving
 command_file /usr/local/bin/dnf <<<'#!/bin/false'
 first_boots=$(wc -l <"$cloud/aws.log")
 started=$(date '+%Y-%m-%d %H:%M:%S')
@@ -231,11 +241,16 @@ for name in relais-host@media relais-alerts; do
 	[ -z "$(systemctl show --property=IPAddressDeny --value "$name")" ] || fail "$name cannot reach the metadata service"
 done
 
+# may_not requires that polkit refuses user $1 the verb $2 on unit $3.
+may_not() {
+	local answer
+	if answer=$(sudo -u "$1" systemctl "$2" --no-ask-password "$3" 2>&1); then fail "$1 may $2 $3"; fi
+	grep -qiE 'authentication required|access denied' <<<"$answer" || fail "$1: $2 $3 failed for another reason: $answer"
+}
 # Activation may start control and the media host, and nothing else.
 for refused in 'start relais-host@other.service' 'start relais-worker@w1.service' 'start relais-poweroff.service' 'stop relais-signal.service' 'restart relais-store.service'; do
 	read -r verb name <<<"$refused"
-	if answer=$(sudo -u relais-activation systemctl "$verb" --no-ask-password "$name" 2>&1); then fail "activation may $refused"; fi
-	grep -qiE 'authentication required|access denied' <<<"$answer" || fail "$refused failed for another reason: $answer"
+	may_not relais-activation "$verb" "$name"
 done
 
 sudo journalctl --sync
@@ -301,4 +316,73 @@ if messages | grep -F 10.42.; then fail "a message has an address"; fi
 sudo journalctl --sync
 journal=$(sudo journalctl --unit=relais-alerts.service --output=cat)
 if grep -E 'relais-alerts: |Failed with result' <<<"$journal"; then fail "a run of the alerts failed"; fi
-echo "PASS: refused release, two first boots, two cold calls, three poweroffs, two alerts"
+
+# wait_off waits for the last step of media-off.service.
+wait_off() {
+	# shellcheck disable=SC2016 # The inner shell expands it.
+	timeout 60 bash -c 'until sudo iptables --wait --check "$@" 2>/dev/null; do sleep 0.5; done' _ "${unreachable[@]}" ||
+		fail "the media host is still on"
+}
+# A new deployment with the cold carrier: the first boots again, with the disks of new hosts.
+wait_off
+sudo systemctl stop relais-alerts.timer relais-signal.service relais-activation.service relais-store.service
+sudo rm -rf /etc/relais /var/lib/relais-store /var/lib/relais-relay /var/lib/relais-signal /var/lib/relais-alerts
+sudo systemctl unmask amazon-ssm-agent.service
+command_file /usr/local/bin/dnf <<<'#!/bin/true'
+sudo cp "$work"/carrier/* "$cloud/stack/"
+serve
+sudo touch "$cloud/on"
+sudo iptables --wait --delete "${unreachable[@]}"
+boot MediaHost || fail "the media host did not boot with the carrier"
+boot IngressHost || fail "the ingress host did not boot with the carrier"
+stop_serving
+sudo systemctl stop relais-alerts.timer
+[ "$(sha256sum </usr/local/bin/relais-worker)" = "${worker_digest%% *}  -" ] || fail "the function worker is not the owner's program"
+[ -z "$(sudo find /etc/relais -type f ! -perm 0600)" ] || fail "a settings file is readable for other users"
+[ "$(sudo grep -rl "$turn_secret" /etc/relais)" = /etc/relais/control.conf ] || fail "the TURN secret is not only in control's settings"
+[ "$(sudo grep -rlx "RELAIS_MODEL_API_KEY=$model_key" /etc/relais | sort | xargs)" = '/etc/relais/function.conf /etc/relais/workers/w1.conf /etc/relais/workers/w2.conf' ] ||
+	fail "the model key is not only in the settings of the workers"
+if sudo -u relais-function test -r /etc/relais/control.conf; then fail "the function worker can read control's settings"; fi
+function=relais-function@function-$(printf '0%.0s' {1..32}).service
+[ "$(systemctl show --property=IPAddressDeny --value "$function")" = 169.254.169.254/32 ] || fail "the function worker reaches the metadata service"
+may_not relais-control start relais-host@media.service
+may_not relais-control restart "$function"
+may_not relais-function start "$function"
+wait_off
+
+# Four cold calls, a fifth that waits, and a SIGKILL of control. The media host boots
+# on the test's word, so a slow machine cannot boot it too early.
+media_boot=/run/relais-media-boot
+unit media-boot.service.d/carrier.conf <<-EOF
+	[Service]
+	ExecStart=
+	ExecStart=/bin/sh -c 'until [ -e $media_boot ]; do sleep 0.2; done'
+	ExecStart=/usr/bin/touch $cloud/on
+	ExecStart=/usr/bin/systemctl start relais-idle-host.service
+EOF
+sudo systemctl daemon-reload
+timeout 20 bash -c 'until curl -ks https://10.42.0.10/health >/dev/null; do sleep 0.2; done'
+answer=$(sudo env RELAIS_TEST_UNIT_SIGNALING=https://10.42.0.10/calls RELAIS_TEST_UNIT_RELAY=10.42.0.20:24780 \
+	RELAIS_TEST_UNIT_CERT=/var/lib/relais-signal/signal.pem RELAIS_TEST_UNIT_TOKEN="$token" RELAIS_TEST_UNIT_TURN="$turn:3478" \
+	RELAIS_TEST_UNIT_BOOT="$media_boot" RELAIS_TEST_UNIT_LIMIT=4 \
+	"$signal_test" -test.v -test.run='^TestCarrierFunctionUnit$' 2>&1) || { echo "$answer"; fail "the carrier calls failed"; }
+echo "$answer"
+grep -q '^--- PASS: TestCarrierFunctionUnit ' <<<"$answer" || fail "the carrier calls did not run"
+deadline=$((SECONDS + 90))
+while true; do
+	left=$(running "${members[@]}" relais-idle-host relais-poweroff) || fail "cannot read the units' states"
+	instances=$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,failed 'relais-control@*' 'relais-function@*') ||
+		fail "cannot list the instances"
+	[ -n "$left$instances" ] || break
+	[ "$SECONDS" -lt "$deadline" ] || fail "90 s after the carrier calls: $left $instances"
+	sleep 0.5
+done
+sudo journalctl --sync
+journal=$(sudo journalctl --unit='relais-function@*' --output=cat)
+[ "$(grep -cF '.service: Deactivated successfully.' <<<"$journal")" = 4 ] || fail "want a clean exit of four function workers"
+if grep -E 'Main process exited|Failed with result' <<<"$journal"; then fail "a function worker did not exit cleanly"; fi
+journal=$(sudo journalctl --unit='relais-*' --output=cat)
+for secret in "$turn_secret" "$model_key" "$(setting function.conf RELAIS_REDIS_PASSWORD)"; do
+	if grep -qF "$secret" <<<"$journal"; then fail "a secret is in the journal"; fi
+done
+echo "PASS: refused release, two first boots, two cold calls, three poweroffs, two alerts, four calls on the carrier and one over its limit"

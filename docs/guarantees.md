@@ -1332,8 +1332,10 @@ These are shared CI runners with test callers. A pass with Chrome on a quiet mac
 A call can start through a temporary TURN allocation while the deployment's own relay
 is down, and then change to that relay ([ADR 0018](adr/0018-turn-cold-carrier.md)). A
 deployment must turn it on, and it is experimental. **It passes on one host with a local
-TURN server. No cloud deployment has been verified:** the AWS template has no support
-for it, and the shipped launcher starts a local process, not a cloud function.
+TURN server. No cloud deployment has been verified:** the
+[small AWS template](../deploy/aws-small/README.md#cold-carrier) can turn it on, and nobody has
+run that on AWS. The shipped launcher starts a local process or systemd unit, not a cloud
+function.
 
 | Cold-call path | Result and evidence |
 | --- | --- |

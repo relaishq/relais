@@ -4,7 +4,7 @@
 # The media host boots first, so each host checks the programs of both.
 # The stack checks the version number. This checks the programs themselves.
 set -euo pipefail
-bin=$1 certificate=$2
+bin=$1 certificate=$2 carrier=$3
 has() {
   local program=$1 flag=$2
   shift 2
@@ -25,4 +25,9 @@ has relais-relay -idle-managed
 # All of them, because the worker can be the owner's own program.
 for flag in -name -connect -idle-managed -scale-to-zero-store -agent -agent-split-checkpoints; do has relais-worker "$flag"; done
 has relais-signal -activation-socket
+# The cold carrier needs v0.10.0 or later.
+if [[ $carrier == true ]]; then
+  has relais-control -cold-carrier-unit
+  has relais-worker -function-lifetime
+fi
 for flag in $certificate; do has relais-signal "${flag%%=*}"; done

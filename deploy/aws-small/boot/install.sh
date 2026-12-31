@@ -6,11 +6,13 @@ boot=/opt/relais/boot
 settings=$(python3 -c '
 import json
 node = json.load(open("/etc/relais/node.json"))
-print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "ssm", "certificate")))
+carrier = node.get("carrier")
+worker = carrier or node
+print(*(node[k] for k in ("role", "version", "architecture", "sha256", "address", "ssm")), "true" if carrier else "false", node["certificate"])
 print(node.get("alertTopic", ""))
-print(node.get("workerURL", ""), node.get("workerSHA256", ""))')
+print(worker.get("workerURL", ""), worker.get("workerSHA256", ""))')
 {
-  read -r role version architecture digest address ssm certificate
+  read -r role version architecture digest address ssm carrier certificate
   read -r alert_topic
   read -r worker_url worker_digest
 } <<<"$settings"
@@ -27,12 +29,13 @@ case $role in
     units=(relais-idle-host.service) ;;
   *) echo "unknown role $role" >&2; exit 2 ;;
 esac
+if [[ $carrier == true ]]; then users+=(relais-function); fi
 timeout --kill-after=10s 300s dnf install -y "${packages[@]}"
 "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin 'control relay signal worker'
 if [[ -n $worker_url ]]; then
   "$boot/download.sh" "$version" "$architecture" "$digest" /usr/local/bin worker "$worker_url" "$worker_digest"
 fi
-"$boot/check-release.sh" /usr/local/bin "$certificate"
+"$boot/check-release.sh" /usr/local/bin "$certificate" "$carrier"
 
 for user in "${users[@]}"; do
   id "$user" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$user"

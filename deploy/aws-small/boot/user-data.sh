@@ -23,9 +23,9 @@ metadata() {
 python3 - <<'PY'
 import json
 from pathlib import Path
-role = json.loads(Path('/etc/relais/node.json').read_text())['role']
+node = json.loads(Path('/etc/relais/node.json').read_text())
 files = json.loads(Path('/etc/relais/files.json').read_text())
-for group in ('common', role):
+for group in node['files']:
     for name, entry in files[group].items():
         path = Path(name)
         path.parent.mkdir(parents=True, exist_ok=True)
