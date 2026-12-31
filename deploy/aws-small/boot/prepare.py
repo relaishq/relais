@@ -61,7 +61,8 @@ def carrier_settings(carrier, text):
     """The owner's TURN secret, for control only. Without a server it is Cloudflare's."""
     want = {'RELAIS_TURN_SHARED_SECRET'} if carrier['server'] else {'CF_TURN_KEY_ID', 'CF_TURN_API_TOKEN'}
     try:
-        settings = json.loads(text)
+        # A name that is there twice is refused, as in the worker secret.
+        settings = json.loads(text, object_pairs_hook=lambda pairs: dict(pairs) if len(dict(pairs)) == len(pairs) else None)
         # systemd reads quotes, backslashes and spaces in an EnvironmentFile itself.
         valid = settings.keys() == want and all(re.fullmatch(r'[!#-&(-\[\]-~]+', value) for value in settings.values())
     except (AttributeError, TypeError, ValueError):
@@ -77,8 +78,10 @@ def ingress_files(node, media_secret, signal_token, store_template, turn, model)
     for user in STORE_USERS:
         password = derive(media_secret, 'store/' + user)
         store = store.replace(f'@{user}@', hashlib.sha256(password.encode()).hexdigest())
-    workers = ' '.join(f'-worker={name}=http://{node["media"]}:{http}' for name, (_, http) in WORKERS.items())
     carrier = node.get('carrier')
+    if not carrier:
+        store = re.sub(r'(?m)^user function .*\n', '', store)
+    workers = ' '.join(f'-worker={name}=http://{node["media"]}:{http}' for name, (_, http) in WORKERS.items())
     control = {
         **store_access(node, media_secret, 'control'),
         'RELAIS_PRIVATE_NETS': node['network'],

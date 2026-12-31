@@ -21,7 +21,8 @@ relais-worker||-agent-split-checkpoints
 relais-signal||-activation-socket
 relais-signal||-acme-domain
 relais-signal||-acme-cache
-relais-control||-cold-carrier-unit'
+relais-control||-cold-carrier-unit
+relais-worker||-function-lifetime'
 # programs writes the stand-ins without the flag in line $1 of the list.
 programs() {
   local program
@@ -43,7 +44,7 @@ while IFS='|' read -r _ _ flag; do
   programs "$count"
   if answer=$("$check" "$bin" "$certificate" true 2>&1); then echo "accepted a release without $flag" >&2; exit 1; fi
   [[ $answer == *"$flag; start refused"* ]] || { echo "wrong refusal: $answer" >&2; exit 1; }
+  # Only the cold carrier needs these two.
+  case $flag in -cold-carrier-unit | -function-lifetime) "$check" "$bin" "$certificate" false ;; esac
 done <<<"$needed"
-# The last one is for the cold carrier only: v0.9.0 has no such flag.
-"$check" "$bin" "$certificate" false
 echo "PASS: $count incomplete releases refused"

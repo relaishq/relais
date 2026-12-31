@@ -81,6 +81,7 @@ func TestCarrierFunctionUnit(t *testing.T) {
 	over := make(chan error, 1)
 	var waiting *callharness.Call
 	if limited != "" {
+		attempts.take()
 		go func() {
 			var err error
 			waiting, err = harness.Dial(ctx, options)
@@ -103,6 +104,15 @@ func TestCarrierFunctionUnit(t *testing.T) {
 	require.Equal(t, functionPID, mainPID(t, function[0]), "the function worker did not survive control")
 	require.Equal(t, function, activeUnits(t, "relais-function@*"))
 	require.Equal(t, limit, turn.server.AllocationCount(), "a call left the carrier too early, or one over the limit is on it")
+	if limited != "" {
+		var waits []createAttempt
+		require.Eventually(t, func() bool { waits = append(waits, attempts.take()...); return len(waits) > 0 },
+			15*time.Second, 50*time.Millisecond, "the call over the limit got no answer that asks for a retry")
+		for _, wait := range waits {
+			require.Equal(t, http.StatusServiceUnavailable, wait.status, "%+v", waits)
+		}
+		require.Empty(t, over, "the call over the limit does not wait for the media host")
+	}
 
 	require.NoError(t, os.WriteFile(os.Getenv("RELAIS_TEST_UNIT_BOOT"), nil, 0644))
 	mediaCtx, stopMedia := context.WithCancel(ctx)

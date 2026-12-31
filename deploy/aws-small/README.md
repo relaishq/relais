@@ -107,7 +107,11 @@ up, the call moves there, and the small worker ends.
    ```json
    {"CF_TURN_KEY_ID": "KEY_ID", "CF_TURN_API_TOKEN": "SECRET"}
    ```
+   Use the default encryption key `aws/secretsmanager`. The stack cannot read a secret
+   under your own KMS key. Do not use the secret of your worker here.
 3. Create the stack with the ARN of that secret in `CarrierSecretArn`.
+
+The secret stays yours. The stack does not delete it, and AWS bills it until you do.
 
 For a TURN server of your own, set `CarrierServer` to its IPv4 address. It must listen on
 UDP port 3478 and take credentials from a shared secret, as coturn does with
@@ -128,6 +132,11 @@ or a NAT: see [cold call fallback](../../docs/api_reference.md#cold-call-fallbac
   remote or Python agent.** They do not run on the carrier. Leave `CarrierSecretArn` empty
   for them, because your model key would be on the ingress host without use.
 
+**When the TURN path fails.** The call ends with the reason `cold_path_unreachable`. The
+caller must then make a new call: a new offer, a new request ID and the header
+`Relais-Cold-Carrier: off`. The new call waits for the media host. The
+[API reference](../../docs/api_reference.md#cold-call-fallback) has the steps.
+
 A Go agent in [your own worker](#custom-worker) can use the carrier. The ingress host then
 installs the same program and gives it the same agent name and model settings. Build it
 from the same Relais release as `ReleaseVersion`.
@@ -141,8 +150,8 @@ internet. These limits make an attack harder. They are not a separate machine.
 
 **Limits**
 
-- Each call has 192 MiB of memory, and all four together have 640 MiB. That is enough for
-  `echo`. Measure your own agent: over the limit its call ends.
+- A call can use 192 MiB of memory at most. The four calls share 640 MiB. When all four
+  are big, a call can end below 192 MiB. `echo` needs less. Measure your own agent.
 - A call ends if its small worker fails before the move. It also ends if the media host is
   not up 14 minutes after the start.
 - To change the TURN key, change the secret, open a [shell](#shell-access) on the ingress
@@ -213,6 +222,9 @@ These points differ:
   store and control do not exist yet. **So place a test call after creation.** An agent
   name that your worker does not register, or a model setting that it refuses, shows only then:
   the workers start again and again, and calls fail.
+- **The installation starts your program as root**, with `-h`, to read its flags. With the
+  [cold carrier](#cold-carrier) it does so on both hosts. So use only a program that you
+  trust. Later it runs as its own user.
 - **The secret stays on the disk.** Only the role of the media host can read that one
   secret, and only the settings files of the two workers get its values
   (`/etc/relais/workers`, root, mode 0600, on the encrypted disk). A later boot uses

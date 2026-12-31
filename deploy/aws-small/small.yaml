@@ -143,6 +143,18 @@ Rules:
             - Ref: CarrierSecretArn
             - ''
       AssertDescription: CarrierServer needs CarrierSecretArn.
+  CarrierSecretOfItsOwn:
+    Assertions:
+    - Assert:
+        Fn::Or:
+        - Fn::Equals:
+          - Ref: CarrierSecretArn
+          - ''
+        - Fn::Not:
+          - Fn::Equals:
+            - Ref: CarrierSecretArn
+            - Ref: WorkerSecretArn
+      AssertDescription: Use two secrets for CarrierSecretArn and WorkerSecretArn. The media host must not read the TURN key.
   CarrierRelease:
     Assertions:
     - Assert:
@@ -702,7 +714,10 @@ Resources:
             for flag in -name -connect -idle-managed -scale-to-zero-store -agent -agent-split-checkpoints; do has relais-worker "$flag"; done
             has relais-signal -activation-socket
             # The cold carrier needs v0.10.0 or later.
-            if [[ $carrier == true ]]; then has relais-control -cold-carrier-unit; fi
+            if [[ $carrier == true ]]; then
+              has relais-control -cold-carrier-unit
+              has relais-worker -function-lifetime
+            fi
             for flag in $certificate; do has relais-signal "${flag%%=*}"; done
           mode: '0755'
         /opt/relais/boot/prepare.py:
@@ -770,7 +785,8 @@ Resources:
                 """The owner's TURN secret, for control only. Without a server it is Cloudflare's."""
                 want = {'RELAIS_TURN_SHARED_SECRET'} if carrier['server'] else {'CF_TURN_KEY_ID', 'CF_TURN_API_TOKEN'}
                 try:
-                    settings = json.loads(text)
+                    # A name that is there twice is refused, as in the worker secret.
+                    settings = json.loads(text, object_pairs_hook=lambda pairs: dict(pairs) if len(dict(pairs)) == len(pairs) else None)
                     # systemd reads quotes, backslashes and spaces in an EnvironmentFile itself.
                     valid = settings.keys() == want and all(re.fullmatch(r'[!#-&(-\[\]-~]+', value) for value in settings.values())
                 except (AttributeError, TypeError, ValueError):
@@ -786,8 +802,10 @@ Resources:
                 for user in STORE_USERS:
                     password = derive(media_secret, 'store/' + user)
                     store = store.replace(f'@{user}@', hashlib.sha256(password.encode()).hexdigest())
-                workers = ' '.join(f'-worker={name}=http://{node["media"]}:{http}' for name, (_, http) in WORKERS.items())
                 carrier = node.get('carrier')
+                if not carrier:
+                    store = re.sub(r'(?m)^user function .*\n', '', store)
+                workers = ' '.join(f'-worker={name}=http://{node["media"]}:{http}' for name, (_, http) in WORKERS.items())
                 control = {
                     **store_access(node, media_secret, 'control'),
                     'RELAIS_PRIVATE_NETS': node['network'],
@@ -1000,11 +1018,11 @@ Resources:
             maxmemory-policy noeviction
 
             # One user per program, with only its commands and keys. "default" is the user of
-            # a client that names none.
+            # a client that names none. "function" exists only with the cold carrier.
             user default off
             user control on #@control@ -@all +ping +time +info +config|get +script|load +scan +eval +evalsha +eval_ro +hmget +hget +hgetall +hkeys +hlen +hexists +hset +hsetnx +hincrby +hdel +get +set +del +exists +incr +type +pttl +pexpire +pexpireat +zadd +zrange +zrem +watch +unwatch +multi +exec ~relais:small:*
             user worker on #@worker@ -@all +ping +time +eval +evalsha +hmget +hget +hgetall +hlen +hexists +hset +hincrby +hdel +get +set +del +exists +type +pttl +pexpireat ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* (+incr ~relais:small:session_epoch) (+eval +evalsha +zadd +zrange +zrem +pttl +pexpire ~relais:small:owner:*) (+eval +evalsha +hget +hset +hdel +del +pexpire ~relais:small:frames:*) (+eval +evalsha +hmget +hget +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:creates ~relais:small:control:{control}:live ~relais:small:control:{control}:retirement) (+hdel ~relais:small:control:{control}:wake)
-            user function on #@function@ -@all +ping +time +eval +evalsha +hmget +hget +hgetall +hlen +hexists +hset +hincrby +hdel +get +set +del +exists +type +pttl +pexpireat ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* (+incr ~relais:small:session_epoch) (+eval +evalsha +zadd +zrange +zrem +pttl +pexpire ~relais:small:owner:*) (+eval +evalsha +hget +hset +hdel +del +pexpire ~relais:small:frames:*) (+eval +evalsha +hmget +hget +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:creates ~relais:small:control:{control}:live ~relais:small:control:{control}:retirement) (+hdel ~relais:small:control:{control}:wake) (+eval +evalsha ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* ~relais:small:control:{control})
+            user function on #@function@ -@all +ping +time +eval +evalsha +hmget +hget +hgetall +hlen +hexists +hset +hincrby +hdel +get +set +del +exists +type +pttl +pexpireat ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* (+incr ~relais:small:session_epoch) (+eval +evalsha +zadd +zrange +zrem +pttl +pexpire ~relais:small:owner:*) (+eval +evalsha +hget +hset +hdel +del +pexpire ~relais:small:frames:*) (+eval +evalsha +hmget +hget +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:creates ~relais:small:control:{control}:live ~relais:small:control:{control}:retirement) (+eval +evalsha ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* ~relais:small:control:{control})
             user relay on #@relay@ -@all +ping +time +scan (+eval +evalsha ~relais:small:lease:* ~relais:small:state:* ~relais:small:record:* ~relais:small:epoch:* ~relais:small:routes:* ~relais:small:ended:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:* ~relais:small:relay:*) (+hmget ~relais:small:lease:* ~relais:small:ended:* ~relais:small:relay:*) (+hget ~relais:small:lease:* ~relais:small:routes:* ~relais:small:relay:*) (+hgetall +pttl +hdel +pexpireat ~relais:small:routes:*) (+hset ~relais:small:routes:* ~relais:small:relay:*) (+hincrby ~relais:small:relay:*) (+del ~relais:small:state:* ~relais:small:record:* ~relais:small:routes:* ~relais:small:setup:* ~relais:small:checkpoint:* ~relais:small:work:* ~relais:small:history:*) (+eval +evalsha +hmget ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement) (+hget +hset ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement)
             user relay-stop on #@relay-stop@ -@all +ping +time (+eval +evalsha +hlen ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:control:{control}:live ~relais:small:control:{control}:cleanups ~relais:small:relay:{relay:ZGVmYXVsdA}) (+hget +hmget +hgetall ~relais:small:control:{control} ~relais:small:control:{control}:wake ~relais:small:control:{control}:idle-relays ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA}) (+hdel ~relais:small:control:{control}:wake) (+hset +del ~relais:small:control:{control}:idle-relays) (+hset ~relais:small:control:{control}:retirement ~relais:small:relay:{relay:ZGVmYXVsdA})
             user idle-host on #@idle-host@ -@all +ping +hmget %R~relais:small:control:{control}:wake

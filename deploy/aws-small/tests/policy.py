@@ -289,7 +289,8 @@ def check_settings(resources, choice):
     assert options == ['bind 127.0.0.1 10.42.0.10', 'port 24720', 'dir /var/lib/relais-store', 'save ""', 'appendonly yes',
                        'appendfsync always', 'no-appendfsync-on-rewrite no', 'maxmemory-policy noeviction']
     users = {line.split()[1]: line.split()[2:] for line in lines if line.startswith('user ')}
-    assert users.pop('default') == ['off'] and set(users) == set(prepare.STORE_USERS)
+    assert users.pop('default') == ['off'] and set(users) == {
+        'control', 'worker', 'relay', 'relay-stop', 'idle-host', 'wake', 'alerts', *(['function'] if carrier else [])}, 'store users'
     # These need very little.
     wake = 'relais:small:control:{control}:wake'
     assert users['idle-host'][2:] == ['-@all', '+ping', '+hmget', '%R~' + wake], 'idle-host store access'
@@ -317,16 +318,20 @@ def check_settings(resources, choice):
     assert {key: control[key] for key in turn} == turn
     assert signal['RELAIS_SIGNAL_FLAGS'] == '-listen=10.42.0.10:443 -control=http://10.42.0.10:24710'
     assert relay['RELAIS_RELAY_MEDIA'] == '10.42.0.20:24780' and relay['RELAIS_RELAY_HTTP'] == '10.42.0.20:24700'
-    assert relay['RELAIS_RELAY_ROLE'] == '-relay-slot=default ' * bool(carrier) + '-advertise-media=MediaAddress.PublicIp:24780'
+    slot = '-relay-slot=default ' * bool(carrier)
+    assert (relay['RELAIS_RELAY_ROLE'], settings(files['relays/b.conf'])['RELAIS_RELAY_ROLE']) == (
+        slot + '-advertise-media=MediaAddress.PublicIp:24780', slot + '-standby -advertise-media=MediaAddress.PublicIp:24780'), 'relay role'
     assert (worker['RELAIS_WORKER_HTTP'], second['RELAIS_WORKER_HTTP']) == ('10.42.0.20:24701', '10.42.0.20:24702')
     assert worker['RELAIS_WORKER_MEDIA'] != second['RELAIS_WORKER_MEDIA']
     flags = '-agent=model -agent-split-checkpoints' if model else '-agent=echo'
     assert worker['RELAIS_WORKER_FLAGS'] == second['RELAIS_WORKER_FLAGS'] == flags
     if carrier:
         function = settings(files['function.conf'])
-        assert function.pop('RELAIS_WORKER_MEDIA') == '10.42.0.10:0' and function.pop('RELAIS_FUNCTION_FLAGS') == flags
-        assert function.pop('RELAIS_REDIS_USERNAME') == 'function' and function.pop('RELAIS_REDIS_PASSWORD') == derived['store/function']
-        assert function.items() <= worker.items(), 'function settings'
+        for other in (worker, second):
+            # It has no HTTP address: it dials control.
+            same = {key: value for key, value in other.items() if key not in ('RELAIS_WORKER_HTTP', 'RELAIS_WORKER_FLAGS')}
+            assert function == {**same, 'RELAIS_WORKER_MEDIA': '10.42.0.10:0', 'RELAIS_FUNCTION_FLAGS': flags,
+                                'RELAIS_REDIS_USERNAME': 'function', 'RELAIS_REDIS_PASSWORD': derived['store/function']}, 'function settings'
         unit = resources['BootFiles']['Metadata']['carrier']['/etc/systemd/system/relais-function@.service']['content']
         assert ' -function-lifetime=15m ' in unit, 'function lifetime'
     alerts = settings(files['alerts.conf'])
@@ -385,6 +390,7 @@ def check_parameters(template):
     for choice, reason in (({'WorkerArtifactURL': 'https://artifacts.example/worker'}, 'together'), ({'WorkerArtifactSHA256': 'a' * 64}, 'together'),
                            ({'AlertEmail': 'owner@example.org', 'AlertTopicArn': TOPIC}, 'not both'),
                            ({'CarrierServer': '203.0.113.7'}, 'needs CarrierSecretArn'),
+                           ({'CarrierSecretArn': SECRET, 'WorkerSecretArn': SECRET}, 'two secrets'),
                            ({'CarrierSecretArn': CARRIER, 'ReleaseVersion': '0.9.0'}, 'needs release 0.10.0')):
         try:
             resolve(template, **choice)
@@ -400,11 +406,13 @@ def check_parameters(template):
     resolve(template, ReleaseVersion='0.9.0')
     for kind, name in (('server', '203.0.113.7'), ('cloudflare', '')):
         assert prepare.carrier_settings({'server': name}, json.dumps(TURN[kind])) == TURN[kind]
-        for refused in (TURN['cloudflare' if name else 'server'], {**TURN['server'], **TURN['cloudflare']}, {**TURN[kind], 'RELAIS_REDIS_ADDR': 'x'},
-                        dict.fromkeys(TURN[kind], ''), dict.fromkeys(TURN[kind], 'a b'), dict.fromkeys(TURN[kind], 1), {}, []):
+        twice = json.dumps(TURN[kind])[:-1] + ', ' + json.dumps(TURN[kind])[1:]
+        for refused in (twice, *map(json.dumps, (
+                TURN['cloudflare' if name else 'server'], {**TURN['server'], **TURN['cloudflare']}, {**TURN[kind], 'RELAIS_REDIS_ADDR': 'x'},
+                dict.fromkeys(TURN[kind], ''), dict.fromkeys(TURN[kind], 'a b'), dict.fromkeys(TURN[kind], 1), {}, []))):
             try:
                 with contextlib.redirect_stderr(io.StringIO()):
-                    prepare.carrier_settings({'server': name}, json.dumps(refused))
+                    prepare.carrier_settings({'server': name}, refused)
             except ValueError:
                 continue
             raise SystemExit(f'the {kind} carrier accepts another secret')

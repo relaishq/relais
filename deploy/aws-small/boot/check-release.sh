@@ -26,5 +26,8 @@ has relais-relay -idle-managed
 for flag in -name -connect -idle-managed -scale-to-zero-store -agent -agent-split-checkpoints; do has relais-worker "$flag"; done
 has relais-signal -activation-socket
 # The cold carrier needs v0.10.0 or later.
-if [[ $carrier == true ]]; then has relais-control -cold-carrier-unit; fi
+if [[ $carrier == true ]]; then
+  has relais-control -cold-carrier-unit
+  has relais-worker -function-lifetime
+fi
 for flag in $certificate; do has relais-signal "${flag%%=*}"; done
