@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,7 +62,12 @@ func speech(answer int) (packets [][]byte) {
 // function worker.
 func startVoiceHosts(t *testing.T, host, function []string) *voiceHosts {
 	t.Helper()
-	h := &voiceHosts{carrierHosts: startCarrierHosts(t), key: "canary-" + rand.Text(), turns: make(chan voiceTurn, 8)}
+	return startVoiceHostsOn(t, startCarrierHosts(t), host, function)
+}
+
+func startVoiceHostsOn(t *testing.T, hosts *carrierHosts, host, function []string) *voiceHosts {
+	t.Helper()
+	h := &voiceHosts{carrierHosts: hosts, key: "canary-" + rand.Text(), turns: make(chan voiceTurn, 8)}
 	h.stopFunctions(t)
 	build := exec.CommandContext(h.ctx, "go", "build", "-o", filepath.Join(h.dir, "relais-worker"), "../../examples/voice-agent/testdata/voice-worker")
 	out, err := build.CombinedOutput()
@@ -112,8 +118,8 @@ func startVoiceHosts(t *testing.T, host, function []string) *voiceHosts {
 	const unit = "relais-worker@0.service"
 	h.memberEnv[unit] = append(h.memberEnv[unit], env...)
 	h.units[unit].args = append(h.units[unit].args, host...)
-	h.controlEnv = env
-	h.controlArgs = []string{"-cold-carrier-env=OPENAI_API_KEY", "-cold-carrier-env=TEST_MODEL_URL"}
+	h.controlEnv = append(h.controlEnv, env...)
+	h.controlArgs = append(h.controlArgs, "-cold-carrier-env=OPENAI_API_KEY", "-cold-carrier-env=TEST_MODEL_URL")
 	for _, arg := range function {
 		h.controlArgs = append(h.controlArgs, "-cold-carrier-arg="+arg)
 	}
@@ -284,17 +290,32 @@ func (h *voiceHosts) hangUp(t *testing.T, c *carrierCall, answers int) {
 // requireNoKey looks for the model key where other users can read.
 func (h *voiceHosts) requireNoKey(t *testing.T) {
 	t.Helper()
+	require.Empty(t, published(t, h.dir, h.key), "the model key is public")
+}
+
+// published names the places where other users can read one of the secrets: a
+// command line, or a program's log in dir.
+func published(t *testing.T, dir string, secrets ...string) (places []string) {
+	t.Helper()
 	commands, err := exec.Command("ps", "-axww", "-o", "command=").Output()
 	require.NoError(t, err)
-	require.False(t, strings.Contains(string(commands), h.key), "the model key is on a command line")
-	logs, err := filepath.Glob(filepath.Join(h.dir, "*.log"))
+	logs, err := filepath.Glob(filepath.Join(dir, "*.log"))
 	require.NoError(t, err)
 	require.NotEmpty(t, logs)
+	texts := map[string]string{"a command line": string(commands)}
 	for _, name := range logs {
 		text, err := os.ReadFile(name)
 		require.NoError(t, err)
-		require.False(t, strings.Contains(string(text), h.key), "the model key is in %s", filepath.Base(name))
+		texts[filepath.Base(name)] = string(text)
 	}
+	for place, text := range texts {
+		if slices.ContainsFunc(secrets, func(secret string) bool {
+			return strings.Contains(text, secret) || strings.Contains(text, url.PathEscape(secret))
+		}) {
+			places = append(places, place)
+		}
+	}
+	return places
 }
 
 // hostCall is one call that only the media host answers. waiting is control's
@@ -304,7 +325,9 @@ func (h *voiceHosts) hostCall(t *testing.T, waiting string) {
 	answer := h.dialHost(t)
 	require.Eventually(t, func() bool { return strings.Contains(h.controlLog(t), waiting) }, 20*time.Second, 20*time.Millisecond)
 	require.Eventually(t, func() bool { return h.workers(t) == 0 }, 5*time.Second, 50*time.Millisecond, "the function worker outlived its work")
-	require.Zero(t, h.turn.server.AllocationCount())
+	if !h.turn.provider {
+		require.Zero(t, h.turn.server.AllocationCount())
+	}
 	h.boot(t)
 	c := answer()
 	require.Less(t, c.connected, mediaworker.CreateRetryWindow)

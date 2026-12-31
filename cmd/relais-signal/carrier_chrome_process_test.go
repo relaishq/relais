@@ -12,7 +12,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -138,7 +137,20 @@ type chromeCaller struct {
 
 func (h *carrierHosts) startChrome(t *testing.T, binary string) *chromeCaller {
 	t.Helper()
-	options := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(binary), chromedp.UserDataDir(filepath.Join(h.dir, "chrome")),
+	// Chrome's network process can outlive the browser and still write its cache.
+	// The profile is not in the test's own directory, whose removal must succeed.
+	profile, err := os.MkdirTemp("", "relais-carrier-chrome-")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		for range 50 {
+			if err = os.RemoveAll(profile); err == nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Logf("the browser profile stays: %v", err)
+	})
+	options := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(binary), chromedp.UserDataDir(profile),
 		chromedp.WSURLReadTimeout(time.Minute), // the first start on a new runner is slow
 		chromedp.Flag("use-fake-device-for-media-stream", true), chromedp.Flag("use-fake-ui-for-media-stream", true),
 		chromedp.Flag("autoplay-policy", "no-user-gesture-required"), chromedp.Flag("remote-debugging-port", "0"))

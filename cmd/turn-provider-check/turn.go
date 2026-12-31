@@ -18,6 +18,7 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/stun/v4"
 	"github.com/pion/turn/v5"
+	"github.com/relaishq/relais/internal/turnprovider"
 )
 
 // A connected UDP socket pins the family, route and remote endpoint. Adapt
@@ -269,28 +270,10 @@ func callerSocket(ctx context.Context, server string) (*net.UDPConn, netip.AddrP
 	if err != nil {
 		return nil, netip.AddrPort{}, errors.New("caller socket unavailable")
 	}
-	request := stun.MustBuild(stun.TransactionID, stun.BindingRequest)
-	var buf [2048]byte
-	for _, delay := range []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second} {
-		deadline := time.Now().Add(delay)
-		if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
-			deadline = end
-		}
-		_ = sock.SetDeadline(deadline)
-		if _, err = sock.WriteToUDP(request.Raw, remote); err != nil {
-			break
-		}
-		n, src, err := sock.ReadFromUDP(buf[:])
-		if err != nil || tuple(src) != tuple(remote) {
-			continue
-		}
-		m := &stun.Message{Raw: buf[:n]}
-		var mapped stun.XORMappedAddress
-		if m.Decode() == nil && m.TransactionID == request.TransactionID && m.Type == stun.BindingSuccess && mapped.GetFrom(m) == nil {
-			_ = sock.SetDeadline(time.Time{})
-			return sock, tuple(&net.UDPAddr{IP: mapped.IP, Port: mapped.Port}), nil
-		}
+	mapped, err := turnprovider.MappedAddress(ctx, sock, remote)
+	if err != nil {
+		_ = sock.Close()
+		return nil, netip.AddrPort{}, err
 	}
-	_ = sock.Close()
-	return nil, netip.AddrPort{}, errors.New("caller STUN binding failed")
+	return sock, mapped, nil
 }

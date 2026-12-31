@@ -65,6 +65,36 @@ distribution and timeouts against the four-second budget. See [ADR 0018](../adr/
 The live credential observations cover the stated window. A later refresh
 or provider propagation delay requires a separate measurement.
 
+## The released programs together
+
+The command above uses library code. This test runs the released programs with the provider,
+on one Mac with a throwaway Redis:
+
+```sh
+python3 scripts/dev/with-redis.py env RELAIS_TEST_REDIS_REQUIRE=1 \
+  RELAIS_TEST_TURN_PROVIDER_ENV="$STATE_DIR/cloudflare-turn.env" \
+  go test -tags noasm -v -count=1 -timeout 20m -run '^TestCarrierProvider(Cycles|VoiceAgent)$' ./cmd/relais-signal/
+```
+
+Control mints the credentials, and each function worker allocates at the provider. The
+caller asks the provider's STUN server for its public address. Two calls each hear their
+own audio on the allocation, change to a relay on this Mac, move to the media host's worker
+and end, and the deployment is idle again. A third call does the same with the voice agent
+and a scripted model.
+
+The log has the times of the first two calls and their audio packets: sent on the carrier,
+back at the caller's socket from it, and without a match in the caller, which decrypts them
+but plays nothing. The caller drops the packets that are still on their way when it changes, so a
+packet without a match is not always network loss. The loss has no limit. These lines have no
+address, call ID or credential. The text of a failed test can have a call ID.
+The test fails if the key, or a credential that a worker got, is in a program's log or on a
+command line at the moment of a check, or if the function worker gets the key. It does not know
+a credential that control minted and gave to no worker. It does not see the provider's allocations: control's
+record says only that the worker closed its own. It refuses to run when `CI` is set.
+`TestCarrierGateProviderFixture` makes the same calls with a local TURN server.
+
+## Local verification
+
 For local verification, the tagged tests supply an HTTP credential service
 and a Pion TURN server on loopback. The public-provider path refuses to run
 when `CI` is set. Set `RELAIS_TURN_FIXTURE_CHROME` to an installed headless

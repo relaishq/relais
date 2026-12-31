@@ -84,8 +84,10 @@ type twoHosts struct {
 	hostWorkers []string
 	// Every control process also gets controlArgs and controlEnv.
 	controlArgs, controlEnv []string
-	// caller sends every request of the callers.
-	caller http.RoundTripper
+	// caller sends every request of the callers. callerSocket opens the media
+	// socket of each one, on loopback by default.
+	caller       http.RoundTripper
+	callerSocket func() (net.PacketConn, error)
 	// With silent, connections to an address of the media host that has no
 	// process hang without an answer, as to a cloud machine that is off. On one
 	// test machine they are otherwise refused at once.
@@ -358,9 +360,11 @@ func startTwoHostsWith(t *testing.T, rules func(prefix string) map[string][]stri
 		d.caller = publicCandidate{d.caller}
 	}
 	send := signalTransportFunc(func(r *http.Request) (*http.Response, error) { return d.caller.RoundTrip(r) })
+	d.callerSocket = func() (net.PacketConn, error) { return net.ListenPacket("udp4", "127.0.0.1:0") }
 	d.harness, err = callharness.Start(callharness.Options{External: &callharness.ExternalTopology{
 		SignalingURL: "https://" + signalAddr + "/calls", RelayAddr: netip.MustParseAddrPort(relayMedia),
-		HTTPClient: &http.Client{Transport: d.calls.retryCreate(send)}}})
+		CallerSocket: func() (net.PacketConn, error) { return d.callerSocket() },
+		HTTPClient:   &http.Client{Transport: d.calls.retryCreate(send)}}})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, d.harness.Close()) })
 	return d
