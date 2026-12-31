@@ -210,8 +210,8 @@ func TestMoveBudgetFitsCallAtSessionLimit(t *testing.T) {
 		reg := agenthost.Registration{Name: "move-limit/v1", Factory: func(agent.FactoryArgs) agent.Agent { return a },
 			Tasks: map[string]agent.TaskHandler{"k": func(context.Context, *agent.TaskRun) error { return nil }}}
 		w, err := New(Config{Name: "worker", Agent: AgentConfig{CallbackTimeout: 500 * time.Millisecond, Factory: agenthost.Factory(reg)}, SnapshotLimits: SnapshotLimits{MoveBytesPerSession: session, MoveBytesTotal: int64(total)}})
+		require.Equal(t, total < 24*session, err != nil)
 		if err != nil {
-			require.Less(t, total, 24*session)
 			require.ErrorIs(t, err, agent.ErrCapacity)
 			require.ErrorContains(t, err, "-agent-move-bytes-total must be at least 98304")
 			return nil

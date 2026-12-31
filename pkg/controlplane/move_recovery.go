@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/relaishq/relais/internal/failurereport"
@@ -387,7 +388,8 @@ func (m *moveRecovery) moveLocked(ctx context.Context, c *call, lease sessionsto
 			// That copy may predate the export, so keep the plain release.
 			move.exported = nil
 		} else if p.carrierWorkerName(lease.Worker.Name) {
-			c.carrierRefusedBy = append(c.carrierRefusedBy, targetOwner)
+			others := slices.DeleteFunc(slices.Clone(c.carrierRefusedBy), func(o sessionstore.OwnerID) bool { return o == targetOwner })
+			c.carrierRefusedBy = append(others, targetOwner)
 		}
 		err = m.rollback(move, &res.Result, err)
 		return res, err

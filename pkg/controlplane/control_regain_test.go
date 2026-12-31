@@ -134,6 +134,39 @@ func TestRegainedControlDropsFinishedCreate(t *testing.T) {
 	}
 }
 
+type coldAnswerWorker struct {
+	*RemoteWorker
+	commits []string
+}
+
+func (w *coldAnswerWorker) CommitColdAnswer(_ context.Context, id string) error {
+	w.commits = append(w.commits, id)
+	return nil
+}
+
+// The other control can store the answer of a carrier call and stop before it
+// arms nomination. The scan that drops the local record does that: the worker
+// ends the call if it waits for a later scan.
+func TestRegainedControlCommitsColdAnswer(t *testing.T) {
+	forCarrierStores(t, func(t *testing.T, store carrierTestStore) {
+		r := newRegainRig(t, store, false, true)
+		worker := &coldAnswerWorker{RemoteWorker: r.w.worker.(*RemoteWorker)}
+		r.w.worker = worker
+		r.loseReply(t, false)
+		const id = "turnabcdefghijklmnop"
+		r.otherControl(t, store, func(other *Plane) {
+			_, err := store.ClaimCarrier(t.Context(), other.restart.guard.Load().lease, id, r.w.ownerIDLocked(), time.Minute, sessionstore.CarrierAllocation{Nonce: "allocation", SlotEpoch: 1, Public: r.w.addr, Private: r.w.addr})
+			require.NoError(t, err)
+			final := r.intent
+			final.Carrier, final.Public, final.Disposition = true, &publicCreateState{ID: id}, "answered"
+			require.NoError(t, other.controlRecord(t.Context(), r.key, final))
+		})
+		require.NoError(t, r.p.reconcileCreates(t.Context()))
+		require.Empty(t, r.p.restart.creates)
+		require.Equal(t, []string{id}, worker.commits)
+	})
+}
+
 // A regained lease does not end a create that can still run.
 func TestRegainedControlKeepsOpenCreate(t *testing.T) {
 	requireKept := func(t *testing.T, r *regainRig) {

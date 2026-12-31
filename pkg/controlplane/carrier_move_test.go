@@ -15,15 +15,18 @@ import (
 func TestReleasedCarrierMovePrefersAnotherHost(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
+		hosts   []string
 		refuse  []string // the hosts that refuse each move
 		drained string
-		tries   []string // the host of each try
+		tries   []string // the host of each try, or "" while every host is full
 		busy    int      // the try from which host a has more calls than host b
 	}{
-		{"other host takes it", []string{"a"}, "", []string{"a", "b"}, 0},
-		{"every host refuses", []string{"a", "b"}, "", []string{"a", "b", "a", "b"}, 0},
-		{"the last refuser has fewer calls", []string{"a", "b"}, "", []string{"a", "b", "a", "b"}, 3},
-		{"other host takes no calls", []string{"a"}, "b", []string{"a", "a", "a"}, 0},
+		{"other host takes it", []string{"a", "b"}, []string{"a"}, "", []string{"a", "b"}, 0},
+		{"third host takes it", []string{"a", "b", "c"}, []string{"a", "b"}, "", []string{"a", "b", "c"}, 0},
+		{"every host refuses", []string{"a", "b"}, []string{"a", "b"}, "", []string{"a", "b", "a", "b"}, 0},
+		{"the last refuser has fewer calls", []string{"a", "b"}, []string{"a", "b"}, "", []string{"a", "b", "a", "b"}, 3},
+		{"every host is full after a refusal", []string{"a", "b"}, []string{"a"}, "", []string{"a", "", "b"}, 0},
+		{"other host takes no calls", []string{"a", "b"}, []string{"a"}, "b", []string{"a", "a", "a"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			forCarrierStores(t, func(t *testing.T, s carrierTestStore) {
@@ -32,7 +35,7 @@ func TestReleasedCarrierMovePrefersAnotherHost(t *testing.T) {
 				p.config.CarrierCredentials, p.config.CarrierWorker = StaticCarrierCredentials{}, "cold"
 				workers := map[string]*budgetRetryWorker{}
 				pairs := map[*registration]relayPairAck{}
-				for i, name := range []string{"cold", "a", "b"} {
+				for i, name := range append([]string{"cold"}, tc.hosts...) {
 					w := &budgetRetryWorker{fakeWorker: &fakeWorker{name: name, instance: "dial-out:" + name, store: s, addr: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(17001+i)), running: map[string]bool{}}}
 					require.NoError(t, p.register(name, w.addr, w, w.instance, "", true))
 					workers[name], pairs[p.workers[name]] = w, relayPairAck{epoch: 1, instance: w.instance}
@@ -70,9 +73,21 @@ func TestReleasedCarrierMovePrefersAnotherHost(t *testing.T) {
 					if i+1 == tc.busy {
 						p.workers["a"].reserved = 5
 					}
+					if name == "" {
+						p.config.WorkerCallCap = 1
+						for _, host := range tc.hosts {
+							p.workers[host].reserved++
+						}
+						require.ErrorIs(t, p.moveReleasedCarrier(ctx, id), ErrAtCapacity)
+						p.config.WorkerCallCap = 0
+						for _, host := range tc.hosts {
+							p.workers[host].reserved--
+						}
+						continue
+					}
 					err := p.moveReleasedCarrier(ctx, id)
 					tries[name]++
-					for _, host := range []string{"a", "b"} {
+					for _, host := range tc.hosts {
 						require.Equal(t, tries[host], workers[host].attempts.Load(), "try %d on host %s", i+1, host)
 					}
 					if workers[name].refuse.Load() {

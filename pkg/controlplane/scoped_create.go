@@ -655,7 +655,7 @@ func (p *Plane) reconcileScopedCreate(ctx context.Context, key string, intent cr
 	}
 	if local != nil && !record.active && (record.settled || expired || createRowFinished(intent.Disposition)) {
 		dropped, err := p.dropEndedCreate(ctx, key, record, expired)
-		if err != nil || dropped || record.settled {
+		if err != nil || record.settled || dropped && intent.Disposition == "" {
 			return err
 		}
 	}

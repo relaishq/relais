@@ -232,9 +232,9 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) 
 	c.relaySlot = at.Slot
 	c.relayEvent = nil
 	c.stateMu.Unlock()
-	otherAgent := false
+	otherAgent, refusedBy := false, c.carrierRefusedBy
 	takes := func(w *registration) bool {
-		if p.carrierWorkerName(w.name) || w.ownerIDLocked() == rec.Owner || slices.Contains(c.carrierRefusedBy, w.ownerIDLocked()) || !p.relayPairLocked(w, at.Slot) {
+		if p.carrierWorkerName(w.name) || w.ownerIDLocked() == rec.Owner || slices.Contains(refusedBy, w.ownerIDLocked()) || !p.relayPairLocked(w, at.Slot) {
 			return false
 		}
 		source := p.leaseOwnerLocked(rec.Owner)
@@ -245,10 +245,10 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) 
 		return false
 	}
 	target, err := p.pickCapacityMatching(ctx, "", nil, false, id, takes)
-	for len(c.carrierRefusedBy) > 0 && (errors.Is(err, ErrNoTarget) || errors.Is(err, ErrAtCapacity)) {
+	for len(refusedBy) > 0 && (errors.Is(err, ErrNoTarget) || errors.Is(err, ErrAtCapacity)) {
 		// No other host can take the call now, so a new round starts. The latest
 		// refuser stays the last resort.
-		c.carrierRefusedBy = c.carrierRefusedBy[max(1, len(c.carrierRefusedBy)-1):]
+		refusedBy = refusedBy[max(1, len(refusedBy)-1):]
 		target, err = p.pickCapacityMatching(ctx, "", nil, false, id, takes)
 	}
 	if errors.Is(err, ErrNoTarget) && otherAgent {
@@ -258,6 +258,7 @@ func (p *Plane) moveReleasedCarrier(ctx context.Context, id string) (err error) 
 		return err
 	}
 	defer p.unreserve(target)
+	c.carrierRefusedBy = refusedBy
 	_, err = p.recovery.moveLocked(ctx, c, lease, target)
 	if err == nil {
 		c.carrierRefusedBy = nil
