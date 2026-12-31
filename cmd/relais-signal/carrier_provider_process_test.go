@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -66,6 +67,9 @@ func operatorSource() (carrierSource, error) {
 	}
 	if _, ci := os.LookupEnv("CI"); ci {
 		return carrierSource{}, errors.New("a real TURN provider needs an operator's shell, and CI is set")
+	}
+	if strings.Contains(os.Getenv("GODEBUG"), "http2debug") {
+		return carrierSource{}, errors.New("GODEBUG=http2debug logs credentials: unset it")
 	}
 	keyID, token, err := turnprovider.KeyFile(path)
 	return cloudflareSource(keyID, token), err
@@ -247,7 +251,7 @@ type natCaller struct {
 	back              map[uint16]bool // by the worker's sequence number: audio that came to the socket, but not from the relay
 }
 
-type sentAudio struct{ relay, returned bool }
+type sentAudio struct{ relay, written, returned bool }
 
 // newNATCaller asks the STUN server on the media socket itself, as a browser does.
 // The socket has no address of its own, so it reaches the provider and the relay
@@ -298,17 +302,16 @@ func (c *natCaller) WriteTo(p []byte, to net.Addr) (int, error) {
 		return c.UDPConn.WriteTo(p, to)
 	}
 	relay, sequence := to.String() == c.relay, binary.BigEndian.Uint16(p[2:4])
+	packet, at := &sentAudio{relay: relay}, time.Now()
 	c.mu.Lock()
-	if relay && c.changed.IsZero() {
-		c.changed = time.Now()
-	}
-	c.sent[sequence] = &sentAudio{relay: relay} // before the write: the answer can be fast
+	c.sent[sequence] = packet // before the write: the answer can be fast
 	c.mu.Unlock()
 	n, err := c.UDPConn.WriteTo(p, to)
-	if err != nil {
-		c.mu.Lock()
-		delete(c.sent, sequence)
-		c.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	packet.written = err == nil
+	if packet.written && relay && c.changed.IsZero() {
+		c.changed = at
 	}
 	return n, err
 }
@@ -357,7 +360,7 @@ func (c *natCaller) audio(relay bool) (sent, lost int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, packet := range c.sent {
-		if packet.relay == relay {
+		if packet.written && packet.relay == relay {
 			sent++
 			if !packet.returned {
 				lost++
@@ -510,12 +513,71 @@ func TestCarrierProviderSource(t *testing.T) {
 	require.ErrorContains(t, err, "CI is set", "it opened the file first")
 	require.NoError(t, os.Unsetenv("CI"))
 
+	t.Setenv("GODEBUG", "http2debug=1")
+	_, err = operatorSource()
+	require.ErrorContains(t, err, "logs credentials")
+	t.Setenv("GODEBUG", "")
+
 	require.NoError(t, os.WriteFile(missing, []byte("OTHER=x\nexport CF_TURN_KEY_ID='canary-id'\nCF_TURN_API_TOKEN=canary-token\n"), 0600))
 	source, err := operatorSource()
 	require.NoError(t, err)
 	require.Equal(t, []string{"CF_TURN_KEY_ID=canary-id", "CF_TURN_API_TOKEN=canary-token", "GODEBUG="}, source.env)
 	require.Equal(t, []string{"canary-id", "canary-token"}, source.secrets)
 	require.NotContains(t, strings.Join(source.args, " "), "canary")
+}
+
+// A duplicate is one returned packet, and a failed write is no sent packet.
+func TestCallerCountsPackets(t *testing.T) {
+	socket := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	carrier, relay := socket(), socket()
+	c := &natCaller{UDPConn: socket(), relay: relay.LocalAddr().String(), sent: map[uint16]*sentAudio{}, ordinals: map[uint32]uint16{}, back: map[uint16]bool{}}
+	audio := func(sequence byte) []byte { return []byte{0x80, 111, 0, sequence, 11: 0} }
+	for _, send := range []struct {
+		from     *net.UDPConn
+		sequence byte
+	}{{carrier, 1}, {carrier, 1}, {relay, 2}, {carrier, 3}} {
+		_, err := send.from.WriteTo(audio(send.sequence), c.UDPConn.LocalAddr())
+		require.NoError(t, err)
+		_, _, err = c.ReadFrom(make([]byte, 100))
+		require.NoError(t, err)
+	}
+	require.Equal(t, map[uint16]bool{1: true, 3: true}, c.back)
+
+	_, err := c.WriteTo(audio(1), carrier.LocalAddr())
+	require.NoError(t, err)
+	require.NoError(t, c.Close())
+	for _, to := range []*net.UDPConn{carrier, relay} {
+		_, err = c.WriteTo(audio(2), to.LocalAddr())
+		require.Error(t, err)
+	}
+	sent, unmatched := c.audio(false)
+	require.Equal(t, []int{1, 1}, []int{sent, unmatched})
+	sent, _ = c.audio(true)
+	require.Zero(t, sent)
+	require.Zero(t, c.changed)
+}
+
+// The credentials of a create can come in parts, with a reply of the same ID between.
+func TestLinkCredentials(t *testing.T) {
+	create, err := json.Marshal(mediaworker.CreateRequest{Carrier: &mediaworker.CarrierConfig{Username: "canary-user", Password: "canary-password"}})
+	require.NoError(t, err)
+	var link bytes.Buffer
+	for _, m := range []workerlink.Message{
+		{Kind: "request", ID: 7, Method: http.MethodPost, Body: create[:20], More: true},
+		{Kind: "reply", ID: 7, Body: []byte("{}")},
+		{Kind: "request", ID: 7, Method: http.MethodPost, Body: create[20:]},
+	} {
+		require.NoError(t, workerlink.Write(&link, m))
+	}
+	h := &providerHosts{}
+	h.learn(&link)
+	require.Equal(t, 1, h.minted)
+	require.Equal(t, []string{"canary-user", "canary-password"}, h.secrets)
 }
 
 func TestPublishedSecrets(t *testing.T) {

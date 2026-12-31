@@ -84,9 +84,9 @@ and a scripted model.
 
 The log has the times of the first two calls and their audio packets: sent on the carrier,
 back at the caller's socket from it, and without a match in the caller, which decrypts them
-but plays nothing. The caller drops the one or two packets that are still on their way when it
-changes, so a packet without a match is not always network loss. The log has no address, call
-ID or credential. The loss has no limit.
+but plays nothing. The caller drops the packets that are still on their way when it changes, so a
+packet without a match is not always network loss. The loss has no limit. These lines have no
+address, call ID or credential. The text of a failed test can have a call ID.
 The test fails if the key, or a credential that a worker got, is in a program's log or on a
 command line at the moment of a check, or if the function worker gets the key. It does not know
 a credential that control minted and gave to no worker. It does not see the provider's allocations: control's
