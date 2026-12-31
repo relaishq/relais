@@ -213,9 +213,11 @@ Opus silence until the carrier has its cutoff (ADR 0016).
 
 Control derives the name suffix from the generation, request ID and attempt.
 The invoke, its single retry after an uncertain reply, and the wait for a link
-share one launch budget: 10 s from attempt start, or less if the request that
-launched the function ends first. Its wake reservation ends with it, so control
-answers a later first link with `function_gone`. The retry keeps the name and lifetime.
+share one launch budget: 10 s from attempt start, or less if the deadline of the
+request that launched the function is earlier. Control answers a later first link
+with `function_gone`. If an earlier request made the wake reservation, it can end
+before that budget. A function that links in between has no call and ends after
+about 60 s. The retry keeps the name and lifetime.
 The first signed link binds the process nonce. A second process receives a terminal
 `function_gone` welcome and exits before allocation. A reconnect of the winner
 uses the stored identity. Control and dial-out workers must use worker link v8

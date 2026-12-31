@@ -332,8 +332,10 @@ func TestFunctionLinksOnlyDuringItsRequest(t *testing.T) {
 
 	request, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
-	_, err := rig.p.launcher.EnsureWorker(request, sessionstore.WakeReservation{RequestID: "late", Attempt: "a", Generation: "g"})
+	late := sessionstore.WakeReservation{RequestID: "late", Attempt: "a", Generation: "g"}
+	_, err := rig.p.launcher.EnsureWorker(request, late)
 	require.ErrorIs(t, err, ErrNoTarget)
+	require.False(t, rig.p.launcher.available(rig.p.launcher.name(late)), "a launch that ended would mint again")
 	_, err = rig.openWorkerWithStatus(t, <-launched, 1, 0, netip.AddrPort{}, status)
 	require.ErrorIs(t, err, errFunctionGone)
 	require.True(t, rig.p.launcher.available(other), "a function that may not link keeps its place")

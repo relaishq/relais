@@ -32,9 +32,10 @@ type FunctionInvoker interface {
 // ErrFunctionInvokeUnknown means that the runtime may have accepted the request.
 var ErrFunctionInvokeUnknown = errors.New("function invocation outcome unknown")
 
-// functionLaunch may link first until end: the end of its 10 s budget, or of the
-// request that launched it. The wake reservation ends with that request, and no
-// call can use a function without it.
+// functionLaunch may link first until end: the end of its 10 s budget, or the
+// deadline of the request that launched it, if that is earlier. Control does not
+// know when the wake reservation ends. If an earlier request made it, that can be
+// before end.
 type functionLaunch struct {
 	started   time.Time
 	end       time.Time
@@ -168,8 +169,8 @@ func (l *functionLauncher) availableLocked(name string) bool {
 			functions[key] = true
 		}
 	}
-	if a := l.attempts[name]; a != nil && (a.failed || now.Before(a.end)) {
-		return !a.failed
+	if a := l.attempts[name]; a != nil {
+		return !a.failed && (now.Before(a.end) || functions[name])
 	}
 	return functions[name] || len(functions) < cmp.Or(l.plane.config.CarrierMaxCalls, sessionstore.MaxWakeReservations)
 }
