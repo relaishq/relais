@@ -215,7 +215,7 @@ func (m *Monitor) sample(ctx context.Context) {
 			}
 			p.Samples++
 			p.heap = values["relais_process_heap_bytes"]
-			p.RSSUnavailable = rss == 0
+			p.RSSUnavailable = p.RSSUnavailable || rss == 0
 			p.at, p.cpu, p.rss, p.Last = now, cpu, rss, values
 			p.PeakRSSBytes = max(p.PeakRSSBytes, rss)
 			p.PeakHeapBytes = max(p.PeakHeapBytes, values["relais_process_heap_bytes"])

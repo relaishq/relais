@@ -671,7 +671,7 @@ func (s *soakExecution) collect(name string) {
 		return
 	}
 	telemetry := m.Finish(1)
-	// Finish(1) rates are converted below to the common run denominator.
+	// finish converts these one-call values to the common run denominator.
 	for i := range telemetry.Processes {
 		for metric, rate := range telemetry.Processes[i].RatesPerCallSecond {
 			telemetry.Processes[i].RatesPerCallSecond[metric] = rate * telemetry.WindowSeconds
@@ -697,6 +697,9 @@ func (s *soakExecution) finish(callers int, duration time.Duration) capacity.Tel
 	s.data.WindowSeconds = duration.Seconds()
 	for i := range s.data.Processes {
 		p := &s.data.Processes[i]
+		p.CPUSecondsPerCallSecond = p.CPUSeconds / (float64(callers) * duration.Seconds())
+		p.MeanRSSBytesPerCall /= float64(callers)
+		p.MeanHeapBytesPerCall /= float64(callers)
 		for metric, delta := range p.RatesPerCallSecond {
 			p.RatesPerCallSecond[metric] = delta / (float64(callers) * duration.Seconds())
 		}

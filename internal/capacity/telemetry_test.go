@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,4 +103,21 @@ func TestMonitorPreservesRealChildExitError(t *testing.T) {
 	require.Error(t, child.Err())
 	require.Contains(t, fmt.Sprint(report.Errors), child.Err().Error())
 	require.GreaterOrEqual(t, report.Processes[0].Samples, 2)
+}
+
+func TestOneMissingMemorySampleMarksProcess(t *testing.T) {
+	var scrapes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		rss := 1024
+		if scrapes.Add(1) == 2 {
+			rss = 0
+		}
+		_, _ = fmt.Fprintf(w, "# TYPE relais_process_cpu_seconds_total counter\nrelais_process_cpu_seconds_total 1\n# TYPE relais_process_rss_peak_bytes gauge\nrelais_process_rss_peak_bytes %d\n", rss)
+	}))
+	defer server.Close()
+	m := Start(context.Background(), []Target{{Name: "worker-0", URL: server.URL}}, time.Hour)
+	m.sample(context.Background())
+	p := m.Finish(1).Processes[0]
+	require.Equal(t, 3, p.Samples)
+	require.True(t, p.RSSUnavailable, "a mean over a missing sample is wrong")
 }

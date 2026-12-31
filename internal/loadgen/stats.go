@@ -166,11 +166,8 @@ func cpuUsage() (time.Duration, uint64, error) {
 		return 0, 0, err
 	}
 	cpu := time.Duration(r.Utime.Sec+r.Stime.Sec)*time.Second + time.Duration(r.Utime.Usec+r.Stime.Usec)*time.Microsecond
-	rss := uint64(r.Maxrss)
-	if runtime.GOOS != "darwin" {
-		rss *= 1024
-	}
-	return cpu, rss, nil
+	rss, err := processrss.Peak()
+	return cpu, rss, err
 }
 func (s *Sampler) Reset() error { cpu, _, err := cpuUsage(); s.at, s.cpu = time.Now(), cpu; return err }
 func (s *Sampler) Sample(m *Meter) (Stats, error) {
