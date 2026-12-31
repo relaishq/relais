@@ -112,7 +112,9 @@ func TestCarrierFailureWaitsForHost(t *testing.T) {
 				_, err = r.p.create(t.Context(), CreateInput{Caller: "control", Offer: in.Offer, Worker: "no-such-worker"}, "", sessionstore.ControlLease{})
 				require.ErrorIs(t, err, ErrNoTarget)
 				require.Contains(t, planeMetricsBody(r.p), `relais_control_refusals_total{reason="no_target"} 1`)
-				require.Eventually(t, func() bool { return reports.String() != "" }, 5*time.Second, 10*time.Millisecond)
+				require.EqualValues(t, 2, r.p.metrics.callErrors.Load(), "the worker's failure and the refusal")
+				r.p.config.Failures.Report(failurereport.DrainFailed) // the last one: all others are logged before it
+				require.Eventually(t, func() bool { return strings.Contains(reports.String(), "drain_failed") }, 5*time.Second, 10*time.Millisecond)
 				require.Equal(t, 1, strings.Count(reports.String(), "call_refused_no_target"), "%s", reports.String())
 				_, wake = createRow(t, r.p, key)
 				require.NotNil(t, wake, "the reservation starts the media host")
