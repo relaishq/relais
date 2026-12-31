@@ -227,7 +227,26 @@ func (c *carrierTransport) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
-func allocateCarrier(ctx context.Context, cfg CarrierConfig, bind netip.Addr, local netip.AddrPort) (_ *carrierBridge, err error) {
+// carrierPortWait bounds an allocation on one local port while another try can
+// follow. An allocation takes two round trips to the TURN server.
+const carrierPortWait = 500 * time.Millisecond
+
+// allocateCarrier asks from up to three local ports, one after the other. A TURN
+// service can stay silent to one port, however often Pion repeats the request,
+// and answer another port at once. The last port has the rest of ctx.
+func allocateCarrier(ctx context.Context, cfg CarrierConfig, bind netip.Addr, local netip.AddrPort) (*carrierBridge, error) {
+	for range 2 {
+		try, cancel := context.WithTimeout(ctx, carrierPortWait)
+		b, err := allocateCarrierPort(try, cfg, bind, local)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return b, err
+		}
+	}
+	return allocateCarrierPort(ctx, cfg, bind, local)
+}
+
+func allocateCarrierPort(ctx context.Context, cfg CarrierConfig, bind netip.Addr, local netip.AddrPort) (_ *carrierBridge, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

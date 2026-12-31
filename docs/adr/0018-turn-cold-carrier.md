@@ -57,7 +57,10 @@ apply. With a single relay, losing that host can still end the call.
    credential in parallel and deliver it in memory over the authenticated
    command link. A duplicate function from an uncertain invoke exits without
    allocating. A launch or mint failure uses host-wait, and so does a worker
-   that gets no TURN allocation. Persist the lease,
+   that gets no TURN allocation. The worker asks from up to three local ports,
+   500 ms each for the first two and 2 s in all: a TURN service can ignore one
+   port and answer the next. An allocation that the service makes after the worker
+   left its port stays unused until its lifetime ends. Persist the lease,
    assignment, accepted mode and carrier record before handing the answer to
    signaling.
 6. Start the nomination budget at that handoff. Initially allow 4 s, subject
