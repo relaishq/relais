@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/relaishq/relais/examples/voice-agent/voice"
-	"github.com/relaishq/relais/internal/workerprobe"
 	legacy "github.com/relaishq/relais/pkg/agent"
 	agent "github.com/relaishq/relais/pkg/agent/v2"
 	"github.com/relaishq/relais/pkg/callharness"
@@ -136,7 +135,6 @@ func TestVoiceHistoryWorker(t *testing.T) {
 		writeHistoryWitness(historyWitness{Kind: "factory", State: agent.State{Bytes: []byte(fmt.Sprintf("%d/%d", args.MaxStateBytes, args.MaxHistoryBytes))}})
 		return &observedVoice{Agent: a, MoveOnlyState: a.(agent.MoveOnlyState)}
 	}
-	workerprobe.SetCallbackTimeout(500 * time.Millisecond)
 	err := workerapp.Run(context.Background(), args, workerapp.Options{DefaultAgent: voice.Name, Agents: []workerapp.Registration{reg}})
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
