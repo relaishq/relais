@@ -44,7 +44,7 @@ WORKER = {'WorkerSecretArn': SECRET, 'WorkerAgent': 'model', 'WorkerArtifactURL'
 # Each optional permission belongs to one choice of the owner.
 CHOICES = (
     {}, {'AlertEmail': 'owner@example.org'}, {'AlertTopicArn': TOPIC}, {'EnableSessionManager': 'true'},
-    WORKER, {'CarrierSecretArn': CARRIER}, {'CarrierSecretArn': CARRIER, 'CarrierServer': '203.0.113.7', **WORKER},
+    WORKER, {'CarrierSecretArn': CARRIER, 'WorkerAgent': 'demo'}, {'CarrierSecretArn': CARRIER, 'CarrierServer': '203.0.113.7', **WORKER},
 )
 ANY = '0.0.0.0/0'
 # (direction, group, peer, protocol, first port, last port)
@@ -323,7 +323,7 @@ def check_settings(resources, choice):
         slot + '-advertise-media=MediaAddress.PublicIp:24780', slot + '-standby -advertise-media=MediaAddress.PublicIp:24780'), 'relay role'
     assert (worker['RELAIS_WORKER_HTTP'], second['RELAIS_WORKER_HTTP']) == ('10.42.0.20:24701', '10.42.0.20:24702')
     assert worker['RELAIS_WORKER_MEDIA'] != second['RELAIS_WORKER_MEDIA']
-    flags = '-agent=model -agent-split-checkpoints' if model else '-agent=echo'
+    flags = f"-agent={choice.get('WorkerAgent', 'echo')}" + ' -agent-split-checkpoints' * bool(model)
     assert worker['RELAIS_WORKER_FLAGS'] == second['RELAIS_WORKER_FLAGS'] == flags
     if carrier:
         function = settings(files['function.conf'])

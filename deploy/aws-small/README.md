@@ -132,8 +132,8 @@ or a NAT: see [cold call fallback](../../docs/api_reference.md#cold-call-fallbac
   remote or Python agent.** They do not run on the carrier. Leave `CarrierSecretArn` empty
   for them, because your model key would be on the ingress host without use.
 
-**When the TURN path fails.** The call ends with the reason `cold_path_unreachable`. The
-caller must then make a new call: a new offer, a new request ID and the header
+**When the caller cannot reach the TURN server.** The call ends with the reason
+`cold_path_unreachable`. The caller must then make a new call: a new offer, a new request ID and the header
 `Relais-Cold-Carrier: off`. The new call waits for the media host. The
 [API reference](../../docs/api_reference.md#cold-call-fallback) has the steps.
 
@@ -152,7 +152,7 @@ internet. These limits make an attack harder. They are not a separate machine.
 
 - A call can use 192 MiB of memory at most. The four calls share 640 MiB. When all four
   are big, a call can end below 192 MiB. `echo` needs less. Measure your own agent.
-- A call ends if its small worker fails before the move. It also ends if the media host is
+- A call ends if its small worker fails while the call still uses the TURN server. It also ends if the media host is
   not up 14 minutes after the start.
 - To change the TURN key, change the secret, open a [shell](#shell-access) on the ingress
   host and run `sudo python3 /opt/relais/boot/prepare.py`. Control uses it from its next
