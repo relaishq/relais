@@ -120,6 +120,7 @@
     const candidates = answer.match(/^a=candidate:.*$/gim) || [];
     if (candidates.length !== 1) throw Error('Expected one bundled restart candidate');
     const target = /^a=candidate:\S+ 1 udp \d+ (\S+) (\d+) typ (\w+)/i.exec(candidates[0]);
+    const ufrag = /^a=ice-ufrag:(\S+)/m.exec(answer)?.[1];
     if (!target || !Number.isSafeInteger(generation) || generation <= 0 ||
         (expectedGeneration && generation !== expectedGeneration) ||
         response.headers.get('Relais-Relay-Confirmation') !== 'decode' ||
@@ -130,8 +131,11 @@
       const transport = rows.find(r => r.type === 'transport' && r.selectedCandidatePairId);
       const pair = rows.find(r => r.type === 'candidate-pair' && r.id === transport?.selectedCandidatePairId);
       const remote = rows.find(r => r.type === 'remote-candidate' && r.id === pair?.remoteCandidateId);
+      // Safari's stats have no remote address. The restart's ufrag, which is
+      // new in each answer, then ties the candidate to this answer.
+      const ours = remote?.address ? remote.address === target[1] : !!ufrag && remote?.usernameFragment === ufrag;
       const selected = pair?.nominated && pair.state === 'succeeded' && !previousPairs.has(pair.id) &&
-        remote?.address === target[1] && remote.port === Number(target[2]) && remote.candidateType === target[3];
+        ours && remote.port === Number(target[2]) && remote.candidateType === target[3];
       const tracks = mids.map(mid => {
         const kind = kinds.get(mid);
         const r = inboundTrack(rows,kind,mid,transport?.id);
