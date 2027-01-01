@@ -4,14 +4,29 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/relaishq/relais/pkg/sessionstore"
 )
 
 func TestPythonHostContracts(t *testing.T) {
 	cmd := exec.Command("python3", "-B", "-m", "unittest", "discover", "-p", "*_test.py")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("host contracts: %v\n%s", err, out)
+	}
+}
+
+// The store reader accepts one owner-ID layout. A layout bump must reach it, or
+// every store read of the next release is refused.
+func TestStoreReaderAcceptsCurrentKeyLayout(t *testing.T) {
+	out, err := exec.Command("python3", "-B", "-c", "import preview_process; print(preview_process.OWNER_ID_LAYOUT)").CombinedOutput()
+	if err != nil {
+		t.Fatalf("read the layout: %v\n%s", err, out)
+	}
+	if got, want := strings.TrimSpace(string(out)), strconv.Itoa(sessionstore.KeyContractVersion); got != want {
+		t.Fatalf("preview_process.py reads owner-ID layout %s, the session store writes %s: check the lease key and fields, then update OWNER_ID_LAYOUT", got, want)
 	}
 }
 

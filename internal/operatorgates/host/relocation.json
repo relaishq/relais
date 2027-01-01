@@ -15,11 +15,11 @@
     "change": "Retain priority, signal and restoration tests; add offline move phase, bounded journal read and HTTP error evidence tests for #517. For #538, test restart suppression before SIGKILL, explicit restoration and unconfirmed policy refusal. Cover installed Restart=no and on-failure policies and refusal when the operator drop-in remains loaded."
   },
   "preview_process.py": {
-    "sha256": "6ab15eeea17fa69f08207a59ba06c3dd05d4f5c6ba3b8171c08741dd5280e7b5",
-    "normalized_ast_sha256": "09dc4847fd8d9478c26866444deb913e9c43e756c640a8c0aa7ddbac0a1f4322",
+    "sha256": "619a2dc644618a08da4fc34b7d813e41619d88775f99c8c30c0964171c95dd7a",
+    "normalized_ast_sha256": "24398a86d252902f057e995a3d6662262137b287d24cfccee14629a78b53b031",
     "ast_serialization": "canonical-json-nonempty-fields-v1",
     "baseline_normalized_ast_sha256": "127b8e479c9e65362523d05097ebe09b1eb830d3f6e23bb439bc524e3460a9e8",
-    "change": "Retain signal diagnostics and scoped priority boost; add move phase and HTTP error status/code evidence and a bounded pure-read service journal tail for #517. For #538, verify a runtime restart override before deliberate worker faults and restore policy only on explicit worker-start. Restoration verifies absence of the operator drop-in without assuming the installed restart policy. For #558, add the optional second relay inventory and fixed bounded isolation dispatch; default host behavior is characterized separately. For #688, match live leases to the configured worker name and the process instance reported by that worker. Use verified Redis layout 1 for address leases from pinned releases, and layout 12 for owner IDs."
+    "change": "Retain signal diagnostics and scoped priority boost; add move phase and HTTP error status/code evidence and a bounded pure-read service journal tail for #517. For #538, verify a runtime restart override before deliberate worker faults and restore policy only on explicit worker-start. Restoration verifies absence of the operator drop-in without assuming the installed restart policy. For #558, add the optional second relay inventory and fixed bounded isolation dispatch; default host behavior is characterized separately. For #688, match live leases to the configured worker name and the process instance reported by that worker. Use verified Redis layout 1 for address leases from pinned releases, and layout 12 for owner IDs. For #706, read owner IDs from the released layout 13 instead of the unreleased layout 12, give an unknown layout its own refusal code, and count the live leases of a worker that does not answer /status for the name they carry."
   },
   "preview_inventory.py": {
     "sha256": "9e83241a6510133dfdd923da1cbf78a41375d250e436682d24dba2c7de68e528",

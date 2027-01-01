@@ -7,6 +7,7 @@ import resource
 import selectors
 import signal
 import time
+from http.client import HTTPException
 from urllib.parse import urlparse
 import pathlib
 import socket
@@ -121,6 +122,11 @@ def owner_component(value):
     return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
 
 
+# The key layout of v0.5.0 and later: a lease names its owner by OwnerID. Check the lease
+# key, its "worker" and "expires" fields and the control intents before a new layout goes here.
+OWNER_ID_LAYOUT = 13
+
+
 def ownership(p):
     password = control_password()
     seed = RedisRead(p["store"], p["storePort"], password, p["store"])
@@ -131,14 +137,16 @@ def ownership(p):
     try:
         layout = p.get("redisKeyContract")
         if layout == 1:
-            # Published rehearsal releases store the exact configured UDP endpoint.
+            # The only accepted legacy layout: v0.3.0 to v0.4.5 store the exact configured UDP
+            # endpoint. No release has layouts 2 to 12.
             names = {endpoint["media"]: name for name, endpoint in p["workers"].items()}
             if len(names) != len(p["workers"]):
                 raise ValueError("unknown authoritative owner")
-        elif layout == 12:
+        elif layout == OWNER_ID_LAYOUT:
             names = {owner_component(name): name for name in p["workers"]}
         else:
-            raise ValueError("unknown authoritative owner")
+            # Missing: the manifests of the pool do not agree on one layout.
+            raise ValueError("unknown store key layout")
         masters = {(r[2][0] or p["store"], r[2][1]) for r in seed.call("CLUSTER", "SLOTS")}
         if len(masters) != 1:
             raise ValueError("not the reviewed one-shard store")
@@ -162,11 +170,19 @@ def ownership(p):
                     if not name or not encoded_instance:
                         raise ValueError("unknown authoritative owner")
                     if name not in instances:
-                        instance = http(p["workers"][name]["http"] + "/status").get("instance")
-                        if not isinstance(instance, str) or not instance:
-                            raise ValueError("unknown authoritative owner")
-                        instances[name] = owner_component(instance)
-                    if encoded_instance != instances[name]:
+                        try:
+                            instance = http(p["workers"][name]["http"] + "/status").get("instance")
+                        except urllib.error.HTTPError:
+                            raise  # An answer, not a lost worker.
+                        except (OSError, HTTPException, json.JSONDecodeError):  # The last two: a cut-off reply.
+                            # A crashed worker leaves leases until takeover or expiry. They still
+                            # count for the name they carry, so that worker is never "empty".
+                            instances[name] = None
+                        else:
+                            if not isinstance(instance, str) or not instance:
+                                raise ValueError("unknown authoritative owner")
+                            instances[name] = owner_component(instance)
+                    if instances[name] is not None and encoded_instance != instances[name]:
                         raise ValueError("unknown authoritative owner")
                     counts[name] += 1
             intents += len(c.scan("relais:preview:control-intent:*"))
@@ -202,6 +218,7 @@ READ_FAILURES = {"oversized observation": "oversized", "incomplete store read": 
                  "incomplete bulk observation": "store-incomplete-bulk", "invalid store observation": "store-invalid",
                  "store inventory too large": "store-too-large", "store inventory incomplete": "store-scan-incomplete",
                  "not the reviewed one-shard store": "store-topology", "unknown authoritative owner": "store-unknown-owner",
+                 "unknown store key layout": "store-layout-unknown",
                  "store transfer pending": "store-transfer", "store still owns calls on worker": "store-owner",
                  "worker local inventory not empty": "local-inventory", "active relay unit unknown": "relay-unit-unknown"}
 

@@ -20,7 +20,7 @@ func publicPreconditionCategory(s string) bool {
 	s = strings.TrimPrefix(s, "precondition-failed:")
 	switch s {
 	case "inventory", "status", "clocks", "observation", "caller", "caller-receipt", "caller-evidence", "media-pool", "live-calls", "control-not-settled", "control-not-empty", "control-unavailable", "not-draining", "control-owner", "worker-not-empty", "not-empty", "signal-bracket",
-		"oversized", "store-incomplete", "store-refused", "store-oversized", "store-incomplete-bulk", "store-invalid", "store-too-large", "store-scan-incomplete", "store-topology", "store-unknown-owner", "store-transfer", "store-owner", "local-inventory", "relay-unit-unknown", "invalid-target", "invalid-request", "deadline-before-submission",
+		"oversized", "store-incomplete", "store-refused", "store-oversized", "store-incomplete-bulk", "store-invalid", "store-too-large", "store-scan-incomplete", "store-topology", "store-unknown-owner", "store-layout-unknown", "store-transfer", "store-owner", "local-inventory", "relay-unit-unknown", "invalid-target", "invalid-request", "deadline-before-submission",
 		"value-error", "key-error", "type-error", "file-not-found-error", "permission-error", "timeout-error", "timeout-expired", "called-process-error", "connection-refused-error", "connection-reset-error", "url-error", "ssl-error", "ssl-cert-verification-error", "json-decode-error":
 		return true
 	}
