@@ -55,7 +55,8 @@ func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testin
 			case "offer_parse":
 				req.Offer = strings.ReplaceAll(offer, "a=setup:actpass", "a=setup:passive")
 			case "identity":
-				req.Offer = strings.ReplaceAll(offer, "a=ssrc:123", "a=ssrc:456")
+				req.Offer = strings.ReplaceAll(offer, "a=mid:0", "a=mid:5")
+				req.Offer = strings.ReplaceAll(req.Offer, "BUNDLE 0", "BUNDLE 5")
 			case "missing_relay":
 				s.state.ICE.Relay = nil
 			case "relay_slot":
@@ -80,8 +81,8 @@ func TestRestartMismatchTraceNamesEveryRefusingCheckWithoutCredentials(t *testin
 			require.Equal(t, id, call)
 			require.NotEmpty(t, initial)
 			if reason == "identity" {
-				require.Contains(t, string(initial), "a=ssrc:123")
-				require.Contains(t, string(refused), "a=ssrc:456")
+				require.Contains(t, string(initial), "a=mid:0")
+				require.Contains(t, string(refused), "a=mid:5")
 			} else {
 				require.Empty(t, refused, "non-identity errors expose only a bounded reason")
 			}

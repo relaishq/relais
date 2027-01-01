@@ -63,13 +63,11 @@ func TestRestartSessionWithDataChannelOffer(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		restart  string
-		v070     bool // the call was admitted by a worker up to v0.7.0
 		accepted bool
 	}{
-		{"chrome", restart, false, true},
-		{"accepted section removed", strings.NewReplacer("BUNDLE 0 1", "BUNDLE 0", "m=video 9", "m=video 0").Replace(restart), false, false},
-		{"v0.7.0 call repeats its offer", first, true, true},
-		{"v0.7.0 call changes media", strings.ReplaceAll(first, "a=ssrc:123", "a=ssrc:124"), true, false},
+		{"chrome", restart, true},
+		{"accepted section removed", strings.NewReplacer("BUNDLE 0 1", "BUNDLE 0", "m=video 9", "m=video 0").Replace(restart), false},
+		{"first offer again", first, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, store := t.Context(), sessionstore.NewMemory()
@@ -84,13 +82,6 @@ func TestRestartSessionWithDataChannelOffer(t *testing.T) {
 			require.NoError(t, w.ConfigureRelays(ctx, relayEnrollment(slots, 1)))
 			id, _, err := w.CreateSession(ctx, first)
 			require.NoError(t, err)
-			if tc.v070 {
-				s := w.session(id)
-				s.mu.Lock()
-				s.state.RestartIdentity, err = restartIdentity(first, nil)
-				s.mu.Unlock()
-				require.NoError(t, err)
-			}
 			lease, from, err := store.RelayOwner(ctx, id)
 			require.NoError(t, err)
 			pending := from

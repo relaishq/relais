@@ -174,15 +174,22 @@ caller            signal/control              worker (owner)         relay R2   
    `POST /calls/{id}/ice-restart`. Control forwards it to the owner with
    `g + 1` and the target slot. Control refuses an offer for any other
    generation.
-4. The worker checks that the offer keeps the session: same DTLS fingerprint,
-   MIDs, BUNDLE group, media protocols, payload lists and order, payload
-   mappings, SSRCs and msid. Default-candidate transport fields may change on
-   ICE restart: each nonzero `m=` port and port count, session/media `c=`
-   connection data, and `a=rtcp` (RFC 8839 section 4.2.1.2). These fields are
-   ignored by the restart identity; a port of 0 on an accepted m-section is
-   not. The check covers only the m-sections the worker accepted. A browser
-   repeats a section the worker rejected, such as a data channel, with port 0
-   and outside the BUNDLE group.
+4. The worker checks that the offer keeps the session: the same DTLS
+   fingerprint and, for each accepted audio or video m-section, the same MID
+   and the same answered payload type (for H.264 the same selection). An
+   accepted m-section may not appear or disappear. Other parts may change,
+   because browsers change them between two offers of one connection
+   ([#808](https://github.com/relaishq/relais/issues/808)). Firefox moves the
+   answered codec first. In Safari and Firefox, the SDP that `createOffer`
+   returns also differs in unused codecs from `localDescription`.
+   Workers up to v0.10.0 compare a hash of the accepted offer instead. Later
+   workers still store that hash, so a call can move back to them. There, a
+   restart is still refused for an H.264 call from Firefox, and for a Safari or
+   Firefox page that sends `createOffer`'s SDP at create and `localDescription`
+   at the restart. A page avoids the second case when it always sends
+   `localDescription`. Workers up to v0.7.0 hash rejected m-sections too, such
+   as a data channel. They refuse a call with one when a later worker created
+   it, or when the browser changed that m-section.
    A change to the pinned session identity produces a typed
    `restart_mismatch` outcome. It answers with the original `a=setup` role
    and fingerprint, the new ufrag and password, and the target slot's public

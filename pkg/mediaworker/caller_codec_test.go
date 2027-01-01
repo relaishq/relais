@@ -185,9 +185,8 @@ func codecRestart(t *testing.T, caps *realtime.Capabilities, offer string) (answ
 	}
 }
 
-// A VP8 call's ICE restart repeats its answer. The restart identity strips
-// rtcp-fb, so an offer that lost its feedback is accepted and answered
-// without it.
+// A VP8 call's ICE restart repeats its answer. An offer that lost its feedback
+// is accepted and answered without it.
 func TestVP8RestartAnswers(t *testing.T) {
 	audioOnly := opusModelCaps()
 	for name, caps := range map[string]*realtime.Capabilities{"echo": nil, "bridge": &audioOnly} {
@@ -516,8 +515,7 @@ func TestH264Selection(t *testing.T) {
 	}
 }
 
-// An ICE restart repeats the saved selection or is refused. The restart
-// identity strips rtcp-fb, so lost feedback alone has reason codec.
+// An ICE restart repeats the saved selection or is refused with reason codec.
 func TestH264RestartReproducesOrRefuses(t *testing.T) {
 	caps := h264ModelCaps()
 	chrome := chromeVideoOffer()
@@ -547,7 +545,8 @@ func TestH264RestartReproducesOrRefuses(t *testing.T) {
 		"optional feedback lost": {create: chrome, restart: without(chrome, "a=rtcp-fb:109 ccm fir"), change: [2]string{"a=rtcp-fb:109 ccm fir\n", ""}},
 		"nack pli lost":          {create: chrome, restart: without(chrome, "a=rtcp-fb:109 nack pli"), reason: "codec"},
 		"nack pli lost, no VP8":  {create: noVP8, restart: without(noVP8, "a=rtcp-fb:109 nack pli"), reason: "codec"},
-		"profile changed":        {create: chrome, restart: strings.Replace(chrome, "42e01f", "42e01e", 1), reason: "identity"},
+		"profile changed":        {create: chrome, restart: strings.ReplaceAll(chrome, "42e01f", "4d001f"), reason: "codec"},
+		"unused level changed":   {create: chrome, restart: strings.Replace(chrome, "42e01f", "42e01e", 1)},
 		"VP8 stays VP8":          {create: without(chrome, "a=rtcp-fb:109 nack pli"), restart: chrome},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -565,7 +564,7 @@ func TestH264RestartReproducesOrRefuses(t *testing.T) {
 	}
 
 	// Without the first video m-line's nack pli the VP8 m-line the create
-	// rejected wins. It has no track to answer: the accepted sections changed.
+	// rejected wins. It has no track to answer.
 	t.Run("another m-line", func(t *testing.T) {
 		second := noVP8 + "m=video 9 UDP/TLS/RTP/SAVPF 120\r\nc=IN IP4 0.0.0.0\r\na=mid:2\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:120 VP8/90000\r\n"
 		second = strings.Replace(second, "a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2", 1)
@@ -574,7 +573,7 @@ func TestH264RestartReproducesOrRefuses(t *testing.T) {
 		_, restart := codecRestart(t, &caps, second)
 		_, err := restart(without(second, "a=rtcp-fb:109 nack pli"))
 		require.ErrorIs(t, err, ErrRestartMismatch)
-		require.Equal(t, "identity", *reason)
+		require.Equal(t, "codec", *reason)
 	})
 
 	// A lower-ranked H.264 payload is another selection too.

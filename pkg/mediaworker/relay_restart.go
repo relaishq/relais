@@ -57,7 +57,7 @@ type pendingRestart struct {
 	ice      iceState
 	receive  netip.AddrPort // authenticated pending receive path
 	from     sessionstore.RelayAssignment
-	sections string // identity of every offered section; answer fits only these
+	sections string // restartIdentity of every offered section; answer fits only these
 	answer   string
 	required []string // fixed before the switch; C covers exactly these MIDs
 	switched chan struct{}
@@ -303,6 +303,40 @@ func (w *Worker) initialRelay(id string) *RelaySlot {
 	return nil
 }
 
+// sameCaller reports whether a restart offer continues the session: the same
+// caller certificate, and the same answered tracks with the same MID and
+// payload type. parseOffer already limits the codecs behind the payload types.
+//
+// The rest of an offer can change between two offers of one connection.
+// Firefox moves the answered codec first. In Safari and Firefox, a page that
+// first sends the SDP of createOffer, and later localDescription, changes
+// parameters of codecs that the worker did not answer (#808). A changed SSRC is no reason to
+// refuse: the caller sends it on the old path too, where trackState.rewrite
+// drops it in the same way.
+func (s *sessionState) sameCaller(offer *remoteOffer) bool {
+	if offer.fingerprintHash != s.DTLS.CallerFingerprintHash || offer.fingerprint != s.DTLS.CallerFingerprint {
+		return false
+	}
+	for kind, track := range map[string]*trackState{mediaAudio: &s.Audio, mediaVideo: &s.Video} {
+		media := offer.accepted(kind)
+		if media == nil {
+			if track.negotiated() {
+				return false
+			}
+			continue
+		}
+		if media.mid != track.MID || media.codec.payloadType != track.PayloadType {
+			return false
+		}
+	}
+	return true
+}
+
+// restartIdentity is the hash that workers up to v0.10.0 compare at a restart.
+// This worker still stores it, for a call that moves to one of them. It uses
+// sameCaller for its own restarts, and this hash only to tell a retry of a
+// pending restart from another offer.
+//
 // The signature permits changed ICE credentials/candidates, nonzero m-line
 // ports and port counts, session/media connection data, and a=rtcp default candidates.
 // Those transport fields can change on ICE restart (RFC 8839 section 4.2.1.2).
@@ -433,13 +467,7 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 	if err != nil {
 		return RestartReply{}, restartMismatch(id, "offer_parse", "")
 	}
-	identity, err := restartIdentity(req.Offer, offer)
-	if err != nil {
-		return RestartReply{}, err
-	}
-	// Workers up to v0.7.0 stored the identity of every section. A call one of
-	// them admitted can still repeat its first offer unchanged.
-	everySection, err := restartIdentity(req.Offer, nil)
+	sections, err := restartIdentity(req.Offer, nil)
 	if err != nil {
 		return RestartReply{}, err
 	}
@@ -464,11 +492,10 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 		return RestartReply{}, sessionstore.ErrLeaseLost
 	}
 	switch {
-	case identity != s.state.RestartIdentity && everySection != s.state.RestartIdentity:
-		return RestartReply{}, restartMismatch(id, "identity", req.Offer)
 	case video != nil && (offer.h264() == nil || *offer.h264() != *video):
-		// The identity strips rtcp-fb, which decides whether H.264 is usable.
 		return RestartReply{}, restartMismatch(id, "codec", "")
+	case !s.state.sameCaller(offer):
+		return RestartReply{}, restartMismatch(id, "identity", req.Offer)
 	case s.state.ICE.Relay == nil:
 		return RestartReply{}, restartMismatch(id, "missing_relay", "")
 	case s.state.ICE.Relay.ID != a.Slot:
@@ -481,7 +508,7 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 			if s.pendingRestart.ice.RemoteUfrag != offer.iceUfrag || s.pendingRestart.ice.RemotePwd != offer.icePwd {
 				return RestartReply{}, restartMismatch(id, "pending_credentials", "")
 			}
-			if s.pendingRestart.sections != everySection {
+			if s.pendingRestart.sections != sections {
 				return RestartReply{}, restartMismatch(id, "identity", req.Offer)
 			}
 			return RestartReply{Answer: s.pendingRestart.answer, Required: slices.Clone(s.pendingRestart.required)}, nil
@@ -497,7 +524,7 @@ func (w *Worker) RestartRelaySession(ctx context.Context, id string, req Restart
 		}
 		required = slices.Clone(req.Required)
 	}
-	p := &pendingRestart{epoch: epoch, ice: iceState{LocalUfrag: params.iceUfrag, LocalPwd: pwd, RemoteUfrag: offer.iceUfrag, RemotePwd: offer.icePwd, Relay: &slot}, from: a, sections: everySection, answer: answer, required: required, switched: make(chan struct{}), aborted: make(chan struct{})}
+	p := &pendingRestart{epoch: epoch, ice: iceState{LocalUfrag: params.iceUfrag, LocalPwd: pwd, RemoteUfrag: offer.iceUfrag, RemotePwd: offer.icePwd, Relay: &slot}, from: a, sections: sections, answer: answer, required: required, switched: make(chan struct{}), aborted: make(chan struct{})}
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
